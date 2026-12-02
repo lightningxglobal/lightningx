@@ -1,6 +1,6 @@
 # LightningX Portfolio Margin 系统设计
 
-> 本文第 14 节沿用历史 ADL 命名。当前业务定义为自动建仓，强平、账户授权、保险基金和子系统交互以[组合保证金、爆仓和 ADL 自动建仓](production-risk-execution.md)为准。
+> ADL 指自动减仓。第 14 节给出损失承担顺序与候选筛选原则，配对提交、定价和恢复流程见[组合保证金、爆仓和 ADL 自动减仓](production-risk-execution.md)。
 
 > 状态：目标架构与实施基线
 > 日期：2026-09-15

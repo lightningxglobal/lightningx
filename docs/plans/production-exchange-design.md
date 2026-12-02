@@ -1,6 +1,6 @@
 # LightningX 生产交易架构评审与设计
 
-评审基线为 Rust 仓库 main 的 `146d68e`。本文是工程提案。业务定义中 **ADL 指自动建仓**。Aeron 仅承载在线业务消息。HA 使用独立的 Raft 复制协议，DR 使用跨地域传输的业务日志、快照和数据库备份。风险与执行团队使用[组合保证金、爆仓与自动建仓设计](production-risk-execution.md)，值班团队使用[切换与恢复手册](../ops/production-recovery-design.md)，交付负责人使用[产物与验收矩阵](production-release-gates.md)。
+评审基线为 Rust 仓库 main 的 `146d68e`。本文是工程提案。业务定义中 **ADL 指自动减仓**。Aeron 仅承载在线业务消息。HA 使用独立的 Raft 复制协议，DR 使用跨地域传输的业务日志、快照和数据库备份。风险与执行团队使用[组合保证金、爆仓与自动减仓设计](production-risk-execution.md)，值班团队使用[切换与恢复手册](../ops/production-recovery-design.md)，交付负责人使用[产物与验收矩阵](production-release-gates.md)。
 
 ## 1. 现状和上线阻断项
 
@@ -9,11 +9,11 @@
 |P0|[撮合主循环](../../src/bin/exchange_engine.rs) 从 live/replay subscriber 取消息，按 replay 状态及可选 PG lease 决定是否发布。它没有对每条命令等待多数派持久化。[旧选主](../../src/desk/leader.rs) 使用进程级 engine 角色|已发出的订单回报缺少新主必包含该命令的证明。每个权威组只通过 committed apply 对外产生事实。|
 |P0|同一撮合文件先读 `recorded_position(rec_id)`，再做 `snapshot_resting()` 并以 `block_on` 保存到 PG。[序列化](../../src/matching/engine_snapshot.rs) 保存挂单、下一订单号及成交序列，而关联的 `uid_map` 含用户和响应通道|录制线程可能比撮合快，恢复可能跳过未应用输入。即使深度一致，撤单归属、STP 和回报也可能不同。改为绑定 applied index 的完整分片切面，在后台写盘。|
 |P0|[Desk](../../src/bin/desk_server.rs) persist 队列满可丢帧，[PG writer](../../src/bin/pg_writer.rs) live bridge 满也可丢。[PgWriteBatch::admit_seq](../../src/desk/pg_store.rs) 记录跳号后可推进 pending 最大值|晚到的缺口帧可能被当成重复。资金和成交需要可重放的已提交源、连续游标及事务性 inbox。出现缺口停止推进。|
-|P0|[Desk API](../../src/desk/api.rs) 的充值、提现会调用数据库仓储，撮合后部分资金变更走内存缓存和异步投影。[现有 ADL](../../src/desk/risk/engine.rs) 对破产方和反向持仓方先后调用 on_fill，候选来自本地 symbol index，之后允许基金吸收负权益|资金有多个写入入口。迁移须逐项交接写权。先建双分录和跨账户清算，再开 PM、强平及新定义的自动建仓。|
+|P0|[Desk API](../../src/desk/api.rs) 的充值、提现会调用数据库仓储，撮合后部分资金变更走内存缓存和异步投影。[现有 ADL](../../src/desk/risk/engine.rs) 对破产方和反向持仓方先后调用 on_fill，候选来自本地 symbol index，之后允许基金吸收负权益|资金有多个写入入口。迁移须逐项交接写权。先建双分录和跨账户清算，再开 PM、强平及跨账户 ADL 配对减仓。|
 |P1|[柜台路由](../../src/desk/counter_shard.rs) 固定四个账户 owner，[通道映射](../../src/transport/aeron_channels.rs) 依赖各进程的 SYMBOLS 集合和排序，私有回报按 desk lane 分发|滚动配置差异可能把请求发往错误的分片。给合约、风险组、流和部署代际分配稳定 ID，旧路由显式重定向。|
 |P1|[40K 历史报告 §10](../benchmark_40k_baseline.md) 为 M4 Pro 单机、四 desk、BTC GTC 下撤单。各 lane 直连 place p50 174–179 µs、p99 8.56–9.14 ms，转发 p99 21.57–27.54 ms。[旧故障测试](../../tests/chaos_gate5_failover.rs) 用同机两个进程与 180 s 上限，缺少 PG/JAR 时正常返回|连接数、内核微基准、同机 ACK 和三 AZ 可靠业务 ACK 需要分别测量。CI 记录实际断言次数、前置条件和故障时间线。|
 
-[九月 HA 提案](high-availability-system-design.md)和[旧目标手册](../ops/ha-v2-runbook.md)选择了 Aeron Cluster/Archive，与本次约束冲突。本提案接替其 HA/DR 技术选型。[WAL 与 OrderRef 设计](matching-wal-order-id-design.md)的按合约发号、确定性事件 ID 可以沿用。本次生产首发统一启用严格风险预留，原提案中普通账户异步预留的 LATENCY_FIRST 模式须另行证明故障后的资金安全。现有[组合保证金提案](portfolio-margin-system-design.md)中的 ADL 章节使用旧业务定义，本文及配套风险设计采用自动建仓。
+[九月 HA 提案](high-availability-system-design.md)和[旧目标手册](../ops/ha-v2-runbook.md)选择了 Aeron Cluster/Archive，与本次约束冲突。本提案接替其 HA/DR 技术选型。[WAL 与 OrderRef 设计](matching-wal-order-id-design.md)的按合约发号、确定性事件 ID 可以沿用。本次生产首发统一启用严格风险预留，原提案中普通账户异步预留的 LATENCY_FIRST 模式须另行证明故障后的资金安全。现有[组合保证金提案](portfolio-margin-system-design.md)第 14 节定义了保险基金与 ADL 的处置顺序，配套风险设计将其细化为可恢复的双侧配对协议。
 
 ## 2. 目标拓扑与权威状态
 
@@ -22,7 +22,8 @@ flowchart LR
   C[REST / 私有 WS] --> G[接入与会话]
   G --> R[风险组单写者]
   F[因子与配置版本] --> R
-  A[自动建仓策略] --> R
+  L -->|基金覆盖不足且有剩余仓位| A[ADL 配对协调器]
+  A -->|锁定双方可平量| R
   R -->|已预留指令| M[按合约撮合]
   R --> Q[强平计划与执行]
   Q -->|有上限的子单| M
@@ -46,7 +47,7 @@ flowchart LR
 |指数与因子，演进 index_price、funding|指数来源、剔除陈旧/离群源、标记价、汇率、基差、资金费率、质量标记|按因子键和版本记录实际估值输入。新因子先持久化再引用，发布增量和全量快照。风控不依赖公开 WS 最后一笔成交。|
 |风险所有者，演进 desk/risk|RiskGroup 包含授权合并保证金的账户和资产，串行处理额度、预留、持仓事实、强平计划、风险限制、跨组合转移|risk_group_id → 稳定虚拟分片 → 当前 leader。一个用户跨 ingress/合约共享同一预留序列。大户可迁到独立核和组。|
 |撮合，演进 exchange-engine、matching|一个 instrument 同时一个写者。ticks/lots 定点、价格时间优先，市价保护、GTC/IOC/FOK/PostOnly、撤单、STP、reduce-only 授权上限|热合约独享线程和分片，冷合约共享组但各自保序。跨合约引用 (instrument_id,order_id)。改单按明确规则增量检查，改价/增量失去队列优先级。|
-|强平执行与自动建仓|风控拥有强平决策；执行器按计划发单。自动建仓执行独立的账户授权策略|两者使用不同的动作类型、账户权限和额度，全部穿过相应的 RiskPermit 和撮合入口。恢复时按 plan/intent 及子单号查询。详见配套风险设计。|
+|强平执行与 ADL 自动减仓|Risk 发起分批强平。清算确认基金覆盖不足后，ADL 协调器为剩余仓位选择能安全减仓的反向持仓方|两侧 Risk 锁定可平量，Matcher 记录配对决议，Ledger 原子结算双方。恢复按 case_id/pair_id 核实是否已减仓。|
 |清算与账本，新增权威组|确定性双分录、已实现损益、手续费、资金费、抵押授权、保险基金、出入金及待结算负债|首发一个逻辑清算组，批量提交；同一笔成交两侧及费用在一次状态转移中入账。每资产借贷相等。扩容先垂直批处理或按完全隔离的清算域拆分；共享抵押的跨域划转使用在途账户和持久化步骤。|
 |外部资金适配|链观察、交易广播、确认、重组补偿，外部交易与内部流水映射|充值键 (chain,tx_hash,log_index)，达到确认深度方可授信。提现由账本先冻结、持久化签名请求 ID 与交易身份，再广播；重试先查同一交易，新广播需要证明旧交易的最终状态。|
 |数据与运维|market-data-gateway 扇出深度/逐笔，kline-service 聚合；lightning-data 查历史；pg-writer、redis-writer 分别建查询投影|公开盘口快照 + 连续增量，断号丢弃本地盘口并重建。成交历史可回补。私有订单、资金通知以稳定游标补发。观测面独立采样，各方通过 trace_id 和业务 ID 关联。|
@@ -79,7 +80,7 @@ flowchart LR
 
 - 撮合线程只读已提交输入并输出定长结果，保留 SkipList、预分配池、SmallVec 和 SPSC；WAL、TLS、压缩、快照、SQL、WS 编解码分核。NUMA 本地内存及 NIC IRQ 分配写入部署清单，避免与热核争用。
 - 日志 IO 线程批刷并流水线复制，初始实验矩阵为 1/16/64/256 条、最大等候 0/25/100 µs。对空闲负载、小突发和慢盘分别计时；按最大时间和字节数双阈值封批。
-- 有界队列按等待预算计算。60K 条/s 的热分片，0.5 ms 排队预算约 30 条；以实际最小服务率校正阈值。单独保留撤单、减险、回补容量，按轮次限制强平/自动建仓份额，保护普通撤单。高水位返回 BUSY，已接纳命令靠日志排空。
+- 有界队列按等待预算计算。60K 条/s 的热分片，0.5 ms 排队预算约 30 条；以实际最小服务率校正阈值。单独保留撤单、减险、回补容量，按轮次限制强平/ADL份额，保护普通撤单。高水位返回 BUSY，已接纳命令靠日志排空。
 - 初始容量例：100K 命令/s × 每命令两个域各 256 B = 51.2 MB/s 逻辑日志、约 4.42 TB/日；三副本合计约 13.27 TB/日。另算账本、成交放大、协议头、快照、双份重写和备份。7 天异地未压缩至少 30.97 TB，仅覆盖上述两域。链路按 1.5 倍起配并测压缩后带宽。各组保留至少失去一 AZ 后仍支撑目标流量的 CPU、盘和 NIC 余量。
 - 独立监控 ingress rate/accepted/rejected/unknown、逐段直方图、队列年龄、磁盘 fsync、各组 commit−apply、最旧预留、私有回报/结算滞后、快照年龄及异地可恢复水位年龄。连续两窗超尾延迟先定位队列和刷盘，再限流。出现未配平分录、检测到双写或确定性 hash 分歧，立即关闭相应风险域新增写入并保留日志。连接空闲不能用“无订单”推断无主。
 

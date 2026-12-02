@@ -1,5 +1,7 @@
 # LightningX HA v2 部署与运维手册
 
+> 本文对应历史 Aeron Cluster 提案。独立复制架构的部署演练、地域提升和回切请使用[生产 HA 与 DR 手册设计](production-recovery-design.md)。
+
 > 日期：2026-09-30
 >
 > 状态：Target Runbook；用于 HA v2 实施、验收和未来生产运行

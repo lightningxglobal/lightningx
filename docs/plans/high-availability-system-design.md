@@ -1,5 +1,7 @@
 # LightningX 高可用与一致性系统设计
 
+> 本文记录九月的历史提案。生产架构评审已采用独立 Raft 复制、业务 WAL 和跨地域备份。新项目的选型和验收以[生产交易架构](production-exchange-design.md)及[恢复手册](../ops/production-recovery-design.md)为准。
+
 > 日期：2026-09-30
 >
 > 状态：Proposed，HA v2 实施与验收基线；当前生产代码尚未全部实现

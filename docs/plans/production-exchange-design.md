@@ -13,7 +13,7 @@
 |P0|[Desk](../../src/bin/desk_server.rs) persist 队列满可丢帧，[PG writer](../../src/bin/pg_writer.rs) live bridge 满也可丢。[PgWriteBatch::admit_seq](../../src/desk/pg_store.rs) 记录跳号后可推进 pending 最大值|晚到的缺口帧可能被当成重复。资金和成交需要可重放的已提交源、连续游标及事务性 inbox。出现缺口停止推进。|
 |P0|[Desk API](../../src/desk/api.rs) 的充值、提现会调用数据库仓储，撮合后部分资金变更走内存缓存和异步投影。[现有 ADL](../../src/desk/risk/engine.rs) 对破产方和反向持仓方先后调用 on_fill，候选来自本地 symbol index，之后允许基金吸收负权益|资金有多个写入入口。迁移须逐项交接写权。先建双分录和跨账户清算，再开 PM、强平及跨账户 ADL 配对减仓。|
 |P1|[柜台路由](../../src/desk/counter_shard.rs) 固定四个账户 owner，[通道映射](../../src/transport/aeron_channels.rs) 依赖各进程的 SYMBOLS 集合和排序，私有回报按 desk lane 分发|滚动配置差异可能把请求发往错误的分片。给合约、风险组、流和部署代际分配稳定 ID，旧路由显式重定向。|
-|P1|[40K 历史报告 §10](../benchmark_40k_baseline.md) 为 M4 Pro 单机、四 desk、BTC GTC 下撤单。各 lane 直连 place p50 174–179 µs、p99 8.56–9.14 ms，转发 p99 21.57–27.54 ms。[旧故障测试](../../tests/chaos_gate5_failover.rs) 用同机两个进程与 180 s 上限，缺少 PG/JAR 时正常返回|连接数、内核微基准、同机 ACK 和三 AZ 可靠业务 ACK 需要分别测量。CI 记录实际断言次数、前置条件和故障时间线。|
+|P1|[40K 历史报告 §10](../perf/baseline.md#历史-4-万连接与归属柜台转发) 为 M4 Pro 单机、四 desk、BTC GTC 下撤单。各 lane 直连 place p50 174–179 µs、p99 8.56–9.14 ms，转发 p99 21.57–27.54 ms。[旧故障测试](../../tests/chaos_gate5_failover.rs) 用同机两个进程与 180 s 上限，缺少 PG/JAR 时正常返回|连接数、内核微基准、同机 ACK 和三 AZ 可靠业务 ACK 需要分别测量。CI 记录实际断言次数、前置条件和故障时间线。|
 
 [九月 HA 提案](high-availability-system-design.md)和[旧目标手册](../ops/ha-v2-runbook.md)选择了 Aeron Cluster/Archive，与本次约束冲突。本提案接替其 HA/DR 技术选型。[WAL 与 OrderRef 设计](matching-wal-order-id-design.md)的按合约发号、确定性事件 ID 可以沿用。本次生产首发统一启用严格风险预留，原提案中普通账户异步预留的 LATENCY_FIRST 模式须另行证明故障后的资金安全。现有[组合保证金提案](portfolio-margin-system-design.md)第 14 节定义了保险基金与 ADL 的处置顺序，配套风险设计将其细化为可恢复的双侧配对协议。
 

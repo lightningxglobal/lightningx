@@ -30,7 +30,7 @@
 |撮合内核，进程内调用至结果返回，按每单计|Apple M4，单核；single / batch-20|single p50 **84 ns**、p99 **1,042 ns**；batch-20 p50 **68 ns**、p99 **733 ns**|`README.md` 的 Matching Engine Latency|
 |服务端内部全链路，收到 WS 委托至响应帧写入 socket 完成|Apple M4，40K WS、4 desk、Aeron IPC、Beacon|p50 **20 µs**、p90 **74 µs**、p99 **709 µs**|`README.md` 的 Internal Processing Latency；埋点为 `src/transport/tracer.rs` 的 MS_WS_ORDER_RECV → MS_WS_RESPONSE_SENT|
 |同一服务端口径，另一硬件参考|AMD Ryzen 9 7945HX，Ubuntu 隔离核，40K WS|p50 **42 µs**、p90 **68 µs**、p99 **129 µs**、p99.9 **239 µs**|`README.md` 的 Internal Processing Latency|
-|客户端端到端，pressure-client 发单至本机回环收到 ACK|Apple M4 Pro，40K WS、4 desk，GTC 下撤单；按连接命中的 desk 区分|直连 owner 的各 lane p50 **174–179 µs**、p99 **8,561–9,138 µs**；经非 owner 转发 p50 **197–199 µs**、p99 **21,571–27,542 µs**|`docs/benchmark_40k_baseline.md` §10.3，范围为各 lane 的分位数|
+|客户端端到端，pressure-client 发单至本机回环收到 ACK|Apple M4 Pro，40K WS、4 desk，GTC 下撤单；按连接命中的 desk 区分|直连 owner 的各 lane p50 **174–179 µs**、p99 **8,561–9,138 µs**；经非 owner 转发 p50 **197–199 µs**、p99 **21,571–27,542 µs**|`docs/perf/baseline.md` 历史 4 万连接报告 §10.3，范围为各 lane 的分位数|
 |同一客户端口径，连接负载参考|AMD Ryzen 9 7945HX，Ubuntu 回环，40K WS、4 desk|p50 **93 µs**、p90 **154 µs**、p99 **244 µs**|`README.md` 的 Connection Scalability，另有 100K、200K 档|
 
 另有 2026-10-04 本机复测摘要，来源为主工作区 `/Users/alphawu/work/rs/matching/.agents/memory/performance.md`。40K Beacon 的五个稳态窗口各 80K 样本，窗口分位数的中位数为 p50/p90/p99/p99.9 **20/68/488/2,321 µs**。空闲机器上五轮进程内撮合测试，single 的 p50/p99 中位数为 **125/292 ns**，batch 为 **112/229 ns**。保留日期和汇总方法，原报告中的数值也继续保留。

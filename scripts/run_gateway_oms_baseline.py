@@ -164,7 +164,7 @@ async def run_with_idle(probe, env, sensors, log):
             await asyncio.gather(*(s.close() for s in sockets[start:start+1024]), return_exceptions=True)
 
 
-def run_case(case, layout, args, directory, driver_dir):
+def run_case(case, layout, args, directory):
     directory.mkdir()
     gateways = case.gateways or case.shards
     ports = free_ports(1 + max(gateways, case.shards))
@@ -177,7 +177,8 @@ def run_case(case, layout, args, directory, driver_dir):
         DATABASE_URL=f"postgres://bench:{password}@127.0.0.1:{pg_port}/matching",
         EXCHANGE_JWT_SECRET=secret, SYMBOLS="BTC_USDT", ORDER_UPDATE_STREAM_COUNT=str(case.shards),
         OMS_SHARD_COUNT=str(case.shards), OMS_GATEWAY_IDS=",".join(map(str, range(gateways))),
-        AERON_DIR=str(driver_dir), AERON_TRANSPORT="ipc", AERON_THREADING_MODE="SHARED",
+        AERON_DIR=str(directory / "ipc"), AERON_TRANSPORT="ipc", AERON_THREADING_MODE="SHARED",
+        AERON_COUNTERS_BUFFER_LENGTH="1m",
         AERON_DIR_DELETE_ON_START="false", AERON_DIR_DELETE_ON_SHUTDOWN="false",
         AERON_SHARED_IDLE_STRATEGY="spin" if case.spin else "backoff",
         AERON_IPC_TERM_BUFFER_LENGTH="64m", OMS_IPC_TERM_LENGTH="8m", ENGINE_IDLE_SPINS="0",
@@ -226,6 +227,8 @@ def run_case(case, layout, args, directory, driver_dir):
     available = 100_000_000_000_000
     try:
         wait_for(lambda: sql("SELECT 1") == "1", "PG ready", children)
+        start("aeronmd", args.aeronmd)
+        wait_for(lambda: (directory / "ipc" / "cnc.dat").exists(), "Aeron ready", children)
         start("pg-writer")
         wait_for(lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
                  "PG schema", children)
@@ -317,20 +320,6 @@ def run_case(case, layout, args, directory, driver_dir):
         sp.run(["docker", "stop", db], stdout=sp.DEVNULL, check=False)
 
 
-def start_driver(path, executable, spin):
-    work = Path(tempfile.mkdtemp(prefix="driver-spin-" if spin else "driver-backoff-", dir=path))
-    media = work / "ipc"
-    with (work / "aeronmd.log").open("w") as log:
-        process = sp.Popen([str(executable)], cwd=work, env=dict(
-            os.environ, AERON_DIR=str(media), AERON_THREADING_MODE="SHARED",
-            AERON_IPC_TERM_BUFFER_LENGTH="64m", AERON_DIR_DELETE_ON_START="false",
-            AERON_DIR_DELETE_ON_SHUTDOWN="false",
-            AERON_SHARED_IDLE_STRATEGY="spin" if spin else "backoff",
-        ), stdout=log, stderr=sp.STDOUT)
-    wait_for(lambda: (media / "cnc.dat").exists(), "shared Aeron driver", [("aeronmd", process)])
-    return media, process
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
@@ -369,37 +358,22 @@ def main():
             for row in map(json.loads, results):
                 if row["git"] == git:
                     recorded.add((row["case"]["name"], row["layout"]))
-    for spin in (True, False):
-        runs = [
-            (case, layout) for case in selected if case.spin == spin for layout in ("legacy", "split")
-            if (case.name, layout) not in recorded
-        ]
-        if not runs:
-            continue
-        driver_dir, driver = start_driver(output, args.aeronmd, spin)
-        try:
-            for case, layout in runs:
-                if driver.poll() is not None:
-                    raise RuntimeError("native Media Driver exited during the benchmark batch")
-                name = f"{case.name}-{layout}"
-                try:
-                    result = run_case(case, layout, args, output / name, driver_dir)
-                except (OSError, RuntimeError, sp.SubprocessError, AssertionError) as error:
-                    result = {"passed": False, "error": str(error)}
-                record = {
-                    "case": asdict(case), "layout": layout, "git": git, "machine": platform.platform(),
-                    "aeron": version, "logs": str(output / name), **result,
-                }
-                with results_path.open("a") as report:
-                    print(json.dumps(record, ensure_ascii=False), file=report)
-                print(f"{name} {result.get('passed')} sent={result.get('send_per_second')}", flush=True)
-        finally:
-            driver.terminate()
+    for case in selected:
+        for layout in ("legacy", "split"):
+            if (case.name, layout) in recorded:
+                continue
+            name = f"{case.name}-{layout}"
             try:
-                driver.wait(timeout=5)
-            except sp.TimeoutExpired:
-                driver.kill()
-                driver.wait()
+                result = run_case(case, layout, args, output / name)
+            except (OSError, RuntimeError, sp.SubprocessError, AssertionError) as error:
+                result = {"passed": False, "error": str(error)}
+            record = {
+                "case": asdict(case), "layout": layout, "git": git, "machine": platform.platform(),
+                "aeron": version, "counter_buffer": "1m", "logs": str(output / name), **result,
+            }
+            with results_path.open("a") as report:
+                print(json.dumps(record, ensure_ascii=False), file=report)
+            print(f"{name} {result.get('passed')} sent={result.get('send_per_second')}", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Check the local BTC_USDT margin lifecycle using REST and read-only PostgreSQL."""
+import json
+import os
+import subprocess
+import sys
+import time
+from decimal import Decimal
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+ATOMS = 100_000_000
+SYMBOL = "BTC_USDT"
+
+
+def request(base, method, path, body=None, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = json.dumps(body).encode() if body is not None else None
+    try:
+        response = urlopen(Request(base + path, data, headers, method=method), timeout=8)
+    except HTTPError as error:
+        response = error
+    with response:
+        return response.status, json.load(response)
+
+
+def main():
+    base = f'http://127.0.0.1:{int(os.environ["M1_DESK_PORT"])}'
+    psql = json.loads(os.environ["M1_PSQL_COMMAND"])
+    run = uuid4().hex[:12]
+    checks = []
+    users = {}
+
+    def emit(event, **fields):
+        print(json.dumps({"event": event, **fields}, sort_keys=True, default=str), flush=True)
+
+    def check(name, actual, expected):
+        passed = actual == expected
+        checks.append(passed)
+        emit("check", name=name, actual=actual, expected=expected, passed=passed)
+
+    def get(role, path):
+        code, body = request(base, "GET", path, token=users[role]["token"])
+        if code != 200:
+            raise RuntimeError(f"{role} {path} returned HTTP {code}")
+        return body
+
+    def database():
+        buyer_id, seller_id = (users[role]["uid"] for role in users)
+        uids = f"{buyer_id},{seller_id}"
+        query = f"""
+BEGIN READ ONLY;
+SELECT json_build_object(
+  'wallet', (SELECT COALESCE(json_agg(a ORDER BY user_id,asset), '[]')
+    FROM (SELECT user_id,asset,balance_atoms,frozen_atoms FROM accounts
+          WHERE user_id IN ({uids})) a),
+  'positions', (SELECT COALESCE(json_agg(p ORDER BY user_id), '[]')
+    FROM (SELECT user_id,side,qty_lots,entry_price_ticks,used_margin_atoms FROM positions
+          WHERE user_id IN ({uids}) AND symbol='{SYMBOL}') p),
+  'risk', (SELECT COALESCE(json_agg(r ORDER BY user_id), '[]')
+    FROM (SELECT user_id,equity_atoms,used_margin_atoms,order_margin_atoms,status FROM risk_accounts
+          WHERE user_id IN ({uids})) r),
+  'trades', (SELECT count(*) FROM trades WHERE symbol='{SYMBOL}'),
+  'deposits', (SELECT count(*) FROM chain_deposits WHERE user_id={seller_id}));
+COMMIT;
+"""
+        return json.loads(subprocess.check_output(
+            [*psql, "-XqAt", "-v", "ON_ERROR_STOP=1"], input=query, text=True, timeout=8
+        ))
+
+    def await_state(predicate):
+        deadline = time.monotonic() + 6
+        while True:
+            state = database()
+            if predicate(state) or time.monotonic() >= deadline:
+                return state
+            time.sleep(.05)
+
+    def snapshot(stage, open_counts, futures_positions, expected_frozen):
+        state = await_state(lambda pg: len(pg["positions"]) == futures_positions
+                            and all(row["frozen_atoms"] == expected_frozen[index] * ATOMS
+                                    for index, row in enumerate(r for r in pg["wallet"] if r["asset"] == "USDT")))
+        check(f"{stage}.pg.position_count", len(state["positions"]), futures_positions)
+        check(f"{stage}.pg.net_lots",
+              sum(p["qty_lots"] * (1 if p["side"] == "long" else -1) for p in state["positions"]), 0)
+        emit("pg", stage=stage, **state)
+        for index, role in enumerate(users):
+            wallet = get(role, "/api/balances")
+            positions = get(role, "/api/positions")
+            active = get(role, f"/api/orders?symbol={SYMBOL}&status=open")
+            history = get(role, f"/api/orders?symbol={SYMBOL}&status=history")
+            trades = get(role, f"/api/trades?symbol={SYMBOL}")
+            emit("account", stage=stage, role=role, wallet=wallet, positions=positions,
+                 active=active, history=history, trades=trades)
+            check(f"{stage}.{role}.active_count", len(active), open_counts[index])
+            usd_cash = next((Decimal(row["balance_str"]) for row in wallet if row["asset"] == "USDT"), None)
+            expected_cash = 1000 if role == "buyer" else (0 if stage == "before_place" else 100)
+            check(f"{stage}.{role}.cash_balance", usd_cash, expected_cash)
+            for row in wallet:
+                asset = row["asset"]
+                balance, frozen, available = (int(Decimal(row[f"{field}_str"]) * ATOMS)
+                                               for field in ("balance", "frozen", "available"))
+                check(f"{stage}.{role}.{asset}.available", available, balance - frozen)
+                pg = next((r for r in state["wallet"] if r["user_id"] == users[role]["uid"]
+                           and r["asset"] == asset), None)
+                check(f"{stage}.{role}.{asset}.api_pg",
+                      (balance, frozen), (pg["balance_atoms"], pg["frozen_atoms"]) if pg else None)
+                if asset == "USDT":
+                    check(f"{stage}.{role}.frozen", frozen, expected_frozen[index] * ATOMS)
+            users[role].update(active=active, history=history, trades=trades, positions=positions)
+        return state
+
+    def place(role, side, quantity, price, name, reduce_only=False, token=None):
+        return request(base, "POST", "/api/orders", {
+            "symbol": SYMBOL, "side": side, "quantity": quantity, "price": price,
+            "order_type": "gtc", "client_order_id": f"{run}-{name}", "reduce_only": reduce_only,
+        }, token or users[role]["token"])
+
+    for role in ("buyer", "seller"):
+        code, data = request(base, "POST", "/api/auth/login", {
+            "email": os.environ[f"M1_{role.upper()}_EMAIL"], "password": os.environ["M1_TEST_PASSWORD"],
+        })
+        if code != 200:
+            raise RuntimeError(f"{role} login failed: HTTP {code}")
+        users[role] = {"uid": int(data["user"]["id"]), "token": data["token"]}
+
+    snapshot("before_place", (0, 0), 0, (0, 0))
+    code, _ = place("seller", "sell", 2, 100, "open-short")
+    check("reject_zero_margin", code, 400)
+    deposit = {"chain": "m1-local", "tx_hash": run, "user_id": users["seller"]["uid"],
+               "asset": "USDT", "amount_atoms": 100 * ATOMS}
+    for expected in (True, False):
+        code, data = request(base, "POST", "/api/deposit/credit", deposit,
+                             os.environ["EXCHANGE_DEPOSIT_TOKEN"])
+        check(f"deposit.{expected}", (code, data.get("credited")), (200, expected))
+
+    code, bid = place("buyer", "buy", 5, 100, "open-long")
+    if code != 201:
+        raise RuntimeError(f"buyer placement failed: {code} {bid}")
+    buy_id = bid["id"]
+    resting = snapshot("resting", (1, 0), 0, (50, 0))
+    check("resting.deposits", resting["deposits"], 1)
+    check("resting.no_trade", resting["trades"], 0)
+    check("resting.risk_order_margin", next(
+        (r["order_margin_atoms"] for r in resting["risk"] if r["user_id"] == users["buyer"]["uid"]), None),
+        50 * ATOMS)
+    check("resting.cumulative", users["buyer"]["active"][0]["filled"] if users["buyer"]["active"] else None, 0)
+    code, duplicate = place("buyer", "buy", 5, 100, "open-long")
+    check("resting.same_key", (code, duplicate.get("id")), (200, buy_id))
+    snapshot("resting_after_retry", (1, 0), 0, (50, 0))
+    check("seller.cannot_read_buyer_order",
+          request(base, "GET", f"/api/orders/{buy_id}", token=users["seller"]["token"])[0], 404)
+
+    code, ask = place("seller", "sell", 2, 100, "open-short")
+    if code != 201 or ask.get("filled") != 2:
+        raise RuntimeError(f"online retry did not fill: {code} {ask}")
+    opening = snapshot("partial_fill", (1, 0), 2, (30, 0))
+    active = users["buyer"]["active"]
+    check("partial_fill.maker_cumulative_and_remaining",
+          (active[0]["filled"], active[0]["quantity"] - active[0]["filled"]) if active else None, (2, 3))
+    check("partial_fill.positions", [(p["side"], p["qty_lots"], p["entry_price_ticks"], p["used_margin_atoms"])
+                                      for p in opening["positions"]],
+          [("long", 2_000_000, 10_000, 20 * ATOMS), ("short", 2_000_000, 10_000, 20 * ATOMS)])
+    check("partial_fill.shared_trade",
+          [r["id"] for r in users["buyer"]["trades"]], [r["id"] for r in users["seller"]["trades"]])
+    check("partial_fill.pg_trade_count", opening["trades"], 1)
+    check("partial_fill.taker_history", [r["status"] for r in users["seller"]["history"]
+                                         if r["id"] == ask["id"]], ["COMPLETED"])
+    for role, side in (("buyer", "buy"), ("seller", "sell")):
+        check(f"partial_fill.{role}.trade_details",
+              [(r["side"], r["quantity"], r["price"]) for r in users[role]["trades"]],
+              [(side, 2, 100)])
+
+    code, _ = request(base, "DELETE", f"/api/orders/{buy_id}", token=users["buyer"]["token"])
+    check("cancel.request", code, 202)
+    cancelled = snapshot("cancel_remainder", (0, 0), 2, (0, 0))
+    check("cancel.risk_order_margin", [r["order_margin_atoms"] for r in cancelled["risk"]], [0, 0])
+    check("cancel.history", [r["status"] for r in users["buyer"]["history"] if r["id"] == buy_id], ["CANCELED"])
+
+    code, body = request(base, "POST", "/api/debug/mark-price", {"symbol": SYMBOL, "price": 103})
+    check("mark.test_update", code, 200)
+    check("mark.no_unexpected_liquidation", body.get("liquidations_triggered"), 0)
+    emit("mark", price=103, response=body, expected_unrealized={"buyer": 6, "seller": -6})
+    code, close = place("buyer", "sell", 2, 95, "close-long", reduce_only=True)
+    if code != 201:
+        raise RuntimeError(f"close rest failed: {code} {close}")
+    snapshot("close_resting", (1, 0), 2, (19, 0))
+    for role, expected in (("buyer", 6), ("seller", -6)):
+        pos = next((row for row in users[role]["positions"] if row["symbol"] == SYMBOL and "side" in row), {})
+        check(f"mark.{role}.unrealized_pnl", pos.get("unrealized_pnl"), expected)
+        liq = pos.get("liquidation_price")
+        check(f"mark.{role}.liquidation_price",
+              isinstance(liq, (int, float)) and liq > 0 and (liq < 103 if role == "buyer" else liq > 103), True)
+
+    code, cover = place("seller", "buy", 2, 95, "close-short", reduce_only=True)
+    if code != 201 or cover.get("filled") != 2:
+        raise RuntimeError(f"close did not fill: {code} {cover}")
+    closing = snapshot("closed", (0, 0), 0, (0, 0))
+    check("closed.pg_trade_count", closing["trades"], 2)
+    check("closed.risk_equity_after_realized_pnl",
+          [(r["equity_atoms"], r["used_margin_atoms"], r["order_margin_atoms"]) for r in closing["risk"]],
+          [(990 * ATOMS, 0, 0), (110 * ATOMS, 0, 0)])
+    for role, realized in (("buyer", -10), ("seller", 10)):
+        rows = users[role]["trades"]
+        check(f"closed.{role}.trade_count", len(rows), 2)
+        report = next((r for r in rows if r.get("price") == 95), {})
+        check(f"closed.{role}.reported_realized_pnl", report.get("realized_pnl"), realized)
+    emit("summary", passed=sum(checks), failed=len(checks) - sum(checks))
+    return 0 if all(checks) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

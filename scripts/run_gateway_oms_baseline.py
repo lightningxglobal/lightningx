@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import platform
 import re
+import resource
+import socket
 import secrets
 import subprocess as sp
 import tempfile
@@ -35,6 +37,7 @@ def cases():
         yield Case(f"closed-{count}-spin", 1, count, 0, 10_000)
     for count in (8, 4, 2, 1):
         yield Case(f"closed-{count}-reverse", 1, count, 0, 10_000)
+    yield Case("closed-1-spin-20k", 1, 1, 0, 20_000)
     yield Case("closed-1-backoff", 1, 1, 0, 20_000, False)
     for delay in (100, 75, 50):
         for count in (1, 2, 4, 8, 12, 16, 32, 64):
@@ -100,24 +103,42 @@ def summarize(output, case):
 
 
 async def run_with_idle(probe, env, sensors, log):
-    if not sensors:
+    async def measure():
         proc = await asyncio.create_subprocess_exec(str(probe), stdout=log, stderr=sp.STDOUT, env=env)
-        await asyncio.wait_for(proc.wait(), timeout=90)
-        return proc.returncode, 0
+        try:
+            return await asyncio.wait_for(proc.wait(), timeout=90)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise
+
+    if not sensors:
+        return await measure(), 0
     import websockets
 
     sockets = []
     opening = asyncio.Semaphore(200)
+    sources = tuple(env.get("OMS_BENCH_SOURCE_ADDRESSES", "127.0.0.1").split(","))
 
-    async def connect(port, key):
+    async def connect(index, port, key):
         async with opening:
-            conn = await websockets.connect(f"ws://127.0.0.1:{port}/ws", ping_interval=None,
-                                            compression=None, max_queue=1, open_timeout=8)
+            tcp = socket.socket()
+            try:
+                tcp.setblocking(False)
+                if len(sensors) >= 15_000:
+                    source = sources[(index // 46_000) % len(sources)]
+                    tcp.bind((source, 12000 + index % 46_000))
+                await asyncio.wait_for(asyncio.get_running_loop().sock_connect(tcp, ("127.0.0.1", port)), 8)
+                conn = await websockets.connect(f"ws://127.0.0.1:{port}/ws", sock=tcp, ping_interval=None,
+                                                compression=None, max_queue=1, open_timeout=8)
+            except Exception:
+                tcp.close()
+                raise
+            sockets.append(conn)
             await conn.send(json.dumps({"type": "auth", "token": key}))
             response = await asyncio.wait_for(conn.recv(), timeout=8)
             if not isinstance(response, bytes) or response[:1] != bytes((1,)):
                 raise RuntimeError("idle session did not authenticate")
-            sockets.append(conn)
 
     async def ping(conn):
         async with opening:
@@ -126,22 +147,24 @@ async def run_with_idle(probe, env, sensors, log):
             return 1
 
     try:
+        if len(sensors) > 46_000 * len(sources):
+            raise RuntimeError("configure the existing secondary Mac source address in OMS_BENCH_SOURCE_ADDRESSES")
         for start in range(0, len(sensors), 1024):
-            await asyncio.gather(*(connect(port, key) for port, key in sensors[start:start+1024]))
-        proc = await asyncio.create_subprocess_exec(str(probe), stdout=log, stderr=sp.STDOUT, env=env)
-        await asyncio.wait_for(proc.wait(), timeout=90)
+            await asyncio.gather(*(connect(index, port, key)
+                                   for index, (port, key) in enumerate(sensors[start:start+1024], start)))
+        code = await measure()
         alive = 0
         for start in range(0, len(sockets), 1024):
             results = await asyncio.gather(*(ping(s) for s in sockets[start:start+1024]),
                                            return_exceptions=True)
             alive += sum(value for value in results if isinstance(value, int))
-        return proc.returncode, alive
+        return code, alive
     finally:
         for start in range(0, len(sockets), 1024):
             await asyncio.gather(*(s.close() for s in sockets[start:start+1024]), return_exceptions=True)
 
 
-def run_case(case, layout, args, directory):
+def run_case(case, layout, args, directory, driver_dir):
     directory.mkdir()
     gateways = case.gateways or case.shards
     ports = free_ports(1 + max(gateways, case.shards))
@@ -154,7 +177,7 @@ def run_case(case, layout, args, directory):
         DATABASE_URL=f"postgres://bench:{password}@127.0.0.1:{pg_port}/matching",
         EXCHANGE_JWT_SECRET=secret, SYMBOLS="BTC_USDT", ORDER_UPDATE_STREAM_COUNT=str(case.shards),
         OMS_SHARD_COUNT=str(case.shards), OMS_GATEWAY_IDS=",".join(map(str, range(gateways))),
-        AERON_DIR=str(directory / "ipc"), AERON_TRANSPORT="ipc", AERON_THREADING_MODE="SHARED",
+        AERON_DIR=str(driver_dir), AERON_TRANSPORT="ipc", AERON_THREADING_MODE="SHARED",
         AERON_DIR_DELETE_ON_START="false", AERON_DIR_DELETE_ON_SHUTDOWN="false",
         AERON_SHARED_IDLE_STRATEGY="spin" if case.spin else "backoff",
         AERON_IPC_TERM_BUFFER_LENGTH="64m", OMS_IPC_TERM_LENGTH="8m", ENGINE_IDLE_SPINS="0",
@@ -203,8 +226,6 @@ def run_case(case, layout, args, directory):
     available = 100_000_000_000_000
     try:
         wait_for(lambda: sql("SELECT 1") == "1", "PG ready", children)
-        start("aeronmd", args.aeronmd)
-        wait_for(lambda: (directory / "ipc" / "cnc.dat").exists(), "Aeron ready", children)
         start("pg-writer")
         wait_for(lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
                  "PG schema", children)
@@ -296,13 +317,29 @@ def run_case(case, layout, args, directory):
         sp.run(["docker", "stop", db], stdout=sp.DEVNULL, check=False)
 
 
+def start_driver(path, executable, spin):
+    work = Path(tempfile.mkdtemp(prefix="driver-spin-" if spin else "driver-backoff-", dir=path))
+    media = work / "ipc"
+    with (work / "aeronmd.log").open("w") as log:
+        process = sp.Popen([str(executable)], cwd=work, env=dict(
+            os.environ, AERON_DIR=str(media), AERON_THREADING_MODE="SHARED",
+            AERON_IPC_TERM_BUFFER_LENGTH="64m", AERON_DIR_DELETE_ON_START="false",
+            AERON_DIR_DELETE_ON_SHUTDOWN="false",
+            AERON_SHARED_IDLE_STRATEGY="spin" if spin else "backoff",
+        ), stdout=log, stderr=sp.STDOUT)
+    wait_for(lambda: (media / "cnc.dat").exists(), "shared Aeron driver", [("aeronmd", process)])
+    return media, process
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
     parser.add_argument("--aeronmd", required=True, type=Path)
     parser.add_argument("--case", action="append", help="case name or prefix; omit to run all")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="skip already recorded case/layout rows")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--binary-sha", help="git SHA used for release binaries; defaults to HEAD")
     args = parser.parse_args()
     selected = [case for case in cases() if not args.case or any(case.name.startswith(key) for key in args.case)]
     if args.list:
@@ -318,23 +355,51 @@ def main():
     output = args.output or Path(tempfile.mkdtemp(prefix="oms-bench-", dir="/private/tmp"))
     output = output.resolve()
     output.mkdir(exist_ok=True)
-    git = sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    current, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target_limit = 120_000 if hard == resource.RLIM_INFINITY else min(120_000, hard)
+    if target_limit > current:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target_limit, hard))
+    git = args.binary_sha or sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     version = sp.check_output([str(args.aeronmd), "-v"], text=True, stderr=sp.STDOUT).strip()
     print(f"output={output} git={git} aeron={version}", flush=True)
-    for case in selected:
-        for layout in ("legacy", "split"):
-            name = f"{case.name}-{layout}"
+    results_path = output / "results.jsonl"
+    recorded = set()
+    if args.resume and results_path.exists():
+        with results_path.open() as results:
+            for row in map(json.loads, results):
+                if row["git"] == git:
+                    recorded.add((row["case"]["name"], row["layout"]))
+    for spin in (True, False):
+        runs = [
+            (case, layout) for case in selected if case.spin == spin for layout in ("legacy", "split")
+            if (case.name, layout) not in recorded
+        ]
+        if not runs:
+            continue
+        driver_dir, driver = start_driver(output, args.aeronmd, spin)
+        try:
+            for case, layout in runs:
+                if driver.poll() is not None:
+                    raise RuntimeError("native Media Driver exited during the benchmark batch")
+                name = f"{case.name}-{layout}"
+                try:
+                    result = run_case(case, layout, args, output / name, driver_dir)
+                except (OSError, RuntimeError, sp.SubprocessError, AssertionError) as error:
+                    result = {"passed": False, "error": str(error)}
+                record = {
+                    "case": asdict(case), "layout": layout, "git": git, "machine": platform.platform(),
+                    "aeron": version, "logs": str(output / name), **result,
+                }
+                with results_path.open("a") as report:
+                    print(json.dumps(record, ensure_ascii=False), file=report)
+                print(f"{name} {result.get('passed')} sent={result.get('send_per_second')}", flush=True)
+        finally:
+            driver.terminate()
             try:
-                result = run_case(case, layout, args, output / name)
-            except (OSError, RuntimeError, sp.SubprocessError, AssertionError) as error:
-                result = {"passed": False, "error": str(error)}
-            record = {
-                "case": asdict(case), "layout": layout, "git": git, "machine": platform.platform(),
-                "aeron": version, "logs": str(output / name), **result,
-            }
-            with (output / "results.jsonl").open("a") as report:
-                print(json.dumps(record, ensure_ascii=False), file=report)
-            print(f"{name} {result.get('passed')} sent={result.get('send_per_second')}", flush=True)
+                driver.wait(timeout=5)
+            except sp.TimeoutExpired:
+                driver.kill()
+                driver.wait()
 
 
 if __name__ == "__main__":

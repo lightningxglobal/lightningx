@@ -2529,6 +2529,7 @@ async fn handle_place_order(
                 client_order_id: req.client_order_id.clone().unwrap_or_default(),
                 freeze_price,
                 initial_margin_atoms,
+                provisional_persisted: s.persist_pub.is_some(),
                 liq_price_ticks: 0,
             },
         );
@@ -3708,6 +3709,7 @@ async fn handle_debug_mark_price(
                 client_order_id: format!("liq-{}", order_id),
                 freeze_price: 0.0,
                 initial_margin_atoms: margin_atoms,
+                provisional_persisted: false,
                 liq_price_ticks: evt.liq_price_ticks,
             },
         );

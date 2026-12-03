@@ -501,6 +501,73 @@ fn release_cache_frozen(cache: &AccountCache, user_id: i64, asset: &str, amount:
     }
 }
 
+fn release_rejected_reservation(
+    order_id: u64,
+    meta: &lightning_exchange::transport::OrderMeta,
+    account_cache: &AccountCache,
+    risk_engine: &lightning_exchange::desk::risk::RiskEngine,
+    user_tx: &lightning_exchange::api::UserTxRegistry,
+    persist: &Arc<crossbeam_queue::ArrayQueue<PersistFrame>>,
+) {
+    let symbol = unpack_str16(&meta.symbol).unwrap_or("BTC_USDT");
+    let (base, quote) = symbol.split_once('_').unwrap_or(("BTC", "USDT"));
+    let (asset, amount_atoms) = if meta.initial_margin_atoms > 0 {
+        risk_engine.release_order_margin(meta.user_id, meta.initial_margin_atoms);
+        (quote, meta.initial_margin_atoms)
+    } else {
+        let (asset, amount) = if meta.side == 0 {
+            (quote, meta.freeze_price * meta.qty)
+        } else {
+            (base, meta.qty)
+        };
+        let Ok(amount) = AmountAtoms::from_f64_round(amount) else {
+            return;
+        };
+        (asset, amount.atoms())
+    };
+    if meta.liq_price_ticks != 0 {
+        risk_engine.set_account_status_if(
+            meta.user_id,
+            lightning_exchange::desk::risk::RiskStatus::Liquidating,
+            lightning_exchange::desk::risk::RiskStatus::LiquidationPending,
+        );
+    }
+
+    if meta.provisional_persisted {
+        publish_frame(
+            persist,
+            &PersistFrame::order_delete(OrderDeletePayload { id: order_id as i64 }),
+        );
+    }
+    let snapshot = account_cache.get_mut(&meta.user_id).and_then(|mut assets| {
+        let balance = assets.get_mut(asset)?;
+        balance.release_atoms(amount_atoms.min(balance.frozen_atoms));
+        if meta.provisional_persisted {
+            publish_frame(
+                persist,
+                &PersistFrame::account_set(AccountSetPayload {
+                    user_id: meta.user_id,
+                    asset: pack_str(asset),
+                    balance: balance.balance(),
+                    frozen: balance.frozen(),
+                    balance_atoms: balance.balance_atoms,
+                    frozen_atoms: balance.frozen_atoms,
+                }),
+            );
+        }
+        Some(*balance)
+    });
+    if let (Some(balance), Some(tx)) = (snapshot, user_tx.get(meta.user_id)) {
+        let frame = lightning_exchange::ws_sbe::encode_balance_update(
+            asset,
+            balance.balance(),
+            balance.available(),
+            balance.frozen(),
+        );
+        let _ = tx.try_send((frame, 0));
+    }
+}
+
 fn release_and_publish_frozen(
     cache: &AccountCache,
     persist: &std::sync::Arc<crossbeam_queue::ArrayQueue<PersistFrame>>,
@@ -565,6 +632,7 @@ fn order_meta_from_forward(
         client_order_id: meta.client_order_id_string(),
         freeze_price,
         initial_margin_atoms,
+        provisional_persisted: false,
         liq_price_ticks: 0,
     }
 }
@@ -645,6 +713,54 @@ mod tests {
         let frame = persist.pop().unwrap().as_account_set().unwrap();
         let (balance, frozen) = (frame.balance_atoms, frame.frozen_atoms);
         assert_eq!((balance, frozen), (100, 10));
+    }
+
+    #[test]
+    fn rejected_order_releases_only_its_reservation() {
+        use lightning_exchange::{desk::risk::RiskEngine, transport::OrderMeta};
+
+        let uid = 7;
+        let cache = AccountCache::default();
+        cache
+            .entry(uid)
+            .or_default()
+            .insert("USDT".into(), AccountBalance::from_atoms(100, 30));
+        let risk = RiskEngine::new();
+        risk.initialize_account(uid, 100);
+        risk.check_and_reserve_margin(uid, 30).unwrap();
+        let users = lightning_exchange::api::UserTxRegistry::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        users.register(uid, tx);
+
+        let rejected = OrderMeta {
+            user_id: uid,
+            symbol: sym("BTC_USDT"),
+            side: 1,
+            order_type: sym("limit"),
+            price: None,
+            qty: 1.0,
+            client_order_id: "rejected".into(),
+            freeze_price: 0.0,
+            initial_margin_atoms: 20,
+            provisional_persisted: true,
+            liq_price_ticks: 0,
+        };
+        let persist = Arc::new(crossbeam_queue::ArrayQueue::new(2));
+        release_rejected_reservation(42, &rejected, &cache, &risk, &users, &persist);
+        let deleted = persist.pop().unwrap().as_order_delete().unwrap();
+        let deleted_id = deleted.id;
+        assert_eq!(deleted_id, 42);
+        let persisted = persist.pop().unwrap().as_account_set().unwrap();
+        let frozen = persisted.frozen_atoms;
+        assert_eq!(frozen, 10);
+        assert_eq!(
+            cache.get(&uid).unwrap()["USDT"],
+            AccountBalance::from_atoms(100, 10),
+        );
+        assert!(risk.check_and_reserve_margin(uid, 91).is_err());
+        assert_eq!(risk.check_and_reserve_margin(uid, 90), Ok(90));
+        let (frame, _) = rx.try_recv().unwrap();
+        assert_eq!(frame[0], lightning_exchange::ws_sbe::BALANCE_UPDATE);
     }
 
     #[test]
@@ -1009,6 +1125,7 @@ async fn inject_trigger_order(
             client_order_id: format!("trig-{trigger_id}"),
             freeze_price: 0.0,
             initial_margin_atoms: margin,
+            provisional_persisted: false,
             liq_price_ticks: 0,
         },
     );
@@ -2620,6 +2737,8 @@ async fn async_main() -> anyhow::Result<()> {
         let forward_origin_send = forwarded_order_origin.clone();
         let public_to_engine_send = forwarded_public_to_engine.clone();
         let pending_meta = state.pending_meta.clone();
+        let pending_orders = state.pending_orders.clone();
+        let persist_local_rejection = persist_pub.clone();
         let user_tx = state.user_tx.clone();
         let account_cache_send = account_cache.clone();
         let risk_engine_send = state.risk_engine.clone();
@@ -2647,6 +2766,59 @@ async fn async_main() -> anyhow::Result<()> {
                 let mut metric_drained: u64 = 0;
                 let mut metric_max_len: usize = 0;
                 let counter_forward_publish_failures = AtomicU64::new(0);
+                let local_publish_failures = AtomicU64::new(0);
+                let local_replies_lost = AtomicU64::new(0);
+                let submit_local = |req: &lightning_exchange::sbe::NewOrderRequest,
+                                    publishers: &mut HashMap<String, DeskOrderPublisher>| {
+                    let coid = req.client_order_id;
+                    let uid = req.participant_id;
+                    let sym = unpack_str16(&req.symbol).unwrap_or("");
+                    let rules = lightning_exchange::symbol_rules::SymbolRules::for_symbol(sym);
+                    let freeze = if req.side == 0 {
+                        rules.ticks_to_price(req.price_ticks)
+                    } else {
+                        0.0
+                    };
+                    remember_runtime_order(
+                        &order_meta_cache, coid, uid as i64, freeze,
+                        rules.lots_to_quantity(req.quantity_lots), req.side, req.symbol, 0,
+                    );
+                    let reason = match publishers.get_mut(sym) {
+                        Some(publisher) => match publisher.publish_new_order(req) {
+                            Ok(()) => return,
+                            Err(error) => {
+                                let n = local_publish_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n == 1 || n % 10_000 == 0 {
+                                    tracing::warn!(coid, sym, ?error, n, "local order publish failed");
+                                }
+                                "system busy".into()
+                            }
+                        },
+                        None => format!("No engine for symbol: {sym}"),
+                    };
+                    let rest_waiter = pending_orders.remove(&coid);
+                    if let Some((_, meta)) = pending_meta.remove(&coid) {
+                        release_rejected_reservation(
+                            coid, &meta, &account_cache_send, &risk_engine_send, &user_tx,
+                            &persist_local_rejection,
+                        );
+                    }
+                    remove_runtime_order(&order_meta_cache, coid, coid);
+                    if let Some((_, waiter)) = rest_waiter {
+                        let rejected =
+                            lightning_exchange::transport::OrderUpdateMsg::rejected(coid, uid, 0, 0);
+                        let _ = waiter.send(rejected);
+                    }
+                    if let Some(tx) = user_tx.get(uid as i64) {
+                        let rejection = lightning_exchange::ws_sbe::encode_order_rejected(coid, &reason);
+                        if tx.try_send((rejection, coid)).is_err() {
+                            let n = local_replies_lost.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n % 10_000 == 0 {
+                                tracing::warn!(coid, n, "failed to queue local order rejection");
+                            }
+                        }
+                    }
+                };
                 loop {
                     let mut did_work = false;
                     counter_forward_cmd_sub.do_work();
@@ -2961,38 +3133,7 @@ async fn async_main() -> anyhow::Result<()> {
                             metric_drained += 1;
                         }
                         match cmd {
-                            AeronCmd::NewOrder(req) => {
-                                // if let Some(ref t) = spin_tracer { t.record_sym(MS_CMD_RING_POPPED, req.client_order_id, &req.symbol); }
-                                let sym = std::str::from_utf8(&req.symbol)
-                                    .unwrap_or("")
-                                    .trim_end_matches('\0');
-                                let sym_rules = lightning_exchange::symbol_rules::SymbolRules::for_symbol(sym);
-                                let prelim_freeze = if req.side == 0 { sym_rules.ticks_to_price(req.price_ticks) } else { 0.0 };
-                                remember_runtime_order(
-                                    &order_meta_cache,
-                                    req.client_order_id,
-                                    req.participant_id as i64,
-                                    prelim_freeze,
-                                    sym_rules.lots_to_quantity(req.quantity_lots),
-                                    req.side,
-                                    req.symbol,
-                                    0, // overwritten on ACCEPTED with authoritative value from pending_meta
-                                );
-                                if let Some(pub_) = order_pubs.get_mut(sym) {
-                                    let _ = pub_.publish_new_order(&req);
-                                } else {
-                                    let coid: u64 = req.client_order_id;
-                                    let uid: u64 = req.participant_id;
-                                    pending_meta.remove(&coid);
-                                    remove_runtime_order(&order_meta_cache, coid, coid);
-                                    if let Some(tx) = user_tx.get(uid as i64) {
-                                        let _ = tx.try_send((lightning_exchange::ws_sbe::encode_order_rejected(
-                                            0, &format!("No engine for symbol: {}", sym),
-                                        ), 0));
-                                    }
-                                }
-                                // if let Some(ref t) = spin_tracer { t.record_sym(MS_AERON_ORDER_SEND, req.client_order_id, &req.symbol); }
-                            }
+                            AeronCmd::NewOrder(req) => submit_local(&req, &mut order_pubs),
                             AeronCmd::Cancel(req) => {
                                 let symbol_bytes =
                                     runtime_meta(&order_meta_cache, req.order_id).map(|m| m.symbol);
@@ -3044,25 +3185,7 @@ async fn async_main() -> anyhow::Result<()> {
                             }
                             AeronCmd::BatchNewOrder(reqs) => {
                                 for req in &reqs {
-                                    let sym = std::str::from_utf8(&req.symbol)
-                                        .unwrap_or("")
-                                        .trim_end_matches('\0');
-                                    let sym_rules = lightning_exchange::symbol_rules::SymbolRules::for_symbol(sym);
-                                    let prelim_freeze = if req.side == 0 { sym_rules.ticks_to_price(req.price_ticks) } else { 0.0 };
-                                    remember_runtime_order(
-                                        &order_meta_cache,
-                                        req.client_order_id,
-                                        req.participant_id as i64,
-                                        prelim_freeze,
-                                        sym_rules.lots_to_quantity(req.quantity_lots),
-                                        req.side,
-                                        req.symbol,
-                                        0, // overwritten on ACCEPTED with authoritative value from pending_meta
-                                    );
-                                    if let Some(pub_) = order_pubs.get_mut(sym) {
-                                        let _ = pub_.publish_new_order(req);
-                                    }
-                                    // if let Some(ref t) = spin_tracer { t.record_sym(MS_AERON_ORDER_SEND, req.client_order_id, &req.symbol); }
+                                    submit_local(req, &mut order_pubs);
                                 }
                             }
                         }
@@ -3773,49 +3896,7 @@ async fn async_main() -> anyhow::Result<()> {
                                 }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
                             }
                             if kind == order_update_kind::REJECTED {
-                                // Freeze was in-memory only (hot path never hit DB).
-                                // Revert account_cache and risk_engine; no DB write needed.
-                                let symbol = unpack_str16(&meta.symbol).unwrap_or("BTC_USDT");
-                                let (_, quote) = symbol.split_once('_').unwrap_or(("BTC", "USDT"));
-                                let rel_amount = if meta.initial_margin_atoms > 0 {
-                                    AmountAtoms::from_atoms(meta.initial_margin_atoms).to_f64()
-                                } else if meta.side == 0 {
-                                    meta.freeze_price * meta.qty
-                                } else {
-                                    meta.qty
-                                };
-                                let asset = if meta.side == 0 || meta.initial_margin_atoms > 0 {
-                                    quote
-                                } else {
-                                    symbol.split_once('_').map(|(b, _)| b).unwrap_or("BTC")
-                                };
-                                if meta.initial_margin_atoms > 0 {
-                                    risk_engine.release_order_margin(meta.user_id, meta.initial_margin_atoms);
-                                }
-                                // If this was a liquidation order that got rejected,
-                                // unblock the account so run_risk_tick can retry.
-                                if meta.liq_price_ticks != 0 {
-                                    risk_engine.set_account_status_if(
-                                        meta.user_id,
-                                        lightning_exchange::desk::risk::RiskStatus::Liquidating,
-                                        lightning_exchange::desk::risk::RiskStatus::LiquidationPending,
-                                    );
-                                }
-                                let new_vals = account_cache.get_mut(&meta.user_id).and_then(|mut e| {
-                                    let kv = e.get_mut(asset)?;
-                                    let rel_atoms = AmountAtoms::from_f64_round(rel_amount).ok()?;
-                                    kv.release_atoms(rel_atoms.atoms());
-                                    Some(*kv)
-                                });
-                                if let Some(snapshot) = new_vals {
-                                    let bal = snapshot.balance();
-                                    let frz = snapshot.frozen();
-                                    if let Some(tx) = user_tx.get(meta.user_id) {
-                                        let _ = tx.try_send((lightning_exchange::ws_sbe::encode_balance_update(
-                                            asset, bal, bal - frz, frz,
-                                        ), 0));
-                                    }
-                                }
+                                release_rejected_reservation(client_order_id, meta, &account_cache, &risk_engine, &user_tx, &persist_pub);
                             } else if kind == order_update_kind::CANCELLED {
                                 if meta.initial_margin_atoms > 0 {
                                     risk_engine.release_order_margin(meta.user_id, meta.initial_margin_atoms);
@@ -4449,6 +4530,7 @@ async fn async_main() -> anyhow::Result<()> {
                             client_order_id: format!("liq-{}", order_id),
                             freeze_price: 0.0,
                             initial_margin_atoms: margin_atoms,
+                            provisional_persisted: false,
                             liq_price_ticks: evt.liq_price_ticks,
                         },
                     );

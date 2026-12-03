@@ -1,5 +1,7 @@
 # LightningX 生产交易架构评审与设计
 
+当前实施从[单实例架构与实施顺序](single-instance-exchange-design.md)开始。网关与风控独立部署，普通与组合风控按账户模式持有写权，先验证本地持久提交和业务闭环。本文的多副本拓扑、跨域恢复与相关目标用于后续阶段。
+
 评审基线为 Rust 仓库 main 的 `146d68e`。本文是工程提案。业务定义中 **ADL 指自动减仓**。Aeron 仅承载在线业务消息。HA 使用独立的 Raft 复制协议，DR 使用跨地域传输的业务日志、快照和数据库备份。风险与执行团队使用[组合保证金、爆仓与自动减仓设计](production-risk-execution.md)，值班团队使用[切换与恢复手册](../ops/production-recovery-design.md)，交付负责人使用[产物与验收矩阵](production-release-gates.md)。
 
 ## 1. 现状和上线阻断项

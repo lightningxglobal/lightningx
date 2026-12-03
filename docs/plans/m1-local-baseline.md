@@ -38,3 +38,11 @@ Rust 平台使用原生 Aeron Media Driver 做在线传输。下述兼容副本�
 结构化事件文件为 `docs/plans/evidence/m1-local-2026-12-03.jsonl`，按 run 区分原场景和两个对照。报告中的数据库行数来自进程停止后的独立 SQL 查询。
 
 提供独立客户端 `scripts/m1_spot_baseline.py`，仅使用 Python 标准库。使用全新测试库，在启动 desk 前准备同一 owner 的买卖测试账户、上述初始资产与零费率；预先启动原生驱动、pg-writer、exchange-engine、desk-server。向探针环境传入 M1_DESK_PORT、M1_BUYER_EMAIL、M1_SELLER_EMAIL、M1_TEST_PASSWORD 后执行 `python3 scripts/m1_spot_baseline.py`。每条输出为一个 JSON 事件；任一现货断言不满足返回非零。本次以该黑盒探针替代计划中建议的 Rust 集成测试文件，便于独立于服务端构建对同一协议重跑。
+
+
+## 修复复测
+
+- 无私有 WS 的 REST 撤单：订单受理后，请求等待器和待受理元数据已清除。旧的回流过滤因此丢掉后续撤单确认。柜台现在按活动订单元数据核对订单与用户，并要求撮合确认撤销数量大于零。在同样的原生 IPC 实验中，买方 50 USDT 冻结归零，PG 的冻结列也是 0。活动订单从旧投影移除。
+- PG 对账：PostgreSQL 的 SUM(bigint) 返回 NUMERIC。旧的全量余额检查按 INT8 解码失败。查询现在显式把两个聚合结果转换为 bigint，超出范围时由数据库报错。复测时 desk 启动日志成功输出聚合结果。
+- 成交消费根因已复现：关闭 DESK_PUBLIC_MARKET_DATA 时，柜台没有订阅逐笔成交，maker 更新、仓位及成交记录也因此缺失。隔离库开启该开关后，成交表从 0 变为 1，双方历史都返回同一笔成交，仓位行从 1 变为 2。买方订单的 filled 仍为 0，原因路径之一是 maker 订单投影要求双方运行时元数据同时可解析，而 taker 的终态可以先清理元数据。旧批处理还把报价币保证金与现货资产换手放在同一路径，成交消费修复需明确现货与永续的资金口径，再核对双边仓位及订单状态。
+- 实验日志目录：`/private/tmp/exchange-m1.lBlqkA`。构建仍使用关闭 Archive 的临时兼容副本。现货双边资金验收继续保持待通过。

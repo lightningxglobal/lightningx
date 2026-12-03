@@ -636,7 +636,7 @@ impl<'a> AccountRepository<'a> {
     /// Safe to call at any time; runs a single aggregate SELECT (no lock).
     pub async fn sum_all_balance_atoms(&self) -> Result<(i64, i64, i64)> {
         let row: (Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
-            "SELECT SUM(balance_atoms), SUM(frozen_atoms), COUNT(*) FROM accounts",
+            "SELECT SUM(balance_atoms)::bigint, SUM(frozen_atoms)::bigint, COUNT(*) FROM accounts",
         )
         .fetch_one(self.pool)
         .await?;

@@ -3409,7 +3409,14 @@ async fn async_main() -> anyhow::Result<()> {
                             || pending_meta.contains_key(&lookup_id_for_pending)
                             || pending_meta.contains_key(&client_order_id)
                             || forward_origin_recv.contains_key(&lookup_id_for_pending)
-                            || forward_origin_recv.contains_key(&client_order_id);
+                            || forward_origin_recv.contains_key(&client_order_id)
+                            // An accepted REST order still owns its cancel
+                            // response after the request waiter is gone.
+                            || (kind == order_update_kind::CANCELLED
+                                && fill_qty > 0.0
+                                && runtime_user_id(&order_meta_cache, order_id)
+                                    == participant_id as i64
+                                && participant_id != 0);
                         if !owned {
                             continue;
                         }

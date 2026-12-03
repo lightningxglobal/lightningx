@@ -440,18 +440,35 @@ pub async fn ws_handler(State(state): State<AppState>, mut req: Request) -> Resp
                 static CONN_ID_GEN: AtomicU64 = AtomicU64::new(1);
                 let conn_id = CONN_ID_GEN.fetch_add(1, Ordering::Relaxed);
 
-                socket.set_writev(true);
-                socket.set_auto_close(false);
-                socket.set_auto_pong(false);
-
-                let (ws_read, ws_write) = socket.split(tio::split);
-                let (personal_tx, ctrl_tx) = match state.write_pool.register(
-                    ws_write,
-                    ws_personal_queue_cap(),
-                    state.tracer.clone(),
-                ) {
-                    Some(v) => v,
-                    None => return,
+                let batch_limit = crate::desk::write_actor::ws_write_batch_limit();
+                let queue_cap = ws_personal_queue_cap();
+                let (ws_read, registration) = if batch_limit == 1 {
+                    socket.set_writev(true);
+                    socket.set_auto_close(false);
+                    socket.set_auto_pong(false);
+                    let (read, write) = socket.split(tio::split);
+                    let registration =
+                        state.write_pool.register(write, queue_cap, state.tracer.clone());
+                    (read, registration)
+                } else {
+                    let (read, write) = tio::split(socket.into_inner());
+                    let (mut read, _) = fastwebsockets::after_handshake_split(
+                        read,
+                        tio::sink(),
+                        fastwebsockets::Role::Server,
+                    );
+                    read.set_auto_close(false);
+                    read.set_auto_pong(false);
+                    let registration = state.write_pool.register_batched(
+                        write,
+                        batch_limit,
+                        queue_cap,
+                        state.tracer.clone(),
+                    );
+                    (read, registration)
+                };
+                let Some((personal_tx, ctrl_tx)) = registration else {
+                    return;
                 };
                 let subscriptions = Arc::new(RwLock::new(HashSet::new()));
                 state.read_pool.register(ReadConn {

@@ -1854,7 +1854,26 @@ async fn handle_positions(State(s): State<AppState>, headers: HeaderMap) -> impl
         s.last_trade_price.as_ref(),
         &s.vwap_cache,
     );
-    (StatusCode::OK, Json(json!(positions))).into_response()
+    let mut views: Vec<Value> = positions.into_iter().map(|position| json!(position)).collect();
+    for symbol in s.valid_symbols.iter() {
+        let key = pack_str16(symbol);
+        let Some(position) = s.risk_engine.positions.get(&(user_id, key)) else {
+            continue;
+        };
+        let rules = crate::symbol_rules::SymbolRules::for_symbol(symbol);
+        views.push(json!({
+            "symbol": symbol,
+            "side": position.side.as_db_str(),
+            "quantity": rules.lots_to_quantity(position.qty_lots),
+            "entry_price": rules.ticks_to_price(position.entry_price_ticks),
+            "mark_price": rules.ticks_to_price(position.mark_price_ticks),
+            "liquidation_price": rules.ticks_to_price(position.liquidation_price_ticks),
+            "unrealized_pnl": AmountAtoms::from_atoms(position.unrealized_pnl).to_f64(),
+            "used_margin": AmountAtoms::from_atoms(position.initial_margin).to_f64(),
+            "leverage": position.leverage,
+        }));
+    }
+    (StatusCode::OK, Json(json!(views))).into_response()
 }
 
 // ─── Order placement ──────────────────────────────────────────────────────────

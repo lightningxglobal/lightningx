@@ -29,3 +29,12 @@
 - 当前 positions API 由现货余额/VWAP 生成，缺风险仓位的实时未实现盈亏和爆仓价。成交 API 缺已实现盈亏字段。脚本保留这些断言，供后续实现完整客户接口时验收。
 
 本机结果日志为 `/private/tmp/exchange-m1.lBlqkA/margin-regression-result.log`。
+
+
+### 订单终态与风险读数复测
+
+使用原生 IPC 和新 PG 测试库重跑同一个脚本。143 项断言中，141 项通过。风险预留在挂单后落库、撤余后清零。买卖双方订单终态留在历史，已完成委托离开活动列表，两侧都能查询两笔逐笔成交。仓位接口提供合约多空方向、标记价、爆仓价和未实现盈亏。
+
+仍失败的两项为 `closed.buyer.reported_realized_pnl` 与 `closed.seller.reported_realized_pnl`。平仓后风险权益的变化已对上 −10/+10 USDT。逐笔成交 API 还没有持久关联每个成交侧的已实现盈亏。同一 taker 委托可跨多笔成交，必须按成交侧关联，不能将整单或账户增量复制到每笔成交。
+
+六项柜台单测通过。复测日志为 `/private/tmp/exchange-m1.lBlqkA/terminal-smoke-result.log`，构建沿用本报告的隔离兼容条件。

@@ -291,6 +291,7 @@ struct SettleTradeEntry {
 #[derive(Clone, Copy)]
 struct CancelReleaseEntry {
     id: i64,
+    filled: f64,
     user_id: i64,
     /// Resolved release asset ("BTC", "USDT", ...) as null-padded bytes.
     asset: [u8; 16],
@@ -344,7 +345,7 @@ enum DbCmd {
     UpdateStatus { id: i64, status: u8, filled: f64 },
     /// Engine-confirmed cancels (batched). PR5b: spin thread now passes
     /// pre-computed (user_id, asset, release_amount) per cancel — DB
-    /// worker just mutates account_cache and publishes OrderDelete +
+    /// worker mutates account_cache and publishes the terminal status +
     /// AccountSet. No more PG SELECT or UPDATE.
     BatchCancelConfirmed {
         entries: [CancelReleaseEntry; 64],
@@ -1115,6 +1116,9 @@ fn process_db_cmd(
                 accounts_to_emit.insert((e.user_id, asset), ());
             }
             for ((uid, asset), _) in accounts_to_emit {
+                if let Some(frame) = lightning_exchange::desk::risk_persist::risk_account_frame(risk_engine, uid) {
+                    publish_frame(persist_pub, &frame);
+                }
                 let snapshot: Option<AccountBalance> = account_cache
                     .get(&uid)
                     .and_then(|entry| entry.get(asset.as_str()).copied());
@@ -1175,7 +1179,7 @@ fn process_db_cmd(
             // release_amount) per cancel using OrderRuntimeMeta. DB
             // worker is now pure cache mutate + publish — no PG round
             // trips. pg-writer (when running) picks up the same
-            // AccountSet + OrderDelete frames from the persist stream
+            // AccountSet and terminal order frames from the persist stream
             // and applies them to PG asynchronously.
             let count = count as usize;
             if count == 0 {
@@ -1231,13 +1235,15 @@ fn process_db_cmd(
                     }
                 }
             }
-            // Publish OrderDelete for every requested id (idempotent — see
-            // commit 556d523 for the audit of why we publish ALL ids, not
-            // only those that existed in PG).
-            for e in entries {
+            for entry in entries {
                 publish_frame(
-                    &persist_pub,
-                    &PersistFrame::order_delete(OrderDeletePayload { id: e.id }),
+                    persist_pub,
+                    &PersistFrame::order_fill_update(OrderFillUpdatePayload {
+                        id: entry.id,
+                        filled: entry.filled,
+                        status: DbOrderStatus::Canceled.as_u8(),
+                        _pad: [0; 7],
+                    }),
                 );
             }
         }
@@ -3353,7 +3359,7 @@ async fn async_main() -> anyhow::Result<()> {
                 // when CANCELED arrives. DB worker becomes pure cache-mutate
                 // + publish — no PG SELECT/UPDATE.
                 let mut cancel_batch: [CancelReleaseEntry; 64] = [CancelReleaseEntry {
-                    id: 0, user_id: 0, asset: [0; 16], release_amount: 0.0,
+                    id: 0, filled: 0.0, user_id: 0, asset: [0; 16], release_amount: 0.0,
                 }; 64];
                 let mut cancel_count: usize = 0;
 
@@ -3683,10 +3689,19 @@ async fn async_main() -> anyhow::Result<()> {
                                     client_order_id: db_cmd::str_bytes(ws_client_oid.unwrap_or("")),
                                 };
                                 accepted_count += 1;
-                            } else if kind == order_update_kind::PARTIAL_FILL
-                                && !terminal_ioc_partial
+                            } else if matches!(kind, order_update_kind::PARTIAL_FILL | order_update_kind::FILLED)
+                                || kind == order_update_kind::CANCELLED
                             {
-                                // Order is still resting — UpsertOrder writes the live row.
+                                let status = if terminal_ioc_partial {
+                                    DbOrderStatus::Canceled
+                                } else {
+                                    db_status_from_update_kind(kind)
+                                };
+                                let cumulative = if kind == order_update_kind::CANCELLED {
+                                    0.0
+                                } else {
+                                    fill_qty
+                                };
                                 process_db_cmd(DbCmd::UpsertOrder {
                                     id:              order_id as i64,
                                     user_id:         meta.user_id,
@@ -3695,16 +3710,13 @@ async fn async_main() -> anyhow::Result<()> {
                                     order_type:      meta.order_type,
                                     price:           meta.price.unwrap_or(0.0),
                                     qty:             meta.qty,
-                                    filled:          fill_qty,
-                                    status:          DbOrderStatus::Trading.as_u8(),
+                                    filled:          cumulative,
+                                    status:          status.as_u8(),
                                     freeze_price:    meta.freeze_price,
                                     do_freeze:       false,
                                     client_order_id: db_cmd::str_bytes(ws_client_oid.unwrap_or("")),
                                 }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
                             }
-                            // kind == FILLED here means "first event was a full fill"
-                            // (market / IOC). Skip INSERT — the order is already terminal,
-                            // and trades has no FK to orders so settle is unaffected.
                             if kind == order_update_kind::REJECTED {
                                 // Freeze was in-memory only (hot path never hit DB).
                                 // Revert account_cache and risk_engine; no DB write needed.
@@ -3770,9 +3782,7 @@ async fn async_main() -> anyhow::Result<()> {
                                 }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
                             }
                         } else {
-                            // REST-path order OR subsequent WS update (row already exists).
-                            // Terminal states get dropped from the orders table; only
-                            // PARTIAL_FILL (still resting) updates filled/status.
+                            // Subsequent updates to an order whose row already exists.
                             if kind == order_update_kind::CANCELLED {
                                 // PR5b: resolve (user_id, asset, release_amount)
                                 // from runtime meta — was a PG SELECT in the DB
@@ -3795,11 +3805,17 @@ async fn async_main() -> anyhow::Result<()> {
                                         );
                                     }
                                 }
+                                if let Some(frame) = lightning_exchange::desk::risk_persist::risk_account_frame(
+                                    &risk_engine, participant_id as i64,
+                                ) {
+                                    publish_frame(&persist_pub, &frame);
+                                }
                                 let entry = runtime_meta(&order_meta_cache, order_id)
                                     .and_then(|m| {
                                         if m.remaining_margin_atoms <= 0 {
                                             return Some(CancelReleaseEntry {
                                                 id: order_id as i64,
+                                                filled: m.filled,
                                                 user_id: m.user_id,
                                                 asset: [0; 16],
                                                 release_amount: 0.0,
@@ -3819,6 +3835,7 @@ async fn async_main() -> anyhow::Result<()> {
                                         asset_bytes[..n].copy_from_slice(&ab[..n]);
                                         Some(CancelReleaseEntry {
                                             id: order_id as i64,
+                                            filled: m.filled,
                                             user_id: m.user_id,
                                             asset: asset_bytes,
                                             release_amount: amount,
@@ -3826,6 +3843,7 @@ async fn async_main() -> anyhow::Result<()> {
                                     })
                                     .unwrap_or(CancelReleaseEntry {
                                         id: order_id as i64,
+                                        filled: 0.0,
                                         user_id: 0,
                                         asset: [0; 16],
                                         release_amount: 0.0,
@@ -3839,11 +3857,8 @@ async fn async_main() -> anyhow::Result<()> {
                                 }
                                 cancel_batch[cancel_count] = entry;
                                 cancel_count += 1;
-                            } else if kind == order_update_kind::FILLED
-                                || terminal_ioc_partial
-                                || kind == order_update_kind::REJECTED
-                            {
-                                // Batched DELETE — flushed after the burst.
+                            } else if kind == order_update_kind::REJECTED {
+                                // Batched DELETE for rejected orders without placement metadata.
                                 if delete_count >= 64 {
                                     process_db_cmd(DbCmd::BatchDeleteOrder {
                                             ids: delete_batch,
@@ -3854,11 +3869,17 @@ async fn async_main() -> anyhow::Result<()> {
                                 delete_batch[delete_count] = order_id as i64;
                                 delete_count += 1;
                             } else {
-                                let status = db_status_from_update_kind(kind).as_u8();
+                                let status = if terminal_ioc_partial {
+                                    DbOrderStatus::Canceled
+                                } else {
+                                    db_status_from_update_kind(kind)
+                                };
+                                let previous = runtime_meta(&order_meta_cache, order_id)
+                                    .map_or(0.0, |order| order.filled);
                                 process_db_cmd(DbCmd::UpdateStatus {
                                     id:     order_id as i64,
-                                    status,
-                                    filled: fill_qty,
+                                    status: status.as_u8(),
+                                    filled: previous + fill_qty,
                                 }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
                             }
                         }

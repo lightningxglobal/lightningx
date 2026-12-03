@@ -828,6 +828,9 @@ pub async fn list_user_open_orders(
         let Some(o) = decode_hash(id, &h) else {
             continue;
         };
+        if !crate::desk::order_state::OPEN_DB_STATUSES.contains(&o.status.as_str()) {
+            continue;
+        }
         if let Some(sym) = symbol_filter {
             if o.symbol != sym {
                 continue;

@@ -500,6 +500,31 @@ fn release_cache_frozen(cache: &AccountCache, user_id: i64, asset: &str, amount:
     }
 }
 
+fn release_and_publish_frozen(
+    cache: &AccountCache,
+    persist: &std::sync::Arc<crossbeam_queue::ArrayQueue<PersistFrame>>,
+    user_id: i64,
+    asset: &str,
+    amount_atoms: i64,
+) {
+    if amount_atoms <= 0 {
+        return;
+    }
+    if let Some(mut assets) = cache.get_mut(&user_id) {
+        if let Some(balance) = assets.get_mut(asset) {
+            balance.release_atoms(amount_atoms.min(balance.frozen_atoms));
+            publish_frame(persist, &PersistFrame::account_set(AccountSetPayload {
+                user_id,
+                asset: pack_str(asset),
+                balance: balance.balance(),
+                frozen: balance.frozen(),
+                balance_atoms: balance.balance_atoms,
+                frozen_atoms: balance.frozen_atoms,
+            }));
+        }
+    }
+}
+
 fn order_meta_from_forward(
     meta: CounterForwardOrderMeta,
 ) -> lightning_exchange::transport::OrderMeta {
@@ -584,6 +609,22 @@ mod tests {
         let n = s.as_bytes().len().min(16);
         b[..n].copy_from_slice(&s.as_bytes()[..n]);
         b
+    }
+
+    #[test]
+    fn fill_release_publishes_remaining_wallet_freeze() {
+        let cache = AccountCache::default();
+        cache.entry(7).or_default().insert(
+            "USDT".to_owned(),
+            AccountBalance::from_atoms(100, 30),
+        );
+        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(8));
+        release_and_publish_frozen(&cache, &persist, 7, "USDT", 20);
+        let wallet = cache.get(&7).unwrap()["USDT"];
+        assert_eq!(wallet, AccountBalance::from_atoms(100, 10));
+        let frame = persist.pop().unwrap().as_account_set().unwrap();
+        let (balance, frozen) = (frame.balance_atoms, frame.frozen_atoms);
+        assert_eq!((balance, frozen), (100, 10));
     }
 
     #[test]
@@ -1349,22 +1390,24 @@ fn process_db_cmd(
                     0, // makers are never the liquidation order
                 );
                 let (_, quote) = sym_str.split_once('_').unwrap_or(("BTC", "USDT"));
-                release_cache_frozen(
+                release_and_publish_frozen(
                     account_cache,
+                    persist_pub,
                     e.maker_uid,
                     quote,
-                    AmountAtoms::from_atoms(fill_margin).to_f64(),
+                    fill_margin,
                 );
                 if let Some(meta) = runtime_meta(runtime_meta_cache, e.maker_id as u64) {
                     if meta.filled >= meta.quantity {
                         if meta.remaining_margin_atoms > 0 {
                             risk_engine
                                 .release_order_margin(meta.user_id, meta.remaining_margin_atoms);
-                            release_cache_frozen(
+                            release_and_publish_frozen(
                                 account_cache,
+                                persist_pub,
                                 meta.user_id,
                                 quote,
-                                AmountAtoms::from_atoms(meta.remaining_margin_atoms).to_f64(),
+                                meta.remaining_margin_atoms,
                             );
                         }
                         runtime_meta_cache.remove(&(e.maker_id as u64));
@@ -3980,11 +4023,12 @@ async fn async_main() -> anyhow::Result<()> {
                                         .unwrap_or("BTC_USDT");
                                         let (_, quote) =
                                             symbol.split_once('_').unwrap_or(("BTC", "USDT"));
-                                        release_cache_frozen(
+                                        release_and_publish_frozen(
                                             &account_cache,
+                                            &persist_pub,
                                             meta.user_id,
                                             quote,
-                                            AmountAtoms::from_atoms(fill_margin).to_f64(),
+                                            fill_margin,
                                         );
                                     }
                                     // S7: taker fee (liquidation orders pay
@@ -4045,12 +4089,12 @@ async fn async_main() -> anyhow::Result<()> {
                                         .unwrap_or("BTC_USDT");
                                         let (_, quote) =
                                             symbol.split_once('_').unwrap_or(("BTC", "USDT"));
-                                        release_cache_frozen(
+                                        release_and_publish_frozen(
                                             &account_cache,
+                                            &persist_pub,
                                             meta.user_id,
                                             quote,
-                                            AmountAtoms::from_atoms(meta.remaining_margin_atoms)
-                                                .to_f64(),
+                                            meta.remaining_margin_atoms,
                                         );
                                     }
                                 }

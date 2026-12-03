@@ -57,22 +57,27 @@ pub fn margin_state_frames(
         }
     }
 
-    if let Some(acct) = engine.accounts.get(&user_id) {
-        frames.push(PersistFrame::risk_account_set(RiskAccountSetPayload {
-            user_id,
-            equity_atoms: acct.equity,
-            used_margin_atoms: acct.used_margin,
-            order_margin_atoms: acct.order_margin.load(Ordering::Relaxed),
-            status: acct.status.to_u8(),
-            _pad: [0; 7],
-        }));
-    }
+    frames.extend(risk_account_frame(engine, user_id));
 
     frames.push(PersistFrame::insurance_fund_set(InsuranceFundSetPayload {
         balance_atoms: engine.insurance_fund(),
     }));
 
     frames
+}
+
+/// Snapshot an account after a wallet event without touching its positions.
+pub fn risk_account_frame(engine: &RiskEngine, user_id: i64) -> Option<PersistFrame> {
+    engine.accounts.get(&user_id).map(|acct| {
+        PersistFrame::risk_account_set(RiskAccountSetPayload {
+            user_id,
+            equity_atoms: acct.equity,
+            used_margin_atoms: acct.used_margin,
+            order_margin_atoms: acct.order_margin.load(Ordering::Relaxed),
+            status: acct.status.to_u8(),
+            _pad: [0; 7],
+        })
+    })
 }
 
 /// Wait until pg-writer's checkpoint floors stop advancing (two identical

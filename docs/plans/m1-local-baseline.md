@@ -62,3 +62,11 @@ Rust 平台使用原生 Aeron Media Driver 做在线传输。下述兼容副本�
 - 本机复测在充值后、挂单前重启柜台，撮合和 PG writer 持续运行。买方挂 5，卖方成交 2，PG 的买单累计成交更新为 2，撤余 3 后买方冻结归零，PG 有一条成交。完整现货换币未发生。卖方钱包查询显示冻结 0，PG 却保留 20 USDT 冻结。
 - 另一轮在买单已挂出后重启柜台。卖单同样成交 2，买单累计量更新为 2，但撤余后买方仍冻结 30 USDT。旧启动路径将恢复订单的剩余保证金初始化为 0。
 - 实验日志为 `/private/tmp/exchange-m1.lBlqkA/funded-roundtrip-result.log` 和 `/private/tmp/exchange-m1.lBlqkA/live-deposit-result.log`。测试数据保留。
+
+
+### 在线充值与冻结投影修复
+
+- 充值接口仅在 PG 确认新充值后给已加载的 USDT 风控账户增加权益和可用保证金，保留原有订单预留。钱包缓存更新保留已冻结金额。
+- 成交回流将释放后的钱包冻结值发给 PG writer，覆盖 maker、taker 和终态余量释放。风险仓位及其使用保证金仍由原来的风险投影保存。
+- 使用原生 IPC 和新 PG 库复跑。卖方在 0 USDT 时被拒，充值 100 后在线重试成交 2，同一充值键重试只落一行。买单累计成交 2，撤余 3 后买卖双方钱包 API 和 PG 的 USDT 冻结均为 0。PG 有一条成交。复测日志为 `/private/tmp/exchange-m1.lBlqkA/deposit-verified-result.log`。
+- 两项新增针对性测试及柜台全部六项单测通过。完整库测试中，两项强平断言与一项受沙箱网络限制的 metrics 测试也在修改前基线上失败。实测仍使用隔离兼容构建，当时只启动原生 Media Driver。

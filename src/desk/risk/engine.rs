@@ -43,6 +43,14 @@ impl RiskEngine {
             .insert(user_id, AccountRiskState::new(user_id, usdt_balance_atoms));
     }
 
+    /// Apply a newly committed USDT deposit to an already loaded account.
+    pub fn credit_deposit(&self, user_id: i64, amount_atoms: i64) {
+        if let Some(mut account) = self.accounts.get_mut(&user_id) {
+            account.equity += amount_atoms;
+            account.available_margin.fetch_add(amount_atoms, Ordering::Relaxed);
+        }
+    }
+
     pub fn account_count(&self) -> usize {
         self.accounts.len()
     }
@@ -976,6 +984,17 @@ mod tests {
     /// Atoms per cent — S2 moved the engine to atoms; tests keep their
     /// historical cent-denominated economics readable by scaling with A.
     const A: i64 = 1_000_000;
+
+    #[test]
+    fn deposit_increases_available_margin_without_resetting_existing_reservations() {
+        let (engine, user_id) = make_engine_with_account(100);
+        assert!(engine.check_and_reserve_margin(user_id, 40).is_ok());
+        engine.credit_deposit(user_id, 50);
+        let account = engine.accounts.get(&user_id).unwrap();
+        assert_eq!(account.equity, 150);
+        assert_eq!(account.order_margin.load(Ordering::Relaxed), 40);
+        assert_eq!(account.available_margin.load(Ordering::Relaxed), 110);
+    }
 
     #[test]
     fn initialize_account_sets_available_margin() {

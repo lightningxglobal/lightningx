@@ -552,34 +552,51 @@ async fn handle_deposit_credit(
     };
 
     if credited {
-        // Refresh L1 (Redis hydrates account_cache lazily; invalidate so
-        // the next read reloads) and publish an AccountSet so other desks
-        // + Redis converge. frozen unchanged (a deposit is free balance).
-        s.account_cache.remove(&req.user_id);
-        if let Some(pp) = s.persist_pub.as_ref() {
-            let balance = new_balance as f64 / 100_000_000.0;
-            match account_set_payload(req.user_id, &req.asset, balance, 0.0) {
-                Ok(mut payload) => {
-                    payload.balance_atoms = new_balance;
-                    payload.frozen_atoms = 0; // overwritten below if frozen exists
-                    // Preserve any existing frozen by reading it.
-                    if let Ok(frz) = sqlx::query_scalar::<_, i64>(
-                        "SELECT frozen_atoms FROM accounts WHERE user_id = $1 AND asset = $2",
-                    )
-                    .bind(req.user_id)
-                    .bind(&req.asset)
-                    .fetch_one(s.db.as_ref())
-                    .await
-                    {
-                        payload.frozen_atoms = frz;
-                        payload.frozen = frz as f64 / 100_000_000.0;
-                    }
-                    let _ = pp.push(crate::transport::persist_event::PersistFrame::account_set(
-                        payload,
-                    ));
-                }
-                Err(e) => tracing::warn!("deposit: skip AccountSet frame: {e}"),
+        let publish_wallet = |snapshot: AccountBalance| {
+            if let Some(pp) = s.persist_pub.as_ref() {
+                let _ = pp.push(crate::transport::persist_event::PersistFrame::account_set(
+                    crate::transport::persist_event::AccountSetPayload {
+                        user_id: req.user_id,
+                        asset: crate::transport::persist_event::pack_str(&req.asset),
+                        balance: snapshot.balance(),
+                        frozen: snapshot.frozen(),
+                        balance_atoms: snapshot.balance_atoms,
+                        frozen_atoms: snapshot.frozen_atoms,
+                    },
+                ));
             }
+        };
+        // Preserve live order freezes and queue the snapshot before another
+        // order can change this cached wallet.
+        let cached = s.account_cache.get_mut(&req.user_id).is_some_and(|mut assets| {
+            let Some(balance) = assets.get_mut(&req.asset) else {
+                return false;
+            };
+            balance.balance_atoms = new_balance;
+            publish_wallet(*balance);
+            true
+        });
+        if req.asset == "USDT" {
+            s.risk_engine.credit_deposit(req.user_id, req.amount_atoms);
+            if let Some(pp) = s.persist_pub.as_ref() {
+                if let Some(frame) = crate::desk::risk_persist::risk_account_frame(
+                    &s.risk_engine,
+                    req.user_id,
+                ) {
+                    let _ = pp.push(frame);
+                }
+            }
+        }
+        if !cached && s.persist_pub.is_some() {
+            let frozen_atoms = sqlx::query_scalar::<_, i64>(
+                "SELECT frozen_atoms FROM accounts WHERE user_id = $1 AND asset = $2",
+            )
+            .bind(req.user_id)
+            .bind(&req.asset)
+            .fetch_one(s.db.as_ref())
+            .await
+            .unwrap_or(0);
+            publish_wallet(AccountBalance::from_atoms(new_balance, frozen_atoms));
         }
         user_service::audit(
             &s.db,

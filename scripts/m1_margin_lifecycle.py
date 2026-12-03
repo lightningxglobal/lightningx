@@ -27,7 +27,7 @@ def request(base, method, path, body=None, token=None):
         return response.status, json.load(response)
 
 
-def main(multi_fill=False):
+def main(multi_fill=False, cancel_scenario=None):
     base = f'http://127.0.0.1:{int(os.environ["M1_DESK_PORT"])}'
     psql = json.loads(os.environ["M1_PSQL_COMMAND"])
     run = uuid4().hex[:12]
@@ -60,6 +60,9 @@ SELECT json_build_object(
   'positions', (SELECT COALESCE(json_agg(p ORDER BY user_id), '[]')
     FROM (SELECT user_id,side,qty_lots,entry_price_ticks,used_margin_atoms FROM positions
           WHERE user_id IN ({uids}) AND symbol='{SYMBOL}') p),
+  'orders', (SELECT COALESCE(json_agg(o ORDER BY id), '[]')
+    FROM (SELECT id,user_id,status,quantity_atoms,filled_atoms FROM orders
+          WHERE user_id IN ({uids}) AND symbol='{SYMBOL}') o),
   'risk', (SELECT COALESCE(json_agg(r ORDER BY user_id), '[]')
     FROM (SELECT user_id,equity_atoms,used_margin_atoms,order_margin_atoms,status FROM risk_accounts
           WHERE user_id IN ({uids})) r),
@@ -119,6 +122,65 @@ COMMIT;
             "order_type": "gtc", "client_order_id": f"{run}-{name}", "reduce_only": reduce_only,
         }, token or users[role]["token"])
 
+    def finish():
+        emit("summary", passed=sum(checks), failed=len(checks) - sum(checks))
+        return 0 if all(checks) else 1
+
+    def check_resting_order(state, order_id, filled):
+        row = next((r for r in users["buyer"]["active"] if r["id"] == order_id), {})
+        check("cancel_case.active_status", row.get("status"), "TRADING" if filled else "PENDING")
+        check("cancel_case.active_quantities", (row.get("quantity"), row.get("filled")), (5, filled))
+        pg = next((r for r in state["orders"] if r["id"] == order_id), {})
+        check("cancel_case.active_pg_qty", (pg.get("quantity_atoms"), pg.get("filled_atoms")),
+              (5 * ATOMS, filled * ATOMS))
+        check("cancel_case.before_terminal_history",
+              any(r["id"] == order_id for r in users["buyer"]["history"]), False)
+        check("cancel_case.trade_count_before", state["trades"], int(filled > 0))
+        risk_margins = {r["user_id"]: r["order_margin_atoms"] for r in state["risk"]}
+        check("cancel_case.risk_reservation_before", risk_margins.get(users["buyer"]["uid"]),
+              (5 - filled) * 10 * ATOMS)
+
+    def check_position_views(stage, filled):
+        for role, side, liquidation in (("buyer", "long", 90.05), ("seller", "short", 109.95)):
+            positions = [r for r in users[role]["positions"] if r.get("side") == side]
+            actual = [(r["quantity"], r["entry_price"], r["mark_price"],
+                       r["unrealized_pnl"], r["liquidation_price"]) for r in positions]
+            expected = [(filled, 100, 100, 0, liquidation)] if filled else []
+            check(f"cancel_case.{stage}.{role}.position_view", actual, expected)
+
+    def check_cancel_case(order_id, filled, before):
+        check_position_views("before", filled)
+        path = f"/api/orders/{order_id}"
+        buyer = users["buyer"]["token"]
+        code, _ = request(base, "DELETE", path, token=buyer)
+        check("cancel_case.ack", code, 202)
+        positions = 2 if filled else 0
+        after = snapshot("cancel_case_done", (0, 0), positions, (0, 0))
+        check("cancel_case.terminal_history",
+              [(r["status"], r["quantity"], r["filled"]) for r in users["buyer"]["history"]
+               if r["id"] == order_id], [("CANCELED", 5, filled)])
+        pg = next((r for r in after["orders"] if r["id"] == order_id), {})
+        check("cancel_case.terminal_pg",
+              (pg.get("status"), pg.get("quantity_atoms"), pg.get("filled_atoms")),
+              ("CANCELED", 5 * ATOMS, filled * ATOMS))
+        check("cancel_case.risk_reservations_after",
+              [r["order_margin_atoms"] for r in after["risk"]], [0, 0])
+        check("cancel_case.same_position", after["positions"], before["positions"])
+        check("cancel_case.trade_count_unchanged", after["trades"], before["trades"])
+        check("cancel_case.risk_equity_unchanged",
+              [r["equity_atoms"] for r in after["risk"]],
+              [r["equity_atoms"] for r in before["risk"]])
+        check_position_views("after", filled)
+        for role in users:
+            rows = users[role]["trades"]
+            check(f"cancel_case.{role}.trades", [(r["quantity"], r["realized_pnl"]) for r in rows],
+                  [(filled, 0)] if filled else [])
+        code, _ = request(base, "DELETE", path, token=buyer)
+        check("cancel_case.duplicate_rejected", code, 404)
+        repeated = snapshot("cancel_case_duplicate", (0, 0), positions, (0, 0))
+        check("cancel_case.duplicate_pg_unchanged", repeated, after)
+        return finish()
+
     for role in ("buyer", "seller"):
         code, data = request(base, "POST", "/api/auth/login", {
             "email": os.environ[f"M1_{role.upper()}_EMAIL"], "password": os.environ["M1_TEST_PASSWORD"],
@@ -154,6 +216,11 @@ COMMIT;
     check("seller.cannot_read_buyer_order",
           request(base, "GET", f"/api/orders/{buy_id}", token=users["seller"]["token"])[0], 404)
 
+    if cancel_scenario == "resting":
+        current = snapshot("cancel_case_resting", (1, 0), 0, (50, 0))
+        check_resting_order(current, buy_id, 0)
+        return check_cancel_case(buy_id, 0, current)
+
     code, ask = place("seller", "sell", 2, 100, "open-short")
     if code != 201 or ask.get("filled") != 2:
         raise RuntimeError(f"online retry did not fill: {code} {ask}")
@@ -173,6 +240,10 @@ COMMIT;
         check(f"partial_fill.{role}.trade_details",
               [(r["side"], r["quantity"], r["price"]) for r in users[role]["trades"]],
               [(side, 2, 100)])
+
+    if cancel_scenario == "partial":
+        check_resting_order(opening, buy_id, 2)
+        return check_cancel_case(buy_id, 2, opening)
 
     code, _ = request(base, "DELETE", f"/api/orders/{buy_id}", token=users["buyer"]["token"])
     check("cancel.request", code, 202)
@@ -215,13 +286,16 @@ COMMIT;
             report = next((r for r in rows if r.get("price") == price and r.get("quantity") == qty), {})
             check(f"closed.{role}.reported_realized_pnl.{price}",
                   report.get("realized_pnl"), sign * (price - 100) * qty)
-    emit("summary", passed=sum(checks), failed=len(checks) - sum(checks))
-    return 0 if all(checks) else 1
+    return finish()
 
 
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--multi-fill", action="store_true", help="close across two maker prices")
-    sys.exit(main(parser.parse_args().multi_fill))
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--multi-fill", action="store_true", help="close across two maker prices")
+    group.add_argument("--cancel-scenario", choices=("resting", "partial"),
+                       help="cancel a resting order or the remainder after a partial fill")
+    args = parser.parse_args()
+    sys.exit(main(args.multi_fill, args.cancel_scenario))

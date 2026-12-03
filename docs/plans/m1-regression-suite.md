@@ -46,3 +46,14 @@
 - 同一脚本增加 `--multi-fill`。在新测试库运行该选项，一张 taker 平仓单分别在 95 和 96 成交一单位，145 项全部通过。两笔成交各自返回 −5/+5 和 −4/+4 USDT，终态释放了价格改善产生的 0.1 USDT 剩余风险预留。
 - Matcher 在同一私有回报流发送每笔 taker 成交细节和最终订单回报。柜台按实际成交价与数量记入风险状态，并将买卖两侧的已实现盈亏写入 PG 的 `trade_side_pnl`。PG 使用成交的买卖订单对与己方订单号去重。无已实现盈亏记录的历史成交返回 null。此次变更需同步部署 Matcher、Desk 和 PG writer。
 - 原生 IPC 复测日志为 `/private/tmp/exchange-m1.lBlqkA/realized-final-single-result.log` 与 `/private/tmp/exchange-m1.lBlqkA/realized-final-multi-result.log`。六项柜台单测及有符号盈亏编码测试通过。本机仍使用历史兼容构建。
+
+### 两条独立撤单回归
+
+每条命令使用一个新的隔离数据库和一组初始测试账户。两个场景均在本机通过原生 IPC 验证。
+
+|命令|验收结果|
+|---|---|
+| `python3 scripts/m1_margin_lifecycle.py --cancel-scenario resting` |126 项通过。买方以 100 挂买 5，冻结 50 USDT。全撤后钱包与 PG 风险预留均归零。历史委托为 CANCELED，累计成交为 0。两侧没有合约仓位或成交。|
+| `python3 scripts/m1_margin_lifecycle.py --cancel-scenario partial` |133 项通过。买方以 100 挂买 5，成交 2 后冻结 30 USDT，撤余 3 后归零。历史委托为 CANCELED，保留累计成交 2。成交绑定原订单，两侧仓位仍各为 2，标记价 100，未实现盈亏 0，多方爆仓价 90.05，空方 109.95。|
+
+两条用例都核对撤单前活跃委托、撤单后历史委托、API 与 PG 资金、风险权益、持仓保证金和成交数。再次撤单返回 404，PG 的钱包、委托、仓位与风险账户快照均保持一致。

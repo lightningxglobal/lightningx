@@ -2530,6 +2530,7 @@ async fn handle_place_order(
                 freeze_price,
                 initial_margin_atoms,
                 provisional_persisted: s.persist_pub.is_some(),
+                first_reply_slot: None,
                 liq_price_ticks: 0,
             },
         );
@@ -3710,6 +3711,7 @@ async fn handle_debug_mark_price(
                 freeze_price: 0.0,
                 initial_margin_atoms: margin_atoms,
                 provisional_persisted: false,
+                first_reply_slot: None,
                 liq_price_ticks: evt.liq_price_ticks,
             },
         );

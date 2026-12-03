@@ -633,6 +633,7 @@ fn order_meta_from_forward(
         freeze_price,
         initial_margin_atoms,
         provisional_persisted: false,
+        first_reply_slot: None,
         liq_price_ticks: 0,
     }
 }
@@ -743,6 +744,7 @@ mod tests {
             freeze_price: 0.0,
             initial_margin_atoms: 20,
             provisional_persisted: true,
+            first_reply_slot: None,
             liq_price_ticks: 0,
         };
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(2));
@@ -1126,6 +1128,7 @@ async fn inject_trigger_order(
             freeze_price: 0.0,
             initial_margin_atoms: margin,
             provisional_persisted: false,
+            first_reply_slot: None,
             liq_price_ticks: 0,
         },
     );
@@ -2797,7 +2800,9 @@ async fn async_main() -> anyhow::Result<()> {
                         None => format!("No engine for symbol: {sym}"),
                     };
                     let rest_waiter = pending_orders.remove(&coid);
-                    if let Some((_, meta)) = pending_meta.remove(&coid) {
+                    let mut first_reply_slot = None;
+                    if let Some((_, mut meta)) = pending_meta.remove(&coid) {
+                        first_reply_slot = meta.first_reply_slot.take();
                         release_rejected_reservation(
                             coid, &meta, &account_cache_send, &risk_engine_send, &user_tx,
                             &persist_local_rejection,
@@ -2809,7 +2814,10 @@ async fn async_main() -> anyhow::Result<()> {
                             lightning_exchange::transport::OrderUpdateMsg::rejected(coid, uid, 0, 0);
                         let _ = waiter.send(rejected);
                     }
-                    if let Some(tx) = user_tx.get(uid as i64) {
+                    if let Some(slot) = first_reply_slot {
+                        let rejection = lightning_exchange::ws_sbe::encode_order_rejected(coid, &reason);
+                        slot.send((rejection, coid));
+                    } else if let Some(tx) = user_tx.get(uid as i64) {
                         let rejection = lightning_exchange::ws_sbe::encode_order_rejected(coid, &reason);
                         if tx.try_send((rejection, coid)).is_err() {
                             let n = local_replies_lost.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3715,7 +3723,7 @@ async fn async_main() -> anyhow::Result<()> {
                                 engine_to_public_recv.insert(order_id, client_order_id);
                             }
                         }
-                        let ws_meta = pending_meta
+                        let mut ws_meta = pending_meta
                             .remove(&lookup_id)
                             .or_else(|| {
                                 if lookup_id == client_order_id {
@@ -3725,6 +3733,9 @@ async fn async_main() -> anyhow::Result<()> {
                                 }
                             })
                             .map(|(_, m)| m);
+                        let mut first_reply_slot = ws_meta
+                            .as_mut()
+                            .and_then(|meta| meta.first_reply_slot.take());
                         if let Some(meta_ref) = ws_meta.as_ref() {
                             if kind != order_update_kind::REJECTED {
                                 // Pending_meta has the authoritative freeze_price
@@ -3827,7 +3838,9 @@ async fn async_main() -> anyhow::Result<()> {
                                     }
                                 }
                             }
-                            if let Some(tx) = user_tx.get(participant_id as i64) {
+                            if let Some(slot) = first_reply_slot.take() {
+                                slot.send((upd, client_order_id));
+                            } else if let Some(tx) = user_tx.get(participant_id as i64) {
                                 if tx.try_send((upd, client_order_id)).is_err() {
                                     let n = full_channels.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n % 10_000 == 0 {
@@ -4020,7 +4033,21 @@ async fn async_main() -> anyhow::Result<()> {
                             }
                         }
 
-                        if !update_pushed {
+                        if let Some(slot) = first_reply_slot {
+                            let (reply_order_id, status) = if kind == order_update_kind::REJECTED {
+                                (client_order_id, lightning_exchange::ws_sbe::WS_STATUS_REJECTED)
+                            } else if terminal_ioc_partial {
+                                (order_id, lightning_exchange::ws_sbe::WS_STATUS_CANCELED)
+                            } else {
+                                (order_id, lightning_exchange::ws_sbe::ws_status_byte_from_str(
+                                    ws_status_from_update_kind(kind).as_str(),
+                                ))
+                            };
+                            let frame = lightning_exchange::ws_sbe::encode_order_update(
+                                reply_order_id, 0, status, fill_qty, fill_price, update_ts,
+                            );
+                            slot.send((frame, client_order_id));
+                        } else if !update_pushed {
                             // Push order_update to user's personal WS channel.
                             let user_id = participant_id as i64;
                             // if let Some(ref t) = spin_tracer { t.record(MS_WS_UPDATE_SEND, client_order_id); }
@@ -4531,6 +4558,7 @@ async fn async_main() -> anyhow::Result<()> {
                             freeze_price: 0.0,
                             initial_margin_atoms: margin_atoms,
                             provisional_persisted: false,
+                            first_reply_slot: None,
                             liq_price_ticks: evt.liq_price_ticks,
                         },
                     );

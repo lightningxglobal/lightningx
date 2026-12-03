@@ -44,6 +44,8 @@ pub struct OrderMeta {
     pub initial_margin_atoms: i64,
     /// REST publishes the order and reservation before matching acknowledges it.
     pub provisional_persisted: bool,
+    /// Capacity on the submitting WebSocket for its first matching response.
+    pub first_reply_slot: Option<tokio::sync::mpsc::OwnedPermit<(Vec<u8>, u64)>>,
     /// Non-zero only for forced-liquidation orders.
     /// The user is settled at this price; the exchange pockets the spread vs actual fill price.
     pub liq_price_ticks: i64,

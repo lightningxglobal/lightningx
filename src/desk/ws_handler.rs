@@ -1050,6 +1050,9 @@ async fn handle_client_message(
                 ) {
                     return Some(ws_sbe::encode_order_rejected(0, reason));
                 }
+                // Reserve output capacity before submitting the command. A slow
+                // writer can pause this socket without blocking Aeron response handling.
+                let first_reply_slot = personal_tx.clone().reserve_owned().await.ok()?;
                 if let Err(reason) = state
                     .risk_engine
                     .check_and_reserve_margin(user_id, initial_margin_atoms)
@@ -1139,6 +1142,7 @@ async fn handle_client_message(
                         freeze_price: freeze_price_val,
                         initial_margin_atoms,
                         provisional_persisted: false,
+                        first_reply_slot: Some(first_reply_slot),
                         liq_price_ticks: 0,
                     },
                 );
@@ -2166,6 +2170,7 @@ async fn handle_client_message(
                         freeze_price: freeze_price_val,
                         initial_margin_atoms: batch_initial_margin_atoms,
                         provisional_persisted: false,
+                        first_reply_slot: None,
                         liq_price_ticks: 0,
                     };
                     let sbe_req = SbeNewOrder {

@@ -82,7 +82,7 @@ fn jwt_secret() -> &'static [u8] {
     })
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: i64, // user id
     pub email: String,
@@ -226,14 +226,14 @@ fn make_token(user_id: i64, email: &str) -> Result<String> {
 // propagates across desks within seconds while the auth hot path never
 // does IO. Pair with a short EXCHANGE_JWT_ACCESS_TTL_SECS in production.
 
-fn revoked_set() -> &'static dashmap::DashSet<i64> {
-    static SET: OnceLock<dashmap::DashSet<i64>> = OnceLock::new();
-    SET.get_or_init(dashmap::DashSet::new)
+fn revoked_set() -> &'static arc_swap::ArcSwap<std::collections::HashSet<i64>> {
+    static SET: OnceLock<arc_swap::ArcSwap<std::collections::HashSet<i64>>> = OnceLock::new();
+    SET.get_or_init(|| arc_swap::ArcSwap::from_pointee(std::collections::HashSet::new()))
 }
 
 /// Synchronous, IO-free revocation check used on every authenticated call.
 pub fn is_revoked(user_id: i64) -> bool {
-    revoked_set().contains(&user_id)
+    revoked_set().load().contains(&user_id)
 }
 
 pub const REDIS_REVOKED_KEY: &str = "auth:revoked";
@@ -243,7 +243,11 @@ pub async fn revoke_user(
     redis: Option<&mut redis::aio::MultiplexedConnection>,
     user_id: i64,
 ) -> Result<()> {
-    revoked_set().insert(user_id);
+    revoked_set().rcu(|old| {
+        let mut set = (**old).clone();
+        set.insert(user_id);
+        set
+    });
     if let Some(conn) = redis {
         use redis::AsyncCommands;
         let _: () = conn.sadd(REDIS_REVOKED_KEY, user_id).await?;
@@ -256,7 +260,11 @@ pub async fn unrevoke_user(
     redis: Option<&mut redis::aio::MultiplexedConnection>,
     user_id: i64,
 ) -> Result<()> {
-    revoked_set().remove(&user_id);
+    revoked_set().rcu(|old| {
+        let mut set = (**old).clone();
+        set.remove(&user_id);
+        set
+    });
     if let Some(conn) = redis {
         use redis::AsyncCommands;
         let _: () = conn.srem(REDIS_REVOKED_KEY, user_id).await?;
@@ -270,12 +278,9 @@ pub async fn refresh_revocations(
 ) -> Result<usize> {
     use redis::AsyncCommands;
     let ids: Vec<i64> = conn.smembers(REDIS_REVOKED_KEY).await?;
-    let set = revoked_set();
-    set.clear();
-    for id in &ids {
-        set.insert(*id);
-    }
-    Ok(ids.len())
+    let count = ids.len();
+    revoked_set().store(std::sync::Arc::new(ids.into_iter().collect()));
+    Ok(count)
 }
 
 /// Look up user_id by bare API key. Allowed ONLY for legacy keys without

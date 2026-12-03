@@ -3,7 +3,7 @@ use thiserror::Error;
 
 const VERSION: u8 = 2;
 const HEADER_LEN: usize = 40;
-pub const MAX_PAYLOAD: usize = 1024;
+pub const MAX_PAYLOAD: usize = 64 * 1024;
 pub const MAX_REST_PAYLOAD: usize = 1024 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]

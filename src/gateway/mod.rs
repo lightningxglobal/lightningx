@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use fastwebsockets::{Frame as WsFrame, OpCode, upgrade};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::transport::oms_aeron::{OmsPublication, subscribe};
+use crate::transport::oms_aeron::{IpcIdle, OmsPublication, subscribe};
 use crate::transport::oms_link::{
     Frame, FrameKind, MAX_PAYLOAD, OmsShardMap, RequestRoute, gateway_reply_stream,
     oms_command_stream,
@@ -50,6 +50,7 @@ struct Gateway {
     commands: ArrayQueue<Command>,
     connections: DashMap<u64, Connection>,
     pending_rest: DashMap<u64, RestPending>,
+    api_keys: Option<sqlx::PgPool>,
 }
 
 impl Gateway {
@@ -93,6 +94,16 @@ impl Gateway {
 
 pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Result<()> {
     let shards = OmsShardMap::new(shard_count)?;
+    let api_keys = std::env::var("GATEWAY_AUTH_DATABASE_URL")
+        .ok()
+        .or_else(crate::db::database_url_from_env)
+        .map(|url| {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_lazy(&url)
+        })
+        .transpose()?;
+    refresh_revocations().await;
     let epoch = uuid::Uuid::new_v4().as_u128() as u64;
     let gateway = Arc::new(Gateway {
         id,
@@ -102,6 +113,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
         commands: ArrayQueue::new(COMMAND_CAPACITY),
         connections: DashMap::new(),
         pending_rest: DashMap::new(),
+        api_keys,
     });
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -127,8 +139,44 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
                 .with_state(rest::RestRouter::new(gateway, shard_count)),
         );
     tracing::info!(%addr, gateway_id = id, "gateway listening");
-    axum::serve(listener, router).await?;
-    Ok(())
+    let router = router.layer(
+        tower_http::cors::CorsLayer::new()
+            .allow_origin(tower_http::cors::Any)
+            .allow_methods(tower_http::cors::Any)
+            .allow_headers(tower_http::cors::Any),
+    );
+    let nodelay = !matches!(
+        std::env::var("GATEWAY_TCP_NODELAY")
+            .or_else(|_| std::env::var("DESK_TCP_NODELAY"))
+            .as_deref(),
+        Ok("0" | "false")
+    );
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(error) => {
+                tracing::warn!(%error, "gateway accept failed");
+                continue;
+            }
+        };
+        stream.set_nodelay(nodelay)?;
+        let router = router.clone();
+        tokio::spawn(async move {
+            use hyper_util::rt::{TokioExecutor, TokioIo};
+            use hyper_util::server::conn::auto::Builder;
+            use tower_service::Service;
+            let service = hyper::service::service_fn(move |request| {
+                let mut router = router.clone();
+                async move { router.call(request).await }
+            });
+            let result = Builder::new(TokioExecutor::new())
+                .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, %peer, "gateway connection closed");
+            }
+        });
+    }
 }
 
 fn run_transport(
@@ -154,6 +202,7 @@ fn run_transport(
         }
     })?;
     ready.send(()).ok();
+    let mut idle = IpcIdle::new("GATEWAY_AERON_SPIN");
     loop {
         client.do_work();
         let mut did_work = replies.poll() > 0;
@@ -183,10 +232,76 @@ fn run_transport(
                 }
             }
         }
-        if !did_work {
-            std::hint::spin_loop();
-        }
+        idle.idle(did_work);
     }
+}
+
+async fn refresh_revocations() {
+    let Ok(url) = std::env::var("REDIS_URL") else {
+        return;
+    };
+    if url.is_empty() {
+        return;
+    }
+    let Ok(redis) = redis::Client::open(url) else {
+        tracing::warn!("Gateway revocation cache has an invalid Redis URL");
+        return;
+    };
+    let period = std::env::var("GATEWAY_REVOCATION_REFRESH_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(30)
+        .max(1);
+    let refresh = move |redis: redis::Client| async move {
+        let mut connection = redis.get_multiplexed_async_connection().await?;
+        user_service::refresh_revocations(&mut connection).await?;
+        Ok::<_, anyhow::Error>(connection)
+    };
+    let connection =
+        tokio::time::timeout(std::time::Duration::from_secs(1), refresh(redis.clone()))
+            .await
+            .ok()
+            .and_then(Result::ok);
+    tokio::spawn(async move {
+        let mut connection = connection;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(period)).await;
+            if let Some(current) = connection.as_mut() {
+                if let Err(error) = user_service::refresh_revocations(current).await {
+                    tracing::warn!(%error, "Gateway revocation refresh failed");
+                    connection = None;
+                }
+            } else {
+                connection = refresh(redis.clone()).await.ok();
+            }
+        }
+    });
+}
+
+async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<i64> {
+    let message: serde_json::Value = serde_json::from_slice(frame).ok()?;
+    let user = match message["type"].as_str()? {
+        "auth" => {
+            user_service::verify_token(message["token"].as_str()?)
+                .ok()?
+                .sub
+        }
+        "auth_key" => {
+            let db = gateway.api_keys.as_ref()?;
+            let key = message["api_key"].as_str()?;
+            match (message["timestamp"].as_str(), message["signature"].as_str()) {
+                (Some(timestamp), Some(signature)) => {
+                    user_service::verify_api_key_signed(db, key, timestamp, signature)
+                        .await
+                        .ok()?
+                }
+                (None, None) => user_service::verify_api_key(db, key).await.ok()?,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (user > 0 && !user_service::is_revoked(user)).then_some(user)
 }
 
 async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Response {
@@ -223,18 +338,13 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
                                 writer.write_frame(WsFrame::binary(ws_sbe::encode_pong().into())).await?;
                             }
                             OpCode::Text if user.is_none() => {
-                                let claims = serde_json::from_slice::<serde_json::Value>(&frame.payload)
-                                    .ok()
-                                    .filter(|message| message["type"] == "auth")
-                                    .and_then(|message| user_service::verify_token(message["token"].as_str()?).ok())
-                                    .filter(|claims| !user_service::is_revoked(claims.sub));
-                                let Some(claims) = claims.filter(|claims| claims.sub > 0) else {
+                                let Some(uid) = authenticate_ws(&gateway, &frame.payload).await else {
                                     writer.write_frame(WsFrame::binary(ws_sbe::encode_auth_error("invalid credentials").into())).await?;
                                     continue;
                                 };
-                                let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, claims.sub)?;
+                                let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
                                 gateway.connections.insert(connection, Connection {
-                                    user_id: claims.sub,
+                                    user_id: uid,
                                     outgoing: tx.clone(),
                                     _lifetime: lifetime.take().unwrap(),
                                 });
@@ -243,10 +353,14 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
                                     gateway.connections.remove(&connection);
                                     break;
                                 }
-                                user = Some(claims.sub);
+                                user = Some(uid);
                             }
                             OpCode::Binary | OpCode::Text => {
                                 if let Some(uid) = user {
+                                    if user_service::is_revoked(uid) {
+                                        writer.write_frame(WsFrame::binary(ws_sbe::encode_auth_error("token revoked").into())).await?;
+                                        break;
+                                    }
                                     request += 1;
                                     let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
                                     if frame.payload.len() < MAX_PAYLOAD {

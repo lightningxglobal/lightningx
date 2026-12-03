@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
-use crate::transport::oms_rpc::{packet_into_request, response_into_packet, status_packet};
+use crate::transport::oms_rpc::{
+    Principal, packet_into_request, response_into_packet, status_packet, with_principal,
+};
 use aeron_wrapper::AeronClient;
 use anyhow::{Context, Result, ensure};
 use axum::http::StatusCode;
@@ -11,7 +13,7 @@ use tower_service::Service;
 
 use crate::aeron_channels::{OMS_FUNDING_STREAM, aeron_dir};
 use crate::api::AppState;
-use crate::transport::oms_aeron::{OmsPublication, subscribe};
+use crate::transport::oms_aeron::{IpcIdle, OmsPublication, subscribe};
 use crate::transport::oms_link::{
     Frame, FrameKind, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
 };
@@ -20,6 +22,7 @@ use crate::transport::persist_event::{FundingSettledPayload, PersistFrame};
 const COMMANDS_PER_WORKER: usize = 4096;
 const REPLY_QUEUE: usize = 65_536;
 const PERSONAL_QUEUE: usize = 4096;
+const ADMISSION_CACHE_CAPACITY: usize = 1 << 20;
 
 pub struct Config {
     pub shard: u16,
@@ -62,6 +65,34 @@ struct Packet {
     kind: FrameKind,
     route: RequestRoute,
     payload: Vec<u8>,
+}
+
+struct Admission {
+    request: Vec<u8>,
+    ack: Vec<u8>,
+}
+
+fn order_key(packet: &[u8]) -> Option<String> {
+    use crate::ws_sbe;
+    let (&format, body) = packet.split_first()?;
+    match format {
+        0 => {
+            let (id, ..) = ws_sbe::decode_client_place_order(body)?;
+            (id != 0).then(|| id.to_string())
+        }
+        1 => {
+            let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+            if json["type"] == "place_order" {
+                json["client_order_id"]
+                    .as_str()
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 type SessionKey = (u16, u64, u64);
@@ -177,6 +208,7 @@ fn run_aeron(
         }
     })?;
     ready.send(()).ok();
+    let mut idle = IpcIdle::new("OMS_AERON_SPIN");
     loop {
         client.do_work();
         let mut did_work = sub.poll() + funding_sub.poll() > 0;
@@ -189,9 +221,7 @@ fn run_aeron(
                 tracing::warn!(%error, shard=config.shard, "OMS reply not sent");
             }
         }
-        if !did_work {
-            std::hint::spin_loop();
-        }
+        idle.idle(did_work);
     }
 }
 
@@ -259,6 +289,9 @@ async fn run_worker(
     mut rest: axum::Router,
 ) {
     let mut sessions = HashMap::<SessionKey, Session>::new();
+    let mut admissions = HashMap::<(i64, String), Admission>::new();
+    let mut history = VecDeque::<(i64, String)>::new();
+    let mut evicted = false;
     let mut users = HashMap::<i64, Subscriptions>::new();
     while let Some(packet) = commands.recv().await {
         let route = packet.route;
@@ -331,20 +364,85 @@ async fn run_worker(
                 }
             }
             FrameKind::OrderCommand => {
-                let payload = if let Some(session) = sessions
+                let session = sessions
                     .get(&session_key)
-                    .filter(|session| session.user == user)
-                {
-                    crate::ws_handler::handle_oms_order(
-                        user,
-                        &packet.payload,
-                        &state,
-                        &session.direct,
-                        |order| is_owner(user, order),
-                    )
-                    .await
-                } else {
-                    Some(crate::ws_sbe::encode_error("OMS session unavailable"))
+                    .filter(|session| session.user == user);
+                let order_key = session
+                    .and_then(|_| order_key(&packet.payload))
+                    .map(|key| (user, key));
+                let payload = match session {
+                    Some(session) => {
+                        if let Some(receipt) =
+                            order_key.as_ref().and_then(|key| admissions.get(key))
+                        {
+                            if receipt.request == packet.payload {
+                                Some(receipt.ack.clone())
+                            } else {
+                                Some(crate::ws_sbe::encode_order_rejected(
+                                    0,
+                                    "client order key has different content",
+                                ))
+                            }
+                        } else {
+                            let existing = if let Some((uid, key)) =
+                                order_key.as_ref().filter(|_| evicted)
+                            {
+                                sqlx::query_scalar::<_, i64>(
+                                    "SELECT id FROM orders WHERE user_id=$1 AND client_order_id=$2",
+                                )
+                                .bind(uid)
+                                .bind(key)
+                                .fetch_optional(state.db.as_ref())
+                                .await
+                            } else {
+                                Ok(None)
+                            };
+                            match existing {
+                                Ok(Some(_)) => Some(crate::ws_sbe::encode_order_rejected(
+                                    0,
+                                    "client order key already exists; query order status",
+                                )),
+                                Err(error) => {
+                                    tracing::warn!(%error, user, "failed to verify existing client order key");
+                                    Some(crate::ws_sbe::encode_order_rejected(
+                                        0,
+                                        "client order key check unavailable",
+                                    ))
+                                }
+                                Ok(None) => {
+                                    let response = crate::ws_handler::handle_oms_order(
+                                        user,
+                                        &packet.payload,
+                                        &state,
+                                        &session.direct,
+                                        |order| is_owner(user, order),
+                                    )
+                                    .await;
+                                    if let Some((key, ack)) =
+                                        order_key.zip(response.as_ref().filter(|ack| {
+                                            ack.first() == Some(&crate::ws_sbe::ORDER_SUBMITTED)
+                                        }))
+                                    {
+                                        if history.len() == ADMISSION_CACHE_CAPACITY {
+                                            let oldest = history.pop_front().unwrap();
+                                            admissions.remove(&oldest);
+                                            evicted = true;
+                                        }
+                                        history.push_back(key.clone());
+                                        admissions.insert(
+                                            key,
+                                            Admission {
+                                                request: packet.payload,
+                                                ack: ack.clone(),
+                                            },
+                                        );
+                                    }
+                                    response
+                                }
+                            }
+                        }
+                    }
+                    None => Some(crate::ws_sbe::encode_error("OMS session unavailable")),
                 };
                 if let Some(payload) = payload {
                     let _ = replies
@@ -358,12 +456,18 @@ async fn run_worker(
             }
             FrameKind::RestRequest => {
                 let response = match packet_into_request(&packet.payload) {
-                    Some(request) => match rest.call(request).await {
-                        Ok(response) => response_into_packet(response)
-                            .await
-                            .unwrap_or_else(|| status_packet(StatusCode::BAD_GATEWAY)),
-                        Err(never) => match never {},
-                    },
+                    Some((request, Principal::User(claims))) if claims.sub != route.user_id() => {
+                        let _ = request;
+                        status_packet(StatusCode::MISDIRECTED_REQUEST)
+                    }
+                    Some((request, principal)) => {
+                        match with_principal(principal, rest.call(request)).await {
+                            Ok(response) => response_into_packet(response)
+                                .await
+                                .unwrap_or_else(|| status_packet(StatusCode::BAD_GATEWAY)),
+                            Err(never) => match never {},
+                        }
+                    }
                     None => status_packet(StatusCode::BAD_REQUEST),
                 };
                 let _ = replies

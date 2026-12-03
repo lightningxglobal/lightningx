@@ -108,6 +108,23 @@ async fn same_user_sessions_are_independent() -> anyhow::Result<()> {
         id
     );
 
+    remote
+        .write_frame(Frame::binary(order.to_vec().into()))
+        .await?;
+    let duplicate_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame = remote.read_frame().await?;
+            if let Some((returned, _, _)) = wire::decode_order_submitted(&frame.payload) {
+                return Ok::<_, anyhow::Error>(returned);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(
+        duplicate_id, id,
+        "same client order key reserved a second order"
+    );
+
     let cancel = wire::encode_client_cancel_order(i64::try_from(id)?);
     other_user
         .write_frame(Frame::binary(cancel.to_vec().into()))

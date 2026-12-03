@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 use super::{Command, Gateway, RestPending};
 use crate::transport::oms_link::{FrameKind, RequestRoute};
-use crate::transport::oms_rpc::{packet_into_response, request_into_packet};
+use crate::transport::oms_rpc::{Principal, packet_into_response, request_into_packet};
 use crate::user_service;
 
 const MAX_BODY: usize = 1 << 20;
@@ -50,10 +50,11 @@ impl RestRouter {
         &self,
         shard: u16,
         uid: Option<i64>,
+        principal: Principal,
         request: Request,
         path_and_query: &str,
     ) -> Result<Response, StatusCode> {
-        let payload = request_into_packet(request, path_and_query)
+        let payload = request_into_packet(request, path_and_query, principal)
             .await
             .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
         let connection = self
@@ -118,12 +119,12 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
         .to_owned();
     let (parts, body) = request.into_parts();
     let service_token = bearer(&parts.headers);
-    let (shard, uid, body) = match path.as_str() {
+    let (shard, uid, principal, body) = match path.as_str() {
         "/api/deposit/credit" | "/api/admin/force-close" => {
-            let token_var = if path == "/api/deposit/credit" {
-                "EXCHANGE_DEPOSIT_TOKEN"
+            let (token_var, principal) = if path == "/api/deposit/credit" {
+                ("EXCHANGE_DEPOSIT_TOKEN", Principal::DepositWatcher)
             } else {
-                "EXCHANGE_ADMIN_TOKEN"
+                ("EXCHANGE_ADMIN_TOKEN", Principal::Admin)
             };
             require_service_token(service_token, token_var)?;
             let bytes = to_bytes(body, MAX_BODY)
@@ -132,17 +133,23 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
             let json: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
             let uid = json["user_id"].as_i64().ok_or(StatusCode::BAD_REQUEST)?;
-            (router.owner(uid)?, Some(uid), Body::from(bytes))
+            (router.owner(uid)?, Some(uid), principal, Body::from(bytes))
         }
-        "/api/auth/login"
-        | "/api/auth/register"
-        | "/api/auth/refresh"
-        | "/api/admin/revoke"
-        | "/api/admin/unrevoke"
-        | "/api/admin/config"
-        | "/api/tickers"
-        | "/api/klines"
-        | "/api/funding" => (0, None, body),
+        "/api/auth/login" | "/api/auth/register" | "/api/tickers" | "/api/klines"
+        | "/api/funding" => (0, None, Principal::Public, body),
+        "/api/auth/refresh" => {
+            let claims = authenticated_user(service_token)?;
+            (
+                router.owner(claims.sub)?,
+                Some(claims.sub),
+                Principal::User(claims),
+                body,
+            )
+        }
+        "/api/admin/revoke" | "/api/admin/unrevoke" | "/api/admin/config" => {
+            require_service_token(service_token, "EXCHANGE_ADMIN_TOKEN")?;
+            (0, None, Principal::Admin, body)
+        }
         "/api/debug/mark-price" if std::env::var("TEST_ENDPOINTS").as_deref() == Ok("1") => {
             let bytes = to_bytes(body, MAX_BODY)
                 .await
@@ -152,7 +159,9 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
                 let mut call = Request::new(Body::from(bytes.clone()));
                 *call.method_mut() = parts.method.clone();
                 *call.headers_mut() = parts.headers.clone();
-                let result = router.send(shard, None, call, &origin).await?;
+                let result = router
+                    .send(shard, None, Principal::Public, call, &origin)
+                    .await?;
                 if !result.status().is_success() {
                     return Ok(result);
                 }
@@ -167,16 +176,12 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
                 .trim_end_matches("/status")
                 .parse::<i64>()
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
-            let mut internal = Request::new(Body::empty());
-            if let Some(auth) = parts.headers.get(header::AUTHORIZATION) {
-                internal
-                    .headers_mut()
-                    .insert(header::AUTHORIZATION, auth.clone());
-            }
+            let internal = Request::new(Body::empty());
             let response = router
                 .send(
                     0,
                     None,
+                    Principal::DepositWatcher,
                     internal,
                     &format!("/internal/withdrawal-owner/{id}"),
                 )
@@ -188,7 +193,12 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
                 .await
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
             let uid = serde_json::from_slice::<i64>(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
-            (router.owner(uid)?, Some(uid), body)
+            (
+                router.owner(uid)?,
+                Some(uid),
+                Principal::DepositWatcher,
+                body,
+            )
         }
         "/api/accounts"
         | "/api/balances"
@@ -202,17 +212,33 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
         | "/api/user/password"
         | "/api/user/profile"
         | "/api/kyc" => {
-            let uid = authenticated_user(service_token)?;
-            (router.owner(uid)?, Some(uid), body)
+            let claims = authenticated_user(service_token)?;
+            (
+                router.owner(claims.sub)?,
+                Some(claims.sub),
+                Principal::User(claims),
+                body,
+            )
         }
         path if path.starts_with("/api/orders/") || path.starts_with("/api/trigger-orders/") => {
-            let uid = authenticated_user(service_token)?;
-            (router.owner(uid)?, Some(uid), body)
+            let claims = authenticated_user(service_token)?;
+            (
+                router.owner(claims.sub)?,
+                Some(claims.sub),
+                Principal::User(claims),
+                body,
+            )
         }
         _ => return Err(StatusCode::NOT_FOUND),
     };
     router
-        .send(shard, uid, Request::from_parts(parts, body), &origin)
+        .send(
+            shard,
+            uid,
+            principal,
+            Request::from_parts(parts, body),
+            &origin,
+        )
         .await
 }
 
@@ -224,11 +250,11 @@ fn require_service_token(token: Option<&str>, var: &str) -> Result<(), StatusCod
     Ok(())
 }
 
-fn authenticated_user(token: Option<&str>) -> Result<i64, StatusCode> {
+fn authenticated_user(token: Option<&str>) -> Result<user_service::Claims, StatusCode> {
     let claims = user_service::verify_token(token.ok_or(StatusCode::UNAUTHORIZED)?)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
     if user_service::is_revoked(claims.sub) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    Ok(claims.sub)
+    Ok(claims)
 }

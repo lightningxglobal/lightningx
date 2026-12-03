@@ -464,6 +464,10 @@ async fn handle_login(
 }
 
 fn admin_authorized(headers: &HeaderMap) -> bool {
+    use crate::transport::oms_rpc::{Principal, current_principal};
+    if let Some(principal) = current_principal() {
+        return matches!(principal, Principal::Admin);
+    }
     let Ok(expected) = std::env::var("EXCHANGE_ADMIN_TOKEN") else {
         return false; // no admin token configured → admin API disabled
     };
@@ -481,6 +485,10 @@ fn admin_authorized(headers: &HeaderMap) -> bool {
 /// (≥32 bytes). Separate from the human admin token so the on-chain
 /// service has its own least-privilege credential.
 fn deposit_service_authorized(headers: &HeaderMap) -> bool {
+    use crate::transport::oms_rpc::{Principal, current_principal};
+    if let Some(principal) = current_principal() {
+        return matches!(principal, Principal::DepositWatcher);
+    }
     let Ok(expected) = std::env::var("EXCHANGE_DEPOSIT_TOKEN") else {
         return false;
     };
@@ -1184,6 +1192,13 @@ async fn handle_refresh(State(s): State<AppState>, headers: HeaderMap) -> impl I
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 fn auth_claims(headers: &HeaderMap) -> Result<user_service::Claims, (StatusCode, Json<Value>)> {
+    use crate::transport::oms_rpc::{Principal, current_principal};
+    if let Some(principal) = current_principal() {
+        return match principal {
+            Principal::User(claims) => Ok(claims),
+            _ => Err((StatusCode::UNAUTHORIZED, Json(json!({"error": "Missing user identity"})))),
+        };
+    }
     let token = headers
         .get("Authorization")
         .and_then(|v| v.to_str().ok())

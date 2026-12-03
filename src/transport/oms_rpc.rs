@@ -6,10 +6,34 @@ use serde::{Deserialize, Serialize};
 
 use super::oms_link::MAX_REST_PAYLOAD;
 
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Principal {
+    Public,
+    User(crate::user_service::Claims),
+    DepositWatcher,
+    Admin,
+}
+
+tokio::task_local! {
+    static PRINCIPAL: Principal;
+}
+
+pub(crate) fn current_principal() -> Option<Principal> {
+    PRINCIPAL.try_with(Clone::clone).ok()
+}
+
+pub(crate) async fn with_principal<T>(
+    principal: Principal,
+    operation: impl Future<Output = T>,
+) -> T {
+    PRINCIPAL.scope(principal, operation).await
+}
+
 #[derive(Serialize, Deserialize)]
 struct RequestMeta {
     method: String,
     target: String,
+    principal: Principal,
     headers: Vec<(String, Vec<u8>)>,
 }
 
@@ -19,7 +43,14 @@ struct ResponseMeta {
     headers: Vec<(String, Vec<u8>)>,
 }
 
-pub async fn request_into_packet(mut request: Request, target: &str) -> Option<Vec<u8>> {
+pub async fn request_into_packet(
+    mut request: Request,
+    target: &str,
+    principal: Principal,
+) -> Option<Vec<u8>> {
+    request
+        .headers_mut()
+        .remove(axum::http::header::AUTHORIZATION);
     strip_connection_headers(request.headers_mut());
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, MAX_REST_PAYLOAD).await.ok()?;
@@ -27,13 +58,14 @@ pub async fn request_into_packet(mut request: Request, target: &str) -> Option<V
         &RequestMeta {
             method: parts.method.to_string(),
             target: target.to_owned(),
+            principal,
             headers: encode_headers(&parts.headers),
         },
         body,
     )
 }
 
-pub fn packet_into_request(packet: &[u8]) -> Option<Request> {
+pub fn packet_into_request(packet: &[u8]) -> Option<(Request, Principal)> {
     let (meta, body): (RequestMeta, _) = unpack(packet)?;
     if !meta.target.starts_with("/api/") && !meta.target.starts_with("/internal/withdrawal-owner/")
     {
@@ -47,7 +79,7 @@ pub fn packet_into_request(packet: &[u8]) -> Option<Request> {
     *request.method_mut() = Method::from_bytes(meta.method.as_bytes()).ok()?;
     *request.uri_mut() = uri;
     *request.headers_mut() = decode_headers(meta.headers)?;
-    Some(request)
+    Some((request, meta.principal))
 }
 
 pub async fn response_into_packet(mut response: Response) -> Option<Vec<u8>> {

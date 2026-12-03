@@ -232,7 +232,8 @@ async fn rest_rpc_preserves_request_and_large_binary_body() {
     use axum::http::{Request, StatusCode};
     use axum::response::Response;
     use lightning_exchange::transport::oms_rpc::{
-        packet_into_request, packet_into_response, request_into_packet, response_into_packet,
+        Principal, packet_into_request, packet_into_response, request_into_packet,
+        response_into_packet,
     };
 
     let body = vec![255; 20_000];
@@ -242,18 +243,27 @@ async fn rest_rpc_preserves_request_and_large_binary_body() {
         .header("content-type", "application/octet-stream")
         .body(Body::from(body.clone()))
         .unwrap();
-    let bytes = request_into_packet(request, "/api/orders?symbol=BTC_USDT")
-        .await
-        .unwrap();
+    let bytes = request_into_packet(
+        request,
+        "/api/orders?symbol=BTC_USDT",
+        Principal::User(lightning_exchange::user_service::Claims {
+            sub: 6,
+            email: "fixture@test.invalid".into(),
+            exp: 1000,
+        }),
+    )
+    .await
+    .unwrap();
     let route = RequestRoute::new(7, 8, 123, 1, 6).unwrap();
     let packet = Frame::new(FrameKind::RestRequest, route, &bytes)
         .unwrap()
         .encode();
     let frame = Frame::decode(&packet).unwrap();
-    let decoded = packet_into_request(frame.payload()).unwrap();
+    let (decoded, identity) = packet_into_request(frame.payload()).unwrap();
+    assert!(matches!(identity, Principal::User(claims) if claims.sub == 6));
     assert_eq!(decoded.method(), "POST");
     assert_eq!(decoded.uri().to_string(), "/api/orders?symbol=BTC_USDT");
-    assert_eq!(decoded.headers()["authorization"], "Bearer fixture");
+    assert!(!decoded.headers().contains_key("authorization"));
     assert_eq!(to_bytes(decoded.into_body(), 20_000).await.unwrap(), body);
 
     let mut response = Response::new(Body::from("empty snapshot"));

@@ -143,6 +143,24 @@ pub struct AeronOrderSubscriber {
 
 impl AeronOrderSubscriber {
     pub fn new(client: Arc<AeronClient>, channel: &str, stream_id: i32) -> Result<Self, String> {
+        // Return to matching before decoding a large ready IPC backlog.
+        Self::with_fragment_limit(client, channel, stream_id, 256)
+    }
+
+    pub fn new_for_replay(
+        client: Arc<AeronClient>,
+        channel: &str,
+        stream_id: i32,
+    ) -> Result<Self, String> {
+        Self::with_fragment_limit(client, channel, stream_id, 10_000)
+    }
+
+    fn with_fragment_limit(
+        client: Arc<AeronClient>,
+        channel: &str,
+        stream_id: i32,
+        fragment_limit: usize,
+    ) -> Result<Self, String> {
         let (tx, rx) = RingBuffer::<InboundMsg>::new(ORDER_INBOUND_RING);
         let dropped = Arc::new(AtomicU64::new(0));
         let live = Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -153,7 +171,7 @@ impl AeronOrderSubscriber {
             .add_subscription(
                 channel,
                 stream_id,
-                10_000,
+                fragment_limit,
                 OrderInboundCallback {
                     tx,
                     dropped: dropped.clone(),
@@ -1242,6 +1260,56 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "third update did not arrive");
             client.do_work();
         }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native Aeron Media Driver in AERON_DIR"]
+    fn live_order_poll_limits_backlog_without_reordering() {
+        let dir = std::env::var("AERON_DIR").expect("isolated AERON_DIR");
+        let client = Arc::new(AeronClient::new(&dir).expect("Aeron client"));
+        let channel = "aeron:ipc";
+        let stream = 703203;
+        let mut subscriber = AeronOrderSubscriber::new(client.clone(), channel, stream).unwrap();
+        let mut publisher = DeskOrderPublisher::new(client.clone(), channel, stream).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        let count = 600;
+        for order_id in 1..=count {
+            let request = NewOrderRequest {
+                client_order_id: order_id,
+                participant_id: 1,
+                price_ticks: 100,
+                quantity_lots: 1,
+                side: 0,
+                time_in_force: 0,
+                response_stream_id: 200,
+                reduce_only: 0,
+                _pad: [0; 9],
+                symbol: crate::transport::pack_str16("BTC_USDT"),
+            };
+            while publisher.publish_new_order(&request).is_err() {
+                assert!(std::time::Instant::now() < deadline, "order publication timed out");
+                client.do_work();
+            }
+        }
+
+        for expected in 1..=count {
+            let request = loop {
+                match subscriber.poll() {
+                    Some(InboundMsg::NewOrder(request)) => break request,
+                    Some(other) => panic!("unexpected command: {other:?}"),
+                    None => {
+                        assert!(std::time::Instant::now() < deadline, "order {expected} missing");
+                        client.do_work();
+                    }
+                }
+            };
+            let order_id = request.client_order_id;
+            assert_eq!(order_id, expected);
+            assert!(subscriber.rx.slots() < 256, "polled past the live batch limit");
+        }
+        assert_eq!(subscriber.dropped_messages(), 0);
+        assert!(subscriber.poll().is_none());
     }
 
     #[test]

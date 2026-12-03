@@ -681,7 +681,7 @@ fn spawn_symbol_thread(
                                             symbol, r.recording_id, snap_pos
                                         );
                                         replay_sub = Some(
-                                            AeronOrderSubscriber::new(
+                                            AeronOrderSubscriber::new_for_replay(
                                                 client.clone(),
                                                 &orders_channel(),
                                                 journal_replay_stream,
@@ -743,7 +743,7 @@ fn spawn_symbol_thread(
                                     symbol, r.recording_id, r.bounded_to
                                 );
                                 replay_sub = Some(
-                                    AeronOrderSubscriber::new(
+                                    AeronOrderSubscriber::new_for_replay(
                                         client.clone(),
                                         &orders_channel(),
                                         journal_replay_stream,

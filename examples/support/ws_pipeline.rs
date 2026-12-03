@@ -1,5 +1,7 @@
 use anyhow::{Context, ensure};
 use fastwebsockets::{Frame, OpCode, Payload};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
 use lightning_exchange::ws_sbe as wire;
 use std::{
     cmp::Reverse,
@@ -10,12 +12,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::io::{ReadHalf, WriteHalf};
+use tokio::io::{AsyncReadExt, Chain};
+use tokio::net::{
+    TcpStream,
+    tcp::{OwnedReadHalf, OwnedWriteHalf},
+};
 use tokio::sync::mpsc;
 
-type HttpStream = hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>;
-type Reader = fastwebsockets::WebSocketRead<ReadHalf<HttpStream>>;
-type Writer = fastwebsockets::WebSocketWrite<WriteHalf<HttpStream>>;
+type Reader = fastwebsockets::WebSocketRead<Chain<std::io::Cursor<Bytes>, OwnedReadHalf>>;
+type Writer = fastwebsockets::WebSocketWrite<OwnedWriteHalf>;
 
 #[derive(Clone, Default)]
 struct Reply {
@@ -147,7 +152,7 @@ async fn send(
     slots: Arc<Vec<Slot>>,
     lane: usize,
     origin: Instant,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<(usize, Writer)> {
     let mut written = 0;
     while let Some(due_ns) = due.recv().await {
         let coid = (lane as u64) << 48 | (written as u64 + 1);
@@ -160,7 +165,7 @@ async fn send(
         writer.write_frame(frame).await?;
         written += 1;
     }
-    Ok(written)
+    Ok((written, writer))
 }
 
 pub async fn run(
@@ -200,7 +205,14 @@ pub async fn run(
                 })
                 .collect(),
         );
-        let (reader, writer) = socket.split(tokio::io::split);
+        let (reader, writer) = socket.split(|stream| {
+            let parts = stream
+                .into_inner()
+                .downcast::<TokioIo<TcpStream>>()
+                .expect("pressure test always upgrades a plain TCP socket");
+            let (read, write) = parts.io.into_inner().into_split();
+            (std::io::Cursor::new(parts.read_buf).chain(read), write)
+        });
         let (trigger, due) = mpsc::unbounded_channel();
         triggers.push(trigger);
         lanes.push((
@@ -265,18 +277,20 @@ pub async fn run(
     let (mut first_send, mut last_send) = (u64::MAX, 0);
     let mut last_open = 0;
     for (lane, (warm, slots, writer, reader)) in lanes.into_iter().enumerate() {
-        let written = match writer.await? {
-            Ok(written) => written,
+        // Keep the TCP write half alive while the peer drains the last replies.
+        let (written, _write_half) = match writer.await? {
+            Ok((written, write_half)) => (written, Some(write_half)),
             Err(error) => {
                 lane_errors += 1;
                 eprintln!("lane {lane} writer: {error}");
                 // An attempted write is timestamped before await. Exclude the
                 // failed frame from the accepted send count.
-                slots
+                let written = slots
                     .iter()
                     .take_while(|slot| slot.send_ns.load(Ordering::Relaxed) != 0)
                     .count()
-                    .saturating_sub(1)
+                    .saturating_sub(1);
+                (written, None)
             }
         };
         let received = reader.await?;

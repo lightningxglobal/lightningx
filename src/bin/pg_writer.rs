@@ -141,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let receiver_idle_us = parse_env_u32("PG_WRITER_RECV_IDLE_US", 0);
     let queue_tx = queue.clone();
     let bridge_pauses_tx = bridge_pauses.clone();
     let aeron_dir_owned = dir.clone();
@@ -222,14 +223,17 @@ async fn main() -> anyhow::Result<()> {
                 info!("journal: catch-up complete, switching to live stream");
             }
             loop {
-                aeron.do_work();
                 sub.do_work();
                 let did_work = drain_live_bridge(&queue_tx, || sub.poll());
                 if queue_tx.is_full() {
                     bridge_pauses_tx.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(1));
                 } else if !did_work {
-                    std::hint::spin_loop();
+                    if receiver_idle_us == 0 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::sleep(Duration::from_micros(u64::from(receiver_idle_us)));
+                    }
                 }
             }
         })

@@ -3245,6 +3245,7 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
             .spawn(move || {
                 pin_current_thread_to_core("DESK_SEND_CORE", &thread_name_send);
                 let mut idle_us: u64 = 0;
+                let mut oms_idle = lightning_exchange::transport::oms_aeron::IpcIdle::new("OMS_AERON_SPIN");
                 let mut metric_last = std::time::Instant::now();
                 let mut metric_drained: u64 = 0;
                 let mut metric_max_len: usize = 0;
@@ -3687,8 +3688,10 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                             }
                         }
                     }
-                    if !did_work {
-                        if oms_mode || use_spin {
+                    if oms_mode {
+                        oms_idle.idle(did_work);
+                    } else if !did_work {
+                        if use_spin {
                             std::hint::spin_loop();
                         } else {
                             idle_us = (idle_us * 2 + 10).min(500);
@@ -3734,6 +3737,7 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
         std::thread::Builder::new().name(name.clone()).spawn(move || {
             pin_current_thread_to_core("DESK_RECV_CORE", &name);
             let mut fence = OrderUpdateFence::new();
+            let mut idle = lightning_exchange::transport::oms_aeron::IpcIdle::new("OMS_AERON_SPIN");
             loop {
                 orders.do_work();
                 if senders.iter().any(|sender| sender.is_full())
@@ -3783,9 +3787,7 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                         send_oms_return(&senders[routing.worker_index(user_id)], OmsReturnEvent::Order(order));
                     }
                 }
-                if !did_work {
-                    std::hint::spin_loop();
-                }
+                idle.idle(did_work);
             }
         })?;
         (receivers, public_rx, Some(config.user_locks()))
@@ -4110,6 +4112,7 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                     );
                 };
                 let mut idle_us: u64 = 0;
+                let mut oms_idle = lightning_exchange::transport::oms_aeron::IpcIdle::new("OMS_AERON_SPIN");
                 let counter_forward_response_failures = AtomicU64::new(0);
                 let mut counter_forward_resp_pubs = recv_cf_resp_pubs;
                 // Accumulator for CANCELLED events observed in one poll burst.
@@ -4174,9 +4177,11 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                     }
 
                     let event = oms_return_rx.as_ref().and_then(|rx| rx.try_recv().ok());
-                    if oms_mode && event.is_none() {
-                        std::hint::spin_loop();
-                        continue;
+                    if oms_mode {
+                        oms_idle.idle(event.is_some());
+                        if event.is_none() {
+                            continue;
+                        }
                     }
                     let user_lock = event.as_ref().zip(oms_user_locks.as_ref())
                         .and_then(|(event, locks)| {
@@ -4966,8 +4971,8 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                         process_returns();
                     }
 
-                    if !did_work {
-                        if oms_mode || use_spin {
+                    if !did_work && !oms_mode {
+                        if use_spin {
                             std::hint::spin_loop();
                         } else {
                             idle_us = (idle_us * 2 + 10).min(500);

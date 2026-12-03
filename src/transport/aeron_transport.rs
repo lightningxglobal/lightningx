@@ -209,6 +209,9 @@ impl OrderSubscriber for AeronOrderSubscriber {
     }
 
     fn poll(&mut self) -> Option<InboundMsg> {
+        if let Ok(message) = self.rx.pop() {
+            return Some(message);
+        }
         // Aeron回调需要显式的poll()调用来触发
         // poll()会调用on_data()回调，回调写入SPSC ring。
         {
@@ -535,6 +538,9 @@ impl CounterForwardSubscriber {
     }
 
     pub fn poll(&mut self) -> Option<CounterForwardMsg> {
+        if let Ok(message) = self.rx.pop() {
+            return Some(message);
+        }
         {
             let mut sub = self.subscriber.lock();
             let _ = sub.poll();
@@ -661,6 +667,9 @@ impl DeskOrderUpdateSubscriber {
     }
 
     pub fn poll(&mut self) -> Option<crate::transport::OrderUpdateMsg> {
+        if let Ok(message) = self.rx.pop() {
+            return Some(message);
+        }
         {
             let mut sub = self.subscriber.lock();
             let _ = sub.poll();
@@ -751,6 +760,9 @@ impl DeskTradeSubscriber {
     }
 
     pub fn poll(&mut self) -> Option<TradeNotification> {
+        if let Ok(message) = self.rx.pop() {
+            return Some(message);
+        }
         {
             let mut sub = self.subscriber.lock();
             let _ = sub.poll();
@@ -1184,6 +1196,52 @@ mod tests {
             }
         }
         assert!(subscriber.poll().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native Aeron Media Driver in AERON_DIR"]
+    fn desk_updates_drain_buffered_messages_before_polling_again() {
+        let dir = std::env::var("AERON_DIR").expect("isolated AERON_DIR");
+        let client = Arc::new(AeronClient::new(&dir).expect("Aeron client"));
+        let channel = "aeron:ipc";
+        let stream = 703202;
+        let mut subscriber = DeskOrderUpdateSubscriber::new(client.clone(), channel, stream).unwrap();
+        let mut publisher = AeronOrderUpdatePublisher::new(client.clone(), channel, stream).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut publish = |id| {
+            while publisher.publish(&OrderUpdateMsg::accepted(id, id, 1, 0)).is_err() {
+                assert!(std::time::Instant::now() < deadline, "order update publish timed out");
+                client.do_work();
+            }
+        };
+
+        publish(1);
+        publish(2);
+        while subscriber.rx.slots() < 2 {
+            assert!(std::time::Instant::now() < deadline, "initial order updates did not arrive");
+            client.do_work();
+            subscriber.subscriber.lock().poll();
+        }
+
+        publish(3);
+        let first = subscriber.poll().expect("buffered update");
+        let order_id = first.order_id;
+        assert_eq!(order_id, 1);
+        assert_eq!(subscriber.rx.slots(), 1, "new Aeron traffic was polled before the buffer drained");
+        let second = subscriber.poll().expect("second buffered update");
+        let order_id = second.order_id;
+        assert_eq!(order_id, 2);
+        assert_eq!(subscriber.rx.slots(), 0);
+
+        loop {
+            if let Some(third) = subscriber.poll() {
+                let order_id = third.order_id;
+                assert_eq!(order_id, 3);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "third update did not arrive");
+            client.do_work();
+        }
     }
 
     #[test]

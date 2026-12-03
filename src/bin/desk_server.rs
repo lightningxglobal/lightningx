@@ -2586,8 +2586,8 @@ async fn async_main() -> anyhow::Result<()> {
     // occurred when the spin thread called add_publication while other Aeron
     // I/O was in flight on the same client.
     let cf_channel = counter_forward_channel();
-    use lightning_exchange::desk::counter_shard::COUNTER_SHARD_COUNT;
-    let send_cf_cmd_pubs: HashMap<u16, CounterForwardPublisher> = (0..COUNTER_SHARD_COUNT)
+    let counter_count = lightning_exchange::desk::counter_shard::counter_shard_count();
+    let send_cf_cmd_pubs: HashMap<u16, CounterForwardPublisher> = (0..counter_count)
         .map(|desk| {
             let stream = counter_forward_cmd_stream_for_desk(desk);
             let pub_ = new_counter_forward_publisher_with_retry(
@@ -2599,7 +2599,7 @@ async fn async_main() -> anyhow::Result<()> {
             (desk, pub_)
         })
         .collect();
-    let send_cf_resp_pubs: HashMap<u16, CounterForwardPublisher> = (0..COUNTER_SHARD_COUNT)
+    let send_cf_resp_pubs: HashMap<u16, CounterForwardPublisher> = (0..counter_count)
         .map(|desk| {
             let stream = counter_forward_resp_stream_for_desk(desk);
             let pub_ = new_counter_forward_publisher_with_retry(
@@ -3371,7 +3371,7 @@ async fn async_main() -> anyhow::Result<()> {
         let forward_origin_recv = forwarded_order_origin.clone();
         let public_to_engine_recv = forwarded_public_to_engine.clone();
         let engine_to_public_recv = forwarded_engine_to_public.clone();
-        let recv_cf_resp_pubs: HashMap<u16, CounterForwardPublisher> = (0..COUNTER_SHARD_COUNT)
+        let recv_cf_resp_pubs: HashMap<u16, CounterForwardPublisher> = (0..counter_count)
             .map(|desk| {
                 let stream = counter_forward_resp_stream_for_desk(desk);
                 let pub_ = new_counter_forward_publisher_with_retry(

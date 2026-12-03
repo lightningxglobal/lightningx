@@ -1,16 +1,28 @@
-/// Number of counter/account shards in the current compact deployment model.
-///
-/// User IDs are PostgreSQL BIGSERIAL values, so they are deterministic and
-/// dense. Routing by modulo keeps owner lookup O(1) without a database or
-/// account-directory lookup on the order hot path.
+/// Default ownership shard count when no deployment override is configured.
 pub const COUNTER_SHARD_COUNT: u16 = 4;
+
+/// Account ownership and forwarding must use the same count on all desks.
+#[inline]
+pub fn counter_shard_count() -> u16 {
+    static COUNT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| match std::env::var("COUNTER_SHARD_COUNT") {
+        Ok(value) => {
+            let count = value.parse::<u16>().expect("numeric COUNTER_SHARD_COUNT");
+            // Keep private update, forward command, and forward response stream ranges disjoint.
+            assert!((1..=100).contains(&count), "COUNTER_SHARD_COUNT must be 1–100");
+            count
+        }
+        Err(std::env::VarError::NotPresent) => COUNTER_SHARD_COUNT,
+        Err(error) => panic!("invalid COUNTER_SHARD_COUNT: {error}"),
+    })
+}
 
 #[inline]
 pub fn owner_shard_for_user_id(user_id: i64) -> u16 {
     if user_id <= 0 {
         return 0;
     }
-    (user_id as u64 % COUNTER_SHARD_COUNT as u64) as u16
+    (user_id as u64 % counter_shard_count() as u64) as u16
 }
 
 #[inline]
@@ -20,7 +32,7 @@ pub fn is_user_owned_by(user_id: i64, counter_shard_id: u16) -> bool {
 
 #[inline]
 pub fn counter_shard_for_desk_id(desk_id: u16) -> u16 {
-    desk_id % COUNTER_SHARD_COUNT
+    desk_id % counter_shard_count()
 }
 
 #[inline]

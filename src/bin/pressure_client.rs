@@ -136,7 +136,7 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse::<u16>().ok())
                 .filter(|&v| v > 0)
-                .unwrap_or(lightning_exchange::desk::counter_shard::COUNTER_SHARD_COUNT),
+                .unwrap_or_else(lightning_exchange::desk::counter_shard::counter_shard_count),
             source_ips: env_string("PRESSURE_SOURCE_IPS", "")
                 .split(',')
                 .filter_map(|s| {

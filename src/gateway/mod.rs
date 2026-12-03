@@ -22,7 +22,8 @@ use crate::transport::oms_link::{
 use crate::{aeron_channels::aeron_dir, user_service, ws_sbe};
 
 const COMMAND_CAPACITY: usize = 65_536;
-const REPLY_CAPACITY: usize = 4096;
+// A burst can queue an ACK and an OPEN for each in-flight order.
+const REPLY_CAPACITY: usize = 65_536;
 
 struct Command {
     shard: u16,
@@ -36,9 +37,16 @@ struct RestPending {
     reply: oneshot::Sender<Vec<u8>>,
 }
 
+#[derive(Debug)]
+enum WsReply {
+    Binary(Vec<u8>),
+    Pong(Vec<u8>),
+    Final(Vec<u8>),
+}
+
 struct Connection {
     user_id: i64,
-    outgoing: mpsc::Sender<Vec<u8>>,
+    outgoing: mpsc::Sender<WsReply>,
     _lifetime: oneshot::Sender<()>,
 }
 
@@ -77,7 +85,7 @@ impl Gateway {
             if connection.user_id != route.user_id() {
                 return false;
             }
-            match connection.outgoing.try_send(payload) {
+            match connection.outgoing.try_send(WsReply::Binary(payload)) {
                 Ok(()) => false,
                 Err(mpsc::error::TrySendError::Closed(_)) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -326,81 +334,92 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
         let connection = gateway.next_connection.fetch_add(1, Ordering::Relaxed);
         let mut request = 1;
         let mut user = None;
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(REPLY_CAPACITY);
+        let (tx, mut rx) = mpsc::channel::<WsReply>(REPLY_CAPACITY);
         let (lifetime, mut disconnected) = oneshot::channel::<()>();
         let mut lifetime = Some(lifetime);
         let run = async {
             socket.set_auto_pong(false);
             socket.set_auto_close(false);
             let (mut reader, mut writer) = socket.split(tokio::io::split);
-            let mut noop_send = |_| async { Ok::<_, std::io::Error>(()) };
-            'connection: loop {
-                let frame = {
-                    // A partial WebSocket frame can already have consumed its header.
-                    // Keep that read alive while sending replies.
-                    let mut read = std::pin::pin!(reader.read_frame(&mut noop_send));
-                    loop {
-                        tokio::select! {
-                            _ = &mut disconnected => break 'connection,
-                            frame = &mut read => break frame?,
-                            response = rx.recv() => {
-                                let Some(response) = response else { break 'connection };
-                                writer.write_frame(WsFrame::binary(response.into())).await?;
-                            }
+            let mut write_replies = tokio::spawn(async move {
+                while let Some(reply) = rx.recv().await {
+                    match reply {
+                        WsReply::Binary(payload) => {
+                            writer.write_frame(WsFrame::binary(payload.into())).await?;
                         }
-                    }
-                };
-                match frame.opcode {
-                    OpCode::Close => break,
-                    OpCode::Ping => {
-                        writer.write_frame(WsFrame::pong(frame.payload)).await?;
-                    }
-                    OpCode::Binary if frame.payload.first() == Some(&ws_sbe::CLIENT_PING) => {
-                        writer.write_frame(WsFrame::binary(ws_sbe::encode_pong().into())).await?;
-                    }
-                    OpCode::Text if user.is_none() => {
-                        let Some(uid) = authenticate_ws(&gateway, &frame.payload).await else {
-                            writer.write_frame(WsFrame::binary(ws_sbe::encode_auth_error("invalid credentials").into())).await?;
-                            continue;
-                        };
-                        let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
-                        gateway.connections.insert(connection, Connection {
-                            user_id: uid,
-                            outgoing: tx.clone(),
-                            _lifetime: lifetime.take().unwrap(),
-                        });
-                        if !gateway.submit(FrameKind::SessionOpen, route, Vec::new()) {
-                            writer.write_frame(WsFrame::binary(ws_sbe::encode_auth_error("OMS queue full").into())).await?;
-                            gateway.connections.remove(&connection);
+                        WsReply::Pong(payload) => {
+                            writer.write_frame(WsFrame::pong(payload.into())).await?;
+                        }
+                        WsReply::Final(payload) => {
+                            writer.write_frame(WsFrame::binary(payload.into())).await?;
                             break;
                         }
-                        user = Some(uid);
                     }
-                    OpCode::Binary | OpCode::Text => {
-                        if let Some(uid) = user {
-                            if user_service::is_revoked(uid) {
-                                writer.write_frame(WsFrame::binary(ws_sbe::encode_auth_error("token revoked").into())).await?;
-                                break;
-                            }
-                            request += 1;
-                            let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
-                            if frame.payload.len() < MAX_PAYLOAD {
-                                let mut payload = Vec::with_capacity(frame.payload.len() + 1);
-                                payload.push(u8::from(frame.opcode == OpCode::Text));
-                                payload.extend_from_slice(&frame.payload);
-                                if gateway.submit(FrameKind::OrderCommand, route, payload) {
-                                    continue;
-                                }
-                            }
-                            writer.write_frame(WsFrame::binary(ws_sbe::encode_error("OMS command queue full or frame too large").into())).await?;
-                        } else {
-                            writer.write_frame(WsFrame::binary(ws_sbe::encode_auth_error("authentication required").into())).await?;
-                        }
-                    }
-                    _ => {}
                 }
-            }
-            Ok::<(), anyhow::Error>(())
+                Ok::<(), anyhow::Error>(())
+            });
+            let read_orders = async {
+                let mut noop_send = |_| async { Ok::<_, std::io::Error>(()) };
+                loop {
+                    let frame = reader.read_frame(&mut noop_send).await?;
+                    match frame.opcode {
+                        OpCode::Close => break,
+                        OpCode::Ping => {
+                            tx.send(WsReply::Pong(frame.payload.to_vec())).await?;
+                        }
+                        OpCode::Binary if frame.payload.first() == Some(&ws_sbe::CLIENT_PING) => {
+                            tx.send(WsReply::Binary(ws_sbe::encode_pong())).await?;
+                        }
+                        OpCode::Text if user.is_none() => {
+                            let Some(uid) = authenticate_ws(&gateway, &frame.payload).await else {
+                                tx.send(WsReply::Binary(ws_sbe::encode_auth_error("invalid credentials"))).await?;
+                                continue;
+                            };
+                            let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
+                            gateway.connections.insert(connection, Connection {
+                                user_id: uid,
+                                outgoing: tx.clone(),
+                                _lifetime: lifetime.take().unwrap(),
+                            });
+                            user = Some(uid);
+                            if !gateway.submit(FrameKind::SessionOpen, route, Vec::new()) {
+                                tx.send(WsReply::Final(ws_sbe::encode_auth_error("OMS queue full"))).await?;
+                                return std::future::pending().await;
+                            }
+                        }
+                        OpCode::Binary | OpCode::Text => {
+                            if let Some(uid) = user {
+                                if user_service::is_revoked(uid) {
+                                    tx.send(WsReply::Final(ws_sbe::encode_auth_error("token revoked"))).await?;
+                                    return std::future::pending().await;
+                                }
+                                request += 1;
+                                let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
+                                if frame.payload.len() < MAX_PAYLOAD {
+                                    let mut payload = Vec::with_capacity(frame.payload.len() + 1);
+                                    payload.push(u8::from(frame.opcode == OpCode::Text));
+                                    payload.extend_from_slice(&frame.payload);
+                                    if gateway.submit(FrameKind::OrderCommand, route, payload) {
+                                        continue;
+                                    }
+                                }
+                                tx.send(WsReply::Binary(ws_sbe::encode_error("OMS command queue full or frame too large"))).await?;
+                            } else {
+                                tx.send(WsReply::Binary(ws_sbe::encode_auth_error("authentication required"))).await?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            let result = tokio::select! {
+                result = read_orders => result,
+                result = &mut write_replies => result?,
+                _ = &mut disconnected => Ok(()),
+            };
+            write_replies.abort();
+            result
         }.await;
         if let Some(uid) = user {
             gateway.connections.remove(&connection);

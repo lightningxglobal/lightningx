@@ -4,6 +4,16 @@
 
 设计文件位于 `docs/plans/exchange-platform-inventory.md`、`docs/plans/single-instance-exchange-design.md` 和 `docs/plans/production-risk-execution.md`。本计划中的源码路径对应当前基线，标明“新增”的文件在实施时创建。
 
+## 本机测试环境
+
+P0–P5 在本机 macOS arm64 上联调。每个启用的 Rust 子系统独立运行，数据库使用本机 PostgreSQL 测试库。委托与回流使用 `AERON_TRANSPORT=ipc`，驱动和所有客户端共用本轮专属的新 `AERON_DIR`。联调环境使用 Aeron 原生 C/C++ 构建产物 `aeronmd`，其驱动入口为 `aeron-driver/src/main/c/aeronmd.c`。本机路径如下。
+
+```text
+/Users/alphawu/work/rs/aeron/cppbuild/Release/binaries/aeronmd
+```
+
+启动前用 `aeronmd -v` 的实际输出记录版本，本机核对为 `1.48.0-SNAPSHOT / 2dad1ce37c`。当前工作树同级的 `aeron-wrapper` 指向本机已有的 Rust 包，以满足 Cargo 的相对路径依赖。驱动就绪后等待业务流完成订阅注册；用同一笔委托核对撮合收到命令、风控收到成交回流、账本出现对应凭证。性能报告记录本机核数、线程配置、持久提交策略、IPC 通道及负载，跨故障域 HA/DR 演练属于 P8。
+
 ## 第一条端到端验收
 
 先选现货、零费率、整数数量。买方起始有 1,000 报价币，卖方有 10 基础资产。买方以 100 挂买 5，卖方以 100 卖 2，再撤买方剩余 3。所有金额按各币种精度转换为整数 atoms。独立验算结果如下。

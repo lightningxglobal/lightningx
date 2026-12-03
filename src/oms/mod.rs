@@ -6,12 +6,13 @@ use anyhow::{Context, Result, ensure};
 use dashmap::DashMap;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::aeron_channels::aeron_dir;
+use crate::aeron_channels::{OMS_FUNDING_STREAM, aeron_dir};
 use crate::api::AppState;
 use crate::transport::oms_aeron::{OmsPublication, subscribe};
 use crate::transport::oms_link::{
     Frame, FrameKind, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
 };
+use crate::transport::persist_event::{FundingSettledPayload, PersistFrame};
 
 const COMMANDS_PER_WORKER: usize = 4096;
 const REPLY_QUEUE: usize = 65_536;
@@ -26,9 +27,7 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let shard_count = std::env::var("OMS_SHARD_COUNT")
-            .unwrap_or_else(|_| "1".into())
-            .parse()?;
+        let shard_count = std::env::var("OMS_SHARD_COUNT")?.parse()?;
         let shard = std::env::var("OMS_SHARD_ID")?.parse()?;
         let gateways = std::env::var("OMS_GATEWAY_IDS")?
             .split(',')
@@ -78,19 +77,23 @@ struct Session {
     direct: mpsc::Sender<(Vec<u8>, u64)>,
 }
 
-pub async fn start(config: Config, state: AppState) -> Result<()> {
+type OrderOwner = Arc<dyn Fn(i64, u64) -> bool + Send + Sync>;
+
+pub async fn start(config: Config, state: AppState, is_owner: OrderOwner) -> Result<()> {
     let (out, replies) = mpsc::channel(REPLY_QUEUE);
     let mut commands = Vec::with_capacity(config.workers);
     for _ in 0..config.workers {
         let (tx, rx) = mpsc::channel(COMMANDS_PER_WORKER);
         commands.push(tx);
-        tokio::spawn(run_worker(state.clone(), rx, out.clone()));
+        tokio::spawn(run_worker(state.clone(), rx, out.clone(), is_owner.clone()));
     }
+    let (funding, decisions) = mpsc::channel(64);
+    tokio::spawn(apply_funding(state, decisions));
     let (ready, completion) = oneshot::channel();
     std::thread::Builder::new()
         .name(format!("oms-{}-aeron", config.shard))
         .spawn(move || {
-            if let Err(error) = run_aeron(config, commands, replies, ready) {
+            if let Err(error) = run_aeron(config, commands, replies, funding, ready) {
                 tracing::error!(%error, "OMS Aeron worker stopped");
                 std::process::exit(1);
             }
@@ -102,6 +105,7 @@ fn run_aeron(
     config: Config,
     commands: Vec<mpsc::Sender<Packet>>,
     mut replies: mpsc::Receiver<Packet>,
+    funding: mpsc::Sender<FundingSettledPayload>,
     ready: oneshot::Sender<()>,
 ) -> Result<()> {
     let client = AeronClient::new(&aeron_dir())?;
@@ -151,10 +155,20 @@ fn run_aeron(
             );
         }
     })?;
+    let mut funding_sub = subscribe(&client, OMS_FUNDING_STREAM, |bytes| {
+        if let Some(decision) =
+            PersistFrame::from_bytes(bytes).and_then(|frame| frame.as_funding_settled())
+        {
+            if let Err(error) = funding.try_send(decision) {
+                tracing::error!(%error, "OMS funding worker queue failed");
+                std::process::exit(1);
+            }
+        }
+    })?;
     ready.send(()).ok();
     loop {
         client.do_work();
-        let mut did_work = sub.poll() > 0;
+        let mut did_work = sub.poll() + funding_sub.poll() > 0;
         for _ in 0..64 {
             let Ok(packet) = replies.try_recv() else {
                 break;
@@ -178,10 +192,43 @@ fn send_reply(publications: &BTreeMap<u16, OmsPublication>, packet: Packet) -> R
     Ok(())
 }
 
+async fn apply_funding(state: AppState, mut decisions: mpsc::Receiver<FundingSettledPayload>) {
+    use crate::desk::funding::{apply_in_memory, compute_settlement};
+    let mut applied = BTreeMap::<[u8; 16], i64>::new();
+    while let Some(decision) = decisions.recv().await {
+        let symbol = decision.symbol;
+        let boundary = decision.settled_at_ms;
+        if applied.get(&symbol).is_some_and(|last| *last >= boundary) {
+            continue;
+        }
+        let positions = state
+            .risk_engine
+            .positions
+            .iter()
+            .filter(|position| position.key().1 == symbol)
+            .map(|position| (position.key().0, position.side, position.qty_lots));
+        let mut settlement = compute_settlement(
+            positions,
+            decision.mark_price_ticks,
+            decision.notional_scale,
+            decision.rate_e9,
+        );
+        // The aggregate residual is posted by pg-writer once for the symbol.
+        settlement.residue_atoms = 0;
+        apply_in_memory(&state.risk_engine, &settlement);
+        applied.insert(symbol, boundary);
+        state.funding_view.insert(
+            crate::transport::persist_event::unpack_str(&symbol).to_owned(),
+            (decision.next_settlement_at_ms, decision.rate_e9, 0),
+        );
+    }
+}
+
 async fn run_worker(
     state: AppState,
     mut commands: mpsc::Receiver<Packet>,
     replies: mpsc::Sender<Packet>,
+    is_owner: OrderOwner,
 ) {
     let mut sessions = HashMap::<SessionKey, Session>::new();
     let mut users = HashMap::<i64, Subscriptions>::new();
@@ -193,6 +240,9 @@ async fn run_worker(
             FrameKind::SessionOpen => {
                 if sessions.contains_key(&session_key) {
                     continue;
+                }
+                if !state.account_cache.contains_key(&user) {
+                    crate::api::warm_account_cache_for(&state, user).await;
                 }
                 let subscriptions = users.entry(user).or_insert_with(|| {
                     let (events, feed) = mpsc::channel(PERSONAL_QUEUE);
@@ -208,9 +258,14 @@ async fn run_worker(
                 subscriptions.insert(session_key, route);
                 let (direct, mut feed) = mpsc::channel::<(Vec<u8>, u64)>(PERSONAL_QUEUE);
                 let outgoing = replies.clone();
+                let subscribers = subscriptions.clone();
                 tokio::spawn(async move {
                     while let Some((payload, _)) = feed.recv().await {
-                        if outgoing
+                        if payload.first() == Some(&crate::ws_sbe::ORDER_UPDATE) {
+                            if broadcast(payload, &subscribers, &outgoing).await.is_err() {
+                                break;
+                            }
+                        } else if outgoing
                             .send(Packet {
                                 kind: FrameKind::PrivateEvent,
                                 route,
@@ -257,6 +312,7 @@ async fn run_worker(
                         &packet.payload,
                         &state,
                         &session.direct,
+                        |order| is_owner(user, order),
                     )
                     .await
                 } else {
@@ -283,22 +339,29 @@ async fn relay_user_events(
     replies: mpsc::Sender<Packet>,
 ) {
     while let Some((payload, _)) = feed.recv().await {
-        let routes = subscribers
-            .iter()
-            .map(|entry| *entry.value())
-            .collect::<Vec<_>>();
-        for route in routes {
-            if replies
-                .send(Packet {
-                    kind: FrameKind::PrivateEvent,
-                    route,
-                    payload: payload.clone(),
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
+        if broadcast(payload, &subscribers, &replies).await.is_err() {
+            break;
         }
     }
+}
+
+async fn broadcast(
+    payload: Vec<u8>,
+    subscribers: &Subscriptions,
+    replies: &mpsc::Sender<Packet>,
+) -> Result<(), mpsc::error::SendError<Packet>> {
+    let routes = subscribers
+        .iter()
+        .map(|entry| *entry.value())
+        .collect::<Vec<_>>();
+    for route in routes {
+        replies
+            .send(Packet {
+                kind: FrameKind::PrivateEvent,
+                route,
+                payload: payload.clone(),
+            })
+            .await?;
+    }
+    Ok(())
 }

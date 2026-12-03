@@ -1,3 +1,5 @@
+mod rest;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,12 +75,22 @@ impl Gateway {
     }
 }
 
-pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Result<()> {
+pub async fn run(
+    addr: std::net::SocketAddr,
+    id: u16,
+    shard_count: u16,
+    backends: Vec<std::net::SocketAddr>,
+) -> Result<()> {
+    anyhow::ensure!(
+        backends.len() == usize::from(shard_count),
+        "configure an OMS REST address for each shard"
+    );
+    let shards = OmsShardMap::new(shard_count)?;
     let epoch = uuid::Uuid::new_v4().as_u128() as u64;
     let gateway = Arc::new(Gateway {
         id,
         epoch: epoch.max(1),
-        shards: OmsShardMap::new(shard_count)?,
+        shards,
         next_connection: AtomicU64::new(1),
         commands: ArrayQueue::new(COMMAND_CAPACITY),
         connections: DashMap::new(),
@@ -100,7 +112,12 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/ws", get(websocket))
-        .with_state(gateway);
+        .with_state(gateway)
+        .merge(
+            Router::new()
+                .route("/api/*path", axum::routing::any(rest::forward))
+                .with_state(rest::RestRouter::new(shards, backends)),
+        );
     tracing::info!(%addr, gateway_id = id, "gateway listening");
     axum::serve(listener, router).await?;
     Ok(())

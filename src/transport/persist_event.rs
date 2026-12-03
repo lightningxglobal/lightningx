@@ -53,6 +53,7 @@ pub enum PersistKind {
     /// floor (S3.3).
     FundingSettled = 11,
     TradeSidePnl = 12,
+    InsuranceFundDelta = 13,
 }
 
 impl PersistKind {
@@ -70,6 +71,7 @@ impl PersistKind {
             10 => Some(Self::InsuranceFundSet),
             11 => Some(Self::FundingSettled),
             12 => Some(Self::TradeSidePnl),
+            13 => Some(Self::InsuranceFundDelta),
             _ => None,
         }
     }
@@ -540,6 +542,20 @@ impl PersistFrame {
         Some(unsafe {
             std::ptr::read_unaligned(self.payload.as_ptr() as *const FundingSettledPayload)
         })
+    }
+
+    pub fn insurance_fund_delta(atoms: i64) -> Self {
+        let mut frame = Self::zero();
+        frame.kind = PersistKind::InsuranceFundDelta as u8;
+        frame.payload[..8].copy_from_slice(&atoms.to_le_bytes());
+        frame
+    }
+
+    pub fn as_insurance_fund_delta(&self) -> Option<i64> {
+        if self.kind() != Some(PersistKind::InsuranceFundDelta) {
+            return None;
+        }
+        Some(i64::from_le_bytes(self.payload[..8].try_into().ok()?))
     }
 
     pub fn as_insurance_fund_set(&self) -> Option<InsuranceFundSetPayload> {

@@ -153,6 +153,9 @@ pub const METRICS_STREAM: i32 = 1001;
 pub const PERSIST_CHANNEL: &str = "aeron:ipc";
 pub const PERSIST_STREAM: i32 = 30;
 
+/// The single funding scheduler publishes each boundary to the OMS owners.
+pub const OMS_FUNDING_STREAM: i32 = 20_200;
+
 /// Desk ↔ Desk private forwarding for wrong-counter client sessions.
 ///
 /// Commands are published to `COUNTER_FORWARD_CMD_STREAM_BASE + owner_desk_id`.

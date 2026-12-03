@@ -1164,6 +1164,12 @@ fn spawn_symbol_thread(
                             let ts = now_ns();
                             let cancel_oid: u64 = req.order_id;
                             let request_stream_id = req.response_stream_id;
+                            if req.participant_id != 0
+                                && uid_map.get(&cancel_oid).is_some_and(|(owner, _)| *owner != req.participant_id)
+                            {
+                                tracing::warn!("[{symbol}] rejected cancel from a non-owner");
+                                continue;
+                            }
                             match engine.cancel_order(cancel_oid) {
                                 Ok(res) => {
                                     // Prefer uid_map; fall back to participant_id in the request

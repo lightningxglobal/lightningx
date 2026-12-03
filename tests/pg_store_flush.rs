@@ -406,3 +406,33 @@ async fn failed_flush_rolls_back_matching_event() {
     .expect("count matching events");
     assert_eq!(count, 0, "matching event must roll back with failed batch");
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database"]
+async fn repeated_funding_boundary_is_applied_once() {
+    assert!(std::env::var_os("DATABASE_URL").is_some());
+    let pg = try_pg().await.expect("isolated PostgreSQL");
+    let symbol = format!("FUND_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let boundary = 1_800_000_100_000_i64;
+    let frame = PersistFrame::funding_settled(
+        lightning_exchange::transport::persist_event::FundingSettledPayload {
+            symbol: pack_str(&symbol),
+            rate_e9: 10_000,
+            mark_price_ticks: 100_000,
+            notional_scale: 100,
+            settled_at_ms: boundary,
+            next_settlement_at_ms: boundary + 1000,
+        },
+    );
+    for _ in 0..2 {
+        let mut batch = PgWriteBatch::new();
+        assert!(batch.push(&frame));
+        batch.flush(&pg).await.unwrap();
+    }
+    let settlements: i64 = sqlx::query_scalar("SELECT count(*) FROM funding_history WHERE symbol=$1")
+        .bind(symbol)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+    assert_eq!(settlements, 1);
+}

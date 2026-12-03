@@ -285,7 +285,9 @@ pub fn router(state: AppState) -> Router {
 }
 
 pub fn rest_router(state: AppState) -> Router {
-    trading_routes().with_state(state)
+    trading_routes()
+        .route("/internal/withdrawal-owner/:id", get(handle_withdrawal_owner))
+        .with_state(state)
 }
 
 fn trading_routes() -> Router<AppState> {
@@ -362,7 +364,7 @@ fn trading_routes() -> Router<AppState> {
 /// subsequent order placement on the hot path never hits a cache miss
 /// (which would otherwise produce "Insufficient balance" errors even when
 /// the user has plenty in PG — the hot path doesn't fall back to PG).
-async fn warm_account_cache_for(s: &AppState, user_id: i64) {
+pub(crate) async fn warm_account_cache_for(s: &AppState, user_id: i64) {
     let rows: Vec<(String, i64, i64)> =
         sqlx::query_as("SELECT asset, balance_atoms, frozen_atoms FROM accounts WHERE user_id=$1")
             .bind(user_id)
@@ -413,7 +415,9 @@ async fn handle_register(
             .await;
             // Warm account_cache so the user's first order doesn't trip
             // try_freeze_cache's cache-miss path.
-            warm_account_cache_for(&s, resp.user.id).await;
+            if crate::counter_shard::is_user_owned_by_desk(resp.user.id, s.desk_id) {
+                warm_account_cache_for(&s, resp.user.id).await;
+            }
             (StatusCode::CREATED, Json(json!(resp)))
         }
         Err(e) => {
@@ -443,7 +447,9 @@ async fn handle_login(
                 json!({"email": email}),
             )
             .await;
-            warm_account_cache_for(&s, resp.user.id).await;
+            if crate::counter_shard::is_user_owned_by_desk(resp.user.id, s.desk_id) {
+                warm_account_cache_for(&s, resp.user.id).await;
+            }
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
@@ -719,6 +725,25 @@ struct WithdrawalStatusRequest {
     reason: Option<String>,
 }
 
+async fn handle_withdrawal_owner(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> impl IntoResponse {
+    if !deposit_service_authorized(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let owner = sqlx::query_scalar::<_, i64>("SELECT user_id FROM withdrawals WHERE id=$1")
+        .bind(id)
+        .fetch_optional(s.db.as_ref())
+        .await;
+    match owner {
+        Ok(Some(uid)) => Json(uid).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 /// Phase 2 — the chain SERVICE advances a withdrawal's state
 /// (EXCHANGE_DEPOSIT_TOKEN — same least-privilege service credential).
 /// confirmed → debit frozen; failed → release frozen; both idempotent.
@@ -743,6 +768,12 @@ async fn handle_withdrawal_status(
             .fetch_optional(s.db.as_ref())
             .await
             .unwrap_or(None);
+
+    if let Some((user, _)) = owner.as_ref() {
+        if let Err(error) = ensure_user_owned_by_this_desk(*user, s.desk_id) {
+            return error.into_response();
+        }
+    }
 
     let result = match req.status.as_str() {
         "approved" => {
@@ -966,6 +997,9 @@ async fn handle_admin_force_close(
 ) -> impl IntoResponse {
     if !admin_authorized(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({"error": "admin only"}))).into_response();
+    }
+    if let Err(error) = ensure_user_owned_by_this_desk(req.user_id, s.desk_id) {
+        return error.into_response();
     }
     let sym16 = crate::transport::persist_event::pack_str(&req.symbol);
     let Some(pos) = s.risk_engine.positions.get(&(req.user_id, sym16)) else {
@@ -1922,6 +1956,10 @@ async fn handle_place_order(
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
+    if !s.risk_engine.accounts.contains_key(&user_id) || !s.account_cache.contains_key(&user_id) {
+        warm_account_cache_for(&s, user_id).await;
+    }
+
     // T2 halt gate: a halted symbol rejects order ENTRY at the REST edge
     // (cancels still work; reduce-only de-risking is allowed through).
     if !req.reduce_only && s.exchange_config.is_halted(&req.symbol) {

@@ -687,6 +687,7 @@ pub async fn handle_oms_order(
     packet: &[u8],
     state: &AppState,
     personal_tx: &mpsc::Sender<(Vec<u8>, u64)>,
+    owns_order: impl Fn(u64) -> bool,
 ) -> Option<Vec<u8>> {
     if !is_user_owned_by_this_desk(state, user_id) {
         return Some(ws_sbe::encode_error("wrong OMS shard"));
@@ -696,6 +697,15 @@ pub async fn handle_oms_order(
         Some((1, text)) => std::str::from_utf8(text).ok().and_then(ClientMsg::parse),
         _ => None,
     };
+    let owned = |id: i64| u64::try_from(id).is_ok_and(&owns_order);
+    let invalid_cancel = match &message {
+        Some(ClientMsg::CancelOrder { order_id }) => !owned(*order_id),
+        Some(ClientMsg::BatchCancel { order_ids }) => !order_ids.iter().copied().all(owned),
+        _ => false,
+    };
+    if invalid_cancel {
+        return Some(ws_sbe::encode_error("order not found"));
+    }
     match message {
         Some(message @ (ClientMsg::PlaceOrder { .. } | ClientMsg::CancelOrder { .. }
             | ClientMsg::PlaceOrders { .. } | ClientMsg::BatchCancel { .. }

@@ -10,9 +10,10 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 
 def free_ports(count):
@@ -58,7 +59,11 @@ def main():
     driver = Path(os.environ["OMS_SMOKE_AERONMD"]).resolve()
     output = Path(tempfile.mkdtemp(prefix="gateway-oms-smoke-"))
     print(f"logs: {output}", flush=True)
+    lifecycle = os.environ.get('OMS_SMOKE_LIFECYCLE')
+    legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
+    live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
     secret = secrets.token_hex(32)
+    deposit_secret = secrets.token_hex(32)
     password = secrets.token_hex(20)
     db_port, admin0, admin1, gateway7, gateway8 = free_ports(5)
     container = f"oms-smoke-{secrets.token_hex(5)}"
@@ -72,8 +77,17 @@ def main():
         DESK_SPIN="false", ENGINE_IDLE_SPINS="0", SYMBOLS="BTC_USDT",
         REDIS_URL="redis://127.0.0.1:1/0", EXCHANGE_JWT_SECRET=secret,
         ORDER_UPDATE_STREAM_COUNT="2", OMS_SHARD_COUNT="2", OMS_GATEWAY_IDS="7,8",
-        WS_INLINE_ORDER_SUBMITTED="1",
+        OMS_REST_ADDRS=f"127.0.0.1:{admin0},127.0.0.1:{admin1}",
+        WS_INLINE_ORDER_SUBMITTED="1", TEST_ENDPOINTS="1",
+        EXCHANGE_DEPOSIT_TOKEN=deposit_secret,
     )
+
+    if legacy:
+        env["OMS_SHARD_COUNT"] = "1"
+        env["ORDER_UPDATE_STREAM_COUNT"] = "1"
+
+    if live_funding:
+        env.update(FUNDING_PERIOD_SECS="2", FUNDING_INTEREST_E9="1000000")
 
     def start(name, path, **overrides):
         with (output / f"{name}.log").open("w") as log:
@@ -107,20 +121,129 @@ def main():
             lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
             "migrations", child_processes,
         )
-        sql("""
-            INSERT INTO users (id, email, password_hash)
-            VALUES (5, 'oms-5@test.invalid', 'fixture'), (6, 'oms-6@test.invalid', 'fixture');
-            INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
-            VALUES (5, 'USDT', 1000000000000, 0), (6, 'USDT', 1000000000000, 0);
-        """)
+        if os.environ.get("OMS_SMOKE_FUNDING_TEST") == "1":
+            subprocess.run(
+                ["cargo", "test", "--offline", "--test", "pg_store_flush",
+                 "repeated_funding_boundary_is_applied_once", "--", "--ignored", "--nocapture"],
+                check=True, env=env,
+            )
+            return
+        if lifecycle:
+            sql(f"""
+                CREATE EXTENSION IF NOT EXISTS pgcrypto;
+                INSERT INTO users (id, email, password_hash) VALUES
+                (5, 'oms-5@test.invalid', crypt('{password}', gen_salt('bf', 4))),
+                (6, 'oms-6@test.invalid', crypt('{password}', gen_salt('bf', 4)));
+                INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
+                VALUES (5, 'USDT', 100000000000, 0), (5, 'BTC', 0, 0),
+                       (6, 'USDT', 0, 0), (6, 'BTC', 1000000000, 0);
+                INSERT INTO exchange_config(symbol, maker_fee_bps, taker_fee_bps)
+                VALUES ('BTC_USDT', 0, 0);
+            """)
+        else:
+            sql("""
+                INSERT INTO users (id, email, password_hash)
+                VALUES (5, 'oms-5@test.invalid', 'fixture'), (6, 'oms-6@test.invalid', 'fixture');
+                INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
+                VALUES (5, 'USDT', 1000000000000, 0), (6, 'USDT', 1000000000000, 0);
+            """)
         start("engine", binaries / "exchange-engine")
-        for shard, port in enumerate((admin0, admin1)):
-            start(f"oms-{shard}", binaries / "oms", OMS_SHARD_ID=str(shard), OMS_ADMIN_PORT=str(port))
-            wait_for(lambda: ready(port, "/metrics"), f"OMS {shard}", child_processes)
-        for instance, port in [(7, gateway7), (8, gateway8)]:
-            start(f"gateway-{instance}", binaries / "gateway", GATEWAY_ID=str(instance),
-                  GATEWAY_ADDR=f"127.0.0.1:{port}")
-            wait_for(lambda: ready(port, "/health"), f"gateway {instance}", child_processes)
+        if legacy:
+            start("desk-server", binaries / "desk-server", DESK_ID="0", DESK_PORT=str(gateway7))
+            wait_for(lambda: ready(gateway7, "/metrics"), "legacy desk", child_processes)
+        else:
+            for shard, port in enumerate((admin0, admin1)):
+                start(f"oms-{shard}", binaries / "oms", OMS_SHARD_ID=str(shard), OMS_ADMIN_PORT=str(port))
+                wait_for(lambda: ready(port, "/metrics"), f"OMS {shard}", child_processes)
+            for instance, port in [(7, gateway7), (8, gateway8)]:
+                start(f"gateway-{instance}", binaries / "gateway", GATEWAY_ID=str(instance),
+                      GATEWAY_ADDR=f"127.0.0.1:{port}")
+                wait_for(lambda: ready(port, "/health"), f"gateway {instance}", child_processes)
+
+        if lifecycle:
+            scripts = Path(__file__).resolve().parent
+            run = [sys.executable]
+            if lifecycle == "spot":
+                run.append(str(scripts / "m1_spot_baseline.py"))
+            else:
+                run.append(str(scripts / "m1_margin_lifecycle.py"))
+                if lifecycle == "multi-fill":
+                    run.append("--multi-fill")
+                elif lifecycle in ("resting", "partial"):
+                    run.extend(["--cancel-scenario", lifecycle])
+            path = output / f"{lifecycle}.log"
+            with path.open("w") as log:
+                result = subprocess.run(
+                    run, stdout=log, stderr=subprocess.STDOUT, timeout=120, env=dict(
+                        env, M1_DESK_PORT=str(gateway7), M1_BUYER_EMAIL="oms-5@test.invalid",
+                        M1_SELLER_EMAIL="oms-6@test.invalid", M1_TEST_PASSWORD=password,
+                        M1_PSQL_COMMAND=json.dumps(["docker", "exec", "-i", container, "psql",
+                                                   "-U", "oms", "-d", "matching"]),
+                    ),
+                )
+            for line in path.read_text().splitlines():
+                if '"passed": false' in line or '"event": "result"' in line or "Error:" in line:
+                    print(line)
+            print(f"{'legacy' if legacy else 'split'} {lifecycle}: exit {result.returncode}")
+            result.check_returncode()
+            return
+
+        for port in (gateway7, gateway8):
+            for uid in (5, 6):
+                req = Request(f"http://127.0.0.1:{port}/api/balances",
+                              headers={"Authorization": f"Bearer {token(secret, uid)}"})
+                with urlopen(req, timeout=3) as response:
+                    balances = json.load(response)
+                usdt = next(account for account in balances if account["asset"] == "USDT")
+                assert float(usdt["balance_str"]) == 10_000, balances
+
+        if live_funding:
+            def call(path, data, uid=None):
+                headers = {"Content-Type": "application/json"}
+                if uid is not None:
+                    headers["Authorization"] = f"Bearer {token(secret, uid)}"
+                req = Request(f"http://127.0.0.1:{gateway7}{path}",
+                              data=json.dumps(data).encode(), headers=headers)
+                with urlopen(req, timeout=5) as response:
+                    return json.load(response)
+
+            call("/api/orders", dict(symbol="BTC_USDT", side="buy", order_type="gtc",
+                                     price=100, quantity=2, client_order_id="fund-buy"), 5)
+            call("/api/orders", dict(symbol="BTC_USDT", side="sell", order_type="gtc",
+                                     price=100, quantity=2, client_order_id="fund-sell"), 6)
+            wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id IN (5,6)") == "2",
+                     "two persisted positions", child_processes)
+            call("/api/debug/mark-price", {"symbol": "BTC_USDT", "price": 100})
+            wait_for(lambda: sql("""
+                SELECT count(*) > 0 FROM funding_history
+                WHERE symbol='BTC_USDT' AND long_paid_atoms > 0 AND short_received_atoms > 0
+            """) == "t", "nonzero funding on both OMS shards", child_processes)
+            assert sql("""
+                SELECT count(*) FROM (
+                    SELECT settled_at FROM funding_history WHERE symbol='BTC_USDT'
+                    GROUP BY settled_at HAVING count(*) > 1
+                ) duplicate_boundaries
+            """) == "0"
+            assert sql("""
+                SELECT count(*) FROM funding_history WHERE symbol='BTC_USDT'
+                AND long_paid_atoms <> short_received_atoms + fund_residue_atoms
+            """) == "0"
+            print("cross-shard funding posted one conserved settlement per symbol boundary")
+            return
+
+        if os.environ.get("OMS_SMOKE_SESSION_TEST") == "1":
+            subprocess.run(
+                ["cargo", "test", "--offline", "--test", "oms_lifecycle",
+                 "--", "--ignored", "--nocapture"], check=True, env=dict(
+                    env, OMS_TEST_GATEWAY_PORTS=json.dumps([gateway7, gateway8]),
+                    OMS_TEST_SESSION_TOKEN=token(secret, 5),
+                    OMS_TEST_OTHER_TOKEN=token(secret, 6),
+                ),
+            )
+            wait_for(lambda: sql("SELECT count(*) FROM matching_events") == "2",
+                     "one order and cancellation", child_processes)
+            assert sql("SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'") == "0"
+            return
 
         ws = binaries / "examples" / "ws_ack_latency"
         for round_number, ports in enumerate(((gateway7, gateway8), (gateway8, gateway7)), 1):

@@ -129,6 +129,15 @@ pub async fn hydrate_from_pg(
     engine: &RiskEngine,
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<HydrateStats> {
+    hydrate_from_pg_for_shard(engine, pool, None).await
+}
+
+pub async fn hydrate_from_pg_for_shard(
+    engine: &RiskEngine,
+    pool: &sqlx::PgPool,
+    shard: Option<(u16, u16)>,
+) -> anyhow::Result<HydrateStats> {
+    let owns_user = |uid| shard.is_none_or(|(id, count)| uid > 0 && uid % i64::from(count) == i64::from(id));
     use crate::desk::risk::calc;
     use crate::desk::risk::{AccountRiskState, PositionRiskState, PositionSide, RiskStatus};
     use sqlx::Row;
@@ -143,6 +152,9 @@ pub async fn hydrate_from_pg(
     .await?;
     for row in rows {
         let user_id: i64 = row.get("user_id");
+        if !owns_user(user_id) {
+            continue;
+        }
         let equity = row.get::<i64, _>("equity_atoms");
         let used = row.get::<i64, _>("used_margin_atoms");
         let order = row.get::<i64, _>("order_margin_atoms");
@@ -187,6 +199,9 @@ pub async fn hydrate_from_pg(
     let mut maint_by_user: std::collections::HashMap<i64, i64> = Default::default();
     for row in rows {
         let user_id: i64 = row.get("user_id");
+        if !owns_user(user_id) {
+            continue;
+        }
         let symbol_s: String = row.get("symbol");
         let symbol = crate::transport::persist_event::pack_str(&symbol_s);
         let side_s: String = row.get("side");

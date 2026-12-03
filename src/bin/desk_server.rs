@@ -1,4 +1,4 @@
-use aeron_wrapper::AeronClient;
+use aeron_wrapper::{AeronClient, Pub};
 use dashmap::DashMap;
 use lightning_exchange::{
     aeron_channels::{
@@ -1861,6 +1861,10 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
     let port = if oms.is_some() { "OMS_ADMIN_PORT" } else { "DESK_PORT" };
     let port = std::env::var(port).unwrap_or_else(|_| "4003".to_string());
     let oms_mode = oms.is_some();
+    let oms_shard = oms.as_ref().map(|config| (config.shard, config.shard_count));
+    let owns_user = move |uid| oms_shard.is_none_or(|(shard, count)| {
+        uid > 0 && uid % i64::from(count) == i64::from(shard)
+    });
     let _oms_owner_lock = if let Some(config) = oms.as_ref() {
         use sqlx::Connection;
         let mut connection = sqlx::PgConnection::connect(&database_url).await?;
@@ -1884,19 +1888,21 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
     tracing::info!("Migrations applied");
 
     // Ensure the market-maker robot account and its API key exist.
-    let robot_api_key =
-        std::env::var("ROBOT_API_KEY").unwrap_or_else(|_| "robot_ak_2026_lightningx".to_string());
-    match lightning_exchange::desk::user_service::ensure_robot_api_key(
-        &pool,
-        "robot@lightningx.exchange",
-        "robot_secret_2026",
-        &robot_api_key,
-        "Market Maker Robot",
-    )
-    .await
-    {
-        Ok(uid) => tracing::info!("Robot account ready (user_id={uid}, api_key={robot_api_key})"),
-        Err(e) => tracing::warn!("Robot account setup failed: {e}"),
+    if oms_shard.is_none_or(|(shard, _)| shard == 0) {
+        let robot_api_key =
+            std::env::var("ROBOT_API_KEY").unwrap_or_else(|_| "robot_ak_2026_lightningx".to_string());
+        match lightning_exchange::desk::user_service::ensure_robot_api_key(
+            &pool,
+            "robot@lightningx.exchange",
+            "robot_secret_2026",
+            &robot_api_key,
+            "Market Maker Robot",
+        )
+        .await
+        {
+            Ok(uid) => tracing::info!("Robot account ready (user_id={uid}, api_key={robot_api_key})"),
+            Err(e) => tracing::warn!("Robot account setup failed: {e}"),
+        }
     }
 
     // Pre-load all account balances into memory so GET /api/balances never touches DB.
@@ -1908,6 +1914,9 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                 .await
                 .unwrap_or_default();
         for (uid, asset, bal, frz) in rows {
+            if !owns_user(uid) {
+                continue;
+            }
             account_cache
                 .entry(uid)
                 .or_insert_with(HashMap::new)
@@ -1933,6 +1942,9 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
         .await
         .unwrap_or_default();
         for (uid, base, w, q) in rows {
+            if !owns_user(uid) {
+                continue;
+            }
             vwap_cache.insert(
                 (uid, base),
                 lightning_exchange::api::VwapStats {
@@ -1967,6 +1979,9 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
         .await
         .unwrap_or_default();
         for (id, user_id, symbol, side, freeze_price, quantity, filled) in rows {
+            if !owns_user(user_id) {
+                continue;
+            }
             let mut sym_bytes = [0u8; 16];
             let sb = symbol.as_bytes();
             let n = sb.len().min(16);
@@ -2014,6 +2029,7 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
     // PR2 dual-write: every DB-worker mutation also publishes the
     // corresponding PersistEvent to the persist Aeron stream, so the
     // (independent) redis-writer consumer keeps Redis L1 in sync.
+    let risk_engine = lightning_exchange::desk::risk::RiskEngine::new();
     let persist_queue_cap: usize = std::env::var("PERSIST_QUEUE_CAP")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -2022,9 +2038,20 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
         Arc::new(crossbeam_queue::ArrayQueue::new(persist_queue_cap));
     {
         let persist_rx = persist_pub.clone();
+        let insurance_changes = Arc::clone(&risk_engine);
         let mut persist_publisher =
             PersistPublisher::new(client.clone(), PERSIST_CHANNEL, PERSIST_STREAM)
                 .map_err(|e| anyhow::anyhow!("PersistPublisher: {}", e))?;
+        let funding_pub = if oms_shard.is_some_and(|(id, _)| id == 0) {
+            let funding_client = AeronClient::new(&aeron_dir())?;
+            let publisher = funding_client.add_exclusive_publication(
+                "aeron:ipc",
+                lightning_exchange::aeron_channels::OMS_FUNDING_STREAM,
+            )?;
+            Some((funding_client, publisher))
+        } else {
+            None
+        };
         let persist_spin = std::env::var("PERSIST_SPIN")
             .map(|v| v == "1")
             .unwrap_or(false);
@@ -2086,11 +2113,23 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(1);
                 loop {
+                    if let Some((funding_client, _)) = funding_pub.as_ref() {
+                        funding_client.do_work();
+                    }
                     let mut did_work = false;
                     while let Some(frame) = persist_rx.pop() {
                         did_work = true;
                         persist_seq += 1;
-                        let mut sequenced = frame;
+                        let mut sequenced = if oms_mode && frame.as_insurance_fund_set().is_some() {
+                            let delta = insurance_changes.insurance_fund_atoms.swap(0, Ordering::AcqRel);
+                            if delta == 0 {
+                                persist_seq -= 1;
+                                continue;
+                            }
+                            PersistFrame::insurance_fund_delta(delta)
+                        } else {
+                            frame
+                        };
                         sequenced.publisher_id = desk_id as u16;
                         sequenced.seq = persist_seq;
                         loop {
@@ -2113,6 +2152,18 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                                 }
                                 Err(TransportError::Closed) => panic!("persist publication closed"),
                             }
+                        }
+                        if let Some((funding_client, publisher)) = funding_pub.as_ref()
+                            && sequenced.as_funding_settled().is_some()
+                        {
+                                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                                while let Err(error) = publisher.send(sequenced.as_bytes()) {
+                                    if std::time::Instant::now() >= deadline {
+                                        panic!("funding decision could not reach OMS subscribers: {error}");
+                                    }
+                                    funding_client.do_work();
+                                    std::thread::sleep(std::time::Duration::from_micros(50));
+                                }
                         }
                     }
                     // Journal retention: purge stopped recordings beyond the
@@ -2330,7 +2381,6 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
         }
     };
 
-    let risk_engine = lightning_exchange::desk::risk::RiskEngine::new();
     for entry in account_cache.iter() {
         let user_id = *entry.key();
         // S2: the risk engine speaks atoms — seed the ledger value verbatim.
@@ -2365,7 +2415,7 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
             "pg-writer checkpoints still advancing after 10s — hydrating anyway              (reconcile will flag any staleness)"
         );
     }
-    match lightning_exchange::desk::risk_persist::hydrate_from_pg(&risk_engine, &pool).await {
+    match lightning_exchange::desk::risk_persist::hydrate_from_pg_for_shard(&risk_engine, &pool, oms_shard).await {
         Ok(stats) => tracing::info!(
             "Risk engine hydrated: {} accounts, {} positions, insurance fund {} cents",
             stats.accounts,
@@ -2373,6 +2423,10 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
             stats.insurance_fund_atoms
         ),
         Err(e) => panic!("risk hydrate failed — refusing to trade blind: {e}"),
+    }
+
+    if oms_mode {
+        risk_engine.insurance_fund_atoms.store(0, Ordering::Release);
     }
 
     // Per-user order-entry rate limiter (WS_RL_* env; off by default).
@@ -2531,7 +2585,7 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
     // Durable schedule anchor = funding_state (advanced by pg-writer in
     // the settlement transaction); the desk resumes from it on startup.
     let funding_view: Arc<DashMap<String, (i64, i64, i64)>> = Arc::new(DashMap::new());
-    {
+    if oms_shard.is_none_or(|(id, _)| id == 0) {
         use lightning_exchange::desk::funding::{
             apply_in_memory, compute_settlement, load_funding_schedule, FundingConfig,
             FundingScheduler, PremiumTracker,
@@ -2636,7 +2690,9 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                             rules.notional_scale,
                             rate_e9,
                         );
-                        apply_in_memory(&engine_f, &settlement);
+                        if !oms_mode {
+                            apply_in_memory(&engine_f, &settlement);
+                        }
                         let frame = lightning_exchange::transport::persist_event::PersistFrame::funding_settled(
                             lightning_exchange::transport::persist_event::FundingSettledPayload {
                                 symbol: *sym16,
@@ -4682,6 +4738,9 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                 orphans.len()
             );
             for (tid, oid, user_id, symbol, side_s, price, qty, ot) in orphans {
+                if !owns_user(user_id) {
+                    continue;
+                }
                 debug_assert!(needs_reinjection(false, false, false));
                 let side: u8 = if side_s == "buy" { 0 } else { 1 };
                 inject_trigger_order(
@@ -4741,7 +4800,9 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
 
     if let Some(config) = oms {
         anyhow::ensure!(config.shard_count == lightning_exchange::desk::counter_shard::counter_shard_count(), "OMS shard routing mismatch");
-        lightning_exchange::oms::start(config, state.clone()).await?;
+        let order_meta = open_order_meta.clone();
+        let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
+        lightning_exchange::oms::start(config, state.clone(), is_owner).await?;
     }
     let host = if oms_mode { "127.0.0.1" } else { "0.0.0.0" };
     let app = if oms_mode { lightning_exchange::desk::api::rest_router(state) } else { router(state) }.layer(cors);

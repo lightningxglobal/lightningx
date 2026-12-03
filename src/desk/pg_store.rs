@@ -211,6 +211,7 @@ pub struct PgWriteBatch {
     risk_accounts: Vec<RiskAccountRow>,
     /// Absolute fund balance — last one in the batch wins.
     insurance_fund_atoms: Option<i64>,
+    insurance_fund_delta_atoms: i128,
     skipped: u64,
     skip_counts: SkipCounts,
     /// Checkpoint floor per publisher: frames with seq <= floor were
@@ -288,6 +289,7 @@ impl PgWriteBatch {
             + self.position_ops.len()
             + self.risk_accounts.len()
             + usize::from(self.insurance_fund_atoms.is_some())
+            + usize::from(self.insurance_fund_delta_atoms != 0)
             + usize::from(self.pending_funding.is_some())
     }
 
@@ -481,6 +483,13 @@ impl PgWriteBatch {
                     false
                 }
             },
+            Some(PersistKind::InsuranceFundDelta) => {
+                let Some(delta) = frame.as_insurance_fund_delta() else {
+                    return false;
+                };
+                self.insurance_fund_delta_atoms += i128::from(delta);
+                true
+            }
             None => {
                 self.skipped += 1;
                 self.skip_counts.unknown_kind += 1;
@@ -806,6 +815,16 @@ impl PgWriteBatch {
             .await?;
             total += 1;
         }
+        if self.insurance_fund_delta_atoms != 0 {
+            let delta = i64::try_from(self.insurance_fund_delta_atoms)?;
+            sqlx::query(
+                "UPDATE insurance_fund SET balance_atoms = balance_atoms + $1, updated_at = NOW() WHERE id = 1",
+            )
+            .bind(delta)
+            .execute(&mut *tx)
+            .await?;
+            total += 1;
+        }
         if !self.trade_side_pnl.is_empty() {
             let buys: Vec<_> = self.trade_side_pnl.iter().map(|p| p.buy_order_id).collect();
             let sells: Vec<_> = self.trade_side_pnl.iter().map(|p| p.sell_order_id).collect();
@@ -819,7 +838,7 @@ impl PgWriteBatch {
             .bind(buys).bind(sells).bind(orders).bind(pnl)
             .execute(&mut *tx).await?.rows_affected() as usize;
         }
-        if let Some(f) = self.pending_funding.take() {
+        if let Some(f) = self.pending_funding {
             total += apply_funding_settlement(&mut tx, &f).await?;
         }
         if !self.pending_max_seq.is_empty() {
@@ -845,6 +864,7 @@ impl PgWriteBatch {
         self.position_ops.clear();
         self.risk_accounts.clear();
         self.insurance_fund_atoms = None;
+        self.insurance_fund_delta_atoms = 0;
         self.pending_funding = None;
 
         Ok(total)
@@ -1062,6 +1082,22 @@ async fn apply_funding_settlement(
     use crate::desk::funding::compute_settlement;
     use crate::desk::risk::PositionSide;
     let symbol = crate::transport::persist_event::unpack_str(&f.symbol).to_string();
+
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('funding:' || $1, 0))")
+        .bind(&symbol)
+        .execute(&mut **tx)
+        .await?;
+    let already_applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM funding_history
+            WHERE symbol=$1 AND settled_at=to_timestamp($2::double precision / 1000.0))",
+    )
+    .bind(&symbol)
+    .bind(f.settled_at_ms)
+    .fetch_one(&mut **tx)
+    .await?;
+    if already_applied {
+        return Ok(0);
+    }
 
     let rows: Vec<(i64, String, i64)> = sqlx::query_as(
         "SELECT user_id, side, qty_lots FROM positions WHERE symbol = $1",

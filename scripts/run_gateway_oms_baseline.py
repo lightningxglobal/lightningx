@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Reproduce paired desk-server and Gateway/OMS runs on the local Mac."""
+
+import argparse
+import asyncio
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import subprocess as sp
+import tempfile
+import time
+
+from run_gateway_oms_smoke import free_ports, token, wait_for
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    shards: int
+    sockets: int
+    interval: int
+    samples: int
+    spin: bool = True
+    client_workers: int = 1
+    gateways: int | None = None
+    idle: int = 0
+
+
+def cases():
+    for count in (1, 2, 4, 8):
+        yield Case(f"closed-{count}-spin", 1, count, 0, 10_000)
+    for count in (8, 4, 2, 1):
+        yield Case(f"closed-{count}-reverse", 1, count, 0, 10_000)
+    yield Case("closed-1-backoff", 1, 1, 0, 20_000, False)
+    for delay in (100, 75, 50):
+        for count in (1, 2, 4, 8, 12, 16, 32, 64):
+            yield Case(f"w0-{delay}-{count}", 1, count, delay, 20_000)
+    for delay in (75, 50):
+        for spin in (True, False):
+            yield Case(f"w0-12-{delay}-{'spin' if spin else 'backoff'}", 1, 12, delay, 144_000, spin, 4)
+    for idle in (0, 1000, 5000, 10000, 15000):
+        yield Case(f"online-{idle}-140", 1, 24, 140, 250_000, True, 4, idle=idle)
+    for idle, delay in ((20_000, 140), (20_000, 170), (20_000, 185), (30_000, 140)):
+        yield Case(f"online-{idle}-{delay}", 1, 32, delay, 600_000, True, 4, idle=idle)
+    for shards in (2, 4):
+        for delay in (0, 100, 75, 50, 20, 10, 5, 1):
+            yield Case(f"direct-{shards}-{delay}", shards, shards, delay,
+                       20_000 if delay >= 50 or delay == 0 else 60_000, True, 2)
+        for idle in (30_000, 60_000, 80_000):
+            yield Case(f"direct-{shards}-online-{idle}", shards, shards, 20, 60_000,
+                       True, 2, idle=idle)
+    for shards, count, delay, samples, workers in (
+        (4, 24, 54, 144_000, 4), (4, 24, 54, 480_000, 4), (6, 24, 60, 480_000, 4),
+        (6, 36, 54, 144_000, 4), (8, 48, 54, 144_000, 4), (8, 8, 35, 120_000, 4),
+        (8, 96, 52, 192_000, 4), (8, 96, 52, 480_000, 8),
+    ):
+        yield Case(f"high-{shards}-{count}-{delay}-{samples}", shards, count, delay,
+                   samples, False, workers)
+    for gateways in (1, 2, 4, 8):
+        yield Case(f"gateway-scale-{gateways}", 2, 24, 140, 250_000, False, 4, gateways)
+
+
+def pairs(path):
+    with path.open() as data:
+        for line in data:
+            nonce, order = line.rstrip().split("|")
+            yield int(nonce), int(order)
+
+
+def summarize(output, case):
+    result = {}
+    quantiles = {}
+    for line in output.splitlines():
+        fields = dict(re.findall(r"([a-z0-9_.]+)=([0-9.]+)", line))
+        name = line.split(" ", 1)[0]
+        if name in ("send_to_ack", "send_to_first_order_update"):
+            quantiles[name] = {f: float(fields[f]) for f in ("p50", "p90", "p99", "p99.9")}
+            quantiles[name]["samples"] = int(fields["n"])
+        else:
+            result.update(fields)
+    if case.interval:
+        complete = all(int(result.get(key, "-1")) == case.samples for key in ("sent", "ack", "open", "paired"))
+        complete &= all(int(result.get(key, "-1")) == 0 for key in ("rejected", "orphan_open", "lane_errors", "bad_timestamps"))
+    else:
+        complete = int(result.get("measured_place_cancel_cycles", "-1")) == case.samples
+    for name in ("send_to_ack", "send_to_first_order_update"):
+        complete &= quantiles.get(name, {}).get("samples") == case.samples
+    return {
+        "send_per_second": float(result.get("place_per_s", "0")),
+        "open_per_second": float(result.get("open_completed_per_s", "0")) if case.interval else None,
+        "commands_per_second": 2 * float(result.get("place_per_s", "0")) if not case.interval else None,
+        "quantiles_us": quantiles,
+        "wire": result,
+        "complete": complete,
+    }
+
+
+async def run_with_idle(probe, env, sensors, log):
+    if not sensors:
+        proc = await asyncio.create_subprocess_exec(str(probe), stdout=log, stderr=sp.STDOUT, env=env)
+        await asyncio.wait_for(proc.wait(), timeout=90)
+        return proc.returncode, 0
+    import websockets
+
+    sockets = []
+    opening = asyncio.Semaphore(200)
+
+    async def connect(port, key):
+        async with opening:
+            conn = await websockets.connect(f"ws://127.0.0.1:{port}/ws", ping_interval=None,
+                                            compression=None, max_queue=1, open_timeout=8)
+            await conn.send(json.dumps({"type": "auth", "token": key}))
+            response = await asyncio.wait_for(conn.recv(), timeout=8)
+            if not isinstance(response, bytes) or response[:1] != bytes((1,)):
+                raise RuntimeError("idle session did not authenticate")
+            sockets.append(conn)
+
+    async def ping(conn):
+        async with opening:
+            pong = await conn.ping()
+            await asyncio.wait_for(pong, timeout=8)
+            return 1
+
+    try:
+        for start in range(0, len(sensors), 1024):
+            await asyncio.gather(*(connect(port, key) for port, key in sensors[start:start+1024]))
+        proc = await asyncio.create_subprocess_exec(str(probe), stdout=log, stderr=sp.STDOUT, env=env)
+        await asyncio.wait_for(proc.wait(), timeout=90)
+        alive = 0
+        for start in range(0, len(sockets), 1024):
+            results = await asyncio.gather(*(ping(s) for s in sockets[start:start+1024]),
+                                           return_exceptions=True)
+            alive += sum(value for value in results if isinstance(value, int))
+        return proc.returncode, alive
+    finally:
+        for start in range(0, len(sockets), 1024):
+            await asyncio.gather(*(s.close() for s in sockets[start:start+1024]), return_exceptions=True)
+
+
+def run_case(case, layout, args, directory):
+    directory.mkdir()
+    gateways = case.gateways or case.shards
+    ports = free_ports(1 + max(gateways, case.shards))
+    pg_port, client_ports = ports[0], ports[1:]
+    secret, password = secrets.token_hex(32), secrets.token_hex(20)
+    db = f"oms-bench-{secrets.token_hex(5)}"
+    children = []
+    spin = "true" if case.spin else "false"
+    env = dict(os.environ,
+        DATABASE_URL=f"postgres://bench:{password}@127.0.0.1:{pg_port}/matching",
+        EXCHANGE_JWT_SECRET=secret, SYMBOLS="BTC_USDT", ORDER_UPDATE_STREAM_COUNT=str(case.shards),
+        OMS_SHARD_COUNT=str(case.shards), OMS_GATEWAY_IDS=",".join(map(str, range(gateways))),
+        AERON_DIR=str(directory / "ipc"), AERON_TRANSPORT="ipc", AERON_THREADING_MODE="SHARED",
+        AERON_DIR_DELETE_ON_START="false", AERON_DIR_DELETE_ON_SHUTDOWN="false",
+        AERON_SHARED_IDLE_STRATEGY="spin" if case.spin else "backoff",
+        AERON_IPC_TERM_BUFFER_LENGTH="64m", OMS_IPC_TERM_LENGTH="8m", ENGINE_IDLE_SPINS="0",
+        DESK_SPIN=spin, GATEWAY_AERON_SPIN=spin, OMS_AERON_SPIN=spin,
+        DESK_TCP_NODELAY="true", GATEWAY_TCP_NODELAY="true", WS_PROBE_TCP_NODELAY="true",
+        TOKIO_WORKER_THREADS="2", TOKIO_EVENT_INTERVAL="7", WS_WRITE_BATCH="1",
+        WS_INLINE_ORDER_SUBMITTED="1", WS_PERSONAL_QUEUE_CAP="4096",
+        REDIS_URL="", PG_WRITER_QUEUE="4194304", PG_RECONCILE_SECS="0",
+        RUST_LOG="warn,lightning_exchange::gateway=info,lightning_exchange::oms=info",
+    )
+    # All measured runs use the same asynchronous acceptance boundary.
+    env.pop("EXCHANGE_ARCHIVE_CONTROL", None)
+    env.pop("MATCHER_EXECUTION_DIR", None)
+    env.pop("WS_PROBE_PAIR_FILE", None)
+    if case.interval:
+        env["WS_PROBE_INTERVAL_US"] = str(case.interval)
+        env["WS_PROBE_PAIR_FILE"] = str(directory / "pairs.tsv")
+    else:
+        env.pop("WS_PROBE_INTERVAL_US", None)
+
+    def start(name, executable=None, **kwargs):
+        with (directory / f"{name}.log").open("w") as log:
+            process = sp.Popen([str(executable or args.bin_dir / name)], cwd=directory,
+                               env=dict(env, **kwargs), stdout=log, stderr=sp.STDOUT)
+        children.append((name, process))
+
+    def sql(query, copy_input=None):
+        run = sp.run(["docker", "exec", "-i", db, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
+                      "-U", "bench", "-d", "matching", "-c", query], input=copy_input,
+                     text=True, capture_output=True, check=True)
+        return run.stdout.strip()
+
+    def ready(port):
+        import socket
+        with socket.create_connection(("127.0.0.1", port), .2):
+            return True
+
+    sp.run(["docker", "run", "-d", "--pull", "never", "--name", db,
+            "-p", f"127.0.0.1:{pg_port}:5432", "-e", "POSTGRES_USER=bench", "-e", "POSTGRES_DB=matching",
+            "-e", f"POSTGRES_PASSWORD={password}", "--shm-size", "512m",
+            "--tmpfs", "/var/lib/postgresql/data:rw,size=4g", "postgres:16"],
+           check=True, stdout=sp.DEVNULL)
+    warm = 10_000
+    first_uid = 1000
+    trade_uids = range(first_uid, first_uid + case.sockets)
+    available = 100_000_000_000_000
+    try:
+        wait_for(lambda: sql("SELECT 1") == "1", "PG ready", children)
+        start("aeronmd", args.aeronmd)
+        wait_for(lambda: (directory / "ipc" / "cnc.dat").exists(), "Aeron ready", children)
+        start("pg-writer")
+        wait_for(lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
+                 "PG schema", children)
+        sql(f"""
+            INSERT INTO users (id, email, password_hash)
+            SELECT id, 'oms-' || id || '@test.invalid', 'bench'
+              FROM generate_series({first_uid}, {first_uid + case.sockets + case.idle - 1}) id;
+            INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
+            SELECT id, 'USDT', {available}, 0 FROM users WHERE id >= {first_uid};
+        """)
+        start("exchange-engine")
+        if layout == "split":
+            for shard in range(case.shards):
+                name = f"oms-{shard}"
+                start(name, args.bin_dir / "oms", OMS_SHARD_ID=str(shard))
+                wait_for(lambda: "OMS ready on Aeron" in (directory / f"{name}.log").read_text(),
+                         name, children)
+            for index in range(gateways):
+                start(f"gateway-{index}", args.bin_dir / "gateway", GATEWAY_ID=str(index),
+                      GATEWAY_ADDR=f"127.0.0.1:{client_ports[index]}")
+                wait_for(lambda: ready(client_ports[index]), f"gateway {index}", children)
+        else:
+            for shard in range(case.shards):
+                port = client_ports[shard]
+                start(f"desk-{shard}", args.bin_dir / "desk-server", DESK_ID=str(shard), DESK_PORT=str(port))
+                wait_for(lambda: ready(port), f"desk {shard}", children)
+
+        def select_port(uid):
+            if layout == "legacy":
+                return client_ports[uid % case.shards]
+            return client_ports[(uid + 1) % gateways]
+
+        credentials = [(select_port(uid), token(secret, uid)) for uid in trade_uids]
+        idle_sessions = [(select_port(uid), token(secret, uid))
+                         for uid in range(first_uid+case.sockets, first_uid+case.sockets+case.idle)]
+        actual_env = dict(env, WS_PROBE_PORT=str(client_ports[0]), WS_PROBE_WARMUP=str(warm),
+                          WS_PROBE_SAMPLES=str(case.samples), WS_PROBE_WORKERS=str(case.client_workers),
+                          WS_PROBE_PORTS=json.dumps([port for port, _ in credentials]),
+                          WS_PROBE_TOKENS=json.dumps([key for _, key in credentials]))
+        path = directory / "client.log"
+        with path.open("w") as log:
+            code, alive = asyncio.run(run_with_idle(args.bin_dir / "examples/ws_ack_latency", actual_env, idle_sessions, log))
+        stats = summarize(path.read_text(), case)
+        stats["exit_code"], stats["extra_pongs"] = code, alive
+        expected_orders = warm + case.samples
+        expected_events = expected_orders * (1 if case.interval else 2)
+        started = time.monotonic()
+        try:
+            wait_for(lambda: int(sql("SELECT count(*) FROM matching_events")) >= expected_events,
+                     "PG matching events", children)
+        except RuntimeError as error:
+            stats["pg_wait_error"] = str(error)
+        status = "PENDING" if case.interval else "CANCELED"
+        row_counts = sql(f"""
+            SELECT count(*), count(*) FILTER (WHERE status='{status}' AND filled_atoms=0)
+              FROM orders;
+            SELECT count(*), count(*) FILTER (WHERE response_stream_id<>200+mod(participant_id,{case.shards}))
+              FROM matching_events;
+            SELECT count(*) FROM trades;
+            SELECT COALESCE(sum(frozen_atoms),0) FROM accounts;
+        """).splitlines()
+        expected_frozen = expected_orders * 100_000_000 if case.interval else 0
+        stats["pg"] = {"orders": row_counts[0], "events": row_counts[1],
+                       "trades": row_counts[2], "frozen_atoms": row_counts[3],
+                       "seconds_to_catchup": time.monotonic()-started}
+        stats["pg"]["passed"] = row_counts == [
+            f"{expected_orders}|{expected_orders}", f"{expected_events}|0", "0", str(expected_frozen),
+        ]
+        if case.interval and (directory / "pairs.tsv").exists():
+            # Verify each returned OPEN/ACK belongs to the exact request nonce.
+            db_rows = set(tuple(map(int, row.split("|"))) for row in sql(
+                "SELECT client_order_id::bigint,id FROM orders WHERE client_order_id IS NOT NULL"
+            ).splitlines())
+            wire_rows = list(pairs(directory / "pairs.tsv"))
+            stats["pg"]["pair_count"] = len(wire_rows)
+            stats["pg"]["passed"] &= len(wire_rows) == expected_orders and set(wire_rows) == db_rows
+        stats["passed"] = code == 0 and stats["complete"] and stats["pg"]["passed"] and alive == case.idle
+        return stats
+    finally:
+        for _, process in reversed(children):
+            if process.poll() is None:
+                process.terminate()
+        for _, process in reversed(children):
+            try:
+                process.wait(timeout=4)
+            except sp.TimeoutExpired:
+                process.kill()
+                process.wait()
+        sp.run(["docker", "stop", db], stdout=sp.DEVNULL, check=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", required=True, type=Path)
+    parser.add_argument("--aeronmd", required=True, type=Path)
+    parser.add_argument("--case", action="append", help="case name or prefix; omit to run all")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    selected = [case for case in cases() if not args.case or any(case.name.startswith(key) for key in args.case)]
+    if args.list:
+        for case in selected:
+            print(case.name)
+        return
+    if platform.system() != "Darwin":
+        raise SystemExit("use the Mac baseline host")
+    args.bin_dir = args.bin_dir.resolve()
+    args.aeronmd = args.aeronmd.resolve()
+    if not selected:
+        raise SystemExit("no matching scenario")
+    output = args.output or Path(tempfile.mkdtemp(prefix="oms-bench-", dir="/private/tmp"))
+    output = output.resolve()
+    output.mkdir(exist_ok=True)
+    git = sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    version = sp.check_output([str(args.aeronmd), "-v"], text=True, stderr=sp.STDOUT).strip()
+    print(f"output={output} git={git} aeron={version}", flush=True)
+    for case in selected:
+        for layout in ("legacy", "split"):
+            name = f"{case.name}-{layout}"
+            try:
+                result = run_case(case, layout, args, output / name)
+            except (OSError, RuntimeError, sp.SubprocessError, AssertionError) as error:
+                result = {"passed": False, "error": str(error)}
+            record = {
+                "case": asdict(case), "layout": layout, "git": git, "machine": platform.platform(),
+                "aeron": version, "logs": str(output / name), **result,
+            }
+            with (output / "results.jsonl").open("a") as report:
+                print(json.dumps(record, ensure_ascii=False), file=report)
+            print(f"{name} {result.get('passed')} sent={result.get('send_per_second')}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

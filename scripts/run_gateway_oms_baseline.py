@@ -66,6 +66,10 @@ def cases():
                    samples, False, workers)
     for gateways in (1, 2, 4, 8):
         yield Case(f"gateway-scale-{gateways}", 2, 24, 140, 250_000, False, 4, gateways)
+    for shards in (2, 4):
+        yield Case(f"diagnose-{shards}-closed-spin", shards, shards, 0, 20_000, True, 2)
+        yield Case(f"diagnose-{shards}-closed-backoff", shards, shards, 0, 20_000, False, 2)
+        yield Case(f"diagnose-{shards}-w0-500", shards, 24, 500, 60_000, False, 4)
     for shards, count, delay in ((6, 24, 200), (8, 48, 800), (8, 48, 400)):
         yield Case(f"matched-{shards}-{count}-{delay}", shards, count, delay, 144_000, False, 4)
 
@@ -83,7 +87,7 @@ def summarize(output, case):
     for line in output.splitlines():
         fields = dict(re.findall(r"([a-z0-9_.]+)=([0-9.]+)", line))
         name = line.split(" ", 1)[0]
-        if name in ("send_to_ack", "send_to_first_order_update"):
+        if name in ("send_to_ack", "send_to_first_order_update", "send_to_cancelled", "place_cancel_cycle"):
             quantiles[name] = {f: float(fields[f]) for f in ("p50", "p90", "p99", "p99.9")}
             quantiles[name]["samples"] = int(fields["n"])
         else:
@@ -208,7 +212,7 @@ def run_case(case, layout, args, directory, aeron_dir):
         AERON_COUNTERS_BUFFER_LENGTH="1m",
         AERON_DIR_DELETE_ON_START="false", AERON_DIR_DELETE_ON_SHUTDOWN="false",
         AERON_SHARED_IDLE_STRATEGY="spin" if case.spin else "backoff",
-        AERON_IPC_TERM_BUFFER_LENGTH="64m", OMS_IPC_TERM_LENGTH="8m", ENGINE_IDLE_SPINS="0",
+        AERON_IPC_TERM_BUFFER_LENGTH=args.ipc_term_length, OMS_IPC_TERM_LENGTH="8m", ENGINE_IDLE_SPINS="0",
         DESK_SPIN=spin, GATEWAY_AERON_SPIN=spin, OMS_AERON_SPIN=spin,
         DESK_TCP_NODELAY="true", GATEWAY_TCP_NODELAY="true", WS_PROBE_TCP_NODELAY="true",
         TOKIO_WORKER_THREADS="2", TOKIO_EVENT_INTERVAL="7", WS_WRITE_BATCH="1",
@@ -365,11 +369,16 @@ def main():
     parser.add_argument("--resume", action="store_true", help="skip already recorded case/layout rows")
     parser.add_argument("--retry-failed", action="store_true", help="rerun failed rows when resuming")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--ipc-term-length", default="64m", help="Media Driver default IPC term length")
     parser.add_argument("--aeron-runtime-dir", type=Path, help="parent directory for per-case Media Driver files")
     parser.add_argument("--binary-sha", help="git SHA used for split release binaries; defaults to HEAD")
     parser.add_argument("--legacy-binary-sha", help="git SHA of a separately built legacy desk; defaults to --binary-sha")
     args = parser.parse_args()
-    selected = [case for case in cases() if not args.case or any(case.name.startswith(key) for key in args.case)]
+    selected = [
+        case for case in cases()
+        if (any(case.name.startswith(key) for key in args.case) if args.case
+            else not case.name.startswith("diagnose-"))
+    ]
     if args.all_spin:
         selected = [case if case.spin else replace(case, name=f"{case.name}-all-spin", spin=True)
                     for case in selected]
@@ -426,6 +435,7 @@ def main():
             record = {
                 "case": asdict(case), "layout": layout, "git": revisions[layout], "machine": platform.platform(),
                 "aeron": version, "counter_buffer_requested": "1m", "logs": str(directory),
+                "ipc_term_length": args.ipc_term_length,
                 "aeron_dir": str(aeron_dir), "aeron_runtime_root": str(aeron_root) if aeron_root else None,
                 "cnc_bytes": (aeron_dir / "cnc.dat").stat().st_size if (aeron_dir / "cnc.dat").exists() else None,
                 **result,

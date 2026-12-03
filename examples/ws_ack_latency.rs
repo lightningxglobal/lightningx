@@ -39,6 +39,8 @@ struct Samples {
     ack_ns: Vec<u64>,
     update_ns: Vec<u64>,
     gap_ns: Vec<u64>,
+    cancel_ns: Vec<u64>,
+    cycle_ns: Vec<u64>,
     update_first: usize,
     started: Instant,
     finished: Instant,
@@ -89,6 +91,8 @@ async fn run_connection(
     let mut ack_ns = Vec::with_capacity(measured);
     let mut first_update_ns = Vec::with_capacity(measured);
     let mut gap_ns = Vec::with_capacity(measured);
+    let mut cancel_ns = Vec::with_capacity(measured);
+    let mut cycle_ns = Vec::with_capacity(measured);
     let mut update_first = 0;
     let timeout = Duration::from_secs(3);
     let mut measurement_start = Instant::now();
@@ -155,6 +159,7 @@ async fn run_connection(
             }
         }
         let cancel = wire::encode_client_cancel_order(ack_id as i64);
+        let cancel_sent = Instant::now();
         ws.write_frame(Frame::binary(Payload::Owned(cancel.to_vec())))
             .await?;
         let deadline = tokio::time::Instant::now() + timeout;
@@ -167,6 +172,11 @@ async fn run_connection(
                 && id == ack_id
                 && status == wire::WS_STATUS_CANCELED
             {
+                if index >= warmup {
+                    let finished = Instant::now();
+                    cancel_ns.push((finished - cancel_sent).as_nanos() as u64);
+                    cycle_ns.push((finished - sent).as_nanos() as u64);
+                }
                 break;
             }
         }
@@ -175,6 +185,8 @@ async fn run_connection(
         ack_ns,
         update_ns: first_update_ns,
         gap_ns,
+        cancel_ns,
+        cycle_ns,
         update_first,
         started: measurement_start,
         finished: Instant::now(),
@@ -256,6 +268,8 @@ async fn run(workers: usize) -> anyhow::Result<()> {
     let mut ack = Vec::with_capacity(measured);
     let mut update = Vec::with_capacity(measured);
     let mut gap = Vec::with_capacity(measured);
+    let mut cancel = Vec::with_capacity(measured);
+    let mut cycle = Vec::with_capacity(measured);
     let mut update_first = 0;
     let mut started: Option<Instant> = None;
     let mut finished = Instant::now();
@@ -264,12 +278,17 @@ async fn run(workers: usize) -> anyhow::Result<()> {
         ack.extend(samples.ack_ns);
         update.extend(samples.update_ns);
         gap.extend(samples.gap_ns);
+        cancel.extend(samples.cancel_ns);
+        cycle.extend(samples.cycle_ns);
         update_first += samples.update_first;
         started = Some(started.map_or(samples.started, |start| start.min(samples.started)));
         finished = finished.max(samples.finished);
     }
     ensure!(
-        ack.len() == measured && update.len() == measured,
+        ack.len() == measured
+            && update.len() == measured
+            && cancel.len() == measured
+            && cycle.len() == measured,
         "incomplete sample set"
     );
     let elapsed = (finished - started.context("no completed connection")?).as_secs_f64();
@@ -280,6 +299,8 @@ async fn run(workers: usize) -> anyhow::Result<()> {
     );
     print_quantiles("send_to_ack", &mut ack);
     print_quantiles("send_to_first_order_update", &mut update);
+    print_quantiles("send_to_cancelled", &mut cancel);
+    print_quantiles("place_cancel_cycle", &mut cycle);
     if !gap.is_empty() {
         print_quantiles("ack_to_first_order_update_when_ack_arrived_first", &mut gap);
     }

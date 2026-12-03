@@ -1032,31 +1032,43 @@ use crate::transport::persist_event::{FRAME_SIZE as PERSIST_FRAME_SIZE, PersistF
 const PERSIST_RING: usize = 16 * 1024;
 
 pub struct PersistPublisher {
-    _client: Arc<AeronClient>,
-    publisher: aeron_wrapper::Publisher,
+    client: Arc<AeronClient>,
+    publisher: DeskOrderPublication,
 }
 
 impl PersistPublisher {
     pub fn new(client: Arc<AeronClient>, channel: &str, stream_id: i32) -> Result<Self, String> {
-        let publisher = client
-            .add_publication(channel, stream_id)
-            .map_err(|e| format!("Failed to add persist publication: {:?}", e))?;
-        tracing::info!(
-            "✓ PersistPublisher created on stream {} ({} bytes/frame)",
-            stream_id,
-            PERSIST_FRAME_SIZE,
-        );
-        Ok(Self {
-            _client: client,
-            publisher,
-        })
+        Self::with_session(client, channel, stream_id, false)
+    }
+
+    pub fn with_session(
+        client: Arc<AeronClient>,
+        channel: &str,
+        stream_id: i32,
+        exclusive: bool,
+    ) -> Result<Self, String> {
+        let publisher = if exclusive {
+            client.add_exclusive_publication(channel, stream_id)
+                .map(DeskOrderPublication::Separate)
+        } else {
+            client.add_publication(channel, stream_id)
+                .map(DeskOrderPublication::Shared)
+        }.map_err(|e| format!("Failed to add persist publication: {e:?}"))?;
+        tracing::info!(stream_id, exclusive, frame_size = PERSIST_FRAME_SIZE, "persist publication ready");
+        Ok(Self { client, publisher })
+    }
+
+    pub fn do_work(&self) {
+        self.client.do_work();
     }
 
     pub fn publish(&mut self, frame: &PersistFrame) -> Result<(), TransportError> {
         let bytes = frame.as_bytes();
-        publish_with_retry_claim(&mut self.publisher, bytes.len(), |buf| {
-            buf.copy_from_slice(bytes);
-        })
+        let write = |buf: &mut [u8]| buf.copy_from_slice(bytes);
+        match &mut self.publisher {
+            DeskOrderPublication::Shared(publisher) => publish_with_retry_claim(publisher, bytes.len(), write),
+            DeskOrderPublication::Separate(publisher) => publish_with_retry_claim(publisher, bytes.len(), write),
+        }
     }
 }
 

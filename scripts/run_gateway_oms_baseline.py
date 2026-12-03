@@ -112,11 +112,11 @@ def summarize(output, case):
     }
 
 
-async def run_with_idle(probe, env, sensors, log):
+async def run_with_idle(probe, env, sensors, log, client_timeout):
     async def measure():
         proc = await asyncio.create_subprocess_exec(str(probe), stdout=log, stderr=sp.STDOUT, env=env)
         try:
-            return await asyncio.wait_for(proc.wait(), timeout=90)
+            return await asyncio.wait_for(proc.wait(), timeout=client_timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if proc.returncode is None:
                 proc.kill()
@@ -307,7 +307,7 @@ def run_case(case, layout, args, directory, aeron_dir):
                           WS_PROBE_TOKENS=json.dumps([key for _, key in credentials]))
         path = directory / "client.log"
         with path.open("w") as log:
-            code, alive = asyncio.run(run_with_idle(args.bin_dir / "examples/ws_ack_latency", actual_env, idle_sessions, log))
+            code, alive = asyncio.run(run_with_idle(args.bin_dir / "examples/ws_ack_latency", actual_env, idle_sessions, log, args.client_timeout))
         stats = summarize(path.read_text(), case)
         stats["exit_code"], stats["extra_pongs"] = code, alive
         expected_orders = warm + case.samples
@@ -374,6 +374,7 @@ def main():
     parser.add_argument("--resume", action="store_true", help="skip already recorded case/layout rows")
     parser.add_argument("--retry-failed", action="store_true", help="rerun failed rows when resuming")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--client-timeout", type=float, default=90, help="whole client timeout in seconds")
     parser.add_argument("--ipc-term-length", default="64m", help="Media Driver default IPC term length")
     parser.add_argument("--aeron-runtime-dir", type=Path, help="parent directory for per-case Media Driver files")
     parser.add_argument("--binary-sha", help="git SHA used for split release binaries; defaults to HEAD")

@@ -2405,8 +2405,13 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
     {
         let persist_rx = persist_pub.clone();
         let insurance_changes = Arc::clone(&risk_engine);
+        let persist_client = if oms_mode {
+            Arc::new(AeronClient::new(&aeron_dir())?)
+        } else {
+            client.clone()
+        };
         let mut persist_publisher =
-            PersistPublisher::new(client.clone(), PERSIST_CHANNEL, PERSIST_STREAM)
+            PersistPublisher::with_session(persist_client, PERSIST_CHANNEL, PERSIST_STREAM, oms_mode)
                 .map_err(|e| anyhow::anyhow!("PersistPublisher: {}", e))?;
         let funding_pub = if oms_shard.is_some_and(|(id, _)| id == 0) {
             let funding_client = AeronClient::new(&aeron_dir())?;
@@ -2479,6 +2484,9 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(1);
                 loop {
+                    if oms_mode {
+                        persist_publisher.do_work();
+                    }
                     if let Some((funding_client, _)) = funding_pub.as_ref() {
                         funding_client.do_work();
                     }
@@ -2506,6 +2514,9 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                                     err @ (TransportError::BackPressured
                                     | TransportError::Disconnected),
                                 ) => {
+                                    if oms_mode {
+                                        persist_publisher.do_work();
+                                    }
                                     persist_publish_retries += 1;
                                     if persist_publish_retries == 1 || persist_publish_retries % 10_000 == 0 {
                                         tracing::warn!(

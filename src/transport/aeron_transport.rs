@@ -46,7 +46,7 @@ const COUNTER_FORWARD_RING: usize = 65_536;
 /// writer directly into Aeron's term-log buffer (saves the staging-array
 /// memcpy + the encoder→buffer memcpy that `publisher.send(&bytes)` does).
 fn publish_with_retry_claim<F: FnOnce(&mut [u8])>(
-    publisher: &mut aeron_wrapper::Publisher,
+    publisher: &mut impl Pub,
     length: usize,
     writer: F,
 ) -> Result<(), TransportError> {
@@ -423,7 +423,12 @@ impl MarketDataPublisher for AeronMarketDataPublisher {
 
 pub struct DeskOrderPublisher {
     client: Arc<AeronClient>,
-    publisher: aeron_wrapper::Publisher,
+    publisher: DeskOrderPublication,
+}
+
+enum DeskOrderPublication {
+    Shared(aeron_wrapper::Publisher),
+    Separate(aeron_wrapper::ExclusivePublisher),
 }
 
 // ============================================================================
@@ -579,14 +584,39 @@ impl CounterForwardSubscriber {
     }
 }
 
+/// Whether this deployment uses one native order publication per desk and symbol.
+pub fn separate_ipc_order_sessions_enabled(channel: &str) -> bool {
+    channel == "aeron:ipc" && std::env::var("AERON_IPC_ORDER_SESSIONS").as_deref() == Ok("separate")
+}
+
 impl DeskOrderPublisher {
     pub fn new(client: Arc<AeronClient>, channel: &str, stream_id: i32) -> Result<Self, String> {
-        let publisher = client
-            .add_publication(channel, stream_id)
-            .map_err(|e| format!("Failed to add desk order publication: {:?}", e))?;
+        let separate = separate_ipc_order_sessions_enabled(channel);
+        // Archive replay relies on one total input order per symbol.
+        if separate && super::journal::archive_config_from_env().is_some() {
+            return Err("Separate IPC order sessions require Archive to be disabled".to_string());
+        }
 
-        use tracing::info;
-        info!("✓ DeskOrderPublisher created on stream {}", stream_id);
+        let (publisher, session_id) = if separate {
+            let publisher = client
+                .add_exclusive_publication(channel, stream_id)
+                .map_err(|e| format!("Failed to add exclusive desk order publication: {e:?}"))?;
+            let session_id = publisher.session_id();
+            (DeskOrderPublication::Separate(publisher), session_id)
+        } else {
+            let publisher = client
+                .add_publication(channel, stream_id)
+                .map_err(|e| format!("Failed to add desk order publication: {e:?}"))?;
+            let session_id = publisher.session_id();
+            (DeskOrderPublication::Shared(publisher), session_id)
+        };
+
+        tracing::info!(
+            stream_id,
+            session_id,
+            separate,
+            "desk order publication ready"
+        );
 
         Ok(Self { client, publisher })
     }
@@ -595,11 +625,26 @@ impl DeskOrderPublisher {
         self.client.do_work();
     }
 
+    fn publish_frame(
+        &mut self,
+        length: usize,
+        writer: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TransportError> {
+        match &mut self.publisher {
+            DeskOrderPublication::Shared(publisher) => {
+                publish_with_retry_claim(publisher, length, writer)
+            }
+            DeskOrderPublication::Separate(publisher) => {
+                publish_with_retry_claim(publisher, length, writer)
+            }
+        }
+    }
+
     pub fn publish_new_order(
         &mut self,
         req: &crate::sbe::NewOrderRequest,
     ) -> Result<(), crate::transport::TransportError> {
-        publish_with_retry_claim(&mut self.publisher, 72, |buf| {
+        self.publish_frame(72, |buf| {
             let _ = crate::sbe::encode_new_order(req, buf);
         })
     }
@@ -608,7 +653,7 @@ impl DeskOrderPublisher {
         &mut self,
         req: &crate::sbe::CancelOrderRequest,
     ) -> Result<(), crate::transport::TransportError> {
-        publish_with_retry_claim(&mut self.publisher, 32, |buf| {
+        self.publish_frame(32, |buf| {
             let _ = crate::sbe::encode_cancel_order(req, buf);
         })
     }
@@ -1310,6 +1355,109 @@ mod tests {
         }
         assert_eq!(subscriber.dropped_messages(), 0);
         assert!(subscriber.poll().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native Aeron Media Driver in AERON_DIR"]
+    fn separate_ipc_order_sessions_isolate_an_uncommitted_claim() {
+        assert_eq!(
+            std::env::var("AERON_IPC_ORDER_SESSIONS").as_deref(),
+            Ok("separate"),
+            "run with AERON_IPC_ORDER_SESSIONS=separate"
+        );
+        let dir = std::env::var("AERON_DIR").expect("isolated AERON_DIR");
+        let client = Arc::new(AeronClient::new(&dir).expect("Aeron client"));
+        let channel = "aeron:ipc";
+        let stream = 703204;
+        let mut subscriber = AeronOrderSubscriber::new(client, channel, stream).unwrap();
+        let first_client = Arc::new(AeronClient::new(&dir).expect("first desk client"));
+        let second_client = Arc::new(AeronClient::new(&dir).expect("second desk client"));
+        let first = DeskOrderPublisher::new(first_client.clone(), channel, stream).unwrap();
+        let mut second = DeskOrderPublisher::new(second_client.clone(), channel, stream).unwrap();
+        let DeskOrderPublication::Separate(first_session) = &first.publisher else {
+            panic!("first desk did not register a separate session");
+        };
+        let DeskOrderPublication::Separate(second_session) = &second.publisher else {
+            panic!("second desk did not register a separate session");
+        };
+        assert_ne!(first_session.session_id(), second_session.session_id());
+        let connection_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !first_session.is_connected() || !second_session.is_connected() {
+            assert!(
+                std::time::Instant::now() < connection_deadline,
+                "publishers failed to connect"
+            );
+            first_client.do_work();
+            second_client.do_work();
+            subscriber.do_work();
+        }
+
+        let request = NewOrderRequest {
+            client_order_id: 42,
+            participant_id: 2,
+            price_ticks: 100,
+            quantity_lots: 1,
+            side: 0,
+            time_in_force: 0,
+            response_stream_id: 201,
+            reduce_only: 0,
+            _pad: [0; 9],
+            symbol: crate::transport::pack_str16("BTC_USDT"),
+        };
+        let mut pending = first_session
+            .try_claim(72)
+            .expect("hold first desk's claim");
+        let first_order = NewOrderRequest {
+            client_order_id: 41,
+            participant_id: 1,
+            response_stream_id: 200,
+            ..request
+        };
+        sbe::encode_new_order(&first_order, pending.as_mut_slice()).unwrap();
+        second.publish_new_order(&request).unwrap();
+        second
+            .publish_cancel(&CancelOrderRequest {
+                order_id: 42,
+                participant_id: 2,
+                response_stream_id: 201,
+                _pad: [0; 4],
+            })
+            .unwrap();
+
+        let mut receive = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            loop {
+                subscriber.do_work();
+                if let Some(command) = subscriber.poll() {
+                    return Some(command);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+            }
+        };
+        let Some(InboundMsg::NewOrder(order)) = receive() else {
+            pending.abort().expect("release first desk's claim");
+            panic!("the first desk's uncommitted claim blocked the second desk");
+        };
+        let order_id = order.client_order_id;
+        let response_stream = order.response_stream_id;
+        assert_eq!((order_id, response_stream), (42, 201));
+
+        let Some(InboundMsg::CancelOrder(cancel)) = receive() else {
+            pending.abort().expect("release first desk's claim");
+            panic!("the second desk's cancel did not follow its order");
+        };
+        let cancel_id = cancel.order_id;
+        assert_eq!(cancel_id, 42);
+
+        pending.commit().unwrap();
+        let Some(InboundMsg::NewOrder(order)) = receive() else {
+            panic!("the first desk's committed order did not arrive");
+        };
+        let order_id = order.client_order_id;
+        assert_eq!(order_id, 41);
+        assert_eq!(subscriber.dropped_messages(), 0);
     }
 
     #[test]

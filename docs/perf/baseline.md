@@ -266,6 +266,8 @@ UDP 默认缓冲的独立会话组，柜台侧驱动发送 82,178 次 NAK，撮�
 
 在单撮合、无 Archive 和无领导者选举的 IPC 环境，可为撮合及全部柜台统一设置 `AERON_IPC_ORDER_SESSIONS=separate`。每柜台每合约使用一个独占委托会话，由该柜台同一个发送线程发布挂单和撤单。撮合仍订阅原委托流，以实际取单顺序撮合。Aeron 维持会话内顺序。未配置时使用现有共享会话。原生回归使用 `cargo test --lib separate_ipc_order_sessions_isolate_an_uncommitted_claim -- --ignored`，需要独立 `AERON_DIR` 和上述会话配置。
 
+同一份正式 Rust release 构建在 Linux 88 完成八柜台、96 WS、50 µs 的默认共享与显式独立会话验收。共享档实际发单 512,357 笔/秒，完成 495,085 OPEN/秒，p50 5.467 ms，采到 82 个阻塞队首位置。独立档实际发单 418,104 笔/秒，完成 414,943 OPEN/秒，p50 4.205 ms，采到 0 个阻塞队首位置。两轮分别确认 1 和 8 个实际会话，均收齐全部 480,000 笔正式回报，含预热 490,000 笔均通过 PG 逐笔对账。实际发单率有差异，该轮仅用于验证原生阻塞隔离和业务正确性。日志为 88 的 `w0_ipc_branch_ipc_shared_1796299212.log` 和 `w0_ipc_branch_ipc_exclusive_1796299256.log`。
+
 ## WebSocket 扩容与诊断
 
 ### 结论

@@ -8,7 +8,7 @@ use lightning_exchange::{
     },
     aeron_transport::{
         AeronMarketDataPublisher, AeronOrderSubscriber, AeronOrderUpdatePublisher,
-        AeronTradePublisher,
+        AeronTradePublisher, separate_ipc_order_sessions_enabled,
     },
     db,
     engine::{MatchingEngine, OrderStatus, PoolConfig},
@@ -1353,6 +1353,14 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     lightning_exchange::util::install_panic_hook();
 
+    let journal_mode = lightning_exchange::transport::journal::archive_config_from_env().is_some();
+    let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");
+    if separate_ipc_order_sessions_enabled(&orders_channel()) && (journal_mode || leader_election) {
+        anyhow::bail!(
+            "Separate IPC order sessions require a single engine without Archive or leader election"
+        );
+    }
+
     let database_url = db::database_url_from_env()
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
 
@@ -1428,8 +1436,6 @@ async fn main() -> anyhow::Result<()> {
     // input stream inside each symbol thread — seeding from PG as well would
     // double-insert every restored order. PG seed remains the fallback when
     // journaling is disabled.
-    let journal_mode =
-        lightning_exchange::transport::journal::archive_config_from_env().is_some();
     if journal_mode {
         tracing::info!("journal mode: skipping PG order-book seed (replay rebuilds state)");
     }
@@ -1670,10 +1676,7 @@ async fn main() -> anyhow::Result<()> {
     // every ttl/3; symbol threads read the epoch atomic each loop. Losing a
     // held lease is fatal by design: exit, restart as standby, catch up
     // from the journal (which standby mode requires anyway).
-    let leadership: Option<LeadershipHandle> = if std::env::var("EXCHANGE_LEADER_ELECT")
-        .map(|v| v == "1")
-        .unwrap_or(false)
-    {
+    let leadership: Option<LeadershipHandle> = if leader_election {
         let epoch = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1));
         let handle = LeadershipHandle {
             epoch: epoch.clone(),

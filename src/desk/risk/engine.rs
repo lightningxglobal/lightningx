@@ -1797,6 +1797,8 @@ mod tests {
             0,
         );
 
+        // Initialize the mark so the stale-equity guard allows the risk check.
+        engine.update_mark_price(btc_sym(), PRICE_TICKS, NOTIONAL_SCALE);
         // Maintenance margin at open = 500_000 * 50 / 10_000 = 2_500 cents ($25).
         // Force equity below maintenance via unrealized PnL.
         // equity = available(450_000) + used(50_000) + upnl = 2_499 → upnl = -497_501
@@ -2397,8 +2399,8 @@ mod tests {
 
     // ── B3: liq fill order_margin conservation ───────────────────────────────
 
-    /// B3 fix: equity (available + order_margin + used + unrealized) is unchanged
-    /// across a liquidation fill that carries liq_price_ticks != 0.
+    /// The user's settlement and the insurance spread together equal a close
+    /// at the matching price, before accounting for the counterparty.
     #[test]
     fn test_liq_fill_conservation() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2426,24 +2428,17 @@ mod tests {
         engine.on_fill(uid, btc_sym(), 1, fill_ticks, QTY_LOTS, 0,
             NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, liq_ticks);
 
-        // Equity after must equal equity before (conservation law).
         let acct = engine.accounts.get(&uid).unwrap();
         let eq_after = acct.available_margin.load(Relaxed)
             + acct.order_margin.load(Relaxed)
             + acct.used_margin
             + acct.unrealized_pnl;
 
-        // The settlement is at liq_price (not fill_price), so realized_pnl
-        // is computed at liq_price. The difference (spread) goes to the fund.
-        // Equity before + realized_pnl_at_liq == equity after + spread_to_fund.
-        // Simplified: eq_before == eq_after + insurance_fund_delta
-        //   (where insurance_fund_delta = spread credited above).
-        let fund = engine.insurance_fund();
+        let actual_close_pnl = calc::calc_notional_atoms(fill_ticks, QTY_LOTS, NOTIONAL_SCALE)
+            - calc::calc_notional_atoms(PRICE_TICKS, QTY_LOTS, NOTIONAL_SCALE);
         assert_eq!(
-            eq_before,
-            eq_after + fund,
-            "B3: equity + fund must be conserved across a liq fill (before={} after={} fund={})",
-            eq_before, eq_after, fund
+            eq_after + engine.insurance_fund(),
+            eq_before + actual_close_pnl,
         );
     }
 

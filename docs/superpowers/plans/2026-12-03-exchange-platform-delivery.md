@@ -34,7 +34,7 @@ P0–P5 在本机 macOS arm64 上联调。每个启用的 Rust 子系统独立�
 |包|依赖|工作与产物|通过条件|
 |---|---|---|---|
 |P0 交易契约与基线|现有服务|确定请求键、OrderRef、成交与订单侧标识、两个 ACK 和源代际，交付双账户场景及原始分段时标。三类性能基线沿用 `docs/plans/milestones.md` 的现有 Rust 性能参考，仅补测缺失或口径改变的指标。|能从一个请求查到预留、成交、撤余与凭证；差异按事件解释，资金期望独立验算。|
-|P1 本地持久提交|P0|在现有 transport/journal 旁定义连续源号、去重、outbox、恢复切面及补读接口。区分新的连续流和旧时钟种子流。|注入缺口、重复、代际切换和提交后未发送，重放后得到原决议且经济效果唯一。|
+|P1 本地持久提交|P0|解除核心构建对旧 Aeron Archive API 的依赖，定义应用自己的 WAL、连续源号、去重、outbox、恢复切面及补读接口。区分新的连续流和旧时钟种子流。|注入缺口、重复、代际切换和提交后未发送，重放后得到原决议且经济效果唯一。|
 |P2 客户与员工入口|P0|拆 accountd、adminapid，定义用户/员工权限、currency、合约及账户模式版本。接 web-exchange 登录和 admin-web 用户查单/合约停复市。|客户与运营权限隔离，撤销密钥及停市均有执行回执。先用契约联调，P3 后复测真实服务。|
 |P3 交易核心拆分|P1|从 desk_server 移出余额预留、风控回流与用户分区，接入 exchange_engine。先切一个测试风险组，再启用四个 I/O 核和可配置分组。|同账户并发下单与回流恢复后顺序一致，不同用户可以并行；撤单终态前不解冻。|
 |P4 清算、查询与 PG 恢复|P1，与 P3 并行|落地 ledgerd 双分录、userdatad 当前订单和逐笔成交、恢复基线、连续归档与按切面加载器。|接入 P3 后通过双账户场景；成交已入账而 Risk 未收到回执时重启，结果仍只扣一次；仅凭 PG 能重建。|
@@ -48,6 +48,7 @@ P0–P5 在本机 macOS arm64 上联调。每个启用的 Rust 子系统独立�
 
 - [ ] **P0.1 建立协议对照表。** 核对 `src/transport/sbe.rs`、`src/transport/order_update.rs`、`src/bin/desk_server.rs` 和 `src/bin/exchange_engine.rs`。用双账户脚本生成命令、受理、撮合、结算的参考记录。每个缺字段列明生产者和消费者，避免用网络 ACK 代替业务受理。
 - [ ] **P0.2 新增独立验算。** 建议文件 `tests/platform_spot_roundtrip.rs`，参考 `tests/settle_conservation.rs` 的整数守恒断言。用真实委托走入口并核对上表。文件落地后运行 `cargo test --test platform_spot_roundtrip -- --nocapture`。要求测试连接隔离服务，缺前置条件显式失败。
+- [ ] **P1.0 验证原生构建。** 核对 `src/transport/journal.rs`、撮合、柜台、PG/Redis writer 以及旧 journal 工具的 Archive 引用。将旧录制与回放实验移出平台构建和测试入口，保留原生 IPC 与已有 PG 持久化路径。使用本机同级 aeron-wrapper 直接运行 `cargo build --locked --bin desk-server --bin exchange-engine --bin pg-writer`，并用原生 aeronmd 复跑 M1 探针。验收环境仅启动驱动、Rust 进程与所需数据库。应用 WAL 和 PG 恢复语义由 P1.1、P1.2 和 P4 验收。
 - [ ] **P1.1 连续游标回归。** 在 `tests/persist_checkpoint.rs` 增加新版流 100、102、101、102 的用例。缺 101 时游标停在 100，补投后只应用一次并推进到 102。修改 `src/transport/persist_event.rs`、`src/desk/pg_store.rs` 和对应迁移，在同一事务写断点与事实。执行 `cargo test --test persist_checkpoint -- --nocapture` 并确认新旧代际用例均实际运行。
 - [ ] **P1.2 崩溃边界。** 扩展 `tests/engine_journal_replay.rs` 并增加 Risk 恢复用例。在受理提交前、提交后派发前、撮合执行后 ACK 到达前分别中断。按原键重发，验证原决定、订单、预留和凭证；同键异内容报冲突。
 - [ ] **P3 首次切流。** 对单个测试风险组停入流，核对预留、挂单、原请求、未决意图和编号，将写权交给独立 riskd 后执行 P0.2。旧 desk 仅转发该组命令。向旧 owner 投递旧代际命令应被拒绝，再扩展用户组。

@@ -4,6 +4,8 @@
 
 ## 运行条件
 
+Rust 平台使用原生 Aeron Media Driver 做在线传输。下述兼容副本仅用于复现旧源码的编译条件；实验期间没有启动 Aeron Archive 或写入 Archive 录制。
+
 - 工作树提交 `b62c2b3`；macOS/Darwin arm64，Apple M4 Pro，14 个物理核，原生 `aeronmd 1.48.0-SNAPSHOT / 2dad1ce37c`。独立 IPC 目录，单 Matcher、单 desk、单 pg-writer，同一合约 BTC_USDT。用户 4 和 8 均归属 desk 0。PostgreSQL 16，maker/taker 费率均为 0。Redis 未接入，REST 查询走现有缓存或 PG 回退。此次使用 debug 构建，单次请求耗时只供事件关联。
 - 基线源码直接构建报 E0432：本机 Cargo 路径依赖缺少 Journal 引用的五个 Archive 类型。隔离导出 `git archive b62c2b3`，以本机已有的 `.claude/worktrees/pm/aeron-wrapper` 兼容副本链接真实原生客户端；该副本的 Archive 方法只返回错误，本次关闭 Archive。另仅在导出副本套用已有提交 `10e9f2a` 对 `needs_reinjection` 调用的单行修正。该调用位于条件单恢复的 debug 断言。正式工作树的生产源码未改动。
 - 三次独立数据库分别为 `exchange_m1`、`exchange_m1_control`、`exchange_m1_ws`。只向新库注入初始资产。原生驱动、三个测试服务及专用数据库容器 `exchange-m1-lblk-01` 已停止，数据保留。

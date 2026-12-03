@@ -166,8 +166,22 @@ async fn run_connection(
     })
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let workers = std::env::var("WS_PROBE_WORKERS")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<usize>()?;
+    ensure!(workers > 0, "worker count must be positive");
+    let mut runtime = if workers == 1 {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(workers);
+        builder
+    };
+    runtime.enable_all().build()?.block_on(run(workers))
+}
+
+async fn run(workers: usize) -> anyhow::Result<()> {
     let port: u16 = std::env::var("WS_PROBE_PORT")?.parse()?;
     let warmup: usize = std::env::var("WS_PROBE_WARMUP")
         .unwrap_or_else(|_| "10000".into())
@@ -180,6 +194,11 @@ async fn main() -> anyhow::Result<()> {
         Err(_) => vec![std::env::var("WS_PROBE_TOKEN")?],
     };
     let connections = tokens.len();
+    let ports: Vec<u16> = match std::env::var("WS_PROBE_PORTS") {
+        Ok(ports) => serde_json::from_str(&ports)?,
+        Err(_) => vec![port; connections],
+    };
+    ensure!(ports.len() == connections, "provide one port per token");
     ensure!(
         connections > 0 && measured >= connections,
         "need at least one sample per connection"
@@ -197,7 +216,7 @@ async fn main() -> anyhow::Result<()> {
     for (lane, token) in tokens.into_iter().enumerate() {
         let count = |total: usize| total / connections + usize::from(lane < total % connections);
         tasks.spawn(run_connection(
-            port,
+            ports[lane],
             lane,
             token,
             count(warmup),
@@ -226,7 +245,7 @@ async fn main() -> anyhow::Result<()> {
         "incomplete sample set"
     );
     let elapsed = (finished - started.context("no completed connection")?).as_secs_f64();
-    println!("connections={connections} warmup_complete={warmup}");
+    println!("connections={connections} client_workers={workers} warmup_complete={warmup}");
     println!(
         "measured_place_cancel_cycles={measured} elapsed_s={elapsed:.6} place_per_s={:.2} update_before_ack={update_first}",
         measured as f64 / elapsed,

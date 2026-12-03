@@ -34,7 +34,7 @@
 |---|---|---|
 |四柜台全自旋后，低负载 OPEN 时延反而升高|本机多组线程争抢 CPU，柜台委托入队、Aeron 轮询与撮合接收环的等待同时增加。对照使用 `DESK_SPIN=false`、`PERSIST_SPIN=0`，撮合与 C Media Driver 保持自旋。 `b1f3925`|四条发单连接的 20 µs 档，实发从 64,212 升至 103,807 笔/秒，OPEN p50 从 7.406 ms 降至 262 µs。回报和 PG 对账均通过|
 |接近 25 万笔/秒时，OPEN p50 升到数百毫秒|逐笔埋点和该轮 TCP 队列采样定位到双向小包发送积压。放大 PG 桥接环和 IPC term、调整 Tokio worker 或 I/O 检查间隔，均未稳定消除该现象。两端允许 TCP 合并小包后积压消退。柜台用 `DESK_TCP_NODELAY=0`，W0 客户端用 `WS_PROBE_TCP_NODELAY=0`。 `5a80d15`、`25545f5`、`df2acf1`|四柜台、24 条 WS、54 µs、48 万笔正式样本，OPEN 完成率 259,822 笔/秒，p50 463 µs、p99 2.49 ms。ACK 和 OPEN 各收齐 480,000 条，含预热 490,000 笔 PG 对账通过|
-|八柜台入站 Aeron 等待数十毫秒|普通 IPC publication 共用委托日志。一个未提交的队首会挡住其他柜台已提交的委托。已重复定位，正式修复待验证。 `src/transport/aeron_transport.rs`|88 的同一队首与已提交后继帧共存至少 39.747 ms。原生 C 对照中共享 session 会卡住第二笔，独立 session 能先读到第二笔。见 `docs/plans/ws-throughput-scale.md`|
+|共享委托日志入站等待数十毫秒|发布者推进共享尾位置后，写帧头时的首次访问缺页会挡住其他柜台已提交的委托。仅在柜台开启 `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true` 的普通页对照消除了所采集的 Aeron 写帧头缺页。 `src/transport/aeron_transport.rs`|88 关闭预触时记录到该指令 38,459 次缺页及 130 个阻塞队首位置。开启后为 0 次缺页和 2 个单快照。ACK 与 OPEN 仍高于时延门槛。见 `docs/plans/ws-throughput-scale.md`|
 
 ## 仍需验收的边界
 

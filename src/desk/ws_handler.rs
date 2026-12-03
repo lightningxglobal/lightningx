@@ -530,7 +530,9 @@ pub async fn read_conn_loop(
                             if let Some(reply) = handle_client_message(
                                 msg, &mut session, &state, &personal_tx,
                             ).await {
-                                let _ = personal_tx.try_send((reply, 0));
+                                if !enqueue_inline_reply(&personal_tx, reply).await {
+                                    break 'conn;
+                                }
                             }
                             if let Ok(mut subs) = subscriptions.write() {
                                 *subs = session.subscribed.clone();
@@ -554,7 +556,9 @@ pub async fn read_conn_loop(
                             if let Some(reply) = handle_client_message(
                                 msg, &mut session, &state, &personal_tx,
                             ).await {
-                                let _ = personal_tx.try_send((reply, 0));
+                                if !enqueue_inline_reply(&personal_tx, reply).await {
+                                    break 'conn;
+                                }
                             }
                         }
                         OpCode::Ping => {
@@ -654,6 +658,11 @@ pub(crate) fn market_price_band_ticks(
 }
 
 // ─── Per-message handler ──────────────────────────────────────────────────────
+
+// Wait only on this connection's writer when its reply queue is full.
+async fn enqueue_inline_reply(tx: &mpsc::Sender<(Vec<u8>, u64)>, reply: Vec<u8>) -> bool {
+    tx.send((reply, 0)).await.is_ok()
+}
 
 async fn handle_client_message(
     msg: ClientMsg,
@@ -2953,6 +2962,22 @@ mod tests {
     use crate::{MatchingEngine, Order, PoolConfig, Side, TimeInForce};
     use serde_json::Value;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn inline_reply_waits_for_a_full_connection_queue() {
+        use super::enqueue_inline_reply;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send((vec![1], 0)).unwrap();
+
+        let mut reply = std::pin::pin!(enqueue_inline_reply(&tx, vec![2]));
+        assert!(futures::poll!(reply.as_mut()).is_pending());
+        assert_eq!(rx.recv().await, Some((vec![1], 0)));
+        assert!(reply.await);
+        assert_eq!(rx.recv().await, Some((vec![2], 0)));
+
+        drop(rx);
+        assert!(!enqueue_inline_reply(&tx, vec![3]).await);
+    }
 
     fn empty_engine() -> Mutex<MatchingEngine> {
         Mutex::new(MatchingEngine::new(PoolConfig::default()).unwrap())

@@ -1942,6 +1942,7 @@ async fn async_main() -> anyhow::Result<()> {
                 // sequences the consumers' checkpoints would discard as dups.
                 // Consumers treat a huge forward jump as a publisher restart,
                 // not a loss gap.
+                let mut persist_publish_retries = 0u64;
                 let mut persist_seq: u64 = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos() as u64)
@@ -1954,7 +1955,27 @@ async fn async_main() -> anyhow::Result<()> {
                         let mut sequenced = frame;
                         sequenced.publisher_id = desk_id as u16;
                         sequenced.seq = persist_seq;
-                        let _ = persist_publisher.publish(&sequenced);
+                        loop {
+                            use lightning_exchange::transport::TransportError;
+                            match persist_publisher.publish(&sequenced) {
+                                Ok(()) => break,
+                                Err(
+                                    err @ (TransportError::BackPressured
+                                    | TransportError::Disconnected),
+                                ) => {
+                                    persist_publish_retries += 1;
+                                    if persist_publish_retries == 1 || persist_publish_retries % 10_000 == 0 {
+                                        tracing::warn!(
+                                            ?err,
+                                            retries = persist_publish_retries,
+                                            "waiting to publish persisted frame"
+                                        );
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_micros(50));
+                                }
+                                Err(TransportError::Closed) => panic!("persist publication closed"),
+                            }
+                        }
                     }
                     // Journal retention: purge stopped recordings beyond the
                     // horizon, hourly, on this (archive-owning) thread.
@@ -4533,7 +4554,7 @@ async fn async_main() -> anyhow::Result<()> {
                 orphans.len()
             );
             for (tid, oid, user_id, symbol, side_s, price, qty, ot) in orphans {
-                debug_assert!(needs_reinjection(false, false));
+                debug_assert!(needs_reinjection(false, false, false));
                 let side: u8 = if side_s == "buy" { 0 } else { 1 };
                 inject_trigger_order(
                     &pool_t, &engine_t, &cmd_tx_t, &pending_meta_t, &runtime_meta_t,

@@ -49,11 +49,8 @@ async fn main() -> anyhow::Result<()> {
     // from ~312/s to ~16/s, lifting effective throughput.
     let max_batch: usize = parse_env_u32("PG_WRITER_BATCH", 5_000) as usize;
     let flush_ms: u64 = parse_env_u32("PG_WRITER_FLUSH_MS", 50) as u64;
-    // Aeron→PG bridge queue. Bounded so we can't OOM, but large enough
-    // (~1 M frames × 144 B ≈ 144 MB) to absorb minutes of overload before
-    // dropping. Sustained PG-can't-keep-up scenarios still drop, but the
-    // Aeron client never times out because the polling thread doesn't
-    // share its loop with PG `.await`.
+    // Keep the bridge bounded. When it is full, let Aeron retain unread
+    // frames and continue servicing its client conductor.
     let queue_cap: usize = parse_env_u32("PG_WRITER_QUEUE", 1 << 22) as usize; // 4_194_304
     // Account invariant sweep interval (hanging freezes, legacy/atoms
     // drift). Read-only SQL, runs in this writer process — never on the
@@ -131,20 +128,21 @@ async fn main() -> anyhow::Result<()> {
     // conductor timeout fires (10s) → entire client dies. We measured
     // pg-writer dying with 47s service interval at 40K conn × 1 op/s.
     let queue: Arc<ArrayQueue<PersistFrame>> = Arc::new(ArrayQueue::new(queue_cap));
-    let dropped_pushes = Arc::new(AtomicU64::new(0));
+    let bridge_pauses = Arc::new(AtomicU64::new(0));
     {
         let q = queue.clone();
         lightning_exchange::metrics::register_gauge("pgw_bridge_queue_depth", move || {
             q.len() as f64
         });
-        let d = dropped_pushes.clone();
-        lightning_exchange::metrics::register_gauge("pgw_bridge_dropped_total", move || {
-            d.load(Ordering::Relaxed) as f64
+        lightning_exchange::metrics::register_gauge("pgw_bridge_dropped_total", || 0.0);
+        let pauses = bridge_pauses.clone();
+        lightning_exchange::metrics::register_gauge("pgw_bridge_backpressure_total", move || {
+            pauses.load(Ordering::Relaxed) as f64
         });
     }
 
     let queue_tx = queue.clone();
-    let dropped_tx = dropped_pushes.clone();
+    let bridge_pauses_tx = bridge_pauses.clone();
     let aeron_dir_owned = dir.clone();
     std::thread::Builder::new()
         .name("pgw-recv".to_string())
@@ -226,21 +224,11 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 aeron.do_work();
                 sub.do_work();
-                let mut did_work = false;
-                while let Some(frame) = sub.poll() {
-                    did_work = true;
-                    if queue_tx.push(frame).is_err() {
-                        // Bridge queue full — PG flush is sustainably
-                        // behind. Drop (rate-limited log). redis-writer is
-                        // still applying so live state is preserved; PG
-                        // can be backfilled later.
-                        let n = dropped_tx.fetch_add(1, Ordering::Relaxed) + 1;
-                        if n % 100_000 == 0 {
-                            warn!("[aeron] bridge queue full — dropped {n} frames");
-                        }
-                    }
-                }
-                if !did_work {
+                let did_work = drain_live_bridge(&queue_tx, || sub.poll());
+                if queue_tx.is_full() {
+                    bridge_pauses_tx.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(1));
+                } else if !did_work {
                     std::hint::spin_loop();
                 }
             }
@@ -352,7 +340,7 @@ async fn main() -> anyhow::Result<()> {
             });
             let sc = batch.skip_counts();
             info!(
-                "pg-writer: applied={} flushes={} skipped={} bridge_dropped={} queue_depth={} \
+                "pg-writer: applied={} flushes={} skipped={} bridge_dropped=0 bridge_backpressure={} queue_depth={} \
                  [unknown_kind={} upsert_bad_status={} upsert_bad_ts={} upsert_empty_str={} \
                  fill_bad_status={} account_empty_asset={} trade_empty_symbol={} \
                  trade_bad_ts={} matching_empty_symbol={} matching_bad_ts={} decode_failed={}] \
@@ -360,7 +348,7 @@ async fn main() -> anyhow::Result<()> {
                 total_applied,
                 total_flushes,
                 batch.skipped(),
-                dropped_pushes.load(Ordering::Relaxed),
+                bridge_pauses.load(Ordering::Relaxed),
                 queue.len(),
                 sc.unknown_kind,
                 sc.upsert_bad_status,
@@ -523,4 +511,47 @@ fn redacted(url: &str) -> String {
         }
     }
     url.to_string()
+}
+
+// The Aeron receive thread is the only producer. Once it sees a free slot,
+// the PG consumer can only make more room while the next frame is polled.
+fn drain_live_bridge(
+    queue: &ArrayQueue<PersistFrame>,
+    mut poll: impl FnMut() -> Option<PersistFrame>,
+) -> bool {
+    let mut did_work = false;
+    while !queue.is_full() {
+        let Some(frame) = poll() else { break };
+        assert!(
+            queue.push(frame).is_ok(),
+            "unexpected concurrent bridge producer"
+        );
+        did_work = true;
+    }
+    did_work
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_bridge_leaves_next_frame_in_the_source() {
+        let queue = ArrayQueue::new(1);
+        let mut pending = (1..=2).map(|seq| {
+            let mut frame = PersistFrame::zero();
+            frame.seq = seq;
+            frame
+        });
+
+        assert!(drain_live_bridge(&queue, || pending.next()));
+        assert!(!drain_live_bridge(&queue, || panic!("polled while full")));
+        let first = queue.pop().unwrap().seq;
+        assert_eq!(first, 1);
+
+        assert!(drain_live_bridge(&queue, || pending.next()));
+        let second = queue.pop().unwrap().seq;
+        assert_eq!(second, 2);
+        assert!(!drain_live_bridge(&queue, || pending.next()));
+    }
 }

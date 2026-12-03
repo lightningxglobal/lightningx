@@ -1,0 +1,68 @@
+{"run": "spot", "event": "login", "role": "BUYER", "uid": 4}
+{"run": "spot", "event": "login", "role": "SELLER", "uid": 8}
+{"run": "spot", "event": "balances", "rows": {"BTC": ["0", "0"], "USDT": ["1E+3", "0"]}, "stage": "initial_buyer"}
+{"run": "spot", "event": "balances", "rows": {"BTC": ["1E+1", "0"], "USDT": ["0", "0"]}, "stage": "initial_seller"}
+{"run": "spot", "elapsed_us": 2072, "event": "place", "http": 201, "key": "m1-bbe719e63992-buy", "response": {"client_order_id": "m1-bbe719e63992-buy", "created_at": "2026-12-03T03:09:46.732035Z", "filled": 0.0, "freeze_price": 100.0, "id": 1, "order_type": "gtc", "price": 100.0, "quantity": 5.0, "side": "buy", "status": "PENDING", "symbol": "BTC_USDT", "updated_at": "2026-12-03T03:09:46.732205Z", "user_id": 4}, "side": "buy"}
+{"run": "spot", "event": "balances", "rows": {"BTC": ["0", "0"], "USDT": ["1E+3", "5E+1"]}, "stage": "buy_resting"}
+{"run": "spot", "event": "mismatch", "expected": "500", "field": "buy_resting.USDT.frozen", "observed": "5E+1"}
+{"run": "spot", "elapsed_us": 1718, "event": "place", "http": 400, "key": "m1-bbe719e63992-sell", "response": {"error": "Insufficient margin"}, "side": "sell"}
+{"run": "spot", "event": "mismatch", "expected": 201, "field": "sell.status", "observed": 400}
+{"run": "spot", "event": "before_cancel", "http": 200, "order": {"client_order_id": "m1-bbe719e63992-buy", "created_at": "2026-12-03T03:09:46.732Z", "filled": 0.0, "freeze_price": 100.0, "id": 1, "order_type": "gtc", "price": 100.0, "quantity": 5.0, "side": "buy", "status": "PENDING", "symbol": "BTC_USDT", "updated_at": "2026-12-03T03:09:46.733925Z", "user_id": 4}}
+{"run": "spot", "event": "mismatch", "expected": 2, "field": "buy.filled_before_cancel", "observed": 0.0}
+{"run": "spot", "elapsed_us": 2279, "event": "cancel", "http": 202, "id": 1, "response": {"cancel_submitted": 1}}
+{"run": "spot", "event": "balances", "rows": {"BTC": ["0", "0"], "USDT": ["1E+3", "5E+1"]}, "stage": "final_buyer"}
+{"run": "spot", "event": "mismatch", "expected": "800", "field": "final_buyer.USDT.balance", "observed": "1E+3"}
+{"run": "spot", "event": "mismatch", "expected": "0", "field": "final_buyer.USDT.frozen", "observed": "5E+1"}
+{"run": "spot", "event": "mismatch", "expected": "2", "field": "final_buyer.BTC.balance", "observed": "0"}
+{"run": "spot", "event": "balances", "rows": {"BTC": ["1E+1", "0"], "USDT": ["0", "0"]}, "stage": "final_seller"}
+{"run": "spot", "event": "mismatch", "expected": "200", "field": "final_seller.USDT.balance", "observed": "0"}
+{"run": "spot", "event": "mismatch", "expected": "8", "field": "final_seller.BTC.balance", "observed": "1E+1"}
+{"run": "spot", "event": "trade_history", "http": 200, "role": "BUYER", "rows": []}
+{"run": "spot", "event": "mismatch", "expected": 1, "field": "BUYER.linked_trades", "observed": 0}
+{"run": "spot", "event": "trade_history", "http": 200, "role": "SELLER", "rows": []}
+{"run": "spot", "event": "mismatch", "expected": 1, "field": "SELLER.linked_trades", "observed": 0}
+{"run": "spot", "event": "result", "failed_checks": ["buy_resting.USDT.frozen", "sell.status", "buy.filled_before_cancel", "final_buyer.USDT.balance", "final_buyer.USDT.frozen", "final_buyer.BTC.balance", "final_seller.USDT.balance", "final_seller.BTC.balance", "BUYER.linked_trades", "SELLER.linked_trades"], "passed": false}
+{"run": "margin_control", "event": "login", "role": "BUYER", "uid": 4}
+{"run": "margin_control", "event": "login", "role": "SELLER", "uid": 8}
+{"run": "margin_control", "event": "balances", "rows": {"BTC": ["0", "0"], "USDT": ["1E+3", "0"]}, "stage": "initial_buyer"}
+{"run": "margin_control", "event": "balances", "rows": {"BTC": ["1E+1", "0"], "USDT": ["1E+2", "0"]}, "stage": "initial_seller"}
+{"run": "margin_control", "elapsed_us": 2167, "event": "place", "http": 201, "key": "m1-0001146ff10e-buy", "response": {"client_order_id": "m1-0001146ff10e-buy", "created_at": "2026-12-03T03:10:17.964747Z", "filled": 0.0, "freeze_price": 100.0, "id": 1, "order_type": "gtc", "price": 100.0, "quantity": 5.0, "side": "buy", "status": "PENDING", "symbol": "BTC_USDT", "updated_at": "2026-12-03T03:10:17.964895Z", "user_id": 4}, "side": "buy"}
+{"run": "margin_control", "event": "balances", "rows": {"BTC": ["0", "0"], "USDT": ["1E+3", "5E+1"]}, "stage": "buy_resting"}
+{"run": "margin_control", "elapsed_us": 1905, "event": "place", "http": 201, "key": "m1-0001146ff10e-sell", "response": {"client_order_id": "m1-0001146ff10e-sell", "created_at": "2026-12-03T03:10:17.967202Z", "filled": 2.0, "freeze_price": 100.0, "id": 2, "order_type": "gtc", "price": 100.0, "quantity": 2.0, "side": "sell", "status": "COMPLETED", "symbol": "BTC_USDT", "updated_at": "2026-12-03T03:10:17.967244Z", "user_id": 8}, "side": "sell"}
+{"run": "margin_control", "event": "before_cancel", "http": 200, "order": {"client_order_id": "m1-0001146ff10e-buy", "created_at": "2026-12-03T03:10:17.964Z", "filled": 0.0, "freeze_price": 100.0, "id": 1, "order_type": "gtc", "price": 100.0, "quantity": 5.0, "side": "buy", "status": "PENDING", "symbol": "BTC_USDT", "updated_at": "2026-12-03T03:10:17.966395Z", "user_id": 4}}
+{"run": "margin_control", "event": "mismatch", "expected": 2, "field": "buy.filled_before_cancel", "observed": 0.0}
+{"run": "margin_control", "elapsed_us": 2025, "event": "cancel", "http": 202, "id": 1, "response": {"cancel_submitted": 1}}
+{"run": "margin_control", "event": "balances", "rows": {"BTC": ["0", "0"], "USDT": ["1E+3", "5E+1"]}, "stage": "final_buyer"}
+{"run": "margin_control", "event": "mismatch", "expected": "800", "field": "final_buyer.USDT.balance", "observed": "1E+3"}
+{"run": "margin_control", "event": "mismatch", "expected": "0", "field": "final_buyer.USDT.frozen", "observed": "5E+1"}
+{"run": "margin_control", "event": "mismatch", "expected": "2", "field": "final_buyer.BTC.balance", "observed": "0"}
+{"run": "margin_control", "event": "balances", "rows": {"BTC": ["1E+1", "0"], "USDT": ["1E+2", "0"]}, "stage": "final_seller"}
+{"run": "margin_control", "event": "mismatch", "expected": "200", "field": "final_seller.USDT.balance", "observed": "1E+2"}
+{"run": "margin_control", "event": "mismatch", "expected": "8", "field": "final_seller.BTC.balance", "observed": "1E+1"}
+{"run": "margin_control", "event": "trade_history", "http": 200, "role": "BUYER", "rows": []}
+{"run": "margin_control", "event": "mismatch", "expected": 1, "field": "BUYER.linked_trades", "observed": 0}
+{"run": "margin_control", "event": "trade_history", "http": 200, "role": "SELLER", "rows": []}
+{"run": "margin_control", "event": "mismatch", "expected": 1, "field": "SELLER.linked_trades", "observed": 0}
+{"run": "margin_control", "event": "result", "failed_checks": ["buy.filled_before_cancel", "final_buyer.USDT.balance", "final_buyer.USDT.frozen", "final_buyer.BTC.balance", "final_seller.USDT.balance", "final_seller.BTC.balance", "BUYER.linked_trades", "SELLER.linked_trades"], "passed": false}
+{"run": "margin_control_ws", "event": "login", "role": "BUYER", "uid": 4}
+{"run": "margin_control_ws", "event": "login", "role": "SELLER", "uid": 8}
+{"run": "margin_control_ws", "event": "balances", "rows": {"BTC": ["0", "0"], "USDT": ["1E+3", "0"]}, "stage": "initial_buyer"}
+{"run": "margin_control_ws", "event": "balances", "rows": {"BTC": ["1E+1", "0"], "USDT": ["1E+2", "0"]}, "stage": "initial_seller"}
+{"run": "margin_control_ws", "elapsed_us": 2016, "event": "place", "http": 201, "key": "m1-eccf4cb23f35-buy", "response": {"client_order_id": "m1-eccf4cb23f35-buy", "created_at": "2026-12-03T03:11:28.806885Z", "filled": 0.0, "freeze_price": 100.0, "id": 1, "order_type": "gtc", "price": 100.0, "quantity": 5.0, "side": "buy", "status": "PENDING", "symbol": "BTC_USDT", "updated_at": "2026-12-03T03:11:28.807008Z", "user_id": 4}, "side": "buy"}
+{"run": "margin_control_ws", "event": "balances", "rows": {"BTC": ["0", "0"], "USDT": ["1E+3", "5E+1"]}, "stage": "buy_resting"}
+{"run": "margin_control_ws", "elapsed_us": 1896, "event": "place", "http": 201, "key": "m1-eccf4cb23f35-sell", "response": {"client_order_id": "m1-eccf4cb23f35-sell", "created_at": "2026-12-03T03:11:28.809293Z", "filled": 2.0, "freeze_price": 100.0, "id": 2, "order_type": "gtc", "price": 100.0, "quantity": 2.0, "side": "sell", "status": "COMPLETED", "symbol": "BTC_USDT", "updated_at": "2026-12-03T03:11:28.809338Z", "user_id": 8}, "side": "sell"}
+{"run": "margin_control_ws", "event": "before_cancel", "http": 200, "order": {"client_order_id": "m1-eccf4cb23f35-buy", "created_at": "2026-12-03T03:11:28.807Z", "filled": 0.0, "freeze_price": 100.0, "id": 1, "order_type": "gtc", "price": 100.0, "quantity": 5.0, "side": "buy", "status": "PENDING", "symbol": "BTC_USDT", "updated_at": "2026-12-03T03:11:28.808779Z", "user_id": 4}}
+{"run": "margin_control_ws", "event": "mismatch", "expected": 2, "field": "buy.filled_before_cancel", "observed": 0.0}
+{"run": "margin_control_ws", "elapsed_us": 2041, "event": "cancel", "http": 202, "id": 1, "response": {"cancel_submitted": 1}}
+{"run": "margin_control_ws", "event": "balances", "rows": {"BTC": ["0", "0"], "USDT": ["1E+3", "5E+1"]}, "stage": "final_buyer"}
+{"run": "margin_control_ws", "event": "mismatch", "expected": "800", "field": "final_buyer.USDT.balance", "observed": "1E+3"}
+{"run": "margin_control_ws", "event": "mismatch", "expected": "0", "field": "final_buyer.USDT.frozen", "observed": "5E+1"}
+{"run": "margin_control_ws", "event": "mismatch", "expected": "2", "field": "final_buyer.BTC.balance", "observed": "0"}
+{"run": "margin_control_ws", "event": "balances", "rows": {"BTC": ["1E+1", "0"], "USDT": ["1E+2", "0"]}, "stage": "final_seller"}
+{"run": "margin_control_ws", "event": "mismatch", "expected": "200", "field": "final_seller.USDT.balance", "observed": "1E+2"}
+{"run": "margin_control_ws", "event": "mismatch", "expected": "8", "field": "final_seller.BTC.balance", "observed": "1E+1"}
+{"run": "margin_control_ws", "event": "trade_history", "http": 200, "role": "BUYER", "rows": []}
+{"run": "margin_control_ws", "event": "mismatch", "expected": 1, "field": "BUYER.linked_trades", "observed": 0}
+{"run": "margin_control_ws", "event": "trade_history", "http": 200, "role": "SELLER", "rows": []}
+{"run": "margin_control_ws", "event": "mismatch", "expected": 1, "field": "SELLER.linked_trades", "observed": 0}
+{"run": "margin_control_ws", "event": "result", "failed_checks": ["buy.filled_before_cancel", "final_buyer.USDT.balance", "final_buyer.USDT.frozen", "final_buyer.BTC.balance", "final_seller.USDT.balance", "final_seller.BTC.balance", "BUYER.linked_trades", "SELLER.linked_trades"], "passed": false}

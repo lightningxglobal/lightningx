@@ -70,6 +70,9 @@ def cases():
         yield Case(f"diagnose-{shards}-closed-spin", shards, shards, 0, 20_000, True, 2)
         yield Case(f"diagnose-{shards}-closed-backoff", shards, shards, 0, 20_000, False, 2)
         yield Case(f"diagnose-{shards}-w0-500", shards, 24, 500, 60_000, False, 4)
+    yield Case("pipeline-2-closed", 2, 2, 0, 20_000, True, 2)
+    for delay in (500, 140, 75):
+        yield Case(f"pipeline-2-w0-{delay}", 2, 24, delay, 60_000, True, 4)
     for shards, count, delay in ((6, 24, 200), (8, 48, 800), (8, 48, 400)):
         yield Case(f"matched-{shards}-{count}-{delay}", shards, count, delay, 144_000, False, 4)
 
@@ -221,6 +224,8 @@ def run_case(case, layout, args, directory, aeron_dir):
         RUST_LOG=os.environ.get("OMS_BENCH_RUST_LOG",
                                 "warn,lightning_exchange::gateway=info,lightning_exchange::oms=info"),
     )
+    if case.name.startswith("pipeline-"):
+        env["OMS_WORKER_COUNT"] = "1"
     # All measured runs use the same asynchronous acceptance boundary.
     env.pop("EXCHANGE_ARCHIVE_CONTROL", None)
     env.pop("MATCHER_EXECUTION_DIR", None)
@@ -377,7 +382,7 @@ def main():
     selected = [
         case for case in cases()
         if (any(case.name.startswith(key) for key in args.case) if args.case
-            else not case.name.startswith("diagnose-"))
+            else not case.name.startswith(("diagnose-", "pipeline-")))
     ]
     if args.all_spin:
         selected = [case if case.spin else replace(case, name=f"{case.name}-all-spin", spin=True)

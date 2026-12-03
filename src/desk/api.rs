@@ -113,7 +113,7 @@ impl MarketFanout {
 /// Memory: 1 048 576 cells × 16 B ≈ 16 MB upfront. Cheap relative to the
 /// gain.
 pub struct UserTxRegistry {
-    slots: Box<[arc_swap::ArcSwapOption<mpsc::Sender<(Vec<u8>, u64)>>]>,
+    slots: Box<[arc_swap::ArcSwapOption<crate::transport::ws_reply::WsReplySender>]>,
 }
 
 const USER_TX_CAPACITY: usize = 1 << 20; // 1 048 576
@@ -140,6 +140,10 @@ impl UserTxRegistry {
     }
 
     pub fn register(&self, user_id: i64, sender: mpsc::Sender<(Vec<u8>, u64)>) {
+        self.register_sender(user_id, crate::transport::ws_reply::WsReplySender::Tokio(sender));
+    }
+
+    pub fn register_sender(&self, user_id: i64, sender: crate::transport::ws_reply::WsReplySender) {
         if let Some(idx) = self.idx(user_id) {
             self.slots[idx].store(Some(Arc::new(sender)));
         }
@@ -151,10 +155,10 @@ impl UserTxRegistry {
         }
     }
 
-    /// Returns an `Arc<mpsc::Sender>` ready for `try_send`. The Arc clone
+    /// Returns a sender ready for `try_send`. The Arc clone
     /// makes the call safe against concurrent unregister mid-send.
     #[inline]
-    pub fn get(&self, user_id: i64) -> Option<Arc<mpsc::Sender<(Vec<u8>, u64)>>> {
+    pub fn get(&self, user_id: i64) -> Option<Arc<crate::transport::ws_reply::WsReplySender>> {
         let idx = self.idx(user_id)?;
         self.slots[idx].load_full()
     }

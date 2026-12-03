@@ -11,6 +11,7 @@ use crate::order_state::{
 use crate::transport::counter_forward::{
     CounterForwardCancel, CounterForwardMsg, CounterForwardNewOrder, CounterForwardOrderMeta,
 };
+use crate::transport::ws_reply::WsReplySender;
 use crate::user_service;
 use crate::ws_sbe;
 use axum::extract::{Request, State};
@@ -508,6 +509,7 @@ pub async fn read_conn_loop(
         |_frame: Frame<'static>| std::future::ready(Ok::<(), fastwebsockets::WebSocketError>(()));
 
     let mut session = WsSession::new();
+    let reply_sender = WsReplySender::Tokio(personal_tx.clone());
 
     let mut market_registered = false;
 
@@ -545,7 +547,7 @@ pub async fn read_conn_loop(
                             };
                             let was_subscribed = !session.subscribed.is_empty();
                             if let Some(reply) = handle_client_message(
-                                msg, &mut session, &state, &personal_tx,
+                                msg, &mut session, &state, &reply_sender, None,
                             ).await {
                                 if !enqueue_inline_reply(&personal_tx, reply).await {
                                     break 'conn;
@@ -571,7 +573,7 @@ pub async fn read_conn_loop(
                                 None => continue 'conn,
                             };
                             if let Some(reply) = handle_client_message(
-                                msg, &mut session, &state, &personal_tx,
+                                msg, &mut session, &state, &reply_sender, None,
                             ).await {
                                 if !enqueue_inline_reply(&personal_tx, reply).await {
                                     break 'conn;
@@ -686,8 +688,9 @@ pub async fn handle_oms_order(
     user_id: i64,
     packet: &[u8],
     state: &AppState,
-    personal_tx: &mpsc::Sender<(Vec<u8>, u64)>,
+    personal_tx: &WsReplySender,
     owns_order: impl Fn(u64) -> bool,
+    user_lock: &crate::oms::UserLock,
 ) -> Option<Vec<u8>> {
     if !is_user_owned_by_this_desk(state, user_id) {
         return Some(ws_sbe::encode_error("wrong OMS shard"));
@@ -712,7 +715,7 @@ pub async fn handle_oms_order(
             | ClientMsg::CancelAll | ClientMsg::CancelSymbol { .. } | ClientMsg::Ping)) => {
             let mut session = WsSession::new();
             session.user_id = Some(user_id);
-            handle_client_message(message, &mut session, state, personal_tx).await
+            handle_client_message(message, &mut session, state, personal_tx, Some(user_lock)).await
         }
         _ => Some(ws_sbe::encode_error("unsupported OMS command")),
     }
@@ -722,7 +725,8 @@ async fn handle_client_message(
     msg: ClientMsg,
     session: &mut WsSession,
     state: &AppState,
-    personal_tx: &mpsc::Sender<(Vec<u8>, u64)>,
+    personal_tx: &WsReplySender,
+    user_lock: Option<&crate::oms::UserLock>,
 ) -> Option<Vec<u8>> {
     match msg {
         ClientMsg::Auth { token } => match user_service::verify_token(&token) {
@@ -731,7 +735,7 @@ async fn handle_client_message(
                     return Some(ws_sbe::encode_auth_error("token revoked"));
                 }
                 session.user_id = Some(claims.sub);
-                state.user_tx.register(claims.sub, personal_tx.clone());
+                state.user_tx.register_sender(claims.sub, personal_tx.clone());
                 Some(ws_sbe::encode_auth_ok(claims.sub))
             }
             Err(e) => Some(ws_sbe::encode_auth_error(&e.to_string())),
@@ -753,7 +757,7 @@ async fn handle_client_message(
             match verified {
                 Ok(user_id) => {
                     session.user_id = Some(user_id);
-                    state.user_tx.register(user_id, personal_tx.clone());
+                    state.user_tx.register_sender(user_id, personal_tx.clone());
                     Some(ws_sbe::encode_auth_ok(user_id))
                 }
                 Err(e) => Some(ws_sbe::encode_auth_error(&e.to_string())),
@@ -1106,162 +1110,173 @@ async fn handle_client_message(
                 }
                 // Reserve output capacity before submitting the command. A slow
                 // writer can pause this socket without blocking Aeron response handling.
-                let first_reply_slot = personal_tx.clone().reserve_owned().await.ok()?;
-                if let Err(reason) = state
-                    .risk_engine
-                    .check_and_reserve_margin(user_id, initial_margin_atoms)
-                {
-                    return Some(ws_sbe::encode_order_rejected(0, reason));
-                }
-
-                let margin_usdt =
-                    crate::desk::money::AmountAtoms::from_atoms(initial_margin_atoms).to_f64();
-                if !try_freeze_cache(&state.account_cache, user_id, quote_asset, margin_usdt) {
-                    state
-                        .risk_engine
-                        .release_order_margin(user_id, initial_margin_atoms);
-                    return Some(ws_sbe::encode_order_rejected(0, "Insufficient balance"));
-                }
-                let (freeze_asset, freeze_amount): (&str, f64) = (quote_asset, margin_usdt);
-
-                let t_post_freeze = if t0.is_some() {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
+                let Some(first_reply_slot) = personal_tx.clone().reserve_owned().await else {
+                    return Some(ws_sbe::encode_order_rejected(0, "reply queue unavailable"));
                 };
-                if push_bal {
-                    if let Some(user_assets) = state.account_cache.get(&user_id) {
-                        if let Some(snapshot) = user_assets.get(freeze_asset).copied() {
-                            let bal = snapshot.balance();
-                            let frz = snapshot.frozen();
-                            if let Some(tx) = state.user_tx.get(user_id) {
-                                let _ = tx.try_send((
-                                    ws_sbe::encode_balance_update(
-                                        freeze_asset,
-                                        bal,
-                                        bal - frz,
-                                        frz,
-                                    ),
-                                    0,
-                                ));
+                let admit = || {
+                    let _guard = user_lock.map(|lock| lock.state.lock().unwrap_or_else(|poison| poison.into_inner()));
+                    if let Err(reason) = state
+                        .risk_engine
+                        .check_and_reserve_margin(user_id, initial_margin_atoms)
+                    {
+                        return Some(ws_sbe::encode_order_rejected(0, reason));
+                    }
+
+                    let margin_usdt =
+                        crate::desk::money::AmountAtoms::from_atoms(initial_margin_atoms).to_f64();
+                    if !try_freeze_cache(&state.account_cache, user_id, quote_asset, margin_usdt) {
+                        state
+                            .risk_engine
+                            .release_order_margin(user_id, initial_margin_atoms);
+                        return Some(ws_sbe::encode_order_rejected(0, "Insufficient balance"));
+                    }
+                    let (freeze_asset, freeze_amount): (&str, f64) = (quote_asset, margin_usdt);
+
+                    let t_post_freeze = if t0.is_some() {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
+                    if push_bal {
+                        if let Some(user_assets) = state.account_cache.get(&user_id) {
+                            if let Some(snapshot) = user_assets.get(freeze_asset).copied() {
+                                let bal = snapshot.balance();
+                                let frz = snapshot.frozen();
+                                if let Some(tx) = state.user_tx.get(user_id) {
+                                    let _ = tx.try_send((
+                                        ws_sbe::encode_balance_update(
+                                            freeze_asset,
+                                            bal,
+                                            bal - frz,
+                                            frz,
+                                        ),
+                                        0,
+                                    ));
+                                }
                             }
                         }
                     }
-                }
-                let t_post_balupd = if t0.is_some() {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
+                    let t_post_balupd = if t0.is_some() {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
 
-                let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
-                // Build sym_bytes first so the tracer checkpoint carries the symbol.
-                let mut sym_bytes = [0u8; 16];
-                let sb = symbol.as_bytes();
-                sym_bytes[..sb.len().min(16)].copy_from_slice(&sb[..sb.len().min(16)]);
-                if let Some(ref t) = state.tracer {
-                    t.record_sym(MS_WS_ORDER_RECV, order_id, &sym_bytes);
-                }
-                let side_byte: u8 = if engine_side == Side::Buy { 0 } else { 1 };
-                let tif_byte: u8 = match tif {
-                    TimeInForce::GTC => 0,
-                    TimeInForce::IOC => 1,
-                    TimeInForce::FOK => 2,
-                    TimeInForce::PostOnly => 3,
-                };
-
-                let sbe_req = SbeNewOrder {
-                    client_order_id: order_id,
-                    participant_id: user_id as u64,
-                    price_ticks: order_price_ticks,
-                    quantity_lots: fixed_shape.quantity_lots,
-                    side: side_byte,
-                    time_in_force: tif_byte,
-                    response_stream_id: state.response_stream_id,
-                    reduce_only: 0,
-                    _pad: [0; 9],
-                    symbol: sym_bytes,
-                };
-
-                state.pending_meta.insert(
-                    order_id,
-                    OrderMeta {
-                        user_id,
-                        symbol: sym_bytes,
-                        side: side_byte,
-                        order_type: pack_str16(&order_type),
-                        price,
-                        qty,
-                        client_order_id: client_order_id.clone(),
-                        freeze_price: freeze_price_val,
-                        initial_margin_atoms,
-                        provisional_persisted: false,
-                        first_reply_slot: Some(first_reply_slot),
-                        liq_price_ticks: 0,
-                    },
-                );
-
-                let queue_too_deep = aeron_cmd_latency_cap()
-                    .map(|cap| aeron_cmd_tx.len() >= cap)
-                    .unwrap_or(false);
-                if queue_too_deep || aeron_cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
-                    // ArrayQueue full — apply backpressure to the client.
-                    state.pending_meta.remove(&order_id);
-                    state
-                        .risk_engine
-                        .release_order_margin(user_id, initial_margin_atoms);
-                    release_cache_frozen(
-                        &state.account_cache,
-                        user_id,
-                        freeze_asset,
-                        freeze_amount,
-                    );
-                    return Some(ws_sbe::encode_order_rejected(0, "system busy"));
-                }
-                // if let Some(ref t) = state.tracer {
-                //     t.record_sym(MS_CMD_RING_PUSHED, order_id, &sym_bytes);
-                // }
-                let t_post_aeron = if t0.is_some() {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
-
-                let reply = if ws_inline_order_submitted_enabled() {
-                    Some(ws_sbe::encode_order_submitted(
-                        order_id,
-                        order_id,
-                        unix_now(),
-                    ))
-                } else {
-                    None
-                };
-                if let (
-                    Some(start),
-                    Some(pre_freeze),
-                    Some(post_freeze),
-                    Some(post_bal),
-                    Some(post_aeron),
-                ) = (t0, t_pre_freeze, t_post_freeze, t_post_balupd, t_post_aeron)
-                {
-                    let t_done = std::time::Instant::now();
-                    use std::sync::atomic::{AtomicU64, Ordering};
-                    static SAMPLE_CTR: AtomicU64 = AtomicU64::new(0);
-                    let n = SAMPLE_CTR.fetch_add(1, Ordering::Relaxed);
-                    if n % 256 == 0 {
-                        tracing::info!(
-                            "place_profile #{}  pre_freeze={}µs  freeze={}µs  balance_push={}µs  aeron_send={}µs  reply_build={}µs  total={}µs",
-                            n,
-                            pre_freeze.duration_since(start).as_micros(),
-                            post_freeze.duration_since(pre_freeze).as_micros(),
-                            post_bal.duration_since(post_freeze).as_micros(),
-                            post_aeron.duration_since(post_bal).as_micros(),
-                            t_done.duration_since(post_aeron).as_micros(),
-                            t_done.duration_since(start).as_micros(),
-                        );
+                    let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
+                    // Build sym_bytes first so the tracer checkpoint carries the symbol.
+                    let mut sym_bytes = [0u8; 16];
+                    let sb = symbol.as_bytes();
+                    sym_bytes[..sb.len().min(16)].copy_from_slice(&sb[..sb.len().min(16)]);
+                    if let Some(ref t) = state.tracer {
+                        t.record_sym(MS_WS_ORDER_RECV, order_id, &sym_bytes);
                     }
-                }
-                return reply;
+                    let side_byte: u8 = if engine_side == Side::Buy { 0 } else { 1 };
+                    let tif_byte: u8 = match tif {
+                        TimeInForce::GTC => 0,
+                        TimeInForce::IOC => 1,
+                        TimeInForce::FOK => 2,
+                        TimeInForce::PostOnly => 3,
+                    };
+
+                    let sbe_req = SbeNewOrder {
+                        client_order_id: order_id,
+                        participant_id: user_id as u64,
+                        price_ticks: order_price_ticks,
+                        quantity_lots: fixed_shape.quantity_lots,
+                        side: side_byte,
+                        time_in_force: tif_byte,
+                        response_stream_id: state.response_stream_id,
+                        reduce_only: 0,
+                        _pad: [0; 9],
+                        symbol: sym_bytes,
+                    };
+
+                    state.pending_meta.insert(
+                        order_id,
+                        OrderMeta {
+                            user_id,
+                            symbol: sym_bytes,
+                            side: side_byte,
+                            order_type: pack_str16(&order_type),
+                            price,
+                            qty,
+                            client_order_id: client_order_id.clone(),
+                            freeze_price: freeze_price_val,
+                            initial_margin_atoms,
+                            provisional_persisted: false,
+                            first_reply_slot: Some(first_reply_slot),
+                            liq_price_ticks: 0,
+                        },
+                    );
+
+                    let queue_too_deep = aeron_cmd_latency_cap()
+                        .map(|cap| aeron_cmd_tx.len() >= cap)
+                        .unwrap_or(false);
+                    if queue_too_deep || aeron_cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
+                        // ArrayQueue full — apply backpressure to the client.
+                        state.pending_meta.remove(&order_id);
+                        state
+                            .risk_engine
+                            .release_order_margin(user_id, initial_margin_atoms);
+                        release_cache_frozen(
+                            &state.account_cache,
+                            user_id,
+                            freeze_asset,
+                            freeze_amount,
+                        );
+                        return Some(ws_sbe::encode_order_rejected(0, "system busy"));
+                    }
+                    // if let Some(ref t) = state.tracer {
+                    //     t.record_sym(MS_CMD_RING_PUSHED, order_id, &sym_bytes);
+                    // }
+                    let t_post_aeron = if t0.is_some() {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
+
+                    let reply = if ws_inline_order_submitted_enabled() {
+                        Some(ws_sbe::encode_order_submitted(
+                            order_id,
+                            order_id,
+                            unix_now(),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let (
+                        Some(start),
+                        Some(pre_freeze),
+                        Some(post_freeze),
+                        Some(post_bal),
+                        Some(post_aeron),
+                    ) = (t0, t_pre_freeze, t_post_freeze, t_post_balupd, t_post_aeron)
+                    {
+                        let t_done = std::time::Instant::now();
+                        use std::sync::atomic::{AtomicU64, Ordering};
+                        static SAMPLE_CTR: AtomicU64 = AtomicU64::new(0);
+                        let n = SAMPLE_CTR.fetch_add(1, Ordering::Relaxed);
+                        if n % 256 == 0 {
+                            tracing::info!(
+                                "place_profile #{}  pre_freeze={}µs  freeze={}µs  balance_push={}µs  aeron_send={}µs  reply_build={}µs  total={}µs",
+                                n,
+                                pre_freeze.duration_since(start).as_micros(),
+                                post_freeze.duration_since(pre_freeze).as_micros(),
+                                post_bal.duration_since(post_freeze).as_micros(),
+                                post_aeron.duration_since(post_bal).as_micros(),
+                                t_done.duration_since(post_aeron).as_micros(),
+                                t_done.duration_since(start).as_micros(),
+                            );
+                        }
+                    }
+                    reply
+                };
+                return if let Some(lock) = user_lock {
+                    let _output = lock.replies.lock().unwrap_or_else(|poison| poison.into_inner());
+                    crate::transport::ws_reply::with_reply_backpressure(admit)
+                } else {
+                    admit()
+                };
             }
 
             // ── Standalone engine path: DB + freeze + local matching ─────────────
@@ -2250,130 +2265,139 @@ async fn handle_client_message(
                     });
                 }
 
-                // Phase 2 + 3: in-memory freeze check + build aeron_batch (no DB on hot path).
-                let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> =
-                    smallvec::SmallVec::new();
-                for v in validated {
-                    let rules = crate::symbol_rules::SymbolRules::for_symbol(
-                        crate::transport::unpack_str16(&v.meta.symbol).unwrap_or("BTC_USDT"),
-                    );
-                    let position_ok = state
-                        .risk_engine
-                        .check_position_limit(
-                            user_id,
-                            &v.meta.symbol,
-                            v.sbe_req.quantity_lots,
-                            rules.max_position_lots,
-                        )
-                        .is_ok();
-                    let oi_ok = state
-                        .risk_engine
-                        .check_symbol_oi_limit(
-                            &v.meta.symbol,
-                            v.sbe_req.quantity_lots,
-                            rules.max_symbol_oi_lots,
-                        )
-                        .is_ok();
-                    let tier_ok = state
-                        .risk_engine
-                        .check_leverage_tier(
-                            user_id,
-                            &v.meta.symbol,
-                            v.notional_atoms,
-                            rules.notional_scale,
-                            state.risk_tiers.as_slice(),
-                            rules.default_leverage,
-                        )
-                        .is_ok();
-                    if !position_ok || !oi_ok || !tier_ok {
-                        sbe_results.push((0, 0, ws_sbe::WS_STATUS_REJECTED));
-                        continue;
-                    }
-                    let margin_reserved = state
-                        .risk_engine
-                        .check_and_reserve_margin(user_id, v.initial_margin_atoms)
-                        .is_ok();
-                    if margin_reserved
-                        && try_freeze_cache(
-                            &state.account_cache,
-                            user_id,
-                            &v.freeze_asset,
-                            v.freeze_amount,
-                        )
-                    {
-                        if let Some(user_assets) = state.account_cache.get(&user_id) {
-                            if let Some(snapshot) =
-                                user_assets.get(v.freeze_asset.as_str()).copied()
-                            {
-                                let bal = snapshot.balance();
-                                let frz = snapshot.frozen();
-                                if let Some(tx) = state.user_tx.get(user_id) {
-                                    let _ = tx.try_send((
-                                        ws_sbe::encode_balance_update(
-                                            &v.freeze_asset,
-                                            bal,
-                                            bal - frz,
-                                            frz,
-                                        ),
-                                        0,
-                                    ));
-                                }
-                            }
+                let admit_batch = || {
+                    let _guard = user_lock.map(|lock| lock.state.lock().unwrap_or_else(|poison| poison.into_inner()));
+                    // Phase 2 + 3: in-memory freeze check + build aeron_batch (no DB on hot path).
+                    let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> =
+                        smallvec::SmallVec::new();
+                    for v in validated {
+                        let rules = crate::symbol_rules::SymbolRules::for_symbol(
+                            crate::transport::unpack_str16(&v.meta.symbol).unwrap_or("BTC_USDT"),
+                        );
+                        let position_ok = state
+                            .risk_engine
+                            .check_position_limit(
+                                user_id,
+                                &v.meta.symbol,
+                                v.sbe_req.quantity_lots,
+                                rules.max_position_lots,
+                            )
+                            .is_ok();
+                        let oi_ok = state
+                            .risk_engine
+                            .check_symbol_oi_limit(
+                                &v.meta.symbol,
+                                v.sbe_req.quantity_lots,
+                                rules.max_symbol_oi_lots,
+                            )
+                            .is_ok();
+                        let tier_ok = state
+                            .risk_engine
+                            .check_leverage_tier(
+                                user_id,
+                                &v.meta.symbol,
+                                v.notional_atoms,
+                                rules.notional_scale,
+                                state.risk_tiers.as_slice(),
+                                rules.default_leverage,
+                            )
+                            .is_ok();
+                        if !position_ok || !oi_ok || !tier_ok {
+                            sbe_results.push((0, 0, ws_sbe::WS_STATUS_REJECTED));
+                            continue;
                         }
-                        let order_id = v.order_id;
-                        sbe_results.push((order_id, order_id, ws_sbe::WS_STATUS_OPEN));
-                        state.pending_meta.insert(v.order_id, v.meta);
-                        aeron_batch.push(v.sbe_req);
-                    } else {
-                        if margin_reserved {
-                            state
-                                .risk_engine
-                                .release_order_margin(user_id, v.initial_margin_atoms);
-                        }
-                        sbe_results.push((0, 0, ws_sbe::WS_STATUS_REJECTED));
-                    }
-                }
-
-                if !aeron_batch.is_empty() {
-                    if let Some(ref tx) = state.aeron_cmd_tx {
-                        if tx
-                            .push(crate::transport::AeronCmd::BatchNewOrder(aeron_batch))
-                            .is_err()
+                        let margin_reserved = state
+                            .risk_engine
+                            .check_and_reserve_margin(user_id, v.initial_margin_atoms)
+                            .is_ok();
+                        if margin_reserved
+                            && try_freeze_cache(
+                                &state.account_cache,
+                                user_id,
+                                &v.freeze_asset,
+                                v.freeze_amount,
+                            )
                         {
-                            // Nothing reached the engine: roll back every
-                            // reservation made while assembling this batch.
-                            for &(_, order_id, status) in &sbe_results {
-                                if order_id == 0 || status != ws_sbe::WS_STATUS_OPEN {
-                                    continue;
-                                }
-                                if let Some((_, meta)) = state.pending_meta.remove(&order_id) {
-                                    state.risk_engine.release_order_margin(
-                                        meta.user_id,
-                                        meta.initial_margin_atoms,
-                                    );
-                                    let symbol = crate::transport::unpack_str16(&meta.symbol)
-                                        .unwrap_or("BTC_USDT");
-                                    let (_, quote) =
-                                        symbol.split_once('_').unwrap_or(("BTC", "USDT"));
-                                    release_cache_frozen(
-                                        &state.account_cache,
-                                        meta.user_id,
-                                        quote,
-                                        crate::desk::money::AmountAtoms::from_atoms(
-                                            meta.initial_margin_atoms,
-                                        )
-                                        .to_f64(),
-                                    );
+                            if let Some(user_assets) = state.account_cache.get(&user_id) {
+                                if let Some(snapshot) =
+                                    user_assets.get(v.freeze_asset.as_str()).copied()
+                                {
+                                    let bal = snapshot.balance();
+                                    let frz = snapshot.frozen();
+                                    if let Some(tx) = state.user_tx.get(user_id) {
+                                        let _ = tx.try_send((
+                                            ws_sbe::encode_balance_update(
+                                                &v.freeze_asset,
+                                                bal,
+                                                bal - frz,
+                                                frz,
+                                            ),
+                                            0,
+                                        ));
+                                    }
                                 }
                             }
-                            return Some(ws_sbe::encode_error(
-                                "system busy — aeron command queue full",
-                            ));
+                            let order_id = v.order_id;
+                            sbe_results.push((order_id, order_id, ws_sbe::WS_STATUS_OPEN));
+                            state.pending_meta.insert(v.order_id, v.meta);
+                            aeron_batch.push(v.sbe_req);
+                        } else {
+                            if margin_reserved {
+                                state
+                                    .risk_engine
+                                    .release_order_margin(user_id, v.initial_margin_atoms);
+                            }
+                            sbe_results.push((0, 0, ws_sbe::WS_STATUS_REJECTED));
                         }
                     }
-                }
 
-                return Some(ws_sbe::encode_orders_placed(&batch_id, &sbe_results));
+                    if !aeron_batch.is_empty() {
+                        if let Some(ref tx) = state.aeron_cmd_tx {
+                            if tx
+                                .push(crate::transport::AeronCmd::BatchNewOrder(aeron_batch))
+                                .is_err()
+                            {
+                                // Nothing reached the engine: roll back every
+                                // reservation made while assembling this batch.
+                                for &(_, order_id, status) in &sbe_results {
+                                    if order_id == 0 || status != ws_sbe::WS_STATUS_OPEN {
+                                        continue;
+                                    }
+                                    if let Some((_, meta)) = state.pending_meta.remove(&order_id) {
+                                        state.risk_engine.release_order_margin(
+                                            meta.user_id,
+                                            meta.initial_margin_atoms,
+                                        );
+                                        let symbol = crate::transport::unpack_str16(&meta.symbol)
+                                            .unwrap_or("BTC_USDT");
+                                        let (_, quote) =
+                                            symbol.split_once('_').unwrap_or(("BTC", "USDT"));
+                                        release_cache_frozen(
+                                            &state.account_cache,
+                                            meta.user_id,
+                                            quote,
+                                            crate::desk::money::AmountAtoms::from_atoms(
+                                                meta.initial_margin_atoms,
+                                            )
+                                            .to_f64(),
+                                        );
+                                    }
+                                }
+                                return Some(ws_sbe::encode_error(
+                                    "system busy — aeron command queue full",
+                                ));
+                            }
+                        }
+                    }
+
+                    Some(ws_sbe::encode_orders_placed(&batch_id, &sbe_results))
+                };
+                return if let Some(lock) = user_lock {
+                    let _output = lock.replies.lock().unwrap_or_else(|poison| poison.into_inner());
+                    crate::transport::ws_reply::with_reply_backpressure(admit_batch)
+                } else {
+                    admit_batch()
+                };
             }
 
             // ── Standalone engine path ─────────────────────────────────────────────────────
@@ -2664,7 +2688,7 @@ async fn batch_cancel_by_ids(
     user_id: i64,
     order_ids: &[i64],
     state: &AppState,
-    personal_tx: &tokio::sync::mpsc::Sender<(Vec<u8>, u64)>,
+    personal_tx: &WsReplySender,
 ) -> usize {
     if order_ids.is_empty() {
         return 0;
@@ -2785,7 +2809,7 @@ async fn bulk_cancel(
     user_id: i64,
     symbol: Option<&str>,
     state: &AppState,
-    personal_tx: &tokio::sync::mpsc::Sender<(Vec<u8>, u64)>,
+    personal_tx: &WsReplySender,
 ) -> usize {
     #[derive(sqlx::FromRow)]
     struct OpenOrder {

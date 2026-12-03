@@ -206,16 +206,19 @@ pub fn compute_settlement(
 pub fn apply_in_memory(engine: &crate::desk::risk::RiskEngine, s: &FundingSettlement) {
     use std::sync::atomic::Ordering;
     for d in &s.deltas {
-        if let Some(mut acct) = engine.accounts.get_mut(&d.user_id) {
-            acct.equity += d.equity_delta_atoms;
-            acct.available_margin
-                .fetch_add(d.equity_delta_atoms, Ordering::Relaxed);
-        }
+        apply_delta_in_memory(engine, d);
     }
     if s.residue_atoms != 0 {
         engine
             .insurance_fund_atoms
             .fetch_add(s.residue_atoms, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn apply_delta_in_memory(engine: &crate::desk::risk::RiskEngine, delta: &FundingDelta) {
+    if let Some(mut account) = engine.accounts.get_mut(&delta.user_id) {
+        account.equity += delta.equity_delta_atoms;
+        account.available_margin.fetch_add(delta.equity_delta_atoms, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

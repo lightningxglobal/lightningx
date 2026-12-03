@@ -3,7 +3,7 @@ mod rest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use aeron_wrapper::AeronClient;
+use aeron_wrapper::{AeronClient, Error as AeronError};
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::{Request, State};
@@ -108,6 +108,46 @@ impl Gateway {
             let _ = request.reply.send(payload);
         }
     }
+
+    fn send_commands(
+        &self,
+        pending: &mut Option<Command>,
+        mut send: impl FnMut(u16, &Frame<'_>) -> Result<(), AeronError>,
+    ) -> Result<bool> {
+        let mut did_work = false;
+        for _ in 0..64 {
+            let Some(command) = pending.take().or_else(|| self.commands.pop()) else {
+                break;
+            };
+            let frame = Frame::new(command.kind, command.route, &command.payload)?;
+            match send(command.shard, &frame) {
+                Ok(()) => {}
+                Err(AeronError::BackPressured) => {
+                    *pending = Some(command);
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, shard = command.shard, "OMS command not sent");
+                    if command.kind == FrameKind::RestRequest {
+                        self.pending_rest.remove(&command.route.connection_id());
+                    } else if command.kind != FrameKind::SessionClose {
+                        let error = if command.kind == FrameKind::SessionOpen {
+                            ws_sbe::encode_auth_error("OMS transport unavailable")
+                        } else if ws_sbe::CLIENT_PLACE_ORDER
+                            == command.payload.get(1).copied().unwrap_or(0)
+                        {
+                            ws_sbe::encode_order_rejected(0, "OMS transport unavailable")
+                        } else {
+                            ws_sbe::encode_error("OMS transport unavailable")
+                        };
+                        self.reply(command.route, error);
+                    }
+                }
+            }
+            did_work = true;
+        }
+        Ok(did_work)
+    }
 }
 
 pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Result<()> {
@@ -133,19 +173,34 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
         pending_rest: DashMap::new(),
         api_keys,
     });
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (sender_ready_tx, sender_ready_rx) = oneshot::channel();
     std::thread::Builder::new()
-        .name("gateway-aeron".into())
+        .name("gateway-aeron-send".into())
         .spawn({
             let gateway = Arc::clone(&gateway);
             move || {
-                if let Err(error) = run_transport(&gateway, shard_count, ready_tx) {
-                    tracing::error!(%error, "gateway Aeron worker stopped");
+                if let Err(error) = run_sender(&gateway, shard_count, sender_ready_tx) {
+                    tracing::error!(%error, "gateway Aeron sender stopped");
                     std::process::exit(1);
                 }
             }
         })?;
-    ready_rx.await.context("gateway transport startup")?;
+    let (receiver_ready_tx, receiver_ready_rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("gateway-aeron-recv".into())
+        .spawn({
+            let gateway = Arc::clone(&gateway);
+            move || {
+                if let Err(error) = run_receiver(&gateway, receiver_ready_tx) {
+                    tracing::error!(%error, "gateway Aeron receiver stopped");
+                    std::process::exit(1);
+                }
+            }
+        })?;
+    sender_ready_rx.await.context("gateway sender startup")?;
+    receiver_ready_rx
+        .await
+        .context("gateway receiver startup")?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -197,15 +252,26 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
     }
 }
 
-fn run_transport(
-    gateway: &Gateway,
-    shard_count: u16,
-    ready: tokio::sync::oneshot::Sender<()>,
-) -> Result<()> {
+fn run_sender(gateway: &Gateway, shard_count: u16, ready: oneshot::Sender<()>) -> Result<()> {
     let client = AeronClient::new(&aeron_dir())?;
     let publications = (0..shard_count)
         .map(|shard| OmsPublication::new(&client, oms_command_stream(shard)))
         .collect::<Result<Vec<_>, _>>()?;
+    ready.send(()).ok();
+
+    let mut idle = IpcIdle::new("GATEWAY_AERON_SPIN");
+    let mut pending = None;
+    loop {
+        client.do_work();
+        let did_work = gateway.send_commands(&mut pending, |shard, frame| {
+            publications[usize::from(shard)].send(frame)
+        })?;
+        idle.idle(did_work);
+    }
+}
+
+fn run_receiver(gateway: &Gateway, ready: oneshot::Sender<()>) -> Result<()> {
+    let client = AeronClient::new(&aeron_dir())?;
     let mut replies = subscribe(&client, gateway_reply_stream(gateway.id), |bytes| {
         if let Ok(frame) = Frame::decode(bytes) {
             match frame.kind() {
@@ -223,34 +289,7 @@ fn run_transport(
     let mut idle = IpcIdle::new("GATEWAY_AERON_SPIN");
     loop {
         client.do_work();
-        let mut did_work = replies.poll() > 0;
-        for _ in 0..64 {
-            let Some(command) = gateway.commands.pop() else {
-                break;
-            };
-            did_work = true;
-            let frame = Frame::new(command.kind, command.route, &command.payload)?;
-            if let Err(error) = publications[usize::from(command.shard)].send(&frame) {
-                tracing::debug!(%error, shard=command.shard, "OMS command not sent");
-                if command.kind == FrameKind::RestRequest {
-                    gateway.pending_rest.remove(&command.route.connection_id());
-                    continue;
-                }
-                if command.kind != FrameKind::SessionClose {
-                    let error = if command.kind == FrameKind::SessionOpen {
-                        ws_sbe::encode_auth_error("OMS transport unavailable")
-                    } else if ws_sbe::CLIENT_PLACE_ORDER
-                        == command.payload.get(1).copied().unwrap_or(0)
-                    {
-                        ws_sbe::encode_order_rejected(0, "OMS transport unavailable")
-                    } else {
-                        ws_sbe::encode_error("OMS transport unavailable")
-                    };
-                    gateway.reply(command.route, error);
-                }
-            }
-        }
-        idle.idle(did_work);
+        idle.idle(replies.poll() > 0);
     }
 }
 
@@ -458,4 +497,47 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
         }
     });
     response.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backpressured_command_precedes_the_rest_of_the_queue() {
+        let gateway = Gateway {
+            id: 1,
+            epoch: 1,
+            shards: OmsShardMap::new(1).unwrap(),
+            next_connection: AtomicU64::new(1),
+            commands: ArrayQueue::new(2),
+            connections: DashMap::new(),
+            pending_rest: DashMap::new(),
+            api_keys: None,
+        };
+        let route = RequestRoute::new(1, 1, 1, 1, 1).unwrap();
+        assert!(gateway.submit(FrameKind::OrderCommand, route, vec![1]));
+        assert!(gateway.submit(FrameKind::OrderCommand, route, vec![2]));
+
+        let mut pending = None;
+        let mut attempted = Vec::new();
+        gateway
+            .send_commands(&mut pending, |_, frame| {
+                attempted.push(frame.payload()[0]);
+                Err(AeronError::BackPressured)
+            })
+            .unwrap();
+        assert_eq!(attempted, [1]);
+        assert_eq!(gateway.commands.len(), 1);
+
+        gateway
+            .send_commands(&mut pending, |_, frame| {
+                attempted.push(frame.payload()[0]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(attempted, [1, 1, 2]);
+        assert!(pending.is_none());
+        assert!(gateway.commands.is_empty());
+    }
 }

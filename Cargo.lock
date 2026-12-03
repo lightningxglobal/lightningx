@@ -1465,6 +1465,7 @@ dependencies = [
  "bcrypt",
  "chrono",
  "criterion",
+ "crossbeam-channel",
  "crossbeam-queue",
  "dashmap",
  "fastwebsockets",

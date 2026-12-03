@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import errno
 from dataclasses import asdict, dataclass, replace
 import json
 import os
@@ -65,6 +66,8 @@ def cases():
                    samples, False, workers)
     for gateways in (1, 2, 4, 8):
         yield Case(f"gateway-scale-{gateways}", 2, 24, 140, 250_000, False, 4, gateways)
+    for shards, count, delay in ((6, 24, 200), (8, 48, 800), (8, 48, 400)):
+        yield Case(f"matched-{shards}-{count}-{delay}", shards, count, delay, 144_000, False, 4)
 
 
 def pairs(path):
@@ -118,24 +121,47 @@ async def run_with_idle(probe, env, sensors, log):
     import websockets
 
     sockets = []
-    opening = asyncio.Semaphore(200)
+    opening = asyncio.Semaphore(96)
     sources = tuple(env.get("OMS_BENCH_SOURCE_ADDRESSES", "127.0.0.1").split(","))
+    source_ports = {source: iter(range(12000, 58000)) for source in sources}
+
+    async def open_connection(index, port):
+        tcp = socket.socket()
+        try:
+            tcp.setblocking(False)
+            if len(sensors) >= 15_000:
+                tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                source = sources[index % len(sources)]
+                for local_port in source_ports[source]:
+                    if source == "127.0.0.1" and local_port == port:
+                        continue
+                    try:
+                        tcp.bind((source, local_port))
+                    except OSError as error:
+                        if error.errno != errno.EADDRINUSE:
+                            raise
+                    else:
+                        break
+                else:
+                    raise RuntimeError("local WebSocket source port range exhausted")
+            await asyncio.wait_for(asyncio.get_running_loop().sock_connect(tcp, ("127.0.0.1", port)), 8)
+            return await websockets.connect(f"ws://127.0.0.1:{port}/ws", sock=tcp, ping_interval=None,
+                                            compression=None, max_queue=1, open_timeout=8)
+        except BaseException:
+            tcp.close()
+            raise
 
     async def connect(index, port, key):
         async with opening:
-            tcp = socket.socket()
-            try:
-                tcp.setblocking(False)
-                if len(sensors) >= 15_000:
-                    tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    source = sources[(index // 46_000) % len(sources)]
-                    tcp.bind((source, 12000 + index % 46_000))
-                await asyncio.wait_for(asyncio.get_running_loop().sock_connect(tcp, ("127.0.0.1", port)), 8)
-                conn = await websockets.connect(f"ws://127.0.0.1:{port}/ws", sock=tcp, ping_interval=None,
-                                                compression=None, max_queue=1, open_timeout=8)
-            except Exception:
-                tcp.close()
-                raise
+            for attempt in range(3):
+                try:
+                    conn = await open_connection(index, port)
+                except ConnectionResetError:
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(.02 * (attempt + 1))
+                else:
+                    break
             sockets.append(conn)
             await conn.send(json.dumps({"type": "auth", "token": key}))
             response = await asyncio.wait_for(conn.recv(), timeout=8)
@@ -301,12 +327,19 @@ def run_case(case, layout, args, directory, aeron_dir):
         ]
         if case.interval and (directory / "pairs.tsv").exists():
             # Verify each returned OPEN/ACK belongs to the exact request nonce.
-            db_rows = set(tuple(map(int, row.split("|"))) for row in sql(
-                "SELECT client_order_id::bigint,id FROM orders WHERE client_order_id IS NOT NULL"
-            ).splitlines())
             wire_rows = list(pairs(directory / "pairs.tsv"))
             stats["pg"]["pair_count"] = len(wire_rows)
-            stats["pg"]["passed"] &= len(wire_rows) == expected_orders and set(wire_rows) == db_rows
+            try:
+                db_pairs = sql("""
+                    COPY (SELECT client_order_id, id FROM orders WHERE client_order_id IS NOT NULL)
+                    TO STDOUT WITH (DELIMITER '|')
+                """)
+                db_rows = {tuple(map(int, row.split("|"))) for row in db_pairs.splitlines()}
+            except (sp.CalledProcessError, ValueError) as error:
+                stats["pg"]["passed"] = False
+                stats["pg"]["pair_audit_error"] = (getattr(error, "stderr", None) or str(error)).strip()
+            else:
+                stats["pg"]["passed"] &= len(wire_rows) == expected_orders and set(wire_rows) == db_rows
         stats["passed"] = code == 0 and stats["complete"] and stats["pg"]["passed"] and alive == case.idle
         return stats
     finally:
@@ -330,6 +363,7 @@ def main():
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--all-spin", action="store_true", help="also use busy spinning in normally backoff cases")
     parser.add_argument("--resume", action="store_true", help="skip already recorded case/layout rows")
+    parser.add_argument("--retry-failed", action="store_true", help="rerun failed rows when resuming")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--aeron-runtime-dir", type=Path, help="parent directory for per-case Media Driver files")
     parser.add_argument("--binary-sha", help="git SHA used for split release binaries; defaults to HEAD")
@@ -369,7 +403,8 @@ def main():
                     recorded[row["case"]["name"], row["layout"]] = row
     for case in selected:
         for layout in ("legacy", "split"):
-            if (case.name, layout) in recorded:
+            previous = recorded.get((case.name, layout))
+            if previous and (previous["passed"] or not args.retry_failed):
                 continue
             name = f"{case.name}-{layout}"
             directory = output / name

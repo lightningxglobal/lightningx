@@ -3,6 +3,10 @@ name = "lightning-exchange"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = [".", "crates/redpandalink"]
+resolver = "3"
+
 [dependencies]
 aeron-wrapper = { path = "../aeron-wrapper" }
 tracing = "0.1"

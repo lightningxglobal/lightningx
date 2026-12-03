@@ -1,6 +1,6 @@
 # redpandalink
 
-A standalone Rust crate for Redpanda backup streams. It shares the Go
+A Rust library crate for Redpanda backup streams in the matching Cargo workspace. It shares the Go
 `matching/internal/redpandalink` record format. The Kafka key is the stream ID
 as a two-byte big-endian integer. The value contains the original payload.
 `rp-kind` carries one kind byte and `rp-crc` carries the big-endian CRC32C of
@@ -75,12 +75,14 @@ a replacement backup log.
 
 ## Building and testing
 
-The crate builds its bundled librdkafka with CMake and a C compiler.
+The crate builds its bundled librdkafka with CMake and a C compiler. Run
+the following commands from the repository root. Cargo uses the root
+workspace lockfile.
 Consumers in the repository can add
 `redpandalink = { path = "crates/redpandalink" }` to their manifest.
 
 ```sh
-cargo test --locked --manifest-path crates/redpandalink/Cargo.toml
+cargo test --locked -p redpandalink
 ```
 
 For the integration tests, create an empty topic with two partitions
@@ -91,6 +93,6 @@ rpk topic create rust-link-test --partitions 2 --replicas 1 \
   --topic-config max.message.bytes=65536
 REDPANDALINK_TEST_BROKERS=127.0.0.1:9092 \
 REDPANDALINK_TEST_TOPIC=rust-link-test \
-  cargo test --locked --manifest-path crates/redpandalink/Cargo.toml \
+  cargo test --locked -p redpandalink \
   --test redpanda -- --ignored --nocapture
 ```

@@ -1,0 +1,11 @@
+[package]
+name = "redpandalink"
+version = "0.1.0"
+edition = "2024"
+description = "Redpanda backup link for the matching platform"
+
+[dependencies]
+crc32c = "0.6"
+crossbeam-queue = "0.3"
+rdkafka = { version = "0.39", default-features = false, features = ["cmake-build"] }
+thiserror = "1"

@@ -90,4 +90,4 @@
 
 复跑使用 `WS_PROBE_TOKENS` 传入不同测试账户的令牌 JSON 数组。数组长度决定 WebSocket 数量，`WS_PROBE_WARMUP` 与 `WS_PROBE_SAMPLES` 是所有连接合计。单连接仍可用 `WS_PROBE_TOKEN`。
 
-12–128 条连接、客户端线程数和多柜台的扩容数据见 `docs/plans/ws-throughput-scale.md`。
+闭环扩容数据及后附的 100、75、50 µs 固定间隔 W0 数据见 `docs/plans/ws-throughput-scale.md`。

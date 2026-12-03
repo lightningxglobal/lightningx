@@ -6,6 +6,11 @@ use lightning_exchange::ws_sbe as wire;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
+#[path = "support/ws_pipeline.rs"]
+mod ws_pipeline;
+
+type Socket = fastwebsockets::WebSocket<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
+
 struct Executor;
 
 impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Executor {
@@ -39,14 +44,7 @@ struct Samples {
     finished: Instant,
 }
 
-async fn run_connection(
-    port: u16,
-    lane: usize,
-    token: String,
-    warmup: usize,
-    measured: usize,
-    barrier: std::sync::Arc<tokio::sync::Barrier>,
-) -> anyhow::Result<Samples> {
+async fn connect(port: u16, token: String) -> anyhow::Result<Socket> {
     let host = format!("127.0.0.1:{port}");
     let tcp = TcpStream::connect(&host).await?;
     tcp.set_nodelay(true)?;
@@ -70,6 +68,18 @@ async fn run_connection(
         auth.opcode == OpCode::Binary && auth.payload.first() == Some(&wire::AUTH_OK),
         "WS authentication failed"
     );
+    Ok(ws)
+}
+
+async fn run_connection(
+    port: u16,
+    lane: usize,
+    token: String,
+    warmup: usize,
+    measured: usize,
+    barrier: std::sync::Arc<tokio::sync::Barrier>,
+) -> anyhow::Result<Samples> {
+    let mut ws = connect(port, token).await?;
 
     let mut ack_ns = Vec::with_capacity(measured);
     let mut first_update_ns = Vec::with_capacity(measured);
@@ -211,6 +221,11 @@ async fn run(workers: usize) -> anyhow::Result<()> {
             == connections,
         "use a distinct test account per connection"
     );
+    if let Ok(interval) = std::env::var("WS_PROBE_INTERVAL_US") {
+        let interval = interval.parse::<u64>()?;
+        ensure!(interval > 0, "send interval must be positive");
+        return ws_pipeline::run(ports, tokens, workers, warmup, measured, interval).await;
+    }
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(connections));
     let mut tasks = tokio::task::JoinSet::new();
     for (lane, token) in tokens.into_iter().enumerate() {

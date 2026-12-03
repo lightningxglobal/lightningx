@@ -30,17 +30,23 @@ fn print_quantiles(label: &str, samples: &mut [u64]) {
     );
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
-    let port: u16 = std::env::var("WS_PROBE_PORT")?.parse()?;
-    let warmup: usize = std::env::var("WS_PROBE_WARMUP")
-        .unwrap_or_else(|_| "10000".into())
-        .parse()?;
-    let measured: usize = std::env::var("WS_PROBE_SAMPLES")
-        .unwrap_or_else(|_| "10000".into())
-        .parse()?;
-    ensure!(measured > 0, "sample count must be positive");
-    let token = std::env::var("WS_PROBE_TOKEN")?;
+struct Samples {
+    ack_ns: Vec<u64>,
+    update_ns: Vec<u64>,
+    gap_ns: Vec<u64>,
+    update_first: usize,
+    started: Instant,
+    finished: Instant,
+}
+
+async fn run_connection(
+    port: u16,
+    lane: usize,
+    token: String,
+    warmup: usize,
+    measured: usize,
+    barrier: std::sync::Arc<tokio::sync::Barrier>,
+) -> anyhow::Result<Samples> {
     let host = format!("127.0.0.1:{port}");
     let tcp = TcpStream::connect(&host).await?;
     tcp.set_nodelay(true)?;
@@ -73,11 +79,17 @@ async fn main() -> anyhow::Result<()> {
     let mut measurement_start = Instant::now();
     for index in 0..warmup + measured {
         if index == warmup {
-            println!("warmup_complete={warmup}");
+            barrier.wait().await;
             measurement_start = Instant::now();
         }
-        let order =
-            wire::encode_client_place_order(index as u64 + 1, "BTC_USDT", 0, 0, 10_000, 100_000);
+        let order = wire::encode_client_place_order(
+            (lane as u64) << 48 | (index as u64 + 1),
+            "BTC_USDT",
+            0,
+            0,
+            10_000,
+            100_000,
+        );
         let frame = Frame::binary(Payload::Owned(order.to_vec()));
         let sent = Instant::now();
         ws.write_frame(frame).await?;
@@ -144,17 +156,85 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
-    println!(
-        "measured_place_cancel_cycles={measured} elapsed_s={:.6} update_before_ack={update_first}",
-        measurement_start.elapsed().as_secs_f64()
+    Ok(Samples {
+        ack_ns,
+        update_ns: first_update_ns,
+        gap_ns,
+        update_first,
+        started: measurement_start,
+        finished: Instant::now(),
+    })
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> anyhow::Result<()> {
+    let port: u16 = std::env::var("WS_PROBE_PORT")?.parse()?;
+    let warmup: usize = std::env::var("WS_PROBE_WARMUP")
+        .unwrap_or_else(|_| "10000".into())
+        .parse()?;
+    let measured: usize = std::env::var("WS_PROBE_SAMPLES")
+        .unwrap_or_else(|_| "10000".into())
+        .parse()?;
+    let tokens: Vec<String> = match std::env::var("WS_PROBE_TOKENS") {
+        Ok(tokens) => serde_json::from_str(&tokens)?,
+        Err(_) => vec![std::env::var("WS_PROBE_TOKEN")?],
+    };
+    let connections = tokens.len();
+    ensure!(
+        connections > 0 && measured >= connections,
+        "need at least one sample per connection"
     );
-    print_quantiles("send_to_ack", &mut ack_ns);
-    print_quantiles("send_to_first_order_update", &mut first_update_ns);
-    if !gap_ns.is_empty() {
-        print_quantiles(
-            "ack_to_first_order_update_when_ack_arrived_first",
-            &mut gap_ns,
-        );
+    ensure!(
+        tokens
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == connections,
+        "use a distinct test account per connection"
+    );
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(connections));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (lane, token) in tokens.into_iter().enumerate() {
+        let count = |total: usize| total / connections + usize::from(lane < total % connections);
+        tasks.spawn(run_connection(
+            port,
+            lane,
+            token,
+            count(warmup),
+            count(measured),
+            barrier.clone(),
+        ));
+    }
+
+    let mut ack = Vec::with_capacity(measured);
+    let mut update = Vec::with_capacity(measured);
+    let mut gap = Vec::with_capacity(measured);
+    let mut update_first = 0;
+    let mut started: Option<Instant> = None;
+    let mut finished = Instant::now();
+    while let Some(result) = tasks.join_next().await {
+        let samples = result??;
+        ack.extend(samples.ack_ns);
+        update.extend(samples.update_ns);
+        gap.extend(samples.gap_ns);
+        update_first += samples.update_first;
+        started = Some(started.map_or(samples.started, |start| start.min(samples.started)));
+        finished = finished.max(samples.finished);
+    }
+    ensure!(
+        ack.len() == measured && update.len() == measured,
+        "incomplete sample set"
+    );
+    let elapsed = (finished - started.context("no completed connection")?).as_secs_f64();
+    println!("connections={connections} warmup_complete={warmup}");
+    println!(
+        "measured_place_cancel_cycles={measured} elapsed_s={elapsed:.6} place_per_s={:.2} update_before_ack={update_first}",
+        measured as f64 / elapsed,
+    );
+    print_quantiles("send_to_ack", &mut ack);
+    print_quantiles("send_to_first_order_update", &mut update);
+    if !gap.is_empty() {
+        print_quantiles("ack_to_first_order_update_when_ack_arrived_first", &mut gap);
     }
     Ok(())
 }

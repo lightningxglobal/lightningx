@@ -12,7 +12,7 @@ use axum::routing::get;
 use crossbeam_queue::ArrayQueue;
 use dashmap::DashMap;
 use fastwebsockets::{Frame as WsFrame, OpCode, upgrade};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::transport::oms_aeron::{IpcIdle, OmsPublication, subscribe};
 use crate::transport::oms_link::{
@@ -38,16 +38,16 @@ struct RestPending {
 }
 
 #[derive(Debug)]
-enum WsReply {
-    Binary(Vec<u8>),
+enum WsControl {
     Pong(Vec<u8>),
+    ProtocolPong,
     Final(Vec<u8>),
 }
 
 struct Connection {
     user_id: i64,
-    outgoing: mpsc::Sender<WsReply>,
-    _lifetime: oneshot::Sender<()>,
+    outgoing: mpsc::Sender<Vec<u8>>,
+    _lifetime: watch::Sender<()>,
 }
 
 struct Gateway {
@@ -85,7 +85,7 @@ impl Gateway {
             if connection.user_id != route.user_id() {
                 return false;
             }
-            match connection.outgoing.try_send(WsReply::Binary(payload)) {
+            match connection.outgoing.try_send(payload) {
                 Ok(()) => false,
                 Err(mpsc::error::TrySendError::Closed(_)) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -322,6 +322,17 @@ async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<i64> {
     (user > 0 && !user_service::is_revoked(user)).then_some(user)
 }
 
+async fn finish_websocket(control: &mpsc::Sender<WsControl>, message: &str) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        control
+            .send(WsControl::Final(ws_sbe::encode_auth_error(message)))
+            .await?;
+        std::future::pending().await
+    })
+    .await
+    .unwrap_or(Ok(()))
+}
+
 async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Response {
     let (response, upgrade) = match upgrade::upgrade(&mut req) {
         Ok(upgrade) => upgrade,
@@ -334,25 +345,36 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
         let connection = gateway.next_connection.fetch_add(1, Ordering::Relaxed);
         let mut request = 1;
         let mut user = None;
-        let (tx, mut rx) = mpsc::channel::<WsReply>(REPLY_CAPACITY);
-        let (lifetime, mut disconnected) = oneshot::channel::<()>();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(REPLY_CAPACITY);
+        let (control, mut controls) = mpsc::channel(4);
+        let (lifetime, mut disconnected) = watch::channel(());
+        let connection_lifetime = disconnected.clone();
         let mut lifetime = Some(lifetime);
         let run = async {
             socket.set_auto_pong(false);
             socket.set_auto_close(false);
             let (mut reader, mut writer) = socket.split(tokio::io::split);
             let mut write_replies = tokio::spawn(async move {
-                while let Some(reply) = rx.recv().await {
-                    match reply {
-                        WsReply::Binary(payload) => {
+                loop {
+                    tokio::select! {
+                        biased;
+                        message = controls.recv() => match message {
+                            Some(WsControl::Pong(payload)) => {
+                                writer.write_frame(WsFrame::pong(payload.into())).await?;
+                            }
+                            Some(WsControl::ProtocolPong) => {
+                                let pong = ws_sbe::encode_pong();
+                                writer.write_frame(WsFrame::binary(pong.into())).await?;
+                            }
+                            Some(WsControl::Final(payload)) => {
+                                writer.write_frame(WsFrame::binary(payload.into())).await?;
+                                break;
+                            }
+                            None => break,
+                        },
+                        message = rx.recv() => {
+                            let Some(payload) = message else { break };
                             writer.write_frame(WsFrame::binary(payload.into())).await?;
-                        }
-                        WsReply::Pong(payload) => {
-                            writer.write_frame(WsFrame::pong(payload.into())).await?;
-                        }
-                        WsReply::Final(payload) => {
-                            writer.write_frame(WsFrame::binary(payload.into())).await?;
-                            break;
                         }
                     }
                 }
@@ -362,17 +384,20 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
                 let mut noop_send = |_| async { Ok::<_, std::io::Error>(()) };
                 loop {
                     let frame = reader.read_frame(&mut noop_send).await?;
+                    if connection_lifetime.has_changed().is_err() {
+                        break;
+                    }
                     match frame.opcode {
                         OpCode::Close => break,
                         OpCode::Ping => {
-                            tx.send(WsReply::Pong(frame.payload.to_vec())).await?;
+                            control.try_send(WsControl::Pong(frame.payload.to_vec()))?;
                         }
                         OpCode::Binary if frame.payload.first() == Some(&ws_sbe::CLIENT_PING) => {
-                            tx.send(WsReply::Binary(ws_sbe::encode_pong())).await?;
+                            control.try_send(WsControl::ProtocolPong)?;
                         }
                         OpCode::Text if user.is_none() => {
                             let Some(uid) = authenticate_ws(&gateway, &frame.payload).await else {
-                                tx.send(WsReply::Binary(ws_sbe::encode_auth_error("invalid credentials"))).await?;
+                                tx.send(ws_sbe::encode_auth_error("invalid credentials")).await?;
                                 continue;
                             };
                             let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
@@ -383,15 +408,13 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
                             });
                             user = Some(uid);
                             if !gateway.submit(FrameKind::SessionOpen, route, Vec::new()) {
-                                tx.send(WsReply::Final(ws_sbe::encode_auth_error("OMS queue full"))).await?;
-                                return std::future::pending().await;
+                                return finish_websocket(&control, "OMS queue full").await;
                             }
                         }
                         OpCode::Binary | OpCode::Text => {
                             if let Some(uid) = user {
                                 if user_service::is_revoked(uid) {
-                                    tx.send(WsReply::Final(ws_sbe::encode_auth_error("token revoked"))).await?;
-                                    return std::future::pending().await;
+                                    return finish_websocket(&control, "token revoked").await;
                                 }
                                 request += 1;
                                 let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
@@ -403,9 +426,9 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
                                         continue;
                                     }
                                 }
-                                tx.send(WsReply::Binary(ws_sbe::encode_error("OMS command queue full or frame too large"))).await?;
+                                tx.send(ws_sbe::encode_error("OMS command queue full or frame too large")).await?;
                             } else {
-                                tx.send(WsReply::Binary(ws_sbe::encode_auth_error("authentication required"))).await?;
+                                tx.send(ws_sbe::encode_auth_error("authentication required")).await?;
                             }
                         }
                         _ => {}
@@ -414,9 +437,10 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
                 Ok::<(), anyhow::Error>(())
             };
             let result = tokio::select! {
+                biased;
+                _ = disconnected.changed() => Ok(()),
                 result = read_orders => result,
                 result = &mut write_replies => result?,
-                _ = &mut disconnected => Ok(()),
             };
             write_replies.abort();
             result

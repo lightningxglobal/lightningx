@@ -92,12 +92,14 @@ async def check_partial_ws_frame(observer_port, order_port, jwt):
         await receive_type(observer, 6)  # ORDER_UPDATE
         observer.transport.write(payload)
         await receive_type(observer, 12)  # PONG_MSG
+        await asyncio.wait_for(await observer.ping(), timeout=3)
 
 
 def main():
     binaries = Path(os.environ["OMS_SMOKE_BIN_DIR"]).resolve()
     driver = Path(os.environ["OMS_SMOKE_AERONMD"]).resolve()
-    output = Path(tempfile.mkdtemp(prefix="gateway-oms-smoke-"))
+    output = Path(tempfile.mkdtemp(prefix="gateway-oms-smoke-",
+                                  dir=os.environ.get("OMS_SMOKE_OUTPUT_ROOT")))
     print(f"logs: {output}", flush=True)
     lifecycle = os.environ.get('OMS_SMOKE_LIFECYCLE')
     legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
@@ -154,7 +156,8 @@ def main():
     subprocess.run([
         "docker", "run", "-d", "--pull", "never", "--name", container,
         "-p", f"127.0.0.1:{db_port}:5432", "-e", "POSTGRES_USER=oms",
-        "-e", "POSTGRES_DB=matching", "-e", f"POSTGRES_PASSWORD={password}", "postgres:16",
+        "-e", "POSTGRES_DB=matching", "-e", f"POSTGRES_PASSWORD={password}",
+        "--tmpfs", "/var/lib/postgresql/data:rw,size=4g", "postgres:16",
     ], check=True, stdout=subprocess.DEVNULL)
     try:
         wait_for(lambda: sql("SELECT 1") == "1", "PostgreSQL", child_processes)

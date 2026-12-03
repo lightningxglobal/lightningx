@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the two-gateway/two-OMS order route against isolated test services."""
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -54,6 +55,43 @@ def wait_for(check, description, children):
             pass
         time.sleep(0.1)
     raise RuntimeError(f"timeout waiting for {description}")
+
+
+
+async def check_partial_ws_frame(observer_port, order_port, jwt):
+    import websockets
+
+    async def receive_type(socket, kind):
+        async with asyncio.timeout(3):
+            while True:
+                message = await socket.recv()
+                if isinstance(message, bytes) and message[:1] == bytes([kind]):
+                    return
+
+    async with (
+        websockets.connect(f"ws://127.0.0.1:{observer_port}/ws") as observer,
+        websockets.connect(f"ws://127.0.0.1:{order_port}/ws") as trader,
+    ):
+        for session in (observer, trader):
+            await session.send(json.dumps({"type": "auth", "token": jwt}))
+            await receive_type(session, 1)  # AUTH_OK
+
+        # Send a masked binary frame header, then hold the TCP payload until
+        # the gateway has written an unrelated order update to this socket.
+        payload = bytes([52]) + bytes(12)  # CLIENT_PING
+        observer.transport.write(bytes([0x82, 0x80 | len(payload)]) + bytes(4))
+        await trader.send(json.dumps({
+            "type": "place_order",
+            "symbol": "BTC_USDT",
+            "side": "buy",
+            "order_type": "gtc",
+            "price": 100,
+            "quantity": 1,
+            "client_order_id": "partial-frame-test",
+        }))
+        await receive_type(observer, 6)  # ORDER_UPDATE
+        observer.transport.write(payload)
+        await receive_type(observer, 12)  # PONG_MSG
 
 
 def main():
@@ -317,6 +355,13 @@ def main():
                 AND long_paid_atoms <> short_received_atoms + fund_residue_atoms
             """) == "0"
             print("cross-shard funding posted one conserved settlement per symbol boundary")
+            return
+
+        if os.environ.get("OMS_SMOKE_PARTIAL_FRAME_TEST") == "1":
+            asyncio.run(check_partial_ws_frame(gateway7, gateway8, token(secret, 5)))
+            wait_for(lambda: sql("SELECT count(*) FROM matching_events") == "1",
+                     "one order during partial-frame regression", child_processes)
+            print("WebSocket reader retained the partial frame across an order update")
             return
 
         if os.environ.get("OMS_SMOKE_SESSION_TEST") == "1":

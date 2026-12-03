@@ -3,7 +3,7 @@
 
 import argparse
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -188,7 +188,8 @@ def run_case(case, layout, args, directory, aeron_dir):
         TOKIO_WORKER_THREADS="2", TOKIO_EVENT_INTERVAL="7", WS_WRITE_BATCH="1",
         WS_INLINE_ORDER_SUBMITTED="1", WS_PERSONAL_QUEUE_CAP="4096",
         REDIS_URL="", PG_WRITER_QUEUE="4194304", PG_RECONCILE_SECS="0",
-        RUST_LOG="warn,lightning_exchange::gateway=info,lightning_exchange::oms=info",
+        RUST_LOG=os.environ.get("OMS_BENCH_RUST_LOG",
+                                "warn,lightning_exchange::gateway=info,lightning_exchange::oms=info"),
     )
     # All measured runs use the same asynchronous acceptance boundary.
     env.pop("EXCHANGE_ARCHIVE_CONTROL", None)
@@ -327,6 +328,7 @@ def main():
     parser.add_argument("--aeronmd", required=True, type=Path)
     parser.add_argument("--case", action="append", help="case name or prefix; omit to run all")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--all-spin", action="store_true", help="also use busy spinning in normally backoff cases")
     parser.add_argument("--resume", action="store_true", help="skip already recorded case/layout rows")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--aeron-runtime-dir", type=Path, help="parent directory for per-case Media Driver files")
@@ -334,6 +336,9 @@ def main():
     parser.add_argument("--legacy-binary-sha", help="git SHA of a separately built legacy desk; defaults to --binary-sha")
     args = parser.parse_args()
     selected = [case for case in cases() if not args.case or any(case.name.startswith(key) for key in args.case)]
+    if args.all_spin:
+        selected = [case if case.spin else replace(case, name=f"{case.name}-all-spin", spin=True)
+                    for case in selected]
     if args.list:
         for case in selected:
             print(case.name)

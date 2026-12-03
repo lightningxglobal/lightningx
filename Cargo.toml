@@ -77,6 +77,14 @@ name = "desk-server"
 path = "src/bin/desk_server.rs"
 
 [[bin]]
+name = "gateway"
+path = "src/bin/gateway.rs"
+
+[[bin]]
+name = "oms"
+path = "src/bin/oms.rs"
+
+[[bin]]
 name = "lightning-data"
 path = "src/bin/data_server.rs"
 

@@ -1731,6 +1731,10 @@ fn process_db_cmd(
 }
 
 fn main() -> anyhow::Result<()> {
+    run(None)
+}
+
+pub fn run(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     lightning_exchange::util::install_panic_hook();
     raise_nofile_limit();
@@ -1755,7 +1759,7 @@ fn main() -> anyhow::Result<()> {
         .event_interval(event_interval)
         .enable_all()
         .build()?;
-    runtime.block_on(async_main())
+    runtime.block_on(async_main(oms))
 }
 
 fn raise_nofile_limit() {
@@ -1851,10 +1855,25 @@ fn pin_current_thread_to_core(name: &str, label: &str) {
     }
 }
 
-async fn async_main() -> anyhow::Result<()> {
+async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Result<()> {
     let database_url = db::database_url_from_env()
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
-    let port = std::env::var("DESK_PORT").unwrap_or_else(|_| "4003".to_string());
+    let port = if oms.is_some() { "OMS_ADMIN_PORT" } else { "DESK_PORT" };
+    let port = std::env::var(port).unwrap_or_else(|_| "4003".to_string());
+    let oms_mode = oms.is_some();
+    let _oms_owner_lock = if let Some(config) = oms.as_ref() {
+        use sqlx::Connection;
+        let mut connection = sqlx::PgConnection::connect(&database_url).await?;
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
+            .bind(0x4f4d53_i32)
+            .bind(i32::from(config.shard))
+            .fetch_one(&mut connection)
+            .await?;
+        anyhow::ensure!(acquired, "OMS shard {} already has an owner", config.shard);
+        Some(connection)
+    } else {
+        None
+    };
     let public_market_data_enabled = std::env::var("DESK_PUBLIC_MARKET_DATA")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -1987,10 +2006,9 @@ async fn async_main() -> anyhow::Result<()> {
         AeronClient::new(&aeron_dir())
             .map_err(|e| anyhow::anyhow!("CounterForward resp Aeron init failed: {:?}", e))?,
     );
-    let desk_id: u64 = std::env::var("DESK_ID")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let desk_id = oms.as_ref().map(|config| u64::from(config.shard)).unwrap_or_else(|| {
+        std::env::var("DESK_ID").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
+    });
     let response_stream_id = order_update_stream_for_desk(desk_id as u16);
 
     // PR2 dual-write: every DB-worker mutation also publishes the
@@ -2656,7 +2674,7 @@ async fn async_main() -> anyhow::Result<()> {
         user_tx: Arc::new(lightning_exchange::api::UserTxRegistry::new()),
         next_order_id: Arc::new(AtomicU64::new(initial_id)),
         aeron_cmd_tx: Some(aeron_cmd_tx),
-        counter_forward_tx: Some(counter_forward_tx),
+        counter_forward_tx: (!oms_mode).then_some(counter_forward_tx),
         liq_cmd_tx: Some(liq_cmd_tx),
         pending_meta: Arc::new(DashMap::new()),
         pending_orders: Arc::new(DashMap::new()),
@@ -4721,9 +4739,14 @@ async fn async_main() -> anyhow::Result<()> {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let app = router(state).layer(cors);
+    if let Some(config) = oms {
+        anyhow::ensure!(config.shard_count == lightning_exchange::desk::counter_shard::counter_shard_count(), "OMS shard routing mismatch");
+        lightning_exchange::oms::start(config, state.clone()).await?;
+    }
+    let host = if oms_mode { "127.0.0.1" } else { "0.0.0.0" };
+    let app = if oms_mode { lightning_exchange::desk::api::rest_router(state) } else { router(state) }.layer(cors);
 
-    let addr_str = format!("0.0.0.0:{}", port);
+    let addr_str = format!("{host}:{port}");
     let tcp_nodelay = !matches!(
         std::env::var("DESK_TCP_NODELAY").as_deref(),
         Ok("0" | "false")

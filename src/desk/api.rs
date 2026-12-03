@@ -279,10 +279,17 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    use crate::ws_handler::ws_handler;
+    trading_routes()
+        .route("/ws", get(crate::ws_handler::ws_handler))
+        .with_state(state)
+}
+
+pub fn rest_router(state: AppState) -> Router {
+    trading_routes().with_state(state)
+}
+
+fn trading_routes() -> Router<AppState> {
     Router::new()
-        // WebSocket endpoint
-        .route("/ws", get(ws_handler))
         // Auth
         .route("/api/auth/register", post(handle_register))
         .route("/api/auth/login", post(handle_login))
@@ -347,7 +354,6 @@ pub fn router(state: AppState) -> Router {
         // Forces mark price for a symbol — used by integration tests to drive
         // liquidations without relying on live market data.
         .route("/api/debug/mark-price", post(handle_debug_mark_price))
-        .with_state(state)
 }
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────

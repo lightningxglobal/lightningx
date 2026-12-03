@@ -681,6 +681,33 @@ async fn enqueue_inline_reply(tx: &mpsc::Sender<(Vec<u8>, u64)>, reply: Vec<u8>)
     tx.send((reply, 0)).await.is_ok()
 }
 
+/// Run an authenticated command received on the OMS's internal route.
+pub async fn handle_oms_order(
+    user_id: i64,
+    packet: &[u8],
+    state: &AppState,
+    personal_tx: &mpsc::Sender<(Vec<u8>, u64)>,
+) -> Option<Vec<u8>> {
+    if !is_user_owned_by_this_desk(state, user_id) {
+        return Some(ws_sbe::encode_error("wrong OMS shard"));
+    }
+    let message = match packet.split_first() {
+        Some((0, binary)) => ClientMsg::parse_binary(binary),
+        Some((1, text)) => std::str::from_utf8(text).ok().and_then(ClientMsg::parse),
+        _ => None,
+    };
+    match message {
+        Some(message @ (ClientMsg::PlaceOrder { .. } | ClientMsg::CancelOrder { .. }
+            | ClientMsg::PlaceOrders { .. } | ClientMsg::BatchCancel { .. }
+            | ClientMsg::CancelAll | ClientMsg::CancelSymbol { .. } | ClientMsg::Ping)) => {
+            let mut session = WsSession::new();
+            session.user_id = Some(user_id);
+            handle_client_message(message, &mut session, state, personal_tx).await
+        }
+        _ => Some(ws_sbe::encode_error("unsupported OMS command")),
+    }
+}
+
 async fn handle_client_message(
     msg: ClientMsg,
     session: &mut WsSession,

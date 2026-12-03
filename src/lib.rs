@@ -8,6 +8,8 @@ pub mod transport;
 
 // ── 柜台子系统 (desk server + API) ───────────────────────────────────────────
 pub mod desk;
+pub mod gateway;
+pub mod oms;
 pub mod util;
 
 // ── Flat re-exports: preserve all existing `crate::module` paths ──────────────

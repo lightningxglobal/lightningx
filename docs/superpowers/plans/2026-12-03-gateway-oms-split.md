@@ -25,7 +25,7 @@
 - A duplicated fill or stale cancel confirmation cannot apply a second debit or release.
 - ORDER_SUBMITTED and OMS admission or durable acceptance have distinct capture points. A historical latency comparison uses equivalent semantics.
 
-## 1. Separate process identities and prove the order route
+## Task 1: Separate process identities and prove the order route
 
 **Files:** `Cargo.toml`, `src/bin/gateway.rs`, `src/bin/oms.rs`,
 `src/gateway/mod.rs`, `src/oms/mod.rs`, `src/transport/oms_link.rs`,
@@ -46,7 +46,7 @@
   engine against isolated PG. Compare the process IDs and route tags from the
   probe for UID 5 and 6. Commit the routing work.
 
-## 2. Move private trading handlers and settlement to OMS
+## Task 2: Move private trading handlers and settlement to OMS
 
 **Files:** `src/bin/desk_server.rs`, `src/gateway/mod.rs`,
 `src/oms/mod.rs`, `src/desk/api.rs`, `src/desk/ws_handler.rs`,
@@ -83,7 +83,7 @@
   attribution or repair. Check one cumulative fill update for each side and
   test both same-shard and cross-shard matching. Commit.
 
-## 3. Verify exclusive cutover and recovery
+## Task 3: Verify exclusive cutover and recovery
 
 **Files:** `src/oms/mod.rs`, `src/oms/recovery.rs`,
 `src/matching/execution_log.rs`, `src/bin/exchange_engine.rs`,
@@ -121,7 +121,7 @@
 - [ ] Re-run restart and lifecycle tests. Mark the M2 checklist only against
   observed recovery outcomes. Commit.
 
-## 4. Run Mac A/B and append tables to the existing baseline
+## Task 4: Run Mac A/B and append tables to the existing baseline
 
 **Files:** `examples/ws_ack_latency.rs` (reuse and add options only for missing
 sampling), `scripts/run_gateway_oms_baseline.sh` (isolated orchestration),

@@ -1,0 +1,37 @@
+use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, LocalSubscriber, Pub};
+
+use super::oms_link::Frame;
+
+const CHANNEL: &str = "aeron:ipc";
+const FRAGMENT_LIMIT: usize = 64;
+
+/// Create an exclusive publication on the calling worker. Separate publication
+/// sessions keep one stalled gateway from blocking another gateway's commit.
+pub struct OmsPublication {
+    publication: ExclusivePublisher,
+}
+
+impl OmsPublication {
+    pub fn new(client: &AeronClient, stream: i32) -> Result<Self, Error> {
+        let publication = client.add_exclusive_publication(CHANNEL, stream)?;
+        Ok(Self { publication })
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.publication.is_connected()
+    }
+
+    pub fn send(&self, frame: &Frame<'_>) -> Result<(), Error> {
+        let mut claim = self.publication.try_claim(frame.encoded_len())?;
+        frame.encode_into(claim.as_mut_slice());
+        claim.commit()
+    }
+}
+
+pub fn subscribe<F: FnMut(&[u8])>(
+    client: &AeronClient,
+    stream: i32,
+    on_packet: F,
+) -> Result<Box<LocalSubscriber<F>>, Error> {
+    client.add_local_subscription(CHANNEL, stream, FRAGMENT_LIMIT, on_packet)
+}

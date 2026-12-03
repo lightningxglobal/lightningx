@@ -78,6 +78,7 @@ async fn connect(port: u16, token: String) -> anyhow::Result<Socket> {
 async fn run_connection(
     port: u16,
     lane: usize,
+    nonce_offset: u64,
     token: String,
     warmup: usize,
     measured: usize,
@@ -97,7 +98,7 @@ async fn run_connection(
             measurement_start = Instant::now();
         }
         let order = wire::encode_client_place_order(
-            (lane as u64) << 48 | (index as u64 + 1),
+            (lane as u64) << 48 | (nonce_offset + index as u64 + 1),
             "BTC_USDT",
             0,
             0,
@@ -230,6 +231,13 @@ async fn run(workers: usize) -> anyhow::Result<()> {
         ensure!(interval > 0, "send interval must be positive");
         return ws_pipeline::run(ports, tokens, workers, warmup, measured, interval).await;
     }
+    let nonce_offset: u64 = std::env::var("WS_PROBE_NONCE_OFFSET")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    ensure!(
+        nonce_offset < (1 << 48) && warmup as u64 + (measured as u64) < (1 << 48) - nonce_offset,
+        "client nonce exceeds its 48-bit lane"
+    );
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(connections));
     let mut tasks = tokio::task::JoinSet::new();
     for (lane, token) in tokens.into_iter().enumerate() {
@@ -237,6 +245,7 @@ async fn run(workers: usize) -> anyhow::Result<()> {
         tasks.spawn(run_connection(
             ports[lane],
             lane,
+            nonce_offset,
             token,
             count(warmup),
             count(measured),

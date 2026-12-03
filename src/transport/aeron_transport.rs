@@ -1057,7 +1057,7 @@ impl PersistSubscriber {
             .add_subscription(
                 channel,
                 stream_id,
-                10_000,
+                10_000.min(PERSIST_RING),
                 PersistCallback {
                     tx,
                     dropped: dropped.clone(),
@@ -1099,9 +1099,12 @@ impl PersistSubscriber {
         self.client.do_work();
     }
 
-    /// Drive the underlying Aeron subscription and return one parsed frame
-    /// if available. Caller is expected to spin-loop until `None`.
+    /// Drain buffered frames before polling Aeron for another batch.
+    /// Caller is expected to spin-loop until `None`.
     pub fn poll(&mut self) -> Option<PersistFrame> {
+        if let Ok(frame) = self.rx.pop() {
+            return Some(frame);
+        }
         {
             let mut sub = self.subscriber.lock();
             let _ = sub.poll();
@@ -1129,6 +1132,59 @@ impl PersistSubscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated native Aeron Media Driver in AERON_DIR"]
+    fn persist_subscriber_drains_burst_without_dropping() {
+        let dir = std::env::var("AERON_DIR").expect("isolated AERON_DIR");
+        let client = Arc::new(AeronClient::new(&dir).expect("Aeron client"));
+        let mut subscriber = PersistSubscriber::new(client.clone(), "aeron:ipc", 703201).unwrap();
+        let mut publisher = PersistPublisher::new(client.clone(), "aeron:ipc", 703201).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !subscriber.is_connected() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "subscription never connected"
+            );
+            client.do_work();
+        }
+
+        // Fill the IPC image before polling so several batches are ready at once.
+        let count = 2 * 10_000;
+        for seq in 1..=count {
+            let mut frame = PersistFrame::zero();
+            frame.seq = seq;
+            while publisher.publish(&frame).is_err() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "publish stalled at {seq}"
+                );
+                client.do_work();
+            }
+        }
+
+        for expected in 1..=count {
+            loop {
+                let frame = subscriber.poll();
+                assert_eq!(
+                    subscriber.dropped_frames(),
+                    0,
+                    "persist callback ring overflowed"
+                );
+                if let Some(frame) = frame {
+                    let seq = frame.seq;
+                    assert_eq!(seq, expected);
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "missing persist frame {expected}"
+                );
+                client.do_work();
+            }
+        }
+        assert!(subscriber.poll().is_none());
+    }
 
     #[test]
     fn order_inbound_callback_pushes_to_ring() {

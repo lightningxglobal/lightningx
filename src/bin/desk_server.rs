@@ -4614,7 +4614,11 @@ async fn async_main() -> anyhow::Result<()> {
     let app = router(state).layer(cors);
 
     let addr_str = format!("0.0.0.0:{}", port);
-    tracing::info!("Desk Server listening on {}", addr_str);
+    let tcp_nodelay = !matches!(
+        std::env::var("DESK_TCP_NODELAY").as_deref(),
+        Ok("0" | "false")
+    );
+    tracing::info!(%addr_str, tcp_nodelay, "Desk Server listening");
 
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder as ConnBuilder;
@@ -4625,7 +4629,7 @@ async fn async_main() -> anyhow::Result<()> {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok((s, p)) => {
-                let _ = s.set_nodelay(true);
+                let _ = s.set_nodelay(tcp_nodelay);
                 (s, p)
             }
             Err(e) => {

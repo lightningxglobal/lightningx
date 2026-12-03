@@ -47,7 +47,11 @@ struct Samples {
 async fn connect(port: u16, token: String) -> anyhow::Result<Socket> {
     let host = format!("127.0.0.1:{port}");
     let tcp = TcpStream::connect(&host).await?;
-    tcp.set_nodelay(true)?;
+    let tcp_nodelay = !matches!(
+        std::env::var("WS_PROBE_TCP_NODELAY").as_deref(),
+        Ok("0" | "false")
+    );
+    tcp.set_nodelay(tcp_nodelay)?;
     let req = Request::builder()
         .uri("/ws")
         .header("Host", &host)

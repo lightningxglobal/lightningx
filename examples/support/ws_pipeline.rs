@@ -263,6 +263,7 @@ pub async fn run(
     let mut pairs = Vec::with_capacity(warmup + measured);
     let mut bad_timestamps = 0;
     let (mut first_send, mut last_send) = (u64::MAX, 0);
+    let mut last_open = 0;
     for (lane, (warm, slots, writer, reader)) in lanes.into_iter().enumerate() {
         let written = match writer.await? {
             Ok(written) => written,
@@ -314,6 +315,7 @@ pub async fn run(
             }
             if let Some(elapsed) = reply.open.and_then(|open| open.checked_sub(send)) {
                 open_ns.push(elapsed);
+                last_open = last_open.max(send + elapsed);
             }
             if [reply.ack, reply.open, reply.rejected]
                 .into_iter()
@@ -377,6 +379,14 @@ pub async fn run(
         ack_ns.len(),
         open_ns.len()
     );
+    if last_open > first_send {
+        let window = Duration::from_nanos(last_open - first_send).as_secs_f64();
+        let drain = Duration::from_nanos(last_open.saturating_sub(last_send)).as_secs_f64();
+        let rate = open_ns.len() as f64 / window;
+        println!(
+            "open_completion_window_s={window:.6} open_completed_per_s={rate:.2} open_drain_after_send_s={drain:.6}"
+        );
+    }
     for (label, mut samples) in [
         ("send_to_ack", ack_ns),
         ("send_to_first_order_update", open_ns),

@@ -120,7 +120,13 @@ async fn receive(
                     ensure!(next_decision <= total, "unexpected rejection count");
                     (index, None, None, None, Some(received))
                 }
-                Some(wire::ERROR_MSG) => anyhow::bail!("lane {lane} received an unpaired WS error"),
+                Some(wire::ERROR_MSG) => {
+                    let message = bytes
+                        .get(1)
+                        .and_then(|&length| bytes.get(2..2 + usize::from(length)))
+                        .map(String::from_utf8_lossy);
+                    anyhow::bail!("lane {lane} received an unpaired WS error: {message:?}");
+                }
                 _ => continue,
             };
             let reply = &mut replies[index];

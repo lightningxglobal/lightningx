@@ -6,7 +6,7 @@ fn channel() -> String {
     let term = std::env::var("OMS_IPC_TERM_LENGTH").unwrap_or_else(|_| "8m".to_owned());
     format!("aeron:ipc?term-length={term}")
 }
-const FRAGMENT_LIMIT: usize = 64;
+pub(crate) const FRAGMENT_LIMIT: usize = 64;
 
 /// Create an exclusive publication on the calling worker. Separate publication
 /// sessions keep one stalled gateway from blocking another gateway's commit.

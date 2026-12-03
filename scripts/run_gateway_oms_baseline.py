@@ -107,8 +107,9 @@ async def run_with_idle(probe, env, sensors, log):
         proc = await asyncio.create_subprocess_exec(str(probe), stdout=log, stderr=sp.STDOUT, env=env)
         try:
             return await asyncio.wait_for(proc.wait(), timeout=90)
-        except asyncio.TimeoutError:
-            proc.kill()
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if proc.returncode is None:
+                proc.kill()
             await proc.wait()
             raise
 
@@ -126,6 +127,7 @@ async def run_with_idle(probe, env, sensors, log):
             try:
                 tcp.setblocking(False)
                 if len(sensors) >= 15_000:
+                    tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     source = sources[(index // 46_000) % len(sources)]
                     tcp.bind((source, 12000 + index % 46_000))
                 await asyncio.wait_for(asyncio.get_running_loop().sock_connect(tcp, ("127.0.0.1", port)), 8)
@@ -164,8 +166,7 @@ async def run_with_idle(probe, env, sensors, log):
             await asyncio.gather(*(s.close() for s in sockets[start:start+1024]), return_exceptions=True)
 
 
-def run_case(case, layout, args, directory):
-    directory.mkdir()
+def run_case(case, layout, args, directory, aeron_dir):
     gateways = case.gateways or case.shards
     ports = free_ports(1 + max(gateways, case.shards))
     pg_port, client_ports = ports[0], ports[1:]
@@ -177,7 +178,7 @@ def run_case(case, layout, args, directory):
         DATABASE_URL=f"postgres://bench:{password}@127.0.0.1:{pg_port}/matching",
         EXCHANGE_JWT_SECRET=secret, SYMBOLS="BTC_USDT", ORDER_UPDATE_STREAM_COUNT=str(case.shards),
         OMS_SHARD_COUNT=str(case.shards), OMS_GATEWAY_IDS=",".join(map(str, range(gateways))),
-        AERON_DIR=str(directory / "ipc"), AERON_TRANSPORT="ipc", AERON_THREADING_MODE="SHARED",
+        AERON_DIR=str(aeron_dir), AERON_TRANSPORT="ipc", AERON_THREADING_MODE="SHARED",
         AERON_COUNTERS_BUFFER_LENGTH="1m",
         AERON_DIR_DELETE_ON_START="false", AERON_DIR_DELETE_ON_SHUTDOWN="false",
         AERON_SHARED_IDLE_STRATEGY="spin" if case.spin else "backoff",
@@ -228,7 +229,7 @@ def run_case(case, layout, args, directory):
     try:
         wait_for(lambda: sql("SELECT 1") == "1", "PG ready", children)
         start("aeronmd", args.aeronmd)
-        wait_for(lambda: (directory / "ipc" / "cnc.dat").exists(), "Aeron ready", children)
+        wait_for(lambda: (aeron_dir / "cnc.dat").exists(), "Aeron ready", children)
         start("pg-writer")
         wait_for(lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
                  "PG schema", children)
@@ -328,7 +329,9 @@ def main():
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--resume", action="store_true", help="skip already recorded case/layout rows")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--binary-sha", help="git SHA used for release binaries; defaults to HEAD")
+    parser.add_argument("--aeron-runtime-dir", type=Path, help="parent directory for per-case Media Driver files")
+    parser.add_argument("--binary-sha", help="git SHA used for split release binaries; defaults to HEAD")
+    parser.add_argument("--legacy-binary-sha", help="git SHA of a separately built legacy desk; defaults to --binary-sha")
     args = parser.parse_args()
     selected = [case for case in cases() if not args.case or any(case.name.startswith(key) for key in args.case)]
     if args.list:
@@ -349,27 +352,43 @@ def main():
     if target_limit > current:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target_limit, hard))
     git = args.binary_sha or sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    revisions = {"legacy": args.legacy_binary_sha or git, "split": git}
     version = sp.check_output([str(args.aeronmd), "-v"], text=True, stderr=sp.STDOUT).strip()
-    print(f"output={output} git={git} aeron={version}", flush=True)
+    print(f"output={output} git={revisions} aeron={version}", flush=True)
     results_path = output / "results.jsonl"
-    recorded = set()
+    recorded = {}
     if args.resume and results_path.exists():
         with results_path.open() as results:
             for row in map(json.loads, results):
-                if row["git"] == git:
-                    recorded.add((row["case"]["name"], row["layout"]))
+                if row["git"] == revisions[row["layout"]]:
+                    recorded[row["case"]["name"], row["layout"]] = row
     for case in selected:
         for layout in ("legacy", "split"):
             if (case.name, layout) in recorded:
                 continue
             name = f"{case.name}-{layout}"
+            directory = output / name
+            if directory.exists():
+                directory = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=output))
+            else:
+                directory.mkdir()
+            aeron_root = args.aeron_runtime_dir
+            if layout == "split" and (case.name, "legacy") in recorded:
+                prior = recorded[case.name, "legacy"]
+                aeron_root = prior.get("aeron_runtime_root")
+            aeron_dir = directory / "ipc"
+            if aeron_root is not None:
+                aeron_dir = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=aeron_root)) / "ipc"
             try:
-                result = run_case(case, layout, args, output / name)
+                result = run_case(case, layout, args, directory, aeron_dir)
             except (OSError, RuntimeError, sp.SubprocessError, AssertionError) as error:
                 result = {"passed": False, "error": str(error)}
             record = {
-                "case": asdict(case), "layout": layout, "git": git, "machine": platform.platform(),
-                "aeron": version, "counter_buffer": "1m", "logs": str(output / name), **result,
+                "case": asdict(case), "layout": layout, "git": revisions[layout], "machine": platform.platform(),
+                "aeron": version, "counter_buffer_requested": "1m", "logs": str(directory),
+                "aeron_dir": str(aeron_dir), "aeron_runtime_root": str(aeron_root) if aeron_root else None,
+                "cnc_bytes": (aeron_dir / "cnc.dat").stat().st_size if (aeron_dir / "cnc.dat").exists() else None,
+                **result,
             }
             with results_path.open("a") as report:
                 print(json.dumps(record, ensure_ascii=False), file=report)

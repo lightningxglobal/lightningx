@@ -13,7 +13,7 @@ use tower_service::Service;
 
 use crate::aeron_channels::{OMS_FUNDING_STREAM, aeron_dir};
 use crate::api::AppState;
-use crate::transport::oms_aeron::{IpcIdle, OmsPublication, subscribe};
+use crate::transport::oms_aeron::{FRAGMENT_LIMIT, IpcIdle, OmsPublication, subscribe};
 use crate::transport::oms_link::{
     Frame, FrameKind, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
 };
@@ -211,7 +211,17 @@ fn run_aeron(
     let mut idle = IpcIdle::new("OMS_AERON_SPIN");
     loop {
         client.do_work();
-        let mut did_work = sub.poll() + funding_sub.poll() > 0;
+        // This thread is the sole producer. Leave commands in Aeron until
+        // every worker can accept a full poll; keep draining replies meanwhile.
+        let read_commands = if commands
+            .iter()
+            .all(|worker| worker.capacity() >= FRAGMENT_LIMIT)
+        {
+            sub.poll() > 0
+        } else {
+            false
+        };
+        let mut did_work = funding_sub.poll() > 0 || read_commands;
         for _ in 0..64 {
             let Ok(packet) = replies.try_recv() else {
                 break;

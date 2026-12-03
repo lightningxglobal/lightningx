@@ -1,4 +1,41 @@
-# 交易所平台总体规划：程序、数据与基础设施
+# Rust 交易所平台架构图解
+
+**客户从交易站进入，员工从运营站进入。交易网关接收任意用户的请求，风控按风险组持有账户状态，撮合按合约持有订单簿。** 风控、账本、用户历史和公共行情可以在独立的核上消费同一笔已提交成交。
+
+|想看什么|文内位置|
+|---|---|
+|平台有哪些入口，子系统如何连接|[平台总图](#平台总图) · [程序与功能目录](#一程序目录)|
+|一笔委托从受理到入账的顺序|[委托与成交回流](#委托与成交回流)|
+|爆仓、保险基金和 ADL 各由谁执行|[风险处置](#风险处置)|
+|用户、币种、仓位、挂单和历史数据存在哪里|[数据写入与恢复](#数据写入与恢复) · [数据目录](#二数据目录)|
+|首版如何部署，后续 HA/DR 如何接入|[部署与故障域](#部署与故障域) · [交付和验收](#四交付和验收)|
+
+## 平台总图
+
+```mermaid
+flowchart TB
+    client["客户 · web-exchange / API"] -->|开户、权限、充提申请| acct["accountd · 用户与账户"]
+    client -->|REST / 私有 WS| gw["gatewayd · 交易接入"]
+    ops["运营 · admin-web"] -->|员工身份| admin["adminapid · 授权与审计"]
+    admin -->|账户限制| acct
+    admin -->|产品参数、停复市| ctrl["产品主数据与交易控制"]
+    acct -->|风险组、账户模式| gw
+    ctrl -->|规则版本| risk["riskd 或 pm-riskd · 预留与风险仓位"]
+    gw -->|按账户模式择一| risk
+    src["外部行情采集"] --> factors["riskfeedd · 指数与标记价"]
+    factors -->|有效估值切面| risk
+    risk -->|已授权委托| match["matcherd · 按合约撮合"]
+    match -->|成交及撤单终态| risk
+    match -->|成交| ledger["ledgerd · 清算与资金账"]
+    match -->|订单与成交| ud["userdatad · 私有历史"]
+    match -->|逐笔及盘口变化| md["marketdatad · 公共行情"]
+    md --> pub["pubgatewayd · 公共 WS"]
+    pub -->|盘口、逐笔、K 线| client
+    acct -->|资金申请| funds["资金工作流 · 钱包 / 托管适配"]
+    funds -->|冻结请求与外部回执| ledger
+```
+
+总图中的产品控制模块首版随 adminapid 部署。Risk 的两个引擎按账户模式二选一。资金筛查、签名、客服与对账的完整职责在程序目录中。以下阶段标记适用于所有图。
 
 以现货和线性永续的中心化交易所为基线。交付分四步：A 是使用测试资产、每个启用服务一个实例的端到端平台；B 是资金运营、安全、风险产品与运维功能完备；C 是生产等效容量、HA 和 DR 资格验证；D 是随产品选型开启的扩展。真实资金开放需要满足相应产品的 B 和 C 门槛。A 阶段即可模拟后续资金和风险接口。阶段代表首次需要的能力，后续阶段继承它。
 
@@ -37,7 +74,81 @@
 - 后台停市：admin-web → adminapid → 产品控制模块 → 有关 Risk/Matcher → 分片生效水位。后台分别显示已请求、部分生效和全部生效；撤单、迟到成交与清算按停市规则续办。
 - 客户提现：accountd 记录申请 → 资金筛查与授权 → Risk 归还交易额度 → Ledger 冻结 → 托管执行 → Ledger 按最终回执结算 → 对账与通知。用 withdrawal_id 串联申请、冻结、外部交易和凭证；广播超时按同键查询。
 
+### 委托与成交回流
+
+```mermaid
+sequenceDiagram
+    participant G as gatewayd
+    participant R as riskd 或 pm-riskd
+    participant M as matcherd
+    participant L as ledgerd
+    participant U as userdatad
+    G->>R: 下单，携带稳定请求键
+    R->>R: 按账户定序，持久提交预留和待发指令
+    par 两项都以风控持久提交为前提
+        R-->>G: RISK_ACCEPTED
+    and 撮合派发
+        R->>M: 已授权指令
+    end
+    M->>M: 按合约定序，提交成交及订单变化
+    par 独立消费同一已提交事实
+        M-->>R: 更新风险仓位、预留和待结算款
+    and 清算
+        M-->>L: 双方与费用按同一凭证入账
+    and 历史投影
+        M-->>U: 更新订单行及双侧成交明细
+    end
+    L-->>R: 结算确认，按原成交键冲回在途
+    R-->>G: 风险余额及仓位回报
+    R-->>U: 带账户序号的风险状态
+    L-->>U: 已结算资金明细
+```
+
+普通 Risk 有四个 Aeron I/O 线程，分别接网关委托、发撮合指令、接撮合回流、发网关回报。内部配置 N 组，每组一条委托处理线程和一条回流处理线程，按 `uid % N` 定位，同一账户用短临界区分配 `account_seq`。N=8 时共 20 个热路径线程，WAL、Media Driver 与后台任务单独分配资源。
+
+### 风险处置
+
+```mermaid
+flowchart TD
+    mark["riskfeedd · 有效标记价"] --> owner["普通 Risk / PM Risk · 权益低于维持保证金"]
+    owner --> coord["liquidationd · 冻结增险、跨合约撤单并重估"]
+    coord -->|仍不足| ioc["Risk 签发可平量，Matcher 分批执行保护价 IOC"]
+    ioc --> check["按实际成交重估权益和余仓"]
+    coord -->|已恢复| close["取消未决动作，对账结案"]
+    check -->|已恢复| close
+    check -->|可继续有序平仓| ioc
+    check -->|破产或流动性不足| fund["接管余仓，Ledger 核定缺口与保险基金预算"]
+    fund -->|基金可覆盖| resolve["按预算处置余仓，核对基金及案件流水"]
+    fund -->|基金不足且仓位已清| debt["记录剩余坏账，进入资金处置"]
+    fund -->|基金不足且仍有风险仓位| adl["ADL 自动减仓 · 选择反向盈利对手方"]
+    adl --> pair["双方 Risk 锁定可平量，PM 复核组合"]
+    pair --> commit["Matcher 记录双侧配对，Ledger 按同一配对键结算"]
+    commit --> check
+```
+
+普通和 PM 账户共用一个处置服务。候选不足或配对结果未知时，保留余仓与案件状态，按原配对键核实后续办。
+
 ## 二、数据目录
+
+### 数据写入与恢复
+
+```mermaid
+flowchart TB
+    identity["accountd / 产品控制"] -->|直接事务写| master["PG · 用户、账户、currency、合约与规则版本"]
+    money["ledgerd"] -->|直接事务写| journal["PG · 凭证、余额、基金、结算断点"]
+    riskstate["Risk / PM · 预留、仓位、在途"] --> local["交易本地盘 · 分域 WAL 与快照"]
+    book["Matcher · 挂单 FIFO、订单终态、成交"] --> local
+    local -->|按源异步连续归档| archive["PG · 恢复基线、业务增量与未决意图"]
+    projection["userdatad · 独立消费各域事件"] --> history["PG · 当前及历史委托、成交明细、私有视图"]
+    local -->|进程重启| replay["本地快照加已提交 WAL"]
+    master --> restore["PG 独立恢复工具 · 选择各域依赖闭合的位置"]
+    journal --> restore
+    archive --> restore
+    restore --> verify["空交易盘重建，核对资金、仓位、挂单顺序和待办"]
+    history -->|供查询和交叉核对| verify
+```
+
+图中四个 PG 方框是同一套数据库中的逻辑数据域。若交易盘永久损坏，数据库恢复工具只能证明恢复到最后一个完整归档且依赖闭合的位置。每个来源要分别监控已提交、已归档和已应用的序号。
 
 每个域拥有自己的表与写入凭据。A 阶段可共用一套独立部署的 PG，重查询、批导出与异步写入分配独立连接和资源预算。PG 支撑离线查询和冷启动。本地 WAL 记录业务决议，PG 的数据库 WAL 用于数据库备份/PITR，两者分别演练。
 
@@ -56,6 +167,35 @@
 存储验收在空交易盘上从 PG 输出用户、资产、资金、仓位、活动委托、历史成交及未决事项，重建簿和风险状态，再与同一水位的原生回放核对。异步归档的可证明恢复点取决于 PG 已完整收到的跨域切面。[数据字段、持久性与冷启动验收](single-instance-exchange-design.md#postgresql-独立恢复路径)
 
 ## 三、基础设施目录
+
+### 部署与故障域
+
+```mermaid
+flowchart TB
+    subgraph A["A / B · 单实例平台"]
+        edge["客户公网入口 / 员工内网入口"] --> app["Web、账户、管理、公私网关"]
+        app -->|交易指令| hot["交易核 · Risk、Matcher、Media Driver"]
+        hot -->|已提交事实| back["清算、私有数据、行情、对账"]
+        hot --> disk["交易机持久盘 · 业务 WAL 与快照"]
+        app --> db["独立存储与主机 · PostgreSQL"]
+        back --> db
+        disk -->|异步归档| db
+        db --> backup["隔离备份 · PG 基础备份与数据库 WAL"]
+        app -.-> obs["监控、审计与告警"]
+        hot -.-> obs
+        back -.-> obs
+    end
+    subgraph C["C · 多故障域与异地恢复"]
+        ha["同地域 · 权威组跨故障域多数派复制"]
+        dr["异地 · 业务日志、快照、PG 备份与恢复清单"]
+        dr --> reopen["隔离旧写者、恢复、对账、重新开市"]
+    end
+    hot -.->|引入独立复制协议| ha
+    disk -.->|已提交日志与快照| dr
+    backup -.->|跨地域备份| dr
+```
+
+交易消息使用 SBE/Aeron。HA 使用独立复制传输，DR 从业务归档与数据库备份恢复。交易核、后台和入口表示资源边界；A 阶段每个启用的服务只运行一个实例。生产阶段还要分别验证 PG 故障切换与密钥恢复。
 
 |资源|A 单实例配置|B/C 生产化及验证|
 |---|---|---|

@@ -1,4 +1,10 @@
 use aeron_wrapper::AeronClient;
+use lightning_exchange::matching::execution_log::ExecutionLog;
+use std::path::{Path, PathBuf};
+
+#[path = "support/execution_journal.rs"]
+mod execution_journal;
+use execution_journal::Event as ExecutionEvent;
 use lightning_exchange::{
     account_repository::AccountRepository,
     aeron_channels::{
@@ -26,6 +32,12 @@ use lightning_exchange::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn symbol_execution_path(dir: &Path, symbol: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(!symbol.is_empty() && symbol.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_'),
+        "invalid symbol for local execution journal");
+    Ok(dir.join(format!("{symbol}.log")))
+}
 
 fn now_ns() -> u64 {
     SystemTime::now()
@@ -234,11 +246,12 @@ fn publish_order_update(
     msg: &OrderUpdateMsg,
     live: bool,
     epoch: i64,
+    capture: &mut Option<Vec<ExecutionEvent>>,
 ) {
     // Journal-replay / standby mode: state is being rebuilt or shadowed,
     // nothing leaves the process — and the per-stream sequence must not
     // advance for messages that were never sent.
-    if !live {
+    if !live && capture.is_none() {
         return;
     }
     let idx = response_stream_index(stream_id, publishers.len());
@@ -249,7 +262,11 @@ fn publish_order_update(
         // any epoch lower than the highest they have seen (zombie leader).
         sequenced.sequence = lightning_exchange::leader::stamp_epoch(epoch, *seq);
     }
-    let _ = publishers[idx].publish(&sequenced);
+    if let Some(events) = capture {
+        events.push(ExecutionEvent::OrderUpdate(stream_id, sequenced));
+    } else {
+        let _ = publishers[idx].publish(&sequenced);
+    }
 }
 
 fn env_core_at(name: &str, index: usize) -> Option<usize> {
@@ -459,6 +476,7 @@ fn spawn_symbol_thread(
     // (recording_id, position) the restored snapshot was taken at; the
     // replay skips everything up to here (T4).
     snap_bound: Option<(i64, i64)>,
+    execution_path: Option<PathBuf>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name(format!("match-{}", symbol))
@@ -608,6 +626,17 @@ fn spawn_symbol_thread(
             let mut open_counts: HashMap<u64, u32> = HashMap::new();
             // Band fallback anchor when the book is empty/one-sided.
             let mut last_trade_ticks: i64 = 0;
+
+            let mut execution_log = execution_path.as_ref().map(|path| {
+                ExecutionLog::open(path)
+                    .unwrap_or_else(|error| panic!("[{symbol}] open execution log: {error}"))
+            });
+            let replay_end = execution_log.as_ref().map_or(0, ExecutionLog::last_sequence);
+            let mut replay_next = 1;
+            let mut captured = execution_log.as_ref().map(|_| Vec::new());
+            if execution_log.is_some() && replay_end == 0 {
+                tracing::info!("[{symbol}] local execution replay complete: 0 commands");
+            }
 
             // ── Input-stream journal (EXCHANGE_ARCHIVE_CONTROL) ──────────
             // Order of operations matters:
@@ -778,10 +807,48 @@ fn spawn_symbol_thread(
 
                 let batch_start = Instant::now();
                 let mut batch_count: u32 = 0;
-                while let Some(msg) = match replay_sub.as_mut() {
-                    Some(rs) => rs.poll(),
-                    None => subscriber.poll(),
-                } {
+                loop {
+                    let recovered = if replay_next <= replay_end {
+                        Some(execution_log.as_mut().unwrap().read(replay_next).unwrap_or_else(|error| {
+                            panic!("[{symbol}] read execution {replay_next}: {error}")
+                        }))
+                    } else {
+                        None
+                    };
+                    let (msg, recovered_time) = if let Some(record) = recovered.as_ref() {
+                        let (timestamp, msg) = execution_journal::decode_command(record)
+                            .unwrap_or_else(|| panic!("[{symbol}] invalid recorded input {replay_next}"));
+                        (msg, Some(timestamp))
+                    } else {
+                        let msg = match replay_sub.as_mut() {
+                            Some(rs) => rs.poll(),
+                            None => subscriber.poll(),
+                        };
+                        let Some(msg) = msg else { break };
+                        (msg, None)
+                    };
+                    let timestamp = recovered_time.unwrap_or_else(now_ns);
+                    let live = live && recovered.is_none();
+                    let encoded = if let Some(log) = execution_log.as_mut() {
+                        let Some((id, command)) = execution_journal::encode_command(&msg, timestamp) else {
+                            tracing::warn!("[{symbol}] invalid execution command identifier");
+                            continue;
+                        };
+                        if recovered.is_none() {
+                            if let Some(seq) = log.sequence_for(id) {
+                                let original = log.read(seq).expect("verified execution record");
+                                if original.command[8..] == command[8..] {
+                                    tracing::debug!("[{symbol}] duplicate command {id}, original execution {seq}");
+                                } else {
+                                    tracing::warn!("[{symbol}] conflicting command ID {id}");
+                                }
+                                continue;
+                            }
+                        }
+                        Some((id, command))
+                    } else {
+                        None
+                    };
                     batch_count += 1;
                     // Refresh Aeron client heartbeat every 256 msgs so a
                     // big burst (e.g. MM cancel-replace × 40 quotes × N
@@ -794,7 +861,7 @@ fn spawn_symbol_thread(
                     if batch_count & 0xff == 0 {
                         client.do_work();
                     }
-                    match msg {
+                    'command: { match msg {
                         InboundMsg::NewOrder(req) => {
                             if live {
                                 m_orders.inc();
@@ -818,17 +885,18 @@ fn spawn_symbol_thread(
                                         client_order_id,
                                         participant_id,
                                         4,
-                                        now_ns(),
+                                        timestamp,
                                     ),
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
-                                continue;
+                                break 'command;
                             }
                             // if let Some(ref t) = tracer {
                             //     t.record_sym(MS_AERON_ORDER_RECV, req.client_order_id, &req.symbol);
                             // }
-                            let ts = now_ns();
+                            let ts = timestamp;
                             let side = if req.side == 0 { Side::Buy } else { Side::Sell };
                             let tif = match req.time_in_force {
                                 0 => TimeInForce::GTC,
@@ -851,8 +919,9 @@ fn spawn_symbol_thread(
                                     ),
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
-                                continue;
+                                break 'command;
                             }
                             if breaker.is_halted(ts) {
                                 // Cancel-only mode: reject new orders during
@@ -869,8 +938,9 @@ fn spawn_symbol_thread(
                                     ),
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
-                                continue;
+                                break 'command;
                             }
                             if outside_price_band(
                                 &engine,
@@ -891,8 +961,9 @@ fn spawn_symbol_thread(
                                     ),
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
-                                continue;
+                                break 'command;
                             }
                             // reject_reason 6 (was realtime STP) is retired:
                             // self-trade handling moved to offline compliance
@@ -915,8 +986,9 @@ fn spawn_symbol_thread(
                                     ),
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
-                                continue;
+                                break 'command;
                             }
                             let participant_id: u64 = req.participant_id;
                             if max_open_orders > 0
@@ -937,8 +1009,9 @@ fn spawn_symbol_thread(
                                     ),
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
-                                continue;
+                                break 'command;
                             }
                             let order = if req.price_ticks == 0 {
                                 Order::new_market(req.client_order_id, side, quantity_lots, ts)
@@ -975,6 +1048,7 @@ fn spawn_symbol_thread(
                                         ),
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
                                     // if let Some(ref t) = tracer {
                                     //     t.record_sym(
@@ -1127,8 +1201,11 @@ fn spawn_symbol_thread(
                                                 req.client_order_id, maker_order_id, req.participant_id,
                                                 fill_price, fill_qty, ts,
                                             ), live, leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                         );
-                                        if live {
+                                        if let Some(events) = &mut captured {
+                                            events.push(ExecutionEvent::Trade(trade));
+                                        } else if live {
                                             let _ = trade_pub.publish(&trade);
                                         }
                                         // GC routing metadata for makers this fill fully
@@ -1148,6 +1225,7 @@ fn spawn_symbol_thread(
                                         &update,
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
                                     // if let Some(ref t) = tracer {
                                     //     t.record_sym(
@@ -1161,14 +1239,14 @@ fn spawn_symbol_thread(
                         }
 
                         InboundMsg::CancelOrder(req) => {
-                            let ts = now_ns();
+                            let ts = timestamp;
                             let cancel_oid: u64 = req.order_id;
                             let request_stream_id = req.response_stream_id;
                             if req.participant_id != 0
                                 && uid_map.get(&cancel_oid).is_some_and(|(owner, _)| *owner != req.participant_id)
                             {
                                 tracing::warn!("[{symbol}] rejected cancel from a non-owner");
-                                continue;
+                                break 'command;
                             }
                             match engine.cancel_order(cancel_oid) {
                                 Ok(res) => {
@@ -1193,6 +1271,7 @@ fn spawn_symbol_thread(
                                         ),
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
                                 }
                                 Err(_) => {
@@ -1214,12 +1293,34 @@ fn spawn_symbol_thread(
                                             ),
                                     live,
                                     leader_epoch.unwrap_or(0),
+                                    &mut captured,
                                 );
                                     }
                                 }
                             }
                         }
+                    } }
+                    if let Some((id, command)) = encoded {
+                        let events = captured.as_mut().unwrap();
+                        let bodies: Vec<_> = events.iter().map(ExecutionEvent::encode).collect();
+                        if let Some(record) = recovered {
+                            assert_eq!(record.events, bodies, "[{symbol}] execution replay diverged at {replay_next}");
+                            replay_next += 1;
+                            if replay_next > replay_end {
+                                tracing::info!("[{symbol}] local execution replay complete: {replay_end} commands");
+                            }
+                        } else {
+                            let buffer: Vec<_> = bodies.iter().map(|(stream, body)| (*stream, body.as_slice())).collect();
+                            execution_log.as_mut().unwrap().commit(id, &command, &buffer)
+                                .unwrap_or_else(|error| panic!("[{symbol}] execution commit: {error}"));
+                            for output in events.iter() {
+                                output.publish(&mut ou_pubs, &mut trade_pub)
+                                    .unwrap_or_else(|error| panic!("[{symbol}] committed execution publication: {error:?}"));
+                            }
+                        }
+                        events.clear();
                     }
+
                 }
 
                 // Journal replay end detection: the bounded replay closes
@@ -1360,11 +1461,18 @@ async fn main() -> anyhow::Result<()> {
     lightning_exchange::util::install_panic_hook();
 
     let journal_mode = lightning_exchange::transport::journal::archive_config_from_env().is_some();
+    let execution_dir = std::env::var_os("MATCHER_EXECUTION_DIR").map(PathBuf::from);
     let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");
     if separate_ipc_order_sessions_enabled(&orders_channel()) && (journal_mode || leader_election) {
         anyhow::bail!(
             "Separate IPC order sessions require a single engine without Archive or leader election"
         );
+    }
+
+    if let Some(dir) = &execution_dir {
+        anyhow::ensure!(!journal_mode && !leader_election,
+            "local execution logging requires a single matcher without Archive");
+        std::fs::create_dir_all(dir)?;
     }
 
     let database_url = db::database_url_from_env()
@@ -1381,7 +1489,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("DB connected");
 
     // Cancel stale bot orders from previous session.
-    {
+    if execution_dir.is_none() {
         let repo = AccountRepository::new(&pool);
         let bot_stale: Vec<(i64, i64, String, String, f64, f64, f64)> = sqlx::query_as(
             "SELECT o.id, o.user_id, o.symbol, o.side, o.quantity, o.filled, COALESCE(o.freeze_price, COALESCE(o.price, 0.0))
@@ -1445,7 +1553,19 @@ async fn main() -> anyhow::Result<()> {
     if journal_mode {
         tracing::info!("journal mode: skipping PG order-book seed (replay rebuilds state)");
     }
-    let rows = if journal_mode {
+    if let Some(dir) = &execution_dir {
+        let active_symbols: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT symbol FROM orders WHERE status IN ('PENDING', 'TRADING')",
+        ).fetch_all(&pool).await?;
+        for symbol in active_symbols {
+            if symbols.contains(&symbol) {
+                let log = ExecutionLog::open(symbol_execution_path(dir, &symbol)?)?;
+                anyhow::ensure!(log.last_sequence() > 0,
+                    "cannot start durable matching for {symbol}: active PG orders have no execution journal");
+            }
+        }
+    }
+    let rows = if journal_mode || execution_dir.is_some() {
         Vec::new()
     } else {
         sqlx::query_as::<_, DbOrder>(
@@ -1780,6 +1900,7 @@ async fn main() -> anyhow::Result<()> {
             leadership.clone(),
             snapshot_pool.clone(),
             snap_bound,
+            execution_dir.as_ref().map(|dir| symbol_execution_path(dir, symbol)).transpose()?,
         );
         handles.push(handle);
     }

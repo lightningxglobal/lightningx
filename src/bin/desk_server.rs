@@ -472,6 +472,41 @@ fn remove_runtime_order(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64, c
     }
 }
 
+fn restored_order_margin(
+    symbol: &str,
+    freeze_price: f64,
+    quantity: f64,
+    filled: f64,
+    trades: Vec<(i64, i64)>,
+) -> Result<i64, &'static str> {
+    use lightning_exchange::desk::risk::calc::{calc_initial_margin_atoms, calc_notional_atoms};
+    use lightning_exchange::symbol_rules::SymbolRules;
+    let rules = SymbolRules::for_symbol(symbol);
+    let price = rules.price_to_ticks(freeze_price)?;
+    let total = rules.quantity_to_lots(quantity)?;
+    let persisted_filled = if filled == 0.0 { 0 } else { rules.quantity_to_lots(filled)? };
+    let margin_for = |ticks, lots| calc_initial_margin_atoms(
+        calc_notional_atoms(ticks, lots, rules.notional_scale), rules.default_leverage,
+    );
+    let mut executed_lots = 0_i64;
+    let mut remaining = margin_for(price, total);
+    for (trade_price, trade_size) in trades {
+        if trade_price <= 0 || trade_size <= 0
+            || trade_price % rules.price_tick_atoms != 0
+            || trade_size % rules.quantity_step_atoms != 0
+        {
+            return Err("persisted trade does not match symbol tick and lot sizes");
+        }
+        let lots = trade_size / rules.quantity_step_atoms;
+        executed_lots = executed_lots.checked_add(lots).ok_or("execution quantity overflow")?;
+        remaining = remaining.saturating_sub(margin_for(trade_price / rules.price_tick_atoms, lots));
+    }
+    if persisted_filled != executed_lots {
+        return Err("persisted order fills and trades disagree");
+    }
+    Ok(remaining.max(0))
+}
+
 fn try_freeze_cache(cache: &AccountCache, user_id: i64, asset: &str, amount: f64) -> bool {
     if amount <= 0.0 {
         return true;
@@ -1977,6 +2012,27 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
         .fetch_all(&pool)
         .await
         .unwrap_or_default();
+        let mut executions = HashMap::<i64, Vec<(i64, i64)>>::new();
+        if let Some((shard, count)) = oms_shard {
+            let fills: Vec<(i64, i64, i64)> = sqlx::query_as(
+                "WITH active AS (
+                     SELECT id FROM orders
+                     WHERE status IN ('PENDING', 'TRADING') AND mod(user_id, $1::bigint) = $2
+                 )
+                 SELECT a.id, t.price_atoms, t.quantity_atoms FROM active a
+                 JOIN trades t ON t.buy_order_id = a.id
+                 UNION ALL
+                 SELECT a.id, t.price_atoms, t.quantity_atoms FROM active a
+                 JOIN trades t ON t.sell_order_id = a.id",
+            )
+            .bind(i64::from(count))
+            .bind(i64::from(shard))
+            .fetch_all(&pool)
+            .await?;
+            for (order, price, size) in fills {
+                executions.entry(order).or_default().push((price, size));
+            }
+        }
         for (id, user_id, symbol, side, freeze_price, quantity, filled) in rows {
             if !owns_user(user_id) {
                 continue;
@@ -1986,6 +2042,17 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
             let n = sb.len().min(16);
             sym_bytes[..n].copy_from_slice(&sb[..n]);
             let side_byte: u8 = if side == "buy" { 0 } else { 1 };
+            let remaining_margin_atoms = if oms_mode {
+                restored_order_margin(
+                    &symbol,
+                    freeze_price.unwrap_or(0.0),
+                    quantity,
+                    filled,
+                    executions.remove(&id).unwrap_or_default(),
+                ).map_err(|error| anyhow::anyhow!("restore order {id}: {error}"))?
+            } else {
+                0
+            };
             open_order_meta.insert(
                 id as u64,
                 OrderRuntimeMeta {
@@ -1997,7 +2064,7 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
                     side: side_byte,
                     symbol: sym_bytes,
                     liq_price_ticks: 0,
-                    remaining_margin_atoms: 0, // pre-existing open orders: margin state unknown after restart
+                    remaining_margin_atoms,
                 },
             );
         }

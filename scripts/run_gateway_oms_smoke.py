@@ -64,6 +64,8 @@ def main():
     lifecycle = os.environ.get('OMS_SMOKE_LIFECYCLE')
     legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
+    matcher_restart = os.environ.get('OMS_SMOKE_MATCHER_RESTART') == '1'
+    owner_restart = os.environ.get('OMS_SMOKE_OWNER_RESTART') == '1'
     secret = secrets.token_hex(32)
     deposit_secret = secrets.token_hex(32)
     password = secrets.token_hex(20)
@@ -89,6 +91,9 @@ def main():
 
     if live_funding:
         env.update(FUNDING_PERIOD_SECS="2", FUNDING_INTEREST_E9="1000000")
+
+    if matcher_restart:
+        env["MATCHER_EXECUTION_DIR"] = str(output / "executions")
 
     def start(name, path, **overrides):
         with (output / f"{name}.log").open("w") as log:
@@ -220,6 +225,65 @@ def main():
                     balances = json.load(response)
                 usdt = next(account for account in balances if account["asset"] == "USDT")
                 assert float(usdt["balance_str"]) == 10_000, balances
+
+        if matcher_restart or owner_restart:
+            def order_request(method, path, body=None):
+                headers = {"Authorization": f"Bearer {token(secret, 5)}",
+                           "Content-Type": "application/json"}
+                req = Request(f"http://127.0.0.1:{gateway7}{path}",
+                              data=json.dumps(body).encode() if body is not None else None,
+                              headers=headers, method=method)
+                with urlopen(req, timeout=5) as response:
+                    return json.load(response)
+
+            order = order_request("POST", "/api/orders", dict(
+                symbol="BTC_USDT", side="buy", order_type="gtc",
+                price=100, quantity=2, client_order_id="restart-11",
+            ))
+            order_id = int(order["id"])
+            if matcher_restart:
+                journal = output / "executions" / "BTC_USDT.log"
+                assert journal.is_file(), "matcher did not commit its execution to the local journal"
+            wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "PENDING",
+                     "resting order in PostgreSQL", child_processes)
+            wait_for(lambda: int(sql(
+                "SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'"
+            )) > 0, "persisted collateral", child_processes)
+            if matcher_restart:
+                name = "engine"
+                new_name = "engine-replay"
+                target = binaries / "exchange-engine"
+                expected_ready = "local execution replay complete"
+                overrides = {}
+            else:
+                name = "oms-1"
+                new_name = "oms-replay"
+                target = binaries / "oms"
+                expected_ready = "OMS ready on Aeron"
+                overrides = {"OMS_SHARD_ID": "1"}
+                probe = subprocess.run(
+                    [str(target)], cwd=output, env=dict(env, **overrides),
+                    capture_output=True, text=True, timeout=5,
+                )
+                assert probe.returncode != 0 and "already has an owner" in probe.stderr, probe.stderr
+            _, process = next(child for child in child_processes if child[0] == name)
+            process.kill()
+            process.wait(timeout=5)
+            child_processes.remove((name, process))
+            start(new_name, target, **overrides)
+            wait_for(
+                lambda: expected_ready in (output / f"{new_name}.log").read_text(),
+                f"{name} replay", child_processes,
+            )
+            order_request("DELETE", f"/api/orders/{order_id}")
+            wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "CANCELED",
+                     "cancel after matcher restart", child_processes)
+            assert sql(f"SELECT count(*) FROM matching_events WHERE order_id={order_id}") == "2"
+            assert sql(f"SELECT COUNT(*) FROM matching_events WHERE order_id={order_id} AND response_stream_id <> 201") == "0"
+            wait_for(lambda: sql("SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'") == "0",
+                     "recovered order collateral released once", child_processes)
+            print(f"{name} restart restored the active order and released collateral through OMS shard 1")
+            return
 
         if live_funding:
             def call(path, data, uid=None):

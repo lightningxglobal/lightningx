@@ -159,3 +159,20 @@
 - macOS 单柜台 75 µs 和闭环位于 `/private/tmp/matching-single-paired.8xaEue`，50 µs 位于 `/private/tmp/matching-single-50.zWL73b`。多柜台日志位于 `/private/tmp/matching-four-mac.kexSwm`、`/private/tmp/matching-six-mac.ZSaVGA` 和 `/private/tmp/matching-eight-mac54.wK72Nh`。
 - Linux 88 位于 `/tmp/matching-eight-desk.1qNlpQ`。
 - matching-dev 位于 `/tmp/matching-88-binaries.TQHr6F/test.9fvDUn` 和 `/tmp/matching-88-binaries.TQHr6F/test.Am0jBQ`。
+
+
+### Linux 88 八柜台 Aeron 会话与传输对照
+
+8 个柜台、96 条 WS、每连接 50 µs、10,000 笔预热和 480,000 笔正式委托。柜台采用相同的物理核内分离和退避，撮合及原生 C Media Driver 1.52 `88b3b3a5b2` 忙等。IPC 只有一个驱动；UDP 用两个不同驱动目录，八柜台和 PG writer 共用柜台侧驱动，撮合用另一驱动，窗口内 UDP 端点为 Linux 本机回环。所有组的 IPC 或 UDP term 为 64 MiB。UDP 独立会话的隔离构建仅去掉了试验开关限于 IPC 的分支；会话数取柜台实际注册记录。以下分位数单位为 µs，原始日志位于 88 的 `/tmp/matching-eight-desk.1qNlpQ`。
+
+|委托传输|Media Driver 数|实际委托会话数|实发/秒|OPEN 完成/秒|ACK p50 / p90 / p99 / p99.9|首个 OPEN p50 / p90 / p99 / p99.9|IPC 阻塞队首位置数|原始日志|
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+|IPC 共享|1|1|451,181|439,189|1768.591 / 4145.156 / 7243.750 / 10721.158|🚩 4988.774 / 39250.359 / 50705.019 / 55326.471|101| `w0_aeron_transport_ipc_shared_1796298111.log` |
+|IPC 独立|1|8|473,458|457,658|1774.331 / 4123.815 / 7286.751 / 11400.136|🚩 5107.838 / 47916.938 / 56288.221 / 60059.133|0| `w0_aeron_transport_ipc_exclusive_1796298155.log` |
+|UDP 共享|2|1|513,791|251,293|1734.256 / 4169.721 / 12108.380 / 25084.995|🚩 751309.399 / 1045792.155 / 1237984.276 / 1257387.843|—| `w0_aeron_transport_udp_exclusive_1796298199.log` |
+|UDP 独立，默认接收缓冲|2|8|461,194|230,549|1615.311 / 4013.358 / 9237.864 / 17891.850|🚩 774387.318 / 1126922.645 / 1278478.833 / 1314764.809|—| `w0_aeron_transport_verified8_udp_exclusive_1796298389.log` |
+|UDP 独立，4 MiB 接收缓冲|2|8|438,412|361,515|1646.700 / 4050.767 / 7455.969 / 11054.435|🚩 234442.611 / 328247.975 / 349472.821 / 358777.772|—| `w0_aeron_transport_rcv4m_udp_exclusive_1796298433.log` |
+
+两轮 IPC 的委托流分别有 2,701 和 19,487 条位置样本。共享会话观察到 101 个独立队首位置挡住后续已提交帧，最长至少 2.725 ms。独立会话未观察到这种阻塞，日志文件从 30 个增加到 37 个，每文件逻辑长度 201,330,688 字节。IPC 组合的实际发单率相差约 5%，首个 OPEN p50 均约 5 ms。
+
+UDP 默认缓冲的独立会话组，柜台侧驱动发送 82,178 次 NAK，撮合侧驱动收到 80,172 次 NAK、记录 1,504 次重传。两侧驱动将 `AERON_SOCKET_SO_RCVBUF` 设为 4 MiB 后，Linux 接收套接字实际报告 `rb8388608`，本轮两侧的 NAK 与重传计数均为 0。回报端口 20122 曾观察到约 1.48 MB 的 UDP 接收队列积压，首个 OPEN p50 仍为 234 ms。所有档收齐正式 ACK 和首条 OPEN，并通过 490,000 笔含预热的 PG 逐笔核对。

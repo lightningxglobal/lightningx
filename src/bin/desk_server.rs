@@ -1858,8 +1858,7 @@ fn pin_current_thread_to_core(name: &str, label: &str) {
 async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Result<()> {
     let database_url = db::database_url_from_env()
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
-    let port = if oms.is_some() { "OMS_ADMIN_PORT" } else { "DESK_PORT" };
-    let port = std::env::var(port).unwrap_or_else(|_| "4003".to_string());
+    let port = std::env::var("DESK_PORT").unwrap_or_else(|_| "4003".to_owned());
     let oms_mode = oms.is_some();
     let oms_shard = oms.as_ref().map(|config| (config.shard, config.shard_count));
     let owns_user = move |uid| oms_shard.is_none_or(|(shard, count)| {
@@ -4802,12 +4801,12 @@ async fn async_main(oms: Option<lightning_exchange::oms::Config>) -> anyhow::Res
         anyhow::ensure!(config.shard_count == lightning_exchange::desk::counter_shard::counter_shard_count(), "OMS shard routing mismatch");
         let order_meta = open_order_meta.clone();
         let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
-        lightning_exchange::oms::start(config, state.clone(), is_owner).await?;
+        lightning_exchange::oms::start(config, state, is_owner).await?;
+        tokio::signal::ctrl_c().await?;
+        return Ok(());
     }
-    let host = if oms_mode { "127.0.0.1" } else { "0.0.0.0" };
-    let app = if oms_mode { lightning_exchange::desk::api::rest_router(state) } else { router(state) }.layer(cors);
-
-    let addr_str = format!("{host}:{port}");
+    let app = router(state).layer(cors);
+    let addr_str = format!("0.0.0.0:{port}");
     let tcp_nodelay = !matches!(
         std::env::var("DESK_TCP_NODELAY").as_deref(),
         Ok("0" | "false")

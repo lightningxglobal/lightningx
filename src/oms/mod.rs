@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use crate::transport::oms_rpc::{packet_into_request, response_into_packet, status_packet};
 use aeron_wrapper::AeronClient;
 use anyhow::{Context, Result, ensure};
+use axum::http::StatusCode;
 use dashmap::DashMap;
 use tokio::sync::{mpsc, oneshot};
+use tower_service::Service;
 
 use crate::aeron_channels::{OMS_FUNDING_STREAM, aeron_dir};
 use crate::api::AppState;
@@ -81,14 +84,22 @@ type OrderOwner = Arc<dyn Fn(i64, u64) -> bool + Send + Sync>;
 
 pub async fn start(config: Config, state: AppState, is_owner: OrderOwner) -> Result<()> {
     let (out, replies) = mpsc::channel(REPLY_QUEUE);
+    let rest = crate::api::rest_router(state.clone());
     let mut commands = Vec::with_capacity(config.workers);
     for _ in 0..config.workers {
         let (tx, rx) = mpsc::channel(COMMANDS_PER_WORKER);
         commands.push(tx);
-        tokio::spawn(run_worker(state.clone(), rx, out.clone(), is_owner.clone()));
+        tokio::spawn(run_worker(
+            state.clone(),
+            rx,
+            out.clone(),
+            is_owner.clone(),
+            rest.clone(),
+        ));
     }
     let (funding, decisions) = mpsc::channel(64);
     tokio::spawn(apply_funding(state, decisions));
+    let shard = config.shard;
     let (ready, completion) = oneshot::channel();
     std::thread::Builder::new()
         .name(format!("oms-{}-aeron", config.shard))
@@ -98,7 +109,9 @@ pub async fn start(config: Config, state: AppState, is_owner: OrderOwner) -> Res
                 std::process::exit(1);
             }
         })?;
-    completion.await.context("OMS transport startup")
+    completion.await.context("OMS transport startup")?;
+    tracing::info!(shard, "OMS ready on Aeron");
+    Ok(())
 }
 
 fn run_aeron(
@@ -127,14 +140,16 @@ fn run_aeron(
         if !publications.contains_key(&route.gateway_id()) {
             return;
         }
-        if shards.owner(route.user_id()) != Ok(config.shard) {
+        let request = frame.kind() == FrameKind::RestRequest;
+        if !(request && route.user_id() == 0) && shards.owner(route.user_id()) != Ok(config.shard) {
             let _ = send_reply(
                 &publications,
-                Packet {
-                    kind: FrameKind::RequestReply,
+                rejection(
                     route,
-                    payload: crate::ws_sbe::encode_error("wrong OMS shard"),
-                },
+                    request,
+                    StatusCode::MISDIRECTED_REQUEST,
+                    "wrong OMS shard",
+                ),
             );
             return;
         }
@@ -147,11 +162,7 @@ fn run_aeron(
         if commands[worker].try_send(packet).is_err() {
             let _ = send_reply(
                 &publications,
-                Packet {
-                    kind: FrameKind::RequestReply,
-                    route,
-                    payload: crate::ws_sbe::encode_error("OMS busy"),
-                },
+                rejection(route, request, StatusCode::SERVICE_UNAVAILABLE, "OMS busy"),
             );
         }
     })?;
@@ -192,6 +203,22 @@ fn send_reply(publications: &BTreeMap<u16, OmsPublication>, packet: Packet) -> R
     Ok(())
 }
 
+fn rejection(route: RequestRoute, rest: bool, status: StatusCode, reason: &str) -> Packet {
+    if rest {
+        Packet {
+            kind: FrameKind::RestReply,
+            route,
+            payload: status_packet(status),
+        }
+    } else {
+        Packet {
+            kind: FrameKind::RequestReply,
+            route,
+            payload: crate::ws_sbe::encode_error(reason),
+        }
+    }
+}
+
 async fn apply_funding(state: AppState, mut decisions: mpsc::Receiver<FundingSettledPayload>) {
     use crate::desk::funding::{apply_in_memory, compute_settlement};
     let mut applied = BTreeMap::<[u8; 16], i64>::new();
@@ -229,6 +256,7 @@ async fn run_worker(
     mut commands: mpsc::Receiver<Packet>,
     replies: mpsc::Sender<Packet>,
     is_owner: OrderOwner,
+    mut rest: axum::Router,
 ) {
     let mut sessions = HashMap::<SessionKey, Session>::new();
     let mut users = HashMap::<i64, Subscriptions>::new();
@@ -328,7 +356,25 @@ async fn run_worker(
                         .await;
                 }
             }
-            FrameKind::RequestReply | FrameKind::PrivateEvent => {}
+            FrameKind::RestRequest => {
+                let response = match packet_into_request(&packet.payload) {
+                    Some(request) => match rest.call(request).await {
+                        Ok(response) => response_into_packet(response)
+                            .await
+                            .unwrap_or_else(|| status_packet(StatusCode::BAD_GATEWAY)),
+                        Err(never) => match never {},
+                    },
+                    None => status_packet(StatusCode::BAD_REQUEST),
+                };
+                let _ = replies
+                    .send(Packet {
+                        kind: FrameKind::RestReply,
+                        route,
+                        payload: response,
+                    })
+                    .await;
+            }
+            FrameKind::RequestReply | FrameKind::PrivateEvent | FrameKind::RestReply => {}
         }
     }
 }

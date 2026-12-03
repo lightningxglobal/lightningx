@@ -225,3 +225,44 @@ fn split_process_targets_build() {
     assert_ne!(gateway, oms);
     assert!(gateway.is_file() && oms.is_file());
 }
+
+#[tokio::test]
+async fn rest_rpc_preserves_request_and_large_binary_body() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use axum::response::Response;
+    use lightning_exchange::transport::oms_rpc::{
+        packet_into_request, packet_into_response, request_into_packet, response_into_packet,
+    };
+
+    let body = vec![255; 20_000];
+    let request = Request::builder()
+        .method("POST")
+        .header("authorization", "Bearer fixture")
+        .header("content-type", "application/octet-stream")
+        .body(Body::from(body.clone()))
+        .unwrap();
+    let bytes = request_into_packet(request, "/api/orders?symbol=BTC_USDT")
+        .await
+        .unwrap();
+    let route = RequestRoute::new(7, 8, 123, 1, 6).unwrap();
+    let packet = Frame::new(FrameKind::RestRequest, route, &bytes)
+        .unwrap()
+        .encode();
+    let frame = Frame::decode(&packet).unwrap();
+    let decoded = packet_into_request(frame.payload()).unwrap();
+    assert_eq!(decoded.method(), "POST");
+    assert_eq!(decoded.uri().to_string(), "/api/orders?symbol=BTC_USDT");
+    assert_eq!(decoded.headers()["authorization"], "Bearer fixture");
+    assert_eq!(to_bytes(decoded.into_body(), 20_000).await.unwrap(), body);
+
+    let mut response = Response::new(Body::from("empty snapshot"));
+    *response.status_mut() = StatusCode::ACCEPTED;
+    let bytes = response_into_packet(response).await.unwrap();
+    let decoded = packet_into_response(&bytes).unwrap();
+    assert_eq!(decoded.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        to_bytes(decoded.into_body(), 64).await.unwrap(),
+        "empty snapshot"
+    );
+}

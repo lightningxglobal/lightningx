@@ -22,6 +22,9 @@ impl OmsPublication {
     }
 
     pub fn send(&self, frame: &Frame<'_>) -> Result<(), Error> {
+        if frame.encoded_len() > self.publication.max_payload_length() {
+            return self.publication.send(&frame.encode());
+        }
         let mut claim = self.publication.try_claim(frame.encoded_len())?;
         frame.encode_into(claim.as_mut_slice());
         claim.commit()

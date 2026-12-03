@@ -6,9 +6,5 @@ async fn main() -> anyhow::Result<()> {
         .parse()?;
     let id = std::env::var("GATEWAY_ID")?.parse()?;
     let shards = std::env::var("OMS_SHARD_COUNT")?.parse()?;
-    let backends = std::env::var("OMS_REST_ADDRS")?
-        .split(',')
-        .map(|address| address.trim().parse())
-        .collect::<Result<Vec<_>, _>>()?;
-    lightning_exchange::gateway::run(address, id, shards, backends).await
+    lightning_exchange::gateway::run(address, id, shards).await
 }

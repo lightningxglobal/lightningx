@@ -4,6 +4,7 @@ pub mod counter_forward;
 pub mod journal;
 pub mod oms_aeron;
 pub mod oms_link;
+pub mod oms_rpc;
 pub mod order_update;
 pub mod persist_event;
 pub mod sbe;

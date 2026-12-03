@@ -31,6 +31,11 @@ struct Command {
     payload: Vec<u8>,
 }
 
+struct RestPending {
+    route: RequestRoute,
+    reply: oneshot::Sender<Vec<u8>>,
+}
+
 struct Connection {
     user_id: i64,
     outgoing: mpsc::Sender<Vec<u8>>,
@@ -44,6 +49,7 @@ struct Gateway {
     next_connection: AtomicU64,
     commands: ArrayQueue<Command>,
     connections: DashMap<u64, Connection>,
+    pending_rest: DashMap<u64, RestPending>,
 }
 
 impl Gateway {
@@ -73,18 +79,19 @@ impl Gateway {
             self.connections.remove(&id);
         }
     }
+
+    fn complete_rest(&self, route: RequestRoute, payload: Vec<u8>) {
+        let id = route.connection_id();
+        if let Some((_, request)) = self
+            .pending_rest
+            .remove_if(&id, |_, request| request.route.accepts_reply(route))
+        {
+            let _ = request.reply.send(payload);
+        }
+    }
 }
 
-pub async fn run(
-    addr: std::net::SocketAddr,
-    id: u16,
-    shard_count: u16,
-    backends: Vec<std::net::SocketAddr>,
-) -> Result<()> {
-    anyhow::ensure!(
-        backends.len() == usize::from(shard_count),
-        "configure an OMS REST address for each shard"
-    );
+pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Result<()> {
     let shards = OmsShardMap::new(shard_count)?;
     let epoch = uuid::Uuid::new_v4().as_u128() as u64;
     let gateway = Arc::new(Gateway {
@@ -94,6 +101,7 @@ pub async fn run(
         next_connection: AtomicU64::new(1),
         commands: ArrayQueue::new(COMMAND_CAPACITY),
         connections: DashMap::new(),
+        pending_rest: DashMap::new(),
     });
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -112,11 +120,11 @@ pub async fn run(
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/ws", get(websocket))
-        .with_state(gateway)
+        .with_state(gateway.clone())
         .merge(
             Router::new()
                 .route("/api/*path", axum::routing::any(rest::forward))
-                .with_state(rest::RestRouter::new(shards, backends)),
+                .with_state(rest::RestRouter::new(gateway, shard_count)),
         );
     tracing::info!(%addr, gateway_id = id, "gateway listening");
     axum::serve(listener, router).await?;
@@ -134,11 +142,14 @@ fn run_transport(
         .collect::<Result<Vec<_>, _>>()?;
     let mut replies = subscribe(&client, gateway_reply_stream(gateway.id), |bytes| {
         if let Ok(frame) = Frame::decode(bytes) {
-            if matches!(
-                frame.kind(),
-                FrameKind::RequestReply | FrameKind::PrivateEvent
-            ) {
-                gateway.reply(frame.route(), frame.payload().to_vec());
+            match frame.kind() {
+                FrameKind::RestReply => {
+                    gateway.complete_rest(frame.route(), frame.payload().to_vec())
+                }
+                FrameKind::RequestReply | FrameKind::PrivateEvent => {
+                    gateway.reply(frame.route(), frame.payload().to_vec())
+                }
+                _ => {}
             }
         }
     })?;
@@ -154,6 +165,10 @@ fn run_transport(
             let frame = Frame::new(command.kind, command.route, &command.payload)?;
             if let Err(error) = publications[usize::from(command.shard)].send(&frame) {
                 tracing::debug!(%error, shard=command.shard, "OMS command not sent");
+                if command.kind == FrameKind::RestRequest {
+                    gateway.pending_rest.remove(&command.route.connection_id());
+                    continue;
+                }
                 if command.kind != FrameKind::SessionClose {
                     let error = if command.kind == FrameKind::SessionOpen {
                         ws_sbe::encode_auth_error("OMS transport unavailable")

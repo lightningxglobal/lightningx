@@ -1,9 +1,10 @@
 use crate::aeron_channels::order_update_stream_for_desk;
 use thiserror::Error;
 
-const VERSION: u8 = 1;
-const HEADER_LEN: usize = 38;
+const VERSION: u8 = 2;
+const HEADER_LEN: usize = 40;
 pub const MAX_PAYLOAD: usize = 1024;
+pub const MAX_REST_PAYLOAD: usize = 1024 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RouteError {
@@ -87,6 +88,16 @@ impl RequestRoute {
         })
     }
 
+    pub fn service(
+        gateway_id: u16,
+        gateway_epoch: u64,
+        connection_id: u64,
+    ) -> Result<Self, RouteError> {
+        let mut route = Self::new(gateway_id, gateway_epoch, connection_id, 1, 1)?;
+        route.user_id = 0;
+        Ok(route)
+    }
+
     pub fn gateway_id(self) -> u16 {
         self.gateway_id
     }
@@ -116,6 +127,8 @@ pub enum FrameKind {
     PrivateEvent = 3,
     SessionOpen = 4,
     SessionClose = 5,
+    RestRequest = 6,
+    RestReply = 7,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -128,6 +141,8 @@ impl TryFrom<u8> for FrameKind {
             3 => Ok(Self::PrivateEvent),
             4 => Ok(Self::SessionOpen),
             5 => Ok(Self::SessionClose),
+            6 => Ok(Self::RestRequest),
+            7 => Ok(Self::RestReply),
             _ => Err(RouteError::Kind(kind)),
         }
     }
@@ -145,7 +160,12 @@ impl<'a> Frame<'a> {
         route: RequestRoute,
         payload: &'a [u8],
     ) -> Result<Self, RouteError> {
-        if payload.len() > MAX_PAYLOAD {
+        let rest = matches!(kind, FrameKind::RestRequest | FrameKind::RestReply);
+        if !rest && route.user_id == 0 {
+            return Err(RouteError::UserId);
+        }
+        let limit = if rest { MAX_REST_PAYLOAD } else { MAX_PAYLOAD };
+        if payload.len() > limit {
             return Err(RouteError::Length);
         }
         Ok(Self {
@@ -186,7 +206,7 @@ impl<'a> Frame<'a> {
         bytes[12..20].copy_from_slice(&route.connection_id.to_le_bytes());
         bytes[20..28].copy_from_slice(&route.request_id.to_le_bytes());
         bytes[28..36].copy_from_slice(&route.user_id.to_le_bytes());
-        bytes[36..38].copy_from_slice(&(self.payload.len() as u16).to_le_bytes());
+        bytes[36..40].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
         bytes[HEADER_LEN..].copy_from_slice(self.payload);
     }
 
@@ -198,18 +218,21 @@ impl<'a> Frame<'a> {
             return Err(RouteError::Version(header[0]));
         }
         let kind = FrameKind::try_from(header[1])?;
-        let payload_len = u16::from_le_bytes([header[36], header[37]]) as usize;
+        let payload_len = u32::from_le_bytes(header[36..40].try_into().unwrap()) as usize;
         if payload.len() != payload_len {
             return Err(RouteError::Length);
         }
 
-        let route = RequestRoute::new(
-            u16::from_le_bytes([header[2], header[3]]),
-            u64::from_le_bytes(header[4..12].try_into().unwrap()),
-            u64::from_le_bytes(header[12..20].try_into().unwrap()),
-            u64::from_le_bytes(header[20..28].try_into().unwrap()),
-            i64::from_le_bytes(header[28..36].try_into().unwrap()),
-        )?;
+        let gateway = u16::from_le_bytes([header[2], header[3]]);
+        let epoch = u64::from_le_bytes(header[4..12].try_into().unwrap());
+        let connection = u64::from_le_bytes(header[12..20].try_into().unwrap());
+        let request = u64::from_le_bytes(header[20..28].try_into().unwrap());
+        let user = i64::from_le_bytes(header[28..36].try_into().unwrap());
+        let route = if user == 0 && request == 1 {
+            RequestRoute::service(gateway, epoch, connection)?
+        } else {
+            RequestRoute::new(gateway, epoch, connection, request, user)?
+        };
         Self::new(kind, route, payload)
     }
 }

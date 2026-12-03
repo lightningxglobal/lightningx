@@ -8,11 +8,13 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -77,7 +79,6 @@ def main():
         DESK_SPIN="false", ENGINE_IDLE_SPINS="0", SYMBOLS="BTC_USDT",
         REDIS_URL="redis://127.0.0.1:1/0", EXCHANGE_JWT_SECRET=secret,
         ORDER_UPDATE_STREAM_COUNT="2", OMS_SHARD_COUNT="2", OMS_GATEWAY_IDS="7,8",
-        OMS_REST_ADDRS=f"127.0.0.1:{admin0},127.0.0.1:{admin1}",
         WS_INLINE_ORDER_SUBMITTED="1", TEST_ENDPOINTS="1",
         EXCHANGE_DEPOSIT_TOKEN=deposit_secret,
     )
@@ -154,11 +155,34 @@ def main():
         else:
             for shard, port in enumerate((admin0, admin1)):
                 start(f"oms-{shard}", binaries / "oms", OMS_SHARD_ID=str(shard), OMS_ADMIN_PORT=str(port))
-                wait_for(lambda: ready(port, "/metrics"), f"OMS {shard}", child_processes)
+                wait_for(
+                    lambda: "OMS ready on Aeron" in (output / f"oms-{shard}.log").read_text(),
+                    f"OMS {shard}", child_processes,
+                )
             for instance, port in [(7, gateway7), (8, gateway8)]:
                 start(f"gateway-{instance}", binaries / "gateway", GATEWAY_ID=str(instance),
                       GATEWAY_ADDR=f"127.0.0.1:{port}")
                 wait_for(lambda: ready(port, "/health"), f"gateway {instance}", child_processes)
+
+        lsof = shutil.which("lsof")
+        if not legacy and lsof:
+            for name, process in child_processes:
+                if name.startswith("oms-"):
+                    listeners = subprocess.run(
+                        [lsof, "-nP", "-a", "-p", str(process.pid), "-iTCP", "-sTCP:LISTEN"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    assert listeners.returncode == 1 and not listeners.stdout, listeners.stdout
+            print("Both OMS processes have no TCP listeners", flush=True)
+
+        if not legacy:
+            request = Request(f"http://127.0.0.1:{admin1}/api/balances",
+                              headers={"Authorization": f"Bearer {token(secret, 5)}"})
+            try:
+                with urlopen(request, timeout=2) as response:
+                    raise AssertionError(f"OMS accepted a direct client request: {response.status}")
+            except OSError as error:
+                assert not isinstance(error, HTTPError), "OMS unexpectedly has an HTTP listener"
 
         if lifecycle:
             scripts = Path(__file__).resolve().parent

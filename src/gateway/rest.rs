@@ -1,67 +1,95 @@
-use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::TokioExecutor;
+use tokio::sync::oneshot;
 
-use crate::transport::oms_link::OmsShardMap;
+use super::{Command, Gateway, RestPending};
+use crate::transport::oms_link::{FrameKind, RequestRoute};
+use crate::transport::oms_rpc::{packet_into_response, request_into_packet};
 use crate::user_service;
 
 const MAX_BODY: usize = 1 << 20;
 
 #[derive(Clone)]
 pub(super) struct RestRouter {
-    shards: OmsShardMap,
-    backends: Vec<SocketAddr>,
-    http: Client<HttpConnector, Body>,
+    gateway: Arc<Gateway>,
+    shard_count: u16,
+}
+
+struct PendingRequest<'a> {
+    gateway: &'a Gateway,
+    connection_id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.gateway.pending_rest.remove(&self.connection_id);
+    }
 }
 
 impl RestRouter {
-    pub fn new(shards: OmsShardMap, backends: Vec<SocketAddr>) -> Self {
+    pub fn new(gateway: Arc<Gateway>, shard_count: u16) -> Self {
         Self {
-            shards,
-            backends,
-            http: Client::builder(TokioExecutor::new()).build_http(),
+            gateway,
+            shard_count,
         }
     }
 
-    fn owner(&self, uid: i64) -> Result<usize, StatusCode> {
-        self.shards
+    fn owner(&self, uid: i64) -> Result<u16, StatusCode> {
+        self.gateway
+            .shards
             .owner(uid)
-            .map(usize::from)
             .map_err(|_| StatusCode::BAD_REQUEST)
     }
 
     async fn send(
         &self,
-        shard: usize,
-        mut request: Request,
+        shard: u16,
+        uid: Option<i64>,
+        request: Request,
         path_and_query: &str,
     ) -> Result<Response, StatusCode> {
-        let Some(address) = self.backends.get(shard) else {
-            return Err(StatusCode::BAD_GATEWAY);
-        };
-        let uri = format!("http://{address}{path_and_query}")
-            .parse::<Uri>()
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        *request.uri_mut() = uri;
-        request.headers_mut().remove(header::HOST);
-        strip_connection_headers(request.headers_mut());
+        let payload = request_into_packet(request, path_and_query)
+            .await
+            .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+        let connection = self
+            .gateway
+            .next_connection
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = self.gateway.id;
+        let epoch = self.gateway.epoch;
+        let route = match uid {
+            Some(user_id) => RequestRoute::new(id, epoch, connection, 1, user_id),
+            None => RequestRoute::service(id, epoch, connection),
+        }
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
 
-        let mut response =
-            tokio::time::timeout(Duration::from_secs(12), self.http.request(request))
-                .await
-                .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-                .map_err(|error| {
-                    tracing::warn!(%error, shard, "OMS REST route failed");
-                    StatusCode::BAD_GATEWAY
-                })?;
-        strip_connection_headers(response.headers_mut());
-        Ok(response.map(Body::new))
+        let (reply, response) = oneshot::channel();
+        self.gateway
+            .pending_rest
+            .insert(connection, RestPending { route, reply });
+        let _guard = PendingRequest {
+            gateway: &self.gateway,
+            connection_id: connection,
+        };
+        self.gateway
+            .commands
+            .push(Command {
+                shard,
+                kind: FrameKind::RestRequest,
+                route,
+                payload,
+            })
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let packet = tokio::time::timeout(Duration::from_secs(12), response)
+            .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        packet_into_response(&packet).ok_or(StatusCode::BAD_GATEWAY)
     }
 }
 
@@ -90,7 +118,7 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
         .to_owned();
     let (parts, body) = request.into_parts();
     let service_token = bearer(&parts.headers);
-    let (shard, body) = match path.as_str() {
+    let (shard, uid, body) = match path.as_str() {
         "/api/deposit/credit" | "/api/admin/force-close" => {
             let token_var = if path == "/api/deposit/credit" {
                 "EXCHANGE_DEPOSIT_TOKEN"
@@ -104,7 +132,7 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
             let json: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
             let uid = json["user_id"].as_i64().ok_or(StatusCode::BAD_REQUEST)?;
-            (router.owner(uid)?, Body::from(bytes))
+            (router.owner(uid)?, Some(uid), Body::from(bytes))
         }
         "/api/auth/login"
         | "/api/auth/register"
@@ -114,17 +142,17 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
         | "/api/admin/config"
         | "/api/tickers"
         | "/api/klines"
-        | "/api/funding" => (0, body),
+        | "/api/funding" => (0, None, body),
         "/api/debug/mark-price" if std::env::var("TEST_ENDPOINTS").as_deref() == Ok("1") => {
             let bytes = to_bytes(body, MAX_BODY)
                 .await
                 .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
             let mut response = None;
-            for shard in 0..router.backends.len() {
+            for shard in 0..router.shard_count {
                 let mut call = Request::new(Body::from(bytes.clone()));
                 *call.method_mut() = parts.method.clone();
                 *call.headers_mut() = parts.headers.clone();
-                let result = router.send(shard, call, &origin).await?;
+                let result = router.send(shard, None, call, &origin).await?;
                 if !result.status().is_success() {
                     return Ok(result);
                 }
@@ -146,7 +174,12 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
                     .insert(header::AUTHORIZATION, auth.clone());
             }
             let response = router
-                .send(0, internal, &format!("/internal/withdrawal-owner/{id}"))
+                .send(
+                    0,
+                    None,
+                    internal,
+                    &format!("/internal/withdrawal-owner/{id}"),
+                )
                 .await?;
             if !response.status().is_success() {
                 return Ok(response);
@@ -155,7 +188,7 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
                 .await
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
             let uid = serde_json::from_slice::<i64>(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
-            (router.owner(uid)?, body)
+            (router.owner(uid)?, Some(uid), body)
         }
         "/api/accounts"
         | "/api/balances"
@@ -168,14 +201,18 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
         | "/api/robot-funds"
         | "/api/user/password"
         | "/api/user/profile"
-        | "/api/kyc" => (router.owner(authenticated_user(service_token)?)?, body),
+        | "/api/kyc" => {
+            let uid = authenticated_user(service_token)?;
+            (router.owner(uid)?, Some(uid), body)
+        }
         path if path.starts_with("/api/orders/") || path.starts_with("/api/trigger-orders/") => {
-            (router.owner(authenticated_user(service_token)?)?, body)
+            let uid = authenticated_user(service_token)?;
+            (router.owner(uid)?, Some(uid), body)
         }
         _ => return Err(StatusCode::NOT_FOUND),
     };
     router
-        .send(shard, Request::from_parts(parts, body), &origin)
+        .send(shard, uid, Request::from_parts(parts, body), &origin)
         .await
 }
 
@@ -194,31 +231,4 @@ fn authenticated_user(token: Option<&str>) -> Result<i64, StatusCode> {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(claims.sub)
-}
-
-fn strip_connection_headers(headers: &mut HeaderMap) {
-    let connected: Vec<_> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|header| header.to_str().ok())
-        .flat_map(|header| header.split(','))
-        .filter_map(|name| header::HeaderName::from_bytes(name.trim().as_bytes()).ok())
-        .collect();
-    for name in connected {
-        if name != header::AUTHORIZATION {
-            headers.remove(name);
-        }
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
 }

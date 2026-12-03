@@ -273,6 +273,7 @@ fn update_live_bucket(
 /// One fill carried in a batched settlement cmd. POD/Copy for rtrb.
 #[derive(Clone, Copy)]
 struct SettleTradeEntry {
+    sequence: u64,
     taker_id: i64,
     maker_id: i64,
     taker_uid: i64, // 0 → DB worker resolves via SELECT
@@ -362,6 +363,7 @@ enum DbCmd {
     BatchSettleTrade {
         entries: [SettleTradeEntry; 64],
         count: u8,
+        apply_wallet_deltas: bool,
     },
     /// Batched DeleteOrder — collapses N FILLED/REJECTED events from one
     /// engine burst into a single `DELETE … WHERE id = ANY($1)`. ~9×
@@ -385,6 +387,7 @@ struct OrderRuntimeMeta {
     freeze_price: f64,
     quantity: f64,
     filled: f64,
+    last_maker_trade_seq: Option<u64>,
     /// 0 = buy, 1 = sell — same encoding as SbeNewOrder.side.
     side: u8,
     symbol: [u8; 16],
@@ -414,6 +417,7 @@ fn remember_runtime_order(
             freeze_price,
             quantity,
             filled: 0.0,
+            last_maker_trade_seq: None,
             side,
             symbol,
             liq_price_ticks: 0,
@@ -625,6 +629,42 @@ mod tests {
         assert_eq!(runtime_meta(&cache, 5).unwrap().filled, 0.5);
         runtime_bump_filled(&cache, 5, 1.5);
         assert_eq!(runtime_meta(&cache, 5).unwrap().filled, 1.5);
+    }
+
+    #[test]
+    fn maker_projects_cumulative_fills_without_taker_account() {
+        use lightning_exchange::desk::{exchange_config::ExchangeConfig, risk::RiskEngine};
+
+        let cache = DashMap::new();
+        let symbol = sym("BTC_USDT");
+        remember_runtime_order(&cache, 5, 1, 100.0, 5.0, 0, symbol, 5_000_000_000);
+        let accounts = Default::default();
+        let users = Default::default();
+        let vwap = Default::default();
+        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
+        let risk = RiskEngine::new();
+        risk.initialize_account(1, 100_000_000_000);
+        let config = ExchangeConfig::new();
+        let first = SettleTradeEntry {
+            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
+            price: 100.0, qty: 2.0, side: 1, symbol,
+        };
+        let second = SettleTradeEntry { sequence: 11, taker_id: 8, qty: 1.0, ..first };
+        let mut entries = [first; 64];
+        entries[1] = second;
+        entries[3] = SettleTradeEntry { sequence: 12, taker_id: 9, ..first };
+        process_db_cmd(
+            DbCmd::BatchSettleTrade { entries, count: 4, apply_wallet_deltas: false },
+            &accounts, &users, &persist, &vwap, &risk, &config, &cache,
+        );
+        let fills: Vec<_> = std::iter::from_fn(|| persist.pop())
+            .filter_map(|frame| frame.as_order_fill_update())
+            .map(|payload| (payload.id, payload.filled, payload.status))
+            .collect();
+        assert_eq!(fills, vec![(5, 2.0, DbOrderStatus::Trading.as_u8()),
+                               (5, 3.0, DbOrderStatus::Trading.as_u8()),
+                               (5, 5.0, DbOrderStatus::Completed.as_u8())]);
+        assert!(runtime_meta(&cache, 5).is_none());
     }
 
     #[test]
@@ -1221,7 +1261,7 @@ fn process_db_cmd(
             }
         }
 
-        DbCmd::BatchSettleTrade { entries, count } => {
+        DbCmd::BatchSettleTrade { entries, count, apply_wallet_deltas } => {
             // PR5d: in-memory settlement, no PG. Spin thread already
             // S1.6: MAKER margin updates run over ALL maker-resolvable
             // entries, NOT the both-sides filter below. The engine emits
@@ -1255,12 +1295,47 @@ fn process_db_cmd(
                     notional,
                     rules.default_leverage,
                 );
-                runtime_consume_fill_margin(
-                    runtime_meta_cache,
-                    e.maker_id as u64,
-                    e.qty,
-                    fill_margin,
-                );
+                let Some(mut meta) = runtime_meta_cache.get_mut(&(e.maker_id as u64)) else {
+                    continue;
+                };
+                // Trades for one maker arrive in order from its symbol publisher.
+                if meta.user_id != e.maker_uid || meta.symbol != e.symbol
+                    || meta.last_maker_trade_seq.is_some_and(|seq| e.sequence <= seq)
+                {
+                    continue;
+                }
+                meta.last_maker_trade_seq = Some(e.sequence);
+                let filled_lots = rules.quantity_to_lots(meta.filled).unwrap_or(0)
+                    .saturating_add(fq_lots);
+                let total_lots = rules.quantity_to_lots(meta.quantity).unwrap_or(filled_lots);
+                let cumulative = rules.lots_to_quantity(filled_lots.min(total_lots));
+                meta.filled = cumulative;
+                meta.remaining_margin_atoms =
+                    (meta.remaining_margin_atoms - fill_margin.max(0)).max(0);
+                let complete = filled_lots >= total_lots;
+                drop(meta);
+
+                let (db_status, ws_status) = if complete {
+                    (DbOrderStatus::Completed, lightning_exchange::ws_sbe::WS_STATUS_FILLED)
+                } else {
+                    (DbOrderStatus::Trading, lightning_exchange::ws_sbe::WS_STATUS_PARTIAL_FILL)
+                };
+                publish_frame(persist_pub, &PersistFrame::order_fill_update(OrderFillUpdatePayload {
+                    id: e.maker_id,
+                    filled: cumulative,
+                    status: db_status.as_u8(),
+                    _pad: [0; 7],
+                }));
+                if let Some(tx) = user_tx.get(e.maker_uid) {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_micros() as u64)
+                        .unwrap_or(0);
+                    let _ = tx.try_send((lightning_exchange::ws_sbe::encode_order_update(
+                        e.maker_id as u64, 0, ws_status, cumulative, e.price, ts,
+                    ), 0));
+                }
+
                 risk_engine.on_fill(
                     e.maker_uid,
                     e.symbol,
@@ -1364,18 +1439,9 @@ fn process_db_cmd(
                     );
                 }
             }
-            if resolved.is_empty() {
+            if !apply_wallet_deltas || resolved.is_empty() {
                 return;
             }
-
-            // NOTE: trade WS broadcast + last_trade_price update happen on
-            // the SPIN thread, immediately when each trade pops out of
-            // trade_sub.poll(). Doing it here would duplicate every event
-            // and add ms-scale cross-thread latency.
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros() as u64)
-                .unwrap_or(0);
 
             // Net (balance_delta, frozen_release) per (user_id, asset).
             //   buyer  quote: -cost, release cost
@@ -1449,45 +1515,6 @@ fn process_db_cmd(
                 let frz = kv.frozen();
                 drop(entry);
                 updated_accounts.push((uid, asset, bal, frz));
-            }
-
-            // Maker order_update WS + OrderFillUpdate / OrderDelete publish.
-            // Spin thread also has maker meta in runtime cache — but here we
-            // operate without it because the spin thread will see its own
-            // OrderUpdate(kind=FILLED|PARTIAL_FILL) for the maker too and
-            // handle bookkeeping there.
-            //
-            // For now we just publish OrderFillUpdate per maker fill so
-            // Redis HASH filled/status converges; if it's a full fill the
-            // OrderDelete from the spin thread's else-branch (BatchDeleteOrder)
-            // will eventually arrive.
-            for r in &resolved {
-                if let Some(tx) = user_tx.get(r.maker_uid) {
-                    let _ = tx.try_send((
-                        lightning_exchange::ws_sbe::encode_order_update(
-                            r.maker_id as u64,
-                            0,
-                            lightning_exchange::ws_sbe::WS_STATUS_PARTIAL_FILL,
-                            r.qty,
-                            r.price,
-                            ts,
-                        ),
-                        0,
-                    ));
-                }
-                // Publish a TRADING-status fill update for the maker. If the
-                // order fully filled, the spin thread will subsequently
-                // emit BatchDeleteOrder → OrderDelete; redis_store will
-                // process it and remove the HASH.
-                publish_frame(
-                    &persist_pub,
-                    &PersistFrame::order_fill_update(OrderFillUpdatePayload {
-                        id: r.maker_id,
-                        filled: r.qty, // delta (rebroadcast each time)
-                        status: DbOrderStatus::Trading.as_u8(),
-                        _pad: [0; 7],
-                    }),
-                );
             }
 
             // Publish AccountSet + WS balance_update per updated account.
@@ -1744,6 +1771,7 @@ async fn async_main() -> anyhow::Result<()> {
                     freeze_price: freeze_price.unwrap_or(0.0),
                     quantity,
                     filled,
+                    last_maker_trade_seq: None,
                     side: side_byte,
                     symbol: sym_bytes,
                     liq_price_ticks: 0,
@@ -1927,10 +1955,10 @@ async fn async_main() -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("CounterForward resp subscriber: {}", e))?;
 
-    let public_market_data_subs = if public_market_data_enabled {
-        Some((
-            DeskTradeSubscriber::new(client.clone(), &trade_channel(), TRADE_STREAM)
-                .map_err(|e| anyhow::anyhow!("DeskTradeSubscriber: {}", e))?,
+    let mut trade_sub = DeskTradeSubscriber::new(client.clone(), &trade_channel(), TRADE_STREAM)
+        .map_err(|e| anyhow::anyhow!("DeskTradeSubscriber: {e}"))?;
+    let mut depth_sub = if public_market_data_enabled {
+        Some(
             DeskDepthSubscriber::new(
                 client.clone(),
                 &depth_channel(),
@@ -1939,7 +1967,7 @@ async fn async_main() -> anyhow::Result<()> {
                 LEVEL2_STREAM,
             )
             .map_err(|e| anyhow::anyhow!("DeskDepthSubscriber: {}", e))?,
-        ))
+        )
     } else {
         tracing::info!("desk-server public market-data path disabled; use market-data-gateway");
         None
@@ -2982,7 +3010,7 @@ async fn async_main() -> anyhow::Result<()> {
     // while private order acks need <1ms. Running them on the SAME thread
     // means processing a 256-msg depth burst stalls OrderUpdate routing
     // and pumps Aeron-outbound transit from <100µs to ~300µs.
-    if let Some((mut trade_sub, mut depth_sub)) = public_market_data_subs {
+    {
         let market_fanout = state.market_fanout.clone();
         let account_cache_pub = account_cache.clone();
         let user_tx_pub = state.user_tx.clone();
@@ -3009,7 +3037,7 @@ async fn async_main() -> anyhow::Result<()> {
                 pin_current_thread_to_core("DESK_RECV_PUBLIC_CORE", &thread_name_recv_pub);
                 let mut live_market_data = LiveMarketData::default();
                 let mut settle_batch: [SettleTradeEntry; 64] = [SettleTradeEntry {
-                    taker_id: 0, maker_id: 0, taker_uid: 0, maker_uid: 0,
+                    sequence: 0, taker_id: 0, maker_id: 0, taker_uid: 0, maker_uid: 0,
                     price: 0.0, qty: 0.0, side: 0, symbol: [0; 16],
                 }; 64];
                 let mut settle_count: usize = 0;
@@ -3017,7 +3045,9 @@ async fn async_main() -> anyhow::Result<()> {
                 loop {
                     let mut did_work = false;
                     trade_sub.do_work();
-                    depth_sub.do_work();
+                    if let Some(depth) = depth_sub.as_mut() {
+                        depth.do_work();
+                    }
 
                     while let Some(trade) = trade_sub.poll() {
                         did_work = true;
@@ -3030,6 +3060,11 @@ async fn async_main() -> anyhow::Result<()> {
                             runtime_user_id(&order_meta_cache_pub, taker_id as u64);
                         let maker_uid =
                             runtime_user_id(&order_meta_cache_pub, maker_id as u64);
+                        // All desks see this stream; only the maker's desk applies its fill.
+                        let owns_maker = maker_uid > 0
+                            && lightning_exchange::desk::counter_shard::is_user_owned_by_desk(
+                                maker_uid, desk_id as u16,
+                            );
                         tracing::info!(
                             "trade consumed: taker_id={taker_id} maker_id={maker_id}                              taker_uid={taker_uid} maker_uid={maker_uid} qty={qty}"
                         );
@@ -3070,26 +3105,32 @@ async fn async_main() -> anyhow::Result<()> {
                                 ts_ns: ts * 1_000,
                             }),
                         );
-                        market_fanout.send_owned(lightning_exchange::ws_sbe::encode_trade(
-                            price, qty, side, ts, symbol_str,
-                        ));
-                        last_trade_price.insert(symbol_str.to_string(), price);
-                        {
-                            let sbe_msgs =
-                                live_market_data.ingest(symbol_str, ts, price, qty);
-                            // Store ticker SBE for REST; REST decodes on demand.
-                            last_ticker.insert(symbol_str.to_string(), Arc::from(sbe_msgs[0].as_slice()));
-                            if market_fanout.subscriber_count() != 0 {
-                                for sbe in sbe_msgs {
-                                    market_fanout.send_owned(sbe);
+                        if public_market_data_enabled {
+                            market_fanout.send_owned(lightning_exchange::ws_sbe::encode_trade(
+                                price, qty, side, ts, symbol_str,
+                            ));
+                            last_trade_price.insert(symbol_str.to_string(), price);
+                            {
+                                let sbe_msgs =
+                                    live_market_data.ingest(symbol_str, ts, price, qty);
+                                // Store ticker SBE for REST; REST decodes on demand.
+                                last_ticker.insert(symbol_str.to_string(), Arc::from(sbe_msgs[0].as_slice()));
+                                if market_fanout.subscriber_count() != 0 {
+                                    for sbe in sbe_msgs {
+                                        market_fanout.send_owned(sbe);
+                                    }
                                 }
                             }
+                        }
+                        if !owns_maker {
+                            continue;
                         }
                         if settle_count >= 64 {
                             process_db_cmd(
                                 DbCmd::BatchSettleTrade {
                                     entries: settle_batch,
                                     count: settle_count as u8,
+                                    apply_wallet_deltas: public_market_data_enabled,
                                 },
                                 &account_cache_pub,
                                 &user_tx_pub,
@@ -3102,7 +3143,7 @@ async fn async_main() -> anyhow::Result<()> {
                             settle_count = 0;
                         }
                         settle_batch[settle_count] = SettleTradeEntry {
-                            taker_id, maker_id, taker_uid, maker_uid,
+                            sequence: trade.sequence, taker_id, maker_id, taker_uid, maker_uid,
                             price, qty, side, symbol: sym,
                         };
                         settle_count += 1;
@@ -3112,6 +3153,7 @@ async fn async_main() -> anyhow::Result<()> {
                             DbCmd::BatchSettleTrade {
                                 entries: settle_batch,
                                 count: settle_count as u8,
+                                apply_wallet_deltas: public_market_data_enabled,
                             },
                             &account_cache_pub,
                             &user_tx_pub,
@@ -3124,7 +3166,7 @@ async fn async_main() -> anyhow::Result<()> {
                         settle_count = 0;
                     }
 
-                    while let Some(depth_msg) = depth_sub.poll() {
+                    while let Some(depth_msg) = depth_sub.as_mut().and_then(|depth| depth.poll()) {
                         did_work = true;
                         use lightning_exchange::aeron_transport::DeskDepthMsg;
                         match depth_msg {
@@ -3492,6 +3534,7 @@ async fn async_main() -> anyhow::Result<()> {
                                 freeze_price: m.freeze_price,
                                 quantity: m.qty,
                                 filled: 0.0,
+                                last_maker_trade_seq: None,
                                 side: m.side,
                                 symbol: m.symbol,
                                 remaining_margin_atoms: m.initial_margin_atoms,

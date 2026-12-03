@@ -410,9 +410,9 @@ impl RiskEngine {
         leverage: u8,
         maintenance_rate_bps: i64,
         liq_price_ticks: i64, // non-zero for forced-liquidation: user settled here, spread → insurance fund
-    ) {
+    ) -> i64 {
         if fill_qty_lots <= 0 {
-            return;
+            return 0;
         }
 
         let fill_side = if order_side == 0 {
@@ -599,6 +599,7 @@ impl RiskEngine {
         } else if let Some(mut idx) = self.symbol_position_index.get_mut(&symbol) {
             idx.remove(&user_id);
         }
+        realized_pnl_cents
     }
 
     // -------------------------------------------------------------------------

@@ -38,3 +38,11 @@
 仍失败的两项为 `closed.buyer.reported_realized_pnl` 与 `closed.seller.reported_realized_pnl`。平仓后风险权益的变化已对上 −10/+10 USDT。逐笔成交 API 还没有持久关联每个成交侧的已实现盈亏。同一 taker 委托可跨多笔成交，必须按成交侧关联，不能将整单或账户增量复制到每笔成交。
 
 六项柜台单测通过。复测日志为 `/private/tmp/exchange-m1.lBlqkA/terminal-smoke-result.log`，构建沿用本报告的隔离兼容条件。
+
+
+### 按成交侧保存已实现盈亏后的复测
+
+- 默认用例 143 项全部通过，平仓成交明细返回买方 −10 USDT、卖方 +10 USDT，与双方风险权益一致。
+- 同一脚本增加 `--multi-fill`。在新测试库运行该选项，一张 taker 平仓单分别在 95 和 96 成交一单位，145 项全部通过。两笔成交各自返回 −5/+5 和 −4/+4 USDT，终态释放了价格改善产生的 0.1 USDT 剩余风险预留。
+- Matcher 在同一私有回报流发送每笔 taker 成交细节和最终订单回报。柜台按实际成交价与数量记入风险状态，并将买卖两侧的已实现盈亏写入 PG 的 `trade_side_pnl`。PG 使用成交的买卖订单对与己方订单号去重。无已实现盈亏记录的历史成交返回 null。此次变更需同步部署 Matcher、Desk 和 PG writer。
+- 原生 IPC 复测日志为 `/private/tmp/exchange-m1.lBlqkA/realized-final-single-result.log` 与 `/private/tmp/exchange-m1.lBlqkA/realized-final-multi-result.log`。六项柜台单测及有符号盈亏编码测试通过。本机仍使用历史兼容构建。

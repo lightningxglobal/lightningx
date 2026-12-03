@@ -526,6 +526,25 @@ fn release_and_publish_frozen(
     }
 }
 
+fn publish_trade_side_pnl(
+    persist: &std::sync::Arc<crossbeam_queue::ArrayQueue<PersistFrame>>,
+    taker_id: i64,
+    maker_id: i64,
+    taker_side: u8,
+    order_id: i64,
+    atoms: i64,
+) {
+    use lightning_exchange::transport::persist_event::TradeSidePnlPayload;
+    let (buy_order_id, sell_order_id) = if taker_side == 0 {
+        (taker_id, maker_id)
+    } else {
+        (maker_id, taker_id)
+    };
+    publish_frame(persist, &PersistFrame::trade_side_pnl(TradeSidePnlPayload {
+        buy_order_id, sell_order_id, order_id, realized_pnl_atoms: atoms,
+    }));
+}
+
 fn order_meta_from_forward(
     meta: CounterForwardOrderMeta,
 ) -> lightning_exchange::transport::OrderMeta {
@@ -1383,7 +1402,7 @@ fn process_db_cmd(
                     ), 0));
                 }
 
-                risk_engine.on_fill(
+                let realized = risk_engine.on_fill(
                     e.maker_uid,
                     e.symbol,
                     maker_side,
@@ -1395,6 +1414,7 @@ fn process_db_cmd(
                     rules.maintenance_rate_bps,
                     0, // makers are never the liquidation order
                 );
+                publish_trade_side_pnl(persist_pub, e.taker_id, e.maker_id, e.side, e.maker_id, realized);
                 let (_, quote) = sym_str.split_once('_').unwrap_or(("BTC", "USDT"));
                 release_and_publish_frozen(
                     account_cache,
@@ -3358,6 +3378,8 @@ async fn async_main() -> anyhow::Result<()> {
                 // asset, release_amount), looked up via OrderRuntimeMeta
                 // when CANCELED arrives. DB worker becomes pure cache-mutate
                 // + publish — no PG SELECT/UPDATE.
+                let mut taker_executions: HashMap<u64, smallvec::SmallVec<[(u64, f64, f64); 4]>> =
+                    HashMap::new();
                 let mut cancel_batch: [CancelReleaseEntry; 64] = [CancelReleaseEntry {
                     id: 0, filled: 0.0, user_id: 0, asset: [0; 16], release_amount: 0.0,
                 }; 64];
@@ -3475,6 +3497,18 @@ async fn async_main() -> anyhow::Result<()> {
                         let remaining_qty: f64 = msg.remaining_qty;
                         let update_ts: u64 = msg.timestamp;
                         let kind: u8 = msg.kind;
+                        if kind == order_update_kind::TAKER_EXECUTION {
+                            if pending_meta.get(&order_id)
+                                .is_some_and(|meta| meta.user_id == participant_id as i64)
+                            {
+                                let fills = taker_executions.entry(order_id).or_default();
+                                if !fills.iter().any(|(maker, _, _)| *maker == client_order_id) {
+                                    fills.push((client_order_id, fill_price, fill_qty));
+                                }
+                            }
+                            continue;
+                        }
+                        let taker_fills = taker_executions.remove(&client_order_id);
                         // The engine marks an IOC partial fill with remaining=0:
                         // it has fills to settle but no live remainder in the book.
                         let terminal_ioc_partial = kind == order_update_kind::PARTIAL_FILL
@@ -3990,84 +4024,99 @@ async fn async_main() -> anyhow::Result<()> {
                                 let sym_str = std::str::from_utf8(&meta.symbol[..sym_end])
                                     .unwrap_or("BTC_USDT");
                                 let rules = lightning_exchange::symbol_rules::SymbolRules::for_symbol(sym_str);
-                                let fp_ticks = (fill_price / rules.price_tick).round() as i64;
-                                let fq_lots = rules.quantity_to_lots(fill_qty).unwrap_or(0);
-                                if fq_lots > 0 {
-                                    let notional =
-                                        lightning_exchange::desk::risk::calc::calc_notional_atoms(
-                                            fp_ticks, fq_lots, rules.notional_scale,
-                                        );
-                                    // Liquidation orders have no reserved order_margin (the close
-                                    // side has no margin requirement). Pass 0 so on_fill does not
-                                    // deduct from order_margin that was never reserved.
-                                    if meta.liq_price_ticks != 0 {
-                                        if let Some(ref t) = spin_tracer {
-                                            t.record(MS_LIQ_FILL_RECV, order_id);
-                                        }
-                                    }
-                                    let fill_margin = if meta.liq_price_ticks != 0 {
-                                        0
-                                    } else {
-                                        lightning_exchange::desk::risk::calc::calc_initial_margin_atoms(
-                                            notional, rules.default_leverage,
-                                        )
-                                    };
-                                    if meta.liq_price_ticks == 0 {
-                                        runtime_consume_fill_margin(
-                                            &order_meta_cache,
-                                            order_id,
-                                            fill_qty,
-                                            fill_margin,
-                                        );
-                                    }
-                                    risk_engine.on_fill(
-                                        meta.user_id,
-                                        meta.symbol,
-                                        meta.side,
-                                        fp_ticks,
-                                        fq_lots,
-                                        fill_margin,
-                                        rules.notional_scale,
-                                        rules.default_leverage,
-                                        rules.maintenance_rate_bps,
-                                        meta.liq_price_ticks,
-                                    );
-                                    if meta.liq_price_ticks == 0 {
-                                        let sym_end = meta
-                                            .symbol
-                                            .iter()
-                                            .position(|&b| b == 0)
-                                            .unwrap_or(16);
-                                        let symbol = std::str::from_utf8(
-                                            &meta.symbol[..sym_end],
-                                        )
-                                        .unwrap_or("BTC_USDT");
-                                        let (_, quote) =
-                                            symbol.split_once('_').unwrap_or(("BTC", "USDT"));
-                                        release_and_publish_frozen(
-                                            &account_cache,
-                                            &persist_pub,
-                                            meta.user_id,
-                                            quote,
-                                            fill_margin,
-                                        );
-                                    }
-                                    // S7: taker fee (liquidation orders pay
-                                    // none — their spread already funds the
-                                    // exchange).
-                                    if meta.liq_price_ticks == 0 {
-                                        let (_, taker_bps) = exchange_config_recv.fee_bps(sym_str);
-                                        let fill_notional =
+                                let fallback = [(0, fill_price, fill_qty)];
+                                let fills = taker_fills.as_deref().filter(|fills| {
+                                    fills.iter().map(|(_, _, qty)| rules.quantity_to_lots(*qty).unwrap_or(0)).sum::<i64>()
+                                        == rules.quantity_to_lots(fill_qty).unwrap_or(0)
+                                }).unwrap_or(&fallback);
+                                if fills.first().is_some_and(|fill| fill.0 == 0) {
+                                    tracing::warn!(order_id, "taker execution details unavailable");
+                                }
+                                for &(maker_order_id, fill_price, fill_qty) in fills {
+                                    let fp_ticks = (fill_price / rules.price_tick).round() as i64;
+                                    let fq_lots = rules.quantity_to_lots(fill_qty).unwrap_or(0);
+                                    if fq_lots <= 0 { continue; }
+                                        let notional =
                                             lightning_exchange::desk::risk::calc::calc_notional_atoms(
                                                 fp_ticks, fq_lots, rules.notional_scale,
                                             );
-                                        risk_engine.charge_fee(
+                                        // Liquidation orders have no reserved order_margin (the close
+                                        // side has no margin requirement). Pass 0 so on_fill does not
+                                        // deduct from order_margin that was never reserved.
+                                        if meta.liq_price_ticks != 0 {
+                                            if let Some(ref t) = spin_tracer {
+                                                t.record(MS_LIQ_FILL_RECV, order_id);
+                                            }
+                                        }
+                                        let fill_margin = if meta.liq_price_ticks != 0 {
+                                            0
+                                        } else {
+                                            lightning_exchange::desk::risk::calc::calc_initial_margin_atoms(
+                                                notional, rules.default_leverage,
+                                            )
+                                        };
+                                        if meta.liq_price_ticks == 0 {
+                                            runtime_consume_fill_margin(
+                                                &order_meta_cache,
+                                                order_id,
+                                                fill_qty,
+                                                fill_margin,
+                                            );
+                                        }
+                                        let realized = risk_engine.on_fill(
                                             meta.user_id,
-                                            lightning_exchange::desk::risk::calc::fee_atoms(
-                                                fill_notional, taker_bps,
-                                            ),
+                                            meta.symbol,
+                                            meta.side,
+                                            fp_ticks,
+                                            fq_lots,
+                                            fill_margin,
+                                            rules.notional_scale,
+                                            rules.default_leverage,
+                                            rules.maintenance_rate_bps,
+                                            meta.liq_price_ticks,
                                         );
-                                    }
+                                        if maker_order_id != 0 {
+                                            publish_trade_side_pnl(
+                                                &persist_pub, client_order_id as i64, maker_order_id as i64,
+                                                meta.side, client_order_id as i64, realized,
+                                            );
+                                        }
+                                        if meta.liq_price_ticks == 0 {
+                                            let sym_end = meta
+                                                .symbol
+                                                .iter()
+                                                .position(|&b| b == 0)
+                                                .unwrap_or(16);
+                                            let symbol = std::str::from_utf8(
+                                                &meta.symbol[..sym_end],
+                                            )
+                                            .unwrap_or("BTC_USDT");
+                                            let (_, quote) =
+                                                symbol.split_once('_').unwrap_or(("BTC", "USDT"));
+                                            release_and_publish_frozen(
+                                                &account_cache,
+                                                &persist_pub,
+                                                meta.user_id,
+                                                quote,
+                                                fill_margin,
+                                            );
+                                        }
+                                        // S7: taker fee (liquidation orders pay
+                                        // none — their spread already funds the
+                                        // exchange).
+                                        if meta.liq_price_ticks == 0 {
+                                            let (_, taker_bps) = exchange_config_recv.fee_bps(sym_str);
+                                            let fill_notional =
+                                                lightning_exchange::desk::risk::calc::calc_notional_atoms(
+                                                    fp_ticks, fq_lots, rules.notional_scale,
+                                                );
+                                            risk_engine.charge_fee(
+                                                meta.user_id,
+                                                lightning_exchange::desk::risk::calc::fee_atoms(
+                                                    fill_notional, taker_bps,
+                                                ),
+                                            );
+                                        }
                                     // S1.3: persist the margin state this fill
                                     // produced. Absolute-state frames (position
                                     // row, account row, insurance fund) ride the
@@ -4117,6 +4166,11 @@ async fn async_main() -> anyhow::Result<()> {
                                             quote,
                                             meta.remaining_margin_atoms,
                                         );
+                                        if let Some(frame) = lightning_exchange::desk::risk_persist::risk_account_frame(
+                                            &risk_engine, meta.user_id,
+                                        ) {
+                                            publish_frame(&persist_pub, &frame);
+                                        }
                                     }
                                 }
                             }

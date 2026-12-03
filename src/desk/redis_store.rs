@@ -160,7 +160,7 @@ pub async fn apply_frame(
                 apply_order_fill_update(conn, &p).await?;
             }
         }
-        Some(PersistKind::TradeInsert) => {
+        Some(PersistKind::TradeInsert | PersistKind::TradeSidePnl) => {
             // trades aren't held in Redis (append-only history); skip.
             // pg-writer is responsible for trades.
         }

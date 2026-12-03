@@ -1121,6 +1121,13 @@ fn spawn_symbol_thread(
                                             _pad: [0; 7],
                                             symbol: sym_bytes_fixed,
                                         };
+                                        publish_order_update(
+                                            &mut ou_pubs, &mut ou_seqs, response_stream_id,
+                                            &OrderUpdateMsg::taker_execution(
+                                                req.client_order_id, maker_order_id, req.participant_id,
+                                                fill_price, fill_qty, ts,
+                                            ), live, leader_epoch.unwrap_or(0),
+                                        );
                                         if live {
                                             let _ = trade_pub.publish(&trade);
                                         }

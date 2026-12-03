@@ -52,6 +52,7 @@ pub enum PersistKind {
     /// transaction — single-frame atomicity, exactly-once via the seq
     /// floor (S3.3).
     FundingSettled = 11,
+    TradeSidePnl = 12,
 }
 
 impl PersistKind {
@@ -68,6 +69,7 @@ impl PersistKind {
             9 => Some(Self::RiskAccountSet),
             10 => Some(Self::InsuranceFundSet),
             11 => Some(Self::FundingSettled),
+            12 => Some(Self::TradeSidePnl),
             _ => None,
         }
     }
@@ -135,6 +137,15 @@ pub struct TradeInsertPayload {
     pub price: f64,
     pub qty: f64,
     pub ts_ms: i64,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct TradeSidePnlPayload {
+    pub buy_order_id: i64,
+    pub sell_order_id: i64,
+    pub order_id: i64,
+    pub realized_pnl_atoms: i64,
 }
 
 #[repr(C, packed)]
@@ -227,6 +238,7 @@ const _: () = {
     assert!(size_of::<OrderDeletePayload>() <= MAX_PAYLOAD);
     assert!(size_of::<AccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<TradeInsertPayload>() <= MAX_PAYLOAD);
+    assert!(size_of::<TradeSidePnlPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<OrderFillUpdatePayload>() <= MAX_PAYLOAD);
     assert!(size_of::<MatchingEventPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionUpsertPayload>() <= MAX_PAYLOAD);
@@ -335,6 +347,28 @@ impl PersistFrame {
         };
         f.payload[..bytes.len()].copy_from_slice(bytes);
         f
+    }
+
+    pub fn trade_side_pnl(p: TradeSidePnlPayload) -> Self {
+        let mut f = Self::zero();
+        f.kind = PersistKind::TradeSidePnl as u8;
+        f.payload[..8].copy_from_slice(&p.buy_order_id.to_le_bytes());
+        f.payload[8..16].copy_from_slice(&p.sell_order_id.to_le_bytes());
+        f.payload[16..24].copy_from_slice(&p.order_id.to_le_bytes());
+        f.payload[24..32].copy_from_slice(&p.realized_pnl_atoms.to_le_bytes());
+        f
+    }
+
+    pub fn as_trade_side_pnl(&self) -> Option<TradeSidePnlPayload> {
+        if self.kind() != Some(PersistKind::TradeSidePnl) {
+            return None;
+        }
+        Some(TradeSidePnlPayload {
+            buy_order_id: i64::from_le_bytes(self.payload[..8].try_into().ok()?),
+            sell_order_id: i64::from_le_bytes(self.payload[8..16].try_into().ok()?),
+            order_id: i64::from_le_bytes(self.payload[16..24].try_into().ok()?),
+            realized_pnl_atoms: i64::from_le_bytes(self.payload[24..32].try_into().ok()?),
+        })
     }
 
     pub fn position_upsert(p: PositionUpsertPayload) -> Self {
@@ -539,6 +573,22 @@ mod tests {
 
     /// S1.2: every swap-margin frame round-trips the wire byte-exactly,
     /// the cast helpers enforce kind, and truncation never parses.
+    #[test]
+    fn trade_side_pnl_preserves_signed_atoms_and_side() {
+        let frame = PersistFrame::trade_side_pnl(TradeSidePnlPayload {
+            buy_order_id: 12,
+            sell_order_id: 8,
+            order_id: 8,
+            realized_pnl_atoms: -500_000_000,
+        });
+        let decoded = frame.as_trade_side_pnl().expect("trade side PnL");
+        let (buy, sell, order, pnl) = (
+            decoded.buy_order_id, decoded.sell_order_id,
+            decoded.order_id, decoded.realized_pnl_atoms,
+        );
+        assert_eq!((buy, sell, order, pnl), (12, 8, 8, -500_000_000));
+    }
+
     #[test]
     fn swap_margin_frames_roundtrip() {
         let pos = PositionUpsertPayload {

@@ -205,6 +205,7 @@ pub struct PgWriteBatch {
     fills: Vec<FillRow>,
     accounts: Vec<AccountRow>,
     trades: Vec<TradeRow>,
+    trade_side_pnl: Vec<crate::transport::persist_event::TradeSidePnlPayload>,
     matching_events: Vec<MatchingEventRow>,
     position_ops: Vec<PositionOp>,
     risk_accounts: Vec<RiskAccountRow>,
@@ -282,6 +283,7 @@ impl PgWriteBatch {
             + self.fills.len()
             + self.accounts.len()
             + self.trades.len()
+            + self.trade_side_pnl.len()
             + self.matching_events.len()
             + self.position_ops.len()
             + self.risk_accounts.len()
@@ -311,6 +313,7 @@ impl PgWriteBatch {
         self.fills.clear();
         self.accounts.clear();
         self.trades.clear();
+        self.trade_side_pnl.clear();
         self.matching_events.clear();
         // Dropped frames were never applied — the checkpoint must not
         // advance past them (redelivery will re-admit; at-least-once on
@@ -445,6 +448,13 @@ impl PgWriteBatch {
                     false
                 }
             },
+            Some(PersistKind::TradeSidePnl) => {
+                let Some(payload) = frame.as_trade_side_pnl() else {
+                    return false;
+                };
+                self.trade_side_pnl.push(payload);
+                true
+            }
             Some(PersistKind::FundingSettled) => match frame.as_funding_settled() {
                 Some(p) => {
                     // The caller (pg-writer main loop) guarantees batch
@@ -796,6 +806,19 @@ impl PgWriteBatch {
             .await?;
             total += 1;
         }
+        if !self.trade_side_pnl.is_empty() {
+            let buys: Vec<_> = self.trade_side_pnl.iter().map(|p| p.buy_order_id).collect();
+            let sells: Vec<_> = self.trade_side_pnl.iter().map(|p| p.sell_order_id).collect();
+            let orders: Vec<_> = self.trade_side_pnl.iter().map(|p| p.order_id).collect();
+            let pnl: Vec<_> = self.trade_side_pnl.iter().map(|p| p.realized_pnl_atoms).collect();
+            total += sqlx::query(
+                "INSERT INTO trade_side_pnl (buy_order_id, sell_order_id, order_id, realized_pnl_atoms)
+                 SELECT * FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[])
+                 ON CONFLICT (buy_order_id, sell_order_id, order_id) DO NOTHING",
+            )
+            .bind(buys).bind(sells).bind(orders).bind(pnl)
+            .execute(&mut *tx).await?.rows_affected() as usize;
+        }
         if let Some(f) = self.pending_funding.take() {
             total += apply_funding_settlement(&mut tx, &f).await?;
         }
@@ -817,6 +840,7 @@ impl PgWriteBatch {
         self.fills.clear();
         self.accounts.clear();
         self.trades.clear();
+        self.trade_side_pnl.clear();
         self.matching_events.clear();
         self.position_ops.clear();
         self.risk_accounts.clear();

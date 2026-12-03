@@ -109,9 +109,18 @@ pub mod order_update_kind {
     pub const PARTIAL_FILL: u8 = 3;
     pub const CANCELLED: u8 = 4;
     pub const REJECTED: u8 = 5;
+    pub const TAKER_EXECUTION: u8 = 6;
 }
 
 impl OrderUpdateMsg {
+    /// Individual taker execution on the private response stream. The order
+    /// fields identify the taker request and its maker, as in TradeNotification.
+    pub fn taker_execution(taker: u64, maker: u64, participant: u64, price: f64, qty: f64, ts: u64) -> Self {
+        let mut msg = Self::filled(taker, maker, participant, price, qty, ts);
+        msg.kind = order_update_kind::TAKER_EXECUTION;
+        msg
+    }
+
     pub fn accepted(order_id: u64, client_order_id: u64, participant_id: u64, ts: u64) -> Self {
         Self {
             kind: order_update_kind::ACCEPTED,

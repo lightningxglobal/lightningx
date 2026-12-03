@@ -1531,9 +1531,11 @@ async fn handle_trades(
              SELECT DISTINCT ON (t.id)
                  t.id, t.symbol, t.price, t.quantity, t.created_at,
                  CASE WHEN o.id = t.buy_order_id THEN 'buy' ELSE 'sell' END AS side,
-                 o.client_order_id
+                 o.client_order_id, p.realized_pnl_atoms
              FROM trades t
              JOIN orders o ON o.id = t.buy_order_id OR o.id = t.sell_order_id
+             LEFT JOIN trade_side_pnl p ON p.buy_order_id = t.buy_order_id
+                 AND p.sell_order_id = t.sell_order_id AND p.order_id = o.id
              WHERE o.user_id = $1
                AND ($2::text IS NULL OR t.symbol = $2)
              ORDER BY t.id, o.id
@@ -1561,6 +1563,8 @@ async fn handle_trades(
                         "price":      price,
                         "quantity":   quantity,
                         "value":      price * quantity,
+                        "realized_pnl": r.get::<Option<i64>, _>("realized_pnl_atoms")
+                            .map(|atoms| AmountAtoms::from_atoms(atoms).to_f64()),
                         "side":       r.get::<String, _>("side"),
                         "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                     });

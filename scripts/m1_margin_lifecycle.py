@@ -27,7 +27,7 @@ def request(base, method, path, body=None, token=None):
         return response.status, json.load(response)
 
 
-def main():
+def main(multi_fill=False):
     base = f'http://127.0.0.1:{int(os.environ["M1_DESK_PORT"])}'
     psql = json.loads(os.environ["M1_PSQL_COMMAND"])
     run = uuid4().hex[:12]
@@ -184,10 +184,13 @@ COMMIT;
     check("mark.test_update", code, 200)
     check("mark.no_unexpected_liquidation", body.get("liquidations_triggered"), 0)
     emit("mark", price=103, response=body, expected_unrealized={"buyer": 6, "seller": -6})
-    code, close = place("buyer", "sell", 2, 95, "close-long", reduce_only=True)
-    if code != 201:
-        raise RuntimeError(f"close rest failed: {code} {close}")
-    snapshot("close_resting", (1, 0), 2, (19, 0))
+    close_levels = [(95, 1), (96, 1)] if multi_fill else [(95, 2)]
+    for index, (price, qty) in enumerate(close_levels):
+        code, close = place("buyer", "sell", qty, price, f"close-long-{index}", reduce_only=True)
+        if code != 201:
+            raise RuntimeError(f"close rest failed: {code} {close}")
+    close_frozen = sum(Decimal(price * qty) / 10 for price, qty in close_levels)
+    snapshot("close_resting", (len(close_levels), 0), 2, (close_frozen, 0))
     for role, expected in (("buyer", 6), ("seller", -6)):
         pos = next((row for row in users[role]["positions"] if row["symbol"] == SYMBOL and "side" in row), {})
         check(f"mark.{role}.unrealized_pnl", pos.get("unrealized_pnl"), expected)
@@ -195,22 +198,30 @@ COMMIT;
         check(f"mark.{role}.liquidation_price",
               isinstance(liq, (int, float)) and liq > 0 and (liq < 103 if role == "buyer" else liq > 103), True)
 
-    code, cover = place("seller", "buy", 2, 95, "close-short", reduce_only=True)
+    code, cover = place("seller", "buy", 2, close_levels[-1][0], "close-short", reduce_only=True)
     if code != 201 or cover.get("filled") != 2:
         raise RuntimeError(f"close did not fill: {code} {cover}")
     closing = snapshot("closed", (0, 0), 0, (0, 0))
-    check("closed.pg_trade_count", closing["trades"], 2)
+    expected_count = 1 + len(close_levels)
+    realized_loss = sum((100 - price) * qty for price, qty in close_levels)
+    check("closed.pg_trade_count", closing["trades"], expected_count)
     check("closed.risk_equity_after_realized_pnl",
           [(r["equity_atoms"], r["used_margin_atoms"], r["order_margin_atoms"]) for r in closing["risk"]],
-          [(990 * ATOMS, 0, 0), (110 * ATOMS, 0, 0)])
-    for role, realized in (("buyer", -10), ("seller", 10)):
+          [((1000 - realized_loss) * ATOMS, 0, 0), ((100 + realized_loss) * ATOMS, 0, 0)])
+    for role, sign in (("buyer", 1), ("seller", -1)):
         rows = users[role]["trades"]
-        check(f"closed.{role}.trade_count", len(rows), 2)
-        report = next((r for r in rows if r.get("price") == 95), {})
-        check(f"closed.{role}.reported_realized_pnl", report.get("realized_pnl"), realized)
+        check(f"closed.{role}.trade_count", len(rows), expected_count)
+        for price, qty in close_levels:
+            report = next((r for r in rows if r.get("price") == price and r.get("quantity") == qty), {})
+            check(f"closed.{role}.reported_realized_pnl.{price}",
+                  report.get("realized_pnl"), sign * (price - 100) * qty)
     emit("summary", passed=sum(checks), failed=len(checks) - sum(checks))
     return 0 if all(checks) else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--multi-fill", action="store_true", help="close across two maker prices")
+    sys.exit(main(parser.parse_args().multi_fill))

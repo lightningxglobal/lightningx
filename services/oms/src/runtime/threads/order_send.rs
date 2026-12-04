@@ -1,0 +1,487 @@
+use super::*;
+
+pub(crate) fn run_order_send(
+    thread_name_send: String,
+    oms_mode: bool,
+    order_meta_cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
+    pending_orders: Arc<DashMap<u64, tokio::sync::oneshot::Sender<lightning_transport::OrderUpdateMsg>>>,
+    pending_meta: Arc<DashMap<u64, lightning_transport::OrderMeta>>,
+    account_cache_send: Arc<DashMap<i64, std::collections::HashMap<String, lightning_domain::money::AccountBalance>>>,
+    risk_engine_send: Arc<lightning_domain::risk::RiskEngine>,
+    user_tx: Arc<crate::entry::rest::UserTxRegistry>,
+    persist_local_rejection: Arc<crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>,
+    mut counter_forward_cmd_sub: Option<CounterForwardSubscriber>,
+    order_client: Arc<aeron_wrapper::AeronClient>,
+    queue_metrics: bool,
+    aeron_cmd_rx: Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>,
+    liq_cmd_rx: Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>,
+    mut order_pubs: std::collections::HashMap<String, lightning_transport::aeron::aeron_transport::DeskOrderPublisher>,
+    counter_forward_drain_budget: usize,
+    desk_id: u64,
+    mut counter_forward_resp_pubs: std::collections::HashMap<u16, lightning_transport::aeron::aeron_transport::CounterForwardPublisher>,
+    exchange_config_send: Arc<crate::exchange_config::ExchangeConfig>,
+    risk_tiers_send: Arc<Vec<(i64, u8)>>,
+    forward_origin_send: Arc<DashMap<u64, u16>>,
+    public_to_engine_send: Arc<DashMap<u64, u64>>,
+    counter_forward_rx: Arc<crossbeam_queue::ArrayQueue<lightning_transport::aeron::counter_forward::CounterForwardMsg>>,
+    mut counter_forward_cmd_pubs: std::collections::HashMap<u16, lightning_transport::aeron::aeron_transport::CounterForwardPublisher>,
+) {
+    pin_current_thread_to_core("DESK_SEND_CORE", &thread_name_send);
+    let mut idle = lightning_infra::idle::Idle::from_env(if oms_mode { "OMS_AERON_SPIN" } else { "DESK_SPIN" });
+    let mut metric_last = std::time::Instant::now();
+    let mut metric_drained: u64 = 0;
+    let mut metric_max_len: usize = 0;
+    let counter_forward_publish_failures = AtomicU64::new(0);
+    let local_publish_failures = AtomicU64::new(0);
+    let local_replies_lost = AtomicU64::new(0);
+    let submit_local = |req: &lightning_transport::wire::sbe::NewOrderRequest,
+                        publishers: &mut HashMap<String, DeskOrderPublisher>| {
+        let coid = req.client_order_id;
+        let uid = req.participant_id;
+        let sym = unpack_str16(&req.symbol).unwrap_or("");
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
+        let freeze = if req.side == 0 {
+            rules.ticks_to_price(req.price_ticks)
+        } else {
+            0.0
+        };
+        remember_runtime_order(
+            &order_meta_cache, coid, uid as i64, freeze,
+            rules.lots_to_quantity(req.quantity_lots), req.side, req.symbol, 0,
+        );
+        let reason = match publishers.get_mut(sym) {
+            Some(publisher) => match publish_matching_command(oms_mode, publisher, |publisher| {
+                publisher.publish_new_order(req)
+            }) {
+                Ok(()) => return,
+                Err(error) => {
+                    let n = local_publish_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n % 10_000 == 0 {
+                        tracing::warn!(coid, sym, ?error, n, "local order publish failed");
+                    }
+                    "system busy".into()
+                }
+            },
+            None => format!("No engine for symbol: {sym}"),
+        };
+        let rest_waiter = pending_orders.remove(&coid);
+        let mut first_reply_slot = None;
+        if let Some((_, mut meta)) = pending_meta.remove(&coid) {
+            first_reply_slot = meta.first_reply_slot.take();
+            release_rejected_reservation(
+                coid, &meta, &account_cache_send, &risk_engine_send, &user_tx,
+                &persist_local_rejection,
+            );
+        }
+        remove_runtime_order(&order_meta_cache, coid, coid);
+        if let Some((_, waiter)) = rest_waiter {
+            let rejected =
+                lightning_transport::OrderUpdateMsg::rejected(coid, uid, 0, 0);
+            let _ = waiter.send(rejected);
+        }
+        if let Some(slot) = first_reply_slot {
+            let rejection = lightning_transport::wire::ws_sbe::encode_order_rejected(coid, &reason);
+            slot.send((rejection, coid));
+        } else if let Some(tx) = user_tx.get(uid as i64) {
+            let rejection = lightning_transport::wire::ws_sbe::encode_order_rejected(coid, &reason);
+            if tx.try_send((rejection, coid)).is_err() {
+                let n = local_replies_lost.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 10_000 == 0 {
+                    tracing::warn!(coid, n, "failed to queue local order rejection");
+                }
+            }
+        }
+    };
+    loop {
+        let mut did_work = false;
+        if let Some(sub) = &mut counter_forward_cmd_sub {
+            sub.do_work();
+        }
+        if oms_mode {
+            order_client.do_work();
+        }
+        if queue_metrics {
+            metric_max_len = metric_max_len.max(aeron_cmd_rx.len());
+        }
+        // Priority: drain liquidation orders before normal orders.
+        while let Some(cmd) = liq_cmd_rx.pop() {
+            did_work = true;
+            match cmd {
+                AeronCmd::NewOrder(req) => {
+                    // Copy packed fields to locals before any reference (packed struct).
+                    let order_id: u64 = req.client_order_id;
+                    let participant_id: u64 = req.participant_id;
+                    let quantity_lots: i64 = req.quantity_lots;
+                    let side: u8 = req.side;
+                    let symbol: [u8; 16] = req.symbol;
+                    let sym = std::str::from_utf8(&symbol)
+                        .unwrap_or("")
+                        .trim_end_matches('\0');
+                    let sym_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
+                    // Retrieve liq_price_ticks from pending_meta (set by tick task).
+                    let liq_ticks = pending_meta
+                        .get(&order_id)
+                        .map(|m| m.liq_price_ticks)
+                        .unwrap_or(0);
+                    remember_runtime_order(
+                        &order_meta_cache,
+                        order_id,
+                        participant_id as i64,
+                        0.0, // liq orders: no quote-asset freeze
+                        sym_rules.lots_to_quantity(quantity_lots),
+                        side,
+                        symbol,
+                        0, // liq close side has no margin reservation
+                    );
+                    if liq_ticks != 0 {
+                        if let Some(mut m) = order_meta_cache.get_mut(&order_id) {
+                            m.liq_price_ticks = liq_ticks;
+                        }
+                    }
+                    match order_pubs.get_mut(sym) {
+                        Some(pub_) => {
+                            if let Err(e) = publish_matching_command(oms_mode, pub_, |publisher| {
+                                publisher.publish_new_order(&req)
+                            }) {
+                                tracing::error!(
+                                    "liq-ring publish failed for order {order_id} ({sym}): {e:?}"
+                                );
+                            }
+                        }
+                        None => tracing::error!(
+                            "liq-ring: no order publisher for symbol '{sym}' (order {order_id})"
+                        ),
+                    }
+                }
+                _ => {} // liquidation ring carries only NewOrder
+            }
+        }
+        for _ in 0..counter_forward_drain_budget {
+            let Some(msg) = counter_forward_cmd_sub.as_mut().and_then(|sub| sub.poll()) else {
+                break;
+            };
+            did_work = true;
+            match msg {
+                CounterForwardMsg::NewOrder(fwd) => {
+                    let ingress_desk_id = fwd.ingress_desk_id;
+                    let req = fwd.req;
+                    let meta = fwd.meta;
+                    let order_id = req.client_order_id;
+                    let user_id = req.participant_id as i64;
+                    counter_forward_debug!(
+                        "cf_owner_new desk={} ingress={} user={} public_order={}",
+                        desk_id,
+                        ingress_desk_id,
+                        user_id,
+                        order_id
+                    );
+                    let symbol = req.symbol;
+                    let sym = std::str::from_utf8(&symbol)
+                        .unwrap_or("")
+                        .trim_end_matches('\0');
+                    let (_, quote_asset) = sym.split_once('_').unwrap_or(("BTC", "USDT"));
+                    let initial_margin_atoms = meta.initial_margin_atoms;
+                    // atoms → USDT is 1e8 (S2); the old /100.0 was a
+                    // cents-era leftover that inflated the freeze by
+                    // 1e6× and silently rejected every cross-desk
+                    // order (found while wiring S5).
+                    let margin_usdt =
+                        AmountAtoms::from_atoms(initial_margin_atoms).to_f64();
+                    let mut reject = |reason: &str| {
+                        if let Some(frame) = CounterForwardWsFrame::new(
+                            user_id,
+                            order_id,
+                            &lightning_transport::wire::ws_sbe::encode_order_rejected(0, reason),
+                        ) {
+                            if let Some(pub_) = counter_forward_resp_pubs.get_mut(&ingress_desk_id) {
+                                if pub_.publish_ws_frame(&frame).is_err() {
+                                    log_counter_forward_publish_failure(
+                                        &counter_forward_publish_failures,
+                                        "owner_reject_to_ingress",
+                                    );
+                                }
+                            }
+                        }
+                    };
+
+                    // Position / OI caps mirror the direct WS path (O(1)).
+                    let fwd_rules =
+                        lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
+                    if let Err(reason) = risk_engine_send.check_position_limit(
+                        user_id,
+                        &symbol,
+                        req.quantity_lots,
+                        fwd_rules.max_position_lots,
+                    ) {
+                        reject(reason);
+                        continue;
+                    }
+                    if let Err(reason) = risk_engine_send.check_symbol_oi_limit(
+                        &symbol,
+                        req.quantity_lots,
+                        fwd_rules.max_symbol_oi_lots,
+                    ) {
+                        reject(reason);
+                        continue;
+                    }
+                    // T2 halt gate: order ENTRY is blocked for a
+                    // halted symbol (cancels/liquidations still
+                    // flow). reduce_only orders are de-risking,
+                    // so they are allowed through a halt.
+                    if req.reduce_only == 0 && exchange_config_send.is_halted(sym) {
+                        reject("trading halted for this symbol");
+                        continue;
+                    }
+                    // reduce-only gate (testnet): reject orders
+                    // that would increase exposure; cap to the
+                    // position size otherwise.
+                    if req.reduce_only != 0 {
+                        match risk_engine_send.check_reduce_only(
+                            user_id, &symbol, req.side, req.quantity_lots,
+                        ) {
+                            Ok(_capped) => {}
+                            Err(reason) => {
+                                reject(reason);
+                                continue;
+                            }
+                        }
+                    }
+                    let order_notional =
+                        lightning_domain::risk::calc::calc_notional_atoms(
+                            fwd_rules
+                                .price_to_ticks(meta.freeze_price)
+                                .unwrap_or(req.price_ticks),
+                            req.quantity_lots,
+                            fwd_rules.notional_scale,
+                        );
+                    if let Err(reason) = risk_engine_send.check_leverage_tier(
+                        user_id,
+                        &symbol,
+                        order_notional,
+                        fwd_rules.notional_scale,
+                        risk_tiers_send.as_slice(),
+                        fwd_rules.default_leverage,
+                    ) {
+                        reject(reason);
+                        continue;
+                    }
+                    if let Err(reason) = risk_engine_send.check_and_reserve_margin(user_id, initial_margin_atoms) {
+                        reject(reason);
+                        continue;
+                    }
+                    if !try_freeze_cache(&account_cache_send, user_id, quote_asset, margin_usdt) {
+                        risk_engine_send.release_order_margin(user_id, initial_margin_atoms);
+                        reject("Insufficient balance");
+                        continue;
+                    }
+                    remember_runtime_order(
+                        &order_meta_cache,
+                        order_id,
+                        user_id,
+                        meta.freeze_price,
+                        meta.qty,
+                        req.side,
+                        symbol,
+                        initial_margin_atoms,
+                    );
+                    pending_meta.insert(order_id, order_meta_from_forward(meta));
+                    forward_origin_send.insert(order_id, ingress_desk_id);
+                    if let Some(pub_) = order_pubs.get_mut(sym) {
+                        if pub_.publish_new_order(&req).is_err() {
+                            pending_meta.remove(&order_id);
+                            forward_origin_send.remove(&order_id);
+                            remove_runtime_order(&order_meta_cache, order_id, order_id);
+                            risk_engine_send.release_order_margin(user_id, initial_margin_atoms);
+                            release_cache_frozen(&account_cache_send, user_id, quote_asset, margin_usdt);
+                            log_counter_forward_publish_failure(
+                                &counter_forward_publish_failures,
+                                "owner_to_engine_new_order",
+                            );
+                            reject("system busy");
+                        }
+                    } else {
+                        pending_meta.remove(&order_id);
+                        forward_origin_send.remove(&order_id);
+                        remove_runtime_order(&order_meta_cache, order_id, order_id);
+                        risk_engine_send.release_order_margin(user_id, initial_margin_atoms);
+                        release_cache_frozen(&account_cache_send, user_id, quote_asset, margin_usdt);
+                        reject(&format!("No engine for symbol: {}", sym));
+                    }
+                }
+                CounterForwardMsg::Cancel(fwd) => {
+                    let mut req = fwd.req;
+                    let public_order_id = req.order_id;
+                    if let Some(engine_order_id) =
+                        public_to_engine_send.get(&public_order_id).map(|e| *e.value())
+                    {
+                        req.order_id = engine_order_id;
+                    }
+                    let symbol_bytes =
+                        runtime_meta(&order_meta_cache, req.order_id).map(|m| m.symbol);
+                    let routed = if let Some(sym_bytes) = symbol_bytes {
+                        let sym_end =
+                            sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+                        let sym =
+                            std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
+                        if let Some(pub_) = order_pubs.get_mut(sym) {
+                            let _ = pub_.publish_cancel(&req);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !routed {
+                        for pub_ in order_pubs.values_mut() {
+                            let _ = pub_.publish_cancel(&req);
+                        }
+                    }
+                }
+                CounterForwardMsg::WsFrame(_) => {}
+            }
+        }
+        for _ in 0..counter_forward_drain_budget {
+            let Some(msg) = counter_forward_rx.pop() else {
+                break;
+            };
+            did_work = true;
+            match msg {
+                CounterForwardMsg::NewOrder(fwd) => {
+                    let req = fwd.req;
+                    let user_id = req.participant_id as i64;
+                    let order_id = req.client_order_id;
+                    let owner = lightning_domain::counter_shard::owner_shard_for_user_id(user_id);
+                    if let Some(pub_) = counter_forward_cmd_pubs.get_mut(&owner) {
+                        counter_forward_debug!(
+                            "cf_ingress_new desk={} owner={} user={} public_order={}",
+                            desk_id,
+                            owner,
+                            user_id,
+                            order_id
+                        );
+                        if pub_.publish_new_order(&fwd).is_err() {
+                            log_counter_forward_publish_failure(
+                                &counter_forward_publish_failures,
+                                "ingress_to_owner_new_order",
+                            );
+                            if let Some(tx) = user_tx.get(user_id) {
+                                let _ = tx.try_send((
+                                    lightning_transport::wire::ws_sbe::encode_order_rejected(
+                                        order_id,
+                                        "system busy",
+                                    ),
+                                    order_id,
+                                ));
+                            }
+                        }
+                    }
+                }
+                CounterForwardMsg::Cancel(fwd) => {
+                    let req = fwd.req;
+                    let user_id = req.participant_id as i64;
+                    let cancel_order_id = req.order_id;
+                    let owner = lightning_domain::counter_shard::owner_shard_for_user_id(user_id);
+                    if let Some(pub_) = counter_forward_cmd_pubs.get_mut(&owner) {
+                        counter_forward_debug!(
+                            "cf_ingress_cancel desk={} owner={} user={} public_order={}",
+                            desk_id,
+                            owner,
+                            user_id,
+                            cancel_order_id
+                        );
+                        if pub_.publish_cancel(&fwd).is_err() {
+                            log_counter_forward_publish_failure(
+                                &counter_forward_publish_failures,
+                                "ingress_to_owner_cancel",
+                            );
+                            if let Some(tx) = user_tx.get(user_id) {
+                                let _ = tx.try_send((
+                                    lightning_transport::wire::ws_sbe::encode_error("system busy"),
+                                    req.order_id,
+                                ));
+                            }
+                        }
+                    }
+                }
+                CounterForwardMsg::WsFrame(_) => {}
+            }
+        }
+        while let Some(cmd) = aeron_cmd_rx.pop() {
+            did_work = true;
+            if queue_metrics {
+                metric_drained += 1;
+            }
+            match cmd {
+                AeronCmd::NewOrder(req) => submit_local(&req, &mut order_pubs),
+                AeronCmd::Cancel(req) => {
+                    let symbol_bytes =
+                        runtime_meta(&order_meta_cache, req.order_id).map(|m| m.symbol);
+                    let routed = if let Some(sym_bytes) = symbol_bytes {
+                        let sym_end =
+                            sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+                        let sym =
+                            std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
+                        if let Some(pub_) = order_pubs.get_mut(sym) {
+                            let _ = publish_matching_command(oms_mode, pub_, |publisher| publisher.publish_cancel(&req));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !routed {
+                        for pub_ in order_pubs.values_mut() {
+                            let _ = publish_matching_command(oms_mode, pub_, |publisher| publisher.publish_cancel(&req));
+                        }
+                    }
+                }
+                AeronCmd::BatchCancel(reqs) => {
+                    for req in &reqs {
+                        let symbol_bytes =
+                            runtime_meta(&order_meta_cache, req.order_id)
+                                .map(|m| m.symbol);
+                        let routed = if let Some(sym_bytes) = symbol_bytes {
+                            let sym_end =
+                                sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+                            let sym = std::str::from_utf8(&sym_bytes[..sym_end])
+                                .unwrap_or("");
+                            if let Some(pub_) = order_pubs.get_mut(sym) {
+                                let _ = publish_matching_command(oms_mode, pub_, |publisher| publisher.publish_cancel(req));
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !routed {
+                            for pub_ in order_pubs.values_mut() {
+                                let _ = publish_matching_command(oms_mode, pub_, |publisher| publisher.publish_cancel(req));
+                            }
+                        }
+                    }
+                }
+                AeronCmd::BatchNewOrder(reqs) => {
+                    for req in &reqs {
+                        submit_local(req, &mut order_pubs);
+                    }
+                }
+            }
+        }
+        idle.idle(did_work);
+        if queue_metrics && metric_last.elapsed() >= std::time::Duration::from_secs(1) {
+            let len = aeron_cmd_rx.len();
+            tracing::warn!(
+                "aeron_cmd queue: len={} max_len={} drained_per_s={}",
+                len,
+                metric_max_len,
+                metric_drained,
+            );
+            metric_last = std::time::Instant::now();
+            metric_drained = 0;
+            metric_max_len = len;
+        }
+    }
+}

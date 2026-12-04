@@ -13,17 +13,9 @@ use std::time::Duration;
 mod depth_diff;
 mod queries;
 mod trades;
-mod trade_event;
-mod book_snapshot;
-mod aggregate;
-mod snapshot_events;
-mod config;
+mod types;
 
-pub use trade_event::*;
-pub use book_snapshot::*;
-pub use aggregate::*;
-pub use snapshot_events::*;
-pub use config::*;
+pub use types::*;
 
 /// 市场数据引擎 - 聚合和维护市场数据状态
 ///

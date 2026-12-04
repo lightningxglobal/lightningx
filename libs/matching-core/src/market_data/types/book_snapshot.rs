@@ -12,7 +12,7 @@ pub struct BBOSnapshot {
     pub best_ask_qty: f64,    // 最低卖价数量
     pub bid_level_count: u16, // 买方档位数
     pub ask_level_count: u16, // 卖方档位数
-    pub(super) _padding: [u8; 12],       // 填充至64字节
+    pub(crate) _padding: [u8; 12],       // 填充至64字节
 }
 
 impl BBOSnapshot {
@@ -103,7 +103,7 @@ pub struct Level2Snapshot {
     pub asks: [PriceLevel; 10], // 卖方前10档
     pub num_bids: u16,          // 实际买方档位数
     pub num_asks: u16,          // 实际卖方档位数
-    pub(super) _padding: [u8; 12],         // 填充至64字节
+    pub(crate) _padding: [u8; 12],         // 填充至64字节
 }
 
 impl Level2Snapshot {

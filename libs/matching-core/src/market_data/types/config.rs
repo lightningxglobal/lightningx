@@ -11,7 +11,7 @@ pub struct MarketDataConfig {
     pub depth50_interval_ns: u64,
     /// Level2-400采样间隔（纳秒），默认100ms
     pub level2_interval_ns: u64,
-    pub(super) _pad1: [u8; 39],
+    pub(crate) _pad1: [u8; 39],
 }
 
 impl MarketDataConfig {

@@ -14,7 +14,7 @@ pub struct TradeEvent {
     pub taker_id: u64,       // 吃单者ID
     pub maker_id: u64,       // 挂单者ID
     pub side: Side,          // 吃单方向 (Buy/Sell)
-    pub(super) _padding: [u8; 7],       // 填充至64字节
+    pub(crate) _padding: [u8; 7],       // 填充至64字节
 }
 
 impl TradeEvent {

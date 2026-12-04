@@ -1604,3 +1604,46 @@ fn account_snapshot_bumps_version_and_restore_keeps_it() {
     let restored = restore_account(uid, 500, 0, 0, Some(500), snap.version, snap.status);
     assert_eq!(restored.version.load(Ordering::Relaxed), 2);
 }
+
+/// Snapshots race the hot path on `order_margin`. With order_margin only
+/// growing (reserve-only), a snapshot with a higher version must never
+/// show a smaller order_margin — otherwise a stale frame wins in PG.
+#[test]
+fn snapshot_version_orders_concurrent_order_margin() {
+    use std::sync::atomic::AtomicBool;
+    const RESERVES: i64 = 200_000;
+    let (engine, uid) = make_engine_with_account(RESERVES);
+    let done = Arc::new(AtomicBool::new(false));
+    let snappers: Vec<_> = (0..2)
+        .map(|_| {
+            let (engine, done) = (engine.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    let s = engine.account_snapshot(uid).unwrap();
+                    seen.push((s.version, s.order_margin));
+                }
+                seen
+            })
+        })
+        .collect();
+    let reserver = {
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            for _ in 0..RESERVES {
+                engine.check_and_reserve_margin(uid, 1).unwrap();
+            }
+        })
+    };
+    reserver.join().unwrap();
+    done.store(true, Ordering::Relaxed);
+    let mut all: Vec<(u64, i64)> = snappers.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    all.sort_unstable();
+    for w in all.windows(2) {
+        assert!(
+            w[1].1 >= w[0].1,
+            "version {} shows order_margin {} older than version {}'s {}",
+            w[1].0, w[1].1, w[0].0, w[0].1
+        );
+    }
+}

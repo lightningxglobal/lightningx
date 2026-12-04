@@ -229,7 +229,8 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     assert!(batch3.push(&frame(3, RATE, 1_700_000_200_000)));
     batch3.flush(&pg).await.expect("third flush");
     assert_ne!(equity(&pg, l1).await, before[0], "funding moved the long's equity");
-    // Each settlement moved cash with equity and bumped the version.
+    // Each settlement moved cash with equity and left the version alone
+    // (funding is a relative delta, not ordered against snapshots).
     for &u in &users {
         let (eq, cash, version): (i64, Option<i64>, i64) = sqlx::query_as(
             "SELECT equity_atoms, cash_atoms, version FROM risk_accounts WHERE user_id = $1",
@@ -239,7 +240,7 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         .await
         .expect("risk row");
         assert_eq!(cash, Some(eq), "user {u}: cash moves with funding");
-        assert_eq!(version, 3 + 3, "user {u}: one version per settlement");
+        assert_eq!(version, 3, "user {u}: funding does not touch the version");
     }
     // FUND_TST has no SymbolRules, so the hydrate cannot load its
     // positions; the accounts are what this restart check is about.

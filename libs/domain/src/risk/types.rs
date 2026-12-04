@@ -37,8 +37,8 @@ pub struct AccountRiskState {
     /// Set to true by update_mark_price() the first time mark is updated for
     /// any of this account's symbols. run_risk_tick() skips unhydrated accounts.
     pub mark_price_ever_updated: bool,
-    /// Bumped once per persisted snapshot (and per funding settlement,
-    /// mirroring pg-writer's `version + 1`). pg-writer only applies a
+    /// Bumped once per persisted snapshot (funding settlement leaves it
+    /// alone: it is a relative delta). pg-writer only applies a
     /// snapshot whose version is newer than the row's, so a stale frame
     /// can never overwrite a newer one. Atomic because snapshots are taken
     /// under the shared DashMap guard on the hot return path.

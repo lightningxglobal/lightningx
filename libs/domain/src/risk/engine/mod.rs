@@ -54,15 +54,34 @@ impl RiskEngine {
     /// Capture an account for persistence and stamp it with the next
     /// version. Shared guard only: the return thread calls this on its hot
     /// path, so it must not take the shard write-lock.
+    ///
+    /// The non-atomic fields only change under the exclusive guard, so
+    /// they are fixed while we hold the shared one. `order_margin` is the
+    /// one snapshotted atomic (cash derives from equity and uPnL, not from
+    /// `available_margin`), and reservations move it under shared guards
+    /// concurrently. The version bump must be the instant the frame
+    /// represents: read it, bump, re-read, retry if it moved. Then the
+    /// value held throughout an interval containing the bump. All three
+    /// ops are SeqCst, so bumps and reads share one total order S that
+    /// respects coherence: for versions a < b, a's first read precedes
+    /// b's second read in S, so b cannot read an older store than a. That
+    /// holds whatever ordering the writers use (they stay as they are).
     pub fn account_snapshot(&self, user_id: i64) -> Option<AccountSnapshot> {
         let acct = self.accounts.get(&user_id)?;
+        let (order_margin, version) = loop {
+            let before = acct.order_margin.load(Ordering::SeqCst);
+            let version = acct.version.fetch_add(1, Ordering::SeqCst) + 1;
+            if acct.order_margin.load(Ordering::SeqCst) == before {
+                break (before, version);
+            }
+        };
         Some(AccountSnapshot {
             user_id,
             equity: acct.equity,
             used_margin: acct.used_margin,
-            order_margin: acct.order_margin.load(Ordering::Relaxed),
+            order_margin,
             cash: acct.cash(),
-            version: acct.version.fetch_add(1, Ordering::Relaxed) + 1,
+            version,
             status: acct.status,
         })
     }

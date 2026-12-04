@@ -193,7 +193,6 @@ pub(crate) async fn apply_funding_settlement(
             UPDATE risk_accounts r
                SET equity_atoms = r.equity_atoms + d.delta,
                    cash_atoms = r.cash_atoms + d.delta,
-                   version = r.version + 1,
                    updated_at = NOW()
               FROM UNNEST($1::bigint[], $2::bigint[]) AS d(user_id, delta)
              WHERE r.user_id = d.user_id

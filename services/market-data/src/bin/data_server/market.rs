@@ -74,39 +74,30 @@ pub(super) async fn handle_klines(
     Query(params): Query<KlinesQuery>,
 ) -> impl IntoResponse {
     let interval = params.interval.as_deref().unwrap_or("1m");
-    let limit = params.limit.unwrap_or(200).min(1000);
+    // 1500 covers 24 hours of 1m bars, which the public gateway asks for at startup.
+    let limit = params.limit.unwrap_or(200).clamp(1, 1500);
+    if !matches!(interval, "1m" | "5m" | "15m" | "1h") {
+        return (StatusCode::OK, Json(json!([]))).into_response();
+    }
 
-    // Map frontend interval codes to PostgreSQL date_bin durations (whitelist).
-    let bin_width = match interval {
-        "5m" => "5 minutes",
-        "15m" => "15 minutes",
-        "1h" => "1 hour",
-        "4h" => "4 hours",
-        "1d" => "1 day",
-        _ => "1 minute",
-    };
-
-    let sql = format!(
-        "SELECT
-           extract(epoch FROM date_bin('{bin}', created_at, TIMESTAMPTZ '2000-01-01'))::bigint AS time,
-           (array_agg(price ORDER BY created_at ASC))[1] AS open,
-           max(price) AS high,
-           min(price) AS low,
-           (array_agg(price ORDER BY created_at DESC))[1] AS close,
-           sum(quantity) AS volume
-         FROM trades
-         WHERE symbol = $1
-         GROUP BY date_bin('{bin}', created_at, TIMESTAMPTZ '2000-01-01')
-         ORDER BY time ASC
-         LIMIT $2",
-        bin = bin_width
-    );
-
-    let rows = sqlx::query(&sql)
-        .bind(&params.symbol)
-        .bind(limit)
-        .fetch_all(s.db.as_ref())
-        .await;
+    // Read from the klines table (written by kline_service). Return the most
+    // recent N bars in ascending time order.
+    let rows = sqlx::query(
+        "SELECT open_time AS time, open, high, low, close, volume
+         FROM (
+           SELECT open_time, open, high, low, close, volume
+           FROM klines
+           WHERE symbol = $1 AND interval = $2
+           ORDER BY open_time DESC
+           LIMIT $3
+         ) sub
+         ORDER BY time ASC",
+    )
+    .bind(&params.symbol)
+    .bind(interval)
+    .bind(limit)
+    .fetch_all(s.db.as_ref())
+    .await;
 
     match rows {
         Ok(rows) => {

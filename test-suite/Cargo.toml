@@ -203,6 +203,10 @@ path = "tests/accounts/chain_deposit_credit.rs"
 name = "withdrawal_lifecycle"
 path = "tests/accounts/withdrawal_lifecycle.rs"
 
+[[test]]
+name = "data_klines"
+path = "tests/market_data/data_klines.rs"
+
 [[bench]]
 name = "matching_bench"
 harness = false

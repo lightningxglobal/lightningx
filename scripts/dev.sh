@@ -23,6 +23,18 @@ tmux new-session  -d -s "$SESSION" -n engine \
 tmux new-window   -t "$SESSION" -n desk \
   "cd '$SCRIPT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb DESK_PORT=4003 cargo watch -q -w src -x 'run --bin desk-server'; read"
 
+# K 线聚合 (writes the klines table; the market gateway warms up from it)
+tmux new-window   -t "$SESSION" -n kline \
+  "cd '$SCRIPT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb cargo watch -q -w src -x 'run --bin kline-service'; read"
+
+# 历史数据服务 (PostgreSQL-backed fallback for the market gateway)
+tmux new-window   -t "$SESSION" -n data \
+  "cd '$SCRIPT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb DATA_PORT=4002 cargo watch -q -w src -x 'run --bin lightning-data'; read"
+
+# 公共行情网关 (tickers / klines from memory)
+tmux new-window   -t "$SESSION" -n market \
+  "cd '$SCRIPT_DIR' && MARKET_DATA_PORT=4010 cargo watch -q -w src -x 'run --bin market-data-gateway'; read"
+
 # 做市商 (mirrors Binance prices, keeps orderbook liquid)
 tmux new-window   -t "$SESSION" -n maker \
   "cd '$SCRIPT_DIR' && EXCHANGE_URL=http://localhost:4003 cargo watch -q -w src -x 'run --bin market-maker'; read"

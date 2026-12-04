@@ -222,6 +222,12 @@ pub(super) async fn handle_symbols(State(s): State<AppState>) -> impl IntoRespon
     (StatusCode::OK, Json(json!(symbols))).into_response()
 }
 
+#[derive(Deserialize)]
+pub(super) struct TradeQuery {
+    pub(super) symbol: Option<String>,
+    pub(super) limit: Option<i64>,
+}
+
 pub(super) async fn handle_market_trades(
     State(s): State<AppState>,
     Query(q): Query<TradeQuery>,

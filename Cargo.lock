@@ -1686,6 +1686,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightning-query"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "jsonwebtoken",
+ "lightning-domain",
+ "lightning-infra",
+ "lightning-storage",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tower-http 0.5.2",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "lightning-redis-writer"
 version = "0.1.0"
 dependencies = [

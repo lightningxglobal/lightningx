@@ -15,12 +15,3 @@ pub(super) async fn handle_accounts(State(s): State<AppState>, headers: HeaderMa
             .into_response(),
     }
 }
-
-pub(super) async fn handle_positions(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let user_id = match auth_user(&headers, &s.jwt_secret) {
-        Ok(id) => id,
-        Err(e) => return e.into_response(),
-    };
-    let rows = positions::all_positions_for_user(s.db.as_ref(), user_id).await;
-    (StatusCode::OK, Json(json!(rows))).into_response()
-}

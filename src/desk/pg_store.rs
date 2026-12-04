@@ -193,6 +193,22 @@ struct RiskAccountRow {
     status: &'static str,
 }
 
+/// Batches smaller than this stay in the single transaction.
+const PARALLEL_MIN_ROWS: usize = 512;
+
+/// Connections used for order and event rows of one batch
+/// (`PG_WRITER_PARALLEL`, default 4; 1 keeps everything in one transaction).
+fn parallel_lanes() -> usize {
+    static LANES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LANES.get_or_init(|| {
+        std::env::var("PG_WRITER_PARALLEL")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|lanes| (1..=16).contains(lanes))
+            .unwrap_or(4)
+    })
+}
+
 #[derive(Default)]
 pub struct PgWriteBatch {
     /// At most ONE funding settlement per batch, and it must be the only
@@ -774,15 +790,56 @@ impl PgWriteBatch {
         true
     }
 
+    /// Writes the order upserts and matching events on `lanes` connections
+    /// at once. An order id always lands in the same lane, so "last state
+    /// wins" still holds per order.
+    async fn flush_orders_and_events_parallel(
+        &mut self,
+        pool: &PgPool,
+        lanes: usize,
+    ) -> anyhow::Result<usize> {
+        // Stable sort: rows of one order keep their arrival order.
+        self.upserts.sort_by_key(|row| row.id.rem_euclid(lanes as i64));
+        let mut writes = Vec::with_capacity(lanes * 2);
+        let mut rest = self.upserts.as_slice();
+        for lane in 0..lanes as i64 {
+            let len = rest.iter().take_while(|row| row.id.rem_euclid(lanes as i64) == lane).count();
+            let (rows, tail) = rest.split_at(len);
+            rest = tail;
+            if !rows.is_empty() {
+                writes.push(Box::pin(async move {
+                    flush_upserts(&mut *pool.acquire().await?, rows).await
+                }) as futures::future::BoxFuture<'_, anyhow::Result<usize>>);
+            }
+        }
+        let chunk = self.matching_events.len().div_ceil(lanes).max(1);
+        for rows in self.matching_events.chunks(chunk) {
+            writes.push(Box::pin(async move {
+                flush_matching_events(&mut *pool.acquire().await?, rows).await
+            }));
+        }
+        Ok(futures::future::try_join_all(writes).await?.into_iter().sum())
+    }
+
     /// Apply everything to PG inside one transaction. Returns total rows
     /// written (sum of affected per kind). Rows are removed from the batch
     /// only after the transaction commits, so a failed flush can be retried
     /// without losing accepted frames or landing half a settlement.
     pub async fn flush(&mut self, pool: &PgPool) -> anyhow::Result<usize> {
-        let mut tx = pool.begin().await?;
         let mut total = 0;
+        // Order upserts and matching events are most of the rows and both
+        // are idempotent, so large batches write them first on several
+        // connections. The transaction below then applies everything else
+        // with the checkpoint; if it fails, the retry (or a replay after a
+        // crash) re-applies the same order and event rows unchanged.
+        let lanes = parallel_lanes();
+        let parallel = lanes > 1 && self.upserts.len() + self.matching_events.len() >= PARALLEL_MIN_ROWS;
+        if parallel {
+            total += self.flush_orders_and_events_parallel(pool, lanes).await?;
+        }
+        let mut tx = pool.begin().await?;
 
-        if !self.upserts.is_empty() {
+        if !parallel && !self.upserts.is_empty() {
             total += flush_upserts(&mut *tx, &self.upserts).await?;
         }
         if !self.deletes.is_empty() {
@@ -797,7 +854,7 @@ impl PgWriteBatch {
         if !self.trades.is_empty() {
             total += flush_trades(&mut *tx, &self.trades).await?;
         }
-        if !self.matching_events.is_empty() {
+        if !parallel && !self.matching_events.is_empty() {
             total += flush_matching_events(&mut *tx, &self.matching_events).await?;
         }
         if !self.position_ops.is_empty() {

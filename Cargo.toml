@@ -4,6 +4,7 @@ members = [
     "libs/domain",
     "libs/infra",
     "libs/matching-core",
+    "libs/model",
     "libs/redpandalink",
     "libs/storage",
     "libs/transport",
@@ -26,6 +27,7 @@ default-members = [
     "libs/domain",
     "libs/infra",
     "libs/matching-core",
+    "libs/model",
     "libs/storage",
     "libs/transport",
     "services/account",
@@ -52,6 +54,7 @@ edition = "2024"
 lightning-matching-core = { path = "libs/matching-core" }
 lightning-infra = { path = "libs/infra" }
 lightning-domain = { path = "libs/domain" }
+lightning-model = { path = "libs/model" }
 lightning-transport = { path = "libs/transport" }
 lightning-storage = { path = "libs/storage" }
 lightning-oms = { path = "services/oms" }

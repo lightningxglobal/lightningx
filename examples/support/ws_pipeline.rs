@@ -51,6 +51,12 @@ fn now_ns(origin: Instant) -> u64 {
     origin.elapsed().as_nanos() as u64
 }
 
+/// `WS_PROBE_CROSS=1`: odd lanes sell and even lanes buy at one price, so
+/// orders trade against each other instead of all resting.
+fn crossing() -> bool {
+    std::env::var_os("WS_PROBE_CROSS").is_some()
+}
+
 async fn receive(
     mut reader: Reader,
     lane: usize,
@@ -58,6 +64,7 @@ async fn receive(
     origin: Instant,
     deadline: tokio::time::Instant,
 ) -> Received {
+    let crossing = crossing();
     let mut replies = vec![Reply::default(); total];
     let mut by_order_id = HashMap::with_capacity(total);
     let mut before_ack = HashMap::new();
@@ -100,7 +107,8 @@ async fn receive(
                 Some(wire::ORDER_UPDATE) => {
                     let (id, _, status, _, _, _) =
                         wire::decode_order_update(bytes).context("invalid update")?;
-                    if status != wire::WS_STATUS_OPEN {
+                    // A crossing taker fills without ever being OPEN.
+                    if status != wire::WS_STATUS_OPEN && !crossing {
                         continue;
                     }
                     let Some(&index) = by_order_id.get(&id) else {
@@ -160,9 +168,10 @@ async fn send(
     origin: Instant,
 ) -> anyhow::Result<(usize, Writer)> {
     let mut written = 0;
+    let side = u8::from(crossing() && lane % 2 == 1);
     while let Some(due_ns) = due.recv().await {
         let coid = (lane as u64) << 48 | (written as u64 + 1);
-        let order = wire::encode_client_place_order(coid, "BTC_USDT", 0, 0, 10_000, 100_000);
+        let order = wire::encode_client_place_order(coid, "BTC_USDT", side, 0, 10_000, 100_000);
         let frame = Frame::binary(Payload::Owned(order.to_vec()));
         slots[written].due_ns.store(due_ns, Ordering::Relaxed);
         slots[written]

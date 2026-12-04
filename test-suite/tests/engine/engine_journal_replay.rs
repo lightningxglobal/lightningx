@@ -12,6 +12,7 @@
 //!   4. engine B starts empty, replays the recording through the same
 //!      handler logic, then its book must equal A's snapshot exactly.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Child, Command, Stdio};

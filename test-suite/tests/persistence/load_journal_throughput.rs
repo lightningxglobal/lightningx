@@ -10,8 +10,10 @@
 //! asserts only that the journaled path SUSTAINS a sane floor and
 //! reports the full distribution. Scale with LOAD_ORDERS.
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

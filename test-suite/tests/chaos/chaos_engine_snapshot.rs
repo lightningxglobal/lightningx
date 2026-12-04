@@ -5,8 +5,10 @@
 //! identical to the pre-crash book (a resting order from before the
 //! snapshot is still cancellable), and a snapshot row must exist.
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

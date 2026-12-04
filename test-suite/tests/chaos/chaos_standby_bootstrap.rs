@@ -11,8 +11,10 @@
 //!       M2's archive ONLY → must answer a cancel of an order that was
 //!       resting on M1 before the kill, with quantity intact.
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

@@ -15,8 +15,10 @@
 //!
 //! Skips when java/jar or PG is unavailable.
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

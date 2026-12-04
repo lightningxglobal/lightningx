@@ -6,8 +6,10 @@
 //! Mark pressure is applied through the TEST_ENDPOINTS debug hook
 //! (forces the engine's mark directly, below any book/clamp influence).
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

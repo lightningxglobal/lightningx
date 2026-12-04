@@ -12,8 +12,10 @@
 //!      succeed — order ids and book entries survived every crash;
 //!   2. the top-20 depth snapshot equals the reference book exactly.
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

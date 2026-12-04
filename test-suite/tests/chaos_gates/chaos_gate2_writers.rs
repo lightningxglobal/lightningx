@@ -15,8 +15,10 @@
 //! RiskAccountSet) so the kill rotation proves the POSITION tables
 //! converge exactly like trades/accounts do.
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

@@ -3,8 +3,10 @@
 //! restart (hydrate). Lighter than the full kill-9 drills: one desk +
 //! engine + pg-writer, REST only, asserts the admin path end to end.
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

@@ -1,4 +1,6 @@
+#[path = "../common/mod.rs"]
 mod common;
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
 use lightning_transport::gateway_link::oms_link::{

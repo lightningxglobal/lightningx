@@ -12,6 +12,7 @@
 //!
 //! Skips when java / the aeron-all jar / PG are unavailable.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Child, Command, Stdio};

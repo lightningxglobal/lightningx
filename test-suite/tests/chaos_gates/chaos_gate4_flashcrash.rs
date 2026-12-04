@@ -9,8 +9,10 @@
 //!   3. cancels still pass during the halt (participants can pull quotes);
 //!   4. after ENGINE_CB_COOLDOWN_MS, order flow resumes (ACCEPTED again).
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

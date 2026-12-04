@@ -14,8 +14,10 @@
 //!
 //! `SOAK_SECS=7200 cargo test --release --test soak_engine -- --nocapture`
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

@@ -10,8 +10,10 @@
 //!
 //! Dev-mode marks (no INDEX_SOURCES): mark = EWMA of the raw book mid.
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

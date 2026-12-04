@@ -17,8 +17,10 @@
 //!      bit-exactly from the journal + live follow;
 //!   4. fencing: every post-takeover message carries the higher epoch.
 
+#[path = "../service_bin/mod.rs"]
 mod service_bin;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::process::{Command, Stdio};

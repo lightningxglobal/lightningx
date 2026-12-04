@@ -30,6 +30,179 @@ reqwest.workspace = true
 criterion.workspace = true
 serial_test.workspace = true
 
+# Integration tests are grouped in subfolders; each file is still its own test binary.
+[[test]]
+name = "chaos_engine_snapshot"
+path = "tests/chaos/chaos_engine_snapshot.rs"
+
+[[test]]
+name = "chaos_liquidation"
+path = "tests/chaos/chaos_liquidation.rs"
+
+[[test]]
+name = "chaos_position_persist"
+path = "tests/chaos/chaos_position_persist.rs"
+
+[[test]]
+name = "chaos_standby_bootstrap"
+path = "tests/chaos/chaos_standby_bootstrap.rs"
+
+[[test]]
+name = "chaos_trigger_fire"
+path = "tests/chaos/chaos_trigger_fire.rs"
+
+[[test]]
+name = "chaos_gate2"
+path = "tests/chaos_gates/chaos_gate2.rs"
+
+[[test]]
+name = "chaos_gate2_engine"
+path = "tests/chaos_gates/chaos_gate2_engine.rs"
+
+[[test]]
+name = "chaos_gate2_writers"
+path = "tests/chaos_gates/chaos_gate2_writers.rs"
+
+[[test]]
+name = "chaos_gate4_flashcrash"
+path = "tests/chaos_gates/chaos_gate4_flashcrash.rs"
+
+[[test]]
+name = "chaos_gate5_failover"
+path = "tests/chaos_gates/chaos_gate5_failover.rs"
+
+[[test]]
+name = "swap_funding_settlement"
+path = "tests/swap/swap_funding_settlement.rs"
+
+[[test]]
+name = "swap_mark_manipulation"
+path = "tests/swap/swap_mark_manipulation.rs"
+
+[[test]]
+name = "swap_zero_sum"
+path = "tests/swap/swap_zero_sum.rs"
+
+[[test]]
+name = "swap_position_flush"
+path = "tests/swap_positions/swap_position_flush.rs"
+
+[[test]]
+name = "swap_position_hydrate"
+path = "tests/swap_positions/swap_position_hydrate.rs"
+
+[[test]]
+name = "swap_position_reconcile"
+path = "tests/swap_positions/swap_position_reconcile.rs"
+
+[[test]]
+name = "swap_positions_schema"
+path = "tests/swap_positions/swap_positions_schema.rs"
+
+[[test]]
+name = "redis_apply_frame"
+path = "tests/redis/redis_apply_frame.rs"
+
+[[test]]
+name = "redis_hydrate"
+path = "tests/redis/redis_hydrate.rs"
+
+[[test]]
+name = "redis_reader"
+path = "tests/redis/redis_reader.rs"
+
+[[test]]
+name = "redis_reconcile"
+path = "tests/redis/redis_reconcile.rs"
+
+[[test]]
+name = "rate_limit_redis"
+path = "tests/redis/rate_limit_redis.rs"
+
+[[test]]
+name = "pg_backfill"
+path = "tests/persistence/pg_backfill.rs"
+
+[[test]]
+name = "pg_store_flush"
+path = "tests/persistence/pg_store_flush.rs"
+
+[[test]]
+name = "persist_checkpoint"
+path = "tests/persistence/persist_checkpoint.rs"
+
+[[test]]
+name = "journal_replay"
+path = "tests/persistence/journal_replay.rs"
+
+[[test]]
+name = "load_journal_throughput"
+path = "tests/persistence/load_journal_throughput.rs"
+
+[[test]]
+name = "soak_engine"
+path = "tests/engine/soak_engine.rs"
+
+[[test]]
+name = "engine_journal_replay"
+path = "tests/engine/engine_journal_replay.rs"
+
+[[test]]
+name = "leader_lease"
+path = "tests/engine/leader_lease.rs"
+
+[[test]]
+name = "sbe_robustness"
+path = "tests/engine/sbe_robustness.rs"
+
+[[test]]
+name = "oms_lifecycle"
+path = "tests/oms/oms_lifecycle.rs"
+
+[[test]]
+name = "oms_restart"
+path = "tests/oms/oms_restart.rs"
+
+[[test]]
+name = "oms_route"
+path = "tests/oms/oms_route.rs"
+
+[[test]]
+name = "counter_forward_routing"
+path = "tests/oms/counter_forward_routing.rs"
+
+[[test]]
+name = "security_auth"
+path = "tests/oms/security_auth.rs"
+
+[[test]]
+name = "admin_ops_console"
+path = "tests/oms/admin_ops_console.rs"
+
+[[test]]
+name = "account_reconcile"
+path = "tests/accounts/account_reconcile.rs"
+
+[[test]]
+name = "account_repository_atoms"
+path = "tests/accounts/account_repository_atoms.rs"
+
+[[test]]
+name = "cross_store_reconcile"
+path = "tests/accounts/cross_store_reconcile.rs"
+
+[[test]]
+name = "settle_conservation"
+path = "tests/accounts/settle_conservation.rs"
+
+[[test]]
+name = "chain_deposit_credit"
+path = "tests/accounts/chain_deposit_credit.rs"
+
+[[test]]
+name = "withdrawal_lifecycle"
+path = "tests/accounts/withdrawal_lifecycle.rs"
+
 [[bench]]
 name = "matching_bench"
 harness = false

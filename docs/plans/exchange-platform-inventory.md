@@ -41,6 +41,8 @@ flowchart TB
 
 对照 Go 仓库 `f8f7adb6f` 的 `docs/architecture/subsystems.md`、`accounts-v2.md`、`admin-console.md` 和 `platform-foundations.md`。Go 已有 accountd、adminapid、交易和公共网关、用户数据、外部行情等程序，后台 Web 在其专题文档中列为规划。Rust 同级工作区的 `exchange-frontend` 已有注册、登录、交易、行情与账户页面，可先对接契约验证。以下程序名表示目标职责，首阶段部署方式见各行。
 
+Rust 代码的 crate 归属、现有依赖和迁移顺序见[Workspace 实施规划](../superpowers/plans/2026-12-04-platform-workspace-layout.md)。
+
 ## 一、程序目录
 
 |程序或能力|用户、职责与接口|首次交付及部署边界|

@@ -12,6 +12,7 @@ use axum::routing::get;
 use crossbeam_queue::ArrayQueue;
 use dashmap::DashMap;
 use fastwebsockets::{Frame as WsFrame, OpCode, upgrade};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::idle::Idle;
@@ -25,6 +26,15 @@ use crate::{aeron_channels::aeron_dir, user_service, ws_sbe};
 const COMMAND_CAPACITY: usize = 65_536;
 // A burst can queue an ACK and an OPEN for each in-flight order.
 const REPLY_CAPACITY: usize = 65_536;
+const REPLY_BATCH_BYTES: usize = 64 * 1024;
+
+/// Appends one unmasked server frame to a write batch.
+fn push_frame(batch: &mut Vec<u8>, mut frame: WsFrame<'_>) {
+    let mut head = [0; 10];
+    let head_len = frame.fmt_head(&mut head);
+    batch.extend_from_slice(&head[..head_len]);
+    batch.extend_from_slice(&frame.payload);
+}
 
 struct Command {
     shard: u16,
@@ -391,32 +401,47 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
         let connection_lifetime = disconnected.clone();
         let mut lifetime = Some(lifetime);
         let run = async {
-            socket.set_auto_pong(false);
-            socket.set_auto_close(false);
-            let (mut reader, mut writer) = socket.split(tokio::io::split);
+            // Replies are written through the raw stream so every reply that is
+            // already queued goes out in one write instead of one per frame.
+            let (read, mut writer) = tokio::io::split(socket.into_inner());
+            let (mut reader, _) = fastwebsockets::after_handshake_split(
+                read,
+                tokio::io::sink(),
+                fastwebsockets::Role::Server,
+            );
+            reader.set_auto_pong(false);
+            reader.set_auto_close(false);
             let mut write_replies = tokio::spawn(async move {
+                let mut batch = Vec::with_capacity(REPLY_BATCH_BYTES);
                 loop {
+                    batch.clear();
                     tokio::select! {
                         biased;
                         message = controls.recv() => match message {
                             Some(WsControl::Pong(payload)) => {
-                                writer.write_frame(WsFrame::pong(payload.into())).await?;
+                                push_frame(&mut batch, WsFrame::pong(payload.into()));
                             }
                             Some(WsControl::ProtocolPong) => {
                                 let pong = ws_sbe::encode_pong();
-                                writer.write_frame(WsFrame::binary(pong.into())).await?;
+                                push_frame(&mut batch, WsFrame::binary(pong.into()));
                             }
                             Some(WsControl::Final(payload)) => {
-                                writer.write_frame(WsFrame::binary(payload.into())).await?;
+                                push_frame(&mut batch, WsFrame::binary(payload.into()));
+                                writer.write_all(&batch).await?;
                                 break;
                             }
                             None => break,
                         },
                         message = rx.recv() => {
                             let Some(payload) = message else { break };
-                            writer.write_frame(WsFrame::binary(payload.into())).await?;
+                            push_frame(&mut batch, WsFrame::binary(payload.into()));
+                            while batch.len() < REPLY_BATCH_BYTES {
+                                let Ok(payload) = rx.try_recv() else { break };
+                                push_frame(&mut batch, WsFrame::binary(payload.into()));
+                            }
                         }
                     }
+                    writer.write_all(&batch).await?;
                 }
                 Ok::<(), anyhow::Error>(())
             });

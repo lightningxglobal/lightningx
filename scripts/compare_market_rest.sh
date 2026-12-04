@@ -10,11 +10,13 @@ NEW="${NEW:-http://localhost:4010}"
 TRUTH="${TRUTH:-http://localhost:4002}"
 SYMBOLS="${SYMBOLS:-BTC_USDT ETH_USDT SOL_USDT}"
 MIN_BARS="${MIN_BARS:-10}"
+INTERVALS="${INTERVALS:-1m 5m 15m 1h}"
 
-python3 - "$NEW" "$TRUTH" "$MIN_BARS" $SYMBOLS <<'PY'
+python3 - "$NEW" "$TRUTH" "$MIN_BARS" "$INTERVALS" $SYMBOLS <<'PY'
 import json, sys, urllib.request
 
-new, truth, min_bars, symbols = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+new, truth, min_bars = sys.argv[1], sys.argv[2], int(sys.argv[3])
+intervals, symbols = sys.argv[4].split(), sys.argv[5:]
 
 def get(base, path):
     with urllib.request.urlopen(base + path, timeout=10) as r:
@@ -25,7 +27,7 @@ def fail(msg):
     sys.exit(1)
 
 for symbol in symbols:
-    for interval in ("1m", "5m", "15m", "1h"):
+    for interval in intervals:
         q = f"/api/klines?symbol={symbol}&interval={interval}&limit=200"
         a = {b["time"]: b for b in get(new, q)[:-2]}
         b = {b["time"]: b for b in get(truth, q)[:-2]}

@@ -1,0 +1,332 @@
+use super::*;
+
+/// In-memory account cache: user_id → { asset → fixed-point balance }.
+/// Updated after every DB write so GET /api/balances never hits the DB.
+pub type AccountCache = Arc<DashMap<i64, HashMap<String, AccountBalance>>>;
+
+/// Running VWAP of a user's BUY fills per (user_id, base_asset).
+/// Updated on every BatchSettleTrade so GET /api/positions can compute
+/// entry_price = weighted_sum / qty_sum in O(1) instead of a 90ms
+/// PG aggregate over the trades table.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct VwapStats {
+    pub weighted_sum: f64, // Σ price * qty
+    pub qty_sum: f64,      // Σ qty
+}
+
+pub type VwapCache = Arc<DashMap<(i64, String), VwapStats>>;
+
+/// Shared Redis L1 connection. MultiplexedConnection is cheap-to-clone and
+/// safe under concurrent use, so each request handler clones its own copy
+/// before issuing commands. `None` means Redis is not available (e.g.
+/// standalone in-process mode, or REDIS_URL unreachable at startup) →
+/// readers fall back to PG.
+pub type RedisConn = redis::aio::MultiplexedConnection;
+
+/// Market data fanout via per-conn independent mpsc channels.
+///
+/// Why not tokio::sync::broadcast? Internally lock-based — at 40K
+/// subscribers the lock contention on `recv()` dominates and pushes
+/// p50 latency from ms into seconds. With per-conn mpsc::Sender<Arc<str>>,
+/// each broadcast is N atomic Arc clones + N lock-free try_send (~50 ns
+/// each), no shared lock. 40K × 30 broadcasts/s ≈ 60 ms/s CPU — fine.
+///
+/// Subscribers register LAZILY — only when the client sends a
+/// `ClientMsg::Subscribe`. Connections that never subscribe (load tests,
+/// trading-only bots) impose zero broadcast overhead.
+/// Market data fanout: one channel per read actor (8) instead of one per
+/// connection (100K). `send_bytes` costs 8 try_sends regardless of connection
+/// count; each read actor distributes to its slice of connections internally.
+pub struct MarketFanout {
+    /// One sender per read actor. Capacity = 128 messages per actor.
+    actor_txs: Vec<mpsc::Sender<Arc<[u8]>>>,
+    /// Count of connections that have subscribed to market data. Used as an
+    /// early-exit guard in the broadcaster to skip encoding when nobody listens.
+    sub_count: AtomicUsize,
+}
+
+impl MarketFanout {
+    pub fn new_with_actors(actor_txs: Vec<mpsc::Sender<Arc<[u8]>>>) -> Self {
+        Self {
+            actor_txs,
+            sub_count: AtomicUsize::new(0),
+        }
+    }
+    /// Called when a connection subscribes to market data.
+    pub fn increment_subscriber(&self) {
+        self.sub_count.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Called when a subscribed connection unsubscribes or closes.
+    pub fn decrement_subscriber(&self) {
+        self.sub_count.fetch_sub(1, Ordering::Relaxed);
+    }
+    pub fn subscriber_count(&self) -> usize {
+        self.sub_count.load(Ordering::Relaxed)
+    }
+    /// Fan a pre-encoded binary frame out to all read actors.
+    /// Each actor distributes to its subscribed connections.
+    pub fn send_bytes(&self, msg: Arc<[u8]>) {
+        for tx in &self.actor_txs {
+            let _ = tx.try_send(msg.clone());
+        }
+    }
+    /// Convenience: take ownership of a Vec<u8> and dispatch.
+    pub fn send_owned(&self, msg: Vec<u8>) {
+        self.send_bytes(Arc::from(msg));
+    }
+}
+
+/// Per-user personal-channel registry indexed by `user_id` directly.
+///
+/// Replaces `DashMap<i64, mpsc::Sender<String>>`. At 400K users the DashMap
+/// shard lock dominated the recv-spin's OrderUpdate dispatch (DashMap.get
+/// takes a shard read lock ≈ 100-500 ns under contention). This is a
+/// fixed-size slab of lock-free `ArcSwapOption` cells; load is ~10-20 ns,
+/// register/unregister is a single atomic swap.
+///
+/// Memory: 1 048 576 cells × 16 B ≈ 16 MB upfront. Cheap relative to the
+/// gain.
+pub struct UserTxRegistry {
+    slots: Box<[arc_swap::ArcSwapOption<lightning_transport::gateway_link::ws_reply::WsReplySender>]>,
+}
+
+pub(super) const USER_TX_CAPACITY: usize = 1 << 20; // 1 048 576
+
+impl UserTxRegistry {
+    pub fn new() -> Self {
+        let mut v = Vec::with_capacity(USER_TX_CAPACITY);
+        for _ in 0..USER_TX_CAPACITY {
+            v.push(arc_swap::ArcSwapOption::const_empty());
+        }
+        Self {
+            slots: v.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn idx(&self, user_id: i64) -> Option<usize> {
+        let u = user_id as usize;
+        if user_id > 0 && u < self.slots.len() {
+            Some(u)
+        } else {
+            None
+        }
+    }
+
+    pub fn register(&self, user_id: i64, sender: mpsc::Sender<(Vec<u8>, u64)>) {
+        self.register_sender(user_id, lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(sender));
+    }
+
+    pub fn register_sender(&self, user_id: i64, sender: lightning_transport::gateway_link::ws_reply::WsReplySender) {
+        if let Some(idx) = self.idx(user_id) {
+            self.slots[idx].store(Some(Arc::new(sender)));
+        }
+    }
+
+    pub fn unregister(&self, user_id: i64) {
+        if let Some(idx) = self.idx(user_id) {
+            self.slots[idx].store(None);
+        }
+    }
+
+    /// Returns a sender ready for `try_send`. The Arc clone
+    /// makes the call safe against concurrent unregister mid-send.
+    #[inline]
+    pub fn get(&self, user_id: i64) -> Option<Arc<lightning_transport::gateway_link::ws_reply::WsReplySender>> {
+        let idx = self.idx(user_id)?;
+        self.slots[idx].load_full()
+    }
+}
+
+impl Default for UserTxRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Shared queue for PersistEvent frames. A dedicated sync thread owns the
+/// Aeron publisher so REST/WS hot paths never spin on Aeron backpressure.
+/// `None` in standalone mode (no Aeron).
+pub type PersistPubHandle =
+    std::sync::Arc<crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Arc<PgPool>,
+    /// Per-symbol matching engines keyed by symbol (e.g. "BTC_USDT").
+    /// None in Aeron-connected desk_server mode.
+    pub engines: Option<Arc<DashMap<String, Arc<Mutex<MatchingEngine>>>>>,
+    /// Market data fanout. Subscribers register on `ClientMsg::Subscribe`
+    /// (lazy — connections that never subscribe pay zero broadcast cost).
+    /// Replaces tokio::sync::broadcast which lock-contended at 40K+ subs.
+    pub market_fanout: Arc<MarketFanout>,
+    /// Whether this process accepts public market-data subscriptions.
+    /// desk-server defaults this off; market-data-gateway owns live public data.
+    pub public_market_data_enabled: bool,
+    /// Private order-update stream for this desk/counter. New orders and
+    /// cancels carry this id so matching publishes replies only to this desk.
+    pub response_stream_id: i32,
+    /// Logical desk/counter id for account ownership. A desk may only mutate
+    /// private user state for users whose owner shard maps to this id.
+    pub desk_id: u16,
+    /// Per-user personal update channel (order fills, balance changes).
+    /// Lock-free slab indexed by user_id. See UserTxRegistry for why we
+    /// replaced `DashMap<i64, _>` (broke down at 400K subscribers).
+    pub user_tx: Arc<UserTxRegistry>,
+    /// Monotonically increasing order ID counter (desk_server Aeron mode uses this directly).
+    pub next_order_id: Arc<AtomicU64>,
+    /// Bounded lock-free MPMC ring for WS handler → aeron-send spin.
+    /// `crossbeam::queue::ArrayQueue` because the workload is N async
+    /// producers (tokio worker threads) into 1 sync consumer (send-spin);
+    /// rtrb is SPSC-only so doesn't fit, and tokio mpsc adds ~25–40 ns
+    /// per push vs crossbeam's 5–10 ns. Bounded so a runaway pressure
+    /// stream cannot OOM the process — when push returns Err(value),
+    /// the WS handler must reject the client with "system busy".
+    pub aeron_cmd_tx: Option<std::sync::Arc<crossbeam_queue::ArrayQueue<AeronCmd>>>,
+    /// Wrong-owner WS order/cancel forwarding queue. Drained by the Aeron
+    /// send-spin thread and published to the owning counter desk.
+    pub counter_forward_tx: Option<
+        std::sync::Arc<
+            crossbeam_queue::ArrayQueue<lightning_transport::aeron::counter_forward::CounterForwardMsg>,
+        >,
+    >,
+    /// Priority ring for system-generated liquidation orders.
+    /// The spin thread drains this BEFORE aeron_cmd_tx so forced-liquidation
+    /// orders are always submitted to the matching engine ahead of normal flow.
+    pub liq_cmd_tx: Option<std::sync::Arc<crossbeam_queue::ArrayQueue<AeronCmd>>>,
+    /// Pending order metadata stored by WS fast path until Aeron event loop handles DB+freeze.
+    pub pending_meta: Arc<DashMap<u64, OrderMeta>>,
+    /// Pending REST order responses: order_id → oneshot sender (desk_server mode only).
+    pub pending_orders: Arc<DashMap<u64, oneshot::Sender<OrderUpdateMsg>>>,
+    /// Last known depth per symbol stored as SBE DEPTH_MSG bytes. REST endpoints
+    /// decode on demand; WS subscribers get the Arc<[u8]> directly.
+    pub last_depth: Arc<DashMap<String, Arc<[u8]>>>,
+    /// Last ticker per symbol as SBE TICKER_MSG bytes. REST decodes on demand.
+    pub last_ticker: Arc<DashMap<String, Arc<[u8]>>>,
+    /// Last trade price per symbol — updated on every `SettleTrade`. Drives the
+    /// `last` field of broadcast tickers (which used to use best bid, causing
+    /// the order-book center price to lag the recent-trades feed).
+    pub last_trade_price: Arc<DashMap<String, f64>>,
+    /// Latency tracer checkpoints (desk-server side). None in standalone mode.
+    pub tracer: Option<Arc<ExchangeTracer>>,
+    /// In-memory account balances: read path never touches DB after initial load.
+    pub account_cache: AccountCache,
+    /// Symbols with live matching engines. Used to reject orders for unknown symbols
+    /// before sending order_submitted, preventing phantom orders in clients.
+    /// Empty set = all symbols allowed (standalone mode with local engines).
+    pub valid_symbols: Arc<HashSet<String>>,
+    /// Redis L1 read connection. None ⇒ no Redis at startup, REST falls back to PG.
+    pub redis: Option<RedisConn>,
+    /// Per-user order-entry rate limiter, shared across WS connections and
+    /// REST handlers (see SharedRateLimiter). Disabled unless WS_RL_* env
+    /// vars are set.
+    pub rate_limiter: std::sync::Arc<crate::entry::rate_limit::SharedRateLimiter>,
+    /// PersistEvent publisher (Aeron IPC stream consumed by redis-writer).
+    /// None ⇒ standalone mode without Aeron — REST POST will not publish.
+    pub persist_pub: Option<PersistPubHandle>,
+    /// Funding view for /api/funding (S3.6): symbol → (next_settlement_ms,
+    /// last_rate_e9, running premium-TWAP estimate e9). Written by the
+    /// desk's funding task, read-only here.
+    pub funding_view: Arc<DashMap<String, (i64, i64, i64)>>,
+    /// Runtime exchange controls (T2 ops console): halt/fees per symbol,
+    /// mutated by admin endpoints without a restart.
+    pub exchange_config: Arc<crate::exchange_config::ExchangeConfig>,
+    /// Per-symbol trigger books (S5). REST inserts/cancels; the desk's
+    /// trigger task pops due entries on mark moves. parking_lot::Mutex —
+    /// held for O(log n) operations only.
+    pub trigger_books:
+        Arc<DashMap<String, parking_lot::Mutex<crate::risk::trigger::TriggerBook>>>,
+    /// Per (user_id, base_asset) running VWAP of BUY fills. Updated by
+    /// the spin thread on every BatchSettleTrade. Read by /api/positions.
+    pub vwap_cache: VwapCache,
+    /// Write actor pool: N tokio tasks each driving M connections via
+    /// FuturesUnordered. Handler tasks call write_pool.register() to hand
+    /// off their WebSocket write half; all outgoing frames then go through
+    /// the pool, keeping handler select! loops read-only.
+    pub write_pool: Arc<crate::conn::write_actor::WriteActorPool>,
+    /// Read actor pool: N tokio tasks each driving M connection read loops via
+    /// FuturesUnordered. On accept, the ws_handler routes the read half here
+    /// instead of spawning a dedicated per-connection handler task. Reduces
+    /// sleeping task count from 10K to N, shrinking the tokio scheduler
+    /// ready-queue on every market-data or order-update wakeup.
+    pub read_pool: Arc<crate::conn::read_actor::ReadActorPool>,
+    /// Margin risk engine: per-account margin state, order reservation.
+    pub risk_engine: Arc<lightning_domain::risk::RiskEngine>,
+    /// Parsed leverage tiers shared by every order-entry path.
+    pub risk_tiers: Arc<Vec<(i64, u8)>>,
+}
+
+// ─── Auth ─────────────────────────────────────────────────────────────────────
+
+/// Warm account_cache for `user_id` from PG. Called on register/login so
+/// subsequent order placement on the hot path never hits a cache miss
+/// (which would otherwise produce "Insufficient balance" errors even when
+/// the user has plenty in PG — the hot path doesn't fall back to PG).
+pub(crate) async fn warm_account_cache_for(s: &AppState, user_id: i64) {
+    let rows: Vec<(String, i64, i64)> =
+        sqlx::query_as("SELECT asset, balance_atoms, frozen_atoms FROM accounts WHERE user_id=$1")
+            .bind(user_id)
+            .fetch_all(s.db.as_ref())
+            .await
+            .unwrap_or_default();
+    if rows.is_empty() {
+        return;
+    }
+    // S5 fix: users who registered AFTER desk startup had no risk
+    // account (the seed loop runs once at boot), so every margin-gated
+    // path — trigger firing first among them — rejected with "Account
+    // not found". Initialize it here, where both register and login
+    // already warm the cache.
+    if !s.risk_engine.accounts.contains_key(&user_id) {
+        let usdt_atoms = rows
+            .iter()
+            .find(|(asset, _, _)| asset == "USDT")
+            .map(|(_, bal, _)| *bal)
+            .unwrap_or(0);
+        s.risk_engine.initialize_account(user_id, usdt_atoms);
+    }
+    let mut entry = s.account_cache.entry(user_id).or_insert_with(HashMap::new);
+    for (asset, bal, frz) in rows {
+        entry.insert(asset, AccountBalance::from_atoms(bal, frz));
+    }
+}
+
+// ─── Accounts ─────────────────────────────────────────────────────────────────
+
+/// Atomic in-memory freeze: returns true if balance had enough to cover
+/// `amount` (mutates `frozen += amount`), false otherwise (no mutation).
+/// Mirror of the WS-handler helper of the same name; kept local so REST
+/// hot path doesn't reach across modules for it.
+pub(super) fn try_freeze_cache(cache: &AccountCache, user_id: i64, asset: &str, amount: f64) -> bool {
+    if amount <= 0.0 {
+        return true;
+    }
+    let Some(mut entry) = cache.get_mut(&user_id) else {
+        return false;
+    };
+    let Some(kv) = entry.get_mut(asset) else {
+        return false;
+    };
+    let Ok(amount_atoms) = AmountAtoms::from_f64_round(amount) else {
+        return false;
+    };
+    kv.try_freeze_atoms(amount_atoms.atoms())
+}
+
+pub(super) fn release_cache_frozen(cache: &AccountCache, user_id: i64, asset: &str, amount_atoms: i64) {
+    if amount_atoms <= 0 {
+        return;
+    }
+    if let Some(mut entry) = cache.get_mut(&user_id) {
+        if let Some(balance) = entry.get_mut(asset) {
+            balance.release_atoms(amount_atoms);
+        }
+    }
+}
+
+pub(super) fn cache_set_snapshot(cache: &AccountCache, user_id: i64, asset: &str, snapshot: AccountBalance) {
+    cache
+        .entry(user_id)
+        .or_insert_with(HashMap::new)
+        .insert(asset.to_string(), snapshot);
+}

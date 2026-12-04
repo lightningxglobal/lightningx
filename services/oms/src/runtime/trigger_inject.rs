@@ -1,0 +1,197 @@
+use super::*;
+
+#[allow(clippy::too_many_arguments)]
+/// Now pure-sync — every PG SQL call was already removed by PR5; what
+/// remains is publish_frame (Aeron offer ~1µs), DashMap updates on
+/// account_cache + vwap_cache, and user_tx.try_send. Callable directly
+/// from the recv-spin thread; no need for a separate db-worker thread
+/// or tokio::spawn wrapping. Saves one thread + one rtrb hop per command.
+/// S5.3/S5.4 — convert one fired (or recovery-orphaned) trigger into a
+/// real order. The PG status flip is the exactly-once anchor: only the
+/// rows_affected==1 winner proceeds. Margin is reserved BEFORE the flip;
+/// a reserve failure cancels the trigger with reason instead of
+/// injecting a doomed order (S5.4).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn inject_trigger_order(
+    pool: &std::sync::Arc<sqlx::PgPool>,
+    engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
+    cmd_tx: &Option<
+        std::sync::Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>,
+    >,
+    pending_meta: &std::sync::Arc<DashMap<u64, lightning_transport::OrderMeta>>,
+    runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
+    response_stream_id: i32,
+    trigger_id: i64,
+    order_id: i64,
+    user_id: i64,
+    symbol: &str,
+    side: u8,
+    is_market: bool,
+    price_ticks: Option<i64>,
+    qty_lots: i64,
+    already_marked: bool,
+) {
+    use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
+    use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
+    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
+    let sym16 = lightning_transport::wire::persist_event::pack_str(symbol);
+    let mark = engine.mark_price_ticks(&sym16).unwrap_or(0);
+    // Market triggers convert to an aggressive IOC limit 5% through the
+    // mark (same shape as liquidation orders — fills at market, the cap
+    // only guards against an empty far side).
+    let exec_ticks = match (is_market, price_ticks) {
+        (false, Some(p)) => p,
+        _ => {
+            if mark <= 0 {
+                tracing::warn!("trigger {trigger_id}: no mark for market conversion — cancelled");
+                let _ = sqlx::query(
+                    "UPDATE trigger_orders SET status='cancelled', cancel_reason='no mark'
+                      WHERE id=$1 AND status IN ('pending','triggered')",
+                )
+                .bind(trigger_id)
+                .execute(pool.as_ref())
+                .await;
+                return;
+            }
+            if side == 0 { mark + mark / 20 } else { mark - mark / 20 }
+        }
+    };
+    if exec_ticks <= 0 {
+        return;
+    }
+
+    // S5.4: same margin gate as direct order entry. Lazy-init the risk
+    // account from the ledger when this user has never been seen by the
+    // margin engine in this process lifetime (e.g. registered while a
+    // previous desk incarnation was running).
+    let margin =
+        crate::risk::trigger::firing_margin_atoms(
+            exec_ticks, qty_lots, rules.notional_scale, rules.default_leverage,
+        );
+    if !engine.accounts.contains_key(&user_id) {
+        let usdt: Option<i64> = sqlx::query_scalar(
+            "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'",
+        )
+        .bind(user_id)
+        .fetch_optional(pool.as_ref())
+        .await
+        .unwrap_or(None);
+        engine.initialize_account(user_id, usdt.unwrap_or(0));
+    }
+    if engine.check_and_reserve_margin(user_id, margin).is_err() {
+        tracing::warn!(
+            "trigger {trigger_id}: margin reserve {margin} failed for user {user_id} — cancelled"
+        );
+        let _ = sqlx::query(
+            "UPDATE trigger_orders SET status='cancelled', cancel_reason='insufficient margin'
+              WHERE id=$1 AND status IN ('pending','triggered')",
+        )
+        .bind(trigger_id)
+        .execute(pool.as_ref())
+        .await;
+        return;
+    }
+
+    // Exactly-once anchor (skipped when recovery already holds the flip).
+    if !already_marked {
+        let flipped = sqlx::query(
+            "UPDATE trigger_orders
+                SET status='triggered', triggered_order_id=$2, triggered_at=NOW()
+              WHERE id=$1 AND status='pending'",
+        )
+        .bind(trigger_id)
+        .bind(order_id)
+        .execute(pool.as_ref())
+        .await
+        .map(|r| r.rows_affected() == 1)
+        .unwrap_or(false);
+        if !flipped {
+            // Lost the race to a user cancel — give the margin back.
+            engine.release_order_margin(user_id, margin);
+            return;
+        }
+    }
+
+    // Durable order row BEFORE the publish (the recovery footprint).
+    let price_f = exec_ticks as f64 * rules.price_tick;
+    let qty_f = rules.lots_to_quantity(qty_lots);
+    let ot = if is_market { "trigger-market" } else { "trigger-limit" };
+    if let Err(e) = sqlx::query(
+        "INSERT INTO orders (id, user_id, symbol, side, order_type,
+                             price_atoms, quantity_atoms, filled_atoms, status, freeze_price_atoms)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'TRADING', 0)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(order_id)
+    .bind(user_id)
+    .bind(symbol)
+    .bind(if side == 0 { "buy" } else { "sell" })
+    .bind(ot)
+    .bind(exec_ticks * rules.price_tick_atoms)
+    .bind(qty_lots * rules.quantity_step_atoms)
+    .execute(pool.as_ref())
+    .await
+    {
+        tracing::error!("trigger {trigger_id}: orders insert failed: {e}");
+        engine.release_order_margin(user_id, margin);
+        return;
+    }
+
+    pending_meta.insert(
+        order_id as u64,
+        OrderMeta {
+            user_id,
+            symbol: sym16,
+            side,
+            order_type: pack_str16(ot),
+            price: Some(price_f),
+            qty: qty_f,
+            client_order_id: format!("trig-{trigger_id}"),
+            freeze_price: 0.0,
+            initial_margin_atoms: margin,
+            provisional_persisted: false,
+            first_reply_slot: None,
+            liq_price_ticks: 0,
+        },
+    );
+    // Runtime meta BEFORE the publish: the engine emits the TRADE frame
+    // before the ACCEPTED update, so the trade consumer resolves
+    // taker_uid through this cache — without this entry an injected
+    // order's first fill settles with uid 0 and the trades row is
+    // silently dropped (caught live by the S5 drill).
+    remember_runtime_order(
+        runtime_meta_cache,
+        order_id as u64,
+        user_id,
+        0.0,
+        qty_f,
+        side,
+        sym16,
+        margin,
+    );
+    let req = SbeNewOrder {
+        client_order_id: order_id as u64,
+        participant_id: user_id as u64,
+        price_ticks: exec_ticks,
+        quantity_lots: qty_lots,
+        side,
+        time_in_force: if is_market { 1 } else { 0 }, // IOC for market
+        response_stream_id,
+        reduce_only: 0,
+        _pad: [0; 9],
+        symbol: sym16,
+    };
+    let Some(cmd_tx) = cmd_tx else {
+        tracing::error!("trigger {trigger_id}: no engine command queue — order stranded");
+        return;
+    };
+    if cmd_tx.push(AeronCmd::NewOrder(req)).is_err() {
+        tracing::error!("trigger {trigger_id}: engine queue full — recovery will re-inject");
+    } else {
+        tracing::info!(
+            "trigger {trigger_id} FIRED → order {order_id} ({symbol} {} {} @ {exec_ticks})",
+            if side == 0 { "buy" } else { "sell" },
+            qty_lots
+        );
+    }
+}

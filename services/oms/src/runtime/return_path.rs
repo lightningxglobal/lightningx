@@ -1,0 +1,119 @@
+use super::*;
+
+pub(super) struct OrderUpdateFence {
+    pub(super) last_order_update_epoch: u16,
+    pub(super) last_order_update_seq: u64,
+    pub(super) fenced_drop_count: u64,
+    pub(super) order_update_gap_count: u64,
+    pub(super) m_fenced: Arc<lightning_infra::metrics::Counter>,
+    pub(super) m_gaps: Arc<lightning_infra::metrics::Counter>,
+}
+
+impl OrderUpdateFence {
+    pub(super) fn new() -> Self {
+        Self {
+            last_order_update_epoch: 0,
+            last_order_update_seq: 0,
+            fenced_drop_count: 0,
+            order_update_gap_count: 0,
+            m_fenced: lightning_infra::metrics::counter("desk_fenced_drops_total"),
+            m_gaps: lightning_infra::metrics::counter("desk_order_update_gaps_total"),
+        }
+    }
+
+    pub(super) fn observe(&mut self, sequence: u64, desk_id: u64) -> bool {
+        if sequence != 0 {
+            // Fencing: high 16 bits carry the leader epoch.
+            // Output from an epoch BELOW the highest seen is
+            // a zombie ex-leader — drop the message entirely.
+            let (epoch, seq) =
+                lightning_infra::leader::split_epoch(sequence);
+            if epoch < self.last_order_update_epoch {
+                self.fenced_drop_count += 1;
+                self.m_fenced.inc();
+                if self.fenced_drop_count == 1 || self.fenced_drop_count % 1024 == 0 {
+                    tracing::warn!(
+                        "FENCED: dropped order_update from stale epoch {} (current {}), total {}",
+                        epoch, self.last_order_update_epoch, self.fenced_drop_count
+                    );
+                }
+                return false;
+            }
+            if epoch > self.last_order_update_epoch {
+                tracing::info!(
+                    "leader epoch {} → {} (failover); sequence tracking reset",
+                    self.last_order_update_epoch, epoch
+                );
+                self.last_order_update_epoch = epoch;
+                self.last_order_update_seq = 0;
+            }
+            let expected = self.last_order_update_seq.saturating_add(1);
+            if seq != expected {
+                self.order_update_gap_count += 1;
+                self.m_gaps.inc();
+                if self.order_update_gap_count == 1
+                    || self.order_update_gap_count % 1024 == 0
+                {
+                    tracing::warn!(
+                        "order_update sequence gap desk={} expected={} got={} gaps={}",
+                        desk_id,
+                        expected,
+                        seq,
+                        self.order_update_gap_count
+                    );
+                }
+            }
+            self.last_order_update_seq = seq;
+        }
+        true
+    }
+}
+
+pub(super) enum OmsReturnEvent {
+    Order(OrderUpdateMsg),
+    Trade(SettleTradeEntry),
+}
+
+impl OmsReturnEvent {
+    pub(super) fn user_id(&self) -> i64 {
+        match self {
+            Self::Order(msg) => msg.participant_id as i64,
+            Self::Trade(trade) => trade.maker_uid,
+        }
+    }
+}
+
+pub(super) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, msg: &OrderUpdateMsg) -> bool {
+    use lightning_transport::order_update_kind;
+    let order_id = msg.order_id;
+    if msg.kind != order_update_kind::CANCELLED || msg.fill_qty <= 0.0 {
+        return false;
+    }
+    let Some(meta) = runtime_meta(cache, order_id) else { return false };
+    if meta.user_id != msg.participant_id as i64 {
+        return false;
+    }
+    let symbol = unpack_str16(&meta.symbol).unwrap_or("BTC_USDT");
+    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
+    let (Ok(total), Ok(filled), Ok(cancelled)) = (
+        rules.quantity_to_lots(meta.quantity),
+        if meta.filled > 0.0 { rules.quantity_to_lots(meta.filled) } else { Ok(0) },
+        rules.quantity_to_lots(msg.fill_qty),
+    ) else { return false };
+    filled < total.saturating_sub(cancelled)
+}
+
+pub(super) fn send_oms_return<T>(sender: &crossbeam_channel::Sender<T>, mut event: T) {
+    loop {
+        match sender.try_send(event) {
+            Ok(()) => return,
+            Err(crossbeam_channel::TrySendError::Full(pending)) => {
+                event = pending;
+                std::hint::spin_loop();
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                panic!("OMS matching return consumer disconnected");
+            }
+        }
+    }
+}

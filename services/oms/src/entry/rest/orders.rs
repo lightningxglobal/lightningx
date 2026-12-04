@@ -1,0 +1,1368 @@
+use super::*;
+
+// ─── PersistEvent helpers (REST → Aeron → redis-writer) ──────────────────────
+
+/// Publish OrderUpsert + AccountSet frames to the persist stream so Redis
+/// L1 stays in sync with PG. Called by REST POST /api/orders after the
+/// row lands in PG. No-op when persist_pub is None (standalone mode).
+///
+/// We deliberately publish from REST (not the DB worker batch path) so
+/// Redis sees the new order before the engine response round-trip, which
+/// previously left ~12 orders of drift between PG and Redis under load.
+pub(super) fn publish_rest_order_upsert(
+    state: &AppState,
+    db_order: &DbOrder,
+    user_id: i64,
+    freeze_price: f64,
+    quote_asset: &str,
+) {
+    use lightning_transport::wire::persist_event::{pack_str, OrderUpsertPayload, PersistFrame};
+    let Some(pp) = state.persist_pub.as_ref() else {
+        return;
+    };
+
+    // OrderUpsert: encode the row exactly as INSERT…RETURNING gave it back.
+    // For market orders db_order.price is None — Redis encodes that as 0
+    // (documented sentinel in apply_order_upsert); this matches the wire
+    // format apply_frame already understands.
+    let side: u8 = if db_order.side == "buy" { 0 } else { 1 };
+    let price_f: f64 = match db_order.price {
+        Some(p) => p,
+        None => 0.0,
+    };
+    let coid_str: &str = match db_order.client_order_id.as_deref() {
+        Some(s) => s,
+        None => "",
+    };
+    let upsert = OrderUpsertPayload {
+        id: db_order.id,
+        user_id,
+        symbol: pack_str(&db_order.symbol),
+        side,
+        status: 1, // PENDING — matches INSERT default
+        _pad: [0; 6],
+        order_type: pack_str(&db_order.order_type),
+        price: price_f,
+        qty: db_order.quantity,
+        filled: db_order.filled,
+        freeze_price,
+        client_order_id: pack_str(coid_str),
+        created_at_ms: db_order.created_at.timestamp_millis(),
+    };
+    let _ = pp.push(PersistFrame::order_upsert(upsert));
+
+    // AccountSet: only the side that was frozen. Read balance/frozen from
+    // the in-memory cache which the freeze step already updated with the
+    // PG-RETURNING value. Skip publishing if the cache entry is somehow
+    // missing — better silent than fabricated.
+    let asset = quote_asset;
+    let snapshot: Option<AccountBalance> = state
+        .account_cache
+        .get(&user_id)
+        .and_then(|entry| entry.get(asset).copied());
+    if let Some(snapshot) = snapshot {
+        match account_set_payload(user_id, asset, snapshot.balance(), snapshot.frozen()) {
+            Ok(acc) => {
+                let _ = pp.push(PersistFrame::account_set(acc));
+            }
+            Err(e) => tracing::warn!("skip AccountSet persist frame: {e}"),
+        }
+    }
+}
+
+pub(super) fn account_set_payload(
+    user_id: i64,
+    asset: &str,
+    balance: f64,
+    frozen: f64,
+) -> anyhow::Result<lightning_transport::wire::persist_event::AccountSetPayload> {
+    use lightning_transport::wire::persist_event::pack_str;
+
+    Ok(lightning_transport::wire::persist_event::AccountSetPayload {
+        user_id,
+        asset: pack_str(asset),
+        balance,
+        frozen,
+        balance_atoms: AmountAtoms::from_f64_round(balance)?.atoms(),
+        frozen_atoms: AmountAtoms::from_f64_round(frozen)?.atoms(),
+    })
+}
+
+// ─── Orders ───────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub(super) struct OrderQuery {
+    symbol: Option<String>,
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+pub(super) async fn handle_orders(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<OrderQuery>,
+) -> impl IntoResponse {
+    let user_id = match auth_user(&headers) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
+        return e.into_response();
+    }
+    let limit_raw = match q.limit {
+        Some(v) => v,
+        None => 50,
+    };
+    let limit = limit_raw.min(500);
+
+    // Fast path: status=open + Redis attached → read user_orders:{uid} (SET)
+    // + pipelined HGETALLs, no PG round-trip. Falls back to PG on any error.
+    let wants_open = matches!(q.status.as_deref(), Some("open"));
+    if wants_open {
+        if let Some(conn_template) = s.redis.as_ref() {
+            let mut conn = conn_template.clone();
+            match lightning_storage::redis_store::list_user_open_orders(
+                &mut conn,
+                user_id,
+                q.symbol.as_deref(),
+                limit as usize,
+            )
+            .await
+            {
+                Ok(rows) => return (StatusCode::OK, Json(json!(rows))).into_response(),
+                Err(e) => {
+                    tracing::warn!(
+                        "Redis list_user_open_orders failed for user={user_id}: {e} — falling back to PG"
+                    );
+                }
+            }
+        }
+    }
+
+    let status_filter: Option<Vec<&str>> = match q.status.as_deref() {
+        Some("open") => Some(vec!["PENDING", "TRADING"]),
+        Some("history") => Some(vec!["COMPLETED", "CANCELED", "REJECTED"]),
+        Some(s) => Some(vec![s]),
+        None => None,
+    };
+    let orders = match status_filter {
+        Some(statuses) => sqlx::query_as::<_, DbOrder>(
+            "SELECT * FROM orders WHERE user_id=$1 AND ($2::text IS NULL OR symbol=$2) AND status=ANY($3) ORDER BY created_at DESC LIMIT $4",
+        ).bind(user_id).bind(&q.symbol).bind(&statuses).bind(limit).fetch_all(s.db.as_ref()).await,
+        None => sqlx::query_as::<_, DbOrder>(
+            "SELECT * FROM orders WHERE user_id=$1 AND ($2::text IS NULL OR symbol=$2) ORDER BY created_at DESC LIMIT $3",
+        ).bind(user_id).bind(&q.symbol).bind(limit).fetch_all(s.db.as_ref()).await,
+    };
+    match orders {
+        Ok(rows) => (StatusCode::OK, Json(json!(rows))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn handle_order(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(order_id): Path<i64>,
+) -> impl IntoResponse {
+    let user_id = match auth_user(&headers) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
+        return e.into_response();
+    }
+
+    // Fast path: try Redis first when the order is still active. Redis only
+    // holds PENDING/TRADING orders, so missing-in-Redis (Ok(None)) doesn't
+    // imply 404 — we fall through to PG which has terminal-state history too.
+    if let Some(conn_template) = s.redis.as_ref() {
+        let mut conn = conn_template.clone();
+        match lightning_storage::redis_store::get_order(&mut conn, order_id, user_id).await {
+            Ok(Some(order)) => return (StatusCode::OK, Json(json!(order))).into_response(),
+            Ok(None) => { /* fall through to PG */ }
+            Err(e) => {
+                tracing::warn!(
+                    "Redis get_order failed for order_id={order_id} user_id={user_id}: {e} — falling back to PG"
+                );
+            }
+        }
+    }
+
+    let row = sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE id = $1 AND user_id = $2")
+        .bind(order_id)
+        .bind(user_id)
+        .fetch_optional(s.db.as_ref())
+        .await;
+
+    match row {
+        Ok(Some(order)) => (StatusCode::OK, Json(json!(order))).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Order not found"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+// ─── Trades ───────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub(super) struct TradeQuery {
+    symbol: Option<String>,
+    limit: Option<i64>,
+}
+
+pub(super) async fn handle_trades(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TradeQuery>,
+) -> impl IntoResponse {
+    let user_id = match auth_user(&headers) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
+        return e.into_response();
+    }
+    let limit = q.limit.unwrap_or(50).min(500);
+    // DISTINCT ON (t.id) collapses self-trades (same user on both sides) to a
+    // single row; the inner ORDER BY t.id, o.id picks the buy side
+    // deterministically. The `side` column reflects which of the user's own
+    // orders matched this trade.
+    let trades = sqlx::query(
+        "SELECT * FROM (
+             SELECT DISTINCT ON (t.id)
+                 t.id, t.symbol, t.price, t.quantity, t.created_at,
+                 CASE WHEN o.id = t.buy_order_id THEN 'buy' ELSE 'sell' END AS side,
+                 o.client_order_id, p.realized_pnl_atoms
+             FROM trades t
+             JOIN orders o ON o.id = t.buy_order_id OR o.id = t.sell_order_id
+             LEFT JOIN trade_side_pnl p ON p.buy_order_id = t.buy_order_id
+                 AND p.sell_order_id = t.sell_order_id AND p.order_id = o.id
+             WHERE o.user_id = $1
+               AND ($2::text IS NULL OR t.symbol = $2)
+             ORDER BY t.id, o.id
+         ) sub
+         ORDER BY created_at DESC LIMIT $3",
+    )
+    .bind(user_id)
+    .bind(&q.symbol)
+    .bind(limit)
+    .fetch_all(s.db.as_ref())
+    .await;
+
+    match trades {
+        Ok(rows) => {
+            let out: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    use sqlx::Row;
+                    let price: f64 = r.get("price");
+                    let quantity: f64 = r.get("quantity");
+                    let client_order_id: Option<String> = r.get("client_order_id");
+                    let mut obj = json!({
+                        "id":         r.get::<i64, _>("id"),
+                        "symbol":     r.get::<String, _>("symbol"),
+                        "price":      price,
+                        "quantity":   quantity,
+                        "value":      price * quantity,
+                        "realized_pnl": r.get::<Option<i64>, _>("realized_pnl_atoms")
+                            .map(|atoms| AmountAtoms::from_atoms(atoms).to_f64()),
+                        "side":       r.get::<String, _>("side"),
+                        "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                    });
+                    if let Some(coid) = client_order_id {
+                        obj["client_order_id"] = serde_json::Value::String(coid);
+                    }
+                    obj
+                })
+                .collect();
+            (StatusCode::OK, Json(json!(out))).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+// ─── Order placement ──────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub(super) struct PlaceOrderRequest {
+    symbol: String,
+    side: String,
+    order_type: String,
+    price: Option<f64>,
+    quantity: f64,
+    client_order_id: Option<String>,
+    #[serde(default)]
+    reduce_only: bool,
+}
+
+pub(super) async fn handle_place_order(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PlaceOrderRequest>,
+) -> impl IntoResponse {
+    let user_id = match auth_user(&headers) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(reason) = s
+        .rate_limiter
+        .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": reason})),
+        )
+            .into_response();
+    }
+    if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
+        return e.into_response();
+    }
+    if !s.risk_engine.accounts.contains_key(&user_id) || !s.account_cache.contains_key(&user_id) {
+        warm_account_cache_for(&s, user_id).await;
+    }
+
+    // T2 halt gate: a halted symbol rejects order ENTRY at the REST edge
+    // (cancels still work; reduce-only de-risking is allowed through).
+    if !req.reduce_only && s.exchange_config.is_halted(&req.symbol) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "trading halted for this symbol"})),
+        )
+            .into_response();
+    }
+    let fixed_shape = match lightning_domain::symbol_rules::normalize_order_shape(
+        &req.symbol,
+        &req.order_type,
+        req.price,
+        req.quantity,
+    ) {
+        Ok(shape) => shape,
+        Err(reason) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+        }
+    };
+
+    // Idempotent check via Redis L1 (replaces PG SELECT — 100× cheaper).
+    // The (user_id, client_order_id) UNIQUE constraint downstream still
+    // catches actual dupes; a Redis miss falls through to placement.
+    if let Some(client_order_id) = req.client_order_id.as_deref() {
+        if !client_order_id.is_empty() {
+            if let Some(redis_conn) = s.redis.as_ref() {
+                let mut conn = redis_conn.clone();
+                use redis::AsyncCommands;
+                let prior: Option<i64> = conn
+                    .hget(
+                        lightning_storage::redis_store::key_user_coid(user_id),
+                        client_order_id,
+                    )
+                    .await
+                    .ok();
+                if let Some(id) = prior {
+                    if let Ok(Some(order)) =
+                        lightning_storage::redis_store::get_order(&mut conn, id, user_id).await
+                    {
+                        return (StatusCode::OK, Json(json!(order))).into_response();
+                    }
+                }
+            } else {
+                // Cold path: Redis not configured. Keep PG fallback so
+                // idempotency still holds for standalone deployments.
+                let existing = sqlx::query_as::<_, DbOrder>(
+                    "SELECT * FROM orders WHERE user_id=$1 AND client_order_id=$2",
+                )
+                .bind(user_id)
+                .bind(client_order_id)
+                .fetch_optional(s.db.as_ref())
+                .await;
+                match existing {
+                    Ok(Some(order)) => {
+                        return (StatusCode::OK, Json(json!(order))).into_response();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": e.to_string()})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
+    }
+
+    let engine_side = match req.side.as_str() {
+        "buy" => Side::Buy,
+        "sell" => Side::Sell,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid side"})),
+            )
+                .into_response();
+        }
+    };
+    let tif = match req.order_type.as_str() {
+        "limit" | "gtc" => TimeInForce::GTC,
+        "ioc" => TimeInForce::IOC,
+        "fok" => TimeInForce::FOK,
+        "post_only" => TimeInForce::PostOnly,
+        "market" => TimeInForce::IOC,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "unknown order_type"})),
+            )
+                .into_response();
+        }
+    };
+
+    // In Aeron mode we don't have a local engine; in standalone mode we do.
+    let engine_opt: Option<Arc<Mutex<MatchingEngine>>> = s
+        .engines
+        .as_ref()
+        .and_then(|m| m.get(&req.symbol).map(|e| e.value().clone()));
+
+    if s.engines.is_some() && engine_opt.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("Unknown symbol: {}", req.symbol)})),
+        )
+            .into_response();
+    }
+
+    let sym_parts: Vec<&str> = req.symbol.splitn(2, '_').collect();
+    let base_asset = sym_parts.first().copied().unwrap_or("BTC");
+    let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
+    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&req.symbol);
+
+    // Use the same protected-market and margin-price rules as WebSocket.
+    let (order_price_ticks, margin_price_ticks) = match fixed_shape.price_ticks {
+        Some(limit_ticks) => {
+            let best_bid = if engine_side == Side::Sell {
+                if let Some(ref engine) = engine_opt {
+                    engine
+                        .lock()
+                        .unwrap()
+                        .get_top_levels(1, true)
+                        .first()
+                        .map(|(p, _)| *p)
+                } else {
+                    s.last_depth
+                        .get(&req.symbol)
+                        .and_then(|buf| lightning_transport::wire::ws_sbe::decode_best_price(&buf, false))
+                        .and_then(|p| rules.price_to_ticks(p).ok())
+                }
+            } else {
+                None
+            };
+            (limit_ticks, limit_ticks.max(best_bid.unwrap_or(0)))
+        }
+        None => {
+            let Some((best_ticks, protection_ticks)) = crate::entry::ws::market_price_band_ticks(
+                &s,
+                engine_opt.as_ref(),
+                &req.symbol,
+                engine_side,
+                fixed_shape.quantity_lots,
+                rules,
+            ) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "Insufficient visible depth for market-order margin"})),
+                )
+                    .into_response();
+            };
+            let margin_ticks = if engine_side == Side::Buy {
+                protection_ticks
+            } else {
+                best_ticks
+            };
+            (protection_ticks, margin_ticks)
+        }
+    };
+    let freeze_price = rules.ticks_to_price(margin_price_ticks);
+    let notional_atoms = lightning_domain::risk::calc::calc_notional_atoms(
+        margin_price_ticks,
+        fixed_shape.quantity_lots,
+        rules.notional_scale,
+    );
+    let initial_margin_atoms =
+        lightning_domain::risk::calc::calc_initial_margin_atoms(notional_atoms, rules.default_leverage);
+    if initial_margin_atoms <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Unable to determine margin requirement"})),
+        )
+            .into_response();
+    }
+    let sym16 = lightning_transport::pack_str16(&req.symbol);
+    if let Err(reason) = s.risk_engine.check_position_limit(
+        user_id,
+        &sym16,
+        fixed_shape.quantity_lots,
+        rules.max_position_lots,
+    ) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+    }
+    if let Err(reason) = s.risk_engine.check_symbol_oi_limit(
+        &sym16,
+        fixed_shape.quantity_lots,
+        rules.max_symbol_oi_lots,
+    ) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+    }
+    if req.reduce_only {
+        if let Err(reason) = s.risk_engine.check_reduce_only(
+            user_id,
+            &sym16,
+            if engine_side == Side::Buy { 0 } else { 1 },
+            fixed_shape.quantity_lots,
+        ) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+        }
+    }
+    if let Err(reason) = s.risk_engine.check_leverage_tier(
+        user_id,
+        &sym16,
+        notional_atoms,
+        rules.notional_scale,
+        s.risk_tiers.as_slice(),
+        rules.default_leverage,
+    ) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+    }
+    if let Err(reason) = s
+        .risk_engine
+        .check_and_reserve_margin(user_id, initial_margin_atoms)
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+    }
+
+    // Mirror the reservation into the USDT account cache. RiskEngine remains
+    // authoritative; this keeps balance views and persistence in sync.
+    let repo = AccountRepository::new(s.db.as_ref());
+    let freeze_asset = quote_asset;
+    let freeze_amount = AmountAtoms::from_atoms(initial_margin_atoms).to_f64();
+    if !try_freeze_cache(&s.account_cache, user_id, freeze_asset, freeze_amount) {
+        s.risk_engine
+            .release_order_margin(user_id, initial_margin_atoms);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Insufficient balance"})),
+        )
+            .into_response();
+    }
+
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+
+    // Same shared AtomicU64 counter as the WS path so REST and WS IDs never
+    // collide regardless of the Postgres sequence value.
+    let rest_order_id = s.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
+    let db_order_id = rest_order_id;
+
+    // Build the DbOrder shape clients expect directly from the request —
+    // PG INSERT is removed from the hot path. The row will be INSERT'd
+    // asynchronously by the spin thread's BatchUpsertOrder when the engine
+    // returns ACCEPTED (same path WS PlaceOrders uses). Redis L1 sees the
+    // OrderUpsert frame before the engine round-trip completes (via
+    // publish_rest_order_upsert below), so GET /api/orders/:id can find it
+    // immediately.
+    let now_utc = chrono::Utc::now();
+    let db_order = DbOrder {
+        id: db_order_id,
+        user_id,
+        symbol: req.symbol.clone(),
+        side: req.side.clone(),
+        order_type: req.order_type.clone(),
+        price: req.price,
+        quantity: req.quantity,
+        filled: 0.0,
+        status: "PENDING".to_string(),
+        freeze_price,
+        client_order_id: req.client_order_id.clone(),
+        created_at: now_utc,
+        updated_at: now_utc,
+    };
+
+    // Mirror the new row to Redis L1 immediately, before the engine round-trip.
+    // Standalone mode (persist_pub=None) skips this; Aeron mode keeps Redis
+    // in sync without waiting for the DB worker's batch path.
+    publish_rest_order_upsert(&s, &db_order, user_id, freeze_price, quote_asset);
+
+    // ── Route to engine: local (standalone) vs Aeron (desk) ──────────────────
+    if let Some(engine) = engine_opt {
+        // Standalone mode: run through local matching engine.
+        let fixed_order = match lightning_domain::symbol_rules::FixedOrderInput::from_order_fields(
+            db_order_id as u64,
+            &req.symbol,
+            engine_side,
+            &req.order_type,
+            req.price,
+            req.quantity,
+            tif,
+            now_ns,
+        ) {
+            Ok(order) => order,
+            Err(reason) => {
+                s.risk_engine
+                    .release_order_margin(user_id, initial_margin_atoms);
+                release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+            }
+        };
+        let engine_order = Order::new(
+            fixed_order.id,
+            fixed_order.side,
+            order_price_ticks,
+            fixed_order.quantity_lots,
+            fixed_order.time_in_force,
+            fixed_order.timestamp,
+        );
+
+        let engine_result = {
+            let mut eng = engine.lock().unwrap();
+            eng.place_order(engine_order)
+        };
+
+        let result = match engine_result {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = sqlx::query("DELETE FROM orders WHERE id=$1")
+                    .bind(db_order_id)
+                    .execute(s.db.as_ref())
+                    .await;
+                s.risk_engine
+                    .release_order_margin(user_id, initial_margin_atoms);
+                release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response();
+            }
+        };
+
+        let db_status = db_status_from_engine(result.status).as_str();
+        let filled_qty = rules.lots_to_quantity(result.filled_lots);
+
+        let _ = sqlx::query(
+            "UPDATE orders SET status=$1, filled_atoms=$2, updated_at=NOW() WHERE id=$3",
+        )
+        .bind(db_status)
+        .bind(
+            lightning_domain::money::AmountAtoms::from_f64_round(filled_qty)
+                .map(|a| a.atoms())
+                .unwrap_or(0),
+        )
+        .bind(db_order_id)
+        .execute(s.db.as_ref())
+        .await;
+
+        if result.status == OrderStatus::Rejected {
+            s.risk_engine
+                .release_order_margin(user_id, initial_margin_atoms);
+            release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Rejected by matching engine"})),
+            )
+                .into_response();
+        }
+
+        // ── Settle fills (standalone path) ────────────────────────────────────
+        let mut notified_maker_uids: std::collections::HashSet<i64> =
+            std::collections::HashSet::new();
+        let mut consumed_margin_atoms = 0i64;
+        for &(maker_order_id, fp_ticks, fq_lots) in &result.fills {
+            if fp_ticks <= 0 || fq_lots <= 0 {
+                continue;
+            }
+            let fp = rules.ticks_to_price(fp_ticks);
+            let fq = rules.lots_to_quantity(fq_lots);
+            let fill_notional = lightning_domain::risk::calc::calc_notional_atoms(
+                fp_ticks,
+                fq_lots,
+                rules.notional_scale,
+            );
+            let fill_margin = lightning_domain::risk::calc::calc_initial_margin_atoms(
+                fill_notional,
+                rules.default_leverage,
+            );
+            consumed_margin_atoms = consumed_margin_atoms.saturating_add(fill_margin);
+            s.risk_engine.on_fill(
+                user_id,
+                sym16,
+                if engine_side == Side::Buy { 0 } else { 1 },
+                fp_ticks,
+                fq_lots,
+                fill_margin,
+                rules.notional_scale,
+                rules.default_leverage,
+                rules.maintenance_rate_bps,
+                0,
+            );
+            release_cache_frozen(&s.account_cache, user_id, quote_asset, fill_margin);
+
+            let maker_uid: Option<i64> =
+                sqlx::query_scalar("SELECT user_id FROM orders WHERE id=$1")
+                    .bind(maker_order_id as i64)
+                    .fetch_optional(s.db.as_ref())
+                    .await
+                    .unwrap_or(None);
+
+            let (buyer_id, seller_id) = if req.side == "buy" {
+                (user_id, maker_uid.unwrap_or(0))
+            } else {
+                (maker_uid.unwrap_or(0), user_id)
+            };
+
+            if buyer_id > 0 && seller_id > 0 {
+                // Trade row + four account legs + fund audit: ONE transaction.
+                let (buy_oid, sell_oid) = if req.side == "buy" {
+                    (result.order_id as i64, maker_order_id as i64)
+                } else {
+                    (maker_order_id as i64, result.order_id as i64)
+                };
+                let trade_rec = lightning_storage::pg::account_repository::SettleTradeRecord {
+                    symbol: req.symbol.to_string(),
+                    buy_order_id: buy_oid,
+                    sell_order_id: sell_oid,
+                };
+                let _ = repo
+                    .settle_trade_atoms(
+                        buyer_id,
+                        seller_id,
+                        base_asset,
+                        quote_asset,
+                        lightning_domain::money::AmountAtoms::from_f64_round(fp)
+                            .unwrap_or(lightning_domain::money::AmountAtoms::ZERO),
+                        lightning_domain::money::AmountAtoms::from_f64_round(fq)
+                            .unwrap_or(lightning_domain::money::AmountAtoms::ZERO),
+                        lightning_domain::money::AmountAtoms::ZERO,
+                        lightning_domain::money::AmountAtoms::ZERO,
+                        Some(&trade_rec),
+                    )
+                    .await;
+            }
+
+            let _ = sqlx::query(
+                "UPDATE orders SET filled_atoms = filled_atoms + $1,
+                 status = CASE WHEN filled_atoms + $1 >= quantity_atoms THEN 'COMPLETED' ELSE 'TRADING' END,
+                 updated_at = NOW() WHERE id = $2",
+            )
+            .bind(lightning_domain::money::AmountAtoms::from_f64_round(fq).map(|a| a.atoms()).unwrap_or(0))
+            .bind(maker_order_id as i64)
+            .execute(s.db.as_ref())
+            .await;
+
+            let (buy_oid, sell_oid): (Option<i64>, Option<i64>) = if req.side == "buy" {
+                (Some(db_order_id), Some(maker_order_id as i64))
+            } else {
+                (Some(maker_order_id as i64), Some(db_order_id))
+            };
+            let _ = sqlx::query(
+                "INSERT INTO trades (symbol, buy_order_id, sell_order_id, price_atoms, quantity_atoms, created_at)
+                 VALUES ($1, $2, $3, $4, $5, NOW())",
+            )
+            .bind(&req.symbol).bind(buy_oid).bind(sell_oid)
+            .bind(lightning_domain::money::AmountAtoms::from_f64_round(fp).map(|a| a.atoms()).unwrap_or(0))
+            .bind(lightning_domain::money::AmountAtoms::from_f64_round(fq).map(|a| a.atoms()).unwrap_or(0))
+            .execute(s.db.as_ref()).await;
+
+            if let Some(uid) = maker_uid {
+                notified_maker_uids.insert(uid);
+            }
+        }
+
+        let terminal_ioc_partial = fixed_order.time_in_force == TimeInForce::IOC
+            && result.status == OrderStatus::PartiallyFilled;
+        if matches!(result.status, OrderStatus::Cancelled | OrderStatus::Filled)
+            || terminal_ioc_partial
+        {
+            let remaining_margin = initial_margin_atoms.saturating_sub(consumed_margin_atoms);
+            if remaining_margin > 0 {
+                s.risk_engine
+                    .release_order_margin(user_id, remaining_margin);
+                release_cache_frozen(&s.account_cache, user_id, quote_asset, remaining_margin);
+            }
+        }
+
+        let all_notify: Vec<i64> = std::iter::once(user_id)
+            .chain(notified_maker_uids.into_iter())
+            .collect();
+        for uid in all_notify {
+            if let Some(tx) = s.user_tx.get(uid) {
+                let repo2 = AccountRepository::new(s.db.as_ref());
+                if let Ok(accounts) = repo2.get_all_accounts(uid).await {
+                    for acc in accounts {
+                        let _ = tx
+                            .send((
+                                lightning_transport::wire::ws_sbe::encode_balance_update(
+                                    &acc.asset,
+                                    AmountAtoms::from_atoms(acc.balance_atoms).to_f64(),
+                                    AmountAtoms::from_atoms(acc.balance_atoms - acc.frozen_atoms)
+                                        .to_f64(),
+                                    AmountAtoms::from_atoms(acc.frozen_atoms).to_f64(),
+                                ),
+                                0,
+                            ))
+                            .await;
+                    }
+                }
+                if let Some(pos) =
+                    crate::positions::position_for_user_asset(s.db.as_ref(), uid, base_asset).await
+                {
+                    let _ = tx
+                        .send((
+                            lightning_transport::wire::ws_sbe::encode_position_update(
+                                base_asset,
+                                pos.quantity,
+                                pos.entry_price,
+                            ),
+                            0,
+                        ))
+                        .await;
+                }
+            }
+        }
+
+        if filled_qty > 0.0 {
+            let avg_fill_price = if !result.fills.is_empty() {
+                let cost: f64 = result
+                    .fills
+                    .iter()
+                    .map(|&(_, p, q)| rules.ticks_to_price(p) * rules.lots_to_quantity(q))
+                    .sum();
+                cost / filled_qty
+            } else {
+                rules.ticks_to_price(order_price_ticks)
+            };
+            let now_us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0);
+            let side_byte: u8 = if req.side == "buy" { 0 } else { 1 };
+            let _ = s.market_fanout.send_owned(lightning_transport::wire::ws_sbe::encode_trade(
+                avg_fill_price,
+                filled_qty,
+                side_byte,
+                now_us,
+                &req.symbol,
+            ));
+        }
+
+        crate::entry::ws::broadcast_depth_pub(&s, &req.symbol);
+
+        let ws_status = ws_status_from_engine(result.status, false);
+        if let Some(tx) = s.user_tx.get(user_id) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0);
+            let status_byte = lightning_transport::wire::ws_sbe::ws_status_byte_from_str(ws_status.as_str());
+            let _ = tx
+                .send((
+                    lightning_transport::wire::ws_sbe::encode_order_update(
+                        db_order_id as u64,
+                        0,
+                        status_byte,
+                        filled_qty,
+                        0.0,
+                        ts,
+                    ),
+                    0,
+                ))
+                .await;
+        }
+
+        return match sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE id=$1")
+            .bind(db_order_id)
+            .fetch_one(s.db.as_ref())
+            .await
+        {
+            Ok(o) => (StatusCode::CREATED, Json(json!(o))).into_response(),
+            Err(_) => (StatusCode::CREATED, Json(json!({"id": db_order_id}))).into_response(),
+        };
+    }
+
+    // ── Aeron mode: publish order to exchange_engine, await OrderUpdate ───────
+    if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
+        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
+
+        let side_byte: u8 = if engine_side == Side::Buy { 0 } else { 1 };
+        let tif_byte: u8 = match tif {
+            TimeInForce::GTC => 0,
+            TimeInForce::IOC => 1,
+            TimeInForce::FOK => 2,
+            TimeInForce::PostOnly => 3,
+        };
+        let mut sym_bytes = [0u8; 16];
+        let sb = req.symbol.as_bytes();
+        let copy_len = sb.len().min(16);
+        sym_bytes[..copy_len].copy_from_slice(&sb[..copy_len]);
+
+        let sbe_req = SbeNewOrder {
+            client_order_id: db_order_id as u64,
+            participant_id: user_id as u64,
+            price_ticks: order_price_ticks,
+            quantity_lots: fixed_shape.quantity_lots,
+            side: side_byte,
+            time_in_force: tif_byte,
+            response_stream_id: s.response_stream_id,
+            reduce_only: u8::from(req.reduce_only),
+            _pad: [0; 9],
+            symbol: sym_bytes,
+        };
+
+        // Insert pending_meta so the spin thread's ACCEPTED handler triggers
+        // BatchUpsertOrder (PG INSERT). Same pattern as WS PlaceOrders —
+        // REST POST no longer does its own synchronous INSERT, the spin
+        // thread is the sole writer to PG for these rows.
+        s.pending_meta.insert(
+            db_order_id as u64,
+            OrderMeta {
+                user_id,
+                symbol: sym_bytes,
+                side: side_byte,
+                order_type: pack_str16(&req.order_type),
+                price: req.price,
+                qty: req.quantity,
+                client_order_id: req.client_order_id.clone().unwrap_or_default(),
+                freeze_price,
+                initial_margin_atoms,
+                provisional_persisted: s.persist_pub.is_some(),
+                first_reply_slot: None,
+                liq_price_ticks: 0,
+            },
+        );
+
+        let (tx, rx) = oneshot::channel::<OrderUpdateMsg>();
+        s.pending_orders.insert(db_order_id as u64, tx);
+
+        if aeron_cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
+            s.pending_orders.remove(&(db_order_id as u64));
+            let _ = sqlx::query("DELETE FROM orders WHERE id=$1")
+                .bind(db_order_id)
+                .execute(s.db.as_ref())
+                .await;
+            s.pending_meta.remove(&(db_order_id as u64));
+            s.risk_engine
+                .release_order_margin(user_id, initial_margin_atoms);
+            release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "Aeron channel closed"})),
+            )
+                .into_response();
+        }
+
+        let update = match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(_)) => {
+                s.pending_orders.remove(&(db_order_id as u64));
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(json!({"error": "Order response channel closed"})),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                s.pending_orders.remove(&(db_order_id as u64));
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(json!({"error": "Order response timeout"})),
+                )
+                    .into_response();
+            }
+        };
+
+        let db_status = db_status_from_update_kind(update.kind).as_str();
+
+        // Copy packed struct fields to locals before use (avoids misaligned ref).
+        let fill_qty: f64 = update.fill_qty;
+
+        // PG INSERT/UPDATE happen on the spin thread (BatchUpsertOrder/
+        // BatchDeleteOrder) after the engine event; this REST handler no
+        // longer waits for that. Build the response from in-memory state
+        // (db_order assembled before Aeron send) + the engine ACK fields.
+        // Redis already mirrors the row via publish_rest_order_upsert above
+        // for subsequent GET /api/orders/:id reads.
+        let mut response_order = db_order.clone();
+        response_order.status = db_status.to_string();
+        response_order.filled = fill_qty;
+        response_order.updated_at = chrono::Utc::now();
+
+        return (StatusCode::CREATED, Json(json!(response_order))).into_response();
+    }
+
+    // Neither engine nor Aeron — should not happen.
+    s.risk_engine
+        .release_order_margin(user_id, initial_margin_atoms);
+    release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": "No matching engine configured"})),
+    )
+        .into_response()
+}
+
+pub(super) async fn handle_cancel_order(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(order_id): Path<i64>,
+) -> impl IntoResponse {
+    let user_id = match auth_user(&headers) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(reason) = s
+        .rate_limiter
+        .try_consume(user_id, crate::entry::rate_limit::OpClass::Cancel)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": reason})),
+        )
+            .into_response();
+    }
+    if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
+        return e.into_response();
+    }
+
+    // Fetch order details before cancelling so we know what to unfreeze.
+    let order_row = sqlx::query(
+        "SELECT symbol, side, price, quantity, filled FROM orders
+         WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
+    )
+    .bind(order_id)
+    .bind(user_id)
+    .fetch_optional(s.db.as_ref())
+    .await;
+
+    let order_row = match order_row {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "Order not found or already closed"})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    use sqlx::Row;
+    let symbol: String = order_row.get("symbol");
+    let side: String = order_row.get("side");
+    let price: Option<f64> = order_row.get("price");
+    let quantity: f64 = order_row.get("quantity");
+    let filled: f64 = order_row.get("filled");
+    let remaining = quantity - filled;
+
+    if s.engines.is_none() {
+        if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
+            let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
+                order_id: order_id as u64,
+                participant_id: user_id as u64,
+                response_stream_id: s.response_stream_id,
+                _pad: [0; 4],
+            };
+            if aeron_cmd_tx.push(AeronCmd::Cancel(cancel_req)).is_err() {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"error": "Aeron channel closed"})),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "cancel_submitted": order_id
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let upd = sqlx::query(
+        "DELETE FROM orders WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
+    )
+    .bind(order_id)
+    .bind(user_id)
+    .execute(s.db.as_ref())
+    .await;
+
+    match upd {
+        Ok(r) if r.rows_affected() > 0 => {}
+        Ok(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "Order not found or already closed"})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    }
+
+    // Best-effort cancel in engine for this symbol (standalone mode only).
+    if let Some(engines) = &s.engines {
+        if let Some(engine) = engines.get(&symbol) {
+            let res = {
+                let mut eng = engine.lock().unwrap();
+                eng.cancel_order(order_id as u64)
+            };
+            if let Err(e) = res {
+                tracing::warn!("engine cancel_order({}) failed: {:?}", order_id, e);
+            }
+        }
+    } else if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
+        // Aeron mode: send cancel to exchange_engine via lock-free channel.
+        let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
+            order_id: order_id as u64,
+            participant_id: user_id as u64,
+            response_stream_id: s.response_stream_id,
+            _pad: [0; 4],
+        };
+        let _ = aeron_cmd_tx.push(AeronCmd::Cancel(cancel_req));
+    }
+
+    // Release frozen funds for the unfilled portion.
+    let sym_parts: Vec<&str> = symbol.splitn(2, '_').collect();
+    let base_asset = sym_parts.first().copied().unwrap_or("BTC");
+    let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
+    let repo = AccountRepository::new(&s.db);
+    if side == "buy" {
+        let freeze_price = price.unwrap_or(0.0);
+        if freeze_price > 0.0 && remaining > 0.0 {
+            if let Ok(snapshot) = repo
+                .release_frozen(user_id, quote_asset, freeze_price * remaining)
+                .await
+            {
+                if snapshot.balance_atoms > 0 || snapshot.frozen_atoms >= 0 {
+                    cache_set_snapshot(&s.account_cache, user_id, quote_asset, snapshot);
+                }
+            }
+        }
+    } else if remaining > 0.0 {
+        if let Ok(snapshot) = repo.release_frozen(user_id, base_asset, remaining).await {
+            if snapshot.balance_atoms > 0 || snapshot.frozen_atoms >= 0 {
+                cache_set_snapshot(&s.account_cache, user_id, base_asset, snapshot);
+            }
+        }
+    }
+
+    // Notify the user's WS subscribers (other tabs, etc.) that the order is
+    // gone — the WS path does this too, this brings the REST path in line.
+    if let Some(tx) = s.user_tx.get(user_id) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let _ = tx
+            .send((
+                lightning_transport::wire::ws_sbe::encode_order_update(
+                    order_id as u64,
+                    0,
+                    lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED,
+                    0.0,
+                    0.0,
+                    ts,
+                ),
+                0,
+            ))
+            .await;
+    }
+
+    (StatusCode::OK, Json(json!({"cancelled": order_id}))).into_response()
+}
+
+/// DELETE /api/orders — cancel ALL open orders for the authenticated user.
+///
+/// Aeron mode: submits a batch-cancel to the engine asynchronously; fund release
+/// arrives via the CancelConfirmed path when each CANCELLED event comes back.
+/// Standalone mode: cancels each order synchronously and releases frozen funds.
+pub(super) async fn handle_cancel_all_orders(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let user_id = match auth_user(&headers) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
+        return e.into_response();
+    }
+
+    // Optional ?symbol= filter.
+    let symbol_filter: Option<String> = params.get("symbol").cloned();
+
+    #[derive(sqlx::FromRow)]
+    struct OpenOrder {
+        id: i64,
+        symbol: String,
+        side: String,
+        price: Option<f64>,
+        quantity: f64,
+        filled: f64,
+    }
+
+    let rows: Vec<OpenOrder> = {
+        let query_str = if symbol_filter.is_some() {
+            "SELECT id, symbol, side, price, quantity, filled FROM orders
+             WHERE user_id = $1 AND symbol = $2 AND status IN ('PENDING','TRADING')"
+        } else {
+            "SELECT id, symbol, side, price, quantity, filled FROM orders
+             WHERE user_id = $1 AND status IN ('PENDING','TRADING')"
+        };
+        let mut q = sqlx::query_as::<_, OpenOrder>(query_str).bind(user_id);
+        if let Some(ref sym) = symbol_filter {
+            q = q.bind(sym);
+        }
+        match q.fetch_all(s.db.as_ref()).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    if rows.is_empty() {
+        return (StatusCode::OK, Json(json!({"cancelled": 0}))).into_response();
+    }
+
+    let order_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+
+    // ── Aeron mode: batch-cancel in the engine; fund release via CancelConfirmed ─
+    if s.engines.is_none() {
+        if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
+            let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> = order_ids
+                .iter()
+                .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
+                    order_id: id as u64,
+                    participant_id: user_id as u64,
+                    response_stream_id: s.response_stream_id,
+                    _pad: [0; 4],
+                })
+                .collect();
+            let count = reqs.len();
+            if aeron_cmd_tx.push(AeronCmd::BatchCancel(reqs)).is_ok() {
+                return (
+                    StatusCode::ACCEPTED,
+                    Json(json!({"cancel_submitted": count})),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "Aeron channel closed"})),
+            )
+                .into_response();
+        }
+    }
+
+    // ── Standalone mode: cancel in engine + DB + release frozen funds ─────────
+    let mut cancelled = 0usize;
+    let repo = AccountRepository::new(&s.db);
+
+    for row in &rows {
+        // Cancel in matching engine.
+        if let Some(engines) = &s.engines {
+            if let Some(engine) = engines.get(&row.symbol) {
+                let _ = engine.lock().unwrap().cancel_order(row.id as u64);
+            }
+        }
+
+        // Mark as CANCELLED in DB.
+        let upd = sqlx::query(
+            "DELETE FROM orders WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
+        )
+        .bind(row.id)
+        .bind(user_id)
+        .execute(s.db.as_ref())
+        .await;
+
+        if upd.map(|r| r.rows_affected() > 0).unwrap_or(false) {
+            cancelled += 1;
+        }
+
+        // Release frozen funds for the unfilled remainder.
+        let remaining = row.quantity - row.filled;
+        if remaining > 0.0 {
+            let sym_parts: Vec<&str> = row.symbol.splitn(2, '_').collect();
+            let base_asset = sym_parts.first().copied().unwrap_or("BTC");
+            let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
+            if row.side == "buy" {
+                if let Some(fp) = row.price.filter(|&p| p > 0.0) {
+                    if let Ok(snapshot) = repo
+                        .release_frozen(user_id, quote_asset, fp * remaining)
+                        .await
+                    {
+                        cache_set_snapshot(&s.account_cache, user_id, quote_asset, snapshot);
+                    }
+                }
+            } else if let Ok(snapshot) = repo.release_frozen(user_id, base_asset, remaining).await
+            {
+                cache_set_snapshot(&s.account_cache, user_id, base_asset, snapshot);
+            }
+        }
+
+        // Notify open WS connections for this user.
+        if let Some(tx) = s.user_tx.get(user_id) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0);
+            let _ = tx
+                .send((
+                    lightning_transport::wire::ws_sbe::encode_order_update(
+                        row.id as u64,
+                        0,
+                        lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED,
+                        0.0,
+                        0.0,
+                        ts,
+                    ),
+                    0,
+                ))
+                .await;
+        }
+    }
+
+    (StatusCode::OK, Json(json!({"cancelled": cancelled}))).into_response()
+}

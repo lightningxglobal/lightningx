@@ -24,6 +24,10 @@ tmux new-session  -d -s "$SESSION" -n engine \
 tmux new-window   -t "$SESSION" -n desk \
   "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb DESK_PORT=4003 cargo watch -q -w services -w libs -x 'run --bin desk-server'; read"
 
+# 账户服务 (register / login / profile; PostgreSQL only, no Aeron)
+tmux new-window   -t "$SESSION" -n account \
+  "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb ACCOUNT_PORT=4030 cargo watch -q -w services -w libs -x 'run --bin account-service'; read"
+
 # K 线聚合 (writes the klines table; the market gateway warms up from it)
 tmux new-window   -t "$SESSION" -n kline \
   "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb cargo watch -q -w services -w libs -x 'run --bin kline-service'; read"

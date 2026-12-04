@@ -1,0 +1,22 @@
+[package]
+name = "lightning-account"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lightning-infra.workspace = true
+lightning-domain.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tower-http.workspace = true
+sqlx.workspace = true
+redis.workspace = true
+anyhow.workspace = true
+
+[[bin]]
+name = "account-service"
+path = "src/main.rs"

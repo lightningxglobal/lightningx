@@ -1,0 +1,633 @@
+use super::*;
+
+pub(crate) async fn flush_upserts(conn: &mut PgConnection, rows: &[UpsertRow]) -> anyhow::Result<usize> {
+    // Dedup by id, keeping the LAST occurrence — PG's ON CONFLICT DO UPDATE
+    // rejects batches that touch the same row twice. "Last wins" is the
+    // semantics we want anyway: the final state per id reflects the
+    // newest event in the batch.
+    let keep_idx = dedup_keep_last_indices_by_id(rows, |r| r.id);
+    // Pivot to column arrays for UNNEST — single SQL, server-side join.
+    let n = keep_idx.len();
+    let mut ids = Vec::with_capacity(n);
+    let mut user_ids = Vec::with_capacity(n);
+    let mut symbols = Vec::with_capacity(n);
+    let mut sides = Vec::with_capacity(n);
+    let mut order_types = Vec::with_capacity(n);
+    let mut price_atoms: Vec<Option<i64>> = Vec::with_capacity(n);
+    let mut qty_atoms = Vec::with_capacity(n);
+    let mut filled_atoms = Vec::with_capacity(n);
+    let mut statuses = Vec::with_capacity(n);
+    let mut freeze_prices = Vec::with_capacity(n);
+    let mut coids: Vec<Option<String>> = Vec::with_capacity(n);
+    let mut createds = Vec::with_capacity(n);
+
+    for i in keep_idx {
+        let r = &rows[i];
+        ids.push(r.id);
+        user_ids.push(r.user_id);
+        symbols.push(r.symbol.clone());
+        sides.push(r.side.to_string());
+        order_types.push(r.order_type.clone());
+        price_atoms.push(r.price_atoms);
+        qty_atoms.push(r.quantity_atoms);
+        filled_atoms.push(r.filled_atoms);
+        statuses.push(r.status.to_string());
+        freeze_prices.push(r.freeze_price_atoms);
+        coids.push(r.client_order_id.clone());
+        createds.push(r.created_at);
+    }
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO orders (id, user_id, symbol, side, order_type,
+                            price_atoms, quantity_atoms, filled_atoms,
+                            status, freeze_price_atoms, client_order_id, created_at, updated_at)
+        SELECT * FROM UNNEST(
+            $1::bigint[],
+            $2::bigint[],
+            $3::varchar[],
+            $4::varchar[],
+            $5::varchar[],
+            $6::bigint[],
+            $7::bigint[],
+            $8::bigint[],
+            $9::varchar[],
+            $10::bigint[],
+            $11::varchar[],
+            $12::timestamptz[]
+        ) AS t(id, user_id, symbol, side, order_type,
+               price_atoms, quantity_atoms, filled_atoms, status,
+               freeze_price_atoms, client_order_id, created_at)
+        CROSS JOIN LATERAL (SELECT NOW() AS updated_at) u
+        ON CONFLICT (id) DO UPDATE SET
+            status       = EXCLUDED.status,
+            filled_atoms = EXCLUDED.filled_atoms,
+            updated_at   = NOW()
+        "#,
+    )
+    .bind(&ids)
+    .bind(&user_ids)
+    .bind(&symbols)
+    .bind(&sides)
+    .bind(&order_types)
+    .bind(&price_atoms)
+    .bind(&qty_atoms)
+    .bind(&filled_atoms)
+    .bind(&statuses)
+    .bind(&freeze_prices)
+    .bind(&coids)
+    .bind(&createds)
+    .execute(&mut *conn)
+    .await?;
+    Ok(res.rows_affected() as usize)
+}
+
+pub(crate) async fn flush_deletes(conn: &mut PgConnection, ids: &[i64]) -> anyhow::Result<usize> {
+    // DELETE WHERE ANY tolerates duplicate ids, but trimming saves bytes.
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let res = sqlx::query("DELETE FROM orders WHERE id = ANY($1::bigint[])")
+        .bind(&ids)
+        .execute(&mut *conn)
+        .await?;
+    Ok(res.rows_affected() as usize)
+}
+
+pub(crate) async fn flush_fills(conn: &mut PgConnection, rows: &[FillRow]) -> anyhow::Result<usize> {
+    // UPDATE FROM (UNNEST...) silently joins one VALUES row to the same
+    // target row twice when duplicates exist; result is "one of the values
+    // wins, undefined which." We force last-wins explicitly.
+    let keep_idx = dedup_keep_last_indices_by_id(rows, |r| r.id);
+    let mut ids = Vec::with_capacity(keep_idx.len());
+    let mut filleds = Vec::with_capacity(keep_idx.len());
+    let mut filled_atoms = Vec::with_capacity(keep_idx.len());
+    let mut statuses = Vec::with_capacity(keep_idx.len());
+    for i in keep_idx {
+        let r = &rows[i];
+        ids.push(r.id);
+        filleds.push(r.filled);
+        filled_atoms.push(r.filled_atoms);
+        statuses.push(r.status.to_string());
+    }
+    let res = sqlx::query(
+        r#"
+        UPDATE orders AS o SET
+            filled_atoms = v.filled_atoms,
+            status       = v.status,
+            updated_at   = NOW()
+        FROM UNNEST($1::bigint[], $2::bigint[], $3::varchar[])
+            AS v(id, filled_atoms, status)
+        WHERE o.id = v.id
+        "#,
+    )
+    .bind(&ids)
+    .bind(&filled_atoms)
+    .bind(&statuses)
+    .execute(&mut *conn)
+    .await?;
+    Ok(res.rows_affected() as usize)
+}
+
+/// S3.3: apply one funding settlement inside the flush transaction.
+/// Reads the symbol's positions (as of this transaction = exactly the
+/// frames applied before this one), derives every delta through the
+/// SAME funding::compute_settlement the desk mirrors in memory, then:
+/// account deltas, truncation residue → insurance fund, history row,
+/// schedule advance. All-or-nothing with the checkpoint floor.
+pub(crate) async fn apply_funding_settlement(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    f: &lightning_transport::wire::persist_event::FundingSettledPayload,
+) -> anyhow::Result<usize> {
+    use lightning_domain::risk::funding::compute_settlement;
+    use lightning_domain::risk::PositionSide;
+    let symbol = lightning_transport::wire::persist_event::unpack_str(&f.symbol).to_string();
+
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('funding:' || $1, 0))")
+        .bind(&symbol)
+        .execute(&mut **tx)
+        .await?;
+    let already_applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM funding_history
+            WHERE symbol=$1 AND settled_at=to_timestamp($2::double precision / 1000.0))",
+    )
+    .bind(&symbol)
+    .bind(f.settled_at_ms)
+    .fetch_one(&mut **tx)
+    .await?;
+    if already_applied {
+        return Ok(0);
+    }
+
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT user_id, side, qty_lots FROM positions WHERE symbol = $1",
+    )
+    .bind(&symbol)
+    .fetch_all(&mut **tx)
+    .await?;
+    let positions = rows.iter().filter_map(|(uid, side, qty)| {
+        let side = match side.as_str() {
+            "long" => PositionSide::Long,
+            "short" => PositionSide::Short,
+            _ => return None,
+        };
+        Some((*uid, side, *qty))
+    });
+    let (rate, mark, scale) = (f.rate_e9, f.mark_price_ticks, f.notional_scale);
+    let settlement = compute_settlement(positions, mark, scale, rate);
+
+    let mut total = 0usize;
+    let mut residue = settlement.residue_atoms;
+    if !settlement.deltas.is_empty() {
+        let users: Vec<i64> = settlement.deltas.iter().map(|d| d.user_id).collect();
+        let deltas: Vec<i64> = settlement.deltas.iter().map(|d| d.equity_delta_atoms).collect();
+        // RETURNING tells us exactly which accounts exist. A position
+        // without a risk_accounts row is corrupt data; ABORTING here
+        // would wedge the whole persist pipeline behind one bad row (a
+        // self-inflicted DoS — observed live in the S3 drill), so:
+        // skip the orphan (its money does not move), fold its delta out
+        // of the residue so the applied set still sums to exactly zero,
+        // and scream — the reconcile sweep flags the orphan separately.
+        let applied: Vec<i64> = sqlx::query_scalar(
+            r#"
+            UPDATE risk_accounts r
+               SET equity_atoms = r.equity_atoms + d.delta,
+                   updated_at = NOW()
+              FROM UNNEST($1::bigint[], $2::bigint[]) AS d(user_id, delta)
+             WHERE r.user_id = d.user_id
+             RETURNING r.user_id
+            "#,
+        )
+        .bind(&users)
+        .bind(&deltas)
+        .fetch_all(&mut **tx)
+        .await?;
+        if applied.len() != settlement.deltas.len() {
+            let applied_set: std::collections::HashSet<i64> =
+                applied.iter().copied().collect();
+            for d in &settlement.deltas {
+                if !applied_set.contains(&d.user_id) {
+                    // Two ways to get here: (a) transient ordering — the
+                    // position frame beat its RiskAccountSet sibling and
+                    // a funding boundary landed in between; the next
+                    // absolute-state account frame re-converges PG with
+                    // the desk's memory (self-healing, observed in the
+                    // S3 drill); (b) genuinely corrupt data, which the
+                    // reconcile sweep flags independently. Either way the
+                    // money does not move and conservation holds.
+                    tracing::warn!(
+                        "funding skip: user {} has a position but no risk_accounts row \
+                         (delta {} not applied; transient ordering or orphan — see comment)",
+                        d.user_id,
+                        d.equity_delta_atoms
+                    );
+                    residue += d.equity_delta_atoms;
+                }
+            }
+        }
+        total += applied.len();
+    }
+    let settlement = {
+        let mut s = settlement;
+        s.residue_atoms = residue;
+        s
+    };
+    if settlement.residue_atoms != 0 {
+        sqlx::query(
+            "UPDATE insurance_fund SET balance_atoms = balance_atoms + $1, updated_at = NOW()
+              WHERE id = 1",
+        )
+        .bind(settlement.residue_atoms)
+        .execute(&mut **tx)
+        .await?;
+        total += 1;
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO funding_history
+            (symbol, rate_e9, mark_price_ticks, settled_at,
+             long_paid_atoms, short_received_atoms, fund_residue_atoms)
+        VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000.0), $5, $6, $7)
+        "#,
+    )
+    .bind(&symbol)
+    .bind(f.rate_e9)
+    .bind(f.mark_price_ticks)
+    .bind(f.settled_at_ms)
+    .bind(settlement.long_paid_atoms)
+    .bind(settlement.short_received_atoms)
+    .bind(settlement.residue_atoms)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO funding_state (symbol, next_settlement_at, last_rate_e9, updated_at)
+        VALUES ($1, to_timestamp($2::double precision / 1000.0), $3, NOW())
+        ON CONFLICT (symbol) DO UPDATE SET
+            next_settlement_at = EXCLUDED.next_settlement_at,
+            last_rate_e9 = EXCLUDED.last_rate_e9,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(&symbol)
+    .bind(f.next_settlement_at_ms)
+    .bind(f.rate_e9)
+    .execute(&mut **tx)
+    .await?;
+    total += 2;
+    Ok(total)
+}
+
+/// Apply position ops in batch. Keep-last-by-(user,symbol) dedup first:
+/// PG's ON CONFLICT DO UPDATE refuses a batch touching the same row twice,
+/// and the last op IS the final state (absolute-state frames). Surviving
+/// upserts and deletes target disjoint keys by construction.
+pub(crate) async fn flush_positions(conn: &mut PgConnection, ops: &[PositionOp]) -> anyhow::Result<usize> {
+    use std::collections::HashMap;
+    let mut keep: HashMap<(i64, &str), usize> = HashMap::with_capacity(ops.len());
+    for (i, op) in ops.iter().enumerate() {
+        keep.insert(op.key(), i);
+    }
+    let mut keep_idx: Vec<usize> = keep.into_values().collect();
+    keep_idx.sort_unstable();
+
+    let mut up_user = Vec::new();
+    let mut up_symbol: Vec<String> = Vec::new();
+    let mut up_side: Vec<String> = Vec::new();
+    let mut up_qty = Vec::new();
+    let mut up_entry = Vec::new();
+    let mut up_lev: Vec<i16> = Vec::new();
+    let mut up_margin = Vec::new();
+    let mut up_cost = Vec::new();
+    let mut del_user = Vec::new();
+    let mut del_symbol: Vec<String> = Vec::new();
+    for i in keep_idx {
+        match &ops[i] {
+            PositionOp::Upsert {
+                user_id,
+                symbol,
+                side,
+                qty_lots,
+                entry_price_ticks,
+                leverage,
+                used_margin_atoms,
+                cost_atoms,
+            } => {
+                up_user.push(*user_id);
+                up_symbol.push(symbol.clone());
+                up_side.push((*side).to_string());
+                up_qty.push(*qty_lots);
+                up_entry.push(*entry_price_ticks);
+                up_lev.push(*leverage);
+                up_margin.push(*used_margin_atoms);
+                up_cost.push(*cost_atoms);
+            }
+            PositionOp::Delete { user_id, symbol } => {
+                del_user.push(*user_id);
+                del_symbol.push(symbol.clone());
+            }
+        }
+    }
+
+    let mut total = 0usize;
+    if !up_user.is_empty() {
+        let res = sqlx::query(
+            r#"
+            INSERT INTO positions
+                (user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
+                 used_margin_atoms, cost_atoms, updated_at)
+            SELECT *, NOW() FROM UNNEST(
+                $1::bigint[], $2::text[], $3::text[], $4::bigint[],
+                $5::bigint[], $6::smallint[], $7::bigint[], $8::bigint[]
+            ) AS t(user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
+                   used_margin_atoms, cost_atoms)
+            ON CONFLICT (user_id, symbol) DO UPDATE SET
+                side = EXCLUDED.side,
+                qty_lots = EXCLUDED.qty_lots,
+                entry_price_ticks = EXCLUDED.entry_price_ticks,
+                leverage = EXCLUDED.leverage,
+                used_margin_atoms = EXCLUDED.used_margin_atoms,
+                cost_atoms = EXCLUDED.cost_atoms,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&up_user)
+        .bind(&up_symbol)
+        .bind(&up_side)
+        .bind(&up_qty)
+        .bind(&up_entry)
+        .bind(&up_lev)
+        .bind(&up_margin)
+        .bind(&up_cost)
+        .execute(&mut *conn)
+        .await?;
+        total += res.rows_affected() as usize;
+    }
+    if !del_user.is_empty() {
+        // Deleting an absent row is a no-op by design: the close may
+        // replay after a restart that already applied it (idempotency).
+        let res = sqlx::query(
+            r#"
+            DELETE FROM positions p
+            USING UNNEST($1::bigint[], $2::text[]) AS d(user_id, symbol)
+            WHERE p.user_id = d.user_id AND p.symbol = d.symbol
+            "#,
+        )
+        .bind(&del_user)
+        .bind(&del_symbol)
+        .execute(&mut *conn)
+        .await?;
+        total += res.rows_affected() as usize;
+    }
+    Ok(total)
+}
+
+/// Absolute margin-account rows; keep-last-by-user dedup for the same
+/// ON CONFLICT reason as accounts/positions.
+pub(crate) async fn flush_risk_accounts(
+    conn: &mut PgConnection,
+    rows: &[RiskAccountRow],
+) -> anyhow::Result<usize> {
+    use std::collections::HashMap;
+    let mut keep: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        keep.insert(r.user_id, i);
+    }
+    let mut keep_idx: Vec<usize> = keep.into_values().collect();
+    keep_idx.sort_unstable();
+
+    let mut user = Vec::with_capacity(keep_idx.len());
+    let mut equity = Vec::with_capacity(keep_idx.len());
+    let mut used = Vec::with_capacity(keep_idx.len());
+    let mut order = Vec::with_capacity(keep_idx.len());
+    let mut status: Vec<String> = Vec::with_capacity(keep_idx.len());
+    for i in keep_idx {
+        let r = &rows[i];
+        user.push(r.user_id);
+        equity.push(r.equity_atoms);
+        used.push(r.used_margin_atoms);
+        order.push(r.order_margin_atoms);
+        status.push(r.status.to_string());
+    }
+    let res = sqlx::query(
+        r#"
+        INSERT INTO risk_accounts
+            (user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status, updated_at)
+        SELECT *, NOW() FROM UNNEST(
+            $1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[]
+        ) AS t(user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status)
+        ON CONFLICT (user_id) DO UPDATE SET
+            equity_atoms = EXCLUDED.equity_atoms,
+            used_margin_atoms = EXCLUDED.used_margin_atoms,
+            order_margin_atoms = EXCLUDED.order_margin_atoms,
+            status = EXCLUDED.status,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(&user)
+    .bind(&equity)
+    .bind(&used)
+    .bind(&order)
+    .bind(&status)
+    .execute(&mut *conn)
+    .await?;
+    Ok(res.rows_affected() as usize)
+}
+
+pub(crate) async fn flush_accounts(conn: &mut PgConnection, rows: &[AccountRow]) -> anyhow::Result<usize> {
+    // Dedup by (user_id, asset) keeping the last value — same ON CONFLICT
+    // constraint as orders.
+    let keep_idx = dedup_account_indices_keep_last(rows);
+    let mut user_ids = Vec::with_capacity(keep_idx.len());
+    let mut assets = Vec::with_capacity(keep_idx.len());
+    let mut balance_atoms = Vec::with_capacity(keep_idx.len());
+    let mut frozen_atoms = Vec::with_capacity(keep_idx.len());
+    for i in keep_idx {
+        let r = &rows[i];
+        user_ids.push(r.user_id);
+        assets.push(r.asset.clone());
+        balance_atoms.push(r.balance_atoms);
+        frozen_atoms.push(r.frozen_atoms);
+    }
+    // TODO(F2): add frame_seq guard to prevent stale replayed frames from
+    // overwriting newer account state. Migration required first:
+    //   ALTER TABLE accounts ADD COLUMN IF NOT EXISTS frame_seq BIGINT NOT NULL DEFAULT 0;
+    // Then change the ON CONFLICT clause to:
+    //   ON CONFLICT (user_id, asset) DO UPDATE SET
+    //       balance_atoms = EXCLUDED.balance_atoms,
+    //       frozen_atoms  = EXCLUDED.frozen_atoms,
+    //       frame_seq     = EXCLUDED.frame_seq,
+    //       updated_at    = NOW()
+    //   WHERE EXCLUDED.frame_seq > accounts.frame_seq
+    // And bind the Aeron frame sequence as an additional parameter.
+    let res = sqlx::query(
+        r#"
+        INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms, updated_at)
+        SELECT * FROM UNNEST(
+            $1::bigint[],
+            $2::varchar[],
+            $3::bigint[],
+            $4::bigint[]
+        ) AS t(user_id, asset, balance_atoms, frozen_atoms)
+        CROSS JOIN LATERAL (SELECT NOW() AS updated_at) u
+        ON CONFLICT (user_id, asset) DO UPDATE SET
+            balance_atoms = EXCLUDED.balance_atoms,
+            frozen_atoms  = EXCLUDED.frozen_atoms,
+            updated_at  = NOW()
+        "#,
+    )
+    .bind(&user_ids)
+    .bind(&assets)
+    .bind(&balance_atoms)
+    .bind(&frozen_atoms)
+    .execute(&mut *conn)
+    .await?;
+    Ok(res.rows_affected() as usize)
+}
+
+pub(crate) async fn flush_trades(conn: &mut PgConnection, rows: &[TradeRow]) -> anyhow::Result<usize> {
+    let mut buys = Vec::with_capacity(rows.len());
+    let mut sells = Vec::with_capacity(rows.len());
+    let mut syms = Vec::with_capacity(rows.len());
+    let mut price_atoms = Vec::with_capacity(rows.len());
+    let mut qty_atoms = Vec::with_capacity(rows.len());
+    let mut createds = Vec::with_capacity(rows.len());
+    for r in rows {
+        buys.push(r.buy_order_id);
+        sells.push(r.sell_order_id);
+        syms.push(r.symbol.clone());
+        price_atoms.push(r.price_atoms);
+        qty_atoms.push(r.qty_atoms);
+        createds.push(r.created_at);
+    }
+    let res = sqlx::query(
+        r#"
+        INSERT INTO trades (symbol, buy_order_id, sell_order_id,
+                            price_atoms, quantity_atoms, created_at)
+        SELECT * FROM UNNEST(
+            $1::varchar[],
+            $2::bigint[],
+            $3::bigint[],
+            $4::bigint[],
+            $5::bigint[],
+            $6::timestamptz[]
+        ) AS t(symbol, buy_order_id, sell_order_id,
+               price_atoms, quantity_atoms, created_at)
+        ON CONFLICT (buy_order_id, sell_order_id) DO NOTHING
+        "#,
+    )
+    .bind(&syms)
+    .bind(&buys)
+    .bind(&sells)
+    .bind(&price_atoms)
+    .bind(&qty_atoms)
+    .bind(&createds)
+    .execute(&mut *conn)
+    .await?;
+    Ok(res.rows_affected() as usize)
+}
+
+/// Upsert per-publisher checkpoints inside the data transaction.
+/// GREATEST guards against another writer instance having advanced further.
+pub(crate) async fn flush_checkpoints(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pending: &std::collections::HashMap<u16, u64>,
+    lane: u16,
+) -> anyhow::Result<()> {
+    let mut ids = Vec::with_capacity(pending.len());
+    let mut seqs = Vec::with_capacity(pending.len());
+    for (&publisher_id, &seq) in pending {
+        ids.push(checkpoint_key(publisher_id, lane));
+        seqs.push(seq as i64);
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO persist_checkpoints (publisher_id, last_seq, updated_at)
+        SELECT t.publisher_id, t.last_seq, NOW()
+          FROM UNNEST($1::int[], $2::bigint[]) AS t(publisher_id, last_seq)
+        ON CONFLICT (publisher_id) DO UPDATE SET
+            last_seq   = GREATEST(persist_checkpoints.last_seq, EXCLUDED.last_seq),
+            updated_at = NOW()
+        "#,
+    )
+    .bind(&ids)
+    .bind(&seqs)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn flush_matching_events(
+    conn: &mut PgConnection,
+    rows: &[MatchingEventRow],
+) -> anyhow::Result<usize> {
+    let mut sequences = Vec::with_capacity(rows.len());
+    let mut response_stream_ids = Vec::with_capacity(rows.len());
+    let mut event_kinds = Vec::with_capacity(rows.len());
+    let mut order_ids = Vec::with_capacity(rows.len());
+    let mut client_order_ids = Vec::with_capacity(rows.len());
+    let mut participant_ids = Vec::with_capacity(rows.len());
+    let mut counterparty_order_ids = Vec::with_capacity(rows.len());
+    let mut symbols = Vec::with_capacity(rows.len());
+    let mut price_ticks = Vec::with_capacity(rows.len());
+    let mut quantity_lots = Vec::with_capacity(rows.len());
+    let mut remaining_lots = Vec::with_capacity(rows.len());
+    let mut ts_ns = Vec::with_capacity(rows.len());
+    for r in rows {
+        sequences.push(r.sequence);
+        response_stream_ids.push(r.response_stream_id);
+        event_kinds.push(r.event_kind);
+        order_ids.push(r.order_id);
+        client_order_ids.push(r.client_order_id);
+        participant_ids.push(r.participant_id);
+        counterparty_order_ids.push(r.counterparty_order_id);
+        symbols.push(r.symbol.clone());
+        price_ticks.push(r.price_ticks);
+        quantity_lots.push(r.quantity_lots);
+        remaining_lots.push(r.remaining_lots);
+        ts_ns.push(r.ts_ns);
+    }
+    let res = sqlx::query(
+        r#"
+        INSERT INTO matching_events (
+            sequence, response_stream_id, event_kind, order_id, client_order_id,
+            participant_id, counterparty_order_id, symbol, price_ticks,
+            quantity_lots, remaining_lots, ts_ns
+        )
+        SELECT * FROM UNNEST(
+            $1::bigint[],
+            $2::integer[],
+            $3::smallint[],
+            $4::bigint[],
+            $5::bigint[],
+            $6::bigint[],
+            $7::bigint[],
+            $8::varchar[],
+            $9::bigint[],
+            $10::bigint[],
+            $11::bigint[],
+            $12::bigint[]
+        ) AS t(
+            sequence, response_stream_id, event_kind, order_id, client_order_id,
+            participant_id, counterparty_order_id, symbol, price_ticks,
+            quantity_lots, remaining_lots, ts_ns
+        )
+        ON CONFLICT (response_stream_id, sequence) DO NOTHING
+        "#,
+    )
+    .bind(&sequences)
+    .bind(&response_stream_ids)
+    .bind(&event_kinds)
+    .bind(&order_ids)
+    .bind(&client_order_ids)
+    .bind(&participant_ids)
+    .bind(&counterparty_order_ids)
+    .bind(&symbols)
+    .bind(&price_ticks)
+    .bind(&quantity_lots)
+    .bind(&remaining_lots)
+    .bind(&ts_ns)
+    .execute(&mut *conn)
+    .await?;
+    Ok(res.rows_affected() as usize)
+}

@@ -1,0 +1,1529 @@
+use super::*;
+
+fn make_engine_with_account(balance_cents: i64) -> (Arc<RiskEngine>, i64) {
+    let engine = RiskEngine::new();
+    let user_id = 42i64;
+    engine.initialize_account(user_id, balance_cents);
+    (engine, user_id)
+}
+
+fn btc_sym() -> [u8; 16] {
+    let mut s = [0u8; 16];
+    s[..7].copy_from_slice(b"BTC_USD");
+    s[7] = b'T';
+    s
+}
+
+fn eth_sym() -> [u8; 16] {
+    let mut s = [0u8; 16];
+    s[..7].copy_from_slice(b"ETH_USD");
+    s[7] = b'T';
+    s
+}
+
+// BTC_USDT notional_scale=1_000_000, default_leverage=10, maintenance_rate_bps=50
+const NOTIONAL_SCALE: i64 = 1_000_000;
+const LEVERAGE: u8 = 10;
+const MAINT_BPS: i64 = 50;
+/// Atoms per cent — S2 moved the engine to atoms; tests keep their
+/// historical cent-denominated economics readable by scaling with A.
+const A: i64 = 1_000_000;
+
+#[test]
+fn deposit_increases_available_margin_without_resetting_existing_reservations() {
+    let (engine, user_id) = make_engine_with_account(100);
+    assert!(engine.check_and_reserve_margin(user_id, 40).is_ok());
+    engine.credit_deposit(user_id, 50);
+    let account = engine.accounts.get(&user_id).unwrap();
+    assert_eq!(account.equity, 150);
+    assert_eq!(account.order_margin.load(Ordering::Relaxed), 40);
+    assert_eq!(account.available_margin.load(Ordering::Relaxed), 110);
+}
+
+#[test]
+fn initialize_account_sets_available_margin() {
+    let (engine, user_id) = make_engine_with_account(100_000 * A);
+    let state = engine.accounts.get(&user_id).unwrap();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(state.available_margin.load(Relaxed), 100_000 * A);
+    assert_eq!(state.order_margin.load(Relaxed), 0);
+    assert_eq!(state.used_margin, 0);
+    assert_eq!(state.equity, 100_000 * A);
+}
+
+#[test]
+fn reserve_margin_succeeds_when_sufficient() {
+    let (engine, user_id) = make_engine_with_account(100_000 * A);
+    let result = engine.check_and_reserve_margin(user_id, 10_000 * A);
+    assert_eq!(result, Ok(10_000 * A));
+    let state = engine.accounts.get(&user_id).unwrap();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(state.available_margin.load(Relaxed), 90_000 * A);
+    assert_eq!(state.order_margin.load(Relaxed), 10_000 * A);
+}
+
+#[test]
+fn reserve_margin_fails_when_insufficient() {
+    let (engine, user_id) = make_engine_with_account(5_000 * A);
+    let result = engine.check_and_reserve_margin(user_id, 10_000 * A);
+    assert!(result.is_err());
+    let state = engine.accounts.get(&user_id).unwrap();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(state.available_margin.load(Relaxed), 5_000 * A);
+    assert_eq!(state.order_margin.load(Relaxed), 0);
+}
+
+#[test]
+fn release_restores_available_margin() {
+    let (engine, user_id) = make_engine_with_account(100_000 * A);
+    engine.check_and_reserve_margin(user_id, 10_000 * A).unwrap();
+    engine.release_order_margin(user_id, 10_000 * A);
+    let state = engine.accounts.get(&user_id).unwrap();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(state.available_margin.load(Relaxed), 100_000 * A);
+    assert_eq!(state.order_margin.load(Relaxed), 0);
+}
+
+#[test]
+fn release_never_exceeds_remaining_order_margin() {
+    let engine = RiskEngine::new();
+    let user_id = 1;
+    engine.initialize_account(user_id, 100_000 * A);
+    engine.check_and_reserve_margin(user_id, 10_000 * A).unwrap();
+
+    assert_eq!(engine.release_order_margin(user_id, 20_000 * A), 10_000 * A);
+    assert_eq!(engine.release_order_margin(user_id, 20_000 * A), 0);
+    let state = engine.accounts.get(&user_id).unwrap();
+    assert_eq!(
+        state
+            .available_margin
+            .load(std::sync::atomic::Ordering::Relaxed),
+        100_000 * A
+    );
+    assert_eq!(
+        state
+            .order_margin
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[test]
+fn concurrent_reserve_one_must_fail() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let engine = RiskEngine::new();
+    let user_id = 7i64;
+    engine.initialize_account(user_id, 15_000 * A);
+    let engine = Arc::new(engine);
+    let success = Arc::new(AtomicUsize::new(0));
+    let failure = Arc::new(AtomicUsize::new(0));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let e = engine.clone();
+            let s = success.clone();
+            let f = failure.clone();
+            std::thread::spawn(move || match e.check_and_reserve_margin(user_id, 10_000 * A) {
+                Ok(_) => s.fetch_add(1, Ordering::Relaxed),
+                Err(_) => f.fetch_add(1, Ordering::Relaxed),
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(success.load(Ordering::Relaxed), 1);
+    assert_eq!(failure.load(Ordering::Relaxed), 1);
+    let state = engine.accounts.get(&user_id).unwrap();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(state.available_margin.load(Relaxed), 5_000 * A);
+    assert_eq!(state.order_margin.load(Relaxed), 10_000 * A);
+}
+
+#[test]
+fn liquidation_pending_account_rejected() {
+    let engine = RiskEngine::new();
+    let user_id = 99i64;
+    engine.initialize_account(user_id, 100_000 * A);
+    if let Some(mut entry) = engine.accounts.get_mut(&user_id) {
+        entry.status = RiskStatus::LiquidationPending;
+    }
+    assert!(engine.check_and_reserve_margin(user_id, 1_000 * A).is_err());
+}
+
+// ── on_fill tests ──────────────────────────────────────────────────────────
+
+// BTC at $50,000 → price_ticks = 5_000_000
+// 0.1 BTC = 100_000 lots
+// notional = 5_000_000 * 100_000 / 1_000_000 = 500_000 cents = $5,000
+// initial_margin (10x) = 50_000 cents = $500
+const PRICE_TICKS: i64 = 5_000_000;
+const QTY_LOTS: i64 = 100_000;
+const MARGIN_ATOMS: i64 = 50_000 * A;
+
+fn setup_with_reserved(balance_atoms: i64) -> (Arc<RiskEngine>, i64) {
+    let (engine, uid) = make_engine_with_account(balance_atoms);
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    (engine, uid)
+}
+
+#[test]
+fn open_interest_tracks_position_lifecycle() {
+    let (engine, uid) = setup_with_reserved(10_000_000 * A);
+    let sym = btc_sym();
+    assert_eq!(engine.symbol_open_interest_lots(&sym), 0);
+
+    // Open long 100k lots → OI 100k.
+    engine.on_fill(uid, sym, 0, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    assert_eq!(engine.symbol_open_interest_lots(&sym), QTY_LOTS);
+
+    // Add 50k → OI 150k.
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS / 2).unwrap();
+    engine.on_fill(uid, sym, 0, PRICE_TICKS, QTY_LOTS / 2, MARGIN_ATOMS / 2,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    assert_eq!(engine.symbol_open_interest_lots(&sym), QTY_LOTS + QTY_LOTS / 2);
+
+    // Close 50k (sell) → OI back to 100k.
+    engine.on_fill(uid, sym, 1, PRICE_TICKS, QTY_LOTS / 2, 0,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    assert_eq!(engine.symbol_open_interest_lots(&sym), QTY_LOTS);
+
+    // Close fully → OI 0.
+    engine.on_fill(uid, sym, 1, PRICE_TICKS, QTY_LOTS, 0,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    assert_eq!(engine.symbol_open_interest_lots(&sym), 0);
+}
+
+#[test]
+fn position_and_oi_limits_enforced_o1() {
+    let (engine, uid) = setup_with_reserved(10_000_000 * A);
+    let sym = btc_sym();
+
+    // Disabled limits always pass.
+    assert!(engine.check_position_limit(uid, &sym, i64::MAX / 2, 0).is_ok());
+    assert!(engine.check_symbol_oi_limit(&sym, i64::MAX / 2, 0).is_ok());
+
+    // No position yet: order up to the cap passes, beyond fails.
+    assert!(engine.check_position_limit(uid, &sym, 100, 100).is_ok());
+    assert!(engine.check_position_limit(uid, &sym, 101, 100).is_err());
+
+    // Open 100k lots, cap 150k: 50k more ok, 50k+1 rejected.
+    engine.on_fill(uid, sym, 0, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    assert!(engine.check_position_limit(uid, &sym, QTY_LOTS / 2, QTY_LOTS + QTY_LOTS / 2).is_ok());
+    assert!(engine.check_position_limit(uid, &sym, QTY_LOTS / 2 + 1, QTY_LOTS + QTY_LOTS / 2).is_err());
+
+    // Market-wide OI cap counts everyone's positions.
+    assert!(engine.check_symbol_oi_limit(&sym, QTY_LOTS, 2 * QTY_LOTS).is_ok());
+    assert!(engine.check_symbol_oi_limit(&sym, QTY_LOTS + 1, 2 * QTY_LOTS).is_err());
+
+    // Saturating add: no overflow panic at extreme values.
+    assert!(engine.check_position_limit(uid, &sym, i64::MAX, 1).is_err());
+}
+
+#[test]
+fn on_fill_opens_long_position() {
+    let (engine, uid) = setup_with_reserved(200_000 * A);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    let pos = engine.positions.get(&(uid, btc_sym())).unwrap();
+    assert_eq!(pos.qty_lots, QTY_LOTS);
+    assert_eq!(pos.entry_price_ticks, PRICE_TICKS);
+    assert_eq!(pos.side, PositionSide::Long);
+    assert_eq!(pos.initial_margin, MARGIN_ATOMS);
+
+    let acct = engine.accounts.get(&uid).unwrap();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(acct.order_margin.load(Relaxed), 0);
+    assert_eq!(acct.used_margin, MARGIN_ATOMS);
+}
+
+#[test]
+fn on_fill_opens_short_position() {
+    let (engine, uid) = setup_with_reserved(200_000 * A);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        1,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    let pos = engine.positions.get(&(uid, btc_sym())).unwrap();
+    assert_eq!(pos.side, PositionSide::Short);
+    assert_eq!(pos.qty_lots, QTY_LOTS);
+}
+
+#[test]
+fn on_fill_adds_to_existing_long_vwap() {
+    let (engine, uid) = make_engine_with_account(500_000 * A);
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Second fill at $55,000 for same qty
+    let price2 = 5_500_000i64;
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        price2,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    let pos = engine.positions.get(&(uid, btc_sym())).unwrap();
+    assert_eq!(pos.qty_lots, QTY_LOTS * 2);
+    // VWAP = (5_000_000 * 100_000 + 5_500_000 * 100_000) / 200_000 = 5_250_000
+    assert_eq!(pos.entry_price_ticks, 5_250_000);
+    assert_eq!(pos.initial_margin, MARGIN_ATOMS * 2);
+}
+
+#[test]
+fn on_fill_closes_long_fully_releases_margin_and_credits_pnl() {
+    let (engine, uid) = make_engine_with_account(500_000 * A);
+    // Open long at $50,000
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Close at $55,000: profit = ($55,000 - $50,000) * 0.1 BTC = $500 = 50_000 cents
+    let close_price = 5_500_000i64;
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        1,
+        close_price,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Position should be gone
+    assert!(engine.positions.get(&(uid, btc_sym())).is_none());
+
+    let acct = engine.accounts.get(&uid).unwrap();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(acct.used_margin, 0);
+    assert_eq!(acct.order_margin.load(Relaxed), 0);
+    // open:  500_000 - 50_000 (reserve) = 450_000 available, 50_000 order_margin
+    //        on_fill: order_margin → used_margin, available unchanged at 450_000
+    // close: 450_000 - 50_000 (reserve) = 400_000 available, 50_000 order_margin
+    //        on_fill: +50_000 (close reservation) + 50_000 (used_margin) + 50_000 (profit) = 550_000
+    assert_eq!(acct.available_margin.load(Relaxed), 550_000 * A);
+}
+
+#[test]
+fn on_fill_partial_close_reduces_position() {
+    let (engine, uid) = make_engine_with_account(500_000 * A);
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Close half at $50,000 (no PnL)
+    let half_qty = QTY_LOTS / 2;
+    let half_margin = MARGIN_ATOMS / 2;
+    engine.check_and_reserve_margin(uid, half_margin).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        1,
+        PRICE_TICKS,
+        half_qty,
+        half_margin,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    let pos = engine.positions.get(&(uid, btc_sym())).unwrap();
+    assert_eq!(pos.qty_lots, half_qty);
+    assert_eq!(pos.side, PositionSide::Long);
+
+    let acct = engine.accounts.get(&uid).unwrap();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(acct.used_margin, half_margin); // only half still used
+    assert_eq!(acct.order_margin.load(Relaxed), 0);
+}
+
+#[test]
+fn on_fill_symbol_position_index_maintained() {
+    let (engine, uid) = setup_with_reserved(200_000 * A);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Should be in index
+    let idx = engine.symbol_position_index.get(&btc_sym()).unwrap();
+    assert!(idx.contains(&uid));
+    drop(idx);
+
+    // Close: index entry removed
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        1,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    let idx = engine.symbol_position_index.get(&btc_sym());
+    assert!(idx.map(|v| !v.contains(&uid)).unwrap_or(true));
+}
+
+#[test]
+fn on_fill_liquidation_price_set_on_open() {
+    let (engine, uid) = setup_with_reserved(200_000 * A);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+    let pos = engine.positions.get(&(uid, btc_sym())).unwrap();
+    // liq_price_long = entry * (10*10000 - 10000 + 50) / (10*10000) = 5_000_000 * 90050 / 100000 = 4_502_500
+    assert_eq!(pos.liquidation_price_ticks, 4_502_500);
+    assert_eq!(pos.bankruptcy_price_ticks, 4_500_000);
+}
+
+// ── Phase 3: mark price + unrealized PnL + risk tick ─────────────────────
+
+#[test]
+fn update_mark_price_sets_ewma_and_upnl() {
+    let (engine, uid) = setup_with_reserved(500_000 * A);
+    // Open long: 0.1 BTC at $50,000, margin $500
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Mark price jumps to $51,000 (price_ticks = 5_100_000).
+    // First update: EWMA = (5_100_000 + 9 * 5_000_000) / 10 = 5_010_000
+    engine.update_mark_price(btc_sym(), 5_100_000, NOTIONAL_SCALE);
+
+    let pos = engine.positions.get(&(uid, btc_sym())).unwrap();
+    assert_eq!(pos.mark_price_ticks, 5_010_000);
+
+    // unrealized_pnl = (5_010_000 - 5_000_000) * 100_000 / 1_000_000 = 1_000 cents = $10
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.unrealized_pnl, 1_000 * A);
+    // equity = available(450k - nothing since open moved to used) + used(50k) + upnl(1k) + order(0)
+    // At open: available = 500_000 - 50_000 = 450_000, used = 50_000
+    assert_eq!(acct.equity, (450_000 + 50_000 + 1_000) * A);
+}
+
+#[test]
+fn update_mark_price_accumulates_multi_symbol_upnl_incrementally() {
+    let (engine, uid) = make_engine_with_account(1_000_000 * A);
+
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    let eth_price = 300_000i64;
+    let eth_qty = 100_000i64;
+    let eth_margin = 3_000i64 * A;
+    engine.check_and_reserve_margin(uid, eth_margin).unwrap();
+    engine.on_fill(
+        uid,
+        eth_sym(),
+        0,
+        eth_price,
+        eth_qty,
+        eth_margin,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    engine.update_mark_price(btc_sym(), 5_100_000, NOTIONAL_SCALE);
+    engine.update_mark_price(eth_sym(), 310_000, NOTIONAL_SCALE);
+
+    let btc_pos = engine.positions.get(&(uid, btc_sym())).unwrap();
+    let btc_upnl = btc_pos.unrealized_pnl;
+    drop(btc_pos);
+    let eth_pos = engine.positions.get(&(uid, eth_sym())).unwrap();
+    let eth_upnl = eth_pos.unrealized_pnl;
+    drop(eth_pos);
+
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.unrealized_pnl, btc_upnl + eth_upnl);
+    assert_eq!(btc_upnl, 1_000 * A);
+    assert_eq!(eth_upnl, 100 * A);
+}
+
+#[test]
+fn update_mark_price_ignores_zero() {
+    let (engine, uid) = setup_with_reserved(200_000 * A);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+    engine.update_mark_price(btc_sym(), 0, NOTIONAL_SCALE);
+    let pos = engine.positions.get(&(uid, btc_sym())).unwrap();
+    assert_eq!(pos.mark_price_ticks, PRICE_TICKS); // unchanged
+}
+
+#[test]
+fn risk_tick_normal_when_margin_healthy() {
+    let (engine, uid) = setup_with_reserved(500_000 * A);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+    let events = engine.run_risk_tick();
+    assert!(events.is_empty());
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.status, RiskStatus::Normal);
+}
+
+/// S6.2 — ADL pairs the bankrupt long against the best-scored short,
+/// clears the hung position, socializes the deficit, and the books
+/// stay exactly zero-sum.
+#[test]
+fn adl_clears_bankrupt_position_and_conserves() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let engine = RiskEngine::new();
+    // Bankrupt-to-be long, thin.
+    engine.initialize_account(1, 60_000 * A);
+    engine.check_and_reserve_margin(1, MARGIN_ATOMS).unwrap();
+    engine.on_fill(1, btc_sym(), 0, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    // Two shorts: A high-profit/high-score, B low.
+    for (uid, qty, margin) in [(2, 80_000, 40_000 * A), (3, 40_000, 200_000 * A)] {
+        engine.initialize_account(uid, 1_000_000 * A);
+        engine.check_and_reserve_margin(uid, margin).unwrap();
+        engine.on_fill(uid, btc_sym(), 1, PRICE_TICKS, qty, margin,
+            NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    }
+    // Inject an extra loss (think: funding payments) so settling at
+    // the bankruptcy price still leaves a deficit — bankruptcy-price
+    // settlement alone caps the loss at the margin, equity ≥ 0.
+    // Only `available` is touched; equity is recomputed from its
+    // components by the next mark update (the engine's own rule).
+    if let Some(acct) = engine.accounts.get(&1) {
+        use std::sync::atomic::Ordering::Relaxed;
+        acct.available_margin.fetch_sub(20_000 * A, Relaxed);
+    }
+    engine.update_mark_price(btc_sym(), PRICE_TICKS, NOTIONAL_SCALE); // recompute equity
+    let e0: i64 = engine
+        .accounts
+        .iter()
+        .map(|a| a.equity - a.unrealized_pnl)
+        .sum();
+
+    // Crash the mark far below bankruptcy: the long is insolvent.
+    for _ in 0..400 {
+        engine.update_mark_price(btc_sym(), 4_000_000, NOTIONAL_SCALE);
+    }
+    let _ = engine.run_risk_tick(); // flips the long to Bankruptcy
+    assert_eq!(
+        engine.accounts.get(&1).unwrap().status,
+        RiskStatus::Bankruptcy,
+        "deep insolvency goes straight to Bankruptcy (no liq event) — the hole ADL fills"
+    );
+    assert!(engine.positions.get(&(1, btc_sym())).is_some(), "position hangs pre-ADL");
+
+    let events = engine.run_adl(btc_sym(), NOTIONAL_SCALE, LEVERAGE, MAINT_BPS);
+    assert!(!events.is_empty(), "ADL must fire");
+    // Highest score (user 2: bigger uPnL per margin) deleverages first.
+    assert_eq!(events[0].counterparty_user_id, 2);
+    // Bankrupt position fully cleared, account settled to zero equity.
+    assert!(engine.positions.get(&(1, btc_sym())).is_none(), "hung position cleared");
+    let b = engine.accounts.get(&1).unwrap();
+    assert_eq!(b.equity, 0, "deficit socialized, account zeroed");
+    assert_eq!(b.status, RiskStatus::Normal, "flat & settled");
+    drop(b);
+    // Conservation in the REALIZED domain: the surviving shorts still
+    // carry unrealized PnL (marked far from entry), which nets to
+    // zero only когда everyone is flat — strip it before comparing.
+    let e1_realized: i64 = engine
+        .accounts
+        .iter()
+        .map(|a| a.equity - a.unrealized_pnl)
+        .sum();
+    if e1_realized + engine.insurance_fund_atoms.load(Relaxed) != e0 {
+        for a in engine.accounts.iter() {
+            eprintln!(
+                "user {}: equity={} upnl={} avail={} order={} used={}",
+                a.user_id,
+                a.equity,
+                a.unrealized_pnl,
+                a.available_margin.load(Relaxed),
+                a.order_margin.load(Relaxed),
+                a.used_margin
+            );
+        }
+        eprintln!(
+            "fund={} e0={} e1_realized={}",
+            engine.insurance_fund_atoms.load(Relaxed),
+            e0,
+            e1_realized
+        );
+        panic!("realized conservation broken");
+    }
+    assert!(
+        engine.insurance_fund_atoms.load(Relaxed) < 0,
+        "the fund absorbed the deficit (its job)"
+    );
+}
+
+#[test]
+fn reduce_only_gate() {
+    let (engine, uid) = setup_with_reserved(10_000_000 * A);
+    // No position: reduce-only is rejected.
+    assert!(engine.check_reduce_only(uid, &btc_sym(), 1, 10).is_err());
+    // Open a LONG 100k.
+    engine.on_fill(uid, btc_sym(), 0, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    // A SELL reduces the long → allowed, capped to position size.
+    assert_eq!(engine.check_reduce_only(uid, &btc_sym(), 1, 30_000), Ok(30_000));
+    assert_eq!(
+        engine.check_reduce_only(uid, &btc_sym(), 1, 999_999),
+        Ok(QTY_LOTS),
+        "over-size reduce-only caps to the position"
+    );
+    // A BUY would INCREASE the long → rejected.
+    assert!(engine.check_reduce_only(uid, &btc_sym(), 0, 10).is_err());
+}
+
+#[test]
+fn leverage_tier_gate_counts_existing_exposure() {
+    let tiers = crate::risk::calc::parse_risk_tiers("1000:20,5000:10,:5");
+    let (engine, uid) = setup_with_reserved(10_000_000 * A);
+    // No position yet: a small order at 10x passes.
+    let small = 500 * 100_000_000; // $500 notional
+    assert!(engine.check_leverage_tier(uid, &btc_sym(), small, NOTIONAL_SCALE, &tiers, 10).is_ok());
+    // A $6000 order at 10x exceeds the 5_000-USDT/10x tier → only 5x.
+    let big = 6_000 * 100_000_000;
+    assert!(engine.check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 10).is_err());
+    assert!(engine.check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 5).is_ok());
+    // Existing exposure counts: open $5,000, then even $1 more at 10x trips.
+    engine.on_fill(uid, btc_sym(), 0, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    assert!(
+        engine
+            .check_leverage_tier(uid, &btc_sym(), 100_000_000, NOTIONAL_SCALE, &tiers, 10)
+            .is_err(),
+        "tier must include current position notional"
+    );
+    // Disabled tiers always pass.
+    assert!(engine.check_leverage_tier(uid, &btc_sym(), i64::MAX / 2, NOTIONAL_SCALE, &[], 125).is_ok());
+}
+
+#[test]
+fn risk_tick_ignores_accounts_without_positions() {
+    let engine = RiskEngine::new();
+    for user_id in 1..=1_000 {
+        engine.initialize_account(user_id, 100_000);
+        if let Some(mut acct) = engine.accounts.get_mut(&user_id) {
+            acct.equity = 0;
+            acct.maintenance_margin = 1;
+        }
+    }
+
+    let events = engine.run_risk_tick();
+    assert!(events.is_empty());
+    assert!(
+        engine
+            .accounts
+            .iter()
+            .all(|acct| acct.status == RiskStatus::Normal)
+    );
+}
+
+#[test]
+fn account_maintenance_margin_aggregated_from_positions() {
+    let (engine, uid) = setup_with_reserved(500_000 * A);
+    // notional = 5_000_000 * 100_000 / 1_000_000 = 500_000 cents
+    // maintenance_margin = 500_000 * 50 / 10_000 = 2_500 cents
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.maintenance_margin, 2_500 * A);
+}
+
+#[test]
+fn account_maintenance_margin_updates_incrementally_across_symbols() {
+    let (engine, uid) = make_engine_with_account(1_000_000 * A);
+
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    let eth_price = 300_000i64;
+    let eth_qty = 100_000i64;
+    let eth_margin = 3_000i64;
+    engine.check_and_reserve_margin(uid, eth_margin).unwrap();
+    engine.on_fill(
+        uid,
+        eth_sym(),
+        0,
+        eth_price,
+        eth_qty,
+        eth_margin,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    {
+        let acct = engine.accounts.get(&uid).unwrap();
+        assert_eq!(acct.maintenance_margin, (2_500 + 150) * A);
+    }
+
+    engine.check_and_reserve_margin(uid, eth_margin).unwrap();
+    engine.on_fill(
+        uid,
+        eth_sym(),
+        1,
+        eth_price,
+        eth_qty,
+        eth_margin,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.maintenance_margin, 2_500 * A);
+}
+
+#[test]
+fn risk_tick_triggers_liquidation_pending_when_equity_below_maintenance() {
+    let (engine, uid) = make_engine_with_account(500_000 * A);
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Initialize the mark so the stale-equity guard allows the risk check.
+    engine.update_mark_price(btc_sym(), PRICE_TICKS, NOTIONAL_SCALE);
+    // Maintenance margin at open = 500_000 * 50 / 10_000 = 2_500 cents ($25).
+    // Force equity below maintenance via unrealized PnL.
+    // equity = available(450_000) + used(50_000) + upnl = 2_499 → upnl = -497_501
+    if let Some(mut acct) = engine.accounts.get_mut(&uid) {
+        acct.unrealized_pnl = -497_501 * A;
+        use std::sync::atomic::Ordering::Relaxed;
+        acct.equity = acct.available_margin.load(Relaxed)
+            + acct.order_margin.load(Relaxed)
+            + acct.used_margin
+            + acct.unrealized_pnl;
+    }
+
+    let events = engine.run_risk_tick();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].user_id, uid);
+
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.status, RiskStatus::LiquidationPending);
+}
+
+// ── Integration: full mark-price → liquidation pipeline ──────────────────
+
+/// Full pipeline: update_mark_price drives equity below maintenance → run_risk_tick
+/// emits LiquidationEvent → second tick emits nothing (no duplicate events).
+///
+/// Uses a tight account so a ~10% EWMA-smoothed price drop triggers liquidation:
+///   balance=52_600 cents, margin=50_000, available=2_600, maintenance=2_500
+///   After 20 calls to update_mark_price($44,000):
+///     mark converges toward 44_000 ticks; equity drops below maintenance (2_500).
+#[test]
+fn integration_mark_price_triggers_liquidation() {
+    let (engine, uid) = make_engine_with_account(52_600 * A);
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+    // After open: available=2_600, used=50_000, maintenance=2_500
+    // mark converges to $44,000: after ~18 calls equity drops below maintenance.
+    // Each call: mark = (4_400_000 + 9 * old) / 10  (EWMA α=0.1)
+
+    let mut triggered = false;
+    for _ in 0..30 {
+        engine.update_mark_price(btc_sym(), 4_400_000, NOTIONAL_SCALE);
+        let acct = engine.accounts.get(&uid).unwrap();
+        if acct.equity <= acct.maintenance_margin {
+            triggered = true;
+            break;
+        }
+    }
+    assert!(
+        triggered,
+        "equity should drop below maintenance after repeated mark price updates"
+    );
+
+    let events = engine.run_risk_tick();
+    assert_eq!(events.len(), 1, "should emit one liquidation event");
+    assert_eq!(events[0].user_id, uid);
+    assert_eq!(events[0].qty_lots, QTY_LOTS);
+
+    // Second tick: already LiquidationPending — no repeat events.
+    let events2 = engine.run_risk_tick();
+    assert!(events2.is_empty(), "no duplicate liquidation events");
+}
+
+/// With healthy equity, run_risk_tick emits nothing and account stays Normal.
+#[test]
+fn integration_healthy_account_no_liquidation_events() {
+    let (engine, uid) = setup_with_reserved(1_000_000 * A);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Mark price moves +1% — well within margin.
+    engine.update_mark_price(btc_sym(), PRICE_TICKS + 50_000, NOTIONAL_SCALE);
+
+    for _ in 0..5 {
+        let events = engine.run_risk_tick();
+        assert!(events.is_empty());
+    }
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.status, RiskStatus::Normal);
+}
+
+// ── Phase 6: insurance fund ───────────────────────────────────────────────
+
+/// When a Liquidating account closes a long position at a PROFIT vs entry
+/// (liquidated at a price better than entry), the surplus goes to the insurance fund.
+///
+/// Note: the system-generated liquidation order does NOT call check_and_reserve_margin
+/// (the account is Liquidating so that would be blocked). fill_margin_atoms = 0.
+#[test]
+fn insurance_fund_gains_on_profitable_liquidation_close() {
+    let (engine, uid) = setup_with_reserved(500_000 * A);
+    // Open long at $50,000; margin = 50_000 cents
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Simulate the account being set to Liquidating (done by the tick task).
+    if let Some(mut acct) = engine.accounts.get_mut(&uid) {
+        acct.status = RiskStatus::Liquidating;
+    }
+
+    // System close at $51,000 (profit $100 = 10_000 cents).
+    // No margin was pre-reserved (system bypass), so fill_margin_atoms = 0.
+    let close_price_ticks = 5_100_000i64;
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        1,
+        close_price_ticks,
+        QTY_LOTS,
+        0,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // After the forced close, on_fill resets status to Normal so run_risk_tick
+    // can re-evaluate on the next tick (H3 fix: Liquidated was a terminal sink).
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.status, RiskStatus::Normal);
+
+    // Insurance fund should have gained the realized pnl:
+    //   pnl = (5_100_000 − 5_000_000) × 100_000 / 1_000_000 = 10_000 cents
+    //   (bkrpt_pnl = 0 per Phase 6 TODO, so fund gains full realized_pnl)
+    assert_eq!(engine.insurance_fund(), 10_000 * A);
+}
+
+/// When liq_price_ticks is set, the spread between actual fill and liq_price
+/// flows to the insurance fund.  The user is settled at liq_price (worse for them).
+///
+/// Example (long liq, sell close):
+///   entry = $50,000  liq_price = $49,000  actual fill = $49,800
+///   User pnl  = (49,000 − 50,000) × 0.1 / 1 = −$100  → loss of 10_000 cents
+///   Exchange  = (49,800 − 49,000) × 0.1  = $80  → 8_000 cents to insurance fund
+#[test]
+fn liq_price_spread_flows_to_insurance_fund() {
+    const SCALE: i64 = 1_000_000; // BTC: price_ticks/tick * lots / 1_000_000 = cents
+    let (engine, uid) = setup_with_reserved(2_000_000 * A); // $20,000 initial balance
+
+    // Open long BTC at $50,000 (entry_price_ticks = 5_000_000, qty = 0.1 BTC = 100_000 lots)
+    let entry_ticks = 5_000_000i64; // $50,000 at $0.01/tick
+    let qty_lots = 100_000i64; // 0.1 BTC at 1e-6 lot size
+    let open_notional = entry_ticks * qty_lots / SCALE; // = 500_000 cents = $5,000
+    let open_margin = open_notional / 10; // 10x → 50_000 cents = $500
+    engine.check_and_reserve_margin(uid, open_margin).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        entry_ticks,
+        qty_lots,
+        open_margin,
+        SCALE,
+        10,
+        50,
+        0,
+    );
+
+    // Risk tick decides to liquidate; liq_price = $49,000 (below mark, more aggressive)
+    let liq_ticks = 4_900_000i64; // $49,000
+    // Actual market fill comes in at $49,800 (better for the buyer / worse for liq engine)
+    let fill_ticks = 4_980_000i64; // $49,800
+    if let Some(mut acct) = engine.accounts.get_mut(&uid) {
+        acct.status = RiskStatus::Liquidating;
+    }
+
+    // System close: sell order at liq_price (IOC limit), fills at $49,800.
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        1,
+        fill_ticks,
+        qty_lots,
+        0,
+        SCALE,
+        10,
+        50,
+        liq_ticks,
+    );
+
+    // Account settled at liq_price ($49,000), not fill price ($49,800).
+    // After forced close, status → Normal so run_risk_tick can re-evaluate (H3 fix).
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.status, RiskStatus::Normal);
+
+    // Exchange revenue = (fill − liq) × qty / scale (sell close, sign=+1)
+    //   = (4_980_000 − 4_900_000) × 100_000 / 1_000_000
+    //   = 80_000 × 100_000 / 1_000_000 = 8_000_000_000 / 1_000_000 = 8_000 cents = $80
+    assert_eq!(engine.insurance_fund(), 8_000 * A);
+}
+
+/// For non-Liquidating closes, insurance fund is not touched.
+#[test]
+fn insurance_fund_unchanged_on_normal_close() {
+    let (engine, uid) = setup_with_reserved(500_000 * A);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        0,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    // Normal user close at same price (no PnL, account stays Normal).
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        1,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+
+    assert_eq!(engine.insurance_fund(), 0);
+}
+
+// ── Full end-to-end integration: order book fill → hold → liquidation ────
+//
+// This test drives the complete lifecycle without mocking:
+//   1. Market maker places resting sell orders in the MatchingEngine book.
+//   2. Taker places a crossing buy → MatchingEngine produces fills.
+//   3. RiskEngine.on_fill() opens a long position for the taker.
+//   4. [CHECK] positions, balances, liq_price, unrealized PnL correct.
+//   5. Mark price is driven down via repeated update_mark_price() calls.
+//   6. [CHECK] equity drops below maintenance_margin.
+//   7. run_risk_tick() emits LiquidationEvent with correct liq_price_ticks.
+//   8. Liquidation fill arrives at a price better than liq_price
+//      → insurance fund captures the spread.
+//   9. [CHECK] position closed, realized PnL correct, fund credited, equity final.
+//
+// All monetary values in cents ($1 = 100); prices in ticks ($0.01/tick for BTC_USDT).
+#[test]
+fn end_to_end_open_hold_liquidate() {
+    use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
+    use lightning_matching_core::order::{Order, Side, TimeInForce};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    // ── BTC_USDT constants ────────────────────────────────────────────────
+    // price_tick = $0.01  →  $50,000 = 5_000_000 ticks
+    // lot_size   = 0.000001 BTC  →  0.1 BTC = 100_000 lots
+    // notional_scale = 1_000_000
+    const SCALE: i64 = 1_000_000;
+    const LEV: u8 = 10;
+    const MBPS: i64 = 50; // maintenance rate in basis points
+
+    // Entry fill at $50,000 for 0.1 BTC
+    const ENTRY_TICKS: i64 = 5_000_000;
+    const QTY_LOTS: i64 = 100_000;
+
+    // Derived:
+    //   notional  = 5_000_000 * 100_000 / 1_000_000 = 500_000 cents ($5,000)
+    //   im        = 500_000 / 10               = 50_000  cents ($500)
+    //   mm        = 500_000 * 50 / 10_000      = 2_500   cents ($25)
+    //   liq_price = 5_000_000 * (10*10000-10000+50)/(10*10000)
+    //             = 5_000_000 * 90050 / 100000 = 4_502_500 ticks ($45,025)
+    //   bkrpt     = 5_000_000 * 9 / 10         = 4_500_000 ticks ($45,000)
+    const NOTIONAL: i64 = 500_000 * 1_000_000; // atoms
+    const IM: i64 = 50_000 * 1_000_000;
+    const MM: i64 = 2_500 * 1_000_000;
+    const LIQ_TICKS: i64 = 4_502_500;
+    const BKRPT_TICKS: i64 = 4_500_000;
+
+    // Taker balance chosen tight so liquidation triggers after ~20 mark-price
+    // EWMA updates toward $44,000.
+    //   equity_at_open = 55_000 cents ($550)
+    //   For trigger: equity < MM  →  55_000 + upnl < 2_500
+    //                upnl < -52_500  →  mark < ~4_475_000
+    //   EWMA α=0.1: after ~20 calls to 4_400_000, mark converges past threshold.
+    const TAKER_BALANCE: i64 = 55_000 * 1_000_000; // atoms (A not in scope here)
+
+    // ── Setup: matching engine + risk engine ─────────────────────────────
+    let mut me = MatchingEngine::new(PoolConfig::default()).unwrap();
+    let risk = RiskEngine::new();
+
+    const MAKER_ID: i64 = 1;
+    const TAKER_ID: i64 = 2;
+    risk.initialize_account(MAKER_ID, 10_000_000 * 1_000_000); // maker has plenty
+    risk.initialize_account(TAKER_ID, TAKER_BALANCE);
+
+    // ── Phase 1: market maker places resting sell orders ─────────────────
+    // Two asks: 100_000 lots at $50,000 and 50_000 lots at $51,000.
+    let ask1 = Order::new(101, Side::Sell, ENTRY_TICKS, QTY_LOTS, TimeInForce::GTC, 0);
+    let ask2 = Order::new(102, Side::Sell, 5_100_000, 50_000, TimeInForce::GTC, 0);
+    me.place_order(ask1).unwrap();
+    me.place_order(ask2).unwrap();
+
+    // ── Phase 2: taker places crossing buy order ──────────────────────────
+    // Buy 100_000 lots at $50,000 — fully fills against ask1.
+    let taker_buy = Order::new(201, Side::Buy, ENTRY_TICKS, QTY_LOTS, TimeInForce::GTC, 0);
+    let result = me.place_order(taker_buy).unwrap();
+    assert_eq!(
+        result.filled_lots, QTY_LOTS,
+        "taker order should be fully filled"
+    );
+    assert_eq!(result.fills.len(), 1, "should have one fill leg");
+    let (_maker_oid, fill_ticks, fill_lots) = result.fills[0];
+    assert_eq!(fill_ticks, ENTRY_TICKS);
+    assert_eq!(fill_lots, QTY_LOTS);
+
+    // ── Phase 3: register fill in risk engine ────────────────────────────
+    // In production, desk_server.rs does check_and_reserve_margin before
+    // submitting the order, so margin is already reserved when the fill arrives.
+    risk.check_and_reserve_margin(TAKER_ID, IM).unwrap();
+    // Taker is the buyer (side=0=Long).
+    risk.on_fill(
+        TAKER_ID,
+        btc_sym(),
+        0,
+        fill_ticks as i64,
+        fill_lots as i64,
+        IM,
+        SCALE,
+        LEV,
+        MBPS,
+        0,
+    );
+
+    // ── CHECK A: positions and balances after open ────────────────────────
+    // In production this state is also persisted to PostgreSQL via pg-writer
+    // (PersistEvent::BatchSettleTrade). Here we verify the in-memory source of truth.
+    {
+        let pos = risk
+            .positions
+            .get(&(TAKER_ID, btc_sym()))
+            .expect("Phase 3: position must exist");
+        assert_eq!(pos.side, PositionSide::Long, "long position");
+        assert_eq!(pos.qty_lots, QTY_LOTS, "qty");
+        assert_eq!(pos.entry_price_ticks, ENTRY_TICKS, "entry price");
+        assert_eq!(pos.initial_margin, IM, "initial margin");
+        assert_eq!(pos.maintenance_margin, MM, "maintenance margin");
+        assert_eq!(pos.liquidation_price_ticks, LIQ_TICKS, "liq price");
+        assert_eq!(pos.bankruptcy_price_ticks, BKRPT_TICKS, "bankruptcy price");
+        assert_eq!(pos.unrealized_pnl, 0, "upnl=0 at open (mark=entry)");
+        drop(pos);
+
+        let acct = risk.accounts.get(&TAKER_ID).unwrap();
+        // After reserve + fill:
+        //   available = TAKER_BALANCE - IM = 55_000 - 50_000 = 5_000
+        //   order_margin = 0 (consumed by on_fill: moved to used)
+        //   used_margin  = IM = 50_000
+        assert_eq!(
+            acct.available_margin.load(Relaxed),
+            TAKER_BALANCE - IM,
+            "available after open"
+        );
+        assert_eq!(
+            acct.order_margin.load(Relaxed),
+            0,
+            "order_margin after fill"
+        );
+        assert_eq!(acct.used_margin, IM, "used_margin = IM");
+        assert_eq!(acct.unrealized_pnl, 0, "upnl=0");
+        assert_eq!(acct.maintenance_margin, MM, "account MM");
+        assert_eq!(acct.equity, TAKER_BALANCE, "equity = full balance at open");
+        assert_eq!(acct.status, RiskStatus::Normal, "status Normal");
+    }
+
+    // ── Phase 4: drive mark price toward $44,000 ─────────────────────────
+    // EWMA α=0.1 → after ~22 calls mark drops below ~4_475_000 and
+    // equity < MM triggers liquidation.
+    let mut mark_at_trigger = 0i64;
+    let mut equity_at_trigger = 0i64;
+    for _ in 0..40 {
+        risk.update_mark_price(btc_sym(), 4_400_000, SCALE);
+        let acct = risk.accounts.get(&TAKER_ID).unwrap();
+        if acct.equity <= acct.maintenance_margin {
+            mark_at_trigger = *risk.mark_prices.get(&btc_sym()).unwrap();
+            equity_at_trigger = acct.equity;
+            break;
+        }
+    }
+    assert!(
+        mark_at_trigger > 0,
+        "mark price should have dropped enough to trigger liquidation"
+    );
+
+    // ── CHECK B: account state just before risk tick ──────────────────────
+    {
+        let acct = risk.accounts.get(&TAKER_ID).unwrap();
+        let pos = risk.positions.get(&(TAKER_ID, btc_sym())).unwrap();
+
+        // Mark price is below liq_price — position is underwater.
+        assert!(
+            mark_at_trigger < LIQ_TICKS,
+            "mark {} should be below liq {} when liquidation triggers",
+            mark_at_trigger,
+            LIQ_TICKS
+        );
+        // unrealized_pnl is negative and dragged equity below MM.
+        assert!(acct.unrealized_pnl < 0, "upnl must be negative");
+        assert!(pos.unrealized_pnl < 0, "position upnl matches");
+        assert!(
+            equity_at_trigger <= MM,
+            "equity {} <= MM {}",
+            equity_at_trigger,
+            MM
+        );
+        // used_margin still intact (position not yet closed).
+        assert_eq!(acct.used_margin, IM, "used_margin unchanged while holding");
+        // Status still Normal — risk tick is what changes it.
+        assert_eq!(acct.status, RiskStatus::Normal);
+    }
+
+    // ── Phase 5: run_risk_tick emits LiquidationEvent ─────────────────────
+    let events = risk.run_risk_tick();
+    assert_eq!(events.len(), 1, "should emit exactly one liquidation event");
+    let evt = &events[0];
+    assert_eq!(evt.user_id, TAKER_ID, "event user_id");
+    assert_eq!(evt.symbol, btc_sym(), "event symbol");
+    assert_eq!(evt.side, PositionSide::Long, "event side");
+    assert_eq!(evt.qty_lots, QTY_LOTS, "event qty");
+    // The liq_price_ticks in the event is what the system computed at open
+    // and stored on the position — it should match our formula.
+    assert_eq!(
+        evt.liq_price_ticks, LIQ_TICKS,
+        "liq_price_ticks in event: expected {}  ($45,025), got {}",
+        LIQ_TICKS, evt.liq_price_ticks
+    );
+
+    {
+        let acct = risk.accounts.get(&TAKER_ID).unwrap();
+        assert_eq!(acct.status, RiskStatus::LiquidationPending);
+    }
+
+    // ── Phase 6: desk_server sends liquidation market order ───────────────
+    // (In production: tick task sets Liquidating, then places IOC market order.)
+    if let Some(mut acct) = risk.accounts.get_mut(&TAKER_ID) {
+        acct.status = RiskStatus::Liquidating;
+    }
+
+    // The liquidation order fills at $46,000 — above liq_price $45,025.
+    // Exchange captures the spread; user is settled at liq_price (worse for user).
+    let actual_fill_ticks: i64 = 4_600_000; // $46,000
+    // liq_price from the event is passed to on_fill as liq_price_ticks.
+    let liq_price_ticks: i64 = evt.liq_price_ticks;
+
+    // Realized PnL at settlement price (liq_price):
+    //   pnl = (liq_price - entry) × qty / scale
+    //       = (4_502_500 - 5_000_000) × 100_000 / 1_000_000
+    //       = -497_500 × 100 = -49_750 cents  (-$497.50)
+    // ×1e6 → atoms (S2), mirroring the engine's settlement math.
+    let realized_pnl: i64 = (liq_price_ticks - ENTRY_TICKS) * QTY_LOTS / SCALE * 1_000_000;
+    assert_eq!(realized_pnl, -49_750 * 1_000_000, "pre-computed realized PnL");
+
+    // Insurance fund = (actual_fill - liq_price) × qty / scale (sell side, sign=+1)
+    //   = (4_600_000 - 4_502_500) × 100_000 / 1_000_000
+    //   = 97_500 × 100 = 9_750 cents  ($97.50)
+    let expected_insurance: i64 =
+        (actual_fill_ticks - liq_price_ticks) * QTY_LOTS / SCALE * 1_000_000;
+    assert_eq!(
+        expected_insurance,
+        9_750 * 1_000_000,
+        "pre-computed insurance fund credit"
+    );
+
+    // fill_margin = 0: no margin was reserved for the system-generated liquidation order.
+    risk.on_fill(
+        TAKER_ID,
+        btc_sym(),
+        1,
+        actual_fill_ticks,
+        QTY_LOTS,
+        0,
+        SCALE,
+        LEV,
+        MBPS,
+        liq_price_ticks,
+    );
+
+    // ── CHECK C: post-liquidation state ───────────────────────────────────
+    // In production, pg-writer persists the closed position and updated balance.
+    {
+        // Position must be gone.
+        assert!(
+            risk.positions.get(&(TAKER_ID, btc_sym())).is_none(),
+            "position should be removed after liquidation close"
+        );
+
+        let acct = risk.accounts.get(&TAKER_ID).unwrap();
+
+        // Status resets to Normal so run_risk_tick can re-evaluate on next tick.
+        assert_eq!(
+            acct.status,
+            RiskStatus::Normal,
+            "status reset to Normal after liq close"
+        );
+
+        // No open position → no used margin, no unrealized PnL.
+        assert_eq!(acct.used_margin, 0, "used_margin = 0 after close");
+        assert_eq!(acct.unrealized_pnl, 0, "upnl = 0 after close");
+
+        // available = prev_available + fill_margin(0) + released_used_margin(IM) + realized_pnl
+        //           = (TAKER_BALANCE - IM) + 0 + IM + realized_pnl
+        //           = TAKER_BALANCE + realized_pnl
+        //           = 55_000 + (-49_750) = 5_250 cents  ($52.50)
+        let expected_available = (TAKER_BALANCE - IM) + IM + realized_pnl; // 5_250
+        assert_eq!(
+            acct.available_margin.load(Relaxed),
+            expected_available.max(0),
+            "available_margin after liq: expected {} (${})",
+            expected_available,
+            expected_available / 100_000_000 // atoms → USDT for the message
+        );
+
+        // Equity = available + 0 + 0 + 0 = 5_250.
+        assert_eq!(acct.equity, expected_available.max(0), "equity after close");
+
+        // order_margin still 0 throughout.
+        assert_eq!(acct.order_margin.load(Relaxed), 0, "order_margin = 0");
+
+        // Insurance fund captures the fill-vs-liq-price spread.
+        assert_eq!(
+            risk.insurance_fund(),
+            expected_insurance,
+            "insurance fund: expected {} ({} fill - {} liq) × qty / scale",
+            expected_insurance,
+            actual_fill_ticks,
+            liq_price_ticks
+        );
+    }
+}
+
+// ── B2: stale-equity guard ────────────────────────────────────────────────
+
+/// B2 fix: run_risk_tick skips accounts whose mark_price_ever_updated is false.
+/// Without the fix, a freshly hydrated account with a large unrealized loss
+/// (stale equity) would be immediately liquidated before the mark price arrives.
+#[test]
+fn hydrate_guard_prevents_false_liquidation() {
+    let engine = RiskEngine::new();
+    let uid = 77i64;
+    // Fund tightly so the account WOULD trigger liquidation if checked at stale equity.
+    engine.initialize_account(uid, 52_600 * A);
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    // Open a short position (entry == mark → unrealized_pnl == 0 at open).
+    engine.on_fill(uid, btc_sym(), 1, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+
+    // Manually corrupt equity to simulate a stale (negative) value as would
+    // happen right after hydration from a DB snapshot, before update_mark_price.
+    if let Some(mut acct) = engine.accounts.get_mut(&uid) {
+        acct.unrealized_pnl = -500_000 * A; // huge loss on paper
+        use std::sync::atomic::Ordering::Relaxed;
+        acct.equity = acct.available_margin.load(Relaxed)
+            + acct.order_margin.load(Relaxed)
+            + acct.used_margin
+            + acct.unrealized_pnl;
+    }
+    // mark_price_ever_updated is still false (no update_mark_price called).
+
+    // run_risk_tick MUST return empty — the guard protects unhydrated accounts.
+    let events = engine.run_risk_tick();
+    assert!(
+        events.is_empty(),
+        "B2: stale account must not trigger liquidation before first mark update"
+    );
+}
+
+// ── B3: liq fill order_margin conservation ───────────────────────────────
+
+/// The user's settlement and the insurance spread together equal a close
+/// at the matching price, before accounting for the counterparty.
+#[test]
+fn test_liq_fill_conservation() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (engine, uid) = setup_with_reserved(500_000 * A);
+    // Open long at $50,000.
+    engine.on_fill(uid, btc_sym(), 0, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+
+    if let Some(mut acct) = engine.accounts.get_mut(&uid) {
+        acct.status = RiskStatus::Liquidating;
+    }
+
+    // Capture equity before liq fill.
+    let eq_before = {
+        let acct = engine.accounts.get(&uid).unwrap();
+        acct.available_margin.load(Relaxed)
+            + acct.order_margin.load(Relaxed)
+            + acct.used_margin
+            + acct.unrealized_pnl
+    };
+
+    // Liquidation fill: fill_margin_atoms = 0 (no reservation), liq_price_ticks set.
+    let liq_ticks = 4_900_000i64;
+    let fill_ticks = 4_980_000i64;
+    engine.on_fill(uid, btc_sym(), 1, fill_ticks, QTY_LOTS, 0,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, liq_ticks);
+
+    let acct = engine.accounts.get(&uid).unwrap();
+    let eq_after = acct.available_margin.load(Relaxed)
+        + acct.order_margin.load(Relaxed)
+        + acct.used_margin
+        + acct.unrealized_pnl;
+
+    let actual_close_pnl = calc::calc_notional_atoms(fill_ticks, QTY_LOTS, NOTIONAL_SCALE)
+        - calc::calc_notional_atoms(PRICE_TICKS, QTY_LOTS, NOTIONAL_SCALE);
+    assert_eq!(
+        eq_after + engine.insurance_fund(),
+        eq_before + actual_close_pnl,
+    );
+}
+
+// ── A4: close+flip margin conservation ───────────────────────────────────
+
+/// A4 fix: available + order_margin + used_margin is unchanged across a
+/// close+flip fill (the dust from integer division must not be lost).
+#[test]
+fn flip_margin_conservation() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (engine, uid) = make_engine_with_account(10_000_000 * A);
+
+    // Reserve and open a long 100k lots at $50,000.
+    engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
+    engine.on_fill(uid, btc_sym(), 0, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+
+    // Reserve margin for a sell 150k lots (closes 100k long and opens 50k short).
+    // Use an odd qty (150_001) to provoke integer dust in flip_margin computation.
+    let flip_qty = 150_001i64;
+    let flip_margin = MARGIN_ATOMS * flip_qty / QTY_LOTS;
+    engine.check_and_reserve_margin(uid, flip_margin).unwrap();
+
+    let acct_before = engine.accounts.get(&uid).unwrap();
+    let eq_before = acct_before.available_margin.load(Relaxed)
+        + acct_before.order_margin.load(Relaxed)
+        + acct_before.used_margin;
+    drop(acct_before);
+
+    // Flip: sell 150_001 lots → close 100k long, open 50_001 short.
+    engine.on_fill(uid, btc_sym(), 1, PRICE_TICKS, flip_qty, flip_margin,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+
+    let acct_after = engine.accounts.get(&uid).unwrap();
+    let eq_after = acct_after.available_margin.load(Relaxed)
+        + acct_after.order_margin.load(Relaxed)
+        + acct_after.used_margin;
+    drop(acct_after);
+
+    assert_eq!(
+        eq_before, eq_after,
+        "A4: available+order+used must be unchanged across a flip (before={} after={})",
+        eq_before, eq_after
+    );
+}

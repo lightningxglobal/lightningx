@@ -69,12 +69,33 @@ impl BackoffIdle {
 /// the deployment asks for it. Unconfigured threads busy-spin.
 pub struct Idle {
     backoff: Option<BackoffIdle>,
+    stats: Option<IdleStats>,
+}
+
+/// Per-thread duty-cycle report on stderr, enabled with `IDLE_STATS=1`. A
+/// stage near 100% busy is the one the pipeline is waiting on.
+struct IdleStats {
+    last: std::time::Instant,
+    window_start: std::time::Instant,
+    busy: Duration,
+    work_passes: u64,
+    prev_work: bool,
 }
 
 impl Idle {
     /// Busy-spin when `backoff` is `None`.
     pub fn new(backoff: Option<BackoffIdleCfg>) -> Self {
-        Self { backoff: backoff.map(BackoffIdle::new) }
+        let now = std::time::Instant::now();
+        Self {
+            backoff: backoff.map(BackoffIdle::new),
+            stats: std::env::var_os("IDLE_STATS").map(|_| IdleStats {
+                last: now,
+                window_start: now,
+                busy: Duration::ZERO,
+                work_passes: 0,
+                prev_work: false,
+            }),
+        }
     }
 
     /// Busy-spin unless `config_key` (or `DESK_SPIN`) is `false`/`0`.
@@ -85,6 +106,29 @@ impl Idle {
     }
 
     pub fn idle(&mut self, did_work: bool) {
+        if let Some(stats) = &mut self.stats {
+            let now = std::time::Instant::now();
+            // Some loops report work before doing it, others after: count
+            // the interval on either side of a working pass.
+            if did_work || stats.prev_work {
+                stats.busy += now - stats.last;
+            }
+            stats.work_passes += u64::from(did_work);
+            stats.prev_work = did_work;
+            stats.last = now;
+            let window = now - stats.window_start;
+            if window >= Duration::from_secs(1) {
+                eprintln!(
+                    "IDLE_STATS thread={} busy_pct={:.1} work_passes={}",
+                    std::thread::current().name().unwrap_or("?"),
+                    100.0 * stats.busy.as_secs_f64() / window.as_secs_f64(),
+                    stats.work_passes
+                );
+                stats.window_start = now;
+                stats.busy = Duration::ZERO;
+                stats.work_passes = 0;
+            }
+        }
         match &mut self.backoff {
             None if did_work => {}
             None => std::hint::spin_loop(),

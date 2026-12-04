@@ -130,7 +130,6 @@ impl LiveSymbolMarketData {
 
     /// Replace the part of the window before `live_from_1m` with history.
     /// A minute seen live but missing from history is kept.
-    #[allow(dead_code)]
     pub(super) fn apply_history(&mut self, now_secs: i64, live_from_1m: i64, bars_1m: &[Bar]) {
         let cutoff = now_secs - 86_400;
         let mut merged: VecDeque<LiveBucket> = VecDeque::new();
@@ -212,7 +211,6 @@ impl LiveMarketData {
 impl LiveMarketData {
     /// Merge 1m history into a symbol's 24h window and return its ticker
     /// frame. `None` when the window is still empty.
-    #[allow(dead_code)]
     pub(super) fn apply_history(
         &mut self,
         symbol: &str,

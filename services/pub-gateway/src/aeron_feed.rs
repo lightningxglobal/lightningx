@@ -1,6 +1,9 @@
 use super::*;
 
-pub(super) fn spawn_aeron_public_loop(state: AppState) -> anyhow::Result<()> {
+pub(super) fn spawn_aeron_public_loop(
+    state: AppState,
+    history_rx: std::sync::mpsc::Receiver<HistoryMsg>,
+) -> anyhow::Result<()> {
     let client = Arc::new(
         aeron_wrapper::AeronClient::new(&aeron_dir())
             .map_err(|e| anyhow::anyhow!("AeronClient: {:?}", e))?,
@@ -41,6 +44,9 @@ pub(super) fn spawn_aeron_public_loop(state: AppState) -> anyhow::Result<()> {
                             .market_fanout
                             .send_owned(ws_sbe::encode_trade(price, qty, side, ts, symbol));
                     }
+                    state
+                        .klines
+                        .ingest(symbol, (ts / 1_000_000) as i64, price, qty);
                     let sbe_msgs = live_market_data.ingest(symbol, ts, price, qty);
                     state
                         .last_ticker
@@ -49,6 +55,18 @@ pub(super) fn spawn_aeron_public_loop(state: AppState) -> anyhow::Result<()> {
                         for sbe in sbe_msgs {
                             state.market_fanout.send_owned(sbe);
                         }
+                    }
+                }
+
+                while let Ok((symbol, bars_1m)) = history_rx.try_recv() {
+                    did_work = true;
+                    if let Some(ticker) = live_market_data.apply_history(
+                        &symbol,
+                        unix_now_secs(),
+                        state.klines.live_from(0),
+                        &bars_1m,
+                    ) {
+                        state.last_ticker.insert(symbol, Arc::from(ticker.as_slice()));
                     }
                 }
 

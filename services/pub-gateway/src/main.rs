@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{Query, Request, State},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -28,20 +28,20 @@ use tower_http::cors::{Any, CorsLayer};
 
 mod aeron_feed;
 mod conn;
-#[allow(dead_code)]
 mod fallback;
-#[allow(dead_code)]
 mod kline_cache;
 mod live_market;
+mod rest;
+mod seeder;
 mod subscribe;
 
 use aeron_feed::*;
 use conn::*;
-#[allow(unused_imports)]
 use fallback::*;
-#[allow(unused_imports)]
 use kline_cache::*;
 use live_market::*;
+use rest::*;
+use seeder::*;
 use subscribe::*;
 
 #[derive(Clone)]
@@ -51,6 +51,8 @@ struct AppState {
     last_ticker: Arc<DashMap<String, Arc<[u8]>>>,
     write_pool: Arc<WriteActorPool>,
     read_pool: Arc<PublicReadActorPool>,
+    klines: Arc<KlineCache>,
+    fallback: Option<Arc<Fallback>>,
 }
 
 async fn ws_handler(State(state): State<AppState>, mut req: Request) -> Response {
@@ -113,9 +115,20 @@ fn unix_now_micros() -> u64 {
         .unwrap_or(0)
 }
 
+fn unix_now_secs() -> i64 {
+    (unix_now_micros() / 1_000_000) as i64
+}
+
+/// Trades can only arrive once the Aeron subscription is connected, which
+/// happens shortly after startup. Bars that open inside this margin are
+/// treated as not fully observed and are left to the data service.
+const LIVE_START_MARGIN_SECS: i64 = 2;
+
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/ws", get(ws_handler))
+        .route("/api/tickers", get(handle_tickers))
+        .route("/api/klines", get(handle_klines))
         .route(
             "/health",
             get(|| async { Json(json!({"status": "ok", "service": "market-data-gateway"})) }),
@@ -136,9 +149,18 @@ async fn main() -> anyhow::Result<()> {
         last_ticker: Arc::new(DashMap::new()),
         write_pool: Arc::new(WriteActorPool::new()),
         read_pool,
+        klines: Arc::new(KlineCache::new(unix_now_secs() + LIVE_START_MARGIN_SECS)),
+        fallback: Fallback::from_env().map(Arc::new),
     };
 
-    spawn_aeron_public_loop(state.clone())?;
+    // Receive first, then load history in the background: history covers
+    // bars that opened before we started receiving, live trades the rest.
+    let (history_tx, history_rx) = std::sync::mpsc::channel();
+    spawn_aeron_public_loop(state.clone(), history_rx)?;
+    match &state.fallback {
+        Some(fb) => spawn_seeder(fb.clone(), state.klines.clone(), history_tx),
+        None => tracing::warn!("MARKET_DATA_FALLBACK_URL is empty: no market history"),
+    }
 
     let port = std::env::var("MARKET_DATA_PORT").unwrap_or_else(|_| "4010".to_string());
     let cors = CorsLayer::new()

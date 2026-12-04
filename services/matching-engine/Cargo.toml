@@ -19,4 +19,4 @@ anyhow.workspace = true
 
 [[bin]]
 name = "exchange-engine"
-path = "src/bin/exchange_engine.rs"
+path = "src/main.rs"

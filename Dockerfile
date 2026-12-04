@@ -1,20 +1,17 @@
-# Stage 1: build
-FROM rust:1.78-slim AS builder
+FROM rust:slim-bookworm AS builder
 WORKDIR /app
 
-# Install build dependencies (needed for sqlx native-tls and openssl)
-RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 
-# Cache dependencies: copy manifests first, compile a dummy binary
+COPY --from=aeron-wrapper Cargo.toml build.rs /aeron-wrapper/
+COPY --from=aeron-wrapper src /aeron-wrapper/src
+COPY --from=aeron-vendor . /aeron-wrapper/vendor
+COPY --from=aeron-prebuilt . /aeron-wrapper/pre-built
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo "fn main(){}" > src/main.rs && cargo build --release
-
-# Copy real source and rebuild (touch main.rs to force re-link)
-COPY src ./src
+COPY crates ./crates
 COPY migrations ./migrations
-RUN touch src/main.rs && cargo build --release
+RUN cargo build --release --locked --bin exchange-server
 
-# Stage 2: minimal runtime image
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
 

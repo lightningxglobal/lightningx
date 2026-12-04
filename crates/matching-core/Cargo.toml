@@ -1,0 +1,14 @@
+[package]
+name = "lightning-matching-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rand.workspace = true
+rtrb.workspace = true
+parking_lot.workspace = true
+smallvec.workspace = true
+uuid.workspace = true
+sqlx.workspace = true
+sha2.workspace = true
+anyhow.workspace = true

@@ -1,0 +1,35 @@
+[package]
+name = "lightning-exchange-clients"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lightning-exchange.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+libc.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+fastwebsockets.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+tokio-rustls.workspace = true
+rustls-native-certs.workspace = true
+jsonwebtoken.workspace = true
+anyhow.workspace = true
+reqwest.workspace = true
+
+[[bin]]
+name = "market-maker"
+path = "src/bin/market_maker.rs"
+
+[[bin]]
+name = "trade-bot"
+path = "src/bin/trade_bot.rs"
+
+[[bin]]
+name = "pressure-client"
+path = "src/bin/pressure_client.rs"

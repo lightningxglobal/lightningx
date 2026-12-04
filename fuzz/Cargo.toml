@@ -1,7 +1,7 @@
 # cargo-fuzz harness (coverage-guided, nightly toolchain):
 #   cargo +nightly fuzz run decode_all
 # Excluded from the main workspace; CI runs the deterministic in-tree
-# robustness suite (tests/sbe_robustness.rs) on every build, this harness
+# robustness suite (crates/exchange/tests/sbe_robustness.rs) on every build, this harness
 # runs longer offline campaigns over the same entry-point list.
 [package]
 name = "lightning-exchange-fuzz"
@@ -14,7 +14,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-lightning-exchange = { path = ".." }
+lightning-exchange = { path = "../crates/exchange" }
 
 [[bin]]
 name = "decode_all"

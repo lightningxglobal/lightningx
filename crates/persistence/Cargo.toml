@@ -1,0 +1,23 @@
+[package]
+name = "lightning-persistence"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lightning-exchange.workspace = true
+aeron-wrapper.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+redis.workspace = true
+anyhow.workspace = true
+crossbeam-queue.workspace = true
+
+[[bin]]
+name = "pg-writer"
+path = "src/bin/pg_writer.rs"
+
+[[bin]]
+name = "redis-writer"
+path = "src/bin/redis_writer.rs"

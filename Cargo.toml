@@ -1,20 +1,50 @@
-[package]
-name = "lightning-exchange"
+[workspace]
+resolver = "3"
+members = [
+    "crates/exchange",
+    "crates/exchange-clients",
+    "crates/exchange-runtime",
+    "crates/exchange-server",
+    "crates/gateway",
+    "crates/journal-tools",
+    "crates/market-data",
+    "crates/matching-core",
+    "crates/matching-engine",
+    "crates/oms",
+    "crates/persistence",
+    "crates/redpandalink",
+]
+# Root commands use the trading stack; --workspace also selects Redpanda.
+default-members = [
+    "crates/exchange",
+    "crates/exchange-clients",
+    "crates/exchange-runtime",
+    "crates/exchange-server",
+    "crates/gateway",
+    "crates/journal-tools",
+    "crates/market-data",
+    "crates/matching-core",
+    "crates/matching-engine",
+    "crates/oms",
+    "crates/persistence",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[workspace]
-members = [".", "crates/redpandalink"]
-resolver = "3"
-
-[dependencies]
+[workspace.dependencies]
+lightning-exchange = { package = "lightning-exchange-runtime", path = "crates/exchange-runtime" }
+lightning-exchange-runtime = { path = "crates/exchange-runtime" }
+lightning-gateway = { path = "crates/gateway" }
+lightning-matching-core = { path = "crates/matching-core" }
 aeron-wrapper = { path = "../aeron-wrapper" }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 rand = "0.8"
 rtrb = "0.3"
 parking_lot = "0.12"
-ordered-float = "5.3.0"
 smallvec = "1.13"
 libc = "0.2"
 static_assertions = "1.1"
@@ -50,9 +80,7 @@ crossbeam-channel = "0.5"
 crossbeam-queue = "0.3"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 
-[dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
-hdrhistogram = "7"
 serial_test = "3"
 
 [profile.release]
@@ -65,70 +93,3 @@ overflow-checks = false
 
 [profile.bench]
 inherits = "release"
-
-[[bench]]
-name = "matching_bench"
-harness = false
-
-[[bench]]
-name = "risk_dedup_bench"
-harness = false
-[[bin]]
-name = "exchange-server"
-path = "src/main.rs"
-
-[[bin]]
-name = "desk-server"
-path = "src/bin/desk_server.rs"
-
-[[bin]]
-name = "gateway"
-path = "src/bin/gateway.rs"
-
-[[bin]]
-name = "oms"
-path = "src/bin/oms.rs"
-
-[[bin]]
-name = "lightning-data"
-path = "src/bin/data_server.rs"
-
-[[bin]]
-name = "market-data-gateway"
-path = "src/bin/market_data_gateway.rs"
-
-[[bin]]
-name = "market-maker"
-path = "src/bin/market_maker.rs"
-
-[[bin]]
-name = "trade-bot"
-path = "src/bin/trade_bot.rs"
-
-[[bin]]
-name = "kline-service"
-path = "src/bin/kline_service.rs"
-
-[[bin]]
-name = "exchange-engine"
-path = "src/bin/exchange_engine.rs"
-
-[[bin]]
-name = "redis-writer"
-path = "src/bin/redis_writer.rs"
-
-[[bin]]
-name = "pg-writer"
-path = "src/bin/pg_writer.rs"
-
-[[bin]]
-name = "pressure-client"
-path = "src/bin/pressure_client.rs"
-
-[[bin]]
-name = "journal-replicate"
-path = "src/bin/journal_replicate.rs"
-
-[[bin]]
-name = "journal-audit"
-path = "src/bin/journal_audit.rs"

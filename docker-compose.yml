@@ -26,7 +26,12 @@ services:
       retries: 5
 
   exchange-api:
-    build: .
+    build:
+      context: .
+      additional_contexts:
+        aeron-wrapper: ../aeron-wrapper
+        aeron-vendor: ../aeron-wrapper/vendor
+        aeron-prebuilt: ../aeron-wrapper/pre-built
     depends_on:
       postgres:
         condition: service_healthy

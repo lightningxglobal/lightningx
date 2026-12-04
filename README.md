@@ -124,12 +124,46 @@ exchange-engine
 
 ---
 
+## Repository Layout
+
+The root `Cargo.toml` defines the workspace. Run Cargo from the repository root to use the shared lockfile and `target/` directory. Existing binary, example, benchmark, and integration test names work from the root. Use `--workspace` to include the Redpanda library in a workspace-wide build or test.
+
+| Directory | Contents |
+|---|---|
+| `crates/gateway` | Trading gateway runtime and `gateway` |
+| `crates/oms` | `oms` and the combined `desk-server`, which share a trading runtime entry point |
+| `crates/matching-core` | Matching engine, order books, pools, and matching-side market data, snapshots, and execution log |
+| `crates/matching-engine` | Aeron-backed `exchange-engine` process |
+| `crates/market-data` | `market-data-gateway`, `lightning-data`, and `kline-service` |
+| `crates/persistence` | PostgreSQL and Redis writers |
+| `crates/exchange-server` | In-process `exchange-server` |
+| `crates/journal-tools` | `journal-audit` and `journal-replicate` |
+| `crates/exchange-clients` | `market-maker`, `trade-bot`, and `pressure-client` |
+| `crates/exchange-runtime` | Shared desk and OMS state, settlement, storage/API adapters, Aeron/SBE transport, and runtime utilities |
+| `crates/exchange` | Public `lightning_exchange` library exports, integration tests, examples, and benchmarks |
+| `crates/redpandalink` | Redpanda backup link library |
+| `migrations/`, `scripts/`, `ops/`, `docs/` | SQL migrations, local tooling, operations assets, and documentation |
+| `fuzz/` | Standalone cargo-fuzz workspace |
+
+The native `aeron-wrapper` remains a sibling checkout at `../aeron-wrapper`. Compose passes its source, vendor headers, and prebuilt libraries as separate build contexts, including when the native directories are symlinks. The Linux prebuilt library must match the image architecture. To build the image directly, run:
+
+```bash
+docker build \
+  --build-context aeron-wrapper=../aeron-wrapper \
+  --build-context aeron-vendor=../aeron-wrapper/vendor \
+  --build-context aeron-prebuilt=../aeron-wrapper/pre-built .
+```
+
+Integration tests that launch services build the required workspace binaries on demand using the test's Cargo target directory and profile.
+
 ## Components
 
 | Binary | Description |
 |---|---|
 | `exchange-engine` | Matching engine: one spin-loop thread per symbol, restores resting orders from DB on startup |
-| `desk-server` | Private counter gateway: auth, owner-sharded order routing, private order/account pushes, balance/risk state |
+| `gateway` | Private REST and WebSocket ingress, authentication, and routing to OMS |
+| `oms` | User-sharded order handling, balances, positions, and matching acknowledgments |
+| `desk-server` | Combined private counter gateway and OMS |
 | `market-data-gateway` | Public live market-data WebSocket: trades, depth, ticker, kline, aggregate trade fanout |
 | `lightning-data` | Slow/cold REST data service: historical tickers, klines, trades, orders, accounts, positions from PostgreSQL |
 | `market-maker` | Mirrors Binance top-20 depth into LightningX via diff-based order management |
@@ -204,7 +238,7 @@ Public market data is served by `market-data-gateway`, not by `desk-server`.
 
 ### Client → Server (SBE binary)
 
-See `src/transport/ws_sbe.rs` for exact layouts and helpers.
+See `crates/exchange-runtime/src/transport/ws_sbe.rs` for exact layouts and helpers.
 
 | `msg_type` | Name | Size | Key fields |
 |---|---|---:|---|
@@ -216,7 +250,7 @@ See `src/transport/ws_sbe.rs` for exact layouts and helpers.
 
 ### Server → Client (SBE binary)
 
-All frames: `[msg_type: u8][payload...]`. See `src/transport/ws_sbe.rs` for exact byte layouts.
+All frames: `[msg_type: u8][payload...]`. See `crates/exchange-runtime/src/transport/ws_sbe.rs` for exact byte layouts.
 
 **Unicast (sent to the requesting client only):**
 

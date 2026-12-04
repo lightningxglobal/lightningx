@@ -16,7 +16,8 @@ use tower_service::Service;
 
 use crate::aeron_channels::{OMS_FUNDING_STREAM, aeron_dir};
 use crate::api::AppState;
-use crate::transport::oms_aeron::{FRAGMENT_LIMIT, IpcIdle, OmsPublication, subscribe};
+use crate::idle::Idle;
+use crate::transport::oms_aeron::{FRAGMENT_LIMIT, OmsPublication, subscribe};
 use crate::transport::oms_link::{
     Frame, FrameKind, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
 };
@@ -313,7 +314,7 @@ fn run_order_receiver(
         }
     })?;
     let _ = ready.send(());
-    let mut idle = IpcIdle::new("OMS_AERON_SPIN");
+    let mut idle = Idle::from_env("OMS_AERON_SPIN");
     loop {
         client.do_work();
         // Only this thread produces commands. Leave the next fragment batch
@@ -357,7 +358,7 @@ fn run_reply_sender(
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let _ = ready.send(());
-    let mut idle = IpcIdle::new("OMS_AERON_SPIN");
+    let mut idle = Idle::from_env("OMS_AERON_SPIN");
     let mut delivery: Option<(QueuedReply, VecDeque<RequestRoute>)> = None;
     loop {
         client.do_work();
@@ -536,7 +537,7 @@ async fn run_worker(
     let mut admissions = HashMap::<(i64, String), Admission>::new();
     let mut history = VecDeque::<(i64, String)>::new();
     let mut evicted = false;
-    let mut idle = IpcIdle::new("OMS_AERON_SPIN");
+    let mut idle = Idle::from_env("OMS_AERON_SPIN");
     loop {
         let Some(packet) = commands.pop() else {
             idle.idle(false);

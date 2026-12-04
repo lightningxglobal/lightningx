@@ -222,18 +222,21 @@ async fn main() -> anyhow::Result<()> {
                 }
                 info!("journal: catch-up complete, switching to live stream");
             }
+            // PG_WRITER_RECV_IDLE_US=0 or unset busy-spins; a positive value
+            // backs off and parks for at most that long.
+            let mut idle = lightning_exchange::idle::Idle::new((receiver_idle_us > 0).then(|| {
+                let cfg = lightning_exchange::idle::BackoffIdleCfg::from_env();
+                let max_park = Duration::from_micros(u64::from(receiver_idle_us));
+                lightning_exchange::idle::BackoffIdleCfg { min_park: cfg.min_park.min(max_park), max_park, ..cfg }
+            }));
             loop {
                 sub.do_work();
                 let did_work = drain_live_bridge(&queue_tx, || sub.poll());
                 if queue_tx.is_full() {
                     bridge_pauses_tx.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(1));
-                } else if !did_work {
-                    if receiver_idle_us == 0 {
-                        std::hint::spin_loop();
-                    } else {
-                        std::thread::sleep(Duration::from_micros(u64::from(receiver_idle_us)));
-                    }
+                } else {
+                    idle.idle(did_work);
                 }
             }
         })

@@ -571,17 +571,17 @@ fn spawn_symbol_thread(
             // dev hosts can opt into bounded spinning with ENGINE_IDLE_SPINS.
             //
             // ENGINE_IDLE_SPINS=0 or unset means infinite spin. A positive
-            // value spins that many idle loops before sleeping 1-50µs.
-            let idle_spin_budget: Option<u32> = match std::env::var("ENGINE_IDLE_SPINS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-            {
-                Some(0u32) => None,
-                Some(n) => Some(n),
-                None => None,
-            };
-            let mut idle_iters: u32 = 0;
-            let mut idle_sleep_us: u64 = 1;
+            // value spins that many idle loops, then backs off (yield, park).
+            let mut idle = lightning_exchange::idle::Idle::new(
+                std::env::var("ENGINE_IDLE_SPINS")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|spins| *spins > 0)
+                    .map(|spins| lightning_exchange::idle::BackoffIdleCfg {
+                        spins,
+                        ..lightning_exchange::idle::BackoffIdleCfg::from_env()
+                    }),
+            );
             // Band width: per-symbol rules value, overridable engine-wide
             // via ENGINE_PRICE_BAND_BPS.
             let price_band_bps = std::env::var("ENGINE_PRICE_BAND_BPS")
@@ -1431,21 +1431,7 @@ fn spawn_symbol_thread(
                     }
                 }
 
-                if did_work {
-                    idle_iters = 0;
-                    idle_sleep_us = 1;
-                } else if idle_spin_budget
-                    .map(|budget| idle_iters < budget)
-                    .unwrap_or(true)
-                {
-                    if idle_spin_budget.is_some() {
-                        idle_iters += 1;
-                    }
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::sleep(Duration::from_micros(idle_sleep_us));
-                    idle_sleep_us = (idle_sleep_us * 2).min(50);
-                }
+                idle.idle(did_work);
             }
         })
         .expect("failed to spawn symbol thread")

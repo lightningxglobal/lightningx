@@ -14,7 +14,8 @@ use dashmap::DashMap;
 use fastwebsockets::{Frame as WsFrame, OpCode, upgrade};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::transport::oms_aeron::{IpcIdle, OmsPublication, subscribe};
+use crate::idle::Idle;
+use crate::transport::oms_aeron::{OmsPublication, subscribe};
 use crate::transport::oms_link::{
     Frame, FrameKind, MAX_PAYLOAD, OmsShardMap, RequestRoute, gateway_reply_stream,
     oms_command_stream,
@@ -259,7 +260,7 @@ fn run_sender(gateway: &Gateway, shard_count: u16, ready: oneshot::Sender<()>) -
         .collect::<Result<Vec<_>, _>>()?;
     ready.send(()).ok();
 
-    let mut idle = IpcIdle::new("GATEWAY_AERON_SPIN");
+    let mut idle = Idle::from_env("GATEWAY_AERON_SPIN");
     let mut pending = None;
     loop {
         client.do_work();
@@ -286,7 +287,7 @@ fn run_receiver(gateway: &Gateway, ready: oneshot::Sender<()>) -> Result<()> {
         }
     })?;
     ready.send(()).ok();
-    let mut idle = IpcIdle::new("GATEWAY_AERON_SPIN");
+    let mut idle = Idle::from_env("GATEWAY_AERON_SPIN");
     loop {
         client.do_work();
         idle.idle(replies.poll() > 0);

@@ -41,33 +41,3 @@ pub fn subscribe<F: FnMut(&[u8])>(
 ) -> Result<Box<LocalSubscriber<F>>, Error> {
     client.add_local_subscription(&channel(), stream, FRAGMENT_LIMIT, on_packet)
 }
-
-pub struct IpcIdle {
-    spinning: bool,
-    spins: u16,
-    sleep_us: u64,
-}
-
-impl IpcIdle {
-    pub fn new(config_key: &str) -> Self {
-        let value = std::env::var(config_key).or_else(|_| std::env::var("DESK_SPIN"));
-        Self {
-            spinning: !matches!(value.as_deref(), Ok("0" | "false")),
-            spins: 0,
-            sleep_us: 1,
-        }
-    }
-
-    pub fn idle(&mut self, did_work: bool) {
-        if did_work {
-            self.spins = 0;
-            self.sleep_us = 1;
-        } else if self.spinning || self.spins < 64 {
-            self.spins = self.spins.saturating_add(1);
-            std::hint::spin_loop();
-        } else {
-            std::thread::park_timeout(std::time::Duration::from_micros(self.sleep_us));
-            self.sleep_us = (self.sleep_us * 2).min(100);
-        }
-    }
-}

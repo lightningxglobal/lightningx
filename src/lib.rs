@@ -9,6 +9,7 @@ pub mod transport;
 // ── 柜台子系统 (desk server + API) ───────────────────────────────────────────
 pub mod desk;
 pub mod gateway;
+pub mod idle;
 pub mod oms;
 pub mod util;
 

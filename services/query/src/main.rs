@@ -8,7 +8,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use jsonwebtoken::{DecodingKey, Validation, decode};
+use lightning_domain::user::user_service;
 use lightning_infra::db;
 use lightning_storage::pg::account_repository::AccountRepository;
 use serde::Deserialize;
@@ -28,7 +28,6 @@ use orders::*;
 #[derive(Clone)]
 struct AppState {
     db: Arc<PgPool>,
-    jwt_secret: Arc<String>,
 }
 
 fn router(state: AppState) -> Router {
@@ -49,16 +48,17 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
 
+    // Resolve the signing secret now: a bad configuration should stop the
+    // process at startup, not fail the first request.
+    let _ = user_service::verify_token("");
+
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("QUERY_PORT").unwrap_or_else(|_| "4050".to_string());
-    let jwt_secret = std::env::var("JWT_SECRET")
-        .unwrap_or_else(|_| "exchange_jwt_secret_change_in_prod".to_string());
 
     let pool = db::create_pool(&database_url).await?;
     let state = AppState {
         db: Arc::new(pool),
-        jwt_secret: Arc::new(jwt_secret),
     };
 
     let cors = CorsLayer::new()

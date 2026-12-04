@@ -12,7 +12,7 @@ pub(super) async fn handle_orders(
     headers: HeaderMap,
     Query(q): Query<OrderQuery>,
 ) -> impl IntoResponse {
-    let user_id = match auth_user(&headers, &s.jwt_secret) {
+    let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
@@ -73,7 +73,7 @@ pub(super) async fn handle_order(
     headers: HeaderMap,
     Path(order_id): Path<i64>,
 ) -> impl IntoResponse {
-    let user_id = match auth_user(&headers, &s.jwt_secret) {
+    let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
@@ -111,7 +111,7 @@ pub(super) async fn handle_trades(
     headers: HeaderMap,
     Query(q): Query<TradeQuery>,
 ) -> impl IntoResponse {
-    let user_id = match auth_user(&headers, &s.jwt_secret) {
+    let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };

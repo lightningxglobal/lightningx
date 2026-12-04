@@ -1687,7 +1687,6 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
- "jsonwebtoken",
  "lightning-domain",
  "lightning-infra",
  "lightning-storage",

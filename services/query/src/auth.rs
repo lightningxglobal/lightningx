@@ -1,13 +1,8 @@
 use super::*;
 
-// ─── JWT ──────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, serde::Deserialize)]
-pub(super) struct Claims {
-    pub(super) sub: i64,
-}
-
-pub(super) fn auth_user(headers: &HeaderMap, secret: &str) -> Result<i64, (StatusCode, Json<Value>)> {
+/// User id of the bearer token. Uses the same secret and rules as the
+/// services that issue tokens.
+pub(super) fn auth_user(headers: &HeaderMap) -> Result<i64, (StatusCode, Json<Value>)> {
     let token = headers
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
@@ -19,17 +14,12 @@ pub(super) fn auth_user(headers: &HeaderMap, secret: &str) -> Result<i64, (Statu
             )
         })?;
 
-    let data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|e| {
+    let claims = user_service::verify_token(token).map_err(|e| {
         (
             StatusCode::UNAUTHORIZED,
-            Json(json!({"error": format!("Invalid token: {}", e)})),
+            Json(json!({"error": e.to_string()})),
         )
     })?;
 
-    Ok(data.claims.sub)
+    Ok(claims.sub)
 }

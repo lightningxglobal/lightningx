@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn handle_accounts(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let user_id = match auth_user(&headers, &s.jwt_secret) {
+    let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };

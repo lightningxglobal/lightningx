@@ -25,7 +25,7 @@ anyhow.workspace = true
 
 [[bin]]
 name = "lightning-data"
-path = "src/bin/data_server.rs"
+path = "src/bin/data_server/main.rs"
 
 [[bin]]
 name = "kline-service"

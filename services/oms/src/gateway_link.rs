@@ -555,9 +555,9 @@ async fn run_worker(
                 if sessions.contains_key(&session_key) {
                     continue;
                 }
-                if !state.account_cache.contains_key(&user) {
-                    crate::entry::rest::warm_account_cache_for(&state, user).await;
-                }
+                // Also covers a user whose balances are cached but whose
+                // risk account is not (GET /api/accounts fills only the cache).
+                crate::entry::rest::load_account_if_absent(&state, user).await;
                 let subscriptions = users
                     .entry(user)
                     .or_insert_with(|| {

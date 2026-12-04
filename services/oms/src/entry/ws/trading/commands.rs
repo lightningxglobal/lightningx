@@ -85,6 +85,12 @@ pub(crate) async fn handle_client_message(
                 if user_service::is_revoked(claims.sub) {
                     return Some(ws_sbe::encode_auth_error("token revoked"));
                 }
+                // Login may have happened on the account service, so this
+                // process may never have seen the user.
+                if lightning_domain::counter_shard::is_user_owned_by_desk(claims.sub, state.desk_id)
+                {
+                    crate::entry::rest::load_account_if_absent(state, claims.sub).await;
+                }
                 session.user_id = Some(claims.sub);
                 state.user_tx.register_sender(claims.sub, personal_tx.clone());
                 Some(ws_sbe::encode_auth_ok(claims.sub))
@@ -107,6 +113,10 @@ pub(crate) async fn handle_client_message(
             };
             match verified {
                 Ok(user_id) => {
+                    if lightning_domain::counter_shard::is_user_owned_by_desk(user_id, state.desk_id)
+                    {
+                        crate::entry::rest::load_account_if_absent(state, user_id).await;
+                    }
                     session.user_id = Some(user_id);
                     state.user_tx.register_sender(user_id, personal_tx.clone());
                     Some(ws_sbe::encode_auth_ok(user_id))

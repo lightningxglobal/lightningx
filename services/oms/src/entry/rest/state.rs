@@ -291,6 +291,49 @@ pub(crate) async fn warm_account_cache_for(s: &AppState, user_id: i64) {
     }
 }
 
+/// Load a user's balances and risk account from PG unless they are already
+/// in memory. Unlike `warm_account_cache_for` it never replaces a balance
+/// that is already cached, so it is safe on paths that can run while the
+/// user has orders freezing funds (a second connection logging in).
+pub(crate) async fn load_account_if_absent(s: &AppState, user_id: i64) {
+    if s.account_cache.contains_key(&user_id) && s.risk_engine.accounts.contains_key(&user_id) {
+        return;
+    }
+    let rows: Vec<(String, i64, i64)> =
+        sqlx::query_as("SELECT asset, balance_atoms, frozen_atoms FROM accounts WHERE user_id=$1")
+            .bind(user_id)
+            .fetch_all(s.db.as_ref())
+            .await
+            .unwrap_or_default();
+    if rows.is_empty() {
+        return;
+    }
+    if !s.risk_engine.accounts.contains_key(&user_id) {
+        let usdt_atoms = rows
+            .iter()
+            .find(|(asset, _, _)| asset == "USDT")
+            .map(|(_, bal, _)| *bal)
+            .unwrap_or(0);
+        s.risk_engine.initialize_account(user_id, usdt_atoms);
+    }
+    fill_absent_balances(&s.account_cache, user_id, rows);
+}
+
+/// Insert the given (asset, balance, frozen) rows for a user, keeping any
+/// asset that is already cached.
+pub(crate) fn fill_absent_balances(
+    cache: &AccountCache,
+    user_id: i64,
+    rows: Vec<(String, i64, i64)>,
+) {
+    let mut entry = cache.entry(user_id).or_default();
+    for (asset, bal, frz) in rows {
+        entry
+            .entry(asset)
+            .or_insert_with(|| AccountBalance::from_atoms(bal, frz));
+    }
+}
+
 // ─── Accounts ─────────────────────────────────────────────────────────────────
 
 /// Atomic in-memory freeze: returns true if balance had enough to cover
@@ -329,4 +372,22 @@ pub(super) fn cache_set_snapshot(cache: &AccountCache, user_id: i64, asset: &str
         .entry(user_id)
         .or_insert_with(HashMap::new)
         .insert(asset.to_string(), snapshot);
+}
+
+#[cfg(test)]
+mod load_account_tests {
+    use super::*;
+
+    #[test]
+    fn fill_absent_balances_keeps_what_is_cached() {
+        let cache: AccountCache = Arc::new(DashMap::new());
+        fill_absent_balances(&cache, 7, vec![("USDT".into(), 1_000, 0)]);
+        assert!(cache.get_mut(&7).unwrap().get_mut("USDT").unwrap().try_freeze_atoms(400));
+
+        // A slower loader that read PG before the freeze must not undo it.
+        fill_absent_balances(&cache, 7, vec![("USDT".into(), 1_000, 0), ("BTC".into(), 5, 0)]);
+        let user = cache.get(&7).unwrap();
+        assert_eq!(user["USDT"].available_atoms(), 600);
+        assert_eq!(user["BTC"].available_atoms(), 5);
+    }
 }

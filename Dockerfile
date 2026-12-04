@@ -8,7 +8,11 @@ COPY --from=aeron-wrapper src /aeron-wrapper/src
 COPY --from=aeron-vendor . /aeron-wrapper/vendor
 COPY --from=aeron-prebuilt . /aeron-wrapper/pre-built
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY libs ./libs
+COPY services ./services
+COPY tools ./tools
+COPY legacy ./legacy
+COPY test-suite ./test-suite
 COPY migrations ./migrations
 RUN cargo build --release --locked --bin exchange-server
 

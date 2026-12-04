@@ -1,0 +1,10 @@
+[package]
+name = "lightning-infra"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tracing.workspace = true
+axum.workspace = true
+sqlx.workspace = true
+anyhow.workspace = true

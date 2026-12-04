@@ -699,7 +699,12 @@ dependencies = [
  "anyhow",
  "axum",
  "dashmap",
- "lightning-exchange-runtime",
+ "lightning-domain",
+ "lightning-infra",
+ "lightning-matching-core",
+ "lightning-oms",
+ "lightning-storage",
+ "lightning-transport",
  "sqlx",
  "tokio",
  "tower-http 0.5.2",
@@ -1431,6 +1436,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightning-domain"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "bcrypt",
+ "chrono",
+ "dashmap",
+ "hmac",
+ "jsonwebtoken",
+ "lightning-matching-core",
+ "redis",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "lightning-exchange-clients"
 version = "0.1.0"
 dependencies = [
@@ -1442,7 +1468,9 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "libc",
- "lightning-exchange-runtime",
+ "lightning-domain",
+ "lightning-infra",
+ "lightning-transport",
  "reqwest",
  "rustls-native-certs",
  "serde",
@@ -1451,41 +1479,6 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "lightning-exchange-runtime"
-version = "0.1.0"
-dependencies = [
- "aeron-wrapper",
- "anyhow",
- "arc-swap",
- "axum",
- "bcrypt",
- "chrono",
- "crossbeam-queue",
- "dashmap",
- "fastwebsockets",
- "futures",
- "hmac",
- "hyper",
- "hyper-util",
- "jsonwebtoken",
- "lightning-matching-core",
- "parking_lot",
- "redis",
- "reqwest",
- "rtrb",
- "serde",
- "serde_json",
- "sha2",
- "smallvec",
- "sqlx",
- "static_assertions",
- "thiserror 1.0.69",
- "tokio",
- "tower-service",
- "tracing",
 ]
 
 [[package]]
@@ -1500,7 +1493,9 @@ dependencies = [
  "fastwebsockets",
  "hyper",
  "hyper-util",
- "lightning-exchange-runtime",
+ "lightning-domain",
+ "lightning-infra",
+ "lightning-transport",
  "redis",
  "serde_json",
  "sqlx",
@@ -1513,12 +1508,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightning-infra"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "sqlx",
+ "tracing",
+]
+
+[[package]]
 name = "lightning-journal-tools"
 version = "0.1.0"
 dependencies = [
  "aeron-wrapper",
  "anyhow",
- "lightning-exchange-runtime",
+ "lightning-infra",
+ "lightning-storage",
+ "lightning-transport",
  "sqlx",
  "tokio",
  "tracing",
@@ -1533,13 +1540,12 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
- "dashmap",
- "fastwebsockets",
- "futures",
- "hyper",
- "hyper-util",
  "jsonwebtoken",
- "lightning-exchange-runtime",
+ "lightning-domain",
+ "lightning-infra",
+ "lightning-oms",
+ "lightning-storage",
+ "lightning-transport",
  "parking_lot",
  "serde",
  "serde_json",
@@ -1571,7 +1577,11 @@ dependencies = [
  "aeron-wrapper",
  "anyhow",
  "libc",
- "lightning-exchange-runtime",
+ "lightning-domain",
+ "lightning-infra",
+ "lightning-matching-core",
+ "lightning-storage",
+ "lightning-transport",
  "sqlx",
  "tokio",
  "tracing",
@@ -1584,16 +1594,29 @@ version = "0.1.0"
 dependencies = [
  "aeron-wrapper",
  "anyhow",
+ "arc-swap",
+ "axum",
+ "bcrypt",
  "chrono",
  "crossbeam-channel",
  "crossbeam-queue",
  "dashmap",
+ "fastwebsockets",
+ "futures",
  "hyper",
  "hyper-util",
  "libc",
- "lightning-exchange-runtime",
+ "lightning-domain",
+ "lightning-infra",
+ "lightning-matching-core",
+ "lightning-storage",
+ "lightning-transport",
  "parking_lot",
  "redis",
+ "reqwest",
+ "rtrb",
+ "serde",
+ "serde_json",
  "smallvec",
  "sqlx",
  "tokio",
@@ -1604,18 +1627,74 @@ dependencies = [
 ]
 
 [[package]]
-name = "lightning-persistence"
+name = "lightning-pg-writer"
 version = "0.1.0"
 dependencies = [
  "aeron-wrapper",
  "anyhow",
  "crossbeam-queue",
- "lightning-exchange-runtime",
+ "lightning-infra",
+ "lightning-storage",
+ "lightning-transport",
  "redis",
  "sqlx",
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lightning-pub-gateway"
+version = "0.1.0"
+dependencies = [
+ "aeron-wrapper",
+ "anyhow",
+ "axum",
+ "dashmap",
+ "fastwebsockets",
+ "futures",
+ "hyper",
+ "hyper-util",
+ "lightning-infra",
+ "lightning-oms",
+ "lightning-transport",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http 0.5.2",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "lightning-redis-writer"
+version = "0.1.0"
+dependencies = [
+ "aeron-wrapper",
+ "anyhow",
+ "lightning-infra",
+ "lightning-storage",
+ "lightning-transport",
+ "redis",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "lightning-storage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures",
+ "lightning-domain",
+ "lightning-matching-core",
+ "lightning-transport",
+ "redis",
+ "serde",
+ "sqlx",
+ "tracing",
 ]
 
 [[package]]
@@ -1631,7 +1710,12 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "lightning-exchange-runtime",
+ "lightning-domain",
+ "lightning-infra",
+ "lightning-matching-core",
+ "lightning-oms",
+ "lightning-storage",
+ "lightning-transport",
  "redis",
  "reqwest",
  "rtrb",
@@ -1641,6 +1725,27 @@ dependencies = [
  "sqlx",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "lightning-transport"
+version = "0.1.0"
+dependencies = [
+ "aeron-wrapper",
+ "axum",
+ "crossbeam-queue",
+ "lightning-domain",
+ "lightning-matching-core",
+ "parking_lot",
+ "redis",
+ "rtrb",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "static_assertions",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

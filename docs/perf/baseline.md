@@ -130,7 +130,7 @@
 
 这是单连接闭环下撤的平均速率。两轮正式窗口均不足一秒，表中使用实际耗时折算。后续复测以相同计时范围报告新委托速率和总命令速率。
 
-复跑示例为 `crates/test-suite/examples/ws_ack_latency.rs`。在只含测试账户的本机柜台上开启独立 ACK，设置 `WS_PROBE_PORT`、`WS_PROBE_TOKEN`，执行 `cargo run --release --example ws_ack_latency`。预热和正式样本默认各 10,000 笔，可用 `WS_PROBE_WARMUP` 和 `WS_PROBE_SAMPLES` 覆盖。测试连接使用本机回环，按 ACK 与 OPEN 的订单号校验样本，再核对本次撤单终态。
+复跑示例为 `test-suite/examples/ws_ack_latency.rs`。在只含测试账户的本机柜台上开启独立 ACK，设置 `WS_PROBE_PORT`、`WS_PROBE_TOKEN`，执行 `cargo run --release --example ws_ack_latency`。预热和正式样本默认各 10,000 笔，可用 `WS_PROBE_WARMUP` 和 `WS_PROBE_SAMPLES` 覆盖。测试连接使用本机回环，按 ACK 与 OPEN 的订单号校验样本，再核对本次撤单终态。
 
 ### 数据完整性复核
 

@@ -1,0 +1,19 @@
+[package]
+name = "lightning-storage"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+lightning-matching-core.workspace = true
+lightning-domain.workspace = true
+lightning-transport.workspace = true
+tracing.workspace = true
+serde.workspace = true
+futures.workspace = true
+sqlx.workspace = true
+redis.workspace = true
+chrono.workspace = true
+anyhow.workspace = true

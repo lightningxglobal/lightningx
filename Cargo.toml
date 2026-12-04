@@ -1,32 +1,42 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/exchange-clients",
-    "crates/exchange-runtime",
-    "crates/exchange-server",
-    "crates/gateway",
-    "crates/journal-tools",
-    "crates/market-data",
-    "crates/matching-core",
-    "crates/matching-engine",
-    "crates/oms",
-    "crates/persistence",
-    "crates/redpandalink",
-    "crates/test-suite",
+    "libs/domain",
+    "libs/infra",
+    "libs/matching-core",
+    "libs/redpandalink",
+    "libs/storage",
+    "libs/transport",
+    "services/market-data",
+    "services/matching-engine",
+    "services/oms",
+    "services/pg-writer",
+    "services/pri-gateway",
+    "services/pub-gateway",
+    "services/redis-writer",
+    "tools/clients",
+    "tools/journal",
+    "legacy/exchange-server",
+    "test-suite",
 ]
 # Root commands use the trading stack; --workspace also selects Redpanda.
 default-members = [
-    "crates/exchange-clients",
-    "crates/exchange-runtime",
-    "crates/exchange-server",
-    "crates/gateway",
-    "crates/journal-tools",
-    "crates/market-data",
-    "crates/matching-core",
-    "crates/matching-engine",
-    "crates/oms",
-    "crates/persistence",
-    "crates/test-suite",
+    "libs/domain",
+    "libs/infra",
+    "libs/matching-core",
+    "libs/storage",
+    "libs/transport",
+    "services/market-data",
+    "services/matching-engine",
+    "services/oms",
+    "services/pg-writer",
+    "services/pri-gateway",
+    "services/pub-gateway",
+    "services/redis-writer",
+    "tools/clients",
+    "tools/journal",
+    "legacy/exchange-server",
+    "test-suite",
 ]
 exclude = ["fuzz"]
 
@@ -35,8 +45,12 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-lightning-exchange-runtime = { path = "crates/exchange-runtime" }
-lightning-matching-core = { path = "crates/matching-core" }
+lightning-matching-core = { path = "libs/matching-core" }
+lightning-infra = { path = "libs/infra" }
+lightning-domain = { path = "libs/domain" }
+lightning-transport = { path = "libs/transport" }
+lightning-storage = { path = "libs/storage" }
+lightning-oms = { path = "services/oms" }
 aeron-wrapper = { path = "../aeron-wrapper" }
 tracing = "0.1"
 tracing-subscriber = "0.3"

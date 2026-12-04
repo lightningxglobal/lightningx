@@ -130,18 +130,23 @@ The root `Cargo.toml` defines the workspace. Run Cargo from the repository root 
 
 | Directory | Contents |
 |---|---|
-| `crates/gateway` | Trading gateway runtime and `gateway` |
-| `crates/oms` | `oms` and the combined `desk-server`, which share a trading runtime entry point |
-| `crates/matching-core` | Matching engine, order books, pools, and matching-side market data, snapshots, and execution log |
-| `crates/matching-engine` | Aeron-backed `exchange-engine` process |
-| `crates/market-data` | `market-data-gateway`, `lightning-data`, and `kline-service` |
-| `crates/persistence` | PostgreSQL and Redis writers |
-| `crates/exchange-server` | In-process `exchange-server` |
-| `crates/journal-tools` | `journal-audit` and `journal-replicate` |
-| `crates/exchange-clients` | `market-maker`, `trade-bot`, and `pressure-client` |
-| `crates/exchange-runtime` | Shared desk and OMS state, settlement, storage/API adapters, Aeron/SBE transport, and runtime utilities |
-| `crates/test-suite` | Cross-service integration tests, examples, and benchmarks |
-| `crates/redpandalink` | Redpanda backup link library |
+| `services/matching-engine` | Aeron-backed `exchange-engine` process |
+| `services/oms` | `oms` and the combined `desk-server`: order entry, risk checks, positions, the gateway link |
+| `services/pri-gateway` | Private gateway: `gateway`, client WebSocket and REST |
+| `services/pub-gateway` | Public gateway: `market-data-gateway` |
+| `services/market-data` | `lightning-data` and `kline-service` |
+| `services/pg-writer` | PostgreSQL writer |
+| `services/redis-writer` | Redis writer |
+| `libs/matching-core` | Matching algorithm, order books, pools, matching-side market data, snapshots, execution log |
+| `libs/transport` | SBE and WebSocket wire formats, Aeron channels, publishers and subscribers, journal |
+| `libs/domain` | Money, symbol rules, users, margin and funding maths |
+| `libs/storage` | PostgreSQL and Redis stores, order-state mapping |
+| `libs/infra` | Database pool and migrations, leader lease, metrics, ids, idle strategy |
+| `libs/redpandalink` | Redpanda backup link library |
+| `tools/clients` | `market-maker`, `trade-bot`, and `pressure-client` |
+| `tools/journal` | `journal-audit` and `journal-replicate` |
+| `test-suite` | Cross-service integration tests, examples, and benchmarks |
+| `legacy/exchange-server` | Older in-process `exchange-server` |
 | `migrations/`, `scripts/`, `ops/`, `docs/` | SQL migrations, local tooling, operations assets, and documentation |
 | `fuzz/` | Standalone cargo-fuzz workspace |
 
@@ -238,7 +243,7 @@ Public market data is served by `market-data-gateway`, not by `desk-server`.
 
 ### Client → Server (SBE binary)
 
-See `crates/exchange-runtime/src/transport/ws_sbe.rs` for exact layouts and helpers.
+See `libs/transport/src/ws_sbe.rs` for exact layouts and helpers.
 
 | `msg_type` | Name | Size | Key fields |
 |---|---|---:|---|
@@ -250,7 +255,7 @@ See `crates/exchange-runtime/src/transport/ws_sbe.rs` for exact layouts and help
 
 ### Server → Client (SBE binary)
 
-All frames: `[msg_type: u8][payload...]`. See `crates/exchange-runtime/src/transport/ws_sbe.rs` for exact byte layouts.
+All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/ws_sbe.rs` for exact byte layouts.
 
 **Unicast (sent to the requesting client only):**
 

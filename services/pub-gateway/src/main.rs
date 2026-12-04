@@ -29,12 +29,16 @@ use tower_http::cors::{Any, CorsLayer};
 mod aeron_feed;
 mod conn;
 #[allow(dead_code)]
+mod fallback;
+#[allow(dead_code)]
 mod kline_cache;
 mod live_market;
 mod subscribe;
 
 use aeron_feed::*;
 use conn::*;
+#[allow(unused_imports)]
+use fallback::*;
 #[allow(unused_imports)]
 use kline_cache::*;
 use live_market::*;

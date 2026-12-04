@@ -21,6 +21,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 anyhow.workspace = true
 dashmap.workspace = true
+reqwest.workspace = true
 
 [[bin]]
 name = "market-data-gateway"

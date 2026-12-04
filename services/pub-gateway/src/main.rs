@@ -28,20 +28,14 @@ use tower_http::cors::{Any, CorsLayer};
 
 mod aeron_feed;
 mod conn;
-mod fallback;
-mod kline_cache;
-mod live_market;
+mod market;
 mod rest;
-mod seeder;
 mod subscribe;
 
 use aeron_feed::*;
 use conn::*;
-use fallback::*;
-use kline_cache::*;
-use live_market::*;
+use market::*;
 use rest::*;
-use seeder::*;
 use subscribe::*;
 
 #[derive(Clone)]

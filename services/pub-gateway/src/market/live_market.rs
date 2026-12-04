@@ -1,18 +1,18 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct LiveBucket {
-    pub(super) start: i64,
-    pub(super) open: f64,
-    pub(super) high: f64,
-    pub(super) low: f64,
-    pub(super) close: f64,
-    pub(super) volume: f64,
-    pub(super) trade_count: u64,
+pub(crate) struct LiveBucket {
+    pub(crate) start: i64,
+    pub(crate) open: f64,
+    pub(crate) high: f64,
+    pub(crate) low: f64,
+    pub(crate) close: f64,
+    pub(crate) volume: f64,
+    pub(crate) trade_count: u64,
 }
 
 impl LiveBucket {
-    pub(super) fn new(start: i64, price: f64, qty: f64) -> Self {
+    pub(crate) fn new(start: i64, price: f64, qty: f64) -> Self {
         Self {
             start,
             open: price,
@@ -24,7 +24,7 @@ impl LiveBucket {
         }
     }
 
-    pub(super) fn update(&mut self, price: f64, qty: f64) {
+    pub(crate) fn update(&mut self, price: f64, qty: f64) {
         if price > self.high {
             self.high = price;
         }
@@ -38,19 +38,19 @@ impl LiveBucket {
 }
 
 #[derive(Default)]
-pub(super) struct LiveSymbolMarketData {
+pub(crate) struct LiveSymbolMarketData {
     /// Minute buckets of the last 24 hours, ascending by start, at most 1440.
-    pub(super) window_24h: VecDeque<LiveBucket>,
-    pub(super) high_24h: f64,
-    pub(super) low_24h: f64,
-    pub(super) volume_24h: f64,
-    pub(super) kline_1m: Option<LiveBucket>,
-    pub(super) agg_1s: Option<LiveBucket>,
-    pub(super) agg_5s: Option<LiveBucket>,
+    pub(crate) window_24h: VecDeque<LiveBucket>,
+    pub(crate) high_24h: f64,
+    pub(crate) low_24h: f64,
+    pub(crate) volume_24h: f64,
+    pub(crate) kline_1m: Option<LiveBucket>,
+    pub(crate) agg_1s: Option<LiveBucket>,
+    pub(crate) agg_5s: Option<LiveBucket>,
 }
 
 impl LiveSymbolMarketData {
-    pub(super) fn ingest(
+    pub(crate) fn ingest(
         &mut self,
         ts_secs: i64,
         price: f64,
@@ -81,7 +81,7 @@ impl LiveSymbolMarketData {
         )
     }
 
-    pub(super) fn prune_24h(&mut self, ts_secs: i64) {
+    pub(crate) fn prune_24h(&mut self, ts_secs: i64) {
         let cutoff = ts_secs - 86_400;
         let mut recalc = false;
         while let Some(front) = self.window_24h.front() {
@@ -99,7 +99,7 @@ impl LiveSymbolMarketData {
         }
     }
 
-    pub(super) fn recalc_extremes(&mut self) {
+    pub(crate) fn recalc_extremes(&mut self) {
         self.high_24h = 0.0;
         self.low_24h = 0.0;
         for bucket in &self.window_24h {
@@ -112,7 +112,7 @@ impl LiveSymbolMarketData {
         }
     }
 
-    pub(super) fn push_24h(&mut self, ts_secs: i64, price: f64, qty: f64) {
+    pub(crate) fn push_24h(&mut self, ts_secs: i64, price: f64, qty: f64) {
         let minute = ts_secs - ts_secs % 60;
         match self.window_24h.back_mut() {
             // A clock step backwards lands in the newest bucket.
@@ -130,7 +130,7 @@ impl LiveSymbolMarketData {
 
     /// Replace the part of the window before `live_from_1m` with history.
     /// A minute seen live but missing from history is kept.
-    pub(super) fn apply_history(&mut self, now_secs: i64, live_from_1m: i64, bars_1m: &[Bar]) {
+    pub(crate) fn apply_history(&mut self, now_secs: i64, live_from_1m: i64, bars_1m: &[Bar]) {
         let cutoff = now_secs - 86_400;
         let mut merged: VecDeque<LiveBucket> = VecDeque::new();
         let mut live = self.window_24h.iter().peekable();
@@ -161,12 +161,12 @@ impl LiveSymbolMarketData {
 }
 
 #[derive(Default)]
-pub(super) struct LiveMarketData {
-    pub(super) by_symbol: HashMap<String, LiveSymbolMarketData>,
+pub(crate) struct LiveMarketData {
+    pub(crate) by_symbol: HashMap<String, LiveSymbolMarketData>,
 }
 
 impl LiveMarketData {
-    pub(super) fn ingest(&mut self, symbol: &str, ts_micros: u64, price: f64, qty: f64) -> [Vec<u8>; 4] {
+    pub(crate) fn ingest(&mut self, symbol: &str, ts_micros: u64, price: f64, qty: f64) -> [Vec<u8>; 4] {
         let ts_secs = (ts_micros / 1_000_000) as i64;
         let state = self.by_symbol.entry(symbol.to_string()).or_default();
         let (change, high, low, volume, kline, agg_1s, agg_5s) = state.ingest(ts_secs, price, qty);
@@ -211,7 +211,7 @@ impl LiveMarketData {
 impl LiveMarketData {
     /// Merge 1m history into a symbol's 24h window and return its ticker
     /// frame. `None` when the window is still empty.
-    pub(super) fn apply_history(
+    pub(crate) fn apply_history(
         &mut self,
         symbol: &str,
         now_secs: i64,
@@ -238,7 +238,7 @@ impl LiveMarketData {
     }
 }
 
-pub(super) fn update_live_bucket(
+pub(crate) fn update_live_bucket(
     bucket: &mut Option<LiveBucket>,
     start: i64,
     price: f64,

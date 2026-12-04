@@ -63,7 +63,7 @@ pub(super) async fn handle_klines(
 
 #[cfg(test)]
 mod tests {
-    use super::fallback::mock::*;
+    use crate::market::mock::*;
     use super::*;
 
     const LIVE_START: i64 = 600_000;

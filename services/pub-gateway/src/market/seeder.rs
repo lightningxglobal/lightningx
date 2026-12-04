@@ -57,7 +57,7 @@ pub(crate) fn spawn_seeder(
 
 #[cfg(test)]
 mod tests {
-    use super::fallback::mock::*;
+    use super::super::fallback::mock::*;
     use super::*;
 
     fn bar(time: i64) -> Bar {

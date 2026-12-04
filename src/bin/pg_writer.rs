@@ -50,6 +50,9 @@ async fn main() -> anyhow::Result<()> {
     let max_batch: usize = parse_env_u32("PG_WRITER_BATCH", 5_000) as usize;
     // Parallel writers, each with its own connection and transaction.
     let writers = parse_env_u32("PG_WRITER_PARALLEL", 4).clamp(1, max_conns.max(1)) as usize;
+    // PG_WRITER_BATCH is per writer: frames spread evenly over the lanes, so
+    // the size trigger scales with their number.
+    let max_batch = max_batch * writers;
     let flush_ms: u64 = parse_env_u32("PG_WRITER_FLUSH_MS", 50) as u64;
     // Keep the bridge bounded. When it is full, let Aeron retain unread
     // frames and continue servicing its client conductor.

@@ -1,0 +1,209 @@
+use super::*;
+use lightning_model::TransferRejectReason;
+use std::sync::atomic::Ordering::Relaxed;
+
+const UID: i64 = 1;
+// One lot at notional_scale 1e6: uPnL in atoms equals the mark move in ticks.
+const SCALE: i64 = 1_000_000;
+
+fn sym(name: &[u8]) -> [u8; 16] {
+    let mut s = [0u8; 16];
+    s[..name.len()].copy_from_slice(name);
+    s
+}
+
+fn engine_with(amount: i64) -> Arc<RiskEngine> {
+    let engine = RiskEngine::new();
+    engine.transfer_in(UID, amount, |_| {}).unwrap();
+    engine
+}
+
+/// Opens a one-lot long at `price` ticks with `margin` atoms of initial margin.
+fn open_long(engine: &RiskEngine, symbol: [u8; 16], price: i64, margin: i64) {
+    engine.check_and_reserve_margin(UID, margin).unwrap();
+    engine.on_fill(UID, symbol, 0, price, 1, margin, SCALE, 10, 50, 0);
+}
+
+fn available(engine: &RiskEngine) -> i64 {
+    engine.accounts.get(&UID).unwrap().available_margin.load(Relaxed)
+}
+
+fn state(engine: &RiskEngine) -> (i64, i64, u64) {
+    let a = engine.accounts.get(&UID).unwrap();
+    (a.equity, a.available_margin.load(Relaxed), a.version.load(Relaxed))
+}
+
+#[test]
+fn ensure_account_never_overwrites() {
+    let engine = engine_with(500);
+    engine.ensure_account(UID);
+    assert_eq!(engine.accounts.get(&UID).unwrap().equity, 500);
+    engine.ensure_account(2);
+    assert_eq!(engine.accounts.get(&2).unwrap().equity, 0);
+}
+
+#[test]
+fn transferable_excludes_order_and_position_margin() {
+    let engine = engine_with(1000);
+    engine.check_and_reserve_margin(UID, 200).unwrap();
+    // Half of the reserved order fills: 100 becomes position margin, 100 stays reserved.
+    engine.on_fill(UID, sym(b"BTC_USDT"), 0, 1000, 1, 100, SCALE, 10, 50, 0);
+    let view = engine.account_view(UID).unwrap();
+    assert_eq!(view.order_margin, 100);
+    assert_eq!(view.used_margin, 100);
+    assert_eq!(view.transferable, 800);
+}
+
+#[test]
+fn transferable_excludes_unrealized_profit() {
+    let engine = engine_with(1000);
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    // EWMA: (1500 + 9 * 1000) / 10 = 1050 → +50 on one lot.
+    engine.update_mark_price(sym(b"BTC_USDT"), 1500, SCALE);
+    let view = engine.account_view(UID).unwrap();
+    assert_eq!(view.unrealized_pnl, 50);
+    assert_eq!(view.equity, 1050);
+    assert_eq!(view.transferable, 900);
+}
+
+#[test]
+fn transferable_subtracts_unrealized_loss() {
+    let engine = engine_with(1000);
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    // EWMA: (500 + 9 * 1000) / 10 = 950 → −50 on one lot.
+    engine.update_mark_price(sym(b"BTC_USDT"), 500, SCALE);
+    let view = engine.account_view(UID).unwrap();
+    assert_eq!(view.unrealized_pnl, -50);
+    assert_eq!(view.transferable, 850);
+}
+
+#[test]
+fn transferable_is_zero_when_available_is_negative() {
+    let engine = engine_with(100);
+    engine.charge_fee(UID, 300);
+    let view = engine.account_view(UID).unwrap();
+    assert_eq!(view.available, -200);
+    assert_eq!(view.transferable, 0);
+}
+
+#[test]
+fn transfer_out_rejects_more_than_transferable() {
+    let engine = engine_with(1000);
+    let before = state(&engine);
+    assert_eq!(
+        engine.transfer_out(UID, 1001, |_| {}),
+        Err(TransferRejectReason::InsufficientTransferable)
+    );
+    assert_eq!(state(&engine), before);
+    assert_eq!(engine.transfer_out(UID, 1000, |_| {}), Ok(()));
+    assert_eq!(state(&engine).0, 0);
+}
+
+#[test]
+fn transfer_rejects_invalid_amount_and_unknown_account() {
+    let engine = engine_with(1000);
+    assert_eq!(engine.transfer_in(UID, 0, |_| {}), Err(TransferRejectReason::InvalidAmount));
+    assert_eq!(engine.transfer_out(UID, -1, |_| {}), Err(TransferRejectReason::InvalidAmount));
+    assert_eq!(engine.transfer_out(99, 1, |_| {}), Err(TransferRejectReason::UnknownAccount));
+    assert!(engine.accounts.get(&99).is_none());
+}
+
+#[test]
+fn transfer_out_rejects_without_mark_price() {
+    let engine = engine_with(1000);
+    // on_fill seeds mark_prices with the fill price; that is not a mark update.
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+}
+
+#[test]
+fn transfer_out_needs_a_mark_for_every_held_symbol() {
+    let engine = engine_with(1000);
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    open_long(&engine, sym(b"ETH_USDT"), 1000, 100);
+    engine.update_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
+    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+    engine.update_mark_price(sym(b"ETH_USDT"), 1000, SCALE);
+    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Ok(()));
+}
+
+#[test]
+fn transfer_out_rejects_restricted_account() {
+    let engine = engine_with(1000);
+    assert!(engine.set_account_status(UID, RiskStatus::MarginCall));
+    assert_eq!(
+        engine.transfer_out(UID, 1, |_| {}),
+        Err(TransferRejectReason::AccountRestricted)
+    );
+    assert_eq!(engine.transfer_in(UID, 1, |_| {}), Ok(()));
+    assert_eq!(state(&engine).0, 1001);
+}
+
+#[test]
+fn transfer_out_and_reserve_cannot_both_take_the_last_margin() {
+    let engine = engine_with(1000);
+    let e1 = engine.clone();
+    let mover = std::thread::spawn(move || {
+        for _ in 0..10_000 {
+            let all = e1.account_view(UID).unwrap().transferable;
+            if all > 0 && e1.transfer_out(UID, all, |_| {}).is_ok() {
+                e1.transfer_in(UID, all, |_| {}).unwrap();
+            }
+            assert!(available(&e1) >= 0);
+        }
+    });
+    let e2 = engine.clone();
+    let reserver = std::thread::spawn(move || {
+        for _ in 0..10_000 {
+            let all = available(&e2);
+            if all > 0 && e2.check_and_reserve_margin(UID, all).is_ok() {
+                e2.release_order_margin(UID, all);
+            }
+            assert!(available(&e2) >= 0);
+        }
+    });
+    mover.join().unwrap();
+    reserver.join().unwrap();
+    let view = engine.account_view(UID).unwrap();
+    assert_eq!((view.equity, view.available, view.order_margin), (1000, 1000, 0));
+}
+
+#[test]
+fn reserve_all_then_transfer_out_fails() {
+    let engine = engine_with(1000);
+    engine.check_and_reserve_margin(UID, 1000).unwrap();
+    assert_eq!(
+        engine.transfer_out(UID, 1, |_| {}),
+        Err(TransferRejectReason::InsufficientTransferable)
+    );
+}
+
+#[test]
+fn transfer_out_all_then_reserve_fails() {
+    let engine = engine_with(1000);
+    engine.transfer_out(UID, 1000, |_| {}).unwrap();
+    assert!(engine.check_and_reserve_margin(UID, 1).is_err());
+}
+
+#[test]
+fn transfer_bumps_version() {
+    let engine = engine_with(1000);
+    let v0 = state(&engine).2;
+
+    let mut emitted = None;
+    engine.transfer_out(UID, 400, |s| emitted = Some(s)).unwrap();
+    let s = emitted.take().unwrap();
+    assert_eq!(s.version, v0 + 1);
+    assert_eq!((s.user_id, s.equity, s.cash), (UID, 600, 600));
+
+    engine.transfer_in(UID, 100, |s| emitted = Some(s)).unwrap();
+    let s = emitted.take().unwrap();
+    assert_eq!(s.version, v0 + 2);
+    assert_eq!((s.equity, s.cash), (700, 700));
+
+    let mut called = false;
+    assert!(engine.transfer_out(UID, 10_000, |_| called = true).is_err());
+    assert!(engine.transfer_in(UID, 0, |_| called = true).is_err());
+    assert!(!called);
+    assert_eq!(state(&engine).2, v0 + 2);
+}

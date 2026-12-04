@@ -175,6 +175,11 @@ impl RiskEngine {
                 acct.mark_price_ever_updated = true;
             }
         }
+        // Registered after every position carries this mark, with no
+        // other lock held (transfer reads this set inside positions.iter).
+        if !self.mark_updated_symbols.contains(&symbol) {
+            self.mark_updated_symbols.insert(symbol);
+        }
     }
 
     /// Called every ~10ms from a dedicated timer task.  Scans open-position users,

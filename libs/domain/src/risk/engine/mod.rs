@@ -19,6 +19,10 @@ pub struct RiskEngine {
     /// Insurance fund balance in cents.  Positive = surplus absorbed from profitable
     /// liquidations; negative = fund debt from socialised losses.
     pub insurance_fund_atoms: AtomicI64,
+    /// Symbols that have had a mark-price update in this process. A fill
+    /// seeds `mark_prices` with its own price, so presence there proves
+    /// nothing; transfers out need every held symbol to be in this set.
+    pub mark_updated_symbols: dashmap::DashSet<[u8; 16]>,
 }
 
 impl RiskEngine {
@@ -30,6 +34,7 @@ impl RiskEngine {
             symbol_position_index: DashMap::new(),
             symbol_oi_lots: DashMap::new(),
             insurance_fund_atoms: AtomicI64::new(0),
+            mark_updated_symbols: dashmap::DashSet::new(),
         })
     }
 
@@ -294,11 +299,15 @@ fn refresh_unrealized_pnl(pos: &mut PositionRiskState, notional_scale: i64) {
 }
 
 pub use restore::{hydrate_values, restore_account};
+pub use transfer::AccountView;
 
 mod fills;
 mod limits;
 mod liquidation;
 mod margin;
 mod restore;
+mod transfer;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transfer_tests;

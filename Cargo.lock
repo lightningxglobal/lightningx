@@ -1465,6 +1465,7 @@ dependencies = [
  "hmac",
  "jsonwebtoken",
  "lightning-matching-core",
+ "lightning-model",
  "redis",
  "serde",
  "serde_json",

@@ -389,7 +389,7 @@ async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Res
         Err(_) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
     };
     tokio::spawn(async move {
-        let Ok(mut socket) = upgrade.await else {
+        let Ok(socket) = upgrade.await else {
             return;
         };
         let connection = gateway.next_connection.fetch_add(1, Ordering::Relaxed);

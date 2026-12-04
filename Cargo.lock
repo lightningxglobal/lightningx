@@ -1743,6 +1743,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jsonwebtoken",
  "lightning-domain",
  "lightning-infra",
  "lightning-matching-core",

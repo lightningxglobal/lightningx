@@ -27,6 +27,7 @@ redis.workspace = true
 chrono.workspace = true
 anyhow.workspace = true
 reqwest.workspace = true
+jsonwebtoken.workspace = true
 criterion.workspace = true
 serial_test.workspace = true
 
@@ -206,6 +207,10 @@ path = "tests/accounts/withdrawal_lifecycle.rs"
 [[test]]
 name = "account_service"
 path = "tests/account_service/account_service.rs"
+
+[[test]]
+name = "query_service"
+path = "tests/query_service/query_service.rs"
 
 [[test]]
 name = "data_klines"

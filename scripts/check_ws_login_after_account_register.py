@@ -13,7 +13,9 @@ Prints WS-LOGIN-WARM-OK and exits 0 when the order is accepted.
 """
 import base64, json, os, socket, struct, sys, urllib.request, uuid
 
-AUTH_OK, ORDER_ACCEPTED, ORDER_REJECTED, ORDER_SUBMITTED, ERROR_MSG = 1, 3, 4, 5, 13
+# The desk answers an accepted order with ORDER_SUBMITTED when inline acks
+# are on, otherwise with the engine's ORDER_UPDATE.
+AUTH_OK, ORDER_ACCEPTED, ORDER_REJECTED, ORDER_SUBMITTED, ORDER_UPDATE, ERROR_MSG = 1, 3, 4, 5, 6, 13
 
 
 def post(url, body):
@@ -62,11 +64,16 @@ class Ws:
                 return payload
 
     def wait_for(self, kinds):
-        for _ in range(50):
-            frame = self.recv()
-            if frame and frame[0] in kinds:
-                return frame
-        raise SystemExit(f"FAIL: none of {kinds} arrived")
+        seen = []
+        try:
+            for _ in range(50):
+                frame = self.recv()
+                if frame and frame[0] in kinds:
+                    return frame
+                seen.append(frame[0] if frame else None)
+        except socket.timeout:
+            pass
+        raise SystemExit(f"FAIL: none of {sorted(kinds)} arrived; saw message types {seen}")
 
 
 def main():
@@ -84,8 +91,8 @@ def main():
     ws.send_text(json.dumps({
         "type": "place_order", "client_order_id": uuid.uuid4().hex[:16], "symbol": "BTC_USDT",
         "side": "buy", "order_type": "limit", "price": 40000.0, "qty": 0.001}))
-    frame = ws.wait_for({ORDER_ACCEPTED, ORDER_SUBMITTED, ORDER_REJECTED, ERROR_MSG})
-    if frame[0] in (ORDER_ACCEPTED, ORDER_SUBMITTED):
+    frame = ws.wait_for({ORDER_ACCEPTED, ORDER_SUBMITTED, ORDER_UPDATE, ORDER_REJECTED, ERROR_MSG})
+    if frame[0] in (ORDER_ACCEPTED, ORDER_SUBMITTED, ORDER_UPDATE):
         print("WS-LOGIN-WARM-OK")
         return
     raise SystemExit(f"FAIL: order rejected (message type {frame[0]}): {frame[1:120]!r}")

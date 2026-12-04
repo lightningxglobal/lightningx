@@ -20,11 +20,11 @@ use std::time::{Duration, Instant};
 
 use aeron_wrapper::AeronClient;
 use lightning_infra::db;
-use lightning_storage::pg_store::{PgWriteBatch, load_checkpoints};
-use lightning_transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM};
-use lightning_transport::aeron_transport::{PersistPublisher, PersistSubscriber};
-use lightning_transport::journal::{JournalReplayer, PERSIST_REPLAY_STREAM};
-use lightning_transport::persist_event::{PersistFrame, TradeInsertPayload, pack_str};
+use lightning_storage::pg::pg_store::{PgWriteBatch, load_checkpoints};
+use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM};
+use lightning_transport::aeron::aeron_transport::{PersistPublisher, PersistSubscriber};
+use lightning_transport::aeron::journal::{JournalReplayer, PERSIST_REPLAY_STREAM};
+use lightning_transport::wire::persist_event::{PersistFrame, TradeInsertPayload, pack_str};
 use sqlx::PgPool;
 
 const CONTROL_PORT: u16 = 18920;
@@ -191,7 +191,7 @@ async fn frames_lost_by_down_consumer_are_recovered_from_journal() {
 
         // ── Phase 1: "desk" records + publishes 1..=100 ─────────────────
         let recorder = wait_for("archive connect", Duration::from_secs(20), || {
-            lightning_transport::journal::JournalRecorder::start(
+            lightning_transport::aeron::journal::JournalRecorder::start(
                 &client,
                 &cfg2,
                 PERSIST_CHANNEL,
@@ -319,7 +319,7 @@ async fn frames_lost_by_down_consumer_are_recovered_from_journal() {
     // its publication goes away). A future cutoff purges it; active
     // recordings would be skipped by stopped_at_ms() == None.
     let purge_stats = tokio::task::spawn_blocking(move || {
-        let mut recorder = lightning_transport::journal::JournalRecorder::start(
+        let mut recorder = lightning_transport::aeron::journal::JournalRecorder::start(
             &client_purge,
             &config_purge,
             PERSIST_CHANNEL,

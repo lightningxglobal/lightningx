@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
 
-use lightning_transport::oms_rpc::{
+use lightning_transport::gateway_link::oms_rpc::{
     Principal, packet_into_request, response_into_packet, status_packet, with_principal,
 };
 use aeron_wrapper::AeronClient;
@@ -14,15 +14,15 @@ use dashmap::DashMap;
 use tokio::sync::{mpsc, oneshot};
 use tower_service::Service;
 
-use lightning_transport::aeron_channels::{OMS_FUNDING_STREAM, aeron_dir};
-use crate::api::AppState;
+use lightning_transport::aeron::aeron_channels::{OMS_FUNDING_STREAM, aeron_dir};
+use crate::entry::rest::AppState;
 use lightning_infra::idle::Idle;
-use lightning_transport::oms_aeron::{FRAGMENT_LIMIT, OmsPublication, subscribe};
-use lightning_transport::oms_link::{
+use lightning_transport::gateway_link::oms_aeron::{FRAGMENT_LIMIT, OmsPublication, subscribe};
+use lightning_transport::gateway_link::oms_link::{
     Frame, FrameKind, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
 };
-use lightning_transport::persist_event::{FundingSettledPayload, PersistFrame};
-use lightning_transport::ws_reply::{QueuedReply, ReplyTarget, WsReplySender};
+use lightning_transport::wire::persist_event::{FundingSettledPayload, PersistFrame};
+use lightning_transport::gateway_link::ws_reply::{QueuedReply, ReplyTarget, WsReplySender};
 
 const LOG_TARGET: &str = "lightning_exchange::oms";
 
@@ -104,7 +104,7 @@ struct Admission {
 }
 
 fn order_key(packet: &[u8]) -> Option<String> {
-    use lightning_transport::ws_sbe;
+    use lightning_transport::wire::ws_sbe;
     let (&format, body) = packet.split_first()?;
     match format {
         0 => {
@@ -148,7 +148,7 @@ type OrderOwner = Arc<dyn Fn(i64, u64) -> bool + Send + Sync>;
 pub async fn start(config: Config, state: AppState, is_owner: OrderOwner) -> Result<()> {
     let replies = Arc::new(ArrayQueue::new(REPLY_QUEUE));
     let subscriptions = Arc::new(DashMap::new());
-    let mut rest = crate::api::rest_router(state.clone());
+    let mut rest = crate::entry::rest::rest_router(state.clone());
     let (management, mut requests) = mpsc::channel::<Packet>(COMMANDS_PER_WORKER);
     let management_replies = replies.clone();
     tokio::spawn(async move {
@@ -419,7 +419,7 @@ fn run_reply_sender(
                     ReplyTarget::User(user) => Some(user),
                     ReplyTarget::Session(route)
                         if reply.kind == FrameKind::PrivateEvent
-                            && reply.payload.first() == Some(&lightning_transport::ws_sbe::ORDER_UPDATE) =>
+                            && reply.payload.first() == Some(&lightning_transport::wire::ws_sbe::ORDER_UPDATE) =>
                     {
                         Some(route.user_id())
                     }
@@ -482,7 +482,7 @@ fn rejection(route: RequestRoute, rest: bool, status: StatusCode, reason: &str) 
         Packet {
             kind: FrameKind::RequestReply,
             route,
-            payload: lightning_transport::ws_sbe::encode_error(reason),
+            payload: lightning_transport::wire::ws_sbe::encode_error(reason),
         }
     }
 }
@@ -492,7 +492,7 @@ async fn apply_funding(
     mut decisions: mpsc::Receiver<FundingSettledPayload>,
     locks: Arc<[UserLock]>,
 ) {
-    use lightning_domain::funding::{apply_delta_in_memory, compute_settlement};
+    use lightning_domain::risk::funding::{apply_delta_in_memory, compute_settlement};
     let mut applied = BTreeMap::<[u8; 16], i64>::new();
     while let Some(decision) = decisions.recv().await {
         let symbol = decision.symbol;
@@ -522,7 +522,7 @@ async fn apply_funding(
         }
         applied.insert(symbol, boundary);
         state.funding_view.insert(
-            lightning_transport::persist_event::unpack_str(&symbol).to_owned(),
+            lightning_transport::wire::persist_event::unpack_str(&symbol).to_owned(),
             (decision.next_settlement_at_ms, decision.rate_e9, 0),
         );
     }
@@ -556,7 +556,7 @@ async fn run_worker(
                     continue;
                 }
                 if !state.account_cache.contains_key(&user) {
-                    crate::api::warm_account_cache_for(&state, user).await;
+                    crate::entry::rest::warm_account_cache_for(&state, user).await;
                 }
                 let subscriptions = users
                     .entry(user)
@@ -582,7 +582,7 @@ async fn run_worker(
                     Packet {
                         kind: FrameKind::RequestReply,
                         route,
-                        payload: lightning_transport::ws_sbe::encode_auth_ok(user),
+                        payload: lightning_transport::wire::ws_sbe::encode_auth_ok(user),
                     },
                 );
             }
@@ -616,7 +616,7 @@ async fn run_worker(
                             if receipt.request == packet.payload {
                                 Some(receipt.ack.clone())
                             } else {
-                                Some(lightning_transport::ws_sbe::encode_order_rejected(
+                                Some(lightning_transport::wire::ws_sbe::encode_order_rejected(
                                     0,
                                     "client order key has different content",
                                 ))
@@ -635,19 +635,19 @@ async fn run_worker(
                                     Ok(None)
                                 };
                             match existing {
-                                Ok(Some(_)) => Some(lightning_transport::ws_sbe::encode_order_rejected(
+                                Ok(Some(_)) => Some(lightning_transport::wire::ws_sbe::encode_order_rejected(
                                     0,
                                     "client order key already exists; query order status",
                                 )),
                                 Err(error) => {
                                     tracing::warn!(target: LOG_TARGET, %error, user, "failed to verify existing client order key");
-                                    Some(lightning_transport::ws_sbe::encode_order_rejected(
+                                    Some(lightning_transport::wire::ws_sbe::encode_order_rejected(
                                         0,
                                         "client order key check unavailable",
                                     ))
                                 }
                                 Ok(None) => {
-                                    let response = crate::ws_handler::handle_oms_order(
+                                    let response = crate::entry::ws::handle_oms_order(
                                         user,
                                         &packet.payload,
                                         &state,
@@ -658,7 +658,7 @@ async fn run_worker(
                                     .await;
                                     if let Some((key, ack)) =
                                         order_key.zip(response.as_ref().filter(|ack| {
-                                            ack.first() == Some(&lightning_transport::ws_sbe::ORDER_SUBMITTED)
+                                            ack.first() == Some(&lightning_transport::wire::ws_sbe::ORDER_SUBMITTED)
                                         }))
                                     {
                                         if history.len() == ADMISSION_CACHE_CAPACITY {
@@ -680,7 +680,7 @@ async fn run_worker(
                             }
                         }
                     }
-                    None => Some(lightning_transport::ws_sbe::encode_error("OMS session unavailable")),
+                    None => Some(lightning_transport::wire::ws_sbe::encode_error("OMS session unavailable")),
                 };
                 if let Some(payload) = payload {
                     enqueue_reply(

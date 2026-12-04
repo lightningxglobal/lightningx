@@ -5,7 +5,7 @@
 
 use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
-use lightning_storage::reconcile::check_account_invariants;
+use lightning_storage::pg::reconcile::check_account_invariants;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 

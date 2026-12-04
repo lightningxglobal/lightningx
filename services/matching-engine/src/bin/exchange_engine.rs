@@ -1,31 +1,31 @@
 use aeron_wrapper::AeronClient;
-use lightning_matching_core::matching::execution_log::ExecutionLog;
+use lightning_matching_core::recovery::execution_log::ExecutionLog;
 use std::path::{Path, PathBuf};
 
 #[path = "support/execution_journal.rs"]
 mod execution_journal;
 use execution_journal::Event as ExecutionEvent;
-use lightning_domain::models::DbOrder;
+use lightning_domain::user::models::DbOrder;
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, OrderStatus, PoolConfig};
 use lightning_matching_core::market_data::DepthSnapshotEvent;
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_storage::account_repository::AccountRepository;
+use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_transport::{
     InboundMsg, MarketDataPublisher, OrderSubscriber, OrderUpdateMsg, OrderUpdatePublisher,
     TradePublisher,
 };
-use lightning_transport::aeron_channels::{
+use lightning_transport::aeron::aeron_channels::{
     DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, METRICS_CHANNEL, METRICS_STREAM,
     ORDER_UPDATE_STREAM_BASE, TRADE_STREAM, aeron_dir, depth_channel, order_update_channel,
     order_update_stream_for_desk, orders_channel, orders_stream_for_symbol, trade_channel,
 };
-use lightning_transport::aeron_transport::{
+use lightning_transport::aeron::aeron_transport::{
     AeronMarketDataPublisher, AeronOrderSubscriber, AeronOrderUpdatePublisher,
     AeronTradePublisher, separate_ipc_order_sessions_enabled,
 };
-use lightning_transport::sbe::TradeNotification;
+use lightning_transport::wire::sbe::TradeNotification;
 use lightning_transport::tracer::{ENGINE_INSTANCE_ID, spawn_tracer};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -532,7 +532,7 @@ fn spawn_symbol_thread(
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| {
-                    if lightning_transport::journal::archive_config_from_env().is_some() {
+                    if lightning_transport::aeron::journal::archive_config_from_env().is_some() {
                         60
                     } else {
                         0
@@ -650,14 +650,14 @@ fn spawn_symbol_thread(
             // All archive control calls run on THIS thread, which drives
             // this client's conductor — per the archive threading contract.
             let journal_cfg =
-                lightning_transport::journal::archive_config_from_env();
+                lightning_transport::aeron::journal::archive_config_from_env();
             let mut journal_replayer = None;
             let mut journal_pending: std::collections::VecDeque<aeron_wrapper::RecordingSummary> =
                 Default::default();
             let mut _journal_recorder = None;
             if let Some(cfg) = &journal_cfg {
                 let mut replayer =
-                    lightning_transport::journal::JournalReplayer::connect(&client, cfg)
+                    lightning_transport::aeron::journal::JournalReplayer::connect(&client, cfg)
                         .unwrap_or_else(|e| panic!("[{symbol}] journal connect: {e}"));
                 let recordings = replayer
                     .recordings("aeron", orders_stream)
@@ -670,7 +670,7 @@ fn spawn_symbol_thread(
                 journal_pending.extend(recordings);
                 journal_replayer = Some(replayer);
                 _journal_recorder = Some(
-                    lightning_transport::journal::JournalRecorder::start(
+                    lightning_transport::aeron::journal::JournalRecorder::start(
                         &client,
                         cfg,
                         &orders_channel(),
@@ -680,7 +680,7 @@ fn spawn_symbol_thread(
                 );
             }
             let journal_replay_stream = orders_stream
-                + lightning_transport::journal::ORDERS_REPLAY_STREAM_OFFSET;
+                + lightning_transport::aeron::journal::ORDERS_REPLAY_STREAM_OFFSET;
             let mut replay_sub: Option<AeronOrderSubscriber> = None;
 
             loop {
@@ -1386,7 +1386,7 @@ fn spawn_symbol_thread(
                                     let snap = engine.snapshot_resting();
                                     let n = snap.orders.len();
                                     if let Err(e) = rt.block_on(
-                                        lightning_matching_core::matching::engine_snapshot::save(
+                                        lightning_matching_core::recovery::engine_snapshot::save(
                                             &snapshot_pool_thread, &symbol, &snap, rec_id, pos,
                                         ),
                                     ) {
@@ -1444,7 +1444,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
 
-    let journal_mode = lightning_transport::journal::archive_config_from_env().is_some();
+    let journal_mode = lightning_transport::aeron::journal::archive_config_from_env().is_some();
     let execution_dir = std::env::var_os("MATCHER_EXECUTION_DIR").map(PathBuf::from);
     let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");
     if separate_ipc_order_sessions_enabled(&orders_channel()) && (journal_mode || leader_election) {
@@ -1857,7 +1857,7 @@ async fn main() -> anyhow::Result<()> {
         // than genesis. Only in journal mode (a snapshot without bounded
         // replay would be re-applied from genesis and double-count).
         let snap_bound = if journal_mode {
-            match lightning_matching_core::matching::engine_snapshot::load_latest(&snapshot_pool, symbol).await {
+            match lightning_matching_core::recovery::engine_snapshot::load_latest(&snapshot_pool, symbol).await {
                 Ok(Some((snap, rec_id, pos))) => {
                     let n = engine.restore_resting(&snap);
                     tracing::info!(

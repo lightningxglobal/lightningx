@@ -8,7 +8,7 @@
 use lightning_storage::redis_store::{
     KEY_ACTIVE_ORDERS, apply_frame, key_account, key_order, key_user_orders,
 };
-use lightning_transport::persist_event::{
+use lightning_transport::wire::persist_event::{
     AccountSetPayload, OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
     PersistFrame, pack_str,
 };

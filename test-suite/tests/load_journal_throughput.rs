@@ -20,11 +20,11 @@ use std::time::{Duration, Instant};
 
 use aeron_wrapper::AeronClient;
 use common::*;
-use lightning_transport::sbe::NewOrderRequest;
-use lightning_transport::aeron_channels::{
+use lightning_transport::wire::sbe::NewOrderRequest;
+use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
-use lightning_transport::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
+use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
 
 const CONTROL_PORT: u16 = 19030;
 const SYMBOL: &str = "BTC_USDT";

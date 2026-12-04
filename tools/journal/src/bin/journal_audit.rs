@@ -17,13 +17,13 @@ use std::time::Duration;
 
 use aeron_wrapper::AeronClient;
 use lightning_infra::db;
-use lightning_storage::pg_store::load_checkpoints;
-use lightning_transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
-use lightning_transport::aeron_transport::PersistSubscriber;
-use lightning_transport::journal::{
+use lightning_storage::pg::pg_store::load_checkpoints;
+use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
+use lightning_transport::aeron::aeron_transport::PersistSubscriber;
+use lightning_transport::aeron::journal::{
     JournalReplayer, JOURNAL_RESTART_JUMP, archive_config_from_env,
 };
-use lightning_transport::persist_event::PersistKind;
+use lightning_transport::wire::persist_event::PersistKind;
 
 /// Private replay stream for audits — never collides with live (31) or
 /// writer catch-up replays.

@@ -1,4 +1,4 @@
-use lightning_storage::account_repository::AccountRepository;
+use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
 use sqlx::{PgPool, Row};
@@ -231,7 +231,7 @@ async fn settle_with_trade_record_is_atomic_and_idempotent() {
         .expect("freeze buyer");
     repo.freeze_atoms(seller, "BTC", qty).await.expect("freeze seller");
 
-    let trade = lightning_storage::account_repository::SettleTradeRecord {
+    let trade = lightning_storage::pg::account_repository::SettleTradeRecord {
         symbol: "BTC_USDT".into(),
         buy_order_id: 955_000_001,
         sell_order_id: 955_000_002,

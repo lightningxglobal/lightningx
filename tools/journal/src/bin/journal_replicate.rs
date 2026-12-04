@@ -27,10 +27,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aeron_wrapper::AeronClient;
-use lightning_transport::aeron_channels::{
+use lightning_transport::aeron::aeron_channels::{
     PERSIST_STREAM, aeron_dir, orders_stream_for_symbol,
 };
-use lightning_transport::journal::{JournalReplayer, archive_config_from_env};
+use lightning_transport::aeron::journal::{JournalReplayer, archive_config_from_env};
 
 fn streams_from_env() -> Vec<i32> {
     if let Ok(v) = std::env::var("REPLICATE_STREAMS") {

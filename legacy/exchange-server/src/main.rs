@@ -1,12 +1,12 @@
 use dashmap::DashMap;
-use lightning_domain::models::DbOrder;
+use lightning_domain::user::models::DbOrder;
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_oms::api::{AccountCache, AppState, UserTxRegistry, router};
-use lightning_oms::ws_handler::market_data_broadcaster;
-use lightning_storage::account_repository::AccountRepository;
+use lightning_oms::entry::rest::{AccountCache, AppState, UserTxRegistry, router};
+use lightning_oms::entry::ws::market_data_broadcaster;
+use lightning_storage::pg::account_repository::AccountRepository;
 use sqlx::PgPool;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -340,15 +340,15 @@ async fn main() -> anyhow::Result<()> {
 
     seed_demo_if_empty(&pool).await;
 
-    let read_pool = Arc::new(lightning_oms::read_actor::ReadActorPool::new());
-    let market_fanout = Arc::new(lightning_oms::api::MarketFanout::new_with_actors(
+    let read_pool = Arc::new(lightning_oms::conn::read_actor::ReadActorPool::new());
+    let market_fanout = Arc::new(lightning_oms::entry::rest::MarketFanout::new_with_actors(
         read_pool.market_senders(),
     ));
 
     // Per-user order-entry rate limiter (WS_RL_* env; off by default).
     // Restore persisted buckets so a restart doesn't mint fresh budgets.
     let rate_limiter = std::sync::Arc::new(
-        lightning_oms::rate_limit::SharedRateLimiter::from_env(),
+        lightning_oms::entry::rate_limit::SharedRateLimiter::from_env(),
     );
 
     let state = AppState {
@@ -360,7 +360,7 @@ async fn main() -> anyhow::Result<()> {
         engines: Some(Arc::new(engines)),
         market_fanout,
         public_market_data_enabled: true,
-        response_stream_id: lightning_transport::aeron_channels::ORDER_UPDATE_STREAM,
+        response_stream_id: lightning_transport::aeron::aeron_channels::ORDER_UPDATE_STREAM,
         desk_id: 0,
         user_tx: Arc::new(UserTxRegistry::new()),
         next_order_id: Arc::new(AtomicU64::new(max_order_id + 1)),
@@ -378,7 +378,7 @@ async fn main() -> anyhow::Result<()> {
         redis: None,
         persist_pub: None,
         vwap_cache: Arc::new(dashmap::DashMap::new()),
-        write_pool: Arc::new(lightning_oms::write_actor::WriteActorPool::new()),
+        write_pool: Arc::new(lightning_oms::conn::write_actor::WriteActorPool::new()),
         read_pool,
         risk_engine: lightning_domain::risk::RiskEngine::new(),
         risk_tiers: Arc::new(lightning_domain::risk::calc::parse_risk_tiers(

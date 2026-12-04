@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod sbe_encoding_tests {
-    use crate::sbe::{
+    use crate::wire::sbe::{
         self, CancelOrderRequest, NewOrderRequest, TEMPLATE_ORDER_UPDATE,
         TEMPLATE_TRADE_NOTIFICATION, TradeNotification,
     };

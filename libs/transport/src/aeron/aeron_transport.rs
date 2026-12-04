@@ -7,11 +7,11 @@ use lightning_matching_core::market_data::{Depth50SnapshotEvent, DepthSnapshotEv
 /// - Stream 2: 出站订单更新 (OrderAccepted/Filled/etc)
 /// - Stream 3: 出站成交 (TradeNotification)
 /// - Stream 4: 出站行情 (DepthSnapshot/Depth50/Level2)
-use crate::sbe::{
+use crate::wire::sbe::{
     self, CancelOrderRequest, NewOrderRequest, TEMPLATE_ORDER_UPDATE, TEMPLATE_TRADE_NOTIFICATION,
     TradeNotification,
 };
-use crate::counter_forward::{
+use crate::aeron::counter_forward::{
     COUNTER_FORWARD_KIND_CANCEL, COUNTER_FORWARD_KIND_NEW_ORDER, COUNTER_FORWARD_KIND_WS_FRAME,
     CounterForwardCancel, CounterForwardMsg, CounterForwardNewOrder, CounterForwardWsFrame,
 };
@@ -98,7 +98,7 @@ impl PollCallback for OrderInboundCallback {
             1 => {
                 // Single audited decode path (covered by the hostile-input
                 // robustness suite) instead of a local unsafe read.
-                if let Some(req) = crate::sbe::decode_new_order(data) {
+                if let Some(req) = crate::wire::sbe::decode_new_order(data) {
                     if let Err(rtrb::PushError::Full(_)) = self.tx.push(InboundMsg::NewOrder(req))
                     {
                         self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -117,7 +117,7 @@ impl PollCallback for OrderInboundCallback {
                 }
             }
             2 => {
-                if let Some(req) = crate::sbe::decode_cancel_order(data) {
+                if let Some(req) = crate::wire::sbe::decode_cancel_order(data) {
                     if let Err(rtrb::PushError::Full(_)) =
                         self.tx.push(InboundMsg::CancelOrder(req))
                     {
@@ -642,19 +642,19 @@ impl DeskOrderPublisher {
 
     pub fn publish_new_order(
         &mut self,
-        req: &crate::sbe::NewOrderRequest,
+        req: &crate::wire::sbe::NewOrderRequest,
     ) -> Result<(), crate::TransportError> {
         self.publish_frame(72, |buf| {
-            let _ = crate::sbe::encode_new_order(req, buf);
+            let _ = crate::wire::sbe::encode_new_order(req, buf);
         })
     }
 
     pub fn publish_cancel(
         &mut self,
-        req: &crate::sbe::CancelOrderRequest,
+        req: &crate::wire::sbe::CancelOrderRequest,
     ) -> Result<(), crate::TransportError> {
         self.publish_frame(32, |buf| {
-            let _ = crate::sbe::encode_cancel_order(req, buf);
+            let _ = crate::wire::sbe::encode_cancel_order(req, buf);
         })
     }
 }
@@ -1027,7 +1027,7 @@ impl DeskDepthSubscriber {
 // PersistEvent — desk-server → redis-writer / pg-writer
 // ============================================================================
 
-use crate::persist_event::{FRAME_SIZE as PERSIST_FRAME_SIZE, PersistFrame};
+use crate::wire::persist_event::{FRAME_SIZE as PERSIST_FRAME_SIZE, PersistFrame};
 
 const PERSIST_RING: usize = 16 * 1024;
 

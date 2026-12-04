@@ -1,4 +1,4 @@
-use lightning_matching_core::matching::execution_log::{ExecutionLog, Outcome};
+use lightning_matching_core::recovery::execution_log::{ExecutionLog, Outcome};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;

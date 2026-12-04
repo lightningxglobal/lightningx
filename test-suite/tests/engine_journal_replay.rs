@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::AeronClient;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_transport::sbe::{CancelOrderRequest, NewOrderRequest};
-use lightning_transport::aeron_transport::{AeronOrderSubscriber, DeskOrderPublisher};
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+use lightning_transport::aeron::aeron_transport::{AeronOrderSubscriber, DeskOrderPublisher};
 use lightning_transport::{InboundMsg, OrderSubscriber};
-use lightning_transport::journal::{
+use lightning_transport::aeron::journal::{
     JournalRecorder, JournalReplayer, ORDERS_REPLAY_STREAM_OFFSET,
 };
 

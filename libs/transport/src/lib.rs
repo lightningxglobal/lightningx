@@ -1,21 +1,12 @@
-pub mod aeron_channels;
-pub mod aeron_transport;
-pub mod counter_forward;
-pub mod journal;
-pub mod oms_aeron;
-pub mod oms_link;
-pub mod oms_rpc;
-pub mod order_update;
-pub mod persist_event;
-pub mod sbe;
+pub mod aeron;
+pub mod gateway_link;
 pub mod tracer;
-pub mod ws_sbe;
-pub mod ws_reply;
+pub mod wire;
 
 /// Transport层抽象 - Aeron的trait定义 + Mock实现
 ///
 /// 用于屏蔽实际Aeron实现，通过trait定义来实现解耦和测试隔离
-pub use self::sbe::{CancelOrderRequest, NewOrderRequest, TradeNotification};
+pub use self::wire::sbe::{CancelOrderRequest, NewOrderRequest, TradeNotification};
 use lightning_matching_core::market_data::{Depth50SnapshotEvent, DepthSnapshotEvent, Level2SnapshotEvent};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -49,7 +40,7 @@ pub struct OrderMeta {
     /// REST publishes the order and reservation before matching acknowledges it.
     pub provisional_persisted: bool,
     /// Capacity on the submitting WebSocket for its first matching response.
-    pub first_reply_slot: Option<ws_reply::WsReplySlot>,
+    pub first_reply_slot: Option<gateway_link::ws_reply::WsReplySlot>,
     /// Non-zero only for forced-liquidation orders.
     /// The user is settled at this price; the exchange pockets the spread vs actual fill price.
     pub liq_price_ticks: i64,
@@ -506,29 +497,26 @@ mod tests {
 /// fuzz/fuzz_targets/decode_all.rs (coverage-guided, nightly, offline).
 /// Keep this list in sync when adding decoders.
 pub fn fuzz_exercise_decoders(buf: &[u8]) {
-    let _ = sbe::decode_header(buf);
-    let _ = sbe::decode_new_order(buf);
-    let _ = sbe::decode_cancel_order(buf);
-    let _ = sbe::decode_order_update(buf);
-    let _ = persist_event::PersistFrame::from_bytes(buf);
-    let _ = ws_sbe::decode_msg_type(buf);
-    let _ = ws_sbe::decode_order_update(buf);
-    let _ = ws_sbe::decode_order_accepted(buf);
-    let _ = ws_sbe::decode_order_rejected(buf);
-    let _ = ws_sbe::decode_order_submitted(buf);
-    let _ = ws_sbe::decode_symbol_from_depth(buf);
-    let _ = ws_sbe::decode_symbol_from_trade(buf);
-    let _ = ws_sbe::decode_symbol_from_ticker(buf);
-    let _ = ws_sbe::decode_symbol_from_kline(buf);
-    let _ = ws_sbe::decode_symbol_from_agg_trade(buf);
-    let _ = ws_sbe::decode_depth_for_rest(buf);
-    let _ = ws_sbe::decode_ticker_for_rest(buf);
-    let _ = ws_sbe::decode_best_price(buf, true);
-    let _ = ws_sbe::decode_best_price(buf, false);
-    let _ = ws_sbe::decode_client_place_order(buf);
-    let _ = ws_sbe::decode_client_cancel_order(buf);
-    let _ = ws_sbe::decode_broadcast_symbol(buf);
+    let _ = wire::sbe::decode_header(buf);
+    let _ = wire::sbe::decode_new_order(buf);
+    let _ = wire::sbe::decode_cancel_order(buf);
+    let _ = wire::sbe::decode_order_update(buf);
+    let _ = wire::persist_event::PersistFrame::from_bytes(buf);
+    let _ = wire::ws_sbe::decode_msg_type(buf);
+    let _ = wire::ws_sbe::decode_order_update(buf);
+    let _ = wire::ws_sbe::decode_order_accepted(buf);
+    let _ = wire::ws_sbe::decode_order_rejected(buf);
+    let _ = wire::ws_sbe::decode_order_submitted(buf);
+    let _ = wire::ws_sbe::decode_symbol_from_depth(buf);
+    let _ = wire::ws_sbe::decode_symbol_from_trade(buf);
+    let _ = wire::ws_sbe::decode_symbol_from_ticker(buf);
+    let _ = wire::ws_sbe::decode_symbol_from_kline(buf);
+    let _ = wire::ws_sbe::decode_symbol_from_agg_trade(buf);
+    let _ = wire::ws_sbe::decode_depth_for_rest(buf);
+    let _ = wire::ws_sbe::decode_ticker_for_rest(buf);
+    let _ = wire::ws_sbe::decode_best_price(buf, true);
+    let _ = wire::ws_sbe::decode_best_price(buf, false);
+    let _ = wire::ws_sbe::decode_client_place_order(buf);
+    let _ = wire::ws_sbe::decode_client_cancel_order(buf);
+    let _ = wire::ws_sbe::decode_broadcast_symbol(buf);
 }
-
-#[cfg(test)]
-mod sbe_tests;

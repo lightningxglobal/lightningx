@@ -1,4 +1,4 @@
-use crate::sbe::{CancelOrderRequest, NewOrderRequest};
+use crate::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 use crate::pack_str16;
 
 pub const COUNTER_FORWARD_KIND_NEW_ORDER: u8 = 1;
@@ -221,7 +221,7 @@ mod tests {
             quantity_lots: 456,
             side: 0,
             time_in_force: 0,
-            response_stream_id: crate::aeron_channels::order_update_stream_for_desk(owner_desk),
+            response_stream_id: crate::aeron::aeron_channels::order_update_stream_for_desk(owner_desk),
             reduce_only: 0,
             _pad: [0; 9],
             symbol: sym16("SOL_USDT"),
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!({ frame.ingress_desk_id }, 1);
         assert_eq!(
             { frame.req.response_stream_id },
-            crate::aeron_channels::order_update_stream_for_desk(owner_desk)
+            crate::aeron::aeron_channels::order_update_stream_for_desk(owner_desk)
         );
         assert_eq!({ frame.meta.user_id }, 42);
         assert_eq!(frame.meta.client_order_id_string(), "c-99");
@@ -254,7 +254,7 @@ mod tests {
         let req = CancelOrderRequest {
             order_id: 77,
             participant_id: 43,
-            response_stream_id: crate::aeron_channels::order_update_stream_for_desk(owner_desk),
+            response_stream_id: crate::aeron::aeron_channels::order_update_stream_for_desk(owner_desk),
             _pad: [0; 4],
         };
         let frame = CounterForwardCancel::new(0, req);
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!({ frame.req.order_id }, 77);
         assert_eq!(
             { frame.req.response_stream_id },
-            crate::aeron_channels::order_update_stream_for_desk(owner_desk)
+            crate::aeron::aeron_channels::order_update_stream_for_desk(owner_desk)
         );
     }
 }

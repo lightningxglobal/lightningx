@@ -9,7 +9,7 @@ use lightning_storage::redis_store::{
     KEY_ACTIVE_ORDERS, apply_frame, get_order, key_account, key_order, key_user_assets,
     key_user_coid, key_user_orders, list_user_accounts, list_user_open_orders,
 };
-use lightning_transport::persist_event::{
+use lightning_transport::wire::persist_event::{
     AccountSetPayload, OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
     PersistFrame, pack_str,
 };

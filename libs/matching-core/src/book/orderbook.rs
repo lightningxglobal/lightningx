@@ -1,4 +1,4 @@
-use crate::list_pool::PooledList;
+use crate::book::list_pool::PooledList;
 use crate::order::{PriceTicks, QuantityLots};
 
 /// 价格档位信息 - 与 SkipListNode 的前三个字段布局兼容
@@ -71,10 +71,10 @@ pub trait OrderBook {
     fn count(&self) -> usize;
 
     /// 获取 list pool 的引用（用于访问订单列表）
-    fn get_list_pool(&mut self) -> &mut crate::list_pool::ListNodePool;
+    fn get_list_pool(&mut self) -> &mut crate::book::list_pool::ListNodePool;
 
     /// 获取指定索引的链表节点
-    fn get_list_node(&self, _index: usize) -> Option<&crate::list_pool::ListNode> {
+    fn get_list_node(&self, _index: usize) -> Option<&crate::book::list_pool::ListNode> {
         // 默认实现通过获取 list_pool 和获取节点
         // 注：这需要可变 self，所以在调用时需要特殊处理
         None

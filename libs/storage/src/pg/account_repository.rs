@@ -7,7 +7,7 @@
 /// conversion at entry. The float8 legacy columns were dropped pre-launch
 /// (migration 018): atoms are the only representation of money.
 use lightning_domain::money::{AccountBalance, AmountAtoms};
-use lightning_domain::models::DbAccount;
+use lightning_domain::user::models::DbAccount;
 use anyhow::{Result, anyhow};
 use sqlx::PgPool;
 

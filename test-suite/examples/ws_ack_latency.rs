@@ -2,7 +2,7 @@ use anyhow::{Context, ensure};
 use fastwebsockets::{Frame, OpCode, Payload, handshake};
 use http_body_util::Empty;
 use hyper::{Request, body::Bytes};
-use lightning_transport::ws_sbe as wire;
+use lightning_transport::wire::ws_sbe as wire;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 

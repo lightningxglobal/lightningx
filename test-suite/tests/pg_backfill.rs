@@ -4,11 +4,11 @@
 //! Requires PG at DATABASE_URL and Redis at REDIS_URL. Skips when either
 //! is unreachable.
 
-use lightning_storage::pg_store::backfill_from_redis;
+use lightning_storage::pg::pg_store::backfill_from_redis;
 use lightning_storage::redis_store::{
     KEY_ACTIVE_ORDERS, apply_frame, key_order, key_user_orders,
 };
-use lightning_transport::persist_event::{OrderUpsertPayload, PersistFrame, pack_str};
+use lightning_transport::wire::persist_event::{OrderUpsertPayload, PersistFrame, pack_str};
 use redis::AsyncCommands;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;

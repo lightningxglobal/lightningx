@@ -4,8 +4,8 @@
 //! (incl. negative), and checkpoint-based replay rejection.
 
 use lightning_infra::db;
-use lightning_storage::pg_store::{PgWriteBatch, load_checkpoints};
-use lightning_transport::persist_event::{
+use lightning_storage::pg::pg_store::{PgWriteBatch, load_checkpoints};
+use lightning_transport::wire::persist_event::{
     InsuranceFundSetPayload, PersistFrame, PositionDeletePayload, PositionUpsertPayload,
     RiskAccountSetPayload, pack_str,
 };

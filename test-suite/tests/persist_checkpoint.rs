@@ -7,8 +7,8 @@
 //! not be miscounted as frame loss.
 
 use lightning_infra::db;
-use lightning_storage::pg_store::{PgWriteBatch, load_checkpoints};
-use lightning_transport::persist_event::{PersistFrame, TradeInsertPayload, pack_str};
+use lightning_storage::pg::pg_store::{PgWriteBatch, load_checkpoints};
+use lightning_transport::wire::persist_event::{PersistFrame, TradeInsertPayload, pack_str};
 use sqlx::PgPool;
 
 fn pg_url() -> String {

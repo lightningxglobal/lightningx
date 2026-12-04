@@ -19,8 +19,8 @@
 //! - `status` byte → `'PENDING' | 'TRADING' | 'COMPLETED' | 'CANCELED' | 'REJECTED'`.
 
 use lightning_domain::money::AmountAtoms;
-use lightning_transport::journal::JOURNAL_RESTART_JUMP;
-use lightning_transport::persist_event::{
+use lightning_transport::aeron::journal::JOURNAL_RESTART_JUMP;
+use lightning_transport::wire::persist_event::{
     AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
     OrderUpsertPayload, PersistFrame, PersistKind, TradeInsertPayload, unpack_str,
 };
@@ -219,13 +219,13 @@ pub struct PgWriteBatch {
     /// margin-relevant content: the caller flushes the running batch
     /// BEFORE pushing a FundingSettled frame so the settlement sees
     /// exactly the positions as of its sequence point (S3.3 ordering).
-    pending_funding: Option<lightning_transport::persist_event::FundingSettledPayload>,
+    pending_funding: Option<lightning_transport::wire::persist_event::FundingSettledPayload>,
     upserts: Vec<UpsertRow>,
     deletes: Vec<i64>,
     fills: Vec<FillRow>,
     accounts: Vec<AccountRow>,
     trades: Vec<TradeRow>,
-    trade_side_pnl: Vec<lightning_transport::persist_event::TradeSidePnlPayload>,
+    trade_side_pnl: Vec<lightning_transport::wire::persist_event::TradeSidePnlPayload>,
     matching_events: Vec<MatchingEventRow>,
     position_ops: Vec<PositionOp>,
     risk_accounts: Vec<RiskAccountRow>,
@@ -421,7 +421,7 @@ impl PgWriteBatch {
                     };
                     self.position_ops.push(PositionOp::Upsert {
                         user_id: p.user_id,
-                        symbol: lightning_transport::persist_event::unpack_str(&p.symbol)
+                        symbol: lightning_transport::wire::persist_event::unpack_str(&p.symbol)
                             .to_string(),
                         side,
                         qty_lots: p.qty_lots,
@@ -442,7 +442,7 @@ impl PgWriteBatch {
                 Some(p) => {
                     self.position_ops.push(PositionOp::Delete {
                         user_id: p.user_id,
-                        symbol: lightning_transport::persist_event::unpack_str(&p.symbol)
+                        symbol: lightning_transport::wire::persist_event::unpack_str(&p.symbol)
                             .to_string(),
                     });
                     true
@@ -1105,11 +1105,11 @@ impl PgWriteBatch {
 /// schedule advance. All-or-nothing with the checkpoint floor.
 async fn apply_funding_settlement(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    f: &lightning_transport::persist_event::FundingSettledPayload,
+    f: &lightning_transport::wire::persist_event::FundingSettledPayload,
 ) -> anyhow::Result<usize> {
-    use lightning_domain::funding::compute_settlement;
+    use lightning_domain::risk::funding::compute_settlement;
     use lightning_domain::risk::PositionSide;
-    let symbol = lightning_transport::persist_event::unpack_str(&f.symbol).to_string();
+    let symbol = lightning_transport::wire::persist_event::unpack_str(&f.symbol).to_string();
 
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('funding:' || $1, 0))")
         .bind(&symbol)
@@ -1955,7 +1955,7 @@ pub async fn backfill_from_redis(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightning_transport::persist_event::pack_str;
+    use lightning_transport::wire::persist_event::pack_str;
 
     fn upsert_frame(id: i64) -> PersistFrame {
         PersistFrame::order_upsert(OrderUpsertPayload {

@@ -1,6 +1,6 @@
-use crate::list_pool::{ListNodePool, PooledList};
+use crate::book::list_pool::{ListNodePool, PooledList};
 use crate::order::{PriceTicks, QuantityLots};
-use crate::orderbook::{OrderBook, PriceLevel as OrderBookPriceLevel};
+use crate::book::orderbook::{OrderBook, PriceLevel as OrderBookPriceLevel};
 
 const MAX_LEVEL: usize = 12;
 type NodeIndex = u32;
@@ -556,7 +556,7 @@ impl OrderBook for SkipList {
         SkipList::count(self)
     }
 
-    fn get_list_pool(&mut self) -> &mut crate::list_pool::ListNodePool {
+    fn get_list_pool(&mut self) -> &mut crate::book::list_pool::ListNodePool {
         &mut self.list_pool
     }
 

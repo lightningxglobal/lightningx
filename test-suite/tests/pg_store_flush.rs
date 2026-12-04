@@ -6,8 +6,8 @@
 //! postgres://user:password@localhost:5432/mydb). Skips gracefully when PG
 //! is unreachable.
 
-use lightning_storage::pg_store::PgWriteBatch;
-use lightning_transport::persist_event::{
+use lightning_storage::pg::pg_store::PgWriteBatch;
+use lightning_transport::wire::persist_event::{
     AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
     OrderUpsertPayload, PersistFrame, TradeInsertPayload, matching_event_kind, pack_str,
 };
@@ -415,7 +415,7 @@ async fn repeated_funding_boundary_is_applied_once() {
     let symbol = format!("FUND_{}", &Uuid::new_v4().simple().to_string()[..8]);
     let boundary = 1_800_000_100_000_i64;
     let frame = PersistFrame::funding_settled(
-        lightning_transport::persist_event::FundingSettledPayload {
+        lightning_transport::wire::persist_event::FundingSettledPayload {
             symbol: pack_str(&symbol),
             rate_e9: 10_000,
             mark_price_ticks: 100_000,

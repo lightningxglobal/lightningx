@@ -4,10 +4,10 @@ use crate::market_data::{
     Depth50SnapshotEvent, DepthSnapshotEvent, Level2SnapshotEvent, MarketDataConfig, TradeEvent,
 };
 use crate::order::{Order, PriceTicks, QuantityLots, Side, TimeInForce};
-use crate::orderbook::OrderBook;
-use crate::orderbook_impl::OrderBookWrapper;
-use crate::pools::Pools;
-use crate::skiplist::{SkipList, SortOrder};
+use crate::book::orderbook::OrderBook;
+use crate::book::orderbook_impl::OrderBookWrapper;
+use crate::book::pools::Pools;
+use crate::book::skiplist::{SkipList, SortOrder};
 use crate::time_provider;
 use crate::trade::Trade;
 use rtrb::Producer;
@@ -1463,7 +1463,7 @@ pub struct EngineStats {
     pub buy_book_levels: usize,
     pub sell_book_levels: usize,
     pub next_order_id: u64,
-    pub pools: crate::pools::PoolStats,
+    pub pools: crate::book::pools::PoolStats,
 }
 
 /// 下单结果

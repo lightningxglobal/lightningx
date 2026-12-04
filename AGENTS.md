@@ -23,7 +23,7 @@ Shared code lives in `libs/`: `matching-core` (matching algorithm), `transport` 
 
 ## Working Rules
 
-- Keep changes surgical. Hot-path files under `libs/matching-core/src/matching/` and `libs/transport/src/` should not receive broad refactors unless requested.
+- Keep changes surgical. Hot-path files under `libs/matching-core/src/` and `libs/transport/src/` should not receive broad refactors unless requested.
 - Preserve the existing performance-oriented style: avoid heap allocation, locks, string work, or dynamic dispatch in matching/encoding paths unless the change explicitly requires it.
 - Prefer fixed-size or stack-backed buffers already used in the project (`SmallVec`, pools, fixed SBE structs) over new allocation-heavy structures.
 - Match existing module boundaries. Core matching belongs in `engine`, `order`, `trade`, `orderbook`, `skiplist`, `pools`, and `market_data`; transport/encoding belongs in `sbe`, `aeron_transport`, `aeron_channels`, `order_update`, and `transport`; persistence/API work belongs in `db`, `models`, `api`, `ws_handler`, and the relevant service crate.
@@ -71,7 +71,7 @@ The repository defaults to PostgreSQL at `postgres://user:password@localhost:543
 - `SYMBOLS` controls multi-symbol desk/engine routing, for example `BTC_USDT,ETH_USDT,SOL_USDT`.
 - `AERON_DIR` defaults to `/dev/shm/aeron` on Linux and `/tmp/aeron` elsewhere. Existing scripts assume `/tmp/aeron`.
 - `AERON_TRANSPORT=ipc` is the default. Set `AERON_TRANSPORT=udp` plus `ENGINE_HOST=<host>` for UDP topology.
-- Per-symbol Aeron order streams are assigned in `libs/transport/src/aeron_channels.rs`; keep desk and engine mappings deterministic and synchronized.
+- Per-symbol Aeron order streams are assigned in `libs/transport/src/aeron/aeron_channels.rs`; keep desk and engine mappings deterministic and synchronized.
 
 ## Aeron Gotchas
 
@@ -90,7 +90,7 @@ The repository defaults to PostgreSQL at `postgres://user:password@localhost:543
 
 - For documentation-only changes, no runtime test is required, but mention that tests were not run.
 - For core matching changes, run at least `cargo test --lib`; add targeted tests in `libs/matching-core/src/boundary_tests.rs` or relevant module tests.
-- For SBE changes, run SBE-focused tests from `libs/transport/src/sbe_tests.rs` and any transport tests affected by message size/layout.
+- For SBE changes, run SBE-focused tests from `libs/transport/src/wire/sbe_tests.rs` and any transport tests affected by message size/layout.
 - For API or persistence changes, run the relevant binary or tests with Postgres available; use `docker compose up -d postgres redis` if needed.
 - For performance-sensitive changes, run `cargo bench --bench matching_bench` when feasible and report any notable throughput/latency change.
 

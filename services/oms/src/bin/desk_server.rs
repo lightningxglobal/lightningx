@@ -2,27 +2,27 @@ use aeron_wrapper::{AeronClient, Pub};
 use dashmap::DashMap;
 use lightning_domain::money::{AccountBalance, AmountAtoms};
 use lightning_infra::db;
-use lightning_oms::api::{AccountCache, AppState, router};
-use lightning_oms::ws_handler::market_data_broadcaster;
+use lightning_oms::entry::rest::{AccountCache, AppState, router};
+use lightning_oms::entry::ws::market_data_broadcaster;
 use lightning_storage::order_state::{
     DbOrderStatus, db_status_from_update_kind, ws_status_from_update_kind,
 };
 use lightning_transport::{AeronCmd, OrderUpdateMsg};
-use lightning_transport::aeron_channels::{
+use lightning_transport::aeron::aeron_channels::{
     DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, METRICS_CHANNEL, METRICS_STREAM,
     PERSIST_CHANNEL, PERSIST_STREAM, TRADE_STREAM, aeron_dir, counter_forward_channel,
     counter_forward_cmd_stream_for_desk, counter_forward_resp_stream_for_desk, depth_channel,
     order_update_channel, order_update_stream_for_desk, orders_channel,
     orders_stream_for_symbol, trade_channel,
 };
-use lightning_transport::aeron_transport::{
+use lightning_transport::aeron::aeron_transport::{
     CounterForwardPublisher, CounterForwardSubscriber, DeskDepthSubscriber, DeskOrderPublisher,
     DeskOrderUpdateSubscriber, DeskTradeSubscriber, PersistPublisher,
 };
-use lightning_transport::counter_forward::{
+use lightning_transport::aeron::counter_forward::{
     CounterForwardMsg, CounterForwardOrderMeta, CounterForwardWsFrame,
 };
-use lightning_transport::persist_event::{
+use lightning_transport::wire::persist_event::{
     AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
     OrderUpsertPayload, PersistFrame, TradeInsertPayload, matching_event_kind, pack_str,
 };
@@ -200,7 +200,7 @@ struct LiveMarketData {
 impl LiveMarketData {
     /// Returns [ticker_sbe, kline_sbe, agg1s_sbe, agg5s_sbe]. All SBE — REST decodes on demand.
     fn ingest(&mut self, symbol: &str, ts_micros: u64, price: f64, qty: f64) -> [Vec<u8>; 4] {
-        use lightning_transport::ws_sbe;
+        use lightning_transport::wire::ws_sbe;
         let ts_secs = (ts_micros / 1_000_000) as i64;
         let state = self.by_symbol.entry(symbol.to_string()).or_default();
         let (change, high, low, volume, kline, agg_1s, agg_5s) = state.ingest(ts_secs, price, qty);
@@ -538,7 +538,7 @@ fn release_rejected_reservation(
     meta: &lightning_transport::OrderMeta,
     account_cache: &AccountCache,
     risk_engine: &lightning_domain::risk::RiskEngine,
-    user_tx: &lightning_oms::api::UserTxRegistry,
+    user_tx: &lightning_oms::entry::rest::UserTxRegistry,
     persist: &impl PersistSink,
 ) {
     let symbol = unpack_str16(&meta.symbol).unwrap_or("BTC_USDT");
@@ -590,7 +590,7 @@ fn release_rejected_reservation(
         Some(*balance)
     });
     if let (Some(balance), Some(tx)) = (snapshot, user_tx.get(meta.user_id)) {
-        let frame = lightning_transport::ws_sbe::encode_balance_update(
+        let frame = lightning_transport::wire::ws_sbe::encode_balance_update(
             asset,
             balance.balance(),
             balance.available(),
@@ -633,7 +633,7 @@ fn publish_trade_side_pnl(
     order_id: i64,
     atoms: i64,
 ) {
-    use lightning_transport::persist_event::TradeSidePnlPayload;
+    use lightning_transport::wire::persist_event::TradeSidePnlPayload;
     let (buy_order_id, sell_order_id) = if taker_side == 0 {
         (taker_id, maker_id)
     } else {
@@ -786,7 +786,7 @@ mod tests {
         let risk = RiskEngine::new();
         risk.initialize_account(uid, 100);
         risk.check_and_reserve_margin(uid, 30).unwrap();
-        let users = lightning_oms::api::UserTxRegistry::new();
+        let users = lightning_oms::entry::rest::UserTxRegistry::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         users.register(uid, tx);
 
@@ -819,7 +819,7 @@ mod tests {
         assert!(risk.check_and_reserve_margin(uid, 91).is_err());
         assert_eq!(risk.check_and_reserve_margin(uid, 90), Ok(90));
         let (frame, _) = rx.try_recv().unwrap();
-        assert_eq!(frame[0], lightning_transport::ws_sbe::BALANCE_UPDATE);
+        assert_eq!(frame[0], lightning_transport::wire::ws_sbe::BALANCE_UPDATE);
     }
 
     #[test]
@@ -1115,10 +1115,10 @@ async fn inject_trigger_order(
     qty_lots: i64,
     already_marked: bool,
 ) {
-    use lightning_transport::sbe::NewOrderRequest as SbeNewOrder;
+    use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
     use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
-    let sym16 = lightning_transport::persist_event::pack_str(symbol);
+    let sym16 = lightning_transport::wire::persist_event::pack_str(symbol);
     let mark = engine.mark_price_ticks(&sym16).unwrap_or(0);
     // Market triggers convert to an aggressive IOC limit 5% through the
     // mark (same shape as liquidation orders — fills at market, the cap
@@ -1149,7 +1149,7 @@ async fn inject_trigger_order(
     // margin engine in this process lifetime (e.g. registered while a
     // previous desk incarnation was running).
     let margin =
-        lightning_oms::trigger::firing_margin_atoms(
+        lightning_oms::risk::trigger::firing_margin_atoms(
             exec_ticks, qty_lots, rules.notional_scale, rules.default_leverage,
         );
     if !engine.accounts.contains_key(&user_id) {
@@ -1289,9 +1289,9 @@ enum TradeWallet {
 
 fn apply_oms_wallet_fill(
     account_cache: &AccountCache,
-    user_tx: &lightning_oms::api::UserTxRegistry,
+    user_tx: &lightning_oms::entry::rest::UserTxRegistry,
     persist: &impl PersistSink,
-    vwap_cache: &lightning_oms::api::VwapCache,
+    vwap_cache: &lightning_oms::entry::rest::VwapCache,
     user_id: i64,
     symbol: &str,
     side: u8,
@@ -1325,7 +1325,7 @@ fn apply_oms_wallet_fill(
             publish_frame(persist, &PersistFrame::account_set(payload));
         }
         if let Some(tx) = user_tx.get(user_id) {
-            let _ = tx.try_send((lightning_transport::ws_sbe::encode_balance_update(
+            let _ = tx.try_send((lightning_transport::wire::ws_sbe::encode_balance_update(
                 asset, funds.balance(), funds.balance() - funds.frozen(), funds.frozen(),
             ), 0));
         }
@@ -1334,10 +1334,10 @@ fn apply_oms_wallet_fill(
 
 fn process_db_cmd(
     cmd: DbCmd,
-    account_cache: &lightning_oms::api::AccountCache,
-    user_tx: &lightning_oms::api::UserTxRegistry,
+    account_cache: &lightning_oms::entry::rest::AccountCache,
+    user_tx: &lightning_oms::entry::rest::UserTxRegistry,
     persist_pub: &impl PersistSink,
-    vwap_cache: &lightning_oms::api::VwapCache,
+    vwap_cache: &lightning_oms::entry::rest::VwapCache,
     risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_pdc: &std::sync::Arc<lightning_oms::exchange_config::ExchangeConfig>,
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
@@ -1413,7 +1413,7 @@ fn process_db_cmd(
                 accounts_to_emit.insert((e.user_id, asset), ());
             }
             for ((uid, asset), _) in accounts_to_emit {
-                if let Some(frame) = lightning_oms::risk_persist::risk_account_frame(risk_engine, uid) {
+                if let Some(frame) = lightning_oms::risk::risk_persist::risk_account_frame(risk_engine, uid) {
                     publish_frame(persist_pub, &frame);
                 }
                 let snapshot: Option<AccountBalance> = account_cache
@@ -1521,7 +1521,7 @@ fn process_db_cmd(
                     }
                     if let Some(tx) = user_tx.get(uid) {
                         let _ = tx.try_send((
-                            lightning_transport::ws_sbe::encode_balance_update(
+                            lightning_transport::wire::ws_sbe::encode_balance_update(
                                 &asset,
                                 bal,
                                 bal - frz,
@@ -1578,7 +1578,7 @@ fn process_db_cmd(
                 }
                 if let Some(tx) = user_tx.get(user_id) {
                     let _ = tx.try_send((
-                        lightning_transport::ws_sbe::encode_balance_update(
+                        lightning_transport::wire::ws_sbe::encode_balance_update(
                             &asset,
                             bal,
                             bal - frz,
@@ -1660,9 +1660,9 @@ fn process_db_cmd(
                 drop(meta);
 
                 let (db_status, ws_status) = if complete {
-                    (DbOrderStatus::Completed, lightning_transport::ws_sbe::WS_STATUS_FILLED)
+                    (DbOrderStatus::Completed, lightning_transport::wire::ws_sbe::WS_STATUS_FILLED)
                 } else {
-                    (DbOrderStatus::Trading, lightning_transport::ws_sbe::WS_STATUS_PARTIAL_FILL)
+                    (DbOrderStatus::Trading, lightning_transport::wire::ws_sbe::WS_STATUS_PARTIAL_FILL)
                 };
                 publish_frame(persist_pub, &PersistFrame::order_fill_update(OrderFillUpdatePayload {
                     id: e.maker_id,
@@ -1675,7 +1675,7 @@ fn process_db_cmd(
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_micros() as u64)
                         .unwrap_or(0);
-                    let _ = tx.try_send((lightning_transport::ws_sbe::encode_order_update(
+                    let _ = tx.try_send((lightning_transport::wire::ws_sbe::encode_order_update(
                         e.maker_id as u64, 0, ws_status, cumulative, e.price, ts,
                     ), 0));
                 }
@@ -1728,7 +1728,7 @@ fn process_db_cmd(
                     e.maker_uid,
                     lightning_domain::risk::calc::fee_atoms(fill_notional, maker_bps),
                 );
-                for frame in lightning_oms::risk_persist::margin_state_frames(
+                for frame in lightning_oms::risk::risk_persist::margin_state_frames(
                     risk_engine,
                     e.maker_uid,
                     &e.symbol,
@@ -1880,7 +1880,7 @@ fn process_db_cmd(
                 }
                 if let Some(tx) = user_tx.get(uid) {
                     let _ = tx.try_send((
-                        lightning_transport::ws_sbe::encode_balance_update(
+                        lightning_transport::wire::ws_sbe::encode_balance_update(
                             &asset,
                             bal,
                             bal - frz,
@@ -1898,7 +1898,7 @@ fn main() -> anyhow::Result<()> {
     run(None)
 }
 
-pub fn run(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<()> {
+pub fn run(oms: Option<lightning_oms::gateway_link::Config>) -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
     raise_nofile_limit();
@@ -2189,7 +2189,7 @@ fn send_oms_return<T>(sender: &crossbeam_channel::Sender<T>, mut event: T) {
     }
 }
 
-async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<()> {
+async fn async_main(oms: Option<lightning_oms::gateway_link::Config>) -> anyhow::Result<()> {
     let database_url = db::database_url_from_env()
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("DESK_PORT").unwrap_or_else(|_| "4003".to_owned());
@@ -2224,7 +2224,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
     if oms_shard.is_none_or(|(shard, _)| shard == 0) {
         let robot_api_key =
             std::env::var("ROBOT_API_KEY").unwrap_or_else(|_| "robot_ak_2026_lightningx".to_string());
-        match lightning_domain::user_service::ensure_robot_api_key(
+        match lightning_domain::user::user_service::ensure_robot_api_key(
             &pool,
             "robot@lightningx.exchange",
             "robot_secret_2026",
@@ -2261,7 +2261,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
     // Preload VWAP from the trades table so /api/positions returns the
     // correct entry_price even immediately after restart (before any new
     // fills land). Single PG aggregate at boot — never touches PG again.
-    let vwap_cache: lightning_oms::api::VwapCache =
+    let vwap_cache: lightning_oms::entry::rest::VwapCache =
         std::sync::Arc::new(dashmap::DashMap::new());
     {
         let rows: Vec<(i64, String, f64, f64)> = sqlx::query_as(
@@ -2280,7 +2280,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
             }
             vwap_cache.insert(
                 (uid, base),
-                lightning_oms::api::VwapStats {
+                lightning_oms::entry::rest::VwapStats {
                     weighted_sum: w,
                     qty_sum: q,
                 },
@@ -2416,7 +2416,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
             let funding_client = AeronClient::new(&aeron_dir())?;
             let publisher = funding_client.add_exclusive_publication(
                 "aeron:ipc",
-                lightning_transport::aeron_channels::OMS_FUNDING_STREAM,
+                lightning_transport::aeron::aeron_channels::OMS_FUNDING_STREAM,
             )?;
             Some((funding_client, publisher))
         } else {
@@ -2439,13 +2439,13 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                 // here at startup; the recording itself is maintained by the
                 // archive driver. The handle must stay alive.
                 let mut _journal_recorder =
-                    match lightning_transport::journal::archive_config_from_env() {
+                    match lightning_transport::aeron::journal::archive_config_from_env() {
                         Some(cfg) => {
                             let journal_client = std::sync::Arc::new(
                                 aeron_wrapper::AeronClient::new(&aeron_dir())
                                     .expect("journal AeronClient"),
                             );
-                            match lightning_transport::journal::JournalRecorder::start(
+                            match lightning_transport::aeron::journal::JournalRecorder::start(
                                 &journal_client,
                                 &cfg,
                                 PERSIST_CHANNEL,
@@ -2465,7 +2465,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                     };
                 let mut idle_us: u64 = 10;
                 let journal_retention =
-                    lightning_transport::journal::retention_hours_from_env();
+                    lightning_transport::aeron::journal::retention_hours_from_env();
                 let mut last_journal_purge = std::time::Instant::now();
                 // Per-publisher monotonic sequence, assigned here — the single
                 // drain point — so consumers can checkpoint (publisher_id, seq)
@@ -2709,7 +2709,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
         .unwrap_or(65_536);
     let counter_forward_ring: std::sync::Arc<
         crossbeam_queue::ArrayQueue<
-            lightning_transport::counter_forward::CounterForwardMsg,
+            lightning_transport::aeron::counter_forward::CounterForwardMsg,
         >,
     > = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(counter_forward_cap));
     let counter_forward_tx = counter_forward_ring.clone();
@@ -2737,9 +2737,9 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
 
     // ── Shared state ──────────────────────────────────────────────────────────
     // read_pool must be created first: its market_senders() initialise MarketFanout.
-    let read_pool = std::sync::Arc::new(lightning_oms::read_actor::ReadActorPool::new());
+    let read_pool = std::sync::Arc::new(lightning_oms::conn::read_actor::ReadActorPool::new());
     let market_fanout = std::sync::Arc::new(
-        lightning_oms::api::MarketFanout::new_with_actors(read_pool.market_senders()),
+        lightning_oms::entry::rest::MarketFanout::new_with_actors(read_pool.market_senders()),
     );
 
     let valid_symbols: std::collections::HashSet<String> = order_pubs.keys().cloned().collect();
@@ -2801,7 +2801,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
     // Startup-race guard: let pg-writer finish catching up the journal
     // tail before reading the margin tables (stale hydrate = trading
     // against forgotten fills). Quiet floors twice in a row ≈ caught up.
-    if !lightning_oms::risk_persist::wait_for_writer_quiesce(
+    if !lightning_oms::risk::risk_persist::wait_for_writer_quiesce(
         &pool,
         std::time::Duration::from_millis(500),
         std::time::Duration::from_secs(10),
@@ -2812,7 +2812,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
             "pg-writer checkpoints still advancing after 10s — hydrating anyway              (reconcile will flag any staleness)"
         );
     }
-    match lightning_oms::risk_persist::hydrate_from_pg_for_shard(&risk_engine, &pool, oms_shard).await {
+    match lightning_oms::risk::risk_persist::hydrate_from_pg_for_shard(&risk_engine, &pool, oms_shard).await {
         Ok(stats) => tracing::info!(
             "Risk engine hydrated: {} accounts, {} positions, insurance fund {} cents",
             stats.accounts,
@@ -2830,7 +2830,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
     // Restore persisted buckets so a restart doesn't mint fresh budgets,
     // and snapshot them back to Redis every 2s.
     let rate_limiter =
-        std::sync::Arc::new(lightning_oms::rate_limit::SharedRateLimiter::from_env());
+        std::sync::Arc::new(lightning_oms::entry::rate_limit::SharedRateLimiter::from_env());
     if rate_limiter.is_enabled() {
         if let Some(conn) = redis_conn.clone() {
             let mut conn_restore = conn.clone();
@@ -2874,7 +2874,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
             loop {
                 tick.tick().await;
                 if let Err(e) =
-                    lightning_domain::user_service::refresh_revocations(&mut conn).await
+                    lightning_domain::user::user_service::refresh_revocations(&mut conn).await
                 {
                     tracing::warn!("revocation refresh failed: {e}");
                 }
@@ -2891,7 +2891,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
             loop {
                 tick.tick().await;
-                match lightning_storage::account_repository::AccountRepository::new(&pool_c)
+                match lightning_storage::pg::account_repository::AccountRepository::new(&pool_c)
                     .sum_all_balance_atoms()
                     .await
                 {
@@ -2909,7 +2909,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
     //    rejected; below quorum → mark freezes). No INDEX_SOURCES env →
     //    None → raw-mid marks (dev mode). ──────────────────────────────
     let (index_agg, mark_frozen_count): (
-        Option<Arc<lightning_oms::index_price::IndexAggregator>>,
+        Option<Arc<lightning_oms::risk::index_price::IndexAggregator>>,
         Arc<std::sync::atomic::AtomicU64>,
     ) = {
         let symbols: Vec<String> = std::env::var("SYMBOLS")
@@ -2919,7 +2919,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
             .filter(|s| !s.is_empty())
             .collect();
         let sources =
-            lightning_oms::index_price::spawn_http_pollers(symbols);
+            lightning_oms::risk::index_price::spawn_http_pollers(symbols);
         let agg = if sources.is_empty() {
             tracing::warn!(
                 "INDEX_SOURCES is empty -- using raw book mid; liquidations disabled until real mark arrives"
@@ -2928,7 +2928,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
         } else {
             tracing::info!("S4: index aggregation over {} source(s)", sources.len());
             Some(Arc::new(
-                lightning_oms::index_price::IndexAggregator::new(sources),
+                lightning_oms::risk::index_price::IndexAggregator::new(sources),
             ))
         };
         (agg, Arc::new(std::sync::atomic::AtomicU64::new(0)))
@@ -2975,7 +2975,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
     // ── S5: trigger-order books (hydrated + fired by the task below,
     //    after AppState exists so it can reach the cmd queue) ───────────
     let trigger_books: Arc<
-        DashMap<String, parking_lot::Mutex<lightning_oms::trigger::TriggerBook>>,
+        DashMap<String, parking_lot::Mutex<lightning_oms::risk::trigger::TriggerBook>>,
     > = Arc::new(DashMap::new());
 
     // ── S3: funding scheduler/sampler task ────────────────────────────
@@ -2983,7 +2983,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
     // the settlement transaction); the desk resumes from it on startup.
     let funding_view: Arc<DashMap<String, (i64, i64, i64)>> = Arc::new(DashMap::new());
     if oms_shard.is_none_or(|(id, _)| id == 0) {
-        use lightning_domain::funding::{
+        use lightning_domain::risk::funding::{
             apply_in_memory, compute_settlement, load_funding_schedule, FundingConfig,
             FundingScheduler, PremiumTracker,
         };
@@ -3010,7 +3010,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                 let sched = FundingScheduler::new(persisted.get(sym).copied(), now_ms, &cfg);
                 (
                     sym.clone(),
-                    lightning_transport::persist_event::pack_str(sym),
+                    lightning_transport::wire::persist_event::pack_str(sym),
                     sched,
                     PremiumTracker::default(),
                 )
@@ -3047,7 +3047,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                         // funding (dev mode). Frozen index → skip sample.
                         let index = match index_agg_f.as_ref() {
                             Some(agg) => {
-                                use lightning_domain::funding::IndexPriceSource;
+                                use lightning_domain::risk::funding::IndexPriceSource;
                                 match agg.index_price_ticks(sym16) {
                                     Some(i) => i,
                                     None => continue, // frozen — never guess
@@ -3090,8 +3090,8 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                         if !oms_mode {
                             apply_in_memory(&engine_f, &settlement);
                         }
-                        let frame = lightning_transport::persist_event::PersistFrame::funding_settled(
-                            lightning_transport::persist_event::FundingSettledPayload {
+                        let frame = lightning_transport::wire::persist_event::PersistFrame::funding_settled(
+                            lightning_transport::wire::persist_event::FundingSettledPayload {
                                 symbol: *sym16,
                                 rate_e9,
                                 mark_price_ticks: mark,
@@ -3124,7 +3124,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
         public_market_data_enabled,
         response_stream_id,
         desk_id: desk_id as u16,
-        user_tx: Arc::new(lightning_oms::api::UserTxRegistry::new()),
+        user_tx: Arc::new(lightning_oms::entry::rest::UserTxRegistry::new()),
         next_order_id: Arc::new(AtomicU64::new(initial_id)),
         aeron_cmd_tx: Some(aeron_cmd_tx),
         counter_forward_tx: (!oms_mode).then_some(counter_forward_tx),
@@ -3143,7 +3143,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
         trigger_books: trigger_books.clone(),
         exchange_config: exchange_config.clone(),
         vwap_cache: vwap_cache.clone(),
-        write_pool: Arc::new(lightning_oms::write_actor::WriteActorPool::new()),
+        write_pool: Arc::new(lightning_oms::conn::write_actor::WriteActorPool::new()),
         read_pool,
         risk_engine: risk_engine.clone(),
         risk_tiers: Arc::new(lightning_domain::risk::calc::parse_risk_tiers(
@@ -3248,7 +3248,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                 let counter_forward_publish_failures = AtomicU64::new(0);
                 let local_publish_failures = AtomicU64::new(0);
                 let local_replies_lost = AtomicU64::new(0);
-                let submit_local = |req: &lightning_transport::sbe::NewOrderRequest,
+                let submit_local = |req: &lightning_transport::wire::sbe::NewOrderRequest,
                                     publishers: &mut HashMap<String, DeskOrderPublisher>| {
                     let coid = req.client_order_id;
                     let uid = req.participant_id;
@@ -3294,10 +3294,10 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                         let _ = waiter.send(rejected);
                     }
                     if let Some(slot) = first_reply_slot {
-                        let rejection = lightning_transport::ws_sbe::encode_order_rejected(coid, &reason);
+                        let rejection = lightning_transport::wire::ws_sbe::encode_order_rejected(coid, &reason);
                         slot.send((rejection, coid));
                     } else if let Some(tx) = user_tx.get(uid as i64) {
-                        let rejection = lightning_transport::ws_sbe::encode_order_rejected(coid, &reason);
+                        let rejection = lightning_transport::wire::ws_sbe::encode_order_rejected(coid, &reason);
                         if tx.try_send((rejection, coid)).is_err() {
                             let n = local_replies_lost.fetch_add(1, Ordering::Relaxed) + 1;
                             if n == 1 || n % 10_000 == 0 {
@@ -3405,7 +3405,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                     if let Some(frame) = CounterForwardWsFrame::new(
                                         user_id,
                                         order_id,
-                                        &lightning_transport::ws_sbe::encode_order_rejected(0, reason),
+                                        &lightning_transport::wire::ws_sbe::encode_order_rejected(0, reason),
                                     ) {
                                         if let Some(pub_) = counter_forward_resp_pubs.get_mut(&ingress_desk_id) {
                                             if pub_.publish_ws_frame(&frame).is_err() {
@@ -3581,7 +3581,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                         );
                                         if let Some(tx) = user_tx.get(user_id) {
                                             let _ = tx.try_send((
-                                                lightning_transport::ws_sbe::encode_order_rejected(
+                                                lightning_transport::wire::ws_sbe::encode_order_rejected(
                                                     order_id,
                                                     "system busy",
                                                 ),
@@ -3611,7 +3611,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                         );
                                         if let Some(tx) = user_tx.get(user_id) {
                                             let _ = tx.try_send((
-                                                lightning_transport::ws_sbe::encode_error("system busy"),
+                                                lightning_transport::wire::ws_sbe::encode_error("system busy"),
                                                 req.order_id,
                                             ));
                                         }
@@ -3871,7 +3871,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                             );
                         }
                         if public_market_data_enabled {
-                            market_fanout.send_owned(lightning_transport::ws_sbe::encode_trade(
+                            market_fanout.send_owned(lightning_transport::wire::ws_sbe::encode_trade(
                                 price, qty, side, ts, symbol_str,
                             ));
                             last_trade_price.insert(symbol_str.to_string(), price);
@@ -3933,7 +3933,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
 
                     while let Some(depth_msg) = depth_sub.as_mut().and_then(|depth| depth.poll()) {
                         did_work = true;
-                        use lightning_transport::aeron_transport::DeskDepthMsg;
+                        use lightning_transport::aeron::aeron_transport::DeskDepthMsg;
                         match depth_msg {
                             DeskDepthMsg::Depth(evt) => {
                                 let nb = evt.num_bids as usize;
@@ -3967,11 +3967,11 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                         // keeps its last value rather than trust
                                         // a manipulable book (counted in metrics).
                                         match index_agg_pub.as_ref().map(|a| {
-                                            use lightning_domain::funding::IndexPriceSource;
+                                            use lightning_domain::risk::funding::IndexPriceSource;
                                             a.index_price_ticks(&sym_key)
                                         }) {
                                             Some(Some(index_ticks)) => {
-                                                let mark = lightning_oms::index_price::clamped_mark(
+                                                let mark = lightning_oms::risk::index_price::clamped_mark(
                                                     mid_ticks, index_ticks, mark_clamp_bps,
                                                 );
                                                 risk_engine_pub.update_mark_price(sym_key, mark, rules.notional_scale);
@@ -4006,7 +4006,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .map(|d| d.as_micros() as u64).unwrap_or(0);
                                     // Store as SBE — REST decodes on demand, WS gets bytes directly.
-                                    let sbe = lightning_transport::ws_sbe::encode_depth(ts, &symbol, &bids, &asks);
+                                    let sbe = lightning_transport::wire::ws_sbe::encode_depth(ts, &symbol, &bids, &asks);
                                     last_depth2.insert(symbol.clone(), Arc::from(sbe.as_slice()));
                                     mf2.send_owned(sbe);
                                 });
@@ -4170,7 +4170,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                     let user_lock = event.as_ref().zip(oms_user_locks.as_ref())
                         .and_then(|(event, locks)| {
                             let user_id = event.user_id();
-                            (user_id > 0).then(|| lightning_oms::oms::user_state_lock(locks, user_id))
+                            (user_id > 0).then(|| lightning_oms::gateway_link::user_state_lock(locks, user_id))
                         });
                     let mut process_returns = || {
                     let _guard = user_lock.map(|lock| lock.state.lock().expect("OMS user state lock poisoned"));
@@ -4388,8 +4388,8 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                 .get(&order_id)
                                 .map(|e| *e.value())
                                 .unwrap_or(order_id);
-                            let upd = lightning_transport::ws_sbe::encode_order_update(
-                                public_order_id, 0, lightning_transport::ws_sbe::WS_STATUS_OPEN,
+                            let upd = lightning_transport::wire::ws_sbe::encode_order_update(
+                                public_order_id, 0, lightning_transport::wire::ws_sbe::WS_STATUS_OPEN,
                                 fill_qty, fill_price, ts,
                             );
                             if let Some(ingress) = forward_origin_recv
@@ -4534,7 +4534,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                         );
                                     }
                                 }
-                                if let Some(frame) = lightning_oms::risk_persist::risk_account_frame(
+                                if let Some(frame) = lightning_oms::risk::risk_persist::risk_account_frame(
                                     &risk_engine, participant_id as i64,
                                 ) {
                                     publish_frame(&persist_pub, &frame);
@@ -4615,15 +4615,15 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
 
                         if let Some(slot) = first_reply_slot {
                             let (reply_order_id, status) = if kind == order_update_kind::REJECTED {
-                                (client_order_id, lightning_transport::ws_sbe::WS_STATUS_REJECTED)
+                                (client_order_id, lightning_transport::wire::ws_sbe::WS_STATUS_REJECTED)
                             } else if terminal_ioc_partial {
-                                (order_id, lightning_transport::ws_sbe::WS_STATUS_CANCELED)
+                                (order_id, lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED)
                             } else {
-                                (order_id, lightning_transport::ws_sbe::ws_status_byte_from_str(
+                                (order_id, lightning_transport::wire::ws_sbe::ws_status_byte_from_str(
                                     ws_status_from_update_kind(kind).as_str(),
                                 ))
                             };
-                            let frame = lightning_transport::ws_sbe::encode_order_update(
+                            let frame = lightning_transport::wire::ws_sbe::encode_order_update(
                                 reply_order_id, 0, status, fill_qty, fill_price, update_ts,
                             );
                             slot.send((frame, client_order_id));
@@ -4647,14 +4647,14 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                             }
                             if let Some(tx) = maybe_tx {
                                 let status_byte = if terminal_ioc_partial {
-                                    lightning_transport::ws_sbe::WS_STATUS_CANCELED
+                                    lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED
                                 } else {
-                                    lightning_transport::ws_sbe::ws_status_byte_from_str(
+                                    lightning_transport::wire::ws_sbe::ws_status_byte_from_str(
                                         ws_status_from_update_kind(kind).as_str(),
                                     )
                                 };
                                 let ts = msg.timestamp;
-                                let upd = lightning_transport::ws_sbe::encode_order_update(
+                                let upd = lightning_transport::wire::ws_sbe::encode_order_update(
                                     order_id, 0, status_byte, fill_qty, fill_price, ts,
                                 );
                                 if let Some(ingress) = forward_origin_recv
@@ -4666,7 +4666,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                         .get(&order_id)
                                         .map(|e| *e.value())
                                         .unwrap_or(client_order_id);
-                                    let upd = lightning_transport::ws_sbe::encode_order_update(
+                                    let upd = lightning_transport::wire::ws_sbe::encode_order_update(
                                         public_order_id, 0, status_byte, fill_qty, fill_price, ts,
                                     );
                                     if let Some(frame) =
@@ -4694,9 +4694,9 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                 .or_else(|| forward_origin_recv.get(&client_order_id).map(|e| *e.value()))
                             {
                                 let status_byte = if terminal_ioc_partial {
-                                    lightning_transport::ws_sbe::WS_STATUS_CANCELED
+                                    lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED
                                 } else {
-                                    lightning_transport::ws_sbe::ws_status_byte_from_str(
+                                    lightning_transport::wire::ws_sbe::ws_status_byte_from_str(
                                         ws_status_from_update_kind(kind).as_str(),
                                     )
                                 };
@@ -4705,7 +4705,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                     .get(&order_id)
                                     .map(|e| *e.value())
                                     .unwrap_or(client_order_id);
-                                let upd = lightning_transport::ws_sbe::encode_order_update(
+                                let upd = lightning_transport::wire::ws_sbe::encode_order_update(
                                     public_order_id, 0, status_byte, fill_qty, fill_price, ts,
                                 );
                                 if let Some(frame) =
@@ -4833,7 +4833,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                     // trades — pg-writer applies them in the
                                     // same exactly-once transaction.
                                     for frame in
-                                        lightning_oms::risk_persist::margin_state_frames(
+                                        lightning_oms::risk::risk_persist::margin_state_frames(
                                             &risk_engine,
                                             meta.user_id,
                                             &meta.symbol,
@@ -4881,7 +4881,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                                             quote,
                                             meta.remaining_margin_atoms,
                                         );
-                                        if let Some(frame) = lightning_oms::risk_persist::risk_account_frame(
+                                        if let Some(frame) = lightning_oms::risk::risk_persist::risk_account_frame(
                                             &risk_engine, meta.user_id,
                                         ) {
                                             publish_frame(&persist_pub, &frame);
@@ -4948,7 +4948,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                     if oms_mode {
                         {
                             let _output = user_lock.map(|lock| lock.replies.lock().expect("OMS user reply lock poisoned"));
-                            lightning_transport::ws_reply::with_reply_backpressure(process_returns);
+                            lightning_transport::gateway_link::ws_reply::with_reply_backpressure(process_returns);
                         }
                         staged.flush(&persist_queue);
                     } else {
@@ -4989,7 +4989,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                 // S6.2 — ADL sweep: clear any bankrupt position whose
                 // liquidation IOC couldn't fill (rare; cold path).
                 for sym in symbols_tick.iter() {
-                    let sym16 = lightning_transport::persist_event::pack_str(sym);
+                    let sym16 = lightning_transport::wire::persist_event::pack_str(sym);
                     let rules =
                         lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     let adl = risk_engine_tick.run_adl(
@@ -5008,7 +5008,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                         );
                         for uid in [ev.bankrupt_user_id, ev.counterparty_user_id] {
                             for frame in
-                                lightning_oms::risk_persist::margin_state_frames(
+                                lightning_oms::risk::risk_persist::margin_state_frames(
                                     &risk_engine_tick,
                                     uid,
                                     &sym16,
@@ -5036,7 +5036,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                 }
                 for evt in to_liquidate {
                     use lightning_domain::risk::PositionSide;
-                    use lightning_transport::sbe::NewOrderRequest as SbeNewOrder;
+                    use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
                     use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
                     use std::sync::atomic::Ordering;
 
@@ -5187,7 +5187,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
     // periodic task is off by default and only handles depth snapshots.
     // ── S5: trigger hydrate + recovery + firing task ───────────────────
     {
-        use lightning_oms::trigger::{
+        use lightning_oms::risk::trigger::{
             firing_margin_atoms, needs_reinjection, PendingTrigger, TriggerWhen,
         };
         use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
@@ -5280,7 +5280,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
                 tick.tick().await;
                 for entry in books.iter() {
                     let symbol = entry.key().clone();
-                    let sym16 = lightning_transport::persist_event::pack_str(&symbol);
+                    let sym16 = lightning_transport::wire::persist_event::pack_str(&symbol);
                     let Some(mark) = engine_t.mark_price_ticks(&sym16) else {
                         continue;
                     };
@@ -5324,7 +5324,7 @@ async fn async_main(oms: Option<lightning_oms::oms::Config>) -> anyhow::Result<(
         anyhow::ensure!(config.shard_count == lightning_domain::counter_shard::counter_shard_count(), "OMS shard routing mismatch");
         let order_meta = open_order_meta.clone();
         let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
-        lightning_oms::oms::start(config, state, is_owner).await?;
+        lightning_oms::gateway_link::start(config, state, is_owner).await?;
         tokio::signal::ctrl_c().await?;
         return Ok(());
     }

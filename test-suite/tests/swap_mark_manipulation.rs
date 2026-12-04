@@ -8,7 +8,7 @@
 //!   * when sources drop below quorum, the mark FREEZES (no update at
 //!     all) rather than falling back to the manipulable mid.
 
-use lightning_oms::index_price::{IndexAggregator, SharedSource, clamped_mark};
+use lightning_oms::risk::index_price::{IndexAggregator, SharedSource, clamped_mark};
 use lightning_domain::risk::RiskEngine;
 
 const SYM: [u8; 16] = *b"MANIP_TS\0\0\0\0\0\0\0\0";

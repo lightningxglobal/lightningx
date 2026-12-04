@@ -27,11 +27,11 @@ use aeron_wrapper::AeronClient;
 use anyhow::Context;
 use crossbeam_queue::ArrayQueue;
 use lightning_infra::db;
-use lightning_storage::pg_store::{PgWriteLanes, backfill_from_redis};
-use lightning_storage::reconcile;
-use lightning_transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
-use lightning_transport::aeron_transport::PersistSubscriber;
-use lightning_transport::persist_event::PersistFrame;
+use lightning_storage::pg::pg_store::{PgWriteLanes, backfill_from_redis};
+use lightning_storage::pg::reconcile;
+use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
+use lightning_transport::aeron::aeron_transport::PersistSubscriber;
+use lightning_transport::wire::persist_event::PersistFrame;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -173,8 +173,8 @@ async fn main() -> anyhow::Result<()> {
             // floor; frames the writer never received (down/ring overflow)
             // are recovered. This thread drives its own client's conductor,
             // satisfying the archive threading contract.
-            if let Some(cfg) = lightning_transport::journal::archive_config_from_env() {
-                use lightning_transport::journal::{
+            if let Some(cfg) = lightning_transport::aeron::journal::archive_config_from_env() {
+                use lightning_transport::aeron::journal::{
                     JournalReplayer, PERSIST_REPLAY_STREAM,
                 };
                 let mut replayer = JournalReplayer::connect(&aeron, &cfg)
@@ -283,7 +283,7 @@ async fn main() -> anyhow::Result<()> {
             // before it, give it its own batch/transaction, then flush
             // immediately so later fills can't slip underneath it.
             let is_funding = frame.kind()
-                == Some(lightning_transport::persist_event::PersistKind::FundingSettled);
+                == Some(lightning_transport::wire::persist_event::PersistKind::FundingSettled);
             if is_funding && batch.len() > 0 {
                 match flush_now(&pg, &mut batch).await {
                     Ok(n) => {

@@ -8,11 +8,11 @@
 //!
 //! Deterministic: seeded LCG, a failure reproduces exactly.
 
-use lightning_transport::sbe;
-use lightning_transport::persist_event::{
+use lightning_transport::wire::sbe;
+use lightning_transport::wire::persist_event::{
     AccountSetPayload, PersistFrame, pack_str,
 };
-use lightning_transport::ws_sbe;
+use lightning_transport::wire::ws_sbe;
 
 struct Lcg(u64);
 impl Lcg {

@@ -1,15 +1,15 @@
 /// REST API layer: auth, accounts, orders, user profile, KYC
-use lightning_storage::account_repository::AccountRepository;
+use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_domain::money::{AccountBalance, AmountAtoms};
 use lightning_matching_core::engine::{MatchingEngine, OrderStatus};
-use lightning_domain::models::{DbOrder, User};
+use lightning_domain::user::models::{DbOrder, User};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
 use lightning_storage::order_state::{
     db_status_from_engine, db_status_from_update_kind, ws_status_from_engine,
 };
 use lightning_transport::tracer::ExchangeTracer;
 use lightning_transport::{pack_str16, AeronCmd, OrderMeta, OrderUpdateMsg};
-use lightning_domain::user_service::{self, LoginRequest, RegisterRequest};
+use lightning_domain::user::user_service::{self, LoginRequest, RegisterRequest};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -113,7 +113,7 @@ impl MarketFanout {
 /// Memory: 1 048 576 cells × 16 B ≈ 16 MB upfront. Cheap relative to the
 /// gain.
 pub struct UserTxRegistry {
-    slots: Box<[arc_swap::ArcSwapOption<lightning_transport::ws_reply::WsReplySender>]>,
+    slots: Box<[arc_swap::ArcSwapOption<lightning_transport::gateway_link::ws_reply::WsReplySender>]>,
 }
 
 const USER_TX_CAPACITY: usize = 1 << 20; // 1 048 576
@@ -140,10 +140,10 @@ impl UserTxRegistry {
     }
 
     pub fn register(&self, user_id: i64, sender: mpsc::Sender<(Vec<u8>, u64)>) {
-        self.register_sender(user_id, lightning_transport::ws_reply::WsReplySender::Tokio(sender));
+        self.register_sender(user_id, lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(sender));
     }
 
-    pub fn register_sender(&self, user_id: i64, sender: lightning_transport::ws_reply::WsReplySender) {
+    pub fn register_sender(&self, user_id: i64, sender: lightning_transport::gateway_link::ws_reply::WsReplySender) {
         if let Some(idx) = self.idx(user_id) {
             self.slots[idx].store(Some(Arc::new(sender)));
         }
@@ -158,7 +158,7 @@ impl UserTxRegistry {
     /// Returns a sender ready for `try_send`. The Arc clone
     /// makes the call safe against concurrent unregister mid-send.
     #[inline]
-    pub fn get(&self, user_id: i64) -> Option<Arc<lightning_transport::ws_reply::WsReplySender>> {
+    pub fn get(&self, user_id: i64) -> Option<Arc<lightning_transport::gateway_link::ws_reply::WsReplySender>> {
         let idx = self.idx(user_id)?;
         self.slots[idx].load_full()
     }
@@ -174,7 +174,7 @@ impl Default for UserTxRegistry {
 /// Aeron publisher so REST/WS hot paths never spin on Aeron backpressure.
 /// `None` in standalone mode (no Aeron).
 pub type PersistPubHandle =
-    std::sync::Arc<crossbeam_queue::ArrayQueue<lightning_transport::persist_event::PersistFrame>>;
+    std::sync::Arc<crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -213,7 +213,7 @@ pub struct AppState {
     /// send-spin thread and published to the owning counter desk.
     pub counter_forward_tx: Option<
         std::sync::Arc<
-            crossbeam_queue::ArrayQueue<lightning_transport::counter_forward::CounterForwardMsg>,
+            crossbeam_queue::ArrayQueue<lightning_transport::aeron::counter_forward::CounterForwardMsg>,
         >,
     >,
     /// Priority ring for system-generated liquidation orders.
@@ -246,7 +246,7 @@ pub struct AppState {
     /// Per-user order-entry rate limiter, shared across WS connections and
     /// REST handlers (see SharedRateLimiter). Disabled unless WS_RL_* env
     /// vars are set.
-    pub rate_limiter: std::sync::Arc<crate::rate_limit::SharedRateLimiter>,
+    pub rate_limiter: std::sync::Arc<crate::entry::rate_limit::SharedRateLimiter>,
     /// PersistEvent publisher (Aeron IPC stream consumed by redis-writer).
     /// None ⇒ standalone mode without Aeron — REST POST will not publish.
     pub persist_pub: Option<PersistPubHandle>,
@@ -261,7 +261,7 @@ pub struct AppState {
     /// trigger task pops due entries on mark moves. parking_lot::Mutex —
     /// held for O(log n) operations only.
     pub trigger_books:
-        Arc<DashMap<String, parking_lot::Mutex<crate::trigger::TriggerBook>>>,
+        Arc<DashMap<String, parking_lot::Mutex<crate::risk::trigger::TriggerBook>>>,
     /// Per (user_id, base_asset) running VWAP of BUY fills. Updated by
     /// the spin thread on every BatchSettleTrade. Read by /api/positions.
     pub vwap_cache: VwapCache,
@@ -269,13 +269,13 @@ pub struct AppState {
     /// FuturesUnordered. Handler tasks call write_pool.register() to hand
     /// off their WebSocket write half; all outgoing frames then go through
     /// the pool, keeping handler select! loops read-only.
-    pub write_pool: Arc<crate::write_actor::WriteActorPool>,
+    pub write_pool: Arc<crate::conn::write_actor::WriteActorPool>,
     /// Read actor pool: N tokio tasks each driving M connection read loops via
     /// FuturesUnordered. On accept, the ws_handler routes the read half here
     /// instead of spawning a dedicated per-connection handler task. Reduces
     /// sleeping task count from 10K to N, shrinking the tokio scheduler
     /// ready-queue on every market-data or order-update wakeup.
-    pub read_pool: Arc<crate::read_actor::ReadActorPool>,
+    pub read_pool: Arc<crate::conn::read_actor::ReadActorPool>,
     /// Margin risk engine: per-account margin state, order reservation.
     pub risk_engine: Arc<lightning_domain::risk::RiskEngine>,
     /// Parsed leverage tiers shared by every order-entry path.
@@ -284,7 +284,7 @@ pub struct AppState {
 
 pub fn router(state: AppState) -> Router {
     trading_routes()
-        .route("/ws", get(crate::ws_handler::ws_handler))
+        .route("/ws", get(crate::entry::ws::ws_handler))
         .with_state(state)
 }
 
@@ -468,7 +468,7 @@ async fn handle_login(
 }
 
 fn admin_authorized(headers: &HeaderMap) -> bool {
-    use lightning_transport::oms_rpc::{Principal, current_principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, current_principal};
     if let Some(principal) = current_principal() {
         return matches!(principal, Principal::Admin);
     }
@@ -489,7 +489,7 @@ fn admin_authorized(headers: &HeaderMap) -> bool {
 /// (≥32 bytes). Separate from the human admin token so the on-chain
 /// service has its own least-privilege credential.
 fn deposit_service_authorized(headers: &HeaderMap) -> bool {
-    use lightning_transport::oms_rpc::{Principal, current_principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, current_principal};
     if let Some(principal) = current_principal() {
         return matches!(principal, Principal::DepositWatcher);
     }
@@ -551,7 +551,7 @@ async fn handle_deposit_credit(
     if let Err(e) = ensure_user_owned_by_this_desk(req.user_id, s.desk_id) {
         return e.into_response();
     }
-    let repo = lightning_storage::account_repository::AccountRepository::new(s.db.as_ref());
+    let repo = lightning_storage::pg::account_repository::AccountRepository::new(s.db.as_ref());
     let res = repo
         .credit_chain_deposit(
             &req.chain,
@@ -578,10 +578,10 @@ async fn handle_deposit_credit(
     if credited {
         let publish_wallet = |snapshot: AccountBalance| {
             if let Some(pp) = s.persist_pub.as_ref() {
-                let _ = pp.push(lightning_transport::persist_event::PersistFrame::account_set(
-                    lightning_transport::persist_event::AccountSetPayload {
+                let _ = pp.push(lightning_transport::wire::persist_event::PersistFrame::account_set(
+                    lightning_transport::wire::persist_event::AccountSetPayload {
                         user_id: req.user_id,
-                        asset: lightning_transport::persist_event::pack_str(&req.asset),
+                        asset: lightning_transport::wire::persist_event::pack_str(&req.asset),
                         balance: snapshot.balance(),
                         frozen: snapshot.frozen(),
                         balance_atoms: snapshot.balance_atoms,
@@ -603,7 +603,7 @@ async fn handle_deposit_credit(
         if req.asset == "USDT" {
             s.risk_engine.credit_deposit(req.user_id, req.amount_atoms);
             if let Some(pp) = s.persist_pub.as_ref() {
-                if let Some(frame) = crate::risk_persist::risk_account_frame(
+                if let Some(frame) = crate::risk::risk_persist::risk_account_frame(
                     &s.risk_engine,
                     req.user_id,
                 ) {
@@ -683,7 +683,7 @@ async fn handle_request_withdrawal(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(100_000_000);
-    let repo = lightning_storage::account_repository::AccountRepository::new(s.db.as_ref());
+    let repo = lightning_storage::pg::account_repository::AccountRepository::new(s.db.as_ref());
     match repo
         .request_withdrawal(
             user_id, &req.asset, &req.chain, &req.to_address, req.amount_atoms, fee_atoms,
@@ -699,7 +699,7 @@ async fn handle_request_withdrawal(
                 {
                     p.balance_atoms = bal.balance_atoms;
                     p.frozen_atoms = bal.frozen_atoms;
-                    let _ = pp.push(lightning_transport::persist_event::PersistFrame::account_set(
+                    let _ = pp.push(lightning_transport::wire::persist_event::PersistFrame::account_set(
                         p,
                     ));
                 }
@@ -772,7 +772,7 @@ async fn handle_withdrawal_status(
         )
             .into_response();
     }
-    let repo = lightning_storage::account_repository::AccountRepository::new(s.db.as_ref());
+    let repo = lightning_storage::pg::account_repository::AccountRepository::new(s.db.as_ref());
     // Find the owning user for cache/frame convergence on terminal moves.
     let owner: Option<(i64, String)> =
         sqlx::query_as("SELECT user_id, asset FROM withdrawals WHERE id = $1")
@@ -836,7 +836,7 @@ async fn handle_withdrawal_status(
                             p.balance_atoms = bal;
                             p.frozen_atoms = frz;
                             let _ = pp.push(
-                                lightning_transport::persist_event::PersistFrame::account_set(p),
+                                lightning_transport::wire::persist_event::PersistFrame::account_set(p),
                             );
                         }
                     }
@@ -1013,7 +1013,7 @@ async fn handle_admin_force_close(
     if let Err(error) = ensure_user_owned_by_this_desk(req.user_id, s.desk_id) {
         return error.into_response();
     }
-    let sym16 = lightning_transport::persist_event::pack_str(&req.symbol);
+    let sym16 = lightning_transport::wire::persist_event::pack_str(&req.symbol);
     let Some(pos) = s.risk_engine.positions.get(&(req.user_id, sym16)) else {
         return (
             StatusCode::NOT_FOUND,
@@ -1053,7 +1053,7 @@ async fn handle_admin_force_close(
     let order_id = s
         .next_order_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let req_sbe = lightning_transport::sbe::NewOrderRequest {
+    let req_sbe = lightning_transport::wire::sbe::NewOrderRequest {
         client_order_id: order_id,
         participant_id: req.user_id as u64,
         price_ticks: exec,
@@ -1196,7 +1196,7 @@ async fn handle_refresh(State(s): State<AppState>, headers: HeaderMap) -> impl I
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 fn auth_claims(headers: &HeaderMap) -> Result<user_service::Claims, (StatusCode, Json<Value>)> {
-    use lightning_transport::oms_rpc::{Principal, current_principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, current_principal};
     if let Some(principal) = current_principal() {
         return match principal {
             Principal::User(claims) => Ok(claims),
@@ -1363,7 +1363,7 @@ fn publish_rest_order_upsert(
     freeze_price: f64,
     quote_asset: &str,
 ) {
-    use lightning_transport::persist_event::{pack_str, OrderUpsertPayload, PersistFrame};
+    use lightning_transport::wire::persist_event::{pack_str, OrderUpsertPayload, PersistFrame};
     let Some(pp) = state.persist_pub.as_ref() else {
         return;
     };
@@ -1422,10 +1422,10 @@ fn account_set_payload(
     asset: &str,
     balance: f64,
     frozen: f64,
-) -> anyhow::Result<lightning_transport::persist_event::AccountSetPayload> {
-    use lightning_transport::persist_event::pack_str;
+) -> anyhow::Result<lightning_transport::wire::persist_event::AccountSetPayload> {
+    use lightning_transport::wire::persist_event::pack_str;
 
-    Ok(lightning_transport::persist_event::AccountSetPayload {
+    Ok(lightning_transport::wire::persist_event::AccountSetPayload {
         user_id,
         asset: pack_str(asset),
         balance,
@@ -1736,8 +1736,8 @@ async fn handle_place_trigger(
             .into_response();
     }
     let when = match req.trigger_when.as_deref() {
-        None => crate::trigger::TriggerWhen::default_stop_loss_direction(side),
-        Some(w) => match crate::trigger::TriggerWhen::from_db_str(w) {
+        None => crate::risk::trigger::TriggerWhen::default_stop_loss_direction(side),
+        Some(w) => match crate::risk::trigger::TriggerWhen::from_db_str(w) {
             Some(w) => w,
             None => {
                 return (
@@ -1781,7 +1781,7 @@ async fn handle_place_trigger(
         .lock()
         .insert(
             when,
-            crate::trigger::PendingTrigger {
+            crate::risk::trigger::PendingTrigger {
                 id,
                 user_id,
                 side,
@@ -1823,7 +1823,7 @@ async fn handle_cancel_trigger(
             .into_response();
     };
     if let Some(book) = s.trigger_books.get(&symbol) {
-        if let Some(when) = crate::trigger::TriggerWhen::from_db_str(&when_s) {
+        if let Some(when) = crate::risk::trigger::TriggerWhen::from_db_str(&when_s) {
             book.lock().remove(when, trig, id);
         }
     }
@@ -1964,7 +1964,7 @@ async fn handle_place_order(
     };
     if let Err(reason) = s
         .rate_limiter
-        .try_consume(user_id, crate::rate_limit::OpClass::Place)
+        .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -2108,7 +2108,7 @@ async fn handle_place_order(
                 } else {
                     s.last_depth
                         .get(&req.symbol)
-                        .and_then(|buf| lightning_transport::ws_sbe::decode_best_price(&buf, false))
+                        .and_then(|buf| lightning_transport::wire::ws_sbe::decode_best_price(&buf, false))
                         .and_then(|p| rules.price_to_ticks(p).ok())
                 }
             } else {
@@ -2117,7 +2117,7 @@ async fn handle_place_order(
             (limit_ticks, limit_ticks.max(best_bid.unwrap_or(0)))
         }
         None => {
-            let Some((best_ticks, protection_ticks)) = crate::ws_handler::market_price_band_ticks(
+            let Some((best_ticks, protection_ticks)) = crate::entry::ws::market_price_band_ticks(
                 &s,
                 engine_opt.as_ref(),
                 &req.symbol,
@@ -2385,7 +2385,7 @@ async fn handle_place_order(
                 } else {
                     (maker_order_id as i64, result.order_id as i64)
                 };
-                let trade_rec = lightning_storage::account_repository::SettleTradeRecord {
+                let trade_rec = lightning_storage::pg::account_repository::SettleTradeRecord {
                     symbol: req.symbol.to_string(),
                     buy_order_id: buy_oid,
                     sell_order_id: sell_oid,
@@ -2459,7 +2459,7 @@ async fn handle_place_order(
                     for acc in accounts {
                         let _ = tx
                             .send((
-                                lightning_transport::ws_sbe::encode_balance_update(
+                                lightning_transport::wire::ws_sbe::encode_balance_update(
                                     &acc.asset,
                                     AmountAtoms::from_atoms(acc.balance_atoms).to_f64(),
                                     AmountAtoms::from_atoms(acc.balance_atoms - acc.frozen_atoms)
@@ -2476,7 +2476,7 @@ async fn handle_place_order(
                 {
                     let _ = tx
                         .send((
-                            lightning_transport::ws_sbe::encode_position_update(
+                            lightning_transport::wire::ws_sbe::encode_position_update(
                                 base_asset,
                                 pos.quantity,
                                 pos.entry_price,
@@ -2504,7 +2504,7 @@ async fn handle_place_order(
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(0);
             let side_byte: u8 = if req.side == "buy" { 0 } else { 1 };
-            let _ = s.market_fanout.send_owned(lightning_transport::ws_sbe::encode_trade(
+            let _ = s.market_fanout.send_owned(lightning_transport::wire::ws_sbe::encode_trade(
                 avg_fill_price,
                 filled_qty,
                 side_byte,
@@ -2513,7 +2513,7 @@ async fn handle_place_order(
             ));
         }
 
-        crate::ws_handler::broadcast_depth_pub(&s, &req.symbol);
+        crate::entry::ws::broadcast_depth_pub(&s, &req.symbol);
 
         let ws_status = ws_status_from_engine(result.status, false);
         if let Some(tx) = s.user_tx.get(user_id) {
@@ -2521,10 +2521,10 @@ async fn handle_place_order(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(0);
-            let status_byte = lightning_transport::ws_sbe::ws_status_byte_from_str(ws_status.as_str());
+            let status_byte = lightning_transport::wire::ws_sbe::ws_status_byte_from_str(ws_status.as_str());
             let _ = tx
                 .send((
-                    lightning_transport::ws_sbe::encode_order_update(
+                    lightning_transport::wire::ws_sbe::encode_order_update(
                         db_order_id as u64,
                         0,
                         status_byte,
@@ -2549,7 +2549,7 @@ async fn handle_place_order(
 
     // ── Aeron mode: publish order to exchange_engine, await OrderUpdate ───────
     if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
-        use lightning_transport::sbe::NewOrderRequest as SbeNewOrder;
+        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
 
         let side_byte: u8 = if engine_side == Side::Buy { 0 } else { 1 };
         let tif_byte: u8 = match tif {
@@ -2679,7 +2679,7 @@ async fn handle_cancel_order(
     };
     if let Err(reason) = s
         .rate_limiter
-        .try_consume(user_id, crate::rate_limit::OpClass::Cancel)
+        .try_consume(user_id, crate::entry::rate_limit::OpClass::Cancel)
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -2729,7 +2729,7 @@ async fn handle_cancel_order(
 
     if s.engines.is_none() {
         if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
-            let cancel_req = lightning_transport::sbe::CancelOrderRequest {
+            let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
                 order_id: order_id as u64,
                 participant_id: user_id as u64,
                 response_stream_id: s.response_stream_id,
@@ -2791,7 +2791,7 @@ async fn handle_cancel_order(
         }
     } else if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
         // Aeron mode: send cancel to exchange_engine via lock-free channel.
-        let cancel_req = lightning_transport::sbe::CancelOrderRequest {
+        let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
             order_id: order_id as u64,
             participant_id: user_id as u64,
             response_stream_id: s.response_stream_id,
@@ -2834,10 +2834,10 @@ async fn handle_cancel_order(
             .unwrap_or(0);
         let _ = tx
             .send((
-                lightning_transport::ws_sbe::encode_order_update(
+                lightning_transport::wire::ws_sbe::encode_order_update(
                     order_id as u64,
                     0,
-                    lightning_transport::ws_sbe::WS_STATUS_CANCELED,
+                    lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED,
                     0.0,
                     0.0,
                     ts,
@@ -2914,9 +2914,9 @@ async fn handle_cancel_all_orders(
     // ── Aeron mode: batch-cancel in the engine; fund release via CancelConfirmed ─
     if s.engines.is_none() {
         if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
-            let reqs: smallvec::SmallVec<[lightning_transport::sbe::CancelOrderRequest; 64]> = order_ids
+            let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> = order_ids
                 .iter()
-                .map(|&id| lightning_transport::sbe::CancelOrderRequest {
+                .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
                     order_id: id as u64,
                     participant_id: user_id as u64,
                     response_stream_id: s.response_stream_id,
@@ -2993,10 +2993,10 @@ async fn handle_cancel_all_orders(
                 .unwrap_or(0);
             let _ = tx
                 .send((
-                    lightning_transport::ws_sbe::encode_order_update(
+                    lightning_transport::wire::ws_sbe::encode_order_update(
                         row.id as u64,
                         0,
-                        lightning_transport::ws_sbe::WS_STATUS_CANCELED,
+                        lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED,
                         0.0,
                         0.0,
                         ts,
@@ -3027,7 +3027,7 @@ async fn handle_tickers(State(s): State<AppState>) -> impl IntoResponse {
         let mut tickers: Vec<Value> = Vec::with_capacity(s.last_ticker.len());
         for entry in s.last_ticker.iter() {
             // Each cached value is SBE TICKER_MSG bytes. Decode on demand for REST.
-            let Some(json) = lightning_transport::ws_sbe::decode_ticker_for_rest(entry.value()) else {
+            let Some(json) = lightning_transport::wire::ws_sbe::decode_ticker_for_rest(entry.value()) else {
                 continue;
             };
             tickers.push(json);
@@ -3713,7 +3713,7 @@ async fn handle_debug_mark_price(
     for mut evt in events {
         evt.qty_lots = lightning_domain::risk::calc::liquidation_tranche_lots(evt.qty_lots, tranche_bps);
         use lightning_domain::risk::PositionSide;
-        use lightning_transport::sbe::NewOrderRequest as SbeNewOrder;
+        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
         use std::sync::atomic::Ordering;
 

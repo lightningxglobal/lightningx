@@ -1,7 +1,7 @@
 mod common;
 mod service_bin;
 
-use lightning_transport::oms_link::{
+use lightning_transport::gateway_link::oms_link::{
     Frame, FrameKind, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
     oms_matching_reply_stream,
 };
@@ -66,7 +66,7 @@ fn versioned_command_keeps_the_exact_request_route() {
 #[ignore = "requires a native Aeron driver with an isolated directory"]
 fn split_transport_crosses_process_boundaries() {
     use aeron_wrapper::AeronClient;
-    use lightning_transport::oms_aeron::{OmsPublication, subscribe};
+    use lightning_transport::gateway_link::oms_aeron::{OmsPublication, subscribe};
     use std::{cell::RefCell, process::Command};
 
     let dir = common::workspace_root().join(std::env::var("OMS_TEST_AERON_DIR").unwrap());
@@ -143,7 +143,7 @@ fn split_transport_crosses_process_boundaries() {
 #[ignore = "launched by split_transport_crosses_process_boundaries"]
 fn run_oms_transport_child() {
     use aeron_wrapper::AeronClient;
-    use lightning_transport::oms_aeron::{OmsPublication, subscribe};
+    use lightning_transport::gateway_link::oms_aeron::{OmsPublication, subscribe};
     use std::cell::RefCell;
 
     let Ok(shard) = std::env::var("OMS_TEST_CHILD_SHARD") else {
@@ -243,7 +243,7 @@ async fn rest_rpc_preserves_request_and_large_binary_body() {
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
     use axum::response::Response;
-    use lightning_transport::oms_rpc::{
+    use lightning_transport::gateway_link::oms_rpc::{
         Principal, packet_into_request, packet_into_response, request_into_packet,
         response_into_packet,
     };
@@ -258,7 +258,7 @@ async fn rest_rpc_preserves_request_and_large_binary_body() {
     let bytes = request_into_packet(
         request,
         "/api/orders?symbol=BTC_USDT",
-        Principal::User(lightning_domain::user_service::Claims {
+        Principal::User(lightning_domain::user::user_service::Claims {
             sub: 6,
             email: "fixture@test.invalid".into(),
             exp: 1000,

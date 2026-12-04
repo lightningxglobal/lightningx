@@ -1,5 +1,6 @@
 pub mod calc;
 pub mod engine;
+pub mod funding;
 pub mod types;
 
 pub use engine::RiskEngine;

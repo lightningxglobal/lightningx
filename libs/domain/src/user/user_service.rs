@@ -1,4 +1,4 @@
-use crate::models::User;
+use crate::user::models::User;
 use anyhow::{Result, anyhow};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};

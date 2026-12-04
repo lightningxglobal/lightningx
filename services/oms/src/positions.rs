@@ -5,7 +5,7 @@
 //! (i.e. the cost basis). When the user has never bought (only received test
 //! funds), `entry_price` is 0.0 and PnL fields are returned as `None`.
 
-use crate::api::{AccountCache, VwapCache};
+use crate::entry::rest::{AccountCache, VwapCache};
 use serde::Serialize;
 use sqlx::PgPool;
 

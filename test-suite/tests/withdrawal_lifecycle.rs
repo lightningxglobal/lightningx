@@ -10,7 +10,7 @@
 //!     6. conservation: balance == initial − Σ(confirmed debits), and
 //!        frozen returns to 0 after every request resolves.
 
-use lightning_storage::account_repository::AccountRepository;
+use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_infra::db;
 use sqlx::PgPool;
 use uuid::Uuid;

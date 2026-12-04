@@ -8,8 +8,8 @@
 /// Scheduling benefit:
 ///   Before: 100K market broadcasts → 100K FuturesUnordered wakeups
 ///   After:  100K market broadcasts → 8 actor wakeups + 8 × (100K/8) sequential try_send
-use crate::write_actor::WsCtrl;
-use lightning_transport::ws_sbe;
+use crate::conn::write_actor::WsCtrl;
+use lightning_transport::wire::ws_sbe;
 use dashmap::DashMap;
 use fastwebsockets::WebSocketRead;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
@@ -34,7 +34,7 @@ pub struct ConnMarketInfo {
 pub struct ReadConn {
     pub conn_id: u64,
     pub ws_read: WsRead,
-    pub state: crate::api::AppState,
+    pub state: crate::entry::rest::AppState,
     pub personal_tx: mpsc::Sender<(Vec<u8>, u64)>,
     pub ctrl_tx: mpsc::Sender<WsCtrl>,
     /// Shared subscription set — ws_handler mutates it; actor reads it before fanout.
@@ -75,7 +75,7 @@ async fn read_actor_loop(
                         let conns = actor_conns.clone();
                         let sub_cnt = actor_sub_count.clone();
                         pending.push(Box::pin(
-                            crate::ws_handler::read_conn_loop(c, conns, sub_cnt)
+                            crate::entry::ws::read_conn_loop(c, conns, sub_cnt)
                         ));
                     }
                     None => break,
@@ -128,7 +128,7 @@ fn market_channel(msg: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::market_channel;
-    use lightning_transport::ws_sbe;
+    use lightning_transport::wire::ws_sbe;
 
     #[test]
     fn market_channel_maps_broadcast_frames_to_subscription_names() {

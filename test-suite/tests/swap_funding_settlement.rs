@@ -7,10 +7,10 @@
 //!   * a negative rate mirrors the direction (shorts pay longs).
 
 use lightning_infra::db;
-use lightning_domain::funding::compute_settlement;
-use lightning_storage::pg_store::{PgWriteBatch, load_checkpoints};
+use lightning_domain::risk::funding::compute_settlement;
+use lightning_storage::pg::pg_store::{PgWriteBatch, load_checkpoints};
 use lightning_domain::risk::PositionSide;
-use lightning_transport::persist_event::{FundingSettledPayload, PersistFrame, pack_str};
+use lightning_transport::wire::persist_event::{FundingSettledPayload, PersistFrame, pack_str};
 use sqlx::PgPool;
 use uuid::Uuid;
 

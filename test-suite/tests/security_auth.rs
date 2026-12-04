@@ -2,7 +2,7 @@
 //! bare keys gated by absence of a secret) and the append-only audit log.
 
 use lightning_infra::db;
-use lightning_domain::user_service::{
+use lightning_domain::user::user_service::{
     audit, compute_api_signature, verify_api_key, verify_api_key_signed,
 };
 use sqlx::{PgPool, Row};
@@ -151,7 +151,7 @@ async fn audit_log_is_append_only() {
 
 #[tokio::test]
 async fn revocation_persists_and_refreshes_via_redis() {
-    use lightning_domain::user_service::{
+    use lightning_domain::user::user_service::{
         is_revoked, refresh_revocations, revoke_user, unrevoke_user,
     };
     let url =

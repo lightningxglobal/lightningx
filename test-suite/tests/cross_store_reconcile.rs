@@ -3,7 +3,7 @@
 //! skips gracefully when either is absent.
 
 use lightning_infra::db;
-use lightning_storage::reconcile::check_pg_redis_accounts;
+use lightning_storage::pg::reconcile::check_pg_redis_accounts;
 use redis::AsyncCommands;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;

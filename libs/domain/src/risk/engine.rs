@@ -2072,8 +2072,8 @@ mod tests {
     // All monetary values in cents ($1 = 100); prices in ticks ($0.01/tick for BTC_USDT).
     #[test]
     fn end_to_end_open_hold_liquidate() {
-        use lightning_matching_core::matching::engine::{MatchingEngine, PoolConfig};
-        use lightning_matching_core::matching::order::{Order, Side, TimeInForce};
+        use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
+        use lightning_matching_core::order::{Order, Side, TimeInForce};
         use std::sync::atomic::Ordering::Relaxed;
 
         // ── BTC_USDT constants ────────────────────────────────────────────────

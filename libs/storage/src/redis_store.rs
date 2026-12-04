@@ -127,7 +127,7 @@ pub async fn is_hydrated(conn: &mut redis::aio::MultiplexedConnection) -> anyhow
 
 // ── Frame application (used by redis-writer subscriber loop) ────────────────
 
-use lightning_transport::persist_event::{
+use lightning_transport::wire::persist_event::{
     AccountSetPayload, OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
     PersistFrame, PersistKind, TradeInsertPayload, unpack_str,
 };
@@ -725,7 +725,7 @@ pub async fn purge_all(conn: &mut redis::aio::MultiplexedConnection) -> anyhow::
 
 // ── Reader path (used by REST handlers to skip PG entirely) ─────────────────
 
-use lightning_domain::models::DbOrder;
+use lightning_domain::user::models::DbOrder;
 use chrono::{DateTime, TimeZone, Utc};
 use std::collections::HashMap;
 

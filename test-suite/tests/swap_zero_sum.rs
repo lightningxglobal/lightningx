@@ -196,7 +196,7 @@ fn equity_plus_insurance_fund_is_conserved_exactly() {
 /// the all-features-at-once version of the S2.4 invariant.
 #[test]
 fn marathon_trades_fees_funding_liquidations_conserve_exactly() {
-    use lightning_domain::funding::compute_settlement;
+    use lightning_domain::risk::funding::compute_settlement;
     let engine = RiskEngine::new();
     let mut rng = Lcg(0x4A_2A_C0FFEE_u64);
     const N: i64 = 8;
@@ -247,7 +247,7 @@ fn marathon_trades_fees_funding_liquidations_conserve_exactly() {
             // exact invariant is asserted at the end.
             let before: i64 = engine.accounts.iter().map(|a| a.equity).sum::<i64>()
                 + engine.insurance_fund();
-            lightning_domain::funding::apply_in_memory(&engine, &s);
+            lightning_domain::risk::funding::apply_in_memory(&engine, &s);
             let after: i64 = engine.accounts.iter().map(|a| a.equity).sum::<i64>()
                 + engine.insurance_fund();
             assert_eq!(before, after, "funding settlement must be internally zero-sum @round {round}");

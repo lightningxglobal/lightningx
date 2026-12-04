@@ -25,12 +25,12 @@ use common::*;
 use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_transport::sbe::{CancelOrderRequest, NewOrderRequest};
-use lightning_transport::aeron_channels::{
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+use lightning_transport::aeron::aeron_channels::{
     DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, depth_channel, order_update_channel,
     order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
-use lightning_transport::aeron_transport::{
+use lightning_transport::aeron::aeron_transport::{
     DeskDepthMsg, DeskDepthSubscriber, DeskOrderPublisher, DeskOrderUpdateSubscriber,
 };
 use lightning_transport::order_update_kind;

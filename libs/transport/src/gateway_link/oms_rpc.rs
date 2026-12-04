@@ -9,7 +9,7 @@ use super::oms_link::MAX_REST_PAYLOAD;
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Principal {
     Public,
-    User(lightning_domain::user_service::Claims),
+    User(lightning_domain::user::user_service::Claims),
     DepositWatcher,
     Admin,
 }

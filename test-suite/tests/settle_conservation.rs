@@ -11,7 +11,7 @@
 //! Deterministic: a fixed-seed LCG generates prices/quantities/fees, so a
 //! failure reproduces exactly.
 
-use lightning_storage::account_repository::AccountRepository;
+use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
 use sqlx::{PgPool, Row};

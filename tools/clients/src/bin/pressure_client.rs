@@ -44,7 +44,7 @@ use hyper::{
     header::{CONNECTION, UPGRADE},
 };
 use hyper_util::rt::TokioIo;
-use lightning_transport::ws_sbe;
+use lightning_transport::wire::ws_sbe;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

@@ -1,4 +1,4 @@
-use crate::aeron_channels::order_update_stream_for_desk;
+use crate::aeron::aeron_channels::order_update_stream_for_desk;
 use thiserror::Error;
 
 const VERSION: u8 = 2;

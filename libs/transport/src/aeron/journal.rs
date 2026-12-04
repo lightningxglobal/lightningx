@@ -357,7 +357,7 @@ mod tests {
     fn replay_stream_does_not_collide_with_live() {
         assert_ne!(
             PERSIST_REPLAY_STREAM,
-            crate::aeron_channels::PERSIST_STREAM
+            crate::aeron::aeron_channels::PERSIST_STREAM
         );
     }
 

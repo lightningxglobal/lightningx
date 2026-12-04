@@ -243,7 +243,7 @@ Public market data is served by `market-data-gateway`, not by `desk-server`.
 
 ### Client → Server (SBE binary)
 
-See `libs/transport/src/ws_sbe.rs` for exact layouts and helpers.
+See `libs/transport/src/wire/ws_sbe.rs` for exact layouts and helpers.
 
 | `msg_type` | Name | Size | Key fields |
 |---|---|---:|---|
@@ -255,7 +255,7 @@ See `libs/transport/src/ws_sbe.rs` for exact layouts and helpers.
 
 ### Server → Client (SBE binary)
 
-All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/ws_sbe.rs` for exact byte layouts.
+All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs` for exact byte layouts.
 
 **Unicast (sent to the requesting client only):**
 

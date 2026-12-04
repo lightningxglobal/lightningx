@@ -11,7 +11,7 @@
 //! no conversion exists anywhere on this path.
 
 use lightning_domain::risk::RiskEngine;
-use lightning_transport::persist_event::{
+use lightning_transport::wire::persist_event::{
     InsuranceFundSetPayload, PersistFrame, PositionDeletePayload, PositionUpsertPayload,
     RiskAccountSetPayload,
 };
@@ -97,10 +97,10 @@ pub async fn wait_for_writer_quiesce(
     timeout: std::time::Duration,
 ) -> bool {
     let deadline = std::time::Instant::now() + timeout;
-    let mut prev = lightning_storage::pg_store::load_checkpoints(pool).await.ok();
+    let mut prev = lightning_storage::pg::pg_store::load_checkpoints(pool).await.ok();
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(interval).await;
-        let cur = lightning_storage::pg_store::load_checkpoints(pool).await.ok();
+        let cur = lightning_storage::pg::pg_store::load_checkpoints(pool).await.ok();
         if cur.is_some() && cur == prev {
             return true;
         }
@@ -203,7 +203,7 @@ pub async fn hydrate_from_pg_for_shard(
             continue;
         }
         let symbol_s: String = row.get("symbol");
-        let symbol = lightning_transport::persist_event::pack_str(&symbol_s);
+        let symbol = lightning_transport::wire::persist_event::pack_str(&symbol_s);
         let side_s: String = row.get("side");
         let side = match side_s.as_str() {
             "long" => PositionSide::Long,
@@ -278,7 +278,7 @@ pub async fn hydrate_from_pg_for_shard(
 mod tests {
     use super::*;
     use lightning_domain::risk::{PositionSide, RiskStatus};
-    use lightning_transport::persist_event::{PersistKind, pack_str};
+    use lightning_transport::wire::persist_event::{PersistKind, pack_str};
 
     const SYM: [u8; 16] = *b"BTC_USDT\0\0\0\0\0\0\0\0";
 

@@ -27,11 +27,11 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::AeronClient;
 use common::*;
 use lightning_infra::db;
-use lightning_storage::pg_store::load_checkpoints;
-use lightning_transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM};
-use lightning_transport::aeron_transport::PersistPublisher;
-use lightning_transport::journal::JournalRecorder;
-use lightning_transport::persist_event::{
+use lightning_storage::pg::pg_store::load_checkpoints;
+use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM};
+use lightning_transport::aeron::aeron_transport::PersistPublisher;
+use lightning_transport::aeron::journal::JournalRecorder;
+use lightning_transport::wire::persist_event::{
     AccountSetPayload, PersistFrame, PositionUpsertPayload, RiskAccountSetPayload,
     TradeInsertPayload, pack_str,
 };

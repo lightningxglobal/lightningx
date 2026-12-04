@@ -16,14 +16,14 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use lightning_infra::idle::Idle;
-use lightning_transport::oms_aeron::{OmsPublication, subscribe};
-use lightning_transport::oms_link::{
+use lightning_transport::gateway_link::oms_aeron::{OmsPublication, subscribe};
+use lightning_transport::gateway_link::oms_link::{
     Frame, FrameKind, MAX_PAYLOAD, OmsShardMap, RequestRoute, gateway_reply_stream,
     oms_command_stream,
 };
-use lightning_domain::user_service;
-use lightning_transport::aeron_channels::aeron_dir;
-use lightning_transport::ws_sbe;
+use lightning_domain::user::user_service;
+use lightning_transport::aeron::aeron_channels::aeron_dir;
+use lightning_transport::wire::ws_sbe;
 
 const LOG_TARGET: &str = "lightning_exchange::gateway";
 

@@ -1,7 +1,7 @@
-use lightning_transport::aeron_channels::TRADE_STREAM;
-use lightning_transport::aeron_transport::{AeronOrderUpdatePublisher, AeronTradePublisher};
-use lightning_matching_core::matching::execution_log::Record;
-use lightning_transport::sbe::{self, TradeNotification};
+use lightning_transport::aeron::aeron_channels::TRADE_STREAM;
+use lightning_transport::aeron::aeron_transport::{AeronOrderUpdatePublisher, AeronTradePublisher};
+use lightning_matching_core::recovery::execution_log::Record;
+use lightning_transport::wire::sbe::{self, TradeNotification};
 use lightning_transport::{
     InboundMsg, OrderUpdateMsg, OrderUpdatePublisher, TradePublisher, TransportError,
 };

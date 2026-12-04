@@ -2,9 +2,7 @@
 
 pub mod account;
 pub mod counter_shard;
-pub mod funding;
-pub mod models;
 pub mod money;
 pub mod risk;
 pub mod symbol_rules;
-pub mod user_service;
+pub mod user;

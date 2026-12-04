@@ -2,6 +2,6 @@
 mod trading_runtime;
 
 fn main() -> anyhow::Result<()> {
-    let config = lightning_oms::oms::Config::from_env()?;
+    let config = lightning_oms::gateway_link::Config::from_env()?;
     trading_runtime::run(Some(config))
 }

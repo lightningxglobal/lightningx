@@ -13,8 +13,8 @@
 //!     i64 quantity_lots, u64 timestamp
 //!   }
 
-use crate::matching::engine::EngineSnapshot;
-use crate::matching::order::{Order, Side, TimeInForce};
+use crate::engine::EngineSnapshot;
+use crate::order::{Order, Side, TimeInForce};
 
 const MAGIC: &[u8; 4] = b"ESN1";
 

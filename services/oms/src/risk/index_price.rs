@@ -127,7 +127,7 @@ impl IndexAggregator {
     }
 }
 
-impl lightning_domain::funding::IndexPriceSource for IndexAggregator {
+impl lightning_domain::risk::funding::IndexPriceSource for IndexAggregator {
     fn index_price_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -209,7 +209,7 @@ pub fn spawn_http_pollers(symbols: Vec<String>) -> Vec<Arc<SharedSource>> {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
-                    source.store(lightning_transport::persist_event::pack_str(sym), ticks, now_ms);
+                    source.store(lightning_transport::wire::persist_event::pack_str(sym), ticks, now_ms);
                 }
             }
         });

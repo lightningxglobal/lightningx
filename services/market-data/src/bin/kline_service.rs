@@ -4,8 +4,8 @@
 //! writes closed OHLCV bars (1m / 5m / 15m / 1h) to the `klines` table.
 
 use aeron_wrapper::{AeronClient, NoopLifecycle, PollCallback};
-use lightning_transport::aeron_channels::{TRADE_STREAM, aeron_dir, trade_channel};
-use lightning_transport::sbe::TEMPLATE_TRADE_NOTIFICATION;
+use lightning_transport::aeron::aeron_channels::{TRADE_STREAM, aeron_dir, trade_channel};
+use lightning_transport::wire::sbe::TEMPLATE_TRADE_NOTIFICATION;
 use parking_lot::Mutex;
 use sqlx::PgPool;
 use std::collections::{HashMap, VecDeque};

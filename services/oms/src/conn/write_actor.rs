@@ -28,7 +28,7 @@ enum ConnectionWriter {
     Batch(RawWsWrite, usize),
 }
 
-pub(super) fn ws_write_batch_limit() -> usize {
+pub(crate) fn ws_write_batch_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         std::env::var("WS_WRITE_BATCH")
@@ -264,7 +264,7 @@ impl WriteActorPool {
         self.register_writer(ConnectionWriter::Framed(ws_write), text_cap, tracer)
     }
 
-    pub(super) fn register_batched(
+    pub(crate) fn register_batched(
         &self,
         stream: RawWsWrite,
         limit: usize,

@@ -1,19 +1,19 @@
-use lightning_storage::account_repository::AccountRepository;
-use crate::api::AppState;
+use lightning_storage::pg::account_repository::AccountRepository;
+use crate::entry::rest::AppState;
 use lightning_domain::counter_shard::owner_shard_for_user_id;
 use lightning_domain::money::{AccountBalance, AmountAtoms};
-use crate::read_actor::{ConnMarketInfo, ReadConn};
+use crate::conn::read_actor::{ConnMarketInfo, ReadConn};
 use lightning_matching_core::engine::{MatchingEngine, OrderStatus};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
 use lightning_storage::order_state::{
     db_status_from_engine, maker_ws_status_from_db_status, ws_status_from_engine,
 };
-use lightning_transport::counter_forward::{
+use lightning_transport::aeron::counter_forward::{
     CounterForwardCancel, CounterForwardMsg, CounterForwardNewOrder, CounterForwardOrderMeta,
 };
-use lightning_transport::ws_reply::WsReplySender;
-use lightning_domain::user_service;
-use lightning_transport::ws_sbe;
+use lightning_transport::gateway_link::ws_reply::WsReplySender;
+use lightning_domain::user::user_service;
+use lightning_transport::wire::ws_sbe;
 use axum::extract::{Request, State};
 use axum::response::Response;
 use dashmap::DashMap as ActorConnMap;
@@ -29,7 +29,7 @@ use tokio::io as tio;
 use tokio::sync::mpsc;
 
 fn try_freeze_cache(
-    cache: &crate::api::AccountCache,
+    cache: &crate::entry::rest::AccountCache,
     user_id: i64,
     asset: &str,
     amount: f64,
@@ -49,7 +49,7 @@ fn try_freeze_cache(
     kv.try_freeze_atoms(amount_atoms.atoms())
 }
 
-fn release_cache_frozen(cache: &crate::api::AccountCache, user_id: i64, asset: &str, amount: f64) {
+fn release_cache_frozen(cache: &crate::entry::rest::AccountCache, user_id: i64, asset: &str, amount: f64) {
     if amount <= 0.0 {
         return;
     }
@@ -441,7 +441,7 @@ pub async fn ws_handler(State(state): State<AppState>, mut req: Request) -> Resp
                 static CONN_ID_GEN: AtomicU64 = AtomicU64::new(1);
                 let conn_id = CONN_ID_GEN.fetch_add(1, Ordering::Relaxed);
 
-                let batch_limit = crate::write_actor::ws_write_batch_limit();
+                let batch_limit = crate::conn::write_actor::ws_write_batch_limit();
                 let queue_cap = ws_personal_queue_cap();
                 let (ws_read, registration) = if batch_limit == 1 {
                     socket.set_writev(true);
@@ -582,7 +582,7 @@ pub async fn read_conn_loop(
                         }
                         OpCode::Ping => {
                             // Forward Pong via write actor channel.
-                            let _ = ctrl_tx.try_send(crate::write_actor::WsCtrl::Pong(
+                            let _ = ctrl_tx.try_send(crate::conn::write_actor::WsCtrl::Pong(
                                 frame.payload.to_vec(),
                             ));
                         }
@@ -604,7 +604,7 @@ pub async fn read_conn_loop(
                     tracing::debug!(conn_id, "heartbeat timeout, closing connection");
                     break 'conn;
                 }
-                let _ = ctrl_tx.try_send(crate::write_actor::WsCtrl::Ping);
+                let _ = ctrl_tx.try_send(crate::conn::write_actor::WsCtrl::Ping);
                 waiting_pong = true;
             }
 
@@ -690,7 +690,7 @@ pub async fn handle_oms_order(
     state: &AppState,
     personal_tx: &WsReplySender,
     owns_order: impl Fn(u64) -> bool,
-    user_lock: &crate::oms::UserLock,
+    user_lock: &crate::gateway_link::UserLock,
 ) -> Option<Vec<u8>> {
     if !is_user_owned_by_this_desk(state, user_id) {
         return Some(ws_sbe::encode_error("wrong OMS shard"));
@@ -726,7 +726,7 @@ async fn handle_client_message(
     session: &mut WsSession,
     state: &AppState,
     personal_tx: &WsReplySender,
-    user_lock: Option<&crate::oms::UserLock>,
+    user_lock: Option<&crate::gateway_link::UserLock>,
 ) -> Option<Vec<u8>> {
     match msg {
         ClientMsg::Auth { token } => match user_service::verify_token(&token) {
@@ -827,7 +827,7 @@ async fn handle_client_message(
             };
             if let Err(reason) = state
                 .rate_limiter
-                .try_consume(user_id, crate::rate_limit::OpClass::Place)
+                .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
             {
                 return Some(ws_sbe::encode_order_rejected(0, reason));
             }
@@ -946,7 +946,7 @@ async fn handle_client_message(
             // Order ID assigned atomically; DB INSERT + fund freeze happen
             // in the Aeron event loop after the engine confirms ACCEPTED.
             if let Some(aeron_cmd_tx) = &state.aeron_cmd_tx {
-                use lightning_transport::sbe::NewOrderRequest as SbeNewOrder;
+                use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
                 use lightning_transport::tracer::MS_WS_ORDER_RECV;
                 use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
 
@@ -1034,7 +1034,7 @@ async fn handle_client_message(
                         quantity_lots: fixed_shape.quantity_lots,
                         side: side_byte,
                         time_in_force: tif_byte,
-                        response_stream_id: lightning_transport::aeron_channels::order_update_stream_for_desk(
+                        response_stream_id: lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(
                             owner_desk_id,
                         ),
                         reduce_only: 0,
@@ -1273,7 +1273,7 @@ async fn handle_client_message(
                 };
                 return if let Some(lock) = user_lock {
                     let _output = lock.replies.lock().unwrap_or_else(|poison| poison.into_inner());
-                    lightning_transport::ws_reply::with_reply_backpressure(admit)
+                    lightning_transport::gateway_link::ws_reply::with_reply_backpressure(admit)
                 } else {
                     admit()
                 };
@@ -1299,7 +1299,7 @@ async fn handle_client_message(
             // Use the shared AtomicU64 counter (same as REST path) to avoid
             // depending on a PostgreSQL sequence that doesn't exist for BIGINT PKs.
             let db_order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
-            let db_result = sqlx::query_as::<_, lightning_domain::models::DbOrder>(
+            let db_result = sqlx::query_as::<_, lightning_domain::user::models::DbOrder>(
                 "INSERT INTO orders (id, user_id, symbol, side, order_type, price_atoms, quantity_atoms, filled_atoms, status, freeze_price_atoms)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'PENDING', $8) RETURNING *",
             )
@@ -1503,7 +1503,7 @@ async fn handle_client_message(
                         } else {
                             (maker_order_id as i64, result.order_id as i64)
                         };
-                        let trade_rec = lightning_storage::account_repository::SettleTradeRecord {
+                        let trade_rec = lightning_storage::pg::account_repository::SettleTradeRecord {
                             symbol: symbol.to_string(),
                             buy_order_id: buy_oid,
                             sell_order_id: sell_oid,
@@ -1856,7 +1856,7 @@ async fn handle_client_message(
             };
             if let Err(reason) = state
                 .rate_limiter
-                .try_consume(user_id, crate::rate_limit::OpClass::Cancel)
+                .try_consume(user_id, crate::entry::rate_limit::OpClass::Cancel)
             {
                 return Some(ws_sbe::encode_error(reason));
             }
@@ -1878,10 +1878,10 @@ async fn handle_client_message(
                             )));
                         };
                         let owner_desk_id = owner_shard_for_user_id(user_id);
-                        let cancel_req = lightning_transport::sbe::CancelOrderRequest {
+                        let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
                             order_id: order_id as u64,
                             participant_id: user_id as u64,
-                            response_stream_id: lightning_transport::aeron_channels::order_update_stream_for_desk(
+                            response_stream_id: lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(
                                 owner_desk_id,
                             ),
                             _pad: [0; 4],
@@ -1895,7 +1895,7 @@ async fn handle_client_message(
                         }
                         return Some(ws_sbe::encode_cancel_submitted(order_id as u64, unix_now()));
                     }
-                    let cancel_req = lightning_transport::sbe::CancelOrderRequest {
+                    let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
                         order_id: order_id as u64,
                         participant_id: user_id as u64,
                         response_stream_id: state.response_stream_id,
@@ -1961,7 +1961,7 @@ async fn handle_client_message(
                     };
                 }
             } else if let Some(aeron_cmd_tx) = &state.aeron_cmd_tx {
-                let cancel_req = lightning_transport::sbe::CancelOrderRequest {
+                let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
                     order_id: order_id as u64,
                     participant_id: user_id as u64,
                     response_stream_id: state.response_stream_id,
@@ -2036,7 +2036,7 @@ async fn handle_client_message(
             for _ in 0..orders.len() {
                 if let Err(reason) = state
                     .rate_limiter
-                    .try_consume(user_id, crate::rate_limit::OpClass::Place)
+                    .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
                 {
                     return Some(ws_sbe::encode_error(reason));
                 }
@@ -2060,7 +2060,7 @@ async fn handle_client_message(
             // rows so they don't contend). Then all N SBE requests are published in one Aeron
             // write so the engine sees the full batch before the next 10ms depth snapshot.
             if state.aeron_cmd_tx.is_some() {
-                use lightning_transport::sbe::NewOrderRequest as SbeNewOrder;
+                use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
                 use lightning_transport::{pack_str16, OrderMeta};
 
                 struct V {
@@ -2394,7 +2394,7 @@ async fn handle_client_message(
                 };
                 return if let Some(lock) = user_lock {
                     let _output = lock.replies.lock().unwrap_or_else(|poison| poison.into_inner());
-                    lightning_transport::ws_reply::with_reply_backpressure(admit_batch)
+                    lightning_transport::gateway_link::ws_reply::with_reply_backpressure(admit_batch)
                 } else {
                     admit_batch()
                 };
@@ -2497,7 +2497,7 @@ async fn handle_client_message(
                 };
 
                 let db_order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
-                let db_result = sqlx::query_as::<_, lightning_domain::models::DbOrder>(
+                let db_result = sqlx::query_as::<_, lightning_domain::user::models::DbOrder>(
                     "INSERT INTO orders (id, user_id, symbol, side, order_type, price_atoms, quantity_atoms, filled_atoms, status, freeze_price_atoms)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'PENDING', $8) RETURNING *",
                 )
@@ -2701,9 +2701,9 @@ async fn batch_cancel_by_ids(
     // when the engine's CANCELLED event arrives back through the Aeron spin thread.
     if state.engines.is_none() {
         if let Some(aeron_cmd_tx) = &state.aeron_cmd_tx {
-            let reqs: smallvec::SmallVec<[lightning_transport::sbe::CancelOrderRequest; 64]> = order_ids
+            let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> = order_ids
                 .iter()
-                .map(|&id| lightning_transport::sbe::CancelOrderRequest {
+                .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
                     order_id: id as u64,
                     participant_id: user_id as u64,
                     response_stream_id: state.response_stream_id,
@@ -2767,7 +2767,7 @@ async fn batch_cancel_by_ids(
             .execute(state.db.as_ref())
             .await;
 
-    let repo = lightning_storage::account_repository::AccountRepository::new(state.db.as_ref());
+    let repo = lightning_storage::pg::account_repository::AccountRepository::new(state.db.as_ref());
     let ts = unix_now();
     let count = rows.len();
 
@@ -2848,9 +2848,9 @@ async fn bulk_cancel(
 
     if state.engines.is_none() {
         if let Some(aeron_cmd_tx) = &state.aeron_cmd_tx {
-            let mut reqs = smallvec::SmallVec::<[lightning_transport::sbe::CancelOrderRequest; 64]>::new();
+            let mut reqs = smallvec::SmallVec::<[lightning_transport::wire::sbe::CancelOrderRequest; 64]>::new();
             for order in &rows {
-                reqs.push(lightning_transport::sbe::CancelOrderRequest {
+                reqs.push(lightning_transport::wire::sbe::CancelOrderRequest {
                     order_id: order.id as u64,
                     participant_id: user_id as u64,
                     response_stream_id: state.response_stream_id,
@@ -2887,7 +2887,7 @@ async fn bulk_cancel(
             .execute(state.db.as_ref())
             .await;
 
-    let repo = lightning_storage::account_repository::AccountRepository::new(state.db.as_ref());
+    let repo = lightning_storage::pg::account_repository::AccountRepository::new(state.db.as_ref());
     let ts = unix_now();
     let count = rows.len();
 

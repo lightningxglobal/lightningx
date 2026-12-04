@@ -4,7 +4,7 @@
 //! cannot be used to mint fresh rate budgets.
 
 use lightning_storage::redis_store::{load_rate_buckets, store_rate_buckets};
-use lightning_oms::rate_limit::{OpClass, RateLimitPolicy, SharedRateLimiter};
+use lightning_oms::entry::rate_limit::{OpClass, RateLimitPolicy, SharedRateLimiter};
 use redis::AsyncCommands;
 
 async fn try_redis() -> Option<redis::aio::MultiplexedConnection> {

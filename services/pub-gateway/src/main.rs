@@ -9,14 +9,14 @@ use fastwebsockets::{Frame, OpCode, upgrade};
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use lightning_oms::api::MarketFanout;
-use lightning_oms::write_actor::{WriteActorPool, WsCtrl};
-use lightning_transport::aeron_channels::{
+use lightning_oms::entry::rest::MarketFanout;
+use lightning_oms::conn::write_actor::{WriteActorPool, WsCtrl};
+use lightning_transport::aeron::aeron_channels::{
     DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, TRADE_STREAM, aeron_dir, depth_channel,
     trade_channel,
 };
-use lightning_transport::aeron_transport::{DeskDepthMsg, DeskDepthSubscriber, DeskTradeSubscriber};
-use lightning_transport::ws_sbe;
+use lightning_transport::aeron::aeron_transport::{DeskDepthMsg, DeskDepthSubscriber, DeskTradeSubscriber};
+use lightning_transport::wire::ws_sbe;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -717,7 +717,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{PublicClientMsg, is_public_channel, market_channel};
-    use lightning_transport::ws_sbe;
+    use lightning_transport::wire::ws_sbe;
 
     #[test]
     fn parse_subscribe_message() {

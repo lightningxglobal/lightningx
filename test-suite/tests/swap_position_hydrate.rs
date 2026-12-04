@@ -10,9 +10,9 @@
 //! insurance fund, including a NEGATIVE fund balance.
 
 use lightning_infra::db;
-use lightning_storage::pg_store::PgWriteBatch;
+use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_domain::risk::{PositionSide, RiskEngine, RiskStatus};
-use lightning_oms::risk_persist::{hydrate_from_pg, margin_state_frames};
+use lightning_oms::risk::risk_persist::{hydrate_from_pg, margin_state_frames};
 use sqlx::PgPool;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;

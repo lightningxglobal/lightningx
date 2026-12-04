@@ -2,7 +2,7 @@ use anyhow::{Context, ensure};
 use fastwebsockets::{Frame, OpCode, Payload};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
-use lightning_transport::ws_sbe as wire;
+use lightning_transport::wire::ws_sbe as wire;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},

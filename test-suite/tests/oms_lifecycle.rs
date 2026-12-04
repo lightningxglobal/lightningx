@@ -3,7 +3,7 @@ use fastwebsockets::{Frame, WebSocket, handshake};
 use http_body_util::Empty;
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
-use lightning_transport::ws_sbe as wire;
+use lightning_transport::wire::ws_sbe as wire;
 use std::time::Duration;
 use tokio::net::TcpStream;
 

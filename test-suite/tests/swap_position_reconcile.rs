@@ -7,7 +7,7 @@
 //! repairs them and asserts the report comes back clean.
 
 use lightning_infra::db;
-use lightning_storage::reconcile::check_position_invariants;
+use lightning_storage::pg::reconcile::check_position_invariants;
 use sqlx::PgPool;
 use uuid::Uuid;
 

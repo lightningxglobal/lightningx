@@ -8,7 +8,7 @@
 //!   4. distinct transfers accumulate;
 //!   5. credited balance == Σ(fund_audit deposit rows) — conservation.
 
-use lightning_storage::account_repository::AccountRepository;
+use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_infra::db;
 use sqlx::PgPool;
 use std::sync::Arc;

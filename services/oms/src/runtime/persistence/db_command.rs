@@ -1,7 +1,7 @@
 use super::*;
 
 // ── DB status byte constants ──────────────────────────────────────────────────
-pub(super) mod db_cmd {
+pub(crate) mod db_cmd {
     use lightning_storage::order_state::DbOrderStatus;
 
     pub fn status_str(status: u8) -> &'static str {
@@ -28,16 +28,16 @@ pub(super) mod db_cmd {
 
 /// One fill carried in a batched settlement cmd. POD/Copy for rtrb.
 #[derive(Clone, Copy)]
-pub(super) struct SettleTradeEntry {
-    pub(super) sequence: u64,
-    pub(super) taker_id: i64,
-    pub(super) maker_id: i64,
-    pub(super) taker_uid: i64, // 0 → DB worker resolves via SELECT
-    pub(super) maker_uid: i64,
-    pub(super) price: f64,
-    pub(super) qty: f64,
-    pub(super) side: u8, // 0=buy taker, 1=sell taker
-    pub(super) symbol: [u8; 16],
+pub(crate) struct SettleTradeEntry {
+    pub(crate) sequence: u64,
+    pub(crate) taker_id: i64,
+    pub(crate) maker_id: i64,
+    pub(crate) taker_uid: i64, // 0 → DB worker resolves via SELECT
+    pub(crate) maker_uid: i64,
+    pub(crate) price: f64,
+    pub(crate) qty: f64,
+    pub(crate) side: u8, // 0=buy taker, 1=sell taker
+    pub(crate) symbol: [u8; 16],
 }
 
 /// One cancel + release pair. Spin thread resolves the asset + amount
@@ -45,35 +45,35 @@ pub(super) struct SettleTradeEntry {
 /// worker doesn't need a PG SELECT to know what to release. Kept POD/Copy
 /// for rtrb.
 #[derive(Clone, Copy)]
-pub(super) struct CancelReleaseEntry {
-    pub(super) id: i64,
-    pub(super) filled: f64,
-    pub(super) user_id: i64,
+pub(crate) struct CancelReleaseEntry {
+    pub(crate) id: i64,
+    pub(crate) filled: f64,
+    pub(crate) user_id: i64,
     /// Resolved release asset ("BTC", "USDT", ...) as null-padded bytes.
-    pub(super) asset: [u8; 16],
+    pub(crate) asset: [u8; 16],
     /// Amount to release back from `frozen` into `balance` for that asset.
-    pub(super) release_amount: f64,
+    pub(crate) release_amount: f64,
 }
 
 /// One row in a batched `INSERT INTO orders` cmd. Kept POD/Copy for rtrb.
 #[derive(Clone, Copy)]
-pub(super) struct OrderInsertEntry {
-    pub(super) id: i64,
-    pub(super) user_id: i64,
-    pub(super) symbol: [u8; 16],
-    pub(super) side: u8, // 0=buy 1=sell
-    pub(super) order_type: [u8; 16],
-    pub(super) price: f64,
-    pub(super) qty: f64,
-    pub(super) filled: f64,
-    pub(super) status: u8, // DbOrderStatus as u8
-    pub(super) freeze_price: f64,
-    pub(super) do_freeze: bool,
-    pub(super) client_order_id: [u8; 32], // null-padded, max 31 chars
+pub(crate) struct OrderInsertEntry {
+    pub(crate) id: i64,
+    pub(crate) user_id: i64,
+    pub(crate) symbol: [u8; 16],
+    pub(crate) side: u8, // 0=buy 1=sell
+    pub(crate) order_type: [u8; 16],
+    pub(crate) price: f64,
+    pub(crate) qty: f64,
+    pub(crate) filled: f64,
+    pub(crate) status: u8, // DbOrderStatus as u8
+    pub(crate) freeze_price: f64,
+    pub(crate) do_freeze: bool,
+    pub(crate) client_order_id: [u8; 32], // null-padded, max 31 chars
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum DbCmd {
+pub(crate) enum DbCmd {
     /// INSERT INTO orders … ON CONFLICT DO UPDATE.
     /// do_freeze=true → also call freeze_for_buy/sell after INSERT (GTC ACCEPTED path).
     UpsertOrder {
@@ -130,13 +130,13 @@ pub(super) enum DbCmd {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum TradeWallet {
+pub(crate) enum TradeWallet {
     Disabled,
     BothKnownSides,
     MakerOnly,
 }
 
-pub(super) fn apply_oms_wallet_fill(
+pub(crate) fn apply_oms_wallet_fill(
     account_cache: &AccountCache,
     user_tx: &crate::entry::rest::UserTxRegistry,
     persist: &impl PersistSink,
@@ -181,7 +181,7 @@ pub(super) fn apply_oms_wallet_fill(
     }
 }
 
-pub(super) fn process_db_cmd(
+pub(crate) fn process_db_cmd(
     cmd: DbCmd,
     account_cache: &crate::entry::rest::AccountCache,
     user_tx: &crate::entry::rest::UserTxRegistry,

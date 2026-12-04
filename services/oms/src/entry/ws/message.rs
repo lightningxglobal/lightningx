@@ -4,7 +4,7 @@ use super::*;
 // Parse from raw Value to avoid serde internal-tag conflict with a field also named "type".
 
 #[derive(Debug)]
-pub(super) enum ClientMsg {
+pub(crate) enum ClientMsg {
     Auth {
         token: String,
     },

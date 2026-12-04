@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(serde::Deserialize)]
-pub(super) struct PlaceTriggerRequest {
+pub(crate) struct PlaceTriggerRequest {
     symbol: String,
     side: String,       // "buy" | "sell"
     order_type: String, // "limit" | "market"
@@ -16,7 +16,7 @@ pub(super) struct PlaceTriggerRequest {
 /// engine book) until the manipulation-clamped mark crosses
 /// trigger_price, then converts into a regular order through the same
 /// margin checks as direct order entry.
-pub(super) async fn handle_place_trigger(
+pub(crate) async fn handle_place_trigger(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<PlaceTriggerRequest>,
@@ -151,7 +151,7 @@ pub(super) async fn handle_place_trigger(
     (StatusCode::OK, Json(json!({"id": id, "status": "pending"}))).into_response()
 }
 
-pub(super) async fn handle_cancel_trigger(
+pub(crate) async fn handle_cancel_trigger(
     State(s): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<i64>,
@@ -191,7 +191,7 @@ pub(super) async fn handle_cancel_trigger(
         .into_response()
 }
 
-pub(super) async fn handle_list_triggers(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_list_triggers(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),

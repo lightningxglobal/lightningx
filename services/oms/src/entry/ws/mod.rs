@@ -31,18 +31,14 @@ use tokio::sync::mpsc;
 mod config;
 mod message;
 mod session;
-mod price_band;
-mod commands;
-mod cancel;
 mod depth;
+mod trading;
 
 use config::*;
 use message::*;
 pub use session::*;
-pub(crate) use price_band::*;
-pub use commands::*;
-use cancel::*;
 pub use depth::*;
+pub use trading::*;
 
 #[cfg(test)]
 mod tests {

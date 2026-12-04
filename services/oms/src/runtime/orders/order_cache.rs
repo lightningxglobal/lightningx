@@ -10,25 +10,25 @@ use super::*;
 /// alloc), and let the spin loop work without heap allocation per
 /// order_update event.
 #[derive(Clone, Copy)]
-pub(super) struct OrderRuntimeMeta {
-    pub(super) user_id: i64,
-    pub(super) freeze_price: f64,
-    pub(super) quantity: f64,
-    pub(super) filled: f64,
-    pub(super) last_maker_trade_seq: Option<u64>,
+pub(crate) struct OrderRuntimeMeta {
+    pub(crate) user_id: i64,
+    pub(crate) freeze_price: f64,
+    pub(crate) quantity: f64,
+    pub(crate) filled: f64,
+    pub(crate) last_maker_trade_seq: Option<u64>,
     /// 0 = buy, 1 = sell — same encoding as SbeNewOrder.side.
-    pub(super) side: u8,
-    pub(super) symbol: [u8; 16],
+    pub(crate) side: u8,
+    pub(crate) symbol: [u8; 16],
     /// Non-zero for forced-liquidation orders. Passed to RiskEngine::on_fill
     /// so the user is settled at this price; spread → insurance fund.
-    pub(super) liq_price_ticks: i64,
+    pub(crate) liq_price_ticks: i64,
     /// Margin reserved by check_and_reserve_margin for this order (atoms).
     /// Decremented by fills so cancellation releases only the unconsumed part.
-    pub(super) remaining_margin_atoms: i64,
+    pub(crate) remaining_margin_atoms: i64,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn remember_runtime_order(
+pub(crate) fn remember_runtime_order(
     cache: &DashMap<u64, OrderRuntimeMeta>,
     order_id: u64,
     user_id: i64,
@@ -54,7 +54,7 @@ pub(super) fn remember_runtime_order(
     );
 }
 
-pub(super) fn remap_runtime_order_id(cache: &DashMap<u64, OrderRuntimeMeta>, from: u64, to: u64) {
+pub(crate) fn remap_runtime_order_id(cache: &DashMap<u64, OrderRuntimeMeta>, from: u64, to: u64) {
     if from != to {
         if let Some((_, meta)) = cache.remove(&from) {
             cache.insert(to, meta);
@@ -62,24 +62,24 @@ pub(super) fn remap_runtime_order_id(cache: &DashMap<u64, OrderRuntimeMeta>, fro
     }
 }
 
-pub(super) fn runtime_user_id(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64) -> i64 {
+pub(crate) fn runtime_user_id(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64) -> i64 {
     cache.get(&order_id).map(|m| m.user_id).unwrap_or(0)
 }
 
 /// Lookup full meta (used by cancel/fill release paths in PR5b/d).
-pub(super) fn runtime_meta(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64) -> Option<OrderRuntimeMeta> {
+pub(crate) fn runtime_meta(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64) -> Option<OrderRuntimeMeta> {
     cache.get(&order_id).map(|r| *r)
 }
 
 /// Update the filled accumulator after a partial-fill event so subsequent
 /// cancel-release uses the right remaining quantity.
-pub(super) fn runtime_bump_filled(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64, filled_qty: f64) {
+pub(crate) fn runtime_bump_filled(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64, filled_qty: f64) {
     if let Some(mut meta) = cache.get_mut(&order_id) {
         meta.filled = filled_qty;
     }
 }
 
-pub(super) fn runtime_consume_fill_margin(
+pub(crate) fn runtime_consume_fill_margin(
     cache: &DashMap<u64, OrderRuntimeMeta>,
     order_id: u64,
     fill_qty: f64,
@@ -92,14 +92,14 @@ pub(super) fn runtime_consume_fill_margin(
     Some(consumed)
 }
 
-pub(super) fn remove_runtime_order(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64, client_id: u64) {
+pub(crate) fn remove_runtime_order(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64, client_id: u64) {
     cache.remove(&order_id);
     if order_id != client_id {
         cache.remove(&client_id);
     }
 }
 
-pub(super) fn restored_order_margin(
+pub(crate) fn restored_order_margin(
     symbol: &str,
     freeze_price: f64,
     quantity: f64,

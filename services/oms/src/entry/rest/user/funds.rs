@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(serde::Deserialize)]
-pub(super) struct DepositCreditRequest {
+pub(crate) struct DepositCreditRequest {
     chain: String,
     tx_hash: String,
     #[serde(default)]
@@ -20,7 +20,7 @@ pub(super) struct DepositCreditRequest {
 /// one transaction (balance + fund_audit + deposit row) and publishes an
 /// AccountSet frame so Redis + every desk converge. The matching engine
 /// is never involved.
-pub(super) async fn handle_deposit_credit(
+pub(crate) async fn handle_deposit_credit(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<DepositCreditRequest>,
@@ -141,7 +141,7 @@ pub(super) async fn handle_deposit_credit(
 }
 
 #[derive(serde::Deserialize)]
-pub(super) struct WithdrawalRequest {
+pub(crate) struct WithdrawalRequest {
     asset: String,
     chain: String,
     to_address: String,
@@ -152,7 +152,7 @@ pub(super) struct WithdrawalRequest {
 /// Phase 1 — a USER requests a withdrawal: freezes amount + fee and
 /// records a 'pending' row. The chain service later approves/broadcasts/
 /// confirms. Fee from exchange_config-driven default (flat for now).
-pub(super) async fn handle_request_withdrawal(
+pub(crate) async fn handle_request_withdrawal(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<WithdrawalRequest>,
@@ -224,14 +224,14 @@ pub(super) async fn handle_request_withdrawal(
 }
 
 #[derive(serde::Deserialize)]
-pub(super) struct WithdrawalStatusRequest {
+pub(crate) struct WithdrawalStatusRequest {
     /// "approved" | "broadcast" | "confirmed" | "failed"
     status: String,
     tx_hash: Option<String>,
     reason: Option<String>,
 }
 
-pub(super) async fn handle_withdrawal_owner(
+pub(crate) async fn handle_withdrawal_owner(
     State(s): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<i64>,
@@ -253,7 +253,7 @@ pub(super) async fn handle_withdrawal_owner(
 /// Phase 2 — the chain SERVICE advances a withdrawal's state
 /// (EXCHANGE_DEPOSIT_TOKEN — same least-privilege service credential).
 /// confirmed → debit frozen; failed → release frozen; both idempotent.
-pub(super) async fn handle_withdrawal_status(
+pub(crate) async fn handle_withdrawal_status(
     State(s): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<i64>,
@@ -350,7 +350,7 @@ pub(super) async fn handle_withdrawal_status(
     }
 }
 
-pub(super) async fn handle_list_withdrawals(
+pub(crate) async fn handle_list_withdrawals(
     State(s): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
@@ -389,7 +389,7 @@ pub(super) async fn handle_list_withdrawals(
 
 /// Grant test funds to the authenticated user.
 /// Only works when total USDT balance is below 100 (prevents repeated claims).
-pub(super) async fn handle_test_funds(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_test_funds(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -444,7 +444,7 @@ pub(super) async fn handle_test_funds(State(s): State<AppState>, headers: Header
 
 /// Top up robot account to maintain sufficient inventory for market-making.
 /// Restricted to the robot service account — rejects all other callers.
-pub(super) async fn handle_robot_funds(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_robot_funds(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let claims = match auth_claims(&headers) {
         Ok(c) => c,
         Err(e) => return e.into_response(),

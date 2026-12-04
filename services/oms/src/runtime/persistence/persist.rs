@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn publish_trade_side_pnl(
+pub(crate) fn publish_trade_side_pnl(
     persist: &impl PersistSink,
     taker_id: i64,
     maker_id: i64,
@@ -20,7 +20,7 @@ pub(super) fn publish_trade_side_pnl(
 }
 
 // ── process_db_cmd: now sync, called directly from the recv-spin thread ──────
-pub(super) trait PersistSink {
+pub(crate) trait PersistSink {
     fn enqueue(&self, frame: PersistFrame);
 }
 
@@ -37,7 +37,7 @@ impl PersistSink for Arc<crossbeam_queue::ArrayQueue<PersistFrame>> {
 }
 
 #[derive(Default)]
-pub(super) struct StagedPersistFrames(std::cell::RefCell<smallvec::SmallVec<[PersistFrame; 8]>>);
+pub(crate) struct StagedPersistFrames(std::cell::RefCell<smallvec::SmallVec<[PersistFrame; 8]>>);
 
 impl PersistSink for StagedPersistFrames {
     fn enqueue(&self, frame: PersistFrame) {
@@ -46,7 +46,7 @@ impl PersistSink for StagedPersistFrames {
 }
 
 impl StagedPersistFrames {
-    pub(super) fn flush(&self, queue: &crossbeam_queue::ArrayQueue<PersistFrame>) {
+    pub(crate) fn flush(&self, queue: &crossbeam_queue::ArrayQueue<PersistFrame>) {
         for mut frame in self.0.borrow_mut().drain(..) {
             while let Err(pending) = queue.push(frame) {
                 frame = pending;
@@ -56,7 +56,7 @@ impl StagedPersistFrames {
     }
 }
 
-pub(super) enum ReturnPersist<'a> {
+pub(crate) enum ReturnPersist<'a> {
     Desk(&'a Arc<crossbeam_queue::ArrayQueue<PersistFrame>>),
     Oms(&'a StagedPersistFrames),
 }
@@ -70,12 +70,12 @@ impl PersistSink for ReturnPersist<'_> {
     }
 }
 
-pub(super) fn publish_frame(tx: &impl PersistSink, frame: &PersistFrame) {
+pub(crate) fn publish_frame(tx: &impl PersistSink, frame: &PersistFrame) {
     tx.enqueue(*frame);
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn publish_matching_order_event(
+pub(crate) fn publish_matching_order_event(
     tx: &impl PersistSink,
     sequence: u64,
     response_stream_id: i32,
@@ -154,7 +154,7 @@ pub(super) fn publish_matching_order_event(
     );
 }
 
-pub(super) fn account_set_payload(
+pub(crate) fn account_set_payload(
     user_id: i64,
     asset: &str,
     balance: f64,
@@ -172,7 +172,7 @@ pub(super) fn account_set_payload(
     })
 }
 
-pub(super) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &SettleTradeEntry) {
+pub(crate) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &SettleTradeEntry) {
     let symbol = unpack_str16(&trade.symbol).unwrap_or("BTC_USDT");
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let price_ticks = rules.price_to_ticks(trade.price)
@@ -203,7 +203,7 @@ pub(super) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &S
     );
 }
 
-pub(super) fn publish_matching_command(
+pub(crate) fn publish_matching_command(
     oms_mode: bool,
     publisher: &mut DeskOrderPublisher,
     mut publish: impl FnMut(&mut DeskOrderPublisher) -> Result<(), lightning_transport::TransportError>,

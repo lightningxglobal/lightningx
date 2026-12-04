@@ -10,7 +10,7 @@ use super::*;
 /// prefer the book mid when both sides are present and sane, otherwise fall
 /// back to the last trade price so an empty/one-sided book (open, liquidity
 /// drought — exactly when protection matters most) is still covered.
-pub(super) fn band_reference_ticks(engine: &MatchingEngine, last_trade_ticks: i64) -> Option<i128> {
+pub(crate) fn band_reference_ticks(engine: &MatchingEngine, last_trade_ticks: i64) -> Option<i128> {
     if let (Some(best_bid), Some(best_ask)) =
         (engine.best_price_ticks(true), engine.best_price_ticks(false))
     {
@@ -24,7 +24,7 @@ pub(super) fn band_reference_ticks(engine: &MatchingEngine, last_trade_ticks: i6
     None
 }
 
-pub(super) fn outside_price_band(
+pub(crate) fn outside_price_band(
     engine: &MatchingEngine,
     side: Side,
     price_ticks: i64,
@@ -51,17 +51,17 @@ pub(super) fn outside_price_band(
 /// price, the symbol enters cancel-only mode for `cooldown_ns`. New orders
 /// are rejected (reject_reason 10) while halted; cancels always pass so
 /// participants can pull quotes. `threshold_bps == 0` disables.
-pub(super) struct CircuitBreaker {
-    pub(super) threshold_bps: u32,
-    pub(super) window_ns: u64,
-    pub(super) cooldown_ns: u64,
-    pub(super) window_start_ns: u64,
-    pub(super) window_open_ticks: i64,
-    pub(super) halted_until_ns: u64,
+pub(crate) struct CircuitBreaker {
+    pub(crate) threshold_bps: u32,
+    pub(crate) window_ns: u64,
+    pub(crate) cooldown_ns: u64,
+    pub(crate) window_start_ns: u64,
+    pub(crate) window_open_ticks: i64,
+    pub(crate) halted_until_ns: u64,
 }
 
 impl CircuitBreaker {
-    pub(super) fn new(threshold_bps: u32, window_ns: u64, cooldown_ns: u64) -> Self {
+    pub(crate) fn new(threshold_bps: u32, window_ns: u64, cooldown_ns: u64) -> Self {
         Self {
             threshold_bps,
             window_ns,
@@ -73,12 +73,12 @@ impl CircuitBreaker {
     }
 
     #[inline]
-    pub(super) fn is_halted(&self, now_ns: u64) -> bool {
+    pub(crate) fn is_halted(&self, now_ns: u64) -> bool {
         now_ns < self.halted_until_ns
     }
 
     /// Record a trade. Returns true when this trade newly trips the breaker.
-    pub(super) fn on_trade(&mut self, now_ns: u64, price_ticks: i64) -> bool {
+    pub(crate) fn on_trade(&mut self, now_ns: u64, price_ticks: i64) -> bool {
         if self.threshold_bps == 0 || price_ticks <= 0 {
             return false;
         }
@@ -105,7 +105,7 @@ impl CircuitBreaker {
 /// Per-order size limits, O(1). `max_lots`/`max_notional` of 0 disable the
 /// respective check. Notional is in ticks×lots units (i128, overflow-free).
 /// Market orders (price 0) are only bounded by lots.
-pub(super) fn exceeds_order_limits(
+pub(crate) fn exceeds_order_limits(
     price_ticks: i64,
     quantity_lots: i64,
     max_lots: i64,
@@ -127,14 +127,14 @@ pub(super) fn exceeds_order_limits(
 /// kept exactly in sync with uid_map insert/remove so a cap can be enforced
 /// without scanning anything.
 #[inline]
-pub(super) fn open_count_inc(counts: &mut HashMap<u64, u32>, participant_id: u64) {
+pub(crate) fn open_count_inc(counts: &mut HashMap<u64, u32>, participant_id: u64) {
     if participant_id != 0 {
         *counts.entry(participant_id).or_insert(0) += 1;
     }
 }
 
 #[inline]
-pub(super) fn open_count_dec(counts: &mut HashMap<u64, u32>, participant_id: u64) {
+pub(crate) fn open_count_dec(counts: &mut HashMap<u64, u32>, participant_id: u64) {
     if participant_id == 0 {
         return;
     }

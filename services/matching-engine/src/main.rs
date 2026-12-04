@@ -3,19 +3,11 @@ use lightning_matching_core::recovery::execution_log::ExecutionLog;
 use std::path::{Path, PathBuf};
 
 mod execution_journal;
-mod guards;
-mod leadership;
-mod os;
-mod publish;
-mod streams;
-mod symbol_thread;
+mod matching;
+mod process;
 
-use guards::*;
-use leadership::*;
-use os::*;
-use publish::*;
-use streams::*;
-use symbol_thread::*;
+use matching::*;
+use process::*;
 
 use execution_journal::Event as ExecutionEvent;
 use lightning_domain::user::models::DbOrder;

@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn try_freeze_cache(cache: &AccountCache, user_id: i64, asset: &str, amount: f64) -> bool {
+pub(crate) fn try_freeze_cache(cache: &AccountCache, user_id: i64, asset: &str, amount: f64) -> bool {
     if amount <= 0.0 {
         return true;
     }
@@ -16,7 +16,7 @@ pub(super) fn try_freeze_cache(cache: &AccountCache, user_id: i64, asset: &str, 
     kv.try_freeze_atoms(amount_atoms.atoms())
 }
 
-pub(super) fn release_cache_frozen(cache: &AccountCache, user_id: i64, asset: &str, amount: f64) {
+pub(crate) fn release_cache_frozen(cache: &AccountCache, user_id: i64, asset: &str, amount: f64) {
     if amount <= 0.0 {
         return;
     }
@@ -29,7 +29,7 @@ pub(super) fn release_cache_frozen(cache: &AccountCache, user_id: i64, asset: &s
     }
 }
 
-pub(super) fn release_rejected_reservation(
+pub(crate) fn release_rejected_reservation(
     order_id: u64,
     meta: &lightning_transport::OrderMeta,
     account_cache: &AccountCache,
@@ -96,7 +96,7 @@ pub(super) fn release_rejected_reservation(
     }
 }
 
-pub(super) fn release_and_publish_frozen(
+pub(crate) fn release_and_publish_frozen(
     cache: &AccountCache,
     persist: &impl PersistSink,
     user_id: i64,

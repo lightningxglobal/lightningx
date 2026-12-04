@@ -5,7 +5,7 @@ use super::*;
 /// Each thread creates its own AeronClient connection — this avoids the 3rd
 /// publication registration hanging when all symbols share one client.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_symbol_thread(
+pub(crate) fn spawn_symbol_thread(
     core_index: usize,
     symbol: String,
     engine: MatchingEngine,

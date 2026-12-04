@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) async fn handle_register(
+pub(crate) async fn handle_register(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
@@ -39,7 +39,7 @@ pub(super) async fn handle_register(
     }
 }
 
-pub(super) async fn handle_login(
+pub(crate) async fn handle_login(
     State(s): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> impl IntoResponse {
@@ -70,7 +70,7 @@ pub(super) async fn handle_login(
     }
 }
 
-pub(super) fn admin_authorized(headers: &HeaderMap) -> bool {
+pub(crate) fn admin_authorized(headers: &HeaderMap) -> bool {
     use lightning_transport::gateway_link::oms_rpc::{Principal, current_principal};
     if let Some(principal) = current_principal() {
         return matches!(principal, Principal::Admin);
@@ -91,7 +91,7 @@ pub(super) fn admin_authorized(headers: &HeaderMap) -> bool {
 /// Service auth for the deposit watcher: EXCHANGE_DEPOSIT_TOKEN bearer
 /// (≥32 bytes). Separate from the human admin token so the on-chain
 /// service has its own least-privilege credential.
-pub(super) fn deposit_service_authorized(headers: &HeaderMap) -> bool {
+pub(crate) fn deposit_service_authorized(headers: &HeaderMap) -> bool {
     use lightning_transport::gateway_link::oms_rpc::{Principal, current_principal};
     if let Some(principal) = current_principal() {
         return matches!(principal, Principal::DepositWatcher);
@@ -111,7 +111,7 @@ pub(super) fn deposit_service_authorized(headers: &HeaderMap) -> bool {
 
 /// Re-issue an access token from a still-valid one (sliding expiry).
 /// Production pairs this with a short EXCHANGE_JWT_ACCESS_TTL_SECS.
-pub(super) async fn handle_refresh(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_refresh(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let claims = match auth_claims(&headers) {
         Ok(c) => c,
         Err(e) => return e.into_response(),
@@ -132,7 +132,7 @@ pub(super) async fn handle_refresh(State(s): State<AppState>, headers: HeaderMap
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-pub(super) fn auth_claims(headers: &HeaderMap) -> Result<user_service::Claims, (StatusCode, Json<Value>)> {
+pub(crate) fn auth_claims(headers: &HeaderMap) -> Result<user_service::Claims, (StatusCode, Json<Value>)> {
     use lightning_transport::gateway_link::oms_rpc::{Principal, current_principal};
     if let Some(principal) = current_principal() {
         return match principal {
@@ -166,11 +166,11 @@ pub(super) fn auth_claims(headers: &HeaderMap) -> Result<user_service::Claims, (
     Ok(claims)
 }
 
-pub(super) fn auth_user(headers: &HeaderMap) -> Result<i64, (StatusCode, Json<Value>)> {
+pub(crate) fn auth_user(headers: &HeaderMap) -> Result<i64, (StatusCode, Json<Value>)> {
     auth_claims(headers).map(|c| c.sub)
 }
 
-pub(super) fn ensure_user_owned_by_this_desk(
+pub(crate) fn ensure_user_owned_by_this_desk(
     user_id: i64,
     desk_id: u16,
 ) -> Result<(), (StatusCode, Json<Value>)> {

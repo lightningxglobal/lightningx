@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn order_meta_from_forward(
+pub(crate) fn order_meta_from_forward(
     meta: CounterForwardOrderMeta,
 ) -> lightning_transport::OrderMeta {
     let symbol = meta.symbol;
@@ -26,14 +26,14 @@ pub(super) fn order_meta_from_forward(
     }
 }
 
-pub(super) fn log_counter_forward_publish_failure(counter: &AtomicU64, path: &str) {
+pub(crate) fn log_counter_forward_publish_failure(counter: &AtomicU64, path: &str) {
     let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n % 10_000 == 0 {
         tracing::warn!("counter-forward publish failed: path={path} total={n}");
     }
 }
 
-pub(super) fn new_counter_forward_publisher_with_retry(
+pub(crate) fn new_counter_forward_publisher_with_retry(
     client: Arc<AeronClient>,
     channel: &str,
     stream: i32,
@@ -60,7 +60,7 @@ pub(super) fn new_counter_forward_publisher_with_retry(
     }
 }
 
-pub(super) fn counter_forward_debug_enabled() -> bool {
+pub(crate) fn counter_forward_debug_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("COUNTER_FORWARD_DEBUG")

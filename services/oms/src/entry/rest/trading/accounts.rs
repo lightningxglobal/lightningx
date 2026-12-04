@@ -4,7 +4,7 @@ use super::*;
 /// clients; the `*_str` twins are exact decimal renderings of the atom
 /// values (industry convention — JSON numbers lose precision past 2^53).
 /// New clients should parse the strings.
-pub(super) fn balance_json(asset: &str, amount: AccountBalance) -> Value {
+pub(crate) fn balance_json(asset: &str, amount: AccountBalance) -> Value {
     json!({
         "asset":         asset,
         "balance":       amount.balance(),
@@ -16,7 +16,7 @@ pub(super) fn balance_json(asset: &str, amount: AccountBalance) -> Value {
     })
 }
 
-pub(super) async fn handle_accounts(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_accounts(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -57,7 +57,7 @@ pub(super) async fn handle_accounts(State(s): State<AppState>, headers: HeaderMa
 
 /// S3.6 — current funding state per symbol (public; no auth needed).
 /// `?symbol=BTC_USDT` filters; otherwise every tracked symbol.
-pub(super) async fn handle_funding(
+pub(crate) async fn handle_funding(
     State(s): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
@@ -79,7 +79,7 @@ pub(super) async fn handle_funding(
     (StatusCode::OK, Json(json!({ "funding": rows }))).into_response()
 }
 
-pub(super) async fn handle_positions(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_positions(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),

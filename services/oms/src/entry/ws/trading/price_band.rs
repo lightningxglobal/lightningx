@@ -1,14 +1,14 @@
 use super::*;
 
-pub(super) fn best_opposing_from_depth(state: &AppState, symbol: &str, side: &str) -> Option<f64> {
+pub(crate) fn best_opposing_from_depth(state: &AppState, symbol: &str, side: &str) -> Option<f64> {
     let buf = state.last_depth.get(symbol)?;
     let want_ask = side == "buy";
     ws_sbe::decode_best_price(&buf, want_ask)
 }
 
-pub(super) const MARKET_RISK_DEPTH_LEVELS: usize = 256;
+pub(crate) const MARKET_RISK_DEPTH_LEVELS: usize = 256;
 
-pub(super) fn market_price_band_from_levels(levels: &[(i64, i64)], requested_lots: i64) -> Option<(i64, i64)> {
+pub(crate) fn market_price_band_from_levels(levels: &[(i64, i64)], requested_lots: i64) -> Option<(i64, i64)> {
     if requested_lots <= 0 {
         return None;
     }

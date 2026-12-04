@@ -1,16 +1,16 @@
 use super::*;
 
-pub(super) struct OrderUpdateFence {
-    pub(super) last_order_update_epoch: u16,
-    pub(super) last_order_update_seq: u64,
-    pub(super) fenced_drop_count: u64,
-    pub(super) order_update_gap_count: u64,
-    pub(super) m_fenced: Arc<lightning_infra::metrics::Counter>,
-    pub(super) m_gaps: Arc<lightning_infra::metrics::Counter>,
+pub(crate) struct OrderUpdateFence {
+    pub(crate) last_order_update_epoch: u16,
+    pub(crate) last_order_update_seq: u64,
+    pub(crate) fenced_drop_count: u64,
+    pub(crate) order_update_gap_count: u64,
+    pub(crate) m_fenced: Arc<lightning_infra::metrics::Counter>,
+    pub(crate) m_gaps: Arc<lightning_infra::metrics::Counter>,
 }
 
 impl OrderUpdateFence {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             last_order_update_epoch: 0,
             last_order_update_seq: 0,
@@ -21,7 +21,7 @@ impl OrderUpdateFence {
         }
     }
 
-    pub(super) fn observe(&mut self, sequence: u64, desk_id: u64) -> bool {
+    pub(crate) fn observe(&mut self, sequence: u64, desk_id: u64) -> bool {
         if sequence != 0 {
             // Fencing: high 16 bits carry the leader epoch.
             // Output from an epoch BELOW the highest seen is
@@ -69,13 +69,13 @@ impl OrderUpdateFence {
     }
 }
 
-pub(super) enum OmsReturnEvent {
+pub(crate) enum OmsReturnEvent {
     Order(OrderUpdateMsg),
     Trade(SettleTradeEntry),
 }
 
 impl OmsReturnEvent {
-    pub(super) fn user_id(&self) -> i64 {
+    pub(crate) fn user_id(&self) -> i64 {
         match self {
             Self::Order(msg) => msg.participant_id as i64,
             Self::Trade(trade) => trade.maker_uid,
@@ -83,7 +83,7 @@ impl OmsReturnEvent {
     }
 }
 
-pub(super) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, msg: &OrderUpdateMsg) -> bool {
+pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, msg: &OrderUpdateMsg) -> bool {
     use lightning_transport::order_update_kind;
     let order_id = msg.order_id;
     if msg.kind != order_update_kind::CANCELLED || msg.fill_qty <= 0.0 {
@@ -103,7 +103,7 @@ pub(super) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, 
     filled < total.saturating_sub(cancelled)
 }
 
-pub(super) fn send_oms_return<T>(sender: &crossbeam_channel::Sender<T>, mut event: T) {
+pub(crate) fn send_oms_return<T>(sender: &crossbeam_channel::Sender<T>, mut event: T) {
     loop {
         match sender.try_send(event) {
             Ok(()) => return,

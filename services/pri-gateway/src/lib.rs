@@ -1,3 +1,5 @@
+//! Public trading gateway runtime.
+
 mod rest;
 
 use std::sync::Arc;

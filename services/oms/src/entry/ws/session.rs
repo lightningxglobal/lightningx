@@ -34,7 +34,7 @@ pub(super) fn ws_status_to_byte(status: lightning_storage::order_state::WsOrderS
 
 // ─── Per-connection session state ─────────────────────────────────────────────
 
-pub(super) struct WsSession {
+pub(crate) struct WsSession {
     pub(super) user_id: Option<i64>,
     pub(super) subscribed: HashSet<String>,
 }

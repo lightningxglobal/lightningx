@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn try_freeze_cache(
+pub(crate) fn try_freeze_cache(
     cache: &crate::entry::rest::AccountCache,
     user_id: i64,
     asset: &str,
@@ -21,7 +21,7 @@ pub(super) fn try_freeze_cache(
     kv.try_freeze_atoms(amount_atoms.atoms())
 }
 
-pub(super) fn release_cache_frozen(cache: &crate::entry::rest::AccountCache, user_id: i64, asset: &str, amount: f64) {
+pub(crate) fn release_cache_frozen(cache: &crate::entry::rest::AccountCache, user_id: i64, asset: &str, amount: f64) {
     if amount <= 0.0 {
         return;
     }
@@ -72,7 +72,7 @@ pub async fn handle_oms_order(
     }
 }
 
-pub(super) async fn handle_client_message(
+pub(crate) async fn handle_client_message(
     msg: ClientMsg,
     session: &mut WsSession,
     state: &AppState,

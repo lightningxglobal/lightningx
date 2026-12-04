@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn publish_order_update(
+pub(crate) fn publish_order_update(
     publishers: &mut [AeronOrderUpdatePublisher],
     sequences: &mut [u64],
     stream_id: i32,

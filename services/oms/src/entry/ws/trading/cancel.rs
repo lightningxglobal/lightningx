@@ -4,7 +4,7 @@ use super::*;
 /// Sends all cancel requests to Aeron in one BatchCancel command. In Aeron mode,
 /// DB/funds/WS updates wait for engine-confirmed CANCELLED events.
 /// Returns the number of orders cancelled.
-pub(super) async fn batch_cancel_by_ids(
+pub(crate) async fn batch_cancel_by_ids(
     user_id: i64,
     order_ids: &[i64],
     state: &AppState,
@@ -125,7 +125,7 @@ pub(super) async fn batch_cancel_by_ids(
 /// Cancels each order. In Aeron mode, DB/funds/WS updates wait for
 /// engine-confirmed CANCELLED events.
 /// Returns the number of orders cancelled.
-pub(super) async fn bulk_cancel(
+pub(crate) async fn bulk_cancel(
     user_id: i64,
     symbol: Option<&str>,
     state: &AppState,

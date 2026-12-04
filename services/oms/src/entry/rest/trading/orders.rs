@@ -9,7 +9,7 @@ use super::*;
 /// We deliberately publish from REST (not the DB worker batch path) so
 /// Redis sees the new order before the engine response round-trip, which
 /// previously left ~12 orders of drift between PG and Redis under load.
-pub(super) fn publish_rest_order_upsert(
+pub(crate) fn publish_rest_order_upsert(
     state: &AppState,
     db_order: &DbOrder,
     user_id: i64,
@@ -70,7 +70,7 @@ pub(super) fn publish_rest_order_upsert(
     }
 }
 
-pub(super) fn account_set_payload(
+pub(crate) fn account_set_payload(
     user_id: i64,
     asset: &str,
     balance: f64,
@@ -91,13 +91,13 @@ pub(super) fn account_set_payload(
 // ─── Orders ───────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-pub(super) struct OrderQuery {
+pub(crate) struct OrderQuery {
     symbol: Option<String>,
     status: Option<String>,
     limit: Option<i64>,
 }
 
-pub(super) async fn handle_orders(
+pub(crate) async fn handle_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<OrderQuery>,
@@ -163,7 +163,7 @@ pub(super) async fn handle_orders(
     }
 }
 
-pub(super) async fn handle_order(
+pub(crate) async fn handle_order(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(order_id): Path<i64>,
@@ -216,12 +216,12 @@ pub(super) async fn handle_order(
 // ─── Trades ───────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-pub(super) struct TradeQuery {
+pub(crate) struct TradeQuery {
     symbol: Option<String>,
     limit: Option<i64>,
 }
 
-pub(super) async fn handle_trades(
+pub(crate) async fn handle_trades(
     State(s): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<TradeQuery>,
@@ -299,7 +299,7 @@ pub(super) async fn handle_trades(
 // ─── Order placement ──────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-pub(super) struct PlaceOrderRequest {
+pub(crate) struct PlaceOrderRequest {
     symbol: String,
     side: String,
     order_type: String,
@@ -310,7 +310,7 @@ pub(super) struct PlaceOrderRequest {
     reduce_only: bool,
 }
 
-pub(super) async fn handle_place_order(
+pub(crate) async fn handle_place_order(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<PlaceOrderRequest>,
@@ -1025,7 +1025,7 @@ pub(super) async fn handle_place_order(
         .into_response()
 }
 
-pub(super) async fn handle_cancel_order(
+pub(crate) async fn handle_cancel_order(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(order_id): Path<i64>,
@@ -1212,7 +1212,7 @@ pub(super) async fn handle_cancel_order(
 /// Aeron mode: submits a batch-cancel to the engine asynchronously; fund release
 /// arrives via the CancelConfirmed path when each CANCELLED event comes back.
 /// Standalone mode: cancels each order synchronously and releases frozen funds.
-pub(super) async fn handle_cancel_all_orders(
+pub(crate) async fn handle_cancel_all_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,

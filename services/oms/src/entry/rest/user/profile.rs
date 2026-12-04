@@ -2,7 +2,7 @@ use super::*;
 
 // ─── User profile ─────────────────────────────────────────────────────────────
 
-pub(super) async fn handle_get_profile(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_get_profile(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -30,11 +30,11 @@ pub(super) async fn handle_get_profile(State(s): State<AppState>, headers: Heade
 }
 
 #[derive(Deserialize)]
-pub(super) struct UpdateProfileRequest {
+pub(crate) struct UpdateProfileRequest {
     full_name: Option<String>,
 }
 
-pub(super) async fn handle_update_profile(
+pub(crate) async fn handle_update_profile(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<UpdateProfileRequest>,
@@ -72,14 +72,14 @@ pub(super) async fn handle_update_profile(
 // ─── KYC ─────────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-pub(super) struct KycRequest {
+pub(crate) struct KycRequest {
     full_name: String,
 }
 
 // TODO(compliance): real KYC/AML integration (vendor + jurisdiction +
 // address screening) is deferred — this endpoint only flags kyc_status.
 // See docs/plans/deferred-todos.md §1. Not needed at the current stage.
-pub(super) async fn handle_submit_kyc(
+pub(crate) async fn handle_submit_kyc(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<KycRequest>,
@@ -131,12 +131,12 @@ pub(super) async fn handle_submit_kyc(
 // ─── Password change ──────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-pub(super) struct ChangePasswordRequest {
+pub(crate) struct ChangePasswordRequest {
     current_password: String,
     new_password: String,
 }
 
-pub(super) async fn handle_change_password(
+pub(crate) async fn handle_change_password(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,

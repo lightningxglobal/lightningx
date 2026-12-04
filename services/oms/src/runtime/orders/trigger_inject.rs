@@ -12,7 +12,7 @@ use super::*;
 /// a reserve failure cancels the trigger with reason instead of
 /// injecting a doomed order (S5.4).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn inject_trigger_order(
+pub(crate) async fn inject_trigger_order(
     pool: &std::sync::Arc<sqlx::PgPool>,
     engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     cmd_tx: &Option<

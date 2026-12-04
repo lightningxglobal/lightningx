@@ -1,4 +1,4 @@
-pub(super) fn env_core_at(name: &str, index: usize) -> Option<usize> {
+pub(crate) fn env_core_at(name: &str, index: usize) -> Option<usize> {
     let value = std::env::var(name).ok()?;
     let mut cores = value
         .split(',')
@@ -9,7 +9,7 @@ pub(super) fn env_core_at(name: &str, index: usize) -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn pin_current_thread_to_core(name: &str, index: usize, label: &str) {
+pub(crate) fn pin_current_thread_to_core(name: &str, index: usize, label: &str) {
     let Some(core) = env_core_at(name, index) else {
         return;
     };
@@ -34,7 +34,7 @@ pub(super) fn pin_current_thread_to_core(name: &str, index: usize, label: &str) 
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn pin_current_thread_to_core(name: &str, index: usize, label: &str) {
+pub(crate) fn pin_current_thread_to_core(name: &str, index: usize, label: &str) {
     if let Some(core) = env_core_at(name, index) {
         tracing::warn!(
             "{label} requested cpu pin {core} via {name}[{index}], but this platform does not support pthread affinity"

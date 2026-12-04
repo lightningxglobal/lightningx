@@ -28,22 +28,14 @@ use tokio::sync::{mpsc, oneshot};
 
 mod state;
 mod router;
-mod auth;
-mod funds;
 mod admin;
-mod accounts;
-mod orders;
-mod triggers;
-mod profile;
 mod market;
+mod trading;
+mod user;
 
 pub use state::*;
 pub use router::*;
-use auth::*;
-use funds::*;
 use admin::*;
-use accounts::*;
-use orders::*;
-use triggers::*;
-use profile::*;
 use market::*;
+use trading::*;
+use user::*;

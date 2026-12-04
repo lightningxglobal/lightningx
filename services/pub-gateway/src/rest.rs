@@ -24,7 +24,10 @@ pub(super) async fn handle_tickers(State(s): State<AppState>) -> Response {
     let mut fallback_error = None;
     if let Some(fb) = s.fallback.as_ref().filter(|_| !s.klines.history_loaded()) {
         match fb.tickers().await {
-            Ok(body) => return Json(body).into_response(),
+            Ok(body) if body.as_array().is_some_and(|a| !a.is_empty()) => {
+                return Json(body).into_response();
+            }
+            Ok(_) => {}
             Err(e) => fallback_error = Some(e),
         }
     }
@@ -146,6 +149,14 @@ mod tests {
         let (_, v) = body(handle_tickers(State(s.clone())).await).await;
         assert_eq!(v[0]["last"], 9.0);
         s.klines.set_history_loaded();
+        let (_, v) = body(handle_tickers(State(s)).await).await;
+        assert_eq!(v[0]["last"], 1.0);
+    }
+
+    #[tokio::test]
+    async fn tickers_from_memory_when_data_service_has_none() {
+        let s = state(Some(Fallback::new(&serve(Mock::default()).await)));
+        put_ticker(&s, "BTC_USDT", 1.0);
         let (_, v) = body(handle_tickers(State(s)).await).await;
         assert_eq!(v[0]["last"], 1.0);
     }

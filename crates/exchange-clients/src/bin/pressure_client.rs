@@ -44,7 +44,7 @@ use hyper::{
     header::{CONNECTION, UPGRADE},
 };
 use hyper_util::rt::TokioIo;
-use lightning_exchange::ws_sbe;
+use lightning_exchange_runtime::ws_sbe;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -136,7 +136,7 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse::<u16>().ok())
                 .filter(|&v| v > 0)
-                .unwrap_or_else(lightning_exchange::desk::counter_shard::counter_shard_count),
+                .unwrap_or_else(lightning_exchange_runtime::desk::counter_shard::counter_shard_count),
             source_ips: env_string("PRESSURE_SOURCE_IPS", "")
                 .split(',')
                 .filter_map(|s| {
@@ -646,7 +646,7 @@ async fn driver(
     let mut current_order_id: Option<i64> = None;
 
     // Pre-convert price/qty to integer ticks/lots once per connection.
-    let sym_rules = lightning_exchange::symbol_rules::SymbolRules::for_symbol(&cfg.symbol);
+    let sym_rules = lightning_exchange_runtime::symbol_rules::SymbolRules::for_symbol(&cfg.symbol);
     let price_ticks: i64 = sym_rules
         .price_to_ticks(cfg.price)
         .unwrap_or_else(|_| (cfg.price / sym_rules.price_tick).round() as i64);
@@ -1019,7 +1019,7 @@ fn worker_threads() -> usize {
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
-    lightning_exchange::util::install_panic_hook();
+    lightning_exchange_runtime::util::install_panic_hook();
     raise_nofile_limit();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

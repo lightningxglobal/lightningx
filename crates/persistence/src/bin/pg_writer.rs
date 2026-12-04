@@ -26,12 +26,12 @@
 use aeron_wrapper::AeronClient;
 use anyhow::Context;
 use crossbeam_queue::ArrayQueue;
-use lightning_exchange::db;
-use lightning_exchange::desk::pg_store::{PgWriteLanes, backfill_from_redis};
-use lightning_exchange::desk::reconcile;
-use lightning_exchange::transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
-use lightning_exchange::transport::aeron_transport::PersistSubscriber;
-use lightning_exchange::transport::persist_event::PersistFrame;
+use lightning_exchange_runtime::db;
+use lightning_exchange_runtime::desk::pg_store::{PgWriteLanes, backfill_from_redis};
+use lightning_exchange_runtime::desk::reconcile;
+use lightning_exchange_runtime::transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
+use lightning_exchange_runtime::transport::aeron_transport::PersistSubscriber;
+use lightning_exchange_runtime::transport::persist_event::PersistFrame;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -120,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Metrics endpoint (Prometheus text; scraped by VictoriaMetrics).
     if let Ok(addr) = std::env::var("PG_WRITER_METRICS_ADDR") {
-        lightning_exchange::metrics::spawn_metrics_listener(addr);
+        lightning_exchange_runtime::metrics::spawn_metrics_listener(addr);
     }
 
     let dir = aeron_dir();
@@ -136,12 +136,12 @@ async fn main() -> anyhow::Result<()> {
     let bridge_pauses = Arc::new(AtomicU64::new(0));
     {
         let q = queue.clone();
-        lightning_exchange::metrics::register_gauge("pgw_bridge_queue_depth", move || {
+        lightning_exchange_runtime::metrics::register_gauge("pgw_bridge_queue_depth", move || {
             q.len() as f64
         });
-        lightning_exchange::metrics::register_gauge("pgw_bridge_dropped_total", || 0.0);
+        lightning_exchange_runtime::metrics::register_gauge("pgw_bridge_dropped_total", || 0.0);
         let pauses = bridge_pauses.clone();
-        lightning_exchange::metrics::register_gauge("pgw_bridge_backpressure_total", move || {
+        lightning_exchange_runtime::metrics::register_gauge("pgw_bridge_backpressure_total", move || {
             pauses.load(Ordering::Relaxed) as f64
         });
     }
@@ -173,8 +173,8 @@ async fn main() -> anyhow::Result<()> {
             // floor; frames the writer never received (down/ring overflow)
             // are recovered. This thread drives its own client's conductor,
             // satisfying the archive threading contract.
-            if let Some(cfg) = lightning_exchange::transport::journal::archive_config_from_env() {
-                use lightning_exchange::transport::journal::{
+            if let Some(cfg) = lightning_exchange_runtime::transport::journal::archive_config_from_env() {
+                use lightning_exchange_runtime::transport::journal::{
                     JournalReplayer, PERSIST_REPLAY_STREAM,
                 };
                 let mut replayer = JournalReplayer::connect(&aeron, &cfg)
@@ -229,10 +229,10 @@ async fn main() -> anyhow::Result<()> {
             }
             // PG_WRITER_RECV_IDLE_US=0 or unset busy-spins; a positive value
             // backs off and parks for at most that long.
-            let mut idle = lightning_exchange::idle::Idle::new((receiver_idle_us > 0).then(|| {
-                let cfg = lightning_exchange::idle::BackoffIdleCfg::from_env();
+            let mut idle = lightning_exchange_runtime::idle::Idle::new((receiver_idle_us > 0).then(|| {
+                let cfg = lightning_exchange_runtime::idle::BackoffIdleCfg::from_env();
                 let max_park = Duration::from_micros(u64::from(receiver_idle_us));
-                lightning_exchange::idle::BackoffIdleCfg { min_park: cfg.min_park.min(max_park), max_park, ..cfg }
+                lightning_exchange_runtime::idle::BackoffIdleCfg { min_park: cfg.min_park.min(max_park), max_park, ..cfg }
             }));
             loop {
                 sub.do_work();
@@ -283,7 +283,7 @@ async fn main() -> anyhow::Result<()> {
             // before it, give it its own batch/transaction, then flush
             // immediately so later fills can't slip underneath it.
             let is_funding = frame.kind()
-                == Some(lightning_exchange::transport::persist_event::PersistKind::FundingSettled);
+                == Some(lightning_exchange_runtime::transport::persist_event::PersistKind::FundingSettled);
             if is_funding && batch.len() > 0 {
                 match flush_now(&pg, &mut batch).await {
                     Ok(n) => {
@@ -331,15 +331,15 @@ async fn main() -> anyhow::Result<()> {
 
         if last_log.elapsed() >= Duration::from_secs(30) {
             // Export the cumulative counters VictoriaMetrics alerts on.
-            lightning_exchange::metrics::register_gauge("pgw_applied_total", {
+            lightning_exchange_runtime::metrics::register_gauge("pgw_applied_total", {
                 let v = total_applied;
                 move || v as f64
             });
-            lightning_exchange::metrics::register_gauge("pgw_checkpoint_dup_total", {
+            lightning_exchange_runtime::metrics::register_gauge("pgw_checkpoint_dup_total", {
                 let v = batch.duplicate_seq_frames;
                 move || v as f64
             });
-            lightning_exchange::metrics::register_gauge("pgw_seq_gap_total", {
+            lightning_exchange_runtime::metrics::register_gauge("pgw_seq_gap_total", {
                 let v = batch.seq_gap_frames;
                 move || v as f64
             });
@@ -431,7 +431,7 @@ async fn main() -> anyhow::Result<()> {
                     info!("reconcile: account invariants clean");
                 }
                 Ok(report) => {
-                    lightning_exchange::metrics::counter("pgw_reconcile_violations_total").inc();
+                    lightning_exchange_runtime::metrics::counter("pgw_reconcile_violations_total").inc();
                     error!(
                         "reconcile: INVARIANT VIOLATIONS — hanging_frozen={} \
                          orders_drift={} trades_drift={} orders_overfill={}",

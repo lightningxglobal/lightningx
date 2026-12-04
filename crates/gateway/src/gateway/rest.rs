@@ -8,9 +8,9 @@ use axum::response::{IntoResponse, Response};
 use tokio::sync::oneshot;
 
 use super::{Command, Gateway, RestPending};
-use lightning_exchange::transport::oms_link::{FrameKind, RequestRoute};
-use lightning_exchange::transport::oms_rpc::{Principal, packet_into_response, request_into_packet};
-use lightning_exchange::user_service;
+use lightning_exchange_runtime::transport::oms_link::{FrameKind, RequestRoute};
+use lightning_exchange_runtime::transport::oms_rpc::{Principal, packet_into_response, request_into_packet};
+use lightning_exchange_runtime::user_service;
 
 const MAX_BODY: usize = 1 << 20;
 

@@ -18,7 +18,7 @@ Primary binaries:
 - `crates/journal-tools`: `journal-audit` and `journal-replicate`.
 - `crates/exchange-clients`: `market-maker`, `trade-bot`, and `pressure-client`.
 
-Shared code lives in `crates/matching-core`, `crates/exchange-runtime`, and `crates/redpandalink`. The public `lightning_exchange` crate and its integration tests, examples, and benchmarks live in `crates/exchange`.
+Shared code lives in `crates/matching-core`, `crates/exchange-runtime`, and `crates/redpandalink`. Cross-service integration tests, examples, and benchmarks live in `crates/test-suite`.
 
 ## Working Rules
 

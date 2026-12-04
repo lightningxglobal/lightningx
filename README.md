@@ -140,7 +140,7 @@ The root `Cargo.toml` defines the workspace. Run Cargo from the repository root 
 | `crates/journal-tools` | `journal-audit` and `journal-replicate` |
 | `crates/exchange-clients` | `market-maker`, `trade-bot`, and `pressure-client` |
 | `crates/exchange-runtime` | Shared desk and OMS state, settlement, storage/API adapters, Aeron/SBE transport, and runtime utilities |
-| `crates/exchange` | Public `lightning_exchange` library exports, integration tests, examples, and benchmarks |
+| `crates/test-suite` | Cross-service integration tests, examples, and benchmarks |
 | `crates/redpandalink` | Redpanda backup link library |
 | `migrations/`, `scripts/`, `ops/`, `docs/` | SQL migrations, local tooling, operations assets, and documentation |
 | `fuzz/` | Standalone cargo-fuzz workspace |

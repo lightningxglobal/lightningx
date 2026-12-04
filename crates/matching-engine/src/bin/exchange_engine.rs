@@ -1,11 +1,11 @@
 use aeron_wrapper::AeronClient;
-use lightning_exchange::matching::execution_log::ExecutionLog;
+use lightning_exchange_runtime::matching::execution_log::ExecutionLog;
 use std::path::{Path, PathBuf};
 
 #[path = "support/execution_journal.rs"]
 mod execution_journal;
 use execution_journal::Event as ExecutionEvent;
-use lightning_exchange::{
+use lightning_exchange_runtime::{
     account_repository::AccountRepository,
     aeron_channels::{
         DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM, METRICS_CHANNEL, METRICS_STREAM,
@@ -64,7 +64,7 @@ fn response_stream_count() -> u16 {
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or_else(lightning_exchange::desk::counter_shard::counter_shard_count)
+        .unwrap_or_else(lightning_exchange_runtime::desk::counter_shard::counter_shard_count)
 }
 
 fn response_stream_index(stream_id: i32, publishers_len: usize) -> usize {
@@ -260,7 +260,7 @@ fn publish_order_update(
         *seq += 1;
         // Fencing: epoch in the high 16 bits — consumers drop output from
         // any epoch lower than the highest they have seen (zombie leader).
-        sequenced.sequence = lightning_exchange::leader::stamp_epoch(epoch, *seq);
+        sequenced.sequence = lightning_exchange_runtime::leader::stamp_epoch(epoch, *seq);
     }
     if let Some(events) = capture {
         events.push(ExecutionEvent::OrderUpdate(stream_id, sequenced));
@@ -316,7 +316,7 @@ fn pin_current_thread_to_core(name: &str, index: usize, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightning_exchange::engine::PoolConfig;
+    use lightning_exchange_runtime::engine::PoolConfig;
 
     #[test]
     fn price_band_rejects_only_aggressive_extremes() {
@@ -469,7 +469,7 @@ fn spawn_symbol_thread(
     core_index: usize,
     symbol: String,
     engine: MatchingEngine,
-    tracer: Option<lightning_exchange::tracer::ExchangeTracer>,
+    tracer: Option<lightning_exchange_runtime::tracer::ExchangeTracer>,
     uid_map: HashMap<u64, (u64, i32)>,
     leadership: Option<LeadershipHandle>,
     pool: sqlx::PgPool,
@@ -515,10 +515,10 @@ fn spawn_symbol_thread(
             let rules = SymbolRules::for_symbol(&symbol);
             // Metrics counters resolved ONCE (registry lookup takes a lock);
             // the hot path only calls .inc() (one relaxed atomic add).
-            let m_orders = lightning_exchange::metrics::counter("engine_orders_total");
-            let m_trades = lightning_exchange::metrics::counter("engine_trades_total");
+            let m_orders = lightning_exchange_runtime::metrics::counter("engine_orders_total");
+            let m_trades = lightning_exchange_runtime::metrics::counter("engine_trades_total");
             let m_cb_trips =
-                lightning_exchange::metrics::counter("engine_circuit_breaker_trips_total");
+                lightning_exchange_runtime::metrics::counter("engine_circuit_breaker_trips_total");
             // order_id → participant_id: populated on ACCEPTED, used on CANCEL to route
             // the update back to the correct user even when cancel doesn't carry uid.
             let mut uid_map = uid_map;
@@ -534,7 +534,7 @@ fn spawn_symbol_thread(
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| {
-                    if lightning_exchange::transport::journal::archive_config_from_env().is_some() {
+                    if lightning_exchange_runtime::transport::journal::archive_config_from_env().is_some() {
                         60
                     } else {
                         0
@@ -572,14 +572,14 @@ fn spawn_symbol_thread(
             //
             // ENGINE_IDLE_SPINS=0 or unset means infinite spin. A positive
             // value spins that many idle loops, then backs off (yield, park).
-            let mut idle = lightning_exchange::idle::Idle::new(
+            let mut idle = lightning_exchange_runtime::idle::Idle::new(
                 std::env::var("ENGINE_IDLE_SPINS")
                     .ok()
                     .and_then(|s| s.parse::<u32>().ok())
                     .filter(|spins| *spins > 0)
-                    .map(|spins| lightning_exchange::idle::BackoffIdleCfg {
+                    .map(|spins| lightning_exchange_runtime::idle::BackoffIdleCfg {
                         spins,
-                        ..lightning_exchange::idle::BackoffIdleCfg::from_env()
+                        ..lightning_exchange_runtime::idle::BackoffIdleCfg::from_env()
                     }),
             );
             // Band width: per-symbol rules value, overridable engine-wide
@@ -652,14 +652,14 @@ fn spawn_symbol_thread(
             // All archive control calls run on THIS thread, which drives
             // this client's conductor — per the archive threading contract.
             let journal_cfg =
-                lightning_exchange::transport::journal::archive_config_from_env();
+                lightning_exchange_runtime::transport::journal::archive_config_from_env();
             let mut journal_replayer = None;
             let mut journal_pending: std::collections::VecDeque<aeron_wrapper::RecordingSummary> =
                 Default::default();
             let mut _journal_recorder = None;
             if let Some(cfg) = &journal_cfg {
                 let mut replayer =
-                    lightning_exchange::transport::journal::JournalReplayer::connect(&client, cfg)
+                    lightning_exchange_runtime::transport::journal::JournalReplayer::connect(&client, cfg)
                         .unwrap_or_else(|e| panic!("[{symbol}] journal connect: {e}"));
                 let recordings = replayer
                     .recordings("aeron", orders_stream)
@@ -672,7 +672,7 @@ fn spawn_symbol_thread(
                 journal_pending.extend(recordings);
                 journal_replayer = Some(replayer);
                 _journal_recorder = Some(
-                    lightning_exchange::transport::journal::JournalRecorder::start(
+                    lightning_exchange_runtime::transport::journal::JournalRecorder::start(
                         &client,
                         cfg,
                         &orders_channel(),
@@ -682,7 +682,7 @@ fn spawn_symbol_thread(
                 );
             }
             let journal_replay_stream = orders_stream
-                + lightning_exchange::transport::journal::ORDERS_REPLAY_STREAM_OFFSET;
+                + lightning_exchange_runtime::transport::journal::ORDERS_REPLAY_STREAM_OFFSET;
             let mut replay_sub: Option<AeronOrderSubscriber> = None;
 
             loop {
@@ -1388,7 +1388,7 @@ fn spawn_symbol_thread(
                                     let snap = engine.snapshot_resting();
                                     let n = snap.orders.len();
                                     if let Err(e) = rt.block_on(
-                                        lightning_exchange::matching::engine_snapshot::save(
+                                        lightning_exchange_runtime::matching::engine_snapshot::save(
                                             &snapshot_pool_thread, &symbol, &snap, rec_id, pos,
                                         ),
                                     ) {
@@ -1444,9 +1444,9 @@ fn spawn_symbol_thread(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
-    lightning_exchange::util::install_panic_hook();
+    lightning_exchange_runtime::util::install_panic_hook();
 
-    let journal_mode = lightning_exchange::transport::journal::archive_config_from_env().is_some();
+    let journal_mode = lightning_exchange_runtime::transport::journal::archive_config_from_env().is_some();
     let execution_dir = std::env::var_os("MATCHER_EXECUTION_DIR").map(PathBuf::from);
     let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");
     if separate_ipc_order_sessions_enabled(&orders_channel()) && (journal_mode || leader_election) {
@@ -1809,7 +1809,7 @@ async fn main() -> anyhow::Result<()> {
                 tokio::time::interval(std::time::Duration::from_secs_f64((ttl / 3.0).max(0.5)));
             loop {
                 tick.tick().await;
-                match lightning_exchange::leader::try_acquire(
+                match lightning_exchange_runtime::leader::try_acquire(
                     &lease_pool,
                     "engine",
                     &holder,
@@ -1859,7 +1859,7 @@ async fn main() -> anyhow::Result<()> {
         // than genesis. Only in journal mode (a snapshot without bounded
         // replay would be re-applied from genesis and double-count).
         let snap_bound = if journal_mode {
-            match lightning_exchange::matching::engine_snapshot::load_latest(&snapshot_pool, symbol).await {
+            match lightning_exchange_runtime::matching::engine_snapshot::load_latest(&snapshot_pool, symbol).await {
                 Ok(Some((snap, rec_id, pos))) => {
                     let n = engine.restore_resting(&snap);
                     tracing::info!(
@@ -1893,7 +1893,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Metrics endpoint (Prometheus text; scraped by VictoriaMetrics).
     if let Ok(addr) = std::env::var("ENGINE_METRICS_ADDR") {
-        lightning_exchange::metrics::spawn_metrics_listener(addr);
+        lightning_exchange_runtime::metrics::spawn_metrics_listener(addr);
     }
 
     tokio::signal::ctrl_c().await?;

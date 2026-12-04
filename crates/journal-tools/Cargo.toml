@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-lightning-exchange.workspace = true
+lightning-exchange-runtime.workspace = true
 aeron-wrapper.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

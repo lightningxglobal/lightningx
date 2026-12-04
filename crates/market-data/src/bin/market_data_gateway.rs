@@ -9,7 +9,7 @@ use fastwebsockets::{Frame, OpCode, upgrade};
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use lightning_exchange::{
+use lightning_exchange_runtime::{
     aeron_channels::{
         DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM, TRADE_STREAM, aeron_dir, depth_channel,
         trade_channel,
@@ -689,7 +689,7 @@ fn router(state: AppState) -> Router {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
-    lightning_exchange::util::install_panic_hook();
+    lightning_exchange_runtime::util::install_panic_hook();
 
     let read_pool = Arc::new(PublicReadActorPool::new());
     let market_fanout = Arc::new(MarketFanout::new_with_actors(read_pool.market_senders()));
@@ -719,7 +719,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{PublicClientMsg, is_public_channel, market_channel};
-    use lightning_exchange::ws_sbe;
+    use lightning_exchange_runtime::ws_sbe;
 
     #[test]
     fn parse_subscribe_message() {

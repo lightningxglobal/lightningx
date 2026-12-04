@@ -15,13 +15,13 @@ use fastwebsockets::{Frame as WsFrame, OpCode, upgrade};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use lightning_exchange::idle::Idle;
-use lightning_exchange::transport::oms_aeron::{OmsPublication, subscribe};
-use lightning_exchange::transport::oms_link::{
+use lightning_exchange_runtime::idle::Idle;
+use lightning_exchange_runtime::transport::oms_aeron::{OmsPublication, subscribe};
+use lightning_exchange_runtime::transport::oms_link::{
     Frame, FrameKind, MAX_PAYLOAD, OmsShardMap, RequestRoute, gateway_reply_stream,
     oms_command_stream,
 };
-use lightning_exchange::{aeron_channels::aeron_dir, user_service, ws_sbe};
+use lightning_exchange_runtime::{aeron_channels::aeron_dir, user_service, ws_sbe};
 
 const LOG_TARGET: &str = "lightning_exchange::gateway";
 
@@ -167,7 +167,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
     let shards = OmsShardMap::new(shard_count)?;
     let api_keys = std::env::var("GATEWAY_AUTH_DATABASE_URL")
         .ok()
-        .or_else(lightning_exchange::db::database_url_from_env)
+        .or_else(lightning_exchange_runtime::db::database_url_from_env)
         .map(|url| {
             sqlx::postgres::PgPoolOptions::new()
                 .max_connections(2)

@@ -24,10 +24,10 @@
 
 use aeron_wrapper::AeronClient;
 use anyhow::Context;
-use lightning_exchange::db;
-use lightning_exchange::desk::redis_store;
-use lightning_exchange::transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
-use lightning_exchange::transport::aeron_transport::PersistSubscriber;
+use lightning_exchange_runtime::db;
+use lightning_exchange_runtime::desk::redis_store;
+use lightning_exchange_runtime::transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
+use lightning_exchange_runtime::transport::aeron_transport::PersistSubscriber;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -136,8 +136,8 @@ async fn main() -> anyhow::Result<()> {
     // created first, so frames arriving during the replay wait in its
     // image buffer (gap-free hand-off). This thread drives the client's
     // conductor — archive threading contract satisfied.
-    if let Some(cfg) = lightning_exchange::transport::journal::archive_config_from_env() {
-        use lightning_exchange::transport::journal::{JournalReplayer, PERSIST_REPLAY_STREAM};
+    if let Some(cfg) = lightning_exchange_runtime::transport::journal::archive_config_from_env() {
+        use lightning_exchange_runtime::transport::journal::{JournalReplayer, PERSIST_REPLAY_STREAM};
         // A dedicated replay stream id per consumer would let pg-writer and
         // redis-writer catch up simultaneously; +1 keeps them disjoint.
         let replay_stream = PERSIST_REPLAY_STREAM + 1;

@@ -4,7 +4,7 @@
 //! writes closed OHLCV bars (1m / 5m / 15m / 1h) to the `klines` table.
 
 use aeron_wrapper::{AeronClient, NoopLifecycle, PollCallback};
-use lightning_exchange::{
+use lightning_exchange_runtime::{
     aeron_channels::{TRADE_STREAM, aeron_dir, trade_channel},
     sbe::TEMPLATE_TRADE_NOTIFICATION,
 };
@@ -234,8 +234,8 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
 
     tracing::info!("kline_service: connecting to database");
-    let pool = lightning_exchange::db::create_pool(&database_url).await?;
-    lightning_exchange::db::run_migrations(&pool).await?;
+    let pool = lightning_exchange_runtime::db::create_pool(&database_url).await?;
+    lightning_exchange_runtime::db::run_migrations(&pool).await?;
     tracing::info!("kline_service: migrations applied");
 
     let (closed_tx, closed_rx) = mpsc::unbounded_channel::<Bar>();

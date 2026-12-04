@@ -1431,32 +1431,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lightning-exchange"
-version = "0.1.0"
-dependencies = [
- "aeron-wrapper",
- "anyhow",
- "axum",
- "chrono",
- "criterion",
- "fastwebsockets",
- "http-body-util",
- "hyper",
- "hyper-util",
- "lightning-exchange-runtime",
- "lightning-gateway",
- "redis",
- "reqwest",
- "rtrb",
- "serde_json",
- "serial_test",
- "smallvec",
- "sqlx",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "lightning-exchange-clients"
 version = "0.1.0"
 dependencies = [
@@ -1642,6 +1616,31 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lightning-test-suite"
+version = "0.1.0"
+dependencies = [
+ "aeron-wrapper",
+ "anyhow",
+ "axum",
+ "chrono",
+ "criterion",
+ "fastwebsockets",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "lightning-exchange-runtime",
+ "redis",
+ "reqwest",
+ "rtrb",
+ "serde_json",
+ "serial_test",
+ "smallvec",
+ "sqlx",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -9,7 +9,7 @@ use axum::{
     routing::get,
 };
 use jsonwebtoken::{DecodingKey, Validation, decode};
-use lightning_exchange::{account_repository::AccountRepository, db, positions};
+use lightning_exchange_runtime::{account_repository::AccountRepository, db, positions};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -216,7 +216,7 @@ async fn handle_orders(
         None => None,
     };
 
-    use lightning_exchange::models::DbOrder;
+    use lightning_exchange_runtime::models::DbOrder;
     let orders = match status_filter {
         Some(statuses) => {
             sqlx::query_as::<_, DbOrder>(
@@ -268,7 +268,7 @@ async fn handle_order(
         Err(e) => return e.into_response(),
     };
 
-    use lightning_exchange::models::DbOrder;
+    use lightning_exchange_runtime::models::DbOrder;
     let row = sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE id = $1 AND user_id = $2")
         .bind(order_id)
         .bind(user_id)

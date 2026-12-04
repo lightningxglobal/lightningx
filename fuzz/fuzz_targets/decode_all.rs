@@ -5,5 +5,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    lightning_exchange::transport::fuzz_exercise_decoders(data);
+    lightning_exchange_runtime::transport::fuzz_exercise_decoders(data);
 });

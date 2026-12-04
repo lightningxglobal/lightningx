@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/exchange",
     "crates/exchange-clients",
     "crates/exchange-runtime",
     "crates/exchange-server",
@@ -13,10 +12,10 @@ members = [
     "crates/oms",
     "crates/persistence",
     "crates/redpandalink",
+    "crates/test-suite",
 ]
 # Root commands use the trading stack; --workspace also selects Redpanda.
 default-members = [
-    "crates/exchange",
     "crates/exchange-clients",
     "crates/exchange-runtime",
     "crates/exchange-server",
@@ -27,6 +26,7 @@ default-members = [
     "crates/matching-engine",
     "crates/oms",
     "crates/persistence",
+    "crates/test-suite",
 ]
 exclude = ["fuzz"]
 
@@ -35,9 +35,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-lightning-exchange = { package = "lightning-exchange-runtime", path = "crates/exchange-runtime" }
 lightning-exchange-runtime = { path = "crates/exchange-runtime" }
-lightning-gateway = { path = "crates/gateway" }
 lightning-matching-core = { path = "crates/matching-core" }
 aeron-wrapper = { path = "../aeron-wrapper" }
 tracing = "0.1"

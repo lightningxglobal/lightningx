@@ -16,14 +16,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aeron_wrapper::AeronClient;
-use lightning_exchange::db;
-use lightning_exchange::desk::pg_store::load_checkpoints;
-use lightning_exchange::transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
-use lightning_exchange::transport::aeron_transport::PersistSubscriber;
-use lightning_exchange::transport::journal::{
+use lightning_exchange_runtime::db;
+use lightning_exchange_runtime::desk::pg_store::load_checkpoints;
+use lightning_exchange_runtime::transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
+use lightning_exchange_runtime::transport::aeron_transport::PersistSubscriber;
+use lightning_exchange_runtime::transport::journal::{
     JournalReplayer, JOURNAL_RESTART_JUMP, archive_config_from_env,
 };
-use lightning_exchange::transport::persist_event::PersistKind;
+use lightning_exchange_runtime::transport::persist_event::PersistKind;
 
 /// Private replay stream for audits — never collides with live (31) or
 /// writer catch-up replays.

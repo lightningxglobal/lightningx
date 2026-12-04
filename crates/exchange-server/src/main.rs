@@ -1,5 +1,5 @@
 use dashmap::DashMap;
-use lightning_exchange::{
+use lightning_exchange_runtime::{
     account_repository::AccountRepository,
     api::{AccountCache, AppState, UserTxRegistry, router},
     db,
@@ -342,27 +342,27 @@ async fn main() -> anyhow::Result<()> {
 
     seed_demo_if_empty(&pool).await;
 
-    let read_pool = Arc::new(lightning_exchange::read_actor::ReadActorPool::new());
-    let market_fanout = Arc::new(lightning_exchange::api::MarketFanout::new_with_actors(
+    let read_pool = Arc::new(lightning_exchange_runtime::read_actor::ReadActorPool::new());
+    let market_fanout = Arc::new(lightning_exchange_runtime::api::MarketFanout::new_with_actors(
         read_pool.market_senders(),
     ));
 
     // Per-user order-entry rate limiter (WS_RL_* env; off by default).
     // Restore persisted buckets so a restart doesn't mint fresh budgets.
     let rate_limiter = std::sync::Arc::new(
-        lightning_exchange::rate_limit::SharedRateLimiter::from_env(),
+        lightning_exchange_runtime::rate_limit::SharedRateLimiter::from_env(),
     );
 
     let state = AppState {
         funding_view: std::sync::Arc::new(dashmap::DashMap::new()),
         trigger_books: std::sync::Arc::new(dashmap::DashMap::new()),
-        exchange_config: lightning_exchange::desk::exchange_config::ExchangeConfig::new(),
+        exchange_config: lightning_exchange_runtime::desk::exchange_config::ExchangeConfig::new(),
         db: Arc::new(pool),
         rate_limiter: rate_limiter.clone(),
         engines: Some(Arc::new(engines)),
         market_fanout,
         public_market_data_enabled: true,
-        response_stream_id: lightning_exchange::aeron_channels::ORDER_UPDATE_STREAM,
+        response_stream_id: lightning_exchange_runtime::aeron_channels::ORDER_UPDATE_STREAM,
         desk_id: 0,
         user_tx: Arc::new(UserTxRegistry::new()),
         next_order_id: Arc::new(AtomicU64::new(max_order_id + 1)),
@@ -380,10 +380,10 @@ async fn main() -> anyhow::Result<()> {
         redis: None,
         persist_pub: None,
         vwap_cache: Arc::new(dashmap::DashMap::new()),
-        write_pool: Arc::new(lightning_exchange::write_actor::WriteActorPool::new()),
+        write_pool: Arc::new(lightning_exchange_runtime::write_actor::WriteActorPool::new()),
         read_pool,
-        risk_engine: lightning_exchange::desk::risk::RiskEngine::new(),
-        risk_tiers: Arc::new(lightning_exchange::desk::risk::calc::parse_risk_tiers(
+        risk_engine: lightning_exchange_runtime::desk::risk::RiskEngine::new(),
+        risk_tiers: Arc::new(lightning_exchange_runtime::desk::risk::calc::parse_risk_tiers(
             &std::env::var("RISK_TIERS").unwrap_or_default(),
         )),
     };

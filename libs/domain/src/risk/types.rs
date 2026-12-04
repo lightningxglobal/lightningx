@@ -1,7 +1,7 @@
 // All monetary values in ATOMS (1e-8 USDT = 1 unit, ledger-wide since S2).
 // Prices in ticks. Quantities in lots.
 
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU64};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RiskStatus {
@@ -37,6 +37,26 @@ pub struct AccountRiskState {
     /// Set to true by update_mark_price() the first time mark is updated for
     /// any of this account's symbols. run_risk_tick() skips unhydrated accounts.
     pub mark_price_ever_updated: bool,
+    /// Bumped once per persisted snapshot (and per funding settlement,
+    /// mirroring pg-writer's `version + 1`). pg-writer only applies a
+    /// snapshot whose version is newer than the row's, so a stale frame
+    /// can never overwrite a newer one. Atomic because snapshots are taken
+    /// under the shared DashMap guard on the hot return path.
+    pub version: AtomicU64,
+}
+
+/// Absolute account state captured for persistence. `cash` is equity
+/// without unrealized PnL: the value a restart can trust, since uPnL is
+/// recomputed from live mark prices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountSnapshot {
+    pub user_id: i64,
+    pub equity: i64,
+    pub used_margin: i64,
+    pub order_margin: i64,
+    pub cash: i64,
+    pub version: u64,
+    pub status: RiskStatus,
 }
 
 impl RiskStatus {
@@ -130,7 +150,13 @@ impl AccountRiskState {
             unrealized_pnl: 0,
             status: RiskStatus::Normal,
             mark_price_ever_updated: false,
+            version: AtomicU64::new(0),
         }
+    }
+
+    /// Equity without unrealized PnL.
+    pub fn cash(&self) -> i64 {
+        self.equity - self.unrealized_pnl
     }
 
     pub fn can_place_order(&self) -> bool {

@@ -10,7 +10,7 @@
 //! (1e-8 USDT) since S2 — this module copies values through verbatim,
 //! no conversion exists anywhere on this path.
 
-use lightning_domain::risk::RiskEngine;
+use lightning_domain::risk::{AccountSnapshot, RiskEngine};
 use lightning_transport::wire::persist_event::{
     InsuranceFundSetPayload, PersistFrame, PositionDeletePayload, PositionUpsertPayload,
     RiskAccountSetPayload,
@@ -67,17 +67,26 @@ pub fn margin_state_frames(
 }
 
 /// Snapshot an account after a wallet event without touching its positions.
+/// Each call stamps the next account version (see `account_snapshot`).
 pub fn risk_account_frame(engine: &RiskEngine, user_id: i64) -> Option<PersistFrame> {
-    engine.accounts.get(&user_id).map(|acct| {
-        PersistFrame::risk_account_set(RiskAccountSetPayload {
-            user_id,
-            equity_atoms: acct.equity,
-            used_margin_atoms: acct.used_margin,
-            order_margin_atoms: acct.order_margin.load(Ordering::Relaxed),
-            status: acct.status.to_u8(),
-            _pad: [0; 7],
-        })
-    })
+    engine
+        .account_snapshot(user_id)
+        .map(|s| PersistFrame::risk_account_set(risk_account_payload(s)))
+}
+
+fn risk_account_payload(s: AccountSnapshot) -> RiskAccountSetPayload {
+    RiskAccountSetPayload {
+        user_id: s.user_id,
+        equity_atoms: s.equity,
+        used_margin_atoms: s.used_margin,
+        order_margin_atoms: s.order_margin,
+        status: s.status.to_u8(),
+        _pad: 0,
+        trading_account_no: 0,
+        _pad2: [0; 4],
+        cash_atoms: s.cash,
+        version: s.version,
+    }
 }
 
 /// Wait until pg-writer's checkpoint floors stop advancing (two identical
@@ -139,13 +148,15 @@ pub async fn hydrate_from_pg_for_shard(
 ) -> anyhow::Result<HydrateStats> {
     let owns_user = |uid| shard.is_none_or(|(id, count)| uid > 0 && uid % i64::from(count) == i64::from(id));
     use lightning_domain::risk::calc;
-    use lightning_domain::risk::{AccountRiskState, PositionRiskState, PositionSide, RiskStatus};
+    use lightning_domain::risk::engine::restore_account;
+    use lightning_domain::risk::{PositionRiskState, PositionSide, RiskStatus};
     use sqlx::Row;
     let mut stats = HydrateStats::default();
 
     // ── Accounts ────────────────────────────────────────────────────────
     let rows = sqlx::query(
-        "SELECT user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status
+        "SELECT user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status,
+                cash_atoms, version
            FROM risk_accounts",
     )
     .fetch_all(pool)
@@ -158,27 +169,18 @@ pub async fn hydrate_from_pg_for_shard(
         let equity = row.get::<i64, _>("equity_atoms");
         let used = row.get::<i64, _>("used_margin_atoms");
         let order = row.get::<i64, _>("order_margin_atoms");
+        let cash = row.get::<Option<i64>, _>("cash_atoms");
+        // Restore the version too: a fresh counter would start below the
+        // row's, and pg-writer would ignore every snapshot until it caught up.
+        let version = row.get::<i64, _>("version") as u64;
         let status_s: String = row.get("status");
         let Some(status) = RiskStatus::from_db_str(&status_s) else {
             anyhow::bail!("risk_accounts user {user_id}: unknown status '{status_s}'");
         };
-        // Persisted equity included uPnL at snapshot time; uPnL restarts
-        // at 0 here, so available absorbs the difference until the first
-        // mark-price update recomputes equity from live positions.
-        let acct = AccountRiskState {
-            user_id,
-            equity,
-            available_margin: std::sync::atomic::AtomicI64::new(equity - used - order),
-            order_margin: std::sync::atomic::AtomicI64::new(order),
-            used_margin: used,
-            maintenance_margin: 0, // recomputed by the next risk tick
-            unrealized_pnl: 0,
-            status,
-            // B2: mark_price_ever_updated starts false; run_risk_tick skips this
-            // account until update_mark_price() sets it true, preventing false
-            // liquidations from stale equity right after hydration.
-            mark_price_ever_updated: false,
-        };
+        // uPnL restarts at 0: equity restarts at cash and the first
+        // mark-price update recomputes it from live positions. Legacy rows
+        // without cash fall back to the old equity-based formula.
+        let acct = restore_account(user_id, equity, used, order, cash, version, status);
         engine.accounts.insert(user_id, acct);
         stats.accounts += 1;
     }
@@ -325,6 +327,9 @@ mod tests {
         // equity is still the full deposit (no realized pnl on open).
         let eq = acct.equity_atoms;
         assert_eq!(eq, 1_000_000);
+        // cash = equity - uPnL (no mark move yet); first snapshot is version 1.
+        let (cash, version) = (acct.cash_atoms, acct.version);
+        assert_eq!((cash, version), (1_000_000, 1));
 
         let fund = frames[2].as_insurance_fund_set().expect("fund frame");
         let bal = fund.balance_atoms;

@@ -192,6 +192,8 @@ pub(crate) async fn apply_funding_settlement(
             r#"
             UPDATE risk_accounts r
                SET equity_atoms = r.equity_atoms + d.delta,
+                   cash_atoms = r.cash_atoms + d.delta,
+                   version = r.version + 1,
                    updated_at = NOW()
               FROM UNNEST($1::bigint[], $2::bigint[]) AS d(user_id, delta)
              WHERE r.user_id = d.user_id
@@ -382,8 +384,11 @@ pub(crate) async fn flush_positions(conn: &mut PgConnection, ops: &[PositionOp])
     Ok(total)
 }
 
-/// Absolute margin-account rows; keep-last-by-user dedup for the same
-/// ON CONFLICT reason as accounts/positions.
+/// Absolute margin-account rows; one row per user for the same ON CONFLICT
+/// reason as accounts/positions. Keeps the highest version (last on ties,
+/// so legacy version-0 frames stay keep-last), and the upsert skips any
+/// frame not newer than the stored row: a stale snapshot never overwrites
+/// a newer one. Version 0 is a legacy frame and always applies.
 pub(crate) async fn flush_risk_accounts(
     conn: &mut PgConnection,
     rows: &[RiskAccountRow],
@@ -391,7 +396,12 @@ pub(crate) async fn flush_risk_accounts(
     use std::collections::HashMap;
     let mut keep: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
     for (i, r) in rows.iter().enumerate() {
-        keep.insert(r.user_id, i);
+        match keep.get(&r.user_id) {
+            Some(&j) if rows[j].version > r.version => {}
+            _ => {
+                keep.insert(r.user_id, i);
+            }
+        }
     }
     let mut keep_idx: Vec<usize> = keep.into_values().collect();
     keep_idx.sort_unstable();
@@ -401,6 +411,8 @@ pub(crate) async fn flush_risk_accounts(
     let mut used = Vec::with_capacity(keep_idx.len());
     let mut order = Vec::with_capacity(keep_idx.len());
     let mut status: Vec<String> = Vec::with_capacity(keep_idx.len());
+    let mut cash: Vec<Option<i64>> = Vec::with_capacity(keep_idx.len());
+    let mut version: Vec<i64> = Vec::with_capacity(keep_idx.len());
     for i in keep_idx {
         let r = &rows[i];
         user.push(r.user_id);
@@ -408,20 +420,30 @@ pub(crate) async fn flush_risk_accounts(
         used.push(r.used_margin_atoms);
         order.push(r.order_margin_atoms);
         status.push(r.status.to_string());
+        cash.push(r.cash_atoms);
+        version.push(r.version as i64);
     }
+    // A legacy frame (version 0) leaves the stored version as it is, so
+    // the next versioned snapshot still compares against the real counter.
     let res = sqlx::query(
         r#"
         INSERT INTO risk_accounts
-            (user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status, updated_at)
+            (user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status,
+             cash_atoms, version, updated_at)
         SELECT *, NOW() FROM UNNEST(
-            $1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[]
-        ) AS t(user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status)
+            $1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[],
+            $6::bigint[], $7::bigint[]
+        ) AS t(user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status,
+               cash_atoms, version)
         ON CONFLICT (user_id) DO UPDATE SET
             equity_atoms = EXCLUDED.equity_atoms,
             used_margin_atoms = EXCLUDED.used_margin_atoms,
             order_margin_atoms = EXCLUDED.order_margin_atoms,
             status = EXCLUDED.status,
+            cash_atoms = EXCLUDED.cash_atoms,
+            version = GREATEST(risk_accounts.version, EXCLUDED.version),
             updated_at = NOW()
+        WHERE EXCLUDED.version = 0 OR EXCLUDED.version > risk_accounts.version
         "#,
     )
     .bind(&user)
@@ -429,6 +451,8 @@ pub(crate) async fn flush_risk_accounts(
     .bind(&used)
     .bind(&order)
     .bind(&status)
+    .bind(&cash)
+    .bind(&version)
     .execute(&mut *conn)
     .await?;
     Ok(res.rows_affected() as usize)

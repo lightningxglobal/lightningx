@@ -124,6 +124,8 @@ impl PgWriteBatch {
                         used_margin_atoms: p.used_margin_atoms,
                         order_margin_atoms: p.order_margin_atoms,
                         status,
+                        cash_atoms: (p.version != 0).then_some(p.cash_atoms),
+                        version: p.version,
                     });
                     true
                 }

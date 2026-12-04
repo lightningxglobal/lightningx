@@ -195,7 +195,10 @@ pub struct PositionDeletePayload {
 
 /// Absolute margin-account state. equity may be NEGATIVE (transient
 /// bankruptcy); reservations may not (schema CHECKs enforce it again at
-/// the PG boundary). 40 bytes.
+/// the PG boundary). The first 40 bytes are the original layout;
+/// `cash_atoms` (equity without uPnL) and `version` were appended.
+/// `version == 0` marks a legacy frame: pg-writer applies it
+/// unconditionally and stores `cash_atoms` as NULL. 56 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct RiskAccountSetPayload {
@@ -204,7 +207,11 @@ pub struct RiskAccountSetPayload {
     pub used_margin_atoms: i64,
     pub order_margin_atoms: i64,
     pub status: u8, // RiskStatus discriminant, see risk::types
-    pub _pad: [u8; 7],
+    pub _pad: u8,
+    pub trading_account_no: u16,
+    pub _pad2: [u8; 4],
+    pub cash_atoms: i64,
+    pub version: u64,
 }
 
 /// Absolute insurance-fund balance (single global row, id pinned 1). 8 bytes.
@@ -246,6 +253,7 @@ const _: () = {
     assert!(size_of::<PositionUpsertPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionDeletePayload>() <= MAX_PAYLOAD);
     assert!(size_of::<RiskAccountSetPayload>() <= MAX_PAYLOAD);
+    assert!(size_of::<RiskAccountSetPayload>() == 56);
     assert!(size_of::<InsuranceFundSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<FundingSettledPayload>() <= MAX_PAYLOAD);
 };
@@ -658,7 +666,11 @@ mod tests {
             used_margin_atoms: 0,
             order_margin_atoms: 123,
             status: 5, // bankruptcy discriminant
-            _pad: [0; 7],
+            _pad: 0,
+            trading_account_no: 0,
+            _pad2: [0; 4],
+            cash_atoms: -4_000,
+            version: 7,
         };
         let f = PersistFrame::risk_account_set(acct);
         let p = PersistFrame::from_bytes(f.as_bytes())
@@ -666,6 +678,8 @@ mod tests {
             .expect("risk account roundtrip");
         let (uid, eq, om, st) = (p.user_id, p.equity_atoms, p.order_margin_atoms, p.status);
         assert_eq!((uid, eq, om, st), (9, -5_000, 123, 5));
+        let (cash, ver) = (p.cash_atoms, p.version);
+        assert_eq!((cash, ver), (-4_000, 7));
 
         let fund = InsuranceFundSetPayload {
             balance_atoms: 777_000_000,

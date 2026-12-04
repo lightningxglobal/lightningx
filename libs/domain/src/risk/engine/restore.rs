@@ -1,0 +1,48 @@
+//! Rebuild an account from its persisted row — the pure half of the OMS
+//! hydrate, kept here so it can be unit-tested without PostgreSQL.
+
+use std::sync::atomic::{AtomicI64, AtomicU64};
+
+use super::super::types::{AccountRiskState, RiskStatus};
+
+/// Returns `(equity, available)` for a restored account. uPnL restarts at
+/// 0, so equity restarts at cash and available excludes the uPnL that was
+/// in the snapshot; the first mark-price update adds it back to equity
+/// only. Legacy rows (`cash` NULL) keep the old formula, which folds the
+/// snapshot's uPnL into available.
+pub fn hydrate_values(cash: Option<i64>, equity: i64, used: i64, order: i64) -> (i64, i64) {
+    match cash {
+        Some(cash) => (cash, cash - used - order),
+        None => (equity, equity - used - order),
+    }
+}
+
+/// Build the in-memory account from a persisted snapshot. uPnL restarts
+/// at 0 and maintenance margin at 0; the first mark-price update and the
+/// next risk tick recompute them.
+pub fn restore_account(
+    user_id: i64,
+    equity: i64,
+    used_margin: i64,
+    order_margin: i64,
+    cash: Option<i64>,
+    version: u64,
+    status: RiskStatus,
+) -> AccountRiskState {
+    let (equity, available) = hydrate_values(cash, equity, used_margin, order_margin);
+    AccountRiskState {
+        user_id,
+        equity,
+        available_margin: AtomicI64::new(available),
+        order_margin: AtomicI64::new(order_margin),
+        used_margin,
+        maintenance_margin: 0,
+        unrealized_pnl: 0,
+        status,
+        // B2: run_risk_tick skips this account until update_mark_price()
+        // sets it, preventing false liquidations from stale equity right
+        // after hydration.
+        mark_price_ever_updated: false,
+        version: AtomicU64::new(version),
+    }
+}

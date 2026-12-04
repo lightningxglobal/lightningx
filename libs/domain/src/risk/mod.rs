@@ -4,4 +4,4 @@ pub mod funding;
 pub mod types;
 
 pub use engine::RiskEngine;
-pub use types::{AccountRiskState, LiquidationEvent, PositionRiskState, PositionSide, RiskStatus};
+pub use types::{AccountRiskState, AccountSnapshot, LiquidationEvent, PositionRiskState, PositionSide, RiskStatus};

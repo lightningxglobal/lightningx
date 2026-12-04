@@ -218,6 +218,8 @@ pub fn apply_delta_in_memory(engine: &crate::risk::RiskEngine, delta: &FundingDe
     if let Some(mut account) = engine.accounts.get_mut(&delta.user_id) {
         account.equity += delta.equity_delta_atoms;
         account.available_margin.fetch_add(delta.equity_delta_atoms, std::sync::atomic::Ordering::Relaxed);
+        // Mirrors pg-writer's `version = version + 1` in the same settlement.
+        account.version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -394,6 +396,12 @@ mod tests {
         // Long paid: equity strictly down; short received.
         assert!(engine.accounts.get(&1).unwrap().equity < 1_000_000_000);
         assert!(engine.accounts.get(&2).unwrap().equity > 1_000_000_000);
+        // pg-writer bumps the row version per settled account; memory must
+        // match so the next snapshot is still newer than the PG row.
+        for uid in [1, 2] {
+            let v = engine.accounts.get(&uid).unwrap().version.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(v, 1);
+        }
     }
 
     #[test]

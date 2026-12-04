@@ -12,7 +12,7 @@
 use lightning_infra::db;
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_domain::risk::{PositionSide, RiskEngine, RiskStatus};
-use lightning_oms::risk::risk_persist::{hydrate_from_pg, margin_state_frames};
+use lightning_oms::risk::risk_persist::{hydrate_from_pg, margin_state_frames, risk_account_frame};
 use sqlx::PgPool;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
@@ -184,4 +184,53 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     );
 
     cleanup(&pg, &[long_user, short_user]).await;
+}
+
+async fn risk_row(pg: &PgPool, user: i64) -> (i64, Option<i64>, i64) {
+    sqlx::query_as("SELECT equity_atoms, cash_atoms, version FROM risk_accounts WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(pg)
+        .await
+        .expect("risk account row")
+}
+
+/// A restart must resume the account version from PG: otherwise the new
+/// engine's snapshots start at version 1 and pg-writer ignores them all.
+#[tokio::test]
+async fn hydrated_engine_snapshots_still_reach_pg() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let user = make_user(&pg).await;
+
+    // Engine A persists a few snapshots: the row reaches version 3.
+    let a = RiskEngine::new();
+    a.initialize_account(user, 1_000);
+    let mut batch = PgWriteBatch::new();
+    for _ in 0..3 {
+        assert!(batch.push(&risk_account_frame(&a, user).unwrap()));
+    }
+    batch.flush(&pg).await.expect("flush A");
+    assert_eq!(risk_row(&pg, user).await, (1_000, Some(1_000), 3));
+
+    // Restart: hydrate B, change it, persist one snapshot.
+    let b = RiskEngine::new();
+    hydrate_from_pg(&b, &pg).await.expect("hydrate");
+    assert_eq!(b.accounts.get(&user).unwrap().version.load(Ordering::Relaxed), 3);
+    b.credit_deposit(user, 500);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&risk_account_frame(&b, user).unwrap()));
+    batch.flush(&pg).await.expect("flush B");
+    assert_eq!(risk_row(&pg, user).await, (1_500, Some(1_500), 4), "post-restart snapshot applied");
+
+    // Not cleanup(): it resets the insurance fund, which the round-trip
+    // test in this binary may be asserting on concurrently.
+    for sql in [
+        "DELETE FROM risk_accounts WHERE user_id = $1",
+        "DELETE FROM users WHERE id = $1",
+    ] {
+        let _ = sqlx::query(sql).bind(user).execute(&pg).await;
+    }
+    println!("DONE hydrated_engine_snapshots_still_reach_pg");
 }

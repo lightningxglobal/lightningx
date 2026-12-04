@@ -9,7 +9,8 @@
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
     AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
-    OrderUpsertPayload, PersistFrame, TradeInsertPayload, matching_event_kind, pack_str,
+    OrderUpsertPayload, PersistFrame, RiskAccountSetPayload, TradeInsertPayload,
+    matching_event_kind, pack_str,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -435,4 +436,68 @@ async fn repeated_funding_boundary_is_applied_once() {
         .await
         .unwrap();
     assert_eq!(settlements, 1);
+}
+
+fn risk_snapshot(user_id: i64, equity_atoms: i64, version: u64) -> PersistFrame {
+    PersistFrame::risk_account_set(RiskAccountSetPayload {
+        user_id,
+        equity_atoms,
+        used_margin_atoms: 0,
+        order_margin_atoms: 0,
+        status: 0,
+        _pad: 0,
+        trading_account_no: 0,
+        _pad2: [0; 4],
+        cash_atoms: equity_atoms,
+        version,
+    })
+}
+
+async fn risk_row(pg: &PgPool, user_id: i64) -> (i64, Option<i64>, i64) {
+    sqlx::query_as("SELECT equity_atoms, cash_atoms, version FROM risk_accounts WHERE user_id=$1")
+        .bind(user_id)
+        .fetch_one(pg)
+        .await
+        .expect("risk account row")
+}
+
+#[tokio::test]
+async fn stale_risk_snapshot_is_ignored() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&risk_snapshot(user_id, 100, 5)));
+    batch.flush(&pg).await.expect("flush v5");
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&risk_snapshot(user_id, 999, 4)));
+    batch.flush(&pg).await.expect("flush v4");
+    assert_eq!(risk_row(&pg, user_id).await, (100, Some(100), 5), "older version must not overwrite");
+
+    // Same batch, newest first: the batch must keep the newer frame too.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&risk_snapshot(user_id, 300, 7)));
+    assert!(batch.push(&risk_snapshot(user_id, 200, 6)));
+    batch.flush(&pg).await.expect("flush v7+v6");
+    assert_eq!(risk_row(&pg, user_id).await, (300, Some(300), 7));
+
+    // Version 0 is a legacy frame: applied unconditionally, cash unknown,
+    // stored version kept so later versioned frames still compare right.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&risk_snapshot(user_id, 50, 0)));
+    batch.flush(&pg).await.expect("flush legacy");
+    assert_eq!(risk_row(&pg, user_id).await, (50, None, 7));
+
+    let _ = sqlx::query("DELETE FROM risk_accounts WHERE user_id=$1")
+        .bind(user_id)
+        .execute(&pg)
+        .await;
+    cleanup(&pg, user_id).await;
+    println!("DONE stale_risk_snapshot_is_ignored");
 }

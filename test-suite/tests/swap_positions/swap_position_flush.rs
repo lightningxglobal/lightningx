@@ -92,7 +92,11 @@ async fn margin_frames_flush_exactly_once() {
             used_margin_atoms: 2_500_000,
             order_margin_atoms: 0,
             status: 5, // bankruptcy
-            _pad: [0; 7],
+            _pad: 0,
+            trading_account_no: 0,
+            _pad2: [0; 4],
+            cash_atoms: 0,
+            version: 0, // legacy frame: always applied
         }),
         3
     )));

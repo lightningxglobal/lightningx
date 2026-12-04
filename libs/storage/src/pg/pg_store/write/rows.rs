@@ -184,4 +184,7 @@ pub(crate) struct RiskAccountRow {
     pub(crate) used_margin_atoms: i64,
     pub(crate) order_margin_atoms: i64,
     pub(crate) status: &'static str,
+    /// None for a legacy (version 0) frame.
+    pub(crate) cash_atoms: Option<i64>,
+    pub(crate) version: u64,
 }

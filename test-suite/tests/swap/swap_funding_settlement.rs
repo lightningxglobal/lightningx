@@ -9,7 +9,8 @@
 use lightning_infra::db;
 use lightning_domain::risk::funding::compute_settlement;
 use lightning_storage::pg::pg_store::{PgWriteBatch, load_checkpoints};
-use lightning_domain::risk::PositionSide;
+use lightning_domain::risk::{PositionSide, RiskEngine};
+use lightning_oms::risk::risk_persist::hydrate_from_pg;
 use lightning_transport::wire::persist_event::{FundingSettledPayload, PersistFrame, pack_str};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -52,8 +53,9 @@ async fn seed(pg: &PgPool, user: i64, side: &str, qty: i64) {
     .await
     .expect("seed position");
     sqlx::query(
-        "INSERT INTO risk_accounts (user_id, equity_atoms, used_margin_atoms, order_margin_atoms)
-         VALUES ($1, 1000000000000, 1000, 0)",
+        "INSERT INTO risk_accounts
+           (user_id, equity_atoms, used_margin_atoms, order_margin_atoms, cash_atoms, version)
+         VALUES ($1, 1000000000000, 1000, 0, 1000000000000, 3)",
     )
     .bind(user)
     .execute(pg)
@@ -219,5 +221,42 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         "negative rate: shorts pay longs"
     );
 
+    // ── Restart: the settled funding must survive a hydrate ─────────────
+    // The two settlements above mirror each other exactly, so settle once
+    // more: equity must now differ from the seed for the check to bite.
+    let mut batch3 = PgWriteBatch::new();
+    batch3.set_applied_floors(load_checkpoints(&pg).await.expect("floors"));
+    assert!(batch3.push(&frame(3, RATE, 1_700_000_200_000)));
+    batch3.flush(&pg).await.expect("third flush");
+    assert_ne!(equity(&pg, l1).await, before[0], "funding moved the long's equity");
+    // Each settlement moved cash with equity and bumped the version.
+    for &u in &users {
+        let (eq, cash, version): (i64, Option<i64>, i64) = sqlx::query_as(
+            "SELECT equity_atoms, cash_atoms, version FROM risk_accounts WHERE user_id = $1",
+        )
+        .bind(u)
+        .fetch_one(&pg)
+        .await
+        .expect("risk row");
+        assert_eq!(cash, Some(eq), "user {u}: cash moves with funding");
+        assert_eq!(version, 3 + 3, "user {u}: one version per settlement");
+    }
+    // FUND_TST has no SymbolRules, so the hydrate cannot load its
+    // positions; the accounts are what this restart check is about.
+    let _ = sqlx::query("DELETE FROM positions WHERE symbol = $1").bind(SYM).execute(&pg).await;
+    let engine = RiskEngine::new();
+    hydrate_from_pg(&engine, &pg).await.expect("hydrate");
+    for &u in &users {
+        let pg_equity = equity(&pg, u).await;
+        let acct = engine.accounts.get(&u).expect("hydrated account");
+        assert_eq!(acct.equity, pg_equity, "user {u}: funding survives the restart");
+        assert_eq!(
+            acct.available_margin.load(std::sync::atomic::Ordering::Relaxed),
+            pg_equity - 1000,
+            "user {u}: available = cash - used - order"
+        );
+    }
+
     cleanup(&pg, &users).await;
+    println!("DONE settlement_is_atomic_exact_and_replay_safe");
 }

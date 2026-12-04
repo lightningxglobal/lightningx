@@ -101,7 +101,11 @@ fn risk_frame(seq: u64, user_id: i64) -> PersistFrame {
         used_margin_atoms: seq as i64 * 100,
         order_margin_atoms: 0,
         status: 0,
-        _pad: [0; 7],
+        _pad: 0,
+        trading_account_no: 0,
+        _pad2: [0; 4],
+        cash_atoms: 0,
+        version: 0, // legacy frame: always applied
     });
     f.publisher_id = PUBLISHER_ID;
     f.seq = seq;

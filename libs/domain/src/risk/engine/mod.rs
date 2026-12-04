@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::calc;
-use super::types::{AccountRiskState, PositionRiskState, PositionSide, RiskStatus};
+use super::types::{AccountRiskState, AccountSnapshot, PositionRiskState, PositionSide, RiskStatus};
 
 pub struct RiskEngine {
     pub accounts: DashMap<i64, AccountRiskState>,
@@ -49,6 +49,22 @@ impl RiskEngine {
             account.equity += amount_atoms;
             account.available_margin.fetch_add(amount_atoms, Ordering::Relaxed);
         }
+    }
+
+    /// Capture an account for persistence and stamp it with the next
+    /// version. Shared guard only: the return thread calls this on its hot
+    /// path, so it must not take the shard write-lock.
+    pub fn account_snapshot(&self, user_id: i64) -> Option<AccountSnapshot> {
+        let acct = self.accounts.get(&user_id)?;
+        Some(AccountSnapshot {
+            user_id,
+            equity: acct.equity,
+            used_margin: acct.used_margin,
+            order_margin: acct.order_margin.load(Ordering::Relaxed),
+            cash: acct.cash(),
+            version: acct.version.fetch_add(1, Ordering::Relaxed) + 1,
+            status: acct.status,
+        })
     }
 
     pub fn account_count(&self) -> usize {
@@ -258,9 +274,12 @@ fn refresh_unrealized_pnl(pos: &mut PositionRiskState, notional_scale: i64) {
     );
 }
 
+pub use restore::{hydrate_values, restore_account};
+
 mod fills;
 mod limits;
 mod liquidation;
 mod margin;
+mod restore;
 #[cfg(test)]
 mod tests;

@@ -1527,3 +1527,80 @@ fn flip_margin_conservation() {
         eq_before, eq_after
     );
 }
+
+/// Open a 1000-lot long at 1_000_000 ticks (notional 1000·A, margin 100·A
+/// at 10x) on a 1000·A account, move the mark to `mark_ticks`, snapshot,
+/// and restore into a fresh engine the way the OMS hydrate does: account
+/// from the snapshot, position from its persisted essentials (mark back at
+/// entry, uPnL 0). Returns the restored engine.
+fn restart_with_mark(mark_ticks: i64) -> Arc<RiskEngine> {
+    let sym = btc_sym();
+    let (a, uid) = make_engine_with_account(1000 * A);
+    a.check_and_reserve_margin(uid, 100 * A).unwrap();
+    a.on_fill(uid, sym, 0, 1_000_000, 1_000, 100 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    a.force_mark_price_for_test(sym, mark_ticks);
+    a.update_mark_price(sym, mark_ticks, NOTIONAL_SCALE);
+    let snap = a.account_snapshot(uid).unwrap();
+
+    let b = RiskEngine::new();
+    b.accounts.insert(
+        uid,
+        restore_account(
+            snap.user_id,
+            snap.equity,
+            snap.used_margin,
+            snap.order_margin,
+            Some(snap.cash),
+            snap.version,
+            snap.status,
+        ),
+    );
+    let mut pos = a.positions.get(&(uid, sym)).unwrap().clone();
+    pos.mark_price_ticks = pos.entry_price_ticks;
+    pos.unrealized_pnl = 0;
+    b.positions.insert((uid, sym), pos);
+    b.symbol_position_index.entry(sym).or_default().insert(uid);
+    // The EWMA mark is not persisted; pin it to the pre-restart value.
+    b.force_mark_price_for_test(sym, mark_ticks);
+    b
+}
+
+#[test]
+fn hydrated_available_excludes_unrealized_profit() {
+    let b = restart_with_mark(1_050_000); // uPnL +50·A
+    let acct = b.accounts.get(&42).unwrap();
+    assert_eq!(acct.available_margin.load(Ordering::Relaxed), 900 * A);
+    drop(acct);
+    b.update_mark_price(btc_sym(), 1_050_000, NOTIONAL_SCALE);
+    let acct = b.accounts.get(&42).unwrap();
+    assert_eq!(acct.equity, 1050 * A);
+    assert_eq!(acct.available_margin.load(Ordering::Relaxed), 900 * A);
+}
+
+#[test]
+fn hydrated_available_counts_unrealized_loss_once() {
+    let b = restart_with_mark(950_000); // uPnL -50·A
+    b.update_mark_price(btc_sym(), 950_000, NOTIONAL_SCALE);
+    let acct = b.accounts.get(&42).unwrap();
+    assert_eq!(acct.equity, 950 * A);
+    assert_eq!(acct.available_margin.load(Ordering::Relaxed), 900 * A);
+}
+
+#[test]
+fn hydrate_values_uses_cash_and_falls_back_for_legacy_rows() {
+    // cash 1000, equity 1050 (uPnL +50), used 100, order 10
+    assert_eq!(hydrate_values(Some(1000), 1050, 100, 10), (1000, 890));
+    // Legacy row without cash: the old formula, uPnL folded into available.
+    assert_eq!(hydrate_values(None, 1050, 100, 10), (1050, 940));
+}
+
+#[test]
+fn account_snapshot_bumps_version_and_restore_keeps_it() {
+    let (engine, uid) = make_engine_with_account(500);
+    assert_eq!(engine.account_snapshot(uid).unwrap().version, 1);
+    let snap = engine.account_snapshot(uid).unwrap();
+    assert_eq!(snap.version, 2);
+    assert_eq!(snap.cash, 500);
+    let restored = restore_account(uid, 500, 0, 0, Some(500), snap.version, snap.status);
+    assert_eq!(restored.version.load(Ordering::Relaxed), 2);
+}

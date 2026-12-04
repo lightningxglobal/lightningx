@@ -10,6 +10,26 @@
 
 **Spec:** 本文件「设计」一节。来自 2026-12-04 与用户的对话：用户选定方案 A（新建服务）；第二类接口（余额、充提、强平、运行配置）留在 OMS。
 
+## 第 2 版修订（独立评审之后）
+
+以下各条覆盖正文中与之冲突的内容。
+
+1. **吊销、解除吊销两个管理接口不搬。** 这次的转发方案不会有任何流量到达账户服务的 `/api/admin/*`；没有 Redis 时在账户服务上吊销还会返回成功却不影响 OMS。账户服务只**读取**吊销名单。移入的接口因此是 7 个。Review Focus 第 5 条和 `admin_needs_token` 测试作废。
+2. **端口默认 `4030`**（`4020` 已被压测脚本用作行情端口）。
+3. **Redis 默认值与 OMS 一致**：`REDIS_URL` 未设置时用 `redis://127.0.0.1:6379/0`，设为空串才是不用 Redis。
+4. **吊销名单**：监听端口之前先同步刷新一次（1 秒超时）；之后每 `ACCOUNT_REVOCATION_REFRESH_SECS` 秒刷新，连接失败则下一轮重连（照 `services/pri-gateway/src/revocation.rs`）。测试增加一个需要 Redis 的场景（无 Redis 时打印 `skip: no Redis`）：直接 `SADD auth:revoked <id>`，2 秒内该用户取资料 401；`SREM` 后恢复 200。
+5. **任务 1 扩大**：拆分形态的会话建立（`gateway_link.rs`）也要检查风控账户；新增不覆盖已有余额的加载函数 `load_account_if_absent`，三处都用它，避免第二个连接登录时用 PG 的旧值盖掉内存里已冻结的资金。已实现。
+6. **不执行迁移**（与 `lightning-data` 一致），测试自己调用 `db::run_migrations`。
+7. **启动时调用一次 `user_service::verify_token("")`**，让密钥配置错误在启动时暴露而不是第一个请求时。
+8. **加上与 OMS 相同的 `CorsLayer`**（任意来源、方法、请求头）。
+9. **配置表补充**：`OMS_SHARD_COUNT` / `COUNTER_SHARD_COUNT`（登录响应里的 `counter_shard_id` 由它算出，必须与 OMS 相同）、`EXCHANGE_JWT_ACCESS_TTL_SECS`、`EXCHANGE_JWT_SECRET_FILE`、`EXCHANGE_ENV`。
+10. **任务 2**：`bcrypt::verify` 返回错误与返回 `false` 都映射为 `WrongCurrent`（401）；`Hash` 只用于给新密码做哈希失败。
+11. **测试**：文件放 `test-suite/tests/account_service/account_service.rs`（避免与已有的 `tests/accounts/` 混淆）；清理顺序 `accounts` → `audit_log` → `users`；启动子进程时 `env_remove` 掉 `EXCHANGE_JWT_SECRET_FILE`、`EXCHANGE_ENV`、`OMS_SHARD_COUNT`、`COUNTER_SHARD_COUNT`；测试进程内不自己签令牌、不调用 `is_revoked`（它们是进程内的全局状态）。
+12. **88 上的检查只断言「被接受 / 被拒绝」**，不断言拒绝文案（旧二进制的实际拒绝原因是风控账户不存在，不是余额不足）。任务 2 之后在 88 上重跑一遍已有的 OMS 集成测试。
+13. `Cargo.lock` 随任务 3 一起提交（`service_bin::path` 用 `--locked` 构建）。
+
+评审指出、本计划不处理的既有问题：前端发送 `fullName` 而服务端要 `full_name`（改资料静默无效、提交实名 422）；前端读 `err.message` 而服务端给 `error`；管理令牌比较不是常数时间；改密码后不吊销旧令牌、不写审计；充提接口清掉余额缓存后只走 WebSocket 的用户要等下一次 REST 请求才重新加载。
+
 ## 设计
 
 ### 范围

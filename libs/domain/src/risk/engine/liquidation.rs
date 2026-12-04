@@ -1,0 +1,295 @@
+use super::*;
+
+impl RiskEngine {
+    /// S6.3 — leverage risk tiers: bigger total notional ⇒ less leverage
+    /// allowed. `add_notional_atoms` is the incoming order's notional;
+    /// the user's CURRENT position notional (at its mark) counts toward
+    /// the tier. O(1): one DashMap point read. Empty tiers = disabled.
+    /// S6.2 — auto-deleveraging. A Bankruptcy account that still holds a
+    /// position (its liquidation IOC could not fully fill — until now
+    /// such positions simply HUNG) is force-closed against the
+    /// highest-scoring opposite-side holders at the BANKRUPTCY price;
+    /// any negative equity left afterwards is socialized into the
+    /// insurance fund (which may go negative — that is its job).
+    ///
+    /// Cold path by construction (bankruptcies are rare): the sort is
+    /// O(n log n) over the symbol's opposite-side holders and runs only
+    /// when a bankrupt position exists. Conservation: every pair books
+    /// the SAME fill value on both legs, and the socialization step
+    /// moves the deficit fund-ward — Σequity + fund is unchanged.
+    pub fn run_adl(
+        &self,
+        symbol: [u8; 16],
+        notional_scale: i64,
+        leverage: u8,
+        maintenance_rate_bps: i64,
+    ) -> Vec<super::super::types::AdlEvent> {
+        use super::super::types::{AdlEvent, PositionSide};
+        let mut events = Vec::new();
+
+        // Bankrupt holders of this symbol (cheap scan of the symbol index).
+        let holders: Vec<i64> = self
+            .symbol_position_index
+            .get(&symbol)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let bankrupts: Vec<(i64, PositionSide, i64, i64)> = holders
+            .iter()
+            .filter(|uid| {
+                self.accounts
+                    .get(uid)
+                    .map(|a| a.status == RiskStatus::Bankruptcy)
+                    .unwrap_or(false)
+            })
+            .filter_map(|uid| {
+                let p = self.positions.get(&(*uid, symbol))?;
+                Some((*uid, p.side, p.qty_lots, p.bankruptcy_price_ticks))
+            })
+            .collect();
+        if bankrupts.is_empty() {
+            return events;
+        }
+
+        for (bankrupt_uid, b_side, mut qty_left, bkrpt_price) in bankrupts {
+            // Opposite-side candidates ranked by ADL score:
+            // profit share × leverage proxy (uPnL relative to margin).
+            let mut candidates: Vec<(i64, i64, i128)> = holders
+                .iter()
+                .filter(|uid| **uid != bankrupt_uid)
+                .filter_map(|uid| {
+                    let p = self.positions.get(&(*uid, symbol))?;
+                    if p.side == b_side {
+                        return None;
+                    }
+                    let score = (p.unrealized_pnl.max(0) as i128 * 10_000)
+                        / p.initial_margin.max(1) as i128;
+                    Some((*uid, p.qty_lots, score))
+                })
+                .collect();
+            candidates.sort_by_key(|&(_, _, score)| std::cmp::Reverse(score));
+
+            for (cand_uid, cand_qty, _) in candidates {
+                if qty_left <= 0 {
+                    break;
+                }
+                let take = qty_left.min(cand_qty);
+                // Counterparty: forced close at the bankruptcy price
+                // (normal PnL against their own cost basis).
+                let close_side_cand = if b_side == PositionSide::Long { 0 } else { 1 };
+                self.on_fill(
+                    cand_uid, symbol, close_side_cand, bkrpt_price, take, 0,
+                    notional_scale, leverage, maintenance_rate_bps, 0,
+                );
+                // Bankrupt: settled at the same price (liq path, zero
+                // spread → no fund movement on this leg).
+                let close_side_b = if b_side == PositionSide::Long { 1 } else { 0 };
+                self.on_fill(
+                    bankrupt_uid, symbol, close_side_b, bkrpt_price, take, 0,
+                    notional_scale, leverage, maintenance_rate_bps, bkrpt_price,
+                );
+                events.push(AdlEvent {
+                    bankrupt_user_id: bankrupt_uid,
+                    counterparty_user_id: cand_uid,
+                    qty_lots: take,
+                    price_ticks: bkrpt_price,
+                });
+                qty_left -= take;
+            }
+
+            // Socialize whatever deficit remains: the account is zeroed,
+            // the fund absorbs the loss (possibly going negative).
+            if let Some(mut acct) = self.accounts.get_mut(&bankrupt_uid) {
+                use std::sync::atomic::Ordering::Relaxed;
+                if acct.equity < 0 {
+                    self.insurance_fund_atoms.fetch_add(acct.equity, Relaxed);
+                    acct.equity = 0;
+                    acct.available_margin.store(0, Relaxed);
+                }
+                if acct.used_margin == 0 {
+                    acct.status = RiskStatus::Normal; // flat & settled
+                }
+            }
+        }
+        events
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: mark price + incremental unrealized PnL + risk tick
+    // -------------------------------------------------------------------------
+
+    /// Update the EWMA mark price for a symbol and incrementally adjust unrealized PnL
+    /// for users with open positions.  Called from the WS Aeron public receive thread
+    /// every time a depth snapshot arrives (~10ms cadence).
+    ///
+    /// EWMA: mark = 0.1 × new_price + 0.9 × old_mark  (α=0.1)
+    pub fn update_mark_price(&self, symbol: [u8; 16], new_price_ticks: i64, notional_scale: i64) {
+        if new_price_ticks <= 0 {
+            return;
+        }
+
+        // Compute the new EWMA mark price.
+        let mark_ticks = {
+            let old = self
+                .mark_prices
+                .get(&symbol)
+                .map(|v| *v)
+                .unwrap_or(new_price_ticks);
+            // α=0.1 in integer: (1*new + 9*old) / 10
+            (new_price_ticks + 9 * old) / 10
+        };
+        self.mark_prices.insert(symbol, mark_ticks);
+
+        // Update unrealized PnL for every user with a position in this symbol.
+        let user_ids: Vec<i64> = self
+            .symbol_position_index
+            .get(&symbol)
+            .map(|v| v.iter().copied().collect())
+            .unwrap_or_default();
+
+        for uid in user_ids {
+            let key = (uid, symbol);
+            let upnl_delta = {
+                let Some(mut pos) = self.positions.get_mut(&key) else {
+                    continue;
+                };
+                let old_upnl = pos.unrealized_pnl;
+                let new_upnl = calc::calc_unrealized_pnl_atoms(
+                    pos.side,
+                    pos.qty_lots,
+                    pos.entry_price_ticks,
+                    mark_ticks,
+                    notional_scale,
+                );
+                pos.mark_price_ticks = mark_ticks;
+                pos.unrealized_pnl = new_upnl;
+                new_upnl - old_upnl
+            };
+            if let Some(mut acct) = self.accounts.get_mut(&uid) {
+                use std::sync::atomic::Ordering::Relaxed;
+                acct.unrealized_pnl += upnl_delta;
+                acct.equity = acct.available_margin.load(Relaxed)
+                    + acct.order_margin.load(Relaxed)
+                    + acct.used_margin
+                    + acct.unrealized_pnl;
+                // B2: mark that this account has seen at least one real mark-price update.
+                acct.mark_price_ever_updated = true;
+            }
+        }
+    }
+
+    /// Called every ~10ms from a dedicated timer task.  Scans open-position users,
+    /// updates RiskStatus, and returns a vec of positions that need liquidation.
+    ///
+    /// Two-pass design to avoid nested DashMap shard lock acquisition:
+    ///   Pass 1 (positions.iter + accounts.get): compute new statuses for users with exposure
+    ///            that transition to LiquidationPending.
+    ///   Pass 2 (positions.iter — shared read): collect LiquidationEvents for those UIDs.
+    ///   Pass 3 (accounts.get_mut — per-key write): apply status updates.
+    pub fn run_risk_tick(&self) -> Vec<super::super::types::LiquidationEvent> {
+        use super::super::types::RiskStatus;
+
+        // Only accounts with open positions can breach maintenance margin.
+        // Scanning every cached account every 10ms regresses 40K/100K WS tests even
+        // when the test only places resting orders and no position exists.
+        let mut risk_user_ids: Vec<i64> = self.positions.iter().map(|e| e.key().0).collect();
+        if risk_user_ids.is_empty() {
+            return Vec::new();
+        }
+        // Keep sort+dedup for the current pressure-test shape. Benchmarked in
+        // benches/risk_dedup_bench.rs on 2026-06-05: with 40K users and 1-2
+        // positions/user, sort+dedup is ~7-9x faster than HashSet. HashSet only
+        // wins in high-duplicate shapes such as 10K users x 4 symbols. Revisit
+        // if the typical account position fanout grows beyond ~3 positions/user.
+        risk_user_ids.sort_unstable();
+        risk_user_ids.dedup();
+
+        // Pass 1: read exposed accounts, compute new status for each.
+        struct Update {
+            user_id: i64,
+            old_status: RiskStatus,
+            new_status: RiskStatus,
+        }
+
+        let updates: Vec<Update> = risk_user_ids
+            .iter()
+            .filter_map(|user_id| self.accounts.get(user_id))
+            .filter_map(|entry| {
+                let acct = entry.value();
+                // B2: skip accounts whose mark price has never been updated — their
+                // equity is stale (mark == entry_price, unrealized_pnl == 0) and
+                // checking them would produce false liquidations.
+                if !acct.mark_price_ever_updated {
+                    return None;
+                }
+                if matches!(
+                    acct.status,
+                    RiskStatus::Liquidating | RiskStatus::Liquidated | RiskStatus::Bankruptcy
+                ) {
+                    return None;
+                }
+                let equity = acct.equity;
+                let used_margin = acct.used_margin;
+                let maintenance_margin = acct.maintenance_margin;
+
+                let new_status = if used_margin == 0 {
+                    RiskStatus::Normal
+                } else if equity <= 0 {
+                    RiskStatus::Bankruptcy
+                } else if equity <= maintenance_margin {
+                    RiskStatus::LiquidationPending
+                } else if equity * 2 < 3 * maintenance_margin {
+                    RiskStatus::MarginCall
+                } else {
+                    RiskStatus::Normal
+                };
+
+                Some(Update {
+                    user_id: acct.user_id,
+                    old_status: acct.status,
+                    new_status,
+                })
+            })
+            .collect();
+
+        // Pass 2: scan positions for UIDs newly entering LiquidationPending.
+        let liq_uids: Vec<i64> = updates
+            .iter()
+            .filter(|u| {
+                u.new_status == RiskStatus::LiquidationPending
+                    && u.old_status != RiskStatus::LiquidationPending
+            })
+            .map(|u| u.user_id)
+            .collect();
+
+        let to_liquidate: Vec<super::super::types::LiquidationEvent> = if liq_uids.is_empty() {
+            Vec::new()
+        } else {
+            let mut liq_uids = liq_uids;
+            liq_uids.sort_unstable();
+            self.positions
+                .iter()
+                .filter(|e| liq_uids.binary_search(&e.key().0).is_ok())
+                .map(|e| super::super::types::LiquidationEvent {
+                    user_id: e.key().0,
+                    symbol: e.key().1,
+                    side: e.value().side,
+                    qty_lots: e.value().qty_lots,
+                    liq_price_ticks: e.value().liquidation_price_ticks,
+                })
+                .collect()
+        };
+
+        // Pass 3: apply status updates one at a time (no iter_mut).
+        // Compare-and-swap: only update if status hasn't been changed by on_fill
+        // (e.g. Liquidating set by the tick task) between Pass 1 and Pass 3.
+        for u in &updates {
+            if let Some(mut acct) = self.accounts.get_mut(&u.user_id) {
+                if acct.status == u.old_status {
+                    acct.status = u.new_status;
+                }
+            }
+        }
+
+        to_liquidate
+    }
+}

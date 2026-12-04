@@ -1,0 +1,212 @@
+use super::*;
+
+impl RiskEngine {
+    /// Called on every FILLED or PARTIAL_FILL event.
+    ///
+    /// order_side: 0=buy (long), 1=sell (short) — same encoding as SBE/OrderRuntimeMeta.
+    /// fill_margin_atoms: proportional initial margin for this fill (caller computes from
+    ///   original order margin × fill_qty / order_qty).
+    pub fn on_fill(
+        &self,
+        user_id: i64,
+        symbol: [u8; 16],
+        order_side: u8,
+        fill_price_ticks: i64,
+        fill_qty_lots: i64,
+        fill_margin_atoms: i64,
+        notional_scale: i64,
+        leverage: u8,
+        maintenance_rate_bps: i64,
+        liq_price_ticks: i64, // non-zero for forced-liquidation: user settled here, spread → insurance fund
+    ) -> i64 {
+        if fill_qty_lots <= 0 {
+            return 0;
+        }
+
+        let fill_side = if order_side == 0 {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let key = (user_id, symbol);
+
+        // For liquidation orders, the user is settled at liq_price_ticks (not the actual
+        // fill price). The spread between fill and liq price is exchange revenue.
+        let settlement_price_ticks = if liq_price_ticks != 0 {
+            liq_price_ticks
+        } else {
+            fill_price_ticks
+        };
+
+        // Compute new position state without holding shard locks.
+        let (old_unrealized_pnl, old_maintenance_margin, old_qty_lots) = self
+            .positions
+            .get(&key)
+            .map(|p| (p.unrealized_pnl, p.maintenance_margin, p.qty_lots))
+            .unwrap_or((0, 0, 0));
+
+        let (new_pos, released_used_margin, realized_pnl_cents) = {
+            let existing = self.positions.get(&key);
+            compute_position_update(
+                existing.as_deref(),
+                user_id,
+                symbol,
+                fill_side,
+                settlement_price_ticks,
+                fill_qty_lots,
+                fill_margin_atoms,
+                notional_scale,
+                leverage,
+                maintenance_rate_bps,
+            )
+        };
+        let new_unrealized_pnl = new_pos.as_ref().map(|p| p.unrealized_pnl).unwrap_or(0);
+        let unrealized_pnl_delta = new_unrealized_pnl - old_unrealized_pnl;
+        let new_maintenance_margin = new_pos.as_ref().map(|p| p.maintenance_margin).unwrap_or(0);
+        let maintenance_margin_delta = new_maintenance_margin - old_maintenance_margin;
+
+        // Apply position update.
+        match new_pos {
+            Some(ref p) => {
+                self.positions.insert(key, p.clone());
+            }
+            None => {
+                self.positions.remove(&key);
+            }
+        }
+
+        // Incremental gross open interest: delta of this user's position
+        // size on this symbol. O(1) atomic add; clamping handled at read.
+        let new_qty_lots = new_pos.as_ref().map(|p| p.qty_lots).unwrap_or(0);
+        let oi_delta = new_qty_lots - old_qty_lots;
+        if oi_delta != 0 {
+            self.symbol_oi_lots
+                .entry(symbol)
+                .or_insert_with(|| AtomicI64::new(0))
+                .fetch_add(oi_delta, Ordering::Relaxed);
+        }
+
+        // Insurance fund accounting for liquidation closes.
+        // When liq_price_ticks is set: exchange revenue = |fill - liq| × qty / scale.
+        // When the account is Liquidating without liq_price: fund absorbs the full realized_pnl
+        // (legacy path, should not occur in normal operation).
+        let insurance_delta: i64 = if released_used_margin > 0 {
+            if liq_price_ticks != 0 {
+                // Exchange pockets the spread between actual fill and liquidation price.
+                // sell close (long liq): fill > liq → (fill - liq) * qty / scale > 0
+                // buy  close (short liq): liq > fill → (liq - fill) * qty / scale > 0
+                let sign: i64 = if order_side == 1 { 1 } else { -1 }; // sell=+1, buy=-1
+                // Difference of two independently-computed fill VALUES —
+                // not a difference-of-ticks divided once. This makes the
+                // user's settlement leg + the fund's spread leg sum to
+                // exactly the counterparty's fill value for ANY
+                // notional_scale (zero-sum law, S2.4).
+                let fill_value =
+                    calc::calc_notional_atoms(fill_price_ticks, fill_qty_lots, notional_scale);
+                let settle_value =
+                    calc::calc_notional_atoms(liq_price_ticks, fill_qty_lots, notional_scale);
+                sign * (fill_value - settle_value)
+            } else {
+                let is_liquidating = self
+                    .accounts
+                    .get(&user_id)
+                    .map(|a| a.status == RiskStatus::Liquidating)
+                    .unwrap_or(false);
+                if is_liquidating {
+                    realized_pnl_cents
+                } else {
+                    0
+                }
+            }
+        } else {
+            0
+        };
+        if insurance_delta != 0 {
+            self.insurance_fund_atoms
+                .fetch_add(insurance_delta, Ordering::Relaxed);
+        }
+
+        // Apply account update: move fill_margin from order_margin → used_margin (opening),
+        // or release used_margin and credit realized PnL (closing).
+        //
+        // Flip case: closed old position AND opened a new one on the opposite side.
+        // The flip's new_pos.side == fill_side (e.g. closed long via sell → new Short pos).
+        // For a simple partial close, new_pos.side is still the old side → flip_margin = 0.
+        let (flip_margin, flip_dust) = match &new_pos {
+            Some(p) if p.side == fill_side => {
+                let fm = p.initial_margin;
+                // A4: integer division truncates; the remainder (dust) would be silently
+                // lost. Credit it back to available_margin so the venue-wide sum is exact.
+                let dust = if fill_qty_lots > 0 {
+                    fill_margin_atoms * p.qty_lots % fill_qty_lots
+                } else {
+                    0
+                };
+                (fm, dust)
+            }
+            _ => (0, 0),
+        };
+        if let Some(mut acct) = self.accounts.get_mut(&user_id) {
+            use std::sync::atomic::Ordering::Relaxed;
+            // B3: liquidation IOC orders never go through check_and_reserve_margin,
+            // so order_margin was never incremented for them. Decrementing it with
+            // .max(0) would silently lose value. Skip the order_margin adjustment
+            // entirely for liquidation fills (liq_price_ticks != 0).
+            if liq_price_ticks == 0 {
+                let old_om = acct.order_margin.load(Relaxed);
+                acct.order_margin
+                    .store((old_om - fill_margin_atoms).max(0), Relaxed);
+            }
+            if released_used_margin > 0 {
+                // Closing (or closing+flipping): release old position's used_margin and credit pnl.
+                acct.used_margin = (acct.used_margin - released_used_margin).max(0);
+                // For flip: flip_margin portion stays in used_margin, not available.
+                acct.used_margin += flip_margin;
+                let old_av = acct.available_margin.load(Relaxed);
+                // NO clamp to zero here: a close that leaves available
+                // negative is a real DEFICIT (bankruptcy beyond the
+                // margin). Clamping silently minted the difference —
+                // caught by the S6.2 ADL conservation test. The deficit
+                // flows to socialization (run_adl) → insurance fund.
+                acct.available_margin.store(
+                    old_av + fill_margin_atoms + released_used_margin + realized_pnl_cents
+                        - flip_margin + flip_dust,
+                    Relaxed,
+                );
+                // After forced liquidation close, let run_risk_tick re-evaluate status.
+                if acct.status == RiskStatus::Liquidating {
+                    acct.status = RiskStatus::Normal;
+                }
+            } else {
+                // Opening: move order_margin → used_margin.
+                acct.used_margin += fill_margin_atoms;
+            }
+            acct.unrealized_pnl += unrealized_pnl_delta;
+            acct.maintenance_margin = (acct.maintenance_margin + maintenance_margin_delta).max(0);
+            acct.equity = acct.available_margin.load(Relaxed)
+                + acct.order_margin.load(Relaxed)
+                + acct.used_margin
+                + acct.unrealized_pnl;
+        }
+
+        // Seed mark_prices with entry price the first time any position opens.
+        self.mark_prices.entry(symbol).or_insert(fill_price_ticks);
+
+        // Maintain symbol_position_index for Phase 3 mark-price scan.
+        // HashSet insert/remove are O(1) — safe on recv-spin hot path.
+        let has_open = self
+            .positions
+            .get(&key)
+            .map(|p| p.qty_lots > 0)
+            .unwrap_or(false);
+        if has_open {
+            self.symbol_position_index
+                .entry(symbol)
+                .or_default()
+                .insert(user_id);
+        } else if let Some(mut idx) = self.symbol_position_index.get_mut(&symbol) {
+            idx.remove(&user_id);
+        }
+        realized_pnl_cents
+    }
+}

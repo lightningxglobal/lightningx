@@ -1,0 +1,302 @@
+use super::*;
+
+mod push;
+
+#[derive(Default)]
+pub struct PgWriteBatch {
+    /// At most ONE funding settlement per batch, and it must be the only
+    /// margin-relevant content: the caller flushes the running batch
+    /// BEFORE pushing a FundingSettled frame so the settlement sees
+    /// exactly the positions as of its sequence point (S3.3 ordering).
+    pub(crate) pending_funding: Option<lightning_transport::wire::persist_event::FundingSettledPayload>,
+    pub(crate) upserts: Vec<UpsertRow>,
+    pub(crate) deletes: Vec<i64>,
+    pub(crate) fills: Vec<FillRow>,
+    pub(crate) accounts: Vec<AccountRow>,
+    pub(crate) trades: Vec<TradeRow>,
+    pub(crate) trade_side_pnl: Vec<lightning_transport::wire::persist_event::TradeSidePnlPayload>,
+    pub(crate) matching_events: Vec<MatchingEventRow>,
+    pub(crate) position_ops: Vec<PositionOp>,
+    pub(crate) risk_accounts: Vec<RiskAccountRow>,
+    /// Absolute fund balance — last one in the batch wins.
+    pub(crate) insurance_fund_atoms: Option<i64>,
+    pub(crate) insurance_fund_delta_atoms: i128,
+    pub(crate) skipped: u64,
+    pub(crate) skip_counts: SkipCounts,
+    /// Which of the parallel writers this batch belongs to; part of its
+    /// checkpoint key.
+    pub(crate) lane: u16,
+    /// Checkpoint floor per publisher: frames with seq <= floor were
+    /// already applied in a committed transaction and are dropped as
+    /// duplicates (exactly-once across restarts and Aeron replays).
+    pub(crate) applied_seq: std::collections::HashMap<u16, u64>,
+    /// Max seq per publisher accumulated in the CURRENT batch; written to
+    /// persist_checkpoints inside the same flush transaction, promoted to
+    /// applied_seq only after COMMIT succeeds.
+    pub(crate) pending_max_seq: std::collections::HashMap<u16, u64>,
+    /// Duplicate frames discarded by the checkpoint (replay/restart).
+    pub duplicate_seq_frames: u64,
+    /// Sequence holes observed (frames lost upstream of this consumer).
+    pub seq_gap_frames: u64,
+    /// Huge forward jumps (publisher restarted with a fresh clock-seeded
+    /// sequence) — informational, not data loss.
+    pub publisher_restarts: u64,
+}
+
+impl PgWriteBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seed a test batch with read-only checkpoints from an earlier writer.
+    #[cfg(feature = "test-support")]
+    pub fn set_applied_floors(&mut self, floors: std::collections::HashMap<u16, u64>) {
+        self.applied_seq = floors;
+    }
+
+    /// Frame admission control: returns false if the frame is a duplicate
+    /// (seq at or below the committed checkpoint / already pending).
+    /// Sequence accounting for gap/restart diagnostics happens here too.
+    /// Unsequenced frames (seq == 0) always pass.
+    pub(crate) fn admit_seq(&mut self, publisher_id: u16, seq: u64) -> bool {
+        if seq == 0 {
+            tracing::warn!(
+                "seq=0 frame from publisher {} -- applying without dedup",
+                publisher_id
+            );
+            return true;
+        }
+        let floor = self.applied_seq.get(&publisher_id).copied().unwrap_or(0);
+        let pending = self
+            .pending_max_seq
+            .get(&publisher_id)
+            .copied()
+            .unwrap_or(floor);
+        if seq <= pending {
+            self.duplicate_seq_frames += 1;
+            return false;
+        }
+        let jump = seq - pending;
+        if pending > 0 && jump > 1 {
+            // Clock-seeded restart sequences jump by ~nanoseconds-of-downtime;
+            // anything that large is a restart, not frame loss.
+            if jump > JOURNAL_RESTART_JUMP {
+                self.publisher_restarts += 1;
+            } else {
+                self.seq_gap_frames += jump - 1;
+            }
+        }
+        self.pending_max_seq.insert(publisher_id, seq);
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.upserts.len()
+            + self.deletes.len()
+            + self.fills.len()
+            + self.accounts.len()
+            + self.trades.len()
+            + self.trade_side_pnl.len()
+            + self.matching_events.len()
+            + self.position_ops.len()
+            + self.risk_accounts.len()
+            + usize::from(self.insurance_fund_atoms.is_some())
+            + usize::from(self.insurance_fund_delta_atoms != 0)
+            + usize::from(self.pending_funding.is_some())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    pub fn skip_counts(&self) -> SkipCounts {
+        self.skip_counts
+    }
+
+    /// Drop any buffered rows but preserve the `skipped` counter. Used by
+    /// the writer loop after a flush error: we discard the in-flight batch
+    /// (to avoid an infinite retry loop on a poison frame) without losing
+    /// the lifetime stats.
+    pub fn clear_payloads(&mut self) {
+        self.upserts.clear();
+        self.deletes.clear();
+        self.fills.clear();
+        self.accounts.clear();
+        self.trades.clear();
+        self.trade_side_pnl.clear();
+        self.matching_events.clear();
+        // Dropped frames were never applied — the checkpoint must not
+        // advance past them (redelivery will re-admit; at-least-once on
+        // the explicit poison-drop path).
+        self.pending_max_seq.clear();
+    }
+
+    /// Apply everything to PG inside one transaction. Returns total rows
+    /// written (sum of affected per kind). Rows are removed from the batch
+    /// only after the transaction commits, so a failed flush can be retried
+    /// without losing accepted frames or landing half a settlement.
+    pub async fn flush(&mut self, pool: &PgPool) -> anyhow::Result<usize> {
+        let mut tx = pool.begin().await?;
+        let mut total = 0;
+
+        if !self.upserts.is_empty() {
+            total += flush_upserts(&mut *tx, &self.upserts).await?;
+        }
+        if !self.deletes.is_empty() {
+            total += flush_deletes(&mut *tx, &self.deletes).await?;
+        }
+        if !self.fills.is_empty() {
+            total += flush_fills(&mut *tx, &self.fills).await?;
+        }
+        if !self.accounts.is_empty() {
+            total += flush_accounts(&mut *tx, &self.accounts).await?;
+        }
+        if !self.trades.is_empty() {
+            total += flush_trades(&mut *tx, &self.trades).await?;
+        }
+        if !self.matching_events.is_empty() {
+            total += flush_matching_events(&mut *tx, &self.matching_events).await?;
+        }
+        if !self.position_ops.is_empty() {
+            total += flush_positions(&mut *tx, &self.position_ops).await?;
+        }
+        if !self.risk_accounts.is_empty() {
+            total += flush_risk_accounts(&mut *tx, &self.risk_accounts).await?;
+        }
+        if let Some(balance) = self.insurance_fund_atoms {
+            sqlx::query(
+                "UPDATE insurance_fund SET balance_atoms = $1, updated_at = NOW() WHERE id = 1",
+            )
+            .bind(balance)
+            .execute(&mut *tx)
+            .await?;
+            total += 1;
+        }
+        if self.insurance_fund_delta_atoms != 0 {
+            let delta = i64::try_from(self.insurance_fund_delta_atoms)?;
+            sqlx::query(
+                "UPDATE insurance_fund SET balance_atoms = balance_atoms + $1, updated_at = NOW() WHERE id = 1",
+            )
+            .bind(delta)
+            .execute(&mut *tx)
+            .await?;
+            total += 1;
+        }
+        if !self.trade_side_pnl.is_empty() {
+            let buys: Vec<_> = self.trade_side_pnl.iter().map(|p| p.buy_order_id).collect();
+            let sells: Vec<_> = self.trade_side_pnl.iter().map(|p| p.sell_order_id).collect();
+            let orders: Vec<_> = self.trade_side_pnl.iter().map(|p| p.order_id).collect();
+            let pnl: Vec<_> = self.trade_side_pnl.iter().map(|p| p.realized_pnl_atoms).collect();
+            total += sqlx::query(
+                "INSERT INTO trade_side_pnl (buy_order_id, sell_order_id, order_id, realized_pnl_atoms)
+                 SELECT * FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[])
+                 ON CONFLICT (buy_order_id, sell_order_id, order_id) DO NOTHING",
+            )
+            .bind(buys).bind(sells).bind(orders).bind(pnl)
+            .execute(&mut *tx).await?.rows_affected() as usize;
+        }
+        if let Some(f) = self.pending_funding {
+            total += apply_funding_settlement(&mut tx, &f).await?;
+        }
+        if !self.pending_max_seq.is_empty() {
+            flush_checkpoints(&mut tx, &self.pending_max_seq, self.lane).await?;
+        }
+        tx.commit().await?;
+
+        // COMMIT succeeded → promote the batch's checkpoint into the floor.
+        for (publisher_id, seq) in self.pending_max_seq.drain() {
+            let floor = self.applied_seq.entry(publisher_id).or_insert(0);
+            if seq > *floor {
+                *floor = seq;
+            }
+        }
+
+        self.upserts.clear();
+        self.deletes.clear();
+        self.fills.clear();
+        self.accounts.clear();
+        self.trades.clear();
+        self.trade_side_pnl.clear();
+        self.matching_events.clear();
+        self.position_ops.clear();
+        self.risk_accounts.clear();
+        self.insurance_fund_atoms = None;
+        self.insurance_fund_delta_atoms = 0;
+        self.pending_funding = None;
+
+        Ok(total)
+    }
+}
+
+/// In-place "keep last by key" dedup. Preserves order of the surviving rows
+/// (the position of the LAST occurrence). Used because PG's ON CONFLICT DO
+/// UPDATE refuses batches where the same target row appears twice.
+#[cfg(test)]
+pub(crate) fn dedup_keep_last_by_id<T, F: Fn(&T) -> i64>(rows: Vec<T>, key: F) -> Vec<T> {
+    use std::collections::HashMap;
+    let mut keep: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        keep.insert(key(r), i);
+    }
+    let mut keep_idx: Vec<usize> = keep.into_values().collect();
+    keep_idx.sort_unstable();
+    let mut out = Vec::with_capacity(keep_idx.len());
+    for (i, r) in rows.into_iter().enumerate() {
+        if keep_idx.binary_search(&i).is_ok() {
+            out.push(r);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn dedup_accounts_keep_last(rows: Vec<AccountRow>) -> Vec<AccountRow> {
+    use std::collections::HashMap;
+    let mut keep: HashMap<(i64, String), usize> = HashMap::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        keep.insert((r.user_id, r.asset.clone()), i);
+    }
+    let mut keep_idx: Vec<usize> = keep.into_values().collect();
+    keep_idx.sort_unstable();
+    let mut out = Vec::with_capacity(keep_idx.len());
+    for (i, r) in rows.into_iter().enumerate() {
+        if keep_idx.binary_search(&i).is_ok() {
+            out.push(r);
+        }
+    }
+    out
+}
+
+pub(crate) fn dedup_keep_last_indices_by_id<T, F: Fn(&T) -> i64>(rows: &[T], key: F) -> Vec<usize> {
+    use std::collections::HashMap;
+    let mut keep: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        keep.insert(key(r), i);
+    }
+    let mut keep_idx: Vec<usize> = keep.into_values().collect();
+    keep_idx.sort_unstable();
+    keep_idx
+}
+
+pub(crate) fn dedup_account_indices_keep_last(rows: &[AccountRow]) -> Vec<usize> {
+    use std::collections::HashMap;
+    let mut keep: HashMap<(i64, &str), usize> = HashMap::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        keep.insert((r.user_id, r.asset.as_str()), i);
+    }
+    let mut keep_idx: Vec<usize> = keep.into_values().collect();
+    keep_idx.sort_unstable();
+    keep_idx
+}
+
+/// Whether the batch holds a funding settlement (callers flush before
+/// AND after pushing one — see PgWriteBatch::pending_funding ordering).
+impl PgWriteBatch {
+    pub fn has_pending_funding(&self) -> bool {
+        self.pending_funding.is_some()
+    }
+}

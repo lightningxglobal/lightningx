@@ -27,7 +27,7 @@ use aeron_wrapper::AeronClient;
 use anyhow::Context;
 use crossbeam_queue::ArrayQueue;
 use lightning_exchange::db;
-use lightning_exchange::desk::pg_store::{PgWriteBatch, backfill_from_redis, load_checkpoints};
+use lightning_exchange::desk::pg_store::{PgWriteLanes, backfill_from_redis};
 use lightning_exchange::desk::reconcile;
 use lightning_exchange::transport::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
 use lightning_exchange::transport::aeron_transport::PersistSubscriber;
@@ -48,6 +48,8 @@ async fn main() -> anyhow::Result<()> {
     // on commodity PG vs ~20-50 ms for 256-row batches — but cut flush rate
     // from ~312/s to ~16/s, lifting effective throughput.
     let max_batch: usize = parse_env_u32("PG_WRITER_BATCH", 5_000) as usize;
+    // Parallel writers, each with its own connection and transaction.
+    let writers = parse_env_u32("PG_WRITER_PARALLEL", 4).clamp(1, max_conns.max(1)) as usize;
     let flush_ms: u64 = parse_env_u32("PG_WRITER_FLUSH_MS", 50) as u64;
     // Keep the bridge bounded. When it is full, let Aeron retain unread
     // frames and continue servicing its client conductor.
@@ -242,18 +244,11 @@ async fn main() -> anyhow::Result<()> {
         })
         .context("spawn pg-writer-aeron thread")?;
 
-    let mut batch = PgWriteBatch::new();
     // Exactly-once: resume from committed checkpoints — frames at or below
-    // the floor are duplicates from replay/restart and are dropped.
-    match load_checkpoints(&pg).await {
-        Ok(floors) => {
-            if !floors.is_empty() {
-                info!("persist checkpoints loaded: {:?}", floors);
-            }
-            batch.set_applied_floors(floors);
-        }
-        Err(e) => warn!("failed to load persist checkpoints: {e} — starting at zero"),
-    }
+    // a writer's floor are duplicates from replay/restart and are dropped.
+    let mut batch = PgWriteLanes::load(&pg, writers)
+        .await
+        .context("load persist checkpoints")?;
     let mut last_flush = Instant::now();
     let mut total_applied: u64 = 0;
     let mut total_flushes: u64 = 0;
@@ -471,7 +466,7 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn flush_now(pg: &sqlx::PgPool, batch: &mut PgWriteBatch) -> anyhow::Result<usize> {
+async fn flush_now(pg: &sqlx::PgPool, batch: &mut PgWriteLanes) -> anyhow::Result<usize> {
     if batch.is_empty() {
         return Ok(0);
     }

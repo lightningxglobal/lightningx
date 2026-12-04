@@ -137,6 +137,26 @@ pub struct SkipCounts {
     pub amount_atoms_invalid: u64,
 }
 
+impl std::ops::Add for SkipCounts {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self {
+            unknown_kind: self.unknown_kind + other.unknown_kind,
+            upsert_bad_status: self.upsert_bad_status + other.upsert_bad_status,
+            upsert_bad_timestamp: self.upsert_bad_timestamp + other.upsert_bad_timestamp,
+            upsert_empty_string: self.upsert_empty_string + other.upsert_empty_string,
+            fill_bad_status: self.fill_bad_status + other.fill_bad_status,
+            account_empty_asset: self.account_empty_asset + other.account_empty_asset,
+            trade_empty_symbol: self.trade_empty_symbol + other.trade_empty_symbol,
+            trade_bad_timestamp: self.trade_bad_timestamp + other.trade_bad_timestamp,
+            matching_empty_symbol: self.matching_empty_symbol + other.matching_empty_symbol,
+            matching_bad_timestamp: self.matching_bad_timestamp + other.matching_bad_timestamp,
+            payload_decode_failed: self.payload_decode_failed + other.payload_decode_failed,
+            amount_atoms_invalid: self.amount_atoms_invalid + other.amount_atoms_invalid,
+        }
+    }
+}
+
 impl SkipCounts {
     pub fn total(&self) -> u64 {
         self.unknown_kind
@@ -193,22 +213,6 @@ struct RiskAccountRow {
     status: &'static str,
 }
 
-/// Batches smaller than this stay in the single transaction.
-const PARALLEL_MIN_ROWS: usize = 512;
-
-/// Connections used for order and event rows of one batch
-/// (`PG_WRITER_PARALLEL`, default 4; 1 keeps everything in one transaction).
-fn parallel_lanes() -> usize {
-    static LANES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LANES.get_or_init(|| {
-        std::env::var("PG_WRITER_PARALLEL")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .filter(|lanes| (1..=16).contains(lanes))
-            .unwrap_or(4)
-    })
-}
-
 #[derive(Default)]
 pub struct PgWriteBatch {
     /// At most ONE funding settlement per batch, and it must be the only
@@ -230,6 +234,9 @@ pub struct PgWriteBatch {
     insurance_fund_delta_atoms: i128,
     skipped: u64,
     skip_counts: SkipCounts,
+    /// Which of the parallel writers this batch belongs to; part of its
+    /// checkpoint key.
+    lane: u16,
     /// Checkpoint floor per publisher: frames with seq <= floor were
     /// already applied in a committed transaction and are dropped as
     /// duplicates (exactly-once across restarts and Aeron replays).
@@ -250,12 +257,6 @@ pub struct PgWriteBatch {
 impl PgWriteBatch {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Seed the checkpoint floors from persist_checkpoints (call once at
-    /// startup, after migrations).
-    pub fn set_applied_floors(&mut self, floors: std::collections::HashMap<u16, u64>) {
-        self.applied_seq = floors;
     }
 
     /// Frame admission control: returns false if the frame is a duplicate
@@ -345,6 +346,11 @@ impl PgWriteBatch {
         if !self.admit_seq(frame.publisher_id, frame.seq) {
             return false;
         }
+        self.push_admitted(frame)
+    }
+
+    /// Decode one frame that already passed sequence admission.
+    fn push_admitted(&mut self, frame: &PersistFrame) -> bool {
         match frame.kind() {
             Some(PersistKind::OrderUpsert) => match frame.as_order_upsert() {
                 Some(p) => self.push_upsert(&p),
@@ -790,56 +796,15 @@ impl PgWriteBatch {
         true
     }
 
-    /// Writes the order upserts and matching events on `lanes` connections
-    /// at once. An order id always lands in the same lane, so "last state
-    /// wins" still holds per order.
-    async fn flush_orders_and_events_parallel(
-        &mut self,
-        pool: &PgPool,
-        lanes: usize,
-    ) -> anyhow::Result<usize> {
-        // Stable sort: rows of one order keep their arrival order.
-        self.upserts.sort_by_key(|row| row.id.rem_euclid(lanes as i64));
-        let mut writes = Vec::with_capacity(lanes * 2);
-        let mut rest = self.upserts.as_slice();
-        for lane in 0..lanes as i64 {
-            let len = rest.iter().take_while(|row| row.id.rem_euclid(lanes as i64) == lane).count();
-            let (rows, tail) = rest.split_at(len);
-            rest = tail;
-            if !rows.is_empty() {
-                writes.push(Box::pin(async move {
-                    flush_upserts(&mut *pool.acquire().await?, rows).await
-                }) as futures::future::BoxFuture<'_, anyhow::Result<usize>>);
-            }
-        }
-        let chunk = self.matching_events.len().div_ceil(lanes).max(1);
-        for rows in self.matching_events.chunks(chunk) {
-            writes.push(Box::pin(async move {
-                flush_matching_events(&mut *pool.acquire().await?, rows).await
-            }));
-        }
-        Ok(futures::future::try_join_all(writes).await?.into_iter().sum())
-    }
-
     /// Apply everything to PG inside one transaction. Returns total rows
     /// written (sum of affected per kind). Rows are removed from the batch
     /// only after the transaction commits, so a failed flush can be retried
     /// without losing accepted frames or landing half a settlement.
     pub async fn flush(&mut self, pool: &PgPool) -> anyhow::Result<usize> {
-        let mut total = 0;
-        // Order upserts and matching events are most of the rows and both
-        // are idempotent, so large batches write them first on several
-        // connections. The transaction below then applies everything else
-        // with the checkpoint; if it fails, the retry (or a replay after a
-        // crash) re-applies the same order and event rows unchanged.
-        let lanes = parallel_lanes();
-        let parallel = lanes > 1 && self.upserts.len() + self.matching_events.len() >= PARALLEL_MIN_ROWS;
-        if parallel {
-            total += self.flush_orders_and_events_parallel(pool, lanes).await?;
-        }
         let mut tx = pool.begin().await?;
+        let mut total = 0;
 
-        if !parallel && !self.upserts.is_empty() {
+        if !self.upserts.is_empty() {
             total += flush_upserts(&mut *tx, &self.upserts).await?;
         }
         if !self.deletes.is_empty() {
@@ -854,7 +819,7 @@ impl PgWriteBatch {
         if !self.trades.is_empty() {
             total += flush_trades(&mut *tx, &self.trades).await?;
         }
-        if !parallel && !self.matching_events.is_empty() {
+        if !self.matching_events.is_empty() {
             total += flush_matching_events(&mut *tx, &self.matching_events).await?;
         }
         if !self.position_ops.is_empty() {
@@ -899,7 +864,7 @@ impl PgWriteBatch {
             total += apply_funding_settlement(&mut tx, &f).await?;
         }
         if !self.pending_max_seq.is_empty() {
-            flush_checkpoints(&mut tx, &self.pending_max_seq).await?;
+            flush_checkpoints(&mut tx, &self.pending_max_seq, self.lane).await?;
         }
         tx.commit().await?;
 
@@ -1529,11 +1494,12 @@ async fn flush_trades(conn: &mut PgConnection, rows: &[TradeRow]) -> anyhow::Res
 async fn flush_checkpoints(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pending: &std::collections::HashMap<u16, u64>,
+    lane: u16,
 ) -> anyhow::Result<()> {
     let mut ids = Vec::with_capacity(pending.len());
     let mut seqs = Vec::with_capacity(pending.len());
     for (&publisher_id, &seq) in pending {
-        ids.push(publisher_id as i32);
+        ids.push(checkpoint_key(publisher_id, lane));
         seqs.push(seq as i64);
     }
     sqlx::query(
@@ -1561,10 +1527,182 @@ pub async fn load_checkpoints(
         sqlx::query_as("SELECT publisher_id, last_seq FROM persist_checkpoints")
             .fetch_all(pool)
             .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, seq)| (id as u16, seq.max(0) as u64))
-        .collect())
+    let mut floors = std::collections::HashMap::new();
+    for (id, seq) in rows {
+        // One row per (publisher, writer lane): everything at or below the
+        // lowest lane has been applied by all of them.
+        let seq = seq.max(0) as u64;
+        floors
+            .entry(id as u16)
+            .and_modify(|floor: &mut u64| *floor = (*floor).min(seq))
+            .or_insert(seq);
+    }
+    Ok(floors)
+}
+
+/// `persist_checkpoints.publisher_id` for one writer lane. Lane 0 keeps the
+/// plain publisher id, so a single-lane writer reads and writes the rows it
+/// always did.
+fn checkpoint_key(publisher_id: u16, lane: u16) -> i32 {
+    i32::from(publisher_id) | i32::from(lane) << 16
+}
+
+/// The writer lane a frame belongs to. Frames that touch the same row always
+/// map to the same lane, which keeps their order; funding and insurance-fund
+/// frames stay on lane 0.
+fn lane_of(frame: &PersistFrame, lanes: usize) -> usize {
+    let key = match frame.kind() {
+        Some(PersistKind::OrderUpsert) => frame.as_order_upsert().map(|p| p.id),
+        Some(PersistKind::OrderDelete) => frame.as_order_delete().map(|p| p.id),
+        Some(PersistKind::OrderFillUpdate) => frame.as_order_fill_update().map(|p| p.id),
+        Some(PersistKind::TradeInsert) => frame.as_trade_insert().map(|p| p.buy_order_id),
+        Some(PersistKind::TradeSidePnl) => frame.as_trade_side_pnl().map(|p| p.buy_order_id),
+        Some(PersistKind::MatchingEvent) => frame.as_matching_event().map(|p| p.sequence as i64),
+        Some(PersistKind::AccountSet) => frame.as_account_set().map(|p| p.user_id),
+        Some(PersistKind::PositionUpsert) => frame.as_position_upsert().map(|p| p.user_id),
+        Some(PersistKind::PositionDelete) => frame.as_position_delete().map(|p| p.user_id),
+        Some(PersistKind::RiskAccountSet) => frame.as_risk_account_set().map(|p| p.user_id),
+        _ => None,
+    };
+    key.map_or(0, |key| key.rem_euclid(lanes as i64) as usize)
+}
+
+/// Several [`PgWriteBatch`] writers fed from one frame stream. Each lane
+/// applies every kind of frame in its own transaction on its own
+/// connection, and all lanes flush together.
+pub struct PgWriteLanes {
+    lanes: Vec<PgWriteBatch>,
+    /// Highest sequence routed so far, per publisher.
+    dispatched: std::collections::HashMap<u16, u64>,
+    pub duplicate_seq_frames: u64,
+    pub seq_gap_frames: u64,
+    pub publisher_restarts: u64,
+}
+
+impl PgWriteLanes {
+    /// Resume `lanes` writers from the committed checkpoints. If the stored
+    /// rows are for a different lane count, every lane restarts from the
+    /// lowest stored sequence of its publisher and the rows are rewritten.
+    pub async fn load(pool: &PgPool, lanes: usize) -> anyhow::Result<Self> {
+        use std::collections::HashMap;
+        let rows: Vec<(i32, i64)> =
+            sqlx::query_as("SELECT publisher_id, last_seq FROM persist_checkpoints")
+                .fetch_all(pool)
+                .await?;
+        let mut stored: HashMap<u16, HashMap<usize, u64>> = HashMap::new();
+        for (id, seq) in rows {
+            stored.entry(id as u16).or_default().insert((id >> 16) as usize, seq.max(0) as u64);
+        }
+        let mut batches: Vec<PgWriteBatch> = (0..lanes)
+            .map(|lane| PgWriteBatch { lane: lane as u16, ..PgWriteBatch::default() })
+            .collect();
+        let mut dispatched = HashMap::new();
+        for (publisher_id, by_lane) in stored {
+            let lowest = by_lane.values().copied().min().unwrap_or(0);
+            let same_layout = by_lane.len() == lanes && by_lane.keys().all(|&lane| lane < lanes);
+            if !same_layout {
+                let mut tx = pool.begin().await?;
+                sqlx::query("DELETE FROM persist_checkpoints WHERE (publisher_id & 65535) = $1")
+                    .bind(i32::from(publisher_id))
+                    .execute(&mut *tx)
+                    .await?;
+                for lane in 0..lanes {
+                    sqlx::query(
+                        "INSERT INTO persist_checkpoints (publisher_id, last_seq, updated_at) VALUES ($1, $2, NOW())",
+                    )
+                    .bind(checkpoint_key(publisher_id, lane as u16))
+                    .bind(lowest as i64)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+            }
+            for (lane, batch) in batches.iter_mut().enumerate() {
+                let floor = if same_layout { by_lane[&lane] } else { lowest };
+                batch.applied_seq.insert(publisher_id, floor);
+            }
+            dispatched.insert(publisher_id, lowest);
+        }
+        Ok(Self {
+            lanes: batches,
+            dispatched,
+            duplicate_seq_frames: 0,
+            seq_gap_frames: 0,
+            publisher_restarts: 0,
+        })
+    }
+
+    /// Route one frame to its lane. Returns false for duplicates and
+    /// malformed frames.
+    pub fn push(&mut self, frame: &PersistFrame) -> bool {
+        let lane = lane_of(frame, self.lanes.len());
+        let (publisher_id, seq) = (frame.publisher_id, frame.seq);
+        if seq == 0 {
+            tracing::warn!("seq=0 frame from publisher {publisher_id} -- applying without dedup");
+            return self.lanes[lane].push_admitted(frame);
+        }
+        let last = self.dispatched.get(&publisher_id).copied().unwrap_or(0);
+        if seq <= last {
+            self.duplicate_seq_frames += 1;
+            return false;
+        }
+        let jump = seq - last;
+        if last > 0 && jump > 1 {
+            if jump > JOURNAL_RESTART_JUMP {
+                self.publisher_restarts += 1;
+            } else {
+                self.seq_gap_frames += jump - 1;
+            }
+        }
+        self.dispatched.insert(publisher_id, seq);
+        let batch = &mut self.lanes[lane];
+        // After an unclean stop a lane may be ahead of the others.
+        if seq <= batch.applied_seq.get(&publisher_id).copied().unwrap_or(0) {
+            self.duplicate_seq_frames += 1;
+            return false;
+        }
+        batch.push_admitted(frame)
+    }
+
+    pub fn len(&self) -> usize {
+        self.lanes.iter().map(PgWriteBatch::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lanes.iter().all(PgWriteBatch::is_empty)
+    }
+
+    pub fn skipped(&self) -> u64 {
+        self.lanes.iter().map(PgWriteBatch::skipped).sum()
+    }
+
+    pub fn skip_counts(&self) -> SkipCounts {
+        self.lanes.iter().fold(SkipCounts::default(), |sum, lane| sum + lane.skip_counts())
+    }
+
+    /// Flush every lane at once. Every frame routed so far is in some
+    /// lane's batch, so each lane checkpoints the same sequence. A lane
+    /// that fails keeps its rows and checkpoint for the next flush.
+    pub async fn flush(&mut self, pool: &PgPool) -> anyhow::Result<usize> {
+        let dispatched = &self.dispatched;
+        let flushes = self.lanes.iter_mut().filter_map(|lane| {
+            for (&publisher_id, &seq) in dispatched {
+                if seq > lane.applied_seq.get(&publisher_id).copied().unwrap_or(0) {
+                    lane.pending_max_seq.insert(publisher_id, seq);
+                }
+            }
+            (!lane.is_empty() || !lane.pending_max_seq.is_empty()).then(|| lane.flush(pool))
+        });
+        let mut written = 0;
+        let mut failed = None;
+        for result in futures::future::join_all(flushes).await {
+            match result {
+                Ok(rows) => written += rows,
+                Err(error) => failed = Some(error),
+            }
+        }
+        failed.map_or(Ok(written), Err)
+    }
 }
 
 async fn flush_matching_events(

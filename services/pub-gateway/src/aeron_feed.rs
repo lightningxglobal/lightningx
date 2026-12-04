@@ -58,7 +58,8 @@ pub(super) fn spawn_aeron_public_loop(
                     }
                 }
 
-                while let Ok((symbol, bars_1m)) = history_rx.try_recv() {
+                // One symbol per pass, so a large history load does not stall trades.
+                if let Ok((symbol, bars_1m)) = history_rx.try_recv() {
                     did_work = true;
                     if let Some(ticker) = live_market_data.apply_history(
                         &symbol,
@@ -67,6 +68,9 @@ pub(super) fn spawn_aeron_public_loop(
                         &bars_1m,
                     ) {
                         state.last_ticker.insert(symbol, Arc::from(ticker.as_slice()));
+                        if state.market_fanout.subscriber_count() != 0 {
+                            state.market_fanout.send_owned(ticker);
+                        }
                     }
                 }
 

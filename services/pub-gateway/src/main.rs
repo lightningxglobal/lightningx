@@ -152,7 +152,12 @@ async fn main() -> anyhow::Result<()> {
     let (history_tx, history_rx) = std::sync::mpsc::channel();
     spawn_aeron_public_loop(state.clone(), history_rx)?;
     match &state.fallback {
-        Some(fb) => spawn_seeder(fb.clone(), state.klines.clone(), history_tx),
+        Some(fb) => spawn_seeder(
+            fb.clone(),
+            state.klines.clone(),
+            history_tx,
+            std::time::Duration::from_secs(5),
+        ),
         None => tracing::warn!("MARKET_DATA_FALLBACK_URL is empty: no market history"),
     }
 

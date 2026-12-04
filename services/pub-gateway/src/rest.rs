@@ -17,9 +17,17 @@ fn fallback_unavailable(e: anyhow::Error) -> Response {
         .into_response()
 }
 
-/// 24h ticker of every symbol, from memory. Before the first ticker is
-/// known the data service answers.
+/// 24h ticker of every symbol, from memory. Until history is loaded the
+/// memory window only covers trades since startup, so the data service
+/// answers while it can.
 pub(super) async fn handle_tickers(State(s): State<AppState>) -> Response {
+    let mut fallback_error = None;
+    if let Some(fb) = s.fallback.as_ref().filter(|_| !s.klines.history_loaded()) {
+        match fb.tickers().await {
+            Ok(body) => return Json(body).into_response(),
+            Err(e) => fallback_error = Some(e),
+        }
+    }
     let mut tickers: Vec<serde_json::Value> = s
         .last_ticker
         .iter()
@@ -29,12 +37,9 @@ pub(super) async fn handle_tickers(State(s): State<AppState>) -> Response {
         tickers.sort_by(|a, b| a["symbol"].as_str().cmp(&b["symbol"].as_str()));
         return Json(tickers).into_response();
     }
-    match &s.fallback {
+    match fallback_error {
+        Some(e) => fallback_unavailable(e),
         None => Json(json!([])).into_response(),
-        Some(fb) => match fb.tickers().await {
-            Ok(body) => Json(body).into_response(),
-            Err(e) => fallback_unavailable(e),
-        },
     }
 }
 
@@ -130,6 +135,30 @@ mod tests {
         assert_eq!(v[0]["symbol"], "BTC_USDT");
         assert_eq!(v[1]["symbol"], "ETH_USDT");
         assert_eq!(v[1]["last"], 2.0);
+    }
+
+    #[tokio::test]
+    async fn tickers_use_fallback_until_history_is_loaded() {
+        let m = Mock::default();
+        *m.tickers.lock().unwrap() = json!([{"symbol": "BTC_USDT", "last": 9.0}]);
+        let s = state(Some(Fallback::new(&serve(m).await)));
+        put_ticker(&s, "BTC_USDT", 1.0);
+        let (_, v) = body(handle_tickers(State(s.clone())).await).await;
+        assert_eq!(v[0]["last"], 9.0);
+        s.klines.set_history_loaded();
+        let (_, v) = body(handle_tickers(State(s)).await).await;
+        assert_eq!(v[0]["last"], 1.0);
+    }
+
+    #[tokio::test]
+    async fn tickers_fall_back_to_memory_when_data_service_is_down() {
+        let m = Mock::default();
+        *m.fail_all.lock().unwrap() = Some("boom".into());
+        let s = state(Some(Fallback::new(&serve(m).await)));
+        put_ticker(&s, "BTC_USDT", 1.0);
+        let (status, v) = body(handle_tickers(State(s)).await).await;
+        assert_eq!(status, 200);
+        assert_eq!(v[0]["last"], 1.0);
     }
 
     #[tokio::test]

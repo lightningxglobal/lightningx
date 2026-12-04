@@ -21,6 +21,7 @@ impl Fallback {
             base_url: base_url.to_string(),
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(3))
+                .no_proxy()
                 .build()
                 .expect("reqwest client"),
         }

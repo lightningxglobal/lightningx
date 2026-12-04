@@ -97,6 +97,10 @@ impl LiveSymbolMarketData {
         if recalc {
             self.recalc_extremes();
         }
+        if self.window_24h.is_empty() {
+            // Drop the float residue left by repeated subtraction.
+            self.volume_24h = 0.0;
+        }
     }
 
     pub(crate) fn recalc_extremes(&mut self) {

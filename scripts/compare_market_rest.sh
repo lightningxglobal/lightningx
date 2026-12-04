@@ -34,6 +34,9 @@ for symbol in symbols:
         common = sorted(set(a) & set(b))
         if len(common) < min_bars:
             fail(f"{symbol} {interval}: not enough data, {len(common)} common bars (gateway {len(a)}, data service {len(b)})")
+        missing = [t for t in b if a and min(a) < t < max(a) and t not in a]
+        if missing:
+            fail(f"{symbol} {interval}: gateway lacks bars the data service has: {missing[:5]}")
         for t in common:
             x, y = a[t], b[t]
             for k in ("open", "high", "low", "close"):

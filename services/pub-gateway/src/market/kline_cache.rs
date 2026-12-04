@@ -34,6 +34,7 @@ struct Series {
 pub(crate) struct KlineCache {
     live_from: [i64; 4],
     by_symbol: DashMap<String, [Series; 4]>,
+    history_loaded: std::sync::atomic::AtomicBool,
 }
 
 impl KlineCache {
@@ -45,7 +46,28 @@ impl KlineCache {
         Self {
             live_from,
             by_symbol: DashMap::new(),
+            history_loaded: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// True once history has been loaded from the data service at least once.
+    pub(crate) fn history_loaded(&self) -> bool {
+        self.history_loaded.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_history_loaded(&self) {
+        self.history_loaded.store(true, Ordering::Relaxed);
+    }
+
+    /// True once a live bar exists for this symbol and interval, which is
+    /// also when kline-service persists the bars before it.
+    pub(crate) fn has_live_bar(&self, symbol: &str, idx: usize) -> bool {
+        self.by_symbol.get(symbol).is_some_and(|all| {
+            all[idx]
+                .bars
+                .back()
+                .is_some_and(|b| b.time >= self.live_from[idx])
+        })
     }
 
     /// Open time of the first bar this process observes in full.
@@ -54,11 +76,9 @@ impl KlineCache {
     }
 
     pub(crate) fn ingest(&self, symbol: &str, ts_secs: i64, price: f64, qty: f64) {
-        if !self.by_symbol.contains_key(symbol) {
-            self.by_symbol.entry(symbol.to_string()).or_default();
-        }
-        let Some(mut all) = self.by_symbol.get_mut(symbol) else {
-            return;
+        let mut all = match self.by_symbol.get_mut(symbol) {
+            Some(all) => all,
+            None => self.by_symbol.entry(symbol.to_string()).or_default(),
         };
         for (i, (_, iv)) in KLINE_INTERVALS.iter().enumerate() {
             let time = ts_secs - ts_secs % iv;
@@ -97,13 +117,13 @@ impl KlineCache {
 
     pub(crate) fn apply_history(&self, symbol: &str, idx: usize, bars: &[Bar]) {
         let live_from = self.live_from[idx];
-        let mut all = self.by_symbol.entry(symbol.to_string()).or_default();
-        let series = &mut all[idx];
         let mut merged: VecDeque<Bar> = bars
             .iter()
             .filter(|b| b.time < live_from)
             .copied()
             .collect();
+        let mut all = self.by_symbol.entry(symbol.to_string()).or_default();
+        let series = &mut all[idx];
         merged.extend(series.bars.iter().filter(|b| b.time >= live_from));
         while merged.len() > KLINE_CAPACITY {
             merged.pop_front();

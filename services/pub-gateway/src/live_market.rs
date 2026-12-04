@@ -1,13 +1,6 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct LiveTradePoint {
-    pub(super) ts_secs: i64,
-    pub(super) price: f64,
-    pub(super) qty: f64,
-}
-
-#[derive(Clone, Copy)]
 pub(super) struct LiveBucket {
     pub(super) start: i64,
     pub(super) open: f64,
@@ -46,7 +39,8 @@ impl LiveBucket {
 
 #[derive(Default)]
 pub(super) struct LiveSymbolMarketData {
-    pub(super) trades_24h: VecDeque<LiveTradePoint>,
+    /// Minute buckets of the last 24 hours, ascending by start, at most 1440.
+    pub(super) window_24h: VecDeque<LiveBucket>,
     pub(super) high_24h: f64,
     pub(super) low_24h: f64,
     pub(super) volume_24h: f64,
@@ -65,7 +59,7 @@ impl LiveSymbolMarketData {
         self.prune_24h(ts_secs);
         self.push_24h(ts_secs, price, qty);
 
-        let open_24h = self.trades_24h.front().map(|t| t.price).unwrap_or(price);
+        let open_24h = self.window_24h.front().map(|b| b.open).unwrap_or(price);
         let change = if open_24h != 0.0 {
             (price - open_24h) / open_24h * 100.0
         } else {
@@ -90,36 +84,41 @@ impl LiveSymbolMarketData {
     pub(super) fn prune_24h(&mut self, ts_secs: i64) {
         let cutoff = ts_secs - 86_400;
         let mut recalc = false;
-        while let Some(front) = self.trades_24h.front() {
-            if front.ts_secs >= cutoff {
+        while let Some(front) = self.window_24h.front() {
+            if front.start > cutoff {
                 break;
             }
-            let old = self.trades_24h.pop_front().unwrap();
-            self.volume_24h -= old.qty;
-            if old.price == self.high_24h || old.price == self.low_24h {
+            let old = self.window_24h.pop_front().unwrap();
+            self.volume_24h -= old.volume;
+            if old.high == self.high_24h || old.low == self.low_24h {
                 recalc = true;
             }
         }
         if recalc {
-            self.high_24h = 0.0;
-            self.low_24h = 0.0;
-            for trade in &self.trades_24h {
-                if self.high_24h == 0.0 || trade.price > self.high_24h {
-                    self.high_24h = trade.price;
-                }
-                if self.low_24h == 0.0 || trade.price < self.low_24h {
-                    self.low_24h = trade.price;
-                }
+            self.recalc_extremes();
+        }
+    }
+
+    pub(super) fn recalc_extremes(&mut self) {
+        self.high_24h = 0.0;
+        self.low_24h = 0.0;
+        for bucket in &self.window_24h {
+            if self.high_24h == 0.0 || bucket.high > self.high_24h {
+                self.high_24h = bucket.high;
+            }
+            if self.low_24h == 0.0 || bucket.low < self.low_24h {
+                self.low_24h = bucket.low;
             }
         }
     }
 
     pub(super) fn push_24h(&mut self, ts_secs: i64, price: f64, qty: f64) {
-        self.trades_24h.push_back(LiveTradePoint {
-            ts_secs,
-            price,
-            qty,
-        });
+        let minute = ts_secs - ts_secs % 60;
+        match self.window_24h.back_mut() {
+            // A clock step backwards lands in the newest bucket.
+            Some(last) if last.start >= minute => last.update(price, qty),
+            _ => self.window_24h.push_back(LiveBucket::new(minute, price, qty)),
+        }
         if self.high_24h == 0.0 || price > self.high_24h {
             self.high_24h = price;
         }
@@ -127,6 +126,38 @@ impl LiveSymbolMarketData {
             self.low_24h = price;
         }
         self.volume_24h += qty;
+    }
+
+    /// Replace the part of the window before `live_from_1m` with history.
+    /// A minute seen live but missing from history is kept.
+    #[allow(dead_code)]
+    pub(super) fn apply_history(&mut self, now_secs: i64, live_from_1m: i64, bars_1m: &[Bar]) {
+        let cutoff = now_secs - 86_400;
+        let mut merged: VecDeque<LiveBucket> = VecDeque::new();
+        let mut live = self.window_24h.iter().peekable();
+        for bar in bars_1m {
+            if bar.time >= live_from_1m || bar.time <= cutoff {
+                continue;
+            }
+            while let Some(b) = live.next_if(|b| b.start < bar.time) {
+                merged.push_back(*b);
+            }
+            live.next_if(|b| b.start == bar.time);
+            merged.push_back(LiveBucket {
+                start: bar.time,
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                volume: bar.volume,
+                trade_count: 0,
+            });
+        }
+        merged.extend(live);
+        self.window_24h = merged;
+        self.volume_24h = self.window_24h.iter().map(|b| b.volume).sum();
+        self.recalc_extremes();
+        self.prune_24h(now_secs);
     }
 }
 
@@ -178,6 +209,37 @@ impl LiveMarketData {
     }
 }
 
+impl LiveMarketData {
+    /// Merge 1m history into a symbol's 24h window and return its ticker
+    /// frame. `None` when the window is still empty.
+    #[allow(dead_code)]
+    pub(super) fn apply_history(
+        &mut self,
+        symbol: &str,
+        now_secs: i64,
+        live_from_1m: i64,
+        bars_1m: &[Bar],
+    ) -> Option<Vec<u8>> {
+        let state = self.by_symbol.entry(symbol.to_string()).or_default();
+        state.apply_history(now_secs, live_from_1m, bars_1m);
+        let open = state.window_24h.front()?.open;
+        let last = state.window_24h.back()?.close;
+        let change = if open != 0.0 {
+            (last - open) / open * 100.0
+        } else {
+            0.0
+        };
+        Some(ws_sbe::encode_ticker(
+            symbol,
+            last,
+            change,
+            state.high_24h,
+            state.low_24h,
+            state.volume_24h,
+        ))
+    }
+}
+
 pub(super) fn update_live_bucket(
     bucket: &mut Option<LiveBucket>,
     start: i64,
@@ -194,5 +256,130 @@ pub(super) fn update_live_bucket(
             *bucket = Some(b);
             b
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SYM: &str = "BTC_USDT";
+    const T0: i64 = 60_000_000;
+
+    fn bar(time: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Bar {
+        Bar {
+            time,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }
+    }
+
+    fn ingest(m: &mut LiveMarketData, ts_secs: i64, price: f64, qty: f64) -> serde_json::Value {
+        let frames = m.ingest(SYM, ts_secs as u64 * 1_000_000, price, qty);
+        ws_sbe::decode_ticker_for_rest(&frames[0]).unwrap()
+    }
+
+    fn history(m: &mut LiveMarketData, bars: &[Bar]) -> Option<serde_json::Value> {
+        m.apply_history(SYM, T0, T0, bars)
+            .map(|f| ws_sbe::decode_ticker_for_rest(&f).unwrap())
+    }
+
+    fn stats(v: &serde_json::Value) -> [f64; 5] {
+        ["last", "high", "low", "volume", "change"].map(|k| v[k].as_f64().unwrap())
+    }
+
+    #[test]
+    fn ingest_reports_24h_stats() {
+        let mut m = LiveMarketData::default();
+        ingest(&mut m, T0, 100.0, 1.0);
+        let t = ingest(&mut m, T0 + 90, 150.0, 2.0);
+        assert_eq!(stats(&t), [150.0, 150.0, 100.0, 3.0, 50.0]);
+    }
+
+    #[test]
+    fn history_restores_24h_stats() {
+        let mut m = LiveMarketData::default();
+        let t = history(
+            &mut m,
+            &[
+                bar(T0 - 120, 50.0, 60.0, 40.0, 55.0, 7.0),
+                bar(T0 - 60, 55.0, 58.0, 54.0, 75.0, 3.0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(stats(&t), [75.0, 60.0, 40.0, 10.0, 50.0]);
+    }
+
+    #[test]
+    fn history_overrides_live_for_the_same_minute() {
+        let mut m = LiveMarketData::default();
+        ingest(&mut m, T0 - 30, 10.0, 1.0);
+        let t = history(&mut m, &[bar(T0 - 60, 8.0, 12.0, 8.0, 10.0, 5.0)]).unwrap();
+        assert_eq!(stats(&t), [10.0, 12.0, 8.0, 5.0, 25.0]);
+        assert_eq!(m.by_symbol[SYM].window_24h.len(), 1);
+    }
+
+    #[test]
+    fn history_keeps_live_minute_missing_from_history() {
+        let mut m = LiveMarketData::default();
+        ingest(&mut m, T0 - 30, 10.0, 1.0);
+        let t = history(&mut m, &[]).unwrap();
+        assert_eq!(stats(&t), [10.0, 10.0, 10.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn history_ignores_bars_at_or_after_live_from() {
+        let mut m = LiveMarketData::default();
+        ingest(&mut m, T0 + 5, 20.0, 1.0);
+        let t = history(&mut m, &[bar(T0, 999.0, 999.0, 999.0, 999.0, 999.0)]).unwrap();
+        assert_eq!(stats(&t), [20.0, 20.0, 20.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn history_drops_bars_older_than_24h() {
+        let mut m = LiveMarketData::default();
+        let t = history(
+            &mut m,
+            &[
+                bar(T0 - 86_400 - 60, 999.0, 999.0, 999.0, 999.0, 9.0),
+                bar(T0 - 60, 10.0, 10.0, 10.0, 10.0, 1.0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(stats(&t), [10.0, 10.0, 10.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn history_then_live_trades_extend_the_window() {
+        let mut m = LiveMarketData::default();
+        history(&mut m, &[bar(T0 - 60, 50.0, 60.0, 40.0, 50.0, 7.0)]);
+        let t = ingest(&mut m, T0 + 5, 75.0, 1.0);
+        assert_eq!(stats(&t), [75.0, 75.0, 40.0, 8.0, 50.0]);
+    }
+
+    #[test]
+    fn empty_window_is_none() {
+        let mut m = LiveMarketData::default();
+        assert!(history(&mut m, &[]).is_none());
+    }
+
+    #[test]
+    fn prune_recomputes_extremes() {
+        let mut m = LiveMarketData::default();
+        ingest(&mut m, T0, 500.0, 1.0);
+        let t = ingest(&mut m, T0 + 86_400 + 60, 100.0, 1.0);
+        assert_eq!(stats(&t), [100.0, 100.0, 100.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn window_is_bounded_to_1440_minutes() {
+        let mut m = LiveMarketData::default();
+        for i in 0..1_500 {
+            ingest(&mut m, T0 + i * 60, 1.0, 1.0);
+        }
+        assert_eq!(m.by_symbol[SYM].window_24h.len(), 1_440);
     }
 }

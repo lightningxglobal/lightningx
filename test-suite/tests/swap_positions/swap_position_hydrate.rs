@@ -18,10 +18,13 @@ use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 const PUBLISHER: u16 = 63_002;
-// Unique symbol so the full-table hydrate cannot pick up other suites'
-// rows (fallback SymbolRules are identical to BTC_USDT: scale 1e6,
-// 50 bps maintenance, 10x default).
-const SYM: [u8; 16] = *b"HYD_TEST\0\0\0\0\0\0\0\0";
+// A real symbol: SymbolRules::for_symbol panics on unknown symbols outside
+// the domain crate's own unit tests, so a synthetic one cannot be hydrated
+// here. The test deletes every BTC_USDT position row first, because the
+// full-table hydrate would otherwise count other suites' leftovers in the
+// open-interest assertion. Test binaries run one after another, so no
+// other suite is writing these rows meanwhile.
+const SYM: [u8; 16] = *b"BTC_USDT\0\0\0\0\0\0\0\0";
 
 async fn try_pg() -> Option<PgPool> {
     let url = std::env::var("DATABASE_URL")
@@ -66,8 +69,10 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     let long_user = make_user(&pg).await;
     let short_user = make_user(&pg).await;
     cleanup(&pg, &[]).await; // reset fund + stale checkpoints
-    // Clear any residue rows for OUR symbol from a previous failed run.
-    let _ = sqlx::query("DELETE FROM positions WHERE symbol = 'HYD_TEST'")
+    // Clear every row for our symbol, including other suites' leftovers.
+    // HYD_TEST is the synthetic symbol this test used before; rows it left
+    // behind make the hydrate panic on the unknown symbol.
+    let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ('BTC_USDT', 'HYD_TEST')")
         .execute(&pg)
         .await;
 

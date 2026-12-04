@@ -8,11 +8,13 @@
 //! Margin reservation is NOT serialized with transfers: it runs under the
 //! shared account guard, and the exclusive guard taken here excludes it.
 //!
-//! Lock order: positions (and the marked-symbol set) are read first, with
-//! no account guard held; the account's `get_mut` is taken afterwards and
-//! no other map is touched while it is held.
+//! Lock order: positions, then mark prices and scales, are read one map
+//! at a time with no guard nested and no account guard held; the
+//! account's `get_mut` is taken afterwards and no other map is touched
+//! while it is held.
 
 use lightning_model::TransferRejectReason;
+use smallvec::SmallVec;
 
 use super::*;
 
@@ -57,23 +59,41 @@ impl RiskEngine {
             .or_insert_with(|| AccountRiskState::new(user_id, 0));
     }
 
-    /// Unrealized PnL summed over the user's positions (each valued at the
-    /// last mark applied to it), not the account's running total, which
-    /// can drift when fills and mark updates interleave. Also reports
+    /// Unrealized PnL of the user's positions, each revalued at the
+    /// symbol's current mark price — not the account's running total,
+    /// which can drift, nor the position's stored value, which a fill
+    /// resets to the fill price until the next mark tick. Also reports
     /// whether any held symbol has had no mark-price update in this
-    /// process. Must be called without holding an account guard. The
-    /// nested `mark_updated_symbols` read is safe: its only writer holds
-    /// no other lock.
+    /// process; such a position falls back to its stored value (only
+    /// `account_view` uses the sum then). Must be called without holding
+    /// an account guard; positions are copied out before the mark maps
+    /// are read, so no two guards are ever held at once.
     fn positions_upnl(&self, user_id: i64) -> (i64, bool) {
+        let held: SmallVec<[(PositionRiskState, [u8; 16]); 8]> = self
+            .positions
+            .iter()
+            .filter(|p| p.key().0 == user_id)
+            .map(|p| (p.value().clone(), p.key().1))
+            .collect();
         let mut upnl = 0;
         let mut unmarked = false;
-        for pos in self.positions.iter() {
-            if pos.key().0 != user_id {
-                continue;
-            }
-            upnl += pos.unrealized_pnl;
-            if !self.mark_updated_symbols.contains(&pos.key().1) {
-                unmarked = true;
+        for (pos, symbol) in &held {
+            let scale = self.mark_updated_symbols.get(symbol).map(|v| *v);
+            let mark = self.mark_prices.get(symbol).map(|v| *v);
+            match (scale, mark) {
+                (Some(scale), Some(mark)) => {
+                    upnl += calc::calc_unrealized_pnl_atoms(
+                        pos.side,
+                        pos.qty_lots,
+                        pos.entry_price_ticks,
+                        mark,
+                        scale,
+                    );
+                }
+                _ => {
+                    unmarked = true;
+                    upnl += pos.unrealized_pnl;
+                }
             }
         }
         (upnl, unmarked)
@@ -112,8 +132,15 @@ impl RiskEngine {
             .accounts
             .entry(user_id)
             .or_insert_with(|| AccountRiskState::new(user_id, 0));
-        acct.equity += amount;
-        acct.available_margin.fetch_add(amount, Ordering::Relaxed);
+        let available = acct.available_margin.load(Ordering::Relaxed);
+        let (Some(equity), Some(available)) =
+            (acct.equity.checked_add(amount), available.checked_add(amount))
+        else {
+            return Err(TransferRejectReason::InvalidAmount);
+        };
+        // Stores are safe: the exclusive guard shuts out every other writer.
+        acct.equity = equity;
+        acct.available_margin.store(available, Ordering::Relaxed);
         emit(locked_snapshot(user_id, &acct));
         Ok(())
     }
@@ -148,8 +175,12 @@ impl RiskEngine {
         if amount > transferable(available, upnl) {
             return Err(TransferRejectReason::InsufficientTransferable);
         }
-        acct.equity -= amount;
-        acct.available_margin.fetch_sub(amount, Ordering::Relaxed);
+        let Some(equity) = acct.equity.checked_sub(amount) else {
+            return Err(TransferRejectReason::InvalidAmount);
+        };
+        // available - amount cannot overflow: amount <= available here.
+        acct.equity = equity;
+        acct.available_margin.store(available - amount, Ordering::Relaxed);
         emit(locked_snapshot(user_id, &acct));
         Ok(())
     }

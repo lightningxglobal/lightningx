@@ -127,13 +127,19 @@ impl RiskEngine {
             return;
         }
 
-        // Compute the new EWMA mark price.
+        // Compute the new EWMA mark price. The first update in this
+        // process starts from new_price: any value already in mark_prices
+        // was seeded by a fill (or a restart), and one off-market fill
+        // must not dominate the first mark.
         let mark_ticks = {
-            let old = self
-                .mark_prices
-                .get(&symbol)
-                .map(|v| *v)
-                .unwrap_or(new_price_ticks);
+            let old = if self.mark_updated_symbols.contains_key(&symbol) {
+                self.mark_prices
+                    .get(&symbol)
+                    .map(|v| *v)
+                    .unwrap_or(new_price_ticks)
+            } else {
+                new_price_ticks
+            };
             // α=0.1 in integer: (1*new + 9*old) / 10
             (new_price_ticks + 9 * old) / 10
         };
@@ -176,9 +182,9 @@ impl RiskEngine {
             }
         }
         // Registered after every position carries this mark, with no
-        // other lock held (transfer reads this set inside positions.iter).
-        if !self.mark_updated_symbols.contains(&symbol) {
-            self.mark_updated_symbols.insert(symbol);
+        // other lock held.
+        if !self.mark_updated_symbols.contains_key(&symbol) {
+            self.mark_updated_symbols.insert(symbol, notional_scale);
         }
     }
 

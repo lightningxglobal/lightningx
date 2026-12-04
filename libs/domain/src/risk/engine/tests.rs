@@ -482,8 +482,11 @@ fn update_mark_price_sets_ewma_and_upnl() {
         0,
     );
 
+    // The first mark update in a process takes the price as is; mark the
+    // entry price first so the next update exercises the EWMA.
+    engine.update_mark_price(btc_sym(), PRICE_TICKS, NOTIONAL_SCALE);
     // Mark price jumps to $51,000 (price_ticks = 5_100_000).
-    // First update: EWMA = (5_100_000 + 9 * 5_000_000) / 10 = 5_010_000
+    // EWMA = (5_100_000 + 9 * 5_000_000) / 10 = 5_010_000
     engine.update_mark_price(btc_sym(), 5_100_000, NOTIONAL_SCALE);
 
     let pos = engine.positions.get(&(uid, btc_sym())).unwrap();
@@ -532,6 +535,9 @@ fn update_mark_price_accumulates_multi_symbol_upnl_incrementally() {
         0,
     );
 
+    // First updates take the price as is: mark the entry prices first.
+    engine.update_mark_price(btc_sym(), PRICE_TICKS, NOTIONAL_SCALE);
+    engine.update_mark_price(eth_sym(), eth_price, NOTIONAL_SCALE);
     engine.update_mark_price(btc_sym(), 5_100_000, NOTIONAL_SCALE);
     engine.update_mark_price(eth_sym(), 310_000, NOTIONAL_SCALE);
 
@@ -890,6 +896,9 @@ fn integration_mark_price_triggers_liquidation() {
     // After open: available=2_600, used=50_000, maintenance=2_500
     // mark converges to $44,000: after ~18 calls equity drops below maintenance.
     // Each call: mark = (4_400_000 + 9 * old) / 10  (EWMA α=0.1)
+    // The first mark update takes the price as is, so mark the entry price
+    // first; the market then drifts down from there.
+    engine.update_mark_price(btc_sym(), PRICE_TICKS, NOTIONAL_SCALE);
 
     let mut triggered = false;
     for _ in 0..30 {
@@ -1242,6 +1251,9 @@ fn end_to_end_open_hold_liquidate() {
     // ── Phase 4: drive mark price toward $44,000 ─────────────────────────
     // EWMA α=0.1 → after ~22 calls mark drops below ~4_475_000 and
     // equity < MM triggers liquidation.
+    // The first mark update takes the price as is: mark the entry price
+    // first so the EWMA drifts down from there.
+    risk.update_mark_price(btc_sym(), ENTRY_TICKS, SCALE);
     let mut mark_at_trigger = 0i64;
     let mut equity_at_trigger = 0i64;
     for _ in 0..40 {

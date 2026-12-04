@@ -81,6 +81,9 @@ fn real_index_crash_still_liquidates() {
     let agg = three_sources_at(crashed, 1_000);
     let index = agg.index_at(&SYM, 1_000).expect("index live");
     assert!(index >= crashed && index <= crashed + 2, "index tracks the real market");
+    // The first mark update takes the price as is; mark the pre-crash
+    // index first so the crash is a move, not the opening mark.
+    engine.update_mark_price(SYM, INDEX, SCALE);
     let mut fired = Vec::new();
     for _ in 0..200 {
         // Honest mid tracks the crash; clamp is a no-op inside the band.

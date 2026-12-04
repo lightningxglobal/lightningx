@@ -19,10 +19,11 @@ pub struct RiskEngine {
     /// Insurance fund balance in cents.  Positive = surplus absorbed from profitable
     /// liquidations; negative = fund debt from socialised losses.
     pub insurance_fund_atoms: AtomicI64,
-    /// Symbols that have had a mark-price update in this process. A fill
-    /// seeds `mark_prices` with its own price, so presence there proves
-    /// nothing; transfers out need every held symbol to be in this set.
-    pub mark_updated_symbols: dashmap::DashSet<[u8; 16]>,
+    /// Symbol → notional_scale, for symbols that have had a mark-price
+    /// update in this process. A fill seeds `mark_prices` with its own
+    /// price, so presence there proves nothing; transfers out need every
+    /// held symbol to be here, and revalue positions with this scale.
+    pub mark_updated_symbols: DashMap<[u8; 16], i64>,
 }
 
 impl RiskEngine {
@@ -34,7 +35,7 @@ impl RiskEngine {
             symbol_position_index: DashMap::new(),
             symbol_oi_lots: DashMap::new(),
             insurance_fund_atoms: AtomicI64::new(0),
-            mark_updated_symbols: dashmap::DashSet::new(),
+            mark_updated_symbols: DashMap::new(),
         })
     }
 

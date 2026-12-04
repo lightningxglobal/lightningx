@@ -58,8 +58,8 @@ fn transferable_excludes_order_and_position_margin() {
 fn transferable_excludes_unrealized_profit() {
     let engine = engine_with(1000);
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
-    // EWMA: (1500 + 9 * 1000) / 10 = 1050 → +50 on one lot.
-    engine.update_mark_price(sym(b"BTC_USDT"), 1500, SCALE);
+    // First mark update takes the price as is → +50 on one lot.
+    engine.update_mark_price(sym(b"BTC_USDT"), 1050, SCALE);
     let view = engine.account_view(UID).unwrap();
     assert_eq!(view.unrealized_pnl, 50);
     assert_eq!(view.equity, 1050);
@@ -70,8 +70,8 @@ fn transferable_excludes_unrealized_profit() {
 fn transferable_subtracts_unrealized_loss() {
     let engine = engine_with(1000);
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
-    // EWMA: (500 + 9 * 1000) / 10 = 950 → −50 on one lot.
-    engine.update_mark_price(sym(b"BTC_USDT"), 500, SCALE);
+    // First mark update takes the price as is → −50 on one lot.
+    engine.update_mark_price(sym(b"BTC_USDT"), 950, SCALE);
     let view = engine.account_view(UID).unwrap();
     assert_eq!(view.unrealized_pnl, -50);
     assert_eq!(view.transferable, 850);
@@ -206,4 +206,48 @@ fn transfer_bumps_version() {
     assert!(engine.transfer_in(UID, 0, |_| called = true).is_err());
     assert!(!called);
     assert_eq!(state(&engine).2, v0 + 2);
+}
+
+#[test]
+fn fill_off_mark_does_not_hide_a_floating_loss() {
+    let engine = engine_with(10_000);
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    engine.update_mark_price(sym(b"BTC_USDT"), 500, SCALE); // first mark: exactly 500
+    // Adding a lot at 1000 revalues the stored position at the fill price.
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    assert_eq!(engine.positions.get(&(UID, sym(b"BTC_USDT"))).unwrap().unrealized_pnl, 0);
+    let view = engine.account_view(UID).unwrap();
+    assert_eq!(view.unrealized_pnl, -1000); // 2 lots × (500 − 1000)
+    assert_eq!(view.equity, 9000);
+    assert_eq!(view.transferable, 9800 - 1000);
+    assert_eq!(
+        engine.transfer_out(UID, 8801, |_| {}),
+        Err(TransferRejectReason::InsufficientTransferable)
+    );
+    assert_eq!(engine.transfer_out(UID, 8800, |_| {}), Ok(()));
+}
+
+#[test]
+fn first_mark_ignores_a_fill_seeded_price() {
+    let engine = engine_with(5000);
+    // Off-market fill at 2000 seeds mark_prices with 2000.
+    open_long(&engine, sym(b"BTC_USDT"), 2000, 100);
+    engine.update_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
+    assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1000));
+    let view = engine.account_view(UID).unwrap();
+    assert_eq!(view.unrealized_pnl, -1000);
+    assert_eq!(view.transferable, 4900 - 1000);
+}
+
+#[test]
+fn transfer_overflow_is_an_invalid_amount() {
+    let engine = engine_with(1000);
+    let before = state(&engine);
+    let mut called = false;
+    assert_eq!(
+        engine.transfer_in(UID, i64::MAX, |_| called = true),
+        Err(TransferRejectReason::InvalidAmount)
+    );
+    assert!(!called);
+    assert_eq!(state(&engine), before);
 }

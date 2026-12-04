@@ -24,7 +24,7 @@ pub struct AccountRepository<'a> {
 }
 
 /// Append one fund_audit row inside the caller's transaction.
-async fn fund_audit(
+pub(crate) async fn fund_audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: i64,
     asset: &str,

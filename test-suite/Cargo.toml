@@ -8,6 +8,7 @@ edition.workspace = true
 lightning-matching-core.workspace = true
 lightning-infra.workspace = true
 lightning-domain.workspace = true
+lightning-model.workspace = true
 lightning-transport.workspace = true
 lightning-storage = { workspace = true, features = ["test-support"] }
 lightning-oms.workspace = true
@@ -203,6 +204,10 @@ path = "tests/accounts/chain_deposit_credit.rs"
 [[test]]
 name = "withdrawal_lifecycle"
 path = "tests/accounts/withdrawal_lifecycle.rs"
+
+[[test]]
+name = "transfer_repository"
+path = "tests/accounts/transfer_repository.rs"
 
 [[test]]
 name = "account_service"

@@ -9,6 +9,7 @@ test-support = []
 [dependencies]
 lightning-matching-core.workspace = true
 lightning-domain.workspace = true
+lightning-model.workspace = true
 lightning-transport.workspace = true
 tracing.workspace = true
 serde.workspace = true

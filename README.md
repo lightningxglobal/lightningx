@@ -170,7 +170,8 @@ Integration tests that launch services build the required workspace binaries on 
 | `oms` | User-sharded order handling, balances, positions, and matching acknowledgments |
 | `desk-server` | Combined private counter gateway and OMS |
 | `market-data-gateway` | Public live market-data WebSocket: trades, depth, ticker, kline, aggregate trade fanout |
-| `lightning-data` | Slow/cold REST data service: historical tickers, klines, trades, orders, accounts, positions from PostgreSQL |
+| `lightning-data` | Slow/cold REST data service: public market history (tickers, symbols, klines, trades) from PostgreSQL |
+| `query-service` | Read-only REST service for a user's own balances, orders and trades from PostgreSQL |
 | `market-maker` | Mirrors Binance top-20 depth into LightningX via diff-based order management |
 | `kline-service` | Aggregates trades from Aeron into OHLCV candles and persists to PostgreSQL |
 | `trade-bot` | Demo user that places random orders to keep the book active |

@@ -1,10 +1,12 @@
 //! OMS management port (split mode): HTTP on its own `oms-mgmt` thread,
 //! transfers handed to the owning order worker through a lock-free queue.
 
+mod marks;
 mod queue;
 mod server;
 
 pub use queue::{MgmtCommand, MgmtQueues, MgmtResult};
+pub(crate) use marks::mark_stale_ms;
 pub(crate) use queue::drain_one_mgmt;
 pub(crate) use server::{Delivery, Dispatch};
 

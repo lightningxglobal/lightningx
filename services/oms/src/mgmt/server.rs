@@ -28,7 +28,7 @@ use crate::entry::rest::{AppState, trading_account_json, transfer_json};
 use crate::gateway_link::Config;
 use crate::transfer::{Executor, TransferService};
 
-const LOG_TARGET: &str = "lightning_exchange::oms::mgmt";
+pub(super) const LOG_TARGET: &str = "lightning_exchange::oms::mgmt";
 const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 const MIN_TOKEN_LEN: usize = 32;
 
@@ -104,13 +104,14 @@ async fn drain_results(db: PgPool, results: Arc<ArrayQueue<MgmtResult>>, waiters
     }
 }
 
-struct Ctx {
+pub(super) struct Ctx {
     transfers: Arc<TransferService>,
     engine: Arc<RiskEngine>,
     db: PgPool,
-    dispatch: Arc<Dispatch>,
+    pub(super) dispatch: Arc<Dispatch>,
     shard: u16,
     shards: OmsShardMap,
+    pub(super) marks: super::marks::Marks,
 }
 
 impl Ctx {
@@ -123,7 +124,7 @@ impl Ctx {
     }
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
+pub(super) fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": message}))).into_response()
 }
 
@@ -146,7 +147,7 @@ async fn require_token(State(token): State<Arc<str>>, request: Request, next: Ne
 }
 
 async fn health(State(ctx): State<Arc<Ctx>>) -> Json<Value> {
-    Json(json!({"status": "ok", "service": "oms", "shard": ctx.shard}))
+    Json(json!({"status": "ok", "service": "oms", "shard": ctx.shard, "marks_fresh": ctx.marks.all_fresh()}))
 }
 
 #[derive(Deserialize)]
@@ -223,6 +224,7 @@ fn router(ctx: Arc<Ctx>, token: Arc<str>) -> Router {
         .route("/mgmt/v1/health", get(health))
         .route("/mgmt/v1/transfers", get(list_transfers).post(create_transfer))
         .route("/mgmt/v1/trading-account", get(trading_account))
+        .route("/mgmt/v1/mark-prices", get(super::marks::get_marks).post(super::marks::post_marks))
         .layer(middleware::from_fn_with_state(token, require_token))
         .with_state(ctx)
 }
@@ -281,7 +283,8 @@ pub(super) async fn run(config: Config, state: AppState, queues: MgmtQueues, dat
     let dispatch = Arc::new(Dispatch { commands: queues.commands, config, waiters: waiters.clone() });
     tokio::spawn(drain_results(db.clone(), queues.results, waiters));
     let (transfers, engine) = (state.transfers, state.risk_engine);
-    let ctx = Arc::new(Ctx { transfers, engine, db, dispatch, shard, shards });
+    let marks = super::marks::Marks::from_env();
+    let ctx = Arc::new(Ctx { transfers, engine, db, dispatch, shard, shards, marks });
     listen(ctx.clone()).await;
     let exec = Executor::Queue(&ctx.dispatch);
     crate::transfer::sweep::run(&ctx.transfers, &ctx.db, &exec, (shard, shard_count)).await;
@@ -290,6 +293,7 @@ pub(super) async fn run(config: Config, state: AppState, queues: MgmtQueues, dat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::marks::Marks;
     use crate::mgmt::drain_one_mgmt;
     use crate::runtime::SpinningQueue;
     use lightning_transport::wire::persist_event::PersistFrame;
@@ -372,7 +376,8 @@ mod tests {
         let dispatch = Arc::new(Dispatch { commands: queues.commands, config, waiters: waiters.clone() });
         tokio::spawn(drain_results(pg.clone(), queues.results, waiters));
         let shards = OmsShardMap::new(2).unwrap();
-        let ctx = Arc::new(Ctx { transfers, engine: engine.clone(), db: pg.clone(), dispatch, shard, shards });
+        let marks = Marks::new(vec!["BTC_USDT".into()], Duration::from_secs(30), 1000);
+        let ctx = Arc::new(Ctx { transfers, engine: engine.clone(), db: pg.clone(), dispatch, shard, shards, marks });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(axum::serve(listener, router(ctx, TOKEN.into())).into_future());
@@ -389,7 +394,7 @@ mod tests {
         let health = get("/mgmt/v1/health".into(), "wrong").await.unwrap();
         assert_eq!(health.status(), StatusCode::UNAUTHORIZED);
         let health: Value = get("/mgmt/v1/health".into(), TOKEN).await.unwrap().json().await.unwrap();
-        assert_eq!(health, json!({"status": "ok", "service": "oms", "shard": shard}));
+        assert_eq!(health, json!({"status": "ok", "service": "oms", "shard": shard, "marks_fresh": false}));
 
         // In: applied on the worker once, the wallet debited once.
         let first: Value = post(transfer("to_trading", 600, "in-1")).await.unwrap().json().await.unwrap();
@@ -426,5 +431,187 @@ mod tests {
             let _ = sqlx::query(sql).bind(user).execute(&pg).await;
         }
         println!("MGMT_ROUTES_PG_OK");
+    }
+
+    const BTC: [u8; 16] = *b"BTC_USDT\0\0\0\0\0\0\0\0";
+    /// 45 000.00 USDT in atoms (1e8), on BTC's 0.01 tick grid.
+    const PRICE: i64 = 4_500_000_000_000;
+
+    /// The mark routes need no database: a lazy pool never connects.
+    /// Returns the base URL, the engine and worker 0's queue, which the
+    /// test drains itself in place of the worker.
+    async fn mark_server(stale: Duration) -> (String, Arc<RiskEngine>, MgmtQueues) {
+        let engine = RiskEngine::new();
+        engine.set_mark_stale_after_ms(stale.as_millis() as u64);
+        let transfers = Arc::new(TransferService::new(crate::gateway_link::new_user_locks(), Default::default()));
+        let queues = MgmtQueues::new(1);
+        let dispatch = Arc::new(Dispatch {
+            commands: queues.commands.clone(),
+            config: Config::for_tests(0, 1, 1),
+            waiters: Waiters::default(),
+        });
+        let db = PgPool::connect_lazy("postgres://user:password@localhost:5432/mydb").unwrap();
+        let marks = Marks::new(vec!["BTC_USDT".into()], stale, 1000);
+        let shards = OmsShardMap::new(1).unwrap();
+        let ctx = Arc::new(Ctx { transfers, engine: engine.clone(), db, dispatch, shard: 0, shards, marks });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, router(ctx, TOKEN.into())).into_future());
+        (base, engine, queues)
+    }
+
+    fn drain(engine: &RiskEngine, queues: &MgmtQueues) -> usize {
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let persist = ArrayQueue::<PersistFrame>::new(1);
+        let mut n = 0;
+        while drain_one_mgmt(&queues.commands[0], &queues.results, &transfers, engine, &SpinningQueue(&persist)) {
+            n += 1;
+        }
+        n
+    }
+
+    /// One client: building one per request can take longer than the
+    /// stale threshold under test.
+    fn http() -> &'static reqwest::Client {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        CLIENT.get_or_init(|| reqwest::Client::builder().no_proxy().build().unwrap())
+    }
+
+    fn marks(source: &str, seq: u64, entries: &[(&str, i64)]) -> Value {
+        let entries: Vec<Value> = entries.iter().map(|(s, p)| json!({"symbol": s, "price_atoms": p})).collect();
+        json!({"source": source, "seq": seq, "marks": entries})
+    }
+
+    async fn post_marks(base: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+        let mut request = http().post(format!("{base}/mgmt/v1/mark-prices")).json(&body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn get_json(base: &str, path: &str) -> Value {
+        http().get(format!("{base}{path}")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap()
+    }
+
+    /// Auth, body validation and every reason a mark is ignored. An
+    /// accepted mark reaches worker 0 and revalues the holder there.
+    #[tokio::test]
+    async fn posted_marks_are_validated_and_applied_on_the_worker() {
+        let (base, engine, queues) = mark_server(Duration::from_secs(30)).await;
+        engine.transfer_in(7, 10_000_000_000, |_| {}).unwrap();
+        engine.check_and_reserve_margin(7, 1_000_000_000).unwrap();
+        engine.on_fill(7, BTC, 0, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
+
+        let body = marks("idx", 1, &[("BTC_USDT", PRICE)]);
+        let short = "short";
+        let wrong = &TOKEN.replace('0', "1");
+        for token in [None, Some(short), Some(wrong.as_str())] {
+            assert_eq!(post_marks(&base, token, body.clone()).await.0, StatusCode::UNAUTHORIZED, "{token:?}");
+        }
+        assert_eq!(drain(&engine, &queues), 0);
+
+        for bad in [
+            json!("not an object"),
+            json!({"source": "idx", "seq": 1}),
+            marks("", 1, &[("BTC_USDT", PRICE)]),
+            marks(&"s".repeat(65), 1, &[("BTC_USDT", PRICE)]),
+            marks("idx", 1, &[]),
+            marks("idx", 1, &[("BTC_USDT", PRICE); 65]),
+        ] {
+            let (status, answer) = post_marks(&base, Some(TOKEN), bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert!(answer["error"].is_string(), "{answer}");
+        }
+
+        // First mark: accepted, applied as given on the worker.
+        let (status, answer) = post_marks(&base, Some(TOKEN), body.clone()).await;
+        assert_eq!((status, answer), (StatusCode::OK, json!({"accepted": 1, "ignored": []})));
+        assert!(!engine.mark_is_posted(&BTC), "not applied before the worker runs");
+        assert_eq!(drain(&engine, &queues), 1);
+        assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000));
+        let rising = marks("idx", 2, &[("BTC_USDT", PRICE + 45_000_000_000)]); // +1%
+        assert_eq!(post_marks(&base, Some(TOKEN), rising).await.1["accepted"], 1);
+        drain(&engine, &queues);
+        // 0.1 BTC long, mark +450: +45 USDT.
+        assert_eq!(engine.account_view(7).unwrap().unrealized_pnl, 4_500_000_000);
+        assert!(engine.account_view(7).unwrap().mark_available);
+
+        let ignored = |symbol: &str, reason: &str| json!({"accepted": 0, "ignored": [{"symbol": symbol, "reason": reason}]});
+        let replay = marks("idx", 2, &[("BTC_USDT", PRICE)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), replay).await.1, ignored("BTC_USDT", "stale_seq"));
+        let unknown = marks("idx", 3, &[("DOGE_USDT", PRICE)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), unknown).await.1, ignored("DOGE_USDT", "unknown_symbol"));
+        for price in [0, -PRICE, PRICE + 1] {
+            let bad = marks("idx", 3, &[("BTC_USDT", price)]);
+            assert_eq!(post_marks(&base, Some(TOKEN), bad).await.1, ignored("BTC_USDT", "bad_price"), "{price}");
+        }
+        // +20% against the last posted value (45 450): beyond 10%.
+        let jump = marks("idx", 3, &[("BTC_USDT", PRICE * 12 / 10)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), jump).await.1, ignored("BTC_USDT", "out_of_band"));
+        // The band compares with the last value from any source; seq is per source.
+        let other = marks("other", 1, &[("BTC_USDT", PRICE)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), other).await.1["accepted"], 1);
+        assert_eq!(drain(&engine, &queues), 1);
+        assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000));
+
+        let listed = get_json(&base, "/mgmt/v1/mark-prices").await;
+        let btc = &listed["marks"][0];
+        assert_eq!((&btc["symbol"], &btc["source"], &btc["seq"]), (&json!("BTC_USDT"), &json!("other"), &json!(1)));
+        assert_eq!((&btc["price_atoms"], &btc["ticks"], &btc["fresh"]), (&json!(PRICE), &json!(4_500_000), &json!(true)));
+        assert_eq!(listed["marks_fresh"], true);
+
+        // Queue full: dropped with a warning, reported, nothing recorded.
+        let filler = MgmtCommand::MarkPrice { symbol: BTC, price_ticks: 4_500_000, notional_scale: 1_000_000 };
+        while queues.commands[0].push(filler).is_ok() {}
+        let full = marks("idx", 4, &[("BTC_USDT", PRICE)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), full.clone()).await, (StatusCode::OK, ignored("BTC_USDT", "queue_full")));
+        drain(&engine, &queues);
+        assert_eq!(post_marks(&base, Some(TOKEN), full).await.1["accepted"], 1, "the dropped seq was not consumed");
+        println!("MARK_ROUTES_OK");
+    }
+
+    /// A posted mark older than MARK_STALE_MS: the GET route and health
+    /// say so, the trading account reports nothing transferable and the
+    /// transfer out is refused; a big move is accepted again; a new post
+    /// restores everything.
+    #[tokio::test]
+    async fn a_stale_posted_mark_blocks_transfers_out() {
+        // Local HTTP round trips can take ~100 ms on a loaded machine.
+        let stale = Duration::from_secs(3);
+        let (base, engine, queues) = mark_server(stale).await;
+        engine.transfer_in(7, 10_000_000_000, |_| {}).unwrap();
+        engine.check_and_reserve_margin(7, 1_000_000_000).unwrap();
+        engine.on_fill(7, BTC, 0, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
+        let health = || get_json(&base, "/mgmt/v1/health");
+        let account = || get_json(&base, "/mgmt/v1/trading-account?user_id=7");
+
+        assert_eq!(health().await["marks_fresh"], false, "no mark after boot");
+        assert_eq!(post_marks(&base, Some(TOKEN), marks("idx", 1, &[("BTC_USDT", PRICE)])).await.1["accepted"], 1);
+        drain(&engine, &queues);
+        assert_eq!(health().await["marks_fresh"], true);
+        assert_eq!(account().await["mark_available"], true);
+        assert_ne!(account().await["transferable_atoms"], 0);
+
+        tokio::time::sleep(stale + Duration::from_millis(100)).await;
+        assert_eq!(health().await["marks_fresh"], false);
+        assert_eq!(get_json(&base, "/mgmt/v1/mark-prices").await["marks"][0]["fresh"], false);
+        let view = account().await;
+        assert_eq!((&view["transferable_atoms"], &view["mark_available"]), (&json!(0), &json!(false)));
+        assert_eq!(
+            engine.transfer_out(7, 1, |_| {}),
+            Err(lightning_model::TransferRejectReason::NoMarkPrice),
+        );
+        assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000), "the last mark stays for liquidation");
+
+        // The stale value no longer bounds the next one.
+        let moved = marks("idx", 2, &[("BTC_USDT", PRICE * 12 / 10)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), moved).await.1["accepted"], 1);
+        drain(&engine, &queues);
+        assert_eq!(account().await["mark_available"], true);
+        assert_eq!(engine.transfer_out(7, 1, |_| {}), Ok(()));
+        println!("MARK_STALE_OK");
     }
 }

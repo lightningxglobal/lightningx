@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reference mark poster: posts fixed mark prices to every OMS shard.
 
-Not the index service, only a stand-in so the API is usable now. Posts
+For tests only, not the index service: in production a fixed price never
+moves, so marks look fresh while liquidation keeps using a wrong price. Posts
 MARK_PRICES to each MARK_POST_TARGETS management port every
 MARK_STALE_MS / 3 with an increasing seq, and logs non-200 answers and
 ignored marks.

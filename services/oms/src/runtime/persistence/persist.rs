@@ -47,8 +47,12 @@ impl<T: PersistSink> PersistSink for Option<T> {
     }
 }
 
+/// Frames staged under a lock, published after it. 32 inline frames
+/// (152 B each, ~4.9 KB on the stack or in the future holding them) keep a
+/// normal taker sweep on the return thread off the heap: per execution a
+/// fill, a trade row and the margin frames; a burst beyond that spills.
 #[derive(Default)]
-pub(crate) struct StagedPersistFrames(std::cell::RefCell<smallvec::SmallVec<[PersistFrame; 8]>>);
+pub(crate) struct StagedPersistFrames(std::cell::RefCell<smallvec::SmallVec<[PersistFrame; 32]>>);
 
 impl PersistSink for StagedPersistFrames {
     fn enqueue(&self, frame: PersistFrame) {

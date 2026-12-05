@@ -466,12 +466,24 @@ mod tests {
         uid: i64,
         json: &str,
     ) -> (Option<Vec<u8>>, tokio::sync::mpsc::Receiver<(Vec<u8>, u64)>) {
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let reply = lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(tx);
         let mut packet = vec![1u8];
         packet.extend_from_slice(json.as_bytes());
+        oms_packet(state, locks, uid, &packet, None).await
+    }
+
+    /// One packet (format byte + frame) as the split worker hands it to
+    /// `handle_oms_order`, with the worker's admissions when given.
+    async fn oms_packet(
+        state: &AppState,
+        locks: &[crate::gateway_link::UserLock],
+        uid: i64,
+        packet: &[u8],
+        admissions: Option<&mut crate::entry::admissions::Admissions>,
+    ) -> (Option<Vec<u8>>, tokio::sync::mpsc::Receiver<(Vec<u8>, u64)>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let reply = lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(tx);
         let lock = crate::gateway_link::user_state_lock(locks, uid);
-        (crate::entry::ws::handle_oms_order(uid, &packet, state, &reply, |_| true, lock).await, rx)
+        (crate::entry::ws::handle_oms_order(uid, packet, state, &reply, |_| true, lock, admissions).await, rx)
     }
 
     /// Client order ids are checked whole, never truncated: an invalid one
@@ -496,26 +508,98 @@ mod tests {
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         assert_eq!(order_margin(&state, 7), 0);
 
-        // A 32-character id is whole, not cut.
+        // A 32-character id is whole, not cut: the order is admitted with it.
         let longest = "b".repeat(32);
-        let mut packet = vec![1u8];
-        packet.extend_from_slice(BUY.replace("c1", &longest).as_bytes());
-        let key = crate::gateway_link::order_key(&packet).expect("a valid key");
-        assert_eq!(key.as_str(), longest);
+        oms_command(&state, &locks, 7, &BUY.replace("c1", &longest)).await;
+        let meta = state.pending_meta.iter().next().map(|m| m.client_order_id).unwrap();
+        assert_eq!(meta.map(|c| c.as_str().to_owned()), Some(longest));
+    }
 
-        // The split worker's admission cache: identical repeat → the
-        // original acknowledgement; other content → duplicate.
-        oms_command(&state, &locks, 7, std::str::from_utf8(&packet[1..]).unwrap()).await;
+    /// Split worker dedupe (WS JSON): the same order again answers with
+    /// the original order id; other content under the id is a
+    /// duplicate_client_order_id. Neither reaches the engine.
+    #[tokio::test]
+    async fn split_worker_dedupes_json_client_order_ids() {
+        use lightning_transport::wire::ws_sbe;
+        let state = margin_state(7, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let mut admissions = crate::entry::admissions::Admissions::new(16);
+        let json = |order: &str| [&[1u8][..], order.as_bytes()].concat();
+
+        let (first, _rx) = oms_packet(&state, &locks, 7, &json(BUY), Some(&mut admissions)).await;
         let order_id = *state.pending_meta.iter().next().unwrap().key();
-        let mut admissions = crate::gateway_link::Admissions::new(4);
-        admissions.admit((7, key), packet.clone(), ws_sbe::encode_order_submitted(order_id, order_id, 1));
-        let repeat = admissions.answer(&(7, key), &packet).expect("known id");
-        assert_eq!(ws_sbe::decode_order_submitted(&repeat).map(|(id, ..)| id), Some(order_id));
-        let mut other = vec![1u8];
-        other.extend_from_slice(BUY.replace("c1", &longest).replace(r#""0.01""#, r#""0.02""#).as_bytes());
-        let duplicate = admissions.answer(&(7, key), &other).expect("known id");
-        assert_eq!(ws_sbe::decode_order_rejected(&duplicate), Some((OrderReason::DuplicateClientOrderId, Some(key))));
+        // The worker records the admission even when the reply is left to
+        // the engine's answer (the default: no inline ORDER_SUBMITTED).
+        if let Some(first) = first {
+            assert_eq!(ws_sbe::decode_order_submitted(&first).map(|(id, ..)| id), Some(order_id));
+        }
+        let (repeat, _rx) = oms_packet(&state, &locks, 7, &json(BUY), Some(&mut admissions)).await;
+        assert_eq!(ws_sbe::decode_order_submitted(&repeat.expect("an answer")).map(|(id, ..)| id), Some(order_id));
+        let other = BUY.replace(r#""0.01""#, r#""0.02""#);
+        let (duplicate, _rx) = oms_packet(&state, &locks, 7, &json(&other), Some(&mut admissions)).await;
+        let coid = lightning_model::ClientOrderId::parse("c1").ok();
+        assert_eq!(ws_sbe::decode_order_rejected(&duplicate.unwrap()), Some((OrderReason::DuplicateClientOrderId, coid)));
         assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1, "one order reached the engine");
+        assert_eq!(order_margin(&state, 7), BUY_MARGIN);
+        // Without the worker's admissions (single-desk WS) nothing dedupes.
+        oms_command(&state, &locks, 7, BUY).await;
+        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 2);
+    }
+
+    /// Split worker dedupe (WS binary): the client order id is the frame's
+    /// number.
+    #[tokio::test]
+    async fn split_worker_dedupes_binary_client_order_ids() {
+        use lightning_transport::wire::ws_sbe;
+        let state = margin_state(7, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let mut admissions = crate::entry::admissions::Admissions::new(16);
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
+        let (ticks, lots) = (rules.price_to_ticks(50_000.0).unwrap(), rules.quantity_to_lots(0.01).unwrap());
+        let binary = |lots| [&[0u8][..], &ws_sbe::encode_client_place_order(77, "BTC_USDT", 1, 1, ticks, lots)].concat();
+
+        oms_packet(&state, &locks, 7, &binary(lots), Some(&mut admissions)).await;
+        let order_id = *state.pending_meta.iter().next().unwrap().key();
+        let (repeat, _rx) = oms_packet(&state, &locks, 7, &binary(lots), Some(&mut admissions)).await;
+        assert_eq!(ws_sbe::decode_order_submitted(&repeat.expect("an answer")).map(|(id, ..)| id), Some(order_id));
+        let (duplicate, _rx) = oms_packet(&state, &locks, 7, &binary(2 * lots), Some(&mut admissions)).await;
+        let coid = lightning_model::ClientOrderId::parse("77").ok();
+        assert_eq!(ws_sbe::decode_order_rejected(&duplicate.unwrap()), Some((OrderReason::DuplicateClientOrderId, coid)));
+        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1, "one order reached the engine");
+    }
+
+    /// Split worker dedupe (batch): a second order with an id already used
+    /// in the same batch is a duplicate; a later batch repeating an
+    /// admitted order gets its original id.
+    #[tokio::test]
+    async fn split_worker_dedupes_batch_client_order_ids() {
+        use lightning_transport::wire::ws_sbe;
+        let state = margin_state(7, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let mut admissions = crate::entry::admissions::Admissions::new(16);
+        let order = |coid: &str, qty: &str| format!(
+            r#"{{"client_order_id":"{coid}","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
+        );
+        let batch = |orders: &[String]| [&[1u8][..], format!(r#"{{"type":"place_orders","batch_id":"b","orders":[{}]}}"#, orders.join(",")).as_bytes()].concat();
+        // (order id, status, reason) of each entry.
+        let entries = |frame: Vec<u8>| -> Vec<(u64, u8, u8)> {
+            frame[25..].chunks(24).map(|e| (u64::from_le_bytes(e[8..16].try_into().unwrap()), e[16], e[17])).collect()
+        };
+
+        let (first, _rx) = oms_packet(&state, &locks, 7, &batch(&[order("a", "0.01"), order("a", "0.01")]), Some(&mut admissions)).await;
+        let first = entries(first.unwrap());
+        assert_eq!(first.len(), 2);
+        assert_eq!((first[0].1, first[0].2), (OrderStatus::Pending.code(), 0));
+        assert_eq!((first[1].0, first[1].1, first[1].2), (0, OrderStatus::Rejected.code(), OrderReason::DuplicateClientOrderId.code()));
+
+        let (again, _rx) = oms_packet(&state, &locks, 7, &batch(&[order("a", "0.01"), order("a2", "0.01")]), Some(&mut admissions)).await;
+        let again = entries(again.unwrap());
+        assert_eq!(again[0], first[0], "the repeat names the original order");
+        assert_eq!(again[1].1, OrderStatus::Pending.code());
+        assert_ne!(again[1].0, first[0].0);
+        assert_eq!(state.next_order_id.load(std::sync::atomic::Ordering::Relaxed) - first[0].0, 2, "two ids allocated");
+        let (other, _rx) = oms_packet(&state, &locks, 7, &batch(&[order("a", "0.02")]), Some(&mut admissions)).await;
+        assert_eq!(entries(other.unwrap())[0].2, OrderReason::DuplicateClientOrderId.code());
     }
 
     /// Every entry refusal names its reason: unlisted symbol 20, halted 21,

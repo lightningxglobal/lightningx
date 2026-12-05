@@ -511,8 +511,10 @@ JSON `place_order` / `place_orders` (and REST `POST /api/orders`, `POST /api/tri
 take prices and quantities as **decimal strings only** (`"price": "50000.5"`); a JSON number is
 refused with `invalid_price` / `invalid_quantity`. A `client_order_id` is 1–32 characters of
 `[0-9A-Za-z_-.:]`; anything else is refused whole (never truncated) with
-`invalid_client_order_id`. The same id with the same content returns the original order; with
-other content it is refused with `duplicate_client_order_id`. System orders (triggers fired,
+`invalid_client_order_id`. In split mode (gateway + OMS) and on REST, the same id with the same
+content returns the original order, and other content is refused with
+`duplicate_client_order_id` (also for a second order with the same id inside one `place_orders`
+batch). The single-desk WS path does not dedupe client order ids. System orders (triggers fired,
 liquidations) carry no client order id; a fired trigger's child links to it by
 `parent_order_id`. An order sent before `auth` succeeds gets `AUTH_ERROR`.
 

@@ -8,6 +8,7 @@ pub async fn handle_oms_order(
     personal_tx: &WsReplySender,
     owns_order: impl Fn(u64) -> bool,
     user_lock: &crate::gateway_link::UserLock,
+    admissions: Option<&mut crate::entry::admissions::Admissions>,
 ) -> Option<Vec<u8>> {
     if !is_user_owned_by_this_desk(state, user_id) {
         return Some(ws_sbe::encode_error("wrong OMS shard"));
@@ -32,7 +33,7 @@ pub async fn handle_oms_order(
             | ClientMsg::CancelAll | ClientMsg::CancelSymbol { .. } | ClientMsg::Ping)) => {
             let mut session = WsSession::new();
             session.user_id = Some(user_id);
-            handle_client_message(message, &mut session, state, personal_tx, Some(user_lock)).await
+            handle_client_message(message, &mut session, state, personal_tx, Some(user_lock), admissions).await
         }
         _ => Some(ws_sbe::encode_error("unsupported OMS command")),
     }
@@ -44,6 +45,9 @@ pub(crate) async fn handle_client_message(
     state: &AppState,
     personal_tx: &WsReplySender,
     user_lock: Option<&crate::gateway_link::UserLock>,
+    // Client order id dedupe: the split worker's; None = no dedupe
+    // (single-desk WS).
+    admissions: Option<&mut crate::entry::admissions::Admissions>,
 ) -> Option<Vec<u8>> {
     match msg {
         ClientMsg::Auth { token } => match user_service::verify_token(&token) {
@@ -140,7 +144,7 @@ pub(crate) async fn handle_client_message(
         ClientMsg::Ping => Some(ws_sbe::encode_pong()),
 
         ClientMsg::PlaceOrder(input) => {
-            ws_place_order(input, session, state, personal_tx, user_lock).await
+            ws_place_order(input, session, state, personal_tx, user_lock, admissions).await
         }
 
         ClientMsg::CancelSymbol { symbol } => {
@@ -156,7 +160,7 @@ pub(crate) async fn handle_client_message(
         }
 
         ClientMsg::PlaceOrders { batch_id, orders } => {
-            ws_place_orders(batch_id, orders, session, state, user_lock).await
+            ws_place_orders(batch_id, orders, session, state, user_lock, admissions).await
         }
 
         ClientMsg::BatchCancel { order_ids } => {

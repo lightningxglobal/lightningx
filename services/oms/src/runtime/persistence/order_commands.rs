@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) fn db_upsert_order(
     id: i64,
+    user_id: i64,
     symbol: [u8; 16],
     side: u8,
     order_type: [u8; 16],
@@ -13,25 +14,28 @@ pub(super) fn db_upsert_order(
     client_order_id: [u8; 32],
     persist_pub: &impl PersistSink,
 ) {
-    // PR5c: this variant is now only pushed by the PARTIAL_FILL
-    // path in the spin thread (do_freeze=false). Publish an
-    // OrderFillUpdate frame so Redis HASH sees the new
-    // filled/status, and let pg-writer apply the same update
-    // asynchronously to PG. No DB worker SQL here.
-    let _ = price;
-    let _ = qty;
-    let _ = freeze_price;
-    let _ = symbol;
-    let _ = order_type;
-    let _ = client_order_id;
-    let _ = side;
+    // The first engine event of an order that did not rest first (a taker
+    // filled on arrival, a GTC order partially filled on arrival, an IOC
+    // cancelled): no ACCEPTED came before it, so this is the order's insert
+    // frame. Publish the whole row in its current status; pg-writer inserts
+    // it (already terminal if it closed) or only moves an existing row
+    // forward, and redis-writer keeps it only while it is open.
     publish_frame(
         persist_pub,
-        &PersistFrame::order_fill_update(OrderFillUpdatePayload {
+        &PersistFrame::order_upsert(OrderUpsertPayload {
             id,
-            filled,
+            user_id,
+            symbol,
+            side,
             status,
-            _pad: [0; 7],
+            _pad: [0; 6],
+            order_type,
+            price,
+            qty,
+            filled,
+            freeze_price,
+            client_order_id,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
         }),
     );
 }
@@ -150,5 +154,43 @@ pub(super) fn db_batch_delete_order(
             persist_pub,
             &PersistFrame::order_delete(OrderDeletePayload { id }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightning_transport::wire::persist_event::unpack_str;
+
+    /// The first engine event of an order that filled (or partially filled)
+    /// on arrival has no ACCEPTED before it, so no insert frame either: it
+    /// must publish the whole row, already in its status, or the order never
+    /// gets a row and its trades point at nothing.
+    #[test]
+    fn first_event_publishes_the_whole_row_in_its_status() {
+        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(4));
+        db_upsert_order(
+            42,
+            77,
+            pack_str("BTC_USDT"),
+            1,
+            pack_str("limit"),
+            50_000.0,
+            0.2,
+            0.2,
+            DbOrderStatus::Completed.as_u8(),
+            50_000.0,
+            pack_str("c-1"),
+            &persist,
+        );
+        let frame = persist.pop().expect("one frame");
+        assert!(persist.pop().is_none());
+        let row = frame.as_order_upsert().expect("an insert frame, not a fill update");
+        let (id, user_id, side, status, qty, filled) =
+            (row.id, row.user_id, row.side, row.status, row.qty, row.filled);
+        assert_eq!((id, user_id, side, status), (42, 77, 1, DbOrderStatus::Completed.as_u8()));
+        assert_eq!((qty, filled), (0.2, 0.2));
+        assert_eq!(unpack_str(&row.symbol), "BTC_USDT");
+        assert_eq!(unpack_str(&row.client_order_id), "c-1");
     }
 }

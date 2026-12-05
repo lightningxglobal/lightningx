@@ -123,7 +123,7 @@ pub(crate) fn process_db_cmd(
     match cmd {
         DbCmd::UpsertOrder {
             id,
-            user_id: _user_id,
+            user_id,
             symbol,
             side,
             order_type,
@@ -137,6 +137,7 @@ pub(crate) fn process_db_cmd(
         } => {
             db_upsert_order(
                 id,
+                user_id,
                 symbol,
                 side,
                 order_type,

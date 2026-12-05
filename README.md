@@ -278,7 +278,8 @@ Earlier changes in this version that set the deploy order (all one wipe deploy):
 A trade's id is the matching engine's per-symbol trade sequence: from 1, +1 per fill, carried
 by engine snapshots, journal replay and execution-log replay; a boot that seeds the books from
 PostgreSQL (no journal, no execution log) continues after the symbol's highest `trade_id` in
-`trades` or `fills`. The engine sends it in `TradeNotification.sequence` and, on a taker execution
+`trades` or `fills`, and so does a journal-mode boot that finds nothing to replay for the symbol
+(no snapshot, no prior recording, empty execution log). The engine sends it in `TradeNotification.sequence` and, on a taker execution
 (OrderUpdate kind 6), in the 8 bytes that hold `remaining_qty` on the other kinds (always 0
 there before). The frame keeps its template and size and no OMS reads that slot on kind 6, so
 the engine and the OMS need not be upgraded together for it; an OMS reading an older engine

@@ -1,5 +1,22 @@
 use super::*;
 
+/// The trade id a journal-mode symbol thread continues after when nothing
+/// replays: no snapshot, no prior recording and no execution log entry.
+/// Without it trade ids would restart at 1 over the stored ones (a fills /
+/// trades key collision pg-writer drops). `None`: something restores the
+/// sequence exactly, or nothing is stored.
+pub(crate) fn empty_journal_trade_seed(
+    has_snapshot: bool,
+    prior_recordings: usize,
+    execution_log_end: u64,
+    stored_last_trade_id: Option<u64>,
+) -> Option<u64> {
+    if has_snapshot || prior_recordings > 0 || execution_log_end > 0 {
+        return None;
+    }
+    stored_last_trade_id.filter(|&last| last > 0)
+}
+
 /// Spawn one fully-independent matching thread for a single symbol.
 ///
 /// Each thread creates its own AeronClient connection — this avoids the 3rd
@@ -17,6 +34,9 @@ pub(crate) fn spawn_symbol_thread(
     // replay skips everything up to here (T4).
     snap_bound: Option<(i64, i64)>,
     execution_path: Option<PathBuf>,
+    // Journal mode: the highest trade id stored in PG for this symbol
+    // (read by main before the thread starts: no DB here).
+    stored_last_trade_id: Option<u64>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name(format!("match-{}", symbol))
@@ -209,6 +229,15 @@ pub(crate) fn spawn_symbol_thread(
                     symbol,
                     recordings.len()
                 );
+                if let Some(last) = empty_journal_trade_seed(
+                    snap_bound.is_some(),
+                    recordings.len(),
+                    replay_end,
+                    stored_last_trade_id,
+                ) {
+                    engine.seed_trade_sequence(last);
+                    tracing::info!("[{symbol}] journal empty: trade ids continue after stored {last}");
+                }
                 journal_pending.extend(recordings);
                 journal_replayer = Some(replayer);
                 _journal_recorder = Some(

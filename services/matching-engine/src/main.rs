@@ -74,27 +74,39 @@ async fn cancel_unrestable_orders(pool: &sqlx::PgPool, symbols: &[String]) -> sq
 /// roll-back-then-forward also continues). Ids of trades not yet flushed by
 /// pg-writer at boot are not seen; pg-writer counts any resulting
 /// collision. Journal and execution-log boots restore the sequence
-/// exactly and never call this.
+/// exactly and never call this (an empty journal uses
+/// [`stored_last_trade_ids`] instead: see `empty_journal_trade_seed`).
 async fn seed_trade_sequences(
     pool: &sqlx::PgPool,
     engines: &mut HashMap<String, MatchingEngine>,
 ) -> anyhow::Result<()> {
+    let symbols: Vec<String> = engines.keys().cloned().collect();
+    let stored = stored_last_trade_ids(pool, &symbols).await?;
     for (symbol, engine) in engines.iter_mut() {
-        let last: i64 =
-            sqlx::query_scalar(
-                "SELECT GREATEST(
-                     (SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1),
-                     (SELECT COALESCE(MAX(trade_id), 0) FROM fills WHERE symbol = $1))",
-            )
-                .bind(symbol.as_str())
-                .fetch_one(pool)
-                .await?;
-        engine.seed_trade_sequence(stored_last_trade_id(symbol, last)?);
+        let last = stored.get(symbol).copied().unwrap_or(0);
+        engine.seed_trade_sequence(last);
         if last > 0 {
             tracing::info!("[{symbol}] trade ids continue after {last}");
         }
     }
     Ok(())
+}
+
+/// Per symbol, the highest `trade_id` stored in `trades` or `fills`.
+async fn stored_last_trade_ids(pool: &sqlx::PgPool, symbols: &[String]) -> anyhow::Result<HashMap<String, u64>> {
+    let mut stored = HashMap::with_capacity(symbols.len());
+    for symbol in symbols {
+        let last: i64 = sqlx::query_scalar(
+            "SELECT GREATEST(
+                 (SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1),
+                 (SELECT COALESCE(MAX(trade_id), 0) FROM fills WHERE symbol = $1))",
+        )
+        .bind(symbol.as_str())
+        .fetch_one(pool)
+        .await?;
+        stored.insert(symbol.clone(), stored_last_trade_id(symbol, last)?);
+    }
+    Ok(stored)
 }
 
 /// Wait until a symbol thread ends — panicked (boot failure, replay
@@ -227,6 +239,19 @@ mod tests {
             after,
             vec![(5, Some(2)), (5, Some(2)), (5, Some(2)), (3, None), (2, None), (4, None), (1, None)]
         );
+    }
+
+    /// A journal-mode thread seeds its trade ids from PG only when nothing
+    /// replays (no snapshot, no prior recording, empty execution log).
+    #[test]
+    fn empty_journal_seeds_trade_ids_from_the_stored_max() {
+        use crate::matching::empty_journal_trade_seed as seed;
+        assert_eq!(seed(false, 0, 0, Some(41)), Some(41), "empty journal: continue after PG");
+        assert_eq!(seed(false, 0, 0, Some(0)), None, "nothing stored");
+        assert_eq!(seed(false, 0, 0, None), None, "not journal mode");
+        assert_eq!(seed(true, 0, 0, Some(41)), None, "the snapshot carries the sequence");
+        assert_eq!(seed(false, 2, 0, Some(41)), None, "the replay restores the sequence");
+        assert_eq!(seed(false, 0, 7, Some(41)), None, "the execution log restores the sequence");
     }
 
     /// A PG-seeded engine continues after its own symbol's highest stored
@@ -696,6 +721,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Journal mode: the stored trade ids, for a symbol thread that finds
+    // its journal empty (nothing else restores its trade sequence then).
+    let mut journal_trade_seeds = if journal_mode {
+        stored_last_trade_ids(&pool, &symbols).await?
+    } else {
+        HashMap::new()
+    };
+
     // PG-seeded boot only: cancel this engine's stale market / IOC / FOK
     // orders from the crash, which the seed skipped.
     if !(journal_mode || execution_dir.is_some()) {
@@ -851,6 +884,7 @@ async fn main() -> anyhow::Result<()> {
             snapshot_pool.clone(),
             snap_bound,
             execution_dir.as_ref().map(|dir| symbol_execution_path(dir, symbol)).transpose()?,
+            journal_trade_seeds.remove(symbol),
         );
         handles.push((symbol.clone(), handle));
     }

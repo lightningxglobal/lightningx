@@ -232,6 +232,35 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
 
 ### Deploying this version
 
+#### Release rule and deploy order (data-model phases 1 and 2)
+
+This release is **roll-forward only**. Migrations 040 (orders recreated with code columns), 041
+(`trigger_orders` dropped) and 042 (`trades` re-keyed, `trade_side_pnl` dropped, `fills` added)
+drop the tables older binaries read; rolling any process back past them needs another wipe.
+Migration 043 only adds the partial index `idx_orders_client_order_id_id` (the split OMS's boot
+preload of client order ids) and is safe on its own. The sections below give each change's
+details; deploy the release as one wipe deploy in this order:
+
+1. Stop everything and wipe PostgreSQL, Redis, the Aeron archive, the matcher journal and the
+   matcher execution logs (`MATCHER_EXECUTION_DIR`).
+2. Start aeronmd.
+3. Start `pg-writer` and `redis-writer`; the first of them applies migrations 039→043 (the OMS
+   and `kline-service` also run the migration list at boot, skipping by name what is applied).
+4. Start the matching engine and wait until it is ready. Its version must be at least the OMS's:
+   an older engine sends no trade id, so the OMS writes no taker `fills` row (see "Fills and
+   trade rows"); its boot SQL also reads the 040 `orders` columns.
+5. Start the OMS: `desk-server`, or all `oms` shards together (shards exchange
+   `CounterForwardOrderMeta`, whose bytes changed meaning; see the table below).
+6. Start the gateways and read services, all at this release: `pri-gateway` (customer WS frames),
+   `market-data-gateway` (`TRADE` frame with `trade_id`), `query-service` (reads the 040/042
+   `orders`, `trades` and `fills` columns), `lightning-data` (reads `trades.trade_id` and
+   `trades.taker_side`; an older binary reads `trades.id` and fails on every trades query once
+   042 is applied), `kline-service` (no format change; reads only price, quantity and symbol of
+   `TradeNotification`) and `account-service` (refusals are now JSON 400s; reads no table these
+   migrations change).
+7. Start the market maker and the other customer clients, updated for the customer formats
+   below.
+
 #### Customer order protocol (order entry reasons and client order ids)
 
 This version changes only customer-facing formats on top of the formats listed below. Nothing
@@ -246,7 +275,7 @@ engine and the OMS may be upgraded independently for this change.
 | Transfer body `amount` (decimal string) and transfer lists' `amount` | `pri-gateway` parses the body and still sends `amount_atoms` to the OMS management port (that internal format is unchanged, so `pri-gateway` and the OMS need not go together for this); OMS and query service write the lists | each of `pri-gateway`, the OMS and the query service with the customer clients |
 | `POST /api/withdrawals` `amount` (decimal string), withdrawal replies' `amount` / `fee`, `GET /api/trading-account` amounts (decimal strings, no `_atoms` suffix; the OMS management `/mgmt/v1/trading-account` view is built by the same function) | OMS | OMS and the customer clients (and any admin tool reading the management view) |
 | Query service `GET /api/trading-account`, `/api/funding-account` (`/api/accounts`), `/api/positions` amounts (decimal strings, no `_atoms` fields; `decimals` dropped) | query service | query service and the customer clients |
-| `CounterForwardOrderMeta` client order id bytes (OMS shard → OMS shard, layout unchanged) | OMS shards | all OMS shards (as before) |
+| `CounterForwardOrderMeta` (OMS shard → OMS shard): same size, but the former 16-byte order type string now holds the order terms as model codes (`order_type`, `time_in_force`, `flags`, `source`) and `created_at_ms`; the client order id bytes are a validated id | OMS shards | all OMS shards together |
 
 `pub-gateway` only builds market-data frames (`TRADE` side is a `Side` code since the trade
 side change) and is not affected.
@@ -328,6 +357,9 @@ bps × 100); the fills' fees are exactly what the insurance fund received. The r
 - No-rollback point: migration 042 (it drops `trade_side_pnl` and the trade fee columns and
   re-keys `trades`). An OMS older than this change publishes only kinds 4/12, which the new
   writers skip, so no trades or fills rows are written; rolling back past 042 needs a wipe.
+  The readers of `trades` / `fills` must be at this version too: `query-service` and
+  `lightning-data` (an older `lightning-data` selects `trades.id`, which 042 removes, so its
+  `/api/market/trades` fails).
 
 #### Customer fills and trade ids (phase 2 of the data-model change)
 
@@ -345,15 +377,14 @@ query service paged list carry the same items) and `GET /api/fills` serves the s
   repeat after restarts and do not match the `fills` rows.
 - The OMS `GET /api/fills` and the query service read the `fills` table (migration 042), so they
   show rows only once the OMS writes them (see "Fills and trade rows").
-- Deploy as one wipe deploy with phase 1 (D9): wipe PostgreSQL, Redis, the Aeron archive, the
-  matcher journal and execution logs; then start aeronmd, `pg-writer` + `redis-writer`, the
-  matching engine (wait until ready), the OMS (`desk-server` or the `oms` shards), the gateways
-  (`pri-gateway`, `market-data-gateway`) and the market maker. Customer clients that decode
-  `TRADE` or read `/api/trades` must be updated; there are no compatibility shims.
+- Deploy as one wipe deploy with phase 1 (D9), in the order of "Release rule and deploy order"
+  above. Customer clients that decode `TRADE` or read `/api/trades` must be updated; there are
+  no compatibility shims.
 
 #### Accounts and wipe
 
-- Before deploying it, wipe PostgreSQL, Redis, the Aeron archive and the matcher journal.
+- Before deploying it, wipe PostgreSQL, Redis, the Aeron archive, the matcher journal and the
+  matcher execution logs (`MATCHER_EXECUTION_DIR`).
   Never deploy it onto existing data: legacy `risk_accounts` rows with no cash are restored
   at their old equity, which mirrored the wallet, so that money would exist twice; and an
   Aeron archive replayed into an empty database re-applies old absolute wallet overwrites.
@@ -364,9 +395,8 @@ query service paged list carry the same items) and `GET /api/fills` serves the s
   contains it, and the next boot applies it again. Upgrade `pg-writer` and `redis-writer`
   first. They refuse `AccountSet` and absolute `InsuranceFundSet` frames (logged, counted as
   `refused_absolute`); nothing at this version emits them.
-- Start order: aeronmd → `pg-writer` and `redis-writer` → matching engine (wait until it is
-  ready) → OMS → gateways → market maker. The engine cancels stale and crossed orders
-  directly in PostgreSQL at startup, so the OMS must take its boot snapshot after that.
+- Start order: see "Release rule and deploy order" above. The engine cancels stale and crossed
+  orders directly in PostgreSQL at startup, so the OMS must take its boot snapshot after that.
 
 #### Migration 038
 

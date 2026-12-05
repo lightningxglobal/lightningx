@@ -382,6 +382,127 @@ mod tests {
         assert!(frames.iter().all(|f| f.as_account_set().is_none()));
     }
 
+    // ── Liquidation orders reserve no order margin ───────────────────────
+    const LIQ_PRICE: f64 = 49_000.0;
+
+    /// The return worker of the OMS binary, fed by the returned sender.
+    fn spawn_return(state: &AppState, cache: Arc<DashMap<u64, OrderRuntimeMeta>>) -> crossbeam_channel::Sender<OmsReturnEvent> {
+        let (events, rx) = crossbeam_channel::unbounded();
+        let s = state.clone();
+        let locks = crate::gateway_link::new_user_locks();
+        // run_return_recv never returns; the thread ends with the test binary.
+        std::thread::spawn(move || run_return_recv(
+            true, "test-return".into(), s.persist_pub.clone().unwrap(),
+            s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
+            cache, HashMap::new(), None, None, s.desk_id as u64,
+            Some(rx), Some(locks), None, s.pending_meta.clone(), s.pending_orders.clone(),
+            Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
+            0, None,
+        ));
+        events
+    }
+
+    /// A liquidation sell of `qty` as the risk tick registers it. The
+    /// margin is what the tick used to put there although it reserved
+    /// nothing: the release sites must not trust it.
+    fn register_liquidation(state: &AppState, order_id: u64, user: i64, qty: f64) {
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
+        state.pending_meta.insert(order_id, lightning_transport::OrderMeta {
+            user_id: user,
+            symbol: sym("BTC_USDT"),
+            side: 1,
+            order_type: lightning_transport::pack_str16("liq-sell"),
+            price: None,
+            qty,
+            client_order_id: format!("liq-{order_id}"),
+            freeze_price: 0.0,
+            initial_margin_atoms: BUY_MARGIN,
+            provisional_persisted: false,
+            first_reply_slot: None,
+            liq_price_ticks: rules.price_to_ticks(LIQ_PRICE).unwrap(),
+        });
+    }
+
+    fn liq_update(kind: u8, order_id: u64, user: i64, fill_qty: f64, remaining_qty: f64) -> OmsReturnEvent {
+        OmsReturnEvent::Order(OrderUpdateMsg {
+            kind, reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            order_id, client_order_id: order_id, participant_id: user as u64,
+            fill_price: LIQ_PRICE, fill_qty, remaining_qty, timestamp: 0,
+        })
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A liquidation IOC cancelled as its first event (no liquidity),
+    /// tick after tick, leaves the user's resting order backed.
+    #[tokio::test]
+    async fn cancelled_liquidation_orders_release_no_order_margin() {
+        use lightning_domain::risk::RiskStatus;
+        use lightning_transport::order_update_kind::CANCELLED;
+        let user = 7;
+        let state = margin_state(user, 1_000);
+        let cache = Arc::new(DashMap::new());
+        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, 0, sym("BTC_USDT"), BUY_MARGIN);
+        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+        let before = state.risk_engine.account_view(user).unwrap();
+        let events = spawn_return(&state, cache);
+
+        for order_id in 900..903 {
+            state.risk_engine.set_account_status(user, RiskStatus::Liquidating);
+            register_liquidation(&state, order_id, user, FILL_QTY);
+            events.send(liq_update(CANCELLED, order_id, user, 0.0, FILL_QTY)).unwrap();
+            wait_for("cancel handled", || {
+                state.risk_engine.account_view(user).unwrap().status == RiskStatus::LiquidationPending
+            });
+        }
+        let after = state.risk_engine.account_view(user).unwrap();
+        assert_eq!(
+            (after.order_margin, after.available, after.transferable),
+            (before.order_margin, before.available, before.transferable),
+        );
+        assert_eq!(after.order_margin, BUY_MARGIN);
+    }
+
+    /// A filled liquidation order closes the position (on_fill releases
+    /// its margin) and leaves the user's resting order backed.
+    #[tokio::test]
+    async fn filled_liquidation_order_releases_no_order_margin() {
+        use lightning_transport::order_update_kind::{ACCEPTED, FILLED};
+        let user = 7;
+        let state = margin_state(user, 1_000);
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
+        let lots = rules.quantity_to_lots(FILL_QTY).unwrap();
+        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+        state.risk_engine.on_fill(
+            user, sym("BTC_USDT"), 0, rules.price_to_ticks(FILL_PRICE).unwrap(), lots, BUY_MARGIN,
+            rules.notional_scale, rules.default_leverage, rules.maintenance_rate_bps, 0,
+        );
+        let cache = Arc::new(DashMap::new());
+        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, 0, sym("BTC_USDT"), BUY_MARGIN);
+        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+        assert_eq!(state.risk_engine.account_view(user).unwrap().used_margin, BUY_MARGIN);
+        let events = spawn_return(&state, cache.clone());
+
+        let order_id = 950;
+        state.risk_engine.set_account_status(user, lightning_domain::risk::RiskStatus::Liquidating);
+        register_liquidation(&state, order_id, user, FILL_QTY);
+        events.send(liq_update(ACCEPTED, order_id, user, 0.0, FILL_QTY)).unwrap();
+        events.send(liq_update(FILLED, order_id, user, FILL_QTY, 0.0)).unwrap();
+        wait_for("liquidation settled", || {
+            state.risk_engine.positions.get(&(user, sym("BTC_USDT"))).is_none()
+                && !cache.contains_key(&order_id)
+        });
+
+        let view = state.risk_engine.account_view(user).unwrap();
+        assert_eq!((view.used_margin, view.order_margin), (0, BUY_MARGIN));
+    }
+
     // ── Fills settle in the trading accounts only ────────────────────────
     const TAKER: i64 = 7;
     const MAKER: i64 = 8;
@@ -2434,23 +2555,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         symbol: evt.symbol,
                     };
 
-                    // Notional and margin for fill accounting on the close.
-                    let mark_ticks = risk_engine_tick.mark_price_ticks(&evt.symbol).unwrap_or(0);
-                    let notional = if mark_ticks > 0 {
-                        lightning_domain::risk::calc::calc_notional_atoms(
-                            mark_ticks,
-                            tranche_lots,
-                            rules.notional_scale,
-                        )
-                    } else {
-                        0
-                    };
-                    let margin_atoms =
-                        lightning_domain::risk::calc::calc_initial_margin_atoms(
-                            notional,
-                            rules.default_leverage,
-                        );
-
                     // Register metadata so on_fill can settle user at liq_price_ticks
                     // and credit the spread to the insurance fund.
                     let order_type = if liq_side == 0 { "liq-buy" } else { "liq-sell" };
@@ -2465,7 +2569,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             qty: rules.lots_to_quantity(tranche_lots),
                             client_order_id: format!("liq-{}", order_id),
                             freeze_price: 0.0,
-                            initial_margin_atoms: margin_atoms,
+                            // A liquidation order reserves no order margin;
+                            // on_fill settles the position's own margin.
+                            initial_margin_atoms: 0,
                             provisional_persisted: false,
                             first_reply_slot: None,
                             liq_price_ticks: evt.liq_price_ticks,

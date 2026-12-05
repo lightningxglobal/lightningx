@@ -6,7 +6,8 @@ pub(crate) fn release_rejected_reservation(
     risk_engine: &lightning_domain::risk::RiskEngine,
     persist: &impl PersistSink,
 ) {
-    if meta.initial_margin_atoms > 0 {
+    // A liquidation order reserved nothing, whatever its meta says.
+    if meta.initial_margin_atoms > 0 && meta.liq_price_ticks == 0 {
         risk_engine.release_order_margin(meta.user_id, meta.initial_margin_atoms);
     }
     if meta.liq_price_ticks != 0 {

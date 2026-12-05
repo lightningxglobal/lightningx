@@ -369,20 +369,6 @@ pub(super) async fn handle_debug_mark_price(
             _pad: [0; 9],
             symbol: evt.symbol,
         };
-        let mark_ticks = s.risk_engine.mark_price_ticks(&evt.symbol).unwrap_or(0);
-        let notional = if mark_ticks > 0 {
-            lightning_domain::risk::calc::calc_notional_atoms(
-                mark_ticks,
-                evt.qty_lots,
-                liq_rules.notional_scale,
-            )
-        } else {
-            0
-        };
-        let margin_atoms = lightning_domain::risk::calc::calc_initial_margin_atoms(
-            notional,
-            liq_rules.default_leverage,
-        );
         let order_type = if liq_side == 0 { "liq-buy" } else { "liq-sell" };
         s.pending_meta.insert(
             order_id,
@@ -395,7 +381,8 @@ pub(super) async fn handle_debug_mark_price(
                 qty: liq_rules.lots_to_quantity(evt.qty_lots),
                 client_order_id: format!("liq-{}", order_id),
                 freeze_price: 0.0,
-                initial_margin_atoms: margin_atoms,
+                // A liquidation order reserves no order margin.
+                initial_margin_atoms: 0,
                 provisional_persisted: false,
                 first_reply_slot: None,
                 liq_price_ticks: evt.liq_price_ticks,

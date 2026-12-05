@@ -444,7 +444,8 @@ pub(crate) fn run_return_recv(
                 if kind == order_update_kind::REJECTED {
                     release_rejected_reservation(client_order_id, meta, &risk_engine, &persist_pub);
                 } else if kind == order_update_kind::CANCELLED {
-                    if meta.initial_margin_atoms > 0 {
+                    // A liquidation order reserved nothing to release.
+                    if meta.initial_margin_atoms > 0 && meta.liq_price_ticks == 0 {
                         risk_engine.release_order_margin(meta.user_id, meta.initial_margin_atoms);
                     }
                     // B1: if a liquidation IOC was CANCELLED (e.g. no
@@ -468,7 +469,7 @@ pub(crate) fn run_return_recv(
                     // This path handles GTC ACCEPTED→CANCELLED: pending_meta
                     // was consumed on ACCEPTED so ws_meta is None above.
                     if let Some(m) = runtime_meta(&order_meta_cache, order_id) {
-                        if m.remaining_margin_atoms > 0 {
+                        if m.remaining_margin_atoms > 0 && m.liq_price_ticks == 0 {
                             risk_engine.release_order_margin(
                                 m.user_id,
                                 m.remaining_margin_atoms,
@@ -760,7 +761,9 @@ pub(crate) fn run_return_recv(
             {
                 if kind == order_update_kind::FILLED || terminal_ioc_partial {
                     if let Some(meta) = runtime_meta(&order_meta_cache, order_id) {
-                        if meta.remaining_margin_atoms > 0 {
+                        // Liquidation orders reserved nothing; their fills
+                        // consume nothing either.
+                        if meta.remaining_margin_atoms > 0 && meta.liq_price_ticks == 0 {
                             risk_engine.release_order_margin(
                                 meta.user_id,
                                 meta.remaining_margin_atoms,

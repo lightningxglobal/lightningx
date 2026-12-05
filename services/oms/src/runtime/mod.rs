@@ -3277,17 +3277,22 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             // trigger leaves the book.
                             due_if_admitted(&mut book, mark, persist_t.as_deref())
                         };
-                        for t in fired {
+                        for (direction, t) in fired {
                             let oid = next_id_t
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                                 as i64;
-                            inject_trigger_order(
+                            let back_to_book = inject_trigger_order(
                                 &pool_t, &engine_t, &cmd_tx_t, &pending_meta_t, &runtime_meta_t,
                                 resp_stream_t, t.id, oid, t.user_id, &symbol, t.side,
                                 t.is_market, t.price_ticks, t.qty_lots,
                                 /*already_marked=*/ false,
                             )
                             .await;
+                            // Still untriggered in PG: fires on a later tick
+                            // (with a fresh child id), not only after a restart.
+                            if back_to_book {
+                                entry.value().lock().insert(direction, t);
+                            }
                         }
                     }
                 }

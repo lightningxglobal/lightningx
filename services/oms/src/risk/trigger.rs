@@ -86,8 +86,9 @@ impl TriggerBook {
 
     /// Pop every trigger due at `mark`. Crossing-boundary lookup is
     /// O(log n); extraction is O(k log n) for the k fired orders.
-    /// Equality fires (mark == trigger is a touch).
-    pub fn due(&mut self, mark_ticks: i64) -> Vec<PendingTrigger> {
+    /// Equality fires (mark == trigger is a touch). Each comes with its
+    /// direction, so a firing that fails can put it back.
+    pub fn due(&mut self, mark_ticks: i64) -> Vec<(TriggerDirection, PendingTrigger)> {
         let mut fired = Vec::new();
         // Rising: all triggers with price <= mark.
         loop {
@@ -98,7 +99,7 @@ impl TriggerBook {
             // next_back gives the HIGHEST due key; popping from the front
             // would also work — order among simultaneously-due triggers
             // is by (price, id), deterministic either way.
-            fired.push(self.rising.remove(&key).expect("present"));
+            fired.push((TriggerDirection::Rising, self.rising.remove(&key).expect("present")));
             if self.rising.range(..=(mark_ticks, i64::MAX)).next().is_none() {
                 break;
             }
@@ -108,7 +109,7 @@ impl TriggerBook {
             let Some((&key, _)) = self.falling.range((mark_ticks, i64::MIN)..).next() else {
                 break;
             };
-            fired.push(self.falling.remove(&key).expect("present"));
+            fired.push((TriggerDirection::Falling, self.falling.remove(&key).expect("present")));
         }
         fired
     }
@@ -182,7 +183,7 @@ mod tests {
         // Mark drops to 4_900_000: triggers at 4_900_000 and 4_950_000
         // are touched (mark <= trigger); 4_800_000 still armed.
         let fired = book.due(4_900_000);
-        let mut ids: Vec<i64> = fired.iter().map(|x| x.id).collect();
+        let mut ids: Vec<i64> = fired.iter().map(|(_, x)| x.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 2]);
         assert_eq!(book.len(), 1, "deep trigger still armed");
@@ -200,7 +201,7 @@ mod tests {
         assert!(book.due(5_099_999).is_empty(), "below both");
         let fired = book.due(5_100_000);
         assert_eq!(fired.len(), 1, "touch fires");
-        assert_eq!(fired[0].id, 1);
+        assert_eq!(fired[0], (TriggerDirection::Rising, t(1, 5_100_000)));
         let fired = book.due(5_300_000);
         assert_eq!(fired.len(), 1, "cross fires the rest");
     }

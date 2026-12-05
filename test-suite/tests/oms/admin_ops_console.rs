@@ -170,6 +170,7 @@ async fn halt_resume_and_fee_override_persist() {
             .await
             .expect("uid");
         if uid % 4 == 0 {
+            transfer_to_trading(&http, &base(), &t, 1_000_000_000_000).await;
             token = Some(t);
             break;
         }

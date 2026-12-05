@@ -146,6 +146,59 @@ pub fn pg_url() -> String {
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string())
 }
 
+/// Move `amount_atoms` USDT from the user's wallet into their trading
+/// account through `POST /api/transfers`, then wait until the transfer row
+/// is `done` (10 s limit). Panics on a rejected transfer or a timeout.
+pub async fn transfer_to_trading(http: &reqwest::Client, base: &str, token: &str, amount_atoms: i64) {
+    let client_transfer_id = format!("test-{}", uuid::Uuid::new_v4().simple());
+    let reply: serde_json::Value = http
+        .post(format!("{base}/api/transfers"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "direction": "to_trading",
+            "amount_atoms": amount_atoms,
+            "client_transfer_id": client_transfer_id,
+        }))
+        .send()
+        .await
+        .expect("transfer")
+        .json()
+        .await
+        .expect("transfer json");
+    assert!(
+        reply["status"] == "pending" || reply["status"] == "done",
+        "transfer not accepted: {reply}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let listed: serde_json::Value = http
+            .get(format!("{base}/api/transfers"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("list transfers")
+            .json()
+            .await
+            .expect("list transfers json");
+        let status = listed["transfers"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["client_transfer_id"] == client_transfer_id.as_str()))
+            .map(|r| r["status"].clone());
+        if status.as_ref().is_some_and(|s| s == "done") {
+            return;
+        }
+        assert!(
+            status.as_ref().is_none_or(|s| s == "pending"),
+            "transfer {client_transfer_id} failed: {listed}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "transfer {client_transfer_id} not done after 10 s: {listed}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Deterministic LCG for reproducible chaos timing.
 pub struct Lcg(pub u64);
 impl Lcg {

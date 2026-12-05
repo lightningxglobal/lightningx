@@ -228,6 +228,7 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
             .await
             .expect("uid");
         if uid % 4 == 0 {
+            transfer_to_trading(&http, &base(), &token, 1_000_000_000_000).await;
             owned.push((email, token));
             if owned.len() == 2 {
                 break;
@@ -237,7 +238,7 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
     assert_eq!(owned.len(), 2, "needed two shard-0 users out of 16 registrations");
     let (buyer_email, buyer) = owned.remove(0);
     let (seller_email, seller) = owned.remove(0);
-    // Registration already seeds 10,000 USDT (user_service::register) —
+    // Each user moved 10,000 USDT into the trading account above —
     // ample margin for two 0.01 BTC positions at $50k and 10x.
 
     // ── Open opposite positions through the real fill pipeline ─────────

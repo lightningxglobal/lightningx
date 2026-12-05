@@ -218,6 +218,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
             .await
             .expect("uid");
         if uid % 4 == 0 {
+            transfer_to_trading(&http, &base(), &token, 1_000_000_000_000).await;
             owned.push((email, token));
             if owned.len() == 2 {
                 break;

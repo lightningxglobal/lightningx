@@ -64,6 +64,22 @@ pub(crate) use counter_forward_debug;
 mod tests {
     use super::*;
 
+    /// ADL settles counterparties at the bankruptcy price; it must not run
+    /// on a stale posted mark. Depth marks and fresh posted marks allow it.
+    #[test]
+    fn adl_waits_for_a_fresh_posted_mark() {
+        let engine = lightning_domain::risk::RiskEngine::new();
+        let btc = sym("BTC_USDT");
+        assert!(adl_allowed(&engine, &btc), "no mark: run_adl finds nothing to do anyway");
+        engine.update_mark_price(btc, 1000, 1_000_000);
+        assert!(adl_allowed(&engine, &btc));
+        engine.set_mark_price(btc, 1000, 1_000_000);
+        assert!(adl_allowed(&engine, &btc));
+        engine.set_mark_stale_after_ms(0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(!adl_allowed(&engine, &btc));
+    }
+
     /// B4 and B5 guard depth-fed marks only. A posted mark is the index
     /// itself, and a stale posted mark keeps liquidating (deliberate).
     #[test]
@@ -1386,6 +1402,13 @@ mod tests {
     }
 }
 
+/// Whether the 10 ms tick may run ADL for the symbol. ADL closes
+/// counterparties at the bankruptcy price, so it waits while the symbol's
+/// posted mark is stale; plain liquidation keeps using that mark.
+fn adl_allowed(engine: &lightning_domain::risk::RiskEngine, symbol: &[u8; 16]) -> bool {
+    !engine.posted_mark_is_stale(symbol)
+}
+
 /// Why the 10 ms risk tick must not send a liquidation order, if it must
 /// not. B4 (no `INDEX_SOURCES`) and B5 (depth mark older than
 /// `MARK_FREEZE_THRESHOLD_SECS`) guard marks taken from the depth mid. A
@@ -2648,6 +2671,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 // liquidation IOC couldn't fill (rare; cold path).
                 for sym in symbols_tick.iter() {
                     let sym16 = lightning_transport::wire::persist_event::pack_str(sym);
+                    if !adl_allowed(&risk_engine_tick, &sym16) {
+                        continue;
+                    }
                     let rules =
                         lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     let adl = risk_engine_tick.run_adl(

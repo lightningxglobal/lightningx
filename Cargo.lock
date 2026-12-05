@@ -1631,6 +1631,7 @@ dependencies = [
  "lightning-domain",
  "lightning-infra",
  "lightning-matching-core",
+ "lightning-model",
  "lightning-storage",
  "lightning-transport",
  "parking_lot",

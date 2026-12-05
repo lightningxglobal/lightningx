@@ -47,12 +47,27 @@ impl PersistSink for StagedPersistFrames {
 
 impl StagedPersistFrames {
     pub(crate) fn flush(&self, queue: &crossbeam_queue::ArrayQueue<PersistFrame>) {
-        for mut frame in self.0.borrow_mut().drain(..) {
-            while let Err(pending) = queue.push(frame) {
-                frame = pending;
-                std::hint::spin_loop();
-            }
+        for frame in self.0.borrow_mut().drain(..) {
+            push_spinning(queue, frame);
         }
+    }
+}
+
+/// Pushes `frame`, spinning while the queue is full: the frame is never dropped.
+pub(crate) fn push_spinning(queue: &crossbeam_queue::ArrayQueue<PersistFrame>, mut frame: PersistFrame) {
+    while let Err(pending) = queue.push(frame) {
+        frame = pending;
+        std::hint::spin_loop();
+    }
+}
+
+/// A sink that never drops a frame. Only for frames whose loss would lose
+/// money (`TransferApplied`); everything else uses the dropping queue sink.
+pub(crate) struct SpinningQueue<'a>(pub(crate) &'a crossbeam_queue::ArrayQueue<PersistFrame>);
+
+impl PersistSink for SpinningQueue<'_> {
+    fn enqueue(&self, frame: PersistFrame) {
+        push_spinning(self.0, frame);
     }
 }
 

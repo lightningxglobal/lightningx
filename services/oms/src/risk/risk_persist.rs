@@ -74,7 +74,7 @@ pub fn risk_account_frame(engine: &RiskEngine, user_id: i64) -> Option<PersistFr
         .map(|s| PersistFrame::risk_account_set(risk_account_payload(s)))
 }
 
-fn risk_account_payload(s: AccountSnapshot) -> RiskAccountSetPayload {
+pub(crate) fn risk_account_payload(s: AccountSnapshot) -> RiskAccountSetPayload {
     RiskAccountSetPayload {
         user_id: s.user_id,
         equity_atoms: s.equity,

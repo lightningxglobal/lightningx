@@ -41,6 +41,12 @@ pub(super) fn trading_routes() -> Router<AppState> {
             get(handle_get_profile).patch(handle_update_profile),
         )
         .route("/api/kyc", post(handle_submit_kyc))
+        // Funding wallet <-> trading account
+        .route(
+            "/api/transfers",
+            get(handle_list_transfers).post(handle_create_transfer),
+        )
+        .route("/api/trading-account", get(handle_trading_account))
         // Accounts / balances
         .route("/api/accounts", get(handle_accounts))
         .route("/api/balances", get(handle_accounts))

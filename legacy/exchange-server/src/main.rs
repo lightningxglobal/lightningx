@@ -384,6 +384,10 @@ async fn main() -> anyhow::Result<()> {
         risk_tiers: Arc::new(lightning_domain::risk::calc::parse_risk_tiers(
             &std::env::var("RISK_TIERS").unwrap_or_default(),
         )),
+        // No persist stream here, so transfers answer 503.
+        transfers: Arc::new(lightning_oms::transfer::TransferService::new(
+            lightning_oms::gateway_link::new_user_locks(),
+        )),
     };
 
     tokio::spawn(market_data_broadcaster(state.clone()));

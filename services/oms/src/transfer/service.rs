@@ -1,0 +1,360 @@
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use crossbeam_queue::ArrayQueue;
+use lightning_domain::risk::{AccountSnapshot, RiskEngine};
+use lightning_model::{TransferDirection, TransferRejectReason, TransferStatus};
+use lightning_storage::pg::transfer_repository::{Begin, TransferRepository, TransferRow};
+use lightning_transport::wire::persist_event::{PersistFrame, TransferAppliedPayload};
+use sqlx::PgPool;
+
+use super::{Dedup, Outcome};
+use crate::entry::rest::AppState;
+use crate::gateway_link::{UserLock, user_state_lock};
+use crate::runtime::{PersistSink, SpinningQueue};
+
+/// Applies a transfer to the in-memory trading account and emits its
+/// `TransferApplied` frame. Runs the engine only if `dedup` has no outcome
+/// for `row_id` yet, and records the engine's answer there. The frame is
+/// enqueued while the account's guard is held, so pass a sink that never
+/// drops ([`SpinningQueue`]) outside tests.
+pub(crate) fn apply_in_memory(
+    engine: &RiskEngine,
+    dedup: &Dedup,
+    sink: &impl PersistSink,
+    row_id: i64,
+    user: i64,
+    direction: TransferDirection,
+    amount: i64,
+) -> Outcome {
+    dedup.first_outcome(row_id, || {
+        // Runs under the account's exclusive guard: no account map access.
+        let emit = |snapshot: AccountSnapshot| {
+            sink.enqueue(PersistFrame::transfer_applied(TransferAppliedPayload {
+                transfer_id: row_id,
+                user_id: user,
+                amount_atoms: amount,
+                direction: direction.code(),
+                _pad: 0,
+                trading_account_no: 0,
+                _pad2: [0; 4],
+                account: crate::risk::risk_persist::risk_account_payload(snapshot),
+            }));
+        };
+        let result = match direction {
+            TransferDirection::ToTrading => engine.transfer_in(user, amount, emit),
+            TransferDirection::ToFunding => engine.transfer_out(user, amount, emit),
+        };
+        match result {
+            Ok(()) => Outcome::Applied,
+            Err(reason) => Outcome::Rejected(reason),
+        }
+    })
+}
+
+fn reply_from_row(row: &TransferRow) -> TransferReply {
+    let status = u8::try_from(row.status).ok().and_then(TransferStatus::from_code);
+    let reason = row
+        .reject_reason
+        .and_then(|code| u8::try_from(code).ok())
+        .and_then(TransferRejectReason::from_code);
+    TransferReply {
+        transfer_id: row.id,
+        status: status.map_or("pending", TransferStatus::name),
+        reject_reason: reason.map(TransferRejectReason::name),
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+pub struct TransferReply {
+    pub transfer_id: i64,
+    /// "pending" | "done" | "rejected"
+    pub status: &'static str,
+    pub reject_reason: Option<&'static str>,
+}
+
+pub struct TransferService {
+    dedup: Dedup,
+    locks: Arc<[UserLock]>,
+}
+
+impl TransferService {
+    /// `locks` must be the table the fill/cancel settlement paths lock.
+    pub fn new(locks: Arc<[UserLock]>) -> Self {
+        Self { dedup: Dedup::default(), locks }
+    }
+
+    /// [`apply_in_memory`] under the user's state lock. Settlement holds the
+    /// same lock, and `on_fill` removes a closed position before it debits
+    /// the loss: a transfer in between would see neither.
+    pub(crate) fn apply_locked(
+        &self,
+        engine: &RiskEngine,
+        sink: &impl PersistSink,
+        row_id: i64,
+        user: i64,
+        direction: TransferDirection,
+        amount: i64,
+    ) -> Outcome {
+        let _guard = user_state_lock(&self.locks, user)
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        apply_in_memory(engine, &self.dedup, sink, row_id, user, direction, amount)
+    }
+
+    /// Full flow: `begin_*` → apply in memory → `reject` when the engine
+    /// refused. A repeated `client_id` converges on the first attempt's
+    /// outcome.
+    pub async fn submit(
+        &self,
+        state: &AppState,
+        user: i64,
+        direction: TransferDirection,
+        amount: i64,
+        client_id: &str,
+    ) -> Result<TransferReply, (StatusCode, String)> {
+        let Some(queue) = state.persist_pub.as_ref() else {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "transfers need the persist stream".into()));
+        };
+        self.submit_to(&state.db, &state.risk_engine, queue, user, direction, amount, client_id)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_to(
+        &self,
+        db: &PgPool,
+        engine: &RiskEngine,
+        queue: &ArrayQueue<PersistFrame>,
+        user: i64,
+        direction: TransferDirection,
+        amount: i64,
+        client_id: &str,
+    ) -> Result<TransferReply, (StatusCode, String)> {
+        let repo = TransferRepository::new(db);
+        let begin = match direction {
+            TransferDirection::ToTrading => repo.begin_to_trading(user, amount, client_id).await,
+            TransferDirection::ToFunding => repo.begin_to_funding(user, amount, client_id).await,
+        };
+        let row = match begin {
+            Ok(Begin::Created(row) | Begin::Existing(row)) => row,
+            Err(e) if e.to_string().contains("different parameters") => {
+                return Err((StatusCode::BAD_REQUEST, e.to_string()));
+            }
+            Err(e) => return Err(internal(e)),
+        };
+        if row.status != i16::from(TransferStatus::Pending.code()) {
+            return Ok(reply_from_row(&row));
+        }
+        let outcome = self.apply_locked(
+            engine,
+            &SpinningQueue(queue),
+            row.id,
+            user,
+            direction,
+            row.amount_atoms,
+        );
+        // Refund only on the engine's own refusal; any error leaves the row
+        // Pending and a retry converges on the recorded outcome.
+        if let Outcome::Rejected(reason) = outcome
+            && repo.reject(row.id, reason).await.map_err(internal)?
+        {
+            return Ok(TransferReply {
+                transfer_id: row.id,
+                status: TransferStatus::Rejected.name(),
+                reject_reason: Some(reason.name()),
+            });
+        }
+        // Applied (or the row already left Pending): an applied row turns
+        // Done once pg-writer has stored the TransferApplied frame.
+        let row = repo
+            .get(row.id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| internal("transfer row disappeared"))?;
+        Ok(reply_from_row(&row))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Frames(RefCell<Vec<PersistFrame>>);
+
+    impl PersistSink for Frames {
+        fn enqueue(&self, frame: PersistFrame) {
+            self.0.borrow_mut().push(frame);
+        }
+    }
+
+    impl Frames {
+        fn transfer_ids(&self) -> Vec<i64> {
+            self.0
+                .borrow()
+                .iter()
+                .filter_map(|f| f.as_transfer_applied().map(|p| p.transfer_id))
+                .collect()
+        }
+    }
+
+    fn equity(engine: &RiskEngine, user: i64) -> i64 {
+        engine.account_view(user).expect("account").equity
+    }
+
+    #[test]
+    fn apply_twice_changes_memory_once() {
+        let engine = RiskEngine::new();
+        let (dedup, frames) = (Dedup::default(), Frames::default());
+
+        let first = apply_in_memory(&engine, &dedup, &frames, 1, 7, TransferDirection::ToTrading, 500);
+        let again = apply_in_memory(&engine, &dedup, &frames, 1, 7, TransferDirection::ToTrading, 500);
+
+        assert_eq!((first, again), (Outcome::Applied, Outcome::Applied));
+        assert_eq!(equity(&engine, 7), 500);
+        assert_eq!(frames.transfer_ids(), vec![1]);
+        let p = frames.0.borrow()[0].as_transfer_applied().unwrap();
+        let (user, amount, dir, cash) = (p.user_id, p.amount_atoms, p.direction, p.account.cash_atoms);
+        assert_eq!((user, amount, dir, cash), (7, 500, TransferDirection::ToTrading.code(), 500));
+    }
+
+    #[test]
+    fn rejected_then_redelivered_stays_rejected_even_if_now_affordable() {
+        let engine = RiskEngine::new();
+        engine.ensure_account(7);
+        let (dedup, frames) = (Dedup::default(), Frames::default());
+        let refused = Outcome::Rejected(TransferRejectReason::InsufficientTransferable);
+
+        let out = |id| apply_in_memory(&engine, &dedup, &frames, id, 7, TransferDirection::ToFunding, 300);
+        assert_eq!(out(1), refused);
+        let deposit = apply_in_memory(&engine, &dedup, &frames, 2, 7, TransferDirection::ToTrading, 1_000);
+        assert_eq!(deposit, Outcome::Applied);
+        // Now affordable, but transfer 1 was refused and its wallet refund
+        // may already be done: running it now would create money.
+        assert_eq!(out(1), refused);
+
+        assert_eq!(equity(&engine, 7), 1_000);
+        assert_eq!(frames.transfer_ids(), vec![2]);
+    }
+
+    /// Pins the single-desk race: settlement holds the user's lock between
+    /// removing a closed position and debiting its loss. A transfer out in
+    /// that moment must wait, then see the debited account.
+    #[test]
+    fn transfer_waits_for_settlement_between_position_removal_and_debit() {
+        let engine = RiskEngine::new();
+        let locks = crate::gateway_link::new_user_locks();
+        let service = TransferService::new(locks.clone());
+        let deposit = service.apply_locked(&engine, &Frames::default(), 1, 7, TransferDirection::ToTrading, 1_000);
+        assert_eq!(deposit, Outcome::Applied);
+
+        // Settlement: the losing position is already gone, the 600 loss
+        // not yet debited. The account still looks like 1 000 free.
+        let settling = user_state_lock(&locks, 7).state.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let frames = Frames::default();
+                let outcome = service.apply_locked(&engine, &frames, 2, 7, TransferDirection::ToFunding, 1_000);
+                tx.send(outcome).unwrap();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(rx.try_recv().is_err(), "transfer ran inside the settlement window");
+
+            engine.charge_fee(7, 600); // the realised loss lands
+            drop(settling);
+            let outcome = rx.recv().unwrap();
+            assert_eq!(outcome, Outcome::Rejected(TransferRejectReason::InsufficientTransferable));
+        });
+        assert_eq!(equity(&engine, 7), 400);
+    }
+
+    async fn try_pg() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let pg = lightning_infra::db::create_pool_sized(&url, 4).await.ok()?;
+        lightning_infra::db::run_migrations(&pg).await.ok()?;
+        Some(pg)
+    }
+
+    async fn wallet(pg: &PgPool, user: i64) -> i64 {
+        sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
+            .bind(user)
+            .fetch_one(pg)
+            .await
+            .unwrap()
+    }
+
+    /// Full flow against PostgreSQL (no pg-writer running, so applied rows
+    /// stay Pending). Repeats converge on the first outcome.
+    #[tokio::test]
+    async fn submit_converges_on_the_first_outcome() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("oms_xfer_{nanos}@lightning.test"))
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 1000, 0)")
+            .bind(user)
+            .execute(&pg)
+            .await
+            .unwrap();
+        let engine = RiskEngine::new();
+        let queue = ArrayQueue::new(16);
+        let service = TransferService::new(crate::gateway_link::new_user_locks());
+        let submit = |direction, amount, client_id: &'static str| {
+            service.submit_to(&pg, &engine, &queue, user, direction, amount, client_id)
+        };
+
+        // In: wallet debited once, trading account credited once.
+        let first = submit(TransferDirection::ToTrading, 600, "in-1").await.unwrap();
+        let again = submit(TransferDirection::ToTrading, 600, "in-1").await.unwrap();
+        assert_eq!((first.status, again.status), ("pending", "pending"));
+        assert_eq!(first.transfer_id, again.transfer_id);
+        assert_eq!((wallet(&pg, user).await, equity(&engine, user)), (400, 600));
+        assert_eq!(queue.len(), 1);
+
+        // Wallet short: refused by PG, the engine never runs.
+        let short = submit(TransferDirection::ToTrading, 500, "in-2").await.unwrap();
+        assert_eq!((short.status, short.reject_reason), ("rejected", Some("insufficient_funding")));
+        assert_eq!(equity(&engine, user), 600);
+
+        // Out beyond the transferable amount: refused by the engine, stays
+        // refused after money arrives.
+        let out = submit(TransferDirection::ToFunding, 900, "out-1").await.unwrap();
+        assert_eq!((out.status, out.reject_reason), ("rejected", Some("insufficient_transferable")));
+        submit(TransferDirection::ToTrading, 400, "in-3").await.unwrap();
+        let out_again = submit(TransferDirection::ToFunding, 900, "out-1").await.unwrap();
+        assert_eq!((out_again.transfer_id, out_again.status), (out.transfer_id, "rejected"));
+        assert_eq!((wallet(&pg, user).await, equity(&engine, user)), (0, 1_000));
+
+        // Same client id, different amount: a parameter error.
+        let (code, _) = submit(TransferDirection::ToTrading, 1, "in-1").await.err().unwrap();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        for sql in [
+            "DELETE FROM transfers WHERE user_id = $1",
+            "DELETE FROM accounts WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(user).execute(&pg).await;
+        }
+        println!("TRANSFER_SUBMIT_PG_OK");
+    }
+}

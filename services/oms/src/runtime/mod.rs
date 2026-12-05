@@ -48,6 +48,7 @@ use live_market::*;
 use os::*;
 use orders::*;
 use persistence::*;
+pub(crate) use persistence::{PersistSink, SpinningQueue};
 use threads::*;
 
 macro_rules! counter_forward_debug {
@@ -1263,9 +1264,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         });
     }
 
-    // A single desk settles each user's fills and cancels under a per-user
-    // lock, like the OMS workers do with theirs.
-    let desk_user_locks = (!oms_mode).then(crate::gateway_link::new_user_locks);
+    // Fill/cancel settlement and transfers for one user take the same lock.
+    // Split mode shares its workers' table; a single desk gets its own.
+    let user_locks = oms
+        .as_ref()
+        .map_or_else(crate::gateway_link::new_user_locks, |config| config.user_locks());
+    let desk_user_locks = (!oms_mode).then(|| user_locks.clone());
     let state = AppState {
         db: Arc::new(pool),
         rate_limiter: rate_limiter.clone(),
@@ -1299,6 +1303,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         risk_tiers: Arc::new(lightning_domain::risk::calc::parse_risk_tiers(
             &std::env::var("RISK_TIERS").unwrap_or_default(),
         )),
+        transfers: Arc::new(crate::transfer::TransferService::new(user_locks)),
     };
 
     // DB worker thread removed. PR5 took every PG SQL call out of

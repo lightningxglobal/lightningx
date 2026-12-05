@@ -254,6 +254,8 @@ pub struct AppState {
     pub risk_engine: Arc<lightning_domain::risk::RiskEngine>,
     /// Parsed leverage tiers shared by every order-entry path.
     pub risk_tiers: Arc<Vec<(i64, u8)>>,
+    /// Wallet <-> trading-account transfers.
+    pub transfers: Arc<crate::transfer::TransferService>,
 }
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────

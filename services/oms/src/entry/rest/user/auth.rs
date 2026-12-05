@@ -170,6 +170,38 @@ pub(crate) fn auth_user(headers: &HeaderMap) -> Result<i64, (StatusCode, Json<Va
     auth_claims(headers).map(|c| c.sub)
 }
 
+/// A bearer token when one is sent; otherwise an API key in `X-API-KEY`,
+/// signed with `X-API-TIMESTAMP` + `X-API-SIGNATURE` when both are present
+/// (same rules as WebSocket API-key login).
+pub(crate) async fn auth_user_or_api_key(
+    headers: &HeaderMap,
+    db: &PgPool,
+) -> Result<i64, axum::response::Response> {
+    use lightning_transport::gateway_link::oms_rpc::current_principal;
+    if current_principal().is_some() || headers.contains_key("Authorization") {
+        return auth_user(headers).map_err(IntoResponse::into_response);
+    }
+    let unauthorized = |error: String| {
+        (StatusCode::UNAUTHORIZED, Json(json!({"error": error}))).into_response()
+    };
+    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let key = header("X-API-KEY").ok_or_else(|| unauthorized("Missing token".into()))?;
+    let verified = match (header("X-API-TIMESTAMP"), header("X-API-SIGNATURE")) {
+        (Some(ts), Some(sig)) => user_service::verify_api_key_signed(db, key, ts, sig).await,
+        (None, None) => user_service::verify_api_key(db, key).await,
+        _ => {
+            return Err(unauthorized(
+                "X-API-TIMESTAMP and X-API-SIGNATURE must be sent together".into(),
+            ));
+        }
+    };
+    let user_id = verified.map_err(|e| unauthorized(e.to_string()))?;
+    if user_service::is_revoked(user_id) {
+        return Err(unauthorized("token revoked".into()));
+    }
+    Ok(user_id)
+}
+
 pub(crate) fn ensure_user_owned_by_this_desk(
     user_id: i64,
     desk_id: u16,

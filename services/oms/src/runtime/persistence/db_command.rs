@@ -264,6 +264,7 @@ pub(crate) fn process_db_cmd(
                 risk_engine,
                 exchange_config_pdc,
                 runtime_meta_cache,
+                None,
             )
         }
     }

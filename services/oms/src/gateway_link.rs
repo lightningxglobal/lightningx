@@ -65,7 +65,7 @@ impl Config {
             shard_count,
             gateways,
             workers,
-            user_locks: (0..4096).map(|_| UserLock::default()).collect(),
+            user_locks: new_user_locks(),
         })
     }
 
@@ -86,6 +86,12 @@ impl Config {
 pub struct UserLock {
     pub state: Mutex<()>,
     pub replies: Mutex<()>,
+}
+
+/// The per-user lock table. Split mode shares one with its workers; a
+/// single desk builds its own so fill settlement and transfers serialize.
+pub fn new_user_locks() -> Arc<[UserLock]> {
+    (0..4096).map(|_| UserLock::default()).collect()
 }
 
 pub fn user_state_lock(locks: &[UserLock], user_id: i64) -> &UserLock {

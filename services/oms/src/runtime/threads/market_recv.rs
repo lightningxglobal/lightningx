@@ -24,6 +24,7 @@ pub(crate) fn run_market_recv(
     mark_frozen_pub: Arc<std::sync::atomic::AtomicU64>,
     last_depth: Arc<DashMap<String, Arc<[u8]>>>,
     rt_pub: tokio::runtime::Handle,
+    desk_user_locks: Option<Arc<[crate::gateway_link::UserLock]>>,
 ) {
     pin_current_thread_to_core("DESK_RECV_PUBLIC_CORE", &thread_name_recv_pub);
     let mut live_market_data = LiveMarketData::default();
@@ -104,12 +105,10 @@ pub(crate) fn run_market_recv(
                 continue;
             }
             if settle_count >= 64 {
-                process_db_cmd(
-                    DbCmd::BatchSettleTrade {
-                        entries: settle_batch,
-                        count: settle_count as u8,
-                        wallet: if public_market_data_enabled { TradeWallet::BothKnownSides } else { TradeWallet::Disabled },
-                    },
+                db_batch_settle_trade(
+                    settle_batch,
+                    settle_count as u8,
+                    if public_market_data_enabled { TradeWallet::BothKnownSides } else { TradeWallet::Disabled },
                     &account_cache_pub,
                     &user_tx_pub,
                     &persist_pub_pub,
@@ -117,6 +116,7 @@ pub(crate) fn run_market_recv(
                     &risk_engine_pub,
                     &exchange_config_pub,
                     &order_meta_cache_pub,
+                    desk_user_locks.as_deref(),
                 );
                 settle_count = 0;
             }
@@ -127,12 +127,10 @@ pub(crate) fn run_market_recv(
             settle_count += 1;
         }
         if settle_count > 0 {
-            process_db_cmd(
-                DbCmd::BatchSettleTrade {
-                    entries: settle_batch,
-                    count: settle_count as u8,
-                    wallet: if public_market_data_enabled { TradeWallet::BothKnownSides } else { TradeWallet::Disabled },
-                },
+            db_batch_settle_trade(
+                settle_batch,
+                settle_count as u8,
+                if public_market_data_enabled { TradeWallet::BothKnownSides } else { TradeWallet::Disabled },
                 &account_cache_pub,
                 &user_tx_pub,
                 &persist_pub_pub,
@@ -140,6 +138,7 @@ pub(crate) fn run_market_recv(
                 &risk_engine_pub,
                 &exchange_config_pub,
                 &order_meta_cache_pub,
+                desk_user_locks.as_deref(),
             );
             settle_count = 0;
         }

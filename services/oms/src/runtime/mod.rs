@@ -252,6 +252,45 @@ mod tests {
         assert!(runtime_meta(&cache, 5).is_none());
     }
 
+    /// A single desk settles maker fills under the maker's user lock, the
+    /// one transfers take (see transfer::service).
+    #[test]
+    fn desk_maker_settlement_waits_for_the_users_lock() {
+        use lightning_domain::risk::RiskEngine;
+        use crate::exchange_config::ExchangeConfig;
+
+        let cache = DashMap::new();
+        let symbol = sym("BTC_USDT");
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, 0, symbol, 5_000_000_000);
+        let accounts = Default::default();
+        let users = Default::default();
+        let vwap = Default::default();
+        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
+        let risk = Arc::new(RiskEngine::new());
+        risk.initialize_account(1, 100_000_000_000);
+        let config = Arc::new(ExchangeConfig::new());
+        let fill = SettleTradeEntry {
+            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
+            price: 100.0, qty: 2.0, side: 1, symbol,
+        };
+        let locks = crate::gateway_link::new_user_locks();
+
+        let held = crate::gateway_link::user_state_lock(&locks, 1).state.lock().unwrap();
+        std::thread::scope(|s| {
+            let settled = s.spawn(|| {
+                db_batch_settle_trade(
+                    [fill; 64], 1, TradeWallet::Disabled, &accounts, &users, &persist,
+                    &vwap, &risk, &config, &cache, Some(&locks),
+                );
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(risk.positions.get(&(1, symbol)).is_none(), "settled while the lock was held");
+            drop(held);
+            settled.join().unwrap();
+        });
+        assert!(risk.positions.get(&(1, symbol)).is_some());
+    }
+
     #[test]
     fn runtime_fill_consumes_only_remaining_order_margin() {
         let cache = DashMap::new();
@@ -1224,6 +1263,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         });
     }
 
+    // A single desk settles each user's fills and cancels under a per-user
+    // lock, like the OMS workers do with theirs.
+    let desk_user_locks = (!oms_mode).then(crate::gateway_link::new_user_locks);
     let state = AppState {
         db: Arc::new(pool),
         rate_limiter: rate_limiter.clone(),
@@ -1474,6 +1516,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let persist_pub_pub = persist_pub.clone();
         let vwap_cache_pub = vwap_cache.clone();
         let rt_pub = tokio::runtime::Handle::current();
+        let desk_user_locks = desk_user_locks.clone();
         let order_meta_cache_pub = open_order_meta.clone();
         let risk_engine_pub = state.risk_engine.clone();
         let exchange_config_pub = state.exchange_config.clone();
@@ -1512,6 +1555,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     mark_frozen_pub,
                     last_depth,
                     rt_pub,
+                    desk_user_locks,
                 )
             })?;
     }
@@ -1520,6 +1564,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // the ordered matching events sent by the dedicated receive thread.
     for (group, oms_return_rx) in return_workers.into_iter().enumerate() {
         let oms_user_locks = oms_user_locks.clone();
+        let desk_user_locks = desk_user_locks.clone();
         let order_update_sub = order_update_sub.take();
         let counter_forward_resp_sub = counter_forward_resp_sub.take();
         let market_fanout = state.market_fanout.clone();
@@ -1578,6 +1623,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     desk_id,
                     oms_return_rx,
                     oms_user_locks,
+                    desk_user_locks,
                     pending_meta,
                     pending_orders,
                     forward_origin_recv,

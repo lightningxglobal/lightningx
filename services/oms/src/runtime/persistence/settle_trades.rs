@@ -1,6 +1,9 @@
 use super::*;
 
-pub(super) fn db_batch_settle_trade(
+/// `user_locks`: a single desk passes its user lock table and each maker
+/// fill settles under the maker's lock, which transfers also take. `None`
+/// where the caller already holds the user's lock (OMS workers).
+pub(crate) fn db_batch_settle_trade(
     entries: [SettleTradeEntry; 64],
     count: u8,
     wallet: TradeWallet,
@@ -11,6 +14,7 @@ pub(super) fn db_batch_settle_trade(
     risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_pdc: &std::sync::Arc<crate::exchange_config::ExchangeConfig>,
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
+    user_locks: Option<&[crate::gateway_link::UserLock]>,
 ) {
     // PR5d: in-memory settlement, no PG. Spin thread already
     // S1.6: MAKER margin updates run over ALL maker-resolvable
@@ -26,6 +30,12 @@ pub(super) fn db_batch_settle_trade(
         if e.maker_uid == 0 {
             continue;
         }
+        let _user_guard = user_locks.map(|locks| {
+            crate::gateway_link::user_state_lock(locks, e.maker_uid)
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+        });
         let sym_end = e.symbol.iter().position(|&b| b == 0).unwrap_or(16);
         let sym_str = std::str::from_utf8(&e.symbol[..sym_end]).unwrap_or("BTC_USDT");
         let rules =

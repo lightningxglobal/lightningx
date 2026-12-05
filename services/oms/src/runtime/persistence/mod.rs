@@ -8,4 +8,4 @@ mod settle_trades;
 pub(crate) use db_command::*;
 use order_commands::*;
 pub(crate) use persist::*;
-use settle_trades::*;
+pub(crate) use settle_trades::db_batch_settle_trade;

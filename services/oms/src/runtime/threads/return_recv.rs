@@ -17,6 +17,7 @@ pub(crate) fn run_return_recv(
     desk_id: u64,
     oms_return_rx: Option<crossbeam_channel::Receiver<OmsReturnEvent>>,
     oms_user_locks: Option<Arc<[crate::gateway_link::UserLock]>>,
+    desk_user_locks: Option<Arc<[crate::gateway_link::UserLock]>>,
     pending_meta: Arc<DashMap<u64, lightning_transport::OrderMeta>>,
     pending_orders: Arc<DashMap<u64, tokio::sync::oneshot::Sender<lightning_transport::OrderUpdateMsg>>>,
     forward_origin_recv: Arc<DashMap<u64, u16>>,
@@ -180,6 +181,12 @@ pub(crate) fn run_return_recv(
             let remaining_qty: f64 = msg.remaining_qty;
             let update_ts: u64 = msg.timestamp;
             let kind: u8 = msg.kind;
+            // Single desk: settle under the user's lock, which transfers
+            // take too (OMS workers already hold it for the whole event).
+            let _desk_guard = desk_user_locks.as_deref()
+                .filter(|_| participant_id > 0)
+                .map(|locks| crate::gateway_link::user_state_lock(locks, participant_id as i64)
+                    .state.lock().unwrap_or_else(|poison| poison.into_inner()));
             if kind == order_update_kind::TAKER_EXECUTION {
                 if pending_meta.get(&order_id)
                     .is_some_and(|meta| meta.user_id == participant_id as i64)

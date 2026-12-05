@@ -3,9 +3,9 @@
 //! the query service both serialize order rows with [`order_json`].
 
 use lightning_domain::money::AmountAtoms;
-use lightning_domain::user::models::DbOrder;
+use lightning_domain::user::models::{DbFill, DbOrder};
 use lightning_model::{
-    OrderFlags, OrderReason, OrderSource, OrderStatus, OrderType, Side, TimeInForce, TriggerDirection,
+    Liquidity, OrderFlags, OrderReason, OrderSource, OrderStatus, OrderType, Side, TimeInForce, TriggerDirection,
 };
 use serde_json::{Value, json};
 use smallvec::SmallVec;
@@ -40,6 +40,25 @@ pub fn order_json(o: &DbOrder) -> Value {
         "reason": o.reason.and_then(|r| name(r, OrderReason::from_code, OrderReason::name)),
         "created_at": o.created_at.timestamp_millis(),
         "updated_at": o.updated_at.timestamp_millis(),
+    })
+}
+
+/// One fill (one side of a trade) as customers see it. Fees are charged in
+/// the margin asset. No `user_id`.
+pub fn fill_json(f: &DbFill, client_order_id: Option<&str>) -> Value {
+    json!({
+        "trade_id": f.trade_id.to_string(),
+        "symbol": f.symbol,
+        "order_id": f.order_id.to_string(),
+        "client_order_id": client_order_id,
+        "side": name(f.side, Side::from_code, Side::name),
+        "liquidity": name(f.liquidity, Liquidity::from_code, Liquidity::name),
+        "price": decimal(f.price_atoms),
+        "quantity": decimal(f.quantity_atoms),
+        "fee": decimal(f.fee_atoms),
+        "fee_asset": crate::pg::transfer_repository::TRANSFER_ASSET,
+        "realized_pnl": decimal(f.realized_pnl_atoms),
+        "time": f.created_at.timestamp_millis(),
     })
 }
 
@@ -111,6 +130,43 @@ mod tests {
             })
         );
         assert!(v.get("user_id").is_none());
+    }
+
+    #[test]
+    fn fill_json_has_exactly_the_customer_keys() {
+        let f = DbFill {
+            symbol: "BTC_USDT".into(),
+            trade_id: 9_007_199_254_740_993,
+            liquidity: 1,
+            order_id: 42,
+            user_id: 7,
+            trading_account_no: 0,
+            side: 1,
+            price_atoms: 6_500_000_000_000,
+            quantity_atoms: 250_000,
+            fee_atoms: -16_250,
+            realized_pnl_atoms: 150_000_000,
+            created_at: chrono::Utc.timestamp_millis_opt(1_700_000_000_123).unwrap(),
+        };
+        let v = fill_json(&f, Some("abc-1"));
+        assert_eq!(
+            v,
+            json!({
+                "trade_id": "9007199254740993",
+                "symbol": "BTC_USDT",
+                "order_id": "42",
+                "client_order_id": "abc-1",
+                "side": "buy",
+                "liquidity": "maker",
+                "price": "65000",
+                "quantity": "0.0025",
+                "fee": "-0.0001625",
+                "fee_asset": "USDT",
+                "realized_pnl": "1.5",
+                "time": 1_700_000_000_123i64,
+            })
+        );
+        assert!(fill_json(&f, None)["client_order_id"].is_null());
     }
 
     #[test]

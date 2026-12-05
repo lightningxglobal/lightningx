@@ -49,15 +49,20 @@ fn resting_price_atoms(order: &DbOrder) -> Option<i64> {
     order.price_atoms.filter(|_| limit && rests)
 }
 
-/// Close every live order that `resting_price_atoms` does not seed: it was
-/// in flight at the crash and can never rest. Canceled by the operator
-/// (admin_canceled), like the crossed-book cleanup.
-async fn cancel_unrestable_orders(pool: &sqlx::PgPool) -> sqlx::Result<u64> {
+/// Close every live order of `symbols` (this engine's) that
+/// `resting_price_atoms` does not seed: it was in flight at the crash and
+/// can never rest. Canceled by the operator (admin_canceled), like the
+/// crossed-book cleanup. Only for a boot that seeds the books from PG:
+/// with a journal or an execution log nothing was seeded, and a standby
+/// booting next to a live primary must not close the primary's in-flight
+/// orders.
+async fn cancel_unrestable_orders(pool: &sqlx::PgPool, symbols: &[String]) -> sqlx::Result<u64> {
     let done = sqlx::query(
         "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
-          WHERE status IN (1, 2, 3)
+          WHERE status IN (1, 2, 3) AND symbol = ANY($1)
             AND (order_type = 2 OR time_in_force IN (2, 3) OR price_atoms IS NULL)",
     )
+    .bind(symbols)
     .execute(pool)
     .await?;
     Ok(done.rows_affected())
@@ -106,8 +111,10 @@ mod tests {
         assert_eq!(resting_price_atoms(&stored(2, 2, None)), None, "market");
     }
 
-    /// Boot closes every live row that can never rest (market, IOC, FOK)
-    /// with admin_canceled, and leaves resting and closed rows alone.
+    /// Boot closes every live row of this engine's symbols that can never
+    /// rest (market, IOC, FOK) with admin_canceled, and leaves resting and
+    /// closed rows, and every other symbol's rows, alone. The test's
+    /// symbols are its own, so other tests' rows in the shared DB are safe.
     #[tokio::test]
     async fn boot_cancels_live_orders_that_cannot_rest() {
         let url = std::env::var("DATABASE_URL")
@@ -123,15 +130,20 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        // (order_type, time_in_force, status): market, limit IOC, limit
-        // FOK, limit GTC, limit post-only, a filled market.
-        let rows = [(2, 2, 1), (1, 2, 2), (1, 3, 1), (1, 1, 3), (1, 4, 2), (2, 2, 4)];
+        let (mine, other) = (format!("EB{user}"), format!("EX{user}"));
+        // (symbol, order_type, time_in_force, status): market, limit IOC,
+        // limit FOK, limit GTC, limit post-only, a filled market, and a
+        // pending market in a symbol another engine serves.
+        let rows = [
+            (&mine, 2, 2, 1), (&mine, 1, 2, 2), (&mine, 1, 3, 1), (&mine, 1, 1, 3),
+            (&mine, 1, 4, 2), (&mine, 2, 2, 4), (&other, 2, 2, 1),
+        ];
         let base = 940_000_000_000 + user * 10;
-        for (i, (order_type, tif, status)) in rows.iter().enumerate() {
+        for (i, (symbol, order_type, tif, status)) in rows.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
                                      price_atoms, quantity_atoms, filled_atoms)
-                 VALUES ($1, $2, 'BTC_USDT', 1, $3, $4, 1, $5, 5000000000000, 1000000,
+                 VALUES ($1, $2, $6, 1, $3, $4, 1, $5, 5000000000000, 1000000,
                          CASE WHEN $5 = 4 THEN 1000000 ELSE 0 END)",
             )
             .bind(base + i as i64)
@@ -139,12 +151,13 @@ mod tests {
             .bind(*order_type as i16)
             .bind(*tif as i16)
             .bind(*status as i16)
+            .bind(symbol.as_str())
             .execute(&pool)
             .await
             .unwrap();
         }
 
-        let cancelled = cancel_unrestable_orders(&pool).await;
+        let cancelled = cancel_unrestable_orders(&pool, std::slice::from_ref(&mine)).await;
         let after: Vec<(i16, Option<i16>)> =
             sqlx::query_as("SELECT status, reason FROM orders WHERE user_id = $1 ORDER BY id")
                 .bind(user)
@@ -154,8 +167,11 @@ mod tests {
         for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
             let _ = sqlx::query(sql).bind(user).execute(&pool).await;
         }
-        assert!(cancelled.unwrap() >= 3);
-        assert_eq!(after, vec![(5, Some(2)), (5, Some(2)), (5, Some(2)), (3, None), (2, None), (4, None)]);
+        assert_eq!(cancelled.unwrap(), 3);
+        assert_eq!(
+            after,
+            vec![(5, Some(2)), (5, Some(2)), (5, Some(2)), (3, None), (2, None), (4, None), (1, None)]
+        );
     }
 
     #[test]
@@ -537,11 +553,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Cancel stale market / IOC / FOK orders from crash: never seeded.
-    match cancel_unrestable_orders(&pool).await {
-        Ok(0) => {}
-        Ok(cleaned) => tracing::warn!("Cleaned up {} stale market / IOC / FOK orders", cleaned),
-        Err(e) => tracing::error!("stale order cleanup failed: {e}"),
+    // PG-seeded boot only: cancel this engine's stale market / IOC / FOK
+    // orders from the crash, which the seed skipped.
+    if !(journal_mode || execution_dir.is_some()) {
+        match cancel_unrestable_orders(&pool, &symbols).await {
+            Ok(0) => {}
+            Ok(cleaned) => tracing::warn!("Cleaned up {} stale market / IOC / FOK orders", cleaned),
+            Err(e) => tracing::error!("stale order cleanup failed: {e}"),
+        }
     }
 
     // Keep one handle for the leader-election lease task (below).

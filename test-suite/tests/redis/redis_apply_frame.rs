@@ -11,8 +11,7 @@ use lightning_storage::redis_store::{
     key_user_orders,
 };
 use lightning_transport::wire::persist_event::{
-    AccountSetPayload, OrderDeletePayload, OrderFillUpdatePayload, OrderFillV2Payload,
-    OrderUpsertPayload, OrderUpsertV2Payload, PersistFrame, pack_str,
+    AccountSetPayload, OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame, pack_str,
 };
 use redis::AsyncCommands;
 use std::collections::HashMap;
@@ -172,6 +171,15 @@ async fn upsert_v2_live_kept_terminal_dropped() {
 }
 
 /// The retired kinds change nothing in Redis.
+/// A frame of a retired order kind (1 = upsert, 2 = delete, 5 = fill
+/// update) as an old process sent it: kind byte plus the order id.
+fn retired_frame(kind: u8, id: i64) -> PersistFrame {
+    let mut f = PersistFrame::zero();
+    f.kind = kind;
+    f.payload[..8].copy_from_slice(&id.to_ne_bytes());
+    f
+}
+
 #[serial_test::serial]
 #[tokio::test]
 async fn retired_order_kinds_are_ignored() {
@@ -183,28 +191,12 @@ async fn retired_order_kinds_are_ignored() {
     let user_id: i64 = 4244;
     clear(&mut conn, user_id, &[id]).await;
     let unknown = lightning_storage::redis_store::unknown_kind_frames();
-    let old = PersistFrame::order_upsert(OrderUpsertPayload {
-        id,
-        user_id,
-        symbol: pack_str("BTC_USDT"),
-        side: 0,
-        status: 0,
-        _pad: [0; 6],
-        order_type: pack_str("limit"),
-        price: 73000.5,
-        qty: 0.05,
-        filled: 0.0,
-        freeze_price: 73000.5,
-        client_order_id: pack_str(""),
-        created_at_ms: 1_700_000_000_000,
-    });
-    apply_frame(&mut conn, &old).await.expect("old upsert is skipped, not an error");
+    apply_frame(&mut conn, &retired_frame(1, id)).await.expect("old upsert is skipped, not an error");
     assert!(!is_held(&mut conn, user_id, id).await);
 
     apply_frame(&mut conn, &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, "")).await.expect("upsert");
-    let old_fill = PersistFrame::order_fill_update(OrderFillUpdatePayload { id, filled: 0.05, status: 2, _pad: [0; 7] });
-    apply_frame(&mut conn, &old_fill).await.expect("old fill");
-    apply_frame(&mut conn, &PersistFrame::order_delete(OrderDeletePayload { id })).await.expect("old delete");
+    apply_frame(&mut conn, &retired_frame(5, id)).await.expect("old fill");
+    apply_frame(&mut conn, &retired_frame(2, id)).await.expect("old delete");
     assert!(is_held(&mut conn, user_id, id).await, "old frames neither close nor change it");
     assert_eq!(lightning_storage::redis_store::unknown_kind_frames() - unknown, 3);
     let status: String = conn.hget(key_order(id), "status").await.unwrap();

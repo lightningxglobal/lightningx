@@ -33,7 +33,12 @@ pub struct OrderMeta {
     pub user_id: i64,
     pub symbol: [u8; 16],
     pub side: Side,
-    pub order_type: [u8; 16],
+    pub terms: lightning_model::OrderTerms,
+    /// When the OMS received the order (Unix ms): the order row's `created_at`.
+    pub created_at_ms: i64,
+    /// The trigger order a fired child order came from.
+    pub parent_order_id: Option<u64>,
+    /// Limit price, or the protective cap sent with a market / liquidation order.
     pub price: Option<f64>,
     pub qty: f64,
     pub client_order_id: String,

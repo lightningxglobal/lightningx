@@ -11,8 +11,8 @@ use lightning_model::{
 };
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
-    AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
-    OrderFillV2Payload, OrderUpsertPayload, OrderUpsertV2Payload, PersistFrame,
+    AccountSetPayload, MatchingEventPayload,
+    OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame,
     RiskAccountSetPayload, TradeInsertPayload, TradeSidePnlPayload, pack_str,
 };
 use sqlx::{PgPool, Row};
@@ -459,8 +459,17 @@ fn upsert_with_unknown_code_is_skipped() {
     assert!(batch.is_empty());
 }
 
-/// The retired kinds 1 (OrderUpsert), 2 (OrderDelete) and 5
-/// (OrderFillUpdate) are counted as unknown and write nothing.
+/// A frame of a retired order kind (1 = upsert, 2 = delete, 5 = fill
+/// update) as an old process sent it: kind byte plus the order id.
+fn retired_frame(kind: u8, id: i64) -> PersistFrame {
+    let mut f = PersistFrame::zero();
+    f.kind = kind;
+    f.payload[..8].copy_from_slice(&id.to_ne_bytes());
+    f
+}
+
+/// The retired order kinds 1 (upsert), 2 (delete) and 5 (fill update) are
+/// counted as unknown and write nothing.
 #[tokio::test]
 async fn retired_kinds_are_unknown() {
     let Some(pg) = try_pg().await else {
@@ -472,25 +481,8 @@ async fn retired_kinds_are_unknown() {
         return;
     };
     let id = order_id(user_id, 1);
-    let old_upsert = PersistFrame::order_upsert(OrderUpsertPayload {
-        id,
-        user_id,
-        symbol: pack_str("BTC_USDT"),
-        side: 0,
-        status: 0,
-        _pad: [0; 6],
-        order_type: pack_str("limit"),
-        price: 70000.0,
-        qty: 0.1,
-        filled: 0.0,
-        freeze_price: 70000.0,
-        client_order_id: pack_str(""),
-        created_at_ms: 1_700_000_000_000,
-    });
-    let old_delete = PersistFrame::order_delete(OrderDeletePayload { id });
-    let old_fill = PersistFrame::order_fill_update(OrderFillUpdatePayload { id, filled: 0.1, status: 2, _pad: [0; 7] });
     let mut batch = PgWriteBatch::new();
-    for frame in [old_upsert, old_delete, old_fill] {
+    for frame in [1, 2, 5].map(|kind| retired_frame(kind, id)) {
         assert!(!batch.push(&frame));
     }
     assert_eq!(batch.skip_counts().unknown_kind, 3);

@@ -3,10 +3,8 @@ use dashmap::DashMap;
 use lightning_infra::db;
 use crate::entry::rest::{AppState, router};
 use crate::entry::ws::market_data_broadcaster;
-use lightning_storage::order_state::{
-    DbOrderStatus, db_status_from_update_kind, ws_status_from_update_kind,
-};
-use lightning_model::{MatchingEventKind, OrderReason, OrderUpdateKind, Side, TimeInForce};
+use lightning_storage::order_state::ws_status_from_update_kind;
+use lightning_model::{MatchingEventKind, OrderReason, OrderStatus, OrderUpdateKind, Side, TimeInForce};
 use lightning_transport::{AeronCmd, OrderUpdateMsg};
 use lightning_transport::aeron::aeron_channels::{
     DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, METRICS_CHANNEL, METRICS_STREAM,
@@ -23,8 +21,7 @@ use lightning_transport::aeron::counter_forward::{
     CounterForwardMsg, CounterForwardOrderMeta, CounterForwardWsFrame,
 };
 use lightning_transport::wire::persist_event::{
-    MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
-    OrderUpsertPayload, PersistFrame, TradeInsertPayload, pack_str,
+    MatchingEventPayload, PersistFrame, PersistKind, TradeInsertPayload, pack_str,
 };
 // MS_CMD_RING_POPPED, MS_AERON_ORDER_SEND, MS_AERON_UPDATE_RECV,
 // MS_USER_TX_SENT, MS_WS_UPDATE_SEND,  // uncomment to enable 6-gap breakdown
@@ -48,8 +45,13 @@ use live_market::*;
 use os::*;
 use orders::*;
 use persistence::*;
-pub(crate) use persistence::{PersistSink, SpinningQueue};
-pub(crate) use orders::{OrderRuntimeMeta, order_margin_by_user, preload_open_orders};
+pub(crate) use persistence::{
+    PersistSink, SpinningQueue, liquidation_order_meta, now_ms, order_upsert_frame, update_outcome,
+};
+pub(crate) use orders::{
+    OrderRuntimeMeta, order_margin_by_user, order_meta_from_forward, preload_open_orders,
+    release_rejected_reservation,
+};
 use threads::*;
 
 macro_rules! counter_forward_debug {
@@ -134,7 +136,7 @@ mod tests {
         let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
         let staged = StagedPersistFrames::default();
         for id in 1..=3 {
-            publish_frame(&staged, &PersistFrame::order_delete(OrderDeletePayload { id }));
+            publish_frame(&staged, &order_fill_frame(id, 0.0, OrderStatus::Rejected, Some(OrderReason::SystemBusy)));
         }
         assert!(queue.is_empty());
 
@@ -143,7 +145,7 @@ mod tests {
         let mut observed = Vec::new();
         while observed.len() != 3 {
             if let Some(frame) = queue.pop() {
-                let id = frame.as_order_delete().unwrap().id;
+                let id = frame.as_order_fill_v2().unwrap().id;
                 observed.push(id);
             } else {
                 std::thread::yield_now();
@@ -167,7 +169,9 @@ mod tests {
             user_id: uid,
             symbol: sym("BTC_USDT"),
             side: Side::Sell,
-            order_type: sym("limit"),
+            terms: test_terms(lightning_model::OrderType::Limit, TimeInForce::GTC, lightning_model::OrderSource::ApiRest),
+            created_at_ms: 1,
+            parent_order_id: None,
             price: None,
             qty: 1.0,
             client_order_id: "rejected".into(),
@@ -178,13 +182,21 @@ mod tests {
             liq_price_ticks: 0,
         };
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(2));
-        release_rejected_reservation(42, &rejected, &risk, &persist);
-        let deleted = persist.pop().unwrap().as_order_delete().unwrap();
-        let deleted_id = deleted.id;
-        assert_eq!(deleted_id, 42);
+        release_rejected_reservation(42, &rejected, &risk, &persist, OrderReason::SystemBusy);
+        let closed = persist.pop().unwrap().as_order_upsert_v2().unwrap();
+        let got = (closed.id, closed.status, closed.reason);
+        assert_eq!(got, (42, 6, 39), "the row is closed, never deleted");
         assert!(persist.pop().is_none(), "no wallet frame for a rejected order");
         assert!(risk.check_and_reserve_margin(uid, 91).is_err());
         assert_eq!(risk.check_and_reserve_margin(uid, 90), Ok(90));
+    }
+
+    fn test_terms(
+        order_type: lightning_model::OrderType,
+        time_in_force: TimeInForce,
+        source: lightning_model::OrderSource,
+    ) -> lightning_model::OrderTerms {
+        lightning_model::OrderTerms { order_type, time_in_force, flags: lightning_model::OrderFlags::default(), source }
     }
 
     fn fired_trigger_meta(uid: i64, margin: i64) -> lightning_transport::OrderMeta {
@@ -192,7 +204,9 @@ mod tests {
             user_id: uid,
             symbol: sym("BTC_USDT"),
             side: Side::Sell,
-            order_type: lightning_transport::pack_str16("trigger-market"),
+            terms: test_terms(lightning_model::OrderType::Market, TimeInForce::IOC, lightning_model::OrderSource::Trigger),
+            created_at_ms: 1,
+            parent_order_id: Some(9),
             price: Some(47_500.0),
             qty: 0.01,
             client_order_id: "trig-1".into(),
@@ -204,8 +218,8 @@ mod tests {
         }
     }
 
-    fn rejected_status_of(frame: &PersistFrame) -> Option<(i64, u8)> {
-        frame.as_order_fill_update().map(|u| (u.id, u.status))
+    fn rejected_status_of(frame: &PersistFrame) -> Option<(i64, u8, u8, i64)> {
+        frame.as_order_upsert_v2().map(|u| (u.id, u.status, u.reason, u.parent_order_id))
     }
 
     /// A fired trigger's row is written TRADING before it is published.
@@ -218,10 +232,10 @@ mod tests {
         risk.check_and_reserve_margin(uid, 30).unwrap();
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(4));
 
-        release_rejected_reservation(42, &fired_trigger_meta(uid, 30), &risk, &persist);
+        release_rejected_reservation(42, &fired_trigger_meta(uid, 30), &risk, &persist, OrderReason::PriceOutOfBand);
 
         let frame = persist.pop().expect("terminal status for the trigger row");
-        assert_eq!(rejected_status_of(&frame), Some((42, DbOrderStatus::Rejected.as_u8())));
+        assert_eq!(rejected_status_of(&frame), Some((42, 6, 28, 9)));
         assert!(persist.pop().is_none());
         assert_eq!(risk.account_view(uid).unwrap().order_margin, 0);
     }
@@ -240,22 +254,21 @@ mod tests {
         pending.insert(42, fired_trigger_meta(uid, 30));
         remember_runtime_order(&cache, 42, uid, 47_500.0, 0.01, Side::Sell, sym("BTC_USDT"), 30);
 
-        refuse_unpublished_order(42, &pending, &cache, &risk, &persist);
+        refuse_unpublished_order(42, &pending, &cache, &risk, &persist, OrderReason::SystemBusy);
 
-        assert_eq!(rejected_status_of(&persist.pop().unwrap()), Some((42, DbOrderStatus::Rejected.as_u8())));
+        assert_eq!(rejected_status_of(&persist.pop().unwrap()), Some((42, 6, 39, 9)));
         assert_eq!(risk.account_view(uid).unwrap().order_margin, 0);
         assert!(pending.is_empty() && cache.is_empty());
 
         risk.set_account_status(uid, RiskStatus::Liquidating);
-        pending.insert(43, lightning_transport::OrderMeta {
-            order_type: lightning_transport::pack_str16("liq-sell"),
-            initial_margin_atoms: 0,
-            liq_price_ticks: 4_900_000,
-            ..fired_trigger_meta(uid, 0)
-        });
-        refuse_unpublished_order(43, &pending, &cache, &risk, &persist);
+        pending.insert(43, liquidation_order_meta(uid, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.01, 43));
+        refuse_unpublished_order(43, &pending, &cache, &risk, &persist, OrderReason::SystemBusy);
         assert_eq!(risk.account_view(uid).unwrap().status, RiskStatus::MarginCall);
-        assert!(persist.pop().is_none(), "a liquidation order has no row to close");
+        // D7: the liquidation order got an id, so it has a row too.
+        let row = persist.pop().unwrap().as_order_upsert_v2().unwrap();
+        let got = (row.id, row.status, row.reason, row.source);
+        assert_eq!(got, (43, 6, 39, 4));
+        assert!(persist.pop().is_none());
     }
 
     #[test]
@@ -339,12 +352,10 @@ mod tests {
             &users, &persist, &risk, &config, &cache,
         );
         let fills: Vec<_> = std::iter::from_fn(|| persist.pop())
-            .filter_map(|frame| frame.as_order_fill_update())
-            .map(|payload| (payload.id, payload.filled, payload.status))
+            .filter_map(|frame| frame.as_order_fill_v2())
+            .map(|payload| (payload.id, payload.filled_atoms, payload.status, payload.reason))
             .collect();
-        assert_eq!(fills, vec![(5, 2.0, DbOrderStatus::Trading.as_u8()),
-                               (5, 3.0, DbOrderStatus::Trading.as_u8()),
-                               (5, 5.0, DbOrderStatus::Completed.as_u8())]);
+        assert_eq!(fills, vec![(5, 200_000_000, 3, 0), (5, 300_000_000, 3, 0), (5, 500_000_000, 4, 0)]);
         assert!(runtime_meta(&cache, 5).is_none());
     }
 
@@ -550,9 +561,11 @@ mod tests {
 
         let mut frames = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !frames.iter().any(|f: &PersistFrame| f.as_order_fill_update().is_some_and(|u| {
-            let (id, status) = (u.id, u.status);
-            id == engine_order_id as i64 && status == DbOrderStatus::Canceled.as_u8()
+        while !frames.iter().any(|f: &PersistFrame| f.as_order_fill_v2().is_some_and(|u| {
+            let (id, status, reason) = (u.id, u.status, u.reason);
+            id == engine_order_id as i64
+                && status == OrderStatus::Canceled.code()
+                && reason == OrderReason::UserCanceled.code()
         })) {
             assert!(std::time::Instant::now() < deadline, "no cancel frame");
             frames.extend(drain_frames(&state));
@@ -588,18 +601,8 @@ mod tests {
     fn register_liquidation(state: &AppState, order_id: u64, user: i64, qty: f64) {
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         state.pending_meta.insert(order_id, lightning_transport::OrderMeta {
-            user_id: user,
-            symbol: sym("BTC_USDT"),
-            side: Side::Sell,
-            order_type: lightning_transport::pack_str16("liq-sell"),
-            price: None,
-            qty,
-            client_order_id: format!("liq-{order_id}"),
-            freeze_price: 0.0,
             initial_margin_atoms: BUY_MARGIN,
-            provisional_persisted: false,
-            first_reply_slot: None,
-            liq_price_ticks: rules.price_to_ticks(LIQ_PRICE).unwrap(),
+            ..liquidation_order_meta(user, sym("BTC_USDT"), Side::Sell, rules.price_to_ticks(LIQ_PRICE).unwrap(), qty, order_id)
         });
     }
 
@@ -965,7 +968,9 @@ mod tests {
             user_id: user,
             symbol: sym("BTC_USDT"),
             side: Side::Sell,
-            order_type: lightning_transport::pack_str16("market"),
+            terms: test_terms(lightning_model::OrderType::Market, TimeInForce::IOC, lightning_model::OrderSource::Trigger),
+            created_at_ms: 1,
+            parent_order_id: Some(899),
             price: None,
             qty: FILL_QTY,
             client_order_id: "trigger-900".into(),
@@ -1008,7 +1013,9 @@ mod tests {
             user_id: user,
             symbol: sym("BTC_USDT"),
             side: Side::Sell,
-            order_type: lightning_transport::pack_str16("trigger-market"),
+            terms: test_terms(lightning_model::OrderType::Market, TimeInForce::IOC, lightning_model::OrderSource::Trigger),
+            created_at_ms: 1,
+            parent_order_id: Some(900),
             price: Some(FILL_PRICE * 0.95),
             qty: FILL_QTY,
             client_order_id: "trig-1".into(),
@@ -3037,7 +3044,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 for evt in to_liquidate {
                     use lightning_domain::risk::PositionSide;
                     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
-                    use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
+                    use lightning_transport::AeronCmd;
                     use std::sync::atomic::Ordering;
 
                     // Guard: zero liq_price_ticks means position data is stale — skip
@@ -3111,35 +3118,31 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     };
 
                     // Register metadata so on_fill can settle user at liq_price_ticks
-                    // and credit the spread to the insurance fund.
-                    let order_type = match liq_side {
-                        Side::Buy => "liq-buy",
-                        Side::Sell => "liq-sell",
-                    };
+                    // and credit the spread to the insurance fund. A
+                    // liquidation order reserves no order margin; on_fill
+                    // settles the position's own margin.
                     pending_meta_tick.insert(
                         order_id,
-                        OrderMeta {
-                            user_id: evt.user_id,
-                            symbol: evt.symbol,
-                            side: liq_side,
-                            order_type: pack_str16(order_type),
-                            price: None,
-                            qty: rules.lots_to_quantity(tranche_lots),
-                            client_order_id: format!("liq-{}", order_id),
-                            freeze_price: 0.0,
-                            // A liquidation order reserves no order margin;
-                            // on_fill settles the position's own margin.
-                            initial_margin_atoms: 0,
-                            provisional_persisted: false,
-                            first_reply_slot: None,
-                            liq_price_ticks: evt.liq_price_ticks,
-                        },
+                        liquidation_order_meta(
+                            evt.user_id,
+                            evt.symbol,
+                            liq_side,
+                            evt.liq_price_ticks,
+                            rules.lots_to_quantity(tranche_lots),
+                            order_id,
+                        ),
                     );
 
                     if cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
-                        pending_meta_tick.remove(&order_id);
-                        // Set Liquidating above; the next tick retries.
-                        risk_engine_tick.rearm_liquidation(evt.user_id);
+                        // The order has an id: its row records the refusal,
+                        // and the account is re-armed (set Liquidating
+                        // above) so the next tick retries.
+                        if let Some((_, meta)) = pending_meta_tick.remove(&order_id) {
+                            release_rejected_reservation(
+                                order_id, &meta, &risk_engine_tick, &persist_pub_tick,
+                                OrderReason::SystemBusy,
+                            );
+                        }
                         tracing::warn!(
                             user_id = evt.user_id,
                             "liquidation order dropped: ring full"

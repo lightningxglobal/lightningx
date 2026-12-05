@@ -24,6 +24,9 @@ pub(crate) struct OrderRuntimeMeta {
     /// Margin reserved by check_and_reserve_margin for this order (atoms).
     /// Decremented by fills so cancellation releases only the unconsumed part.
     pub(crate) remaining_margin_atoms: i64,
+    /// Why the OMS itself asked the engine to cancel this order (the engine
+    /// cannot know); `None` = the user's cancel.
+    pub(crate) cancel_reason: Option<OrderReason>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,6 +40,8 @@ pub(crate) fn remember_runtime_order(
     symbol: [u8; 16],
     initial_margin_atoms: i64,
 ) {
+    // A cancel reason noted before the engine answered stays with the order.
+    let cancel_reason = cache.get(&order_id).and_then(|m| m.cancel_reason);
     cache.insert(
         order_id,
         OrderRuntimeMeta {
@@ -49,8 +54,21 @@ pub(crate) fn remember_runtime_order(
             symbol,
             liq_price_ticks: 0,
             remaining_margin_atoms: initial_margin_atoms,
+            cancel_reason,
         },
     );
+}
+
+/// Records why the OMS is about to send the engine a cancel for `order_id`
+/// that is not the user's: the CANCELED update then closes the order with
+/// this reason. Call it before the cancel goes out. (No OMS path sends such
+/// a cancel yet: liquidation and admin flows place orders, they do not
+/// cancel resting ones.)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn note_cancel_reason(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64, reason: OrderReason) {
+    if let Some(mut meta) = cache.get_mut(&order_id) {
+        meta.cancel_reason = Some(reason);
+    }
 }
 
 pub(crate) fn remap_runtime_order_id(cache: &DashMap<u64, OrderRuntimeMeta>, from: u64, to: u64) {
@@ -216,6 +234,7 @@ pub(crate) async fn preload_open_orders(
                 symbol: sym_bytes,
                 liq_price_ticks: 0,
                 remaining_margin_atoms,
+                cancel_reason: None,
             },
         );
     }

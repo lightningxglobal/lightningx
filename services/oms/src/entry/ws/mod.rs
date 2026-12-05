@@ -6,9 +6,7 @@ use crate::conn::read_actor::{ConnMarketInfo, ReadConn};
 use lightning_matching_core::engine::MatchingEngine;
 use lightning_model::OrderStatus;
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_storage::order_state::{
-    db_status_from_engine, maker_ws_status_from_db_status, ws_status_from_engine,
-};
+use lightning_storage::order_state::{WsOrderStatus, ws_status_from_engine};
 use lightning_transport::aeron::counter_forward::{
     CounterForwardCancel, CounterForwardMsg, CounterForwardNewOrder, CounterForwardOrderMeta,
 };

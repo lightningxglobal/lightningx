@@ -119,6 +119,7 @@ pub(super) async fn handle_admin_force_close(
     if !admin_authorized(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({"error": "admin only"}))).into_response();
     }
+    let received_ms = crate::runtime::now_ms();
     if let Err(error) = ensure_user_owned_by_this_desk(req.user_id, s.desk_id) {
         return error.into_response();
     }
@@ -179,11 +180,45 @@ pub(super) async fn handle_admin_force_close(
         _pad: [0; 9],
         symbol: sym16,
     };
-    let _ = rules;
+    // The order's row: an admin reduce-only market order, capped at `exec`.
+    // It reserves no order margin.
+    s.pending_meta.insert(
+        order_id,
+        lightning_transport::OrderMeta {
+            user_id: req.user_id,
+            symbol: sym16,
+            side: close_side,
+            terms: lightning_model::OrderTerms {
+                order_type: lightning_model::OrderType::Market,
+                time_in_force: TimeInForce::IOC,
+                flags: lightning_model::OrderFlags(lightning_model::OrderFlags::REDUCE_ONLY),
+                source: lightning_model::OrderSource::Admin,
+            },
+            created_at_ms: received_ms,
+            parent_order_id: None,
+            price: Some(rules.ticks_to_price(exec)),
+            qty: rules.lots_to_quantity(qty),
+            client_order_id: String::new(),
+            freeze_price: 0.0,
+            initial_margin_atoms: 0,
+            provisional_persisted: false,
+            first_reply_slot: None,
+            liq_price_ticks: 0,
+        },
+    );
     if cmd_tx
         .push(lightning_transport::AeronCmd::NewOrder(req_sbe))
         .is_err()
     {
+        if let Some((_, meta)) = s.pending_meta.remove(&order_id) {
+            crate::runtime::release_rejected_reservation(
+                order_id,
+                &meta,
+                &s.risk_engine,
+                &s.persist_pub,
+                lightning_model::OrderReason::SystemBusy,
+            );
+        }
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "command queue full"})),
@@ -348,7 +383,7 @@ pub(super) async fn handle_debug_mark_price(
         evt.qty_lots = lightning_domain::risk::calc::liquidation_tranche_lots(evt.qty_lots, tranche_bps);
         use lightning_domain::risk::PositionSide;
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
-        use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
+        use lightning_transport::AeronCmd;
         use std::sync::atomic::Ordering;
 
         if evt.liq_price_ticks == 0 {
@@ -382,30 +417,28 @@ pub(super) async fn handle_debug_mark_price(
             _pad: [0; 9],
             symbol: evt.symbol,
         };
-        let order_type = match liq_side {
-            Side::Buy => "liq-buy",
-            Side::Sell => "liq-sell",
-        };
+        // A liquidation order reserves no order margin.
         s.pending_meta.insert(
             order_id,
-            OrderMeta {
-                user_id: evt.user_id,
-                symbol: evt.symbol,
-                side: liq_side,
-                order_type: pack_str16(order_type),
-                price: None,
-                qty: liq_rules.lots_to_quantity(evt.qty_lots),
-                client_order_id: format!("liq-{}", order_id),
-                freeze_price: 0.0,
-                // A liquidation order reserves no order margin.
-                initial_margin_atoms: 0,
-                provisional_persisted: false,
-                first_reply_slot: None,
-                liq_price_ticks: evt.liq_price_ticks,
-            },
+            crate::runtime::liquidation_order_meta(
+                evt.user_id,
+                evt.symbol,
+                liq_side,
+                evt.liq_price_ticks,
+                liq_rules.lots_to_quantity(evt.qty_lots),
+                order_id,
+            ),
         );
         if cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
-            s.pending_meta.remove(&order_id);
+            if let Some((_, meta)) = s.pending_meta.remove(&order_id) {
+                crate::runtime::release_rejected_reservation(
+                    order_id,
+                    &meta,
+                    &s.risk_engine,
+                    &s.persist_pub,
+                    lightning_model::OrderReason::SystemBusy,
+                );
+            }
         }
     }
 

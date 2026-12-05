@@ -176,10 +176,9 @@ impl PgWriteBatch {
                 self.insurance_fund_delta_atoms += i128::from(delta);
                 true
             }
-            // Retired order kinds: the V2 frames replace them (an old
-            // archive or process may still send them).
-            Some(PersistKind::OrderUpsert | PersistKind::OrderDelete | PersistKind::OrderFillUpdate)
-            | None => {
+            // Unknown kinds, among them the retired order kinds 1, 2 and 5
+            // (the V2 frames replace them; an old archive may still hold them).
+            None => {
                 self.skipped += 1;
                 self.skip_counts.unknown_kind += 1;
                 false

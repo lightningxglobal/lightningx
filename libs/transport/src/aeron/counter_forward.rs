@@ -1,5 +1,5 @@
 use crate::wire::sbe::{CancelOrderRequest, NewOrderRequest};
-use crate::pack_str16;
+use lightning_model::{OrderFlags, OrderSource, OrderTerms, OrderType, TimeInForce};
 
 pub const COUNTER_FORWARD_KIND_NEW_ORDER: u8 = 1;
 pub const COUNTER_FORWARD_KIND_CANCEL: u8 = 2;
@@ -24,7 +24,15 @@ pub struct CounterForwardOrderMeta {
     /// The owner OMS takes the side from the forwarded `NewOrderRequest.side`.
     pub side: u8,
     pub _pad1: [u8; 7],
-    pub order_type: [u8; 16],
+    /// `OrderTerms` as model codes (`OrderType`, `TimeInForce`, flag bits,
+    /// `OrderSource`).
+    pub order_type: u8,
+    pub time_in_force: u8,
+    pub flags: u8,
+    pub source: u8,
+    pub _pad_terms: [u8; 4],
+    /// OMS receive time at the ingress desk (Unix ms): the order row's `created_at`.
+    pub created_at_ms: i64,
     pub price: f64,
     pub qty: f64,
     pub freeze_price: f64,
@@ -90,7 +98,8 @@ impl CounterForwardOrderMeta {
         user_id: i64,
         symbol: [u8; 16],
         side: u8,
-        order_type: &str,
+        terms: OrderTerms,
+        created_at_ms: i64,
         price: Option<f64>,
         qty: f64,
         freeze_price: f64,
@@ -103,7 +112,12 @@ impl CounterForwardOrderMeta {
             symbol,
             side,
             _pad1: [0; 7],
-            order_type: pack_str16(order_type),
+            order_type: terms.order_type.code(),
+            time_in_force: terms.time_in_force.code(),
+            flags: terms.flags.0,
+            source: terms.source.code(),
+            _pad_terms: [0; 4],
+            created_at_ms,
             price: price.unwrap_or(0.0),
             qty,
             freeze_price,
@@ -112,6 +126,16 @@ impl CounterForwardOrderMeta {
             _pad2: [0; 7],
             client_order_id,
         }
+    }
+
+    /// The forwarded terms; `None` when a code is unknown to this build.
+    pub fn terms(&self) -> Option<OrderTerms> {
+        Some(OrderTerms {
+            order_type: OrderType::from_code(self.order_type)?,
+            time_in_force: TimeInForce::from_code(self.time_in_force)?,
+            flags: OrderFlags(self.flags),
+            source: OrderSource::from_code(self.source)?,
+        })
     }
 
     #[inline]
@@ -186,7 +210,8 @@ mod tests {
             42,
             sym16("BTC_USDT"),
             0,
-            "limit",
+            ws_limit(),
+            1_700_000_000_123,
             Some(65000.0),
             0.01,
             650.0,
@@ -194,8 +219,31 @@ mod tests {
             "client-order-1",
         );
         assert_eq!(meta.client_order_id_string(), "client-order-1");
+        assert_eq!(meta.terms(), Some(ws_limit()));
+        assert_eq!({ meta.created_at_ms }, 1_700_000_000_123);
         assert_eq!({ meta.user_id }, 42);
         assert_eq!({ meta.initial_margin_atoms }, 65000);
+    }
+
+    fn ws_limit() -> OrderTerms {
+        OrderTerms {
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::PostOnly,
+            flags: OrderFlags(OrderFlags::REDUCE_ONLY),
+            source: OrderSource::ApiWs,
+        }
+    }
+
+    /// The terms and receive time replace the old 16-byte order-type string
+    /// in place: the forwarded frame keeps its size.
+    #[test]
+    fn counter_forward_meta_size_unchanged() {
+        assert_eq!(std::mem::size_of::<CounterForwardOrderMeta>(), 120);
+        assert_eq!(std::mem::size_of::<CounterForwardNewOrder>(), 192);
+        let mut meta = CounterForwardOrderMeta::new(1, sym16("BTC_USDT"), 0, ws_limit(), 5, None, 1.0, 0.0, 0, "");
+        assert_eq!((meta.order_type, meta.time_in_force, meta.flags, meta.source), (1, 4, 1, 2));
+        meta.source = 0;
+        assert_eq!(meta.terms(), None, "an unknown code is not guessed");
     }
 
     #[test]
@@ -232,7 +280,8 @@ mod tests {
             42,
             sym16("SOL_USDT"),
             0,
-            "limit",
+            ws_limit(),
+            1,
             Some(12.3),
             4.56,
             12.3,

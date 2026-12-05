@@ -73,7 +73,7 @@ pub(crate) fn run_order_send(
         if let Some((_, mut meta)) = pending_meta.remove(&coid) {
             first_reply_slot = meta.first_reply_slot.take();
             release_rejected_reservation(
-                coid, &meta, &risk_engine_send, &persist_local_rejection,
+                coid, &meta, &risk_engine_send, &persist_local_rejection, reject_reason,
             );
         }
         remove_runtime_order(&order_meta_cache, coid, coid);
@@ -121,7 +121,7 @@ pub(crate) fn run_order_send(
                         tracing::error!("liq-ring: order {order_id} with unknown side code {} dropped", { req.side });
                         refuse_unpublished_order(
                             order_id, &pending_meta, &order_meta_cache,
-                            &risk_engine_send, &persist_local_rejection,
+                            &risk_engine_send, &persist_local_rejection, OrderReason::InvalidSide,
                         );
                         continue;
                     };
@@ -151,29 +151,29 @@ pub(crate) fn run_order_send(
                             m.liq_price_ticks = liq_ticks;
                         }
                     }
-                    let published = match order_pubs.get_mut(sym) {
+                    let refused = match order_pubs.get_mut(sym) {
                         Some(pub_) => match publish_matching_command(oms_mode, pub_, |publisher| {
                             publisher.publish_new_order(&req)
                         }) {
-                            Ok(()) => true,
+                            Ok(()) => None,
                             Err(e) => {
                                 tracing::error!(
                                     "liq-ring publish failed for order {order_id} ({sym}): {e:?}"
                                 );
-                                false
+                                Some(OrderReason::SystemBusy)
                             }
                         },
                         None => {
                             tracing::error!(
                                 "liq-ring: no order publisher for symbol '{sym}' (order {order_id})"
                             );
-                            false
+                            Some(OrderReason::InvalidSymbol)
                         }
                     };
-                    if !published {
+                    if let Some(reason) = refused {
                         refuse_unpublished_order(
                             order_id, &pending_meta, &order_meta_cache,
-                            &risk_engine_send, &persist_local_rejection,
+                            &risk_engine_send, &persist_local_rejection, reason,
                         );
                     }
                 }
@@ -225,6 +225,18 @@ pub(crate) fn run_order_send(
                         reject("invalid side");
                         continue;
                     };
+                    let Some(row_meta) = order_meta_from_forward(meta, side) else {
+                        reject("invalid order type");
+                        continue;
+                    };
+                    // The order got its id at the ingress desk: every refusal
+                    // here records it in the order's row (D7).
+                    let refuse_row = |reason: OrderReason| {
+                        publish_frame(
+                            &persist_local_rejection,
+                            &order_upsert_frame(order_id, &row_meta, reason.status(), Some(reason), 0.0),
+                        );
+                    };
                     // Position / OI caps mirror the direct WS path (O(1)).
                     // Listed: the ingress desk ran normalize_order_shape
                     // before forwarding.
@@ -236,6 +248,7 @@ pub(crate) fn run_order_send(
                         req.quantity_lots,
                         fwd_rules.max_position_lots,
                     ) {
+                        refuse_row(OrderReason::PositionLimit);
                         reject(reason);
                         continue;
                     }
@@ -244,6 +257,7 @@ pub(crate) fn run_order_send(
                         req.quantity_lots,
                         fwd_rules.max_symbol_oi_lots,
                     ) {
+                        refuse_row(OrderReason::OpenInterestLimit);
                         reject(reason);
                         continue;
                     }
@@ -252,6 +266,7 @@ pub(crate) fn run_order_send(
                     // flow). reduce_only orders are de-risking,
                     // so they are allowed through a halt.
                     if req.reduce_only == 0 && exchange_config_send.is_halted(sym) {
+                        refuse_row(OrderReason::InstrumentNotTrading);
                         reject("trading halted for this symbol");
                         continue;
                     }
@@ -264,6 +279,7 @@ pub(crate) fn run_order_send(
                         ) {
                             Ok(_capped) => {}
                             Err(reason) => {
+                                refuse_row(OrderReason::ReduceOnlyWouldIncrease);
                                 reject(reason);
                                 continue;
                             }
@@ -285,10 +301,12 @@ pub(crate) fn run_order_send(
                         risk_tiers_send.as_slice(),
                         fwd_rules.default_leverage,
                     ) {
+                        refuse_row(OrderReason::PositionLimit);
                         reject(reason);
                         continue;
                     }
                     if let Err(reason) = risk_engine_send.check_and_reserve_margin(user_id, initial_margin_atoms) {
+                        refuse_row(OrderReason::InsufficientMargin);
                         reject(reason);
                         continue;
                     }
@@ -302,26 +320,26 @@ pub(crate) fn run_order_send(
                         symbol,
                         initial_margin_atoms,
                     );
-                    pending_meta.insert(order_id, order_meta_from_forward(meta, side));
+                    pending_meta.insert(order_id, row_meta);
                     forward_origin_send.insert(order_id, ingress_desk_id);
-                    if let Some(pub_) = order_pubs.get_mut(sym) {
-                        if pub_.publish_new_order(&req).is_err() {
-                            pending_meta.remove(&order_id);
-                            forward_origin_send.remove(&order_id);
-                            remove_runtime_order(&order_meta_cache, order_id, order_id);
-                            risk_engine_send.release_order_margin(user_id, initial_margin_atoms);
+                    let refused = match order_pubs.get_mut(sym).map(|pub_| pub_.publish_new_order(&req)) {
+                        Some(Ok(())) => None,
+                        Some(Err(_)) => {
                             log_counter_forward_publish_failure(
                                 &counter_forward_publish_failures,
                                 "owner_to_engine_new_order",
                             );
-                            reject("system busy");
+                            Some((OrderReason::SystemBusy, "system busy".to_string()))
                         }
-                    } else {
-                        pending_meta.remove(&order_id);
+                        None => Some((OrderReason::InvalidSymbol, format!("No engine for symbol: {}", sym))),
+                    };
+                    if let Some((reason, text)) = refused {
                         forward_origin_send.remove(&order_id);
-                        remove_runtime_order(&order_meta_cache, order_id, order_id);
-                        risk_engine_send.release_order_margin(user_id, initial_margin_atoms);
-                        reject(&format!("No engine for symbol: {}", sym));
+                        refuse_unpublished_order(
+                            order_id, &pending_meta, &order_meta_cache,
+                            &risk_engine_send, &persist_local_rejection, reason,
+                        );
+                        reject(&text);
                     }
                 }
                 CounterForwardMsg::Cancel(fwd) => {

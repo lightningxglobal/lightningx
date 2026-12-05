@@ -21,19 +21,12 @@ use std::mem::size_of;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PersistKind {
-    /// Active-order INSERT (full row) — new ACCEPTED order.
-    OrderUpsert = 1,
-    /// The engine rejected the order. Carries only the id; pg-writer closes
-    /// the row as REJECTED (order rows are never deleted) and redis-writer
-    /// drops the order from its open-order sets.
-    OrderDelete = 2,
+    // 1 (order upsert), 2 (order delete) and 5 (order fill update) are
+    // retired: reserved, never reused. Writers count them as unknown.
     /// Account row absolute (user_id, asset) → balance, frozen.
     AccountSet = 3,
     /// Append a trade row.
     TradeInsert = 4,
-    /// Partial-fill update for an already-known order: only filled (and
-    /// status) change. Avoids overwriting price/qty/etc with sentinels.
-    OrderFillUpdate = 5,
     /// Append-only matching output event for audit/replay scaffolding.
     MatchingEvent = 6,
     /// Swap position row absolute (user_id, symbol) — open / size change /
@@ -73,11 +66,8 @@ pub enum PersistKind {
 impl PersistKind {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
-            1 => Some(Self::OrderUpsert),
-            2 => Some(Self::OrderDelete),
             3 => Some(Self::AccountSet),
             4 => Some(Self::TradeInsert),
-            5 => Some(Self::OrderFillUpdate),
             6 => Some(Self::MatchingEvent),
             7 => Some(Self::PositionUpsert),
             8 => Some(Self::PositionDelete),
@@ -144,39 +134,6 @@ pub struct OrderFillV2Payload {
 
 static_assertions::const_assert_eq!(size_of::<OrderUpsertV2Payload>(), 120);
 static_assertions::const_assert_eq!(size_of::<OrderFillV2Payload>(), 24);
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct OrderFillUpdatePayload {
-    pub id: i64,
-    pub filled: f64,
-    pub status: u8, // DbOrderStatus
-    pub _pad: [u8; 7],
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct OrderUpsertPayload {
-    pub id: i64,
-    pub user_id: i64,
-    pub symbol: [u8; 16], // null-padded
-    pub side: u8,         // 0 = buy, 1 = sell
-    pub status: u8,       // DbOrderStatus as u8
-    pub _pad: [u8; 6],
-    pub order_type: [u8; 16], // null-padded
-    pub price: f64,
-    pub qty: f64,
-    pub filled: f64,
-    pub freeze_price: f64,
-    pub client_order_id: [u8; 32], // null-padded
-    pub created_at_ms: i64,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct OrderDeletePayload {
-    pub id: i64,
-}
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -331,13 +288,10 @@ pub const MAX_PAYLOAD: usize = 136;
 
 const _: () = {
     // Compile-time check that every payload fits in the union.
-    assert!(size_of::<OrderUpsertPayload>() <= MAX_PAYLOAD);
-    assert!(size_of::<OrderDeletePayload>() <= MAX_PAYLOAD);
     assert!(size_of::<AccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<TradeInsertPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<TradeSidePnlPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<TradeSidePnlPayload>() == 40);
-    assert!(size_of::<OrderFillUpdatePayload>() <= MAX_PAYLOAD);
     assert!(size_of::<MatchingEventPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionUpsertPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionDeletePayload>() <= MAX_PAYLOAD);
@@ -387,44 +341,11 @@ impl PersistFrame {
         }
     }
 
-    pub fn order_upsert(p: OrderUpsertPayload) -> Self {
-        let mut f = Self::zero();
-        f.kind = PersistKind::OrderUpsert as u8;
-        let bytes = unsafe {
-            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<OrderUpsertPayload>())
-        };
-        f.payload[..bytes.len()].copy_from_slice(bytes);
-        f
-    }
-
-    pub fn order_delete(p: OrderDeletePayload) -> Self {
-        let mut f = Self::zero();
-        f.kind = PersistKind::OrderDelete as u8;
-        let bytes = unsafe {
-            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<OrderDeletePayload>())
-        };
-        f.payload[..bytes.len()].copy_from_slice(bytes);
-        f
-    }
-
     pub fn account_set(p: AccountSetPayload) -> Self {
         let mut f = Self::zero();
         f.kind = PersistKind::AccountSet as u8;
         let bytes = unsafe {
             std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<AccountSetPayload>())
-        };
-        f.payload[..bytes.len()].copy_from_slice(bytes);
-        f
-    }
-
-    pub fn order_fill_update(p: OrderFillUpdatePayload) -> Self {
-        let mut f = Self::zero();
-        f.kind = PersistKind::OrderFillUpdate as u8;
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                &p as *const _ as *const u8,
-                size_of::<OrderFillUpdatePayload>(),
-            )
         };
         f.payload[..bytes.len()].copy_from_slice(bytes);
         f
@@ -598,38 +519,11 @@ impl PersistFrame {
         })
     }
 
-    pub fn as_order_upsert(&self) -> Option<OrderUpsertPayload> {
-        if self.kind() != Some(PersistKind::OrderUpsert) {
-            return None;
-        }
-        Some(unsafe {
-            std::ptr::read_unaligned(self.payload.as_ptr() as *const OrderUpsertPayload)
-        })
-    }
-
-    pub fn as_order_delete(&self) -> Option<OrderDeletePayload> {
-        if self.kind() != Some(PersistKind::OrderDelete) {
-            return None;
-        }
-        Some(unsafe {
-            std::ptr::read_unaligned(self.payload.as_ptr() as *const OrderDeletePayload)
-        })
-    }
-
     pub fn as_account_set(&self) -> Option<AccountSetPayload> {
         if self.kind() != Some(PersistKind::AccountSet) {
             return None;
         }
         Some(unsafe { std::ptr::read_unaligned(self.payload.as_ptr() as *const AccountSetPayload) })
-    }
-
-    pub fn as_order_fill_update(&self) -> Option<OrderFillUpdatePayload> {
-        if self.kind() != Some(PersistKind::OrderFillUpdate) {
-            return None;
-        }
-        Some(unsafe {
-            std::ptr::read_unaligned(self.payload.as_ptr() as *const OrderFillUpdatePayload)
-        })
     }
 
     pub fn as_trade_insert(&self) -> Option<TradeInsertPayload> {
@@ -972,58 +866,21 @@ mod tests {
 
     #[test]
     fn frame_seq_header_roundtrips() {
-        let mut f = PersistFrame::order_delete(OrderDeletePayload { id: 9 });
+        let mut f = PersistFrame::order_fill_v2(OrderFillV2Payload { id: 9, filled_atoms: 0, status: 6, reason: 39, _pad: [0; 6] });
         f.publisher_id = 3;
         f.seq = 0xDEAD_BEEF_CAFE;
         let back = PersistFrame::from_bytes(f.as_bytes()).expect("parse");
         assert_eq!({ back.publisher_id }, 3);
         assert_eq!({ back.seq }, 0xDEAD_BEEF_CAFE);
-        assert_eq!({ back.as_order_delete().unwrap().id }, 9);
+        assert_eq!({ back.as_order_fill_v2().unwrap().id }, 9);
     }
 
+    /// Kinds 1, 2 and 5 are retired: they decode as unknown and are never reused.
     #[test]
-    fn order_upsert_roundtrip() {
-        let p = OrderUpsertPayload {
-            id: 42,
-            user_id: 7,
-            symbol: pack_str("BTC_USDT"),
-            side: 1,
-            status: 2,
-            _pad: [0; 6],
-            order_type: pack_str("limit"),
-            price: 73000.5,
-            qty: 0.123,
-            filled: 0.045,
-            freeze_price: 73000.5,
-            client_order_id: pack_str("mm-abc-7"),
-            created_at_ms: 1_700_000_000_000,
-        };
-        let f = PersistFrame::order_upsert(p);
-        let bytes = f.as_bytes();
-        assert_eq!(bytes.len(), FRAME_SIZE);
-        let back = PersistFrame::from_bytes(bytes).expect("parse");
-        let q = back.as_order_upsert().expect("upsert");
-        assert_eq!({ q.id }, 42);
-        assert_eq!({ q.user_id }, 7);
-        assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
-        assert_eq!(q.side, 1);
-        assert_eq!(q.status, 2);
-        assert_eq!(unpack_str(&q.order_type), "limit");
-        assert!(({ q.price } - 73000.5).abs() < 1e-9);
-        assert!(({ q.qty } - 0.123).abs() < 1e-9);
-        assert!(({ q.filled } - 0.045).abs() < 1e-9);
-        assert!(({ q.freeze_price } - 73000.5).abs() < 1e-9);
-        assert_eq!(unpack_str(&q.client_order_id), "mm-abc-7");
-        assert_eq!({ q.created_at_ms }, 1_700_000_000_000);
-    }
-
-    #[test]
-    fn order_delete_roundtrip() {
-        let f = PersistFrame::order_delete(OrderDeletePayload { id: 999 });
-        let back = PersistFrame::from_bytes(f.as_bytes()).expect("parse");
-        let p = back.as_order_delete().expect("delete");
-        assert_eq!({ p.id }, 999);
-        assert!(back.as_order_upsert().is_none());
+    fn retired_order_kinds_are_unknown() {
+        for retired in [1u8, 2, 5] {
+            assert_eq!(PersistKind::from_u8(retired), None, "{retired}");
+        }
     }
 
     #[test]
@@ -1137,7 +994,7 @@ mod tests {
     #[test]
     fn lossless_kinds() {
         for (code, lossless) in
-            [(14, true), (15, true), (16, true), (3, false), (6, false), (9, false), (1, false), (4, false)]
+            [(14, true), (15, true), (16, true), (3, false), (6, false), (9, false), (4, false)]
         {
             let kind = PersistKind::from_u8(code).expect("known kind");
             assert_eq!(kind.is_lossless(), lossless, "kind {code}");
@@ -1186,7 +1043,6 @@ mod tests {
         assert_eq!(q.client_order_id_len, 8);
         assert_eq!(&q.client_order_id[..8], b"mm-abc-7");
         assert!(back.as_order_fill_v2().is_none());
-        assert!(back.as_order_upsert().is_none());
 
         let fill = OrderFillV2Payload { id: 42, filled_atoms: 12_300_000, status: 5, reason: 3, _pad: [0; 6] };
         let back = PersistFrame::from_bytes(PersistFrame::order_fill_v2(fill).as_bytes()).expect("parse");
@@ -1195,7 +1051,6 @@ mod tests {
         let got = (q.id, q.filled_atoms, q.status, q.reason);
         assert_eq!(got, (42, 12_300_000, 5, 3));
         assert!(back.as_order_upsert_v2().is_none());
-        assert!(back.as_order_fill_update().is_none());
     }
 
     #[test]
@@ -1208,6 +1063,6 @@ mod tests {
         let mut f = PersistFrame::zero();
         f.kind = 99;
         assert!(f.kind().is_none());
-        assert!(f.as_order_upsert().is_none());
+        assert!(f.as_order_upsert_v2().is_none());
     }
 }

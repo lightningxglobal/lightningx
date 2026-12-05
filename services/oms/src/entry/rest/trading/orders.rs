@@ -2,55 +2,18 @@ use super::*;
 
 // ─── PersistEvent helpers (REST → Aeron → redis-writer) ──────────────────────
 
-/// Publish an OrderUpsert frame to the persist stream so Redis L1 stays in
-/// sync with PG. Called by REST POST /api/orders after the row lands in PG.
-/// No-op when persist_pub is None (standalone mode).
-///
-/// We deliberately publish from REST (not the DB worker batch path) so
-/// Redis sees the new order before the engine response round-trip, which
-/// previously left ~12 orders of drift between PG and Redis under load.
-pub(crate) fn publish_rest_order_upsert(
-    state: &AppState,
-    db_order: &DbOrder,
-    user_id: i64,
-    freeze_price: f64,
-) {
-    use lightning_transport::wire::persist_event::{pack_str, OrderUpsertPayload, PersistFrame};
-    let Some(pp) = state.persist_pub.as_ref() else {
-        return;
-    };
-
-    // OrderUpsert: encode the row exactly as INSERT…RETURNING gave it back.
-    // For market orders db_order.price is None — Redis encodes that as 0
-    // (documented sentinel in apply_order_upsert); this matches the wire
-    // format apply_frame already understands.
-    let side = lightning_model::Side::from_code(db_order.side as u8).unwrap_or(lightning_model::Side::Sell);
-    let order_type = if db_order.order_type == i16::from(lightning_model::OrderType::Market.code()) {
-        "market"
-    } else {
-        "limit"
-    };
-    let price_f: f64 = AmountAtoms::from_atoms(db_order.price_atoms.unwrap_or(0)).to_f64();
-    let coid_str: &str = match db_order.client_order_id.as_deref() {
-        Some(s) => s,
-        None => "",
-    };
-    let upsert = OrderUpsertPayload {
-        id: db_order.id,
-        user_id,
-        symbol: pack_str(&db_order.symbol),
-        side: lightning_transport::side_to_wire(side),
-        status: 1, // PENDING — matches INSERT default
-        _pad: [0; 6],
-        order_type: pack_str(order_type),
-        price: price_f,
-        qty: AmountAtoms::from_atoms(db_order.quantity_atoms).to_f64(),
-        filled: AmountAtoms::from_atoms(db_order.filled_atoms).to_f64(),
-        freeze_price,
-        client_order_id: pack_str(coid_str),
-        created_at_ms: db_order.created_at.timestamp_millis(),
-    };
-    let _ = pp.push(PersistFrame::order_upsert(upsert));
+/// Publish the new order's row (`pending`) on the persist stream before the
+/// engine round-trip, so Redis and PG know the order while it is in flight.
+/// Never dropped (D12). No-op without a persist stream (standalone mode).
+pub(crate) fn publish_rest_order_row(state: &AppState, order_id: u64, meta: &OrderMeta) {
+    use crate::runtime::PersistSink;
+    state.persist_pub.enqueue(crate::runtime::order_upsert_frame(
+        order_id,
+        meta,
+        OrderStatus::Pending,
+        None,
+        0.0,
+    ));
 }
 
 // ─── Orders ───────────────────────────────────────────────────────────────────
@@ -300,6 +263,8 @@ pub(crate) async fn handle_place_order(
     headers: HeaderMap,
     Json(req): Json<PlaceOrderRequest>,
 ) -> impl IntoResponse {
+    // The order's created_at: when the OMS received it.
+    let received_at = chrono::Utc::now();
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -388,20 +353,19 @@ pub(crate) async fn handle_place_order(
                 .into_response();
         }
     };
-    let tif = match req.order_type.as_str() {
-        "limit" | "gtc" => TimeInForce::GTC,
-        "ioc" => TimeInForce::IOC,
-        "fok" => TimeInForce::FOK,
-        "post_only" => TimeInForce::PostOnly,
-        "market" => TimeInForce::IOC,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "unknown order_type"})),
-            )
-                .into_response();
-        }
+    let Ok(terms) = lightning_domain::order_terms::order_terms_from_request(
+        &req.order_type,
+        None,
+        req.reduce_only,
+        lightning_model::OrderSource::ApiRest,
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "unknown order_type"})),
+        )
+            .into_response();
     };
+    let tif = terms.time_in_force;
 
     // In Aeron mode we don't have a local engine; in standalone mode we do.
     let engine_opt: Option<Arc<Mutex<MatchingEngine>>> = s
@@ -543,22 +507,40 @@ pub(crate) async fn handle_place_order(
     // asynchronously by the spin thread's BatchUpsertOrder when the engine
     // returns ACCEPTED (same path WS PlaceOrders uses). Redis L1 sees the
     // OrderUpsert frame before the engine round-trip completes (via
-    // publish_rest_order_upsert below), so GET /api/orders/:id can find it
+    // publish_rest_order_row below), so GET /api/orders/:id can find it
     // immediately.
-    let now_utc = chrono::Utc::now();
+    let now_utc = received_at;
     let to_atoms = |v: f64| AmountAtoms::from_f64_round(v).map(|a| a.atoms()).unwrap_or(0);
-    let market = req.order_type == "market";
+    // The price sent to the engine: the limit, or a market order's
+    // protective cap.
+    let sent_price = rules.ticks_to_price(order_price_ticks);
+    let meta = OrderMeta {
+        user_id,
+        symbol: sym16,
+        side: engine_side,
+        terms,
+        created_at_ms: received_at.timestamp_millis(),
+        parent_order_id: None,
+        price: Some(sent_price),
+        qty: req.quantity,
+        client_order_id: req.client_order_id.clone().unwrap_or_default(),
+        freeze_price,
+        initial_margin_atoms,
+        provisional_persisted: s.persist_pub.is_some(),
+        first_reply_slot: None,
+        liq_price_ticks: 0,
+    };
     let db_order = DbOrder {
         id: db_order_id,
         user_id,
         trading_account_no: 0,
         symbol: req.symbol.clone(),
         side: i16::from(engine_side.code()),
-        order_type: i16::from(if market { lightning_model::OrderType::Market } else { lightning_model::OrderType::Limit }.code()),
+        order_type: i16::from(terms.order_type.code()),
         time_in_force: i16::from(tif.code()),
-        flags: if req.reduce_only { i16::from(lightning_model::OrderFlags::REDUCE_ONLY) } else { 0 },
-        source: i16::from(lightning_model::OrderSource::ApiRest.code()),
-        price_atoms: req.price.map(to_atoms).filter(|&p| p > 0),
+        flags: i16::from(terms.flags.0),
+        source: i16::from(terms.source.code()),
+        price_atoms: Some(to_atoms(sent_price)).filter(|&p| p > 0),
         quantity_atoms: to_atoms(req.quantity),
         filled_atoms: 0,
         trigger_price_atoms: None,
@@ -574,7 +556,7 @@ pub(crate) async fn handle_place_order(
     // Mirror the new row to Redis L1 immediately, before the engine round-trip.
     // Standalone mode (persist_pub=None) skips this; Aeron mode keeps Redis
     // in sync without waiting for the DB worker's batch path.
-    publish_rest_order_upsert(&s, &db_order, user_id, freeze_price);
+    publish_rest_order_row(&s, db_order_id as u64, &meta);
 
     // ── Route to engine: local (standalone) vs Aeron (desk) ──────────────────
     if let Some(engine) = engine_opt {
@@ -634,11 +616,11 @@ pub(crate) async fn handle_place_order(
             }
         };
 
-        let db_status = db_status_from_engine(&result).db_code();
+        let db_status = i16::from(result.status.code());
         let filled_qty = rules.lots_to_quantity(result.filled_lots);
 
         let _ = sqlx::query(
-            "UPDATE orders SET status=$1, filled_atoms=$2, updated_at=NOW() WHERE id=$3",
+            "UPDATE orders SET status=$1, filled_atoms=$2, reason=$4, updated_at=NOW() WHERE id=$3",
         )
         .bind(db_status)
         .bind(
@@ -647,6 +629,7 @@ pub(crate) async fn handle_place_order(
                 .unwrap_or(0),
         )
         .bind(db_order_id)
+        .bind(result.reason.map(|r| i16::from(r.code())))
         .execute(s.db.as_ref())
         .await;
 
@@ -881,10 +864,7 @@ pub(crate) async fn handle_place_order(
     if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
 
-        let mut sym_bytes = [0u8; 16];
-        let sb = req.symbol.as_bytes();
-        let copy_len = sb.len().min(16);
-        sym_bytes[..copy_len].copy_from_slice(&sb[..copy_len]);
+        let sym_bytes = sym16;
 
         let sbe_req = SbeNewOrder {
             client_order_id: db_order_id as u64,
@@ -903,23 +883,7 @@ pub(crate) async fn handle_place_order(
         // BatchUpsertOrder (PG INSERT). Same pattern as WS PlaceOrders —
         // REST POST no longer does its own synchronous INSERT, the spin
         // thread is the sole writer to PG for these rows.
-        s.pending_meta.insert(
-            db_order_id as u64,
-            OrderMeta {
-                user_id,
-                symbol: sym_bytes,
-                side: engine_side,
-                order_type: pack_str16(&req.order_type),
-                price: req.price,
-                qty: req.quantity,
-                client_order_id: req.client_order_id.clone().unwrap_or_default(),
-                freeze_price,
-                initial_margin_atoms,
-                provisional_persisted: s.persist_pub.is_some(),
-                first_reply_slot: None,
-                liq_price_ticks: 0,
-            },
-        );
+        s.pending_meta.insert(db_order_id as u64, meta);
 
         let (tx, rx) = oneshot::channel::<OrderUpdateMsg>();
         s.pending_orders.insert(db_order_id as u64, tx);
@@ -929,13 +893,15 @@ pub(crate) async fn handle_place_order(
             // The row went out on the persist stream above: close it as
             // rejected through the same stream (pg-writer writes PG, and
             // Redis drops it). Order rows are never deleted.
-            if let Some(pp) = s.persist_pub.as_ref() {
-                use lightning_transport::wire::persist_event::{OrderDeletePayload, PersistFrame};
-                let _ = pp.push(PersistFrame::order_delete(OrderDeletePayload { id: db_order_id }));
+            if let Some((_, meta)) = s.pending_meta.remove(&(db_order_id as u64)) {
+                crate::runtime::release_rejected_reservation(
+                    db_order_id as u64,
+                    &meta,
+                    &s.risk_engine,
+                    &s.persist_pub,
+                    lightning_model::OrderReason::SystemBusy,
+                );
             }
-            s.pending_meta.remove(&(db_order_id as u64));
-            s.risk_engine
-                .release_order_margin(user_id, initial_margin_atoms);
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"error": "Aeron channel closed"})),
@@ -963,20 +929,22 @@ pub(crate) async fn handle_place_order(
             }
         };
 
-        // An unknown kind reads as rejected, as the old u8 mapping did.
-        let db_status = db_status_from_update_kind(update.kind().unwrap_or(OrderUpdateKind::Rejected)).db_code();
+        // An unknown kind reads as rejected by an unavailable engine.
+        let (status, reason) = crate::runtime::update_outcome(&update, tif, None)
+            .unwrap_or((OrderStatus::Rejected, Some(lightning_model::OrderReason::EngineUnavailable)));
 
         // Copy packed struct fields to locals before use (avoids misaligned ref).
         let fill_qty: f64 = update.fill_qty;
 
-        // PG INSERT/UPDATE happen on the spin thread (BatchUpsertOrder/
-        // BatchDeleteOrder) after the engine event; this REST handler no
+        // Persist frames go out from the spin thread (BatchUpsertOrder /
+        // BatchRejectOrder) after the engine event; this REST handler no
         // longer waits for that. Build the response from in-memory state
         // (db_order assembled before Aeron send) + the engine ACK fields.
-        // Redis already mirrors the row via publish_rest_order_upsert above
+        // Redis already mirrors the row via publish_rest_order_row above
         // for subsequent GET /api/orders/:id reads.
         let mut response_order = db_order.clone();
-        response_order.status = db_status;
+        response_order.status = i16::from(status.code());
+        response_order.reason = reason.map(|r| i16::from(r.code()));
         response_order.filled_atoms = AmountAtoms::from_f64_round(fill_qty).map(|a| a.atoms()).unwrap_or(0);
         response_order.updated_at = chrono::Utc::now();
 
@@ -1579,9 +1547,16 @@ mod margin_tests {
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
         let persist = state.persist_pub.as_ref().unwrap();
-        let frames: Vec<lightning_transport::wire::persist_event::PersistFrame> = std::iter::from_fn(|| persist.pop()).collect();
-        let inserted = frames.iter().find_map(|f| f.as_order_upsert()).expect("row published").id;
-        let closed = frames.iter().find_map(|f| f.as_order_delete()).expect("row closed").id;
-        assert_eq!(closed, inserted);
+        let rows: Vec<_> = std::iter::from_fn(|| persist.pop())
+            .filter_map(|f| f.as_order_upsert_v2())
+            .map(|p| (p.id, p.status, p.reason, p.source, p.created_at_ms))
+            .collect();
+        assert_eq!(rows.len(), 2, "the pending row, then its close");
+        let (pending, closed) = (rows[0], rows[1]);
+        assert_eq!(pending.0, closed.0);
+        assert_eq!((pending.1, pending.2, pending.3), (1, 0, 1), "pending, no reason, api_rest");
+        assert_eq!((closed.1, closed.2), (6, 39), "rejected, system_busy");
+        assert_eq!(pending.4, closed.4, "created_at is the receive time, unchanged");
+        assert!(pending.4 > 0);
     }
 }

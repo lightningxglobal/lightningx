@@ -10,6 +10,15 @@ use lightning_transport::aeron::counter_forward::{
     CounterForwardCancel, CounterForwardNewOrder, CounterForwardOrderMeta, CounterForwardWsFrame,
 };
 
+fn limit_ws() -> lightning_model::OrderTerms {
+    lightning_model::OrderTerms {
+        order_type: lightning_model::OrderType::Limit,
+        time_in_force: lightning_model::TimeInForce::GTC,
+        flags: lightning_model::OrderFlags::default(),
+        source: lightning_model::OrderSource::ApiWs,
+    }
+}
+
 fn sym16(symbol: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
     let bytes = symbol.as_bytes();
@@ -57,7 +66,8 @@ fn forwarded_order_targets_owner_private_update_stream() {
         user_id,
         sym16("BTC_USDT"),
         0,
-        "limit",
+        limit_ws(),
+        1_700_000_000_000,
         Some(50_000.0),
         1.0,
         50_000.0,
@@ -97,7 +107,8 @@ fn wrong_owner_order_uses_owner_cmd_stream_and_ingress_resp_stream() {
         user_id,
         sym16("BTC_USDT"),
         0,
-        "limit",
+        limit_ws(),
+        1_700_000_000_000,
         Some(51_000.0),
         2.0,
         102_000.0,

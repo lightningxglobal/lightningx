@@ -13,6 +13,8 @@ pub(super) async fn ws_place_order(
     personal_tx: &WsReplySender,
     user_lock: Option<&crate::gateway_link::UserLock>,
 ) -> Option<Vec<u8>> {
+    // The order's created_at: when the OMS received it.
+    let received_ms = crate::runtime::now_ms();
     let user_id = match session.user_id {
         Some(id) => id,
         None => return Some(ws_sbe::encode_order_rejected(0, "Not authenticated")),
@@ -51,22 +53,16 @@ pub(super) async fn ws_place_order(
         _ => return Some(ws_sbe::encode_order_rejected(0, "Invalid side")),
     };
 
-    let tif = match order_type.as_str() {
-        "ioc" => TimeInForce::IOC,
-        "fok" => TimeInForce::FOK,
-        "post_only" => TimeInForce::PostOnly,
-        "market" => TimeInForce::IOC,
-        "limit" | "gtc" => {
-            // Honour separate time_in_force field when order_type is generic "limit".
-            match time_in_force.as_deref() {
-                Some("ioc") => TimeInForce::IOC,
-                Some("fok") => TimeInForce::FOK,
-                Some("post_only") => TimeInForce::PostOnly,
-                _ => TimeInForce::GTC,
-            }
-        }
-        _ => return Some(ws_sbe::encode_order_rejected(0, "Unknown order type")),
+    // A separate time_in_force field applies to a generic "limit".
+    let Ok(terms) = lightning_domain::order_terms::order_terms_from_request(
+        &order_type,
+        time_in_force.as_deref(),
+        false,
+        lightning_model::OrderSource::ApiWs,
+    ) else {
+        return Some(ws_sbe::encode_order_rejected(0, "Unknown order type"));
     };
+    let tif = terms.time_in_force;
 
     // Look up the matching engine for this symbol; only available in standalone mode.
     let engine_opt: Option<Arc<Mutex<MatchingEngine>>> = state
@@ -134,6 +130,8 @@ pub(super) async fn ws_place_order(
         }
     };
     let freeze_price_val = rules.ticks_to_price(margin_price_ticks);
+    // The price sent to the engine: the limit, or a market order's cap.
+    let sent_price = rules.ticks_to_price(order_price_ticks);
 
     // ── Aeron fast path: skip DB + freeze in critical path ──────────────
     // Order ID assigned atomically; DB INSERT + fund freeze happen
@@ -141,7 +139,7 @@ pub(super) async fn ws_place_order(
     if let Some(aeron_cmd_tx) = &state.aeron_cmd_tx {
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use lightning_transport::tracer::MS_WS_ORDER_RECV;
-        use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
+        use lightning_transport::{AeronCmd, OrderMeta};
 
         // PERF DIAG (off by default): sample ~1/256 PlaceOrders per-section timing.
         // Enable via WS_PLACE_PROFILE=1 env on desk-server.
@@ -225,8 +223,9 @@ pub(super) async fn ws_place_order(
                 user_id,
                 sym_bytes,
                 lightning_transport::side_to_wire(engine_side),
-                &order_type,
-                price,
+                terms,
+                received_ms,
+                Some(sent_price),
                 qty,
                 freeze_price_val,
                 initial_margin_atoms,
@@ -238,6 +237,18 @@ pub(super) async fn ws_place_order(
                 meta,
             ));
             if counter_forward_tx.push(msg).is_err() {
+                // The order has an id: its row records the refusal (D7).
+                // Nothing was reserved here; the owner reserves.
+                use crate::runtime::PersistSink;
+                if let Some(meta) = crate::runtime::order_meta_from_forward(meta, engine_side) {
+                    state.persist_pub.enqueue(crate::runtime::order_upsert_frame(
+                        order_id,
+                        &meta,
+                        OrderStatus::Rejected,
+                        Some(lightning_model::OrderReason::SystemBusy),
+                        0.0,
+                    ));
+                }
                 return Some(ws_sbe::encode_order_rejected(0, "system busy"));
             }
             return if ws_inline_order_submitted_enabled() {
@@ -336,8 +347,10 @@ pub(super) async fn ws_place_order(
                     user_id,
                     symbol: sym_bytes,
                     side: engine_side,
-                    order_type: pack_str16(&order_type),
-                    price,
+                    terms,
+                    created_at_ms: received_ms,
+                    parent_order_id: None,
+                    price: Some(sent_price),
                     qty,
                     client_order_id: client_order_id.clone(),
                     freeze_price: freeze_price_val,
@@ -352,11 +365,17 @@ pub(super) async fn ws_place_order(
                 .map(|cap| aeron_cmd_tx.len() >= cap)
                 .unwrap_or(false);
             if queue_too_deep || aeron_cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
-                // ArrayQueue full — apply backpressure to the client.
-                state.pending_meta.remove(&order_id);
-                state
-                    .risk_engine
-                    .release_order_margin(user_id, initial_margin_atoms);
+                // ArrayQueue full — apply backpressure to the client. The
+                // order has an id: release it and record the refusal (D7).
+                if let Some((_, meta)) = state.pending_meta.remove(&order_id) {
+                    crate::runtime::release_rejected_reservation(
+                        order_id,
+                        &meta,
+                        &state.risk_engine,
+                        &state.persist_pub,
+                        lightning_model::OrderReason::SystemBusy,
+                    );
+                }
                 return Some(ws_sbe::encode_order_rejected(0, "system busy"));
             }
             // if let Some(ref t) = state.tracer {
@@ -553,16 +572,17 @@ pub(super) async fn ws_place_order(
     // partially fill come back as Cancelled with filled>0 — the
     // meaningful event for the trader is the partial fill, not the
     // trailing cancel of the remainder, so surface PARTIAL_FILL.
-    let db_status = db_status_from_engine(&result).db_code();
+    let db_status = i16::from(result.status.code());
     let filled_qty = rules.lots_to_quantity(result.filled_lots);
 
     // Update DB with fill info.
     let _ = sqlx::query(
-        "UPDATE orders SET status = $1, filled_atoms = $2, updated_at = NOW() WHERE id = $3",
+        "UPDATE orders SET status = $1, filled_atoms = $2, reason = $4, updated_at = NOW() WHERE id = $3",
     )
     .bind(db_status)
     .bind(filled_qty)
     .bind(db_order_id)
+    .bind(result.reason.map(|r| i16::from(r.code())))
     .execute(state.db.as_ref())
     .await;
 
@@ -727,7 +747,11 @@ pub(super) async fn ws_place_order(
             // Notify maker of their order state change.
             if let (Some(maker_id), Some((new_status, new_filled))) = (maker_uid, maker_row)
             {
-                let ws_maker_status = maker_ws_status_from_db_status(new_status);
+                let ws_maker_status = if new_status == i16::from(OrderStatus::Filled.code()) {
+                    WsOrderStatus::Filled
+                } else {
+                    WsOrderStatus::PartialFill
+                };
                 let status_byte = ws_status_to_byte(ws_maker_status);
                 if let Some(tx) = state.user_tx.get(maker_id) {
                     let _ = tx.try_send((

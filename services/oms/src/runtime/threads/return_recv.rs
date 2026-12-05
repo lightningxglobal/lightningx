@@ -55,24 +55,22 @@ pub(crate) fn run_return_recv(
     let mut taker_executions: HashMap<u64, smallvec::SmallVec<[(u64, f64, f64); 4]>> =
         HashMap::new();
     let mut cancel_batch: [CancelReleaseEntry; 64] =
-        [CancelReleaseEntry { id: 0, filled: 0.0 }; 64];
+        [CancelReleaseEntry { id: 0, filled: 0.0, reason: OrderReason::UserCanceled }; 64];
     let mut cancel_count: usize = 0;
 
     // Same pattern for ACCEPTED — flushed as one
     // DbCmd::BatchUpsertOrder (~11× faster than per-id INSERT;
     // see examples/bench_upsert_order).
     let mut accepted_batch: [OrderInsertEntry; 64] = [OrderInsertEntry {
-        id: 0, user_id: 0, symbol: [0; 16], side: Side::Buy,
-        order_type: [0; 16], price: 0.0, qty: 0.0, filled: 0.0,
-        status: 0, freeze_price: 0.0, do_freeze: false,
-        client_order_id: [0; 32],
+        id: 0, user_id: 0, do_freeze: false, frame: PersistFrame::zero(),
     }; 64];
     let mut accepted_count: usize = 0;
 
-    // FILLED / REJECTED rows deleted in one DELETE…ANY per burst
-    // (~9× faster locally; see examples/bench_delete_order).
-    let mut delete_batch: [i64; 64] = [0; 64];
-    let mut delete_count: usize = 0;
+    // Engine rejections of orders without placement metadata here,
+    // published once per burst.
+    let mut reject_batch: [RejectEntry; 64] =
+        [RejectEntry { id: 0, reason: OrderReason::EngineUnavailable }; 64];
+    let mut reject_count: usize = 0;
     // Hot-path warning counters: rate-limited to once per 10K.
     // At 400K conns the unrate-limited warns were costing ~1.7 s
     // of CPU per test inside the recv-spin critical section.
@@ -195,10 +193,6 @@ pub(crate) fn run_return_recv(
                 continue;
             }
             let taker_fills = taker_executions.remove(&client_order_id);
-            // The engine marks an IOC partial fill with remaining=0:
-            // it has fills to settle but no live remainder in the book.
-            let terminal_ioc_partial = kind == OrderUpdateKind::PartialFill
-                && remaining_qty <= 0.0;
             // Owner-filter: every desk subscribes to OrderUpdate via
             // Aeron fan-out, so without this check each desk re-runs
             // user_tx routing + persist publish + risk updates
@@ -231,11 +225,6 @@ pub(crate) fn run_return_recv(
                     && participant_id != 0);
             if !owned {
                 continue;
-            }
-            if kind == OrderUpdateKind::Rejected {
-                // Counts reasonless rejects; Tasks 5/8 store and report the reason.
-                let reason = engine_reject_reason(&msg);
-                tracing::debug!("engine rejected order {client_order_id}: {}", reason.name());
             }
             // if let Some(ref t) = spin_tracer { t.record(MS_AERON_UPDATE_RECV, client_order_id); }
             // For WS fast-path orders, pending_meta holds the order
@@ -303,8 +292,19 @@ pub(crate) fn run_return_recv(
                     }
                 }
             }
-            // client_order_id is only available on the first event (ACCEPTED).
-            let ws_client_oid = ws_meta.as_ref().map(|m| m.client_order_id.as_str());
+            // The order's status and reason after this update. The engine
+            // marks an IOC partial fill with remaining=0 (fills to settle,
+            // no live remainder): it closes canceled / ioc_remainder.
+            let time_in_force = ws_meta.as_ref().map_or(TimeInForce::GTC, |m| m.terms.time_in_force);
+            let requested_cancel = if kind == OrderUpdateKind::Canceled {
+                runtime_meta(&order_meta_cache, order_id).and_then(|m| m.cancel_reason)
+            } else {
+                None
+            };
+            let Some((status, reason)) = update_outcome(&msg, time_in_force, requested_cancel) else {
+                continue;
+            };
+            let ioc_closed = kind == OrderUpdateKind::PartialFill && status == OrderStatus::Canceled;
             if let Some(meta) = ws_meta
                 .as_ref()
                 .map(|m| OrderRuntimeMeta {
@@ -317,6 +317,7 @@ pub(crate) fn run_return_recv(
                     symbol: m.symbol,
                     remaining_margin_atoms: m.initial_margin_atoms,
                     liq_price_ticks: m.liq_price_ticks,
+                    cancel_reason: None,
                 })
                 .or_else(|| runtime_meta(&order_meta_cache, order_id))
             {
@@ -406,50 +407,32 @@ pub(crate) fn run_return_recv(
                         accepted_count = 0;
                     }
                     accepted_batch[accepted_count] = OrderInsertEntry {
-                        id:              order_id as i64,
-                        user_id:         meta.user_id,
-                        symbol:          meta.symbol,
-                        side:            meta.side,
-                        order_type:      meta.order_type,
-                        price:           meta.price.unwrap_or(0.0),
-                        qty:             meta.qty,
-                        filled:          0.0,
-                        status:          DbOrderStatus::Pending.as_u8(),
-                        freeze_price:    meta.freeze_price,
-                        do_freeze:       true,
-                        client_order_id: db_cmd::str_bytes(ws_client_oid.unwrap_or("")),
+                        id: order_id as i64,
+                        user_id: meta.user_id,
+                        do_freeze: true,
+                        frame: order_upsert_frame(order_id, meta, status, reason, 0.0),
                     };
                     accepted_count += 1;
                 } else if matches!(kind, OrderUpdateKind::PartialFill | OrderUpdateKind::Filled)
                     || kind == OrderUpdateKind::Canceled
                 {
-                    let status = if terminal_ioc_partial {
-                        DbOrderStatus::Canceled
-                    } else {
-                        db_status_from_update_kind(kind)
-                    };
+                    // The first engine event of an order that did not rest
+                    // first (a taker filled on arrival, a GTC order partially
+                    // filled on arrival, an IOC cancelled): no ACCEPTED came
+                    // before it, so this is the order's whole row, already
+                    // in its status.
                     let cumulative = if kind == OrderUpdateKind::Canceled {
                         0.0
                     } else {
                         fill_qty
                     };
-                    process_db_cmd(DbCmd::UpsertOrder {
-                        id:              order_id as i64,
-                        user_id:         meta.user_id,
-                        symbol:          meta.symbol,
-                        side:            meta.side,
-                        order_type:      meta.order_type,
-                        price:           meta.price.unwrap_or(0.0),
-                        qty:             meta.qty,
-                        filled:          cumulative,
-                        status:          status.as_u8(),
-                        freeze_price:    meta.freeze_price,
-                        do_freeze:       false,
-                        client_order_id: db_cmd::str_bytes(ws_client_oid.unwrap_or("")),
-                    }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
+                    publish_frame(&persist_pub, &order_upsert_frame(order_id, meta, status, reason, cumulative));
                 }
                 if kind == OrderUpdateKind::Rejected {
-                    release_rejected_reservation(client_order_id, meta, &risk_engine, &persist_pub);
+                    release_rejected_reservation(
+                        client_order_id, meta, &risk_engine, &persist_pub,
+                        reason.unwrap_or(OrderReason::EngineUnavailable),
+                    );
                 } else if kind == OrderUpdateKind::Canceled {
                     // A liquidation order reserved nothing to release.
                     if meta.initial_margin_atoms > 0 && meta.liq_price_ticks == 0 {
@@ -484,11 +467,7 @@ pub(crate) fn run_return_recv(
                     ) {
                         publish_frame(&persist_pub, &frame);
                     }
-                    let entry = CancelReleaseEntry {
-                        id: order_id as i64,
-                        filled: runtime_meta(&order_meta_cache, order_id)
-                            .map_or(0.0, |m| m.filled),
-                    };
+                    let entry = cancel_release_entry(&order_meta_cache, order_id);
                     if cancel_count >= 64 {
                         publish_accepted_first(
                             &accepted_batch, &mut accepted_count,
@@ -504,27 +483,27 @@ pub(crate) fn run_return_recv(
                     cancel_batch[cancel_count] = entry;
                     cancel_count += 1;
                 } else if kind == OrderUpdateKind::Rejected {
-                    // Batched DELETE for rejected orders without placement metadata.
-                    if delete_count >= 64 {
+                    // A rejected order without placement metadata here: its
+                    // row is closed with the reason (REJECTED carries the
+                    // OMS's id in client_order_id; order_id is 0).
+                    if reject_count >= 64 {
                         publish_accepted_first(
                             &accepted_batch, &mut accepted_count,
-                            delete_batch.iter().copied(),
+                            reject_batch.iter().map(|e| e.id),
                             |cmd| process_db_cmd(cmd, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache),
                         );
-                        process_db_cmd(DbCmd::BatchDeleteOrder {
-                                ids: delete_batch,
-                                count: delete_count as u8,
+                        process_db_cmd(DbCmd::BatchRejectOrder {
+                                entries: reject_batch,
+                                count: reject_count as u8,
                             }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
-                        delete_count = 0;
+                        reject_count = 0;
                     }
-                    delete_batch[delete_count] = order_id as i64;
-                    delete_count += 1;
-                } else {
-                    let status = if terminal_ioc_partial {
-                        DbOrderStatus::Canceled
-                    } else {
-                        db_status_from_update_kind(kind)
+                    reject_batch[reject_count] = RejectEntry {
+                        id: client_order_id as i64,
+                        reason: reason.unwrap_or(OrderReason::EngineUnavailable),
                     };
+                    reject_count += 1;
+                } else {
                     let previous = runtime_meta(&order_meta_cache, order_id)
                         .map_or(0.0, |order| order.filled);
                     publish_accepted_first(
@@ -533,9 +512,10 @@ pub(crate) fn run_return_recv(
                         |cmd| process_db_cmd(cmd, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache),
                     );
                     process_db_cmd(DbCmd::UpdateStatus {
-                        id:     order_id as i64,
-                        status: status.as_u8(),
+                        id: order_id as i64,
                         filled: previous + fill_qty,
+                        status,
+                        reason,
                     }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
                 }
             }
@@ -543,7 +523,7 @@ pub(crate) fn run_return_recv(
             if let Some(slot) = first_reply_slot {
                 let (reply_order_id, status) = if kind == OrderUpdateKind::Rejected {
                     (client_order_id, lightning_transport::wire::ws_sbe::WS_STATUS_REJECTED)
-                } else if terminal_ioc_partial {
+                } else if ioc_closed {
                     (order_id, lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED)
                 } else {
                     (order_id, lightning_transport::wire::ws_sbe::ws_status_byte_from_str(
@@ -573,7 +553,7 @@ pub(crate) fn run_return_recv(
                     }
                 }
                 if let Some(tx) = maybe_tx {
-                    let status_byte = if terminal_ioc_partial {
+                    let status_byte = if ioc_closed {
                         lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED
                     } else {
                         lightning_transport::wire::ws_sbe::ws_status_byte_from_str(
@@ -620,7 +600,7 @@ pub(crate) fn run_return_recv(
                     .map(|e| *e.value())
                     .or_else(|| forward_origin_recv.get(&client_order_id).map(|e| *e.value()))
                 {
-                    let status_byte = if terminal_ioc_partial {
+                    let status_byte = if ioc_closed {
                         lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED
                     } else {
                         lightning_transport::wire::ws_sbe::ws_status_byte_from_str(
@@ -774,12 +754,8 @@ pub(crate) fn run_return_recv(
                 Some((ingress, public_order_id))
             });
 
-            if kind == OrderUpdateKind::Filled
-                || terminal_ioc_partial
-                || kind == OrderUpdateKind::Canceled
-                || kind == OrderUpdateKind::Rejected
-            {
-                if kind == OrderUpdateKind::Filled || terminal_ioc_partial {
+            if status.is_terminal() {
+                if kind == OrderUpdateKind::Filled || ioc_closed {
                     if let Some(meta) = runtime_meta(&order_meta_cache, order_id) {
                         // Liquidation orders reserved nothing; their fills
                         // consume nothing either.
@@ -845,14 +821,13 @@ pub(crate) fn run_return_recv(
             accepted_count = 0;
         }
 
-        // Flush per-burst FILLED/REJECTED DELETE accumulator.
-        // ~9× faster than per-id DELETE (examples/bench_delete_order).
-        if delete_count > 0 {
-            process_db_cmd(DbCmd::BatchDeleteOrder {
-                    ids: delete_batch,
-                    count: delete_count as u8,
+        // Flush the per-burst rejection accumulator.
+        if reject_count > 0 {
+            process_db_cmd(DbCmd::BatchRejectOrder {
+                    entries: reject_batch,
+                    count: reject_count as u8,
                 }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
-            delete_count = 0;
+            reject_count = 0;
         }
 
         // Flush the per-burst CANCELLED accumulator as one batched
@@ -915,14 +890,12 @@ mod tests {
     use super::*;
 
     fn batch_of(ids: &[i64]) -> ([OrderInsertEntry; 64], usize) {
-        let mut batch = [OrderInsertEntry {
-            id: 0, user_id: 7, symbol: [0; 16], side: Side::Buy,
-            order_type: [0; 16], price: 0.0, qty: 0.0, filled: 0.0,
-            status: 0, freeze_price: 0.0, do_freeze: true,
-            client_order_id: [0; 32],
-        }; 64];
+        let mut batch = [OrderInsertEntry { id: 0, user_id: 7, do_freeze: true, frame: PersistFrame::zero() }; 64];
         for (slot, &id) in batch.iter_mut().zip(ids) {
             slot.id = id;
+            slot.frame = order_fill_frame(id as u64, 0.0, OrderStatus::Open, None);
+            // The row frame of an accepted order.
+            slot.frame.kind = PersistKind::OrderUpsertV2 as u8;
         }
         (batch, ids.len())
     }
@@ -943,16 +916,36 @@ mod tests {
 
         publish_accepted_first(&batch, &mut count, [12].into_iter(), publish);
         assert_eq!(count, 0, "the batch went out");
-        process_db_cmd_for_test(DbCmd::UpdateStatus { id: 12, status: 2, filled: 0.01 }, &persist, &risk);
+        process_db_cmd_for_test(
+            DbCmd::UpdateStatus { id: 12, filled: 0.01, status: OrderStatus::PartiallyFilled, reason: None },
+            &persist, &risk,
+        );
 
         let frames: Vec<PersistFrame> = std::iter::from_fn(|| persist.pop()).collect();
-        let order: Vec<(i64, bool)> = frames
+        let order: Vec<(u8, i64)> = frames
             .iter()
-            .filter_map(|f| {
-                f.as_order_upsert().map(|p| (p.id, true)).or_else(|| f.as_order_fill_update().map(|p| (p.id, false)))
-            })
+            .filter(|f| f.kind().is_some_and(PersistKind::is_lossless))
+            .map(|f| (f.kind, i64::from_ne_bytes(f.payload[..8].try_into().unwrap())))
             .collect();
-        assert_eq!(order, vec![(11, true), (12, true), (12, false)]);
+        let (upsert, fill) = (PersistKind::OrderUpsertV2 as u8, PersistKind::OrderFillV2 as u8);
+        assert_eq!(order, vec![(upsert, 11), (upsert, 12), (fill, 12)]);
+    }
+
+    /// A rejection of an order this thread holds no metadata for closes its
+    /// row under the OMS id (REJECTED carries it in client_order_id).
+    #[test]
+    fn reject_batch_closes_rows_with_their_reasons() {
+        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(8));
+        let risk = std::sync::Arc::new(lightning_domain::risk::RiskEngine::new());
+        let mut entries = [RejectEntry { id: 0, reason: OrderReason::EngineUnavailable }; 64];
+        entries[0] = RejectEntry { id: 21, reason: OrderReason::PriceOutOfBand };
+        entries[1] = RejectEntry { id: 22, reason: OrderReason::FokNotFilled };
+        process_db_cmd_for_test(DbCmd::BatchRejectOrder { entries, count: 2 }, &persist, &risk);
+        let got: Vec<(i64, u8, u8)> = std::iter::from_fn(|| persist.pop())
+            .map(|f| f.as_order_fill_v2().expect("a fill frame"))
+            .map(|p| (p.id, p.status, p.reason))
+            .collect();
+        assert_eq!(got, vec![(21, 6, 28), (22, 5, 4)]);
     }
 
     fn process_db_cmd_for_test(

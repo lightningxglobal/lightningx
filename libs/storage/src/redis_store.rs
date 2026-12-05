@@ -258,7 +258,7 @@ pub async fn apply_frame(
     match frame.kind() {
         Some(PersistKind::OrderUpsertV2) => {
             if let Some(p) = frame.as_order_upsert_v2() {
-                apply_order_upsert(conn, &p).await?;
+                apply_order_upsert_v2(conn, &p).await?;
             }
         }
         Some(PersistKind::OrderFillV2) => {
@@ -294,10 +294,9 @@ pub async fn apply_frame(
             // Transfers live in PG only; pg-writer owns this frame. Returning
             // Ok still advances the redis-writer cursor past it.
         }
-        // Retired order kinds (the V2 frames replace them) and unknown
-        // kinds: skipped; returning Ok advances the cursor past them.
-        Some(PersistKind::OrderUpsert | PersistKind::OrderDelete | PersistKind::OrderFillUpdate)
-        | None => {
+        // Unknown kinds, among them the retired order kinds 1, 2 and 5 (the
+        // V2 frames replace them): skipped; returning Ok advances the cursor.
+        None => {
             UNKNOWN_KIND_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!("PersistFrame with unknown kind={}", frame.kind);
         }
@@ -305,13 +304,13 @@ pub async fn apply_frame(
     Ok(())
 }
 
-async fn apply_order_upsert(
+async fn apply_order_upsert_v2(
     conn: &mut redis::aio::MultiplexedConnection,
     p: &OrderUpsertV2Payload,
 ) -> anyhow::Result<()> {
     let (id, user_id, created_at_ms) = (p.id, p.user_id, p.created_at_ms);
     let Some(status) = OrderStatus::from_code(p.status) else {
-        tracing::warn!("apply_order_upsert: unknown status code {} for id {id} — dropping", p.status);
+        tracing::warn!("apply_order_upsert_v2: unknown status code {} for id {id} — dropping", p.status);
         return Ok(());
     };
     let coid = payload_client_order_id(p);

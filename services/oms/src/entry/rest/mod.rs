@@ -2,12 +2,10 @@
 use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_domain::money::{AccountBalance, AmountAtoms};
 use lightning_matching_core::engine::MatchingEngine;
-use lightning_model::{OrderStatus, OrderUpdateKind};
+use lightning_model::OrderStatus;
 use lightning_domain::user::models::DbOrder;
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_storage::order_state::{
-    db_status_from_engine, db_status_from_update_kind, ws_status_from_engine,
-};
+use lightning_storage::order_state::ws_status_from_engine;
 use lightning_transport::tracer::ExchangeTracer;
 use lightning_transport::{pack_str16, AeronCmd, OrderMeta, OrderUpdateMsg};
 use lightning_domain::user::user_service::{self, LoginRequest, RegisterRequest};

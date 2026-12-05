@@ -76,17 +76,12 @@ pub(crate) fn db_batch_settle_trade(
         let complete = filled_lots >= total_lots;
         drop(meta);
 
-        let (db_status, ws_status) = if complete {
-            (DbOrderStatus::Completed, lightning_transport::wire::ws_sbe::WS_STATUS_FILLED)
+        let (status, ws_status) = if complete {
+            (OrderStatus::Filled, lightning_transport::wire::ws_sbe::WS_STATUS_FILLED)
         } else {
-            (DbOrderStatus::Trading, lightning_transport::wire::ws_sbe::WS_STATUS_PARTIAL_FILL)
+            (OrderStatus::PartiallyFilled, lightning_transport::wire::ws_sbe::WS_STATUS_PARTIAL_FILL)
         };
-        publish_frame(persist_pub, &PersistFrame::order_fill_update(OrderFillUpdatePayload {
-            id: e.maker_id,
-            filled: cumulative,
-            status: db_status.as_u8(),
-            _pad: [0; 7],
-        }));
+        publish_frame(persist_pub, &order_fill_frame(e.maker_id as u64, cumulative, status, None));
         if let Some(tx) = user_tx.get(e.maker_uid) {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

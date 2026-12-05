@@ -7,6 +7,8 @@ pub(super) async fn ws_place_orders(
     state: &AppState,
     user_lock: Option<&crate::gateway_link::UserLock>,
 ) -> Option<Vec<u8>> {
+    // The orders' created_at: when the OMS received the batch.
+    let received_ms = crate::runtime::now_ms();
     let user_id = match session.user_id {
         Some(id) => id,
         None => return Some(ws_sbe::encode_error("Not authenticated")),
@@ -39,10 +41,9 @@ pub(super) async fn ws_place_orders(
     // full batch before the next 10ms depth snapshot.
     if state.aeron_cmd_tx.is_some() {
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
-        use lightning_transport::{pack_str16, OrderMeta};
+        use lightning_transport::OrderMeta;
 
         struct V {
-            order_id: u64,
             initial_margin_atoms: i64,
             notional_atoms: i64,
             sbe_req: SbeNewOrder,
@@ -99,19 +100,15 @@ pub(super) async fn ws_place_orders(
                 "sell" => Side::Sell,
                 _ => rej!("Invalid side"),
             };
-            let tif = match order_type.as_str() {
-                "ioc" => TimeInForce::IOC,
-                "fok" => TimeInForce::FOK,
-                "post_only" => TimeInForce::PostOnly,
-                "market" => TimeInForce::IOC,
-                "limit" | "gtc" => match time_in_force.as_deref() {
-                    Some("ioc") => TimeInForce::IOC,
-                    Some("fok") => TimeInForce::FOK,
-                    Some("post_only") => TimeInForce::PostOnly,
-                    _ => TimeInForce::GTC,
-                },
-                _ => rej!("Unknown order type"),
+            let Ok(terms) = lightning_domain::order_terms::order_terms_from_request(
+                &order_type,
+                time_in_force.as_deref(),
+                false,
+                lightning_model::OrderSource::ApiWs,
+            ) else {
+                rej!("Unknown order type");
             };
+            let tif = terms.time_in_force;
 
             if !state.valid_symbols.is_empty() && !state.valid_symbols.contains(&symbol) {
                 rej!(format!("No engine for symbol: {}", symbol));
@@ -188,7 +185,8 @@ pub(super) async fn ws_place_orders(
                 rej!("Unable to determine margin requirement");
             }
 
-            let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
+            // The id is allocated once the order is admitted (below): an
+            // order refused before then has no id and no row (D7).
             let mut sym_bytes = [0u8; 16];
             let sb = symbol.as_bytes();
             sym_bytes[..sb.len().min(16)].copy_from_slice(&sb[..sb.len().min(16)]);
@@ -197,8 +195,12 @@ pub(super) async fn ws_place_orders(
                 user_id,
                 symbol: sym_bytes,
                 side: engine_side,
-                order_type: pack_str16(&order_type),
-                price,
+                terms,
+                created_at_ms: received_ms,
+                parent_order_id: None,
+                // The price sent to the engine: the limit, or a market
+                // order's cap.
+                price: Some(batch_rules.ticks_to_price(batch_order_price_ticks)),
                 qty,
                 client_order_id: coid.clone(),
                 freeze_price: freeze_price_val,
@@ -208,7 +210,7 @@ pub(super) async fn ws_place_orders(
                 liq_price_ticks: 0,
             };
             let sbe_req = SbeNewOrder {
-                client_order_id: order_id,
+                client_order_id: 0,
                 participant_id: user_id as u64,
                 price_ticks: batch_order_price_ticks,
                 quantity_lots: batch_fixed_shape.quantity_lots,
@@ -220,7 +222,6 @@ pub(super) async fn ws_place_orders(
                 symbol: sym_bytes,
             };
             validated.push(V {
-                order_id,
                 initial_margin_atoms: batch_initial_margin_atoms,
                 notional_atoms: batch_notional_atoms,
                 sbe_req,
@@ -233,7 +234,7 @@ pub(super) async fn ws_place_orders(
             // Phase 2 + 3: margin reservation + build aeron_batch (no DB on hot path).
             let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> =
                 smallvec::SmallVec::new();
-            for v in validated {
+            for mut v in validated {
                 // Listed: only orders whose symbol passed try_for_symbol above.
                 let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(
                     lightning_transport::unpack_str16(&v.meta.symbol).unwrap_or("BTC_USDT"),
@@ -275,9 +276,10 @@ pub(super) async fn ws_place_orders(
                     .check_and_reserve_margin(user_id, v.initial_margin_atoms)
                     .is_ok();
                 if margin_reserved {
-                    let order_id = v.order_id;
+                    let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
+                    v.sbe_req.client_order_id = order_id;
                     sbe_results.push((order_id, order_id, ws_sbe::WS_STATUS_OPEN));
-                    state.pending_meta.insert(v.order_id, v.meta);
+                    state.pending_meta.insert(order_id, v.meta);
                     aeron_batch.push(v.sbe_req);
                 } else {
                     sbe_results.push((0, 0, ws_sbe::WS_STATUS_REJECTED));
@@ -291,15 +293,19 @@ pub(super) async fn ws_place_orders(
                         .is_err()
                     {
                         // Nothing reached the engine: roll back every
-                        // reservation made while assembling this batch.
+                        // reservation made while assembling this batch and
+                        // record each refusal in the order's row (D7).
                         for &(_, order_id, status) in &sbe_results {
                             if order_id == 0 || status != ws_sbe::WS_STATUS_OPEN {
                                 continue;
                             }
                             if let Some((_, meta)) = state.pending_meta.remove(&order_id) {
-                                state.risk_engine.release_order_margin(
-                                    meta.user_id,
-                                    meta.initial_margin_atoms,
+                                crate::runtime::release_rejected_reservation(
+                                    order_id,
+                                    &meta,
+                                    &state.risk_engine,
+                                    &state.persist_pub,
+                                    lightning_model::OrderReason::SystemBusy,
                                 );
                             }
                         }
@@ -549,14 +555,15 @@ pub(super) async fn ws_place_orders(
             }
         };
 
-        let db_status = db_status_from_engine(&result).db_code();
+        let db_status = i16::from(result.status.code());
         let filled_qty = rules.lots_to_quantity(result.filled_lots);
         let _ = sqlx::query(
-            "UPDATE orders SET status = $1, filled_atoms = $2, updated_at = NOW() WHERE id = $3",
+            "UPDATE orders SET status = $1, filled_atoms = $2, reason = $4, updated_at = NOW() WHERE id = $3",
         )
         .bind(db_status)
         .bind(filled_qty)
         .bind(db_order_id)
+        .bind(result.reason.map(|r| i16::from(r.code())))
         .execute(state.db.as_ref())
         .await;
 

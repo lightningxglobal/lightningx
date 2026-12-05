@@ -24,14 +24,42 @@ pub(crate) trait PersistSink {
     fn enqueue(&self, frame: PersistFrame);
 }
 
+/// Frames of lossy kinds dropped because the persist queue was full.
+fn persist_frames_dropped() -> &'static lightning_infra::metrics::Counter {
+    static COUNTER: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
+    COUNTER.get_or_init(|| lightning_infra::metrics::counter("persist_frames_dropped_total"))
+}
+
+/// Times a lossless frame found the persist queue full and spun until it
+/// had room (D12 backpressure on the publishing thread).
+fn persist_lossless_waits() -> &'static lightning_infra::metrics::Counter {
+    static COUNTER: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
+    COUNTER.get_or_init(|| lightning_infra::metrics::counter("persist_lossless_waits_total"))
+}
+
+/// D12: order, fill and transfer frames are never dropped — the publisher
+/// spins until the queue has room. Every other kind is dropped (and
+/// counted) when the queue is full.
 impl PersistSink for Arc<crossbeam_queue::ArrayQueue<PersistFrame>> {
     fn enqueue(&self, frame: PersistFrame) {
-        static PERSIST_DROPPED: AtomicU64 = AtomicU64::new(0);
-        if self.push(frame).is_err() {
-            let n = PERSIST_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if frame.kind().is_some_and(PersistKind::is_lossless) {
+            push_spinning(self, frame);
+        } else if self.push(frame).is_err() {
+            let dropped = persist_frames_dropped();
+            dropped.inc();
+            let n = dropped.get();
             if n % 100_000 == 0 {
                 tracing::warn!("persist queue full — dropped {n} frames");
             }
+        }
+    }
+}
+
+/// No persist stream (standalone engine mode): nothing to publish.
+impl<T: PersistSink> PersistSink for Option<T> {
+    fn enqueue(&self, frame: PersistFrame) {
+        if let Some(sink) = self {
+            sink.enqueue(frame);
         }
     }
 }
@@ -54,15 +82,28 @@ impl StagedPersistFrames {
 }
 
 /// Pushes `frame`, spinning while the queue is full: the frame is never dropped.
+/// A pure spin (no yield, no sleep): dedicated threads make no syscalls.
+/// If pg-writer stops draining for long, every thread publishing order
+/// frames stalls here until it drains again (counted once per wait).
 pub(crate) fn push_spinning(queue: &crossbeam_queue::ArrayQueue<PersistFrame>, mut frame: PersistFrame) {
+    let mut waited = false;
     while let Err(pending) = queue.push(frame) {
+        if !waited {
+            waited = true;
+            let waits = persist_lossless_waits();
+            waits.inc();
+            let n = waits.get();
+            if n == 1 || n % 100_000 == 0 {
+                tracing::warn!("persist queue full — lossless frame waiting for room (waits: {n})");
+            }
+        }
         frame = pending;
         std::hint::spin_loop();
     }
 }
 
-/// A sink that never drops a frame. Only for frames whose loss would lose
-/// money (`TransferApplied`); everything else uses the dropping queue sink.
+/// A sink that never drops a frame, whatever its kind (the queue sink
+/// already never drops a lossless kind).
 pub(crate) struct SpinningQueue<'a>(pub(crate) &'a crossbeam_queue::ArrayQueue<PersistFrame>);
 
 impl PersistSink for SpinningQueue<'_> {
@@ -216,5 +257,62 @@ pub(crate) fn publish_matching_command(
             }
             result => return result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightning_transport::wire::persist_event::OrderFillV2Payload;
+
+    fn fill_frame(id: i64) -> PersistFrame {
+        PersistFrame::order_fill_v2(OrderFillV2Payload { id, filled_atoms: 1, status: 3, reason: 0, _pad: [0; 6] })
+    }
+
+    fn lossy_frame() -> PersistFrame {
+        PersistFrame::matching_event(MatchingEventPayload {
+            sequence: 1, response_stream_id: 0, event_kind: MatchingEventKind::Accepted.code(), _pad: [0; 3],
+            order_id: 1, client_order_id: 1, participant_id: 1, counterparty_order_id: 0,
+            symbol: pack_str("BTC_USDT"), price_ticks: 1, quantity_lots: 1, remaining_lots: 1, ts_ns: 1,
+        })
+    }
+
+    /// D12: a full queue holds an order frame back, never drops it.
+    #[test]
+    fn lossless_frames_wait_for_queue_space() {
+        let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
+        assert!(queue.push(fill_frame(1)).is_ok());
+        let waits = persist_lossless_waits().get();
+        let publisher = {
+            let queue = queue.clone();
+            std::thread::spawn(move || queue.enqueue(fill_frame(2)))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(!publisher.is_finished(), "the publisher waits while the queue is full");
+        let first = queue.pop().unwrap().as_order_fill_v2().unwrap();
+        publisher.join().unwrap();
+        let second = queue.pop().expect("the waiting frame landed").as_order_fill_v2().unwrap();
+        assert_eq!(({ first.id }, { second.id }), (1, 2));
+        assert!(persist_lossless_waits().get() > waits, "the wait is counted");
+    }
+
+    #[test]
+    fn lossy_frames_drop_when_full() {
+        let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
+        assert!(queue.push(fill_frame(1)).is_ok());
+        let dropped = persist_frames_dropped().get();
+        queue.enqueue(lossy_frame());
+        assert!(persist_frames_dropped().get() > dropped, "drop counted");
+        assert_eq!({ queue.pop().unwrap().as_order_fill_v2().unwrap().id }, 1);
+        assert!(queue.pop().is_none(), "the lossy frame was dropped");
+    }
+
+    #[test]
+    fn missing_persist_stream_publishes_nothing() {
+        let none: Option<Arc<crossbeam_queue::ArrayQueue<PersistFrame>>> = None;
+        none.enqueue(fill_frame(1));
+        let some = Some(Arc::new(crossbeam_queue::ArrayQueue::new(1)));
+        some.enqueue(fill_frame(2));
+        assert_eq!({ some.as_ref().unwrap().pop().unwrap().as_order_fill_v2().unwrap().id }, 2);
     }
 }

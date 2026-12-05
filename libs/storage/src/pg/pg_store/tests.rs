@@ -1,8 +1,6 @@
 use super::*;
 use lightning_model::OrderReason;
-use lightning_transport::wire::persist_event::{
-    pack_str, OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
-};
+use lightning_transport::wire::persist_event::pack_str;
 
 fn upsert_payload(id: i64) -> OrderUpsertV2Payload {
     OrderUpsertV2Payload {
@@ -98,28 +96,20 @@ fn upsert_with_out_of_range_trading_account_is_skipped() {
     assert_eq!(b.skip_counts().upsert_bad_code, 1);
 }
 
+/// A frame of a retired order kind (1 = upsert, 2 = delete, 5 = fill
+/// update) as an old process sent it: kind byte plus the order id.
+fn retired_frame(kind: u8, id: i64) -> PersistFrame {
+    let mut f = PersistFrame::zero();
+    f.kind = kind;
+    f.payload[..8].copy_from_slice(&id.to_ne_bytes());
+    f
+}
+
 /// The retired kinds are unknown; nothing is staged.
 #[test]
 fn retired_order_kinds_are_unknown() {
-    let old_upsert = PersistFrame::order_upsert(OrderUpsertPayload {
-        id: 1,
-        user_id: 7,
-        symbol: pack_str("BTC_USDT"),
-        side: 0,
-        status: 0,
-        _pad: [0; 6],
-        order_type: pack_str("limit"),
-        price: 70000.0,
-        qty: 0.1,
-        filled: 0.0,
-        freeze_price: 70000.0,
-        client_order_id: pack_str(""),
-        created_at_ms: 1_700_000_000_000,
-    });
-    let old_delete = PersistFrame::order_delete(OrderDeletePayload { id: 1 });
-    let old_fill = PersistFrame::order_fill_update(OrderFillUpdatePayload { id: 1, filled: 0.1, status: 2, _pad: [0; 7] });
     let mut b = PgWriteBatch::new();
-    for frame in [old_upsert, old_delete, old_fill] {
+    for frame in [1, 2, 5].map(|kind| retired_frame(kind, 1)) {
         assert!(!b.push(&frame));
     }
     assert_eq!((b.skipped(), b.skip_counts().unknown_kind), (3, 3));

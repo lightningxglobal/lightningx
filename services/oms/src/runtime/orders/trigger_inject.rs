@@ -1,5 +1,5 @@
 use super::*;
-use lightning_model::{OrderSource, OrderType};
+use lightning_model::{OrderFlags, OrderSource, OrderTerms, OrderType};
 
 #[allow(clippy::too_many_arguments)]
 /// Now pure-sync — every PG SQL call was already removed by PR5; what
@@ -33,7 +33,9 @@ pub(crate) async fn inject_trigger_order(
     already_marked: bool,
 ) {
     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
-    use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
+    use lightning_transport::{AeronCmd, OrderMeta};
+    // The child order's created_at: when the OMS fired the trigger.
+    let fired_ms = crate::runtime::now_ms();
     // Recovered triggers come from stored rows. An unlisted symbol can never
     // fire: close the row with a reason, as the no-mark branch below does
     // (nothing is reserved for a trigger before this point).
@@ -123,7 +125,6 @@ pub(crate) async fn inject_trigger_order(
     // Durable order row BEFORE the publish (the recovery footprint).
     let price_f = exec_ticks as f64 * rules.price_tick;
     let qty_f = rules.lots_to_quantity(qty_lots);
-    let ot = if is_market { "trigger-market" } else { "trigger-limit" };
     // The child of trigger `trigger_id`: pending until the engine answers.
     let (order_type, tif) = if is_market {
         (OrderType::Market, TimeInForce::IOC)
@@ -160,7 +161,15 @@ pub(crate) async fn inject_trigger_order(
             user_id,
             symbol: sym16,
             side,
-            order_type: pack_str16(ot),
+            terms: OrderTerms {
+                order_type,
+                time_in_force: tif,
+                flags: OrderFlags::default(),
+                source: OrderSource::Trigger,
+            },
+            created_at_ms: fired_ms,
+            parent_order_id: Some(trigger_id as u64),
+            // The limit, or a market trigger's cap.
             price: Some(price_f),
             qty: qty_f,
             client_order_id: format!("trig-{trigger_id}"),

@@ -104,10 +104,21 @@ pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, 
 }
 
 /// The model reason of an engine REJECTED update: the exact byte when set,
-/// else the coarse wire code (older engines). A reject with neither (0, the
-/// retired 6, a corrupt frame) reads as `engine_unavailable` and is counted.
-pub(crate) fn engine_reject_reason(msg: &lightning_transport::OrderUpdateMsg) -> OrderReason {
-    match msg.reject_order_reason() {
+/// else the coarse wire code (older engines). The coarse "not filled" code
+/// is narrowed by the order's own time-in-force (`fok_not_filled`,
+/// `post_only_would_take`, else `ioc_remainder`). A reject with neither (0,
+/// the retired 6, a corrupt frame) reads as `engine_unavailable` and is
+/// counted.
+pub(crate) fn engine_reject_reason(msg: &lightning_transport::OrderUpdateMsg, time_in_force: TimeInForce) -> OrderReason {
+    if let Some(exact) = OrderReason::from_code(msg.exact_reason) {
+        return exact;
+    }
+    match lightning_transport::reject_reason_from_wire(msg.reject_reason) {
+        Some(OrderReason::IocRemainder) => match time_in_force {
+            TimeInForce::FOK => OrderReason::FokNotFilled,
+            TimeInForce::PostOnly => OrderReason::PostOnlyWouldTake,
+            TimeInForce::GTC | TimeInForce::IOC => OrderReason::IocRemainder,
+        },
         Some(reason) => reason,
         None => {
             static WITHOUT_REASON: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
@@ -158,7 +169,7 @@ mod engine_reject_reason_tests {
             let mut msg = OrderUpdateMsg::rejected(1, 2, OrderReason::SystemBusy, 3);
             msg.reject_reason = code;
             msg.exact_reason = 0;
-            engine_reject_reason(&msg)
+            engine_reject_reason(&msg, TimeInForce::GTC)
         };
         let unknown = lightning_infra::metrics::counter("engine_reject_without_reason");
         let before = unknown.get();
@@ -172,7 +183,7 @@ mod engine_reject_reason_tests {
         assert_eq!(coarse(10), OrderReason::CircuitBreaker);
         // New engines: the exact byte wins over the shared coarse code.
         for reason in [OrderReason::InvalidQuantity, OrderReason::InvalidSide, OrderReason::FokNotFilled] {
-            assert_eq!(engine_reject_reason(&OrderUpdateMsg::rejected(1, 2, reason, 3)), reason);
+            assert_eq!(engine_reject_reason(&OrderUpdateMsg::rejected(1, 2, reason, 3), TimeInForce::IOC), reason);
         }
         assert_eq!(unknown.get(), before, "known codes are not counted");
         assert_eq!(coarse(0), OrderReason::EngineUnavailable);

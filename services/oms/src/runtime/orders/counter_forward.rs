@@ -1,20 +1,24 @@
 use super::*;
 
+/// The order meta of a forwarded order; `None` when its terms carry a code
+/// this build does not know.
 pub(crate) fn order_meta_from_forward(
     meta: CounterForwardOrderMeta,
     side: Side,
-) -> lightning_transport::OrderMeta {
+) -> Option<lightning_transport::OrderMeta> {
+    let terms = meta.terms()?;
     let symbol = meta.symbol;
-    let order_type = meta.order_type;
     let price = meta.price;
     let qty = meta.qty;
     let freeze_price = meta.freeze_price;
     let initial_margin_atoms = meta.initial_margin_atoms;
-    lightning_transport::OrderMeta {
+    Some(lightning_transport::OrderMeta {
         user_id: meta.user_id,
         symbol,
         side,
-        order_type,
+        terms,
+        created_at_ms: meta.created_at_ms,
+        parent_order_id: None,
         price: if price > 0.0 { Some(price) } else { None },
         qty,
         client_order_id: meta.client_order_id_string(),
@@ -23,7 +27,7 @@ pub(crate) fn order_meta_from_forward(
         provisional_persisted: false,
         first_reply_slot: None,
         liq_price_ticks: 0,
-    }
+    })
 }
 
 pub(crate) fn log_counter_forward_publish_failure(counter: &AtomicU64, path: &str) {

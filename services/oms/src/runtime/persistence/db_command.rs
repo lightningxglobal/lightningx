@@ -1,28 +1,5 @@
 use super::*;
 
-// ── DB status byte constants ──────────────────────────────────────────────────
-pub(crate) mod db_cmd {
-    use lightning_storage::order_state::DbOrderStatus;
-
-    pub fn status_str(status: u8) -> &'static str {
-        match status {
-            0 => DbOrderStatus::Pending.as_str(),
-            1 => DbOrderStatus::Trading.as_str(),
-            2 => DbOrderStatus::Completed.as_str(),
-            3 => DbOrderStatus::Canceled.as_str(),
-            _ => DbOrderStatus::Rejected.as_str(),
-        }
-    }
-
-    pub fn str_bytes<const N: usize>(s: &str) -> [u8; N] {
-        let mut buf = [0u8; N];
-        let b = s.as_bytes();
-        let n = b.len().min(N);
-        buf[..n].copy_from_slice(&b[..n]);
-        buf
-    }
-}
-
 // ── DbCmd: fixed-size Copy type for rtrb spin thread → DB worker ─────────────
 /// No heap allocation; zero Arc clones on the hot path.
 
@@ -40,58 +17,59 @@ pub(crate) struct SettleTradeEntry {
     pub(crate) symbol: [u8; 16],
 }
 
-/// One engine-confirmed cancel: the order and its cumulative fill at
-/// CANCELED-event time, resolved from the in-memory OrderRuntimeMeta.
-/// Kept POD/Copy for rtrb.
+/// One engine-confirmed cancel: the order, its cumulative fill at
+/// CANCELED-event time and why it was canceled, resolved from the in-memory
+/// OrderRuntimeMeta. Kept POD/Copy for rtrb.
 #[derive(Clone, Copy)]
 pub(crate) struct CancelReleaseEntry {
     pub(crate) id: i64,
     pub(crate) filled: f64,
+    pub(crate) reason: OrderReason,
 }
 
-/// One row in a batched `INSERT INTO orders` cmd. Kept POD/Copy for rtrb.
+/// The cancel entry of `order_id`: its fill so far and the reason the OMS
+/// recorded when it sent the cancel itself (else the user's).
+pub(crate) fn cancel_release_entry(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64) -> CancelReleaseEntry {
+    let meta = runtime_meta(cache, order_id);
+    CancelReleaseEntry {
+        id: order_id as i64,
+        filled: meta.map_or(0.0, |m| m.filled),
+        reason: meta.and_then(|m| m.cancel_reason).unwrap_or(OrderReason::UserCanceled),
+    }
+}
+
+/// One engine-accepted order: its row frame, and whether its user's trading
+/// account goes out with it. Kept POD/Copy for rtrb.
 #[derive(Clone, Copy)]
 pub(crate) struct OrderInsertEntry {
     pub(crate) id: i64,
     pub(crate) user_id: i64,
-    pub(crate) symbol: [u8; 16],
-    pub(crate) side: Side,
-    pub(crate) order_type: [u8; 16],
-    pub(crate) price: f64,
-    pub(crate) qty: f64,
-    pub(crate) filled: f64,
-    pub(crate) status: u8, // DbOrderStatus as u8
-    pub(crate) freeze_price: f64,
     pub(crate) do_freeze: bool,
-    pub(crate) client_order_id: [u8; 32], // null-padded, max 31 chars
+    pub(crate) frame: PersistFrame,
+}
+
+/// One engine rejection of an order without placement metadata here.
+#[derive(Clone, Copy)]
+pub(crate) struct RejectEntry {
+    pub(crate) id: i64,
+    pub(crate) reason: OrderReason,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum DbCmd {
-    /// INSERT INTO orders … ON CONFLICT DO UPDATE.
-    /// do_freeze=true → also call freeze_for_buy/sell after INSERT (GTC ACCEPTED path).
-    UpsertOrder {
-        id: i64,
-        user_id: i64,
-        symbol: [u8; 16],
-        side: Side,
-        order_type: [u8; 16],
-        price: f64,
-        qty: f64,
-        filled: f64,
-        status: u8, // DbOrderStatus as u8
-        freeze_price: f64,
-        do_freeze: bool,
-        client_order_id: [u8; 32], // null-padded, max 31 chars
-    },
-    /// Engine-confirmed ACCEPTEDs (batched). Publishes one OrderUpsert
-    /// per order and the users' trading accounts; no PG, no wallet.
+    /// Engine-confirmed ACCEPTEDs (batched). Publishes each order's row
+    /// and the users' trading accounts; no PG, no wallet.
     BatchUpsertOrder {
         entries: [OrderInsertEntry; 64],
         count: u8,
     },
-    /// UPDATE orders SET status, filled WHERE id  (REST / subsequent update path).
-    UpdateStatus { id: i64, status: u8, filled: f64 },
+    /// Fill / status change of an order whose row was published.
+    UpdateStatus {
+        id: i64,
+        filled: f64,
+        status: OrderStatus,
+        reason: Option<OrderReason>,
+    },
     /// Engine-confirmed cancels (batched): publishes the terminal status.
     /// No PG SELECT or UPDATE.
     BatchCancelConfirmed {
@@ -105,11 +83,12 @@ pub(crate) enum DbCmd {
         entries: [SettleTradeEntry; 64],
         count: u8,
     },
-    /// Batched DeleteOrder — collapses N FILLED/REJECTED events from one
-    /// engine burst into a single `DELETE … WHERE id = ANY($1)`. ~9×
-    /// faster locally (examples/bench_delete_order). Works equally for
-    /// count=1. Fixed-array + count to keep DbCmd `Copy`.
-    BatchDeleteOrder { ids: [i64; 64], count: u8 },
+    /// Engine rejections (batched): publishes each order's terminal status
+    /// and reason. Rows are never deleted.
+    BatchRejectOrder {
+        entries: [RejectEntry; 64],
+        count: u8,
+    },
 }
 
 pub(crate) fn process_db_cmd(
@@ -121,50 +100,22 @@ pub(crate) fn process_db_cmd(
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
 ) {
     match cmd {
-        DbCmd::UpsertOrder {
-            id,
-            user_id,
-            symbol,
-            side,
-            order_type,
-            price,
-            qty,
-            filled,
-            status,
-            freeze_price,
-            do_freeze: _do_freeze,
-            client_order_id,
-        } => {
-            db_upsert_order(
-                id,
-                user_id,
-                symbol,
-                side,
-                order_type,
-                price,
-                qty,
-                filled,
-                status,
-                freeze_price,
-                client_order_id,
-                persist_pub,
-            )
-        }
-
         DbCmd::BatchUpsertOrder { entries, count } => {
             db_batch_upsert_order(entries, count, persist_pub, risk_engine)
         }
 
-        DbCmd::UpdateStatus { id, status, filled } => {
-            db_update_status(id, status, filled, persist_pub)
+        DbCmd::UpdateStatus { id, filled, status, reason } => {
+            publish_frame(persist_pub, &order_fill_frame(id as u64, filled, status, reason))
         }
 
         DbCmd::BatchCancelConfirmed { entries, count } => {
             db_batch_cancel_confirmed(entries, count, persist_pub)
         }
 
-        DbCmd::BatchDeleteOrder { ids, count } => {
-            db_batch_delete_order(ids, count, persist_pub)
+        DbCmd::BatchRejectOrder { entries, count } => {
+            for e in &entries[..usize::from(count)] {
+                publish_frame(persist_pub, &order_fill_frame(e.id as u64, 0.0, e.reason.status(), Some(e.reason)));
+            }
         }
 
         DbCmd::BatchSettleTrade { entries, count } => {

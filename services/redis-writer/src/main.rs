@@ -249,10 +249,11 @@ async fn main() -> anyhow::Result<()> {
         }
         if last_log.elapsed() >= Duration::from_secs(30) {
             info!(
-                "redis-writer: {applied} frames applied (dropped {} dup {} refused_account_set {})",
+                "redis-writer: {applied} frames applied (dropped {} dup {} refused_account_set {} unknown_kind {})",
                 sub.dropped_frames(),
                 duplicates,
                 redis_store::refused_account_set_frames(),
+                redis_store::unknown_kind_frames(),
             );
             last_log = Instant::now();
         }

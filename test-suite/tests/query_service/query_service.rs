@@ -39,25 +39,28 @@ const SEED: &[&str] = &[
  (990450011,990450001,'USDT',1234500000000,34500000000,'2026-01-02T00:00:00Z'),
  (990450012,990450001,'BTC',150000000,0,'2026-01-02T00:00:00Z'),
  (990450013,990450002,'USDT',77700000000,0,'2026-01-02T00:00:00Z') ON CONFLICT DO NOTHING"#,
-    r#"INSERT INTO orders (id,user_id,symbol,side,order_type,status,created_at,updated_at,client_order_id,price_atoms,quantity_atoms,filled_atoms,freeze_price_atoms) VALUES
- (990450101,990450001,'BTC_USDT','BUY','LIMIT','PENDING','2026-01-03T00:00:01Z','2026-01-03T00:00:01Z','qs-1',6000000000000,10000000,0,6000000000000),
- (990450102,990450001,'BTC_USDT','SELL','LIMIT','TRADING','2026-01-03T00:00:02Z','2026-01-03T00:00:02Z',NULL,6100000000000,20000000,5000000,0),
- (990450103,990450001,'BTC_USDT','BUY','LIMIT','COMPLETED','2026-01-03T00:00:03Z','2026-01-03T00:00:03Z',NULL,6050000000000,30000000,30000000,6050000000000),
- (990450104,990450001,'ETH_USDT','SELL','LIMIT','CANCELED','2026-01-03T00:00:04Z','2026-01-03T00:00:04Z',NULL,300000000000,100000000,0,0),
- (990450105,990450001,'ETH_USDT','BUY','MARKET','REJECTED','2026-01-03T00:00:05Z','2026-01-03T00:00:05Z',NULL,NULL,100000000,0,0),
- (990450201,990450002,'BTC_USDT','SELL','LIMIT','COMPLETED','2026-01-03T00:00:06Z','2026-01-03T00:00:06Z',NULL,6050000000000,30000000,30000000,0) ON CONFLICT DO NOTHING"#,
+    // Codes: side buy 1 / sell 2, order_type limit 1 / market 2, status
+    // pending 1 / partially_filled 3 / filled 4 / canceled 5 / rejected 6.
+    r#"INSERT INTO orders (id,user_id,symbol,side,order_type,time_in_force,source,status,reason,created_at,updated_at,client_order_id,price_atoms,quantity_atoms,filled_atoms) VALUES
+ (990450101,990450001,'BTC_USDT',1,1,1,1,1,NULL,'2026-01-03T00:00:01Z','2026-01-03T00:00:01Z','qs-1',6000000000000,10000000,0),
+ (990450102,990450001,'BTC_USDT',2,1,1,1,3,NULL,'2026-01-03T00:00:02Z','2026-01-03T00:00:02Z',NULL,6100000000000,20000000,5000000),
+ (990450103,990450001,'BTC_USDT',1,1,1,1,4,NULL,'2026-01-03T00:00:03Z','2026-01-03T00:00:03Z',NULL,6050000000000,30000000,30000000),
+ (990450104,990450001,'ETH_USDT',2,1,1,1,5,1,'2026-01-03T00:00:04Z','2026-01-03T00:00:04Z',NULL,300000000000,100000000,0),
+ (990450105,990450001,'ETH_USDT',1,2,2,1,6,31,'2026-01-03T00:00:05Z','2026-01-03T00:00:05Z',NULL,NULL,100000000,0),
+ (990450201,990450002,'BTC_USDT',2,1,1,1,4,NULL,'2026-01-03T00:00:06Z','2026-01-03T00:00:06Z',NULL,6050000000000,30000000,30000000) ON CONFLICT DO NOTHING"#,
     r#"INSERT INTO trades (id,symbol,buy_order_id,sell_order_id,created_at,price_atoms,quantity_atoms,buy_fee_atoms,sell_fee_atoms) VALUES
  (990450301,'BTC_USDT',990450103,990450201,'2026-01-03T00:01:00Z',6050000000000,30000000,100,200),
  (990450302,'BTC_USDT',990450201,990450102,'2026-01-03T00:02:00Z',6100000000000,5000000,10,20),
  (990450303,'BTC_USDT',990450103,990450102,'2026-01-03T00:03:00Z',6050000000000,1000000,1,2) ON CONFLICT DO NOTHING"#,
     // User C: 45 orders; every two share a created_at so the id breaks
-    // the tie; every third is CANCELED, the rest PENDING (30 open, 15
+    // the tie; every third is canceled, the rest open (30 open, 15
     // history).
-    r#"INSERT INTO orders (id,user_id,symbol,side,order_type,status,created_at,updated_at,price_atoms,quantity_atoms,filled_atoms,freeze_price_atoms)
- SELECT 990451000 + i, 990450003, 'BTC_USDT', 'BUY', 'LIMIT',
-        CASE WHEN i % 3 = 0 THEN 'CANCELED' ELSE 'PENDING' END,
+    r#"INSERT INTO orders (id,user_id,symbol,side,order_type,time_in_force,source,status,reason,created_at,updated_at,price_atoms,quantity_atoms,filled_atoms)
+ SELECT 990451000 + i, 990450003, 'BTC_USDT', 1, 1, 1, 1,
+        CASE WHEN i % 3 = 0 THEN 5 ELSE 2 END,
+        CASE WHEN i % 3 = 0 THEN 1 END,
         TIMESTAMPTZ '2026-01-04T00:00:00Z' + (i / 2) * INTERVAL '1 second',
-        TIMESTAMPTZ '2026-01-04T00:00:00Z', 6000000000000, 10000000, 0, 0
+        TIMESTAMPTZ '2026-01-04T00:00:00Z', 6000000000000, 10000000, 0
  FROM generate_series(1, 45) AS i ON CONFLICT DO NOTHING"#,
     r#"INSERT INTO positions (user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,updated_at) VALUES
  (990450001,'BTC_USDT','long',2500,6000000,10,1500000000,'2026-01-05T00:00:00Z'),
@@ -366,8 +369,11 @@ async fn query_service_serves_a_users_own_data() {
     let (_, body) = q("/api/orders?status=history".into(), a).await;
     assert_eq!(ids(&body), [990450105, 990450104, 990450103]);
     assert_eq!(body["total"], 3);
-    let (_, body) = q("/api/orders?status=CANCELED".into(), a).await;
+    let (_, body) = q("/api/orders?status=canceled".into(), a).await;
     assert_eq!(ids(&body), [990450104]);
+    assert_eq!((&body["items"][0]["status"], &body["items"][0]["reason"]), (&json!(5), &json!(1)));
+    let (_, body) = q("/api/orders?status=CANCELED".into(), a).await;
+    assert_eq!(ids(&body), Vec::<i64>::new(), "an unknown status name matches nothing");
     let (_, body) = q("/api/orders?symbol=ETH_USDT".into(), a).await;
     assert_eq!(ids(&body), [990450105, 990450104]);
     assert_eq!(body["total"], 2);
@@ -430,8 +436,9 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(ids(&body), [990450101]);
     let order = &body["items"][0];
     assert_eq!(order["client_order_id"], "qs-1");
-    assert_eq!(order["price"], 60000.0);
-    assert_eq!(order["quantity"], 0.1);
+    assert_eq!(order["price_atoms"], 6_000_000_000_000_i64);
+    assert_eq!(order["quantity_atoms"], 10_000_000);
+    assert_eq!((&order["side"], &order["status"], &order["reason"]), (&json!(1), &json!(1), &Value::Null));
     let (status, foreign) = q("/api/orders?id=990450201".into(), a).await;
     assert_eq!(status, StatusCode::OK);
     let (status, missing) = q("/api/orders?id=990459999".into(), a).await;

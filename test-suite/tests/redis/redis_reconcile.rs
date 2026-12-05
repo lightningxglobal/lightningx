@@ -8,7 +8,7 @@
 use lightning_storage::redis_store::{
     KEY_ACTIVE_ORDERS, apply_frame, key_order, key_user_orders, reconcile_orphans,
 };
-use lightning_transport::wire::persist_event::{OrderUpsertPayload, PersistFrame, pack_str};
+use lightning_transport::wire::persist_event::{OrderUpsertV2Payload, PersistFrame, pack_str};
 use redis::AsyncCommands;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -54,19 +54,25 @@ async fn purge_test_state(conn: &mut redis::aio::MultiplexedConnection, user_id:
 }
 
 fn upsert_frame(id: i64, user_id: i64) -> PersistFrame {
-    PersistFrame::order_upsert(OrderUpsertPayload {
+    PersistFrame::order_upsert_v2(OrderUpsertV2Payload {
         id,
         user_id,
         symbol: pack_str("BTC_USDT"),
-        side: 0,
-        status: 0, // PENDING (0-indexed wire encoding)
+        trading_account_no: 0,
+        side: 1,          // buy
+        order_type: 1,    // limit
+        time_in_force: 1, // gtc
+        flags: 0,
+        source: 1, // api_rest
+        status: 2, // open
+        reason: 0,
+        client_order_id_len: 0,
         _pad: [0; 6],
-        order_type: pack_str("limit"),
-        price: 70000.0,
-        qty: 0.1,
-        filled: 0.0,
-        freeze_price: 70000.0,
-        client_order_id: pack_str(""),
+        price_atoms: 7_000_000_000_000,
+        quantity_atoms: 10_000_000,
+        filled_atoms: 0,
+        parent_order_id: 0,
+        client_order_id: [0; 32],
         created_at_ms: 1_700_000_000_000,
     })
 }
@@ -101,8 +107,9 @@ async fn reconcile_drops_orphans_keeps_pg_backed_ids() {
         .unwrap();
     // Seed PG with only the survivor.
     sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, price_atoms, quantity_atoms, status)
-         VALUES ($1, $2, 'BTC_USDT', 'buy', 'limit', 7000000000000, 10000000, 'PENDING')",
+        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+                             price_atoms, quantity_atoms, status)
+         VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 7000000000000, 10000000, 2)",
     )
     .bind(survivor_id)
     .bind(user_id)

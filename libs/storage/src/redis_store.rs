@@ -2,9 +2,9 @@
 //!
 //! Data model:
 //!
-//! - `HASH order:{id}` — full row of an active (PENDING/TRADING) order.
-//!   fields: user_id, symbol, side, order_type, price, qty, filled, status,
-//!           freeze_price, client_order_id, created_at_ms, updated_at_ms
+//! - `HASH order:{id}` — full row of a live (pending / open /
+//!   partially_filled) order, see [`order_hash_fields`]: model codes and
+//!   atoms as decimal strings.
 //! - `SET active_orders` — global index of order ids (for full scans / cold
 //!   hydrate checks).
 //! - `SET user_orders:{user_id}` — per-user index for `/api/orders?status=open`.
@@ -24,6 +24,9 @@ use redis::AsyncCommands;
 use sqlx::PgPool;
 
 pub const KEY_ACTIVE_ORDERS: &str = "active_orders";
+/// The live order statuses (pending, open, partially_filled) as an SQL
+/// list.
+const LIVE_STATUS_SQL: &str = "(1, 2, 3)";
 /// HASH publisher_id → last applied persist seq (redis-writer checkpoint).
 pub const KEY_PERSIST_FLOORS: &str = "persist:floors";
 
@@ -214,9 +217,9 @@ pub async fn is_hydrated(conn: &mut redis::aio::MultiplexedConnection) -> anyhow
 
 // ── Frame application (used by redis-writer subscriber loop) ────────────────
 
+use lightning_model::OrderStatus;
 use lightning_transport::wire::persist_event::{
-    OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
-    PersistFrame, PersistKind, TradeInsertPayload, unpack_str,
+    OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame, PersistKind, unpack_str,
 };
 use lightning_domain::money::AmountAtoms;
 
@@ -227,6 +230,14 @@ pub fn refused_account_set_frames() -> u64 {
     REFUSED_ACCOUNT_SET_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static UNKNOWN_KIND_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Frames [`apply_frame`] skipped as an unknown kind in this process,
+/// the retired order kinds 1, 2 and 5 included.
+pub fn unknown_kind_frames() -> u64 {
+    UNKNOWN_KIND_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Apply one PersistFrame to Redis L1. Idempotent and safe to replay
 /// (subscriber may see duplicates after Aeron lag recovery).
 pub async fn apply_frame(
@@ -234,14 +245,14 @@ pub async fn apply_frame(
     frame: &PersistFrame,
 ) -> anyhow::Result<()> {
     match frame.kind() {
-        Some(PersistKind::OrderUpsert) => {
-            if let Some(p) = frame.as_order_upsert() {
+        Some(PersistKind::OrderUpsertV2) => {
+            if let Some(p) = frame.as_order_upsert_v2() {
                 apply_order_upsert(conn, &p).await?;
             }
         }
-        Some(PersistKind::OrderDelete) => {
-            if let Some(p) = frame.as_order_delete() {
-                apply_order_delete(conn, &p).await?;
+        Some(PersistKind::OrderFillV2) => {
+            if let Some(p) = frame.as_order_fill_v2() {
+                apply_order_fill(conn, &p).await?;
             }
         }
         Some(PersistKind::AccountSet) => {
@@ -250,11 +261,6 @@ pub async fn apply_frame(
             // still advances the redis-writer cursor past it.
             REFUSED_ACCOUNT_SET_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::error!("AccountSet frame refused: wallet balances are no longer mirrored from the persist stream");
-        }
-        Some(PersistKind::OrderFillUpdate) => {
-            if let Some(p) = frame.as_order_fill_update() {
-                apply_order_fill_update(conn, &p).await?;
-            }
         }
         Some(PersistKind::TradeInsert | PersistKind::TradeSidePnl) => {
             // trades aren't held in Redis (append-only history); skip.
@@ -277,8 +283,11 @@ pub async fn apply_frame(
             // Transfers live in PG only; pg-writer owns this frame. Returning
             // Ok still advances the redis-writer cursor past it.
         }
-        // Applied once the writer learns the V2 order frames.
-        Some(PersistKind::OrderUpsertV2 | PersistKind::OrderFillV2) | None => {
+        // Retired order kinds (the V2 frames replace them) and unknown
+        // kinds: skipped; returning Ok advances the cursor past them.
+        Some(PersistKind::OrderUpsert | PersistKind::OrderDelete | PersistKind::OrderFillUpdate)
+        | None => {
+            UNKNOWN_KIND_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!("PersistFrame with unknown kind={}", frame.kind);
         }
     }
@@ -287,88 +296,37 @@ pub async fn apply_frame(
 
 async fn apply_order_upsert(
     conn: &mut redis::aio::MultiplexedConnection,
-    p: &OrderUpsertPayload,
+    p: &OrderUpsertV2Payload,
 ) -> anyhow::Result<()> {
-    // Copy packed fields to locals so we can borrow them.
-    let id: i64 = p.id;
-    let user_id: i64 = p.user_id;
-    let side: u8 = p.side;
-    let status: u8 = p.status;
-    let price: f64 = p.price;
-    let qty: f64 = p.qty;
-    let filled: f64 = p.filled;
-    let freeze_price: f64 = p.freeze_price;
-    let created_at_ms: i64 = p.created_at_ms;
-    let symbol = unpack_str(&p.symbol).to_owned();
-    let order_type = unpack_str(&p.order_type).to_owned();
-    let coid_str = unpack_str(&p.client_order_id).to_owned();
-
-    let side_str = if side == 0 { "buy" } else { "sell" };
-    // Wire status uses the `DbOrderStatus` 0-indexed encoding
-    // (Pending=0..Rejected=4) — same value the desk-server publishers cast
-    // via `DbOrderStatus::as_u8()`. Out-of-range codes are dropped so we
-    // never silently coerce an unknown value into PENDING.
-    let status_str = match status {
-        0 => "PENDING",
-        1 => "TRADING",
-        2 => "COMPLETED",
-        3 => "CANCELED",
-        4 => "REJECTED",
-        _ => {
-            tracing::warn!(
-                "apply_order_upsert: unknown status code {} for id {} — dropping",
-                status,
-                id
-            );
-            return Ok(());
-        }
+    let (id, user_id, created_at_ms) = (p.id, p.user_id, p.created_at_ms);
+    let Some(status) = OrderStatus::from_code(p.status) else {
+        tracing::warn!("apply_order_upsert: unknown status code {} for id {id} — dropping", p.status);
+        return Ok(());
     };
-    // Redis holds open orders only. A closed insert (the first frame of
-    // an order that filled or closed on arrival) drops whatever is there.
-    if !matches!(status, 0 | 1) {
+    let coid = payload_client_order_id(p);
+    // Redis holds live orders only. A terminal insert (the first frame of
+    // an order that filled, closed or was rejected on arrival) drops
+    // whatever is there.
+    if !status.is_live() {
         let mut pipe = redis::pipe();
         pipe.del(key_order(id)).ignore();
         pipe.srem(KEY_ACTIVE_ORDERS, id).ignore();
         pipe.srem(key_user_orders(user_id), id).ignore();
-        if !coid_str.is_empty() {
-            pipe.hdel(key_user_coid(user_id), coid_str).ignore();
+        if let Some(c) = coid {
+            pipe.hdel(key_user_coid(user_id), c).ignore();
         }
         pipe.query_async::<()>(conn).await?;
         return Ok(());
     }
     let mut pipe = redis::pipe();
-    pipe.hset_multiple(
-        key_order(id),
-        &[
-            ("user_id", user_id.to_string()),
-            ("symbol", symbol),
-            ("side", side_str.to_string()),
-            ("order_type", order_type),
-            ("price", price.to_string()),
-            ("qty", qty.to_string()),
-            ("filled", filled.to_string()),
-            ("status", status_str.to_string()),
-            ("freeze_price", freeze_price.to_string()),
-            ("client_order_id", coid_str.clone()),
-            ("created_at_ms", created_at_ms.to_string()),
-            ("updated_at_ms", created_at_ms.to_string()),
-        ],
-    )
-    .ignore();
+    pipe.hset_multiple(key_order(id), &order_hash_fields(p, created_at_ms)).ignore();
     pipe.sadd(KEY_ACTIVE_ORDERS, id).ignore();
     pipe.sadd(key_user_orders(user_id), id).ignore();
-    if !coid_str.is_empty() {
-        pipe.hset(key_user_coid(user_id), coid_str, id).ignore();
+    if let Some(c) = coid {
+        pipe.hset(key_user_coid(user_id), c, id).ignore();
     }
     pipe.query_async::<()>(conn).await?;
     Ok(())
-}
-
-async fn apply_order_delete(
-    conn: &mut redis::aio::MultiplexedConnection,
-    p: &OrderDeletePayload,
-) -> anyhow::Result<()> {
-    drop_order(conn, p.id).await
 }
 
 /// Remove a closed order from Redis: its HASH, the open-order sets and the
@@ -397,21 +355,13 @@ async fn drop_order(conn: &mut redis::aio::MultiplexedConnection, id: i64) -> an
     Ok(())
 }
 
-async fn apply_order_fill_update(
+async fn apply_order_fill(
     conn: &mut redis::aio::MultiplexedConnection,
-    p: &OrderFillUpdatePayload,
+    p: &OrderFillV2Payload,
 ) -> anyhow::Result<()> {
-    let id: i64 = p.id;
-    let filled: f64 = p.filled;
-    let status: u8 = p.status;
-    // Wire status uses the `DbOrderStatus` 0-indexed encoding.
-    let status_str = match status {
-        0 => "PENDING",
-        1 => "TRADING",
-        2 => "COMPLETED",
-        3 => "CANCELED",
-        4 => "REJECTED",
-        _ => return Ok(()),
+    let (id, filled_atoms) = (p.id, p.filled_atoms);
+    let Some(status) = OrderStatus::from_code(p.status) else {
+        return Ok(());
     };
     // Only update the changing fields. Skip if the order isn't in
     // Redis (could happen during cold-start replay; OK to drop).
@@ -419,9 +369,9 @@ async fn apply_order_fill_update(
     if !exists {
         return Ok(());
     }
-    // Redis holds open orders only: a fill or cancel that closes the
+    // Redis holds live orders only: a fill or cancel that closes the
     // order drops it.
-    if status >= 2 {
+    if !status.is_live() {
         return drop_order(conn, id).await;
     }
     let now_ms = std::time::SystemTime::now()
@@ -432,8 +382,9 @@ async fn apply_order_fill_update(
         .hset_multiple(
             key_order(id),
             &[
-                ("filled", filled.to_string()),
-                ("status", status_str.to_string()),
+                ("filled_atoms", filled_atoms.to_string()),
+                ("status", p.status.to_string()),
+                ("reason", p.reason.to_string()),
                 ("updated_at_ms", now_ms.to_string()),
             ],
         )
@@ -441,11 +392,6 @@ async fn apply_order_fill_update(
         .await?;
     Ok(())
 }
-
-// Trade inserts are a no-op in Redis (trades aren't kept here). Kept as a
-// `_` parameter so the import stays.
-#[allow(dead_code)]
-fn _no_op_trade_insert(_p: &TradeInsertPayload) {}
 
 /// Counts of rows written by `hydrate_from_pg`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -466,93 +412,35 @@ pub async fn hydrate_from_pg(
     let mut stats = HydrateStats::default();
 
     let t_pg_orders = std::time::Instant::now();
-    // 1) Active orders.
-    let rows: Vec<(
-        i64,
-        i64,
-        String,
-        String,
-        String,
-        Option<f64>,
-        f64,
-        f64,
-        String,
-        Option<f64>,
-        Option<String>,
-        chrono::DateTime<chrono::Utc>,
-        chrono::DateTime<chrono::Utc>,
-    )> = sqlx::query_as(
-        "SELECT id, user_id, symbol, side, order_type, price, quantity, filled,
-                status, freeze_price, client_order_id, created_at, updated_at
-         FROM orders
-         WHERE status IN ('PENDING','TRADING')",
-    )
-    .fetch_all(pg)
-    .await?;
+    // 1) Live orders.
+    let rows: Vec<lightning_domain::user::models::DbOrder> =
+        sqlx::query_as(&format!("SELECT * FROM orders WHERE status IN {LIVE_STATUS_SQL}"))
+            .fetch_all(pg)
+            .await?;
     let dt_pg_orders = t_pg_orders.elapsed();
 
     let t_redis_orders = std::time::Instant::now();
     if !rows.is_empty() {
         let mut pipe = redis::pipe();
-        for (
-            id,
-            user_id,
-            symbol,
-            side,
-            order_type,
-            price,
-            quantity,
-            filled,
-            status,
-            freeze_price,
-            client_order_id,
-            created_at,
-            updated_at,
-        ) in &rows
-        {
-            // PG schema allows nullable price / freeze_price / client_order_id; we hydrate them
-            // as the natural empty/zero value Redis readers expect. This is NOT silent fallback
-            // data — it's the documented Redis encoding for "absent" (e.g. market orders have
-            // no price). Done at hydrate site only; runtime writes go through PersistEvent which
-            // carries explicit fields.
-            let price_str = match price {
-                Some(p) => p.to_string(),
-                None => "0".to_string(),
+        let mut hydrated = 0;
+        for row in &rows {
+            let Some(payload) = order_payload_from_row(row) else {
+                tracing::warn!(order_id = row.id, "hydrate: order row does not fit the order frame; skipped");
+                continue;
             };
-            let freeze_str = match freeze_price {
-                Some(f) => f.to_string(),
-                None => "0".to_string(),
-            };
-            let coid_str = match client_order_id {
-                Some(s) => s.clone(),
-                None => String::new(),
-            };
-            let fields: Vec<(&str, String)> = vec![
-                ("user_id", user_id.to_string()),
-                ("symbol", symbol.clone()),
-                ("side", side.clone()),
-                ("order_type", order_type.clone()),
-                ("price", price_str),
-                ("qty", quantity.to_string()),
-                ("filled", filled.to_string()),
-                ("status", status.clone()),
-                ("freeze_price", freeze_str),
-                ("client_order_id", coid_str),
-                ("created_at_ms", created_at.timestamp_millis().to_string()),
-                ("updated_at_ms", updated_at.timestamp_millis().to_string()),
-            ];
-            pipe.hset_multiple(key_order(*id), &fields).ignore();
-            pipe.sadd(KEY_ACTIVE_ORDERS, *id).ignore();
-            pipe.sadd(key_user_orders(*user_id), *id).ignore();
-            if let Some(coid) = client_order_id {
-                if !coid.is_empty() {
-                    pipe.hset(key_user_coid(*user_id), coid, *id).ignore();
-                    stats.user_coids += 1;
-                }
+            let coid = payload_client_order_id(&payload);
+            pipe.hset_multiple(key_order(row.id), &order_hash_fields(&payload, row.updated_at.timestamp_millis()))
+                .ignore();
+            pipe.sadd(KEY_ACTIVE_ORDERS, row.id).ignore();
+            pipe.sadd(key_user_orders(row.user_id), row.id).ignore();
+            if let Some(c) = coid {
+                pipe.hset(key_user_coid(row.user_id), c, row.id).ignore();
+                stats.user_coids += 1;
             }
+            hydrated += 1;
         }
         pipe.query_async::<()>(conn).await?;
-        stats.orders = rows.len() as u64;
+        stats.orders = hydrated;
     }
     let dt_redis_orders = t_redis_orders.elapsed();
 
@@ -614,9 +502,9 @@ pub struct ReconcileStats {
     pub user_sets_scanned: u64,
 }
 
-/// Which of the given order ids are open in PG.
+/// Which of the given order ids are live in PG.
 const OPEN_ORDER_IDS_SQL: &str =
-    "SELECT id FROM orders WHERE id = ANY($1::bigint[]) AND status IN ('PENDING','TRADING')";
+    "SELECT id FROM orders WHERE id = ANY($1::bigint[]) AND status IN (1, 2, 3)";
 
 /// Reconcile Redis L1 with PG: drop any `order:{id}` HASH and SREM the id
 /// from `active_orders` / `user_orders:{uid}` when PG has no open row for
@@ -819,48 +707,67 @@ use std::collections::HashMap;
 /// Returns None when the HASH is missing or doesn't carry the required fields.
 /// Does NOT invent missing fields — incomplete HASH ⇒ None ⇒ caller falls back
 /// to PG (avoids silently serving truncated rows).
-fn decode_hash(id: i64, fields: &HashMap<String, String>) -> Option<DbOrder> {
-    let user_id: i64 = fields.get("user_id")?.parse().ok()?;
-    let symbol = fields.get("symbol")?.clone();
-    let side = fields.get("side")?.clone();
-    let order_type = fields.get("order_type")?.clone();
-    let status = fields.get("status")?.clone();
-    let quantity: f64 = fields.get("qty")?.parse().ok()?;
-    let filled: f64 = fields.get("filled")?.parse().ok()?;
-    let freeze_price: f64 = fields.get("freeze_price")?.parse().ok()?;
-    // price stored as f64 string; 0 is the documented sentinel for market orders
-    // (writers convert Option::None → 0 deliberately — see apply_order_upsert).
-    let price_raw: f64 = fields.get("price")?.parse().ok()?;
-    let price = if price_raw == 0.0 {
-        None
-    } else {
-        Some(price_raw)
-    };
-    let client_order_id = match fields.get("client_order_id") {
-        Some(s) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    };
-    let created_at_ms: i64 = fields.get("created_at_ms")?.parse().ok()?;
+pub fn decode_hash(id: i64, fields: &HashMap<String, String>) -> Option<DbOrder> {
+    let p = order_payload_from_hash(id, fields)?;
+    let created_at_ms = p.created_at_ms;
     let updated_at_ms: i64 = match fields.get("updated_at_ms").and_then(|s| s.parse().ok()) {
         Some(v) => v,
         None => created_at_ms,
     };
     let created_at = Utc.timestamp_millis_opt(created_at_ms).single()?;
     let updated_at = Utc.timestamp_millis_opt(updated_at_ms).single()?;
+    let (price_atoms, parent_order_id) = (p.price_atoms, p.parent_order_id);
     Some(DbOrder {
         id,
-        user_id,
-        symbol,
-        side,
-        order_type,
-        price,
-        quantity,
-        filled,
-        status,
-        freeze_price,
-        client_order_id,
+        user_id: p.user_id,
+        trading_account_no: i16::try_from(p.trading_account_no).ok()?,
+        symbol: unpack_str(&p.symbol).to_owned(),
+        side: i16::from(p.side),
+        order_type: i16::from(p.order_type),
+        time_in_force: i16::from(p.time_in_force),
+        flags: i16::from(p.flags),
+        source: i16::from(p.source),
+        price_atoms: (price_atoms != 0).then_some(price_atoms),
+        quantity_atoms: p.quantity_atoms,
+        filled_atoms: p.filled_atoms,
+        trigger_price_atoms: None,
+        trigger_direction: None,
+        parent_order_id: (parent_order_id != 0).then_some(parent_order_id),
+        status: i16::from(p.status),
+        reason: (p.reason != 0).then_some(i16::from(p.reason)),
+        client_order_id: payload_client_order_id(&p).map(str::to_owned),
         created_at,
         updated_at,
+    })
+}
+
+/// The frame payload of a stored row (the hydrate path). None when a code
+/// or amount does not fit the frame's field (a corrupt row).
+fn order_payload_from_row(row: &DbOrder) -> Option<OrderUpsertV2Payload> {
+    let code = |v: i16| u8::try_from(v).ok();
+    let mut client_order_id = [0u8; 32];
+    let coid = row.client_order_id.as_deref().unwrap_or("").as_bytes();
+    client_order_id.get_mut(..coid.len())?.copy_from_slice(coid);
+    Some(OrderUpsertV2Payload {
+        id: row.id,
+        user_id: row.user_id,
+        symbol: lightning_transport::wire::persist_event::pack_str(&row.symbol),
+        trading_account_no: u16::try_from(row.trading_account_no).ok()?,
+        side: code(row.side)?,
+        order_type: code(row.order_type)?,
+        time_in_force: code(row.time_in_force)?,
+        flags: code(row.flags)?,
+        source: code(row.source)?,
+        status: code(row.status)?,
+        reason: code(row.reason.unwrap_or(0))?,
+        client_order_id_len: coid.len() as u8,
+        _pad: [0; 6],
+        price_atoms: row.price_atoms.unwrap_or(0),
+        quantity_atoms: row.quantity_atoms,
+        filled_atoms: row.filled_atoms,
+        parent_order_id: row.parent_order_id.unwrap_or(0),
+        client_order_id,
+        created_at_ms: row.created_at.timestamp_millis(),
     })
 }
 
@@ -885,7 +792,7 @@ pub async fn get_order(
     Ok(Some(order))
 }
 
-/// List all open (PENDING/TRADING) orders for a user, newest-first by
+/// List all live (pending / open / partially_filled) orders for a user, newest-first by
 /// `created_at`. `symbol_filter` narrows to a single symbol when Some.
 /// `limit` caps the result count after sorting.
 ///
@@ -915,7 +822,8 @@ pub async fn list_user_open_orders(
         let Some(o) = decode_hash(id, &h) else {
             continue;
         };
-        if !crate::order_state::OPEN_DB_STATUSES.contains(&o.status.as_str()) {
+        let live = u8::try_from(o.status).ok().and_then(OrderStatus::from_code).is_some_and(OrderStatus::is_live);
+        if !live {
             continue;
         }
         if let Some(sym) = symbol_filter {
@@ -977,57 +885,84 @@ mod tests {
         assert_eq!(key_user_coid(7), "user_coid:7");
     }
 
+    fn hash(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn full_hash() -> HashMap<String, String> {
+        hash(&[
+            ("user_id", "42"),
+            ("trading_account_no", "1"),
+            ("symbol", "BTC_USDT"),
+            ("side", "2"),
+            ("order_type", "1"),
+            ("time_in_force", "4"),
+            ("flags", "1"),
+            ("source", "2"),
+            ("price_atoms", "7300050000000"),
+            ("quantity_atoms", "5000000"),
+            ("filled_atoms", "1000000"),
+            ("parent_order_id", "0"),
+            ("status", "3"),
+            ("reason", "0"),
+            ("client_order_id", "abc"),
+            ("created_at_ms", "1700000000000"),
+            ("updated_at_ms", "1700000001000"),
+        ])
+    }
+
     #[test]
     fn decode_hash_roundtrip() {
-        let mut h = HashMap::new();
-        h.insert("user_id".into(), "42".into());
-        h.insert("symbol".into(), "BTC_USDT".into());
-        h.insert("side".into(), "buy".into());
-        h.insert("order_type".into(), "limit".into());
-        h.insert("status".into(), "PENDING".into());
-        h.insert("price".into(), "73000.5".into());
-        h.insert("qty".into(), "0.05".into());
-        h.insert("filled".into(), "0".into());
-        h.insert("freeze_price".into(), "73000.5".into());
-        h.insert("client_order_id".into(), "abc".into());
-        h.insert("created_at_ms".into(), "1700000000000".into());
-        h.insert("updated_at_ms".into(), "1700000001000".into());
-        let o = decode_hash(7, &h).expect("decode");
-        assert_eq!(o.id, 7);
-        assert_eq!(o.user_id, 42);
-        assert_eq!(o.symbol, "BTC_USDT");
-        assert_eq!(o.price, Some(73000.5));
+        let o = decode_hash(7, &full_hash()).expect("decode");
+        assert_eq!((o.id, o.user_id, o.trading_account_no, o.symbol.as_str()), (7, 42, 1, "BTC_USDT"));
+        assert_eq!((o.side, o.order_type, o.time_in_force, o.flags, o.source), (2, 1, 4, 1, 2));
+        assert_eq!((o.price_atoms, o.quantity_atoms, o.filled_atoms), (Some(7_300_050_000_000), 5_000_000, 1_000_000));
+        assert_eq!((o.status, o.reason, o.parent_order_id), (3, None, None));
         assert_eq!(o.client_order_id.as_deref(), Some("abc"));
         assert_eq!(o.created_at.timestamp_millis(), 1700000000000);
         assert_eq!(o.updated_at.timestamp_millis(), 1700000001000);
     }
 
+    /// Writing a payload's fields and decoding them gives the payload back.
     #[test]
-    fn decode_hash_missing_field_returns_none() {
-        let mut h = HashMap::new();
-        h.insert("user_id".into(), "42".into());
-        // status missing → must NOT invent data
-        assert!(decode_hash(7, &h).is_none());
+    fn order_hash_fields_roundtrip() {
+        let p = order_payload_from_hash(7, &full_hash()).expect("payload");
+        let written: HashMap<String, String> =
+            order_hash_fields(&p, 1_700_000_001_000).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(written, full_hash());
     }
 
     #[test]
-    fn decode_hash_empty_client_order_id_is_none() {
-        let mut h = HashMap::new();
-        h.insert("user_id".into(), "42".into());
-        h.insert("symbol".into(), "BTC_USDT".into());
-        h.insert("side".into(), "buy".into());
-        h.insert("order_type".into(), "market".into());
-        h.insert("status".into(), "PENDING".into());
-        h.insert("price".into(), "0".into());
-        h.insert("qty".into(), "1".into());
-        h.insert("filled".into(), "0".into());
-        h.insert("freeze_price".into(), "0".into());
+    fn decode_hash_missing_field_returns_none() {
+        let mut h = full_hash();
+        h.remove("status");
+        assert!(decode_hash(7, &h).is_none(), "must NOT invent data");
+        assert!(decode_hash(7, &hash(&[("user_id", "42")])).is_none());
+    }
+
+    #[test]
+    fn decode_hash_empty_values_are_none() {
+        let mut h = full_hash();
         h.insert("client_order_id".into(), "".into());
-        h.insert("created_at_ms".into(), "1700000000000".into());
+        h.insert("price_atoms".into(), "0".into());
+        h.insert("reason".into(), "3".into());
+        h.insert("parent_order_id".into(), "9".into());
+        h.remove("updated_at_ms");
         let o = decode_hash(7, &h).expect("decode");
         assert!(o.client_order_id.is_none());
-        assert!(o.price.is_none(), "price==0 sentinel decodes back to None");
+        assert!(o.price_atoms.is_none(), "price 0 decodes back to None");
+        assert_eq!((o.reason, o.parent_order_id), (Some(3), Some(9)));
         // updated_at_ms missing → tracks created_at_ms.
         assert_eq!(o.updated_at, o.created_at);
+    }
+
+    /// A client order id the model refuses fails the decode instead of
+    /// being served or backfilled.
+    #[test]
+    fn decode_hash_refuses_an_invalid_client_order_id() {
+        let mut h = full_hash();
+        h.insert("client_order_id".into(), "a b".into());
+        assert!(decode_hash(7, &h).is_none());
+        assert!(order_payload_from_hash(7, &h).is_none());
     }
 }

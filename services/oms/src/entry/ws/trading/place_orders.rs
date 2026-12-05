@@ -420,17 +420,19 @@ pub(super) async fn ws_place_orders(
 
         let db_order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
         let db_result = sqlx::query_as::<_, lightning_domain::user::models::DbOrder>(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, price_atoms, quantity_atoms, filled_atoms, status, freeze_price_atoms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'PENDING', $8) RETURNING *",
+            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+                                 price_atoms, quantity_atoms, filled_atoms, status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 1) RETURNING *",
         )
         .bind(db_order_id)
         .bind(user_id)
         .bind(&symbol)
-        .bind(&side)
-        .bind(&order_type)
+        .bind(i16::from(engine_side.code()))
+        .bind(i16::from(if order_type == "market" { lightning_model::OrderType::Market } else { lightning_model::OrderType::Limit }.code()))
+        .bind(i16::from(tif.code()))
+        .bind(i16::from(lightning_model::OrderSource::ApiWs.code()))
         .bind(price.and_then(|x| lightning_domain::money::AmountAtoms::from_f64_round(x).ok()).map(|a| a.atoms()))
         .bind(lightning_domain::money::AmountAtoms::from_f64_round(qty).map(|a| a.atoms()).unwrap_or(0))
-        .bind(lightning_domain::money::AmountAtoms::from_f64_round(freeze_price_val).map(|a| a.atoms()).unwrap_or(0))
         .fetch_one(state.db.as_ref())
         .await;
 
@@ -497,7 +499,7 @@ pub(super) async fn ws_place_orders(
         match freeze_result {
             Err(_e) => {
                 let _ = sqlx::query(
-                    "UPDATE orders SET status = 'REJECTED', updated_at = NOW() WHERE id = $1",
+                    "UPDATE orders SET status = 6, reason = 39, updated_at = NOW() WHERE id = $1",
                 )
                 .bind(db_order_id)
                 .execute(state.db.as_ref())
@@ -529,7 +531,7 @@ pub(super) async fn ws_place_orders(
             Ok(r) => r,
             Err(_e) => {
                 let _ = sqlx::query(
-                    "UPDATE orders SET status = 'REJECTED', updated_at = NOW() WHERE id = $1",
+                    "UPDATE orders SET status = 6, reason = 39, updated_at = NOW() WHERE id = $1",
                 )
                 .bind(db_order_id)
                 .execute(state.db.as_ref())
@@ -547,7 +549,7 @@ pub(super) async fn ws_place_orders(
             }
         };
 
-        let db_status = db_status_from_engine(&result).as_str();
+        let db_status = db_status_from_engine(&result).db_code();
         let filled_qty = rules.lots_to_quantity(result.filled_lots);
         let _ = sqlx::query(
             "UPDATE orders SET status = $1, filled_atoms = $2, updated_at = NOW() WHERE id = $3",

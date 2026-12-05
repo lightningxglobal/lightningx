@@ -78,37 +78,38 @@ async fn seed_orders(
     );
     let mut active_ids = Vec::with_capacity(n_active);
     let mut sql = String::from(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type,
-                             price_atoms, quantity_atoms, filled_atoms, status, freeze_price_atoms, client_order_id)
+        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+                             price_atoms, quantity_atoms, filled_atoms, status, reason, client_order_id)
          VALUES ",
     );
     let mut first = true;
     for i in 0..n_active {
         let id = start + i as i64;
         active_ids.push(id);
-        let side = if i % 2 == 0 { "buy" } else { "sell" };
+        let side = if i % 2 == 0 { 1 } else { 2 };
         let price_atoms: i64 = (70000 + i as i64) * 100_000_000;
-        let status = if i % 3 == 0 { "PENDING" } else { "TRADING" };
+        // pending, open, partially_filled in turn.
+        let status = 1 + i % 3;
         if !first {
             sql.push(',');
         }
         first = false;
         sql.push_str(&format!(
-            "({id}, {user_id}, 'BTC_USDT', '{side}', 'limit', {price_atoms}, 1000000, 0, '{status}', {price_atoms}, 'rht-{id}')"
+            "({id}, {user_id}, 'BTC_USDT', {side}, 1, 1, 2, {price_atoms}, 1000000, 0, {status}, NULL, 'rht-{id}')"
         ));
     }
     for i in 0..n_terminal {
         let id = start + (n_active + i) as i64;
-        let side = if i % 2 == 0 { "buy" } else { "sell" };
+        let side = if i % 2 == 0 { 1 } else { 2 };
         let price_atoms: i64 = (71000 + i as i64) * 100_000_000;
-        // These statuses are NOT in ('PENDING','TRADING'), so hydrate must skip them.
-        let status = ["COMPLETED", "CANCELED", "REJECTED"][i % 3];
+        // Terminal (filled, canceled, rejected): hydrate must skip them.
+        let (status, reason) = [(4, "NULL"), (5, "1"), (6, "39")][i % 3];
         if !first {
             sql.push(',');
         }
         first = false;
         sql.push_str(&format!(
-            "({id}, {user_id}, 'BTC_USDT', '{side}', 'market', {price_atoms}, 1000000, 0, '{status}', 0, 'rht-{id}')"
+            "({id}, {user_id}, 'BTC_USDT', {side}, 2, 2, 1, {price_atoms}, 1000000, 0, {status}, {reason}, 'rht-{id}')"
         ));
     }
     sqlx::query(&sql).execute(pg).await?;
@@ -157,11 +158,17 @@ async fn hydrate_loads_active_orders_and_accounts() {
             conn.hgetall(key_order(*id)).await.unwrap();
         assert_eq!(fields.get("symbol").map(String::as_str), Some("BTC_USDT"));
         assert_eq!(fields.get("user_id"), Some(&user_id.to_string()));
-        let status = fields.get("status").cloned().unwrap_or_default();
-        assert!(
-            status == "PENDING" || status == "TRADING",
-            "seeded active orders must be PENDING or TRADING, got {status}"
+        let i = (id - active_ids[0]) as usize;
+        let field = |k: &str| fields.get(k).cloned().unwrap_or_default();
+        assert_eq!(field("status"), (1 + i % 3).to_string(), "seeded live status code");
+        assert_eq!(field("reason"), "0");
+        assert_eq!(field("side"), if i % 2 == 0 { "1" } else { "2" });
+        assert_eq!(
+            (field("order_type"), field("time_in_force"), field("source"), field("flags")),
+            ("1".to_string(), "1".to_string(), "2".to_string(), "0".to_string())
         );
+        assert_eq!(field("price_atoms"), ((70000 + i as i64) * 100_000_000).to_string());
+        assert_eq!((field("quantity_atoms"), field("filled_atoms")), ("1000000".to_string(), "0".to_string()));
     }
 
     // Terminal-state rows we seeded must NOT be in active_orders.
@@ -180,7 +187,7 @@ async fn hydrate_loads_active_orders_and_accounts() {
     }
     let closed: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, client_order_id FROM orders
-          WHERE user_id = $1 AND status NOT IN ('PENDING','TRADING')",
+          WHERE user_id = $1 AND status NOT IN (1, 2, 3)",
     )
     .bind(user_id)
     .fetch_all(&pg)

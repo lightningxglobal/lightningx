@@ -53,10 +53,10 @@ pub(crate) async fn batch_cancel_by_ids(
     }
 
     let rows: Vec<OpenOrder> = sqlx::query_as(
-        "SELECT id, symbol, side,
-                COALESCE(freeze_price, COALESCE(price, 0.0)) as freeze_price,
-                quantity, filled FROM orders
-         WHERE id = ANY($1) AND user_id = $2 AND status IN ('PENDING','TRADING')",
+        "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
+                COALESCE(price_atoms, 0)::float8 / 1e8::float8 AS freeze_price,
+                quantity_atoms::float8 / 1e8::float8 AS quantity, filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+         WHERE id = ANY($1) AND user_id = $2 AND status IN (1, 2, 3)",
     )
     .bind(order_ids)
     .bind(user_id)
@@ -82,8 +82,8 @@ pub(crate) async fn batch_cancel_by_ids(
     // Batch UPDATE all matching orders in one query.
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let _ = sqlx::query(
-        "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
-         WHERE id = ANY($1) AND status IN ('PENDING','TRADING')",
+        "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
+         WHERE id = ANY($1) AND status IN (1, 2, 3)",
     )
     .bind(&ids[..])
     .execute(state.db.as_ref())
@@ -145,18 +145,18 @@ pub(crate) async fn bulk_cancel(
 
     let rows: Vec<OpenOrder> = match symbol {
         Some(sym) => sqlx::query_as(
-            "SELECT id, symbol, side,
-                    COALESCE(freeze_price, COALESCE(price, 0.0)) as freeze_price,
-                    quantity, filled FROM orders
-             WHERE user_id=$1 AND symbol=$2 AND status IN ('PENDING','TRADING')",
+            "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
+                    COALESCE(price_atoms, 0)::float8 / 1e8::float8 AS freeze_price,
+                    quantity_atoms::float8 / 1e8::float8 AS quantity, filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+             WHERE user_id=$1 AND symbol=$2 AND status IN (1, 2, 3)",
         )
         .bind(user_id)
         .bind(sym),
         None => sqlx::query_as(
-            "SELECT id, symbol, side,
-                    COALESCE(freeze_price, COALESCE(price, 0.0)) as freeze_price,
-                    quantity, filled FROM orders
-             WHERE user_id=$1 AND status IN ('PENDING','TRADING')",
+            "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
+                    COALESCE(price_atoms, 0)::float8 / 1e8::float8 AS freeze_price,
+                    quantity_atoms::float8 / 1e8::float8 AS quantity, filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+             WHERE user_id=$1 AND status IN (1, 2, 3)",
         )
         .bind(user_id),
     }
@@ -204,8 +204,8 @@ pub(crate) async fn bulk_cancel(
     // Batch UPDATE all matching orders in one query.
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let _ = sqlx::query(
-        "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
-         WHERE id = ANY($1) AND status IN ('PENDING','TRADING')",
+        "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
+         WHERE id = ANY($1) AND status IN (1, 2, 3)",
     )
     .bind(&ids[..])
     .execute(state.db.as_ref())
@@ -369,8 +369,10 @@ pub(super) async fn ws_cancel_order(
         )));
     }
     let order_row = sqlx::query(
-        "SELECT symbol, side, price, quantity, filled FROM orders
-         WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
+        "SELECT symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
+                price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
+                filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+         WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
     )
     .bind(order_id)
     .bind(user_id)
@@ -393,8 +395,8 @@ pub(super) async fn ws_cancel_order(
 
     // Update DB status.
     let db_result = sqlx::query(
-        "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
-         WHERE id = $1 AND status IN ('PENDING','TRADING')",
+        "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
+         WHERE id = $1 AND status IN (1, 2, 3)",
     )
     .bind(order_id)
     .execute(state.db.as_ref())

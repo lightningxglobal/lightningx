@@ -1145,16 +1145,23 @@ mod tests {
         9_000_000_000_000_000 + (nanos() % 1_000_000_000_000_000) as i64
     }
 
-    /// A BTC_USDT buy at 50,000 as the entry path persists it.
-    async fn insert_order(pg: &sqlx::PgPool, id: i64, user: i64, status: &str, qty_atoms: i64, filled_atoms: i64) {
+    /// A BTC_USDT limit GTC buy at 50,000 as the entry path persists it.
+    async fn insert_order(
+        pg: &sqlx::PgPool,
+        id: i64,
+        user: i64,
+        status: lightning_model::OrderStatus,
+        qty_atoms: i64,
+        filled_atoms: i64,
+    ) {
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, status, price_atoms,
-                                 quantity_atoms, filled_atoms, freeze_price_atoms)
-             VALUES ($1, $2, 'BTC_USDT', 'buy', 'limit', $3, $4, $5, $6, $4)",
+            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                                 price_atoms, quantity_atoms, filled_atoms)
+             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 2, $3, $4, $5, $6)",
         )
         .bind(id)
         .bind(user)
-        .bind(status)
+        .bind(i16::from(status.code()))
         .bind(50_000 * ONE_USDT)
         .bind(qty_atoms)
         .bind(filled_atoms)
@@ -1197,7 +1204,7 @@ mod tests {
         };
         let user = boot_user(&pg).await;
         let order = boot_order_id();
-        insert_order(&pg, order, user, "PENDING", ONE_USDT / 100, 0).await;
+        insert_order(&pg, order, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
 
         let cache = Arc::new(DashMap::new());
         preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &cache).await.unwrap();
@@ -1250,13 +1257,13 @@ mod tests {
         let user = boot_user(&pg).await;
         let (open, filled, cancelled, rejected) =
             (boot_order_id(), boot_order_id(), boot_order_id(), boot_order_id());
-        insert_order(&pg, open, user, "PENDING", ONE_USDT / 100, 0).await;
+        insert_order(&pg, open, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
         // Filled 0.01 but only 0.005 in trades.
-        insert_order(&pg, filled, user, "COMPLETED", ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_order(&pg, filled, user, lightning_model::OrderStatus::Filled, ONE_USDT / 100, ONE_USDT / 100).await;
         insert_buy_trade(&pg, filled, 50_000 * ONE_USDT, ONE_USDT / 200).await;
         // Partly filled with no trade rows at all.
-        insert_order(&pg, cancelled, user, "CANCELED", 2 * ONE_USDT / 100, ONE_USDT / 100).await;
-        insert_order(&pg, rejected, user, "REJECTED", ONE_USDT / 100, 0).await;
+        insert_order(&pg, cancelled, user, lightning_model::OrderStatus::Canceled, 2 * ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_order(&pg, rejected, user, lightning_model::OrderStatus::Rejected, ONE_USDT / 100, 0).await;
 
         let engine = lightning_domain::risk::RiskEngine::new();
         let restored = DashMap::new();
@@ -1285,7 +1292,7 @@ mod tests {
         let user = boot_user(&pg).await;
         let order = boot_order_id();
         // 0.02 at 50,000; 0.01 filled at 49,000.
-        insert_order(&pg, order, user, "TRADING", 2 * ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_order(&pg, order, user, lightning_model::OrderStatus::PartiallyFilled, 2 * ONE_USDT / 100, ONE_USDT / 100).await;
         insert_buy_trade(&pg, order, 49_000 * ONE_USDT, ONE_USDT / 100).await;
 
         let restored = Arc::new(DashMap::new());
@@ -1312,8 +1319,10 @@ mod tests {
     }
 
     /// A fired trigger-limit order rests with the margin reserved at its
-    /// execution price; its row and its runtime meta carry that price as
-    /// the freeze price, so a restart restores the same margin.
+    /// execution price; its row stores that price (the child of the
+    /// trigger: pending, source trigger, parent = trigger id) and its
+    /// runtime meta carries it as the freeze price, so a restart restores
+    /// the same margin.
     #[tokio::test]
     async fn fired_trigger_limit_order_keeps_its_margin_price() {
         let Some(pg) = try_pg().await else {
@@ -1329,19 +1338,23 @@ mod tests {
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         let price_ticks = rules.price_to_ticks(50_000.0).unwrap();
         let qty_lots = rules.quantity_to_lots(0.01).unwrap();
+        let trigger = boot_order_id();
         inject_trigger_order(
-            &Arc::new(pg.clone()), &engine, &None, &pending, &live, 0, 0, order, user, "BTC_USDT", Side::Buy,
+            &Arc::new(pg.clone()), &engine, &None, &pending, &live, 0, trigger, order, user, "BTC_USDT", Side::Buy,
             false, Some(price_ticks), qty_lots, /*already_marked=*/ true,
         )
         .await;
 
         assert_eq!(engine.account_view(user).unwrap().order_margin, BUY_MARGIN);
-        let stored: i64 = sqlx::query_scalar("SELECT freeze_price_atoms FROM orders WHERE id = $1")
-            .bind(order)
-            .fetch_one(&pg)
-            .await
-            .unwrap();
-        assert_eq!(stored, 50_000 * ONE_USDT);
+        let stored: (Option<i64>, i16, i16, i16, i16, i16, Option<i64>, i16) = sqlx::query_as(
+            "SELECT price_atoms, side, order_type, time_in_force, source, status, parent_order_id, filled_atoms::smallint
+               FROM orders WHERE id = $1",
+        )
+        .bind(order)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        assert_eq!(stored, (Some(50_000 * ONE_USDT), 1, 1, 1, 3, 1, Some(trigger), 0));
         assert_eq!(runtime_meta(&live, order as u64).unwrap().freeze_price, 50_000.0);
         assert_eq!(pending.get(&(order as u64)).unwrap().freeze_price, 50_000.0);
 
@@ -1392,29 +1405,6 @@ mod tests {
         assert_eq!(engine.account_view(user).unwrap().order_margin, 0);
     }
 
-    /// Rows already written by trigger firing carry freeze price 0: the
-    /// preload restores them at the order price.
-    #[tokio::test]
-    async fn preload_restores_a_zero_freeze_price_at_the_order_price() {
-        let Some(pg) = try_pg().await else {
-            println!("skip: no PostgreSQL");
-            return;
-        };
-        let user = boot_user(&pg).await;
-        let order = boot_order_id();
-        insert_order(&pg, order, user, "TRADING", ONE_USDT / 100, 0).await;
-        sqlx::query("UPDATE orders SET freeze_price_atoms = 0, order_type = 'trigger-limit' WHERE id = $1")
-            .bind(order)
-            .execute(&pg)
-            .await
-            .unwrap();
-
-        let restored = DashMap::new();
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
-        assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
-        cleanup_boot_user(&pg, user).await;
-    }
-
     /// Single desk: an open order whose fills disagree with its trades
     /// rows does not stop the boot. It is restored with its full initial
     /// margin (never below what it still holds); the others as usual.
@@ -1427,8 +1417,8 @@ mod tests {
         let user = boot_user(&pg).await;
         let (broken, fine) = (boot_order_id(), boot_order_id());
         // 0.01 of 0.02 filled, but no trades row.
-        insert_order(&pg, broken, user, "TRADING", 2 * ONE_USDT / 100, ONE_USDT / 100).await;
-        insert_order(&pg, fine, user, "PENDING", ONE_USDT / 100, 0).await;
+        insert_order(&pg, broken, user, lightning_model::OrderStatus::PartiallyFilled, 2 * ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_order(&pg, fine, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
 
         let restored = DashMap::new();
         preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
@@ -1450,7 +1440,7 @@ mod tests {
         };
         let user = boot_user(&pg).await;
         let order = boot_order_id();
-        insert_order(&pg, order, user, "PENDING", ONE_USDT / 100, 0).await;
+        insert_order(&pg, order, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
         sqlx::query("UPDATE orders SET symbol = 'ZZZ_USDT' WHERE id = $1")
             .bind(order)
             .execute(&pg)
@@ -1517,8 +1507,8 @@ mod tests {
         };
         let user = boot_user(&pg).await;
         let (open, cancelled) = (boot_order_id(), boot_order_id());
-        insert_order(&pg, open, user, "PENDING", ONE_USDT / 100, 0).await;
-        insert_order(&pg, cancelled, user, "CANCELED", ONE_USDT / 100, 0).await;
+        insert_order(&pg, open, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
+        insert_order(&pg, cancelled, user, lightning_model::OrderStatus::Canceled, ONE_USDT / 100, 0).await;
         insert_risk_account(&pg, user, 100 * ONE_USDT, 2 * BUY_MARGIN, 5).await;
         sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 0, 0)")
             .bind(user)
@@ -1567,7 +1557,7 @@ mod tests {
         let user = boot_user(&pg).await;
         insert_risk_account(&pg, user, 100 * ONE_USDT, BUY_MARGIN, 2).await;
         // Lands where async_main used to have read the open orders already.
-        insert_order(&pg, boot_order_id(), user, "PENDING", ONE_USDT / 100, 0).await;
+        insert_order(&pg, boot_order_id(), user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
 
         let (engine, _) = boot_user_shard(&pg, user).await;
         let order_margin = engine.account_view(user).unwrap().order_margin;
@@ -1630,7 +1620,7 @@ mod tests {
             return;
         };
         let user = boot_user(&pg).await;
-        insert_order(&pg, boot_order_id(), user, "CANCELED", ONE_USDT / 100, 0).await;
+        insert_order(&pg, boot_order_id(), user, lightning_model::OrderStatus::Canceled, ONE_USDT / 100, 0).await;
         insert_risk_account(&pg, user, 100 * ONE_USDT, 40 * ONE_USDT, 3).await;
 
         let (engine, queue) = boot_user_shard(&pg, user).await;

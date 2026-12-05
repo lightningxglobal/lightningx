@@ -10,8 +10,7 @@ use lightning_storage::redis_store::{
     key_user_coid, key_user_orders, list_user_accounts, list_user_open_orders,
 };
 use lightning_transport::wire::persist_event::{
-    OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
-    PersistFrame, pack_str,
+    OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame, pack_str,
 };
 use lightning_domain::money::AmountAtoms;
 use redis::AsyncCommands;
@@ -43,22 +42,32 @@ async fn purge_user(conn: &mut redis::aio::MultiplexedConnection, user_id: i64, 
     let _: () = pipe.query_async(conn).await.unwrap_or(());
 }
 
-fn upsert_frame(id: i64, user_id: i64, symbol: &str, price: f64, qty: f64) -> PersistFrame {
-    PersistFrame::order_upsert(OrderUpsertPayload {
+fn upsert_payload(id: i64, user_id: i64, symbol: &str, price: f64, qty: f64) -> OrderUpsertV2Payload {
+    OrderUpsertV2Payload {
         id,
         user_id,
         symbol: pack_str(symbol),
-        side: 0,
-        status: 0, // PENDING (DbOrderStatus::Pending = 0)
+        trading_account_no: 0,
+        side: 1, // buy
+        order_type: 1, // limit
+        time_in_force: 1, // gtc
+        flags: 0,
+        source: 2, // api_ws
+        status: 2, // open
+        reason: 0,
+        client_order_id_len: 0,
         _pad: [0; 6],
-        order_type: pack_str("limit"),
-        price,
-        qty,
-        filled: 0.0,
-        freeze_price: price,
-        client_order_id: pack_str(""),
+        price_atoms: AmountAtoms::from_f64_round(price).unwrap().atoms(),
+        quantity_atoms: AmountAtoms::from_f64_round(qty).unwrap().atoms(),
+        filled_atoms: 0,
+        parent_order_id: 0,
+        client_order_id: [0; 32],
         created_at_ms: 1_700_000_000_000 + id, // strictly increasing for sort assertions
-    })
+    }
+}
+
+fn upsert_frame(id: i64, user_id: i64, symbol: &str, price: f64, qty: f64) -> PersistFrame {
+    PersistFrame::order_upsert_v2(upsert_payload(id, user_id, symbol, price, qty))
 }
 
 /// A wallet hash as redis-writer's hydrate from PostgreSQL writes it.
@@ -188,11 +197,9 @@ async fn fill_update_bumps_updated_at_ms() {
     purge_user(&mut conn, user_id, &[id]).await;
 
     // Use a fixed past timestamp so the fill-update's now_ms() is guaranteed greater.
-    let mut frame = upsert_frame(id, user_id, "BTC_USDT", 70000.0, 0.1);
-    if let Some(mut p) = frame.as_order_upsert() {
-        p.created_at_ms = 1; // epoch+1ms
-        frame = PersistFrame::order_upsert(p);
-    }
+    let mut p = upsert_payload(id, user_id, "BTC_USDT", 70000.0, 0.1);
+    p.created_at_ms = 1; // epoch+1ms
+    let frame = PersistFrame::order_upsert_v2(p);
     apply_frame(&mut conn, &frame).await.unwrap();
     let before = get_order(&mut conn, id, user_id).await.unwrap().unwrap();
     let created_ms = before.created_at.timestamp_millis();
@@ -207,18 +214,20 @@ async fn fill_update_bumps_updated_at_ms() {
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     apply_frame(
         &mut conn,
-        &PersistFrame::order_fill_update(OrderFillUpdatePayload {
+        &PersistFrame::order_fill_v2(OrderFillV2Payload {
             id,
-            filled: 0.03,
-            status: 1, // TRADING
-            _pad: [0; 7],
+            filled_atoms: 3_000_000,
+            status: 3, // partially_filled
+            reason: 0,
+            _pad: [0; 6],
         }),
     )
     .await
     .unwrap();
     let after = get_order(&mut conn, id, user_id).await.unwrap().unwrap();
-    assert_eq!(after.status, "TRADING", "fill update status=1 → TRADING");
-    assert_eq!(after.filled, 0.03);
+    assert_eq!((after.status, after.reason), (3, None), "fill update status 3 → partially_filled");
+    assert_eq!(after.filled_atoms, 3_000_000);
+    assert_eq!((after.price_atoms, after.quantity_atoms), (Some(7_000_000_000_000), 10_000_000));
     assert!(
         after.updated_at.timestamp_millis() > created_ms,
         "updated_at_ms must advance on fill: before={created_ms} after={}",
@@ -227,10 +236,11 @@ async fn fill_update_bumps_updated_at_ms() {
 
     apply_frame(
         &mut conn,
-        &PersistFrame::order_delete(OrderDeletePayload { id }),
+        &PersistFrame::order_fill_v2(OrderFillV2Payload { id, filled_atoms: 3_000_000, status: 5, reason: 1, _pad: [0; 6] }),
     )
     .await
     .unwrap();
+    assert!(get_order(&mut conn, id, user_id).await.unwrap().is_none(), "a canceled order leaves Redis");
     purge_user(&mut conn, user_id, &[id]).await;
 }
 

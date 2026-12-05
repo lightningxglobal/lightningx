@@ -8,7 +8,7 @@ use lightning_storage::pg::pg_store::backfill_from_redis;
 use lightning_storage::redis_store::{
     KEY_ACTIVE_ORDERS, apply_frame, key_order, key_user_orders,
 };
-use lightning_transport::wire::persist_event::{OrderUpsertPayload, PersistFrame, pack_str};
+use lightning_transport::wire::persist_event::{OrderUpsertV2Payload, PersistFrame, pack_str};
 use redis::AsyncCommands;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -75,19 +75,27 @@ async fn backfill_inserts_missing_rows_from_redis() {
 
     // Seed both in Redis.
     for id in [id_present, id_missing] {
-        let f = PersistFrame::order_upsert(OrderUpsertPayload {
+        let mut client_order_id = [0u8; 32];
+        client_order_id[..4].copy_from_slice(b"bf-1");
+        let f = PersistFrame::order_upsert_v2(OrderUpsertV2Payload {
             id,
             user_id,
             symbol: pack_str("BTC_USDT"),
-            side: 0,
-            status: 0, // PENDING
+            trading_account_no: 0,
+            side: 1,          // buy
+            order_type: 1,    // limit
+            time_in_force: 4, // post_only
+            flags: 1,         // reduce_only
+            source: 2,        // api_ws
+            status: 3,        // partially_filled
+            reason: 0,
+            client_order_id_len: if id == id_missing { 4 } else { 0 },
             _pad: [0; 6],
-            order_type: pack_str("limit"),
-            price: 71000.0,
-            qty: 0.05,
-            filled: 0.0,
-            freeze_price: 71000.0,
-            client_order_id: pack_str(""),
+            price_atoms: 7_100_000_000_000,
+            quantity_atoms: 5_000_000,
+            filled_atoms: 1_000_000,
+            parent_order_id: 0,
+            client_order_id: if id == id_missing { client_order_id } else { [0; 32] },
             created_at_ms: 1_700_000_000_000,
         });
         apply_frame(&mut conn, &f).await.unwrap();
@@ -95,8 +103,9 @@ async fn backfill_inserts_missing_rows_from_redis() {
 
     // Only `id_present` exists in PG.
     sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, price_atoms, quantity_atoms, status)
-         VALUES ($1, $2, 'BTC_USDT', 'buy', 'limit', 7100000000000, 5000000, 'PENDING')",
+        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+                             price_atoms, quantity_atoms, status)
+         VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 2, 7100000000000, 5000000, 2)",
     )
     .bind(id_present)
     .bind(user_id)
@@ -130,16 +139,25 @@ async fn backfill_inserts_missing_rows_from_redis() {
     assert_eq!(post_in_pg, 2, "PG should have both after backfill");
 
     // Confirm backfilled row carries the correct decoded fields.
-    let row: (String, String, f64, f64) =
-        sqlx::query_as("SELECT symbol, side, COALESCE(price, 0), quantity FROM orders WHERE id=$1")
-            .bind(id_missing)
-            .fetch_one(&pg)
-            .await
-            .unwrap();
-    assert_eq!(row.0, "BTC_USDT");
-    assert_eq!(row.1, "buy");
-    assert!((row.2 - 71000.0).abs() < 1e-9);
-    assert!((row.3 - 0.05).abs() < 1e-9);
+    let row: (String, i16, i16, i16, i16, i16, Option<i64>, i64, i64, i16, Option<i16>) = sqlx::query_as(
+        "SELECT symbol, side, order_type, time_in_force, flags, source, price_atoms, quantity_atoms,
+                filled_atoms, status, reason
+           FROM orders WHERE id=$1",
+    )
+    .bind(id_missing)
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(row, ("BTC_USDT".to_string(), 1, 1, 4, 1, 2, Some(7_100_000_000_000), 5_000_000, 1_000_000, 3, None));
+    let coid: (Option<String>, Option<i64>, i64) = sqlx::query_as(
+        "SELECT client_order_id, parent_order_id, (extract(epoch from created_at) * 1000)::bigint
+           FROM orders WHERE id=$1",
+    )
+    .bind(id_missing)
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(coid, (Some("bf-1".to_string()), None, 1_700_000_000_000));
 
     // Cleanup.
     sqlx::query("DELETE FROM orders WHERE id = ANY($1::bigint[])")

@@ -431,17 +431,19 @@ pub(super) async fn ws_place_order(
     // depending on a PostgreSQL sequence that doesn't exist for BIGINT PKs.
     let db_order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
     let db_result = sqlx::query_as::<_, lightning_domain::user::models::DbOrder>(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, price_atoms, quantity_atoms, filled_atoms, status, freeze_price_atoms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'PENDING', $8) RETURNING *",
+        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+                             price_atoms, quantity_atoms, filled_atoms, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 1) RETURNING *",
     )
     .bind(db_order_id)
     .bind(user_id)
     .bind(&symbol)
-    .bind(&side)
-    .bind(&order_type)
+    .bind(i16::from(engine_side.code()))
+    .bind(i16::from(if order_type == "market" { lightning_model::OrderType::Market } else { lightning_model::OrderType::Limit }.code()))
+    .bind(i16::from(tif.code()))
+    .bind(i16::from(lightning_model::OrderSource::ApiWs.code()))
     .bind(price.and_then(|x| lightning_domain::money::AmountAtoms::from_f64_round(x).ok()).map(|a| a.atoms()))
     .bind(lightning_domain::money::AmountAtoms::from_f64_round(qty).map(|a| a.atoms()).unwrap_or(0))
-    .bind(lightning_domain::money::AmountAtoms::from_f64_round(freeze_price_val).map(|a| a.atoms()).unwrap_or(0))
     .fetch_one(state.db.as_ref())
     .await;
 
@@ -495,7 +497,7 @@ pub(super) async fn ws_place_order(
         match freeze_result {
             Err(e) => {
                 let _ = sqlx::query(
-                    "UPDATE orders SET status = 'REJECTED', updated_at = NOW() WHERE id = $1",
+                    "UPDATE orders SET status = 6, reason = 39, updated_at = NOW() WHERE id = $1",
                 )
                 .bind(db_order_id)
                 .execute(state.db.as_ref())
@@ -529,7 +531,7 @@ pub(super) async fn ws_place_order(
             Ok(r) => r,
             Err(e) => {
                 let _ = sqlx::query(
-                    "UPDATE orders SET status = 'REJECTED', updated_at = NOW() WHERE id = $1",
+                    "UPDATE orders SET status = 6, reason = 39, updated_at = NOW() WHERE id = $1",
                 )
                 .bind(db_order_id)
                 .execute(state.db.as_ref())
@@ -551,7 +553,7 @@ pub(super) async fn ws_place_order(
     // partially fill come back as Cancelled with filled>0 — the
     // meaningful event for the trader is the partial fill, not the
     // trailing cancel of the remainder, so surface PARTIAL_FILL.
-    let db_status = db_status_from_engine(&result).as_str();
+    let db_status = db_status_from_engine(&result).db_code();
     let filled_qty = rules.lots_to_quantity(result.filled_lots);
 
     // Update DB with fill info.
@@ -710,9 +712,9 @@ pub(super) async fn ws_place_order(
             // Update maker order status and filled quantity in DB; then push order_update.
             // RETURNING `filled` gives the post-update cumulative qty so the WS payload
             // matches taker semantics — frontend treats `filled_qty` as cumulative.
-            let maker_row: Option<(String, f64)> = sqlx::query_as(
+            let maker_row: Option<(i16, f64)> = sqlx::query_as(
                 "UPDATE orders SET filled_atoms = filled_atoms + $1,
-                 status = CASE WHEN filled_atoms + $1 >= quantity_atoms THEN 'COMPLETED' ELSE 'TRADING' END,
+                 status = CASE WHEN filled_atoms + $1 >= quantity_atoms THEN 4 ELSE 3 END,
                  updated_at = NOW() WHERE id = $2
                  RETURNING status, filled_atoms::float8 / 100000000.0",
             )
@@ -725,7 +727,7 @@ pub(super) async fn ws_place_order(
             // Notify maker of their order state change.
             if let (Some(maker_id), Some((new_status, new_filled))) = (maker_uid, maker_row)
             {
-                let ws_maker_status = maker_ws_status_from_db_status(new_status.as_str());
+                let ws_maker_status = maker_ws_status_from_db_status(new_status);
                 let status_byte = ws_status_to_byte(ws_maker_status);
                 if let Some(tx) = state.user_tx.get(maker_id) {
                     let _ = tx.try_send((

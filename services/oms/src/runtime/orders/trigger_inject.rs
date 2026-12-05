@@ -1,4 +1,5 @@
 use super::*;
+use lightning_model::{OrderSource, OrderType};
 
 #[allow(clippy::too_many_arguments)]
 /// Now pure-sync — every PG SQL call was already removed by PR5; what
@@ -123,19 +124,28 @@ pub(crate) async fn inject_trigger_order(
     let price_f = exec_ticks as f64 * rules.price_tick;
     let qty_f = rules.lots_to_quantity(qty_lots);
     let ot = if is_market { "trigger-market" } else { "trigger-limit" };
+    // The child of trigger `trigger_id`: pending until the engine answers.
+    let (order_type, tif) = if is_market {
+        (OrderType::Market, TimeInForce::IOC)
+    } else {
+        (OrderType::Limit, TimeInForce::GTC)
+    };
     if let Err(e) = sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type,
-                             price_atoms, quantity_atoms, filled_atoms, status, freeze_price_atoms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'TRADING', $6)
+        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+                             price_atoms, quantity_atoms, filled_atoms, parent_order_id, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, 1)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(order_id)
     .bind(user_id)
     .bind(symbol)
-    .bind(side.name())
-    .bind(ot)
+    .bind(i16::from(side.code()))
+    .bind(i16::from(order_type.code()))
+    .bind(i16::from(tif.code()))
+    .bind(i16::from(OrderSource::Trigger.code()))
     .bind(exec_ticks * rules.price_tick_atoms)
     .bind(qty_lots * rules.quantity_step_atoms)
+    .bind(trigger_id)
     .execute(pool.as_ref())
     .await
     {
@@ -183,7 +193,7 @@ pub(crate) async fn inject_trigger_order(
         price_ticks: exec_ticks,
         quantity_lots: qty_lots,
         side: lightning_transport::side_to_wire(side),
-        time_in_force: lightning_transport::tif_to_wire(if is_market { TimeInForce::IOC } else { TimeInForce::GTC }),
+        time_in_force: lightning_transport::tif_to_wire(tif),
         response_stream_id,
         reduce_only: 0,
         _pad: [0; 9],

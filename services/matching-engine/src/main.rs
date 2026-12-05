@@ -11,6 +11,7 @@ use process::*;
 
 use execution_journal::Event as ExecutionEvent;
 use lightning_domain::user::models::DbOrder;
+use lightning_domain::money::AmountAtoms;
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
@@ -235,7 +236,7 @@ async fn main() -> anyhow::Result<()> {
             "SELECT o.id
              FROM orders o
              JOIN users u ON u.id = o.user_id
-             WHERE o.status IN ('PENDING','TRADING')
+             WHERE o.status IN (1, 2, 3)
                AND u.email IN ('robot@lightningx.exchange', 'demo@lightning.exchange')",
         )
         .fetch_all(&pool).await.unwrap_or_default();
@@ -243,8 +244,8 @@ async fn main() -> anyhow::Result<()> {
         // Cancel all stale bot orders in one bulk UPDATE.
         if !bot_stale.is_empty() {
             let _ = sqlx::query(
-                "UPDATE orders SET status='CANCELED', updated_at=NOW()
-                 WHERE id = ANY($1)",
+                "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
+                 WHERE id = ANY($1) AND status IN (1, 2, 3)",
             )
             .bind(&bot_stale)
             .execute(&pool)
@@ -278,7 +279,7 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(dir) = &execution_dir {
         let active_symbols: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT symbol FROM orders WHERE status IN ('PENDING', 'TRADING')",
+            "SELECT DISTINCT symbol FROM orders WHERE status IN (1, 2, 3)",
         ).fetch_all(&pool).await?;
         for symbol in active_symbols {
             if symbols.contains(&symbol) {
@@ -292,7 +293,7 @@ async fn main() -> anyhow::Result<()> {
         Vec::new()
     } else {
         sqlx::query_as::<_, DbOrder>(
-            "SELECT * FROM orders WHERE status IN ('PENDING', 'TRADING') ORDER BY id ASC",
+            "SELECT * FROM orders WHERE status IN (1, 2, 3) ORDER BY id ASC",
         )
         .fetch_all(&pool)
         .await
@@ -302,20 +303,20 @@ async fn main() -> anyhow::Result<()> {
     let mut restored = 0usize;
     let mut skipped = 0usize;
     for db_order in &rows {
-        if db_order.order_type == "market"
-            || (db_order.order_type == "ioc" && db_order.price.is_none())
-        {
+        // Market orders never rest, and only a priced order has a level.
+        let Some(price_atoms) = db_order.price_atoms.filter(|_| {
+            db_order.order_type != i16::from(lightning_model::OrderType::Market.code())
+        }) else {
             skipped += 1;
             continue;
-        }
-        let remaining = db_order.quantity - db_order.filled;
-        if remaining <= 0.0 {
+        };
+        let remaining_atoms = db_order.quantity_atoms - db_order.filled_atoms;
+        if remaining_atoms <= 0 {
             continue;
         }
-        let side = if db_order.side == "buy" {
-            Side::Buy
-        } else {
-            Side::Sell
+        let Some(side) = u8::try_from(db_order.side).ok().and_then(Side::from_code) else {
+            skipped += 1;
+            continue;
         };
         // A stored order in an unlisted symbol has no book here: skip it
         // (an unconfigured symbol's orders are skipped the same way below).
@@ -324,14 +325,14 @@ async fn main() -> anyhow::Result<()> {
             skipped += 1;
             continue;
         };
-        let price_ticks = match rules.price_to_ticks(db_order.price.unwrap_or(0.0)) {
+        let price_ticks = match rules.price_atoms_to_ticks(AmountAtoms::from_atoms(price_atoms)) {
             Ok(v) => v,
             Err(_) => {
                 skipped += 1;
                 continue;
             }
         };
-        let quantity_lots = match rules.quantity_to_lots(remaining) {
+        let quantity_lots = match rules.quantity_atoms_to_lots(AmountAtoms::from_atoms(remaining_atoms)) {
             Ok(v) => v,
             Err(_) => {
                 skipped += 1;
@@ -394,7 +395,7 @@ async fn main() -> anyhow::Result<()> {
             );
 
             let open_orders: Vec<i64> = sqlx::query_scalar(
-                "SELECT id FROM orders WHERE symbol=$1 AND status IN ('PENDING','TRADING')",
+                "SELECT id FROM orders WHERE symbol=$1 AND status IN (1, 2, 3)",
             )
             .bind(sym.as_str())
             .fetch_all(&pool)
@@ -403,7 +404,8 @@ async fn main() -> anyhow::Result<()> {
 
             for id in &open_orders {
                 let _ = sqlx::query(
-                    "UPDATE orders SET status='CANCELED', updated_at=NOW() WHERE id=$1",
+                    "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
+                     WHERE id = $1 AND status IN (1, 2, 3)",
                 )
                 .bind(id)
                 .execute(&pool)
@@ -425,7 +427,7 @@ async fn main() -> anyhow::Result<()> {
     // Cancel stale market orders from crash.
     {
         let stale: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM orders WHERE status IN ('PENDING','TRADING') AND order_type='market'",
+            "SELECT id FROM orders WHERE status IN (1, 2, 3) AND order_type = 2",
         )
         .fetch_all(&pool)
         .await
@@ -434,7 +436,10 @@ async fn main() -> anyhow::Result<()> {
         let mut cleaned = 0usize;
         for id in stale {
             let _ =
-                sqlx::query("UPDATE orders SET status='CANCELED', updated_at=NOW() WHERE id=$1")
+                sqlx::query(
+                    "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
+                     WHERE id = $1 AND status IN (1, 2, 3)",
+                )
                     .bind(id)
                     .execute(&pool)
                     .await;

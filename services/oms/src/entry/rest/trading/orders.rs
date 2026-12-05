@@ -24,11 +24,13 @@ pub(crate) fn publish_rest_order_upsert(
     // For market orders db_order.price is None — Redis encodes that as 0
     // (documented sentinel in apply_order_upsert); this matches the wire
     // format apply_frame already understands.
-    let side: u8 = if db_order.side == "buy" { 0 } else { 1 };
-    let price_f: f64 = match db_order.price {
-        Some(p) => p,
-        None => 0.0,
+    let side = lightning_model::Side::from_code(db_order.side as u8).unwrap_or(lightning_model::Side::Sell);
+    let order_type = if db_order.order_type == i16::from(lightning_model::OrderType::Market.code()) {
+        "market"
+    } else {
+        "limit"
     };
+    let price_f: f64 = AmountAtoms::from_atoms(db_order.price_atoms.unwrap_or(0)).to_f64();
     let coid_str: &str = match db_order.client_order_id.as_deref() {
         Some(s) => s,
         None => "",
@@ -37,13 +39,13 @@ pub(crate) fn publish_rest_order_upsert(
         id: db_order.id,
         user_id,
         symbol: pack_str(&db_order.symbol),
-        side,
+        side: lightning_transport::side_to_wire(side),
         status: 1, // PENDING — matches INSERT default
         _pad: [0; 6],
-        order_type: pack_str(&db_order.order_type),
+        order_type: pack_str(order_type),
         price: price_f,
-        qty: db_order.quantity,
-        filled: db_order.filled,
+        qty: AmountAtoms::from_atoms(db_order.quantity_atoms).to_f64(),
+        filled: AmountAtoms::from_atoms(db_order.filled_atoms).to_f64(),
         freeze_price,
         client_order_id: pack_str(coid_str),
         created_at_ms: db_order.created_at.timestamp_millis(),
@@ -102,15 +104,17 @@ pub(crate) async fn handle_orders(
         }
     }
 
-    let status_filter: Option<Vec<&str>> = match q.status.as_deref() {
-        Some("open") => Some(vec!["PENDING", "TRADING"]),
-        Some("history") => Some(vec!["COMPLETED", "CANCELED", "REJECTED"]),
-        Some(s) => Some(vec![s]),
+    // `open` and `history` are the live and terminal statuses; any other
+    // value is one status name (an unknown name matches nothing).
+    let status_filter: Option<Vec<i16>> = match q.status.as_deref() {
+        Some("open") => Some(vec![1, 2, 3]),
+        Some("history") => Some(vec![4, 5, 6]),
+        Some(s) => Some(lightning_model::OrderStatus::from_name(s).map(|st| i16::from(st.code())).into_iter().collect()),
         None => None,
     };
     let orders = match status_filter {
         Some(statuses) => sqlx::query_as::<_, DbOrder>(
-            "SELECT * FROM orders WHERE user_id=$1 AND ($2::text IS NULL OR symbol=$2) AND status=ANY($3) ORDER BY created_at DESC LIMIT $4",
+            "SELECT * FROM orders WHERE user_id=$1 AND ($2::text IS NULL OR symbol=$2) AND status=ANY($3::smallint[]) ORDER BY created_at DESC LIMIT $4",
         ).bind(user_id).bind(&q.symbol).bind(&statuses).bind(limit).fetch_all(s.db.as_ref()).await,
         None => sqlx::query_as::<_, DbOrder>(
             "SELECT * FROM orders WHERE user_id=$1 AND ($2::text IS NULL OR symbol=$2) ORDER BY created_at DESC LIMIT $3",
@@ -542,17 +546,26 @@ pub(crate) async fn handle_place_order(
     // publish_rest_order_upsert below), so GET /api/orders/:id can find it
     // immediately.
     let now_utc = chrono::Utc::now();
+    let to_atoms = |v: f64| AmountAtoms::from_f64_round(v).map(|a| a.atoms()).unwrap_or(0);
+    let market = req.order_type == "market";
     let db_order = DbOrder {
         id: db_order_id,
         user_id,
+        trading_account_no: 0,
         symbol: req.symbol.clone(),
-        side: req.side.clone(),
-        order_type: req.order_type.clone(),
-        price: req.price,
-        quantity: req.quantity,
-        filled: 0.0,
-        status: "PENDING".to_string(),
-        freeze_price,
+        side: i16::from(engine_side.code()),
+        order_type: i16::from(if market { lightning_model::OrderType::Market } else { lightning_model::OrderType::Limit }.code()),
+        time_in_force: i16::from(tif.code()),
+        flags: if req.reduce_only { i16::from(lightning_model::OrderFlags::REDUCE_ONLY) } else { 0 },
+        source: i16::from(lightning_model::OrderSource::ApiRest.code()),
+        price_atoms: req.price.map(to_atoms).filter(|&p| p > 0),
+        quantity_atoms: to_atoms(req.quantity),
+        filled_atoms: 0,
+        trigger_price_atoms: None,
+        trigger_direction: None,
+        parent_order_id: None,
+        status: i16::from(OrderStatus::Pending.code()),
+        reason: None,
         client_order_id: req.client_order_id.clone(),
         created_at: now_utc,
         updated_at: now_utc,
@@ -604,10 +617,11 @@ pub(crate) async fn handle_place_order(
                 // (persist_pub is None in standalone mode); close one if a
                 // caller ever did.
                 let _ = sqlx::query(
-                    "UPDATE orders SET status='REJECTED', updated_at=NOW()
-                     WHERE id=$1 AND status IN ('PENDING','TRADING')",
+                    "UPDATE orders SET status = 6, reason = $2, updated_at = NOW()
+                     WHERE id = $1 AND status IN (1, 2, 3)",
                 )
                 .bind(db_order_id)
+                .bind(i16::from(lightning_model::OrderReason::SystemBusy.code()))
                 .execute(s.db.as_ref())
                 .await;
                 s.risk_engine
@@ -620,7 +634,7 @@ pub(crate) async fn handle_place_order(
             }
         };
 
-        let db_status = db_status_from_engine(&result).as_str();
+        let db_status = db_status_from_engine(&result).db_code();
         let filled_qty = rules.lots_to_quantity(result.filled_lots);
 
         let _ = sqlx::query(
@@ -727,7 +741,7 @@ pub(crate) async fn handle_place_order(
 
             let _ = sqlx::query(
                 "UPDATE orders SET filled_atoms = filled_atoms + $1,
-                 status = CASE WHEN filled_atoms + $1 >= quantity_atoms THEN 'COMPLETED' ELSE 'TRADING' END,
+                 status = CASE WHEN filled_atoms + $1 >= quantity_atoms THEN 4 ELSE 3 END,
                  updated_at = NOW() WHERE id = $2",
             )
             .bind(lightning_domain::money::AmountAtoms::from_f64_round(fq).map(|a| a.atoms()).unwrap_or(0))
@@ -950,7 +964,7 @@ pub(crate) async fn handle_place_order(
         };
 
         // An unknown kind reads as rejected, as the old u8 mapping did.
-        let db_status = db_status_from_update_kind(update.kind().unwrap_or(OrderUpdateKind::Rejected)).as_str();
+        let db_status = db_status_from_update_kind(update.kind().unwrap_or(OrderUpdateKind::Rejected)).db_code();
 
         // Copy packed struct fields to locals before use (avoids misaligned ref).
         let fill_qty: f64 = update.fill_qty;
@@ -962,8 +976,8 @@ pub(crate) async fn handle_place_order(
         // Redis already mirrors the row via publish_rest_order_upsert above
         // for subsequent GET /api/orders/:id reads.
         let mut response_order = db_order.clone();
-        response_order.status = db_status.to_string();
-        response_order.filled = fill_qty;
+        response_order.status = db_status;
+        response_order.filled_atoms = AmountAtoms::from_f64_round(fill_qty).map(|a| a.atoms()).unwrap_or(0);
         response_order.updated_at = chrono::Utc::now();
 
         return (StatusCode::CREATED, Json(json!(response_order))).into_response();
@@ -1004,8 +1018,10 @@ pub(crate) async fn handle_cancel_order(
 
     // Fetch order details before cancelling so we know what to unfreeze.
     let order_row = sqlx::query(
-        "SELECT symbol, side, price, quantity, filled FROM orders
-         WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
+        "SELECT symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
+                price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
+                filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+         WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
     )
     .bind(order_id)
     .bind(user_id)
@@ -1064,8 +1080,8 @@ pub(crate) async fn handle_cancel_order(
     }
 
     let upd = sqlx::query(
-        "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
-         WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
+        "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
+         WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
     )
     .bind(order_id)
     .bind(user_id)
@@ -1186,11 +1202,15 @@ pub(crate) async fn handle_cancel_all_orders(
 
     let rows: Vec<OpenOrder> = {
         let query_str = if symbol_filter.is_some() {
-            "SELECT id, symbol, side, price, quantity, filled FROM orders
-             WHERE user_id = $1 AND symbol = $2 AND status IN ('PENDING','TRADING')"
+            "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
+                price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
+                filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+             WHERE user_id = $1 AND symbol = $2 AND status IN (1, 2, 3)"
         } else {
-            "SELECT id, symbol, side, price, quantity, filled FROM orders
-             WHERE user_id = $1 AND status IN ('PENDING','TRADING')"
+            "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
+                price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
+                filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+             WHERE user_id = $1 AND status IN (1, 2, 3)"
         };
         let mut q = sqlx::query_as::<_, OpenOrder>(query_str).bind(user_id);
         if let Some(ref sym) = symbol_filter {
@@ -1256,8 +1276,8 @@ pub(crate) async fn handle_cancel_all_orders(
 
         // Mark as CANCELLED in DB.
         let upd = sqlx::query(
-            "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
-             WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
+            "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
+             WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
         )
         .bind(row.id)
         .bind(user_id)
@@ -1371,9 +1391,9 @@ mod client_order_id_tests {
             .unwrap();
         let order_id = 960_000_000_000 + uid;
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, status, price_atoms,
-                                 quantity_atoms, filled_atoms, freeze_price_atoms, client_order_id)
-             VALUES ($1, $2, 'BTC_USDT', 'buy', 'limit', 'COMPLETED', $3, 1000000, 1000000, $3, 'K')",
+            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                                 price_atoms, quantity_atoms, filled_atoms, client_order_id)
+             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 4, $3, 1000000, 1000000, 'K')",
         )
         .bind(order_id)
         .bind(uid)

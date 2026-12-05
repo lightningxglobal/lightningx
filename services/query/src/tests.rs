@@ -1,13 +1,13 @@
 //! Order history over PostgreSQL, with the rows written by pg-writer's
 //! batch from persist frames. Order rows are permanent: pg-writer closes
-//! them (CANCELED / COMPLETED / REJECTED) instead of deleting them, so
+//! them (canceled / filled / rejected) instead of deleting them, so
 //! history and the trades join see closed orders. Skips without
 //! PostgreSQL at DATABASE_URL.
 use super::*;
 use lightning_infra::db;
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
-    OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload, PersistFrame, pack_str,
+    OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame, pack_str,
 };
 
 async fn try_pg() -> Option<PgPool> {
@@ -30,20 +30,28 @@ async fn user(pg: &PgPool, tag: &str) -> i64 {
         .unwrap()
 }
 
-fn upsert(id: i64, user: i64, side: u8, status: u8, filled: f64) -> PersistFrame {
-    PersistFrame::order_upsert(OrderUpsertPayload {
+/// A BTC_USDT limit GTC order of 0.01 at 50,000. `side` and `status` are
+/// model codes (buy 1, sell 2; open 2, filled 4, rejected 6, ...).
+fn upsert(id: i64, user: i64, side: u8, status: u8, reason: u8, filled_atoms: i64) -> PersistFrame {
+    PersistFrame::order_upsert_v2(OrderUpsertV2Payload {
         id,
         user_id: user,
         symbol: pack_str("BTC_USDT"),
+        trading_account_no: 0,
         side,
+        order_type: 1,
+        time_in_force: 1,
+        flags: 0,
+        source: 1,
         status,
+        reason,
+        client_order_id_len: 0,
         _pad: [0; 6],
-        order_type: pack_str("limit"),
-        price: 50_000.0,
-        qty: 0.01,
-        filled,
-        freeze_price: 50_000.0,
-        client_order_id: pack_str(""),
+        price_atoms: 5_000_000_000_000,
+        quantity_atoms: 1_000_000,
+        filled_atoms,
+        parent_order_id: 0,
+        client_order_id: [0; 32],
         created_at_ms: 1_700_000_000_000,
     })
 }
@@ -79,12 +87,13 @@ async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
-fn ids_and_statuses(rows: &Value) -> Vec<(i64, String)> {
-    let mut out: Vec<(i64, String)> = rows["items"]
+/// (id, status code, reason code) of every row, sorted by id.
+fn ids_and_statuses(rows: &Value) -> Vec<(i64, i64, Option<i64>)> {
+    let mut out: Vec<(i64, i64, Option<i64>)> = rows["items"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| (r["id"].as_i64().unwrap(), r["status"].as_str().unwrap().to_string()))
+        .map(|r| (r["id"].as_i64().unwrap(), r["status"].as_i64().unwrap(), r["reason"].as_i64()))
         .collect();
     out.sort();
     out
@@ -109,18 +118,19 @@ async fn history_shows_closed_orders_and_trades_keep_their_order() {
     let (trader, maker) = (user(&pg, "trader").await, user(&pg, "maker").await);
     let base = 970_000_000_000 + trader * 10;
     let (open, cancelled, taker, rejected, maker_order) = (base, base + 1, base + 2, base + 3, base + 4);
-    let cancel = OrderFillUpdatePayload { id: cancelled, filled: 0.004, status: 3, _pad: [0; 7] };
+    let cancel = OrderFillV2Payload { id: cancelled, filled_atoms: 400_000, status: 5, reason: 1, _pad: [0; 6] };
+    let reject = OrderFillV2Payload { id: rejected, filled_atoms: 0, status: 6, reason: 31, _pad: [0; 6] };
     write(
         &pg,
         &[
-            upsert(open, trader, 0, 0, 0.0),
-            upsert(cancelled, trader, 0, 0, 0.0),
-            PersistFrame::order_fill_update(cancel),
+            upsert(open, trader, 1, 2, 0, 0),
+            upsert(cancelled, trader, 1, 2, 0, 0),
+            PersistFrame::order_fill_v2(cancel),
             // A taker filled on arrival: its first frame is the closed row.
-            upsert(taker, trader, 0, 2, 0.01),
-            upsert(rejected, trader, 0, 0, 0.0),
-            PersistFrame::order_delete(OrderDeletePayload { id: rejected }),
-            upsert(maker_order, maker, 1, 1, 0.01),
+            upsert(taker, trader, 1, 4, 0, 1_000_000),
+            upsert(rejected, trader, 1, 1, 0, 0),
+            PersistFrame::order_fill_v2(reject),
+            upsert(maker_order, maker, 2, 3, 0, 1_000_000),
         ],
     )
     .await;
@@ -137,14 +147,12 @@ async fn history_shows_closed_orders_and_trades_keep_their_order() {
     let history = ids_and_statuses(&get(&pg, trader, "history").await);
     assert_eq!(
         history,
-        vec![
-            (cancelled, "CANCELED".to_string()),
-            (taker, "COMPLETED".to_string()),
-            (rejected, "REJECTED".to_string()),
-        ]
+        vec![(cancelled, 5, Some(1)), (taker, 4, None), (rejected, 6, Some(31))]
     );
     let open_rows = ids_and_statuses(&get(&pg, trader, "open").await);
-    assert_eq!(open_rows, vec![(open, "PENDING".to_string())]);
+    assert_eq!(open_rows, vec![(open, 2, None)]);
+    assert_eq!(ids_and_statuses(&get(&pg, trader, "canceled").await), vec![(cancelled, 5, Some(1))], "a status name");
+    assert!(ids_and_statuses(&get(&pg, trader, "CANCELED").await).is_empty(), "an unknown name matches nothing");
     assert_eq!(ids_and_statuses(&get(&pg, trader, "").await).len(), 4, "no filter: every order");
 
     // The filled taker's order row is there, so its trade is the trader's.

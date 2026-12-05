@@ -176,7 +176,7 @@ async fn transfers_over_the_management_port() {
     // the OMS boot matches open orders to trades by bare order id, so an
     // open order another test left behind would meet that test's trades
     // and stop the boot. Close leftovers; orders are never deleted.
-    sqlx::query("UPDATE orders SET status = 'CANCELED', updated_at = NOW() WHERE status IN ('PENDING', 'TRADING')")
+    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3)")
         .execute(&pg)
         .await
         .expect("close leftover open orders");

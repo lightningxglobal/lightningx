@@ -25,6 +25,25 @@ impl DbOrderStatus {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
+
+    /// Temporary (deleted with this type in Tasks 5/8): the `orders.status`
+    /// code the old status string is stored as since migration 040. The
+    /// old PENDING was written once the engine took the order (it rests,
+    /// unfilled) and TRADING once it had a fill.
+    pub const fn model_status(self) -> OrderStatus {
+        match self {
+            Self::Pending => OrderStatus::Open,
+            Self::Trading => OrderStatus::PartiallyFilled,
+            Self::Completed => OrderStatus::Filled,
+            Self::Canceled => OrderStatus::Canceled,
+            Self::Rejected => OrderStatus::Rejected,
+        }
+    }
+
+    /// `model_status` as the stored SMALLINT.
+    pub const fn db_code(self) -> i16 {
+        self.model_status() as u8 as i16
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,10 +69,6 @@ impl WsOrderStatus {
     }
 }
 
-pub const OPEN_DB_STATUSES: &[&str] = &[
-    DbOrderStatus::Pending.as_str(),
-    DbOrderStatus::Trading.as_str(),
-];
 pub const HISTORY_DB_STATUSES: &[&str] = &[
     DbOrderStatus::Completed.as_str(),
     DbOrderStatus::Canceled.as_str(),
@@ -111,11 +126,12 @@ pub fn ws_status_from_engine(result: &PlaceOrderResult) -> WsOrderStatus {
     }
 }
 
-pub const fn maker_ws_status_from_db_status(status: &str) -> WsOrderStatus {
-    match status.as_bytes() {
-        b"COMPLETED" => WsOrderStatus::Filled,
-        b"TRADING" => WsOrderStatus::PartialFill,
-        _ => WsOrderStatus::PartialFill,
+/// WS status of a maker after a fill, from its stored `orders.status` code.
+pub const fn maker_ws_status_from_db_status(status: i16) -> WsOrderStatus {
+    if status == OrderStatus::Filled as u8 as i16 {
+        WsOrderStatus::Filled
+    } else {
+        WsOrderStatus::PartialFill
     }
 }
 
@@ -123,6 +139,26 @@ pub const fn maker_ws_status_from_db_status(status: &str) -> WsOrderStatus {
 mod tests {
     use super::*;
     use lightning_model::OrderReason;
+
+    #[test]
+    fn maker_status_follows_the_stored_code() {
+        assert_eq!(maker_ws_status_from_db_status(4), WsOrderStatus::Filled);
+        assert_eq!(maker_ws_status_from_db_status(3), WsOrderStatus::PartialFill);
+    }
+
+    #[test]
+    fn old_statuses_are_stored_as_model_codes() {
+        let cases = [
+            (DbOrderStatus::Pending, OrderStatus::Open, 2),
+            (DbOrderStatus::Trading, OrderStatus::PartiallyFilled, 3),
+            (DbOrderStatus::Completed, OrderStatus::Filled, 4),
+            (DbOrderStatus::Canceled, OrderStatus::Canceled, 5),
+            (DbOrderStatus::Rejected, OrderStatus::Rejected, 6),
+        ];
+        for (old, status, code) in cases {
+            assert_eq!((old.model_status(), old.db_code()), (status, code), "{old:?}");
+        }
+    }
 
     #[test]
     fn maps_aeron_update_kind_to_db_and_ws_status() {

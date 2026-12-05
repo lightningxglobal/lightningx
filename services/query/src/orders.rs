@@ -13,9 +13,9 @@ pub(super) struct OrderQuery {
 }
 
 /// GET /api/orders — newest first (created_at, then id). `status=open`
-/// (PENDING, TRADING) and `status=history` (COMPLETED, CANCELED, REJECTED)
-/// are written as literals so the open filter matches the partial index
-/// `idx_orders_open`; any other value is an exact status. `id=` selects
+/// (codes 1, 2, 3) and `status=history` (4, 5, 6) are written as literals
+/// so the open filter matches the partial index `idx_orders_live`; any
+/// other value is an exact status name. `id=` selects
 /// one order (0 or 1 items).
 pub(super) async fn handle_orders(
     State(s): State<AppState>,
@@ -35,14 +35,18 @@ pub(super) async fn handle_orders(
         Some(Ok(id)) => Some(id),
         Some(Err(_)) => return bad_request("id must be an integer"),
     };
+    // `open` / `history` are the live / terminal statuses; any other value
+    // is one status name, and a name the model does not know matches no
+    // row (code 0 is never stored).
     let (alias_clause, exact) = match q.status.as_deref() {
-        Some("open") => (" AND status IN ('PENDING', 'TRADING')", None),
-        Some("history") => (" AND status IN ('COMPLETED', 'CANCELED', 'REJECTED')", None),
-        other => ("", other),
+        Some("open") => (" AND status IN (1, 2, 3)", None),
+        Some("history") => (" AND status IN (4, 5, 6)", None),
+        Some(name) => ("", Some(lightning_model::OrderStatus::from_name(name).map_or(0, |st| i16::from(st.code())))),
+        None => ("", None),
     };
     let filter = format!(
         "WHERE user_id = $1 AND ($2::text IS NULL OR symbol = $2)
-           AND ($3::text IS NULL OR status = $3)
+           AND ($3::smallint IS NULL OR status = $3)
            AND ($4::bigint IS NULL OR id = $4){alias_clause}"
     );
     let count_sql = capped_count_sql(&format!("SELECT 1 FROM orders {filter}"));

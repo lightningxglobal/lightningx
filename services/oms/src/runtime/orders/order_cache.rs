@@ -118,12 +118,15 @@ pub(crate) async fn preload_open_orders(
     let owns_user = move |uid| oms_shard.is_none_or(|(shard, count)| {
         uid > 0 && uid % i64::from(count) == i64::from(shard)
     });
-    let rows: Vec<(i64, i64, String, String, Option<f64>, f64, f64)> = sqlx::query_as(
+    // The margin price of a restored order is its stored price: a limit
+    // order's limit, a capped market order's cap (migration 040 dropped
+    // the separate freeze price).
+    let rows: Vec<(i64, i64, String, i16, Option<f64>, f64, f64)> = sqlx::query_as(
         "SELECT id, user_id, symbol, side,
-                -- Fired trigger orders were written with freeze price 0.
-                COALESCE(NULLIF(freeze_price, 0), price, 0.0) AS freeze_price,
-                quantity, filled
-         FROM orders WHERE status IN ('PENDING','TRADING')",
+                price_atoms::float8 / 1e8::float8 AS freeze_price,
+                quantity_atoms::float8 / 1e8::float8 AS quantity,
+                filled_atoms::float8 / 1e8::float8 AS filled
+         FROM orders WHERE status IN (1, 2, 3)",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -134,7 +137,7 @@ pub(crate) async fn preload_open_orders(
         let fills: Vec<(i64, i64, i64)> = sqlx::query_as(
             "WITH active AS (
                  SELECT id FROM orders
-                 WHERE status IN ('PENDING', 'TRADING') AND mod(user_id, $1::bigint) = $2
+                 WHERE status IN (1, 2, 3) AND mod(user_id, $1::bigint) = $2
              )
              SELECT a.id, t.price_atoms, t.quantity_atoms FROM active a
              JOIN trades t ON t.buy_order_id = a.id
@@ -167,7 +170,9 @@ pub(crate) async fn preload_open_orders(
         let sb = symbol.as_bytes();
         let n = sb.len().min(16);
         sym_bytes[..n].copy_from_slice(&sb[..n]);
-        let side = if side == "buy" { Side::Buy } else { Side::Sell };
+        let Some(side) = u8::try_from(side).ok().and_then(Side::from_code) else {
+            anyhow::bail!("open order {id} of user {user_id}: unknown side code {side}");
+        };
         let remaining_margin_atoms = match restored_order_margin(
             &symbol,
             freeze_price.unwrap_or(0.0),

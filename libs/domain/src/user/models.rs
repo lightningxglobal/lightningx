@@ -24,19 +24,28 @@ pub struct DbAccount {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One `orders` row (migration 040). Enum columns are `lightning_model`
+/// codes: side, order_type, time_in_force, source, status, reason,
+/// trigger_direction; `flags` holds `OrderFlags` bits. Amounts in atoms.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct DbOrder {
     pub id: i64,
     pub user_id: i64,
+    pub trading_account_no: i16,
     pub symbol: String,
-    pub side: String,
-    pub order_type: String,
-    pub price: Option<f64>,
-    pub quantity: f64,
-    pub filled: f64,
-    pub status: String,
-    #[serde(default)]
-    pub freeze_price: f64,
+    pub side: i16,
+    pub order_type: i16,
+    pub time_in_force: i16,
+    pub flags: i16,
+    pub source: i16,
+    pub price_atoms: Option<i64>,
+    pub quantity_atoms: i64,
+    pub filled_atoms: i64,
+    pub trigger_price_atoms: Option<i64>,
+    pub trigger_direction: Option<i16>,
+    pub parent_order_id: Option<i64>,
+    pub status: i16,
+    pub reason: Option<i16>,
     pub client_order_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

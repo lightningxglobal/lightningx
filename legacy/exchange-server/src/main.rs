@@ -156,10 +156,12 @@ async fn main() -> anyhow::Result<()> {
     {
         let repo = AccountRepository::new(&pool);
         let bot_stale: Vec<(i64, i64, String, String, f64, f64, f64)> = sqlx::query_as(
-            "SELECT o.id, o.user_id, o.symbol, o.side, o.quantity, o.filled, COALESCE(o.freeze_price, COALESCE(o.price, 0.0))
+            "SELECT o.id, o.user_id, o.symbol, CASE o.side WHEN 1 THEN 'buy' ELSE 'sell' END,
+                    o.quantity_atoms::float8 / 1e8::float8, o.filled_atoms::float8 / 1e8::float8,
+                    COALESCE(o.price_atoms, 0)::float8 / 1e8::float8
              FROM orders o
              JOIN users u ON u.id = o.user_id
-             WHERE o.status IN ('PENDING','TRADING')
+             WHERE o.status IN (1, 2, 3)
                AND u.email IN ('robot@lightningx.exchange', 'demo@lightning.exchange')",
         )
         .fetch_all(&pool)
@@ -181,7 +183,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             let _ =
-                sqlx::query("UPDATE orders SET status='CANCELED', updated_at=NOW() WHERE id=$1")
+                sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE id = $1")
                     .bind(id)
                     .execute(&pool)
                     .await;
@@ -204,7 +206,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or(0);
 
         let rows = sqlx::query_as::<_, DbOrder>(
-            "SELECT * FROM orders WHERE status IN ('PENDING', 'TRADING') ORDER BY id ASC",
+            "SELECT * FROM orders WHERE status IN (1, 2, 3) ORDER BY id ASC",
         )
         .fetch_all(&pool)
         .await
@@ -222,19 +224,20 @@ async fn main() -> anyhow::Result<()> {
             // Market orders (and IOC orders missing a price) can never rest in the
             // book — they were left in PENDING by a crash mid-flight. Skip them
             // here; the cleanup pass below cancels them and releases frozen funds.
-            if db_order.order_type == "market"
-                || (db_order.order_type == "ioc" && db_order.price.is_none())
-            {
+            let Some(price_atoms) = db_order
+                .price_atoms
+                .filter(|_| db_order.order_type != 2) // 2 = OrderType::Market
+            else {
                 skipped += 1;
                 continue;
-            }
+            };
 
-            let remaining = db_order.quantity - db_order.filled;
-            if remaining <= 0.0 {
+            let remaining_atoms = db_order.quantity_atoms - db_order.filled_atoms;
+            if remaining_atoms <= 0 {
                 continue;
             }
 
-            let side = if db_order.side == "buy" {
+            let side = if db_order.side == i16::from(Side::Buy.code()) {
                 Side::Buy
             } else {
                 Side::Sell
@@ -245,14 +248,14 @@ async fn main() -> anyhow::Result<()> {
                 skipped += 1;
                 continue;
             };
-            let price_ticks = match rules.price_to_ticks(db_order.price.unwrap_or(0.0)) {
+            let price_ticks = match rules.price_atoms_to_ticks(lightning_domain::money::AmountAtoms::from_atoms(price_atoms)) {
                 Ok(v) => v,
                 Err(_) => {
                     skipped += 1;
                     continue;
                 }
             };
-            let quantity_lots = match rules.quantity_to_lots(remaining) {
+            let quantity_lots = match rules.quantity_atoms_to_lots(lightning_domain::money::AmountAtoms::from_atoms(remaining_atoms)) {
                 Ok(v) => v,
                 Err(_) => {
                     skipped += 1;
@@ -293,9 +296,11 @@ async fn main() -> anyhow::Result<()> {
     {
         let repo = AccountRepository::new(&pool);
         let stale: Vec<(i64, i64, String, String, f64, f64, Option<f64>, f64)> = sqlx::query_as(
-            "SELECT id, user_id, symbol, side, quantity, filled, price, freeze_price
+            "SELECT id, user_id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END,
+                    quantity_atoms::float8 / 1e8::float8, filled_atoms::float8 / 1e8::float8,
+                    price_atoms::float8 / 1e8::float8, 0::float8
              FROM orders
-             WHERE status IN ('PENDING','TRADING') AND order_type='market'",
+             WHERE status IN (1, 2, 3) AND order_type = 2",
         )
         .fetch_all(&pool)
         .await
@@ -333,7 +338,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             let _ =
-                sqlx::query("UPDATE orders SET status='CANCELED', updated_at=NOW() WHERE id=$1")
+                sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE id = $1")
                     .bind(id)
                     .execute(&pool)
                     .await;

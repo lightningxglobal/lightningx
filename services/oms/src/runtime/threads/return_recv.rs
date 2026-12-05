@@ -53,15 +53,13 @@ pub(crate) fn run_return_recv(
     let counter_forward_response_failures = AtomicU64::new(0);
     let mut counter_forward_resp_pubs = recv_cf_resp_pubs;
     // Accumulator for CANCELLED events observed in one poll burst.
-    // PR5b: each entry carries the fully-resolved (user_id,
-    // asset, release_amount), looked up via OrderRuntimeMeta
-    // when CANCELED arrives. DB worker becomes pure cache-mutate
-    // + publish — no PG SELECT/UPDATE.
+    // Each entry carries the order id and its cumulative fill, looked
+    // up via OrderRuntimeMeta when CANCELED arrives; flushing it only
+    // publishes the terminal status — no PG SELECT/UPDATE.
     let mut taker_executions: HashMap<u64, smallvec::SmallVec<[(u64, f64, f64); 4]>> =
         HashMap::new();
-    let mut cancel_batch: [CancelReleaseEntry; 64] = [CancelReleaseEntry {
-        id: 0, filled: 0.0, user_id: 0, asset: [0; 16], release_amount: 0.0,
-    }; 64];
+    let mut cancel_batch: [CancelReleaseEntry; 64] =
+        [CancelReleaseEntry { id: 0, filled: 0.0 }; 64];
     let mut cancel_count: usize = 0;
 
     // Same pattern for ACCEPTED — flushed as one
@@ -238,8 +236,8 @@ pub(crate) fn run_return_recv(
             }
             // if let Some(ref t) = spin_tracer { t.record(MS_AERON_UPDATE_RECV, client_order_id); }
             // For WS fast-path orders, pending_meta holds the order
-            // details. On ACCEPTED we INSERT the DB row + freeze funds.
-            // On REJECTED/CANCELLED we just drop the meta (no freeze happened).
+            // details. On ACCEPTED we INSERT the DB row; on REJECTED/CANCELLED
+            // we release the order's margin and drop the meta.
             // Cache user_id synchronously before removing from pending_meta
             // so the trade handler can resolve UIDs without any DB round-trip.
             //
@@ -448,7 +446,7 @@ pub(crate) fn run_return_recv(
                     }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
                 }
                 if kind == order_update_kind::REJECTED {
-                    release_rejected_reservation(client_order_id, meta, &account_cache, &risk_engine, &user_tx, &persist_pub);
+                    release_rejected_reservation(client_order_id, meta, &risk_engine, &persist_pub);
                 } else if kind == order_update_kind::CANCELLED {
                     if meta.initial_margin_atoms > 0 {
                         risk_engine.release_order_margin(meta.user_id, meta.initial_margin_atoms);
@@ -463,26 +461,14 @@ pub(crate) fn run_return_recv(
                             lightning_domain::risk::RiskStatus::LiquidationPending,
                         );
                     }
-                    process_db_cmd(DbCmd::ReleaseReservation {
-                        user_id: meta.user_id,
-                        symbol: meta.symbol,
-                        margin_atoms: meta.initial_margin_atoms,
-                    }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
                 }
             } else {
                 // Subsequent updates to an order whose row already exists.
                 if kind == order_update_kind::CANCELLED {
-                    // PR5b: resolve (user_id, asset, release_amount)
-                    // from runtime meta — was a PG SELECT in the DB
-                    // worker before. Skip the entry if we have no
-                    // meta (e.g. order placed before this desk-server
-                    // restart and not yet rehydrated) — falling
-                    // through is safe; the order simply won't have
-                    // funds released by this path, but cache state
-                    // remains correct because no freeze happened on
-                    // our side either.
-                    //
                     // Release futures margin reserved at order placement.
+                    // Without runtime meta (e.g. order placed before this
+                    // desk-server restart and not yet rehydrated) nothing
+                    // is released here.
                     // This path handles GTC ACCEPTED→CANCELLED: pending_meta
                     // was consumed on ACCEPTED so ws_meta is None above.
                     if let Some(m) = runtime_meta(&order_meta_cache, order_id) {
@@ -498,44 +484,11 @@ pub(crate) fn run_return_recv(
                     ) {
                         publish_frame(&persist_pub, &frame);
                     }
-                    let entry = runtime_meta(&order_meta_cache, order_id)
-                        .and_then(|m| {
-                            if m.remaining_margin_atoms <= 0 {
-                                return Some(CancelReleaseEntry {
-                                    id: order_id as i64,
-                                    filled: m.filled,
-                                    user_id: m.user_id,
-                                    asset: [0; 16],
-                                    release_amount: 0.0,
-                                });
-                            }
-                            let sym_end = m.symbol.iter().position(|&b| b == 0).unwrap_or(16);
-                            let symbol = std::str::from_utf8(&m.symbol[..sym_end]).ok()?;
-                            let (_, quote) = symbol.split_once('_')?;
-                            let asset_str = quote;
-                            let amount = AmountAtoms::from_atoms(
-                                m.remaining_margin_atoms,
-                            )
-                            .to_f64();
-                            let mut asset_bytes = [0u8; 16];
-                            let ab = asset_str.as_bytes();
-                            let n = ab.len().min(16);
-                            asset_bytes[..n].copy_from_slice(&ab[..n]);
-                            Some(CancelReleaseEntry {
-                                id: order_id as i64,
-                                filled: m.filled,
-                                user_id: m.user_id,
-                                asset: asset_bytes,
-                                release_amount: amount,
-                            })
-                        })
-                        .unwrap_or(CancelReleaseEntry {
-                            id: order_id as i64,
-                            filled: 0.0,
-                            user_id: 0,
-                            asset: [0; 16],
-                            release_amount: 0.0,
-                        });
+                    let entry = CancelReleaseEntry {
+                        id: order_id as i64,
+                        filled: runtime_meta(&order_meta_cache, order_id)
+                            .map_or(0.0, |m| m.filled),
+                    };
                     if cancel_count >= 64 {
                         process_db_cmd(DbCmd::BatchCancelConfirmed {
                                 entries: cancel_batch,
@@ -751,26 +704,6 @@ pub(crate) fn run_return_recv(
                                     meta.side, client_order_id as i64, realized,
                                 );
                             }
-                            if meta.liq_price_ticks == 0 {
-                                let sym_end = meta
-                                    .symbol
-                                    .iter()
-                                    .position(|&b| b == 0)
-                                    .unwrap_or(16);
-                                let symbol = std::str::from_utf8(
-                                    &meta.symbol[..sym_end],
-                                )
-                                .unwrap_or("BTC_USDT");
-                                let (_, quote) =
-                                    symbol.split_once('_').unwrap_or(("BTC", "USDT"));
-                                release_and_publish_frozen(
-                                    &account_cache,
-                                    &persist_pub,
-                                    meta.user_id,
-                                    quote,
-                                    fill_margin,
-                                );
-                            }
                             // S7: taker fee (liquidation orders pay
                             // none — their spread already funds the
                             // exchange).
@@ -822,24 +755,6 @@ pub(crate) fn run_return_recv(
                         if meta.remaining_margin_atoms > 0 {
                             risk_engine.release_order_margin(
                                 meta.user_id,
-                                meta.remaining_margin_atoms,
-                            );
-                            let sym_end = meta
-                                .symbol
-                                .iter()
-                                .position(|&b| b == 0)
-                                .unwrap_or(16);
-                            let symbol = std::str::from_utf8(
-                                &meta.symbol[..sym_end],
-                            )
-                            .unwrap_or("BTC_USDT");
-                            let (_, quote) =
-                                symbol.split_once('_').unwrap_or(("BTC", "USDT"));
-                            release_and_publish_frozen(
-                                &account_cache,
-                                &persist_pub,
-                                meta.user_id,
-                                quote,
                                 meta.remaining_margin_atoms,
                             );
                             if let Some(frame) = crate::risk::risk_persist::risk_account_frame(

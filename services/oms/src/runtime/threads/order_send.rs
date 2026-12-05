@@ -69,8 +69,7 @@ pub(crate) fn run_order_send(
         if let Some((_, mut meta)) = pending_meta.remove(&coid) {
             first_reply_slot = meta.first_reply_slot.take();
             release_rejected_reservation(
-                coid, &meta, &account_cache_send, &risk_engine_send, &user_tx,
-                &persist_local_rejection,
+                coid, &meta, &risk_engine_send, &persist_local_rejection,
             );
         }
         remove_runtime_order(&order_meta_cache, coid, coid);

@@ -96,38 +96,14 @@ mod tests {
     }
 
     #[test]
-    fn fill_release_publishes_remaining_wallet_freeze() {
-        let cache = AccountCache::default();
-        cache.entry(7).or_default().insert(
-            "USDT".to_owned(),
-            AccountBalance::from_atoms(100, 30),
-        );
-        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(8));
-        release_and_publish_frozen(&cache, &persist, 7, "USDT", 20);
-        let wallet = cache.get(&7).unwrap()["USDT"];
-        assert_eq!(wallet, AccountBalance::from_atoms(100, 10));
-        let frame = persist.pop().unwrap().as_account_set().unwrap();
-        let (balance, frozen) = (frame.balance_atoms, frame.frozen_atoms);
-        assert_eq!((balance, frozen), (100, 10));
-    }
-
-    #[test]
     fn rejected_order_releases_only_its_reservation() {
         use lightning_domain::risk::RiskEngine;
         use lightning_transport::OrderMeta;
 
         let uid = 7;
-        let cache = AccountCache::default();
-        cache
-            .entry(uid)
-            .or_default()
-            .insert("USDT".into(), AccountBalance::from_atoms(100, 30));
         let risk = RiskEngine::new();
         risk.initialize_account(uid, 100);
         risk.check_and_reserve_margin(uid, 30).unwrap();
-        let users = crate::entry::rest::UserTxRegistry::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        users.register(uid, tx);
 
         let rejected = OrderMeta {
             user_id: uid,
@@ -144,21 +120,51 @@ mod tests {
             liq_price_ticks: 0,
         };
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(2));
-        release_rejected_reservation(42, &rejected, &cache, &risk, &users, &persist);
+        release_rejected_reservation(42, &rejected, &risk, &persist);
         let deleted = persist.pop().unwrap().as_order_delete().unwrap();
         let deleted_id = deleted.id;
         assert_eq!(deleted_id, 42);
-        let persisted = persist.pop().unwrap().as_account_set().unwrap();
-        let frozen = persisted.frozen_atoms;
-        assert_eq!(frozen, 10);
-        assert_eq!(
-            cache.get(&uid).unwrap()["USDT"],
-            AccountBalance::from_atoms(100, 10),
-        );
+        assert!(persist.pop().is_none(), "no wallet frame for a rejected order");
         assert!(risk.check_and_reserve_margin(uid, 91).is_err());
         assert_eq!(risk.check_and_reserve_margin(uid, 90), Ok(90));
-        let (frame, _) = rx.try_recv().unwrap();
-        assert_eq!(frame[0], lightning_transport::wire::ws_sbe::BALANCE_UPDATE);
+    }
+
+    /// Wallet frozen funds belong to withdrawals only: a maker fill must
+    /// neither release them nor publish a wallet frame.
+    #[test]
+    fn maker_fill_leaves_the_wallet_alone() {
+        use lightning_domain::risk::RiskEngine;
+        use crate::exchange_config::ExchangeConfig;
+
+        let cache = DashMap::new();
+        let symbol = sym("BTC_USDT");
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, 0, symbol, 5_000_000_000);
+        let accounts = AccountCache::default();
+        accounts.entry(1).or_default()
+            .insert("USDT".into(), AccountBalance::from_atoms(1_000_000_000_000, 7_000_000_000));
+        let users = Default::default();
+        let vwap = Default::default();
+        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
+        let risk = RiskEngine::new();
+        risk.initialize_account(1, 100_000_000_000);
+        risk.check_and_reserve_margin(1, 5_000_000_000).unwrap();
+        let config = ExchangeConfig::new();
+        let fill = SettleTradeEntry {
+            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
+            price: 100.0, qty: 2.0, side: 1, symbol,
+        };
+        process_db_cmd(
+            DbCmd::BatchSettleTrade { entries: [fill; 64], count: 1, wallet: TradeWallet::Disabled },
+            &accounts, &users, &persist, &vwap, &risk, &config, &cache,
+        );
+
+        assert_eq!(risk.account_snapshot(1).unwrap().order_margin, 0);
+        assert!(risk.positions.get(&(1, symbol)).is_some());
+        assert_eq!(
+            accounts.get(&1).unwrap()["USDT"],
+            AccountBalance::from_atoms(1_000_000_000_000, 7_000_000_000),
+        );
+        assert!(std::iter::from_fn(|| persist.pop()).all(|f| f.as_account_set().is_none()));
     }
 
     #[test]
@@ -391,6 +397,55 @@ mod tests {
         assert_eq!(order_margin(&state, 7), 2 * BUY_MARGIN);
         assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(0, 0));
         assert!(drain_frames(&state).iter().all(|f| f.as_account_set().is_none()));
+    }
+
+    #[tokio::test]
+    async fn cancel_releases_order_margin_without_wallet_frames() {
+        use lightning_transport::order_update_kind::{ACCEPTED, CANCELLED};
+        let uid = 7;
+        let state = margin_state(uid, 1_000, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        oms_command(&state, &locks, uid, BUY).await;
+        let order_id = *state.pending_meta.iter().next().unwrap().key();
+        assert_eq!(order_margin(&state, uid), BUY_MARGIN);
+
+        let (events, rx) = crossbeam_channel::unbounded();
+        {
+            let s = state.clone();
+            let locks = locks.clone();
+            // run_return_recv never returns; the thread ends with the test binary.
+            std::thread::spawn(move || run_return_recv(
+                true, "test-return".into(), s.persist_pub.clone().unwrap(), false,
+                s.account_cache.clone(), s.user_tx.clone(), s.vwap_cache.clone(),
+                s.risk_engine.clone(), s.exchange_config.clone(),
+                Arc::new(DashMap::new()), HashMap::new(), None, None, s.desk_id as u64,
+                Some(rx), Some(locks), None, s.pending_meta.clone(), s.pending_orders.clone(),
+                Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
+                0, None,
+            ));
+        }
+        let engine_order_id = 1_001;
+        let update = |kind| OrderUpdateMsg {
+            kind, reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            order_id: engine_order_id, client_order_id: order_id, participant_id: uid as u64,
+            fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.01, timestamp: 0,
+        };
+        events.send(OmsReturnEvent::Order(update(ACCEPTED))).unwrap();
+        events.send(OmsReturnEvent::Order(update(CANCELLED))).unwrap();
+
+        let mut frames = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !frames.iter().any(|f: &PersistFrame| f.as_order_fill_update().is_some_and(|u| {
+            let (id, status) = (u.id, u.status);
+            id == engine_order_id as i64 && status == DbOrderStatus::Canceled.as_u8()
+        })) {
+            assert!(std::time::Instant::now() < deadline, "no cancel frame");
+            frames.extend(drain_frames(&state));
+            std::thread::yield_now();
+        }
+        assert_eq!(order_margin(&state, uid), 0);
+        assert_eq!(wallet(&state, uid), AccountBalance::from_atoms(1_000 * ONE_USDT, 0));
+        assert!(frames.iter().all(|f| f.as_account_set().is_none()));
     }
 
     #[test]

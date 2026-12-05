@@ -39,60 +39,29 @@ pub(super) fn db_upsert_order(
 pub(super) fn db_batch_upsert_order(
     entries: [OrderInsertEntry; 64],
     count: u8,
-    account_cache: &crate::entry::rest::AccountCache,
-    user_tx: &crate::entry::rest::UserTxRegistry,
     persist_pub: &impl PersistSink,
     risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
 ) {
-    // PR5c: no more PG. Cache was already updated at freeze time
-    // by ws_handler::try_freeze_cache / REST handler's same path;
-    // the WS-handler also already pushed balance_update. Here we
-    // just publish OrderUpsert (so pg-writer + redis-writer mirror
-    // the new rows) and AccountSet (with current cache values)
-    // for completeness.
+    // PR5c: no more PG. Publish the trading account each new order
+    // reserved margin in, then OrderUpsert so pg-writer +
+    // redis-writer mirror the new rows.
     let count = count as usize;
     if count == 0 {
         return;
     }
     let entries = &entries[..count];
 
-    // For AccountSet: dedupe by (user_id, asset). We read from cache,
-    // so we don't accumulate amounts here — just one set per pair.
-    let mut accounts_to_emit: HashMap<(i64, String), ()> = HashMap::new();
+    // One trading-account snapshot per user.
+    let mut accounts_to_emit: HashMap<i64, ()> = HashMap::new();
     for e in entries {
         if !e.do_freeze {
             continue;
         }
-        let sym_end = e.symbol.iter().position(|&b| b == 0).unwrap_or(16);
-        let sym = std::str::from_utf8(&e.symbol[..sym_end]).unwrap_or("BTC_USDT");
-        let parts: Vec<&str> = sym.splitn(2, '_').collect();
-        let base = parts.first().copied().unwrap_or("BTC");
-        let quote = parts.last().copied().unwrap_or("USDT");
-        let asset = if e.side == 0 {
-            quote.to_string()
-        } else {
-            base.to_string()
-        };
-        accounts_to_emit.insert((e.user_id, asset), ());
+        accounts_to_emit.insert(e.user_id, ());
     }
-    for ((uid, asset), _) in accounts_to_emit {
+    for (uid, _) in accounts_to_emit {
         if let Some(frame) = crate::risk::risk_persist::risk_account_frame(risk_engine, uid) {
             publish_frame(persist_pub, &frame);
-        }
-        let snapshot: Option<AccountBalance> = account_cache
-            .get(&uid)
-            .and_then(|entry| entry.get(asset.as_str()).copied());
-        if let Some(snapshot) = snapshot {
-            let bal = snapshot.balance();
-            let frz = snapshot.frozen();
-            match account_set_payload(uid, &asset, bal, frz) {
-                Ok(payload) => {
-                    publish_frame(persist_pub, &PersistFrame::account_set(payload));
-                }
-                Err(e) => tracing::warn!("skip AccountSet persist frame: {e}"),
-            }
-            // No WS push here — try_freeze_cache already sent it.
-            let _ = user_tx.get(uid);
         }
     }
 
@@ -142,70 +111,16 @@ pub(super) fn db_update_status(
 pub(super) fn db_batch_cancel_confirmed(
     entries: [CancelReleaseEntry; 64],
     count: u8,
-    account_cache: &crate::entry::rest::AccountCache,
-    user_tx: &crate::entry::rest::UserTxRegistry,
     persist_pub: &impl PersistSink,
 ) {
-    // PR5b: spin thread already computed (user_id, asset,
-    // release_amount) per cancel using OrderRuntimeMeta. DB
-    // worker is now pure cache mutate + publish — no PG round
-    // trips. pg-writer (when running) picks up the same
-    // AccountSet and terminal order frames from the persist stream
-    // and applies them to PG asynchronously.
+    // The return thread already released each order's margin in the
+    // trading account; here we only publish the terminal status for
+    // pg-writer and redis-writer to apply.
     let count = count as usize;
     if count == 0 {
         return;
     }
     let entries = &entries[..count];
-
-    // Group releases by (user_id, asset) to coalesce the cache
-    // mutate + balance_update WS push. Typical MM cancel cycle
-    // touches two groups (USDT for bids, base for asks).
-    let mut releases: HashMap<(i64, String), f64> = HashMap::new();
-    for e in entries {
-        if e.release_amount <= 0.0 || e.user_id == 0 {
-            continue;
-        }
-        let asset_end = e.asset.iter().position(|&b| b == 0).unwrap_or(16);
-        let asset = match std::str::from_utf8(&e.asset[..asset_end]) {
-            Ok(s) if !s.is_empty() => s.to_owned(),
-            _ => continue,
-        };
-        *releases.entry((e.user_id, asset)).or_insert(0.0) += e.release_amount;
-    }
-    for ((uid, asset), amount) in releases {
-        // Atomic in-memory release: frozen -= amount (clamped to 0).
-        // Balance unchanged — for a cancel, the funds were never
-        // actually debited, only frozen; releasing just decrements
-        // the frozen counter back into available.
-        let new_vals = account_cache.get_mut(&uid).and_then(|mut entry| {
-            let kv = entry.get_mut(&asset)?;
-            let amount_atoms = AmountAtoms::from_f64_round(amount).ok()?;
-            kv.release_atoms(amount_atoms.atoms());
-            Some(*kv)
-        });
-        if let Some(snapshot) = new_vals {
-            let bal = snapshot.balance();
-            let frz = snapshot.frozen();
-            match account_set_payload(uid, &asset, bal, frz) {
-                Ok(payload) => {
-                    publish_frame(persist_pub, &PersistFrame::account_set(payload));
-                }
-                Err(e) => tracing::warn!("skip AccountSet persist frame: {e}"),
-            }
-            if let Some(tx) = user_tx.get(uid) {
-                let _ = tx.try_send((
-                    lightning_transport::wire::ws_sbe::encode_balance_update(
-                        &asset,
-                        bal,
-                        bal - frz,
-                        frz,
-                    ),
-                    0,
-                ));
-            }
-        }
-    }
     for entry in entries {
         publish_frame(
             persist_pub,
@@ -216,54 +131,6 @@ pub(super) fn db_batch_cancel_confirmed(
                 _pad: [0; 7],
             }),
         );
-    }
-}
-
-pub(super) fn db_release_reservation(
-    user_id: i64,
-    symbol: [u8; 16],
-    margin_atoms: i64,
-    account_cache: &crate::entry::rest::AccountCache,
-    user_tx: &crate::entry::rest::UserTxRegistry,
-    persist_pub: &impl PersistSink,
-) {
-    // PR5e: cache-only release. Was a PG UPDATE accounts via
-    // repo.release_frozen. Same correctness — cache is source of
-    // truth; pg-writer mirrors the AccountSet to PG asynchronously.
-    let sym_end = symbol.iter().position(|&b| b == 0).unwrap_or(16);
-    let sym_str = std::str::from_utf8(&symbol[..sym_end]).unwrap_or("BTC_USDT");
-    let (_, quote) = sym_str.split_once('_').unwrap_or(("BTC", "USDT"));
-    let asset = quote.to_string();
-    let amount = AmountAtoms::from_atoms(margin_atoms).to_f64();
-    if amount <= 0.0 {
-        return;
-    }
-    let new_vals = account_cache.get_mut(&user_id).and_then(|mut entry| {
-        let kv = entry.get_mut(&asset)?;
-        let amount_atoms = AmountAtoms::from_f64_round(amount).ok()?;
-        kv.release_atoms(amount_atoms.atoms());
-        Some(*kv)
-    });
-    if let Some(snapshot) = new_vals {
-        let bal = snapshot.balance();
-        let frz = snapshot.frozen();
-        match account_set_payload(user_id, &asset, bal, frz) {
-            Ok(payload) => {
-                publish_frame(persist_pub, &PersistFrame::account_set(payload));
-            }
-            Err(e) => tracing::warn!("skip AccountSet persist frame: {e}"),
-        }
-        if let Some(tx) = user_tx.get(user_id) {
-            let _ = tx.try_send((
-                lightning_transport::wire::ws_sbe::encode_balance_update(
-                    &asset,
-                    bal,
-                    bal - frz,
-                    frz,
-                ),
-                0,
-            ));
-        }
     }
 }
 

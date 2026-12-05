@@ -40,19 +40,13 @@ pub(crate) struct SettleTradeEntry {
     pub(crate) symbol: [u8; 16],
 }
 
-/// One cancel + release pair. Spin thread resolves the asset + amount
-/// from the in-memory OrderRuntimeMeta at CANCELED-event time so the DB
-/// worker doesn't need a PG SELECT to know what to release. Kept POD/Copy
-/// for rtrb.
+/// One engine-confirmed cancel: the order and its cumulative fill at
+/// CANCELED-event time, resolved from the in-memory OrderRuntimeMeta.
+/// Kept POD/Copy for rtrb.
 #[derive(Clone, Copy)]
 pub(crate) struct CancelReleaseEntry {
     pub(crate) id: i64,
     pub(crate) filled: f64,
-    pub(crate) user_id: i64,
-    /// Resolved release asset ("BTC", "USDT", ...) as null-padded bytes.
-    pub(crate) asset: [u8; 16],
-    /// Amount to release back from `frozen` into `balance` for that asset.
-    pub(crate) release_amount: f64,
 }
 
 /// One row in a batched `INSERT INTO orders` cmd. Kept POD/Copy for rtrb.
@@ -99,19 +93,11 @@ pub(crate) enum DbCmd {
     },
     /// UPDATE orders SET status, filled WHERE id  (REST / subsequent update path).
     UpdateStatus { id: i64, status: u8, filled: f64 },
-    /// Engine-confirmed cancels (batched). PR5b: spin thread now passes
-    /// pre-computed (user_id, asset, release_amount) per cancel — DB
-    /// worker mutates account_cache and publishes the terminal status +
-    /// AccountSet. No more PG SELECT or UPDATE.
+    /// Engine-confirmed cancels (batched): publishes the terminal status.
+    /// No PG SELECT or UPDATE.
     BatchCancelConfirmed {
         entries: [CancelReleaseEntry; 64],
         count: u8,
-    },
-    /// Release a pre-engine reservation for an order that never became active.
-    ReleaseReservation {
-        user_id: i64,
-        symbol: [u8; 16],
-        margin_atoms: i64,
     },
     /// Batched settlement for N fills emitted in the same engine burst.
     /// One txn: multi-row INSERT trades + UPDATE orders FROM (VALUES) +
@@ -222,7 +208,7 @@ pub(crate) fn process_db_cmd(
         }
 
         DbCmd::BatchUpsertOrder { entries, count } => {
-            db_batch_upsert_order(entries, count, account_cache, user_tx, persist_pub, risk_engine)
+            db_batch_upsert_order(entries, count, persist_pub, risk_engine)
         }
 
         DbCmd::UpdateStatus { id, status, filled } => {
@@ -230,22 +216,7 @@ pub(crate) fn process_db_cmd(
         }
 
         DbCmd::BatchCancelConfirmed { entries, count } => {
-            db_batch_cancel_confirmed(entries, count, account_cache, user_tx, persist_pub)
-        }
-
-        DbCmd::ReleaseReservation {
-            user_id,
-            symbol,
-            margin_atoms,
-        } => {
-            db_release_reservation(
-                user_id,
-                symbol,
-                margin_atoms,
-                account_cache,
-                user_tx,
-                persist_pub,
-            )
+            db_batch_cancel_confirmed(entries, count, persist_pub)
         }
 
         DbCmd::BatchDeleteOrder { ids, count } => {

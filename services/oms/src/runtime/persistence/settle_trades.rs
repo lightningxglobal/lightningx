@@ -109,26 +109,11 @@ pub(crate) fn db_batch_settle_trade(
             0, // makers are never the liquidation order
         );
         publish_trade_side_pnl(persist_pub, e.taker_id, e.maker_id, e.side, e.maker_id, realized);
-        let (_, quote) = sym_str.split_once('_').unwrap_or(("BTC", "USDT"));
-        release_and_publish_frozen(
-            account_cache,
-            persist_pub,
-            e.maker_uid,
-            quote,
-            fill_margin,
-        );
         if let Some(meta) = runtime_meta(runtime_meta_cache, e.maker_id as u64) {
             if meta.filled >= meta.quantity {
                 if meta.remaining_margin_atoms > 0 {
                     risk_engine
                         .release_order_margin(meta.user_id, meta.remaining_margin_atoms);
-                    release_and_publish_frozen(
-                        account_cache,
-                        persist_pub,
-                        meta.user_id,
-                        quote,
-                        meta.remaining_margin_atoms,
-                    );
                 }
                 runtime_meta_cache.remove(&(e.maker_id as u64));
             }

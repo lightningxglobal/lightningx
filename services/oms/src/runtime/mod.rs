@@ -64,6 +64,18 @@ pub(crate) use counter_forward_debug;
 mod tests {
     use super::*;
 
+    /// B4 and B5 guard depth-fed marks only. A posted mark is the index
+    /// itself, and a stale posted mark keeps liquidating (deliberate).
+    #[test]
+    fn posted_marks_bypass_the_depth_gates() {
+        for (index_empty, depth_stale) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(liquidation_gate(true, index_empty, depth_stale), None);
+        }
+        assert_eq!(liquidation_gate(false, false, false), None);
+        assert!(liquidation_gate(false, true, false).unwrap().contains("INDEX_SOURCES"));
+        assert!(liquidation_gate(false, false, true).unwrap().contains("frozen"));
+    }
+
     fn sym(s: &str) -> [u8; 16] {
         let mut b = [0u8; 16];
         let n = s.as_bytes().len().min(16);
@@ -1374,6 +1386,25 @@ mod tests {
     }
 }
 
+/// Why the 10 ms risk tick must not send a liquidation order, if it must
+/// not. B4 (no `INDEX_SOURCES`) and B5 (depth mark older than
+/// `MARK_FREEZE_THRESHOLD_SECS`) guard marks taken from the depth mid. A
+/// posted mark is the index itself, so neither applies; a stale posted
+/// mark keeps liquidating on its last value (deliberate; the tick logs it).
+fn liquidation_gate(posted: bool, index_sources_empty: bool, depth_mark_stale: bool) -> Option<&'static str> {
+    if posted {
+        None
+    } else if index_sources_empty {
+        // B4: no real index price source — raw mid is untrustworthy.
+        Some("liquidation skipped: INDEX_SOURCES is empty, mark price unreliable")
+    } else if depth_mark_stale {
+        // B5: stale mark price — avoid triggering at an outdated price.
+        Some("mark price frozen for symbol -- skipping liquidation check")
+    } else {
+        None
+    }
+}
+
 /// Single desk: apply a funding settlement of this engine's positions in
 /// memory and push the changed accounts. Only the per-user deltas: the
 /// residue is posted to the fund by pg-writer with the FundingSettled
@@ -2610,6 +2641,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(10));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut stale_logged = std::collections::HashMap::<[u8; 16], std::time::Instant>::new();
             loop {
                 interval.tick().await;
                 // S6.2 — ADL sweep: clear any bankrupt position whose
@@ -2653,6 +2685,22 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         }
                     }
                 }
+                // A stale posted mark still drives liquidation; say so at
+                // most once a minute per symbol.
+                for sym in symbols_tick.iter() {
+                    let sym16 = lightning_transport::wire::persist_event::pack_str(sym);
+                    if risk_engine_tick.posted_mark_is_stale(&sym16)
+                        && stale_logged
+                            .get(&sym16)
+                            .is_none_or(|at: &std::time::Instant| at.elapsed() >= std::time::Duration::from_secs(60))
+                    {
+                        stale_logged.insert(sym16, std::time::Instant::now());
+                        tracing::error!(
+                            symbol = sym.as_str(),
+                            "posted mark price is stale (MARK_STALE_MS); liquidation keeps using the last mark"
+                        );
+                    }
+                }
                 let to_liquidate = risk_engine_tick.run_risk_tick();
                 // S6.1 — tiered liquidation: close LIQ_TRANCHE_BPS of the
                 // position per round (default 10_000 = full, pre-S6
@@ -2685,18 +2733,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         continue;
                     }
 
-                    // B4: no real index price source — raw mid is untrustworthy for
-                    // liquidation decisions; skip until INDEX_SOURCES is configured.
-                    if index_sources_empty_tick {
-                        tracing::warn!(
-                            user_id = evt.user_id,
-                            "liquidation skipped: INDEX_SOURCES is empty, mark price unreliable"
-                        );
-                        continue;
-                    }
-
-                    // B5: stale mark price — skip liquidation for this symbol to avoid
-                    // triggering at an outdated price.
+                    // B4 / B5, for depth-fed marks only (see liquidation_gate).
                     {
                         let sym_str_end = evt.symbol.iter().position(|&b| b == 0).unwrap_or(16);
                         let sym_str_b5 =
@@ -2705,12 +2742,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             Some(last) => last.elapsed() > mark_freeze_threshold_tick,
                             None => true,
                         };
-                        if is_stale {
-                            tracing::warn!(
-                                user_id = evt.user_id,
-                                symbol = sym_str_b5,
-                                "mark price frozen for symbol -- skipping liquidation check"
-                            );
+                        let posted = risk_engine_tick.mark_is_posted(&evt.symbol);
+                        if let Some(reason) =
+                            liquidation_gate(posted, index_sources_empty_tick, is_stale)
+                        {
+                            tracing::warn!(user_id = evt.user_id, symbol = sym_str_b5, "{reason}");
                             continue;
                         }
                     }

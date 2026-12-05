@@ -73,10 +73,10 @@ def main():
         key = f"m1-{run}-{side}"
         status, body, elapsed = call("POST", "/api/orders",
                                      {"symbol": "BTC_USDT", "side": side, "order_type": "gtc",
-                                      "price": 100, "quantity": qty, "client_order_id": key}, token)
+                                      "price": "100", "quantity": str(qty), "client_order_id": key}, token)
         emit("place", side=side, key=key, http=status, response=body, elapsed_us=elapsed)
-        check(f"{side}.status", status, 201)
-        return body.get("id")
+        check(f"{side}.status", status, 200)
+        return body.get("order_id")
 
     buy_id = order("buy", 5, buyer)
     if buy_id is None:

@@ -164,7 +164,7 @@ pub async fn transfer_to_trading(http: &reqwest::Client, base: &str, token: &str
         .bearer_auth(token)
         .json(&serde_json::json!({
             "direction": "to_trading",
-            "amount_atoms": amount_atoms,
+            "amount": lightning_domain::money::AmountAtoms::from_atoms(amount_atoms).to_decimal_string(),
             "client_transfer_id": client_transfer_id,
         }))
         .send()

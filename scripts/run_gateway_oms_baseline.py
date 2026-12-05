@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reproduce paired desk-server and Gateway/OMS runs on the local Mac."""
 
+from decimal import Decimal
 import argparse
 import asyncio
 import errno
@@ -83,7 +84,7 @@ def fund_trading_account(port, jwt, client_transfer_id, amount_atoms):
     port and wait until the transfer row is done."""
     auth = {"Authorization": f"Bearer {jwt}", "Content-Type": "application/json"}
     req = Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth, data=json.dumps({
-        "direction": "to_trading", "amount_atoms": amount_atoms,
+        "direction": "to_trading", "amount": format(Decimal(amount_atoms).scaleb(-8), "f"),
         "client_transfer_id": client_transfer_id,
     }).encode())
     with urlopen(req, timeout=10) as response:

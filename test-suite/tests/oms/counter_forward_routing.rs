@@ -72,7 +72,7 @@ fn forwarded_order_targets_owner_private_update_stream() {
         1.0,
         50_000.0,
         5_000,
-        "client-1001",
+        lightning_model::ClientOrderId::parse("client-1001").ok().as_ref(),
     );
     let frame = CounterForwardNewOrder::new(3, req, meta);
     assert_eq!({ frame.kind }, COUNTER_FORWARD_KIND_NEW_ORDER);
@@ -113,7 +113,7 @@ fn wrong_owner_order_uses_owner_cmd_stream_and_ingress_resp_stream() {
         2.0,
         102_000.0,
         10_200,
-        "client-2001",
+        lightning_model::ClientOrderId::parse("client-2001").ok().as_ref(),
     );
     let frame = CounterForwardNewOrder::new(ingress, req, meta);
 

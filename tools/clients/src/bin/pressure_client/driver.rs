@@ -1,4 +1,5 @@
 use super::*;
+use lightning_model::{OrderStatus, Side, TimeInForce};
 
 // ── Per-connection driver ────────────────────────────────────────────────────
 
@@ -69,8 +70,8 @@ pub(super) async fn driver(
             .wrapping_mul(1_000_000_000)
             .wrapping_add(counter);
         let mut order_id_match: Option<u64> = None;
-        let side: u8 = 0; // Buy
-        let tif: u8 = 0; // GTC
+        let side = Side::Buy.code();
+        let tif = TimeInForce::GTC.code();
         let place_buf = ws_sbe::encode_client_place_order(
             coid,
             &cfg.symbol,
@@ -161,14 +162,14 @@ pub(super) async fn driver(
                     break;
                 }
                 ws_sbe::ORDER_UPDATE => {
-                    if let Some((order_id, _, status, _, _, _)) = ws_sbe::decode_order_update(buf) {
+                    if let Some(ws_sbe::WsOrderUpdate { order_id, status, .. }) = ws_sbe::decode_order_update(buf) {
                         // Match by order_id if we already know it, else accept any.
                         let mine = order_id_match.map(|exp| order_id == exp).unwrap_or(true);
                         if !mine {
                             continue;
                         }
                         match status {
-                            ws_sbe::WS_STATUS_OPEN => {
+                            OrderStatus::Open => {
                                 if current_order_id.is_none() {
                                     current_order_id = Some(order_id as i64);
                                 }
@@ -176,12 +177,12 @@ pub(super) async fn driver(
                                 place_us = t0.elapsed().as_micros() as u64;
                                 break;
                             }
-                            ws_sbe::WS_STATUS_REJECTED => {
+                            OrderStatus::Rejected => {
                                 placed_ok = false;
                                 place_us = t0.elapsed().as_micros() as u64;
                                 break;
                             }
-                            ws_sbe::WS_STATUS_PARTIAL_FILL | ws_sbe::WS_STATUS_FILLED => {
+                            OrderStatus::PartiallyFilled | OrderStatus::Filled => {
                                 placed_ok = true;
                                 place_us = t0.elapsed().as_micros() as u64;
                                 break;
@@ -285,10 +286,10 @@ pub(super) async fn driver(
                         continue;
                     }
                     ws_sbe::ORDER_UPDATE => {
-                        if let Some((order_id, _, status, _, _, _)) =
+                        if let Some(ws_sbe::WsOrderUpdate { order_id, status, .. }) =
                             ws_sbe::decode_order_update(buf)
                         {
-                            if order_id == id as u64 && status == ws_sbe::WS_STATUS_CANCELED {
+                            if order_id == id as u64 && status == OrderStatus::Canceled {
                                 cancel_ok = true;
                                 break;
                             }

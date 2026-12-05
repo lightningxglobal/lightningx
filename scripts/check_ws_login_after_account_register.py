@@ -31,7 +31,7 @@ def transfer_to_trading(base, token, amount_atoms):
     """Move USDT from the wallet into the trading account and wait until the
     transfer row is done (pending is the usual first answer)."""
     client_transfer_id = f"wswarm-{uuid.uuid4().hex}"
-    reply = post(base + "/api/transfers", {"direction": "to_trading", "amount_atoms": amount_atoms,
+    reply = post(base + "/api/transfers", {"direction": "to_trading", "amount": str(amount_atoms // 100_000_000),
                                            "client_transfer_id": client_transfer_id}, token)
     if reply.get("status") not in ("pending", "done"):
         raise SystemExit(f"FAIL: transfer not accepted: {reply}")
@@ -119,7 +119,7 @@ def main():
     transfer_to_trading(f"http://{desk}", reg["token"], 1_000_000_000_000)
     ws.send_text(json.dumps({
         "type": "place_order", "client_order_id": uuid.uuid4().hex[:16], "symbol": "BTC_USDT",
-        "side": "buy", "order_type": "limit", "price": 40000.0, "qty": 0.001}))
+        "side": "buy", "order_type": "limit", "price": "40000", "qty": "0.001"}))
     frame = ws.wait_for({ORDER_ACCEPTED, ORDER_SUBMITTED, ORDER_UPDATE, ORDER_REJECTED, ERROR_MSG})
     if frame[0] in (ORDER_ACCEPTED, ORDER_SUBMITTED, ORDER_UPDATE):
         print("WS-LOGIN-WARM-OK")

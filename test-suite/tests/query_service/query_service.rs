@@ -342,7 +342,7 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(t[0]["finished_at"], Value::Null);
     assert_eq!(t[1]["status"], "rejected");
     assert_eq!(t[1]["reject_reason"], "insufficient_transferable");
-    assert_eq!(t[1]["amount_atoms"], 99900000000i64);
+    assert_eq!(t[1]["amount"], "999");
     assert_eq!(t[1]["client_transfer_id"], "qs-t2");
     assert_eq!(t[2]["status"], "done");
     assert_eq!(t[2]["direction"], "to_trading");

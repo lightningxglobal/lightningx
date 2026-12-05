@@ -146,7 +146,7 @@ async fn place(http: &reqwest::Client, token: &str, side: &str, price: f64, qty:
         .bearer_auth(token)
         .json(&json!({
             "symbol": SYMBOL, "side": side, "order_type": "limit",
-            "price": price, "quantity": qty,
+            "price": price.to_string(), "quantity": qty.to_string(),
         }))
         .send()
         .await
@@ -275,7 +275,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         .bearer_auth(&owner)
         .json(&json!({
             "symbol": SYMBOL, "side": "sell", "order_type": "limit",
-            "trigger_price": 60_000.0, "price": 49_850.0, "quantity": 0.01,
+            "trigger_price": "60000", "price": "49850", "quantity": "0.01",
         }))
         .send()
         .await
@@ -327,7 +327,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         .bearer_auth(&owner)
         .json(&json!({
             "symbol": SYMBOL, "side": "sell", "order_type": "market",
-            "trigger_price": 46_000.0, "quantity": 0.01,
+            "trigger_price": "46000", "quantity": "0.01",
         }))
         .send()
         .await

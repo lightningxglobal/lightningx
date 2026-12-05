@@ -3,6 +3,7 @@ use fastwebsockets::{Frame, WebSocket, handshake};
 use http_body_util::Empty;
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
+use lightning_model::{OrderStatus, Side, TimeInForce};
 use lightning_transport::wire::ws_sbe as wire;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -45,16 +46,16 @@ async fn connect(port: u16, token: &str) -> anyhow::Result<Socket> {
     Ok(socket)
 }
 
-async fn state_update(socket: &mut Socket, status: u8) -> anyhow::Result<u64> {
+async fn state_update(socket: &mut Socket, status: OrderStatus) -> anyhow::Result<u64> {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let frame = socket.read_frame().await?;
             if frame.payload.first() == Some(&wire::ORDER_SUBMITTED) {
                 anyhow::bail!("request ACK was sent to a different session");
             }
-            if let Some((id, _, state, _, _, _)) = wire::decode_order_update(&frame.payload) {
-                if state == status {
-                    return Ok(id);
+            if let Some(update) = wire::decode_order_update(&frame.payload) {
+                if update.status == status {
+                    return Ok(update.order_id);
                 }
             }
         }
@@ -72,7 +73,14 @@ async fn same_user_sessions_are_independent() -> anyhow::Result<()> {
     let mut original = connect(ports[0], &token).await?;
     let mut same = connect(ports[0], &token).await?;
     let mut remote = connect(ports[1], &token).await?;
-    let order = wire::encode_client_place_order(51000, "BTC_USDT", 0, 0, 10_000, 100_000);
+    let order = wire::encode_client_place_order(
+        51000,
+        "BTC_USDT",
+        Side::Buy.code(),
+        TimeInForce::GTC.code(),
+        10_000,
+        100_000,
+    );
     original
         .write_frame(Frame::binary(order.to_vec().into()))
         .await?;
@@ -83,10 +91,15 @@ async fn same_user_sessions_are_independent() -> anyhow::Result<()> {
         loop {
             let frame = original.read_frame().await?;
             ack_count += usize::from(frame.payload.first() == Some(&wire::ORDER_SUBMITTED));
-            if let Some((order, _, wire::WS_STATUS_OPEN, _, _, _)) =
-                wire::decode_order_update(&frame.payload)
+            if let Some(update) = wire::decode_order_update(&frame.payload)
+                .filter(|update| update.status == OrderStatus::Open)
             {
-                id = Some(order);
+                // A binary client order id reads back as its decimal string.
+                anyhow::ensure!(
+                    update.client_order_id.map(|c| c.as_str() == "51000") == Some(true),
+                    "the update carries the client order id"
+                );
+                id = Some(update.order_id);
             }
             if let Some(order) = id.filter(|_| ack_count > 0) {
                 return Ok::<_, anyhow::Error>((order, ack_count));
@@ -96,13 +109,13 @@ async fn same_user_sessions_are_independent() -> anyhow::Result<()> {
     .await??;
     assert_eq!(ack_count, 1);
     assert_eq!(
-        state_update(&mut same, wire::WS_STATUS_OPEN)
+        state_update(&mut same, OrderStatus::Open)
             .await
             .context("same gateway second session OPEN")?,
         id
     );
     assert_eq!(
-        state_update(&mut remote, wire::WS_STATUS_OPEN)
+        state_update(&mut remote, OrderStatus::Open)
             .await
             .context("other gateway OPEN")?,
         id
@@ -135,9 +148,9 @@ async fn same_user_sessions_are_independent() -> anyhow::Result<()> {
     remote
         .write_frame(Frame::binary(cancel.to_vec().into()))
         .await?;
-    assert_eq!(state_update(&mut same, wire::WS_STATUS_CANCELED).await?, id);
+    assert_eq!(state_update(&mut same, OrderStatus::Canceled).await?, id);
     assert_eq!(
-        state_update(&mut remote, wire::WS_STATUS_CANCELED).await?,
+        state_update(&mut remote, OrderStatus::Canceled).await?,
         id
     );
     Ok(())

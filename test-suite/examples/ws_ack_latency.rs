@@ -2,6 +2,7 @@ use anyhow::{Context, ensure};
 use fastwebsockets::{Frame, OpCode, Payload, handshake};
 use http_body_util::Empty;
 use hyper::{Request, body::Bytes};
+use lightning_model::{OrderStatus, Side, TimeInForce};
 use lightning_transport::wire::ws_sbe as wire;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -104,8 +105,8 @@ async fn run_connection(
         let order = wire::encode_client_place_order(
             (lane as u64) << 48 | (nonce_offset + index as u64 + 1),
             "BTC_USDT",
-            0,
-            0,
+            Side::Buy.code(),
+            TimeInForce::GTC.code(),
             10_000,
             100_000,
         );
@@ -131,10 +132,9 @@ async fn run_connection(
                     ack.get_or_insert((id, elapsed));
                 }
                 Some(wire::ORDER_UPDATE) => {
-                    let (id, _, status, _, _, _) =
-                        wire::decode_order_update(bytes).context("invalid update")?;
-                    if status == wire::WS_STATUS_OPEN {
-                        update.get_or_insert((id, elapsed));
+                    let order = wire::decode_order_update(bytes).context("invalid update")?;
+                    if order.status == OrderStatus::Open {
+                        update.get_or_insert((order.order_id, elapsed));
                     }
                 }
                 Some(wire::ORDER_REJECTED | wire::ERROR_MSG) => {
@@ -168,9 +168,9 @@ async fn run_connection(
                 .await
                 .with_context(|| format!("cancel for {ack_id} timed out"))??;
             if frame.opcode == OpCode::Binary
-                && let Some((id, _, status, _, _, _)) = wire::decode_order_update(&frame.payload)
-                && id == ack_id
-                && status == wire::WS_STATUS_CANCELED
+                && let Some(order) = wire::decode_order_update(&frame.payload)
+                && order.order_id == ack_id
+                && order.status == OrderStatus::Canceled
             {
                 if index >= warmup {
                     let finished = Instant::now();

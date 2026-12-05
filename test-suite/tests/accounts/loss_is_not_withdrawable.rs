@@ -202,7 +202,7 @@ async fn place_limit(http: &reqwest::Client, base: &str, token: &str, side: &str
     let resp = http
         .post(format!("{base}/api/orders"))
         .bearer_auth(token)
-        .json(&json!({"symbol": SYMBOL, "side": side, "order_type": "limit", "price": price, "quantity": QTY}))
+        .json(&json!({"symbol": SYMBOL, "side": side, "order_type": "limit", "price": price.to_string(), "quantity": QTY.to_string()}))
         .send()
         .await
         .expect("place order");
@@ -230,7 +230,11 @@ fn authed(req: reqwest::RequestBuilder, auth: Auth<'_>) -> reqwest::RequestBuild
 /// `POST /api/transfers`; the JSON reply (HTTP 200 for every outcome).
 async fn transfer(http: &reqwest::Client, base: &str, auth: Auth<'_>, direction: &str, amount: i64, client: &str) -> Value {
     let resp = authed(http.post(format!("{base}/api/transfers")), auth)
-        .json(&json!({"direction": direction, "amount_atoms": amount, "client_transfer_id": client}))
+        .json(&json!({
+            "direction": direction,
+            "amount": lightning_domain::money::AmountAtoms::from_atoms(amount).to_decimal_string(),
+            "client_transfer_id": client,
+        }))
         .send()
         .await
         .expect("transfer");
@@ -367,7 +371,7 @@ async fn realized_loss_is_not_withdrawable() {
     let (status, body) = place_limit(&http, &base, &loser, "buy", 50_000.0).await;
     assert_eq!(
         (status, body["error"].as_str()),
-        (reqwest::StatusCode::BAD_REQUEST, Some("Insufficient margin")),
+        (reqwest::StatusCode::BAD_REQUEST, Some("insufficient_margin")),
         "an order before any transfer must be refused: {body}"
     );
 

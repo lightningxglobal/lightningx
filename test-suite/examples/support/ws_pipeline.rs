@@ -2,6 +2,7 @@ use anyhow::{Context, ensure};
 use fastwebsockets::{Frame, OpCode, Payload};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use lightning_model::{OrderStatus, Side, TimeInForce};
 use lightning_transport::wire::ws_sbe as wire;
 use std::{
     cmp::Reverse,
@@ -105,10 +106,10 @@ async fn receive(
                     )
                 }
                 Some(wire::ORDER_UPDATE) => {
-                    let (id, _, status, _, _, _) =
-                        wire::decode_order_update(bytes).context("invalid update")?;
+                    let update = wire::decode_order_update(bytes).context("invalid update")?;
+                    let id = update.order_id;
                     // A crossing taker fills without ever being OPEN.
-                    if status != wire::WS_STATUS_OPEN && !crossing {
+                    if update.status != OrderStatus::Open && !crossing {
                         continue;
                     }
                     let Some(&index) = by_order_id.get(&id) else {
@@ -118,10 +119,10 @@ async fn receive(
                     (index, None, None, Some(received), None)
                 }
                 Some(wire::ORDER_REJECTED) => {
-                    let (_, reason) =
+                    let (reason, _) =
                         wire::decode_order_rejected(bytes).context("invalid rejection")?;
                     if next_decision == 0 || replies.iter().all(|reply| reply.rejected.is_none()) {
-                        eprintln!("lane {lane} rejected: {reason}");
+                        eprintln!("lane {lane} rejected: {}", reason.name());
                     }
                     let index = next_decision;
                     next_decision += 1;
@@ -168,10 +169,10 @@ async fn send(
     origin: Instant,
 ) -> anyhow::Result<(usize, Writer)> {
     let mut written = 0;
-    let side = u8::from(crossing() && lane % 2 == 1);
+    let side = if crossing() && lane % 2 == 1 { Side::Sell } else { Side::Buy }.code();
     while let Some(due_ns) = due.recv().await {
         let coid = (lane as u64) << 48 | (written as u64 + 1);
-        let order = wire::encode_client_place_order(coid, "BTC_USDT", side, 0, 10_000, 100_000);
+        let order = wire::encode_client_place_order(coid, "BTC_USDT", side, TimeInForce::GTC.code(), 10_000, 100_000);
         let frame = Frame::binary(Payload::Owned(order.to_vec()));
         slots[written].due_ns.store(due_ns, Ordering::Relaxed);
         slots[written]

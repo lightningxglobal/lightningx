@@ -52,8 +52,9 @@ pub(super) fn make_place_msg(
             "symbol": symbol,
             "side": "buy",
             "order_type": "limit",
-            "price": t.bid_price,
-            "qty": t.bid_qty,
+            // Decimal strings only (f64 Display is the shortest exact form).
+            "price": t.bid_price.to_string(),
+            "qty": t.bid_qty.to_string(),
         }));
         awaiting.insert(bid_coid, ("buy", t.bid_price, t.bid_qty));
         orders.push(json!({
@@ -61,8 +62,9 @@ pub(super) fn make_place_msg(
             "symbol": symbol,
             "side": "sell",
             "order_type": "limit",
-            "price": t.ask_price,
-            "qty": t.ask_qty,
+            // Decimal strings only (f64 Display is the shortest exact form).
+            "price": t.ask_price.to_string(),
+            "qty": t.ask_qty.to_string(),
         }));
         awaiting.insert(ask_coid, ("sell", t.ask_price, t.ask_qty));
     }

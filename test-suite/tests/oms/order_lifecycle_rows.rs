@@ -265,7 +265,7 @@ async fn rest_place(http: &reqwest::Client, rest: &str, token: &str, side: &str,
         .post(format!("{rest}/api/orders"))
         .bearer_auth(token)
         .json(&json!({
-            "symbol": SYMBOL, "side": side, "order_type": "limit", "price": price, "quantity": 0.01,
+            "symbol": SYMBOL, "side": side, "order_type": "limit", "price": price.to_string(), "quantity": "0.01",
         }))
         .send()
         .await
@@ -273,14 +273,14 @@ async fn rest_place(http: &reqwest::Client, rest: &str, token: &str, side: &str,
     let status = response.status();
     let body: Value = response.json().await.expect("place json");
     assert!(status.is_success(), "REST {side} @ {price}: {status} {body}");
-    body["id"].as_i64().unwrap_or_else(|| panic!("no order id in {body}"))
+    body["order_id"].as_str().and_then(|id| id.parse().ok()).unwrap_or_else(|| panic!("no order id in {body}"))
 }
 
 async fn ws_place(socket: &mut WsSocket, client_order_id: &str, time_in_force: &str, price: f64) {
     let message = json!({
         "type": "place_order", "client_order_id": client_order_id, "symbol": SYMBOL,
         "side": "buy", "order_type": "limit", "time_in_force": time_in_force,
-        "price": price, "qty": 0.01,
+        "price": price.to_string(), "qty": "0.01",
     });
     socket
         .write_frame(fastwebsockets::Frame::text(message.to_string().into_bytes().into()))

@@ -85,8 +85,8 @@ async def check_partial_ws_frame(observer_port, order_port, jwt):
             "symbol": "BTC_USDT",
             "side": "buy",
             "order_type": "gtc",
-            "price": 100,
-            "quantity": 1,
+            "price": "100",
+            "quantity": "1",
             "client_order_id": "partial-frame-test",
         }))
         await receive_type(observer, 6)  # ORDER_UPDATE
@@ -300,7 +300,7 @@ def main():
         for uid, port in ((5, gateway7), (6, gateway8)):
             auth = {"Authorization": f"Bearer {token(secret, uid)}", "Content-Type": "application/json"}
             req = Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth, data=json.dumps({
-                "direction": "to_trading", "amount_atoms": transfer_atoms,
+                "direction": "to_trading", "amount": str(transfer_atoms // 100_000_000),
                 "client_transfer_id": f"smoke-{uid}",
                 "user_id": 11 - uid,  # the other user; ignored, the token decides
             }).encode())
@@ -339,9 +339,9 @@ def main():
 
             order = order_request("POST", "/api/orders", dict(
                 symbol="BTC_USDT", side="buy", order_type="gtc",
-                price=100, quantity=2, client_order_id="restart-11",
+                price="100", quantity="2", client_order_id="restart-11",
             ))
-            order_id = int(order["id"])
+            order_id = int(order["order_id"])
             if matcher_restart:
                 journal = output / "executions" / "BTC_USDT.log"
                 assert journal.is_file(), "matcher did not commit its execution to the local journal"
@@ -417,9 +417,9 @@ def main():
                     return json.load(response)
 
             call("/api/orders", dict(symbol="BTC_USDT", side="buy", order_type="gtc",
-                                     price=100, quantity=2, client_order_id="fund-buy"), 5)
+                                     price="100", quantity="2", client_order_id="fund-buy"), 5)
             call("/api/orders", dict(symbol="BTC_USDT", side="sell", order_type="gtc",
-                                     price=100, quantity=2, client_order_id="fund-sell"), 6)
+                                     price="100", quantity="2", client_order_id="fund-sell"), 6)
             wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id IN (5,6)") == "2",
                      "two persisted positions", child_processes)
             call("/api/debug/mark-price", {"symbol": "BTC_USDT", "price": 100})

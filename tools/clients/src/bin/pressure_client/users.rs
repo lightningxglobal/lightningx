@@ -83,7 +83,7 @@ async fn transfer_to_trading(
         .bearer_auth(token)
         .json(&json!({
             "direction": "to_trading",
-            "amount_atoms": 1_000_000_000_000_i64,
+            "amount": "10000",
             "client_transfer_id": client_transfer_id,
         }))
         .send()

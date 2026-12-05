@@ -133,7 +133,7 @@ COMMIT;
         token = users[role]["token"]
         client_id = f"{run}-{role}"
         code, body = request(base, "POST", "/api/transfers", {
-            "direction": "to_trading", "amount_atoms": amount * ATOMS, "client_transfer_id": client_id,
+            "direction": "to_trading", "amount": str(amount), "client_transfer_id": client_id,
         }, token)
         check(f"transfer.{role}.accepted", (code, body.get("status") in ("pending", "done")), (200, True))
         deadline = time.monotonic() + 10
@@ -147,7 +147,8 @@ COMMIT;
 
     def place(role, side, quantity, price, name, reduce_only=False, token=None):
         return request(base, "POST", "/api/orders", {
-            "symbol": SYMBOL, "side": side, "quantity": quantity, "price": price,
+            # Customer amounts are decimal strings only.
+            "symbol": SYMBOL, "side": side, "quantity": str(quantity), "price": str(price),
             "order_type": "gtc", "client_order_id": f"{run}-{name}", "reduce_only": reduce_only,
         }, token or users[role]["token"])
 
@@ -244,9 +245,9 @@ COMMIT;
     funded_equity = {r["user_id"]: r["equity_atoms"] for r in funded["risk"]}
 
     code, bid = place("buyer", "buy", 5, 100, "open-long")
-    if code != 201:
+    if code != 200 or bid.get("status") not in ("pending", "open"):
         raise RuntimeError(f"buyer placement failed: {code} {bid}")
-    buy_id = bid["id"]
+    buy_id = int(bid["order_id"])
     resting = snapshot("resting", (1, 0), 0, (50, 0))
     check("resting.deposits", resting["deposits"], 1)
     check("resting.no_trade", resting["trades"], 0)
@@ -255,7 +256,7 @@ COMMIT;
         50 * ATOMS)
     check("resting.cumulative", qty(users["buyer"]["active"][0], "filled_quantity") if users["buyer"]["active"] else None, 0)
     code, duplicate = place("buyer", "buy", 5, 100, "open-long")
-    check("resting.same_key", (code, duplicate.get("id")), (200, buy_id))
+    check("resting.same_key", (code, duplicate.get("order_id")), (200, str(buy_id)))
     snapshot("resting_after_retry", (1, 0), 0, (50, 0))
     check("seller.cannot_read_buyer_order",
           request(base, "GET", f"/api/orders?order_id={buy_id}", token=users["seller"]["token"])[1], [])
@@ -266,7 +267,7 @@ COMMIT;
         return check_cancel_case(buy_id, 0, current)
 
     code, ask = place("seller", "sell", 2, 100, "open-short")
-    if code != 201 or ask.get("filled") != 2:
+    if code != 200 or Decimal(ask.get("filled_quantity") or "0") != 2:
         raise RuntimeError(f"online retry did not fill: {code} {ask}")
     opening = snapshot("partial_fill", (1, 0), 2, (30, 0))
     active = users["buyer"]["active"]
@@ -280,7 +281,7 @@ COMMIT;
           [r["id"] for r in users["buyer"]["trades"]], [r["id"] for r in users["seller"]["trades"]])
     check("partial_fill.pg_trade_count", opening["trades"], 1)
     check("partial_fill.taker_history", [r["status"] for r in users["seller"]["history"]
-                                         if r["order_id"] == str(ask["id"])], ["filled"])
+                                         if r["order_id"] == ask["order_id"]], ["filled"])
     for role, side in (("buyer", "buy"), ("seller", "sell")):
         check(f"partial_fill.{role}.trade_details",
               [(r["side"], r["quantity"], r["price"]) for r in users[role]["trades"]],
@@ -304,7 +305,7 @@ COMMIT;
     close_levels = [(95, 1), (96, 1)] if multi_fill else [(95, 2)]
     for index, (price, qty) in enumerate(close_levels):
         code, close = place("buyer", "sell", qty, price, f"close-long-{index}", reduce_only=True)
-        if code != 201:
+        if code != 200 or close.get("status") not in ("pending", "open"):
             raise RuntimeError(f"close rest failed: {code} {close}")
     close_margin = sum(Decimal(price * qty) / 10 for price, qty in close_levels)
     snapshot("close_resting", (len(close_levels), 0), 2, (close_margin, 0))
@@ -316,7 +317,7 @@ COMMIT;
               isinstance(liq, (int, float)) and liq > 0 and (liq < 103 if role == "buyer" else liq > 103), True)
 
     code, cover = place("seller", "buy", 2, close_levels[-1][0], "close-short", reduce_only=True)
-    if code != 201 or cover.get("filled") != 2:
+    if code != 200 or Decimal(cover.get("filled_quantity") or "0") != 2:
         raise RuntimeError(f"close did not fill: {code} {cover}")
     closing = snapshot("closed", (0, 0), 0, (0, 0))
     expected_count = 1 + len(close_levels)

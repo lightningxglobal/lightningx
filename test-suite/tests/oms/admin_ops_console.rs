@@ -108,7 +108,7 @@ async fn place_status(http: &reqwest::Client, token: &str) -> reqwest::StatusCod
         .bearer_auth(token)
         .json(&json!({
             "symbol": SYMBOL, "side": "buy", "order_type": "limit",
-            "price": 40_000.0, "quantity": 0.001,
+            "price": "40000", "quantity": "0.001",
         }))
         .send()
         .await

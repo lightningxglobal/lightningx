@@ -183,7 +183,7 @@ async fn transfer_to_trading() -> anyhow::Result<()> {
             .header("X-API-KEY", robot_api_key())
             .json(&json!({
                 "direction": "to_trading",
-                "amount_atoms": amount_atoms,
+                "amount": lightning_domain::money::AmountAtoms::from_atoms(amount_atoms).to_decimal_string(),
                 "client_transfer_id": client_transfer_id,
             }))
             .send()

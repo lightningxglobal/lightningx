@@ -178,7 +178,7 @@ async fn writers_stopped_then_restarted_lose_no_row() {
                     .bearer_auth(&token)
                     .json(&json!({
                         "symbol": SYMBOL, "side": "buy", "order_type": "limit",
-                        "price": 10_000.0, "quantity": 0.001, "client_order_id": coid,
+                        "price": "10000", "quantity": "0.001", "client_order_id": coid,
                     }))
                     .send()
                     .await
@@ -186,7 +186,7 @@ async fn writers_stopped_then_restarted_lose_no_row() {
                     Ok(r) if r.status().is_success() => Answer::Placed,
                     Ok(r) if r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
                         let body = r.text().await.unwrap_or_default();
-                        if body.contains("system busy") { Answer::SystemBusy } else { Answer::Other(503) }
+                        if body.contains("system_busy") { Answer::SystemBusy } else { Answer::Other(503) }
                     }
                     Ok(r) => Answer::Other(r.status().as_u16()),
                     Err(_) => Answer::NoAnswer,

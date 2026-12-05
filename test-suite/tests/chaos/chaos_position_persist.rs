@@ -145,8 +145,8 @@ async fn place_limit(http: &reqwest::Client, token: &str, side: &str, qty: f64) 
             "symbol": SYMBOL,
             "side": side,
             "order_type": "limit",
-            "price": PRICE,
-            "quantity": qty,
+            "price": PRICE.to_string(),
+            "quantity": qty.to_string(),
         }))
         .send()
         .await

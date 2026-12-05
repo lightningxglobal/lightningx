@@ -115,7 +115,7 @@ async fn place(http: &reqwest::Client, token: &str, side: &str, price: f64, qty:
         .bearer_auth(token)
         .json(&json!({
             "symbol": SYMBOL, "side": side, "order_type": "limit",
-            "price": price, "quantity": qty,
+            "price": price.to_string(), "quantity": qty.to_string(),
         }))
         .send()
         .await
@@ -227,7 +227,7 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
         .bearer_auth(&victim)
         .json(&json!({
             "symbol": SYMBOL, "side": "buy", "order_type": "market",
-            "trigger_price": 49_500.0, "trigger_when": "rising", "quantity": 1.0,
+            "trigger_price": "49500", "trigger_when": "rising", "quantity": "1",
         }))
         .send()
         .await

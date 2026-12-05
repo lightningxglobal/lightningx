@@ -86,7 +86,7 @@ echo "  Balance: $(echo $bal | python3 -c "import sys,json; d=json.load(sys.stdi
 # until the transfer row is done.
 XFER_ID="liqtest-$(date +%s%N)"
 xfer=$(post "/api/transfers" \
-  "{\"direction\":\"to_trading\",\"amount_atoms\":1000000000000,\"client_transfer_id\":\"$XFER_ID\"}" 2>&1) \
+  "{\"direction\":\"to_trading\",\"amount\":\"10000\",\"client_transfer_id\":\"$XFER_ID\"}" 2>&1) \
   || fail "transfer failed: $xfer"
 echo "$xfer" | grep -qE '"status":"(pending|done)"' || fail "transfer not accepted: $xfer"
 for _ in $(seq 1 100); do
@@ -104,7 +104,7 @@ info "Step 3: Place limit buy $OPEN_QTY BTC @ \$$OPEN_PRICE (waiting for market-
 ts_start
 
 order_resp=$(post "/api/orders" \
-  "{\"symbol\":\"$SYMBOL\",\"side\":\"buy\",\"type\":\"limit\",\"quantity\":$OPEN_QTY,\"price\":$OPEN_PRICE}" \
+  "{\"symbol\":\"$SYMBOL\",\"side\":\"buy\",\"type\":\"limit\",\"quantity\":\"$OPEN_QTY\",\"price\":\"$OPEN_PRICE\"}" \
   2>&1) || fail "Place order failed: $order_resp"
 
 ORDER_ID=$(echo "$order_resp" | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',json.load(open('/dev/stdin')).get('order_id','')))" 2>/dev/null \

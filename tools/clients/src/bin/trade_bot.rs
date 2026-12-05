@@ -57,12 +57,24 @@ struct PlaceOrderRequest<'a> {
     symbol: &'a str,
     side: &'a str,
     order_type: &'a str,
-    quantity: f64,
+    /// Decimal string on the symbol's quantity grid.
+    quantity: String,
 }
 
 #[derive(Deserialize)]
 struct PlaceOrderResponse {
-    id: Option<i64>,
+    order_id: Option<String>,
+    status: Option<String>,
+}
+
+/// `qty` rounded to the symbol's quantity step, as a decimal string.
+fn quantity_string(symbol: &str, qty: f64) -> String {
+    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
+    let lots = ((qty / rules.quantity_step).round() as i64).max(1);
+    rules
+        .lots_to_quantity_atoms(lots)
+        .map(|atoms| atoms.to_decimal_string())
+        .unwrap_or_else(|_| qty.to_string())
 }
 
 async fn login_with(
@@ -146,7 +158,7 @@ async fn transfer_to_trading(http: &Client, base: &str, token: &str) -> anyhow::
         .header("Authorization", format!("Bearer {token}"))
         .json(&serde_json::json!({
             "direction": "to_trading",
-            "amount_atoms": 1_000_000_000_000_i64,
+            "amount": "10000",
             "client_transfer_id": client_transfer_id,
         }))
         .send()
@@ -187,14 +199,14 @@ async fn place_market(http: &Client, base: &str, token: &str, symbol: &str, side
             symbol,
             side,
             order_type: "market",
-            quantity: qty,
+            quantity: quantity_string(symbol, qty),
         })
         .send()
         .await;
     match res {
         Ok(r) if r.status().is_success() => {
             if let Ok(p) = r.json::<PlaceOrderResponse>().await {
-                info!("[{symbol}] market {side} {qty:.4} → id={:?}", p.id);
+                info!("[{symbol}] market {side} {qty:.4} → id={:?} status={:?}", p.order_id, p.status);
             }
         }
         Ok(r) => warn!("[{symbol}] market {side} → {}", r.status()),

@@ -1080,15 +1080,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     while let Some(frame) = persist_rx.pop() {
                         did_work = true;
                         persist_seq += 1;
-                        let mut sequenced = if oms_mode && frame.as_insurance_fund_set().is_some() {
-                            let delta = insurance_changes.insurance_fund_atoms.swap(0, Ordering::AcqRel);
-                            if delta == 0 {
-                                persist_seq -= 1;
-                                continue;
-                            }
-                            PersistFrame::insurance_fund_delta(delta)
-                        } else {
-                            frame
+                        let Some(mut sequenced) = crate::risk::risk_persist::fund_frame_for_publish(
+                            &insurance_changes, frame, oms_mode,
+                        ) else {
+                            persist_seq -= 1;
+                            continue;
                         };
                         sequenced.publisher_id = desk_id as u16;
                         sequenced.seq = persist_seq;

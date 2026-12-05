@@ -69,6 +69,26 @@ pub fn margin_state_frames(
     frames
 }
 
+/// Persist thread, the one consumer of the persist queue, before it
+/// sequences a frame. In OMS mode an insurance-fund frame becomes the
+/// delta the engine accumulated since the last one, or None when nothing
+/// changed; every other frame passes through.
+pub(crate) fn fund_frame_for_publish(
+    engine: &RiskEngine,
+    frame: PersistFrame,
+    oms_mode: bool,
+) -> Option<PersistFrame> {
+    if oms_mode && frame.as_insurance_fund_set().is_some() {
+        let delta = engine.insurance_fund_atoms.swap(0, Ordering::AcqRel);
+        if delta == 0 {
+            return None;
+        }
+        Some(PersistFrame::insurance_fund_delta(delta))
+    } else {
+        Some(frame)
+    }
+}
+
 /// Snapshot an account after a wallet event without touching its positions.
 /// Each call stamps the next account version (see `account_snapshot`).
 pub fn risk_account_frame(engine: &RiskEngine, user_id: i64) -> Option<PersistFrame> {

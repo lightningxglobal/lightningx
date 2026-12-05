@@ -295,9 +295,7 @@ pub(crate) async fn handle_place_order(
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
-    if !s.risk_engine.accounts.contains_key(&user_id) || !s.account_cache.contains_key(&user_id) {
-        warm_account_cache_for(&s, user_id).await;
-    }
+    s.risk_engine.ensure_account(user_id);
 
     // T2 halt gate: a halted symbol rejects order ENTRY at the REST edge
     // (cancels still work; reduce-only de-risking is allowed through).
@@ -1108,21 +1106,12 @@ pub(crate) async fn handle_cancel_order(
     if side == "buy" {
         let freeze_price = price.unwrap_or(0.0);
         if freeze_price > 0.0 && remaining > 0.0 {
-            if let Ok(snapshot) = repo
+            let _ = repo
                 .release_frozen(user_id, quote_asset, freeze_price * remaining)
-                .await
-            {
-                if snapshot.balance_atoms > 0 || snapshot.frozen_atoms >= 0 {
-                    cache_set_snapshot(&s.account_cache, user_id, quote_asset, snapshot);
-                }
-            }
+                .await;
         }
     } else if remaining > 0.0 {
-        if let Ok(snapshot) = repo.release_frozen(user_id, base_asset, remaining).await {
-            if snapshot.balance_atoms > 0 || snapshot.frozen_atoms >= 0 {
-                cache_set_snapshot(&s.account_cache, user_id, base_asset, snapshot);
-            }
-        }
+        let _ = repo.release_frozen(user_id, base_asset, remaining).await;
     }
 
     // Notify the user's WS subscribers (other tabs, etc.) that the order is
@@ -1272,16 +1261,12 @@ pub(crate) async fn handle_cancel_all_orders(
             let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
             if row.side == "buy" {
                 if let Some(fp) = row.price.filter(|&p| p > 0.0) {
-                    if let Ok(snapshot) = repo
+                    let _ = repo
                         .release_frozen(user_id, quote_asset, fp * remaining)
-                        .await
-                    {
-                        cache_set_snapshot(&s.account_cache, user_id, quote_asset, snapshot);
-                    }
+                        .await;
                 }
-            } else if let Ok(snapshot) = repo.release_frozen(user_id, base_asset, remaining).await
-            {
-                cache_set_snapshot(&s.account_cache, user_id, base_asset, snapshot);
+            } else {
+                let _ = repo.release_frozen(user_id, base_asset, remaining).await;
             }
         }
 
@@ -1319,13 +1304,9 @@ mod margin_tests {
     /// 50,000 × 0.01 at 10× leverage.
     const BUY_MARGIN: i64 = 50 * ONE_USDT;
 
-    fn margin_state(uid: i64, trading_usdt: i64, wallet_usdt: i64) -> AppState {
+    fn margin_state(uid: i64, trading_usdt: i64) -> AppState {
         let state = crate::entry::rest::test_state(uid);
         state.risk_engine.initialize_account(uid, trading_usdt * ONE_USDT);
-        state.account_cache.entry(uid).or_default().insert(
-            "USDT".into(),
-            AccountBalance::from_atoms(wallet_usdt * ONE_USDT, 0),
-        );
         state
     }
 
@@ -1344,10 +1325,6 @@ mod margin_tests {
         tokio::spawn(with_principal(Principal::User(claims), async move {
             handle_place_order(State(state), HeaderMap::new(), Json(req)).await.into_response()
         }))
-    }
-
-    fn wallet(state: &AppState, uid: i64) -> AccountBalance {
-        state.account_cache.get(&uid).unwrap()["USDT"]
     }
 
     /// Waits for the order to reach the engine queue, checks the
@@ -1372,31 +1349,19 @@ mod margin_tests {
 
     #[tokio::test]
     async fn rest_order_reserves_trading_margin_and_leaves_the_wallet_alone() {
-        let state = margin_state(7, 1_000, 1_000);
+        let state = margin_state(7, 1_000);
         let response = place(&state, 7);
         accept_submitted(&state, 7).await;
 
         assert_eq!(response.await.unwrap().status(), StatusCode::CREATED);
         assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, BUY_MARGIN);
-        assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(1_000 * ONE_USDT, 0));
         let persist = state.persist_pub.as_ref().unwrap();
         assert!(std::iter::from_fn(|| persist.pop()).all(|f| f.as_account_set().is_none()));
     }
 
     #[tokio::test]
-    async fn rest_order_is_accepted_with_an_empty_wallet() {
-        let state = margin_state(7, 1_000, 0);
-        let response = place(&state, 7);
-        accept_submitted(&state, 7).await;
-
-        assert_eq!(response.await.unwrap().status(), StatusCode::CREATED);
-        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, BUY_MARGIN);
-        assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(0, 0));
-    }
-
-    #[tokio::test]
     async fn rest_order_over_trading_margin_is_rejected_with_the_risk_reason() {
-        let state = margin_state(7, 10, 1_000_000);
+        let state = margin_state(7, 10);
         let response = place(&state, 7).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);

@@ -332,7 +332,7 @@ async fn ws_trade_ids(socket: &mut WsSocket, maker_order: i64, public: bool) -> 
     while update_id == 0 || (public && trade_msg_id == 0) {
         let frame = tokio::time::timeout_at(deadline, socket.read_frame())
             .await
-            .unwrap_or_else(|_| panic!("ws: maker update id {update_id}, TRADE_MSG id {trade_msg_id} after 15 s"))
+            .unwrap_or_else(|_| panic!("ws: maker update id {update_id}, first non-zero TRADE_MSG id {trade_msg_id} after 15 s"))
             .expect("ws read");
         let payload = &frame.payload[..];
         match payload.first() {
@@ -345,7 +345,11 @@ async fn ws_trade_ids(socket: &mut WsSocket, maker_order: i64, public: bool) -> 
                 }
             }
             Some(&TRADE_MSG) if payload.len() == 49 && sym8_to_str(&payload[33..41]) == SYMBOL => {
-                trade_msg_id = u64::from_le_bytes(payload[41..49].try_into().unwrap());
+                // A frame without an id (0) is not the trade's frame: skip it.
+                let id = u64::from_le_bytes(payload[41..49].try_into().unwrap());
+                if trade_msg_id == 0 {
+                    trade_msg_id = id;
+                }
             }
             _ => {}
         }

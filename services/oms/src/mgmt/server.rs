@@ -581,7 +581,7 @@ mod tests {
     /// on both sides, so slow HTTP round trips cannot flip the result.
     #[tokio::test]
     async fn a_stale_posted_mark_blocks_transfers_out() {
-        let (long, short) = (Duration::from_secs(60), Duration::from_millis(50));
+        let (long, short) = (Duration::from_secs(3600), Duration::from_millis(50));
         let (base, engine, queues, ctx) = mark_server(long).await;
         let stale_after = |threshold: Duration| {
             ctx.marks.set_stale_after(threshold);

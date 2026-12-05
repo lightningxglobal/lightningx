@@ -602,6 +602,26 @@ mod tests {
         assert_eq!(entries(other.unwrap())[0].2, OrderReason::DuplicateClientOrderId.code());
     }
 
+    /// Only an admitted order holds its client order id within a batch: an
+    /// order refused for margin leaves the id free for a corrected one
+    /// later in the same batch.
+    #[tokio::test]
+    async fn batch_refused_order_leaves_its_client_order_id_free() {
+        let state = margin_state(7, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let mut admissions = crate::entry::admissions::Admissions::new(16);
+        let order = |qty: &str| format!(
+            r#"{{"client_order_id":"x","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
+        );
+        let packet = [&[1u8][..], format!(r#"{{"type":"place_orders","batch_id":"b","orders":[{},{}]}}"#, order("1"), order("0.01")).as_bytes()].concat();
+        let (reply, _rx) = oms_packet(&state, &locks, 7, &packet, Some(&mut admissions)).await;
+        let reply = reply.unwrap();
+        let entry = |i: usize| (reply[25 + 24 * i + 16], reply[25 + 24 * i + 17]);
+        assert_eq!(entry(0), (OrderStatus::Rejected.code(), OrderReason::InsufficientMargin.code()));
+        assert_eq!(entry(1), (OrderStatus::Pending.code(), 0));
+        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1);
+    }
+
     /// Every entry refusal names its reason: unlisted symbol 20, halted 21,
     /// insufficient margin 31, reduce-only increase 35, off-tick price 24.
     #[tokio::test]

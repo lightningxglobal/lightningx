@@ -72,10 +72,9 @@ pub(super) async fn ws_place_orders(
         // in request order, for encode_orders_placed.
         let mut sbe_results: Vec<(u64, u64, OrderStatus, Option<OrderReason>)> = Vec::with_capacity(orders.len());
         let mut validated: Vec<V> = Vec::with_capacity(orders.len());
-        // Client order ids of this batch so far, and (entry index, id,
-        // content) of the orders to remember once admitted (split worker
-        // dedupe only).
-        let mut batch_coids: smallvec::SmallVec<[lightning_model::ClientOrderId; 8]> = smallvec::SmallVec::new();
+        // (entry index, id, content) of the orders to remember once admitted
+        // (split worker dedupe only).
+        let dedupe = admissions.is_some();
         let mut to_admit: smallvec::SmallVec<[(usize, lightning_model::ClientOrderId, crate::entry::admissions::OrderContent); 8]> =
             smallvec::SmallVec::new();
 
@@ -95,11 +94,6 @@ pub(super) async fn ws_place_orders(
             let content = crate::entry::admissions::OrderContent::of(&input.symbol, &order);
             if let (Some(admissions), Some(coid)) = (admissions.as_deref(), order.client_order_id) {
                 use crate::entry::admissions::{seen_with_fallback, Seen};
-                // A second order with an id already used in this batch.
-                if batch_coids.contains(&coid) {
-                    rej!(OrderReason::DuplicateClientOrderId);
-                }
-                batch_coids.push(coid);
                 match seen_with_fallback(admissions, &state.db, user_id, coid, &content).await {
                     Ok(Seen::New) => {}
                     // The same order again: its entry names the original.
@@ -246,7 +240,16 @@ pub(super) async fn ws_place_orders(
             // Entries of the orders given an id here (a repeat's entry names
             // an earlier order and is never rolled back).
             let mut fresh: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
+            // Client order ids of the orders admitted so far in this batch:
+            // a later order with one of them is a duplicate. An order
+            // refused before admission leaves its id free.
+            let mut batch_coids: smallvec::SmallVec<[lightning_model::ClientOrderId; 8]> = smallvec::SmallVec::new();
             for mut v in validated {
+                let coid = v.meta.client_order_id.filter(|_| dedupe);
+                if coid.is_some_and(|c| batch_coids.contains(&c)) {
+                    sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(OrderReason::DuplicateClientOrderId));
+                    continue;
+                }
                 // Listed: only orders whose symbol passed try_for_symbol above.
                 let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(
                     lightning_transport::unpack_str16(&v.meta.symbol).unwrap_or("BTC_USDT"),
@@ -282,6 +285,7 @@ pub(super) async fn ws_place_orders(
                 // Submitted: the engine's answer arrives as ORDER_UPDATE.
                 sbe_results[v.index] = (v.coid_slot, order_id, OrderStatus::Pending, None);
                 fresh.push(v.index);
+                batch_coids.extend(coid);
                 state.pending_meta.insert(order_id, v.meta);
                 aeron_batch.push(v.sbe_req);
             }

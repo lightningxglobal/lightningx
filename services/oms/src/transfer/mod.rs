@@ -11,5 +11,5 @@ mod service;
 pub(crate) mod sweep;
 
 pub use dedup::{Dedup, Outcome};
-pub(crate) use service::Executor;
+pub(crate) use service::{Executor, record_refusal};
 pub use service::{TransferReply, TransferService};

@@ -66,6 +66,30 @@ fn reply_from_row(row: &TransferRow) -> TransferReply {
     }
 }
 
+/// Records the engine's refusal of transfer `id` (`reject`, which refunds
+/// a to-trading debit). Returns `false` when PostgreSQL holds the row Done
+/// instead: a frame of an earlier process applied the transfer after this
+/// process hydrated, so the wallet is paid and the in-memory account, which
+/// refused, misses the debit. Callers must not report such a row rejected.
+pub(crate) async fn record_refusal(
+    repo: &TransferRepository<'_>,
+    id: i64,
+    reason: TransferRejectReason,
+) -> anyhow::Result<bool> {
+    if repo.reject(id, reason).await? {
+        return Ok(true);
+    }
+    let status = repo.get(id).await?.map(|row| row.status);
+    if status != Some(i16::from(TransferStatus::Done.code())) {
+        return Ok(true);
+    }
+    tracing::error!(
+        transfer_id = id,
+        "transfer refused in memory is Done in PostgreSQL: the in-memory trading account misses it"
+    );
+    Ok(false)
+}
+
 fn internal(e: impl std::fmt::Display) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
@@ -97,6 +121,11 @@ impl TransferService {
     /// `user_tx` the registry of the customers' WebSocket channels.
     pub fn new(locks: Arc<[UserLock]>, user_tx: Arc<UserTxRegistry>) -> Self {
         Self { dedup: Dedup::default(), locks, user_tx }
+    }
+
+    /// What this process's engine did with transfer `id`, if it ran it.
+    pub(crate) fn outcome(&self, id: i64) -> Option<Outcome> {
+        self.dedup.get(id)
     }
 
     /// [`apply_in_memory`] under the user's state lock. Settlement holds the
@@ -163,8 +192,10 @@ impl TransferService {
                 let outcome = self.apply_locked(engine, &sink, row.id, row.user_id, direction, row.amount_atoms);
                 // Any error leaves the row Pending; a retry converges on
                 // the recorded outcome.
+                // The caller answers from the row, so a refusal PostgreSQL
+                // settled as Done is reported as Done.
                 if let Outcome::Rejected(reason) = outcome {
-                    repo.reject(row.id, reason).await.map_err(internal)?;
+                    record_refusal(repo, row.id, reason).await.map_err(internal)?;
                 }
                 Ok(true)
             }

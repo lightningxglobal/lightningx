@@ -79,8 +79,11 @@ async fn drain_results(db: PgPool, results: Arc<ArrayQueue<MgmtResult>>, waiters
     loop {
         tick.tick().await;
         while let Some(result) = results.pop() {
+            // A refusal PostgreSQL settled as Done is logged there; the
+            // request answers from the row either way.
             if let Some(reason) = TransferRejectReason::from_code(result.outcome)
-                && let Err(error) = repo.reject(result.transfer_id, reason).await
+                && let Err(error) =
+                    crate::transfer::record_refusal(&repo, result.transfer_id, reason).await
             {
                 // The row stays Pending; the sweep re-delivers it and Dedup
                 // returns the same refusal.

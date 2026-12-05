@@ -13,11 +13,12 @@ use std::time::Duration;
 use crossbeam_queue::ArrayQueue;
 use dashmap::DashMap;
 use lightning_domain::risk::RiskEngine;
-use lightning_storage::pg::transfer_repository::TransferRepository;
+use lightning_model::TransferStatus;
+use lightning_storage::pg::transfer_repository::{TransferRepository, TransferRow};
 use lightning_transport::wire::persist_event::PersistFrame;
 use sqlx::PgPool;
 
-use super::{Executor, TransferService};
+use super::{Executor, Outcome, TransferService};
 use crate::risk::risk_persist::{HydrateStats, hydrate_with_pending_transfers, rebuild_order_margins};
 use crate::runtime::{OrderRuntimeMeta, order_margin_by_user};
 
@@ -52,9 +53,13 @@ const EVERY: Duration = Duration::from_secs(30);
 ///     transfer, at the same version, if the transfer was the dead
 ///     process's only change after the snapshot.
 ///   - Boot refused it (the decision can differ, e.g. marks differ at
-///     boot): `reject` has already moved the row to Rejected, so the dead
-///     frame, with its debited account, writes nothing and PG keeps the
-///     account memory has.
+///     boot) and `reject` moved the row to Rejected: the dead frame, with
+///     its debited account, then writes nothing and PG keeps the account
+///     memory has.
+///   - Boot refused it but the dead frame landed first (after the
+///     snapshot, before `reject`): the row is Done, the wallet is paid and
+///     memory is not debited. `reject` changes nothing and the boot fails;
+///     the next boot hydrates the debited account with the row Done.
 ///   (Other frames of the dead process still in flight are the general
 ///   stale-hydrate case, not specific to transfers.)
 pub(crate) async fn hydrate_and_redeliver(
@@ -70,19 +75,46 @@ pub(crate) async fn hydrate_and_redeliver(
     let (stats, pending) =
         hydrate_with_pending_transfers(engine, db, shard, owner, open_orders, refuse_inconsistent_orders).await?;
     rebuild_order_margins(engine, &order_margin_by_user(open_orders), owner, queue);
+    redeliver(engine, db, transfers, queue, &pending).await?;
+    Ok(stats)
+}
+
+/// The re-delivery step of [`hydrate_and_redeliver`], for `pending` rows
+/// read in the hydrate snapshot.
+async fn redeliver(
+    engine: &RiskEngine,
+    db: &PgPool,
+    transfers: &TransferService,
+    queue: &ArrayQueue<PersistFrame>,
+    pending: &[TransferRow],
+) -> anyhow::Result<()> {
     let repo = TransferRepository::new(db);
     let exec = Executor::Direct { engine, queue };
-    for row in &pending {
-        // An error leaves the row Pending with its outcome in Dedup; the
-        // periodic sweep finishes it.
+    for row in pending {
+        // Invariant: no account serves while PostgreSQL has paid out a
+        // transfer its memory refused. A refusal must be stored as Rejected
+        // before the boot goes on; if the row is Done (the dead process's
+        // frame landed after the snapshot) or the refusal cannot be stored,
+        // fail the boot. The next boot's snapshot has the row settled.
         if let Err((status, error)) = transfers.execute(&repo, &exec, row).await {
-            tracing::warn!(transfer_id = row.id, %status, %error, "boot transfer re-delivery failed");
+            anyhow::bail!("boot re-delivery of transfer {} failed ({status}): {error}", row.id);
+        }
+        if matches!(transfers.outcome(row.id), Some(Outcome::Rejected(_)))
+            && repo.get(row.id).await?.map(|row| row.status)
+                != Some(i16::from(TransferStatus::Rejected.code()))
+        {
+            anyhow::bail!(
+                "transfer {} was refused at boot but PostgreSQL did not record it Rejected: \
+                 pg-writer applied a frame of the previous process after the hydrate snapshot; \
+                 restart once pg-writer has caught up",
+                row.id
+            );
         }
     }
     if !pending.is_empty() {
         tracing::info!(rows = pending.len(), "re-delivered Pending transfers from the hydrate snapshot");
     }
-    Ok(stats)
+    Ok(())
 }
 
 /// Every 30 s, re-delivers the Pending rows of `shard` older than the
@@ -118,7 +150,6 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightning_model::TransferStatus;
     use lightning_storage::pg::pg_store::PgWriteBatch;
     use lightning_storage::pg::transfer_repository::Begin;
 
@@ -270,6 +301,36 @@ mod tests {
         assert_eq!(row.status, i16::from(TransferStatus::Rejected.code()));
         cleanup(&pg, user).await;
 
+        // The dead frame lands BETWEEN the hydrate snapshot and the
+        // refusal: PostgreSQL has paid the wallet and stored the debited
+        // account, memory holds the undebited one. The boot must fail.
+        let (user, id) = setup(&pg, "late", 100, 3, TransferStatus::Pending).await;
+        let shard = Some(((user % i64::from(SHARDS)) as u16, SHARDS));
+        let (engine, queue) = (RiskEngine::new(), ArrayQueue::new(16));
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let (_, pending) =
+            hydrate_with_pending_transfers(&engine, &pg, shard, shard.unwrap(), &DashMap::new(), false).await.unwrap();
+        assert_eq!(pending.iter().map(|row| row.id).collect::<Vec<_>>(), vec![id]);
+        dead.transfer_id = id;
+        dead.user_id = user;
+        dead.account.user_id = user;
+        flush(&pg, PersistFrame::transfer_applied(dead), seq + 3).await;
+        let booted = redeliver(&engine, &pg, &transfers, &queue, &pending).await;
+        assert!(booted.is_err(), "boot went on with an account that misses a paid-out transfer");
+        let row = TransferRepository::new(&pg).get(id).await.unwrap().unwrap();
+        assert_eq!(row.status, i16::from(TransferStatus::Done.code()));
+        // The next boot's snapshot holds the Done row and the debited
+        // account: 1 200 in the wallet, −100 in trading, 1 100 as before.
+        let (engine, queue) = boot(&pg, user).await;
+        assert!(queue.is_empty(), "a Done row is not re-delivered");
+        let wallet: i64 = sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
+            .bind(user)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!((wallet, engine.account_view(user).unwrap().equity), (1_200, -100));
+        cleanup(&pg, user).await;
+
         // Mirror: Done row, post-transfer account. Nothing re-delivered.
         let (user, _) = setup(&pg, "done", 300, 4, TransferStatus::Done).await;
         let (engine, queue) = boot(&pg, user).await;
@@ -278,5 +339,53 @@ mod tests {
         cleanup(&pg, user).await;
 
         println!("BOOT_REDELIVER_PG_OK");
+    }
+
+    /// While running: the engine refuses a row that a frame of an earlier
+    /// process has already turned Done. Nothing is refunded and the
+    /// request answers from the row, not from the refusal.
+    #[tokio::test]
+    async fn a_refusal_of_a_row_already_done_answers_done() {
+        use lightning_domain::risk::{AccountSnapshot, RiskStatus};
+        use lightning_transport::wire::persist_event::TransferAppliedPayload;
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let (user, id) = setup(&pg, "running", 100, 3, TransferStatus::Pending).await;
+        let repo = TransferRepository::new(&pg);
+        let stale = repo.get(id).await.unwrap().unwrap();
+        let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let debited = AccountSnapshot {
+            user_id: user, equity: -100, used_margin: 0, order_margin: 0, cash: -100, version: 4,
+            status: RiskStatus::Normal,
+        };
+        let dead = PersistFrame::transfer_applied(TransferAppliedPayload {
+            transfer_id: id, user_id: user, amount_atoms: 200,
+            direction: lightning_model::TransferDirection::ToFunding.code(),
+            _pad: 0, trading_account_no: 0, _pad2: [0; 4],
+            account: crate::risk::risk_persist::risk_account_payload(debited),
+        });
+        flush(&pg, dead, seq).await;
+
+        let (engine, queue) = (RiskEngine::new(), ArrayQueue::new(16));
+        engine.ensure_account(user);
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let exec = Executor::Direct { engine: &engine, queue: &queue };
+        assert!(transfers.execute(&repo, &exec, &stale).await.unwrap());
+        assert!(matches!(transfers.outcome(id), Some(Outcome::Rejected(_))));
+
+        let row = repo.get(id).await.unwrap().unwrap();
+        assert_eq!((row.status, row.reject_reason), (i16::from(TransferStatus::Done.code()), None));
+        let wallet: i64 = sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
+            .bind(user)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(wallet, 1_200, "credited once by the frame, nothing refunded");
+        let reason = lightning_model::TransferRejectReason::InsufficientTransferable;
+        assert!(!crate::transfer::record_refusal(&repo, id, reason).await.unwrap());
+        cleanup(&pg, user).await;
+        println!("REFUSAL_OF_DONE_ROW_PG_OK");
     }
 }

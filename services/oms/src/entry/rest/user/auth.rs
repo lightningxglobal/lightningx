@@ -20,10 +20,10 @@ pub(crate) async fn handle_register(
                 json!({"email": resp.user.email}),
             )
             .await;
-            // Warm account_cache and the risk account so the user's first
-            // order finds them in memory.
+            // Create the trading account so the user's first order finds
+            // it in memory.
             if lightning_domain::counter_shard::is_user_owned_by_desk(resp.user.id, s.desk_id) {
-                warm_account_cache_for(&s, resp.user.id).await;
+                load_account_if_absent(&s, resp.user.id);
             }
             (StatusCode::CREATED, Json(json!(resp)))
         }
@@ -55,7 +55,7 @@ pub(crate) async fn handle_login(
             )
             .await;
             if lightning_domain::counter_shard::is_user_owned_by_desk(resp.user.id, s.desk_id) {
-                warm_account_cache_for(&s, resp.user.id).await;
+                load_account_if_absent(&s, resp.user.id);
             }
             (StatusCode::OK, Json(json!(resp)))
         }

@@ -587,9 +587,7 @@ async fn run_worker(
                 if sessions.contains_key(&session_key) {
                     continue;
                 }
-                // Also covers a user whose balances are cached but whose
-                // risk account is not (GET /api/accounts fills only the cache).
-                crate::entry::rest::load_account_if_absent(&state, user).await;
+                crate::entry::rest::load_account_if_absent(&state, user);
                 let subscriptions = users
                     .entry(user)
                     .or_insert_with(|| {

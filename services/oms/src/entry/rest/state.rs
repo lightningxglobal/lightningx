@@ -245,76 +245,11 @@ pub struct AppState {
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 
-/// Warm account_cache for `user_id` from PG. Called on register/login so
-/// subsequent order placement on the hot path never hits a cache miss
-/// (which would otherwise produce "Insufficient balance" errors even when
-/// the user has plenty in PG — the hot path doesn't fall back to PG).
-pub(crate) async fn warm_account_cache_for(s: &AppState, user_id: i64) {
-    let rows: Vec<(String, i64, i64)> =
-        sqlx::query_as("SELECT asset, balance_atoms, frozen_atoms FROM accounts WHERE user_id=$1")
-            .bind(user_id)
-            .fetch_all(s.db.as_ref())
-            .await
-            .unwrap_or_default();
-    // S5 fix: users who registered AFTER desk startup had no risk
-    // account, so every margin-gated path — trigger firing first among
-    // them — rejected with "Account not found". Create it here, where both
-    // register and login already warm the cache. It starts at zero: money
-    // reaches it only by transfer from the wallet.
+/// Create the user's trading account (at zero) unless it is already in
+/// memory. Money reaches it only by transfer from the wallet, which lives
+/// in PostgreSQL only, so nothing is read here.
+pub(crate) fn load_account_if_absent(s: &AppState, user_id: i64) {
     s.risk_engine.ensure_account(user_id);
-    if rows.is_empty() {
-        return;
-    }
-    let mut entry = s.account_cache.entry(user_id).or_insert_with(HashMap::new);
-    for (asset, bal, frz) in rows {
-        entry.insert(asset, AccountBalance::from_atoms(bal, frz));
-    }
-}
-
-/// Load a user's balances from PG and create their trading account (at
-/// zero) unless they are already in memory. Unlike `warm_account_cache_for`
-/// it never replaces a balance that is already cached, so it is safe on
-/// paths that can run while the user has orders freezing funds (a second
-/// connection logging in).
-pub(crate) async fn load_account_if_absent(s: &AppState, user_id: i64) {
-    if s.account_cache.contains_key(&user_id) && s.risk_engine.accounts.contains_key(&user_id) {
-        return;
-    }
-    let rows: Vec<(String, i64, i64)> =
-        sqlx::query_as("SELECT asset, balance_atoms, frozen_atoms FROM accounts WHERE user_id=$1")
-            .bind(user_id)
-            .fetch_all(s.db.as_ref())
-            .await
-            .unwrap_or_default();
-    s.risk_engine.ensure_account(user_id);
-    if rows.is_empty() {
-        return;
-    }
-    fill_absent_balances(&s.account_cache, user_id, rows);
-}
-
-/// Insert the given (asset, balance, frozen) rows for a user, keeping any
-/// asset that is already cached.
-pub(crate) fn fill_absent_balances(
-    cache: &AccountCache,
-    user_id: i64,
-    rows: Vec<(String, i64, i64)>,
-) {
-    let mut entry = cache.entry(user_id).or_default();
-    for (asset, bal, frz) in rows {
-        entry
-            .entry(asset)
-            .or_insert_with(|| AccountBalance::from_atoms(bal, frz));
-    }
-}
-
-// ─── Accounts ─────────────────────────────────────────────────────────────────
-
-pub(super) fn cache_set_snapshot(cache: &AccountCache, user_id: i64, asset: &str, snapshot: AccountBalance) {
-    cache
-        .entry(user_id)
-        .or_insert_with(HashMap::new)
-        .insert(asset.to_string(), snapshot);
 }
 
 /// In-memory state for order-entry unit tests: owns `user_id`, has an
@@ -367,19 +302,6 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
 mod load_account_tests {
     use super::*;
 
-    #[test]
-    fn fill_absent_balances_keeps_what_is_cached() {
-        let cache: AccountCache = Arc::new(DashMap::new());
-        fill_absent_balances(&cache, 7, vec![("USDT".into(), 1_000, 0)]);
-        assert!(cache.get_mut(&7).unwrap().get_mut("USDT").unwrap().try_freeze_atoms(400));
-
-        // A slower loader that read PG before the freeze must not undo it.
-        fill_absent_balances(&cache, 7, vec![("USDT".into(), 1_000, 0), ("BTC".into(), 5, 0)]);
-        let user = cache.get(&7).unwrap();
-        assert_eq!(user["USDT"].available_atoms(), 600);
-        assert_eq!(user["BTC"].available_atoms(), 5);
-    }
-
     const ONE_USDT: i64 = 100_000_000;
 
     async fn try_pg() -> Option<PgPool> {
@@ -431,11 +353,7 @@ mod load_account_tests {
             return;
         };
         let (state, user) = pg_user(&pg, Some(10_000)).await;
-        load_account_if_absent(&state, user).await;
-        assert_eq!(trading_equity(&state, user), Some(0));
-
-        let (state, user) = pg_user(&pg, Some(10_000)).await;
-        warm_account_cache_for(&state, user).await;
+        load_account_if_absent(&state, user);
         assert_eq!(trading_equity(&state, user), Some(0));
     }
 
@@ -446,11 +364,7 @@ mod load_account_tests {
             return;
         };
         let (state, user) = pg_user(&pg, None).await;
-        load_account_if_absent(&state, user).await;
-        assert_eq!(trading_equity(&state, user), Some(0));
-
-        let (state, user) = pg_user(&pg, None).await;
-        warm_account_cache_for(&state, user).await;
+        load_account_if_absent(&state, user);
         assert_eq!(trading_equity(&state, user), Some(0));
     }
 
@@ -461,11 +375,10 @@ mod load_account_tests {
             return;
         };
         let (state, user) = pg_user(&pg, Some(10_000)).await;
-        load_account_if_absent(&state, user).await;
+        load_account_if_absent(&state, user);
         state.risk_engine.transfer_in(user, 500 * ONE_USDT, |_| {}).unwrap();
 
-        load_account_if_absent(&state, user).await;
-        warm_account_cache_for(&state, user).await;
+        load_account_if_absent(&state, user);
         assert_eq!(trading_equity(&state, user), Some(500 * ONE_USDT));
     }
 
@@ -477,7 +390,7 @@ mod load_account_tests {
             return;
         };
         let (state, user) = pg_user(&pg, Some(0)).await;
-        load_account_if_absent(&state, user).await;
+        load_account_if_absent(&state, user);
         state.risk_engine.transfer_in(user, 100 * ONE_USDT, |_| {}).unwrap();
         let before = state.risk_engine.account_snapshot(user).unwrap();
 
@@ -666,7 +579,7 @@ mod load_account_tests {
             return;
         };
         let (state, user) = pg_user(&pg, None).await;
-        load_account_if_absent(&state, user).await;
+        load_account_if_absent(&state, user);
 
         deposit(&state, user, "first", 1_000).await;
         let begin = TransferRepository::new(&pg)
@@ -736,7 +649,7 @@ mod load_account_tests {
             return;
         };
         let (state, user) = pg_user(&pg, Some(1_000)).await;
-        load_account_if_absent(&state, user).await;
+        load_account_if_absent(&state, user);
         let get = || with_principal(user_principal(user), handle_accounts(State(state.clone()), HeaderMap::new()));
         let before = body_json(get().await.into_response()).await;
         assert_eq!(before, json!([balance_json("USDT", AccountBalance::from_atoms(1_000 * ONE_USDT, 0))]));
@@ -760,7 +673,7 @@ mod load_account_tests {
             return;
         };
         let (state, user) = pg_user(&pg, None).await;
-        load_account_if_absent(&state, user).await;
+        load_account_if_absent(&state, user);
         let queue = state.persist_pub.clone().unwrap();
         let assert_no_wallet_frame = |step: &str| {
             let frames: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();

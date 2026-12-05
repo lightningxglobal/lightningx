@@ -55,7 +55,7 @@ pub(crate) async fn handle_client_message(
                 // process may never have seen the user.
                 if lightning_domain::counter_shard::is_user_owned_by_desk(claims.sub, state.desk_id)
                 {
-                    crate::entry::rest::load_account_if_absent(state, claims.sub).await;
+                    crate::entry::rest::load_account_if_absent(state, claims.sub);
                 }
                 session.user_id = Some(claims.sub);
                 state.user_tx.register_sender(claims.sub, personal_tx.clone());
@@ -81,7 +81,7 @@ pub(crate) async fn handle_client_message(
                 Ok(user_id) => {
                     if lightning_domain::counter_shard::is_user_owned_by_desk(user_id, state.desk_id)
                     {
-                        crate::entry::rest::load_account_if_absent(state, user_id).await;
+                        crate::entry::rest::load_account_if_absent(state, user_id);
                     }
                     session.user_id = Some(user_id);
                     state.user_tx.register_sender(user_id, personal_tx.clone());

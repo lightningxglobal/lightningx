@@ -169,24 +169,6 @@ pub(crate) fn publish_matching_order_event(
     );
 }
 
-pub(crate) fn account_set_payload(
-    user_id: i64,
-    asset: &str,
-    balance: f64,
-    frozen: f64,
-) -> anyhow::Result<AccountSetPayload> {
-    let balance_atoms = lightning_domain::money::AmountAtoms::from_f64_round(balance)?.atoms();
-    let frozen_atoms = lightning_domain::money::AmountAtoms::from_f64_round(frozen)?.atoms();
-    Ok(AccountSetPayload {
-        user_id,
-        asset: pack_str(asset),
-        balance,
-        frozen,
-        balance_atoms,
-        frozen_atoms,
-    })
-}
-
 pub(crate) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &SettleTradeEntry) {
     let symbol = unpack_str16(&trade.symbol).unwrap_or("BTC_USDT");
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);

@@ -4,10 +4,7 @@ pub(crate) fn run_return_recv(
     oms_mode: bool,
     thread_name_recv: String,
     persist_pub: Arc<crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>,
-    public_market_data_enabled: bool,
-    account_cache: Arc<DashMap<i64, std::collections::HashMap<String, lightning_domain::money::AccountBalance>>>,
     user_tx: Arc<crate::entry::rest::UserTxRegistry>,
-    vwap_cache: Arc<DashMap<(i64, String), crate::entry::rest::VwapStats>>,
     risk_engine: Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_recv: Arc<crate::exchange_config::ExchangeConfig>,
     order_meta_cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
@@ -43,9 +40,8 @@ pub(crate) fn run_return_recv(
             DbCmd::BatchSettleTrade {
                 entries: [entry; 64],
                 count: 1,
-                wallet: if public_market_data_enabled { TradeWallet::MakerOnly } else { TradeWallet::Disabled },
             },
-            &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine,
+            &user_tx, &persist_pub, &risk_engine,
             &exchange_config_recv, &order_meta_cache,
         );
     };
@@ -399,7 +395,7 @@ pub(crate) fn run_return_recv(
                         process_db_cmd(DbCmd::BatchUpsertOrder {
                                 entries: accepted_batch,
                                 count: accepted_count as u8,
-                            }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
+                            }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
                         accepted_count = 0;
                     }
                     accepted_batch[accepted_count] = OrderInsertEntry {
@@ -443,7 +439,7 @@ pub(crate) fn run_return_recv(
                         freeze_price:    meta.freeze_price,
                         do_freeze:       false,
                         client_order_id: db_cmd::str_bytes(ws_client_oid.unwrap_or("")),
-                    }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
+                    }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
                 }
                 if kind == order_update_kind::REJECTED {
                     release_rejected_reservation(client_order_id, meta, &risk_engine, &persist_pub);
@@ -493,7 +489,7 @@ pub(crate) fn run_return_recv(
                         process_db_cmd(DbCmd::BatchCancelConfirmed {
                                 entries: cancel_batch,
                                 count: cancel_count as u8,
-                            }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
+                            }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
                         cancel_count = 0;
                     }
                     cancel_batch[cancel_count] = entry;
@@ -504,7 +500,7 @@ pub(crate) fn run_return_recv(
                         process_db_cmd(DbCmd::BatchDeleteOrder {
                                 ids: delete_batch,
                                 count: delete_count as u8,
-                            }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
+                            }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
                         delete_count = 0;
                     }
                     delete_batch[delete_count] = order_id as i64;
@@ -521,7 +517,7 @@ pub(crate) fn run_return_recv(
                         id:     order_id as i64,
                         status: status.as_u8(),
                         filled: previous + fill_qty,
-                    }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
+                    }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
                 }
             }
 
@@ -735,12 +731,6 @@ pub(crate) fn run_return_recv(
                         {
                             publish_frame(&persist_pub, &frame);
                         }
-                        if oms_mode && public_market_data_enabled {
-                            apply_oms_wallet_fill(
-                                &account_cache, &user_tx, &persist_pub, &vwap_cache,
-                                meta.user_id, sym_str, meta.side, fill_price, fill_qty,
-                            );
-                        }
                     }
                 }
             }
@@ -787,7 +777,7 @@ pub(crate) fn run_return_recv(
             process_db_cmd(DbCmd::BatchUpsertOrder {
                     entries: accepted_batch,
                     count: accepted_count as u8,
-                }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
+                }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
             accepted_count = 0;
         }
 
@@ -797,7 +787,7 @@ pub(crate) fn run_return_recv(
             process_db_cmd(DbCmd::BatchDeleteOrder {
                     ids: delete_batch,
                     count: delete_count as u8,
-                }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
+                }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
             delete_count = 0;
         }
 
@@ -808,7 +798,7 @@ pub(crate) fn run_return_recv(
             process_db_cmd(DbCmd::BatchCancelConfirmed {
                     entries: cancel_batch,
                     count: cancel_count as u8,
-                }, &account_cache, &user_tx, &persist_pub, &vwap_cache, &risk_engine, &exchange_config_recv, &order_meta_cache);
+                }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
             cancel_count = 0;
         }
 

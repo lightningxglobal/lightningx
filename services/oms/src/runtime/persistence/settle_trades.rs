@@ -6,11 +6,8 @@ use super::*;
 pub(crate) fn db_batch_settle_trade(
     entries: [SettleTradeEntry; 64],
     count: u8,
-    wallet: TradeWallet,
-    account_cache: &crate::entry::rest::AccountCache,
     user_tx: &crate::entry::rest::UserTxRegistry,
     persist_pub: &impl PersistSink,
-    vwap_cache: &crate::entry::rest::VwapCache,
     risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_pdc: &std::sync::Arc<crate::exchange_config::ExchangeConfig>,
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
@@ -136,31 +133,17 @@ pub(crate) fn db_batch_settle_trade(
         ) {
             publish_frame(persist_pub, &frame);
         }
-        if matches!(wallet, TradeWallet::MakerOnly) {
-            apply_oms_wallet_fill(
-                account_cache, user_tx, persist_pub, vwap_cache, e.maker_uid,
-                sym_str, maker_side, e.price, e.qty,
-            );
-        }
     }
 
-    // resolved taker/maker uids; we just apply per-(user,asset)
-    // net deltas to the account_cache atomically, then publish
-    // TradeInsert + OrderDelete/OrderFillUpdate + AccountSet for
-    // pg-writer to mirror.
+    // Fills settle in the trading accounts only (above and in the
+    // taker's return path); wallets are not touched. What is left is
+    // the trade history row for pg-writer to mirror.
     let count = count as usize;
     if count == 0 {
         return;
     }
     let entries = &entries[..count];
 
-    // Skip fills with missing uids — same defensive behaviour as
-    // the old PG path which fell back to a SELECT. PR5a's preload
-    // means this should never trigger in steady state.
-    let resolved: Vec<&SettleTradeEntry> = entries
-        .iter()
-        .filter(|e| e.taker_uid != 0 && e.maker_uid != 0)
-        .collect();
     // T3 — TradeInsert per fill BEFORE the uid-resolution gate: a
     // trade history row needs only the two ORDER ids (always
     // present), not the participant uids. The recv-public trade
@@ -191,104 +174,6 @@ pub(crate) fn db_batch_settle_trade(
                     ts_ms,
                 }),
             );
-        }
-    }
-    if !matches!(wallet, TradeWallet::BothKnownSides) || resolved.is_empty() {
-        return;
-    }
-
-    // Net (balance_delta, frozen_release) per (user_id, asset).
-    //   buyer  quote: -cost, release cost
-    //   buyer  base : +qty
-    //   seller base : -qty,  release qty
-    //   seller quote: +cost
-    #[derive(Default, Clone, Copy)]
-    struct Delta {
-        balance_atoms: i64,
-        frozen_release_atoms: i64,
-    }
-    let mut deltas: HashMap<(i64, String), Delta> = HashMap::new();
-    for r in &resolved {
-        let sym_end = r.symbol.iter().position(|&b| b == 0).unwrap_or(16);
-        let symbol = std::str::from_utf8(&r.symbol[..sym_end]).unwrap_or("BTC_USDT");
-        let (base, quote) = match symbol.split_once('_') {
-            Some(parts) => parts,
-            None => continue,
-        };
-        let cost = r.price * r.qty;
-        let Ok(cost_atoms) = AmountAtoms::from_f64_round(cost).map(|v| v.atoms()) else {
-            continue;
-        };
-        let Ok(qty_atoms) = AmountAtoms::from_f64_round(r.qty).map(|v| v.atoms()) else {
-            continue;
-        };
-        let (buyer_uid, seller_uid) = if r.side == 0 {
-            (r.taker_uid, r.maker_uid)
-        } else {
-            (r.maker_uid, r.taker_uid)
-        };
-
-        let e = deltas.entry((buyer_uid, quote.to_string())).or_default();
-        e.balance_atoms -= cost_atoms;
-        e.frozen_release_atoms += cost_atoms;
-
-        let e = deltas.entry((buyer_uid, base.to_string())).or_default();
-        e.balance_atoms += qty_atoms;
-
-        let e = deltas.entry((seller_uid, base.to_string())).or_default();
-        e.balance_atoms -= qty_atoms;
-        e.frozen_release_atoms += qty_atoms;
-
-        let e = deltas.entry((seller_uid, quote.to_string())).or_default();
-        e.balance_atoms += cost_atoms;
-
-        // VWAP cache for /api/positions: running weighted sum of
-        // BUY fills per (user_id, base_asset). Replaces the 90ms
-        // PG aggregate previously done per call. Sell fills do
-        // not contribute to entry_price (no avg-cost change on
-        // exit — already accounted for as realized PnL).
-        let mut vw = vwap_cache.entry((buyer_uid, base.to_string())).or_default();
-        vw.weighted_sum += cost;
-        vw.qty_sum += r.qty;
-    }
-
-    // Apply each delta to the in-memory cache atomically. For assets
-    // the user has never held, insert a fresh entry. balance >= 0
-    // invariant is enforced via clamp (settlement should never push
-    // it negative if freezes were correct upstream, but we clamp
-    // anyway for defence).
-    let mut updated_accounts: Vec<(i64, String, f64, f64)> =
-        Vec::with_capacity(deltas.len());
-    for ((uid, asset), d) in deltas {
-        let mut entry = account_cache.entry(uid).or_insert_with(HashMap::new);
-        let kv = entry
-            .entry(asset.clone())
-            .or_insert_with(AccountBalance::default);
-        kv.apply_atoms_delta(d.balance_atoms, d.frozen_release_atoms);
-        let bal = kv.balance();
-        let frz = kv.frozen();
-        drop(entry);
-        updated_accounts.push((uid, asset, bal, frz));
-    }
-
-    // Publish AccountSet + WS balance_update per updated account.
-    for (uid, asset, bal, frz) in updated_accounts {
-        match account_set_payload(uid, &asset, bal, frz) {
-            Ok(payload) => {
-                publish_frame(persist_pub, &PersistFrame::account_set(payload));
-            }
-            Err(e) => tracing::warn!("skip AccountSet persist frame: {e}"),
-        }
-        if let Some(tx) = user_tx.get(uid) {
-            let _ = tx.try_send((
-                lightning_transport::wire::ws_sbe::encode_balance_update(
-                    &asset,
-                    bal,
-                    bal - frz,
-                    frz,
-                ),
-                0,
-            ));
         }
     }
 }

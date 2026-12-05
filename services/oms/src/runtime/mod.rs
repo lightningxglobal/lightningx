@@ -1,6 +1,6 @@
 use aeron_wrapper::{AeronClient, Pub};
 use dashmap::DashMap;
-use lightning_domain::money::{AccountBalance, AmountAtoms};
+use lightning_domain::money::AccountBalance;
 use lightning_infra::db;
 use crate::entry::rest::{AccountCache, AppState, router};
 use crate::entry::ws::market_data_broadcaster;
@@ -23,7 +23,7 @@ use lightning_transport::aeron::counter_forward::{
     CounterForwardMsg, CounterForwardOrderMeta, CounterForwardWsFrame,
 };
 use lightning_transport::wire::persist_event::{
-    AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
+    MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
     OrderUpsertPayload, PersistFrame, TradeInsertPayload, matching_event_kind, pack_str,
 };
 // MS_CMD_RING_POPPED, MS_AERON_ORDER_SEND, MS_AERON_UPDATE_RECV,
@@ -129,44 +129,6 @@ mod tests {
         assert_eq!(risk.check_and_reserve_margin(uid, 90), Ok(90));
     }
 
-    /// Wallet frozen funds belong to withdrawals only: a maker fill must
-    /// neither release them nor publish a wallet frame.
-    #[test]
-    fn maker_fill_leaves_the_wallet_alone() {
-        use lightning_domain::risk::RiskEngine;
-        use crate::exchange_config::ExchangeConfig;
-
-        let cache = DashMap::new();
-        let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, 0, symbol, 5_000_000_000);
-        let accounts = AccountCache::default();
-        accounts.entry(1).or_default()
-            .insert("USDT".into(), AccountBalance::from_atoms(1_000_000_000_000, 7_000_000_000));
-        let users = Default::default();
-        let vwap = Default::default();
-        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
-        let risk = RiskEngine::new();
-        risk.initialize_account(1, 100_000_000_000);
-        risk.check_and_reserve_margin(1, 5_000_000_000).unwrap();
-        let config = ExchangeConfig::new();
-        let fill = SettleTradeEntry {
-            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
-            price: 100.0, qty: 2.0, side: 1, symbol,
-        };
-        process_db_cmd(
-            DbCmd::BatchSettleTrade { entries: [fill; 64], count: 1, wallet: TradeWallet::Disabled },
-            &accounts, &users, &persist, &vwap, &risk, &config, &cache,
-        );
-
-        assert_eq!(risk.account_snapshot(1).unwrap().order_margin, 0);
-        assert!(risk.positions.get(&(1, symbol)).is_some());
-        assert_eq!(
-            accounts.get(&1).unwrap()["USDT"],
-            AccountBalance::from_atoms(1_000_000_000_000, 7_000_000_000),
-        );
-        assert!(std::iter::from_fn(|| persist.pop()).all(|f| f.as_account_set().is_none()));
-    }
-
     #[test]
     fn oms_cancel_waits_for_maker_fill_before_releasing_remainder() {
         let cache = DashMap::new();
@@ -230,9 +192,7 @@ mod tests {
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
         remember_runtime_order(&cache, 5, 1, 100.0, 5.0, 0, symbol, 5_000_000_000);
-        let accounts = Default::default();
         let users = Default::default();
-        let vwap = Default::default();
         let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let risk = RiskEngine::new();
         risk.transfer_in(1, 100_000_000_000, |_| {}).unwrap();
@@ -246,8 +206,8 @@ mod tests {
         entries[1] = second;
         entries[3] = SettleTradeEntry { sequence: 12, taker_id: 9, ..first };
         process_db_cmd(
-            DbCmd::BatchSettleTrade { entries, count: 4, wallet: TradeWallet::Disabled },
-            &accounts, &users, &persist, &vwap, &risk, &config, &cache,
+            DbCmd::BatchSettleTrade { entries, count: 4 },
+            &users, &persist, &risk, &config, &cache,
         );
         let fills: Vec<_> = std::iter::from_fn(|| persist.pop())
             .filter_map(|frame| frame.as_order_fill_update())
@@ -269,9 +229,7 @@ mod tests {
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
         remember_runtime_order(&cache, 5, 1, 100.0, 2.0, 0, symbol, 5_000_000_000);
-        let accounts = Default::default();
         let users = Default::default();
-        let vwap = Default::default();
         let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let risk = Arc::new(RiskEngine::new());
         risk.initialize_account(1, 100_000_000_000);
@@ -286,8 +244,8 @@ mod tests {
         std::thread::scope(|s| {
             let settled = s.spawn(|| {
                 db_batch_settle_trade(
-                    [fill; 64], 1, TradeWallet::Disabled, &accounts, &users, &persist,
-                    &vwap, &risk, &config, &cache, Some(&locks),
+                    [fill; 64], 1, &users, &persist,
+                    &risk, &config, &cache, Some(&locks),
                 );
             });
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -415,9 +373,8 @@ mod tests {
             let locks = locks.clone();
             // run_return_recv never returns; the thread ends with the test binary.
             std::thread::spawn(move || run_return_recv(
-                true, "test-return".into(), s.persist_pub.clone().unwrap(), false,
-                s.account_cache.clone(), s.user_tx.clone(), s.vwap_cache.clone(),
-                s.risk_engine.clone(), s.exchange_config.clone(),
+                true, "test-return".into(), s.persist_pub.clone().unwrap(),
+                s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
                 Arc::new(DashMap::new()), HashMap::new(), None, None, s.desk_id as u64,
                 Some(rx), Some(locks), None, s.pending_meta.clone(), s.pending_orders.clone(),
                 Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
@@ -446,6 +403,183 @@ mod tests {
         assert_eq!(order_margin(&state, uid), 0);
         assert_eq!(wallet(&state, uid), AccountBalance::from_atoms(1_000 * ONE_USDT, 0));
         assert!(frames.iter().all(|f| f.as_account_set().is_none()));
+    }
+
+    // ── Fills settle in the trading accounts only ────────────────────────
+    const TAKER: i64 = 7;
+    const MAKER: i64 = 8;
+    const MAKER_ORDER: u64 = 500;
+    const FILL_PRICE: f64 = 50_000.0;
+    const FILL_QTY: f64 = 0.01;
+
+    /// Taker 7 and maker 8, each with a trading account and a wallet that
+    /// holds USDT and BTC with part of it frozen (withdrawal holds).
+    fn fill_state() -> AppState {
+        let state = crate::entry::rest::test_state(TAKER);
+        for uid in [TAKER, MAKER] {
+            state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
+            let mut wallet = state.account_cache.entry(uid).or_default();
+            wallet.insert("USDT".into(), AccountBalance::from_atoms(1_000 * ONE_USDT, 30 * ONE_USDT));
+            wallet.insert("BTC".into(), AccountBalance::from_atoms(2 * ONE_USDT, ONE_USDT / 2));
+        }
+        state
+    }
+
+    fn wallet_rows(state: &AppState, uid: i64) -> HashMap<String, AccountBalance> {
+        state.account_cache.get(&uid).unwrap().clone()
+    }
+
+    /// Resting sell of the maker, as the entry path would have left it.
+    fn rest_maker_order(state: &AppState, cache: &DashMap<u64, OrderRuntimeMeta>) {
+        remember_runtime_order(cache, MAKER_ORDER, MAKER, FILL_PRICE, FILL_QTY, 1, sym("BTC_USDT"), BUY_MARGIN);
+        state.risk_engine.check_and_reserve_margin(MAKER, BUY_MARGIN).unwrap();
+    }
+
+    fn spawn_market_recv(
+        state: &AppState,
+        cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
+        oms_mode: bool,
+        public_market_data: bool,
+        trades: crossbeam_channel::Receiver<lightning_transport::wire::sbe::TradeNotification>,
+        desk_id: u64,
+    ) {
+        let s = state.clone();
+        let rt = tokio::runtime::Handle::current();
+        // run_market_recv never returns; the thread ends with the test binary.
+        std::thread::spawn(move || run_market_recv(
+            "test-market".into(), None, None, Some(trades), cache, desk_id, oms_mode,
+            s.persist_pub.clone().unwrap(), public_market_data, s.market_fanout.clone(),
+            s.last_trade_price.clone(), s.last_ticker.clone(),
+            s.user_tx.clone(), s.risk_engine.clone(),
+            s.exchange_config.clone(), None, 50, Arc::new(DashMap::new()),
+            Arc::new(AtomicU64::new(0)), s.last_depth.clone(), rt, None,
+        ));
+    }
+
+    fn trade_notification() -> lightning_transport::wire::sbe::TradeNotification {
+        lightning_transport::wire::sbe::TradeNotification {
+            sequence: 1, taker_order_id: 600, maker_order_id: MAKER_ORDER,
+            price: FILL_PRICE, quantity: FILL_QTY, side: 0, _pad: [0; 7], symbol: sym("BTC_USDT"),
+        }
+    }
+
+    /// Drains frames until `done` holds, then for 100 ms more so a late
+    /// wallet write would still be seen.
+    fn frames_until(state: &AppState, done: impl Fn(&[PersistFrame]) -> bool) -> Vec<PersistFrame> {
+        let mut frames = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done(&frames) {
+            assert!(std::time::Instant::now() < deadline, "fill never settled");
+            frames.extend(drain_frames(state));
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        frames.extend(drain_frames(state));
+        frames
+    }
+
+    fn position_frame_for(frames: &[PersistFrame], uid: i64) -> bool {
+        frames.iter().any(|f| f.as_position_upsert().is_some_and(|p| {
+            let user_id = p.user_id;
+            user_id == uid
+        }))
+    }
+
+    fn assert_settled_in_trading_accounts_only(
+        state: &AppState,
+        wallets: &[HashMap<String, AccountBalance>; 2],
+        frames: &[PersistFrame],
+    ) {
+        for (uid, before) in [TAKER, MAKER].into_iter().zip(wallets) {
+            assert_eq!(&wallet_rows(state, uid), before, "wallet of user {uid} changed");
+            assert!(state.risk_engine.positions.get(&(uid, sym("BTC_USDT"))).is_some());
+        }
+        assert_eq!(order_margin(state, MAKER), 0);
+        assert!(frames.iter().all(|f| f.as_account_set().is_none()), "wallet frame published");
+    }
+
+    /// OMS binary: the taker's fill arrives as its order update, the
+    /// maker's as a trade on the return worker. The market-data flag no
+    /// longer reaches the return worker; with it on, the public thread
+    /// also sees the trade, as in async_main.
+    #[tokio::test]
+    async fn oms_fills_leave_both_wallets_alone() {
+        use lightning_transport::order_update_kind::{ACCEPTED, FILLED};
+        for public_market_data in [false, true] {
+            let state = fill_state();
+            let locks = crate::gateway_link::new_user_locks();
+            oms_command(&state, &locks, TAKER, BUY).await;
+            let order_id = *state.pending_meta.iter().next().unwrap().key();
+            let meta_cache = Arc::new(DashMap::new());
+            rest_maker_order(&state, &meta_cache);
+            let wallets = [wallet_rows(&state, TAKER), wallet_rows(&state, MAKER)];
+
+            let (events, rx) = crossbeam_channel::unbounded();
+            let (public, public_rx) = crossbeam_channel::unbounded();
+            if public_market_data {
+                spawn_market_recv(&state, meta_cache.clone(), true, true, public_rx, state.desk_id as u64);
+            }
+            {
+                let s = state.clone();
+                let locks = locks.clone();
+                let meta_cache = meta_cache.clone();
+                // run_return_recv never returns; the thread ends with the test binary.
+                std::thread::spawn(move || run_return_recv(
+                    true, "test-return".into(), s.persist_pub.clone().unwrap(),
+                    s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
+                    meta_cache, HashMap::new(), None, None, s.desk_id as u64,
+                    Some(rx), Some(locks), None, s.pending_meta.clone(), s.pending_orders.clone(),
+                    Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
+                    0, None,
+                ));
+            }
+            let engine_order_id = 600;
+            let update = |kind, fill_qty, remaining_qty| OrderUpdateMsg {
+                kind, reject_reason: 0, _pad1: [0; 6], sequence: 0,
+                order_id: engine_order_id, client_order_id: order_id, participant_id: TAKER as u64,
+                fill_price: FILL_PRICE, fill_qty, remaining_qty, timestamp: 0,
+            };
+            events.send(OmsReturnEvent::Order(update(ACCEPTED, 0.0, FILL_QTY))).unwrap();
+            events.send(OmsReturnEvent::Trade(SettleTradeEntry {
+                sequence: 1, taker_id: engine_order_id as i64, maker_id: MAKER_ORDER as i64,
+                taker_uid: TAKER, maker_uid: MAKER, price: FILL_PRICE, qty: FILL_QTY, side: 0,
+                symbol: sym("BTC_USDT"),
+            })).unwrap();
+            public.send(trade_notification()).unwrap();
+            events.send(OmsReturnEvent::Order(update(FILLED, FILL_QTY, 0.0))).unwrap();
+
+            let frames = frames_until(&state, |frames| {
+                position_frame_for(frames, TAKER) && position_frame_for(frames, MAKER)
+            });
+            assert_settled_in_trading_accounts_only(&state, &wallets, &frames);
+        }
+    }
+
+    /// desk-server binary: the public thread settles the maker with both
+    /// users' order metadata at hand.
+    #[tokio::test]
+    async fn desk_fills_leave_both_wallets_alone() {
+        for public_market_data in [false, true] {
+            let state = fill_state();
+            let meta_cache = Arc::new(DashMap::new());
+            rest_maker_order(&state, &meta_cache);
+            remember_runtime_order(&meta_cache, 600, TAKER, FILL_PRICE, FILL_QTY, 0, sym("BTC_USDT"), 0);
+            let wallets = [wallet_rows(&state, TAKER), wallet_rows(&state, MAKER)];
+
+            let (public, public_rx) = crossbeam_channel::unbounded();
+            let desk_id = lightning_domain::counter_shard::owner_shard_for_user_id(MAKER) as u64;
+            spawn_market_recv(&state, meta_cache, false, public_market_data, public_rx, desk_id);
+            public.send(trade_notification()).unwrap();
+
+            let frames = frames_until(&state, |frames| {
+                position_frame_for(frames, MAKER) && frames.iter().any(|f| f.as_trade_insert().is_some())
+            });
+            assert_eq!(&wallet_rows(&state, TAKER), &wallets[0]);
+            assert_eq!(&wallet_rows(&state, MAKER), &wallets[1]);
+            assert!(state.risk_engine.positions.get(&(MAKER, sym("BTC_USDT"))).is_some());
+            assert_eq!(order_margin(&state, MAKER), 0);
+            assert!(frames.iter().all(|f| f.as_account_set().is_none()), "wallet frame published");
+        }
     }
 
     #[test]
@@ -1672,13 +1806,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     if !oms_mode || public_market_data_enabled {
         let trade_sub = trade_sub.take();
         let market_fanout = state.market_fanout.clone();
-        let account_cache_pub = account_cache.clone();
         let user_tx_pub = state.user_tx.clone();
         let last_depth = state.last_depth.clone();
         let last_trade_price = state.last_trade_price.clone();
         let last_ticker = state.last_ticker.clone();
         let persist_pub_pub = persist_pub.clone();
-        let vwap_cache_pub = vwap_cache.clone();
         let rt_pub = tokio::runtime::Handle::current();
         let desk_user_locks = desk_user_locks.clone();
         let order_meta_cache_pub = open_order_meta.clone();
@@ -1708,9 +1840,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     market_fanout,
                     last_trade_price,
                     last_ticker,
-                    account_cache_pub,
                     user_tx_pub,
-                    vwap_cache_pub,
                     risk_engine_pub,
                     exchange_config_pub,
                     index_agg_pub,
@@ -1735,12 +1865,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let pending_orders = state.pending_orders.clone();
         let pending_meta = state.pending_meta.clone();
         let user_tx = state.user_tx.clone();
-        let account_cache = account_cache.clone();
         let last_depth = state.last_depth.clone();
         let last_trade_price = state.last_trade_price.clone();
         let last_ticker = state.last_ticker.clone();
         let persist_pub = persist_pub.clone();
-        let vwap_cache = vwap_cache.clone();
         let rt = tokio::runtime::Handle::current();
         let spin_tracer = tracer.clone();
         let order_meta_cache = open_order_meta.clone();
@@ -1774,10 +1902,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     oms_mode,
                     thread_name_recv,
                     persist_pub,
-                    public_market_data_enabled,
-                    account_cache,
                     user_tx,
-                    vwap_cache,
                     risk_engine,
                     exchange_config_recv,
                     order_meta_cache,

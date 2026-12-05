@@ -106,7 +106,6 @@ pub(crate) enum DbCmd {
     BatchSettleTrade {
         entries: [SettleTradeEntry; 64],
         count: u8,
-        wallet: TradeWallet,
     },
     /// Batched DeleteOrder — collapses N FILLED/REJECTED events from one
     /// engine burst into a single `DELETE … WHERE id = ANY($1)`. ~9×
@@ -115,64 +114,10 @@ pub(crate) enum DbCmd {
     BatchDeleteOrder { ids: [i64; 64], count: u8 },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum TradeWallet {
-    Disabled,
-    BothKnownSides,
-    MakerOnly,
-}
-
-pub(crate) fn apply_oms_wallet_fill(
-    account_cache: &AccountCache,
-    user_tx: &crate::entry::rest::UserTxRegistry,
-    persist: &impl PersistSink,
-    vwap_cache: &crate::entry::rest::VwapCache,
-    user_id: i64,
-    symbol: &str,
-    side: u8,
-    price: f64,
-    qty: f64,
-) {
-    let Some((base, quote)) = symbol.split_once('_') else { return };
-    let cost = price * qty;
-    let (Ok(cost_atoms), Ok(qty_atoms)) = (
-        AmountAtoms::from_f64_round(cost).map(|amount| amount.atoms()),
-        AmountAtoms::from_f64_round(qty).map(|amount| amount.atoms()),
-    ) else { return };
-    let deltas = if side == 0 {
-        let mut vwap = vwap_cache.entry((user_id, base.to_owned())).or_default();
-        vwap.weighted_sum += cost;
-        vwap.qty_sum += qty;
-        [(quote, -cost_atoms, cost_atoms), (base, qty_atoms, 0)]
-    } else {
-        [(base, -qty_atoms, qty_atoms), (quote, cost_atoms, 0)]
-    };
-    let mut account = account_cache.entry(user_id).or_default();
-    let balances = deltas.map(|(asset, balance_delta, release)| {
-        let funds = account.entry(asset.to_owned()).or_default();
-        funds.apply_atoms_delta(balance_delta, release);
-        (asset, *funds)
-    });
-    drop(account);
-
-    for (asset, funds) in balances {
-        if let Ok(payload) = account_set_payload(user_id, asset, funds.balance(), funds.frozen()) {
-            publish_frame(persist, &PersistFrame::account_set(payload));
-        }
-        if let Some(tx) = user_tx.get(user_id) {
-            let _ = tx.try_send((lightning_transport::wire::ws_sbe::encode_balance_update(
-                asset, funds.balance(), funds.balance() - funds.frozen(), funds.frozen(),
-            ), 0));
-        }
-    }
-}
-
 pub(crate) fn process_db_cmd(
     cmd: DbCmd,
-    account_cache: &crate::entry::rest::AccountCache,
     user_tx: &crate::entry::rest::UserTxRegistry,
     persist_pub: &impl PersistSink,
-    vwap_cache: &crate::entry::rest::VwapCache,
     risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_pdc: &std::sync::Arc<crate::exchange_config::ExchangeConfig>,
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
@@ -223,15 +168,12 @@ pub(crate) fn process_db_cmd(
             db_batch_delete_order(ids, count, persist_pub)
         }
 
-        DbCmd::BatchSettleTrade { entries, count, wallet } => {
+        DbCmd::BatchSettleTrade { entries, count } => {
             db_batch_settle_trade(
                 entries,
                 count,
-                wallet,
-                account_cache,
                 user_tx,
                 persist_pub,
-                vwap_cache,
                 risk_engine,
                 exchange_config_pdc,
                 runtime_meta_cache,

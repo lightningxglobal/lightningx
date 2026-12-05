@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crossbeam_queue::ArrayQueue;
 use lightning_domain::risk::RiskEngine;
-use lightning_model::TransferDirection;
+use lightning_model::{TransferDirection, TransferRejectReason};
 
 use crate::runtime::PersistSink;
 use crate::transfer::{Outcome, TransferService};
@@ -62,18 +62,19 @@ pub(crate) fn drain_one_mgmt(
     let Some(command) = commands.pop() else {
         return false;
     };
-    // Commands are built from `TransferDirection::code`; nothing else.
-    let Some(direction) = TransferDirection::from_code(command.direction) else {
-        return true;
+    let outcome = match TransferDirection::from_code(command.direction) {
+        Some(direction) => transfers.apply_locked(
+            engine,
+            sink,
+            command.transfer_id,
+            command.user_id,
+            direction,
+            command.amount,
+        ),
+        // Commands are built from `TransferDirection::code`, so this does
+        // not happen; answer anyway so no waiter hangs. Nothing was applied.
+        None => Outcome::Rejected(TransferRejectReason::InvalidAmount),
     };
-    let outcome = transfers.apply_locked(
-        engine,
-        sink,
-        command.transfer_id,
-        command.user_id,
-        direction,
-        command.amount,
-    );
     let mut result = MgmtResult {
         transfer_id: command.transfer_id,
         outcome: match outcome {
@@ -91,7 +92,6 @@ pub(crate) fn drain_one_mgmt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightning_model::TransferRejectReason;
     use lightning_transport::wire::persist_event::PersistFrame;
 
     struct Discard;
@@ -138,5 +138,18 @@ mod tests {
         let refused = TransferRejectReason::InsufficientTransferable.code();
         assert_eq!(outcomes, [(1, 0), (2, refused), (3, 0)]);
         assert_eq!(engine.account_view(7).unwrap().equity, 300);
+    }
+
+    #[test]
+    fn unknown_direction_still_answers() {
+        let engine = RiskEngine::new();
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks());
+        let queues = MgmtQueues::new(1);
+        let bad = MgmtCommand { transfer_id: 4, user_id: 7, amount: 1, direction: 99 };
+        queues.commands[0].push(bad).ok().unwrap();
+        assert!(drain_one_mgmt(&queues.commands[0], &queues.results, &transfers, &engine, &Discard));
+        let result = queues.results.pop().expect("a result for the waiter");
+        assert_eq!((result.transfer_id, result.outcome), (4, TransferRejectReason::InvalidAmount.code()));
+        assert!(engine.account_view(7).is_none(), "nothing applied");
     }
 }

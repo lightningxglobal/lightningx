@@ -68,6 +68,30 @@ async fn cancel_unrestable_orders(pool: &sqlx::PgPool, symbols: &[String]) -> sq
     Ok(done.rows_affected())
 }
 
+/// PG-seeded boot: each engine continues its symbol's trade ids after
+/// `MAX(trade_id)` stored in `trades`, whatever binary wrote them (so a
+/// roll-back-then-forward also continues). Ids of trades not yet flushed by
+/// pg-writer at boot are not seen; pg-writer counts any resulting
+/// collision. Journal and execution-log boots restore the sequence
+/// exactly and never call this.
+async fn seed_trade_sequences(
+    pool: &sqlx::PgPool,
+    engines: &mut HashMap<String, MatchingEngine>,
+) -> sqlx::Result<()> {
+    for (symbol, engine) in engines.iter_mut() {
+        let last: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1")
+                .bind(symbol.as_str())
+                .fetch_one(pool)
+                .await?;
+        engine.seed_trade_sequence(u64::try_from(last).unwrap_or(0));
+        if last > 0 {
+            tracing::info!("[{symbol}] trade ids continue after {last}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +196,49 @@ mod tests {
             after,
             vec![(5, Some(2)), (5, Some(2)), (5, Some(2)), (3, None), (2, None), (4, None), (1, None)]
         );
+    }
+
+    /// A PG-seeded engine continues its own symbol's stored trade ids and
+    /// ignores other symbols'; a symbol without trades starts at 1.
+    #[tokio::test]
+    async fn pg_seed_continues_trade_ids_after_stored_max() {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let Ok(pool) = db::create_pool_sized(&url, 2).await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        db::run_migrations(&pool).await.unwrap();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
+        let (mine, other, empty) = (format!("TS{nanos}"), format!("TO{nanos}"), format!("TE{nanos}"));
+        for (symbol, trade_id) in [(&mine, 5_i64), (&mine, 9), (&other, 100)] {
+            sqlx::query(
+                "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
+                                     price_atoms, quantity_atoms)
+                 VALUES ($1, $2, 1, 2, 1, 100000000, 100000000)",
+            )
+            .bind(symbol.as_str())
+            .bind(trade_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let mut engines: HashMap<String, MatchingEngine> = [&mine, &empty]
+            .into_iter()
+            .map(|s| (s.clone(), MatchingEngine::new(PoolConfig::default()).unwrap()))
+            .collect();
+        let seeded = seed_trade_sequences(&pool, &mut engines).await;
+        let _ = sqlx::query("DELETE FROM trades WHERE symbol = ANY($1)")
+            .bind(vec![mine.clone(), other.clone()])
+            .execute(&pool)
+            .await;
+        seeded.unwrap();
+        assert_eq!(engines[&mine].last_trade_id(), 9);
+        assert_eq!(engines[&empty].last_trade_id(), 0);
+        let engine = engines.get_mut(&mine).unwrap();
+        engine.place_order(Order::new(1, Side::Sell, 100, 1, TimeInForce::GTC, 1)).unwrap();
+        let fill = engine.place_order(Order::new(2, Side::Buy, 100, 1, TimeInForce::IOC, 2)).unwrap();
+        assert_eq!((fill.fills.len(), fill.first_trade_id), (1, 10));
     }
 
     #[test]
@@ -561,6 +628,10 @@ async fn main() -> anyhow::Result<()> {
             Ok(cleaned) => tracing::warn!("Cleaned up {} stale market / IOC / FOK orders", cleaned),
             Err(e) => tracing::error!("stale order cleanup failed: {e}"),
         }
+        // No snapshot or log carries the trade sequence here: continue each
+        // symbol's trade ids after the highest stored one (after the
+        // crossed-book rebuild above, which replaces engines).
+        seed_trade_sequences(&pool, &mut engines).await?;
     }
 
     // Keep one handle for the leader-election lease task (below).

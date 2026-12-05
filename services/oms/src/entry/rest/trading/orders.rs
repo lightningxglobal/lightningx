@@ -273,6 +273,28 @@ pub(crate) struct PlaceOrderRequest {
     reduce_only: bool,
 }
 
+/// What Redis knows about a client order id for a new order.
+pub(crate) enum KnownClientOrder {
+    /// The id is not taken: place the order.
+    New,
+    /// Redis still holds the open order: answer with it.
+    Cached(DbOrder),
+    /// The id belongs to an order Redis no longer holds (it closed; Redis
+    /// keeps the id but drops closed orders): answer from PG, never place
+    /// a second order.
+    Closed(i64),
+}
+
+/// `prior`: the order id `user_coid` maps the client id to; `cached`: that
+/// order's Redis hash, if still there.
+pub(crate) fn known_client_order(prior: Option<i64>, cached: Option<DbOrder>) -> KnownClientOrder {
+    match (prior, cached) {
+        (None, _) => KnownClientOrder::New,
+        (Some(_), Some(order)) => KnownClientOrder::Cached(order),
+        (Some(id), None) => KnownClientOrder::Closed(id),
+    }
+}
+
 pub(crate) async fn handle_place_order(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -333,11 +355,35 @@ pub(crate) async fn handle_place_order(
                     )
                     .await
                     .ok();
-                if let Some(id) = prior {
-                    if let Ok(Some(order)) =
-                        lightning_storage::redis_store::get_order(&mut conn, id, user_id).await
-                    {
+                let cached = match prior {
+                    Some(id) => lightning_storage::redis_store::get_order(&mut conn, id, user_id)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                match known_client_order(prior, cached) {
+                    KnownClientOrder::New => {}
+                    KnownClientOrder::Cached(order) => {
                         return (StatusCode::OK, Json(json!(order))).into_response();
+                    }
+                    KnownClientOrder::Closed(id) => {
+                        let row = sqlx::query_as::<_, DbOrder>(
+                            "SELECT * FROM orders WHERE id = $1 AND user_id = $2",
+                        )
+                        .bind(id)
+                        .bind(user_id)
+                        .fetch_optional(s.db.as_ref())
+                        .await;
+                        return match row {
+                            Ok(Some(order)) => (StatusCode::OK, Json(json!(order))).into_response(),
+                            // pg-writer has not written it yet, or PG is down.
+                            _ => (
+                                StatusCode::CONFLICT,
+                                Json(json!({"error": "client order key already exists; query order status"})),
+                            )
+                                .into_response(),
+                        };
                     }
                 }
             } else {
@@ -1307,6 +1353,39 @@ pub(crate) async fn handle_cancel_all_orders(
     }
 
     (StatusCode::OK, Json(json!({"cancelled": cancelled}))).into_response()
+}
+
+#[cfg(test)]
+mod client_order_id_tests {
+    use super::*;
+
+    fn order(id: i64) -> DbOrder {
+        let now = chrono::Utc::now();
+        DbOrder {
+            id,
+            user_id: 7,
+            symbol: "BTC_USDT".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            price: None,
+            quantity: 0.01,
+            filled: 0.0,
+            status: "PENDING".into(),
+            freeze_price: 0.0,
+            client_order_id: Some("K".into()),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Redis keeps a client order id after its order closes and drops the
+    /// order itself. A retry of that id must never place a second order.
+    #[test]
+    fn a_known_client_order_id_never_places_a_second_order() {
+        assert!(matches!(known_client_order(None, None), KnownClientOrder::New));
+        assert!(matches!(known_client_order(Some(5), Some(order(5))), KnownClientOrder::Cached(o) if o.id == 5));
+        assert!(matches!(known_client_order(Some(5), None), KnownClientOrder::Closed(5)));
+    }
 }
 
 #[cfg(test)]

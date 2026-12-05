@@ -8,7 +8,8 @@
 //! Skip:  it auto-skips when DATABASE_URL/REDIS_URL can't connect.
 
 use lightning_storage::redis_store::{
-    KEY_ACTIVE_ORDERS, hydrate_from_pg, is_hydrated, key_account, key_order, key_user_orders,
+    KEY_ACTIVE_ORDERS, hydrate_from_pg, is_hydrated, key_account, key_order, key_user_coid,
+    key_user_orders,
     purge_all,
 };
 use lightning_infra::db;
@@ -169,6 +170,22 @@ async fn hydrate_loads_active_orders_and_accounts() {
         // (empty range — kept to assert the closure logic stays valid even
         //  if seeded counts change.)
         assert!(!user_orders_ids.contains(tid));
+    }
+
+    // Closed rows keep their client order id taken in Redis too.
+    let closed: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, client_order_id FROM orders
+          WHERE user_id = $1 AND status NOT IN ('PENDING','TRADING')",
+    )
+    .bind(user_id)
+    .fetch_all(&pg)
+    .await
+    .unwrap();
+    assert_eq!(closed.len(), 4);
+    for (id, coid) in &closed {
+        let owner: Option<i64> = conn.hget(key_user_coid(user_id), coid).await.unwrap();
+        assert_eq!(owner, Some(*id), "closed order {id} keeps client id {coid}");
+        assert!(!user_orders_ids.contains(id), "closed order {id} is not open");
     }
 
     // Account hashes.

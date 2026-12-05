@@ -11,7 +11,8 @@
 //! - `HASH acct:{user_id}:{asset}` — fields: balance, frozen,
 //!   balance_atoms, frozen_atoms.
 //! - `SET user_assets:{user_id}` — assets a user holds (for HMGET fanout).
-//! - `HASH user_coid:{user_id}` — `client_order_id → order_id` (idempotency).
+//! - `HASH user_coid:{user_id}` — `client_order_id → order_id` (idempotency),
+//!   for open AND closed orders: an id stays taken for good, as in PG.
 //!
 //! The data model is HASH-per-record (not JSON blobs) so writers can use
 //! field-level atomic ops like `HINCRBYFLOAT` for balance/frozen, and so
@@ -236,14 +237,16 @@ async fn apply_order_upsert(
         }
     };
     // Redis holds open orders only. A closed insert (the first frame of
-    // an order that filled or closed on arrival) drops whatever is there.
+    // an order that filled or closed on arrival) drops whatever is there,
+    // but records its client order id: that id stays taken (see
+    // `drop_order`).
     if !matches!(status, 0 | 1) {
         let mut pipe = redis::pipe();
         pipe.del(key_order(id)).ignore();
         pipe.srem(KEY_ACTIVE_ORDERS, id).ignore();
         pipe.srem(key_user_orders(user_id), id).ignore();
         if !coid_str.is_empty() {
-            pipe.hdel(key_user_coid(user_id), coid_str).ignore();
+            pipe.hset(key_user_coid(user_id), coid_str, id).ignore();
         }
         pipe.query_async::<()>(conn).await?;
         return Ok(());
@@ -283,27 +286,23 @@ async fn apply_order_delete(
     drop_order(conn, p.id).await
 }
 
-/// Remove a closed order from Redis: its HASH, the open-order sets and the
-/// client-order-id index. Its PG row stays (order rows are permanent).
+/// Remove a closed order from Redis: its HASH and the open-order sets.
+/// Its client order id entry in `user_coid:{uid}` is kept for good: the PG
+/// row keeps the id under a unique index forever, and the REST entry path
+/// de-duplicates retries through this hash, so dropping it would let a
+/// retry of a filled order execute a second time.
 async fn drop_order(conn: &mut redis::aio::MultiplexedConnection, id: i64) -> anyhow::Result<()> {
-    // Read user_id + client_order_id so we can clean per-user indices too.
-    let pre: (Option<String>, Option<String>) = redis::pipe()
-        .hget(key_order(id), "user_id")
-        .hget(key_order(id), "client_order_id")
-        .query_async(conn)
+    let user_id: Option<i64> = conn
+        .hget::<_, _, Option<String>>(key_order(id), "user_id")
         .await
-        .unwrap_or((None, None));
-    let user_id: Option<i64> = pre.0.and_then(|s| s.parse().ok());
-    let coid: Option<String> = pre.1.filter(|s| !s.is_empty());
+        .unwrap_or(None)
+        .and_then(|s| s.parse().ok());
 
     let mut pipe = redis::pipe();
     pipe.del(key_order(id)).ignore();
     pipe.srem(KEY_ACTIVE_ORDERS, id).ignore();
     if let Some(uid) = user_id {
         pipe.srem(key_user_orders(uid), id).ignore();
-        if let Some(c) = coid {
-            pipe.hdel(key_user_coid(uid), c).ignore();
-        }
     }
     pipe.query_async::<()>(conn).await?;
     Ok(())
@@ -367,7 +366,8 @@ pub struct HydrateStats {
     pub user_coids: u64,
 }
 
-/// Cold-load active orders + all accounts from PG into Redis.
+/// Cold-load active orders, the client order ids of closed orders and all
+/// accounts from PG into Redis.
 ///
 /// Safe to call against a non-empty Redis — it overwrites the relevant
 /// keys. Use `is_hydrated` first if you only want to hydrate on cold start.
@@ -465,6 +465,22 @@ pub async fn hydrate_from_pg(
         }
         pipe.query_async::<()>(conn).await?;
         stats.orders = rows.len() as u64;
+    }
+    // Client order ids of closed orders stay taken (see `drop_order`).
+    let closed_coids: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT id, user_id, client_order_id FROM orders
+          WHERE client_order_id IS NOT NULL AND client_order_id <> ''
+            AND status NOT IN ('PENDING','TRADING')",
+    )
+    .fetch_all(pg)
+    .await?;
+    if !closed_coids.is_empty() {
+        let mut pipe = redis::pipe();
+        for (id, user_id, coid) in &closed_coids {
+            pipe.hset(key_user_coid(*user_id), coid, *id).ignore();
+        }
+        pipe.query_async::<()>(conn).await?;
+        stats.user_coids += closed_coids.len() as u64;
     }
     let dt_redis_orders = t_redis_orders.elapsed();
 

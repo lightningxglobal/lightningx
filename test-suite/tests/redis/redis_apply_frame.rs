@@ -6,7 +6,7 @@
 //! gracefully when Redis is unreachable.
 
 use lightning_storage::redis_store::{
-    KEY_ACTIVE_ORDERS, apply_frame, key_account, key_order, key_user_orders,
+    KEY_ACTIVE_ORDERS, apply_frame, key_account, key_order, key_user_coid, key_user_orders,
 };
 use lightning_transport::wire::persist_event::{
     AccountSetPayload, OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
@@ -126,6 +126,7 @@ async fn closed_orders_leave_the_open_sets() {
         let _: i64 = conn.srem(KEY_ACTIVE_ORDERS, id).await.unwrap_or(0);
         let _: i64 = conn.srem(key_user_orders(user_id), id).await.unwrap_or(0);
     }
+    let _: i64 = conn.del(key_user_coid(user_id)).await.unwrap_or(0);
     let row = |id: i64, status: u8, filled: f64| {
         PersistFrame::order_upsert(OrderUpsertPayload {
             id,
@@ -139,7 +140,7 @@ async fn closed_orders_leave_the_open_sets() {
             qty: 0.05,
             filled,
             freeze_price: 73000.5,
-            client_order_id: pack_str(""),
+            client_order_id: pack_str(&format!("k-{id}")),
             created_at_ms: 1_700_000_000_000,
         })
     };
@@ -161,6 +162,10 @@ async fn closed_orders_leave_the_open_sets() {
             !conn.sismember::<_, _, bool>(key_user_orders(user_id), id).await.unwrap(),
             "{id}: not in user_orders"
         );
+        // The client order id stays taken (PG keeps the row and its unique
+        // index forever): a retry must find it.
+        let owner: Option<i64> = conn.hget(key_user_coid(user_id), format!("k-{id}")).await.unwrap();
+        assert_eq!(owner, Some(id), "{id}: client order id kept");
     }
 }
 

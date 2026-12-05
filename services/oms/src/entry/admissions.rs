@@ -4,6 +4,10 @@
 //! path passes none and does not dedupe.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use crossbeam_queue::ArrayQueue;
 
 use lightning_model::{ClientOrderId, OrderTerms, OrderType, Side};
 use lightning_domain::user::models::DbOrder;
@@ -138,6 +142,17 @@ impl Admissions {
         self.history.push_back(key);
     }
 
+    /// Records the orders REST admitted for this worker's users; if a note
+    /// was lost to a full inbox, a miss is checked in PG from now on.
+    pub(crate) fn absorb(&mut self, inbox: &WorkerInbox) {
+        while let Some(note) = inbox.notes.pop() {
+            self.admit(note.user_id, note.coid, note.content, note.order_id);
+        }
+        if inbox.overflowed.swap(false, Ordering::Relaxed) {
+            self.evicted = true;
+        }
+    }
+
     /// Boot preload: records an order older than every one recorded so
     /// far (rows arrive newest first). Past capacity the order is left out
     /// and the map is marked evicted, so a miss is checked in PG.
@@ -152,6 +167,69 @@ impl Admissions {
         }
         self.by_key.insert(key, (content, order_id));
         self.history.push_front(key);
+    }
+}
+
+/// An order REST admitted with a client order id, for the worker that
+/// owns the user (split mode).
+struct AdmissionNote {
+    user_id: i64,
+    coid: ClientOrderId,
+    content: OrderContent,
+    order_id: u64,
+}
+
+/// One worker's REST notes: a bounded lock-free queue the worker drains
+/// before each order command, and a flag set when a note did not fit.
+pub(crate) struct WorkerInbox {
+    notes: ArrayQueue<AdmissionNote>,
+    overflowed: AtomicBool,
+}
+
+impl WorkerInbox {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+}
+
+type WorkerOf = Box<dyn Fn(i64) -> usize + Send + Sync>;
+
+/// The split workers' inboxes, installed when the workers start; empty in
+/// single-desk mode (REST then tells no one: that WS path has no dedupe).
+#[derive(Default)]
+pub struct AdmissionInboxes {
+    workers: OnceLock<(Box<[Arc<WorkerInbox>]>, WorkerOf)>,
+}
+
+impl AdmissionInboxes {
+    /// Creates one inbox of `capacity` notes per worker; `worker_of` maps
+    /// a user to its worker (the same index the order receiver uses).
+    pub(crate) fn install(
+        &self,
+        workers: usize,
+        capacity: usize,
+        worker_of: impl Fn(i64) -> usize + Send + Sync + 'static,
+    ) -> Box<[Arc<WorkerInbox>]> {
+        let inboxes: Box<[Arc<WorkerInbox>]> = (0..workers)
+            .map(|_| Arc::new(WorkerInbox { notes: ArrayQueue::new(capacity), overflowed: AtomicBool::new(false) }))
+            .collect();
+        let installed = self.workers.get_or_init(|| (inboxes, Box::new(worker_of)));
+        installed.0.clone()
+    }
+
+    /// Tells the owning worker that REST admitted this order. A full inbox
+    /// marks the worker's map evicted rather than losing the note quietly.
+    pub(crate) fn note(&self, user_id: i64, coid: ClientOrderId, content: OrderContent, order_id: u64) {
+        let Some((inboxes, worker_of)) = self.workers.get() else {
+            return;
+        };
+        let Some(inbox) = inboxes.get(worker_of(user_id)) else {
+            return;
+        };
+        if inbox.notes.push(AdmissionNote { user_id, coid, content, order_id }).is_err() {
+            inbox.overflowed.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -252,6 +330,24 @@ mod tests {
         admissions.admit(9, coid, one, 44);
         assert!(admissions.evicted);
         assert_eq!(admissions.seen(7, coid, &one), Seen::New);
+    }
+
+    /// Notes from REST reach the owning worker's map; a full inbox marks
+    /// that map evicted (PG fallback) instead of losing the note silently.
+    #[test]
+    fn rest_notes_reach_the_worker_and_overflow_marks_it_evicted() {
+        let inboxes = AdmissionInboxes::default();
+        let coid = ClientOrderId::parse("k").unwrap();
+        let one = OrderContent::of("BTC_USDT", &checked("0.01"));
+        inboxes.note(7, coid, one, 41); // not installed (single desk): nothing
+        let queues = inboxes.install(2, 1, |user| user as usize % 2);
+        inboxes.note(7, coid, one, 42);
+        inboxes.note(9, coid, one, 43); // inbox 1 full
+        let mut worker = Admissions::new(8);
+        assert!(queues[0].is_empty());
+        worker.absorb(&queues[1]);
+        assert_eq!(worker.seen(7, coid, &one), Seen::Same(42));
+        assert!(worker.evicted, "the lost note forces the PG fallback");
     }
 
     async fn try_pg() -> Option<sqlx::PgPool> {

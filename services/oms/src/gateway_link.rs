@@ -182,9 +182,16 @@ pub async fn start(
     .await
     .context("preload client order ids from PostgreSQL")?
     .into_iter();
+    // REST runs outside the workers: it posts the orders it admits with a
+    // client order id to the owning worker's inbox.
+    let inboxes = state.admission_inboxes.install(config.workers, COMMANDS_PER_WORKER, {
+        let config = config.clone();
+        move |user| config.worker_index(user)
+    });
     let mut commands = Vec::with_capacity(config.workers);
     for index in 0..config.workers {
         let worker_admissions = admissions.next().expect("one map per worker");
+        let inbox = inboxes[index].clone();
         let queue = Arc::new(ArrayQueue::new(COMMANDS_PER_WORKER));
         commands.push(queue.clone());
         let worker_state = state.clone();
@@ -208,6 +215,7 @@ pub async fn start(
                     mgmt_commands,
                     mgmt_results,
                     worker_admissions,
+                    inbox,
                 ))
             })?;
     }
@@ -550,11 +558,15 @@ async fn run_worker(
     // entry::admissions. PG is checked for an id only once the map has
     // evicted something, so the normal path does no database work.
     mut admissions: crate::entry::admissions::Admissions,
+    rest_admissions: Arc<crate::entry::admissions::WorkerInbox>,
 ) {
     let mut sessions = HashMap::<SessionKey, Session>::new();
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
     loop {
         let packet = commands.pop();
+        // After the pop: a note REST posted before this command arrived is
+        // in the map before the command is handled.
+        admissions.absorb(&rest_admissions);
         let did_mgmt = state.persist_pub.as_deref().is_some_and(|persist| {
             crate::mgmt::drain_one_mgmt(
                 &mgmt,

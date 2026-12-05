@@ -924,6 +924,17 @@ pub(crate) async fn handle_place_order(
             });
         }
 
+        // Split mode: the owning worker's dedupe map learns this order, so
+        // a WS repeat of the id is answered with it.
+        if let Some(coid) = order.client_order_id {
+            s.admission_inboxes.note(
+                user_id,
+                coid,
+                crate::entry::admissions::OrderContent::of(&req.symbol, &order),
+                db_order_id as u64,
+            );
+        }
+
         let update = match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
             Ok(Ok(msg)) => msg,
             // No engine answer in time: the order is still pending; its
@@ -1453,6 +1464,36 @@ mod client_order_id_tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         let _: () = redis::AsyncCommands::del(&mut redis, &key).await.unwrap();
+    }
+
+    /// Split mode: an order REST admits with a client order id is posted
+    /// to the owning worker's map, so a WS repeat in the same uptime is
+    /// answered with it instead of placed again.
+    #[tokio::test]
+    async fn rest_admission_reaches_the_worker_map() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let uid: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+            .bind(format!("rest_to_ws_{nanos}@lightning.test"))
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        let state = AppState { db: Arc::new(pg), ..crate::entry::rest::test_state(uid) };
+        state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
+        let inboxes = state.admission_inboxes.install(2, 8, |_| 1);
+
+        let placed = body(place_with_client_id(&state, uid, "R").await.unwrap()).await;
+        let order_id: u64 = placed["order_id"].as_str().unwrap().parse().unwrap();
+        let mut worker = crate::entry::admissions::Admissions::new(8);
+        worker.absorb(&inboxes[1]);
+        let order = crate::entry::order_input::check_order(&request("R").input(), lightning_model::OrderSource::ApiWs).unwrap();
+        let content = crate::entry::admissions::OrderContent::of("BTC_USDT", &order);
+        let coid = lightning_model::ClientOrderId::parse("R").unwrap();
+        assert_eq!(worker.seen(uid, coid, &content), crate::entry::admissions::Seen::Same(order_id));
+        assert!(inboxes[0].is_empty(), "only the owning worker is told");
     }
 
     /// PostgreSQL cannot be read: 503, nothing placed.

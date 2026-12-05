@@ -235,6 +235,9 @@ pub struct AppState {
     pub risk_tiers: Arc<Vec<(i64, u8)>>,
     /// Wallet <-> trading-account transfers.
     pub transfers: Arc<crate::transfer::TransferService>,
+    /// Split mode: where REST posts the orders it admitted with a client
+    /// order id, so the owning worker's dedupe map knows them.
+    pub admission_inboxes: Arc<crate::entry::admissions::AdmissionInboxes>,
 }
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
@@ -290,6 +293,7 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
             crate::gateway_link::new_user_locks(),
             user_tx,
         )),
+        admission_inboxes: Default::default(),
     }
 }
 

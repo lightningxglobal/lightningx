@@ -7,14 +7,15 @@
 //!     the maker owned by shard 0 and the taker by shard 1, so each shard
 //!     publishes only its own user's fill.
 //!
-//! One scenario, BTC_USDT, whose trades and fills the test clears first
-//! (each test's engine starts an empty journal, so its ids start at 1):
-//!   1. A sells 0.01 @ 50 000 (rests), B buys it → trade 1: A maker,
-//!      B taker, both opening (no PnL); Σ fill fees = insurance-fund delta;
-//!   2. A bids 0.01 @ 51 000 (rests), B sells into it → trade 2: B
-//!      closes its long +10 USDT, A its short −10 USDT;
-//!   3. A sells 0.01 @ 51 000 (rests) and buys it back itself → trade 3
-//!      with two fills, both A's.
+//! One scenario in SOL_USDT, a listed symbol no other test trades or
+//! seeds; the test clears its trades and fills first (each test's engine
+//! starts an empty journal, so its ids start at 1):
+//!   1. A sells 1 @ 150 (rests), B buys it → trade 1: A maker, B taker,
+//!      both opening (no PnL); Σ fill fees = insurance-fund delta;
+//!   2. A bids 1 @ 153 (rests), B sells into it → trade 2: B closes its
+//!      long +3 USDT, A its short −3 USDT;
+//!   3. A sells 1 @ 153 (rests) and buys it back itself → trade 3 with two
+//!      fills, both A's.
 //!
 //! The insurance fund grows by exactly the fees of the fills, every trade.
 
@@ -33,13 +34,15 @@ use lightning_model::{Liquidity, Side};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-const SYMBOL: &str = "BTC_USDT";
+/// Only this test uses it: clearing its trades and fills touches no other
+/// test's data.
+const SYMBOL: &str = "SOL_USDT";
 const JWT: &str = "fills-rows-secret-0123456789abcdef0123456789abcdef0123";
 const MGMT_TOKEN: &str = "fills-rows-mgmt-0123456789abcdef0123456789abcdef";
 const WALLET_ATOMS: i64 = 1_000_000_000_000;
 const ONE_USDT: i64 = 100_000_000;
-/// 0.01 in atoms.
-const QTY_ATOMS: i64 = 1_000_000;
+/// 1 SOL in atoms.
+const QTY_ATOMS: i64 = 100_000_000;
 
 fn log_file(name: &str) -> Stdio {
     std::fs::OpenOptions::new()
@@ -184,7 +187,7 @@ async fn rest_place(http: &reqwest::Client, rest: &str, token: &str, side: &str,
         .post(format!("{rest}/api/orders"))
         .bearer_auth(token)
         .json(&json!({
-            "symbol": SYMBOL, "side": side, "order_type": "limit", "price": price, "quantity": "0.01",
+            "symbol": SYMBOL, "side": side, "order_type": "limit", "price": price, "quantity": "1",
         }))
         .send()
         .await
@@ -316,46 +319,46 @@ async fn scenario(pg: &PgPool, rest: &str, a: &(i64, String), b: &(i64, String))
     let (buy, sell) = (i16::from(Side::Buy.code()), i16::from(Side::Sell.code()));
 
     // 1. A rests a sell, B takes it: both open a position.
-    let a_sell = rest_place(&http, rest, &a.1, "sell", "50000").await;
+    let a_sell = rest_place(&http, rest, &a.1, "sell", "150").await;
     wait_status(pg, a_sell, lightning_model::OrderStatus::Open).await;
-    let b_buy = rest_place(&http, rest, &b.1, "buy", "50000").await;
+    let b_buy = rest_place(&http, rest, &b.1, "buy", "150").await;
     let first = 1;
     let [m, t] = fills_of(pg, first).await;
     assert_eq!((m.liquidity, m.order_id, m.user_id, m.side), (maker, a_sell, a.0, sell), "{m:?}");
     assert_eq!((t.liquidity, t.order_id, t.user_id, t.side), (taker, b_buy, b.0, buy), "{t:?}");
     for fill in [m, t] {
-        assert_eq!((fill.price_atoms, fill.quantity_atoms), (50_000 * ONE_USDT, QTY_ATOMS), "{fill:?}");
+        assert_eq!((fill.price_atoms, fill.quantity_atoms), (150 * ONE_USDT, QTY_ATOMS), "{fill:?}");
         assert_eq!(fill.realized_pnl_atoms, 0, "an opening fill realizes nothing: {fill:?}");
     }
     assert!(t.fee_atoms > 0, "the taker pays a fee: {t:?}");
-    assert_eq!(trade_row(pg, first).await, (b_buy, a_sell, buy, 50_000 * ONE_USDT, QTY_ATOMS));
+    assert_eq!(trade_row(pg, first).await, (b_buy, a_sell, buy, 150 * ONE_USDT, QTY_ATOMS));
     let mut fees = m.fee_atoms + t.fee_atoms;
     expect_fund(pg, fund_before, fees, "trade 1").await;
 
     // 2. A bids higher, B sells into it: both close, B with a profit.
-    let a_buy = rest_place(&http, rest, &a.1, "buy", "51000").await;
+    let a_buy = rest_place(&http, rest, &a.1, "buy", "153").await;
     wait_status(pg, a_buy, lightning_model::OrderStatus::Open).await;
-    let b_sell = rest_place(&http, rest, &b.1, "sell", "51000").await;
+    let b_sell = rest_place(&http, rest, &b.1, "sell", "153").await;
     let second = 2;
     let [m, t] = fills_of(pg, second).await;
     assert_eq!((m.liquidity, m.order_id, m.user_id, m.side), (maker, a_buy, a.0, buy), "{m:?}");
     assert_eq!((t.liquidity, t.order_id, t.user_id, t.side), (taker, b_sell, b.0, sell), "{t:?}");
-    // 0.01 × (51 000 − 50 000) = 10 USDT.
-    assert_eq!(t.realized_pnl_atoms, 10 * ONE_USDT, "B closes its long: {t:?}");
-    assert_eq!(m.realized_pnl_atoms, -10 * ONE_USDT, "A closes its short: {m:?}");
-    assert_eq!(trade_row(pg, second).await, (a_buy, b_sell, sell, 51_000 * ONE_USDT, QTY_ATOMS));
+    // 1 × (153 − 150) = 3 USDT.
+    assert_eq!(t.realized_pnl_atoms, 3 * ONE_USDT, "B closes its long: {t:?}");
+    assert_eq!(m.realized_pnl_atoms, -3 * ONE_USDT, "A closes its short: {m:?}");
+    assert_eq!(trade_row(pg, second).await, (a_buy, b_sell, sell, 153 * ONE_USDT, QTY_ATOMS));
     fees += m.fee_atoms + t.fee_atoms;
     expect_fund(pg, fund_before, fees, "trade 2").await;
 
     // 3. A trades with itself: still one fill per side.
-    let a_rest = rest_place(&http, rest, &a.1, "sell", "51000").await;
+    let a_rest = rest_place(&http, rest, &a.1, "sell", "153").await;
     wait_status(pg, a_rest, lightning_model::OrderStatus::Open).await;
-    let a_take = rest_place(&http, rest, &a.1, "buy", "51000").await;
+    let a_take = rest_place(&http, rest, &a.1, "buy", "153").await;
     let third = 3;
     let [m, t] = fills_of(pg, third).await;
     assert_eq!((m.liquidity, m.order_id, m.user_id, m.side), (maker, a_rest, a.0, sell), "{m:?}");
     assert_eq!((t.liquidity, t.order_id, t.user_id, t.side), (taker, a_take, a.0, buy), "{t:?}");
-    assert_eq!(trade_row(pg, third).await, (a_take, a_rest, buy, 51_000 * ONE_USDT, QTY_ATOMS));
+    assert_eq!(trade_row(pg, third).await, (a_take, a_rest, buy, 153 * ONE_USDT, QTY_ATOMS));
     fees += m.fee_atoms + t.fee_atoms;
     expect_fund(pg, fund_before, fees, "trade 3").await;
 

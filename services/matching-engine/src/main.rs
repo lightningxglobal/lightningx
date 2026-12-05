@@ -84,16 +84,19 @@ async fn seed_trade_sequences(
                 .bind(symbol.as_str())
                 .fetch_one(pool)
                 .await?;
-        // trades.trade_id has CHECK (> 0); a negative max means the table
-        // is not what this engine expects: refuse rather than restart at 1.
-        let last_id = u64::try_from(last)
-            .map_err(|_| anyhow::anyhow!("[{symbol}] negative MAX(trade_id) {last} in trades"))?;
-        engine.seed_trade_sequence(last_id);
+        engine.seed_trade_sequence(stored_last_trade_id(symbol, last)?);
         if last > 0 {
             tracing::info!("[{symbol}] trade ids continue after {last}");
         }
     }
     Ok(())
+}
+
+/// The stored `MAX(trade_id)` as the engine's last trade id. trades.trade_id
+/// has CHECK (> 0), so a negative max means the table is not what this
+/// engine expects: refuse rather than restart ids at 1.
+fn stored_last_trade_id(symbol: &str, max: i64) -> anyhow::Result<u64> {
+    u64::try_from(max).map_err(|_| anyhow::anyhow!("[{symbol}] negative MAX(trade_id) {max} in trades"))
 }
 
 #[cfg(test)]
@@ -243,6 +246,14 @@ mod tests {
         engine.place_order(Order::new(1, Side::Sell, 100, 1, TimeInForce::GTC, 1)).unwrap();
         let fill = engine.place_order(Order::new(2, Side::Buy, 100, 1, TimeInForce::IOC, 2)).unwrap();
         assert_eq!((fill.fills.len(), fill.first_trade_id), (1, 10));
+    }
+
+    #[test]
+    fn negative_stored_trade_id_max_fails_the_boot() {
+        assert_eq!(stored_last_trade_id("BTC_USDT", 0).unwrap(), 0);
+        assert_eq!(stored_last_trade_id("BTC_USDT", 41).unwrap(), 41);
+        let err = stored_last_trade_id("BTC_USDT", -1).unwrap_err().to_string();
+        assert!(err.contains("BTC_USDT") && err.contains("-1"), "{err}");
     }
 
     #[test]

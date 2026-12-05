@@ -52,6 +52,8 @@ pub(crate) fn run_order_send(
                 remember_runtime_order(
                     &order_meta_cache, coid, uid as i64, freeze,
                     rules.lots_to_quantity(req.quantity_lots), side, req.symbol, 0,
+                    lightning_transport::wire::sbe::tif_from_wire(req.time_in_force)
+                        .unwrap_or(lightning_model::TimeInForce::GTC),
                 );
                 match publish_matching_command(oms_mode, publisher, |publisher| {
                     publisher.publish_new_order(req)
@@ -145,6 +147,7 @@ pub(crate) fn run_order_send(
                         side,
                         symbol,
                         0, // liq close side has no margin reservation
+                        lightning_model::TimeInForce::IOC,
                     );
                     if liq_ticks != 0 {
                         if let Some(mut m) = order_meta_cache.get_mut(&order_id) {
@@ -325,6 +328,7 @@ pub(crate) fn run_order_send(
                         side,
                         symbol,
                         initial_margin_atoms,
+                        row_meta.terms.time_in_force,
                     );
                     pending_meta.insert(order_id, row_meta);
                     forward_origin_send.insert(order_id, ingress_desk_id);

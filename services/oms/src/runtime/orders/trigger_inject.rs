@@ -194,6 +194,7 @@ pub(crate) async fn inject_trigger_order(
         side,
         sym16,
         margin,
+        tif,
     );
     let req = SbeNewOrder {
         client_order_id: order_id as u64,

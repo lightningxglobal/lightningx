@@ -27,6 +27,9 @@ pub(crate) struct OrderRuntimeMeta {
     /// Why the OMS itself asked the engine to cancel this order (the engine
     /// cannot know); `None` = the user's cancel.
     pub(crate) cancel_reason: Option<OrderReason>,
+    /// Narrows the engine's coarse "not filled" reject code when the
+    /// placement metadata is gone (see `engine_reject_reason`).
+    pub(crate) time_in_force: TimeInForce,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -39,6 +42,7 @@ pub(crate) fn remember_runtime_order(
     side: Side,
     symbol: [u8; 16],
     initial_margin_atoms: i64,
+    time_in_force: TimeInForce,
 ) {
     // A cancel reason noted before the engine answered stays with the order.
     let cancel_reason = cache.get(&order_id).and_then(|m| m.cancel_reason);
@@ -55,6 +59,7 @@ pub(crate) fn remember_runtime_order(
             liq_price_ticks: 0,
             remaining_margin_atoms: initial_margin_atoms,
             cancel_reason,
+            time_in_force,
         },
     );
 }
@@ -235,6 +240,10 @@ pub(crate) async fn preload_open_orders(
                 liq_price_ticks: 0,
                 remaining_margin_atoms,
                 cancel_reason: None,
+                time_in_force: u8::try_from(time_in_force)
+                    .ok()
+                    .and_then(TimeInForce::from_code)
+                    .unwrap_or(TimeInForce::GTC),
             },
         );
     }

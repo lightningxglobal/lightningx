@@ -250,7 +250,7 @@ mod tests {
         let (pending, cache) = (DashMap::new(), DashMap::new());
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(4));
         pending.insert(42, fired_trigger_meta(uid, 30));
-        remember_runtime_order(&cache, 42, uid, 47_500.0, 0.01, Side::Sell, sym("BTC_USDT"), 30);
+        remember_runtime_order(&cache, 42, uid, 47_500.0, 0.01, Side::Sell, sym("BTC_USDT"), 30, TimeInForce::GTC);
 
         refuse_unpublished_order(42, &pending, &cache, &risk, &persist, OrderReason::SystemBusy);
 
@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn oms_cancel_waits_for_maker_fill_before_releasing_remainder() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 10, 7, 100.0, 5.0, Side::Buy, sym("BTC_USDT"), 50);
+        remember_runtime_order(&cache, 10, 7, 100.0, 5.0, Side::Buy, sym("BTC_USDT"), 50, TimeInForce::GTC);
         let cancel = OrderUpdateMsg::cancelled(10, 0, 7, 2.0, 1);
         assert!(oms_cancel_waits_for_fill(&cache, &cancel));
         runtime_bump_filled(&cache, 10, 3.0);
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn runtime_meta_survives_until_terminal_remove() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 10, 7, 73000.0, 0.5, Side::Buy, sym("BTC_USDT"), 0);
+        remember_runtime_order(&cache, 10, 7, 73000.0, 0.5, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC);
 
         assert_eq!(runtime_user_id(&cache, 10), 7);
         assert_eq!(runtime_user_id(&cache, 11), 0);
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn runtime_meta_remaps_client_id_to_engine_order_id() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 10, 7, 100.0, 1.0, Side::Sell, sym("BTC_USDT"), 0);
+        remember_runtime_order(&cache, 10, 7, 100.0, 1.0, Side::Sell, sym("BTC_USDT"), 0, TimeInForce::GTC);
 
         remap_runtime_order_id(&cache, 10, 99);
 
@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn runtime_bump_filled_updates_accumulator() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, sym("X_Y"), 0);
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, sym("X_Y"), 0, TimeInForce::GTC);
         assert_eq!(runtime_meta(&cache, 5).unwrap().filled, 0.0);
         runtime_bump_filled(&cache, 5, 0.5);
         assert_eq!(runtime_meta(&cache, 5).unwrap().filled, 0.5);
@@ -331,7 +331,7 @@ mod tests {
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 5.0, Side::Buy, symbol, 5_000_000_000);
+        remember_runtime_order(&cache, 5, 1, 100.0, 5.0, Side::Buy, symbol, 5_000_000_000, TimeInForce::GTC);
         let users = Default::default();
         let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let risk = RiskEngine::new();
@@ -366,7 +366,7 @@ mod tests {
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000);
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000, TimeInForce::GTC);
         let users = Default::default();
         let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let risk = RiskEngine::new();
@@ -394,7 +394,7 @@ mod tests {
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000);
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000, TimeInForce::GTC);
         let users = Default::default();
         let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let risk = Arc::new(RiskEngine::new());
@@ -612,6 +612,41 @@ mod tests {
         })
     }
 
+    /// An engine REJECTED with the coarse "not filled" code for an order
+    /// whose placement metadata is gone: the runtime meta's time in force
+    /// narrows it (FOK → fok_not_filled, a canceled-range reason: the row
+    /// closes canceled). An order this OMS never knew gets no frame.
+    #[tokio::test]
+    async fn meta_less_reject_uses_the_runtime_time_in_force() {
+        let user = 7;
+        let state = margin_state(user, 1_000);
+        let cache = Arc::new(DashMap::new());
+        remember_runtime_order(&cache, 77, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::FOK);
+        let events = spawn_return(&state, cache.clone());
+        let rejected = |id: u64| OmsReturnEvent::Order(OrderUpdateMsg {
+            kind: OrderUpdateKind::Rejected.code(),
+            reject_reason: lightning_transport::reject_wire::NOT_FILLED, exact_reason: 0,
+            _pad1: [0; 5], sequence: 0, order_id: 0, client_order_id: id,
+            participant_id: user as u64, fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.0, timestamp: 0,
+        });
+        events.send(rejected(78)).unwrap(); // never known here
+        events.send(rejected(77)).unwrap();
+
+        let frames = std::cell::RefCell::new(Vec::new());
+        wait_for("the known order's row is closed", || {
+            frames.borrow_mut().extend(drain_frames(&state));
+            frames.borrow().iter().any(|f| f.as_order_fill_v2().is_some_and(|p| p.id == 77))
+        });
+        let frames = frames.into_inner();
+        let rows: Vec<(i64, u8, u8)> = frames
+            .iter()
+            .filter_map(|f| f.as_order_fill_v2().map(|p| (p.id, p.status, p.reason)))
+            .chain(frames.iter().filter_map(|f| f.as_order_upsert_v2().map(|p| (p.id, p.status, p.reason))))
+            .collect();
+        let fok_not_filled = OrderReason::FokNotFilled.code();
+        assert_eq!(rows, vec![(77, OrderStatus::Canceled.code(), fok_not_filled)]);
+    }
+
     fn wait_for(what: &str, done: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !done() {
@@ -628,7 +663,7 @@ mod tests {
         let user = 7;
         let state = margin_state(user, 1_000);
         let cache = Arc::new(DashMap::new());
-        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN);
+        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC);
         state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
         let before = state.risk_engine.account_view(user).unwrap();
         let events = spawn_return(&state, cache);
@@ -663,7 +698,7 @@ mod tests {
             rules.notional_scale, rules.default_leverage, rules.maintenance_rate_bps, 0,
         );
         let cache = Arc::new(DashMap::new());
-        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN);
+        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC);
         state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
         assert_eq!(state.risk_engine.account_view(user).unwrap().used_margin, BUY_MARGIN);
         let events = spawn_return(&state, cache.clone());
@@ -700,7 +735,7 @@ mod tests {
 
     /// Resting sell of the maker, as the entry path would have left it.
     fn rest_maker_order(state: &AppState, cache: &DashMap<u64, OrderRuntimeMeta>) {
-        remember_runtime_order(cache, MAKER_ORDER, MAKER, FILL_PRICE, FILL_QTY, Side::Sell, sym("BTC_USDT"), BUY_MARGIN);
+        remember_runtime_order(cache, MAKER_ORDER, MAKER, FILL_PRICE, FILL_QTY, Side::Sell, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC);
         state.risk_engine.check_and_reserve_margin(MAKER, BUY_MARGIN).unwrap();
     }
 
@@ -893,7 +928,7 @@ mod tests {
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000);
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000, TimeInForce::GTC);
         let users = crate::entry::rest::UserTxRegistry::new();
         let mut rx = connect(&users, 1, 1);
         users.get(1).unwrap().try_send((vec![0], 0)).unwrap();
@@ -920,7 +955,7 @@ mod tests {
             let state = fill_state();
             let meta_cache = Arc::new(DashMap::new());
             rest_maker_order(&state, &meta_cache);
-            remember_runtime_order(&meta_cache, 600, TAKER, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), 0);
+            remember_runtime_order(&meta_cache, 600, TAKER, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC);
 
             let (public, public_rx) = crossbeam_channel::unbounded();
             let desk_id = lightning_domain::counter_shard::owner_shard_for_user_id(MAKER) as u64;
@@ -958,7 +993,7 @@ mod tests {
         let user = 7;
         let state = margin_state(user, 1_000);
         let cache = Arc::new(DashMap::new());
-        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN);
+        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC);
         state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
         state.risk_engine.check_and_reserve_margin(user, LOW_RESERVE).unwrap();
         let order_id = 900;
@@ -1004,7 +1039,7 @@ mod tests {
         let cache = Arc::new(DashMap::new());
         let order_id = 901;
         // As inject_trigger_order leaves it: reserved at mark − 5 %.
-        remember_runtime_order(&cache, order_id, user, FILL_PRICE * 0.95, FILL_QTY, Side::Sell, sym("BTC_USDT"), LOW_RESERVE);
+        remember_runtime_order(&cache, order_id, user, FILL_PRICE * 0.95, FILL_QTY, Side::Sell, sym("BTC_USDT"), LOW_RESERVE, TimeInForce::GTC);
         state.risk_engine.check_and_reserve_margin(user, LOW_RESERVE).unwrap();
         state.pending_meta.insert(order_id, lightning_transport::OrderMeta {
             user_id: user,
@@ -1044,9 +1079,9 @@ mod tests {
     async fn maker_fill_above_its_reservation_conserves_equity() {
         let state = fill_state();
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 501, MAKER, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN);
+        remember_runtime_order(&cache, 501, MAKER, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC);
         state.risk_engine.check_and_reserve_margin(MAKER, BUY_MARGIN).unwrap();
-        remember_runtime_order(&cache, MAKER_ORDER, MAKER, FILL_PRICE * 0.95, FILL_QTY, Side::Sell, sym("BTC_USDT"), LOW_RESERVE);
+        remember_runtime_order(&cache, MAKER_ORDER, MAKER, FILL_PRICE * 0.95, FILL_QTY, Side::Sell, sym("BTC_USDT"), LOW_RESERVE, TimeInForce::GTC);
         state.risk_engine.check_and_reserve_margin(MAKER, LOW_RESERVE).unwrap();
         let before = state.risk_engine.stored_account_view(MAKER).unwrap();
         let fill = SettleTradeEntry {
@@ -1068,7 +1103,7 @@ mod tests {
     #[test]
     fn runtime_fill_consumes_only_remaining_order_margin() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, sym("X_Y"), 1_000);
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, sym("X_Y"), 1_000, TimeInForce::GTC);
 
         assert_eq!(runtime_consume_fill_margin(&cache, 5, 0.5, 300), Some(300));
         let m = runtime_meta(&cache, 5).unwrap();

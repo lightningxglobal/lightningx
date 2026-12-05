@@ -309,11 +309,11 @@ mod tests {
     #[test]
     fn cancel_uses_requested_reason() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0);
+        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC);
         runtime_bump_filled(&cache, 5, 0.25);
         note_cancel_reason(&cache, 5, OrderReason::LiquidationCanceled);
         // The engine's ACCEPTED re-records the order: the reason survives.
-        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0);
+        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC);
         runtime_bump_filled(&cache, 5, 0.25);
 
         let staged = StagedPersistFrames::default();
@@ -335,7 +335,7 @@ mod tests {
 
         // Without a recorded reason, a cancel is the user's.
         let plain = DashMap::new();
-        remember_runtime_order(&plain, 6, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0);
+        remember_runtime_order(&plain, 6, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC);
         assert_eq!(cancel_release_entry(&plain, 6).reason, OrderReason::UserCanceled);
     }
 

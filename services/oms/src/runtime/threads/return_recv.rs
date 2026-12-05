@@ -209,7 +209,8 @@ pub(crate) fn run_return_recv(
             } else {
                 order_id
             };
-            let owned = (oms_mode && runtime_user_id(&order_meta_cache, order_id) == participant_id as i64)
+            // REJECTED has order_id 0: its runtime meta is under the OMS id.
+            let owned = (oms_mode && runtime_user_id(&order_meta_cache, lookup_id_for_pending) == participant_id as i64)
                 || user_tx.get(participant_id as i64).is_some()
                 || pending_orders.contains_key(&lookup_id_for_pending)
                 || pending_meta.contains_key(&lookup_id_for_pending)
@@ -282,6 +283,7 @@ pub(crate) fn run_return_recv(
                         meta_ref.side,
                         meta_ref.symbol,
                         meta_ref.initial_margin_atoms,
+                        meta_ref.terms.time_in_force,
                     );
                     // remember_runtime_order always zeros liq_price_ticks;
                     // restore it so on_fill settles the user at the correct price.
@@ -295,7 +297,15 @@ pub(crate) fn run_return_recv(
             // The order's status and reason after this update. The engine
             // marks an IOC partial fill with remaining=0 (fills to settle,
             // no live remainder): it closes canceled / ioc_remainder.
-            let time_in_force = ws_meta.as_ref().map_or(TimeInForce::GTC, |m| m.terms.time_in_force);
+            // Without placement metadata (e.g. after an OMS restart) the
+            // runtime meta, preloaded from the order's row or recorded at
+            // send time, has the time in force.
+            let known_order = runtime_meta(&order_meta_cache, lookup_id);
+            let time_in_force = match (&ws_meta, &known_order) {
+                (Some(m), _) => m.terms.time_in_force,
+                (None, Some(known)) => known.time_in_force,
+                (None, None) => TimeInForce::GTC,
+            };
             let requested_cancel = if kind == OrderUpdateKind::Canceled {
                 runtime_meta(&order_meta_cache, order_id).and_then(|m| m.cancel_reason)
             } else {
@@ -318,6 +328,7 @@ pub(crate) fn run_return_recv(
                     remaining_margin_atoms: m.initial_margin_atoms,
                     liq_price_ticks: m.liq_price_ticks,
                     cancel_reason: None,
+                    time_in_force: m.terms.time_in_force,
                 })
                 .or_else(|| runtime_meta(&order_meta_cache, order_id))
             {
@@ -482,10 +493,16 @@ pub(crate) fn run_return_recv(
                     }
                     cancel_batch[cancel_count] = entry;
                     cancel_count += 1;
+                } else if kind == OrderUpdateKind::Rejected && known_order.is_none() {
+                    // Rule: a row is owed only for an order this OMS placed
+                    // or preloaded as live. One it never knew has no row
+                    // here to close and nothing to describe a new one.
+                    count_reject_without_meta(client_order_id, false);
                 } else if kind == OrderUpdateKind::Rejected {
                     // A rejected order without placement metadata here: its
                     // row is closed with the reason (REJECTED carries the
                     // OMS's id in client_order_id; order_id is 0).
+                    count_reject_without_meta(client_order_id, true);
                     if reject_count >= 64 {
                         publish_accepted_first(
                             &accepted_batch, &mut accepted_count,
@@ -961,5 +978,24 @@ mod tests {
             &crate::exchange_config::ExchangeConfig::new(),
             &DashMap::new(),
         );
+    }
+}
+
+/// An engine REJECTED for an order whose placement metadata is gone:
+/// `known` = the OMS still knew the order (its row is closed), otherwise
+/// nothing is published.
+fn count_reject_without_meta(order_id: u64, known: bool) {
+    use std::sync::OnceLock;
+    static KNOWN: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
+    static UNKNOWN: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
+    let (counter, what) = if known {
+        (KNOWN.get_or_init(|| lightning_infra::metrics::counter("oms_rejects_without_meta_total")), "row closed")
+    } else {
+        (UNKNOWN.get_or_init(|| lightning_infra::metrics::counter("oms_rejects_unknown_order_total")), "no row published")
+    };
+    counter.inc();
+    let n = counter.get();
+    if n == 1 || n % 10_000 == 0 {
+        tracing::warn!(order_id, n, "engine reject without placement metadata: {what}");
     }
 }

@@ -244,6 +244,22 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
   ready) → OMS → gateways → market maker. The engine cancels stale and crossed orders
   directly in PostgreSQL at startup, so the OMS must take its boot snapshot after that.
 
+#### Migration 038
+
+`038_orders_user_created_index` builds `idx_orders_user_created` with `CREATE INDEX
+CONCURRENTLY`, so writes to `orders` continue during the build. If the build fails (or the
+process stops mid-build) PostgreSQL leaves an INVALID index, and `IF NOT EXISTS` will skip it
+on the next run while the migration may already be recorded. After a failed or interrupted
+deploy check:
+
+```sql
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'idx_orders_user_created'::regclass;
+```
+
+If it is `false`: `DROP INDEX CONCURRENTLY idx_orders_user_created;`, then
+`DELETE FROM _schema_migrations WHERE version = '038_orders_user_created_index';`, and
+restart so the migration runs again.
+
 ### Boot
 
 Each trading account's order margin is rebuilt from its open orders. A boot fails (on
@@ -540,10 +556,18 @@ liquidation price, transferable) are not stored and come only from the OMS.
   "lag_note"}`; `total` counts rows under the same filters, and a page past the last has empty
   `items`. Each list reads its total and its page in one snapshot.
 - **Limits**: counts stop at 10,000 rows: `total` is at most 10,000 and `total_capped: true`
-  says there are more. Rows past the first 10,000 are unreachable by design: a page starting
-  at or past row 10,000 (page > 10000 / page_size) is empty. Each SQL statement is cut off after
-  `QUERY_STATEMENT_TIMEOUT_MS` (default 2000) and answered 503; other database errors answer
-  a generic 500 `internal error`.
+  says there are more. Rows past the first 10,000 are unreachable by design: no row past the
+  10,000th is ever returned, and a page is empty when `(page - 1) * page_size >= 10000`.
+  The pool is read-only. Each SQL statement is cut off after `QUERY_STATEMENT_TIMEOUT_MS`
+  (default 2000) and answered 503 `query timed out`; waiting longer than
+  `QUERY_ACQUIRE_TIMEOUT_MS` (default 1000) for a free connection, or an unreachable
+  database, is 503 `database unavailable`; other database errors answer a generic 500
+  `internal error`.
+- **Trades cost**: `/api/trades` reads every trade of the user (through a join on `orders`)
+  before taking one page, so its cost grows with the user's trade count: about 0.5 s at
+  300,000 trades (measured). A very active account (roughly 1.2 million trades or more) gets
+  a lasting 503 `query timed out` from it. The fix, storing `buy_user_id` / `sell_user_id`
+  on `trades` with their own indexes, is planned and not done.
 - **Order**: orders and trades newest first by `created_at` then `id`; transfers by `id`
   descending; positions by symbol; funding rows by asset. Paging is by offset, so rows written
   while a client pages can shift rows between pages.

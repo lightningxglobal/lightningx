@@ -101,7 +101,10 @@ async fn writers_stopped_then_restarted_lose_no_row() {
     };
     // Shared database: close what other runs left open (see
     // order_lifecycle_rows); orders are never deleted.
-    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3)")
+    // Only this test's symbol (its stack's single SYMBOLS value): other
+    // symbols' open orders belong to other tests.
+    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND symbol = $1")
+        .bind(SYMBOL)
         .execute(&pg)
         .await
         .expect("close leftover open orders");

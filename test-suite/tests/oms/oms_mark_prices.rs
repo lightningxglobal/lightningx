@@ -145,7 +145,10 @@ async fn posted_marks_gate_transfers_out() {
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
     let _drill_guard = DrillGuard::acquire();
     // See oms_mgmt_transfer: leftover open orders would stop the boot.
-    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3)")
+    // Only this test's symbol (its stack's single SYMBOLS value): other
+    // symbols' open orders belong to other tests.
+    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND symbol = $1")
+        .bind(SYMBOL)
         .execute(&pg)
         .await
         .expect("close leftover open orders");

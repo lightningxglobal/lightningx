@@ -85,7 +85,10 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
     // Shared database: the engine of this run starts its order ids again,
     // and the OMS boot matches open orders to trades by order id. Close
     // what other runs left open; orders are never deleted.
-    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3)")
+    // Only this test's symbol (its stack's single SYMBOLS value): other
+    // symbols' open orders belong to other tests.
+    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND symbol = $1")
+        .bind(SYMBOL)
         .execute(&pg)
         .await
         .expect("close leftover open orders");

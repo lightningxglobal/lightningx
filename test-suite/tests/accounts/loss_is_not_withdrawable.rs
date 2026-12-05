@@ -134,7 +134,10 @@ async fn start(control_port: u16, desk_port: u16) -> Option<(sqlx::PgPool, Stack
     // preloaded by the desk, and a persisted funding schedule could settle
     // funding (against other tests' positions) in the middle of this test.
     // Close the former and drop the latter; orders are never deleted.
-    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3)")
+    // Only this test's symbol (its stack's single SYMBOLS value): other
+    // symbols' open orders belong to other tests.
+    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND symbol = $1")
+        .bind(SYMBOL)
         .execute(&pg)
         .await
         .expect("close leftover open orders");

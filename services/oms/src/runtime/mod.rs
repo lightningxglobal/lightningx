@@ -1130,6 +1130,44 @@ mod tests {
         cleanup_boot_user(&pg, user).await;
     }
 
+    /// Closed order rows stay in PostgreSQL. The boot preload, read in
+    /// the hydrate's REPEATABLE READ snapshot, restores only the open ones
+    /// and checks only their fills against trades: a closed row whose
+    /// fills disagree with its trades must not refuse a split-mode boot,
+    /// and closed rows hold no margin.
+    #[tokio::test]
+    async fn boot_preload_ignores_closed_rows_and_restores_open_margin() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let (open, filled, cancelled, rejected) =
+            (boot_order_id(), boot_order_id(), boot_order_id(), boot_order_id());
+        insert_order(&pg, open, user, "PENDING", ONE_USDT / 100, 0).await;
+        // Filled 0.01 but only 0.005 in trades.
+        insert_order(&pg, filled, user, "COMPLETED", ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_buy_trade(&pg, filled, 50_000 * ONE_USDT, ONE_USDT / 200).await;
+        // Partly filled with no trade rows at all.
+        insert_order(&pg, cancelled, user, "CANCELED", 2 * ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_order(&pg, rejected, user, "REJECTED", ONE_USDT / 100, 0).await;
+
+        let engine = lightning_domain::risk::RiskEngine::new();
+        let restored = DashMap::new();
+        let shard = boot_shard(user);
+        crate::risk::risk_persist::hydrate_with_pending_transfers(
+            &engine, &pg, shard, shard.unwrap(), &restored, /*refuse_inconsistent=*/ true,
+        )
+        .await
+        .expect("closed rows must not refuse the boot");
+
+        let ids: std::collections::HashSet<u64> = restored.iter().map(|e| *e.key()).collect();
+        assert_eq!(ids, std::collections::HashSet::from([open as u64]));
+        assert_eq!(runtime_meta(&restored, open as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+        assert_eq!(order_margin_by_user(&restored), HashMap::from([(user, BUY_MARGIN)]));
+        cleanup_boot_user(&pg, user).await;
+    }
+
     /// A partly filled open order comes back with the margin its unfilled
     /// part still held before the restart: what the fill path left.
     #[tokio::test]

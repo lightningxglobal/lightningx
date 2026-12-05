@@ -133,6 +133,7 @@ pub(crate) fn db_batch_settle_trade(
         ) {
             publish_frame(persist_pub, &frame);
         }
+        crate::risk::account_push::push_stored(user_tx, risk_engine, e.maker_uid);
     }
 
     // Fills settle in the trading accounts only (above and in the

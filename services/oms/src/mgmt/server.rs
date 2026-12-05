@@ -311,7 +311,7 @@ mod tests {
         let (shard, foreign) = ((user % 2) as u16, user + 1);
 
         let engine = RiskEngine::new();
-        let transfers = Arc::new(TransferService::new(crate::gateway_link::new_user_locks()));
+        let transfers = Arc::new(TransferService::new(crate::gateway_link::new_user_locks(), Default::default()));
         let queues = MgmtQueues::new(1);
         let persist = Arc::new(ArrayQueue::<PersistFrame>::new(16));
         let stop = Arc::new(AtomicBool::new(false));

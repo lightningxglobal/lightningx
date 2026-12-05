@@ -9,7 +9,7 @@ use lightning_transport::wire::persist_event::{PersistFrame, TransferAppliedPayl
 use sqlx::PgPool;
 
 use super::{Dedup, Outcome};
-use crate::entry::rest::AppState;
+use crate::entry::rest::{AppState, UserTxRegistry};
 use crate::gateway_link::{UserLock, user_state_lock};
 use crate::mgmt::{Delivery, Dispatch, MgmtCommand};
 use crate::runtime::{PersistSink, SpinningQueue};
@@ -89,17 +89,21 @@ pub(crate) enum Executor<'a> {
 pub struct TransferService {
     dedup: Dedup,
     locks: Arc<[UserLock]>,
+    user_tx: Arc<UserTxRegistry>,
 }
 
 impl TransferService {
-    /// `locks` must be the table the fill/cancel settlement paths lock.
-    pub fn new(locks: Arc<[UserLock]>) -> Self {
-        Self { dedup: Dedup::default(), locks }
+    /// `locks` must be the table the fill/cancel settlement paths lock;
+    /// `user_tx` the registry of the customers' WebSocket channels.
+    pub fn new(locks: Arc<[UserLock]>, user_tx: Arc<UserTxRegistry>) -> Self {
+        Self { dedup: Dedup::default(), locks, user_tx }
     }
 
     /// [`apply_in_memory`] under the user's state lock. Settlement holds the
     /// same lock, and `on_fill` removes a closed position before it debits
-    /// the loss: a transfer in between would see neither.
+    /// the loss: a transfer in between would see neither. A transfer the
+    /// engine applies now (not a replayed outcome) pushes the account to
+    /// the user's WebSocket.
     pub(crate) fn apply_locked(
         &self,
         engine: &RiskEngine,
@@ -113,7 +117,14 @@ impl TransferService {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        apply_in_memory(engine, &self.dedup, sink, row_id, user, direction, amount)
+        // Every call for this user holds the lock, so no other call can
+        // record this id between the check and the apply.
+        let first = self.dedup.get(row_id).is_none();
+        let outcome = apply_in_memory(engine, &self.dedup, sink, row_id, user, direction, amount);
+        if first && outcome == Outcome::Applied {
+            crate::risk::account_push::push_marked(&self.user_tx, engine, user);
+        }
+        outcome
     }
 
     /// Single-desk entry: [`Self::submit_with`] on the calling thread.
@@ -286,6 +297,29 @@ mod tests {
         assert_eq!(frames.transfer_ids(), vec![2]);
     }
 
+    /// One push of the post-transfer account per applied transfer, both
+    /// directions; a replay or a refusal pushes nothing.
+    #[test]
+    fn applied_transfer_pushes_the_trading_account_once() {
+        use crate::risk::account_push::tests::{as_pushed, connect, pushed};
+        let engine = RiskEngine::new();
+        let user_tx = Arc::new(UserTxRegistry::new());
+        let service = TransferService::new(crate::gateway_link::new_user_locks(), user_tx.clone());
+        let mut rx = connect(&user_tx, 7, 8);
+        let frames = Frames::default();
+
+        service.apply_locked(&engine, &frames, 1, 7, TransferDirection::ToTrading, 1_000);
+        let after_in = as_pushed(engine.account_view(7).unwrap());
+        service.apply_locked(&engine, &frames, 1, 7, TransferDirection::ToTrading, 1_000);
+        let refused = service.apply_locked(&engine, &frames, 2, 7, TransferDirection::ToFunding, 5_000);
+        assert_eq!(refused, Outcome::Rejected(TransferRejectReason::InsufficientTransferable));
+        service.apply_locked(&engine, &frames, 3, 7, TransferDirection::ToFunding, 400);
+        let after_out = as_pushed(engine.account_view(7).unwrap());
+
+        assert_eq!((after_in.0, after_out.0), (1_000, 600));
+        assert_eq!(pushed(&mut rx), vec![after_in, after_out]);
+    }
+
     /// Pins the single-desk race: settlement holds the user's lock between
     /// removing a closed position and debiting its loss. A transfer out in
     /// that moment must wait, then see the debited account.
@@ -293,7 +327,7 @@ mod tests {
     fn transfer_waits_for_settlement_between_position_removal_and_debit() {
         let engine = RiskEngine::new();
         let locks = crate::gateway_link::new_user_locks();
-        let service = TransferService::new(locks.clone());
+        let service = TransferService::new(locks.clone(), Default::default());
         let deposit = service.apply_locked(&engine, &Frames::default(), 1, 7, TransferDirection::ToTrading, 1_000);
         assert_eq!(deposit, Outcome::Applied);
 
@@ -340,7 +374,7 @@ mod tests {
         assert!(engine.positions.get(&(2, sym)).is_some());
 
         let locks = crate::gateway_link::new_user_locks();
-        let service = TransferService::new(locks.clone());
+        let service = TransferService::new(locks.clone(), Default::default());
         let (started, leg_running) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
             let (service, engine) = (&service, &engine);
@@ -409,7 +443,7 @@ mod tests {
             .unwrap();
         let engine = RiskEngine::new();
         let queue = ArrayQueue::new(16);
-        let service = TransferService::new(crate::gateway_link::new_user_locks());
+        let service = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let exec = Executor::Direct { engine: &engine, queue: &queue };
         let submit = |direction, amount, client_id: &'static str| {
             service.submit_with(&pg, &exec, user, direction, amount, client_id)

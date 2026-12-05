@@ -632,10 +632,14 @@ pub(crate) fn run_return_recv(
             }
 
             // Phase 2: update position state on every fill.
+            // The user whose fill settled here; pushed once the terminal
+            // release below has run too.
+            let mut settled_user = None;
             if kind == order_update_kind::FILLED
                 || kind == order_update_kind::PARTIAL_FILL
             {
                 if let Some(meta) = runtime_meta(&order_meta_cache, order_id) {
+                    settled_user = Some(meta.user_id);
                     // The single-desk lock above is keyed on the participant.
                     debug_assert!(desk_user_locks.is_none() || meta.user_id == participant_id as i64);
                     let sym_end =
@@ -764,6 +768,9 @@ pub(crate) fn run_return_recv(
                     engine_to_public_recv.remove(&engine_order_id);
                 }
                 remove_runtime_order(&order_meta_cache, order_id, client_order_id);
+            }
+            if let Some(user_id) = settled_user {
+                crate::risk::account_push::push_stored(&user_tx, &risk_engine, user_id);
             }
         }
 

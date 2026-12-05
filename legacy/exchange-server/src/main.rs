@@ -385,6 +385,7 @@ async fn main() -> anyhow::Result<()> {
         // No persist stream here, so transfers answer 503.
         transfers: Arc::new(lightning_oms::transfer::TransferService::new(
             lightning_oms::gateway_link::new_user_locks(),
+            Default::default(),
         )),
     };
 

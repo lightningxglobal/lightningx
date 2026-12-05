@@ -162,7 +162,7 @@ mod tests {
     async fn boot(pg: &PgPool, user: i64) -> (std::sync::Arc<RiskEngine>, ArrayQueue<PersistFrame>) {
         let engine = RiskEngine::new();
         let queue = ArrayQueue::new(16);
-        let transfers = TransferService::new(crate::gateway_link::new_user_locks());
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let shard = Some(((user % i64::from(SHARDS)) as u16, SHARDS));
         hydrate_and_redeliver(&engine, pg, shard, shard.unwrap(), &transfers, &queue).await.unwrap();
         (engine, queue)

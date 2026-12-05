@@ -252,6 +252,7 @@ pub(crate) fn load_account_if_absent(s: &AppState, user_id: i64) {
 #[cfg(test)]
 pub(crate) fn test_state(user_id: i64) -> AppState {
     let read_pool = Arc::new(crate::conn::read_actor::ReadActorPool::new());
+    let user_tx = Arc::new(UserTxRegistry::new());
     AppState {
         db: Arc::new(
             sqlx::postgres::PgPoolOptions::new()
@@ -263,7 +264,7 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         public_market_data_enabled: false,
         response_stream_id: 0,
         desk_id: lightning_domain::counter_shard::owner_shard_for_user_id(user_id),
-        user_tx: Arc::new(UserTxRegistry::new()),
+        user_tx: user_tx.clone(),
         next_order_id: Arc::new(AtomicU64::new(1)),
         aeron_cmd_tx: Some(Arc::new(crossbeam_queue::ArrayQueue::new(16))),
         counter_forward_tx: None,
@@ -287,6 +288,7 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         risk_tiers: Arc::new(Vec::new()),
         transfers: Arc::new(crate::transfer::TransferService::new(
             crate::gateway_link::new_user_locks(),
+            user_tx,
         )),
     }
 }

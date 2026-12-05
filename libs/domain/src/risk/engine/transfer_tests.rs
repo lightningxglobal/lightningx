@@ -251,3 +251,15 @@ fn transfer_overflow_is_an_invalid_amount() {
     assert!(!called);
     assert_eq!(state(&engine), before);
 }
+
+#[test]
+fn stored_view_matches_the_marked_view_once_marks_are_applied() {
+    let engine = engine_with(1000);
+    engine.check_and_reserve_margin(UID, 300).unwrap();
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    engine.update_mark_price(sym(b"BTC_USDT"), 950, SCALE);
+    let stored = engine.stored_account_view(UID).unwrap();
+    assert_eq!(stored, engine.account_view(UID).unwrap());
+    assert_eq!((stored.unrealized_pnl, stored.order_margin), (-50, 300));
+    assert_eq!(engine.stored_account_view(2), None);
+}

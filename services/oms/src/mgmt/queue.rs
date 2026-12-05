@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn one_management_command_per_loop() {
         let engine = RiskEngine::new();
-        let transfers = TransferService::new(crate::gateway_link::new_user_locks());
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let queues = MgmtQueues::new(1);
         let (commands, results) = (&queues.commands[0], &queues.results);
         for c in [
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn unknown_direction_still_answers() {
         let engine = RiskEngine::new();
-        let transfers = TransferService::new(crate::gateway_link::new_user_locks());
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let queues = MgmtQueues::new(1);
         let bad = MgmtCommand { transfer_id: 4, user_id: 7, amount: 1, direction: 99 };
         queues.commands[0].push(bad).ok().unwrap();

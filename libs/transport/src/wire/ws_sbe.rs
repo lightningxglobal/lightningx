@@ -19,6 +19,7 @@ pub const PONG_MSG: u8 = 12;
 pub const ERROR_MSG: u8 = 13;
 pub const ORDERS_PLACED: u8 = 14;
 pub const ORDER_DEPTH_RESP: u8 = 15;
+pub const TRADING_ACCOUNT_UPDATE: u8 = 16;
 
 // ── Broadcast message type constants ─────────────────────────────────────────
 pub const TRADE_MSG: u8 = 20;
@@ -162,6 +163,30 @@ pub fn encode_balance_update(asset: &str, balance: f64, available: f64, frozen: 
     v.extend_from_slice(&balance.to_le_bytes());
     v.extend_from_slice(&available.to_le_bytes());
     v.extend_from_slice(&frozen.to_le_bytes());
+    v
+}
+
+/// TRADING_ACCOUNT_UPDATE = 16  — the trading (margin) account in atoms,
+/// with the fields of `GET /api/trading-account`; `status` is the
+/// `RiskStatus` discriminant.
+/// [equity:i64][available:i64][used_margin:i64][order_margin:i64]
+/// [unrealized_pnl:i64][transferable:i64][status:u8]  → 50 B
+#[inline]
+pub fn encode_trading_account_update(
+    equity: i64,
+    available: i64,
+    used_margin: i64,
+    order_margin: i64,
+    unrealized_pnl: i64,
+    transferable: i64,
+    status: u8,
+) -> Vec<u8> {
+    let mut v = Vec::with_capacity(50);
+    v.push(TRADING_ACCOUNT_UPDATE);
+    for field in [equity, available, used_margin, order_margin, unrealized_pnl, transferable] {
+        v.extend_from_slice(&field.to_le_bytes());
+    }
+    v.push(status);
     v
 }
 
@@ -420,6 +445,17 @@ pub fn decode_order_update(buf: &[u8]) -> Option<(u64, u64, u8, f64, f64, u64)> 
     let avg_price = f64::from_le_bytes(buf[29..37].try_into().ok()?);
     let ts = u64::from_le_bytes(buf[37..45].try_into().ok()?);
     Some((order_id, client_order_id, status, filled_qty, avg_price, ts))
+}
+
+/// Decode TRADING_ACCOUNT_UPDATE = 16
+/// Returns (equity, available, used_margin, order_margin, unrealized_pnl,
+/// transferable, status)
+pub fn decode_trading_account_update(buf: &[u8]) -> Option<(i64, i64, i64, i64, i64, i64, u8)> {
+    if buf.len() < 50 || buf[0] != TRADING_ACCOUNT_UPDATE {
+        return None;
+    }
+    let field = |at: usize| buf[at..at + 8].try_into().ok().map(i64::from_le_bytes);
+    Some((field(1)?, field(9)?, field(17)?, field(25)?, field(33)?, field(41)?, buf[49]))
 }
 
 /// Decode ORDER_ACCEPTED = 3
@@ -719,6 +755,19 @@ pub fn decode_client_cancel_order(buf: &[u8]) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trading_account_update_layout_and_roundtrip() {
+        let buf = encode_trading_account_update(-1, 2, 3, 4, -5, 6, 2);
+        assert_eq!(buf.len(), 50);
+        assert_eq!(buf[0], TRADING_ACCOUNT_UPDATE);
+        let field = |at: usize| i64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
+        assert_eq!([1, 9, 17, 25, 33, 41].map(field), [-1, 2, 3, 4, -5, 6]);
+        assert_eq!(buf[49], 2);
+        assert_eq!(decode_trading_account_update(&buf), Some((-1, 2, 3, 4, -5, 6, 2)));
+        assert_eq!(decode_trading_account_update(&buf[..49]), None);
+        assert_eq!(decode_trading_account_update(&encode_pong()), None);
+    }
 
     #[test]
     fn client_place_order_integer_roundtrip() {

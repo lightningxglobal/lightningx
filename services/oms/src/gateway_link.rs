@@ -539,6 +539,7 @@ async fn apply_funding(
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             apply_delta_in_memory(&state.risk_engine, delta);
+            crate::risk::account_push::push_stored(&state.user_tx, &state.risk_engine, delta.user_id);
         }
         applied.insert(symbol, boundary);
         state.funding_view.insert(
@@ -746,5 +747,37 @@ mod tests {
             .map(|uid| config.worker_index(uid))
             .collect();
         assert_eq!(lanes, [0, 1, 2, 3, 0]);
+    }
+
+    /// Each user a funding settlement touches gets one push of the account
+    /// after the settlement.
+    #[tokio::test]
+    async fn funding_settlement_pushes_the_trading_account() {
+        use crate::risk::account_push::tests::{as_pushed, connect, pushed};
+        const SCALE: i64 = 1_000_000;
+        let (uid, symbol) = (7, lightning_transport::wire::persist_event::pack_str("BTC_USDT"));
+        let state = crate::entry::rest::test_state(uid);
+        let engine = &state.risk_engine;
+        engine.initialize_account(uid, 1_000_000_000_000);
+        engine.check_and_reserve_margin(uid, 50_000_000_000).unwrap();
+        engine.on_fill(uid, symbol, 0, 5_000_000, 100_000, 50_000_000_000, SCALE, 10, 50, 0);
+        let before = engine.stored_account_view(uid).unwrap();
+        let mut rx = connect(&state.user_tx, uid, 8);
+
+        let (decisions, decisions_rx) = mpsc::channel(1);
+        decisions.send(FundingSettledPayload {
+            symbol,
+            rate_e9: 1_000_000,
+            mark_price_ticks: 5_000_000,
+            notional_scale: SCALE,
+            settled_at_ms: 1,
+            next_settlement_at_ms: 2,
+        }).await.unwrap();
+        drop(decisions);
+        apply_funding(state.clone(), decisions_rx, new_user_locks()).await;
+
+        let after = engine.stored_account_view(uid).unwrap();
+        assert!(after.equity < before.equity, "the long paid no funding");
+        assert_eq!(pushed(&mut rx), vec![as_pushed(after)]);
     }
 }

@@ -118,6 +118,24 @@ impl RiskEngine {
         })
     }
 
+    /// [`Self::account_view`] from the account alone: uPnL is the running
+    /// total the last fill or mark tick left, not a revaluation of the
+    /// positions. One account read and no walk over the positions map, so
+    /// fill settlement can afford it per fill.
+    pub fn stored_account_view(&self, user_id: i64) -> Option<AccountView> {
+        let acct = self.accounts.get(&user_id)?;
+        let available = acct.available_margin.load(Ordering::Relaxed);
+        Some(AccountView {
+            equity: acct.equity,
+            available,
+            used_margin: acct.used_margin,
+            order_margin: acct.order_margin.load(Ordering::Relaxed),
+            unrealized_pnl: acct.unrealized_pnl,
+            transferable: transferable(available, acct.unrealized_pnl),
+            status: acct.status,
+        })
+    }
+
     /// Credits `amount` to the trading account, creating it if needed.
     /// Allowed in every status. `emit` receives the post-transfer snapshot
     /// while the exclusive guard is still held, so no later-versioned

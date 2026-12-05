@@ -464,12 +464,16 @@ mod tests {
     /// OMS binary: the taker's fill arrives as its order update, the
     /// maker's as a trade on the return worker. The market-data flag no
     /// longer reaches the return worker; with it on, the public thread
-    /// also sees the trade, as in async_main.
+    /// also sees the trade, as in async_main. Each side gets one push of
+    /// its trading account after the fill.
     #[tokio::test]
     async fn oms_fills_leave_both_wallets_alone() {
+        use crate::risk::account_push::tests::{as_pushed, connect, pushed};
         use lightning_transport::order_update_kind::{ACCEPTED, FILLED};
         for public_market_data in [false, true] {
             let state = fill_state();
+            let mut taker_rx = connect(&state.user_tx, TAKER, 64);
+            let mut maker_rx = connect(&state.user_tx, MAKER, 64);
             let locks = crate::gateway_link::new_user_locks();
             oms_command(&state, &locks, TAKER, BUY).await;
             let order_id = *state.pending_meta.iter().next().unwrap().key();
@@ -514,7 +518,38 @@ mod tests {
                 position_frame_for(frames, TAKER) && position_frame_for(frames, MAKER)
             });
             assert_settled_in_trading_accounts_only(&state, &frames);
+            let view = |uid| as_pushed(state.risk_engine.stored_account_view(uid).unwrap());
+            assert_eq!(pushed(&mut taker_rx), vec![view(TAKER)]);
+            assert_eq!(pushed(&mut maker_rx), vec![view(MAKER)]);
         }
+    }
+
+    /// A full personal channel drops the maker's push; the fill settles.
+    #[test]
+    fn maker_settlement_with_a_full_channel_still_settles() {
+        use crate::risk::account_push::tests::{connect, pushed};
+        use lightning_domain::risk::RiskEngine;
+        use crate::exchange_config::ExchangeConfig;
+
+        let cache = DashMap::new();
+        let symbol = sym("BTC_USDT");
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, 0, symbol, 5_000_000_000);
+        let users = crate::entry::rest::UserTxRegistry::new();
+        let mut rx = connect(&users, 1, 1);
+        users.get(1).unwrap().try_send((vec![0], 0)).unwrap();
+        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
+        let risk = Arc::new(RiskEngine::new());
+        risk.initialize_account(1, 100_000_000_000);
+        let config = Arc::new(ExchangeConfig::new());
+        let fill = SettleTradeEntry {
+            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
+            price: 100.0, qty: 2.0, side: 1, symbol,
+        };
+
+        db_batch_settle_trade([fill; 64], 1, &users, &persist, &risk, &config, &cache, None);
+
+        assert!(risk.positions.get(&(1, symbol)).is_some());
+        assert_eq!(pushed(&mut rx), vec![]);
     }
 
     /// desk-server binary: the public thread settles the maker with both
@@ -1150,7 +1185,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let user_locks = oms
         .as_ref()
         .map_or_else(crate::gateway_link::new_user_locks, |config| config.user_locks());
-    let transfers = Arc::new(crate::transfer::TransferService::new(user_locks.clone()));
+    // The customers' WebSocket channels; transfers push account updates.
+    let user_tx = Arc::new(crate::entry::rest::UserTxRegistry::new());
+    let transfers = Arc::new(crate::transfer::TransferService::new(user_locks.clone(), user_tx.clone()));
     // The users whose transfers this process finishes: its OMS shard, or
     // the counter shard of this desk.
     let transfer_owner = oms_shard.unwrap_or((
@@ -1379,6 +1416,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let index_agg_f = index_agg.clone();
         let engine_f = risk_engine.clone();
         let persist_f = persist_pub.clone();
+        let user_tx_f = user_tx.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1445,6 +1483,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         );
                         if !oms_mode {
                             apply_in_memory(&engine_f, &settlement);
+                            for delta in &settlement.deltas {
+                                crate::risk::account_push::push_stored(&user_tx_f, &engine_f, delta.user_id);
+                            }
                         }
                         let frame = lightning_transport::wire::persist_event::PersistFrame::funding_settled(
                             lightning_transport::wire::persist_event::FundingSettledPayload {
@@ -1481,7 +1522,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         public_market_data_enabled,
         response_stream_id,
         desk_id: desk_id as u16,
-        user_tx: Arc::new(crate::entry::rest::UserTxRegistry::new()),
+        user_tx,
         next_order_id: Arc::new(AtomicU64::new(initial_id)),
         aeron_cmd_tx: Some(aeron_cmd_tx),
         counter_forward_tx: (!oms_mode).then_some(counter_forward_tx),

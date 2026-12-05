@@ -90,12 +90,18 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return None;
     };
-    // Shared database: an engine booted from PG seeds its book from open
-    // orders. Close what other runs left open; orders are never deleted.
-    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3)")
-        .execute(&pg)
-        .await
-        .expect("close leftover open orders");
+    // Shared database: close what other runs left open in this test's
+    // symbol (the only one its engine runs); orders are never deleted.
+    // Other symbols' open orders belong to other tests (query_service
+    // asserts its own). The OMS boot still restores them, which needs only
+    // that their fills agree with their trades.
+    sqlx::query(
+        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND symbol = $1",
+    )
+    .bind(SYMBOL)
+    .execute(&pg)
+    .await
+    .expect("close leftover open orders");
     // Each test starts its own archiving driver, so its engine boots in
     // journal mode with an empty journal and issues trade ids from 1
     // whatever PostgreSQL holds (a deploy wipes both together, D9). Clear

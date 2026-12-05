@@ -98,12 +98,18 @@ mod tests {
 
     /// `method uri` against the REST router as `user` (signed in).
     async fn call_as(user: i64, state: AppState, method: &str, uri: &str) -> axum::response::Response {
+        call_with_body(user, state, method, uri, "").await
+    }
+
+    /// `method uri` with a JSON `body` ("" for none) as `user` (signed in).
+    async fn call_with_body(user: i64, state: AppState, method: &str, uri: &str, body: &str) -> axum::response::Response {
         use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
         let claims = user_service::Claims { sub: user, email: String::new(), exp: usize::MAX };
         let request = axum::http::Request::builder()
             .method(method)
             .uri(uri)
-            .body(axum::body::Body::empty())
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_owned()))
             .unwrap();
         let mut app = rest_router(state);
         with_principal(Principal::User(claims), async move { app.call(request).await.unwrap() }).await
@@ -139,11 +145,25 @@ mod tests {
             assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "order_id={bad:?}: no engine command");
             assert!(state.persist_pub.as_ref().unwrap().is_empty(), "order_id={bad:?}: no persist frame");
         }
-        // A misspelt parameter is refused too, never read as "cancel all".
-        let state = crate::entry::rest::test_state(1);
-        let response = call_as_user(state.clone(), "DELETE", "/api/orders?orderid=5").await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        // A misspelt or repeated parameter, an order_id with a symbol, or
+        // any request body is refused too, never read as "cancel all"; the
+        // refusal has the same JSON error body as the handler's own 400s.
+        for (uri, body) in [
+            ("/api/orders?orderid=5", ""),
+            ("/api/orders?order_id=5&order_id=6", ""),
+            ("/api/orders?order_id=5&symbol=BTC_USDT", ""),
+            ("/api/orders", r#"{"order_id":"5"}"#),
+            ("/api/orders?order_id=5", r#"{"order_id":"5"}"#),
+            ("/api/orders", " "),
+        ] {
+            let state = crate::entry::rest::test_state(1);
+            let response = call_with_body(1, state.clone(), "DELETE", uri, body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri} {body:?}");
+            let error = body_json(response).await;
+            assert!(error["error"].is_string(), "{uri} {body:?}: {error}");
+            assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "{uri} {body:?}: no engine command");
+            assert!(state.persist_pub.as_ref().unwrap().is_empty(), "{uri} {body:?}: no persist frame");
+        }
     }
 
     /// Reads refuse a malformed `order_id` or an unknown `status` before
@@ -156,10 +176,30 @@ mod tests {
             "/api/orders?status=CANCELED",
             "/api/orders?status=",
             "/api/orders?status=all",
+            "/api/orders?limit=0",
+            "/api/orders?limit=-1",
+            "/api/orders?status=open&limit=-1",
+            "/api/orders?limit=abc",
+            "/api/orders?order_id=1&order_id=2",
         ] {
             let response = call_as_user(crate::entry::rest::test_state(1), "GET", uri).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let error = body_json(response).await;
+            assert!(error["error"].is_string(), "{uri}: {error}");
         }
+    }
+
+    /// A database error while canceling a trigger is a 500, not "not found".
+    #[tokio::test]
+    async fn trigger_cancel_db_error_is_500() {
+        let dead = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let state = AppState { db: Arc::new(dead), ..crate::entry::rest::test_state(1) };
+        let response = crate::entry::rest::cancel_trigger_order(&state, 1, 5).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body_json(response).await["error"].is_string());
     }
 
     async fn body_json(response: axum::response::Response) -> Value {
@@ -213,13 +253,42 @@ mod tests {
         let trigger_state = pg_state(user);
         let trigger_cancel = call_as(user, trigger_state.clone(), "DELETE", &format!("/api/orders?order_id={trigger}")).await;
         let trigger_status = trigger_cancel.status();
+        let trigger_reply = body_json(trigger_cancel).await;
         let trigger_row: (i16, Option<i16>) =
             sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1").bind(trigger).fetch_one(&pg).await.unwrap();
 
         let live_state = pg_state(user);
         let live_cancel = call_as(user, live_state.clone(), "DELETE", &format!("/api/orders?order_id={live}")).await;
         let live_status = live_cancel.status();
+        let live_reply = body_json(live_cancel).await;
         let sent = live_state.aeron_cmd_tx.as_ref().unwrap().pop();
+
+        // Cancel-all: the live row is still open in PG (the engine has not
+        // answered), so it is submitted again; the other user has nothing.
+        let all = call_as(user, pg_state(user), "DELETE", "/api/orders").await;
+        let all = (all.status(), body_json(all).await);
+        let none = call_as(user + 1, pg_state(user + 1), "DELETE", "/api/orders?symbol=BTC_USDT").await;
+        let none = (none.status(), body_json(none).await);
+
+        // A new trigger answers with its id as a string.
+        let placed = call_with_body(
+            user,
+            pg_state(user),
+            "POST",
+            "/api/trigger-orders",
+            r#"{"symbol":"BTC_USDT","side":"sell","order_type":"market","trigger_price":48000,"quantity":0.01}"#,
+        )
+        .await;
+        let placed = (placed.status(), body_json(placed).await);
+        let placed_row: Option<i16> = match placed.1["order_id"].as_str().and_then(|id| id.parse::<i64>().ok()) {
+            Some(id) => sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(user)
+                .fetch_optional(&pg)
+                .await
+                .unwrap(),
+            None => None,
+        };
 
         let foreign_state = pg_state(user + 1);
         let foreign = call_as(user + 1, foreign_state.clone(), "DELETE", &format!("/api/orders?order_id={live}")).await;
@@ -240,10 +309,12 @@ mod tests {
         assert_eq!(foreign_read, json!([]), "another user's order reads as an empty list");
 
         assert_eq!(trigger_status, StatusCode::OK);
+        assert_eq!(trigger_reply, json!({"order_id": trigger.to_string(), "status": "canceled"}));
         assert_eq!(trigger_row, (5, Some(1)), "canceled / user_canceled");
         assert!(trigger_state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "a trigger cancel sends no engine command");
 
         assert_eq!(live_status, StatusCode::ACCEPTED);
+        assert_eq!(live_reply, json!({"order_id": live.to_string(), "status": "cancel_submitted"}));
         match sent {
             Some(lightning_transport::AeronCmd::Cancel(req)) => {
                 assert_eq!({ req.order_id }, live as u64);
@@ -254,6 +325,13 @@ mod tests {
 
         assert_eq!(foreign_status, StatusCode::NOT_FOUND);
         assert!(foreign_state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+
+        assert_eq!(all, (StatusCode::ACCEPTED, json!({"submitted_count": 1})));
+        assert_eq!(none, (StatusCode::OK, json!({"canceled_count": 0})));
+
+        assert_eq!(placed.0, StatusCode::OK, "{}", placed.1);
+        assert_eq!(placed.1["status"], "untriggered");
+        assert_eq!(placed_row, Some(7), "the reply's order_id is the stored untriggered row");
         println!("OMS-ROUTER-PG-TEST-RAN");
     }
 }

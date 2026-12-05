@@ -163,7 +163,7 @@ pub(crate) async fn handle_place_trigger(
                 qty_lots,
             },
         );
-    (StatusCode::OK, Json(json!({"id": id, "status": "untriggered"}))).into_response()
+    (StatusCode::OK, Json(json!({"order_id": id.to_string(), "status": "untriggered"}))).into_response()
 }
 
 /// Cancel one untriggered trigger order (`DELETE /api/orders?order_id=`
@@ -171,7 +171,10 @@ pub(crate) async fn handle_place_trigger(
 /// the caller's or has fired meanwhile.
 pub(crate) async fn cancel_trigger_order(s: &AppState, user_id: i64, id: i64) -> axum::response::Response {
     // The trigger's book entry (its fields never change after insert).
-    let row: Option<(String, i16, i64)> = sqlx::query_as(
+    let db_error = |e: sqlx::Error| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+    };
+    let row: Option<(String, i16, i64)> = match sqlx::query_as(
         "SELECT symbol, trigger_direction, trigger_price_atoms
            FROM orders WHERE id = $1 AND user_id = $2 AND status = 7",
     )
@@ -179,10 +182,16 @@ pub(crate) async fn cancel_trigger_order(s: &AppState, user_id: i64, id: i64) ->
     .bind(user_id)
     .fetch_optional(s.db.as_ref())
     .await
-    .unwrap_or(None);
+    {
+        Ok(row) => row,
+        Err(e) => return db_error(e),
+    };
     // PG decides the race against firing: only an untriggered row cancels.
     let cancelled = match row {
-        Some(_) => crate::runtime::cancel_trigger(s.db.as_ref(), user_id, id).await.unwrap_or(false),
+        Some(_) => match crate::runtime::cancel_trigger(s.db.as_ref(), user_id, id).await {
+            Ok(cancelled) => cancelled,
+            Err(e) => return db_error(e),
+        },
         None => false,
     };
     let Some((symbol, direction, trigger_atoms)) = row.filter(|_| cancelled) else {
@@ -199,7 +208,7 @@ pub(crate) async fn cancel_trigger_order(s: &AppState, user_id: i64, id: i64) ->
     }
     (
         StatusCode::OK,
-        Json(json!({"id": id, "status": "canceled"})),
+        Json(json!({"order_id": id.to_string(), "status": "canceled"})),
     )
         .into_response()
 }

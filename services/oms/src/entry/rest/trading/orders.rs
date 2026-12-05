@@ -28,6 +28,8 @@ pub(crate) fn parse_order_id(raw: &str) -> Option<i64> {
     raw.parse::<i64>().ok().filter(|&id| id > 0)
 }
 
+use axum::extract::rejection::QueryRejection;
+
 fn bad_request(message: &str) -> axum::response::Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
 }
@@ -44,11 +46,15 @@ fn orders_body(rows: &[DbOrder]) -> axum::response::Response {
 pub(crate) async fn handle_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<OrderQuery>,
+    q: Result<Query<OrderQuery>, QueryRejection>,
 ) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
+    };
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(rejection) => return bad_request(&rejection.body_text()),
     };
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
@@ -63,7 +69,11 @@ pub(crate) async fn handle_orders(
         Some(Some(codes)) => Some(codes),
         Some(None) => return bad_request("status must be open, history or an order status name"),
     };
-    let limit = q.limit.unwrap_or(50).min(500);
+    let limit = match q.limit {
+        None => 50,
+        Some(limit) if limit > 0 => limit.min(500),
+        Some(_) => return bad_request("limit must be a positive integer"),
+    };
 
     // Fast paths from Redis, which holds live orders only: a hit there is
     // fresher than PG (pg-writer may lag); a miss or an error falls
@@ -959,20 +969,32 @@ pub(crate) struct CancelQuery {
 /// untriggered trigger order through `cancel_trigger`, a live order in
 /// the engine); without `order_id` cancels all of the caller's live
 /// orders (optional `symbol=`). An `order_id` that is not a positive
-/// integer, or an unknown parameter, is a 400 and cancels nothing.
+/// integer, `order_id` together with `symbol`, an unknown or repeated
+/// parameter, or any request body is a 400 and cancels nothing: targets
+/// are query parameters only, and a target the handler cannot read must
+/// never turn into "cancel all".
 pub(crate) async fn handle_delete_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<CancelQuery>,
+    q: Result<Query<CancelQuery>, QueryRejection>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    let order_id = match q.order_id.as_deref().map(parse_order_id) {
-        None => return cancel_all_orders(&s, user_id, q.symbol).await,
-        Some(None) => return bad_request("order_id must be a positive integer"),
-        Some(Some(id)) => id,
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(rejection) => return bad_request(&rejection.body_text()),
+    };
+    if !body.is_empty() {
+        return bad_request("DELETE /api/orders takes no body; use the order_id query parameter");
+    }
+    let order_id = match (q.order_id.as_deref().map(parse_order_id), q.symbol) {
+        (None, symbol) => return cancel_all_orders(&s, user_id, symbol).await,
+        (Some(None), _) => return bad_request("order_id must be a positive integer"),
+        (Some(Some(_)), Some(_)) => return bad_request("order_id and symbol cannot be combined"),
+        (Some(Some(id)), None) => id,
     };
     if let Err(reason) = s
         .rate_limiter
@@ -1064,9 +1086,7 @@ async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::r
             }
             return (
                 StatusCode::ACCEPTED,
-                Json(json!({
-                    "cancel_submitted": order_id
-                })),
+                Json(json!({"order_id": order_id.to_string(), "status": "cancel_submitted"})),
             )
                 .into_response();
         }
@@ -1159,7 +1179,7 @@ async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::r
             .await;
     }
 
-    (StatusCode::OK, Json(json!({"cancelled": order_id}))).into_response()
+    (StatusCode::OK, Json(json!({"order_id": order_id.to_string(), "status": "canceled"}))).into_response()
 }
 
 /// DELETE /api/orders without `order_id` — cancel ALL open orders for the
@@ -1216,7 +1236,7 @@ async fn cancel_all_orders(
     };
 
     if rows.is_empty() {
-        return (StatusCode::OK, Json(json!({"cancelled": 0}))).into_response();
+        return (StatusCode::OK, Json(json!({"canceled_count": 0}))).into_response();
     }
 
     let order_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
@@ -1237,7 +1257,7 @@ async fn cancel_all_orders(
             if aeron_cmd_tx.push(AeronCmd::BatchCancel(reqs)).is_ok() {
                 return (
                     StatusCode::ACCEPTED,
-                    Json(json!({"cancel_submitted": count})),
+                    Json(json!({"submitted_count": count})),
                 )
                     .into_response();
             }
@@ -1314,7 +1334,7 @@ async fn cancel_all_orders(
         }
     }
 
-    (StatusCode::OK, Json(json!({"cancelled": cancelled}))).into_response()
+    (StatusCode::OK, Json(json!({"canceled_count": cancelled}))).into_response()
 }
 
 #[cfg(test)]

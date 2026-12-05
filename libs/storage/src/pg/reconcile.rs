@@ -5,12 +5,11 @@
 //! time. Pure SQL over indexed columns; never called from the order path.
 //!
 //! Checks:
-//! 1. Hanging frozen funds — `frozen_atoms > 0` for a user with NO open
-//!    orders at all. A correctly closed order lifecycle always releases or
-//!    consumes its freeze, so any survivor here is a leaked freeze (e.g.
-//!    crash between freeze and order INSERT). Conservative on purpose: a
-//!    user with ANY open order is skipped, so false positives are limited
-//!    to multi-asset edge cases rather than ordinary trading.
+//! 1. Hanging frozen funds — a wallet row whose `frozen_atoms` differs from
+//!    the sum (amount + fee) of that user's in-flight withdrawals of the
+//!    asset ('pending', 'approved', 'broadcast'). Withdrawals are the only
+//!    thing that freezes wallet funds: orders reserve margin in the trading
+//!    account, so open orders never explain a wallet freeze.
 //! 2. Orders/trades float/atoms drift — those tables still carry float8
 //!    originals next to the atoms twins until the order-path wire upgrade;
 //!    divergence means a code path updated one family but not the other.
@@ -91,6 +90,9 @@ impl CrossStoreReport {
 
 /// Compare recently-settled PG accounts against the Redis L1 cache.
 ///
+/// The USDT wallet is skipped: it changes in PostgreSQL only (deposits,
+/// withdrawals, transfers) and no frame carries it to Redis any more.
+///
 /// Both stores are written asynchronously from the same persist stream, so
 /// a row updated milliseconds ago may legitimately differ; only rows whose
 /// PG `updated_at` is older than `grace_secs` are compared. A transient
@@ -107,11 +109,13 @@ pub async fn check_pg_redis_accounts(
         "SELECT user_id, asset, balance_atoms, frozen_atoms
            FROM accounts
           WHERE updated_at < NOW() - make_interval(secs => $1)
+            AND asset <> $3
           ORDER BY updated_at DESC
           LIMIT $2",
     )
     .bind(grace_secs as f64)
     .bind(limit)
+    .bind(crate::pg::transfer_repository::TRANSFER_ASSET)
     .fetch_all(pool)
     .await?;
 
@@ -242,13 +246,13 @@ pub async fn check_position_invariants(pool: &PgPool) -> Result<PositionReport> 
 pub async fn check_account_invariants(pool: &PgPool) -> Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
 
-    // -- Check 1: hanging frozen funds ------------------------------------
-    let hanging_filter = "frozen_atoms > 0
-           AND NOT EXISTS (
-               SELECT 1 FROM orders o
-                WHERE o.user_id = accounts.user_id
-                  AND o.status IN ('PENDING', 'TRADING')
-           )";
+    // -- Check 1: wallet frozen = in-flight withdrawals -------------------
+    let hanging_filter = "frozen_atoms <> COALESCE((
+               SELECT SUM(w.amount_atoms + w.fee_atoms) FROM withdrawals w
+                WHERE w.user_id = accounts.user_id
+                  AND w.asset = accounts.asset
+                  AND w.status IN ('pending', 'approved', 'broadcast')
+           ), 0)";
     report.hanging_frozen_total = sqlx::query_scalar::<_, i64>(&format!(
         "SELECT COUNT(*) FROM accounts WHERE {hanging_filter}"
     ))

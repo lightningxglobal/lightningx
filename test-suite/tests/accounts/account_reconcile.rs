@@ -5,6 +5,7 @@
 
 use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
+use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_storage::pg::reconcile::check_account_invariants;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -69,6 +70,12 @@ async fn seed_open_order(pg: &PgPool, user_id: i64) -> i64 {
 }
 
 async fn cleanup(pg: &PgPool, user_ids: &[i64]) {
+    for table in ["withdrawals", "fund_audit"] {
+        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE user_id = ANY($1::bigint[])"))
+            .bind(user_ids)
+            .execute(pg)
+            .await;
+    }
     let _ = sqlx::query("DELETE FROM orders WHERE user_id = ANY($1::bigint[])")
         .bind(user_ids)
         .execute(pg)
@@ -96,25 +103,35 @@ async fn pool_enforces_synchronous_commit_on() {
     assert_eq!(value, "on");
 }
 
+/// Check 1: the wallet's frozen amount must equal the user's in-flight
+/// withdrawals (amount + fee). Open orders do not count: orders reserve
+/// margin in the trading account, never in the wallet.
 #[tokio::test]
-async fn detects_hanging_frozen_funds() {
+async fn wallet_frozen_must_match_in_flight_withdrawals() {
     let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");
         return;
     };
-    let Some(leaker) = make_user(&pg).await else {
-        eprintln!("skip: cannot make user");
-        return;
-    };
-    let Some(trader) = make_user(&pg).await else {
-        eprintln!("skip: cannot make user");
-        cleanup(&pg, &[leaker]).await;
-        return;
-    };
+    let mut users = Vec::new();
+    for _ in 0..3 {
+        let Some(user) = make_user(&pg).await else {
+            eprintln!("skip: cannot make user");
+            cleanup(&pg, &users).await;
+            return;
+        };
+        users.push(user);
+    }
+    let [withdrawing, leaker, trader] = [users[0], users[1], users[2]];
 
-    // leaker: frozen funds, zero open orders → must be flagged.
+    // withdrawing: frozen by a pending withdrawal, no orders → clean.
+    seed_account_atoms(&pg, withdrawing, "USDT", 1_000_000_000, 0).await;
+    AccountRepository::new(&pg)
+        .request_withdrawal(withdrawing, "USDT", "test", "addr", 400_000_000, 100_000_000)
+        .await
+        .expect("request withdrawal");
+    // leaker: frozen funds, no withdrawal → must be flagged.
     seed_account_atoms(&pg, leaker, "USDT", 1_000_000_000, 500_000_000).await;
-    // trader: frozen funds backed by an open order → must NOT be flagged.
+    // trader: frozen funds and an open order, no withdrawal → flagged too.
     seed_account_atoms(&pg, trader, "USDT", 1_000_000_000, 500_000_000).await;
     seed_open_order(&pg, trader).await;
 
@@ -122,18 +139,19 @@ async fn detects_hanging_frozen_funds() {
         .await
         .expect("reconcile sweep");
 
-    assert!(
+    let flagged = |user: i64| {
         report
             .hanging_frozen
             .iter()
-            .any(|r| r.user_id == leaker && r.asset == "USDT" && r.frozen_atoms == 500_000_000),
-        "leaked freeze must be reported"
-    );
+            .any(|r| r.user_id == user && r.asset == "USDT" && r.frozen_atoms == 500_000_000)
+    };
+    assert!(flagged(leaker), "frozen funds without a withdrawal must be reported");
+    assert!(flagged(trader), "an open order does not explain wallet frozen funds");
     assert!(
-        !report.hanging_frozen.iter().any(|r| r.user_id == trader),
-        "freeze backed by an open order must not be reported"
+        !report.hanging_frozen.iter().any(|r| r.user_id == withdrawing),
+        "frozen funds backed by a pending withdrawal must not be reported"
     );
 
-    cleanup(&pg, &[leaker, trader]).await;
+    cleanup(&pg, &users).await;
+    println!("account_reconcile wallet check: done");
 }
-

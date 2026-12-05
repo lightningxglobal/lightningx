@@ -107,7 +107,8 @@ async fn detects_mismatch_and_missing_between_stores() {
         eprintln!("skip: no Redis");
         return;
     };
-    let (Some(consistent), Some(diverged), Some(unhydrated)) = (
+    let (Some(consistent), Some(diverged), Some(unhydrated), Some(wallet)) = (
+        make_user(&pg).await,
         make_user(&pg).await,
         make_user(&pg).await,
         make_user(&pg).await,
@@ -115,16 +116,20 @@ async fn detects_mismatch_and_missing_between_stores() {
         eprintln!("skip: cannot create users");
         return;
     };
-    let users = [consistent, diverged, unhydrated];
+    let users = [consistent, diverged, unhydrated, wallet];
 
     // consistent: PG and Redis agree exactly.
-    seed_pg_account(&pg, consistent, "USDT", 5_000_000_000, 100).await;
-    seed_redis_account(&mut redis, consistent, "USDT", 5_000_000_000, 100).await;
+    seed_pg_account(&pg, consistent, "BTC", 5_000_000_000, 100).await;
+    seed_redis_account(&mut redis, consistent, "BTC", 5_000_000_000, 100).await;
     // diverged: Redis lost a frame and holds a stale balance.
-    seed_pg_account(&pg, diverged, "USDT", 7_000_000_000, 0).await;
-    seed_redis_account(&mut redis, diverged, "USDT", 6_900_000_000, 0).await;
+    seed_pg_account(&pg, diverged, "BTC", 7_000_000_000, 0).await;
+    seed_redis_account(&mut redis, diverged, "BTC", 6_900_000_000, 0).await;
     // unhydrated: funds in PG, no Redis key at all.
-    seed_pg_account(&pg, unhydrated, "USDT", 1_000_000_000, 0).await;
+    seed_pg_account(&pg, unhydrated, "BTC", 1_000_000_000, 0).await;
+    // wallet: the USDT wallet changes in PG only; Redis keeps whatever it
+    // was hydrated with, so a difference is expected and not compared.
+    seed_pg_account(&pg, wallet, "USDT", 3_000_000_000, 0).await;
+    seed_redis_account(&mut redis, wallet, "USDT", 1_000_000_000, 0).await;
 
     let report = check_pg_redis_accounts(&pg, &mut redis, 10, 10_000)
         .await
@@ -148,8 +153,13 @@ async fn detects_mismatch_and_missing_between_stores() {
         report.missing_in_redis >= 1,
         "funded-but-unhydrated account must count as missing"
     );
+    assert!(
+        !report.mismatched.iter().any(|m| m.user_id == wallet || m.asset == "USDT"),
+        "the USDT wallet must not be compared"
+    );
 
-    cleanup(&pg, &mut redis, &users, &["USDT"]).await;
+    cleanup(&pg, &mut redis, &users, &["BTC", "USDT"]).await;
+    println!("cross_store_reconcile: done");
 }
 
 #[tokio::test]
@@ -171,13 +181,13 @@ async fn grace_window_excludes_recent_writes() {
     // diverged from Redis on purpose. The sweep must NOT flag it.
     sqlx::query(
         "INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
-         VALUES ($1, 'USDT', 1000000000, 0)",
+         VALUES ($1, 'BTC', 1000000000, 0)",
     )
     .bind(user)
     .execute(&pg)
     .await
     .expect("insert fresh row");
-    seed_redis_account(&mut redis, user, "USDT", 999, 0).await;
+    seed_redis_account(&mut redis, user, "BTC", 999, 0).await;
 
     let report = check_pg_redis_accounts(&pg, &mut redis, 30, 10_000)
         .await
@@ -187,5 +197,5 @@ async fn grace_window_excludes_recent_writes() {
         "rows inside the grace window must be skipped"
     );
 
-    cleanup(&pg, &mut redis, &[user], &["USDT"]).await;
+    cleanup(&pg, &mut redis, &[user], &["BTC"]).await;
 }

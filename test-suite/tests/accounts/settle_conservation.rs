@@ -6,12 +6,15 @@
 //!      moves between users, never appears or disappears;
 //!   2. quote-asset conservation: Σ(quote balances before) − Σ(after)
 //!      == Σ(fees collected) — the only quote sink is fee revenue;
-//!   3. no negative balances, no residual frozen after all settles.
+//!   3. no negative balances, no residual frozen after all settles — the
+//!      wallet's frozen amount equals the in-flight withdrawals (none here),
+//!      which is what the reconcile sweep's check 1 enforces.
 //!
 //! Deterministic: a fixed-seed LCG generates prices/quantities/fees, so a
 //! failure reproduces exactly.
 
 use lightning_storage::pg::account_repository::AccountRepository;
+use lightning_storage::pg::reconcile::check_account_invariants;
 use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
 use sqlx::{PgPool, Row};
@@ -185,6 +188,12 @@ async fn random_settle_sequence_conserves_funds_exactly() {
     .await
     .expect("negatives");
     assert_eq!(negatives, 0, "no negative balances");
+    let report = check_account_invariants(&pg).await.expect("reconcile sweep");
+    assert!(
+        !report.hanging_frozen.iter().any(|r| users.contains(&r.user_id)),
+        "frozen funds left without an in-flight withdrawal"
+    );
 
     cleanup(&pg, &users).await;
+    println!("settle_conservation: done");
 }

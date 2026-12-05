@@ -744,8 +744,8 @@ pub(crate) fn run_return_recv(
                             // none — their spread already funds the
                             // exchange).
                             let taker_fee = if meta.liq_price_ticks == 0 {
-                                let (_, taker_bps) = exchange_config_recv.fee_bps(sym_str);
-                                lightning_domain::risk::calc::fee_atoms(notional, taker_bps)
+                                let (_, taker_rate_e6) = exchange_config_recv.fee_rates_e6(sym_str);
+                                lightning_domain::risk::calc::fee_atoms_e6(notional, taker_rate_e6)
                             } else {
                                 0
                             };

@@ -73,10 +73,11 @@ pub fn calc_unrealized_pnl_atoms(
     ((diff as i128 * qty_lots as i128 * ATOMS_PER_CENT) / notional_scale as i128) as i64
 }
 
-/// S7.1 — fee on a fill: notional × fee_bps / 10_000, atoms. Negative
-/// bps (maker rebate) yields a negative fee (a credit). i128 throughout.
-pub fn fee_atoms(notional_atoms: i64, fee_bps: i64) -> i64 {
-    ((notional_atoms as i128 * fee_bps as i128) / 10_000) as i64
+/// S7.1 — fee on a fill: notional × rate_e6 / 1_000_000, atoms (D6: the
+/// rate is in millionths). A negative rate (maker rebate) yields a
+/// negative fee (a credit). i128 throughout, truncated toward zero.
+pub fn fee_atoms_e6(notional_atoms: i64, rate_e6: i64) -> i64 {
+    ((notional_atoms as i128 * rate_e6 as i128) / lightning_model::FEE_RATE_SCALE as i128) as i64
 }
 
 /// S6.1 — tiered liquidation: liquidate `tranche_bps` of the position
@@ -288,11 +289,26 @@ mod tests {
 
     #[test]
     fn fee_basic_and_rebate() {
-        // 5000 USDT notional = 5e11 atoms; 5 bps taker = 2.5 USDT = 2.5e8.
-        assert_eq!(fee_atoms(500_000_000_000, 5), 250_000_000);
+        // 5000 USDT notional = 5e11 atoms; 5 bps (500 e6) taker = 2.5 USDT = 2.5e8.
+        assert_eq!(fee_atoms_e6(500_000_000_000, 500), 250_000_000);
         // Maker rebate (-1 bp) is a credit (negative fee).
-        assert_eq!(fee_atoms(500_000_000_000, -1), -50_000_000);
-        assert_eq!(fee_atoms(500_000_000_000, 0), 0);
+        assert_eq!(fee_atoms_e6(500_000_000_000, -100), -50_000_000);
+        assert_eq!(fee_atoms_e6(500_000_000_000, 0), 0);
+    }
+
+    /// A bps rate × 100 charges what the bps formula charged, truncated
+    /// toward zero for rebates too.
+    #[test]
+    fn fee_e6_matches_bps_and_truncates_toward_zero() {
+        assert_eq!(fee_atoms_e6(1_000_000_000, 150), 150_000);
+        for bps in [-2i64, 1, 5] {
+            for n in [1i64, 999_999, 123_456_789_000] {
+                let by_bps = ((n as i128 * bps as i128) / 10_000) as i64;
+                assert_eq!(fee_atoms_e6(n, bps * 100), by_bps, "n={n} bps={bps}");
+            }
+        }
+        assert_eq!(fee_atoms_e6(999_999, -1), 0);
+        assert_eq!(fee_atoms_e6(1_999_999, -1), -1);
     }
 
     #[test]

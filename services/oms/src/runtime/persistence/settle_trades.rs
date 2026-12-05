@@ -131,13 +131,13 @@ fn settle_staged(
             0, // makers are never the liquidation order
         );
         // S7: maker fee on this fill's notional → insurance fund.
-        let (maker_bps, _) = exchange_config_pdc.fee_bps(sym_str);
+        let (maker_rate_e6, _) = exchange_config_pdc.fee_rates_e6(sym_str);
         let fill_notional = lightning_domain::risk::calc::calc_notional_atoms(
             fp_ticks,
             fq_lots,
             rules.notional_scale,
         );
-        let maker_fee = lightning_domain::risk::calc::fee_atoms(fill_notional, maker_bps);
+        let maker_fee = lightning_domain::risk::calc::fee_atoms_e6(fill_notional, maker_rate_e6);
         publish_trade_side_pnl(
             persist_pub, e.taker_id, e.maker_id, e.side, e.maker_id, realized, maker_fee,
         );

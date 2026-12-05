@@ -1280,8 +1280,8 @@ mod tests {
             rules.price_to_ticks(FILL_PRICE).unwrap(), rules.quantity_to_lots(FILL_QTY).unwrap(),
             rules.notional_scale,
         );
-        let (maker_bps, taker_bps) = state.exchange_config.fee_bps("BTC_USDT");
-        lightning_domain::risk::calc::fee_atoms(notional, if taker { taker_bps } else { maker_bps })
+        let (maker_rate, taker_rate) = state.exchange_config.fee_rates_e6("BTC_USDT");
+        lightning_domain::risk::calc::fee_atoms_e6(notional, if taker { taker_rate } else { maker_rate })
     }
 
     /// A fired sell trigger-market is reserved under the mark and fills

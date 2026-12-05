@@ -13,7 +13,7 @@
 //! does for taker+maker), forces a liquidation mid-run, then closes
 //! everything and checks the books. Pure engine-level: no PG, fast.
 
-use lightning_domain::risk::calc::{calc_notional_atoms, fee_atoms};
+use lightning_domain::risk::calc::{calc_notional_atoms, fee_atoms_e6};
 use lightning_domain::risk::{PositionSide, RiskEngine};
 use lightning_model::Side;
 use std::sync::atomic::Ordering;
@@ -78,7 +78,7 @@ fn matched_trade(
         // hold EXACTLY with fees folded into the fund term.
         if lp == 0 {
             let notional = calc_notional_atoms(price, qty, SCALE);
-            engine.charge_fee(user, fee_atoms(notional, TAKER_BPS));
+            engine.charge_fee(user, fee_atoms_e6(notional, TAKER_BPS * 100));
         }
     }
 }

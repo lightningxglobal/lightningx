@@ -35,17 +35,19 @@ impl ExchangeConfig {
         self.by_symbol.get(symbol).map(|c| c.trading_halted).unwrap_or(false)
     }
 
-    /// Effective (maker, taker) fee bps: the per-symbol override if set,
-    /// else the env/SymbolRules default.
-    pub fn fee_bps(&self, symbol: &str) -> (i64, i64) {
+    /// Effective (maker, taker) fee rates in millionths (design D6): the
+    /// per-symbol override if set, else the env/SymbolRules default. Both
+    /// are still configured in bps (1 bp = 100 millionths).
+    pub fn fee_rates_e6(&self, symbol: &str) -> (i64, i64) {
         let (d_maker, d_taker) = lightning_domain::symbol_rules::SymbolRules::fee_bps(symbol);
-        match self.by_symbol.get(symbol) {
+        let (maker_bps, taker_bps) = match self.by_symbol.get(symbol) {
             Some(c) => (
                 c.maker_fee_bps.unwrap_or(d_maker),
                 c.taker_fee_bps.unwrap_or(d_taker),
             ),
             None => (d_maker, d_taker),
-        }
+        };
+        (maker_bps * 100, taker_bps * 100)
     }
 
     /// Update the in-memory control for `symbol`. The caller is responsible for
@@ -105,7 +107,7 @@ mod tests {
         let cfg = ExchangeConfig::new();
         // Unknown symbol: not halted, default fees.
         assert!(!cfg.is_halted("BTC_USDT"));
-        let (m, t) = cfg.fee_bps("BTC_USDT");
+        let (m, t) = cfg.fee_rates_e6("BTC_USDT");
         assert!(m >= 0 && t > 0);
 
         // Halt + override taker only; maker still falls through.
@@ -118,9 +120,9 @@ mod tests {
             },
         );
         assert!(cfg.is_halted("BTC_USDT"));
-        let (m2, t2) = cfg.fee_bps("BTC_USDT");
+        let (m2, t2) = cfg.fee_rates_e6("BTC_USDT");
         assert_eq!(m2, m, "maker falls through to default");
-        assert_eq!(t2, 20, "taker uses the override");
+        assert_eq!(t2, 2_000, "taker uses the override: 20 bps = 2,000 millionths");
 
         // Resume.
         cfg.set("BTC_USDT", SymbolControl::default());

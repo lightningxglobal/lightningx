@@ -510,16 +510,13 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | GET | `/api/balances` | JWT | Alias for `/api/accounts` |
 | GET/POST | `/api/transfers` | JWT or API key | List or create wallet ↔ trading-account transfers |
 | GET | `/api/trading-account` | JWT or API key | Trading account in atoms, including `transferable_atoms` and `mark_available` |
-| GET | `/api/orders` | JWT | Open and past orders |
+| GET | `/api/orders` | JWT | The caller's orders; filters `order_id`, `symbol`, `status` (`open`, `history` or a status name, e.g. `untriggered` for pending trigger orders), `limit` |
 | POST | `/api/orders` | JWT | Place order |
-| DELETE | `/api/orders` | JWT | Cancel all open orders for the authenticated user |
-| GET | `/api/orders/:order_id` | JWT | Get one order |
-| DELETE | `/api/orders/:order_id` | JWT | Cancel one order |
+| DELETE | `/api/orders` | JWT | `?order_id=N` cancels one order (trigger orders too); without `order_id` cancels all open orders (optional `symbol`) |
 | GET | `/api/trades` | JWT | User trades |
 | GET | `/api/positions` | JWT | Current perpetual-swap positions |
 | GET | `/api/funding` | — | Funding state for a symbol |
-| GET/POST | `/api/trigger-orders` | JWT | List or create trigger orders |
-| DELETE | `/api/trigger-orders/:id` | JWT | Cancel trigger order |
+| POST | `/api/trigger-orders` | JWT | Create a trigger order (list: `GET /api/orders?status=untriggered`; cancel: `DELETE /api/orders?order_id=`) |
 | GET/POST | `/api/withdrawals` | JWT | List or request withdrawals |
 | POST | `/api/deposit/credit` | Service token | Idempotent deposit credit from a chain watcher |
 | POST | `/api/withdrawals/:id/status` | Service token | Advance withdrawal status after chain-service actions |

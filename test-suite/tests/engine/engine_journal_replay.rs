@@ -357,6 +357,7 @@ fn replayed_engine_rebuilds_identical_book() {
         snap_a.orders.len(),
         "resting order count must match after replay"
     );
+    println!("ENGINE-JOURNAL-REPLAY-TEST-RAN");
 }
 
 /// Closes the gap behind BUGFIX_CHECKLIST C4: replay reproduces the trade

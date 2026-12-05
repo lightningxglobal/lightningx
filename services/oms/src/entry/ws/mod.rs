@@ -107,6 +107,18 @@ mod tests {
         assert_eq!((input.qty, input.client_order_id.as_deref()), (Amount::Invalid, Some("")));
     }
 
+    /// `"price": null` is an absent price on the fast path, as in the full
+    /// JSON parser (a market order may send it).
+    #[test]
+    fn ws_json_null_price_is_absent() {
+        use crate::entry::order_input::{Amount, PlaceOrderInput};
+        let text = r#"{"type":"place_order","client_order_id":"a","symbol":"BTC_USDT","side":"buy","order_type":"market","price": null,"qty":"1"}"#;
+        let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(text) else { panic!("not a place order") };
+        assert_eq!(input.price, Amount::Absent);
+        let full = PlaceOrderInput::from_json(&serde_json::from_str(text).unwrap());
+        assert_eq!(full.price, input.price);
+    }
+
     #[test]
     fn parse_cancel_order_fast_handles_pressure_shape() {
         let msg = ClientMsg::parse(r#"{"type":"cancel_order","order_id":12345}"#).unwrap();

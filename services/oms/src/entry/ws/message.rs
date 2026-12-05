@@ -203,7 +203,12 @@ pub(super) fn parse_place_order_fast(text: &str) -> Option<ClientMsg> {
 /// A price / quantity field: absent, a decimal string, or anything else
 /// (a JSON number included) as invalid.
 pub(super) fn json_amount_field(text: &str, key: &str) -> Amount {
-    if find_json_key(text, key).is_none() {
+    let Some(key_pos) = find_json_key(text, key) else {
+        return Amount::Absent;
+    };
+    // `null` is absent, as in the full parser.
+    let value = text[key_pos + key.len() + 2..].trim_start().strip_prefix(':').map(str::trim_start);
+    if value.is_some_and(|v| v.starts_with("null")) {
         return Amount::Absent;
     }
     match json_str_field(text, key) {

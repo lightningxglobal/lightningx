@@ -1,24 +1,5 @@
 use super::*;
 
-pub(crate) fn publish_trade_side_pnl(
-    persist: &impl PersistSink,
-    taker_id: i64,
-    maker_id: i64,
-    taker_side: Side,
-    order_id: i64,
-    atoms: i64,
-    fee_atoms: i64,
-) {
-    use lightning_transport::wire::persist_event::TradeSidePnlPayload;
-    let (buy_order_id, sell_order_id) = match taker_side {
-        Side::Buy => (taker_id, maker_id),
-        Side::Sell => (maker_id, taker_id),
-    };
-    publish_frame(persist, &PersistFrame::trade_side_pnl(TradeSidePnlPayload {
-        buy_order_id, sell_order_id, order_id, realized_pnl_atoms: atoms, fee_atoms,
-    }));
-}
-
 // ── process_db_cmd: now sync, called directly from the recv-spin thread ──────
 pub(crate) trait PersistSink {
     fn enqueue(&self, frame: PersistFrame);

@@ -20,7 +20,7 @@ use lightning_transport::aeron::counter_forward::{
     CounterForwardMsg, CounterForwardOrderMeta, CounterForwardWsFrame,
 };
 use lightning_transport::wire::persist_event::{
-    MatchingEventPayload, PersistFrame, PersistKind, TradeInsertPayload, pack_str,
+    MatchingEventPayload, PersistFrame, PersistKind, pack_str,
 };
 // MS_CMD_RING_POPPED, MS_AERON_ORDER_SEND, MS_AERON_UPDATE_RECV,
 // MS_USER_TX_SENT, MS_WS_UPDATE_SEND,  // uncomment to enable 6-gap breakdown
@@ -1158,13 +1158,16 @@ mod tests {
         }
     }
 
-    /// Each side's PnL frame carries the fee charge_fee took from that side;
-    /// together they are what the insurance fund received.
+    /// The fills of one OMS-mode cross, both sides keyed by the engine's
+    /// trade id: the taker's from its TAKER_EXECUTION, the maker's from the
+    /// trade. Each carries the fee charge_fee took from that side; together
+    /// they are what the insurance fund received.
     #[tokio::test]
-    async fn side_frames_carry_the_fees_charged() {
+    async fn fill_frames_carry_the_trade_id_and_the_fees_charged() {
+        use lightning_transport::wire::ws_sbe;
         let state = fill_state();
         let locks = crate::gateway_link::new_user_locks();
-        oms_command(&state, &locks, TAKER, BUY).await;
+        let (_, mut replies) = oms_command_with_replies(&state, &locks, TAKER, BUY).await;
         let order_id = *state.pending_meta.iter().next().unwrap().key();
         let meta_cache = Arc::new(DashMap::new());
         rest_maker_order(&state, &meta_cache);
@@ -1185,37 +1188,177 @@ mod tests {
             ));
         }
         // As the engine sends a crossing order: its execution against the
-        // maker, then its terminal update, both under the OMS order id.
+        // maker (trade 31), then its terminal update, both under the OMS
+        // order id.
         events.send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
-            order_id, MAKER_ORDER, TAKER as u64, FILL_PRICE, FILL_QTY, 0, 1,
+            order_id, MAKER_ORDER, TAKER as u64, FILL_PRICE, FILL_QTY, 0, 31,
         ))).unwrap();
         events.send(OmsReturnEvent::Trade(SettleTradeEntry {
-            sequence: 1, taker_id: order_id as i64, maker_id: MAKER_ORDER as i64,
+            sequence: 31, taker_id: order_id as i64, maker_id: MAKER_ORDER as i64,
             taker_uid: TAKER, maker_uid: MAKER, price: FILL_PRICE, qty: FILL_QTY, side: Side::Buy,
             symbol: sym("BTC_USDT"),
         })).unwrap();
         events.send(OmsReturnEvent::Order(OrderUpdateMsg {
             kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
             order_id, client_order_id: order_id, participant_id: TAKER as u64,
+            fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 1_700_000_000_123_000_000,
+        })).unwrap();
+
+        let fill_of = |frames: &[PersistFrame], liquidity: lightning_model::Liquidity| {
+            frames.iter().filter_map(|f| f.as_fill_insert()).find(|p| p.liquidity == liquidity.code())
+        };
+        let frames = frames_until(&state, |frames| {
+            fill_of(frames, lightning_model::Liquidity::Taker).is_some()
+                && fill_of(frames, lightning_model::Liquidity::Maker).is_some()
+        });
+        assert_eq!(frames.iter().filter(|f| f.as_fill_insert().is_some()).count(), 2, "one fill per side");
+        let taker = fill_of(&frames, lightning_model::Liquidity::Taker).unwrap();
+        let maker = fill_of(&frames, lightning_model::Liquidity::Maker).unwrap();
+        let (t_trade, t_order, t_user, t_side, t_fee, t_pnl, t_ts) =
+            (taker.trade_id, taker.order_id, taker.user_id, taker.side, taker.fee_atoms, taker.realized_pnl_atoms, taker.ts_ms);
+        assert_eq!((t_trade, t_order, t_user, t_side), (31, order_id as i64, TAKER, Side::Buy.code()));
+        assert_eq!((t_pnl, t_ts), (0, 1_700_000_000_123), "an opening fill realizes nothing; engine time in ms");
+        let (m_trade, m_order, m_user, m_side, m_fee) =
+            (maker.trade_id, maker.order_id, maker.user_id, maker.side, maker.fee_atoms);
+        assert_eq!((m_trade, m_order, m_user, m_side), (31, MAKER_ORDER as i64, MAKER, Side::Sell.code()));
+        for fill in [taker, maker] {
+            let (symbol, price, qty) = (fill.symbol, fill.price_atoms, fill.quantity_atoms);
+            assert_eq!((symbol, price, qty), (sym("BTC_USDT"), 5_000_000_000_000, 1_000_000));
+        }
+        assert_eq!(t_fee, fee_of_one_fill(&state, true));
+        assert_eq!(m_fee, fee_of_one_fill(&state, false));
+        assert!(t_fee > 0 && m_fee > 0, "fees under the default rates");
+        let fund_after = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
+        assert_eq!(fund_after - fund_before, t_fee + m_fee);
+        let trades: Vec<_> = frames.iter().filter_map(|f| f.as_trade_insert_v2()).collect();
+        assert_eq!(trades.len(), 1);
+        let (trade_id, buy, sell, taker_side) =
+            (trades[0].trade_id, trades[0].buy_order_id, trades[0].sell_order_id, trades[0].taker_side);
+        assert_eq!((trade_id, buy, sell, taker_side), (31, order_id as i64, MAKER_ORDER as i64, Side::Buy.code()));
+
+        // The taker's ORDER_UPDATE names the trade.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let update = loop {
+            if let Ok((frame, _)) = replies.try_recv()
+                && let Some(update) = ws_sbe::decode_order_update(&frame)
+            {
+                break update;
+            }
+            assert!(std::time::Instant::now() < deadline, "no order update");
+            std::thread::yield_now();
+        };
+        assert_eq!((update.status, update.trade_id), (OrderStatus::Filled, 31));
+    }
+
+    /// An engine that predates trade ids sends TAKER_EXECUTION without one:
+    /// the taker still settles and pays its fee, but no fill row is
+    /// published under an invented id; the skip is counted.
+    #[tokio::test]
+    async fn taker_fill_without_a_trade_id_is_counted_not_invented() {
+        let state = fill_state();
+        let locks = crate::gateway_link::new_user_locks();
+        oms_command(&state, &locks, TAKER, BUY).await;
+        let order_id = *state.pending_meta.iter().next().unwrap().key();
+        let fund_before = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
+        let missing_before = fill_missing_trade_id_count();
+        let events = spawn_return(&state, Arc::new(DashMap::new()));
+        events.send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
+            order_id, MAKER_ORDER, TAKER as u64, FILL_PRICE, FILL_QTY, 0, 0,
+        ))).unwrap();
+        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
+            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
+            order_id, client_order_id: order_id, participant_id: TAKER as u64,
             fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
         })).unwrap();
 
-        let side_fee = |frames: &[PersistFrame], id: u64| {
-            frames.iter().filter_map(|f| f.as_trade_side_pnl()).find_map(|p| {
-                let (order, fee) = (p.order_id, p.fee_atoms);
-                (order == id as i64).then_some(fee)
-            })
-        };
-        let frames = frames_until(&state, |frames| {
-            side_fee(frames, order_id).is_some() && side_fee(frames, MAKER_ORDER).is_some()
-        });
-        let (taker_fee, maker_fee) =
-            (side_fee(&frames, order_id).unwrap(), side_fee(&frames, MAKER_ORDER).unwrap());
-        assert_eq!(taker_fee, fee_of_one_fill(&state, true));
-        assert_eq!(maker_fee, fee_of_one_fill(&state, false));
-        assert!(taker_fee > 0 && maker_fee > 0, "fees under the default rates");
+        let frames = frames_until(&state, |frames| position_frame_for(frames, TAKER));
+        assert!(frames.iter().all(|f| f.as_fill_insert().is_none()), "no fill row without a trade id");
+        assert!(state.risk_engine.positions.get(&(TAKER, sym("BTC_USDT"))).is_some(), "the fill settled");
         let fund_after = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
-        assert_eq!(fund_after - fund_before, taker_fee + maker_fee);
+        assert_eq!(fund_after - fund_before, fee_of_one_fill(&state, true), "the fee was charged");
+        assert!(fill_missing_trade_id_count() > missing_before, "the skipped row is counted");
+    }
+
+    /// A maker fill publishes the maker's fill row and the trade row, both
+    /// under the trade's id, and tells the maker the trade id.
+    #[test]
+    fn maker_settlement_publishes_fill_and_trade() {
+        use crate::risk::account_push::tests::connect;
+        use lightning_domain::risk::RiskEngine;
+        use lightning_transport::wire::ws_sbe;
+        use crate::exchange_config::ExchangeConfig;
+
+        let cache = DashMap::new();
+        let symbol = sym("BTC_USDT");
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Sell, symbol, 0, TimeInForce::GTC, None);
+        let users = crate::entry::rest::UserTxRegistry::new();
+        let mut rx = connect(&users, 1, 8);
+        let risk = Arc::new(RiskEngine::new());
+        risk.initialize_account(1, 100_000_000_000);
+        let config = Arc::new(ExchangeConfig::new());
+        let fill = SettleTradeEntry {
+            sequence: 17, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 2,
+            price: 100.0, qty: 2.0, side: Side::Buy, symbol,
+        };
+        let persist = Arc::new(crossbeam_queue::ArrayQueue::new(64));
+
+        db_batch_settle_trade([fill; 64], 1, &users, &persist, &risk, &config, &cache, None);
+
+        let frames: Vec<PersistFrame> = std::iter::from_fn(|| persist.pop()).collect();
+        let fills: Vec<_> = frames.iter().filter_map(|f| f.as_fill_insert()).collect();
+        assert_eq!(fills.len(), 1);
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
+        let notional = lightning_domain::risk::calc::calc_notional_atoms(
+            rules.price_to_ticks(100.0).unwrap(), rules.quantity_to_lots(2.0).unwrap(), rules.notional_scale,
+        );
+        let expected_fee = lightning_domain::risk::calc::fee_atoms_e6(notional, config.fee_rates_e6("BTC_USDT").0);
+        let f = fills[0];
+        let (trade_id, liquidity, side, order, user, fee, pnl) =
+            (f.trade_id, f.liquidity, f.side, f.order_id, f.user_id, f.fee_atoms, f.realized_pnl_atoms);
+        assert_eq!((trade_id, liquidity, side, order, user), (17, 1, Side::Sell.code(), 5, 1));
+        assert_eq!((fee, pnl), (expected_fee, 0));
+        let (price, qty) = (f.price_atoms, f.quantity_atoms);
+        assert_eq!((price, qty), (10_000_000_000, 200_000_000));
+        let trades: Vec<_> = frames.iter().filter_map(|f| f.as_trade_insert_v2()).collect();
+        assert_eq!(trades.len(), 1);
+        let (trade_id, taker_side, buy, sell) =
+            (trades[0].trade_id, trades[0].taker_side, trades[0].buy_order_id, trades[0].sell_order_id);
+        assert_eq!((trade_id, taker_side, buy, sell), (17, Side::Buy.code(), 7, 5));
+        let update = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|(frame, _)| ws_sbe::decode_order_update(&frame))
+            .expect("the maker's ORDER_UPDATE");
+        assert_eq!((update.order_id, update.trade_id), (5, 17));
+    }
+
+    /// A maker closing fill carries the PnL its settlement realized.
+    #[test]
+    fn maker_closing_fill_carries_the_realized_pnl() {
+        use lightning_domain::risk::RiskEngine;
+        use crate::exchange_config::ExchangeConfig;
+
+        let cache = DashMap::new();
+        let symbol = sym("BTC_USDT");
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Sell, symbol, 0, TimeInForce::GTC, None);
+        remember_runtime_order(&cache, 6, 1, 90.0, 2.0, Side::Buy, symbol, 0, TimeInForce::GTC, None);
+        let users = crate::entry::rest::UserTxRegistry::new();
+        let risk = Arc::new(RiskEngine::new());
+        risk.initialize_account(1, 100_000_000_000);
+        let config = Arc::new(ExchangeConfig::new());
+        let open = SettleTradeEntry {
+            sequence: 1, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 2,
+            price: 100.0, qty: 2.0, side: Side::Buy, symbol,
+        };
+        let close = SettleTradeEntry { sequence: 2, maker_id: 6, taker_id: 8, price: 90.0, side: Side::Sell, ..open };
+        let persist = Arc::new(crossbeam_queue::ArrayQueue::new(64));
+        let mut entries = [open; 64];
+        entries[1] = close;
+
+        db_batch_settle_trade(entries, 2, &users, &persist, &risk, &config, &cache, None);
+
+        let fills: Vec<_> = std::iter::from_fn(|| persist.pop()).filter_map(|f| f.as_fill_insert()).collect();
+        let pnl: Vec<(u64, i64)> = fills.iter().map(|f| (f.trade_id, f.realized_pnl_atoms)).collect();
+        // Short 2 at 100, bought back at 90: +20 USDT.
+        assert_eq!(pnl, vec![(1, 0), (2, 20 * ONE_USDT)]);
     }
 
     /// A full personal channel drops the maker's push; the fill settles.
@@ -1262,7 +1405,7 @@ mod tests {
             public.send(trade_notification()).unwrap();
 
             let frames = frames_until(&state, |frames| {
-                position_frame_for(frames, MAKER) && frames.iter().any(|f| f.as_trade_insert().is_some())
+                position_frame_for(frames, MAKER) && frames.iter().any(|f| f.as_trade_insert_v2().is_some())
             });
             assert!(state.risk_engine.positions.get(&(MAKER, sym("BTC_USDT"))).is_some());
             assert_eq!(order_margin(&state, MAKER), 0);

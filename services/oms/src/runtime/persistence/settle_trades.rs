@@ -112,7 +112,7 @@ fn settle_staged(
                 filled_qty: cumulative,
                 last_fill_price: e.price,
                 ts_ms: now_ms() as u64,
-                trade_id: 0,
+                trade_id: e.sequence,
             }, &mut frame);
             let _ = tx.try_send((frame[..n].to_vec(), 0));
         }
@@ -138,9 +138,12 @@ fn settle_staged(
             rules.notional_scale,
         );
         let maker_fee = lightning_domain::risk::calc::fee_atoms_e6(fill_notional, maker_rate_e6);
-        publish_trade_side_pnl(
-            persist_pub, e.taker_id, e.maker_id, e.side, e.maker_id, realized, maker_fee,
-        );
+        // The maker's side of the trade: what this settlement realized and
+        // the fee charge_fee takes below.
+        publish_frame(persist_pub, &PersistFrame::fill_insert(fill_payload(
+            e.symbol, e.sequence, e.maker_id, e.maker_uid, maker_side, lightning_model::Liquidity::Maker,
+            e.price, e.qty, maker_fee, realized, now_ms(),
+        )));
         if let Some(meta) = runtime_meta(runtime_meta_cache, e.maker_id as u64) {
             if meta.filled >= meta.quantity {
                 if meta.remaining_margin_atoms > 0 {
@@ -170,34 +173,17 @@ fn settle_staged(
     }
     let entries = &entries[..count];
 
-    // T3 — one TradeInsert per fill, keyed on the two ORDER ids
-    // (always present), never on the participant uids: the
-    // recv-public trade consumer often can't resolve uids (the
-    // taker's runtime meta lives in the recv-PRIVATE thread's
-    // cache), and gating on them once dropped every trade row while
-    // positions still landed via the maker loop above.
-    {
-        let ts_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        for e in entries.iter() {
-            if e.taker_id == 0 || e.maker_id == 0 {
-                continue;
-            }
-            let sym_end = e.symbol.iter().position(|&b| b == 0).unwrap_or(16);
-            let symbol = std::str::from_utf8(&e.symbol[..sym_end]).unwrap_or("BTC_USDT");
-            publish_frame(
-                persist_pub,
-                &PersistFrame::trade_insert(TradeInsertPayload {
-                    buy_order_id: if e.side == Side::Buy { e.taker_id } else { e.maker_id },
-                    sell_order_id: if e.side == Side::Buy { e.maker_id } else { e.taker_id },
-                    symbol: pack_str(symbol),
-                    price: e.price,
-                    qty: e.qty,
-                    ts_ms,
-                }),
-            );
+    // T3 — one trade row per fill, keyed on (symbol, trade id); it needs
+    // only the trade itself, never the participant uids: the recv-public
+    // trade consumer often can't resolve uids (the taker's runtime meta
+    // lives in the recv-PRIVATE thread's cache), and gating on them once
+    // dropped every trade row while positions still landed via the maker
+    // loop above.
+    let ts_ms = now_ms();
+    for e in entries.iter() {
+        if e.taker_id == 0 || e.maker_id == 0 {
+            continue;
         }
+        publish_frame(persist_pub, &PersistFrame::trade_insert_v2(trade_payload(e, ts_ms)));
     }
 }

@@ -352,7 +352,13 @@ pub(crate) fn run_return_recv(
                     last_fill_price: if fill { fill_price } else { 0.0 },
                     // Engine timestamps are Unix nanoseconds.
                     ts_ms: update_ts / 1_000_000,
-                    trade_id: 0,
+                    // The last trade this fill update covers (0 when the
+                    // engine sent no trade id).
+                    trade_id: if fill {
+                        taker_fills.as_ref().and_then(|fills| fills.last()).and_then(|f| f.3).unwrap_or(0)
+                    } else {
+                        0
+                    },
                 }
             };
             // Fixed buffer: no heap here; only the personal channel takes
@@ -689,8 +695,7 @@ pub(crate) fn run_return_recv(
                     if fills.first().is_some_and(|fill| fill.0 == 0) {
                         tracing::warn!(order_id, "taker execution details unavailable");
                     }
-                    // Task 11 persists the trade id (`_trade_id`).
-                    for &(maker_order_id, fill_price, fill_qty, _trade_id) in fills {
+                    for &(_maker_order_id, fill_price, fill_qty, trade_id) in fills {
                         let fp_ticks = (fill_price / rules.price_tick).round() as i64;
                         let fq_lots = rules.quantity_to_lots(fill_qty).unwrap_or(0);
                         if fq_lots <= 0 { continue; }
@@ -749,11 +754,16 @@ pub(crate) fn run_return_recv(
                             } else {
                                 0
                             };
-                            if maker_order_id != 0 {
-                                publish_trade_side_pnl(
-                                    &persist_pub, client_order_id as i64, maker_order_id as i64,
-                                    meta.side, client_order_id as i64, realized, taker_fee,
-                                );
+                            // The taker's side of the trade. Without the
+                            // engine's trade id there is no row key: none is
+                            // invented, the row is skipped and counted.
+                            match trade_id {
+                                Some(trade_id) => publish_frame(&persist_pub, &PersistFrame::fill_insert(fill_payload(
+                                    meta.symbol, trade_id, order_id as i64, meta.user_id, meta.side,
+                                    lightning_model::Liquidity::Taker, fill_price, fill_qty, taker_fee, realized,
+                                    (update_ts / 1_000_000) as i64,
+                                ))),
+                                None => count_fill_missing_trade_id(order_id),
                             }
                             risk_engine.charge_fee(meta.user_id, taker_fee);
                         // S1.3: persist the margin state this fill

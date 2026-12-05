@@ -45,3 +45,6 @@ path = "src/bin/oms.rs"
 [[bin]]
 name = "desk-server"
 path = "src/bin/desk_server.rs"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

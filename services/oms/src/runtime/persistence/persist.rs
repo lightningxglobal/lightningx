@@ -134,10 +134,15 @@ pub(crate) fn persist_admits(queue: Option<&crossbeam_queue::ArrayQueue<PersistF
     admits
 }
 
+/// Yields `publish_owed` makes on a full queue before it sleeps between tries.
+const OWED_YIELDS_BEFORE_SLEEP: u32 = 8;
+
 /// Publishes frames staged on a tokio thread (or an OMS order worker's
 /// `block_on`). A lossless frame that finds the queue full yields to the
-/// runtime and retries — it is never dropped and never spins a worker;
+/// runtime and retries, then sleeps 1 ms between tries once the stall
+/// lasts — it is never dropped and never spins a worker;
 /// other kinds drop and are counted, like [`PersistSink`] for the queue.
+
 pub(crate) async fn publish_owed(
     queue: Option<&crossbeam_queue::ArrayQueue<PersistFrame>>,
     frames: StagedPersistFrames,
@@ -152,14 +157,20 @@ pub(crate) async fn publish_owed(
             }
             continue;
         }
-        let mut waited = false;
+        let mut retries = 0u32;
         while let Err(pending) = queue.push(frame) {
-            if !waited {
-                waited = true;
+            if retries == 0 {
                 count_lossless_wait();
             }
             frame = pending;
-            tokio::task::yield_now().await;
+            // A few yields ride out a burst; a longer writer stall sleeps,
+            // so parked tasks do not pin every worker.
+            if retries < OWED_YIELDS_BEFORE_SLEEP {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            retries = retries.saturating_add(1);
         }
     }
 }
@@ -396,8 +407,38 @@ mod tests {
     /// runtime instead of spinning — on a one-thread runtime the task that
     /// drains the queue still runs — and the frame is published, not dropped.
     #[test]
+    fn owed_frames_back_off_with_a_sleep_during_a_long_stall() {
+        // Paused time advances only while every task sleeps: a publisher
+        // that only yielded would keep the drainer's timer from firing.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
+            assert!(queue.push(fill_frame(1)).is_ok());
+            let staged = StagedPersistFrames::default();
+            staged.enqueue(fill_frame(2));
+            runtime.block_on(async {
+                let publisher = tokio::spawn({
+                    let queue = queue.clone();
+                    async move { publish_owed(Some(&queue), staged).await }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert!(queue.pop().is_some());
+                publisher.await.unwrap();
+            });
+            let _ = done_tx.send(queue.pop().and_then(|f| f.as_order_fill_v2()).map(|p| p.id));
+        });
+        let published = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(published, Ok(Some(2)), "the publisher must sleep, not spin");
+    }
+
+    #[test]
     fn owed_frames_yield_while_the_queue_is_full() {
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
         assert!(queue.push(fill_frame(1)).is_ok());
         let staged = StagedPersistFrames::default();

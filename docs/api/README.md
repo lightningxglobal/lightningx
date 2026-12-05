@@ -15,15 +15,16 @@ TOKEN=$(curl -s localhost:4003/api/auth/login \
 
 ## 下单 / 撤单
 ```bash
-# 限价开多 0.01 BTC @ $50,000
+# 限价开多 0.01 BTC @ $50,000（价格、数量只收十进制字符串；client_order_id 可选）
 curl -s localhost:4003/api/orders -H "Authorization: Bearer $TOKEN" \
-  -d '{"symbol":"BTC_USDT","side":"buy","order_type":"limit","price":50000,"quantity":0.01}'
+  -d '{"symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","quantity":"0.01","client_order_id":"my-1"}'
+# → 订单对象：{"order_id":"12345","status":"pending",...,"price":"50000","quantity":"0.01"}
 # 市价单（不带 price）
 curl -s localhost:4003/api/orders -H "Authorization: Bearer $TOKEN" \
-  -d '{"symbol":"BTC_USDT","side":"sell","order_type":"market","quantity":0.01}'
+  -d '{"symbol":"BTC_USDT","side":"sell","order_type":"market","quantity":"0.01"}'
 # 只减仓（不会加仓/翻仓）
 curl -s localhost:4003/api/orders -H "Authorization: Bearer $TOKEN" \
-  -d '{"symbol":"BTC_USDT","side":"sell","order_type":"market","quantity":0.01,"reduce_only":true}'
+  -d '{"symbol":"BTC_USDT","side":"sell","order_type":"market","quantity":"0.01","reduce_only":true}'
 # 查单（返回数组；数量、价格为十进制字符串，order_id 为字符串）
 curl -s "localhost:4003/api/orders?order_id=12345" -H "Authorization: Bearer $TOKEN"
 curl -s "localhost:4003/api/orders?symbol=BTC_USDT&status=open" -H "Authorization: Bearer $TOKEN"
@@ -39,13 +40,18 @@ curl -s -X DELETE "localhost:4003/api/orders?symbol=BTC_USDT" -H "Authorization:
 - `DELETE /api/orders` 不接受请求体；`order_id` 不是正整数、`order_id` 与 `symbol` 同时出现、
   出现未知或重复的参数、或带了请求体，一律 400 且不撤任何单。
 - `limit` 必须是正整数（最大 500），否则 400。错误体统一为 `{"error": "..."}`。
+- 下单：价格、数量是 JSON 数字会被拒（`invalid_price` / `invalid_quantity`）。分配订单号之前的拒绝
+  一律 400，体为 `{"error":"<原因>","reason":"<原因>"}`（如 `instrument_not_trading`、
+  `insufficient_margin`、`invalid_client_order_id`）；限流 429（`rate_limited`），繁忙 503（`system_busy`）。
+  `client_order_id` 为 1–32 个 `[0-9A-Za-z_-.:]` 字符；同一 id 同内容重发返回原订单，内容不同则
+  `duplicate_client_order_id`。
 
 ## 止损 / 止盈（触发单）
 ```bash
 # 多头止损：标记价跌破 $48,000 时市价平 0.01
 curl -s localhost:4003/api/trigger-orders -H "Authorization: Bearer $TOKEN" \
   -d '{"symbol":"BTC_USDT","side":"sell","order_type":"market",
-       "trigger_price":48000,"trigger_when":"falling","quantity":0.01}'
+       "trigger_price":"48000","trigger_when":"falling","quantity":"0.01"}'
 # → {"order_id":"12346","status":"untriggered"}
 ```
 触发判定基于**标记价**（外部指数钳制后的价，非本所盘口），防操纵。
@@ -55,6 +61,17 @@ curl -s localhost:4003/api/trigger-orders -H "Authorization: Bearer $TOKEN" \
 ## 查询
 - `GET /api/positions` — 实时持仓（内存，含未实现盈亏）
 - `GET /api/accounts` — 余额（`*_str` 字段是精确小数）
+- `GET /api/trading-account` — 交易账户（内存）：`equity`、`available`、`used_margin`、`order_margin`、
+  `unrealized_pnl`、`transferable` 均为十进制字符串，另有 `status`、`mark_available`
+
+## 划转（资金账户 ↔ 交易账户）
+```bash
+curl -s localhost:4003/api/transfers -H "Authorization: Bearer $TOKEN" \
+  -d '{"direction":"to_trading","amount":"100.5","client_transfer_id":"t-1"}'
+# → {"transfer_id":7,"status":"pending","reject_reason":null}
+```
+`direction` 为 `to_trading` / `to_funding`；`amount` 只收正的十进制字符串。
+查询：`GET /api/transfers?limit=`（`amount` 为十进制字符串）。
 - `GET /api/funding?symbol=BTC_USDT` — 当前/下次资金费、溢价估计
 - `GET /api/trades` `GET /api/tickers` `GET /api/klines`
 
@@ -62,12 +79,15 @@ curl -s localhost:4003/api/trigger-orders -H "Authorization: Bearer $TOKEN" \
 JSON 帧，`type` 字段路由。客户端 → 服务端：
 ```json
 {"type":"subscribe","channels":["trades.BTC_USDT","depth.BTC_USDT"]}
-{"type":"place_order","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":50000,"quantity":0.01}
-{"type":"place_orders","batch_id":1,"orders":[ ... ]}
+{"type":"place_order","client_order_id":"my-1","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"0.01"}
+{"type":"place_orders","batch_id":"b1","orders":[ ... ]}
 {"type":"cancel_order","order_id":12345}
 {"type":"batch_cancel","order_ids":[1,2,3]}
 {"type":"unsubscribe","channels":["depth.BTC_USDT"]}
 ```
+价格、数量同 REST，只收十进制字符串。分配订单号之前的拒绝回 ORDER_REJECTED 帧（原因码 + client_order_id）；
+`place_orders` 回 ORDERS_PLACED，每单一条（订单号、状态、原因码），同一批里重复的 client_order_id
+第二单为 `duplicate_client_order_id`。帧格式见仓库根 README。
 服务端 → 客户端：成交/订单状态推送（个人频道，登录后自动）、行情广播
 （订阅后）。私有订单更新延迟 <1ms（与公共行情分线程）。
 
@@ -101,8 +121,9 @@ Redis 与各 desk 自动收敛；走 fund_audit append-only 留痕。**与撮合
 ## 提现接口（两段式：用户申请 + 链上服务确认）
 **Phase 1 — 用户申请**(JWT):冻结 amount + fee,记 `pending` 行,**不扣余额**。
 ```bash
-curl -s localhost:4003/api/withdrawals -H "Authorization: Bearer $TOKEN"   -d '{"asset":"USDT","chain":"TRON","to_address":"T...","amount_atoms":500000000000}'
-# → {"id":123,"status":"pending","fee_atoms":100000000}
+curl -s localhost:4003/api/withdrawals -H "Authorization: Bearer $TOKEN"   -d '{"asset":"USDT","chain":"TRON","to_address":"T...","amount":"5000"}'
+# → {"id":123,"status":"pending","fee":"1"}
+# amount 只收正的十进制字符串，否则 400 {"error":"invalid_amount"}
 ```
 **Phase 2 — 链上服务推进**(service token):风控/签名出账后调用。
 ```bash
@@ -116,7 +137,7 @@ curl /api/withdrawals/123/status -H "Authorization: Bearer $DEPOSIT_TOKEN" -d '{
 **幂等**:`confirmed` 重放不二次扣减,`failed` 重放不二次释放,confirm/fail 互斥(状态机)。
 **守恒**:每笔 `wd_freeze` 必有等额 `wd_release` 或 `wd_debit`。冻结在申请时锁定,
 确认才真正离开交易所。`WITHDRAW_FEE_ATOMS` 配手续费(默认 1 USDT)。
-查询:`GET /api/withdrawals`。
+查询:`GET /api/withdrawals`(`amount`、`fee` 为十进制字符串)。
 
 ## 沙箱
 testnet 本身即沙箱：资金来自注册种子 + `/api/test-funds` + admin 调账，

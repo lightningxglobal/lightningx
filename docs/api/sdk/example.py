@@ -34,13 +34,35 @@ class Client:
         return self.token
 
     def place(self, symbol, side, order_type, quantity,
-              price=None, reduce_only=False):
+              price=None, reduce_only=False, client_order_id=None):
+        # Prices and quantities are decimal strings; a JSON number is refused.
         body = {"symbol": symbol, "side": side, "order_type": order_type,
-                "quantity": quantity, "reduce_only": reduce_only}
+                "quantity": str(quantity), "reduce_only": reduce_only}
         if price is not None:
-            body["price"] = price
+            body["price"] = str(price)
+        if client_order_id is not None:
+            body["client_order_id"] = client_order_id
         return requests.post(f"{self.base}/api/orders",
                              headers=self._auth(), json=body).json()
+
+    def cancel(self, order_id):
+        return requests.delete(f"{self.base}/api/orders",
+                               params={"order_id": order_id},
+                               headers=self._auth()).json()
+
+    def transfer_to_trading(self, amount, client_transfer_id):
+        return requests.post(f"{self.base}/api/transfers", headers=self._auth(),
+                             json={"direction": "to_trading", "amount": str(amount),
+                                   "client_transfer_id": client_transfer_id}).json()
+
+    def trading_account(self):
+        return requests.get(f"{self.base}/api/trading-account",
+                            headers=self._auth()).json()
+
+    def withdraw(self, asset, chain, to_address, amount):
+        return requests.post(f"{self.base}/api/withdrawals", headers=self._auth(),
+                             json={"asset": asset, "chain": chain,
+                                   "to_address": to_address, "amount": str(amount)}).json()
 
     def positions(self):
         return requests.get(f"{self.base}/api/positions",
@@ -54,11 +76,17 @@ class Client:
 def main():
     c = Client()
     c.register_login("sdk_demo@test", "demo_pw_123456")
-    print("placed:", c.place("BTC_USDT", "buy", "limit", 0.01, price=50000))
+    print("transfer:", c.transfer_to_trading("1000", "sdk-demo-1"))
+    print("trading account:", c.trading_account())
+    placed = c.place("BTC_USDT", "buy", "limit", "0.01", price="50000",
+                     client_order_id="sdk-demo-1")
+    print("placed:", placed)
     print("positions:", c.positions())
     print("funding:", c.funding("BTC_USDT"))
     # reduce-only close
-    print("close:", c.place("BTC_USDT", "sell", "market", 0.01, reduce_only=True))
+    print("close:", c.place("BTC_USDT", "sell", "market", "0.01", reduce_only=True))
+    if "order_id" in placed:
+        print("cancel:", c.cancel(placed["order_id"]))
 
     # WebSocket: subscribe to trades + push, print 5 messages.
     ws = websocket.create_connection(WS)

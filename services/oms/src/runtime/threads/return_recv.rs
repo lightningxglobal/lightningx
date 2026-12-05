@@ -483,6 +483,11 @@ pub(crate) fn run_return_recv(
                             .map_or(0.0, |m| m.filled),
                     };
                     if cancel_count >= 64 {
+                        publish_accepted_first(
+                            &accepted_batch, &mut accepted_count,
+                            cancel_batch.iter().map(|e| e.id),
+                            |cmd| process_db_cmd(cmd, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache),
+                        );
                         process_db_cmd(DbCmd::BatchCancelConfirmed {
                                 entries: cancel_batch,
                                 count: cancel_count as u8,
@@ -494,6 +499,11 @@ pub(crate) fn run_return_recv(
                 } else if kind == order_update_kind::REJECTED {
                     // Batched DELETE for rejected orders without placement metadata.
                     if delete_count >= 64 {
+                        publish_accepted_first(
+                            &accepted_batch, &mut accepted_count,
+                            delete_batch.iter().copied(),
+                            |cmd| process_db_cmd(cmd, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache),
+                        );
                         process_db_cmd(DbCmd::BatchDeleteOrder {
                                 ids: delete_batch,
                                 count: delete_count as u8,
@@ -510,6 +520,11 @@ pub(crate) fn run_return_recv(
                     };
                     let previous = runtime_meta(&order_meta_cache, order_id)
                         .map_or(0.0, |order| order.filled);
+                    publish_accepted_first(
+                        &accepted_batch, &mut accepted_count,
+                        std::iter::once(order_id as i64),
+                        |cmd| process_db_cmd(cmd, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache),
+                    );
                     process_db_cmd(DbCmd::UpdateStatus {
                         id:     order_id as i64,
                         status: status.as_u8(),
@@ -871,5 +886,85 @@ pub(crate) fn run_return_recv(
         if !oms_mode {
             idle.idle(did_work);
         }
+    }
+}
+
+/// Publishes the burst's collected ACCEPTED inserts now if any of `ids`
+/// is among them. An order's insert frame must go out before any later
+/// frame for it (fill, cancel, rejection): redis-writer ignores an update
+/// for an order it does not hold yet, and the late insert would then put a
+/// closed order back into the open-order sets. Each order is handled by
+/// one return thread, so publish order here is the order consumers see.
+fn publish_accepted_first(
+    batch: &[OrderInsertEntry; 64],
+    count: &mut usize,
+    mut ids: impl Iterator<Item = i64>,
+    publish: impl FnOnce(DbCmd),
+) {
+    let pending = &batch[..*count];
+    if !pending.is_empty() && ids.any(|id| pending.iter().any(|e| e.id == id)) {
+        publish(DbCmd::BatchUpsertOrder { entries: *batch, count: *count as u8 });
+        *count = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch_of(ids: &[i64]) -> ([OrderInsertEntry; 64], usize) {
+        let mut batch = [OrderInsertEntry {
+            id: 0, user_id: 7, symbol: [0; 16], side: 0,
+            order_type: [0; 16], price: 0.0, qty: 0.0, filled: 0.0,
+            status: 0, freeze_price: 0.0, do_freeze: true,
+            client_order_id: [0; 32],
+        }; 64];
+        for (slot, &id) in batch.iter_mut().zip(ids) {
+            slot.id = id;
+        }
+        (batch, ids.len())
+    }
+
+    /// An order accepted and filled in one poll burst: its insert must be
+    /// published before the fill, or redis-writer drops the fill (no hash
+    /// yet) and the late insert re-adds a closed order to the open sets.
+    #[test]
+    fn accepted_insert_goes_out_before_a_later_frame_for_the_same_order() {
+        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(8));
+        let risk = std::sync::Arc::new(lightning_domain::risk::RiskEngine::new());
+        let (batch, mut count) = batch_of(&[11, 12]);
+
+        // A frame for an order not in the batch leaves the batch alone.
+        let publish = |cmd| process_db_cmd_for_test(cmd, &persist, &risk);
+        publish_accepted_first(&batch, &mut count, [99].into_iter(), publish);
+        assert_eq!((count, persist.len()), (2, 0));
+
+        publish_accepted_first(&batch, &mut count, [12].into_iter(), publish);
+        assert_eq!(count, 0, "the batch went out");
+        process_db_cmd_for_test(DbCmd::UpdateStatus { id: 12, status: 2, filled: 0.01 }, &persist, &risk);
+
+        let frames: Vec<PersistFrame> = std::iter::from_fn(|| persist.pop()).collect();
+        let order: Vec<(i64, bool)> = frames
+            .iter()
+            .filter_map(|f| {
+                f.as_order_upsert().map(|p| (p.id, true)).or_else(|| f.as_order_fill_update().map(|p| (p.id, false)))
+            })
+            .collect();
+        assert_eq!(order, vec![(11, true), (12, true), (12, false)]);
+    }
+
+    fn process_db_cmd_for_test(
+        cmd: DbCmd,
+        persist: &std::sync::Arc<crossbeam_queue::ArrayQueue<PersistFrame>>,
+        risk: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
+    ) {
+        process_db_cmd(
+            cmd,
+            &crate::entry::rest::UserTxRegistry::new(),
+            persist,
+            risk,
+            &crate::exchange_config::ExchangeConfig::new(),
+            &DashMap::new(),
+        );
     }
 }

@@ -82,6 +82,22 @@ pass "Funds granted: $(echo $funds | python3 -c "import sys,json; d=json.load(sy
 bal=$(get "/api/balances" 2>&1) || fail "GET /api/balances failed: $bal"
 echo "  Balance: $(echo $bal | python3 -c "import sys,json; d=json.load(sys.stdin); [print(k+':',v) for k,v in d.items()]" 2>/dev/null | head -4)"
 
+# Only a transfer funds the trading account: move 10,000 USDT in and wait
+# until the transfer row is done.
+XFER_ID="liqtest-$(date +%s%N)"
+xfer=$(post "/api/transfers" \
+  "{\"direction\":\"to_trading\",\"amount_atoms\":1000000000000,\"client_transfer_id\":\"$XFER_ID\"}" 2>&1) \
+  || fail "transfer failed: $xfer"
+echo "$xfer" | grep -qE '"status":"(pending|done)"' || fail "transfer not accepted: $xfer"
+for _ in $(seq 1 100); do
+  xfer_status=$(get "/api/transfers" | python3 -c "import sys,json; print(next((t['status'] for t in json.load(sys.stdin)['transfers'] if t['client_transfer_id']=='$XFER_ID'), 'missing'))")
+  [ "$xfer_status" = "done" ] && break
+  [ "$xfer_status" = "pending" ] || [ "$xfer_status" = "missing" ] || fail "transfer $XFER_ID: $xfer_status"
+  sleep 0.1
+done
+[ "$xfer_status" = "done" ] || fail "transfer $XFER_ID not done after 10 s"
+pass "Transferred 10,000 USDT to the trading account"
+
 # ── Step 3: Place limit buy order ─────────────────────────────────────────────
 hr
 info "Step 3: Place limit buy $OPEN_QTY BTC @ \$$OPEN_PRICE (waiting for market-maker fill)"

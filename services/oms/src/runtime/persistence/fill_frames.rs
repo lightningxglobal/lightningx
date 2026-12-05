@@ -6,8 +6,29 @@ use lightning_domain::money::AmountAtoms;
 use lightning_model::Liquidity;
 use lightning_transport::wire::persist_event::{FillInsertPayload, TradeInsertV2Payload};
 
+/// Price / quantity in atoms. A value with no atom form (NaN, infinite,
+/// out of range) becomes 0, which pg-writer refuses and counts; it is
+/// counted here too, so the loss shows on the OMS side.
 fn atoms(value: f64) -> i64 {
-    AmountAtoms::from_f64_round(value).map(|a| a.atoms()).unwrap_or(0)
+    AmountAtoms::from_f64_round(value).map(|a| a.atoms()).unwrap_or_else(|_| {
+        count_unconvertible_amount(value);
+        0
+    })
+}
+
+/// Fill / trade amounts that had no atom form.
+fn unconvertible_amounts() -> &'static lightning_infra::metrics::Counter {
+    static COUNTER: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
+    COUNTER.get_or_init(|| lightning_infra::metrics::counter("oms_fill_amount_conversion_errors_total"))
+}
+
+fn count_unconvertible_amount(value: f64) {
+    let errors = unconvertible_amounts();
+    errors.inc();
+    let n = errors.get();
+    if n == 1 || n % 10_000 == 0 {
+        tracing::error!(value, n, "fill or trade amount has no atom form: published as 0");
+    }
 }
 
 /// One side of one trade: `fee_atoms` is what that side was charged
@@ -125,6 +146,15 @@ mod tests {
         let sell = trade_payload(&SettleTradeEntry { side: Side::Sell, ..entry }, 5);
         let (buy_id, sell_id, side) = (sell.buy_order_id, sell.sell_order_id, sell.taker_side);
         assert_eq!((buy_id, sell_id, side), (500, 600, 2));
+    }
+
+    #[test]
+    fn unconvertible_amount_is_counted_as_zero() {
+        let before = unconvertible_amounts().get();
+        let p = fill_payload(btc(), 1, 1, 1, Side::Buy, Liquidity::Taker, f64::NAN, f64::INFINITY, 0, 0, 0);
+        let (price, qty) = (p.price_atoms, p.quantity_atoms);
+        assert_eq!((price, qty), (0, 0));
+        assert!(unconvertible_amounts().get() >= before + 2);
     }
 
     #[test]

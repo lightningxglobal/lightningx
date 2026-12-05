@@ -96,8 +96,8 @@ updated from the persist stream and are stale; read wallets from PostgreSQL
 
 `desk-server` and `oms` are private-only by default. A single desk always consumes trades (it
 settles its makers from them); `DESK_PUBLIC_MARKET_DATA=1` (or `true`) adds the depth feed,
-whose mid is the only live source of mark prices for the risk engine (see Environment
-Variables).
+whose mid feeds the single desk's mark prices. A split OMS gets its marks posted to its
+management port (see Mark prices).
 
 The compact owner-shard plan uses four counters: desk 0 for BTC, desk 1 for ETH,
 and desks 2/3 for the remaining smaller symbols. Private account ownership stays
@@ -210,8 +210,8 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
   `unknown_account`, `no_mark_price`). A transfer out is `done` once the wallet is credited.
 - Only free margin can leave the trading account: `transferable = max(0, available +
   min(0, unrealized PnL))`. Floating profit never counts; floating loss does. With an open
-  position and no mark price since the process started, every transfer out is refused
-  (`no_mark_price`); `GET /api/trading-account` then reports `transferable_atoms: 0` and
+  position and no mark price since the process started, or a posted mark older than
+  `MARK_STALE_MS` (see Mark prices), every transfer out is refused (`no_mark_price`); `GET /api/trading-account` then reports `transferable_atoms: 0` and
   `mark_available: false`, and `TRADING_ACCOUNT_UPDATE` reports `transferable` 0.
 - Transfers and `GET /api/trading-account` accept a JWT or an API key (`X-API-KEY`, plus
   `X-API-TIMESTAMP` and `X-API-SIGNATURE` for keys with a secret). The market maker, trade bot
@@ -258,6 +258,59 @@ restart (Redis may still list the order as open until it is rebuilt). A single d
 such an order and restores it with its full initial margin instead, which is 0 for a
 liquidation order.
 
+### Management channel
+
+The OMS management port (`MGMT_ADDR`, bearer `OMS_MGMT_TOKEN`) is HTTP on its own `oms-mgmt`
+thread; it never uses Aeron and is never reachable through a customer gateway. Every
+management command goes the same way: the route validates it and puts a fixed-size command
+on a bounded queue, one per order worker; the worker takes at most one command per loop and
+applies it; a command that needs an answer (a transfer) puts its result on a result queue,
+which the `oms-mgmt` thread drains every millisecond. Transfers go to the user's worker and
+answer 503 when its queue is full; marks go to worker 0. Later control commands (snapshots,
+pausing the OMS or a symbol) take the same route.
+
+### Mark prices
+
+A split OMS does not derive marks from market data. An external index service posts them to
+EVERY OMS shard's management port (the gateway does not forward them):
+
+```
+POST /mgmt/v1/mark-prices        Authorization: Bearer $OMS_MGMT_TOKEN
+{"source": "index-svc-1", "seq": 123456,
+ "marks": [{"symbol": "BTC_USDT", "price_atoms": 4496685000000}]}
+-> 200 {"accepted": 1, "ignored": [{"symbol": "...", "reason": "..."}]}
+```
+
+- `source` is 1 to 64 bytes, `marks` 1 to 64 entries, prices in atoms (1e8) on the symbol's
+  tick grid; a malformed body is a 400, a bad token a 401.
+- Ignored, per mark: `unknown_symbol` (not in `SYMBOLS`), `bad_price` (not positive or off
+  the tick grid), `stale_seq` (`seq` not above the last accepted one of this source for this
+  symbol; replays are harmless), `out_of_band` (more than `MARK_MAX_JUMP_BPS` from the last
+  posted value of the symbol, unless that value is older than `MARK_STALE_MS`), `queue_full`
+  (worker 0's management queue is full: the mark is dropped and a warning logged at most once a
+  second; post again).
+- `accepted` marks are applied by worker 0 right after the answer: set as given (no
+  smoothing), unrealised PnL recomputed for the symbol's holders; the 10 ms risk tick then
+  liquidates as needed. Marks are not persisted.
+- `GET /mgmt/v1/mark-prices` lists per symbol `price_atoms`, `ticks`, `age_ms`, `source`,
+  `seq`, `fresh`, and `marks_fresh` (every configured symbol fresh), which
+  `GET /mgmt/v1/health` also reports.
+- Stale: a posted mark older than `MARK_STALE_MS` counts as no mark for transfers out of its
+  holders (`no_mark_price`, `transferable_atoms: 0`, `mark_available: false`). Liquidation
+  deliberately keeps using the last posted mark, however old, and the risk tick logs an error
+  per stale symbol once a minute: a stale mark is a risk the operator must watch through
+  `marks_fresh`. For symbols whose mark was posted the `INDEX_SOURCES` and
+  `MARK_FREEZE_THRESHOLD_SECS` liquidation gates do not apply; they still guard depth marks.
+- After an OMS restart there are no marks until the first post: transfers out with a position
+  are refused and accounts are not liquidated. Someone must post: at least every
+  `MARK_STALE_MS / 3`, and at once when an OMS shows `marks_fresh: false` or drops the
+  connection. `tools/mark_poster/mark_poster.py` is a minimal reference poster with fixed
+  prices (`MARK_POST_TARGETS`, `OMS_MGMT_TOKEN`, `MARK_PRICES=BTC_USDT=4500000000000`); the
+  real index service is separate.
+- A single desk has no management port and keeps its depth feed (`DESK_PUBLIC_MARKET_DATA=1`).
+  A split OMS with that flag set takes marks from both and the later write wins; the GET
+  route lists posted marks only, so it does not show a depth mark that replaced one.
+
 `legacy/exchange-server` still builds but is unsupported pending a decision: all order entry
 goes through the trading-account margin gate and it has no transfers, so its users cannot
 place orders.
@@ -270,10 +323,12 @@ Account- and transfer-related settings (not a complete list).
 
 | Variable | Process | Meaning |
 |---|---|---|
-| `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). The depth mid is the only live mark-price feed; without it accounts with positions get no mark, so transfers out are refused (`no_mark_price`), uPnL stays at the fill price and the liquidation check skips them |
+| `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). Its mid is the single desk's mark-price feed; a split OMS takes marks from `POST /mgmt/v1/mark-prices` and does not need it |
+| `MARK_STALE_MS` | `oms` | A posted mark older than this blocks transfers out of its holders; default `30000` |
+| `MARK_MAX_JUMP_BPS` | `oms` | A posted mark further than this from the last fresh one is ignored (`out_of_band`); default `1000` (10%) |
 | `TEST_ENDPOINTS` | `desk-server`, `oms`, `gateway` | `1`: enable `POST /api/debug/mark-price` |
 | `WITHDRAW_FEE_ATOMS` | `desk-server`, `oms` | Flat withdrawal fee added to the amount and frozen with it; default `100000000` (1 USDT) |
-| `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`); unset = not served; set but unusable (short token, bind failure) = the OMS exits |
+| `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`, `/mgmt/v1/mark-prices`); unset = not served; set but unusable (short token, bind failure) = the OMS exits |
 | `OMS_MGMT_TOKEN` | `oms`, `gateway` | Bearer token of the management port, at least 32 characters |
 | `GATEWAY_OMS_MGMT_TARGETS` | `gateway` | Management `host:port` of each OMS shard, in shard order; unset = transfer routes answer 503 |
 | `MM_TRANSFER_ATOMS` | `market-maker` | Amount moved into trading at start; default `1000000000000` (10,000 USDT) |

@@ -172,12 +172,12 @@ pub async fn start(
     // Each worker's client order id map starts from PG, so a reused id is
     // still recognised after a restart. Without PG the OMS does not start
     // (like the open-order preload): an empty map would place repeats.
-    let shards = OmsShardMap::new(config.shard_count)?;
     let mut admissions = crate::entry::admissions::preload(
         &state.db,
+        Some((config.shard_count, config.shard)),
         config.workers,
         ADMISSION_CACHE_CAPACITY,
-        |user| (shards.owner(user) == Ok(config.shard)).then(|| config.worker_index(user)),
+        |user| (user > 0).then(|| config.worker_index(user)),
     )
     .await
     .context("preload client order ids from PostgreSQL")?

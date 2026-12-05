@@ -234,12 +234,16 @@ impl AdmissionInboxes {
 }
 
 /// One map per order worker, filled from PG at boot: the newest orders
-/// with a client order id whose user `worker_of` assigns to a worker (None
-/// = not this shard's user), up to `capacity` each, oldest evicted first.
-/// A map is marked evicted only when more than `capacity` such orders
-/// exist. Rows are streamed newest first (`idx_orders_client_order_id_id`).
+/// with a client order id of this shard's users (`shard` = (count, id):
+/// `mod(user_id, count) = id` in SQL, as the open-order preload and
+/// `OmsShardMap::owner`; None = no filter), assigned by `worker_of` (None
+/// = skip), up to `capacity` each, oldest evicted first. A map is marked
+/// evicted only when more than `capacity` such orders exist. Rows are
+/// streamed newest first (`idx_orders_client_order_id_id`). No SQL LIMIT:
+/// the cap is per worker, and one worker's users may hold every newest row.
 pub(crate) async fn preload(
     db: &sqlx::PgPool,
+    shard: Option<(u16, u16)>,
     workers: usize,
     capacity: usize,
     worker_of: impl Fn(i64) -> Option<usize>,
@@ -254,11 +258,15 @@ pub(crate) async fn preload(
         content: StoredContent,
     }
     let mut maps: Vec<Admissions> = (0..workers).map(|_| Admissions::new(capacity)).collect();
+    let (count, id) = shard.map_or((1, 0), |(count, id)| (i64::from(count), i64::from(id)));
     let mut rows = sqlx::query_as::<_, Row>(
         "SELECT id, user_id, client_order_id, symbol, side, order_type, time_in_force, flags, source,
                 price_atoms, quantity_atoms
-           FROM orders WHERE client_order_id IS NOT NULL ORDER BY id DESC",
+           FROM orders WHERE client_order_id IS NOT NULL AND mod(user_id, $1::bigint) = $2
+          ORDER BY id DESC",
     )
+    .bind(count)
+    .bind(id)
     .fetch(db);
     while let Some(row) = rows.try_next().await? {
         let Some(map) = worker_of(row.user_id).and_then(|w| maps.get_mut(w)) else {
@@ -388,7 +396,7 @@ mod tests {
             .unwrap();
         }
         let only = |uid: i64| (uid == user).then_some(1);
-        let maps = preload(&pg, 2, 2, only).await.unwrap();
+        let maps = preload(&pg, None, 2, 2, only).await.unwrap();
         assert_eq!(maps.len(), 2);
         let (k, map) = (ClientOrderId::parse("k").unwrap(), &maps[1]);
         assert!(!map.evicted);
@@ -397,10 +405,19 @@ mod tests {
         assert_eq!(maps[0].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New, "another worker's user");
 
         // Capacity 1: the newest is kept, the older one marks the map evicted.
-        let maps = preload(&pg, 2, 1, only).await.unwrap();
+        let maps = preload(&pg, None, 2, 1, only).await.unwrap();
         assert!(maps[1].evicted);
         assert_eq!(maps[1].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New);
         let k2 = ClientOrderId::parse("k2").unwrap();
+        assert!(matches!(maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same(_)));
+
+        // The shard filter is in SQL: another shard's preload sees none.
+        let count = 4u16;
+        let other = u16::try_from((user + 1).rem_euclid(i64::from(count))).unwrap();
+        let maps = preload(&pg, Some((count, other)), 2, 2, |_| Some(1)).await.unwrap();
+        assert_eq!(maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New);
+        let mine = u16::try_from(user.rem_euclid(i64::from(count))).unwrap();
+        let maps = preload(&pg, Some((count, mine)), 2, 2, only).await.unwrap();
         assert!(matches!(maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same(_)));
     }
 }

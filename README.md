@@ -517,7 +517,9 @@ refused with `invalid_price` / `invalid_quantity`. A `client_order_id` is 1–32
 `invalid_client_order_id`. In split mode (gateway + OMS) and on REST, the same id with the same
 content returns the original order, and other content is refused with
 `duplicate_client_order_id` (also for a second order with the same id inside one `place_orders`
-batch). The single-desk WS path does not dedupe client order ids. Memory: each split order
+batch). The single-desk WS path does not dedupe client order ids. Known gaps (by design, no lock around the
+worker's map): REST sees an id first used on WS only once that order reaches Redis, and a REST
+and a WS order with the same id sent at the same moment can both be placed. Memory: each split order
 worker keeps up to 2^20 client order ids (`ADMISSION_CACHE_CAPACITY`), about 270 MB per worker
 when full (hash map slots plus the eviction queue); size hosts for `OMS_WORKER_COUNT` × 270 MB. System orders (triggers fired,
 liquidations) carry no client order id; a fired trigger's child links to it by

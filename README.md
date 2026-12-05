@@ -203,8 +203,11 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
 - The trading account lives in the owning OMS's memory (`risk_accounts` is its durable copy).
   It starts at zero; money enters and leaves it only by a transfer. Orders reserve margin and
   fills settle only here; fills never touch the wallet.
-- `POST /api/transfers` `{direction: "to_trading" | "to_funding", amount_atoms,
-  client_transfer_id}` moves USDT between the two. A repeated `client_transfer_id` converges on
+- `POST /api/transfers` `{direction: "to_trading" | "to_funding", amount, client_transfer_id}`
+  moves USDT between the two. `amount` is a decimal string of USDT (`"100.5"`); a JSON number,
+  zero or a malformed amount is a 400 `{"error": "invalid_amount"}`. Transfer lists
+  (`GET /api/transfers` on the OMS, the gateway and the query service) show `amount` as a
+  decimal string too. A repeated `client_transfer_id` converges on
   the first attempt. The reply is `pending`, `done` or `rejected` with a `reject_reason`
   (`insufficient_funding`, `insufficient_transferable`, `account_restricted`, `invalid_amount`,
   `unknown_account`, `no_mark_price`). A transfer out is `done` once the wallet is credited.
@@ -228,6 +231,46 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
   money twice). Reusing an id with different parameters is a 400.
 
 ### Deploying this version
+
+#### Customer order protocol (order entry reasons and client order ids)
+
+This version changes only customer-facing formats on top of the formats listed below. Nothing
+between the matching engine and the OMS changes: the engine↔OMS wire bytes keep their meaning
+(the OMS's exact reject reason rides in a former pad byte that older readers ignore), so the
+engine and the OMS may be upgraded independently for this change.
+
+| Changed format | Who produces / reads it | Upgrade together |
+|---|---|---|
+| Customer WS frames `ORDER_UPDATE` (6), `ORDER_REJECTED` (4), `ORDERS_PLACED` (14) entries, `ORDER_ACCEPTED` (3) side byte; client `CLIENT_PLACE_ORDER` (50) side/tif bytes now model codes | OMS writes and reads them; `pri-gateway` relays them unchanged except one frame it builds itself (an `ORDER_REJECTED` when it cannot reach the OMS) | OMS shards and `pri-gateway`; every customer client (market maker, pressure client, scripts) |
+| REST `POST /api/orders` body (decimal strings) and reply (`200` + order JSON, error bodies by reason name), WS JSON `place_order` amounts, `POST /api/trigger-orders` amounts | OMS | OMS and the customer clients |
+| Transfer body `amount` (decimal string) and transfer lists' `amount` | `pri-gateway` parses the body and still sends `amount_atoms` to the OMS management port (that internal format is unchanged); OMS and query service write the lists | `pri-gateway`, OMS, query service and the customer clients |
+| `CounterForwardOrderMeta` client order id bytes (OMS shard → OMS shard, layout unchanged) | OMS shards | all OMS shards (as before) |
+
+`pub-gateway` only builds market-data frames (`TRADE` side is a `Side` code since the trade
+side change) and is not affected.
+
+No-rollback points for this change: none of its own (no stored format changes). Rolling the
+OMS back without rolling back `pri-gateway` and the clients breaks the customer protocol in
+both directions, so roll the four back together.
+
+Earlier changes in this version that set the deploy order (all one wipe deploy):
+
+- Persist frames V2 and migration 040 (order/side/status code columns): pg-writer, redis-writer,
+  the OMS (all shards), the engine (its boot SQL), the query service and legacy/exchange-server if
+  it runs upgrade together. No rollback once 040 is applied (old columns dropped; old binaries
+  cannot read code columns or V2 frames).
+- OMS order frames (kinds 15/16) and the forwarded order meta: the OMS (all shards), pg-writer and
+  redis-writer together; the engine in the same release train. Roll forward only.
+- Migration 041 (trigger orders in `orders`): carried by every process that runs migrations.
+  Once applied, `trigger_orders` is gone and an older OMS silently loses trigger books; rolling
+  back requires another wipe.
+- Order and trade persist frames are never dropped (D12): with a full persist queue order flow
+  stops until pg-writer drains it. They are lossless end to end only when the Aeron archive
+  records the persist stream: set `EXCHANGE_ARCHIVE_CONTROL` on the OMS and pg-writer so that
+  pg-writer replays what it missed after a restart; without it, frames in the Aeron term buffer
+  are lost to a pg-writer that dies before reading them.
+
+#### Accounts and wipe
 
 - Before deploying it, wipe PostgreSQL, Redis, the Aeron archive and the matcher journal.
   Never deploy it onto existing data: legacy `risk_accounts` rows with no cash are restored
@@ -460,7 +503,18 @@ See `libs/transport/src/wire/ws_sbe.rs` for exact layouts and helpers.
 | 51 | `CLIENT_CANCEL_ORDER` | 9 B | `order_id: i64` |
 | 52 | `CLIENT_PING` | 1 B | none |
 
-`side`: `0=Buy`, `1=Sell`. `tif`: `0=GTC`, `1=IOC`, `2=FOK`, `3=PostOnly`. `price_ticks=0` means market/IOC-style execution.
+`side`: `1=Buy`, `2=Sell`. `tif`: `1=GTC`, `2=IOC`, `3=FOK`, `4=PostOnly` (the model codes;
+`0` is refused with `invalid_side` / `invalid_order_type`). `price_ticks=0` means a market
+order. A non-zero `client_order_id` is used as the decimal string of that number; 0 = none.
+
+JSON `place_order` / `place_orders` (and REST `POST /api/orders`, `POST /api/trigger-orders`)
+take prices and quantities as **decimal strings only** (`"price": "50000.5"`); a JSON number is
+refused with `invalid_price` / `invalid_quantity`. A `client_order_id` is 1–32 characters of
+`[0-9A-Za-z_-.:]`; anything else is refused whole (never truncated) with
+`invalid_client_order_id`. The same id with the same content returns the original order; with
+other content it is refused with `duplicate_client_order_id`. System orders (triggers fired,
+liquidations) carry no client order id; a fired trigger's child links to it by
+`parent_order_id`. An order sent before `auth` succeeds gets `AUTH_ERROR`.
 
 ### Server → Client (SBE binary)
 
@@ -472,10 +526,11 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 |---|---|---|
 | 1 | `AUTH_OK` | `user_id: i64` |
 | 2 | `AUTH_ERROR` | `reason: str` |
-| 3 | `ORDER_ACCEPTED` | `order_id: u64`, `client_order_id: u64` |
-| 4 | `ORDER_REJECTED` | `client_order_id: u64`, `reason: str` |
+| 3 | `ORDER_ACCEPTED` | `order_id: u64`, `client_order_id: u64`, `price`, `qty`, `side: u8` (`Side` code) |
+| 4 | `ORDER_REJECTED` | refused before it got an order id: `[reason: u8][coid_len: u8][coid]` |
 | 5 | `ORDER_SUBMITTED` | `order_id: u64`, `client_order_id: u64`, `ts: u64` |
-| 6 | `ORDER_UPDATE` | `order_id`, `status: u8`, `filled_qty: f64`, `price: f64` |
+| 6 | `ORDER_UPDATE` | `[order_id: u64][status: u8][reason: u8][coid_len: u8][_pad: 5][filled_qty: f64][last_fill_price: f64][ts_ms: u64][trade_id: u64][coid]` (49 + coid_len B) |
+| 14 | `ORDERS_PLACED` | per order in request order: `[client_order_id: u64][order_id: u64][status: u8][reason: u8][_pad: 6]` |
 | 7 | `CANCEL_SUBMITTED` | `order_id: u64`, `ts: u64` |
 | 8 | `BALANCE_UPDATE` | wallet (funding account) only: `asset: [u8;8]`, `available: f64`, `frozen: f64`; trading-account changes are sent as 16 |
 | 9 | `POSITION_UPDATE` | `symbol: [u8;8]`, `qty: f64`, `avg_price: f64` |
@@ -492,7 +547,19 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | 23 | `KLINE` | interval, OHLCV, `ts: u64` |
 | 24 | `AGG_TRADE` | interval aggregate trade bucket |
 
-`ORDER_UPDATE` status byte: `0=OPEN  1=PARTIAL_FILL  2=FILLED  3=CANCELED  4=REJECTED`
+`TRADE` `side` is the taker's `Side` code (`1=Buy`, `2=Sell`).
+
+`ORDER_UPDATE` `status` is the order status code: `1=pending 2=open 3=partially_filled
+4=filled 5=canceled 6=rejected 7=untriggered`. `reason` is `0` (none) or an order reason
+code: `1–9` end an order canceled (e.g. `1=user_canceled`, `3=ioc_remainder`,
+`4=fok_not_filled`), `20–42` end it rejected (e.g. `20=invalid_symbol`,
+`21=instrument_not_trading`, `24=invalid_price`, `29=invalid_client_order_id`,
+`30=duplicate_client_order_id`, `31=insufficient_margin`, `35=reduce_only_would_increase`,
+`39=system_busy`); the full table is `OrderReason` in `libs/model`. An IOC that partly
+fills ends `canceled` / `ioc_remainder`. `filled_qty` is cumulative, `ts_ms` Unix
+milliseconds, `trade_id` 0 for now. Once an order has an id, every refusal reaches the
+customer as an `ORDER_UPDATE` (status `rejected` or `canceled` with its reason), never as
+`ORDER_REJECTED`.
 
 ---
 
@@ -511,7 +578,7 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | GET/POST | `/api/transfers` | JWT or API key | List or create wallet ↔ trading-account transfers |
 | GET | `/api/trading-account` | JWT or API key | Trading account in atoms, including `transferable_atoms` and `mark_available` |
 | GET | `/api/orders` | JWT | The caller's orders; filters `order_id`, `symbol`, `status` (`open`, `history` or a status name, e.g. `untriggered` for pending trigger orders), `limit` |
-| POST | `/api/orders` | JWT | Place order |
+| POST | `/api/orders` | JWT | Place order. Body `symbol`, `side`, `order_type`, `price` / `quantity` (decimal strings), `client_order_id`, `reduce_only`. `200` with the order (as `GET /api/orders` shows it) once it has an id, whatever its status; refused before an id: `400` `{"error": reason, "reason": reason}` (`429` for `rate_limited`, `503` for `system_busy` / `engine_unavailable`) |
 | DELETE | `/api/orders` | JWT | `?order_id=N` cancels one order (trigger orders too); without `order_id` cancels all open orders (optional `symbol`) |
 | GET | `/api/trades` | JWT | User trades |
 | GET | `/api/positions` | JWT | Current perpetual-swap positions |

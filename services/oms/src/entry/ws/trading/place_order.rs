@@ -207,20 +207,13 @@ pub(super) async fn ws_place_order(
             if let Some(ref t) = state.tracer {
                 t.record_sym(MS_WS_ORDER_RECV, order_id, &sym_bytes);
             }
-            let side_byte: u8 = if engine_side == Side::Buy { 0 } else { 1 };
-            let tif_byte: u8 = match tif {
-                TimeInForce::GTC => 0,
-                TimeInForce::IOC => 1,
-                TimeInForce::FOK => 2,
-                TimeInForce::PostOnly => 3,
-            };
             let sbe_req = SbeNewOrder {
                 client_order_id: order_id,
                 participant_id: user_id as u64,
                 price_ticks: order_price_ticks,
                 quantity_lots: fixed_shape.quantity_lots,
-                side: side_byte,
-                time_in_force: tif_byte,
+                side: engine_side.code(),
+                time_in_force: tif.code(),
                 response_stream_id: lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(
                     owner_desk_id,
                 ),
@@ -231,7 +224,7 @@ pub(super) async fn ws_place_order(
             let meta = CounterForwardOrderMeta::new(
                 user_id,
                 sym_bytes,
-                side_byte,
+                engine_side.code(),
                 &order_type,
                 price,
                 qty,
@@ -323,21 +316,14 @@ pub(super) async fn ws_place_order(
             if let Some(ref t) = state.tracer {
                 t.record_sym(MS_WS_ORDER_RECV, order_id, &sym_bytes);
             }
-            let side_byte: u8 = if engine_side == Side::Buy { 0 } else { 1 };
-            let tif_byte: u8 = match tif {
-                TimeInForce::GTC => 0,
-                TimeInForce::IOC => 1,
-                TimeInForce::FOK => 2,
-                TimeInForce::PostOnly => 3,
-            };
 
             let sbe_req = SbeNewOrder {
                 client_order_id: order_id,
                 participant_id: user_id as u64,
                 price_ticks: order_price_ticks,
                 quantity_lots: fixed_shape.quantity_lots,
-                side: side_byte,
-                time_in_force: tif_byte,
+                side: engine_side.code(),
+                time_in_force: tif.code(),
                 response_stream_id: state.response_stream_id,
                 reduce_only: 0,
                 _pad: [0; 9],
@@ -349,7 +335,7 @@ pub(super) async fn ws_place_order(
                 OrderMeta {
                     user_id,
                     symbol: sym_bytes,
-                    side: side_byte,
+                    side: engine_side,
                     order_type: pack_str16(&order_type),
                     price,
                     qty,
@@ -789,11 +775,11 @@ pub(super) async fn ws_place_order(
             }
         }
 
-        let side_byte: u8 = if side == "buy" { 0 } else { 1 };
+        let taker_side = if side == "buy" { Side::Buy } else { Side::Sell };
         let _ = state.market_fanout.send_owned(ws_sbe::encode_trade(
             fill_price,
             total_filled,
-            side_byte,
+            taker_side.code(),
             ts,
             &symbol,
         ));

@@ -192,18 +192,11 @@ pub(super) async fn ws_place_orders(
             let mut sym_bytes = [0u8; 16];
             let sb = symbol.as_bytes();
             sym_bytes[..sb.len().min(16)].copy_from_slice(&sb[..sb.len().min(16)]);
-            let side_byte: u8 = if engine_side == Side::Buy { 0 } else { 1 };
-            let tif_byte: u8 = match tif {
-                TimeInForce::GTC => 0,
-                TimeInForce::IOC => 1,
-                TimeInForce::FOK => 2,
-                TimeInForce::PostOnly => 3,
-            };
 
             let meta = OrderMeta {
                 user_id,
                 symbol: sym_bytes,
-                side: side_byte,
+                side: engine_side,
                 order_type: pack_str16(&order_type),
                 price,
                 qty,
@@ -219,8 +212,8 @@ pub(super) async fn ws_place_orders(
                 participant_id: user_id as u64,
                 price_ticks: batch_order_price_ticks,
                 quantity_lots: batch_fixed_shape.quantity_lots,
-                side: side_byte,
-                time_in_force: tif_byte,
+                side: engine_side.code(),
+                time_in_force: tif.code(),
                 response_stream_id: state.response_stream_id,
                 reduce_only: 0,
                 _pad: [0; 9],

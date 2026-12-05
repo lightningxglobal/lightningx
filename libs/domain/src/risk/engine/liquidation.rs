@@ -1,4 +1,5 @@
 use super::*;
+use lightning_model::Side;
 use smallvec::SmallVec;
 
 impl RiskEngine {
@@ -82,7 +83,7 @@ impl RiskEngine {
                 let take = qty_left.min(cand_qty);
                 // Counterparty: forced close at the bankruptcy price
                 // (normal PnL against their own cost basis).
-                let close_side_cand = if b_side == PositionSide::Long { 0 } else { 1 };
+                let close_side_cand = if b_side == PositionSide::Long { Side::Buy } else { Side::Sell };
                 {
                     let _guard = lock_user(cand_uid);
                     self.on_fill(
@@ -92,7 +93,7 @@ impl RiskEngine {
                 }
                 // Bankrupt: settled at the same price (liq path, zero
                 // spread → no fund movement on this leg).
-                let close_side_b = if b_side == PositionSide::Long { 1 } else { 0 };
+                let close_side_b = if b_side == PositionSide::Long { Side::Sell } else { Side::Buy };
                 {
                     let _guard = lock_user(bankrupt_uid);
                     self.on_fill(

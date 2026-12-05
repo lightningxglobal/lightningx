@@ -16,8 +16,7 @@ pub(crate) struct OrderRuntimeMeta {
     pub(crate) quantity: f64,
     pub(crate) filled: f64,
     pub(crate) last_maker_trade_seq: Option<u64>,
-    /// 0 = buy, 1 = sell — same encoding as SbeNewOrder.side.
-    pub(crate) side: u8,
+    pub(crate) side: Side,
     pub(crate) symbol: [u8; 16],
     /// Non-zero for forced-liquidation orders. Passed to RiskEngine::on_fill
     /// so the user is settled at this price; spread → insurance fund.
@@ -34,7 +33,7 @@ pub(crate) fn remember_runtime_order(
     user_id: i64,
     freeze_price: f64,
     quantity: f64,
-    side: u8,
+    side: Side,
     symbol: [u8; 16],
     initial_margin_atoms: i64,
 ) {
@@ -168,7 +167,7 @@ pub(crate) async fn preload_open_orders(
         let sb = symbol.as_bytes();
         let n = sb.len().min(16);
         sym_bytes[..n].copy_from_slice(&sb[..n]);
-        let side_byte: u8 = if side == "buy" { 0 } else { 1 };
+        let side = if side == "buy" { Side::Buy } else { Side::Sell };
         let remaining_margin_atoms = match restored_order_margin(
             &symbol,
             freeze_price.unwrap_or(0.0),
@@ -195,7 +194,7 @@ pub(crate) async fn preload_open_orders(
                 quantity,
                 filled,
                 last_maker_trade_seq: None,
-                side: side_byte,
+                side,
                 symbol: sym_bytes,
                 liq_price_ticks: 0,
                 remaining_margin_atoms,

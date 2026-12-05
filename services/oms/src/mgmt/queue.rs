@@ -199,7 +199,7 @@ mod tests {
         let engine = RiskEngine::new();
         engine.transfer_in(7, 1000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 100).unwrap();
-        engine.on_fill(7, symbol, 0, 1000, 1, 100, SCALE, 10, 50, 0);
+        engine.on_fill(7, symbol, lightning_model::Side::Buy, 1000, 1, 100, SCALE, 10, 50, 0);
         let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let queues = MgmtQueues::new(1);
         let mark = MgmtCommand::MarkPrice { symbol, price_ticks: 1250, notional_scale: SCALE, dispute_epoch: 0 };

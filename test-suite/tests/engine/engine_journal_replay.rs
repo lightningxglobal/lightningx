@@ -128,13 +128,11 @@ impl Lcg {
 fn apply(engine: &mut MatchingEngine, msg: &InboundMsg) {
     match msg {
         InboundMsg::NewOrder(req) => {
-            let side = if req.side == 0 { Side::Buy } else { Side::Sell };
-            let tif = match req.time_in_force {
-                0 => TimeInForce::GTC,
-                1 => TimeInForce::IOC,
-                2 => TimeInForce::FOK,
-                3 => TimeInForce::PostOnly,
-                _ => TimeInForce::GTC,
+            // The engine rejects unknown side / TIF codes before the book.
+            let (Some(side), Some(tif)) =
+                (Side::from_code(req.side), TimeInForce::from_code(req.time_in_force))
+            else {
+                return;
             };
             let price_ticks: i64 = req.price_ticks;
             let quantity_lots: i64 = req.quantity_lots;
@@ -233,8 +231,8 @@ fn replayed_engine_rebuilds_identical_book() {
                 participant_id: 1 + (rng.next() % 5),
                 price_ticks: 90 + (rng.next() % 21) as i64,
                 quantity_lots: 1 + (rng.next() % 50) as i64,
-                side: (rng.next() % 2) as u8,
-                time_in_force: (rng.next() % 4) as u8,
+                side: 1 + (rng.next() % 2) as u8,
+                time_in_force: 1 + (rng.next() % 4) as u8,
                 response_stream_id: 200,
                 reduce_only: 0,
                 _pad: [0; 9],

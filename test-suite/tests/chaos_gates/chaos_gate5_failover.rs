@@ -36,7 +36,7 @@ use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
 use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
-use lightning_transport::order_update_kind;
+use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 
 const CONTROL_PORT: u16 = 18950;
 const SYMBOL: &str = "BTC_USDT";
@@ -58,14 +58,14 @@ fn spawn_engine(name: &str, aeron_dir: &str, control: &str) -> std::io::Result<P
     ProcGuard::spawn(name, &mut cmd)
 }
 
-fn order(id: u64, side: u8, price_ticks: i64, qty_lots: i64, stream: i32) -> NewOrderRequest {
+fn order(id: u64, side: Side, price_ticks: i64, qty_lots: i64, stream: i32) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 7,
         price_ticks,
         quantity_lots: qty_lots,
-        side,
-        time_in_force: 0, // GTC
+        side: side.code(),
+        time_in_force: TimeInForce::GTC.code(),
         response_stream_id: stream,
         reduce_only: 0,
         _pad: [0; 9],
@@ -119,7 +119,7 @@ async fn standby_takes_over_within_rto_and_preserves_state() {
         let mut place = |order_pub: &mut DeskOrderPublisher,
                          client: &Arc<AeronClient>,
                          id: u64,
-                         side: u8,
+                         side: Side,
                          price: i64| {
             let req = order(id, side, price, 10, resp_stream);
             wait_for("publish order", Duration::from_secs(5), || {
@@ -133,7 +133,7 @@ async fn standby_takes_over_within_rto_and_preserves_state() {
             let deadline = Instant::now() + Duration::from_secs(30);
             while seen.is_none() {
                 assert!(Instant::now() < deadline, "engine A never acked");
-                place(&mut order_pub, &client, next_id, 0, 100);
+                place(&mut order_pub, &client, next_id, Side::Buy, 100);
                 next_id += 1;
                 let until = Instant::now() + Duration::from_millis(400);
                 while Instant::now() < until {
@@ -152,14 +152,14 @@ async fn standby_takes_over_within_rto_and_preserves_state() {
         // A RESTING order placed pre-failover (sell far above market: rests).
         let resting_id = next_id;
         next_id += 1;
-        place(&mut order_pub, &client, resting_id, 1, 10_000);
+        place(&mut order_pub, &client, resting_id, Side::Sell, 10_000);
         let resting_oid = wait_for("resting ACCEPTED", Duration::from_secs(10), || {
             client.do_work();
             updates.do_work();
             while let Some(msg) = updates.poll() {
-                let kind: u8 = msg.kind;
+                let kind = msg.kind();
                 let coid: u64 = msg.client_order_id;
-                if kind == order_update_kind::ACCEPTED && coid == resting_id {
+                if kind == Some(OrderUpdateKind::Accepted) && coid == resting_id {
                     let oid: u64 = msg.order_id;
                     return Some(oid);
                 }
@@ -177,7 +177,7 @@ async fn standby_takes_over_within_rto_and_preserves_state() {
         for _ in 0..5 {
             let id = next_id;
             next_id += 1;
-            place(&mut order_pub, &client, id, 0, 100);
+            place(&mut order_pub, &client, id, Side::Buy, 100);
             let mut acks = 0;
             let until = Instant::now() + Duration::from_millis(500);
             while Instant::now() < until {
@@ -212,7 +212,7 @@ async fn standby_takes_over_within_rto_and_preserves_state() {
                 );
                 let id = next_id;
                 next_id += 1;
-                place(&mut order_pub, &client, id, 0, 100);
+                place(&mut order_pub, &client, id, Side::Buy, 100);
                 let until = Instant::now() + Duration::from_millis(300);
                 while Instant::now() < until {
                     client.do_work();
@@ -251,10 +251,10 @@ async fn standby_takes_over_within_rto_and_preserves_state() {
             client.do_work();
             updates.do_work();
             while let Some(msg) = updates.poll() {
-                let kind: u8 = msg.kind;
+                let kind = msg.kind();
                 let oid: u64 = msg.order_id;
                 let (epoch, _) = split_epoch(msg.sequence);
-                if kind == order_update_kind::CANCELLED && oid == resting_oid {
+                if kind == Some(OrderUpdateKind::Canceled) && oid == resting_oid {
                     assert_eq!(epoch, new_epoch, "cancel served under the new epoch");
                     return Some(());
                 }

@@ -1787,6 +1787,7 @@ dependencies = [
  "crossbeam-queue",
  "lightning-domain",
  "lightning-matching-core",
+ "lightning-model",
  "parking_lot",
  "redis",
  "rtrb",

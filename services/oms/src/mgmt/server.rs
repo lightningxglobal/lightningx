@@ -503,7 +503,7 @@ mod tests {
         let (base, engine, queues, _) = mark_server(Duration::from_secs(3600)).await;
         engine.transfer_in(7, 10_000_000_000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 1_000_000_000).unwrap();
-        engine.on_fill(7, BTC, 0, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, BTC, lightning_model::Side::Buy, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
 
         let body = marks("idx", 1, &[("BTC_USDT", PRICE)]);
         let short = "short";
@@ -589,7 +589,7 @@ mod tests {
         };
         engine.transfer_in(7, 10_000_000_000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 1_000_000_000).unwrap();
-        engine.on_fill(7, BTC, 0, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, BTC, lightning_model::Side::Buy, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
         let health = || get_json(&base, "/mgmt/v1/health");
         let account = || get_json(&base, "/mgmt/v1/trading-account?user_id=7");
 
@@ -626,7 +626,7 @@ mod tests {
     fn hold_btc(engine: &RiskEngine) {
         engine.transfer_in(7, 10_000_000_000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 1_000_000_000).unwrap();
-        engine.on_fill(7, BTC, 0, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, BTC, lightning_model::Side::Buy, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
     }
 
     fn ignored(symbol: &str, reason: &str) -> Value {

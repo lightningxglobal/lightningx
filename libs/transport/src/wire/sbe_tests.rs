@@ -120,7 +120,7 @@ mod sbe_encoding_tests {
             maker_order_id: 2,
             price: 50000.0,
             quantity: 15.0,
-            side: 1, // SELL
+            side: 2, // SELL
             _pad: [0; 7],
             symbol: *b"ETH_USDT\0\0\0\0\0\0\0\0",
         };
@@ -160,7 +160,7 @@ mod sbe_encoding_tests {
         assert_eq!(maker_order_id, 2);
         assert_eq!(price, 50000.0);
         assert_eq!(quantity, 15.0);
-        assert_eq!(side, 1);
+        assert_eq!(side, 2);
     }
 
     // Test Trade SBE decoding (client-side): 8-byte header + 64-byte body = 72 bytes
@@ -186,7 +186,7 @@ mod sbe_encoding_tests {
         data[32..40].copy_from_slice(&price.to_le_bytes());
         let quantity: f64 = 15.0;
         data[40..48].copy_from_slice(&quantity.to_le_bytes());
-        data[48] = 1; // side = SELL
+        data[48] = 2; // side = SELL
         // bytes 49..56 = _pad
         // bytes 56..72 = symbol
         let sym = b"ETH_USDT\0\0\0\0\0\0\0\0";
@@ -206,7 +206,7 @@ mod sbe_encoding_tests {
         assert_eq!(maker_order_id_parsed, 2);
         assert_eq!(price_parsed, 50000.0);
         assert_eq!(quantity_parsed, 15.0);
-        assert_eq!(side_parsed, 1);
+        assert_eq!(side_parsed, 2);
         assert_eq!(symbol_parsed, b"ETH_USDT\0\0\0\0\0\0\0\0");
     }
 
@@ -241,8 +241,8 @@ mod sbe_encoding_tests {
             participant_id: 2,
             price_ticks: 3,
             quantity_lots: 4,
-            side: 0,
-            time_in_force: 1,
+            side: 1,
+            time_in_force: 2,
             response_stream_id: 203,
             reduce_only: 0,
             _pad: [0; 9],

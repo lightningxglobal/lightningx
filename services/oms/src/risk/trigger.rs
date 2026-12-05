@@ -15,6 +15,7 @@
 //! row before publishing; the engine's ACCEPT appends a matching event).
 
 use lightning_domain::risk::PositionSide;
+use lightning_model::Side;
 use std::collections::BTreeMap;
 
 /// In-memory copy of a pending trigger row (what firing needs).
@@ -22,7 +23,7 @@ use std::collections::BTreeMap;
 pub struct PendingTrigger {
     pub id: i64,
     pub user_id: i64,
-    pub side: u8,       // 0 = buy, 1 = sell
+    pub side: Side,
     pub is_market: bool,
     pub trigger_price_ticks: i64,
     /// Limit price; for market orders the firing path substitutes an
@@ -60,8 +61,11 @@ impl TriggerWhen {
     /// specify a direction: a stop-loss protects an existing position, so a
     /// SELL trigger fires on the way DOWN and a BUY trigger on the way UP.
     /// Take-profit orders use the opposite direction and must pass it explicitly.
-    pub fn default_stop_loss_direction(side: u8) -> Self {
-        if side == 0 { TriggerWhen::Rising } else { TriggerWhen::Falling }
+    pub fn default_stop_loss_direction(side: Side) -> Self {
+        match side {
+            Side::Buy => TriggerWhen::Rising,
+            Side::Sell => TriggerWhen::Falling,
+        }
     }
 }
 
@@ -167,8 +171,11 @@ pub fn firing_margin_atoms(
 
 /// Side of the POSITION this trigger reduces, for reduce-only semantics
 /// later (S6); unused in v1 but kept next to the math it belongs to.
-pub fn closes_side(order_side: u8) -> PositionSide {
-    if order_side == 0 { PositionSide::Short } else { PositionSide::Long }
+pub fn closes_side(order_side: Side) -> PositionSide {
+    match order_side {
+        Side::Buy => PositionSide::Short,
+        Side::Sell => PositionSide::Long,
+    }
 }
 
 #[cfg(test)]
@@ -179,7 +186,7 @@ mod tests {
         PendingTrigger {
             id,
             user_id: 1,
-            side: 1,
+            side: Side::Sell,
             is_market: true,
             trigger_price_ticks: trigger,
             price_ticks: None,
@@ -285,8 +292,8 @@ mod tests {
 
     #[test]
     fn default_stop_loss_direction_matches_stop_semantics() {
-        assert_eq!(TriggerWhen::default_stop_loss_direction(0), TriggerWhen::Rising, "buy-stop");
-        assert_eq!(TriggerWhen::default_stop_loss_direction(1), TriggerWhen::Falling, "sell-stop");
+        assert_eq!(TriggerWhen::default_stop_loss_direction(Side::Buy), TriggerWhen::Rising, "buy-stop");
+        assert_eq!(TriggerWhen::default_stop_loss_direction(Side::Sell), TriggerWhen::Falling, "sell-stop");
     }
 
     /// D5 — keep-last dedup out-of-order delivery.

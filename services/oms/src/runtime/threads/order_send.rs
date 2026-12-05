@@ -40,29 +40,33 @@ pub(crate) fn run_order_send(
         let sym = unpack_str16(&req.symbol).unwrap_or("");
         // Listed: built by an entry path after normalize_order_shape.
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
-        let freeze = if req.side == 0 {
-            rules.ticks_to_price(req.price_ticks)
-        } else {
-            0.0
-        };
-        remember_runtime_order(
-            &order_meta_cache, coid, uid as i64, freeze,
-            rules.lots_to_quantity(req.quantity_lots), req.side, req.symbol, 0,
-        );
-        let reason = match publishers.get_mut(sym) {
-            Some(publisher) => match publish_matching_command(oms_mode, publisher, |publisher| {
-                publisher.publish_new_order(req)
-            }) {
-                Ok(()) => return,
-                Err(error) => {
-                    let n = local_publish_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n % 10_000 == 0 {
-                        tracing::warn!(coid, sym, ?error, n, "local order publish failed");
+        // An entry path builds `req.side` from a `Side`; an unknown code never
+        // reaches the engine.
+        let (reject_reason, reason) = match (Side::from_code(req.side), publishers.get_mut(sym)) {
+            (None, _) => (OrderReason::InvalidSide, "invalid side".to_string()),
+            (Some(side), Some(publisher)) => {
+                let freeze = match side {
+                    Side::Buy => rules.ticks_to_price(req.price_ticks),
+                    Side::Sell => 0.0,
+                };
+                remember_runtime_order(
+                    &order_meta_cache, coid, uid as i64, freeze,
+                    rules.lots_to_quantity(req.quantity_lots), side, req.symbol, 0,
+                );
+                match publish_matching_command(oms_mode, publisher, |publisher| {
+                    publisher.publish_new_order(req)
+                }) {
+                    Ok(()) => return,
+                    Err(error) => {
+                        let n = local_publish_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n % 10_000 == 0 {
+                            tracing::warn!(coid, sym, ?error, n, "local order publish failed");
+                        }
+                        (OrderReason::SystemBusy, "system busy".into())
                     }
-                    "system busy".into()
                 }
-            },
-            None => format!("No engine for symbol: {sym}"),
+            }
+            (Some(_), None) => (OrderReason::InvalidSymbol, format!("No engine for symbol: {sym}")),
         };
         let rest_waiter = pending_orders.remove(&coid);
         let mut first_reply_slot = None;
@@ -75,7 +79,7 @@ pub(crate) fn run_order_send(
         remove_runtime_order(&order_meta_cache, coid, coid);
         if let Some((_, waiter)) = rest_waiter {
             let rejected =
-                lightning_transport::OrderUpdateMsg::rejected(coid, uid, 0, 0);
+                lightning_transport::OrderUpdateMsg::rejected(coid, uid, reject_reason, 0);
             let _ = waiter.send(rejected);
         }
         if let Some(slot) = first_reply_slot {
@@ -111,8 +115,16 @@ pub(crate) fn run_order_send(
                     let order_id: u64 = req.client_order_id;
                     let participant_id: u64 = req.participant_id;
                     let quantity_lots: i64 = req.quantity_lots;
-                    let side: u8 = req.side;
                     let symbol: [u8; 16] = req.symbol;
+                    // The liquidation tick task builds `req.side` from a `Side`.
+                    let Some(side) = Side::from_code(req.side) else {
+                        tracing::error!("liq-ring: order {order_id} with unknown side code {} dropped", { req.side });
+                        refuse_unpublished_order(
+                            order_id, &pending_meta, &order_meta_cache,
+                            &risk_engine_send, &persist_local_rejection,
+                        );
+                        continue;
+                    };
                     let sym = std::str::from_utf8(&symbol)
                         .unwrap_or("")
                         .trim_end_matches('\0');
@@ -209,6 +221,10 @@ pub(crate) fn run_order_send(
                         }
                     };
 
+                    let Some(side) = Side::from_code(req.side) else {
+                        reject("invalid side");
+                        continue;
+                    };
                     // Position / OI caps mirror the direct WS path (O(1)).
                     // Listed: the ingress desk ran normalize_order_shape
                     // before forwarding.
@@ -244,7 +260,7 @@ pub(crate) fn run_order_send(
                     // position size otherwise.
                     if req.reduce_only != 0 {
                         match risk_engine_send.check_reduce_only(
-                            user_id, &symbol, req.side, req.quantity_lots,
+                            user_id, &symbol, side, req.quantity_lots,
                         ) {
                             Ok(_capped) => {}
                             Err(reason) => {
@@ -282,11 +298,11 @@ pub(crate) fn run_order_send(
                         user_id,
                         meta.freeze_price,
                         meta.qty,
-                        req.side,
+                        side,
                         symbol,
                         initial_margin_atoms,
                     );
-                    pending_meta.insert(order_id, order_meta_from_forward(meta));
+                    pending_meta.insert(order_id, order_meta_from_forward(meta, side));
                     forward_origin_send.insert(order_id, ingress_desk_id);
                     if let Some(pub_) = order_pubs.get_mut(sym) {
                         if pub_.publish_new_order(&req).is_err() {

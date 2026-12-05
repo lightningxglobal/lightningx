@@ -31,7 +31,7 @@ use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
 use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
-use lightning_transport::order_update_kind;
+use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 
 const CONTROL_PORT: u16 = 19060;
 const SYMBOL: &str = "BTC_USDT";
@@ -50,14 +50,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine", &mut cmd)
 }
 
-fn order(id: u64, side: u8, price: i64, qty: i64, stream: i32, tif: u8) -> NewOrderRequest {
+fn order(id: u64, side: Side, price: i64, qty: i64, stream: i32, tif: TimeInForce) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 7,
         price_ticks: price,
         quantity_lots: qty,
-        side,
-        time_in_force: tif,
+        side: side.code(),
+        time_in_force: tif.code(),
         response_stream_id: stream,
         reduce_only: 0,
         _pad: [0; 9],
@@ -106,7 +106,7 @@ async fn engine_does_not_degrade_under_sustained_load() {
             while !warm {
                 assert!(Instant::now() < deadline, "engine never acked");
                 client.do_work();
-                let _ = order_pub.publish_new_order(&order(next_id, 0, 100, 10, resp_stream, 1));
+                let _ = order_pub.publish_new_order(&order(next_id, Side::Buy, 100, 10, resp_stream, TimeInForce::IOC));
                 next_id += 1;
                 let until = Instant::now() + Duration::from_millis(300);
                 while Instant::now() < until {
@@ -134,11 +134,11 @@ async fn engine_does_not_degrade_under_sustained_load() {
             // Place a resting order (alternating side, deep so it rests).
             let id = next_id;
             next_id += 1;
-            let side = (placed % 2) as u8;
-            let price = if side == 0 { 100 + (placed as i64 % 100) } else { 100_000 + (placed as i64 % 100) };
+            let side = if placed % 2 == 0 { Side::Buy } else { Side::Sell };
+            let price = if side == Side::Buy { 100 + (placed as i64 % 100) } else { 100_000 + (placed as i64 % 100) };
             wait_for("publish", Duration::from_secs(5), || {
                 client.do_work();
-                order_pub.publish_new_order(&order(id, side, price, 5, resp_stream, 0)).ok()
+                order_pub.publish_new_order(&order(id, side, price, 5, resp_stream, TimeInForce::GTC)).ok()
             });
             live.push_back(id);
             placed += 1;
@@ -157,7 +157,7 @@ async fn engine_does_not_degrade_under_sustained_load() {
             }
             // Every 100th, cross to generate a trade.
             if placed % 100 == 0 {
-                let cross = order(next_id, 0, 100_050, 5, resp_stream, 1); // IOC buy crosses sells
+                let cross = order(next_id, Side::Buy, 100_050, 5, resp_stream, TimeInForce::IOC); // IOC buy crosses sells
                 next_id += 1;
                 let _ = order_pub.publish_new_order(&cross);
             }
@@ -194,7 +194,7 @@ async fn engine_does_not_degrade_under_sustained_load() {
         wait_for("probe bid placed", Duration::from_secs(5), || {
             client.do_work();
             order_pub
-                .publish_new_order(&order(probe_id, 0, PROBE_PRICE, 1, resp_stream, 0))
+                .publish_new_order(&order(probe_id, Side::Buy, PROBE_PRICE, 1, resp_stream, TimeInForce::GTC))
                 .ok()
         });
         // Drain any ack so the probe is committed before kill9.
@@ -226,9 +226,9 @@ async fn engine_does_not_degrade_under_sustained_load() {
                 client.do_work();
                 updates.do_work();
                 while let Some(m) = updates.poll() {
-                    let kind: u8 = m.kind;
+                    let kind = m.kind();
                     let oid: u64 = m.order_id;
-                    if kind == order_update_kind::CANCELLED && oid == 555_555_555 {
+                    if kind == Some(OrderUpdateKind::Canceled) && oid == 555_555_555 {
                         return Some(());
                     }
                 }
@@ -243,20 +243,20 @@ async fn engine_does_not_degrade_under_sustained_load() {
         next_id += 1;
         let probe_filled = wait_for("probe bid still resting after restart", Duration::from_secs(10), || {
             client.do_work();
-            let _ = order_pub.publish_new_order(&order(probe_sell_id, 1, PROBE_PRICE, 1, resp_stream, 1));
+            let _ = order_pub.publish_new_order(&order(probe_sell_id, Side::Sell, PROBE_PRICE, 1, resp_stream, TimeInForce::IOC));
             let until = Instant::now() + Duration::from_millis(400);
             while Instant::now() < until {
                 client.do_work();
                 updates.do_work();
                 while let Some(m) = updates.poll() {
-                    let kind: u8 = m.kind;
+                    let kind = m.kind();
                     let oid: u64 = m.order_id;
-                    if (kind == order_update_kind::FILLED || kind == order_update_kind::PARTIAL_FILL)
+                    if (kind == Some(OrderUpdateKind::Filled) || kind == Some(OrderUpdateKind::PartialFill))
                         && oid == probe_sell_id
                     {
                         return Some(true);
                     }
-                    if kind == order_update_kind::CANCELLED && oid == probe_sell_id {
+                    if kind == Some(OrderUpdateKind::Canceled) && oid == probe_sell_id {
                         return Some(false); // probe bid missing — book state wrong
                     }
                 }

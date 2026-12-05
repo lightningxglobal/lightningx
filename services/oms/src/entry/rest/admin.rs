@@ -131,9 +131,9 @@ pub(super) async fn handle_admin_force_close(
             .into_response();
     };
     // Closing side: opposite the position.
-    let close_side: u8 = match pos.side {
-        lightning_domain::risk::PositionSide::Long => 1,
-        lightning_domain::risk::PositionSide::Short => 0,
+    let close_side = match pos.side {
+        lightning_domain::risk::PositionSide::Long => Side::Sell,
+        lightning_domain::risk::PositionSide::Short => Side::Buy,
     };
     let qty = pos.qty_lots;
     drop(pos);
@@ -160,10 +160,9 @@ pub(super) async fn handle_admin_force_close(
             .into_response();
     }
     // Aggressive IOC 5% through the mark so it fills.
-    let exec = if close_side == 0 {
-        mark + mark / 20
-    } else {
-        mark - mark / 20
+    let exec = match close_side {
+        Side::Buy => mark + mark / 20,
+        Side::Sell => mark - mark / 20,
     };
     let order_id = s
         .next_order_id
@@ -173,8 +172,8 @@ pub(super) async fn handle_admin_force_close(
         participant_id: req.user_id as u64,
         price_ticks: exec,
         quantity_lots: qty,
-        side: close_side,
-        time_in_force: 1, // IOC
+        side: close_side.code(),
+        time_in_force: TimeInForce::IOC.code(),
         response_stream_id: s.response_stream_id,
         reduce_only: 1,
         _pad: [0; 9],
@@ -368,7 +367,7 @@ pub(super) async fn handle_debug_mark_price(
         // the boot hydrate refuses stored ones).
         let liq_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
 
-        let liq_side: u8 = if evt.side == PositionSide::Long { 1 } else { 0 };
+        let liq_side = if evt.side == PositionSide::Long { Side::Sell } else { Side::Buy };
         let order_id = s.next_order_id.fetch_add(1, Ordering::Relaxed);
 
         let sbe_req = SbeNewOrder {
@@ -376,14 +375,17 @@ pub(super) async fn handle_debug_mark_price(
             participant_id: evt.user_id as u64,
             price_ticks: evt.liq_price_ticks,
             quantity_lots: evt.qty_lots,
-            side: liq_side,
-            time_in_force: 1,
+            side: liq_side.code(),
+            time_in_force: TimeInForce::IOC.code(),
             response_stream_id: s.response_stream_id,
             reduce_only: 0,
             _pad: [0; 9],
             symbol: evt.symbol,
         };
-        let order_type = if liq_side == 0 { "liq-buy" } else { "liq-sell" };
+        let order_type = match liq_side {
+            Side::Buy => "liq-buy",
+            Side::Sell => "liq-sell",
+        };
         s.pending_meta.insert(
             order_id,
             OrderMeta {

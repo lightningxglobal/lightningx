@@ -1,4 +1,5 @@
 use super::*;
+use lightning_model::Side;
 
 impl RiskEngine {
     /// Hot path: lock-free reserve using CAS on `available_margin`.
@@ -69,7 +70,7 @@ impl RiskEngine {
         &self,
         user_id: i64,
         symbol: &[u8; 16],
-        order_side: u8, // 0 = buy, 1 = sell
+        order_side: Side,
         qty_lots: i64,
     ) -> Result<i64, &'static str> {
         let pos = self
@@ -77,8 +78,8 @@ impl RiskEngine {
             .get(&(user_id, *symbol))
             .ok_or("reduce-only: no open position to reduce")?;
         let reduces = match pos.side {
-            PositionSide::Long => order_side == 1,  // sell reduces a long
-            PositionSide::Short => order_side == 0, // buy reduces a short
+            PositionSide::Long => order_side == Side::Sell,  // sell reduces a long
+            PositionSide::Short => order_side == Side::Buy, // buy reduces a short
         };
         if !reduces {
             return Err("reduce-only: order would increase the position");

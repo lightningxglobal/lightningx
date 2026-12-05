@@ -25,7 +25,7 @@ pub(crate) async fn inject_trigger_order(
     order_id: i64,
     user_id: i64,
     symbol: &str,
-    side: u8,
+    side: Side,
     is_market: bool,
     price_ticks: Option<i64>,
     qty_lots: i64,
@@ -66,7 +66,10 @@ pub(crate) async fn inject_trigger_order(
                 .await;
                 return;
             }
-            if side == 0 { mark + mark / 20 } else { mark - mark / 20 }
+            match side {
+                Side::Buy => mark + mark / 20,
+                Side::Sell => mark - mark / 20,
+            }
         }
     };
     if exec_ticks <= 0 {
@@ -129,7 +132,7 @@ pub(crate) async fn inject_trigger_order(
     .bind(order_id)
     .bind(user_id)
     .bind(symbol)
-    .bind(if side == 0 { "buy" } else { "sell" })
+    .bind(side.name())
     .bind(ot)
     .bind(exec_ticks * rules.price_tick_atoms)
     .bind(qty_lots * rules.quantity_step_atoms)
@@ -179,8 +182,8 @@ pub(crate) async fn inject_trigger_order(
         participant_id: user_id as u64,
         price_ticks: exec_ticks,
         quantity_lots: qty_lots,
-        side,
-        time_in_force: if is_market { 1 } else { 0 }, // IOC for market
+        side: side.code(),
+        time_in_force: if is_market { TimeInForce::IOC } else { TimeInForce::GTC }.code(),
         response_stream_id,
         reduce_only: 0,
         _pad: [0; 9],
@@ -195,7 +198,7 @@ pub(crate) async fn inject_trigger_order(
     } else {
         tracing::info!(
             "trigger {trigger_id} FIRED → order {order_id} ({symbol} {} {} @ {exec_ticks})",
-            if side == 0 { "buy" } else { "sell" },
+            side.name(),
             qty_lots
         );
     }

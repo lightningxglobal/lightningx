@@ -35,7 +35,7 @@ use lightning_transport::aeron::aeron_channels::{
 use lightning_transport::aeron::aeron_transport::{
     DeskDepthMsg, DeskDepthSubscriber, DeskOrderPublisher, DeskOrderUpdateSubscriber,
 };
-use lightning_transport::order_update_kind;
+use lightning_model::OrderUpdateKind;
 
 const CONTROL_PORT: u16 = 18970;
 const SYMBOL: &str = "BTC_USDT";
@@ -54,14 +54,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine", &mut cmd)
 }
 
-fn req_tif(id: u64, side: u8, price_ticks: i64, qty: i64, stream: i32, tif: u8) -> NewOrderRequest {
+fn req_tif(id: u64, side: Side, price_ticks: i64, qty: i64, stream: i32, tif: TimeInForce) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 5,
         price_ticks,
         quantity_lots: qty,
-        side,
-        time_in_force: tif,
+        side: side.code(),
+        time_in_force: tif.code(),
         response_stream_id: stream,
         reduce_only: 0,
         _pad: [0; 9],
@@ -69,14 +69,13 @@ fn req_tif(id: u64, side: u8, price_ticks: i64, qty: i64, stream: i32, tif: u8) 
     }
 }
 
-fn req(id: u64, side: u8, price_ticks: i64, qty: i64, stream: i32) -> NewOrderRequest {
-    req_tif(id, side, price_ticks, qty, stream, 0) // GTC
+fn req(id: u64, side: Side, price_ticks: i64, qty: i64, stream: i32) -> NewOrderRequest {
+    req_tif(id, side, price_ticks, qty, stream, TimeInForce::GTC)
 }
 
 /// EXACTLY the engine's GTC handling for in-band orders (same as the
 /// engine_journal_replay harness): apply to the reference book.
-fn apply_ref(engine: &mut MatchingEngine, side: u8, id: u64, price: i64, qty: i64) {
-    let side = if side == 0 { Side::Buy } else { Side::Sell };
+fn apply_ref(engine: &mut MatchingEngine, side: Side, id: u64, price: i64, qty: i64) {
     let _ = engine.place_order(Order::new(id, side, price, qty, TimeInForce::GTC, 0));
 }
 
@@ -139,7 +138,7 @@ async fn engine_killed_repeatedly_reconverges_to_reference_book() {
             let mut warmed = false;
             while !warmed {
                 assert!(Instant::now() < deadline, "engine never acked warm-up");
-                let r = req_tif(next_id, 0, 100, 10, resp_stream, 1); // IOC probe
+                let r = req_tif(next_id, Side::Buy, 100, 10, resp_stream, TimeInForce::IOC); // IOC probe
                 client.do_work();
                 if order_pub.publish_new_order(&r).is_ok() {
                     next_id += 1;
@@ -164,11 +163,11 @@ async fn engine_killed_repeatedly_reconverges_to_reference_book() {
         let kill_every = OPS / (kills as u64 + 1);
         let mut killed = 0u32;
         for i in 0..OPS {
-            let side = (rng.next() % 2) as u8;
+            let side = if rng.next() % 2 == 0 { Side::Buy } else { Side::Sell };
             // Buys low (90..100), sells high (101..110): most orders REST,
             // giving the final book real shape; crosses still happen at
             // the boundary regions via market drift.
-            let price = if side == 0 {
+            let price = if side == Side::Buy {
                 90 + (rng.range(0, 10)) as i64
             } else {
                 101 + (rng.range(0, 9)) as i64
@@ -180,7 +179,7 @@ async fn engine_killed_repeatedly_reconverges_to_reference_book() {
                 order_pub.publish_new_order(&r).ok()
             });
             apply_ref(&mut reference, side, next_id, price, qty);
-            if side == 1 && price >= 105 {
+            if side == Side::Sell && price >= 105 {
                 resting_candidates.push(next_id); // deep asks: likely resting
             }
             next_id += 1;
@@ -213,9 +212,9 @@ async fn engine_killed_repeatedly_reconverges_to_reference_book() {
                 client.do_work();
                 updates.do_work();
                 while let Some(msg) = updates.poll() {
-                    let kind: u8 = msg.kind;
+                    let kind = msg.kind();
                     let oid: u64 = msg.order_id;
-                    if kind == order_update_kind::CANCELLED && oid == 888_888_888 {
+                    if kind == Some(OrderUpdateKind::Canceled) && oid == 888_888_888 {
                         return Some(());
                     }
                 }
@@ -244,9 +243,9 @@ async fn engine_killed_repeatedly_reconverges_to_reference_book() {
                 client.do_work();
                 updates.do_work();
                 while let Some(msg) = updates.poll() {
-                    let kind: u8 = msg.kind;
+                    let kind = msg.kind();
                     let o: u64 = msg.order_id;
-                    if kind == order_update_kind::CANCELLED && o == oid {
+                    if kind == Some(OrderUpdateKind::Canceled) && o == oid {
                         let q: f64 = msg.fill_qty;
                         return Some(q);
                     }

@@ -10,6 +10,7 @@
 
 use lightning_oms::risk::index_price::{IndexAggregator, SharedSource, clamped_mark};
 use lightning_domain::risk::RiskEngine;
+use lightning_model::Side;
 
 const SYM: [u8; 16] = *b"MANIP_TS\0\0\0\0\0\0\0\0";
 const SCALE: i64 = 1_000_000;
@@ -24,7 +25,7 @@ fn engine_with_thin_long() -> std::sync::Arc<RiskEngine> {
     let engine = RiskEngine::new();
     engine.initialize_account(7, 60_000 * A);
     engine.check_and_reserve_margin(7, 50_000 * A).expect("reserve");
-    engine.on_fill(7, SYM, 0, INDEX, 100_000, 50_000 * A, SCALE, 10, 50, 0);
+    engine.on_fill(7, SYM, Side::Buy, INDEX, 100_000, 50_000 * A, SCALE, 10, 50, 0);
     engine
 }
 

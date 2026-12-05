@@ -6,11 +6,12 @@
 //! postgres://user:password@localhost:5432/mydb). Skips gracefully when PG
 //! is unreachable.
 
+use lightning_model::MatchingEventKind;
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
     AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
     OrderUpsertPayload, PersistFrame, RiskAccountSetPayload, TradeInsertPayload,
-    TradeSidePnlPayload, matching_event_kind, pack_str,
+    TradeSidePnlPayload, pack_str,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -698,7 +699,7 @@ async fn matching_event_lands_idempotently() {
     let f = PersistFrame::matching_event(MatchingEventPayload {
         sequence: sequence as u64,
         response_stream_id,
-        event_kind: matching_event_kind::ACCEPTED,
+        event_kind: MatchingEventKind::Accepted.code(),
         _pad: [0; 3],
         order_id: 980_000_300_001,
         client_order_id: 980_000_300_000,
@@ -725,7 +726,7 @@ async fn matching_event_lands_idempotently() {
     .fetch_one(&pg)
     .await
     .expect("select matching_event");
-    assert_eq!(row.0, matching_event_kind::ACCEPTED as i16);
+    assert_eq!(row.0, MatchingEventKind::Accepted.code() as i16);
     assert_eq!(row.1, 980_000_300_001);
     assert_eq!(row.2, user_id);
     assert_eq!(row.3, 7_000_000);
@@ -756,7 +757,7 @@ async fn failed_flush_rolls_back_matching_event() {
     assert!(batch.push(&PersistFrame::matching_event(MatchingEventPayload {
         sequence: sequence as u64,
         response_stream_id,
-        event_kind: matching_event_kind::ACCEPTED,
+        event_kind: MatchingEventKind::Accepted.code(),
         _pad: [0; 3],
         order_id: 980_000_300_002,
         client_order_id: 980_000_300_000,

@@ -50,8 +50,8 @@ pub struct NewOrderRequest {
     pub participant_id: u64,
     pub price_ticks: i64, // integer price in symbol tick units; 0 = market order
     pub quantity_lots: i64, // integer quantity in symbol lot units
-    pub side: u8,         // 0=Buy, 1=Sell
-    pub time_in_force: u8, // 0=GTC, 1=IOC, 2=FOK, 3=PostOnly
+    pub side: u8,         // Side code: 1=Buy, 2=Sell (0 is rejected)
+    pub time_in_force: u8, // TimeInForce code: 1=GTC, 2=IOC, 3=FOK, 4=PostOnly
     pub response_stream_id: i32,
     /// reduce-only flag (S-testnet): 1 = the order may only REDUCE an
     /// existing opposite-side position, never open/increase/flip. The
@@ -144,7 +144,7 @@ pub struct TradeNotification {
     pub maker_order_id: u64,
     pub price: f64,
     pub quantity: f64,
-    pub side: u8, // taker side: 0=Buy, 1=Sell
+    pub side: u8, // taker Side code: 1=Buy, 2=Sell
     pub _pad: [u8; 7],
     /// Symbol as null-padded ASCII, e.g. b"ETH_USDT\0\0\0\0\0\0\0\0"
     pub symbol: [u8; 16],

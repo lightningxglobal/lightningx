@@ -2,7 +2,7 @@
 use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_domain::money::{AccountBalance, AmountAtoms};
 use lightning_matching_core::engine::MatchingEngine;
-use lightning_model::OrderStatus;
+use lightning_model::{OrderStatus, OrderUpdateKind};
 use lightning_domain::user::models::DbOrder;
 use lightning_matching_core::order::{Order, Side, TimeInForce};
 use lightning_storage::order_state::{

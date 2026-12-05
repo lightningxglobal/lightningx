@@ -4,16 +4,15 @@ pub(crate) fn publish_trade_side_pnl(
     persist: &impl PersistSink,
     taker_id: i64,
     maker_id: i64,
-    taker_side: u8,
+    taker_side: Side,
     order_id: i64,
     atoms: i64,
     fee_atoms: i64,
 ) {
     use lightning_transport::wire::persist_event::TradeSidePnlPayload;
-    let (buy_order_id, sell_order_id) = if taker_side == 0 {
-        (taker_id, maker_id)
-    } else {
-        (maker_id, taker_id)
+    let (buy_order_id, sell_order_id) = match taker_side {
+        Side::Buy => (taker_id, maker_id),
+        Side::Sell => (maker_id, taker_id),
     };
     publish_frame(persist, &PersistFrame::trade_side_pnl(TradeSidePnlPayload {
         buy_order_id, sell_order_id, order_id, realized_pnl_atoms: atoms, fee_atoms,
@@ -95,7 +94,7 @@ pub(crate) fn publish_matching_order_event(
     tx: &impl PersistSink,
     sequence: u64,
     response_stream_id: i32,
-    kind: u8,
+    kind: OrderUpdateKind,
     order_id: u64,
     client_order_id: u64,
     participant_id: u64,
@@ -109,16 +108,12 @@ pub(crate) fn publish_matching_order_event(
     // Listed: an order's symbol (entry rejects unlisted symbols; the boot preload refuses stored ones).
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let event_kind = match kind {
-        lightning_transport::order_update_kind::ACCEPTED => matching_event_kind::ACCEPTED,
-        lightning_transport::order_update_kind::FILLED => matching_event_kind::FILLED,
-        lightning_transport::order_update_kind::PARTIAL_FILL => {
-            matching_event_kind::PARTIAL_FILL
-        }
-        lightning_transport::order_update_kind::CANCELLED => {
-            matching_event_kind::CANCELLED
-        }
-        lightning_transport::order_update_kind::REJECTED => matching_event_kind::REJECTED,
-        _ => return,
+        OrderUpdateKind::Accepted => MatchingEventKind::Accepted,
+        OrderUpdateKind::Filled => MatchingEventKind::Filled,
+        OrderUpdateKind::PartialFill => MatchingEventKind::PartialFill,
+        OrderUpdateKind::Canceled => MatchingEventKind::Canceled,
+        OrderUpdateKind::Rejected => MatchingEventKind::Rejected,
+        OrderUpdateKind::TakerExecution => return,
     };
     let event_order_id = if order_id == 0 {
         client_order_id
@@ -133,7 +128,7 @@ pub(crate) fn publish_matching_order_event(
     let qty = if fill_qty > 0.0 { fill_qty } else { meta.quantity };
     let remaining = if remaining_qty > 0.0 {
         remaining_qty
-    } else if event_kind == matching_event_kind::ACCEPTED {
+    } else if event_kind == MatchingEventKind::Accepted {
         meta.quantity
     } else {
         0.0
@@ -156,7 +151,7 @@ pub(crate) fn publish_matching_order_event(
         &PersistFrame::matching_event(MatchingEventPayload {
             sequence,
             response_stream_id,
-            event_kind,
+            event_kind: event_kind.code(),
             _pad: [0; 3],
             order_id: event_order_id as i64,
             client_order_id: client_order_id as i64,
@@ -188,7 +183,7 @@ pub(crate) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &S
         &PersistFrame::matching_event(MatchingEventPayload {
             sequence: trade.sequence,
             response_stream_id: TRADE_STREAM,
-            event_kind: matching_event_kind::TRADE,
+            event_kind: MatchingEventKind::Trade.code(),
             _pad: [0; 3],
             order_id: trade.taker_id,
             client_order_id: 0,

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use aeron_wrapper::AeronClient;
 use common::*;
+use lightning_model::{Side, TimeInForce};
 use lightning_transport::wire::sbe::NewOrderRequest;
 use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
@@ -44,14 +45,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine", &mut cmd)
 }
 
-fn order(id: u64, side: u8, price_ticks: i64, stream: i32) -> NewOrderRequest {
+fn order(id: u64, side: Side, price_ticks: i64, stream: i32) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 7,
         price_ticks,
         quantity_lots: 10,
-        side,
-        time_in_force: 0,
+        side: side.code(),
+        time_in_force: TimeInForce::GTC.code(),
         response_stream_id: stream,
         reduce_only: 0,
         _pad: [0; 9],
@@ -107,7 +108,7 @@ async fn journaled_order_throughput_and_latency() {
             let mut warm = false;
             while !warm {
                 assert!(Instant::now() < deadline, "engine never acked");
-                let r = order(next_id, 0, 100, resp_stream);
+                let r = order(next_id, Side::Buy, 100, resp_stream);
                 next_id += 1;
                 client.do_work();
                 let _ = order_pub.publish_new_order(&r);
@@ -136,8 +137,8 @@ async fn journaled_order_throughput_and_latency() {
             while sent < total && sent - acked < 256 {
                 let id = base_id + sent;
                 // Alternate sides at distinct deep prices → all rest.
-                let side = (sent % 2) as u8;
-                let price = if side == 0 { 100 + (sent as i64 % 50) } else { 100_000 + (sent as i64 % 50) };
+                let side = if sent % 2 == 0 { Side::Buy } else { Side::Sell };
+                let price = if side == Side::Buy { 100 + (sent as i64 % 50) } else { 100_000 + (sent as i64 % 50) };
                 let r = order(id, side, price, resp_stream);
                 client.do_work();
                 if order_pub.publish_new_order(&r).is_ok() {

@@ -28,7 +28,7 @@ pub(crate) fn run_market_recv(
     let mut live_market_data = LiveMarketData::default();
     let mut settle_batch: [SettleTradeEntry; 64] = [SettleTradeEntry {
         sequence: 0, taker_id: 0, maker_id: 0, taker_uid: 0, maker_uid: 0,
-        price: 0.0, qty: 0.0, side: 0, symbol: [0; 16],
+        price: 0.0, qty: 0.0, side: Side::Buy, symbol: [0; 16],
     }; 64];
     let mut settle_count: usize = 0;
     let mut idle_us: u64 = 0;
@@ -49,7 +49,10 @@ pub(crate) fn run_market_recv(
             did_work = true;
             let price: f64 = trade.price;
             let qty: f64 = trade.quantity;
-            let side: u8 = trade.side;
+            let Some(side) = Side::from_code(trade.side) else {
+                tracing::error!("trade {} with unknown side code {} dropped", { trade.sequence }, { trade.side });
+                continue;
+            };
             let taker_id = trade.taker_order_id as i64;
             let maker_id = trade.maker_order_id as i64;
             let taker_uid =
@@ -84,7 +87,7 @@ pub(crate) fn run_market_recv(
             }
             if public_market_data_enabled {
                 market_fanout.send_owned(lightning_transport::wire::ws_sbe::encode_trade(
-                    price, qty, side, ts, symbol_str,
+                    price, qty, side.code(), ts, symbol_str,
                 ));
                 last_trade_price.insert(symbol_str.to_string(), price);
                 {

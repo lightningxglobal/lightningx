@@ -117,7 +117,7 @@ mod tests {
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         state.risk_engine.initialize_account(uid, 100_000_000_000);
         state.risk_engine.on_fill(
-            uid, pack_str16("BTC_USDT"), 0, (50_000.0 / rules.price_tick) as i64,
+            uid, pack_str16("BTC_USDT"), Side::Buy, (50_000.0 / rules.price_tick) as i64,
             rules.quantity_to_lots(0.01).unwrap(), 5_000_000_000, rules.notional_scale,
             rules.default_leverage, rules.maintenance_rate_bps, 0,
         );

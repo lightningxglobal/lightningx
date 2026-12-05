@@ -406,7 +406,7 @@ mod tests {
             .check_and_reserve_margin(7, 10_000)
             .expect("reserve margin");
         // Open a long: 10 lots @ 50_000 ticks, margin 10_000 atoms.
-        engine.on_fill(7, SYM, 0, 50_000, 10, 10_000, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, SYM, lightning_model::Side::Buy, 50_000, 10, 10_000, 1_000_000, 10, 50, 0);
         engine
     }
 

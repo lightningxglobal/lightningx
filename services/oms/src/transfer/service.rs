@@ -390,10 +390,10 @@ mod tests {
         let engine = RiskEngine::new();
         engine.initialize_account(1, 60_000 * A);
         engine.check_and_reserve_margin(1, margin).unwrap();
-        engine.on_fill(1, sym, 0, price, qty, margin, SCALE, 10, 50, 0);
+        engine.on_fill(1, sym, lightning_model::Side::Buy, price, qty, margin, SCALE, 10, 50, 0);
         engine.initialize_account(2, 1_000_000 * A);
         engine.check_and_reserve_margin(2, margin).unwrap();
-        engine.on_fill(2, sym, 1, price, qty, margin, SCALE, 10, 50, 0);
+        engine.on_fill(2, sym, lightning_model::Side::Sell, price, qty, margin, SCALE, 10, 50, 0);
         for _ in 0..400 {
             engine.update_mark_price(sym, 4_000_000, SCALE);
         }

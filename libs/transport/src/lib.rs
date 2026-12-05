@@ -7,6 +7,7 @@ pub mod wire;
 ///
 /// 用于屏蔽实际Aeron实现，通过trait定义来实现解耦和测试隔离
 pub use self::wire::sbe::{CancelOrderRequest, NewOrderRequest, TradeNotification};
+use lightning_model::{OrderReason, OrderUpdateKind, Side};
 use lightning_matching_core::market_data::{Depth50SnapshotEvent, DepthSnapshotEvent, Level2SnapshotEvent};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -30,7 +31,7 @@ pub enum AeronCmd {
 pub struct OrderMeta {
     pub user_id: i64,
     pub symbol: [u8; 16],
-    pub side: u8,
+    pub side: Side,
     pub order_type: [u8; 16],
     pub price: Option<f64>,
     pub qty: f64,
@@ -87,7 +88,9 @@ pub enum MarketDataMsg {
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct OrderUpdateMsg {
-    pub kind: u8, // ACCEPTED=1, FILLED=2, PARTIAL=3, CANCELLED=4, REJECTED=5
+    pub kind: u8, // OrderUpdateKind code
+    /// OrderReason code: set on REJECTED and on an IOC partial fill whose
+    /// remainder was dropped; 0 otherwise.
     pub reject_reason: u8,
     pub _pad1: [u8; 6],
     pub sequence: u64,
@@ -102,27 +105,24 @@ pub struct OrderUpdateMsg {
 
 static_assertions::const_assert_eq!(std::mem::size_of::<OrderUpdateMsg>(), 72);
 
-pub mod order_update_kind {
-    pub const ACCEPTED: u8 = 1;
-    pub const FILLED: u8 = 2;
-    pub const PARTIAL_FILL: u8 = 3;
-    pub const CANCELLED: u8 = 4;
-    pub const REJECTED: u8 = 5;
-    pub const TAKER_EXECUTION: u8 = 6;
-}
-
 impl OrderUpdateMsg {
+    /// The update kind, or `None` for a code this build does not know.
+    #[inline]
+    pub fn kind(&self) -> Option<OrderUpdateKind> {
+        OrderUpdateKind::from_code(self.kind)
+    }
+
     /// Individual taker execution on the private response stream. The order
     /// fields identify the taker request and its maker, as in TradeNotification.
     pub fn taker_execution(taker: u64, maker: u64, participant: u64, price: f64, qty: f64, ts: u64) -> Self {
         let mut msg = Self::filled(taker, maker, participant, price, qty, ts);
-        msg.kind = order_update_kind::TAKER_EXECUTION;
+        msg.kind = OrderUpdateKind::TakerExecution.code();
         msg
     }
 
     pub fn accepted(order_id: u64, client_order_id: u64, participant_id: u64, ts: u64) -> Self {
         Self {
-            kind: order_update_kind::ACCEPTED,
+            kind: OrderUpdateKind::Accepted.code(),
             reject_reason: 0,
             _pad1: [0; 6],
             sequence: 0,
@@ -145,7 +145,7 @@ impl OrderUpdateMsg {
         ts: u64,
     ) -> Self {
         Self {
-            kind: order_update_kind::FILLED,
+            kind: OrderUpdateKind::Filled.code(),
             reject_reason: 0,
             _pad1: [0; 6],
             sequence: 0,
@@ -167,10 +167,11 @@ impl OrderUpdateMsg {
         filled: f64,
         remaining: f64,
         ts: u64,
+        reason: Option<OrderReason>,
     ) -> Self {
         Self {
-            kind: order_update_kind::PARTIAL_FILL,
-            reject_reason: 0,
+            kind: OrderUpdateKind::PartialFill.code(),
+            reject_reason: reason.map_or(0, OrderReason::code),
             _pad1: [0; 6],
             sequence: 0,
             order_id,
@@ -191,7 +192,7 @@ impl OrderUpdateMsg {
         ts: u64,
     ) -> Self {
         Self {
-            kind: order_update_kind::CANCELLED,
+            kind: OrderUpdateKind::Canceled.code(),
             reject_reason: 0,
             _pad1: [0; 6],
             sequence: 0,
@@ -205,10 +206,10 @@ impl OrderUpdateMsg {
         }
     }
 
-    pub fn rejected(client_order_id: u64, participant_id: u64, reason: u8, ts: u64) -> Self {
+    pub fn rejected(client_order_id: u64, participant_id: u64, reason: OrderReason, ts: u64) -> Self {
         Self {
-            kind: order_update_kind::REJECTED,
-            reject_reason: reason,
+            kind: OrderUpdateKind::Rejected.code(),
+            reject_reason: reason.code(),
             _pad1: [0; 6],
             sequence: 0,
             order_id: 0,
@@ -420,6 +421,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejected_update_carries_reason_code() {
+        let msg = OrderUpdateMsg::rejected(7, 9, OrderReason::PriceOutOfBand, 1);
+        let (reason, coid, pid) = (msg.reject_reason, msg.client_order_id, msg.participant_id);
+        assert_eq!(reason, 28);
+        assert_eq!((coid, pid), (7, 9));
+        assert_eq!(msg.kind(), Some(OrderUpdateKind::Rejected));
+    }
+
+    #[test]
+    fn partial_fill_carries_optional_reason_and_unknown_kind_reads_none() {
+        let ioc = OrderUpdateMsg::partial_fill(1, 2, 3, 100.0, 1.0, 0.0, 4, Some(OrderReason::IocRemainder));
+        let reason = ioc.reject_reason;
+        assert_eq!(reason, OrderReason::IocRemainder.code());
+        assert_eq!(ioc.kind(), Some(OrderUpdateKind::PartialFill));
+        let gtc = OrderUpdateMsg::partial_fill(1, 2, 3, 100.0, 1.0, 2.0, 4, None);
+        let reason = gtc.reject_reason;
+        assert_eq!(reason, 0);
+        let mut bad = gtc;
+        bad.kind = 0;
+        assert_eq!(bad.kind(), None);
+        bad.kind = 7;
+        assert_eq!(bad.kind(), None);
+    }
+
+    #[test]
     fn test_mock_order_subscriber() {
         let mut subscriber = MockOrderSubscriber::new();
         assert!(subscriber.is_connected());
@@ -429,8 +455,8 @@ mod tests {
             participant_id: 456,
             price_ticks: 10_050,       // 100.5 at tick=0.01
             quantity_lots: 10_000_000, // 10.0 at step=1e-6
-            side: 0,
-            time_in_force: 0,
+            side: 1,
+            time_in_force: 1,
             response_stream_id: 200,
             reduce_only: 0,
             _pad: [0; 9],
@@ -456,7 +482,7 @@ mod tests {
         publisher.publish(&msg).expect("publish failed");
 
         let received = publisher.rx.recv().expect("receive failed");
-        assert_eq!(received.kind, order_update_kind::ACCEPTED);
+        assert_eq!(received.kind(), Some(OrderUpdateKind::Accepted));
     }
 
     #[test]
@@ -468,7 +494,7 @@ mod tests {
             maker_order_id: 20,
             price: 100.5,
             quantity: 5.0,
-            side: 0,
+            side: 1,
             _pad: [0; 7],
             symbol: [0; 16],
         };

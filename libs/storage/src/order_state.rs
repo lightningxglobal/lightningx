@@ -1,6 +1,5 @@
 use lightning_matching_core::engine::PlaceOrderResult;
-use lightning_model::OrderStatus;
-use lightning_transport::order_update_kind;
+use lightning_model::{OrderStatus, OrderUpdateKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -61,23 +60,23 @@ pub const HISTORY_DB_STATUSES: &[&str] = &[
     DbOrderStatus::Rejected.as_str(),
 ];
 
-pub const fn db_status_from_update_kind(kind: u8) -> DbOrderStatus {
+pub const fn db_status_from_update_kind(kind: OrderUpdateKind) -> DbOrderStatus {
     match kind {
-        k if k == order_update_kind::ACCEPTED => DbOrderStatus::Pending,
-        k if k == order_update_kind::PARTIAL_FILL => DbOrderStatus::Trading,
-        k if k == order_update_kind::FILLED => DbOrderStatus::Completed,
-        k if k == order_update_kind::CANCELLED => DbOrderStatus::Canceled,
-        _ => DbOrderStatus::Rejected,
+        OrderUpdateKind::Accepted => DbOrderStatus::Pending,
+        OrderUpdateKind::PartialFill => DbOrderStatus::Trading,
+        OrderUpdateKind::Filled => DbOrderStatus::Completed,
+        OrderUpdateKind::Canceled => DbOrderStatus::Canceled,
+        OrderUpdateKind::Rejected | OrderUpdateKind::TakerExecution => DbOrderStatus::Rejected,
     }
 }
 
-pub const fn ws_status_from_update_kind(kind: u8) -> WsOrderStatus {
+pub const fn ws_status_from_update_kind(kind: OrderUpdateKind) -> WsOrderStatus {
     match kind {
-        k if k == order_update_kind::ACCEPTED => WsOrderStatus::Open,
-        k if k == order_update_kind::PARTIAL_FILL => WsOrderStatus::Partial,
-        k if k == order_update_kind::FILLED => WsOrderStatus::Filled,
-        k if k == order_update_kind::CANCELLED => WsOrderStatus::Canceled,
-        _ => WsOrderStatus::Rejected,
+        OrderUpdateKind::Accepted => WsOrderStatus::Open,
+        OrderUpdateKind::PartialFill => WsOrderStatus::Partial,
+        OrderUpdateKind::Filled => WsOrderStatus::Filled,
+        OrderUpdateKind::Canceled => WsOrderStatus::Canceled,
+        OrderUpdateKind::Rejected | OrderUpdateKind::TakerExecution => WsOrderStatus::Rejected,
     }
 }
 
@@ -128,21 +127,24 @@ mod tests {
     #[test]
     fn maps_aeron_update_kind_to_db_and_ws_status() {
         assert_eq!(
-            db_status_from_update_kind(order_update_kind::ACCEPTED),
+            db_status_from_update_kind(OrderUpdateKind::Accepted),
             DbOrderStatus::Pending
         );
         assert_eq!(
-            db_status_from_update_kind(order_update_kind::PARTIAL_FILL),
+            db_status_from_update_kind(OrderUpdateKind::PartialFill),
             DbOrderStatus::Trading
         );
         assert_eq!(
-            ws_status_from_update_kind(order_update_kind::PARTIAL_FILL).as_str(),
+            ws_status_from_update_kind(OrderUpdateKind::PartialFill).as_str(),
             "PARTIAL"
         );
         assert_eq!(
-            ws_status_from_update_kind(order_update_kind::CANCELLED),
+            ws_status_from_update_kind(OrderUpdateKind::Canceled),
             WsOrderStatus::Canceled
         );
+        assert_eq!(db_status_from_update_kind(OrderUpdateKind::Filled), DbOrderStatus::Completed);
+        assert_eq!(db_status_from_update_kind(OrderUpdateKind::Rejected), DbOrderStatus::Rejected);
+        assert_eq!(ws_status_from_update_kind(OrderUpdateKind::Rejected), WsOrderStatus::Rejected);
     }
 
     fn engine_result(status: OrderStatus, filled_lots: i64) -> PlaceOrderResult {

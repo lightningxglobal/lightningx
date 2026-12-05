@@ -36,7 +36,7 @@ pub(crate) struct SettleTradeEntry {
     pub(crate) maker_uid: i64,
     pub(crate) price: f64,
     pub(crate) qty: f64,
-    pub(crate) side: u8, // 0=buy taker, 1=sell taker
+    pub(crate) side: Side, // taker side
     pub(crate) symbol: [u8; 16],
 }
 
@@ -55,7 +55,7 @@ pub(crate) struct OrderInsertEntry {
     pub(crate) id: i64,
     pub(crate) user_id: i64,
     pub(crate) symbol: [u8; 16],
-    pub(crate) side: u8, // 0=buy 1=sell
+    pub(crate) side: Side,
     pub(crate) order_type: [u8; 16],
     pub(crate) price: f64,
     pub(crate) qty: f64,
@@ -74,7 +74,7 @@ pub(crate) enum DbCmd {
         id: i64,
         user_id: i64,
         symbol: [u8; 16],
-        side: u8, // 0=buy 1=sell
+        side: Side,
         order_type: [u8; 16],
         price: f64,
         qty: f64,

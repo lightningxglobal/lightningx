@@ -43,7 +43,7 @@ pub(crate) fn db_batch_settle_trade(
         if fq_lots <= 0 {
             continue;
         }
-        let maker_side = 1 - e.side; // opposite of the taker
+        let maker_side = e.side.opposite();
         let notional = lightning_domain::risk::calc::calc_notional_atoms(
             fp_ticks,
             fq_lots,
@@ -169,8 +169,8 @@ pub(crate) fn db_batch_settle_trade(
             publish_frame(
                 persist_pub,
                 &PersistFrame::trade_insert(TradeInsertPayload {
-                    buy_order_id: if e.side == 0 { e.taker_id } else { e.maker_id },
-                    sell_order_id: if e.side == 0 { e.maker_id } else { e.taker_id },
+                    buy_order_id: if e.side == Side::Buy { e.taker_id } else { e.maker_id },
+                    sell_order_id: if e.side == Side::Buy { e.maker_id } else { e.taker_id },
                     symbol: pack_str(symbol),
                     price: e.price,
                     qty: e.qty,

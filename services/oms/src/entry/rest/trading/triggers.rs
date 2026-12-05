@@ -28,9 +28,9 @@ pub(crate) async fn handle_place_trigger(
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
-    let side: u8 = match req.side.as_str() {
-        "buy" => 0,
-        "sell" => 1,
+    let side = match req.side.as_str() {
+        "buy" => Side::Buy,
+        "sell" => Side::Sell,
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -122,7 +122,7 @@ pub(crate) async fn handle_place_trigger(
     .bind(id)
     .bind(user_id)
     .bind(&req.symbol)
-    .bind(if side == 0 { "buy" } else { "sell" })
+    .bind(side.name())
     .bind(&req.order_type)
     .bind(trigger_ticks)
     .bind(when.as_db_str())

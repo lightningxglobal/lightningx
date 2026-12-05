@@ -62,7 +62,7 @@ pub(crate) fn run_return_recv(
     // DbCmd::BatchUpsertOrder (~11× faster than per-id INSERT;
     // see examples/bench_upsert_order).
     let mut accepted_batch: [OrderInsertEntry; 64] = [OrderInsertEntry {
-        id: 0, user_id: 0, symbol: [0; 16], side: 0,
+        id: 0, user_id: 0, symbol: [0; 16], side: Side::Buy,
         order_type: [0; 16], price: 0.0, qty: 0.0, filled: 0.0,
         status: 0, freeze_price: 0.0, do_freeze: false,
         client_order_id: [0; 32],
@@ -161,7 +161,6 @@ pub(crate) fn run_return_recv(
             private.take()
         } {
             did_work = true;
-            use lightning_transport::order_update_kind;
             // Copy packed struct fields to locals to avoid misaligned refs.
             let sequence: u64 = msg.sequence;
             if oms_user_locks.is_none() && !sequence_fence.observe(sequence, desk_id) {
@@ -174,14 +173,17 @@ pub(crate) fn run_return_recv(
             let fill_price: f64 = msg.fill_price;
             let remaining_qty: f64 = msg.remaining_qty;
             let update_ts: u64 = msg.timestamp;
-            let kind: u8 = msg.kind;
+            let Some(kind) = msg.kind() else {
+                tracing::warn!("order update with unknown kind {} dropped", { msg.kind });
+                continue;
+            };
             // Single desk: settle under the user's lock, which transfers
             // take too (OMS workers already hold it for the whole event).
             let _desk_guard = desk_user_locks.as_deref()
                 .filter(|_| participant_id > 0)
                 .map(|locks| crate::gateway_link::user_state_lock(locks, participant_id as i64)
                     .state.lock().unwrap_or_else(|poison| poison.into_inner()));
-            if kind == order_update_kind::TAKER_EXECUTION {
+            if kind == OrderUpdateKind::TakerExecution {
                 if pending_meta.get(&order_id)
                     .is_some_and(|meta| meta.user_id == participant_id as i64)
                 {
@@ -195,7 +197,7 @@ pub(crate) fn run_return_recv(
             let taker_fills = taker_executions.remove(&client_order_id);
             // The engine marks an IOC partial fill with remaining=0:
             // it has fills to settle but no live remainder in the book.
-            let terminal_ioc_partial = kind == order_update_kind::PARTIAL_FILL
+            let terminal_ioc_partial = kind == OrderUpdateKind::PartialFill
                 && remaining_qty <= 0.0;
             // Owner-filter: every desk subscribes to OrderUpdate via
             // Aeron fan-out, so without this check each desk re-runs
@@ -208,7 +210,7 @@ pub(crate) fn run_return_recv(
             // order_id locally, nor (c) this desk originated the
             // order (pending_meta still holds client_order_id).
             // Any one being true means "this is my order".
-            let lookup_id_for_pending = if kind == order_update_kind::REJECTED {
+            let lookup_id_for_pending = if kind == OrderUpdateKind::Rejected {
                 client_order_id
             } else {
                 order_id
@@ -222,13 +224,18 @@ pub(crate) fn run_return_recv(
                 || forward_origin_recv.contains_key(&client_order_id)
                 // An accepted REST order still owns its cancel
                 // response after the request waiter is gone.
-                || (kind == order_update_kind::CANCELLED
+                || (kind == OrderUpdateKind::Canceled
                     && fill_qty > 0.0
                     && runtime_user_id(&order_meta_cache, order_id)
                         == participant_id as i64
                     && participant_id != 0);
             if !owned {
                 continue;
+            }
+            if kind == OrderUpdateKind::Rejected {
+                // Counts reasonless rejects; Tasks 5/8 store and report the reason.
+                let reason = engine_reject_reason(msg.reject_reason);
+                tracing::debug!("engine rejected order {client_order_id}: {}", reason.name());
             }
             // if let Some(ref t) = spin_tracer { t.record(MS_AERON_UPDATE_RECV, client_order_id); }
             // For WS fast-path orders, pending_meta holds the order
@@ -239,12 +246,12 @@ pub(crate) fn run_return_recv(
             //
             // REJECTED messages have order_id=0 (engine never assigned one);
             // use client_order_id (= desk's internal order_id) for the lookup.
-            let lookup_id = if kind == order_update_kind::REJECTED { client_order_id } else { order_id };
+            let lookup_id = if kind == OrderUpdateKind::Rejected { client_order_id } else { order_id };
             // Route to waiting REST request (pending_orders) if any.
             if let Some((_, tx)) = pending_orders.remove(&lookup_id) {
                 let _ = tx.send(msg);
             }
-            if kind == order_update_kind::ACCEPTED {
+            if kind == OrderUpdateKind::Accepted {
                 remap_runtime_order_id(
                     &order_meta_cache,
                     client_order_id,
@@ -270,7 +277,7 @@ pub(crate) fn run_return_recv(
                 .as_mut()
                 .and_then(|meta| meta.first_reply_slot.take());
             if let Some(meta_ref) = ws_meta.as_ref() {
-                if kind != order_update_kind::REJECTED {
+                if kind != OrderUpdateKind::Rejected {
                     // Pending_meta has the authoritative freeze_price:
                     // the price the order's margin was reserved at (see
                     // the entry paths). Overwrite the preliminary value
@@ -334,7 +341,7 @@ pub(crate) fn run_return_recv(
             // critical update. Send it before cache/persist batch
             // work below so persistence cannot sit in front of the
             // WS notification on the recv spin thread.
-            if kind == order_update_kind::ACCEPTED {
+            if kind == OrderUpdateKind::Accepted {
                 // if let Some(ref t) = spin_tracer { t.record(MS_WS_UPDATE_SEND, client_order_id); }
                 let ts = msg.timestamp;
                 let public_order_id = engine_to_public_recv
@@ -386,7 +393,7 @@ pub(crate) fn run_return_recv(
             }
 
             if let Some(meta) = ws_meta.as_ref() {
-                if kind == order_update_kind::ACCEPTED {
+                if kind == OrderUpdateKind::Accepted {
                     // Accumulate into the batched-INSERT buffer.
                     // Flushed below as a single DbCmd::BatchUpsertOrder
                     // after the poll burst ends (~11× faster than
@@ -413,15 +420,15 @@ pub(crate) fn run_return_recv(
                         client_order_id: db_cmd::str_bytes(ws_client_oid.unwrap_or("")),
                     };
                     accepted_count += 1;
-                } else if matches!(kind, order_update_kind::PARTIAL_FILL | order_update_kind::FILLED)
-                    || kind == order_update_kind::CANCELLED
+                } else if matches!(kind, OrderUpdateKind::PartialFill | OrderUpdateKind::Filled)
+                    || kind == OrderUpdateKind::Canceled
                 {
                     let status = if terminal_ioc_partial {
                         DbOrderStatus::Canceled
                     } else {
                         db_status_from_update_kind(kind)
                     };
-                    let cumulative = if kind == order_update_kind::CANCELLED {
+                    let cumulative = if kind == OrderUpdateKind::Canceled {
                         0.0
                     } else {
                         fill_qty
@@ -441,9 +448,9 @@ pub(crate) fn run_return_recv(
                         client_order_id: db_cmd::str_bytes(ws_client_oid.unwrap_or("")),
                     }, &user_tx, &persist_pub, &risk_engine, &exchange_config_recv, &order_meta_cache);
                 }
-                if kind == order_update_kind::REJECTED {
+                if kind == OrderUpdateKind::Rejected {
                     release_rejected_reservation(client_order_id, meta, &risk_engine, &persist_pub);
-                } else if kind == order_update_kind::CANCELLED {
+                } else if kind == OrderUpdateKind::Canceled {
                     // A liquidation order reserved nothing to release.
                     if meta.initial_margin_atoms > 0 && meta.liq_price_ticks == 0 {
                         risk_engine.release_order_margin(meta.user_id, meta.initial_margin_atoms);
@@ -457,7 +464,7 @@ pub(crate) fn run_return_recv(
                 }
             } else {
                 // Subsequent updates to an order whose row already exists.
-                if kind == order_update_kind::CANCELLED {
+                if kind == OrderUpdateKind::Canceled {
                     // Release futures margin reserved at order placement.
                     // Without runtime meta (e.g. order placed before this
                     // desk-server restart and not yet rehydrated) nothing
@@ -496,7 +503,7 @@ pub(crate) fn run_return_recv(
                     }
                     cancel_batch[cancel_count] = entry;
                     cancel_count += 1;
-                } else if kind == order_update_kind::REJECTED {
+                } else if kind == OrderUpdateKind::Rejected {
                     // Batched DELETE for rejected orders without placement metadata.
                     if delete_count >= 64 {
                         publish_accepted_first(
@@ -534,7 +541,7 @@ pub(crate) fn run_return_recv(
             }
 
             if let Some(slot) = first_reply_slot {
-                let (reply_order_id, status) = if kind == order_update_kind::REJECTED {
+                let (reply_order_id, status) = if kind == OrderUpdateKind::Rejected {
                     (client_order_id, lightning_transport::wire::ws_sbe::WS_STATUS_REJECTED)
                 } else if terminal_ioc_partial {
                     (order_id, lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED)
@@ -647,8 +654,8 @@ pub(crate) fn run_return_recv(
             // The user whose fill settled here; pushed once the terminal
             // release below has run too.
             let mut settled_user = None;
-            if kind == order_update_kind::FILLED
-                || kind == order_update_kind::PARTIAL_FILL
+            if kind == OrderUpdateKind::Filled
+                || kind == OrderUpdateKind::PartialFill
             {
                 if let Some(meta) = runtime_meta(&order_meta_cache, order_id) {
                     settled_user = Some(meta.user_id);
@@ -767,12 +774,12 @@ pub(crate) fn run_return_recv(
                 Some((ingress, public_order_id))
             });
 
-            if kind == order_update_kind::FILLED
+            if kind == OrderUpdateKind::Filled
                 || terminal_ioc_partial
-                || kind == order_update_kind::CANCELLED
-                || kind == order_update_kind::REJECTED
+                || kind == OrderUpdateKind::Canceled
+                || kind == OrderUpdateKind::Rejected
             {
-                if kind == order_update_kind::FILLED || terminal_ioc_partial {
+                if kind == OrderUpdateKind::Filled || terminal_ioc_partial {
                     if let Some(meta) = runtime_meta(&order_meta_cache, order_id) {
                         // Liquidation orders reserved nothing; their fills
                         // consume nothing either.
@@ -909,7 +916,7 @@ mod tests {
 
     fn batch_of(ids: &[i64]) -> ([OrderInsertEntry; 64], usize) {
         let mut batch = [OrderInsertEntry {
-            id: 0, user_id: 7, symbol: [0; 16], side: 0,
+            id: 0, user_id: 7, symbol: [0; 16], side: Side::Buy,
             order_type: [0; 16], price: 0.0, qty: 0.0, filled: 0.0,
             status: 0, freeze_price: 0.0, do_freeze: true,
             client_order_id: [0; 32],

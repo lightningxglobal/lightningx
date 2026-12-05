@@ -20,7 +20,7 @@ pub enum CounterForwardMsg {
 pub struct CounterForwardOrderMeta {
     pub user_id: i64,
     pub symbol: [u8; 16],
-    pub side: u8,
+    pub side: u8, // Side code: 1=Buy, 2=Sell
     pub _pad1: [u8; 7],
     pub order_type: [u8; 16],
     pub price: f64,
@@ -183,7 +183,7 @@ mod tests {
         let meta = CounterForwardOrderMeta::new(
             42,
             sym16("BTC_USDT"),
-            0,
+            1,
             "limit",
             Some(65000.0),
             0.01,
@@ -219,8 +219,8 @@ mod tests {
             participant_id: 42,
             price_ticks: 123,
             quantity_lots: 456,
-            side: 0,
-            time_in_force: 0,
+            side: 1,
+            time_in_force: 1,
             response_stream_id: crate::aeron::aeron_channels::order_update_stream_for_desk(owner_desk),
             reduce_only: 0,
             _pad: [0; 9],
@@ -229,7 +229,7 @@ mod tests {
         let meta = CounterForwardOrderMeta::new(
             42,
             sym16("SOL_USDT"),
-            0,
+            1,
             "limit",
             Some(12.3),
             4.56,

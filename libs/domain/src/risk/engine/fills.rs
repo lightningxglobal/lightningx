@@ -1,4 +1,5 @@
 use super::*;
+use lightning_model::Side;
 
 impl RiskEngine {
     /// [`Self::on_fill_reserved`] for callers that track no per-order
@@ -8,7 +9,7 @@ impl RiskEngine {
         &self,
         user_id: i64,
         symbol: [u8; 16],
-        order_side: u8,
+        order_side: Side,
         fill_price_ticks: i64,
         fill_qty_lots: i64,
         fill_margin_atoms: i64,
@@ -26,7 +27,7 @@ impl RiskEngine {
 
     /// Called on every FILLED or PARTIAL_FILL event.
     ///
-    /// order_side: 0=buy (long), 1=sell (short) — same encoding as SBE/OrderRuntimeMeta.
+    /// order_side: buy fills go long, sell fills go short.
     /// fill_margin_atoms: initial margin of this fill at the fill price.
     /// order_margin_consumed_atoms: the part of it THIS order still had
     ///   reserved (the caller clamps to the order's remaining reservation);
@@ -36,7 +37,7 @@ impl RiskEngine {
         &self,
         user_id: i64,
         symbol: [u8; 16],
-        order_side: u8,
+        order_side: Side,
         fill_price_ticks: i64,
         fill_qty_lots: i64,
         fill_margin_atoms: i64,
@@ -50,10 +51,9 @@ impl RiskEngine {
             return 0;
         }
 
-        let fill_side = if order_side == 0 {
-            PositionSide::Long
-        } else {
-            PositionSide::Short
+        let fill_side = match order_side {
+            Side::Buy => PositionSide::Long,
+            Side::Sell => PositionSide::Short,
         };
         let key = (user_id, symbol);
 
@@ -122,7 +122,7 @@ impl RiskEngine {
                 // Exchange pockets the spread between actual fill and liquidation price.
                 // sell close (long liq): fill > liq → (fill - liq) * qty / scale > 0
                 // buy  close (short liq): liq > fill → (liq - fill) * qty / scale > 0
-                let sign: i64 = if order_side == 1 { 1 } else { -1 }; // sell=+1, buy=-1
+                let sign: i64 = if order_side == Side::Sell { 1 } else { -1 }; // sell=+1, buy=-1
                 // Difference of two independently-computed fill VALUES —
                 // not a difference-of-ticks divided once. This makes the
                 // user's settlement leg + the fund's spread leg sum to

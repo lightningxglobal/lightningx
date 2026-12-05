@@ -499,7 +499,7 @@ pub(crate) async fn handle_place_order(
         if let Err(reason) = s.risk_engine.check_reduce_only(
             user_id,
             &sym16,
-            if engine_side == Side::Buy { 0 } else { 1 },
+            engine_side,
             fixed_shape.quantity_lots,
         ) {
             return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
@@ -672,7 +672,7 @@ pub(crate) async fn handle_place_order(
             s.risk_engine.on_fill_reserved(
                 user_id,
                 sym16,
-                if engine_side == Side::Buy { 0 } else { 1 },
+                engine_side,
                 fp_ticks,
                 fq_lots,
                 fill_margin,
@@ -820,11 +820,10 @@ pub(crate) async fn handle_place_order(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(0);
-            let side_byte: u8 = if req.side == "buy" { 0 } else { 1 };
             let _ = s.market_fanout.send_owned(lightning_transport::wire::ws_sbe::encode_trade(
                 avg_fill_price,
                 filled_qty,
-                side_byte,
+                engine_side.code(),
                 now_us,
                 &req.symbol,
             ));
@@ -868,13 +867,6 @@ pub(crate) async fn handle_place_order(
     if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
 
-        let side_byte: u8 = if engine_side == Side::Buy { 0 } else { 1 };
-        let tif_byte: u8 = match tif {
-            TimeInForce::GTC => 0,
-            TimeInForce::IOC => 1,
-            TimeInForce::FOK => 2,
-            TimeInForce::PostOnly => 3,
-        };
         let mut sym_bytes = [0u8; 16];
         let sb = req.symbol.as_bytes();
         let copy_len = sb.len().min(16);
@@ -885,8 +877,8 @@ pub(crate) async fn handle_place_order(
             participant_id: user_id as u64,
             price_ticks: order_price_ticks,
             quantity_lots: fixed_shape.quantity_lots,
-            side: side_byte,
-            time_in_force: tif_byte,
+            side: engine_side.code(),
+            time_in_force: tif.code(),
             response_stream_id: s.response_stream_id,
             reduce_only: u8::from(req.reduce_only),
             _pad: [0; 9],
@@ -902,7 +894,7 @@ pub(crate) async fn handle_place_order(
             OrderMeta {
                 user_id,
                 symbol: sym_bytes,
-                side: side_byte,
+                side: engine_side,
                 order_type: pack_str16(&req.order_type),
                 price: req.price,
                 qty: req.quantity,
@@ -957,7 +949,8 @@ pub(crate) async fn handle_place_order(
             }
         };
 
-        let db_status = db_status_from_update_kind(update.kind).as_str();
+        // An unknown kind reads as rejected, as the old u8 mapping did.
+        let db_status = db_status_from_update_kind(update.kind().unwrap_or(OrderUpdateKind::Rejected)).as_str();
 
         // Copy packed struct fields to locals before use (avoids misaligned ref).
         let fill_qty: f64 = update.fill_qty;
@@ -1489,9 +1482,7 @@ mod margin_tests {
         };
         let order_id = req.client_order_id;
         let (_, waiter) = state.pending_orders.remove(&order_id).unwrap();
-        let mut accepted = OrderUpdateMsg::rejected(order_id, uid as u64, 0, 0);
-        accepted.kind = lightning_transport::order_update_kind::ACCEPTED;
-        accepted.order_id = order_id;
+        let accepted = OrderUpdateMsg::accepted(order_id, order_id, uid as u64, 0);
         let _ = waiter.send(accepted);
     }
 

@@ -2,9 +2,9 @@ use super::*;
 
 pub(crate) fn order_meta_from_forward(
     meta: CounterForwardOrderMeta,
+    side: Side,
 ) -> lightning_transport::OrderMeta {
     let symbol = meta.symbol;
-    let side = meta.side;
     let order_type = meta.order_type;
     let price = meta.price;
     let qty = meta.qty;

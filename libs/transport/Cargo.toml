@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 lightning-matching-core.workspace = true
+lightning-model.workspace = true
 lightning-domain.workspace = true
 aeron-wrapper.workspace = true
 tracing.workspace = true

@@ -84,9 +84,8 @@ impl OmsReturnEvent {
 }
 
 pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, msg: &OrderUpdateMsg) -> bool {
-    use lightning_transport::order_update_kind;
     let order_id = msg.order_id;
-    if msg.kind != order_update_kind::CANCELLED || msg.fill_qty <= 0.0 {
+    if msg.kind() != Some(OrderUpdateKind::Canceled) || msg.fill_qty <= 0.0 {
         return false;
     }
     let Some(meta) = runtime_meta(cache, order_id) else { return false };
@@ -104,6 +103,22 @@ pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, 
     filled < total.saturating_sub(cancelled)
 }
 
+/// The reason of an engine REJECTED update. A reject without a known reason
+/// (an engine that predates reason codes, or a corrupt frame) reads as
+/// `engine_unavailable` and is counted.
+pub(crate) fn engine_reject_reason(code: u8) -> OrderReason {
+    match OrderReason::from_code(code) {
+        Some(reason) => reason,
+        None => {
+            static WITHOUT_REASON: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
+            WITHOUT_REASON
+                .get_or_init(|| lightning_infra::metrics::counter("engine_reject_without_reason"))
+                .inc();
+            OrderReason::EngineUnavailable
+        }
+    }
+}
+
 pub(crate) fn send_oms_return<T>(sender: &crossbeam_channel::Sender<T>, mut event: T) {
     loop {
         match sender.try_send(event) {
@@ -116,5 +131,23 @@ pub(crate) fn send_oms_return<T>(sender: &crossbeam_channel::Sender<T>, mut even
                 panic!("OMS matching return consumer disconnected");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod engine_reject_reason_tests {
+    use super::*;
+
+    #[test]
+    fn engine_reject_reason_maps_codes() {
+        let unknown = lightning_infra::metrics::counter("engine_reject_without_reason");
+        let before = unknown.get();
+        assert_eq!(engine_reject_reason(28), OrderReason::PriceOutOfBand);
+        assert_eq!(engine_reject_reason(42), OrderReason::CircuitBreaker);
+        assert_eq!(engine_reject_reason(3), OrderReason::IocRemainder);
+        assert_eq!(unknown.get(), before, "known codes are not counted");
+        assert_eq!(engine_reject_reason(0), OrderReason::EngineUnavailable);
+        assert_eq!(engine_reject_reason(200), OrderReason::EngineUnavailable);
+        assert!(unknown.get() >= before + 2, "reasonless rejects are counted");
     }
 }

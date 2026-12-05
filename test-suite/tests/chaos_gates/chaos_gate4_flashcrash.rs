@@ -5,7 +5,7 @@
 //! Asserts the full lifecycle end-to-end through the wire:
 //!   1. trades at the anchor price flow normally;
 //!   2. a fill > ENGINE_CB_BPS away from the window anchor TRIPS the
-//!      breaker: new orders are rejected with reject_reason 10;
+//!      breaker: new orders are rejected with reason circuit_breaker (42);
 //!   3. cancels still pass during the halt (participants can pull quotes);
 //!   4. after ENGINE_CB_COOLDOWN_MS, order flow resumes (ACCEPTED again).
 
@@ -29,13 +29,13 @@ use lightning_transport::aeron::aeron_channels::{
 use lightning_transport::aeron::aeron_transport::{
     DeskOrderPublisher, DeskOrderUpdateSubscriber,
 };
-use lightning_transport::order_update_kind;
+use lightning_model::{OrderReason, OrderUpdateKind, Side, TimeInForce};
 
 const CONTROL_PORT: u16 = 18960;
 const SYMBOL: &str = "BTC_USDT";
 const CB_BPS: &str = "500"; // 5% intra-window move trips
 const CB_COOLDOWN_MS: u64 = 3_000;
-const REASON_CIRCUIT_BREAKER: u8 = 10;
+const REASON_CIRCUIT_BREAKER: u8 = 42; // OrderReason::CircuitBreaker
 
 fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     let mut cmd = Command::new(service_bin::path("exchange-engine"));
@@ -53,14 +53,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine-cb", &mut cmd)
 }
 
-fn order(id: u64, side: u8, price_ticks: i64, qty_lots: i64, stream: i32) -> NewOrderRequest {
+fn order(id: u64, side: Side, price_ticks: i64, qty_lots: i64, stream: i32) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 9,
         price_ticks,
         quantity_lots: qty_lots,
-        side,
-        time_in_force: 0,
+        side: side.code(),
+        time_in_force: TimeInForce::GTC.code(),
         response_stream_id: stream,
         reduce_only: 0,
         _pad: [0; 9],
@@ -110,7 +110,7 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
             let mut warmed = false;
             while !warmed {
                 assert!(Instant::now() < deadline, "engine never acked warm-up");
-                let probe = order(next_id, 0, 100, 10, resp_stream);
+                let probe = order(next_id, Side::Buy, 100, 10, resp_stream);
                 next_id += 1;
                 let _ = {
                     client.do_work();
@@ -139,7 +139,7 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
                            updates: &mut DeskOrderUpdateSubscriber,
                            client: &Arc<AeronClient>,
                            req: &NewOrderRequest|
-         -> (u8, u8, u64) {
+         -> (Option<OrderUpdateKind>, u8, u64) {
             wait_for("publish", Duration::from_secs(10), || {
                 client.do_work();
                 order_pub.publish_new_order(req).ok()
@@ -151,7 +151,7 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
                 while let Some(msg) = updates.poll() {
                     let c: u64 = msg.client_order_id;
                     if c == coid {
-                        let kind: u8 = msg.kind;
+                        let kind = msg.kind();
                         let reason: u8 = msg.reject_reason;
                         let oid: u64 = msg.order_id;
                         return Some((kind, reason, oid));
@@ -163,35 +163,36 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
 
         // ── 1. Anchor the breaker window at 10000 ticks ──────────────────
         // Maker sell @10000 rests; buy @10000 fills → trade at anchor.
-        let m1 = order(next_id, 1, 10_000, 10, resp_stream);
+        let m1 = order(next_id, Side::Sell, 10_000, 10, resp_stream);
         next_id += 1;
         let (k, _, _) = outcome(&mut order_pub, &mut updates, &client, &m1);
-        assert_eq!(k, order_update_kind::ACCEPTED, "maker rests");
-        let t1 = order(next_id, 0, 10_000, 10, resp_stream);
+        assert_eq!(k, Some(OrderUpdateKind::Accepted), "maker rests");
+        let t1 = order(next_id, Side::Buy, 10_000, 10, resp_stream);
         next_id += 1;
         let (k, _, _) = outcome(&mut order_pub, &mut updates, &client, &t1);
-        assert_eq!(k, order_update_kind::FILLED, "anchor trade prints");
+        assert_eq!(k, Some(OrderUpdateKind::Filled), "anchor trade prints");
         eprintln!("flashcrash: anchor trade at 10000");
 
         // ── 2. Crash: print a fill 6% below the anchor (band is 100%) ────
-        let m2 = order(next_id, 1, 9_400, 10, resp_stream); // sell 9400 rests
+        let m2 = order(next_id, Side::Sell, 9_400, 10, resp_stream); // sell 9400 rests
         next_id += 1;
         let (k, _, _) = outcome(&mut order_pub, &mut updates, &client, &m2);
-        assert_eq!(k, order_update_kind::ACCEPTED);
-        let t2 = order(next_id, 0, 9_400, 10, resp_stream); // buy lifts it
+        assert_eq!(k, Some(OrderUpdateKind::Accepted));
+        let t2 = order(next_id, Side::Buy, 9_400, 10, resp_stream); // buy lifts it
         next_id += 1;
         let (k, _, _) = outcome(&mut order_pub, &mut updates, &client, &t2);
-        assert_eq!(k, order_update_kind::FILLED, "crash print at 9400 (-6%)");
+        assert_eq!(k, Some(OrderUpdateKind::Filled), "crash print at 9400 (-6%)");
         let t_trip = Instant::now();
         eprintln!("flashcrash: -6% print — breaker must now be tripped");
 
-        // ── 3. Halt: new orders rejected with reason 10 ──────────────────
-        let probe = order(next_id, 0, 9_400, 10, resp_stream);
+        // ── 3. Halt: new orders rejected with circuit_breaker ──────────────────
+        let probe = order(next_id, Side::Buy, 9_400, 10, resp_stream);
         next_id += 1;
         let (k, reason, _) = outcome(&mut order_pub, &mut updates, &client, &probe);
-        assert_eq!(k, order_update_kind::REJECTED, "halt rejects new orders");
-        assert_eq!(reason, REASON_CIRCUIT_BREAKER, "reject_reason 10");
-        eprintln!("flashcrash: new order rejected (reason 10) — cancel-only confirmed");
+        assert_eq!(k, Some(OrderUpdateKind::Rejected), "halt rejects new orders");
+        assert_eq!(reason, REASON_CIRCUIT_BREAKER, "reject reason circuit_breaker");
+        assert_eq!(OrderReason::from_code(reason), Some(OrderReason::CircuitBreaker));
+        eprintln!("flashcrash: new order rejected (circuit_breaker) — cancel-only confirmed");
 
         // ── 4. Cancels still pass during the halt ────────────────────────
         // Park a resting order from BEFORE the halt? We have none left —
@@ -213,9 +214,9 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
             client.do_work();
             updates.do_work();
             while let Some(msg) = updates.poll() {
-                let kind: u8 = msg.kind;
+                let kind = msg.kind();
                 let oid: u64 = msg.order_id;
-                if kind == order_update_kind::CANCELLED && oid == 999_999_999 {
+                if kind == Some(OrderUpdateKind::Canceled) && oid == 999_999_999 {
                     return Some(());
                 }
             }
@@ -228,11 +229,11 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
         if since_trip < Duration::from_millis(CB_COOLDOWN_MS + 500) {
             std::thread::sleep(Duration::from_millis(CB_COOLDOWN_MS + 500) - since_trip);
         }
-        let revive = order(next_id, 0, 9_400, 10, resp_stream);
+        let revive = order(next_id, Side::Buy, 9_400, 10, resp_stream);
         let (k, _, _) = outcome(&mut order_pub, &mut updates, &client, &revive);
         assert_eq!(
             k,
-            order_update_kind::ACCEPTED,
+            Some(OrderUpdateKind::Accepted),
             "order flow resumes after cooldown"
         );
         eprintln!("flashcrash: recovered after cooldown — trading resumed");

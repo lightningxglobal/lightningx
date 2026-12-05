@@ -15,6 +15,7 @@
 
 use lightning_domain::risk::calc::{calc_notional_atoms, fee_atoms};
 use lightning_domain::risk::{PositionSide, RiskEngine};
+use lightning_model::Side;
 use std::sync::atomic::Ordering;
 
 const TAKER_BPS: i64 = 5;
@@ -62,7 +63,7 @@ fn matched_trade(
     liq_price: i64,
 ) {
     let m = margin_for(price, qty);
-    for (user, side) in [(buyer, 0u8), (seller, 1u8)] {
+    for (user, side) in [(buyer, Side::Buy), (seller, Side::Sell)] {
         let lp = if user == liq_user { liq_price } else { 0 };
         // Liquidation orders carry no reserved margin (close side).
         let fill_margin = if lp != 0 { 0 } else { m };

@@ -11,6 +11,7 @@ use lightning_domain::risk::{
     types::{PositionSide, RiskStatus},
 };
 use lightning_domain::symbol_rules::SymbolRules;
+use lightning_model::Side;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
@@ -94,7 +95,7 @@ fn scenario_long_liquidation() {
     engine.on_fill(
         user_id,
         btc,
-        0,
+        Side::Buy,
         entry_ticks,
         qty_lots,
         initial_margin,
@@ -175,7 +176,7 @@ fn scenario_long_liquidation() {
     engine.on_fill(
         user_id,
         btc,
-        1,
+        Side::Sell,
         fill_ticks,
         evt.qty_lots,
         0,
@@ -256,7 +257,7 @@ fn scenario_multi_symbol_upnl() {
     engine.on_fill(
         user_id,
         btc,
-        0,
+        Side::Buy,
         btc_ticks,
         btc_qty,
         btc_margin,
@@ -277,7 +278,7 @@ fn scenario_multi_symbol_upnl() {
     engine.on_fill(
         user_id,
         eth,
-        0,
+        Side::Buy,
         eth_ticks,
         eth_qty,
         eth_margin,
@@ -337,7 +338,7 @@ fn scenario_flip_accounting() {
     engine.on_fill(
         user_id,
         btc,
-        0,
+        Side::Buy,
         price_ticks,
         qty_lots,
         margin,
@@ -357,7 +358,7 @@ fn scenario_flip_accounting() {
     engine.on_fill(
         user_id,
         btc,
-        1,
+        Side::Sell,
         price_ticks,
         flip_qty,
         flip_margin,
@@ -494,7 +495,7 @@ fn scenario_pass3_cas() {
     engine.on_fill(
         user_id,
         btc,
-        0,
+        Side::Buy,
         price_ticks,
         qty_lots,
         margin,

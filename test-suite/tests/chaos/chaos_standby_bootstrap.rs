@@ -31,7 +31,7 @@ use lightning_transport::aeron::aeron_channels::{
 use lightning_transport::aeron::aeron_transport::{
     DeskOrderPublisher, DeskOrderUpdateSubscriber,
 };
-use lightning_transport::order_update_kind;
+use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 
 const SRC_CONTROL_PORT: u16 = 18995;
 const DST_CONTROL_PORT: u16 = 18997;
@@ -50,14 +50,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine", &mut cmd)
 }
 
-fn req(id: u64, side: u8, price: i64, qty: i64, stream: i32, tif: u8) -> NewOrderRequest {
+fn req(id: u64, side: Side, price: i64, qty: i64, stream: i32, tif: TimeInForce) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 11,
         price_ticks: price,
         quantity_lots: qty,
-        side,
-        time_in_force: tif,
+        side: side.code(),
+        time_in_force: tif.code(),
         response_stream_id: stream,
         reduce_only: 0,
         _pad: [0; 9],
@@ -115,7 +115,7 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
                 let mut warmed = false;
                 while !warmed {
                     assert!(Instant::now() < deadline, "M1 engine never acked");
-                    let r = req(next_id, 0, 100, 10, resp_stream, 1);
+                    let r = req(next_id, Side::Buy, 100, 10, resp_stream, TimeInForce::IOC);
                     next_id += 1;
                     client.do_work();
                     let _ = order_pub.publish_new_order(&r);
@@ -132,9 +132,9 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
 
             // Real flow: 60 resting GTC orders both sides.
             for i in 0..60u64 {
-                let side = (i % 2) as u8;
-                let price = if side == 0 { 90 + (i % 8) as i64 } else { 103 + (i % 8) as i64 };
-                let r = req(next_id, side, price, 5 + (i % 9) as i64, resp_stream, 0);
+                let side = if i % 2 == 0 { Side::Buy } else { Side::Sell };
+                let price = if side == Side::Buy { 90 + (i % 8) as i64 } else { 103 + (i % 8) as i64 };
+                let r = req(next_id, side, price, 5 + (i % 9) as i64, resp_stream, TimeInForce::GTC);
                 wait_for("publish", Duration::from_secs(5), || {
                     client.do_work();
                     order_pub.publish_new_order(&r).ok()
@@ -144,7 +144,7 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
             }
             // One specifically tracked deep resting sell.
             let tracked = next_id;
-            let r = req(tracked, 1, 9_999, 42, resp_stream, 0);
+            let r = req(tracked, Side::Sell, 9_999, 42, resp_stream, TimeInForce::GTC);
             wait_for("publish tracked", Duration::from_secs(5), || {
                 client.do_work();
                 order_pub.publish_new_order(&r).ok()
@@ -153,9 +153,9 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
                 client.do_work();
                 updates.do_work();
                 while let Some(msg) = updates.poll() {
-                    let kind: u8 = msg.kind;
+                    let kind = msg.kind();
                     let coid: u64 = msg.client_order_id;
-                    if kind == order_update_kind::ACCEPTED && coid == tracked {
+                    if kind == Some(OrderUpdateKind::Accepted) && coid == tracked {
                         let o: u64 = msg.order_id;
                         return Some(o);
                     }
@@ -210,9 +210,9 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
                 client2.do_work();
                 updates2.do_work();
                 while let Some(msg) = updates2.poll() {
-                    let kind: u8 = msg.kind;
+                    let kind = msg.kind();
                     let oid: u64 = msg.order_id;
-                    if kind == order_update_kind::CANCELLED && oid == 777_777_777 {
+                    if kind == Some(OrderUpdateKind::Canceled) && oid == 777_777_777 {
                         return Some(());
                     }
                 }
@@ -235,9 +235,9 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
             client2.do_work();
             updates2.do_work();
             while let Some(msg) = updates2.poll() {
-                let kind: u8 = msg.kind;
+                let kind = msg.kind();
                 let oid: u64 = msg.order_id;
-                if kind == order_update_kind::CANCELLED && oid == resting_oid {
+                if kind == Some(OrderUpdateKind::Canceled) && oid == resting_oid {
                     let q: f64 = msg.fill_qty;
                     return Some(q);
                 }

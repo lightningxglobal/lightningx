@@ -8,6 +8,7 @@
 //!
 //! Deterministic: seeded LCG, a failure reproduces exactly.
 
+use lightning_model::{Side, TimeInForce};
 use lightning_transport::wire::sbe;
 use lightning_transport::wire::persist_event::{
     AccountSetPayload, PersistFrame, pack_str,
@@ -55,8 +56,8 @@ fn decoders_survive_every_truncation_of_valid_frames() {
         participant_id: 2,
         price_ticks: 10_050,
         quantity_lots: 1_000_000,
-        side: 0,
-        time_in_force: 0,
+        side: Side::Buy.code(),
+        time_in_force: TimeInForce::GTC.code(),
         response_stream_id: 200,
         reduce_only: 0,
         _pad: [0; 9],
@@ -99,8 +100,8 @@ fn decoders_survive_bitflips_of_valid_frames() {
         participant_id: 8,
         price_ticks: 5_000_000,
         quantity_lots: 123,
-        side: 1,
-        time_in_force: 2,
+        side: Side::Sell.code(),
+        time_in_force: TimeInForce::FOK.code(),
         response_stream_id: 201,
         reduce_only: 0,
         _pad: [0; 9],

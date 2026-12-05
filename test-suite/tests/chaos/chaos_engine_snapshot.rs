@@ -23,7 +23,7 @@ use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
 use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
-use lightning_transport::order_update_kind;
+use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 
 const CONTROL_PORT: u16 = 19050;
 const SYMBOL: &str = "BTC_USDT";
@@ -42,14 +42,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine", &mut cmd)
 }
 
-fn req(id: u64, side: u8, price: i64, qty: i64, stream: i32, tif: u8) -> NewOrderRequest {
+fn req(id: u64, side: Side, price: i64, qty: i64, stream: i32, tif: TimeInForce) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 5,
         price_ticks: price,
         quantity_lots: qty,
-        side,
-        time_in_force: tif,
+        side: side.code(),
+        time_in_force: tif.code(),
         response_stream_id: stream,
         reduce_only: 0,
         _pad: [0; 9],
@@ -101,7 +101,7 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
             let mut warm = false;
             while !warm {
                 assert!(Instant::now() < deadline, "engine never acked");
-                let r = req(next_id, 0, 100, 10, resp_stream, 1);
+                let r = req(next_id, Side::Buy, 100, 10, resp_stream, TimeInForce::IOC);
                 next_id += 1;
                 client.do_work();
                 let _ = order_pub.publish_new_order(&r);
@@ -119,9 +119,9 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         // Build a resting book: 40 GTC orders, non-crossing (buys 90..97,
         // sells 103..110).
         for i in 0..40u64 {
-            let side = (i % 2) as u8;
-            let price = if side == 0 { 90 + (i % 8) as i64 } else { 103 + (i % 8) as i64 };
-            let r = req(next_id, side, price, 5 + (i % 7) as i64, resp_stream, 0);
+            let side = if i % 2 == 0 { Side::Buy } else { Side::Sell };
+            let price = if side == Side::Buy { 90 + (i % 8) as i64 } else { 103 + (i % 8) as i64 };
+            let r = req(next_id, side, price, 5 + (i % 7) as i64, resp_stream, TimeInForce::GTC);
             wait_for("publish", Duration::from_secs(5), || {
                 client.do_work();
                 order_pub.publish_new_order(&r).ok()
@@ -143,7 +143,7 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         // orders (sells rest at 103..110). A book that failed to restore
         // would leave the buy resting (zero fill).
         let cross_id = 9_000_000u64;
-        let buy = req(cross_id, 0, 110, 5, resp_stream, 1); // IOC buy, crosses
+        let buy = req(cross_id, Side::Buy, 110, 5, resp_stream, TimeInForce::IOC); // IOC buy, crosses
         let filled = wait_for("crossing buy fills against restored book", Duration::from_secs(60), || {
             client.do_work();
             let _ = order_pub.publish_new_order(&buy);
@@ -152,11 +152,11 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
                 client.do_work();
                 updates.do_work();
                 while let Some(m) = updates.poll() {
-                    let kind: u8 = m.kind;
+                    let kind = m.kind();
                     let coid: u64 = m.client_order_id;
                     if coid == cross_id
-                        && (kind == order_update_kind::FILLED
-                            || kind == order_update_kind::PARTIAL_FILL)
+                        && (kind == Some(OrderUpdateKind::Filled)
+                            || kind == Some(OrderUpdateKind::PartialFill))
                     {
                         let q: f64 = m.fill_qty;
                         return Some(q);

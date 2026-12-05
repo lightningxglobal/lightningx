@@ -425,7 +425,7 @@ pub(crate) fn spawn_symbol_thread(
                                     &OrderUpdateMsg::rejected(
                                         client_order_id,
                                         participant_id,
-                                        4,
+                                        OrderReason::EngineSymbolMismatch,
                                         timestamp,
                                     ),
                                     live,
@@ -438,13 +438,26 @@ pub(crate) fn spawn_symbol_thread(
                             //     t.record_sym(MS_AERON_ORDER_RECV, req.client_order_id, &req.symbol);
                             // }
                             let ts = timestamp;
-                            let side = if req.side == 0 { Side::Buy } else { Side::Sell };
-                            let tif = match req.time_in_force {
-                                0 => TimeInForce::GTC,
-                                1 => TimeInForce::IOC,
-                                2 => TimeInForce::FOK,
-                                3 => TimeInForce::PostOnly,
-                                _ => TimeInForce::GTC,
+                            // Unknown side / TIF codes are rejected, never defaulted.
+                            let (side, tif) = match decode_new_order(&req) {
+                                Ok(decoded) => decoded,
+                                Err(reason) => {
+                                    publish_order_update(
+                                        &mut ou_pubs,
+                                        &mut ou_seqs,
+                                        response_stream_id,
+                                        &OrderUpdateMsg::rejected(
+                                            req.client_order_id,
+                                            req.participant_id,
+                                            reason,
+                                            ts,
+                                        ),
+                                        live,
+                                        leader_epoch.unwrap_or(0),
+                                        &mut captured,
+                                    );
+                                    break 'command;
+                                }
                             };
                             let quantity_lots = req.quantity_lots;
                             if quantity_lots <= 0 {
@@ -455,7 +468,7 @@ pub(crate) fn spawn_symbol_thread(
                                     &OrderUpdateMsg::rejected(
                                         req.client_order_id,
                                         req.participant_id,
-                                        2,
+                                        OrderReason::InvalidQuantity,
                                         ts,
                                     ),
                                     live,
@@ -474,7 +487,7 @@ pub(crate) fn spawn_symbol_thread(
                                     &OrderUpdateMsg::rejected(
                                         req.client_order_id,
                                         req.participant_id,
-                                        10,
+                                        OrderReason::CircuitBreaker,
                                         ts,
                                     ),
                                     live,
@@ -497,7 +510,7 @@ pub(crate) fn spawn_symbol_thread(
                                     &OrderUpdateMsg::rejected(
                                         req.client_order_id,
                                         req.participant_id,
-                                        7,
+                                        OrderReason::PriceOutOfBand,
                                         ts,
                                     ),
                                     live,
@@ -522,7 +535,7 @@ pub(crate) fn spawn_symbol_thread(
                                     &OrderUpdateMsg::rejected(
                                         req.client_order_id,
                                         req.participant_id,
-                                        8,
+                                        OrderReason::AboveMaxOrderQty,
                                         ts,
                                     ),
                                     live,
@@ -545,7 +558,7 @@ pub(crate) fn spawn_symbol_thread(
                                     &OrderUpdateMsg::rejected(
                                         req.client_order_id,
                                         req.participant_id,
-                                        9,
+                                        OrderReason::TooManyOpenOrders,
                                         ts,
                                     ),
                                     live,
@@ -584,7 +597,7 @@ pub(crate) fn spawn_symbol_thread(
                                         &OrderUpdateMsg::rejected(
                                             req.client_order_id,
                                             req.participant_id,
-                                            2,
+                                            engine_error_reason(&e),
                                             ts,
                                         ),
                                     live,
@@ -672,6 +685,7 @@ pub(crate) fn spawn_symbol_thread(
                                                 filled_qty,
                                                 total_qty - filled_qty,
                                                 ts,
+                                                None,
                                             )
                                         }
                                         // IOC / market partial: the remainder was dropped.
@@ -686,6 +700,7 @@ pub(crate) fn spawn_symbol_thread(
                                                 filled_qty,
                                                 0.0,
                                                 ts,
+                                                Some(OrderReason::IocRemainder),
                                             )
                                         }
                                         // Zero-fill IOC / market / FOK / PostOnly. The engine
@@ -696,7 +711,10 @@ pub(crate) fn spawn_symbol_thread(
                                         | OrderStatus::Untriggered => OrderUpdateMsg::rejected(
                                             req.client_order_id,
                                             req.participant_id,
-                                            3,
+                                            // The engine always gives Canceled a reason
+                                            // (ioc_remainder / fok_not_filled /
+                                            // post_only_would_take).
+                                            result.reason.unwrap_or(OrderReason::SystemBusy),
                                             ts,
                                         ),
                                     };

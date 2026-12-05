@@ -4,7 +4,7 @@ pub(super) fn db_upsert_order(
     id: i64,
     user_id: i64,
     symbol: [u8; 16],
-    side: u8,
+    side: Side,
     order_type: [u8; 16],
     price: f64,
     qty: f64,
@@ -26,7 +26,8 @@ pub(super) fn db_upsert_order(
             id,
             user_id,
             symbol,
-            side,
+            // Interim until Task 4: the old pg-writer / redis-writer read 0 = buy, 1 = sell.
+            side: side.code() - 1,
             status,
             _pad: [0; 6],
             order_type,
@@ -78,7 +79,8 @@ pub(super) fn db_batch_upsert_order(
                 id: e.id,
                 user_id: e.user_id,
                 symbol: e.symbol,
-                side: e.side,
+                // Interim until Task 4: the old pg-writer / redis-writer read 0 = buy, 1 = sell.
+                side: e.side.code() - 1,
                 status: e.status,
                 _pad: [0; 6],
                 order_type: e.order_type,
@@ -173,7 +175,7 @@ mod tests {
             42,
             77,
             pack_str("BTC_USDT"),
-            1,
+            Side::Sell,
             pack_str("limit"),
             50_000.0,
             0.2,
@@ -188,6 +190,7 @@ mod tests {
         let row = frame.as_order_upsert().expect("an insert frame, not a fill update");
         let (id, user_id, side, status, qty, filled) =
             (row.id, row.user_id, row.side, row.status, row.qty, row.filled);
+        // Old 0-based writer side byte: sell = 1 (interim until Task 4).
         assert_eq!((id, user_id, side, status), (42, 77, 1, DbOrderStatus::Completed.as_u8()));
         assert_eq!((qty, filled), (0.2, 0.2));
         assert_eq!(unpack_str(&row.symbol), "BTC_USDT");

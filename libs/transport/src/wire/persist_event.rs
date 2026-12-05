@@ -85,15 +85,6 @@ impl PersistKind {
     }
 }
 
-pub mod matching_event_kind {
-    pub const ACCEPTED: u8 = 1;
-    pub const FILLED: u8 = 2;
-    pub const PARTIAL_FILL: u8 = 3;
-    pub const CANCELLED: u8 = 4;
-    pub const REJECTED: u8 = 5;
-    pub const TRADE: u8 = 6;
-}
-
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct OrderFillUpdatePayload {
@@ -168,7 +159,7 @@ pub struct TradeSidePnlPayload {
 pub struct MatchingEventPayload {
     pub sequence: u64,
     pub response_stream_id: i32,
-    pub event_kind: u8,
+    pub event_kind: u8, // lightning_model::MatchingEventKind code
     pub _pad: [u8; 3],
     pub order_id: i64,
     pub client_order_id: i64,
@@ -979,7 +970,7 @@ mod tests {
         let p = MatchingEventPayload {
             sequence: 9,
             response_stream_id: 200,
-            event_kind: matching_event_kind::ACCEPTED,
+            event_kind: lightning_model::MatchingEventKind::Accepted.code(),
             _pad: [0; 3],
             order_id: 1001,
             client_order_id: 1000,
@@ -997,7 +988,7 @@ mod tests {
         let q = back.as_matching_event().expect("matching event");
         assert_eq!({ q.sequence }, 9);
         assert_eq!({ q.response_stream_id }, 200);
-        assert_eq!(q.event_kind, matching_event_kind::ACCEPTED);
+        assert_eq!(q.event_kind, lightning_model::MatchingEventKind::Accepted.code());
         assert_eq!({ q.order_id }, 1001);
         assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
         assert_eq!({ q.price_ticks }, 7_000_000);

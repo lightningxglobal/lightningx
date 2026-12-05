@@ -1,4 +1,5 @@
 use super::*;
+use lightning_model::Side;
 use lightning_model::TransferRejectReason;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -21,7 +22,7 @@ fn engine_with(amount: i64) -> Arc<RiskEngine> {
 /// Opens a one-lot long at `price` ticks with `margin` atoms of initial margin.
 fn open_long(engine: &RiskEngine, symbol: [u8; 16], price: i64, margin: i64) {
     engine.check_and_reserve_margin(UID, margin).unwrap();
-    engine.on_fill(UID, symbol, 0, price, 1, margin, SCALE, 10, 50, 0);
+    engine.on_fill(UID, symbol, Side::Buy, price, 1, margin, SCALE, 10, 50, 0);
 }
 
 fn available(engine: &RiskEngine) -> i64 {
@@ -47,7 +48,7 @@ fn transferable_excludes_order_and_position_margin() {
     let engine = engine_with(1000);
     engine.check_and_reserve_margin(UID, 200).unwrap();
     // Half of the reserved order fills: 100 becomes position margin, 100 stays reserved.
-    engine.on_fill(UID, sym(b"BTC_USDT"), 0, 1000, 1, 100, SCALE, 10, 50, 0);
+    engine.on_fill(UID, sym(b"BTC_USDT"), Side::Buy, 1000, 1, 100, SCALE, 10, 50, 0);
     engine.update_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
     let view = engine.account_view(UID).unwrap();
     assert_eq!(view.order_margin, 100);
@@ -304,7 +305,7 @@ fn nothing_is_transferable_while_a_held_symbol_is_unmarked() {
     // Another user's unmarked symbol does not matter.
     engine.transfer_in(2, 1000, |_| {}).unwrap();
     engine.check_and_reserve_margin(2, 100).unwrap();
-    engine.on_fill(2, sym(b"ETH_USDT"), 0, 1000, 1, 100, SCALE, 10, 50, 0);
+    engine.on_fill(2, sym(b"ETH_USDT"), Side::Buy, 1000, 1, 100, SCALE, 10, 50, 0);
     assert!(engine.account_view(UID).unwrap().mark_available);
     assert!(!engine.stored_account_view(2).unwrap().mark_available);
 }
@@ -398,7 +399,7 @@ fn a_bankrupt_account_solvent_at_the_current_mark_is_reprieved() {
     let engine = engine_with(1000);
     let btc = sym(b"BTC_USDT");
     engine.check_and_reserve_margin(UID, 100).unwrap();
-    engine.on_fill(UID, btc, 0, 1000, 10, 100, SCALE, 10, 50, 0);
+    engine.on_fill(UID, btc, Side::Buy, 1000, 10, 100, SCALE, 10, 50, 0);
     engine.set_mark_price(btc, 800, SCALE); // -2000: equity below zero
     let _ = engine.run_risk_tick();
     assert_eq!(engine.accounts.get(&UID).unwrap().status, RiskStatus::Bankruptcy);

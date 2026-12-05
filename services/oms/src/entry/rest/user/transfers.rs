@@ -155,7 +155,7 @@ mod tests {
         engine.transfer_in(7, 1_000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 100).unwrap();
         let symbol = lightning_transport::pack_str16("BTC_USDT");
-        engine.on_fill(7, symbol, 0, 1_000, 1, 100, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, symbol, Side::Buy, 1_000, 1, 100, 1_000_000, 10, 50, 0);
         let json = trading_account_json(&engine, 7);
         assert_eq!((&json["transferable_atoms"], &json["mark_available"]), (&json!(0), &json!(false)));
         assert_eq!(json["available_atoms"], 900);

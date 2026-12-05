@@ -303,6 +303,7 @@ pub fn encode_order_depth_resp(
 
 /// TRADE_MSG = 20
 /// [price:f64][qty:f64][side:u8][_pad:7][ts:u64][symbol:u8×8]  → 41 B
+/// side: taker Side code, 1=Buy, 2=Sell
 #[inline]
 pub fn encode_trade(price: f64, qty: f64, side: u8, ts: u64, symbol: &str) -> Vec<u8> {
     let mut v = Vec::with_capacity(41);

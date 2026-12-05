@@ -12,6 +12,7 @@
 use lightning_infra::db;
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_domain::risk::{PositionSide, RiskEngine, RiskStatus};
+use lightning_model::Side;
 use lightning_oms::risk::risk_persist::{hydrate_from_pg, margin_state_frames, risk_account_frame};
 use sqlx::PgPool;
 use std::sync::atomic::Ordering;
@@ -84,9 +85,9 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     a.initialize_account(long_user, 60_000 * A); // $600 — thin on purpose
     a.initialize_account(short_user, 200_000 * A);
     a.check_and_reserve_margin(long_user, 50_000 * A).expect("reserve long");
-    a.on_fill(long_user, SYM, 0, 5_000_000, 100_000, 50_000 * A, 1_000_000, 10, 50, 0);
+    a.on_fill(long_user, SYM, Side::Buy, 5_000_000, 100_000, 50_000 * A, 1_000_000, 10, 50, 0);
     a.check_and_reserve_margin(short_user, 75_000 * A).expect("reserve short");
-    a.on_fill(short_user, SYM, 1, 5_000_000, 150_000, 75_000 * A, 1_000_000, 10, 50, 0);
+    a.on_fill(short_user, SYM, Side::Sell, 5_000_000, 150_000, 75_000 * A, 1_000_000, 10, 50, 0);
     // Socialised-loss debt: fund can be negative through the round-trip.
     a.insurance_fund_atoms.store(-12_345, Ordering::Relaxed);
 

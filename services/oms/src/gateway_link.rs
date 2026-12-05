@@ -765,7 +765,7 @@ mod tests {
         let engine = &state.risk_engine;
         engine.initialize_account(uid, 1_000_000_000_000);
         engine.check_and_reserve_margin(uid, 50_000_000_000).unwrap();
-        engine.on_fill(uid, symbol, 0, 5_000_000, 100_000, 50_000_000_000, SCALE, 10, 50, 0);
+        engine.on_fill(uid, symbol, lightning_model::Side::Buy, 5_000_000, 100_000, 50_000_000_000, SCALE, 10, 50, 0);
         let before = engine.stored_account_view(uid).unwrap();
         let mut rx = connect(&state.user_tx, uid, 8);
 

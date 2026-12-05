@@ -7,15 +7,14 @@
 //!     the maker owned by shard 0 and the taker by shard 1, so each shard
 //!     publishes only its own user's fill.
 //!
-//! One scenario, BTC_USDT. The engine boots from PG, so its trade ids
-//! continue after the highest stored one in `trades` or `fills` (`base`;
-//! 0 on a fresh database):
-//!   1. A sells 0.01 @ 50 000 (rests), B buys it → trade base+1: A maker,
+//! One scenario, BTC_USDT, whose trades and fills the test clears first
+//! (each test's engine starts an empty journal, so its ids start at 1):
+//!   1. A sells 0.01 @ 50 000 (rests), B buys it → trade 1: A maker,
 //!      B taker, both opening (no PnL); Σ fill fees = insurance-fund delta;
-//!   2. A bids 0.01 @ 51 000 (rests), B sells into it → trade base+2: B
+//!   2. A bids 0.01 @ 51 000 (rests), B sells into it → trade 2: B
 //!      closes its long +10 USDT, A its short −10 USDT;
-//!   3. A sells 0.01 @ 51 000 (rests) and buys it back itself → trade
-//!      base+3 with two fills, both A's.
+//!   3. A sells 0.01 @ 51 000 (rests) and buys it back itself → trade 3
+//!      with two fills, both A's.
 //!
 //! The insurance fund grows by exactly the fees of the fills, every trade.
 
@@ -72,9 +71,8 @@ fn spawn(name: &'static str, aeron_dir: &str, control: &str, extra: &[(&str, Str
 }
 
 /// PG, migrations, an archiving driver and the drill lock; `None` when the
-/// machine lacks one of them (the test then skips). Also the highest
-/// stored trade id of the symbol, which the engine continues after.
-async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillGuard, i64)> {
+/// machine lacks one of them (the test then skips).
+async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillGuard)> {
     let Some(jar) = jar_path() else {
         eprintln!("skip: aeron-all jar not found");
         return None;
@@ -89,24 +87,21 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return None;
     };
-    // Shared database: the engine of this run seeds its book from open
+    // Shared database: an engine booted from PG seeds its book from open
     // orders. Close what other runs left open; orders are never deleted.
     sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3)")
         .execute(&pg)
         .await
         .expect("close leftover open orders");
-    // The engine continues after the highest id in `trades` or `fills`
-    // (other tests delete trades rows but leave their fills).
-    let base: i64 = sqlx::query_scalar(
-        "SELECT GREATEST(
-             (SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1),
-             (SELECT COALESCE(MAX(trade_id), 0) FROM fills WHERE symbol = $1))",
-    )
-    .bind(SYMBOL)
-    .fetch_one(&pg)
-    .await
-    .expect("highest stored trade id");
-    Some((pg, driver, guard, base))
+    // Each test starts its own archiving driver, so its engine boots in
+    // journal mode with an empty journal and issues trade ids from 1
+    // whatever PostgreSQL holds (a deploy wipes both together, D9). Clear
+    // the symbol's trades and fills so this run's ids are free: test-DB-only
+    // action, under the drill lock.
+    for sql in ["DELETE FROM fills WHERE symbol = $1", "DELETE FROM trades WHERE symbol = $1"] {
+        sqlx::query(sql).bind(SYMBOL).execute(&pg).await.expect("clear the symbol's trades");
+    }
+    Some((pg, driver, guard))
 }
 
 fn http_client() -> reqwest::Client {
@@ -313,7 +308,7 @@ async fn expect_fund(pg: &PgPool, fund_before: i64, fees: i64, what: &str) {
 
 /// The scenario of the module docs: A (maker) and B are funded
 /// `(user_id, token)` pairs, `rest` the REST base URL.
-async fn scenario(pg: &PgPool, rest: &str, base: i64, a: &(i64, String), b: &(i64, String)) {
+async fn scenario(pg: &PgPool, rest: &str, a: &(i64, String), b: &(i64, String)) {
     let http = http_client();
     let fund_before = insurance_fund(pg).await;
     let maker = i16::from(Liquidity::Maker.code());
@@ -324,7 +319,7 @@ async fn scenario(pg: &PgPool, rest: &str, base: i64, a: &(i64, String), b: &(i6
     let a_sell = rest_place(&http, rest, &a.1, "sell", "50000").await;
     wait_status(pg, a_sell, lightning_model::OrderStatus::Open).await;
     let b_buy = rest_place(&http, rest, &b.1, "buy", "50000").await;
-    let first = base + 1;
+    let first = 1;
     let [m, t] = fills_of(pg, first).await;
     assert_eq!((m.liquidity, m.order_id, m.user_id, m.side), (maker, a_sell, a.0, sell), "{m:?}");
     assert_eq!((t.liquidity, t.order_id, t.user_id, t.side), (taker, b_buy, b.0, buy), "{t:?}");
@@ -341,7 +336,7 @@ async fn scenario(pg: &PgPool, rest: &str, base: i64, a: &(i64, String), b: &(i6
     let a_buy = rest_place(&http, rest, &a.1, "buy", "51000").await;
     wait_status(pg, a_buy, lightning_model::OrderStatus::Open).await;
     let b_sell = rest_place(&http, rest, &b.1, "sell", "51000").await;
-    let second = base + 2;
+    let second = 2;
     let [m, t] = fills_of(pg, second).await;
     assert_eq!((m.liquidity, m.order_id, m.user_id, m.side), (maker, a_buy, a.0, buy), "{m:?}");
     assert_eq!((t.liquidity, t.order_id, t.user_id, t.side), (taker, b_sell, b.0, sell), "{t:?}");
@@ -356,7 +351,7 @@ async fn scenario(pg: &PgPool, rest: &str, base: i64, a: &(i64, String), b: &(i6
     let a_rest = rest_place(&http, rest, &a.1, "sell", "51000").await;
     wait_status(pg, a_rest, lightning_model::OrderStatus::Open).await;
     let a_take = rest_place(&http, rest, &a.1, "buy", "51000").await;
-    let third = base + 3;
+    let third = 3;
     let [m, t] = fills_of(pg, third).await;
     assert_eq!((m.liquidity, m.order_id, m.user_id, m.side), (maker, a_rest, a.0, sell), "{m:?}");
     assert_eq!((t.liquidity, t.order_id, t.user_id, t.side), (taker, a_take, a.0, buy), "{t:?}");
@@ -364,9 +359,8 @@ async fn scenario(pg: &PgPool, rest: &str, base: i64, a: &(i64, String), b: &(i6
     fees += m.fee_atoms + t.fee_atoms;
     expect_fund(pg, fund_before, fees, "trade 3").await;
 
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills WHERE symbol = $1 AND trade_id > $2")
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills WHERE symbol = $1")
         .bind(SYMBOL)
-        .bind(base)
         .fetch_one(pg)
         .await
         .expect("fill count");
@@ -377,7 +371,7 @@ async fn scenario(pg: &PgPool, rest: &str, base: i64, a: &(i64, String), b: &(i6
 async fn single_desk_fills() {
     const CONTROL_PORT: u16 = 19120;
     const DESK_PORT: u16 = 14120;
-    let Some((pg, driver, _guard, base)) = prerequisites(CONTROL_PORT).await else {
+    let Some((pg, driver, _guard)) = prerequisites(CONTROL_PORT).await else {
         return;
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
@@ -414,7 +408,7 @@ async fn single_desk_fills() {
     }
     assert_eq!(users.len(), 2, "need two shard-0 users");
 
-    scenario(&pg, &rest, base, &users[0], &users[1]).await;
+    scenario(&pg, &rest, &users[0], &users[1]).await;
     println!("FILLS-ROWS-TEST-RAN single_desk_fills");
 }
 
@@ -423,7 +417,7 @@ async fn split_fills() {
     const CONTROL_PORT: u16 = 19121;
     const GATEWAY_PORT: u16 = 14121;
     const MGMT_PORTS: [u16; 2] = [14122, 14123];
-    let Some((pg, driver, _guard, base)) = prerequisites(CONTROL_PORT).await else {
+    let Some((pg, driver, _guard)) = prerequisites(CONTROL_PORT).await else {
         return;
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
@@ -479,6 +473,6 @@ async fn split_fills() {
     }
     let (a, b) = (a.expect("a shard-0 user"), b.expect("a shard-1 user"));
 
-    scenario(&pg, &rest, base, &a, &b).await;
+    scenario(&pg, &rest, &a, &b).await;
     println!("FILLS-ROWS-TEST-RAN split_fills");
 }

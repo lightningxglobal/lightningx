@@ -92,9 +92,9 @@ funding, withdrawals, audits, and snapshots. Redis is the low-latency cache for
 hot account/order reads and downstream convergence.
 ```
 
-`desk-server` is intentionally private-only by default. Set `DESK_PUBLIC_MARKET_DATA=1`
-only for legacy local runs that still need public market-data subscriptions on the desk
-process.
+`desk-server` and `oms` are private-only by default. `DESK_PUBLIC_MARKET_DATA=1` subscribes
+them to depth and trades; it is also the only live source of mark prices for their risk
+engine (see Environment Variables).
 
 The compact owner-shard plan uses four counters: desk 0 for BTC, desk 1 for ETH,
 and desks 2/3 for the remaining smaller symbols. Private account ownership stays
@@ -190,6 +190,55 @@ already provide HA v2 commit semantics.
 
 ---
 
+## Accounts
+
+Each user has a **funding account** (the wallet) and a **trading account** (margin).
+
+- The wallet lives in PostgreSQL only. Deposits, withdrawals and transfers change it there;
+  `GET /api/accounts` reads it. Registration puts 10,000 USDT in the wallet; there is no spot
+  trading, so the wallet holds no other asset. Its frozen amount is withdrawal holds only.
+- The trading account lives in the owning OMS's memory (`risk_accounts` is its durable copy).
+  It starts at zero; money enters and leaves it only by a transfer. Orders reserve margin and
+  fills settle only here; fills never touch the wallet.
+- `POST /api/transfers` `{direction: "to_trading" | "to_funding", amount_atoms,
+  client_transfer_id}` moves USDT between the two. A repeated `client_transfer_id` converges on
+  the first attempt. The reply is `pending`, `done` or `rejected` with a `reject_reason`
+  (`insufficient_funding`, `insufficient_transferable`, `account_restricted`, `invalid_amount`,
+  `unknown_account`, `no_mark_price`). A transfer out is `done` once the wallet is credited.
+- Only free margin can leave the trading account: `transferable = max(0, available +
+  min(0, unrealized PnL))`. Floating profit never counts; floating loss does. With an open
+  position and no mark price since the process started, every transfer out is refused
+  (`no_mark_price`).
+- Transfers and `GET /api/trading-account` accept a JWT or an API key (`X-API-KEY`, plus
+  `X-API-TIMESTAMP` and `X-API-SIGNATURE` for keys with a secret). The market maker, trade bot
+  and pressure client transfer into trading at start.
+- After a transfer, a fill or a funding settlement the user's WebSocket receives
+  `TRADING_ACCOUNT_UPDATE` (16). After fills and funding its `transferable` is indicative (the
+  stored uPnL); the transfer re-checks at the mark.
+- Conservation: Σ wallets + Σ trading cash + Σ Pending transfers in + insurance fund (fees,
+  funding residue, liquidation spread) = what was paid in.
+
+Deployment: upgrade `pg-writer` and `redis-writer` before the OMS and gateways. The split
+was introduced on a wiped database; there is no balance migration.
+
+---
+
+## Environment Variables
+
+Account- and transfer-related settings (not a complete list).
+
+| Variable | Process | Meaning |
+|---|---|---|
+| `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1`: subscribe to depth and trades. The depth mid is the only live mark-price feed; without it accounts with positions get no mark, so transfers out are refused (`no_mark_price`), uPnL stays at the fill price and the liquidation check skips them |
+| `TEST_ENDPOINTS` | `desk-server`, `oms`, `gateway` | `1`: enable `POST /api/debug/mark-price` |
+| `WITHDRAW_FEE_ATOMS` | `desk-server`, `oms` | Flat withdrawal fee added to the amount and frozen with it; default `100000000` (1 USDT) |
+| `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`); unset = not served |
+| `OMS_MGMT_TOKEN` | `oms`, `gateway` | Bearer token of the management port, at least 32 characters |
+| `GATEWAY_OMS_MGMT_TARGETS` | `gateway` | Management `host:port` of each OMS shard, in shard order; unset = transfer routes answer 503 |
+| `MM_TRANSFER_ATOMS` | `market-maker` | Amount moved into trading at start; default `1000000000000` (10,000 USDT) |
+
+---
+
 ## Order Types
 
 | Type | Behaviour |
@@ -270,6 +319,7 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | 6 | `ORDER_UPDATE` | `order_id`, `status: u8`, `filled_qty: f64`, `price: f64` |
 | 7 | `CANCEL_SUBMITTED` | `order_id: u64`, `ts: u64` |
 | 8 | `BALANCE_UPDATE` | `asset: [u8;8]`, `available: f64`, `frozen: f64` |
+| 16 | `TRADING_ACCOUNT_UPDATE` | `equity`, `available`, `used_margin`, `order_margin`, `unrealized_pnl`, `transferable: i64` (atoms), `status: u8` |
 | 9 | `POSITION_UPDATE` | `symbol: [u8;8]`, `qty: f64`, `avg_price: f64` |
 | 13 | `ERROR_MSG` | `message: str` |
 
@@ -297,8 +347,10 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | GET/PATCH | `/api/user/profile` | JWT | Read or update user profile |
 | PATCH | `/api/user/password` | JWT | Change password |
 | POST | `/api/kyc` | JWT | Submit KYC-style profile data for the demo system |
-| GET | `/api/accounts` | JWT | Asset balances |
-| GET | `/api/balances` | JWT | Alias for account balances |
+| GET | `/api/accounts` | JWT | Funding wallet balances |
+| GET | `/api/balances` | JWT | Alias for `/api/accounts` |
+| GET/POST | `/api/transfers` | JWT or API key | List or create wallet ↔ trading-account transfers |
+| GET | `/api/trading-account` | JWT or API key | Trading account in atoms, including `transferable_atoms` |
 | GET | `/api/orders` | JWT | Open and past orders |
 | POST | `/api/orders` | JWT | Place order |
 | DELETE | `/api/orders` | JWT | Cancel all open orders for the authenticated user |
@@ -319,7 +371,7 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | POST | `/api/admin/unrevoke` | Admin token | Restore a user's login ability |
 | GET | `/api/tickers` | — | 24h ticker stats |
 | GET | `/api/klines` | — | Historical OHLCV candles |
-| POST | `/api/test-funds` | JWT | Add sandbox funds to the authenticated user |
+| POST | `/api/test-funds` | JWT | Add sandbox USDT to the authenticated user's wallet |
 | POST | `/api/robot-funds` | Robot JWT | Fund the market-maker service account |
 | POST | `/api/debug/mark-price` | Test-only | Force mark price when `TEST_ENDPOINTS=1` |
 | GET | `/metrics` | — | Process metrics |

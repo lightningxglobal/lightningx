@@ -27,9 +27,18 @@ curl -s localhost:4003/api/orders -H "Authorization: Bearer $TOKEN" \
 # 查单（返回数组；数量、价格为十进制字符串，order_id 为字符串）
 curl -s "localhost:4003/api/orders?order_id=12345" -H "Authorization: Bearer $TOKEN"
 curl -s "localhost:4003/api/orders?symbol=BTC_USDT&status=open" -H "Authorization: Bearer $TOKEN"
-# 撤单（触发单同样用它撤）；不带 order_id 则撤掉全部挂单
+# 撤单（触发单同样用它撤）
 curl -s -X DELETE "localhost:4003/api/orders?order_id=12345" -H "Authorization: Bearer $TOKEN"
+# → {"order_id":"12345","status":"cancel_submitted"}（触发单或同步撤单为 "canceled"）
+# 不带 order_id 则撤掉全部挂单（可加 symbol）
+curl -s -X DELETE "localhost:4003/api/orders?symbol=BTC_USDT" -H "Authorization: Bearer $TOKEN"
+# → {"submitted_count":3}（已提交给撮合）或 {"canceled_count":0}（同步撤完）
 ```
+- OMS 的 `GET /api/orders` 返回**裸数组**；查询服务（query service）的 `GET /api/orders` 返回分页信封
+  `{items,page,page_size,total,total_capped,total_pages,source,lag_note}`，`items` 里每条订单字段相同。
+- `DELETE /api/orders` 不接受请求体；`order_id` 不是正整数、`order_id` 与 `symbol` 同时出现、
+  出现未知或重复的参数、或带了请求体，一律 400 且不撤任何单。
+- `limit` 必须是正整数（最大 500），否则 400。错误体统一为 `{"error": "..."}`。
 
 ## 止损 / 止盈（触发单）
 ```bash
@@ -37,6 +46,7 @@ curl -s -X DELETE "localhost:4003/api/orders?order_id=12345" -H "Authorization: 
 curl -s localhost:4003/api/trigger-orders -H "Authorization: Bearer $TOKEN" \
   -d '{"symbol":"BTC_USDT","side":"sell","order_type":"market",
        "trigger_price":48000,"trigger_when":"falling","quantity":0.01}'
+# → {"order_id":"12346","status":"untriggered"}
 ```
 触发判定基于**标记价**（外部指数钳制后的价，非本所盘口），防操纵。
 不带 `trigger_when` 时默认按该方向的止损语义（buy=rising, sell=falling）。

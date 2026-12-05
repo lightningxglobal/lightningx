@@ -79,7 +79,7 @@ paths:
         - { name: order_id, in: query, required: false, schema: {type: integer, minimum: 1} }
         - { name: symbol, in: query, required: false, schema: {type: string} }
         - { name: status, in: query, required: false, schema: {type: string} }
-        - { name: limit, in: query, required: false, schema: {type: integer, default: 50, maximum: 500} }
+        - { name: limit, in: query, required: false, schema: {type: integer, default: 50, minimum: 1, maximum: 500} }
       responses: { "200": { description: list }, "400": { description: bad order_id or status } }
     post:
       summary: Place an order
@@ -92,13 +92,15 @@ paths:
       description: >-
         With order_id, cancels that order (an untriggered trigger order or a
         live order). Without it, cancels all open orders, optionally only in
-        symbol. An order_id that is not a positive integer, or any other
-        parameter, is a 400 and cancels nothing.
+        symbol. An order_id that is not a positive integer, order_id together
+        with symbol, any other or repeated parameter, or a request body is a
+        400 and cancels nothing.
       security: [{ bearerAuth: [] }]
       parameters:
         - { name: order_id, in: query, required: false, schema: {type: integer, minimum: 1} }
         - { name: symbol, in: query, required: false, schema: {type: string} }
-      responses: { "200": { description: cancelled }, "202": { description: cancel submitted },
+      responses: { "200": { description: "one order: { order_id, status: canceled }; all: { canceled_count }" },
+        "202": { description: "one order: { order_id, status: cancel_submitted }; all: { submitted_count }" },
         "400": { description: malformed order_id }, "404": { description: not found or already closed } }
   /api/trigger-orders:
     post:
@@ -106,7 +108,7 @@ paths:
       security: [{ bearerAuth: [] }]
       requestBody: { required: true, content: { application/json: { schema:
         { $ref: "#/components/schemas/TriggerOrder" } } } }
-      responses: { "200": { description: "{ id, status: untriggered }" } }
+      responses: { "200": { description: "{ order_id (string), status: untriggered }" } }
   /api/positions:
     get: { summary: Open positions (live, from memory), security: [{ bearerAuth: [] }],
       responses: { "200": { description: positions } } }

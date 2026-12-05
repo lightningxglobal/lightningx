@@ -248,3 +248,47 @@ async fn readable_view_names_match_model() {
     }
     pg.close().await;
 }
+
+/// Several processes start against one empty database at once (pg-writer,
+/// OMS, account service; two tests in one binary): each runs
+/// `run_migrations`, all succeed, and every migration is applied once.
+#[tokio::test]
+async fn concurrent_starters_migrate_an_empty_database() {
+    let Ok(admin) = PgPoolOptions::new().max_connections(1).connect(&base_url()).await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    for round in 0..5 {
+        let name = format!("migrations_race_{}_{round}", std::process::id());
+        sqlx::query(&format!("DROP DATABASE IF EXISTS {name}")).execute(&admin).await.unwrap();
+        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+        let _drop_database = DropDatabase(name.clone());
+        let url = match base_url().rsplit_once('/') {
+            Some((server, _)) => format!("{server}/{name}"),
+            None => panic!("DATABASE_URL has no database name"),
+        };
+        let mut starters = Vec::new();
+        for _ in 0..4 {
+            starters.push(PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap());
+        }
+        use lightning_infra::db::run_migrations;
+        let results = tokio::join!(
+            run_migrations(&starters[0]),
+            run_migrations(&starters[1]),
+            run_migrations(&starters[2]),
+            run_migrations(&starters[3]),
+        );
+        for (i, result) in [results.0, results.1, results.2, results.3].iter().enumerate() {
+            assert!(result.is_ok(), "round {round}, starter {i}: {result:?}");
+        }
+        let names = migration_names(&starters[0]).await;
+        let mut unique = names.clone();
+        unique.dedup();
+        assert_eq!(names, unique);
+        assert_eq!(names.len(), migration_names(&admin).await.len(), "round {round}: every migration applied");
+        for pool in starters {
+            pool.close().await;
+        }
+    }
+}
+

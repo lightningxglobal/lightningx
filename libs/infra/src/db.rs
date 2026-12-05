@@ -1,4 +1,4 @@
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, pool::PoolConnection, postgres::PgPoolOptions};
 
 /// Resolve the database URL, preferring `DATABASE_URL_FILE` (Docker/K8s
 /// secret mount) over `DATABASE_URL`. Trailing newline trimmed. Panics if
@@ -53,246 +53,279 @@ pub async fn create_pool_sized(database_url: &str, max_conns: u32) -> Result<PgP
 }
 
 /// Run all migrations. Uses raw_sql to support multi-statement migration files.
+///
+/// Several processes may start against one database at once (pg-writer,
+/// OMS shards, account service): a session advisory lock on one connection
+/// makes them migrate one after another, so none races another creating
+/// the same table. The lock is released before the connection returns to
+/// the pool; if releasing fails, the connection is closed instead.
 pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    // Polled, not a blocking pg_advisory_lock: a waiting statement is an
+    // open transaction, and a migration with CREATE INDEX CONCURRENTLY
+    // waits for every open transaction to end — a deadlock.
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+        .bind(MIGRATIONS_LOCK_KEY)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        // Short, so a concurrent index build waits at most this long.
+        sqlx::query("SELECT pg_sleep(0.05)").execute(&mut *conn).await?;
+    }
+    let applied = apply_all_migrations(&mut conn).await;
+    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(MIGRATIONS_LOCK_KEY)
+        .execute(&mut *conn)
+        .await;
+    if unlocked.is_err() {
+        drop(conn.detach());
+    }
+    applied
+}
+
+/// Advisory-lock key serializing `run_migrations` across processes.
+const MIGRATIONS_LOCK_KEY: i64 = 0x6c69_6768_746e_6d67; // "lightnmg"
+
+async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(), sqlx::Error> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _schema_migrations (
             version TEXT PRIMARY KEY,
             applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )",
     )
-    .execute(pool)
+    .execute(&mut **conn)
     .await?;
 
     apply_migration(
-        pool,
+        conn,
         "001_initial",
         include_str!("../../../migrations/001_initial.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "002_nullable_trade_order_ids",
         include_str!("../../../migrations/002_nullable_trade_order_ids.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "003_symbols",
         include_str!("../../../migrations/003_symbols.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "004_freeze_price",
         include_str!("../../../migrations/004_freeze_price.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "005_klines",
         include_str!("../../../migrations/005_klines.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "006_client_order_id",
         include_str!("../../../migrations/006_client_order_id.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "007_trades_composite_index",
         include_str!("../../../migrations/007_trades_composite_index.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "008_user_registration_ip",
         include_str!("../../../migrations/008_user_registration_ip.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "009_client_order_id_unique",
         include_str!("../../../migrations/009_client_order_id_unique.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "010_api_keys",
         include_str!("../../../migrations/010_api_keys.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "011_drop_trades_order_fk",
         include_str!("../../../migrations/011_drop_trades_order_fk.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "012_account_amount_atoms",
         include_str!("../../../migrations/012_account_amount_atoms.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "013_matching_events",
         include_str!("../../../migrations/013_matching_events.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "014_order_trade_amount_atoms",
         include_str!("../../../migrations/014_order_trade_amount_atoms.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "015_persist_checkpoints",
         include_str!("../../../migrations/015_persist_checkpoints.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "016_api_key_secrets",
         include_str!("../../../migrations/016_api_key_secrets.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "017_audit_log",
         include_str!("../../../migrations/017_audit_log.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "018_drop_legacy_float_accounts",
         include_str!("../../../migrations/018_drop_legacy_float_accounts.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "019_trade_atomicity_fund_audit",
         include_str!("../../../migrations/019_trade_atomicity_fund_audit.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "020_leader_lease",
         include_str!("../../../migrations/020_leader_lease.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "021_orders_trades_atoms_only",
         include_str!("../../../migrations/021_orders_trades_atoms_only.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "022_swap_positions",
         include_str!("../../../migrations/022_swap_positions.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "023_insurance_fund_signed",
         include_str!("../../../migrations/023_insurance_fund_signed.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "024_position_cost_basis",
         include_str!("../../../migrations/024_position_cost_basis.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "025_funding",
         include_str!("../../../migrations/025_funding.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "026_trigger_orders",
         include_str!("../../../migrations/026_trigger_orders.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "027_order_type_width",
         include_str!("../../../migrations/027_order_type_width.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "028_exchange_config",
         include_str!("../../../migrations/028_exchange_config.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "029_engine_snapshots",
         include_str!("../../../migrations/029_engine_snapshots.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "030_chain_deposits",
         include_str!("../../../migrations/030_chain_deposits.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "031_withdrawals",
         include_str!("../../../migrations/031_withdrawals.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "033_trade_side_pnl",
         include_str!("../../../migrations/033_trade_side_pnl.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "034_transfers",
         include_str!("../../../migrations/034_transfers.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "035_transfers_table",
         include_str!("../../../migrations/035_transfers_table.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "036_orders_open_index",
         include_str!("../../../migrations/036_orders_open_index.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "037_order_parked_updates",
         include_str!("../../../migrations/037_order_parked_updates.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "038_orders_user_created_index",
         include_str!("../../../migrations/038_orders_user_created_index.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "039_trade_fees",
         include_str!("../../../migrations/039_trade_fees.sql"),
     )
     .await?;
     apply_migration(
-        pool,
+        conn,
         "040_orders_codes",
         include_str!("../../../migrations/040_orders_codes.sql"),
     )
@@ -300,20 +333,20 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-async fn apply_migration(pool: &PgPool, version: &str, sql: &str) -> Result<(), sqlx::Error> {
+async fn apply_migration(conn: &mut PoolConnection<Postgres>, version: &str, sql: &str) -> Result<(), sqlx::Error> {
     let already_applied: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM _schema_migrations WHERE version=$1")
             .bind(version)
-            .fetch_optional(pool)
+            .fetch_optional(&mut **conn)
             .await?;
     if already_applied.is_some() {
         return Ok(());
     }
 
-    sqlx::raw_sql(sql).execute(pool).await?;
+    sqlx::raw_sql(sql).execute(&mut **conn).await?;
     sqlx::query("INSERT INTO _schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(version)
-        .execute(pool)
+        .execute(&mut **conn)
         .await?;
     Ok(())
 }

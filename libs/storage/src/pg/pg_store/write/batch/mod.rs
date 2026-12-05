@@ -141,6 +141,41 @@ impl PgWriteBatch {
         if !self.accounts.is_empty() {
             total += flush_accounts(&mut *tx, &self.accounts).await?;
         }
+        // Side rows before trades: see the UPDATE below.
+        if !self.trade_side_pnl.is_empty() {
+            let buys: Vec<_> = self.trade_side_pnl.iter().map(|p| p.buy_order_id).collect();
+            let sells: Vec<_> = self.trade_side_pnl.iter().map(|p| p.sell_order_id).collect();
+            let orders: Vec<_> = self.trade_side_pnl.iter().map(|p| p.order_id).collect();
+            let pnl: Vec<_> = self.trade_side_pnl.iter().map(|p| p.realized_pnl_atoms).collect();
+            let fees: Vec<_> = self.trade_side_pnl.iter().map(|p| p.fee_atoms).collect();
+            total += sqlx::query(
+                "INSERT INTO trade_side_pnl (buy_order_id, sell_order_id, order_id, realized_pnl_atoms, fee_atoms)
+                 SELECT * FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[])
+                 ON CONFLICT (buy_order_id, sell_order_id, order_id) DO NOTHING",
+            )
+            .bind(&buys).bind(&sells).bind(&orders).bind(pnl).bind(&fees)
+            .execute(&mut *tx).await?.rows_affected() as usize;
+            // Trade rows stored by an earlier flush take each side's fee;
+            // this batch's trade rows (inserted below) and later ones read
+            // it in flush_trades, so the common case writes each row once.
+            // Unchanged fees (a replay) write nothing.
+            sqlx::query(
+                "UPDATE trades t
+                    SET buy_fee_atoms  = COALESCE(s.buy_fee, t.buy_fee_atoms),
+                        sell_fee_atoms = COALESCE(s.sell_fee, t.sell_fee_atoms)
+                   FROM (SELECT b, s,
+                                MAX(fee) FILTER (WHERE o = b) AS buy_fee,
+                                MAX(fee) FILTER (WHERE o = s) AS sell_fee
+                           FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[])
+                                AS u(b, s, o, fee)
+                          GROUP BY b, s) s
+                  WHERE t.buy_order_id = s.b AND t.sell_order_id = s.s
+                    AND (t.buy_fee_atoms, t.sell_fee_atoms) IS DISTINCT FROM
+                        (COALESCE(s.buy_fee, t.buy_fee_atoms), COALESCE(s.sell_fee, t.sell_fee_atoms))",
+            )
+            .bind(buys).bind(sells).bind(orders).bind(fees)
+            .execute(&mut *tx).await?;
+        }
         if !self.trades.is_empty() {
             total += flush_trades(&mut *tx, &self.trades).await?;
         }
@@ -172,36 +207,6 @@ impl PgWriteBatch {
             .execute(&mut *tx)
             .await?;
             total += 1;
-        }
-        if !self.trade_side_pnl.is_empty() {
-            let buys: Vec<_> = self.trade_side_pnl.iter().map(|p| p.buy_order_id).collect();
-            let sells: Vec<_> = self.trade_side_pnl.iter().map(|p| p.sell_order_id).collect();
-            let orders: Vec<_> = self.trade_side_pnl.iter().map(|p| p.order_id).collect();
-            let pnl: Vec<_> = self.trade_side_pnl.iter().map(|p| p.realized_pnl_atoms).collect();
-            let fees: Vec<_> = self.trade_side_pnl.iter().map(|p| p.fee_atoms).collect();
-            total += sqlx::query(
-                "INSERT INTO trade_side_pnl (buy_order_id, sell_order_id, order_id, realized_pnl_atoms, fee_atoms)
-                 SELECT * FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[])
-                 ON CONFLICT (buy_order_id, sell_order_id, order_id) DO NOTHING",
-            )
-            .bind(&buys).bind(&sells).bind(&orders).bind(pnl).bind(&fees)
-            .execute(&mut *tx).await?.rows_affected() as usize;
-            // Trade rows already stored (this batch's included) take each
-            // side's fee; later trade rows read it in flush_trades.
-            sqlx::query(
-                "UPDATE trades t
-                    SET buy_fee_atoms  = COALESCE(s.buy_fee, t.buy_fee_atoms),
-                        sell_fee_atoms = COALESCE(s.sell_fee, t.sell_fee_atoms)
-                   FROM (SELECT b, s,
-                                MAX(fee) FILTER (WHERE o = b) AS buy_fee,
-                                MAX(fee) FILTER (WHERE o = s) AS sell_fee
-                           FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[])
-                                AS u(b, s, o, fee)
-                          GROUP BY b, s) s
-                  WHERE t.buy_order_id = s.b AND t.sell_order_id = s.s",
-            )
-            .bind(buys).bind(sells).bind(orders).bind(fees)
-            .execute(&mut *tx).await?;
         }
         if let Some(f) = self.pending_funding {
             total += apply_funding_settlement(&mut tx, &f).await?;

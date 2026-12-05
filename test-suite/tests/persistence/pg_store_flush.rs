@@ -578,6 +578,101 @@ async fn trade_row_carries_both_sides_fees() {
     }
 }
 
+/// Drops a scratch database however the test ends.
+struct DropDatabase(String);
+
+impl Drop for DropDatabase {
+    fn drop(&mut self) {
+        let name = self.0.clone();
+        // Own thread and runtime: drop may run inside the test's runtime.
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                if let Some(admin) = try_pg().await {
+                    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                        .execute(&admin)
+                        .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// (inserts, updates) on `trades` in `url`'s database, once the statistics
+/// show `inserts` rows: a backend reports its counts when it exits.
+async fn trade_row_writes(url: &str, inserts: i64) -> (i64, i64) {
+    let pg = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(url).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        sqlx::query("SELECT pg_stat_clear_snapshot()").execute(&pg).await.unwrap();
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT n_tup_ins, n_tup_upd FROM pg_stat_user_tables WHERE relname = 'trades'",
+        )
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        if counts.0 >= inserts || std::time::Instant::now() > deadline {
+            pg.close().await;
+            return counts;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// The common case, a trade and both its sides in one flush, writes the
+/// trade row once with its fees; replaying them writes nothing. A trade
+/// stored in an earlier flush is updated once when its sides arrive.
+/// Counted in a scratch database so no other test's writes interfere.
+#[tokio::test]
+async fn same_flush_trade_is_inserted_with_fees_and_never_updated() {
+    let Some(admin) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let name = format!("trade_fee_writes_{}", std::process::id());
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {name}")).execute(&admin).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+    let _drop_database = DropDatabase(name.clone());
+    let base = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+    let url = format!("{}/{name}", base.rsplit_once('/').unwrap().0);
+    let connect = || sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url);
+    let pg = connect().await.unwrap();
+    lightning_infra::db::run_migrations(&pg).await.unwrap();
+    pg.close().await;
+    let (buy_fee, sell_fee) = (35_000, -7_000);
+    let flush = |frames: Vec<PersistFrame>| async move {
+        let pg = connect().await.unwrap();
+        let mut batch = PgWriteBatch::new();
+        for f in &frames {
+            assert!(batch.push(f));
+        }
+        batch.flush(&pg).await.expect("flush");
+        pg.close().await;
+    };
+    let all = |buy: i64, sell: i64| {
+        vec![trade_frame(buy, sell), side_frame(buy, sell, buy, buy_fee), side_frame(buy, sell, sell, sell_fee)]
+    };
+
+    let (buy, sell) = (1, 2);
+    flush(all(buy, sell)).await;
+    flush(all(buy, sell)).await; // replay
+    let pg = connect().await.unwrap();
+    assert_eq!(trade_fees(&pg, buy, sell).await, (buy_fee, sell_fee));
+    pg.close().await;
+    assert_eq!(trade_row_writes(&url, 1).await, (1, 0), "one insert, no update");
+
+    let (buy, sell) = (3, 4);
+    flush(vec![trade_frame(buy, sell)]).await;
+    flush(all(buy, sell)[1..].to_vec()).await;
+    flush(all(buy, sell)[1..].to_vec()).await; // replay
+    let pg = connect().await.unwrap();
+    assert_eq!(trade_fees(&pg, buy, sell).await, (buy_fee, sell_fee));
+    pg.close().await;
+    assert_eq!(trade_row_writes(&url, 2).await, (2, 1), "earlier trade updated once");
+}
+
 #[tokio::test]
 async fn matching_event_lands_idempotently() {
     let Some(pg) = try_pg().await else {

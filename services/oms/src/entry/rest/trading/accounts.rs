@@ -86,15 +86,18 @@ pub(crate) async fn handle_positions(State(s): State<AppState>, headers: HeaderM
         };
         // Listed: valid_symbols comes from SYMBOLS, checked at boot.
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
+        // Decimal strings (D2), as the query service answers; null only on
+        // an atoms overflow.
+        let price = |ticks| rules.ticks_to_price_atoms(ticks).ok().map(AmountAtoms::to_decimal_string);
         views.push(json!({
             "symbol": symbol,
             "side": position.side.as_db_str(),
-            "quantity": rules.lots_to_quantity(position.qty_lots),
-            "entry_price": rules.ticks_to_price(position.entry_price_ticks),
-            "mark_price": rules.ticks_to_price(position.mark_price_ticks),
-            "liquidation_price": rules.ticks_to_price(position.liquidation_price_ticks),
-            "unrealized_pnl": AmountAtoms::from_atoms(position.unrealized_pnl).to_f64(),
-            "used_margin": AmountAtoms::from_atoms(position.initial_margin).to_f64(),
+            "quantity": rules.lots_to_quantity_atoms(position.qty_lots).ok().map(AmountAtoms::to_decimal_string),
+            "entry_price": price(position.entry_price_ticks),
+            "mark_price": price(position.mark_price_ticks),
+            "liquidation_price": price(position.liquidation_price_ticks),
+            "unrealized_pnl": AmountAtoms::from_atoms(position.unrealized_pnl).to_decimal_string(),
+            "used_margin": AmountAtoms::from_atoms(position.initial_margin).to_decimal_string(),
             "leverage": position.leverage,
         }));
     }
@@ -132,5 +135,11 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["symbol"], "BTC_USDT");
         assert_eq!(rows[0]["side"], "long");
+        // Amounts are decimal strings (D2), as in the query service.
+        assert_eq!(rows[0]["quantity"], "0.01");
+        assert_eq!(rows[0]["entry_price"], "50000");
+        for key in ["mark_price", "liquidation_price", "unrealized_pnl", "used_margin"] {
+            assert!(rows[0][key].is_string(), "{key}: {:?}", rows[0][key]);
+        }
     }
 }

@@ -155,7 +155,7 @@ paths:
       responses: { "200": { description: "{ withdrawals }" } }
   /api/positions:
     get: { summary: Open positions (live, from memory), security: [{ bearerAuth: [] }],
-      responses: { "200": { description: positions } } }
+      responses: { "200": { description: "[{symbol, side, quantity, entry_price, mark_price, liquidation_price, unrealized_pnl, used_margin, leverage}]; amounts are decimal strings" } } }
   /api/accounts:
     get: { summary: Balances (exact decimal strings), security: [{ bearerAuth: [] }],
       responses: { "200": { description: balances } } }

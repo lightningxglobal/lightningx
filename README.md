@@ -702,7 +702,7 @@ customer as an `ORDER_UPDATE` (status `rejected` or `canceled` with its reason),
 | DELETE | `/api/orders` | JWT | `?order_id=N` cancels one order (trigger orders too); without `order_id` cancels all open orders (optional `symbol`) |
 | GET | `/api/fills` | JWT | The caller's fills, one per side of a trade, newest first; filters `symbol`, `order_id`, `limit` (default 50, at most 500). A JSON array of `{trade_id, symbol, order_id, client_order_id, side, liquidity, price, quantity, fee, fee_asset, realized_pnl, time}`: names for enums, decimal strings for price / quantity / fee / realized PnL (`fee` negative = rebate), `trade_id` / `order_id` as strings, `time` in Unix milliseconds. A self-trade lists both fills |
 | GET | `/api/trades` | JWT | Same handler and answer as `/api/fills` |
-| GET | `/api/positions` | JWT | Current perpetual-swap positions |
+| GET | `/api/positions` | JWT | Current perpetual-swap positions from memory: `symbol`, `side`, `leverage`, and `quantity`, `entry_price`, `mark_price`, `liquidation_price`, `unrealized_pnl`, `used_margin` as decimal strings |
 | GET | `/api/funding` | — | Funding state for a symbol |
 | POST | `/api/trigger-orders` | JWT | Create a trigger order (list: `GET /api/orders?status=untriggered`; cancel: `DELETE /api/orders?order_id=`) |
 | GET/POST | `/api/withdrawals` | JWT | List or request withdrawals |

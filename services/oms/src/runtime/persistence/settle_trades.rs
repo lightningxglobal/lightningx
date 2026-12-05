@@ -67,8 +67,10 @@ pub(crate) fn db_batch_settle_trade(
         let total_lots = rules.quantity_to_lots(meta.quantity).unwrap_or(filled_lots);
         let cumulative = rules.lots_to_quantity(filled_lots.min(total_lots));
         meta.filled = cumulative;
-        meta.remaining_margin_atoms =
-            (meta.remaining_margin_atoms - fill_margin.max(0)).max(0);
+        // Only what this order still had reserved leaves order margin;
+        // on_fill_reserved takes the rest of the fill's margin from available.
+        let consumed = fill_margin.max(0).min(meta.remaining_margin_atoms);
+        meta.remaining_margin_atoms -= consumed;
         let complete = filled_lots >= total_lots;
         drop(meta);
 
@@ -93,13 +95,14 @@ pub(crate) fn db_batch_settle_trade(
             ), 0));
         }
 
-        let realized = risk_engine.on_fill(
+        let realized = risk_engine.on_fill_reserved(
             e.maker_uid,
             e.symbol,
             maker_side,
             fp_ticks,
             fq_lots,
             fill_margin,
+            consumed,
             rules.notional_scale,
             rules.default_leverage,
             rules.maintenance_rate_bps,

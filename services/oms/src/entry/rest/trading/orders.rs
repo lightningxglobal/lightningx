@@ -652,14 +652,17 @@ pub(crate) async fn handle_place_order(
                 fill_notional,
                 rules.default_leverage,
             );
-            consumed_margin_atoms = consumed_margin_atoms.saturating_add(fill_margin);
-            s.risk_engine.on_fill(
+            // Only what this order still had reserved leaves order margin.
+            let consumed = fill_margin.min(initial_margin_atoms - consumed_margin_atoms).max(0);
+            consumed_margin_atoms += consumed;
+            s.risk_engine.on_fill_reserved(
                 user_id,
                 sym16,
                 if engine_side == Side::Buy { 0 } else { 1 },
                 fp_ticks,
                 fq_lots,
                 fill_margin,
+                consumed,
                 rules.notional_scale,
                 rules.default_leverage,
                 rules.maintenance_rate_bps,

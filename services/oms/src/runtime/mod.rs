@@ -698,6 +698,91 @@ mod tests {
         }
     }
 
+    // ── Fills conserve equity whatever the order had reserved ────────────
+    /// What a sell reserved 5% under the price it then fills at.
+    const LOW_RESERVE: i64 = BUY_MARGIN * 95 / 100;
+
+    fn fee_of_one_fill(state: &AppState, taker: bool) -> i64 {
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
+        let notional = lightning_domain::risk::calc::calc_notional_atoms(
+            rules.price_to_ticks(FILL_PRICE).unwrap(), rules.quantity_to_lots(FILL_QTY).unwrap(),
+            rules.notional_scale,
+        );
+        let (maker_bps, taker_bps) = state.exchange_config.fee_bps("BTC_USDT");
+        lightning_domain::risk::calc::fee_atoms(notional, if taker { taker_bps } else { maker_bps })
+    }
+
+    /// A fired sell trigger-market is reserved under the mark and fills
+    /// near it: the fill needs more margin than the order reserved. Equity
+    /// moves by the fee only and the user's other order stays backed.
+    #[tokio::test]
+    async fn taker_fill_above_its_reservation_conserves_equity() {
+        use lightning_transport::order_update_kind::FILLED;
+        let user = 7;
+        let state = margin_state(user, 1_000);
+        let cache = Arc::new(DashMap::new());
+        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, 0, sym("BTC_USDT"), BUY_MARGIN);
+        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+        state.risk_engine.check_and_reserve_margin(user, LOW_RESERVE).unwrap();
+        let order_id = 900;
+        state.pending_meta.insert(order_id, lightning_transport::OrderMeta {
+            user_id: user,
+            symbol: sym("BTC_USDT"),
+            side: 1,
+            order_type: lightning_transport::pack_str16("market"),
+            price: None,
+            qty: FILL_QTY,
+            client_order_id: "trigger-900".into(),
+            freeze_price: FILL_PRICE * 0.95,
+            initial_margin_atoms: LOW_RESERVE,
+            provisional_persisted: false,
+            first_reply_slot: None,
+            liq_price_ticks: 0,
+        });
+        let before = state.risk_engine.stored_account_view(user).unwrap();
+        let events = spawn_return(&state, cache.clone());
+        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
+            kind: FILLED, reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            order_id, client_order_id: order_id, participant_id: user as u64,
+            fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
+        })).unwrap();
+        wait_for("fill settled", || {
+            state.risk_engine.positions.get(&(user, sym("BTC_USDT"))).is_some()
+                && !cache.contains_key(&order_id)
+        });
+
+        let after = state.risk_engine.stored_account_view(user).unwrap();
+        assert_eq!(after.equity, before.equity - fee_of_one_fill(&state, true));
+        assert_eq!((after.order_margin, after.used_margin), (BUY_MARGIN, BUY_MARGIN));
+    }
+
+    /// The same for a resting sell that fills above the price it was
+    /// reserved at, on the maker path of both thread layouts.
+    #[tokio::test]
+    async fn maker_fill_above_its_reservation_conserves_equity() {
+        let state = fill_state();
+        let cache = DashMap::new();
+        remember_runtime_order(&cache, 501, MAKER, FILL_PRICE, FILL_QTY, 0, sym("BTC_USDT"), BUY_MARGIN);
+        state.risk_engine.check_and_reserve_margin(MAKER, BUY_MARGIN).unwrap();
+        remember_runtime_order(&cache, MAKER_ORDER, MAKER, FILL_PRICE * 0.95, FILL_QTY, 1, sym("BTC_USDT"), LOW_RESERVE);
+        state.risk_engine.check_and_reserve_margin(MAKER, LOW_RESERVE).unwrap();
+        let before = state.risk_engine.stored_account_view(MAKER).unwrap();
+        let fill = SettleTradeEntry {
+            sequence: 1, taker_id: 600, maker_id: MAKER_ORDER as i64, taker_uid: 0, maker_uid: MAKER,
+            price: FILL_PRICE, qty: FILL_QTY, side: 0, symbol: sym("BTC_USDT"),
+        };
+
+        db_batch_settle_trade(
+            [fill; 64], 1, &state.user_tx, state.persist_pub.as_ref().unwrap(),
+            &state.risk_engine, &state.exchange_config, &cache, None,
+        );
+
+        let after = state.risk_engine.stored_account_view(MAKER).unwrap();
+        assert_eq!(after.equity, before.equity - fee_of_one_fill(&state, false));
+        assert_eq!((after.order_margin, after.used_margin), (BUY_MARGIN, BUY_MARGIN));
+        assert!(!cache.contains_key(&MAKER_ORDER));
+    }
+
     #[test]
     fn runtime_fill_consumes_only_remaining_order_margin() {
         let cache = DashMap::new();

@@ -679,21 +679,28 @@ pub(crate) fn run_return_recv(
                                     notional, rules.default_leverage,
                                 )
                             };
-                            if meta.liq_price_ticks == 0 {
+                            // Only what this order still had reserved
+                            // leaves order margin; on_fill_reserved takes
+                            // the rest of the fill's margin from available.
+                            let consumed = if meta.liq_price_ticks == 0 {
                                 runtime_consume_fill_margin(
                                     &order_meta_cache,
                                     order_id,
                                     fill_qty,
                                     fill_margin,
-                                );
-                            }
-                            let realized = risk_engine.on_fill(
+                                )
+                                .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let realized = risk_engine.on_fill_reserved(
                                 meta.user_id,
                                 meta.symbol,
                                 meta.side,
                                 fp_ticks,
                                 fq_lots,
                                 fill_margin,
+                                consumed,
                                 rules.notional_scale,
                                 rules.default_leverage,
                                 rules.maintenance_rate_bps,

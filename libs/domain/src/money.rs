@@ -31,15 +31,16 @@ impl AmountAtoms {
         Ok(Self(scaled as i64))
     }
 
+    /// Strict decimal: `-?digits(.digits)?`, at most 8 decimals. No
+    /// surrounding whitespace, no `+`, no bare `.5` or `1.`.
     pub fn from_decimal_str(input: &str) -> Result<Self> {
-        let s = input.trim();
+        let s = input;
         if s.is_empty() {
             return Err(anyhow!("empty amount"));
         }
 
         let (negative, body) = match s.as_bytes()[0] {
             b'-' => (true, &s[1..]),
-            b'+' => (false, &s[1..]),
             _ => (false, s),
         };
         if body.is_empty() {
@@ -52,7 +53,7 @@ impl AmountAtoms {
         if parts.next().is_some() {
             return Err(anyhow!("amount has multiple decimal points"));
         }
-        if whole.is_empty() && frac.unwrap_or_default().is_empty() {
+        if whole.is_empty() || frac.is_some_and(str::is_empty) {
             return Err(anyhow!("missing amount digits"));
         }
         if !whole.bytes().all(|b| b.is_ascii_digit()) {
@@ -232,7 +233,7 @@ mod tests {
             ("1.23", 123_000_000, "1.23"),
             ("0.00000001", 1, "0.00000001"),
             ("-12.34000000", -1_234_000_000, "-12.34"),
-            ("+7.5", 750_000_000, "7.5"),
+            ("7.5", 750_000_000, "7.5"),
         ];
 
         for (raw, atoms, rendered) in cases {
@@ -245,6 +246,14 @@ mod tests {
     #[test]
     fn rejects_invalid_decimal_amounts() {
         for raw in ["", ".", "1.000000001", "1.2.3", "abc", "1x", "1.x"] {
+            assert!(AmountAtoms::from_decimal_str(raw).is_err(), "raw={raw}");
+        }
+    }
+
+    /// Strict form only: `-?digits(.digits)?`, nothing around it.
+    #[test]
+    fn rejects_loose_decimal_forms() {
+        for raw in [" 1", "1 ", "\t1", "+1", ".5", "1.", "-.5", "-1.", "-", "1e3", "0x10", "1_000"] {
             assert!(AmountAtoms::from_decimal_str(raw).is_err(), "raw={raw}");
         }
     }

@@ -8,7 +8,8 @@
 //!     publishes only its own user's fill.
 //!
 //! One scenario, BTC_USDT. The engine boots from PG, so its trade ids
-//! continue after the highest stored one (`base`; 0 on a fresh database):
+//! continue after the highest stored one in `trades` or `fills` (`base`;
+//! 0 on a fresh database):
 //!   1. A sells 0.01 @ 50 000 (rests), B buys it → trade base+1: A maker,
 //!      B taker, both opening (no PnL); Σ fill fees = insurance-fund delta;
 //!   2. A bids 0.01 @ 51 000 (rests), B sells into it → trade base+2: B
@@ -94,21 +95,17 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
         .execute(&pg)
         .await
         .expect("close leftover open orders");
-    let base: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1")
-        .bind(SYMBOL)
-        .fetch_one(&pg)
-        .await
-        .expect("highest stored trade id");
-    // Other tests delete trades rows of this symbol but not their fills;
-    // the engine's ids continue after the trades rows only, so fills above
-    // `base` are stale and would hide this run's (pg-writer keeps the
-    // first row per key). Test-DB-only action, under the drill lock.
-    sqlx::query("DELETE FROM fills WHERE symbol = $1 AND trade_id > $2")
-        .bind(SYMBOL)
-        .bind(base)
-        .execute(&pg)
-        .await
-        .expect("clear stale fills");
+    // The engine continues after the highest id in `trades` or `fills`
+    // (other tests delete trades rows but leave their fills).
+    let base: i64 = sqlx::query_scalar(
+        "SELECT GREATEST(
+             (SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1),
+             (SELECT COALESCE(MAX(trade_id), 0) FROM fills WHERE symbol = $1))",
+    )
+    .bind(SYMBOL)
+    .fetch_one(&pg)
+    .await
+    .expect("highest stored trade id");
     Some((pg, driver, guard, base))
 }
 

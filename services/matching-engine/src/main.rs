@@ -68,8 +68,9 @@ async fn cancel_unrestable_orders(pool: &sqlx::PgPool, symbols: &[String]) -> sq
     Ok(done.rows_affected())
 }
 
-/// PG-seeded boot: each engine continues its symbol's trade ids after
-/// `MAX(trade_id)` stored in `trades`, whatever binary wrote them (so a
+/// PG-seeded boot: each engine continues its symbol's trade ids after the
+/// highest `trade_id` stored in `trades` or `fills` (a fill row can land
+/// without its trade row), whatever binary wrote them (so a
 /// roll-back-then-forward also continues). Ids of trades not yet flushed by
 /// pg-writer at boot are not seen; pg-writer counts any resulting
 /// collision. Journal and execution-log boots restore the sequence
@@ -80,7 +81,11 @@ async fn seed_trade_sequences(
 ) -> anyhow::Result<()> {
     for (symbol, engine) in engines.iter_mut() {
         let last: i64 =
-            sqlx::query_scalar("SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1")
+            sqlx::query_scalar(
+                "SELECT GREATEST(
+                     (SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1),
+                     (SELECT COALESCE(MAX(trade_id), 0) FROM fills WHERE symbol = $1))",
+            )
                 .bind(symbol.as_str())
                 .fetch_one(pool)
                 .await?;
@@ -224,8 +229,9 @@ mod tests {
         );
     }
 
-    /// A PG-seeded engine continues its own symbol's stored trade ids and
-    /// ignores other symbols'; a symbol without trades starts at 1.
+    /// A PG-seeded engine continues after its own symbol's highest stored
+    /// trade id, in `trades` or `fills`, and ignores other symbols'; a
+    /// symbol without trades starts at 1.
     #[tokio::test]
     async fn pg_seed_continues_trade_ids_after_stored_max() {
         let url = std::env::var("DATABASE_URL")
@@ -249,22 +255,34 @@ mod tests {
             .await
             .unwrap();
         }
+        // A fill whose trade row is missing, above every stored trade.
+        sqlx::query(
+            "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side,
+                                price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
+             VALUES ($1, 12, 2, 1, 1, 1, 100000000, 100000000, 0, 0, NOW())",
+        )
+        .bind(mine.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
         let mut engines: HashMap<String, MatchingEngine> = [&mine, &empty]
             .into_iter()
             .map(|s| (s.clone(), MatchingEngine::new(PoolConfig::default()).unwrap()))
             .collect();
         let seeded = seed_trade_sequences(&pool, &mut engines).await;
-        let _ = sqlx::query("DELETE FROM trades WHERE symbol = ANY($1)")
-            .bind(vec![mine.clone(), other.clone()])
-            .execute(&pool)
-            .await;
+        for table in ["trades", "fills"] {
+            let _ = sqlx::query(&format!("DELETE FROM {table} WHERE symbol = ANY($1)"))
+                .bind(vec![mine.clone(), other.clone()])
+                .execute(&pool)
+                .await;
+        }
         seeded.unwrap();
-        assert_eq!(engines[&mine].last_trade_id(), 9);
+        assert_eq!(engines[&mine].last_trade_id(), 12);
         assert_eq!(engines[&empty].last_trade_id(), 0);
         let engine = engines.get_mut(&mine).unwrap();
         engine.place_order(Order::new(1, Side::Sell, 100, 1, TimeInForce::GTC, 1)).unwrap();
         let fill = engine.place_order(Order::new(2, Side::Buy, 100, 1, TimeInForce::IOC, 2)).unwrap();
-        assert_eq!((fill.fills.len(), fill.first_trade_id), (1, 10));
+        assert_eq!((fill.fills.len(), fill.first_trade_id), (1, 13));
     }
 
     /// The watchdog reports the first symbol thread that ends, panicked or

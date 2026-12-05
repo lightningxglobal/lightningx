@@ -32,7 +32,7 @@ pub struct AccountView {
 /// Only free margin may leave: a floating loss reduces it, a floating
 /// profit does not add to it, and a negative balance gives zero.
 fn transferable(available: i64, unrealized_pnl: i64) -> i64 {
-    (available + unrealized_pnl.min(0)).max(0)
+    available.saturating_add(unrealized_pnl.min(0)).max(0)
 }
 
 /// Snapshot taken under the account's exclusive guard. No reservation can
@@ -63,6 +63,18 @@ impl RiskEngine {
             .or_insert_with(|| AccountRiskState::new(user_id, 0));
     }
 
+    /// The symbols the user holds a position in, from the per-symbol
+    /// holder index (kept with the positions map by `on_fill` and the
+    /// hydrate): O(symbols), not a walk over every user's positions. Only
+    /// the index's guards are held while it runs.
+    fn held_symbols(&self, user_id: i64) -> SmallVec<[[u8; 16]; 8]> {
+        self.symbol_position_index
+            .iter()
+            .filter(|holders| holders.value().contains(&user_id))
+            .map(|holders| *holders.key())
+            .collect()
+    }
+
     /// Unrealized PnL of the user's positions, each revalued at the
     /// symbol's current mark price — not the account's running total,
     /// which can drift, nor the position's stored value, which a fill
@@ -74,10 +86,12 @@ impl RiskEngine {
     /// are read, so no two guards are ever held at once.
     fn positions_upnl(&self, user_id: i64) -> (i64, bool) {
         let held: SmallVec<[(PositionRiskState, [u8; 16]); 8]> = self
-            .positions
-            .iter()
-            .filter(|p| p.key().0 == user_id)
-            .map(|p| (p.value().clone(), p.key().1))
+            .held_symbols(user_id)
+            .into_iter()
+            .filter_map(|symbol| {
+                let position = self.positions.get(&(user_id, symbol))?;
+                Some((position.value().clone(), symbol))
+            })
             .collect();
         let mut upnl = 0;
         let mut unmarked = false;

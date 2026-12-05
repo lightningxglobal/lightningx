@@ -171,8 +171,13 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         }
         assert!(!pre_ids.is_empty(), "the pre-crash cross must trade");
 
-        // Let at least one snapshot fire (interval 2s).
-        std::thread::sleep(Duration::from_secs(4));
+        // Let at least one snapshot fire (interval 2s), logging anything
+        // the engine publishes meanwhile.
+        let until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < until {
+            drain_pre(&mut pre_ids, "snapshot wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         eprintln!("snapshot: 40-order book built, ≥1 snapshot taken — SIGKILL engine");
         engine.kill9();
         // Drain everything the dead engine published, so nothing stale can
@@ -224,6 +229,20 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         // Nothing on the trade stream can be produced without consuming a
         // trade id, so its connection cannot be proven first; trade-stream
         // notifications for the cross, when seen, must carry the same ids.
+        // Probes never trade: anything on the trade stream now is an id the
+        // reborn engine issued without this test asking for it.
+        let mut before_cross: Vec<u64> = Vec::new();
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            client.do_work();
+            trades.do_work();
+            while let Some(t) = trades.poll() {
+                let (seq, taker, maker) = (t.sequence, t.taker_order_id, t.maker_order_id);
+                eprintln!("post-respawn (before cross) trade id={seq} taker={taker} maker={maker}");
+                before_cross.push(seq);
+            }
+        }
+        assert!(before_cross.is_empty(), "trades before the cross: {before_cross:?}");
         let cross_id = 9_000_000u64;
         let buy = req(cross_id, Side::Buy, 110, 5, resp_stream, TimeInForce::IOC); // IOC buy, crosses
         wait_for("publish post-restart cross", Duration::from_secs(5), || {

@@ -292,6 +292,87 @@ mod tests {
         assert!(risk.positions.get(&(1, symbol)).is_some());
     }
 
+    // ── Orders reserve margin in the trading account only ────────────────
+    const ONE_USDT: i64 = 100_000_000;
+    const BUY: &str = r#"{"type":"place_order","client_order_id":"c1","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":50000.0,"qty":0.01}"#;
+    /// 50,000 × 0.01 at 10× leverage.
+    const BUY_MARGIN: i64 = 50 * ONE_USDT;
+
+    fn margin_state(uid: i64, trading_usdt: i64, wallet_usdt: i64) -> AppState {
+        let state = crate::entry::rest::test_state(uid);
+        state.risk_engine.initialize_account(uid, trading_usdt * ONE_USDT);
+        state.account_cache.entry(uid).or_default().insert(
+            "USDT".into(),
+            AccountBalance::from_atoms(wallet_usdt * ONE_USDT, 0),
+        );
+        state
+    }
+
+    fn order_margin(state: &AppState, uid: i64) -> i64 {
+        state.risk_engine.account_snapshot(uid).unwrap().order_margin
+    }
+
+    fn wallet(state: &AppState, uid: i64) -> AccountBalance {
+        state.account_cache.get(&uid).unwrap()["USDT"]
+    }
+
+    fn drain_frames(state: &AppState) -> Vec<PersistFrame> {
+        let persist = state.persist_pub.as_ref().unwrap();
+        std::iter::from_fn(|| persist.pop()).collect()
+    }
+
+    async fn oms_command(
+        state: &AppState,
+        locks: &[crate::gateway_link::UserLock],
+        uid: i64,
+        json: &str,
+    ) -> Option<Vec<u8>> {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let reply = lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(tx);
+        let mut packet = vec![1u8];
+        packet.extend_from_slice(json.as_bytes());
+        let lock = crate::gateway_link::user_state_lock(locks, uid);
+        crate::entry::ws::handle_oms_order(uid, &packet, state, &reply, |_| true, lock).await
+    }
+
+    #[tokio::test]
+    async fn ws_order_reserves_trading_margin_and_leaves_the_wallet_alone() {
+        let state = margin_state(7, 1_000, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        oms_command(&state, &locks, 7, BUY).await;
+
+        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1);
+        assert_eq!(order_margin(&state, 7), BUY_MARGIN);
+        assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(1_000 * ONE_USDT, 0));
+        assert!(drain_frames(&state).iter().all(|f| f.as_account_set().is_none()));
+    }
+
+    #[tokio::test]
+    async fn ws_order_is_accepted_with_an_empty_wallet() {
+        let state = margin_state(7, 1_000, 0);
+        let locks = crate::gateway_link::new_user_locks();
+        oms_command(&state, &locks, 7, BUY).await;
+
+        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1);
+        assert_eq!(order_margin(&state, 7), BUY_MARGIN);
+        assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(0, 0));
+    }
+
+    #[tokio::test]
+    async fn ws_order_over_trading_margin_is_rejected_with_the_risk_reason() {
+        let state = margin_state(7, 10, 1_000_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let reply = oms_command(&state, &locks, 7, BUY).await;
+
+        assert_eq!(
+            reply,
+            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(0, "Insufficient margin")),
+        );
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert_eq!(order_margin(&state, 7), 0);
+        assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(1_000_000 * ONE_USDT, 0));
+    }
+
     #[test]
     fn runtime_fill_consumes_only_remaining_order_margin() {
         let cache = DashMap::new();

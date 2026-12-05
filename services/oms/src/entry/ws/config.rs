@@ -9,15 +9,6 @@ pub(super) fn ws_place_profile_enabled() -> bool {
     })
 }
 
-pub(super) fn ws_push_bal_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("WS_PUSH_BAL")
-            .map(|v| v == "1")
-            .unwrap_or(false)
-    })
-}
-
 pub(super) fn ws_inline_order_submitted_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {

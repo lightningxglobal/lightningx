@@ -150,12 +150,6 @@ pub(super) async fn ws_place_order(
         } else {
             None
         };
-        // Skip the per-place balance_update push by default — it adds
-        // a second WS frame per place to the client, which would
-        // double the queued-frame drain cost on the client's NEXT
-        // place read. Keep gated for backwards-compat clients that
-        // expect the snapshot.
-        let push_bal = ws_push_bal_enabled();
 
         // Reject unknown symbols immediately — before sending order_submitted —
         // so clients don't track phantom orders waiting for a response that
@@ -314,41 +308,7 @@ pub(super) async fn ws_place_order(
                 return Some(ws_sbe::encode_order_rejected(0, reason));
             }
 
-            let margin_usdt =
-                lightning_domain::money::AmountAtoms::from_atoms(initial_margin_atoms).to_f64();
-            if !try_freeze_cache(&state.account_cache, user_id, quote_asset, margin_usdt) {
-                state
-                    .risk_engine
-                    .release_order_margin(user_id, initial_margin_atoms);
-                return Some(ws_sbe::encode_order_rejected(0, "Insufficient balance"));
-            }
-            let (freeze_asset, freeze_amount): (&str, f64) = (quote_asset, margin_usdt);
-
             let t_post_freeze = if t0.is_some() {
-                Some(std::time::Instant::now())
-            } else {
-                None
-            };
-            if push_bal {
-                if let Some(user_assets) = state.account_cache.get(&user_id) {
-                    if let Some(snapshot) = user_assets.get(freeze_asset).copied() {
-                        let bal = snapshot.balance();
-                        let frz = snapshot.frozen();
-                        if let Some(tx) = state.user_tx.get(user_id) {
-                            let _ = tx.try_send((
-                                ws_sbe::encode_balance_update(
-                                    freeze_asset,
-                                    bal,
-                                    bal - frz,
-                                    frz,
-                                ),
-                                0,
-                            ));
-                        }
-                    }
-                }
-            }
-            let t_post_balupd = if t0.is_some() {
                 Some(std::time::Instant::now())
             } else {
                 None
@@ -410,12 +370,6 @@ pub(super) async fn ws_place_order(
                 state
                     .risk_engine
                     .release_order_margin(user_id, initial_margin_atoms);
-                release_cache_frozen(
-                    &state.account_cache,
-                    user_id,
-                    freeze_asset,
-                    freeze_amount,
-                );
                 return Some(ws_sbe::encode_order_rejected(0, "system busy"));
             }
             // if let Some(ref t) = state.tracer {
@@ -440,9 +394,8 @@ pub(super) async fn ws_place_order(
                 Some(start),
                 Some(pre_freeze),
                 Some(post_freeze),
-                Some(post_bal),
                 Some(post_aeron),
-            ) = (t0, t_pre_freeze, t_post_freeze, t_post_balupd, t_post_aeron)
+            ) = (t0, t_pre_freeze, t_post_freeze, t_post_aeron)
             {
                 let t_done = std::time::Instant::now();
                 use std::sync::atomic::{AtomicU64, Ordering};
@@ -450,12 +403,11 @@ pub(super) async fn ws_place_order(
                 let n = SAMPLE_CTR.fetch_add(1, Ordering::Relaxed);
                 if n % 256 == 0 {
                     tracing::info!(
-                        "place_profile #{}  pre_freeze={}µs  freeze={}µs  balance_push={}µs  aeron_send={}µs  reply_build={}µs  total={}µs",
+                        "place_profile #{}  pre_freeze={}µs  freeze={}µs  aeron_send={}µs  reply_build={}µs  total={}µs",
                         n,
                         pre_freeze.duration_since(start).as_micros(),
                         post_freeze.duration_since(pre_freeze).as_micros(),
-                        post_bal.duration_since(post_freeze).as_micros(),
-                        post_aeron.duration_since(post_bal).as_micros(),
+                        post_aeron.duration_since(post_freeze).as_micros(),
                         t_done.duration_since(post_aeron).as_micros(),
                         t_done.duration_since(start).as_micros(),
                     );

@@ -1,11 +1,9 @@
 use super::*;
 
 impl RiskEngine {
-    /// Called on every FILLED or PARTIAL_FILL event.
-    ///
-    /// order_side: 0=buy (long), 1=sell (short) — same encoding as SBE/OrderRuntimeMeta.
-    /// fill_margin_atoms: proportional initial margin for this fill (caller computes from
-    ///   original order margin × fill_qty / order_qty).
+    /// [`Self::on_fill_reserved`] for callers that track no per-order
+    /// reservation: the fill consumes whatever order margin the account
+    /// holds, up to `fill_margin_atoms` (none for a liquidation fill).
     pub fn on_fill(
         &self,
         user_id: i64,
@@ -14,6 +12,35 @@ impl RiskEngine {
         fill_price_ticks: i64,
         fill_qty_lots: i64,
         fill_margin_atoms: i64,
+        notional_scale: i64,
+        leverage: u8,
+        maintenance_rate_bps: i64,
+        liq_price_ticks: i64,
+    ) -> i64 {
+        let consumed = if liq_price_ticks != 0 { 0 } else { fill_margin_atoms };
+        self.on_fill_reserved(
+            user_id, symbol, order_side, fill_price_ticks, fill_qty_lots, fill_margin_atoms,
+            consumed, notional_scale, leverage, maintenance_rate_bps, liq_price_ticks,
+        )
+    }
+
+    /// Called on every FILLED or PARTIAL_FILL event.
+    ///
+    /// order_side: 0=buy (long), 1=sell (short) — same encoding as SBE/OrderRuntimeMeta.
+    /// fill_margin_atoms: initial margin of this fill at the fill price.
+    /// order_margin_consumed_atoms: the part of it THIS order still had
+    ///   reserved (the caller clamps to the order's remaining reservation);
+    ///   clamped again to the account's order margin. The rest comes out of
+    ///   available.
+    pub fn on_fill_reserved(
+        &self,
+        user_id: i64,
+        symbol: [u8; 16],
+        order_side: u8,
+        fill_price_ticks: i64,
+        fill_qty_lots: i64,
+        fill_margin_atoms: i64,
+        order_margin_consumed_atoms: i64,
         notional_scale: i64,
         leverage: u8,
         maintenance_rate_bps: i64,
@@ -148,15 +175,15 @@ impl RiskEngine {
         };
         if let Some(mut acct) = self.accounts.get_mut(&user_id) {
             use std::sync::atomic::Ordering::Relaxed;
-            // B3: liquidation IOC orders never go through check_and_reserve_margin,
-            // so order_margin was never incremented for them. Decrementing it with
-            // .max(0) would silently lose value. Skip the order_margin adjustment
-            // entirely for liquidation fills (liq_price_ticks != 0).
-            if liq_price_ticks == 0 {
-                let old_om = acct.order_margin.load(Relaxed);
-                acct.order_margin
-                    .store((old_om - fill_margin_atoms).max(0), Relaxed);
-            }
+            // Invariant: a fill moves margin between buckets and never
+            // creates it. Order margin gives up only what this order had
+            // reserved; the rest of the fill's margin comes out of
+            // available, which may go negative (a real deficit).
+            let old_om = acct.order_margin.load(Relaxed);
+            let consumed = order_margin_consumed_atoms
+                .min(fill_margin_atoms)
+                .clamp(0, old_om.max(0));
+            acct.order_margin.store(old_om - consumed, Relaxed);
             if released_used_margin > 0 {
                 // Closing (or closing+flipping): release old position's used_margin and credit pnl.
                 acct.used_margin = (acct.used_margin - released_used_margin).max(0);
@@ -169,7 +196,7 @@ impl RiskEngine {
                 // caught by the S6.2 ADL conservation test. The deficit
                 // flows to socialization (run_adl) → insurance fund.
                 acct.available_margin.store(
-                    old_av + fill_margin_atoms + released_used_margin + realized_pnl_cents
+                    old_av + consumed + released_used_margin + realized_pnl_cents
                         - flip_margin + flip_dust,
                     Relaxed,
                 );
@@ -180,6 +207,8 @@ impl RiskEngine {
             } else {
                 // Opening: move order_margin → used_margin.
                 acct.used_margin += fill_margin_atoms;
+                acct.available_margin
+                    .fetch_sub(fill_margin_atoms - consumed, Relaxed);
             }
             acct.unrealized_pnl += unrealized_pnl_delta;
             acct.maintenance_margin = (acct.maintenance_margin + maintenance_margin_delta).max(0);

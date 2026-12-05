@@ -1660,3 +1660,91 @@ fn snapshot_version_orders_concurrent_order_margin() {
         );
     }
 }
+
+// ── Fills conserve equity whatever the order had reserved ────────────────
+
+fn margin_parts(engine: &RiskEngine, user_id: i64) -> (i64, i64, i64, i64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let a = engine.accounts.get(&user_id).unwrap();
+    (a.available_margin.load(Relaxed), a.order_margin.load(Relaxed), a.used_margin, a.equity)
+}
+
+/// An opening fill that needs more margin than was reserved takes the
+/// shortfall from available; nothing is created.
+#[test]
+fn opening_fill_above_the_reservation_conserves_equity() {
+    let (engine, user) = make_engine_with_account(100_000 * A);
+    let (reserved, fill_margin) = (4_750 * A, 5_000 * A);
+    engine.check_and_reserve_margin(user, reserved).unwrap();
+    engine.on_fill(user, btc_sym(), 1, 50_000, 1_000_000, fill_margin, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+
+    let (available, order_margin, used, equity) = margin_parts(&engine, user);
+    assert_eq!(equity, 100_000 * A);
+    assert_eq!(engine.accounts.get(&user).unwrap().cash(), 100_000 * A);
+    assert_eq!((order_margin, used), (0, fill_margin));
+    assert_eq!(available, 100_000 * A - fill_margin);
+}
+
+/// A closing fill above its reservation returns only what was reserved.
+#[test]
+fn closing_fill_above_the_reservation_conserves_equity() {
+    let (engine, user) = make_engine_with_account(100_000 * A);
+    engine.check_and_reserve_margin(user, 5_000 * A).unwrap();
+    engine.on_fill(user, btc_sym(), 0, 50_000, 1_000_000, 5_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    let (reserved, fill_margin) = (4_750 * A, 5_000 * A);
+    engine.check_and_reserve_margin(user, reserved).unwrap();
+    // Closed at the entry price: no realised PnL.
+    engine.on_fill(user, btc_sym(), 1, 50_000, 1_000_000, fill_margin, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+
+    assert_eq!(margin_parts(&engine, user), (100_000 * A, 0, 0, 100_000 * A));
+}
+
+/// A fill takes order margin from its own order only: another order's
+/// reservation on the account stays whole.
+#[test]
+fn fill_above_its_reservation_leaves_other_orders_reserved() {
+    let (engine, user) = make_engine_with_account(100_000 * A);
+    let (other, reserved, fill_margin) = (3_000 * A, 4_750 * A, 5_000 * A);
+    engine.check_and_reserve_margin(user, other).unwrap();
+    engine.check_and_reserve_margin(user, reserved).unwrap();
+    engine.on_fill_reserved(
+        user, btc_sym(), 1, 50_000, 1_000_000, fill_margin, reserved,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0,
+    );
+
+    let (available, order_margin, used, equity) = margin_parts(&engine, user);
+    assert_eq!((order_margin, used, equity), (other, fill_margin, 100_000 * A));
+    assert_eq!(available, 100_000 * A - other - fill_margin);
+}
+
+/// A fill below the reservation leaves the rest reserved; the terminal
+/// release returns it once and a repeated release returns nothing.
+#[test]
+fn terminal_fill_below_the_reservation_releases_the_rest_once() {
+    let (engine, user) = make_engine_with_account(100_000 * A);
+    let (reserved, fill_margin) = (5_000 * A, 4_750 * A);
+    engine.check_and_reserve_margin(user, reserved).unwrap();
+    engine.on_fill_reserved(
+        user, btc_sym(), 0, 47_500, 1_000_000, fill_margin, fill_margin,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0,
+    );
+    assert_eq!(margin_parts(&engine, user).1, reserved - fill_margin);
+
+    assert_eq!(engine.release_order_margin(user, reserved - fill_margin), reserved - fill_margin);
+    assert_eq!(engine.release_order_margin(user, reserved - fill_margin), 0);
+    let (available, order_margin, used, equity) = margin_parts(&engine, user);
+    assert_eq!((order_margin, used, equity), (0, fill_margin, 100_000 * A));
+    assert_eq!(available, 100_000 * A - fill_margin);
+}
+
+/// A liquidation fill reserved nothing and consumes no order margin.
+#[test]
+fn liquidation_fill_leaves_order_margin_alone() {
+    let (engine, user) = make_engine_with_account(100_000 * A);
+    engine.check_and_reserve_margin(user, 5_000 * A).unwrap();
+    engine.on_fill(user, btc_sym(), 0, 50_000, 1_000_000, 5_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.check_and_reserve_margin(user, 3_000 * A).unwrap();
+    engine.on_fill(user, btc_sym(), 1, 50_000, 1_000_000, 0, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 50_000);
+
+    assert_eq!(margin_parts(&engine, user), (97_000 * A, 3_000 * A, 0, 100_000 * A));
+}

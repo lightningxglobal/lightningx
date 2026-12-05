@@ -506,11 +506,6 @@ pub(super) async fn ws_place_orders(
                 continue;
             }
             Ok(snapshot) if snapshot.balance_atoms > 0 || snapshot.frozen_atoms >= 0 => {
-                state
-                    .account_cache
-                    .entry(user_id)
-                    .or_insert_with(std::collections::HashMap::new)
-                    .insert(frozen_asset.to_string(), snapshot);
                 if let Some(tx) = state.user_tx.get(user_id) {
                     let _ = tx.try_send((
                         ws_sbe::encode_balance_update(

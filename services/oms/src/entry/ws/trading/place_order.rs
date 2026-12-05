@@ -190,12 +190,6 @@ pub(super) async fn ws_place_order(
             ));
         }
 
-        // D12: refuse before the id and the reservation while the persist
-        // queue is near full (no id, no row).
-        if !crate::runtime::persist_admits(state.persist_pub.as_deref()) {
-            return Some(ws_sbe::encode_order_rejected(0, "system busy"));
-        }
-
         if !is_local_owner {
             let Some(counter_forward_tx) = &state.counter_forward_tx else {
                 return Some(ws_sbe::encode_order_rejected(
@@ -203,6 +197,11 @@ pub(super) async fn ws_place_order(
                     &wrong_counter_shard_message(user_id, state.desk_id),
                 ));
             };
+            // D12: refuse before the id while the persist queue is near
+            // full (no id, no row). No `.await` from here to the enqueue.
+            if !crate::runtime::persist_admits(state.persist_pub.as_deref()) {
+                return Some(ws_sbe::encode_order_rejected(0, "system busy"));
+            }
             let owner_desk_id = owner_shard_for_user_id(user_id);
             let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
             let mut sym_bytes = [0u8; 16];
@@ -312,6 +311,12 @@ pub(super) async fn ws_place_order(
         let Some(first_reply_slot) = personal_tx.clone().reserve_owned().await else {
             return Some(ws_sbe::encode_order_rejected(0, "reply queue unavailable"));
         };
+        // D12: refuse before the id and the reservation while the persist
+        // queue is near full (no id, no row). Checked after the last
+        // `.await` before the enqueue, as the headroom proof requires.
+        if !crate::runtime::persist_admits(state.persist_pub.as_deref()) {
+            return Some(ws_sbe::encode_order_rejected(0, "system busy"));
+        }
         // Frames owed by this admission are staged under the locks and
         // published after they are released (D12).
         let staged = crate::runtime::StagedPersistFrames::default();

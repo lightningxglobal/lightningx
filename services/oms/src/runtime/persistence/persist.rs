@@ -98,9 +98,12 @@ impl StagedPersistFrames {
 ///
 /// * an entry enqueues at most 2 frames per order between its gate check and
 ///   its last enqueue (the row, and its rejected close on a refusal), a WS
-///   batch at most 40 orders → 80 frames; there is no `.await` between the
-///   check and the enqueue, so at most one window per tokio worker or OMS
-///   order worker is open at a time: 64 threads × 80 = 5,120 frames;
+///   batch at most 40 orders → 80 frames. Every entry checks the gate after
+///   its last `.await` before the enqueue (the WS single order after
+///   reserving its reply slot), and the only `.await` inside a window is
+///   `publish_owed`, reached once the queue is already full; so at most one
+///   window per tokio worker or OMS order worker is open at a time:
+///   64 threads × 80 = 5,120 frames;
 /// * the rest (3,072) covers the return path of the orders just admitted
 ///   (accepted row, account snapshot, terminal fill: 3 frames each).
 ///

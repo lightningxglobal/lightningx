@@ -167,6 +167,51 @@ async fn migration_040_refuses_existing_orders() {
     pg.close().await;
 }
 
+/// 041 drops `trigger_orders`: a fresh database has none; on a database
+/// that still has trigger rows it fails naming the wipe and drops nothing.
+#[tokio::test]
+async fn migration_041_drops_trigger_orders_and_refuses_existing_rows() {
+    let Some((pg, _drop)) = fresh_migrated_db("refuse041").await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('trigger_orders')::text").fetch_one(&pg).await.unwrap();
+    assert_eq!(table, None, "041 dropped trigger_orders");
+
+    // A database that was not wiped: 026's table with a row, 041 not applied.
+    let user = insert_user(&pg).await;
+    sqlx::raw_sql(include_str!("../../../migrations/026_trigger_orders.sql")).execute(&pg).await.unwrap();
+    sqlx::query(
+        "INSERT INTO trigger_orders (id, user_id, symbol, side, order_type, trigger_price_ticks,
+                                     trigger_when, qty_lots)
+         VALUES (1, $1, 'BTC_USDT', 'buy', 'market', 100, 'rising', 1)",
+    )
+    .bind(user)
+    .execute(&pg)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM _schema_migrations WHERE version = '041_drop_trigger_orders'")
+        .execute(&pg)
+        .await
+        .unwrap();
+
+    let error = lightning_infra::db::run_migrations(&pg).await.expect_err("041 must refuse").to_string();
+    assert!(error.contains("wipe"), "{error}");
+    let kept: Vec<i64> = sqlx::query_scalar("SELECT id FROM trigger_orders").fetch_all(&pg).await.unwrap();
+    assert_eq!(kept, vec![1]);
+    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout").fetch_one(&pg).await.unwrap();
+    assert_eq!(lock_timeout, "0", "the refused migration left lock_timeout set");
+
+    // Emptied (the wipe), it runs and drops the table.
+    sqlx::query("DELETE FROM trigger_orders").execute(&pg).await.unwrap();
+    lightning_infra::db::run_migrations(&pg).await.expect("041 on an empty table");
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('trigger_orders')::text").fetch_one(&pg).await.unwrap();
+    assert_eq!(table, None);
+    pg.close().await;
+}
+
 /// `orders_readable` names every status and reason exactly as
 /// `lightning_model` does.
 #[tokio::test]

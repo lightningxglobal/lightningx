@@ -39,7 +39,7 @@ use transfers::*;
 #[derive(Clone)]
 struct AppState {
     db: Arc<PgPool>,
-    /// `None`: REDIS_URL unset or empty, no revocation check.
+    /// `None`: REDIS_URL set to empty, no revocation check.
     revocations: Option<Arc<revocation::Revocations>>,
 }
 

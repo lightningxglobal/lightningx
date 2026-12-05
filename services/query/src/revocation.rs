@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:6379/0";
 
 pub(super) struct Revocations {
     client: redis::Client,
@@ -15,12 +16,13 @@ pub(super) struct Revocations {
 }
 
 impl Revocations {
-    /// `None` when `REDIS_URL` is unset or empty: no revocation check.
-    /// An unparsable URL is a configuration error.
+    /// `REDIS_URL` unset means the local default, like the OMS and the
+    /// account service; an explicitly empty value turns the check off
+    /// (`None`). An unparsable URL is a configuration error.
     pub(super) async fn from_env() -> anyhow::Result<Option<Self>> {
-        let url = std::env::var("REDIS_URL").unwrap_or_default();
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string());
         if url.is_empty() {
-            tracing::warn!("REDIS_URL is unset or empty: revoked tokens are not refused");
+            tracing::warn!("REDIS_URL is empty: revoked tokens are not refused");
             return Ok(None);
         }
         let revocations = Self {

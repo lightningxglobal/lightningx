@@ -3710,24 +3710,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             for (symbol, direction, trigger) in rows {
                 books.entry(symbol).or_default().lock().insert(direction, trigger);
             }
-            // Recovery: children of fired triggers the engine never answered
-            // (the desk died between the firing commit and the answer) are
-            // closed, never re-sent: at-most-once (close_interrupted_child).
-            let orphans = interrupted_children(pool_t.as_ref()).await.unwrap_or_else(|e| {
-                tracing::error!("trigger recovery query failed: {e}");
-                Vec::new()
-            });
+            // Children of fired triggers the engine never answered (the
+            // desk died between the firing commit and the answer) are left
+            // pending, never re-sent and never closed: see
+            // interrupted_children. Only counted and logged.
+            let interrupted = note_interrupted_children(pool_t.as_ref(), owns_user).await;
             tracing::info!(
-                "trigger hydrate: {} untriggered, {} interrupted firing(s) to close",
+                "trigger hydrate: {} untriggered; {} interrupted trigger child(ren) left pending (never re-sent; the user cancels)",
                 hydrated,
-                orphans.len()
+                interrupted
             );
-            for c in orphans {
-                if !owns_user(c.user_id) {
-                    continue;
-                }
-                close_interrupted_child(pool_t.as_ref(), &engine_t, &runtime_meta_t, &c).await;
-            }
 
             // Firing loop: 50ms mark polling per symbol book.
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));

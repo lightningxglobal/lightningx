@@ -121,20 +121,6 @@ pub(crate) async fn cancel_trigger(pool: &sqlx::PgPool, user_id: i64, trigger_id
     Ok(done == 1)
 }
 
-/// Recovery found a child the engine never answered: close it `rejected`
-/// with `reason`. Only a still-`pending` trigger child is touched.
-async fn refuse_recovered_child(pool: &sqlx::PgPool, order_id: i64, reason: OrderReason) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE orders SET status = 6, reason = $2, updated_at = NOW()
-          WHERE id = $1 AND status = 1 AND source = 3",
-    )
-    .bind(order_id)
-    .bind(i16::from(reason.code()))
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// Close a trigger whose firing was refused (nothing was sent).
 async fn close_unsent(pool: &sqlx::PgPool, trigger_id: i64, reason: OrderReason) {
     if let Err(e) = refuse_trigger(pool, trigger_id, reason).await {
@@ -206,7 +192,11 @@ pub(crate) struct InterruptedChild {
 /// close and the child insert commit together, so a fired trigger without
 /// a child row cannot exist. An absent event does not prove the engine
 /// never saw the child (`matching_events` can lose rows), so recovery
-/// never re-sends one: see [`close_interrupted_child`].
+/// never re-sends one (a second execution moves money twice) and never
+/// closes one: it is left pending with the margin the boot preload
+/// restored. If it rests in the engine its fills settle normally; if the
+/// engine never got it, it stays pending until the user cancels it.
+/// Recovery only counts them ([`INTERRUPTED_TRIGGER_CHILDREN`]) and logs.
 pub(crate) async fn interrupted_children(pool: &sqlx::PgPool) -> sqlx::Result<Vec<InterruptedChild>> {
     let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
         "SELECT c.parent_order_id, c.id, c.user_id
@@ -225,27 +215,29 @@ pub(crate) async fn interrupted_children(pool: &sqlx::PgPool) -> sqlx::Result<Ve
         .collect())
 }
 
-/// Recovery of an interrupted child is at-most-once: the child may have
-/// reached the engine (and a market / IOC child may already have traded),
-/// and nothing in PG proves it did not, so it is never re-sent. It is
-/// closed `rejected` / `system_busy` and the margin the boot preload
-/// restored for it is released.
-pub(crate) async fn close_interrupted_child(
-    pool: &sqlx::PgPool,
-    engine: &lightning_domain::risk::RiskEngine,
-    runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
-    child: &InterruptedChild,
-) {
-    if let Some((_, restored)) = runtime_meta_cache.remove(&(child.order_id as u64)) {
-        engine.release_order_margin(child.user_id, restored.remaining_margin_atoms);
-    }
-    if let Err(e) = refuse_recovered_child(pool, child.order_id, OrderReason::SystemBusy).await {
-        tracing::error!(
-            "trigger {}: closing interrupted child {} failed: {e}",
-            child.trigger_id,
-            child.order_id
+/// Interrupted trigger children found at boot (counted, never acted on).
+pub(crate) static INTERRUPTED_TRIGGER_CHILDREN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Boot recovery of interrupted trigger children: counts the ones of the
+/// users `owns_user` accepts ([`INTERRUPTED_TRIGGER_CHILDREN`]) and logs
+/// them. Touches neither PG nor margin and sends nothing: see
+/// [`interrupted_children`]. Returns how many it counted.
+pub(crate) async fn note_interrupted_children(pool: &sqlx::PgPool, owns_user: impl Fn(i64) -> bool) -> usize {
+    let found = interrupted_children(pool).await.unwrap_or_else(|e| {
+        tracing::error!("trigger recovery query failed: {e}");
+        Vec::new()
+    });
+    let mine: Vec<i64> = found.iter().filter(|c| owns_user(c.user_id)).map(|c| c.order_id).collect();
+    INTERRUPTED_TRIGGER_CHILDREN.fetch_add(mine.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if !mine.is_empty() {
+        tracing::warn!(
+            count = mine.len(),
+            order_ids = ?mine,
+            "interrupted trigger children left pending (never re-sent; the user cancels)"
         );
     }
+    mine.len()
 }
 
 /// S5.3/S5.4 — convert one fired trigger into a real order.
@@ -818,11 +810,11 @@ mod pg_tests {
     }
 
     /// After an OMS restart a pending trigger child with no engine answer
-    /// is closed rejected / system_busy, never re-sent (at-most-once: a
-    /// market / IOC child may already have traded), and the margin the
-    /// boot preload restored for it is released.
+    /// is left as it is: never re-sent (it may already have executed),
+    /// never closed; its row stays pending and the margin the boot preload
+    /// restored for it stays reserved, with its runtime meta.
     #[tokio::test]
-    async fn interrupted_child_is_closed_not_resent() {
+    async fn interrupted_child_is_left_pending_not_resent() {
         let Some(pg) = try_pg().await else {
             println!("skip: no PostgreSQL");
             return;
@@ -848,18 +840,20 @@ mod pg_tests {
             .filter(|c| c.user_id == user)
             .collect();
         assert_eq!(found, vec![InterruptedChild { trigger_id: trigger, order_id: order, user_id: user }]);
-        close_interrupted_child(&pg, &engine, &restored, &found[0]).await;
+        let before = INTERRUPTED_TRIGGER_CHILDREN.load(Ordering::Relaxed);
+        let counted = note_interrupted_children(&pg, |uid| uid == user).await;
         let parent = status_reason(&pg, trigger).await;
         let child_row = status_reason(&pg, order).await;
-        let again: Vec<InterruptedChild> =
-            interrupted_children(&pg).await.unwrap().into_iter().filter(|c| c.user_id == user).collect();
         cleanup(&pg, user).await;
 
+        assert_eq!(counted, 1);
+        assert!(INTERRUPTED_TRIGGER_CHILDREN.load(Ordering::Relaxed) > before, "counted");
         assert_eq!(preloaded, BUY_MARGIN, "the preload restored the child's margin");
         assert_eq!(parent, Some((5, Some(9))), "the fired trigger stays canceled / triggered");
-        assert_eq!(child_row, Some((6, Some(39))), "the child is rejected / system_busy");
-        assert_eq!(engine.account_view(user).unwrap().order_margin, 0, "its margin is released");
-        assert!(!restored.contains_key(&(order as u64)), "no runtime meta: nothing was re-sent");
-        assert!(again.is_empty(), "a closed child is not recovered again");
+        assert_eq!(child_row, Some((1, None)), "the child row is unchanged: pending");
+        assert_eq!(engine.account_view(user).unwrap().order_margin, BUY_MARGIN, "its margin stays reserved");
+        let meta = restored.get(&(order as u64)).expect("runtime meta kept");
+        assert_eq!(meta.remaining_margin_atoms, BUY_MARGIN);
+        // Recovery takes no order queue: it cannot publish a NewOrder.
     }
 }

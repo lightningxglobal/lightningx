@@ -10,10 +10,10 @@
 //! moves the row `untriggered → canceled / triggered` (`WHERE status =
 //! untriggered`) and inserts the child order (`pending`, source
 //! `trigger`, `parent_order_id` = the trigger); only the winner injects
-//! it (`fire_trigger_row`). Restart recovery is at-most-once: a child
-//! still `pending` with no `matching_events` row may have reached the
-//! engine, so it is closed `rejected` / `system_busy` (its margin
-//! released), never re-sent (`close_interrupted_child`).
+//! it (`fire_trigger_row`). Restart recovery never re-sends a child still
+//! `pending` with no `matching_events` row (it may have reached the
+//! engine): it is left pending with its restored margin; the user cancels
+//! it (`interrupted_children`).
 
 use lightning_domain::risk::PositionSide;
 use lightning_model::{Side, TriggerDirection};

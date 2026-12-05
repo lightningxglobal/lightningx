@@ -326,8 +326,9 @@ def main():
             wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "PENDING",
                      "resting order in PostgreSQL", child_processes)
             wait_for(lambda: int(sql(
-                "SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'"
-            )) > 0, "persisted collateral", child_processes)
+                "SELECT order_margin_atoms FROM risk_accounts WHERE user_id=5"
+            ) or 0) > 0, "persisted order margin", child_processes)
+            assert sql("SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'") == "0"
             if matcher_restart:
                 name = "engine"
                 new_name = "engine-replay"
@@ -359,8 +360,9 @@ def main():
                      "cancel after matcher restart", child_processes)
             assert sql(f"SELECT count(*) FROM matching_events WHERE order_id={order_id}") == "2"
             assert sql(f"SELECT COUNT(*) FROM matching_events WHERE order_id={order_id} AND response_stream_id <> 201") == "0"
-            wait_for(lambda: sql("SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'") == "0",
-                     "recovered order collateral released once", child_processes)
+            wait_for(lambda: sql("SELECT order_margin_atoms FROM risk_accounts WHERE user_id=5") == "0",
+                     "recovered order margin released", child_processes)
+            assert sql("SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'") == "0"
             print(f"{name} restart restored the active order and released collateral through OMS shard 1")
             return
 
@@ -416,6 +418,8 @@ def main():
             )
             wait_for(lambda: sql("SELECT count(*) FROM matching_events") == "2",
                      "one order and cancellation", child_processes)
+            wait_for(lambda: sql("SELECT order_margin_atoms FROM risk_accounts WHERE user_id=5") == "0",
+                     "order margin released", child_processes)
             assert sql("SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'") == "0"
             return
 
@@ -440,8 +444,11 @@ def main():
             WHERE response_stream_id <> 200 + (participant_id % 2)
         """) == "0"
         assert sql("SELECT count(*) FROM orders WHERE status = 'CANCELED'") == "24"
+        wait_for(lambda: sql(
+            "SELECT COALESCE(sum(order_margin_atoms), 0) FROM risk_accounts WHERE user_id IN (5, 6)"
+        ) == "0", "order margin released", child_processes)
         assert sql("SELECT COALESCE(sum(frozen_atoms), 0) FROM accounts WHERE user_id IN (5, 6)") == "0"
-        print("24 orders canceled, 48 matching events correctly routed, no remaining frozen balance")
+        print("24 orders canceled, 48 matching events correctly routed, no order margin or frozen balance left")
     finally:
         for _, process in reversed(child_processes):
             if process.poll() is None:

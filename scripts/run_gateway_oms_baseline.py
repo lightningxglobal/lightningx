@@ -361,13 +361,18 @@ def run_case(case, layout, args, directory, aeron_dir):
               FROM matching_events;
             SELECT count(*) FROM trades;
             SELECT COALESCE(sum(frozen_atoms),0) FROM accounts;
+            SELECT COALESCE(sum(order_margin_atoms),0) FROM risk_accounts;
         """).splitlines()
-        expected_frozen = expected_orders * 100_000_000 if case.interval else 0
+        # Resting orders hold margin in the trading accounts; the wallets
+        # (accounts) are never frozen by orders.
+        expected_order_margin = expected_orders * 100_000_000 if case.interval else 0
         stats["pg"] = {"orders": row_counts[0], "events": row_counts[1],
                        "trades": row_counts[2], "frozen_atoms": row_counts[3],
+                       "order_margin_atoms": row_counts[4],
                        "seconds_to_catchup": time.monotonic()-started}
         stats["pg"]["passed"] = row_counts == [
-            f"{expected_orders}|{expected_orders}", f"{expected_events}|0", "0", str(expected_frozen),
+            f"{expected_orders}|{expected_orders}", f"{expected_events}|0", "0", "0",
+            str(expected_order_margin),
         ]
         if case.interval and (directory / "pairs.tsv").exists():
             # Verify each returned OPEN/ACK belongs to the exact request nonce.

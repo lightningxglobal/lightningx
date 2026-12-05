@@ -63,6 +63,13 @@ const SEED: &[&str] = &[
  (990450001,'BTC_USDT','long',2500,6000000,10,1500000000,'2026-01-05T00:00:00Z'),
  (990450001,'ETH_USDT','short',30,300000,5,180000000,'2026-01-05T00:00:00Z'),
  (990450002,'BTC_USDT','short',1000,6100000,20,305000000,'2026-01-05T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    // A position in a symbol this build does not list.
+    r#"INSERT INTO positions (user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,updated_at) VALUES
+ (990450003,'ZZZ_USDT','long',7,100,3,50000000,'2026-01-05T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    // More transfers than lists count: 10001.
+    r#"INSERT INTO transfers (id,user_id,trading_account_no,asset,direction,amount_atoms,status,reject_reason,client_transfer_id,created_at,finished_at)
+ SELECT 990460000 + i, 990450003, 0, 'USDT', 1, 100, 2, NULL, 'qs-c-' || i, TIMESTAMPTZ '2026-01-07T00:00:00Z', TIMESTAMPTZ '2026-01-07T00:00:00Z'
+ FROM generate_series(1, 10001) AS i ON CONFLICT DO NOTHING"#,
     r#"INSERT INTO risk_accounts (user_id,equity_atoms,cash_atoms,used_margin_atoms,order_margin_atoms,status,updated_at) VALUES
  (990450001,10500000000,10000000000,1680000000,320000000,'margin_call','2026-01-05T00:00:01Z') ON CONFLICT DO NOTHING"#,
     r#"INSERT INTO transfers (id,user_id,trading_account_no,asset,direction,amount_atoms,status,reject_reason,client_transfer_id,created_at,finished_at) VALUES
@@ -90,7 +97,17 @@ fn free_port() -> u16 {
         .port()
 }
 
-async fn spawn(bin: &'static str, port_var: &str, ready_path: &str, redis_url: Option<&str>) -> (ProcGuard, u16) {
+/// How the spawned service gets REDIS_URL.
+#[derive(Clone, Copy)]
+enum Redis<'a> {
+    /// Set to empty: revocation check off.
+    Off,
+    /// Not set: the service's default, redis://127.0.0.1:6379/0.
+    Unset,
+    Url(&'a str),
+}
+
+async fn spawn(bin: &'static str, port_var: &str, ready_path: &str, redis: Redis<'_>) -> (ProcGuard, u16) {
     let port = free_port();
     let mut cmd = Command::new(service_bin::path(bin));
     cmd.env("DATABASE_URL", pg_url())
@@ -103,8 +120,14 @@ async fn spawn(bin: &'static str, port_var: &str, ready_path: &str, redis_url: O
         .env_remove("REDIS_URL")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(url) = redis_url {
-        cmd.env("REDIS_URL", url);
+    match redis {
+        Redis::Off => {
+            cmd.env("REDIS_URL", "");
+        }
+        Redis::Unset => {}
+        Redis::Url(url) => {
+            cmd.env("REDIS_URL", url);
+        }
     }
     let guard = ProcGuard::spawn(bin, &mut cmd).expect("spawn service");
     let http = reqwest::Client::new();
@@ -149,6 +172,7 @@ fn assert_page(body: &Value, page: i64, page_size: i64, total: i64, total_pages:
     assert_eq!(body["page_size"], page_size, "{body}");
     assert_eq!(body["total"], total, "{body}");
     assert_eq!(body["total_pages"], total_pages, "{body}");
+    assert_eq!(body["total_capped"], false, "{body}");
     assert_fresh(body);
 }
 
@@ -186,7 +210,7 @@ async fn query_service_serves_a_users_own_data() {
         sqlx::query(sql).execute(&pg).await.expect(sql);
     }
 
-    let (_query, port) = spawn("query-service", "QUERY_PORT", "/health", None).await;
+    let (_query, port) = spawn("query-service", "QUERY_PORT", "/health", Redis::Off).await;
     let http = reqwest::Client::new();
     let (a, b, c) = (token(USER_A), token(USER_B), token(USER_C));
     let q = |path: String, t: &'static str| {
@@ -246,6 +270,7 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(body["order_margin_atoms"], 320000000i64);
     assert_eq!(body["available_atoms"], 8000000000i64);
     assert_eq!(body["status"], "margin_call");
+    assert!(body["snapshot_note"].as_str().unwrap().contains("unrealised PnL"));
     // No row: zeros and 'normal' as a default, flagged as no snapshot.
     let (status, body) = q("/api/trading-account".into(), b).await;
     assert_eq!(status, StatusCode::OK);
@@ -275,6 +300,14 @@ async fn query_service_serves_a_users_own_data() {
     approx(&items[1]["quantity"], 0.003);
     approx(&items[1]["entry_price"], 3000.0);
     assert!(items[0].get("unrealized_pnl").is_none());
+    // Unknown symbol: raw fields, null display fields, no failure.
+    let (status, body) = q("/api/positions".into(), c).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"][0]["symbol"], "ZZZ_USDT");
+    assert_eq!(body["items"][0]["qty_lots"], 7);
+    assert_eq!(body["items"][0]["quantity"], Value::Null);
+    assert_eq!(body["items"][0]["entry_price"], Value::Null);
+    assert_eq!(body["items"][0]["used_margin"], 0.5);
     let (_, body) = q("/api/positions".into(), b).await;
     assert_eq!(body["total"], 1);
     assert_eq!(body["items"][0]["side"], "short");
@@ -301,6 +334,21 @@ async fn query_service_serves_a_users_own_data() {
     assert_page(&body, 2, 1, 3, 3);
     let (_, body) = q("/api/transfers".into(), b).await;
     assert_eq!(ids(&body), [990450404]);
+    // Past 10000 rows the total stops and says so; a page starting past
+    // the cap is empty; the last reachable page is full.
+    let (_, body) = q("/api/transfers".into(), c).await;
+    assert_eq!(body["total"], 10_000);
+    assert_eq!(body["total_capped"], true);
+    assert_eq!(body["total_pages"], 500);
+    assert_eq!(ids(&body)[0], 990470001);
+    let (_, body) = q("/api/transfers?page=500".into(), c).await;
+    assert_eq!(ids(&body).len(), 20);
+    assert_eq!(*ids(&body).last().unwrap(), 990460002);
+    let (status, body) = q("/api/transfers?page=501".into(), c).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids(&body), Vec::<i64>::new());
+    assert_eq!(body["total"], 10_000);
+    assert_eq!(body["total_capped"], true);
 
     // Orders: newest first, status aliases, symbol filter, page size.
     let (_, body) = q("/api/orders".into(), a).await;
@@ -448,7 +496,7 @@ async fn query_service_serves_a_users_own_data() {
         None => println!("skip: no Redis at QUERY_TEST_REDIS_URL, revocation not tested"),
         Some(mut redis) => {
             let url = std::env::var("QUERY_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
-            let (_checked, checked_port) = spawn("query-service", "QUERY_PORT", "/health", Some(&url)).await;
+            let (_checked, checked_port) = spawn("query-service", "QUERY_PORT", "/health", Redis::Url(&url)).await;
             let r = token(USER_R);
             let key = lightning_domain::user::user_service::REDIS_REVOKED_KEY;
             let _: () = redis::cmd("SREM").arg(key).arg(USER_R).query_async(&mut redis).await.unwrap();
@@ -474,14 +522,30 @@ async fn query_service_serves_a_users_own_data() {
 
     // A Redis that cannot be reached: 503, not a pass.
     let dead = format!("redis://127.0.0.1:{}", free_port());
-    let (_dead, dead_port) = spawn("query-service", "QUERY_PORT", "/health", Some(&dead)).await;
+    let (_dead, dead_port) = spawn("query-service", "QUERY_PORT", "/health", Redis::Url(&dead)).await;
     let (status, _) = get(&http, dead_port, "/api/orders", Some(a)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (status, _) = get(&http, dead_port, "/api/orders", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "no token is still 401");
 
+    // REDIS_URL unset means the local default, not "off": with nothing
+    // listening there the answer is 503 too.
+    let default_up = std::net::TcpStream::connect_timeout(
+        &"127.0.0.1:6379".parse().unwrap(),
+        Duration::from_millis(300),
+    )
+    .is_ok();
+    if default_up {
+        println!("skip: something listens on 127.0.0.1:6379, unset-REDIS_URL case not tested");
+    } else {
+        let (_unset, unset_port) = spawn("query-service", "QUERY_PORT", "/health", Redis::Unset).await;
+        let (status, _) = get(&http, unset_port, "/api/orders", Some(a)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "unset REDIS_URL fails closed");
+        println!("QUERY-SERVICE-REDIS-DEFAULT-RAN");
+    }
+
     // The private paths are gone from lightning-data.
-    let (_data, data_port) = spawn("lightning-data", "DATA_PORT", "/api/symbols", None).await;
+    let (_data, data_port) = spawn("lightning-data", "DATA_PORT", "/api/symbols", Redis::Unset).await;
     for path in [
         "/api/accounts",
         "/api/orders",

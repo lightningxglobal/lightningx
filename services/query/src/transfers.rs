@@ -34,14 +34,19 @@ pub(super) async fn handle_transfers(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let repo = TransferRepository::new(&s.db);
-    let total = repo.count_for_user(user_id).await;
-    let rows = repo.page_for_user(user_id, paging.page_size, paging.offset()).await;
-    match (total, rows) {
-        (Ok(total), Ok(rows)) => {
+    let read = async {
+        let mut tx = snapshot(&s.db).await?;
+        let counted = TransferRepository::count_for_user_on(&mut *tx, user_id, COUNT_CAP + 1).await?;
+        let rows =
+            TransferRepository::page_for_user_on(&mut *tx, user_id, paging.read_limit(), paging.offset())
+                .await?;
+        Ok::<_, sqlx::Error>((counted, rows))
+    };
+    match read.await {
+        Ok((counted, rows)) => {
             let items = rows.iter().map(transfer_json).collect();
-            (StatusCode::OK, Json(page_body(items, paging, total))).into_response()
+            (StatusCode::OK, Json(page_body(items, paging, counted))).into_response()
         }
-        (Err(e), _) | (_, Err(e)) => db_error(e),
+        Err(e) => db_error(e),
     }
 }

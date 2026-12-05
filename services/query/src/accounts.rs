@@ -22,20 +22,26 @@ pub(super) async fn handle_funding_account(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM accounts WHERE user_id = $1")
+    let read = async {
+        let mut tx = snapshot(&s.db).await?;
+        let counted = sqlx::query_scalar::<_, i64>(&capped_count_sql(
+            "SELECT 1 FROM accounts WHERE user_id = $1",
+        ))
         .bind(user_id)
-        .fetch_one(s.db.as_ref())
-        .await;
-    let rows = sqlx::query_as::<_, DbAccount>(
-        "SELECT * FROM accounts WHERE user_id = $1 ORDER BY asset, id LIMIT $2 OFFSET $3",
-    )
-    .bind(user_id)
-    .bind(paging.page_size)
-    .bind(paging.offset())
-    .fetch_all(s.db.as_ref())
-    .await;
-    match (total, rows) {
-        (Ok(total), Ok(rows)) => {
+        .fetch_one(&mut *tx)
+        .await?;
+        let rows = sqlx::query_as::<_, DbAccount>(
+            "SELECT * FROM accounts WHERE user_id = $1 ORDER BY asset, id LIMIT $2 OFFSET $3",
+        )
+        .bind(user_id)
+        .bind(paging.read_limit())
+        .bind(paging.offset())
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok::<_, sqlx::Error>((counted, rows))
+    };
+    match read.await {
+        Ok((counted, rows)) => {
             let items = rows
                 .iter()
                 .map(|a| {
@@ -52,8 +58,8 @@ pub(super) async fn handle_funding_account(
                     })
                 })
                 .collect();
-            (StatusCode::OK, Json(page_body(items, paging, total))).into_response()
+            (StatusCode::OK, Json(page_body(items, paging, counted))).into_response()
         }
-        (Err(e), _) | (_, Err(e)) => db_error(e),
+        Err(e) => db_error(e),
     }
 }

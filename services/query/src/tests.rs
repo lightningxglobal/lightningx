@@ -4,6 +4,7 @@
 //! history and the trades join see closed orders. Skips without
 //! PostgreSQL at DATABASE_URL.
 use super::*;
+use lightning_infra::db;
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
     OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload, PersistFrame, pack_str,
@@ -193,6 +194,52 @@ fn page_body_counts_pages() {
     assert_eq!(body["total_pages"], 3);
     assert_eq!(body["source"], "postgres");
     assert_eq!(page_body(vec![], p, 0)["total_pages"], 0);
+    assert_eq!(page_body(vec![], p, 41)["total_capped"], false);
+    // The count reads at most COUNT_CAP + 1 rows; one more than the cap
+    // means "more than the cap".
+    let capped = page_body(vec![], Paging { page: 1, page_size: 200 }, COUNT_CAP + 1);
+    assert_eq!(capped["total"], COUNT_CAP);
+    assert_eq!(capped["total_capped"], true);
+    assert_eq!(capped["total_pages"], 50);
+    let exact = page_body(vec![], Paging { page: 1, page_size: 200 }, COUNT_CAP);
+    assert_eq!(exact["total_capped"], false);
+}
+
+#[test]
+fn pages_past_the_cap_read_nothing() {
+    assert_eq!(Paging { page: 50, page_size: 200 }.read_limit(), 200);
+    assert_eq!(Paging { page: 51, page_size: 200 }.read_limit(), 0);
+    assert_eq!(Paging { page: 500, page_size: 20 }.read_limit(), 20);
+    assert_eq!(Paging { page: 501, page_size: 20 }.read_limit(), 0);
+}
+
+async fn body_of(response: Response) -> Value {
+    serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+}
+
+/// The service pool cuts statements off; a cut-off statement is a 503 and
+/// any other database error a generic 500, the detail only in the log.
+#[tokio::test]
+async fn statement_timeout_is_503_and_errors_are_generic() {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+    let Ok(pg) = connect(&url, 50).await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let timeout: String = sqlx::query_scalar("SHOW statement_timeout").fetch_one(&pg).await.unwrap();
+    assert_eq!(timeout, "50ms");
+
+    let slow = sqlx::query("SELECT pg_sleep(1)").execute(&pg).await.unwrap_err();
+    let response = db_error(slow);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_of(response).await;
+    assert!(!body["error"].as_str().unwrap().contains("statement"), "{body}");
+
+    let broken = sqlx::query("SELECT no_such_column FROM orders").execute(&pg).await.unwrap_err();
+    let response = db_error(broken);
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body_of(response).await, json!({"error": "internal error"}));
 }
 
 #[test]

@@ -232,24 +232,37 @@ impl<'a> TransferRepository<'a> {
     }
 
     /// One page of the user's transfers, newest first: `limit` rows after
-    /// skipping `offset`.
-    pub async fn page_for_user(&self, user: i64, limit: i64, offset: i64) -> Result<Vec<TransferRow>> {
-        Ok(sqlx::query_as(&format!(
+    /// skipping `offset`. On any executor, e.g. inside a snapshot
+    /// transaction.
+    pub async fn page_for_user_on<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        user: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<TransferRow>, sqlx::Error> {
+        sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM transfers WHERE user_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3"
         ))
         .bind(user)
         .bind(limit)
         .bind(offset)
-        .fetch_all(self.pool)
-        .await?)
+        .fetch_all(executor)
+        .await
     }
 
-    /// Number of the user's transfers.
-    pub async fn count_for_user(&self, user: i64) -> Result<i64> {
-        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM transfers WHERE user_id = $1")
-            .bind(user)
-            .fetch_one(self.pool)
-            .await?)
+    /// Number of the user's transfers, counting at most `cap` rows.
+    pub async fn count_for_user_on<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        user: i64,
+        cap: i64,
+    ) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM transfers WHERE user_id = $1 LIMIT $2) capped",
+        )
+        .bind(user)
+        .bind(cap)
+        .fetch_one(executor)
+        .await
     }
 
     /// Pending transfers at least `older_than_secs` old whose user belongs to

@@ -2,6 +2,10 @@ use super::*;
 
 pub(super) const DEFAULT_PAGE_SIZE: i64 = 20;
 pub(super) const MAX_PAGE_SIZE: i64 = 200;
+/// Lists count at most this many rows and never return rows past it:
+/// `total` stops here (`total_capped`), and a page starting at or past it
+/// is empty without being read.
+pub(super) const COUNT_CAP: i64 = 10_000;
 pub(super) const SOURCE: &str = "postgres";
 pub(super) const LAG_NOTE: &str =
     "written by pg-writer asynchronously; may trail the live OMS by seconds";
@@ -59,6 +63,30 @@ impl Paging {
     pub(super) fn offset(self) -> i64 {
         (self.page - 1) * self.page_size
     }
+
+    /// Rows to read for this page: 0 once the page starts at or past
+    /// `COUNT_CAP`, so a deep offset is never scanned.
+    pub(super) fn read_limit(self) -> i64 {
+        if self.offset() >= COUNT_CAP { 0 } else { self.page_size }
+    }
+}
+
+/// `SELECT COUNT(*)` over `inner` (a query whose rows are counted), reading
+/// at most `COUNT_CAP + 1` of them.
+pub(super) fn capped_count_sql(inner: &str) -> String {
+    format!("SELECT COUNT(*) FROM ({inner} LIMIT {}) capped", COUNT_CAP + 1)
+}
+
+/// A read-only REPEATABLE READ transaction, so a list's count and its page
+/// see the same snapshot. Dropped without commit (nothing to commit).
+pub(super) async fn snapshot(
+    db: &PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 pub(super) fn error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -69,18 +97,34 @@ pub(super) fn bad_request(message: impl Into<String>) -> Response {
     error(StatusCode::BAD_REQUEST, message)
 }
 
-pub(super) fn db_error(e: impl std::fmt::Display) -> Response {
-    error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+/// A database failure: the detail is logged, the customer sees a generic
+/// message. A statement cut off by `statement_timeout` (SQLSTATE 57014) is
+/// 503, anything else 500.
+pub(super) fn db_error(e: sqlx::Error) -> Response {
+    let timed_out = e
+        .as_database_error()
+        .is_some_and(|d| d.code().as_deref() == Some("57014"));
+    if timed_out {
+        tracing::warn!("query timed out: {e}");
+        error(StatusCode::SERVICE_UNAVAILABLE, "query timed out, try again later")
+    } else {
+        tracing::error!("database error: {e}");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    }
 }
 
 /// List envelope: one page of rows plus the total under the same filters.
-pub(super) fn page_body(items: Vec<Value>, paging: Paging, total: i64) -> Value {
+/// `counted` is the capped count (at most `COUNT_CAP + 1`); `total` is
+/// at most `COUNT_CAP`, with `total_capped` saying whether there are more.
+pub(super) fn page_body(items: Vec<Value>, paging: Paging, counted: i64) -> Value {
+    let total = counted.min(COUNT_CAP);
     let total_pages = (total + paging.page_size - 1) / paging.page_size;
     json!({
         "items": items,
         "page": paging.page,
         "page_size": paging.page_size,
         "total": total,
+        "total_capped": counted > COUNT_CAP,
         "total_pages": total_pages,
         "as_of": chrono::Utc::now(),
         "source": SOURCE,

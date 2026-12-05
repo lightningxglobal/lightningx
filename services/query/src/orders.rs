@@ -45,33 +45,36 @@ pub(super) async fn handle_orders(
            AND ($3::text IS NULL OR status = $3)
            AND ($4::bigint IS NULL OR id = $4){alias_clause}"
     );
-    let count_sql = format!("SELECT COUNT(*) FROM orders {filter}");
+    let count_sql = capped_count_sql(&format!("SELECT 1 FROM orders {filter}"));
     let page_sql =
         format!("SELECT * FROM orders {filter} ORDER BY created_at DESC, id DESC LIMIT $5 OFFSET $6");
 
-    let total = sqlx::query_scalar::<_, i64>(&count_sql)
-        .bind(user_id)
-        .bind(&q.symbol)
-        .bind(exact)
-        .bind(id)
-        .fetch_one(s.db.as_ref())
-        .await;
-    let rows = sqlx::query_as::<_, DbOrder>(&page_sql)
-        .bind(user_id)
-        .bind(&q.symbol)
-        .bind(exact)
-        .bind(id)
-        .bind(paging.page_size)
-        .bind(paging.offset())
-        .fetch_all(s.db.as_ref())
-        .await;
-
-    match (total, rows) {
-        (Ok(total), Ok(rows)) => {
+    let read = async {
+        let mut tx = snapshot(&s.db).await?;
+        let counted = sqlx::query_scalar::<_, i64>(&count_sql)
+            .bind(user_id)
+            .bind(&q.symbol)
+            .bind(exact)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let rows = sqlx::query_as::<_, DbOrder>(&page_sql)
+            .bind(user_id)
+            .bind(&q.symbol)
+            .bind(exact)
+            .bind(id)
+            .bind(paging.read_limit())
+            .bind(paging.offset())
+            .fetch_all(&mut *tx)
+            .await?;
+        Ok::<_, sqlx::Error>((counted, rows))
+    };
+    match read.await {
+        Ok((counted, rows)) => {
             let items = rows.iter().map(|o| json!(o)).collect();
-            (StatusCode::OK, Json(page_body(items, paging, total))).into_response()
+            (StatusCode::OK, Json(page_body(items, paging, counted))).into_response()
         }
-        (Err(e), _) | (_, Err(e)) => db_error(e),
+        Err(e) => db_error(e),
     }
 }
 
@@ -109,23 +112,29 @@ pub(super) async fn handle_trades(
         Err(e) => return e,
     };
 
-    let total = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM ({USER_TRADES}) sub"))
+    let read = async {
+        let mut tx = snapshot(&s.db).await?;
+        let counted = sqlx::query_scalar::<_, i64>(&capped_count_sql(&format!(
+            "SELECT 1 FROM ({USER_TRADES}) sub"
+        )))
         .bind(user_id)
         .bind(&q.symbol)
-        .fetch_one(s.db.as_ref())
-        .await;
-    let trades = sqlx::query(&format!(
-        "SELECT * FROM ({USER_TRADES}) sub ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"
-    ))
-    .bind(user_id)
-    .bind(&q.symbol)
-    .bind(paging.page_size)
-    .bind(paging.offset())
-    .fetch_all(s.db.as_ref())
-    .await;
+        .fetch_one(&mut *tx)
+        .await?;
+        let rows = sqlx::query(&format!(
+            "SELECT * FROM ({USER_TRADES}) sub ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"
+        ))
+        .bind(user_id)
+        .bind(&q.symbol)
+        .bind(paging.read_limit())
+        .bind(paging.offset())
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok::<_, sqlx::Error>((counted, rows))
+    };
 
-    match (total, trades) {
-        (Ok(total), Ok(rows)) => {
+    match read.await {
+        Ok((counted, rows)) => {
             use sqlx::Row;
             let items = rows
                 .iter()
@@ -143,8 +152,8 @@ pub(super) async fn handle_trades(
                     })
                 })
                 .collect();
-            (StatusCode::OK, Json(page_body(items, paging, total))).into_response()
+            (StatusCode::OK, Json(page_body(items, paging, counted))).into_response()
         }
-        (Err(e), _) | (_, Err(e)) => db_error(e),
+        Err(e) => db_error(e),
     }
 }

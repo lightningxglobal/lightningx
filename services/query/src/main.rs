@@ -10,7 +10,6 @@ use axum::{
 };
 use lightning_domain::user::models::DbAccount;
 use lightning_domain::user::user_service;
-use lightning_infra::db;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -59,6 +58,26 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+const DEFAULT_STATEMENT_TIMEOUT_MS: u64 = 2000;
+
+/// The service's own pool: every connection cuts a statement off after
+/// `timeout_ms` (answered as 503), so one heavy customer query cannot
+/// hold a connection for long.
+async fn connect(database_url: &str, timeout_ms: u64) -> Result<PgPool, sqlx::Error> {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(20)
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                sqlx::query(&format!("SET statement_timeout = {timeout_ms}"))
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(database_url)
+        .await
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
@@ -72,7 +91,15 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("QUERY_PORT").unwrap_or_else(|_| "4050".to_string());
 
-    let pool = db::create_pool(&database_url).await?;
+    let timeout_ms = match std::env::var("QUERY_STATEMENT_TIMEOUT_MS") {
+        Ok(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| anyhow::anyhow!("QUERY_STATEMENT_TIMEOUT_MS must be a positive integer"))?,
+        Err(_) => DEFAULT_STATEMENT_TIMEOUT_MS,
+    };
+    let pool = connect(&database_url, timeout_ms).await?;
     let state = AppState {
         db: Arc::new(pool),
         revocations: revocation::Revocations::from_env().await?.map(Arc::new),

@@ -57,21 +57,27 @@ pub(super) async fn handle_positions(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM positions WHERE user_id = $1")
+    let read = async {
+        let mut tx = snapshot(&s.db).await?;
+        let counted = sqlx::query_scalar::<_, i64>(&capped_count_sql(
+            "SELECT 1 FROM positions WHERE user_id = $1",
+        ))
         .bind(user_id)
-        .fetch_one(s.db.as_ref())
-        .await;
-    let rows = sqlx::query_as::<_, PositionRow>(
-        "SELECT symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, updated_at
-         FROM positions WHERE user_id = $1 ORDER BY symbol LIMIT $2 OFFSET $3",
-    )
-    .bind(user_id)
-    .bind(paging.page_size)
-    .bind(paging.offset())
-    .fetch_all(s.db.as_ref())
-    .await;
-    match (total, rows) {
-        (Ok(total), Ok(rows)) => {
+        .fetch_one(&mut *tx)
+        .await?;
+        let rows = sqlx::query_as::<_, PositionRow>(
+            "SELECT symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, updated_at
+             FROM positions WHERE user_id = $1 ORDER BY symbol LIMIT $2 OFFSET $3",
+        )
+        .bind(user_id)
+        .bind(paging.read_limit())
+        .bind(paging.offset())
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok::<_, sqlx::Error>((counted, rows))
+    };
+    match read.await {
+        Ok((counted, rows)) => {
             let items = rows
                 .iter()
                 .map(|p| {
@@ -90,11 +96,11 @@ pub(super) async fn handle_positions(
                     })
                 })
                 .collect();
-            let mut body = page_body(items, paging, total);
+            let mut body = page_body(items, paging, counted);
             body["margin_asset"] = json!(MARGIN_ASSET);
             body["mark_based_fields"] = json!(MARK_BASED_FIELDS);
             (StatusCode::OK, Json(body)).into_response()
         }
-        (Err(e), _) | (_, Err(e)) => db_error(e),
+        Err(e) => db_error(e),
     }
 }

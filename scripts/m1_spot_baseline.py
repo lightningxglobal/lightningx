@@ -111,11 +111,11 @@ def main():
         rows = rows if isinstance(rows, list) else []
         side = "buy" if role == "BUYER" else "sell"
         matches = [r for r in rows if sell_id is not None and r.get("client_order_id") == f"m1-{run}-{side}"
-                   and r.get("quantity") == 2
-                   and r.get("price") == 100]
+                   and Decimal(r.get("quantity", "0")) == 2
+                   and Decimal(r.get("price", "0")) == 100]
         check(role + ".linked_trades", len(matches), 1)
         if matches:
-            sides.append(matches[0]["id"])
+            sides.append(matches[0]["trade_id"])
     if len(sides) == 2:
         check("shared_trade_id", sides[0], sides[1])
     emit("result", passed=not failures, failed_checks=failures)

@@ -211,7 +211,7 @@ COMMIT;
         check_position_views("after", filled)
         for role in users:
             rows = users[role]["trades"]
-            check(f"cancel_case.{role}.trades", [(r["quantity"], r["realized_pnl"]) for r in rows],
+            check(f"cancel_case.{role}.trades", [(Decimal(r["quantity"]), Decimal(r["realized_pnl"])) for r in rows],
                   [(filled, 0)] if filled else [])
         code, _ = request(base, "DELETE", path, token=buyer)
         check("cancel_case.duplicate_rejected", code, 404)
@@ -278,13 +278,13 @@ COMMIT;
                                       for p in opening["positions"]],
           [("long", 2_000_000, 10_000, 20 * ATOMS), ("short", 2_000_000, 10_000, 20 * ATOMS)])
     check("partial_fill.shared_trade",
-          [r["id"] for r in users["buyer"]["trades"]], [r["id"] for r in users["seller"]["trades"]])
+          [r["trade_id"] for r in users["buyer"]["trades"]], [r["trade_id"] for r in users["seller"]["trades"]])
     check("partial_fill.pg_trade_count", opening["trades"], 1)
     check("partial_fill.taker_history", [r["status"] for r in users["seller"]["history"]
                                          if r["order_id"] == ask["order_id"]], ["filled"])
     for role, side in (("buyer", "buy"), ("seller", "sell")):
         check(f"partial_fill.{role}.trade_details",
-              [(r["side"], r["quantity"], r["price"]) for r in users[role]["trades"]],
+              [(r["side"], Decimal(r["quantity"]), Decimal(r["price"])) for r in users[role]["trades"]],
               [(side, 2, 100)])
 
     if cancel_scenario == "partial":
@@ -331,9 +331,9 @@ COMMIT;
         rows = users[role]["trades"]
         check(f"closed.{role}.trade_count", len(rows), expected_count)
         for price, qty in close_levels:
-            report = next((r for r in rows if r.get("price") == price and r.get("quantity") == qty), {})
+            report = next((r for r in rows if Decimal(r["price"]) == price and Decimal(r["quantity"]) == qty), {})
             check(f"closed.{role}.reported_realized_pnl.{price}",
-                  report.get("realized_pnl"), sign * (price - 100) * qty)
+                  Decimal(report["realized_pnl"]) if report else None, sign * (price - 100) * qty)
     return finish()
 
 

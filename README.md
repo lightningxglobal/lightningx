@@ -358,9 +358,9 @@ restart so the migration runs again.
 
 #### Migration 039
 
-`039_trade_fees` added `trade_side_pnl.fee_atoms` and the `trades` fee columns; migration
-042 drops `trade_side_pnl` and those columns again (fees and realized PnL now live on
-`fills`). On the wiped database of this version 039 only runs on the way to 042. It sets
+`039_trade_fees` added `trade_side_pnl.fee_atoms` and relaxed the `trades` CHECK so fees
+could be negative; migration 042 drops `trade_side_pnl` and recreates `trades` without fee
+columns (fees and realized PnL now live on `fills`). On the wiped database of this version 039 only runs on the way to 042. It sets
 `lock_timeout = '5s'` so it fails instead of queueing behind a long read; a timeout applies
 nothing (one transaction) and `pg-writer` exits at startup: rerun once the reads have finished.
 

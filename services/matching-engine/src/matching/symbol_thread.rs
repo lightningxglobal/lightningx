@@ -63,7 +63,6 @@ pub(crate) fn spawn_symbol_thread(
             // order_id → participant_id: populated on ACCEPTED, used on CANCEL to route
             // the update back to the correct user even when cancel doesn't carry uid.
             let mut uid_map = uid_map;
-            let mut trade_seq: u64 = 0;
             let mut depth_seq: u64 = 0;
             let depth_interval = Duration::from_millis(10);
             let mut last_depth = Instant::now();
@@ -721,10 +720,12 @@ pub(crate) fn spawn_symbol_thread(
                                     };
                                     // Publish trades before the terminal order update so desk can
                                     // settle while runtime order metadata is still live.
-                                    for &(maker_order_id, fill_price_ticks, fill_qty_lots) in
-                                        &result.fills
+                                    for (i, &(maker_order_id, fill_price_ticks, fill_qty_lots)) in
+                                        result.fills.iter().enumerate()
                                     {
-                                        trade_seq += 1;
+                                        // The engine's snapshotted trade sequence: unique and
+                                        // gap-free per symbol across restore and replay.
+                                        let trade_id = result.first_trade_id + i as u64;
                                         if live {
                                             m_trades.inc();
                                         }
@@ -741,7 +742,7 @@ pub(crate) fn spawn_symbol_thread(
                                         let fill_price = rules.ticks_to_price(fill_price_ticks);
                                         let fill_qty = rules.lots_to_quantity(fill_qty_lots);
                                         let trade = TradeNotification {
-                                            sequence: trade_seq,
+                                            sequence: trade_id,
                                             taker_order_id: req.client_order_id,
                                             maker_order_id,
                                             price: fill_price,

@@ -114,7 +114,7 @@ COMMIT;
             emit("account", stage=stage, role=role, wallet=wallet, trading=trading,
                  positions=positions, active=active, history=history, trades=trades)
             check(f"{stage}.{role}.active_count", len(active), open_counts[index])
-            check(f"{stage}.{role}.order_margin", trading["order_margin_atoms"], margin_atoms[index])
+            check(f"{stage}.{role}.order_margin", int(Decimal(trading["order_margin"]) * ATOMS), margin_atoms[index])
             pg_wallet = [r for r in state["wallet"] if r["user_id"] == users[role]["uid"]]
             pg_cash = next((r["balance_atoms"] for r in pg_wallet if r["asset"] == "USDT"), None)
             check(f"{stage}.{role}.cash_balance", pg_cash, expected_cash[index] * ATOMS)

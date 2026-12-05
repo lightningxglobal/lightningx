@@ -115,7 +115,8 @@ pub(crate) async fn handle_list_transfers(
     }
 }
 
-/// GET /api/trading-account — the in-memory trading account, in atoms.
+/// GET /api/trading-account — the in-memory trading account, amounts as
+/// decimal strings.
 /// A user without one yet sees zeros.
 pub(crate) async fn handle_trading_account(
     State(s): State<AppState>,
@@ -128,30 +129,25 @@ pub(crate) async fn handle_trading_account(
     (StatusCode::OK, Json(trading_account_json(&s.risk_engine, user_id))).into_response()
 }
 
-/// The in-memory trading account in atoms; zeros for a user without one.
+/// The in-memory trading account, amounts as decimal strings (D2); zeros
+/// for a user without one.
 pub(crate) fn trading_account_json(engine: &lightning_domain::risk::RiskEngine, user_id: i64) -> Value {
-    match engine.account_view(user_id) {
-        Some(v) => json!({
-            "equity_atoms": v.equity,
-            "available_atoms": v.available,
-            "used_margin_atoms": v.used_margin,
-            "order_margin_atoms": v.order_margin,
-            "unrealized_pnl_atoms": v.unrealized_pnl,
-            "transferable_atoms": v.transferable,
-            "status": v.status.as_db_str(),
-            "mark_available": v.mark_available,
-        }),
-        None => json!({
-            "equity_atoms": 0,
-            "available_atoms": 0,
-            "used_margin_atoms": 0,
-            "order_margin_atoms": 0,
-            "unrealized_pnl_atoms": 0,
-            "transferable_atoms": 0,
-            "status": lightning_domain::risk::RiskStatus::Normal.as_db_str(),
-            "mark_available": true,
-        }),
-    }
+    let decimal = |atoms| lightning_domain::money::AmountAtoms::from_atoms(atoms).to_decimal_string();
+    let (view, status, mark_available) = match engine.account_view(user_id) {
+        Some(v) => ([v.equity, v.available, v.used_margin, v.order_margin, v.unrealized_pnl, v.transferable], v.status, v.mark_available),
+        None => ([0; 6], lightning_domain::risk::RiskStatus::Normal, true),
+    };
+    let [equity, available, used_margin, order_margin, unrealized_pnl, transferable] = view.map(decimal);
+    json!({
+        "equity": equity,
+        "available": available,
+        "used_margin": used_margin,
+        "order_margin": order_margin,
+        "unrealized_pnl": unrealized_pnl,
+        "transferable": transferable,
+        "status": status.as_db_str(),
+        "mark_available": mark_available,
+    })
 }
 
 #[cfg(test)]
@@ -214,12 +210,16 @@ mod tests {
         let symbol = lightning_transport::pack_str16("BTC_USDT");
         engine.on_fill(7, symbol, Side::Buy, 1_000, 1, 100, 1_000_000, 10, 50, 0);
         let json = trading_account_json(&engine, 7);
-        assert_eq!((&json["transferable_atoms"], &json["mark_available"]), (&json!(0), &json!(false)));
-        assert_eq!(json["available_atoms"], 900);
+        assert_eq!((&json["transferable"], &json["mark_available"]), (&json!("0"), &json!(false)));
+        assert_eq!(json["available"], "0.000009");
 
         engine.update_mark_price(symbol, 1_000, 1_000_000);
         let json = trading_account_json(&engine, 7);
-        assert_eq!((&json["transferable_atoms"], &json["mark_available"]), (&json!(900), &json!(true)));
+        assert_eq!((&json["transferable"], &json["mark_available"]), (&json!("0.000009"), &json!(true)));
         assert_eq!(trading_account_json(&engine, 8)["mark_available"], true);
+        // Decimal strings named without units; no *_atoms field is left.
+        let names: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(names.iter().all(|n| !n.ends_with("_atoms")), "{names:?}");
+        assert_eq!((&json["equity"], &json["used_margin"]), (&json!("0.00001"), &json!("0.000001")));
     }
 }

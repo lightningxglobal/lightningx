@@ -275,7 +275,7 @@ async fn wait_transfer_done(http: &reqwest::Client, base: &str, auth: Auth<'_>, 
     }
 }
 
-/// `GET /api/trading-account`, in atoms.
+/// `GET /api/trading-account` (decimal strings), in atoms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TradingAccount {
     equity: i64,
@@ -294,14 +294,20 @@ async fn trading_account(http: &reqwest::Client, base: &str, auth: Auth<'_>) -> 
         .json()
         .await
         .expect("trading account json");
-    let field = |name: &str| v[name].as_i64().unwrap_or_else(|| panic!("{name} missing: {v}"));
+    let field = |name: &str| {
+        v[name]
+            .as_str()
+            .and_then(|s| lightning_domain::money::AmountAtoms::from_decimal_str(s).ok())
+            .map(|a| a.atoms())
+            .unwrap_or_else(|| panic!("{name} missing: {v}"))
+    };
     TradingAccount {
-        equity: field("equity_atoms"),
-        available: field("available_atoms"),
-        used_margin: field("used_margin_atoms"),
-        order_margin: field("order_margin_atoms"),
-        unrealized_pnl: field("unrealized_pnl_atoms"),
-        transferable: field("transferable_atoms"),
+        equity: field("equity"),
+        available: field("available"),
+        used_margin: field("used_margin"),
+        order_margin: field("order_margin"),
+        unrealized_pnl: field("unrealized_pnl"),
+        transferable: field("transferable"),
     }
 }
 
@@ -334,7 +340,8 @@ async fn withdraw(http: &reqwest::Client, base: &str, token: &str, amount: i64) 
     let resp = http
         .post(format!("{base}/api/withdrawals"))
         .bearer_auth(token)
-        .json(&json!({"asset": "USDT", "chain": "test", "to_address": "Ttest", "amount_atoms": amount}))
+        .json(&json!({"asset": "USDT", "chain": "test", "to_address": "Ttest",
+                      "amount": lightning_domain::money::AmountAtoms::from_atoms(amount).to_decimal_string()}))
         .send()
         .await
         .expect("withdraw");

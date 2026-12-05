@@ -513,7 +513,7 @@ mod load_account_tests {
 
     async fn request_withdrawal(state: &AppState, user: i64, usdt: i64) -> axum::response::Response {
         let req: WithdrawalRequest = serde_json::from_value(json!({
-            "asset": "USDT", "chain": "test", "to_address": "addr", "amount_atoms": usdt * ONE_USDT,
+            "asset": "USDT", "chain": "test", "to_address": "addr", "amount": usdt.to_string(),
         }))
         .unwrap();
         with_principal(
@@ -616,6 +616,26 @@ mod load_account_tests {
             assert_eq!((balance, frozen), expected, "round {round}");
         }
         println!("withdrawal-transfer race: done");
+    }
+
+    /// A withdrawal amount is a positive decimal string: a JSON number or
+    /// `amount_atoms` is a 400 before PostgreSQL is touched.
+    #[tokio::test]
+    async fn withdrawal_amount_is_a_decimal_string() {
+        let state = test_state(7);
+        for body in [json!({"amount": 100}), json!({"amount_atoms": 100}), json!({"amount": "0"}), json!({"amount": "1x"})] {
+            let mut req = json!({"asset": "USDT", "chain": "test", "to_address": "addr"});
+            req.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+            let req: WithdrawalRequest = serde_json::from_value(req).unwrap();
+            let response = with_principal(
+                user_principal(7),
+                handle_request_withdrawal(State(state.clone()), HeaderMap::new(), Json(req)),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body_json(response).await["error"], "invalid_amount", "{body}");
+        }
     }
 
     /// Topping up the robot keeps its withdrawal holds.

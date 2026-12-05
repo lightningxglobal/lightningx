@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+from decimal import Decimal
 import hashlib
 import hmac
 import json
@@ -324,7 +325,7 @@ def main():
             assert [row["transfer_id"] for row in listed] == [transfer["transfer_id"]], listed
             with urlopen(Request(f"http://127.0.0.1:{port}/api/trading-account", headers=auth), timeout=5) as response:
                 account = json.load(response)
-            assert account["equity_atoms"] >= transfer_atoms, account
+            assert Decimal(account["equity"]) * 100_000_000 >= transfer_atoms, account
         print("Both users funded their trading accounts through the gateway", flush=True)
 
         if matcher_restart or owner_restart:

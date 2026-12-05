@@ -12,6 +12,7 @@ created after its startup load.
 Prints WS-LOGIN-WARM-OK and exits 0 when the order is accepted.
 """
 import base64, json, os, socket, struct, sys, time, urllib.request, uuid
+from decimal import Decimal
 
 # The desk answers an accepted order with ORDER_SUBMITTED when inline acks
 # are on, otherwise with the engine's ORDER_UPDATE.
@@ -31,7 +32,7 @@ def transfer_to_trading(base, token, amount_atoms):
     """Move USDT from the wallet into the trading account and wait until the
     transfer row is done (pending is the usual first answer)."""
     client_transfer_id = f"wswarm-{uuid.uuid4().hex}"
-    reply = post(base + "/api/transfers", {"direction": "to_trading", "amount": str(amount_atoms // 100_000_000),
+    reply = post(base + "/api/transfers", {"direction": "to_trading", "amount": format(Decimal(amount_atoms).scaleb(-8), "f"),
                                            "client_transfer_id": client_transfer_id}, token)
     if reply.get("status") not in ("pending", "done"):
         raise SystemExit(f"FAIL: transfer not accepted: {reply}")

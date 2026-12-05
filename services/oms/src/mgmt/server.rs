@@ -411,7 +411,7 @@ mod tests {
 
         let account: Value = get(format!("/mgmt/v1/trading-account?user_id={user}"), TOKEN)
             .await.unwrap().json().await.unwrap();
-        assert_eq!(account["equity_atoms"], 600);
+        assert_eq!(account["equity"], "0.000006");
         let list: Value = get(format!("/mgmt/v1/transfers?user_id={user}"), TOKEN)
             .await.unwrap().json().await.unwrap();
         assert_eq!(list["transfers"].as_array().unwrap().len(), 2);
@@ -598,14 +598,14 @@ mod tests {
         drain(&engine, &queues);
         assert_eq!(health().await["marks_fresh"], true);
         assert_eq!(account().await["mark_available"], true);
-        assert_ne!(account().await["transferable_atoms"], 0);
+        assert_ne!(account().await["transferable"], "0");
 
         stale_after(short);
         tokio::time::sleep(short * 2).await;
         assert_eq!(health().await["marks_fresh"], false);
         assert_eq!(get_json(&base, "/mgmt/v1/mark-prices").await["marks"][0]["fresh"], false);
         let view = account().await;
-        assert_eq!((&view["transferable_atoms"], &view["mark_available"]), (&json!(0), &json!(false)));
+        assert_eq!((&view["transferable"], &view["mark_available"]), (&json!("0"), &json!(false)));
         assert_eq!(
             engine.transfer_out(7, 1, |_| {}),
             Err(lightning_model::TransferRejectReason::NoMarkPrice),

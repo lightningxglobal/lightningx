@@ -99,8 +99,10 @@ pub(crate) struct WithdrawalRequest {
     asset: String,
     chain: String,
     to_address: String,
-    /// Atoms (1e-8). The exchange's fee is added on top and frozen too.
-    amount_atoms: i64,
+    /// A positive decimal string (D2). The exchange's fee is added on top
+    /// and frozen too.
+    #[serde(default)]
+    amount: Option<Value>,
 }
 
 /// Phase 1 — a USER requests a withdrawal: freezes amount + fee and
@@ -118,13 +120,9 @@ pub(crate) async fn handle_request_withdrawal(
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
-    if req.amount_atoms <= 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "amount must be positive"})),
-        )
-            .into_response();
-    }
+    let Some(amount_atoms) = super::transfers::transfer_amount_atoms(req.amount.as_ref()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_amount"}))).into_response();
+    };
     // Flat withdrawal fee (atoms), env-tunable; the chain service's gas
     // is covered by this. WITHDRAW_FEE_ATOMS default 1 USDT.
     let fee_atoms: i64 = std::env::var("WITHDRAW_FEE_ATOMS")
@@ -134,7 +132,7 @@ pub(crate) async fn handle_request_withdrawal(
     let repo = lightning_storage::pg::account_repository::AccountRepository::new(s.db.as_ref());
     match repo
         .request_withdrawal(
-            user_id, &req.asset, &req.chain, &req.to_address, req.amount_atoms, fee_atoms,
+            user_id, &req.asset, &req.chain, &req.to_address, amount_atoms, fee_atoms,
         )
         .await
     {
@@ -145,14 +143,14 @@ pub(crate) async fn handle_request_withdrawal(
                 "withdrawal_request",
                 None,
                 json!({"id": id, "asset": req.asset, "chain": req.chain,
-                       "amount_atoms": req.amount_atoms, "fee_atoms": fee_atoms,
+                       "amount_atoms": amount_atoms, "fee_atoms": fee_atoms,
                        "to": req.to_address}),
             )
             .await;
             (
                 StatusCode::OK,
                 Json(json!({"id": id, "status": "pending",
-                "fee_atoms": fee_atoms})),
+                "fee": lightning_domain::money::AmountAtoms::from_atoms(fee_atoms).to_decimal_string()})),
             )
                 .into_response()
         }
@@ -290,8 +288,9 @@ pub(crate) async fn handle_list_withdrawals(
     let out: Vec<Value> = rows
         .into_iter()
         .map(|(id, asset, chain, to, amt, fee, st, tx)| {
+            let decimal = |atoms| lightning_domain::money::AmountAtoms::from_atoms(atoms).to_decimal_string();
             json!({"id": id, "asset": asset, "chain": chain, "to_address": to,
-                   "amount_atoms": amt, "fee_atoms": fee, "status": st, "tx_hash": tx})
+                   "amount": decimal(amt), "fee": decimal(fee), "status": st, "tx_hash": tx})
         })
         .collect();
     (StatusCode::OK, Json(json!({"withdrawals": out}))).into_response()

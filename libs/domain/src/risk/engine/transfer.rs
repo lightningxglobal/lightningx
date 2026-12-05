@@ -28,7 +28,8 @@ pub struct AccountView {
     pub transferable: i64,
     pub status: RiskStatus,
     /// False while a held symbol has had no mark-price update in this
-    /// process; `transferable` is then 0, as a transfer out is refused.
+    /// process, or its posted mark is stale; `transferable` is then 0, as
+    /// a transfer out is refused.
     pub mark_available: bool,
 }
 
@@ -78,11 +79,24 @@ impl RiskEngine {
             .collect()
     }
 
-    /// Whether any held symbol has had no mark-price update in this process.
+    /// The scale of the symbol's mark if it may be used for transfers out
+    /// and the account view: there has been a mark-price update in this
+    /// process and, if it was posted, it is not stale. The single place
+    /// that decides "this symbol has a mark". O(1); reads the clock only
+    /// for a posted mark.
+    fn usable_mark_scale(&self, symbol: &[u8; 16]) -> Option<i64> {
+        let mark = self.mark_updated_symbols.get(symbol)?;
+        if mark.source == MarkSource::Posted && self.is_stale(&mark) {
+            return None;
+        }
+        Some(mark.notional_scale)
+    }
+
+    /// Whether any held symbol has no usable mark.
     fn holds_unmarked_symbol(&self, user_id: i64) -> bool {
         self.held_symbols(user_id)
             .iter()
-            .any(|symbol| !self.mark_updated_symbols.contains_key(symbol))
+            .any(|symbol| self.usable_mark_scale(symbol).is_none())
     }
 
     /// Unrealized PnL of the user's positions, each revalued at the
@@ -106,7 +120,7 @@ impl RiskEngine {
         let mut upnl = 0;
         let mut unmarked = false;
         for (pos, symbol) in &held {
-            let scale = self.mark_updated_symbols.get(symbol).map(|v| *v);
+            let scale = self.usable_mark_scale(symbol);
             let mark = self.mark_prices.get(symbol).map(|v| *v);
             match (scale, mark) {
                 (Some(scale), Some(mark)) => {

@@ -308,3 +308,43 @@ fn nothing_is_transferable_while_a_held_symbol_is_unmarked() {
     assert!(engine.account_view(UID).unwrap().mark_available);
     assert!(!engine.stored_account_view(2).unwrap().mark_available);
 }
+
+/// A posted mark is set as given, with no smoothing, and replaces the
+/// previous one outright.
+#[test]
+fn a_posted_mark_is_set_directly() {
+    let engine = engine_with(1000);
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    engine.set_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
+    engine.set_mark_price(sym(b"BTC_USDT"), 1200, SCALE);
+    assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1200));
+    assert_eq!(engine.account_view(UID).unwrap().unrealized_pnl, 200);
+    assert_eq!(engine.accounts.get(&UID).unwrap().unrealized_pnl, 200);
+    assert!(engine.mark_is_posted(&sym(b"BTC_USDT")));
+    // A depth update afterwards smooths from the posted value.
+    engine.update_mark_price(sym(b"BTC_USDT"), 2200, SCALE);
+    assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1300));
+    assert!(!engine.mark_is_posted(&sym(b"BTC_USDT")));
+}
+
+/// A posted mark older than the stale threshold counts as no mark for the
+/// holders of that symbol: the transfer out is refused and both views
+/// report nothing transferable. A fresh post makes it usable again.
+#[test]
+fn a_stale_posted_mark_counts_as_no_mark() {
+    let engine = engine_with(1000);
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    engine.set_mark_stale_after_ms(20);
+    engine.set_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
+    assert_eq!(engine.account_view(UID).unwrap().transferable, 900);
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    for view in [engine.account_view(UID).unwrap(), engine.stored_account_view(UID).unwrap()] {
+        assert_eq!((view.transferable, view.mark_available), (0, false), "{view:?}");
+    }
+    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+    // The last mark is still the one liquidation uses.
+    assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1000));
+
+    engine.set_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
+    assert_eq!(engine.transfer_out(UID, 900, |_| {}), Ok(()));
+}

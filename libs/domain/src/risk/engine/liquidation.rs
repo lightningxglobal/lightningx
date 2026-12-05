@@ -156,6 +156,43 @@ impl RiskEngine {
             // α=0.1 in integer: (1*new + 9*old) / 10
             (new_price_ticks + 9 * old) / 10
         };
+        self.apply_mark(symbol, mark_ticks, notional_scale, MarkSource::Depth);
+    }
+
+    /// Sets a posted mark as given, without smoothing: the poster sends an
+    /// already-aggregated index. Otherwise as [`Self::update_mark_price`].
+    pub fn set_mark_price(&self, symbol: [u8; 16], price_ticks: i64, notional_scale: i64) {
+        if price_ticks <= 0 {
+            return;
+        }
+        self.apply_mark(symbol, price_ticks, notional_scale, MarkSource::Posted);
+    }
+
+    /// Whether the symbol's last mark was posted rather than taken from depth.
+    pub fn mark_is_posted(&self, symbol: &[u8; 16]) -> bool {
+        self.mark_updated_symbols
+            .get(symbol)
+            .is_some_and(|m| m.source == MarkSource::Posted)
+    }
+
+    /// Whether the symbol's last mark was posted and is older than the
+    /// stale threshold.
+    pub fn posted_mark_is_stale(&self, symbol: &[u8; 16]) -> bool {
+        self.mark_updated_symbols
+            .get(symbol)
+            .is_some_and(|m| m.source == MarkSource::Posted && self.is_stale(&m))
+    }
+
+    pub fn set_mark_stale_after_ms(&self, ms: u64) {
+        self.mark_stale_after_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_stale(&self, mark: &MarkState) -> bool {
+        mark.at.elapsed().as_millis() > u128::from(self.mark_stale_after_ms.load(Ordering::Relaxed))
+    }
+
+    /// Records the mark and revalues every holder of the symbol.
+    fn apply_mark(&self, symbol: [u8; 16], mark_ticks: i64, notional_scale: i64, source: MarkSource) {
         self.mark_prices.insert(symbol, mark_ticks);
 
         // Update unrealized PnL for every user with a position in this symbol.
@@ -196,9 +233,8 @@ impl RiskEngine {
         }
         // Registered after every position carries this mark, with no
         // other lock held.
-        if !self.mark_updated_symbols.contains_key(&symbol) {
-            self.mark_updated_symbols.insert(symbol, notional_scale);
-        }
+        self.mark_updated_symbols
+            .insert(symbol, MarkState { notional_scale, at: std::time::Instant::now(), source });
     }
 
     /// Called every ~10ms from a dedicated timer task.  Scans open-position users,

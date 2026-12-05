@@ -1,6 +1,7 @@
 use dashmap::DashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Instant;
 
 use super::calc;
 use super::types::{AccountRiskState, AccountSnapshot, PositionRiskState, PositionSide, RiskStatus};
@@ -21,12 +22,35 @@ pub struct RiskEngine {
     /// runtime keeps only the changes not yet published here and posts them
     /// to PostgreSQL as deltas, where the balance lives.
     pub insurance_fund_atoms: AtomicI64,
-    /// Symbol → notional_scale, for symbols that have had a mark-price
-    /// update in this process. A fill seeds `mark_prices` with its own
-    /// price, so presence there proves nothing; transfers out need every
-    /// held symbol to be here, and revalue positions with this scale.
-    pub mark_updated_symbols: DashMap<[u8; 16], i64>,
+    /// Symbols that have had a mark-price update in this process, with
+    /// when and from where the last one came. A fill seeds `mark_prices`
+    /// with its own price, so presence there proves nothing; transfers out
+    /// need every held symbol to be here (and a posted mark to be fresh),
+    /// and revalue positions with its scale.
+    pub mark_updated_symbols: DashMap<[u8; 16], MarkState>,
+    /// Age in ms after which a posted mark no longer counts as a mark for
+    /// transfers out and the account view (`MARK_STALE_MS`). Liquidation
+    /// keeps using the last mark regardless.
+    mark_stale_after_ms: AtomicU64,
 }
+
+/// Where a symbol's mark last came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkSource {
+    /// The depth mid, smoothed (`update_mark_price`).
+    Depth,
+    /// Posted to the management port, set as given (`set_mark_price`).
+    Posted,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MarkState {
+    pub notional_scale: i64,
+    pub at: Instant,
+    pub source: MarkSource,
+}
+
+pub const DEFAULT_MARK_STALE_MS: u64 = 30_000;
 
 impl RiskEngine {
     pub fn new() -> Arc<Self> {
@@ -38,6 +62,7 @@ impl RiskEngine {
             symbol_oi_lots: DashMap::new(),
             insurance_fund_atoms: AtomicI64::new(0),
             mark_updated_symbols: DashMap::new(),
+            mark_stale_after_ms: AtomicU64::new(DEFAULT_MARK_STALE_MS),
         })
     }
 

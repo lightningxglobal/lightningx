@@ -25,26 +25,15 @@ pub(crate) async fn handle_accounts(State(s): State<AppState>, headers: HeaderMa
         return e.into_response();
     }
 
-    // Serve from in-memory cache when available (zero DB round-trip).
-    if let Some(assets) = s.account_cache.get(&user_id) {
-        let accounts: Vec<Value> = assets
-            .iter()
-            .map(|(asset, amount)| balance_json(asset, *amount))
-            .collect();
-        return (StatusCode::OK, Json(json!(accounts))).into_response();
-    }
-
-    // Cold path: cache miss on first request after startup — load from DB and populate.
+    // The funding account (wallet) lives in PostgreSQL only: transfers,
+    // deposits and withdrawals change it there, so read it on every call.
     let repo = AccountRepository::new(&s.db);
     match repo.get_all_accounts(user_id).await {
         Ok(accounts) => {
-            let mut entry = s.account_cache.entry(user_id).or_insert_with(HashMap::new);
-            let mut out = Vec::with_capacity(accounts.len());
-            for a in &accounts {
-                let snapshot = AccountBalance::from_atoms(a.balance_atoms, a.frozen_atoms);
-                entry.insert(a.asset.clone(), snapshot);
-                out.push(balance_json(&a.asset, snapshot));
-            }
+            let out: Vec<Value> = accounts
+                .iter()
+                .map(|a| balance_json(&a.asset, AccountBalance::from_atoms(a.balance_atoms, a.frozen_atoms)))
+                .collect();
             (StatusCode::OK, Json(json!(out))).into_response()
         }
         Err(e) => (

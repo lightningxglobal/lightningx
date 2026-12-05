@@ -577,4 +577,41 @@ mod load_account_tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(wallet_rows(&pg, robot).await, vec![("USDT".to_string(), 10_000_000 * ONE_USDT)]);
     }
+
+    // ── The wallet is PostgreSQL-only ────────────────────────────────────
+
+    use lightning_storage::pg::transfer_repository::TransferRepository;
+    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+
+    fn user_principal(user: i64) -> Principal {
+        Principal::User(user_service::Claims { sub: user, email: String::new(), exp: usize::MAX })
+    }
+
+    async fn body_json(response: axum::response::Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// `/api/accounts` reads PostgreSQL, so a transfer shows at once.
+    #[tokio::test]
+    async fn accounts_show_a_transfer_at_once() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let (state, user) = pg_user(&pg, Some(1_000)).await;
+        load_account_if_absent(&state, user).await;
+        let get = || with_principal(user_principal(user), handle_accounts(State(state.clone()), HeaderMap::new()));
+        let before = body_json(get().await.into_response()).await;
+        assert_eq!(before, json!([balance_json("USDT", AccountBalance::from_atoms(1_000 * ONE_USDT, 0))]));
+
+        TransferRepository::new(&pg)
+            .begin_to_trading(user, 250 * ONE_USDT, &format!("show-{user}"))
+            .await
+            .unwrap();
+
+        let after = body_json(get().await.into_response()).await;
+        assert_eq!(after, json!([balance_json("USDT", AccountBalance::from_atoms(750 * ONE_USDT, 0))]));
+        println!("accounts-after-transfer: done");
+    }
 }

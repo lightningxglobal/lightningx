@@ -8,7 +8,7 @@
 //! transaction.
 
 use crate::pg::account_repository::fund_audit;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use lightning_model::{TransferDirection, TransferRejectReason, TransferStatus};
 use sqlx::PgPool;
@@ -37,12 +37,14 @@ pub struct TransferRow {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-/// Result of a `begin_*` call: a new row, or the row an earlier call with
-/// the same `client_transfer_id` created.
+/// Result of a `begin_*` call: a new row, the row an earlier call with
+/// the same `client_transfer_id` created, or that row when it was created
+/// with different parameters (nothing moved).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Begin {
     Created(TransferRow),
     Existing(TransferRow),
+    Conflict(TransferRow),
 }
 
 fn code(v: u8) -> i16 {
@@ -59,7 +61,7 @@ impl<'a> TransferRepository<'a> {
     }
 
     /// Insert a Pending row, or return the existing row for this client id
-    /// (an error if it was created with different parameters). The insert
+    /// (`Conflict` if it was created with different parameters). The insert
     /// runs inside the caller's transaction.
     async fn insert_or_existing(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -101,9 +103,7 @@ impl<'a> TransferRepository<'a> {
             || existing.asset != TRANSFER_ASSET
             || existing.trading_account_no != 0
         {
-            return Err(anyhow!(
-                "client_transfer_id {client_id:?} already used with different parameters"
-            ));
+            return Ok(Begin::Conflict(existing));
         }
         Ok(Begin::Existing(existing))
     }
@@ -124,7 +124,7 @@ impl<'a> TransferRepository<'a> {
         .await?
         {
             Begin::Created(row) => row,
-            existing @ Begin::Existing(_) => {
+            existing @ (Begin::Existing(_) | Begin::Conflict(_)) => {
                 tx.rollback().await?;
                 return Ok(existing);
             }

@@ -142,8 +142,11 @@ impl TransferService {
         };
         let row = match begin {
             Ok(Begin::Created(row) | Begin::Existing(row)) => row,
-            Err(e) if e.to_string().contains("different parameters") => {
-                return Err((StatusCode::BAD_REQUEST, e.to_string()));
+            Ok(Begin::Conflict(_)) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("client_transfer_id {client_id:?} already used with different parameters"),
+                ));
             }
             Err(e) => return Err(internal(e)),
         };

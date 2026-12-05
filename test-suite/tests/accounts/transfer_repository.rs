@@ -73,6 +73,7 @@ fn created(begin: Begin) -> lightning_storage::pg::transfer_repository::Transfer
     match begin {
         Begin::Created(row) => row,
         Begin::Existing(row) => panic!("expected Created, got Existing({})", row.id),
+        Begin::Conflict(row) => panic!("expected Created, got Conflict({})", row.id),
     }
 }
 
@@ -105,14 +106,23 @@ async fn transfer_rows_move_wallet_money_at_most_once() {
     assert_eq!(wallet(&pg, user).await, 400 * ONE);
     assert_eq!(audit_count(&pg, user, "transfer_out_w", short.id).await, 0);
 
-    // Same client id again: Existing, no second debit; different amount is an error.
+    // Same client id again: Existing, no second debit; different amount is a Conflict.
     match repo.begin_to_trading(user, 600 * ONE, "in-1").await.expect("repeat in-1") {
         Begin::Existing(existing) => assert_eq!(existing.id, row.id),
-        Begin::Created(_) => panic!("repeat must return Existing"),
+        other => panic!("repeat must return Existing, got {other:?}"),
     }
     assert_eq!(wallet(&pg, user).await, 400 * ONE);
-    assert!(repo.begin_to_trading(user, 1 * ONE, "in-1").await.is_err());
-    assert!(repo.begin_to_funding(user, 600 * ONE, "in-1").await.is_err(), "other direction, same id");
+    assert!(matches!(
+        repo.begin_to_trading(user, 1 * ONE, "in-1").await.expect("other amount"),
+        Begin::Conflict(existing) if existing.id == row.id
+    ));
+    assert!(
+        matches!(
+            repo.begin_to_funding(user, 600 * ONE, "in-1").await.expect("other direction"),
+            Begin::Conflict(existing) if existing.id == row.id
+        ),
+        "other direction, same id"
+    );
     assert_eq!(wallet(&pg, user).await, 400 * ONE);
 
     // Reject twice: refunded once.

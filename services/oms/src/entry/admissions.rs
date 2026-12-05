@@ -73,7 +73,10 @@ type Key = (i64, ClientOrderId);
 
 /// The orders a worker admitted, by (user, client order id), up to
 /// `capacity`; the oldest are evicted first. One lookup and, on admission,
-/// one insert and one queue push per order (≈100 bytes an entry).
+/// one insert and one queue push per order. Memory: a 48-byte key and a
+/// 56-byte value per map slot, and the map holds 2^20 entries in 2^21
+/// slots (≈220 MB), plus 48 bytes a key in the history queue (≈50 MB):
+/// about 270 MB per worker when full at 2^20.
 pub(crate) struct Admissions {
     by_key: HashMap<Key, (OrderContent, u64)>,
     history: VecDeque<Key>,

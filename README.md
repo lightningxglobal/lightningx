@@ -243,15 +243,17 @@ engine and the OMS may be upgraded independently for this change.
 |---|---|---|
 | Customer WS frames `ORDER_UPDATE` (6), `ORDER_REJECTED` (4), `ORDERS_PLACED` (14) entries, `ORDER_ACCEPTED` (3) side byte; client `CLIENT_PLACE_ORDER` (50) side/tif bytes now model codes | OMS writes and reads them; `pri-gateway` relays them unchanged except one frame it builds itself (an `ORDER_REJECTED` when it cannot reach the OMS) | OMS shards and `pri-gateway`; every customer client (market maker, pressure client, scripts) |
 | REST `POST /api/orders` body (decimal strings) and reply (`200` + order JSON, error bodies by reason name), WS JSON `place_order` amounts, `POST /api/trigger-orders` amounts | OMS | OMS and the customer clients |
-| Transfer body `amount` (decimal string) and transfer lists' `amount` | `pri-gateway` parses the body and still sends `amount_atoms` to the OMS management port (that internal format is unchanged); OMS and query service write the lists | `pri-gateway`, OMS, query service and the customer clients |
+| Transfer body `amount` (decimal string) and transfer lists' `amount` | `pri-gateway` parses the body and still sends `amount_atoms` to the OMS management port (that internal format is unchanged, so `pri-gateway` and the OMS need not go together for this); OMS and query service write the lists | each of `pri-gateway`, the OMS and the query service with the customer clients |
+| `POST /api/withdrawals` `amount` (decimal string), withdrawal replies' `amount` / `fee`, `GET /api/trading-account` amounts (decimal strings, no `_atoms` suffix; the OMS management `/mgmt/v1/trading-account` view is built by the same function) | OMS | OMS and the customer clients (and any admin tool reading the management view) |
 | `CounterForwardOrderMeta` client order id bytes (OMS shard → OMS shard, layout unchanged) | OMS shards | all OMS shards (as before) |
 
 `pub-gateway` only builds market-data frames (`TRADE` side is a `Side` code since the trade
 side change) and is not affected.
 
 No-rollback points for this change: none of its own (no stored format changes). Rolling the
-OMS back without rolling back `pri-gateway` and the clients breaks the customer protocol in
-both directions, so roll the four back together.
+OMS back without rolling back `pri-gateway`, the query service and the customer clients breaks the
+customer protocol in both directions, so roll these four back together: the OMS (all shards),
+`pri-gateway`, the query service and the customer clients.
 
 Earlier changes in this version that set the deploy order (all one wipe deploy):
 

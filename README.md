@@ -89,12 +89,15 @@ nginx / load balancer
 
 PostgreSQL is the durable store for users, orders, balances, positions, trades,
 funding, withdrawals, audits, and snapshots. Redis is the low-latency cache for
-hot account/order reads and downstream convergence.
+hot order reads and downstream convergence. Its wallet keys (`acct:*`) are no longer
+updated from the persist stream and are stale; read wallets from PostgreSQL
+(`GET /api/accounts`) and the trading account from the OMS (`GET /api/trading-account`).
 ```
 
-`desk-server` and `oms` are private-only by default. `DESK_PUBLIC_MARKET_DATA=1` subscribes
-them to depth and trades; it is also the only live source of mark prices for their risk
-engine (see Environment Variables).
+`desk-server` and `oms` are private-only by default. A single desk always consumes trades (it
+settles its makers from them); `DESK_PUBLIC_MARKET_DATA=1` (or `true`) adds the depth feed,
+whose mid is the only live source of mark prices for the risk engine (see Environment
+Variables).
 
 The compact owner-shard plan uses four counters: desk 0 for BTC, desk 1 for ETH,
 and desks 2/3 for the remaining smaller symbols. Private account ownership stays
@@ -177,7 +180,7 @@ Integration tests that launch services build the required workspace binaries on 
 | `trade-bot` | Demo user that places random orders to keep the book active |
 | `beacon` | Reads HDR histogram latency traces from the engine, pushes `latency_us` metrics to VictoriaMetrics |
 | `pg-writer` | Consumes compact persistence frames and writes orders, trades, balances, positions, funding, and risk state to PostgreSQL |
-| `redis-writer` | Mirrors hot state into Redis for low-latency reads and recovery convergence |
+| `redis-writer` | Mirrors hot order state into Redis for low-latency reads and recovery convergence (wallet keys `acct:*` are no longer maintained) |
 | `pressure-client` | WebSocket load generator used for connection-count and order-ack latency tests |
 | `journal-replicate` | Replicates journal streams for HA/replay experiments |
 | `journal-audit` | Audits journal output for sequence and replay consistency checks |
@@ -217,18 +220,47 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
   `TRADING_ACCOUNT_UPDATE` (16). After fills and funding its `transferable` is indicative (the
   stored uPnL); the transfer re-checks at the mark.
 - Conservation: Σ wallets + Σ trading cash + Σ Pending transfers in + insurance fund (fees,
-  funding residue, liquidation spread) = what was paid in.
+  funding residue, liquidation spread) = deposits − withdrawals paid out − withdrawal fees
+  (a pending withdrawal's amount and fee stay in the wallet as frozen until it settles).
+- Transfer clients: an accepted transfer usually answers `pending`; poll
+  `GET /api/transfers` until it is `done` or `rejected`. On a 5xx or a timeout retry with the
+  SAME `client_transfer_id` (the retry converges on the first attempt; a new id could move the
+  money twice). Reusing an id with different parameters is a 400.
 
-Deployment: upgrade `pg-writer` and `redis-writer` before the OMS and gateways. The split
-was introduced on a wiped database; there is no balance migration.
+### Deploying this version
 
-Boot: each trading account's order margin is rebuilt from its open orders. In split mode the
-OMS refuses to boot when an open order row cannot be restored (the log names the order), for
+- Before deploying it, wipe PostgreSQL, Redis, the Aeron archive and the matcher journal.
+  Never deploy it onto existing data: legacy `risk_accounts` rows with no cash are restored
+  at their old equity, which mirrored the wallet, so that money would exist twice; and an
+  Aeron archive replayed into an empty database re-applies old absolute wallet overwrites.
+  There is no balance migration.
+- Never run a `pg-writer` older than this version with this OMS. An older one skips the
+  `TransferApplied` frame (kind 14) as unknown and advances its checkpoint, yet applies the
+  new `RiskAccountSet`: the transfer row stays Pending while the stored account already
+  contains it, and the next boot applies it again. Upgrade `pg-writer` and `redis-writer`
+  first. They refuse `AccountSet` and absolute `InsuranceFundSet` frames (logged, counted as
+  `refused_absolute`); nothing at this version emits them.
+- Start order: aeronmd → `pg-writer` and `redis-writer` → matching engine (wait until it is
+  ready) → OMS → gateways → market maker. The engine cancels stale and crossed orders
+  directly in PostgreSQL at startup, so the OMS must take its boot snapshot after that.
+
+### Boot
+
+Each trading account's order margin is rebuilt from its open orders. A boot fails (on
+purpose; restart once `pg-writer` has caught up) when a transfer the previous process
+applied turns Done in PostgreSQL after the boot read it Pending. In split mode the OMS also
+refuses to boot when an open order row cannot be restored (the log names the order), for
 example a liquidation order left open with price 0 after a crash between ACCEPTED and its
-terminal update. To clear it: check `trades` for that order id, set the row to a terminal
-status with `filled` equal to the sum of its trades, check that the user's position and
-`risk_accounts` row agree, and restart. A single desk logs such an order and restores it with
-its full initial margin instead.
+terminal update. To clear it: check `trades` for that order id; set `filled_atoms` to the
+sum of their `quantity_atoms` and `status` to `'COMPLETED'` if that is the whole quantity,
+otherwise `'CANCELED'`; check that the user's `positions` and `risk_accounts` rows agree; then
+restart (Redis may still list the order as open until it is rebuilt). A single desk logs
+such an order and restores it with its full initial margin instead, which is 0 for a
+liquidation order.
+
+`legacy/exchange-server` still builds but is unsupported pending a decision: all order entry
+goes through the trading-account margin gate and it has no transfers, so its users cannot
+place orders.
 
 ---
 
@@ -238,7 +270,7 @@ Account- and transfer-related settings (not a complete list).
 
 | Variable | Process | Meaning |
 |---|---|---|
-| `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1`: subscribe to depth and trades. The depth mid is the only live mark-price feed; without it accounts with positions get no mark, so transfers out are refused (`no_mark_price`), uPnL stays at the fill price and the liquidation check skips them |
+| `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). The depth mid is the only live mark-price feed; without it accounts with positions get no mark, so transfers out are refused (`no_mark_price`), uPnL stays at the fill price and the liquidation check skips them |
 | `TEST_ENDPOINTS` | `desk-server`, `oms`, `gateway` | `1`: enable `POST /api/debug/mark-price` |
 | `WITHDRAW_FEE_ATOMS` | `desk-server`, `oms` | Flat withdrawal fee added to the amount and frozen with it; default `100000000` (1 USDT) |
 | `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`); unset = not served; set but unusable (short token, bind failure) = the OMS exits |
@@ -327,10 +359,10 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | 5 | `ORDER_SUBMITTED` | `order_id: u64`, `client_order_id: u64`, `ts: u64` |
 | 6 | `ORDER_UPDATE` | `order_id`, `status: u8`, `filled_qty: f64`, `price: f64` |
 | 7 | `CANCEL_SUBMITTED` | `order_id: u64`, `ts: u64` |
-| 8 | `BALANCE_UPDATE` | `asset: [u8;8]`, `available: f64`, `frozen: f64` |
-| 16 | `TRADING_ACCOUNT_UPDATE` | `equity`, `available`, `used_margin`, `order_margin`, `unrealized_pnl`, `transferable: i64` (atoms), `status: u8` |
+| 8 | `BALANCE_UPDATE` | wallet (funding account) only: `asset: [u8;8]`, `available: f64`, `frozen: f64`; trading-account changes are sent as 16 |
 | 9 | `POSITION_UPDATE` | `symbol: [u8;8]`, `qty: f64`, `avg_price: f64` |
 | 13 | `ERROR_MSG` | `message: str` |
+| 16 | `TRADING_ACCOUNT_UPDATE` | `equity`, `available`, `used_margin`, `order_margin`, `unrealized_pnl`, `transferable: i64` (atoms), `status: u8` |
 
 **Public market-data broadcast (`market-data-gateway`):**
 

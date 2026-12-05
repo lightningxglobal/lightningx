@@ -8,6 +8,7 @@
 
 mod dedup;
 mod service;
+pub(crate) mod sweep;
 
 pub use dedup::{Dedup, Outcome};
 pub(crate) use service::Executor;

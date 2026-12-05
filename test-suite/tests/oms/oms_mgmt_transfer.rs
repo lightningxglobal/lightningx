@@ -1,0 +1,246 @@
+//! Task 8 — the OMS management port end to end: matching engine, pg-writer
+//! and one split-mode OMS shard (0 of 2), driven over HTTP only. Transfers
+//! run on the owning order worker; a transfer whose frame is stuck behind a
+//! stopped pg-writer, across an OMS SIGKILL + restart, credits the wallet
+//! exactly once and is finished by the sweep.
+
+#[path = "../service_bin/mod.rs"]
+mod service_bin;
+
+#[path = "../common/mod.rs"]
+mod common;
+
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use common::*;
+use lightning_infra::db;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+const CONTROL_PORT: u16 = 19070;
+const MGMT_PORT: u16 = 14170;
+const SYMBOL: &str = "BTC_USDT";
+const TOKEN: &str = "oms-mgmt-transfer-token-0123456789abcdef0123456789";
+
+fn spawn(name: &'static str, aeron_dir: &str, control: &str, extra: &[(&str, String)]) -> ProcGuard {
+    let mut cmd = Command::new(service_bin::path(name));
+    cmd.env("DATABASE_URL", pg_url())
+        .env("AERON_DIR", aeron_dir)
+        .env("EXCHANGE_ARCHIVE_CONTROL", control)
+        .env("SYMBOLS", SYMBOL)
+        .env("OMS_SHARD_COUNT", "2")
+        .env("PG_RECONCILE_SECS", "0")
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (key, value) in extra {
+        cmd.env(key, value);
+    }
+    ProcGuard::spawn(name, &mut cmd).expect(name)
+}
+
+fn spawn_oms(aeron_dir: &str, control: &str) -> ProcGuard {
+    spawn(
+        "oms",
+        aeron_dir,
+        control,
+        &[
+            ("OMS_SHARD_ID", "0".into()),
+            ("OMS_GATEWAY_IDS", "7".into()),
+            ("MGMT_ADDR", format!("127.0.0.1:{MGMT_PORT}")),
+            ("OMS_MGMT_TOKEN", TOKEN.into()),
+        ],
+    )
+}
+
+fn signal(proc: &ProcGuard, sig: &str) {
+    let pid = proc.pid().expect("process running").to_string();
+    let status = Command::new("kill").args([sig, &pid]).status().expect("kill");
+    assert!(status.success(), "kill {sig} {pid}");
+}
+
+fn url(path: &str) -> String {
+    format!("http://127.0.0.1:{MGMT_PORT}{path}")
+}
+
+async fn wait_mgmt_up(http: &reqwest::Client) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(r) = http.get(url("/mgmt/v1/health")).bearer_auth(TOKEN).send().await
+            && r.status().is_success()
+        {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "OMS management port never came up");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn transfer(http: &reqwest::Client, user: i64, direction: &str, amount: i64, client: &str) -> Value {
+    let body = json!({"user_id": user, "direction": direction, "amount_atoms": amount, "client_transfer_id": client});
+    let response = http.post(url("/mgmt/v1/transfers")).bearer_auth(TOKEN).json(&body).send().await.expect("post");
+    assert!(response.status().is_success(), "transfer {client}: {}", response.status());
+    response.json().await.expect("transfer json")
+}
+
+async fn equity(http: &reqwest::Client, user: i64) -> i64 {
+    let account: Value = http
+        .get(url(&format!("/mgmt/v1/trading-account?user_id={user}")))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .expect("trading account")
+        .json()
+        .await
+        .expect("trading account json");
+    account["equity_atoms"].as_i64().expect("equity")
+}
+
+async fn wallet(pg: &PgPool, user: i64) -> i64 {
+    sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
+        .bind(user)
+        .fetch_one(pg)
+        .await
+        .expect("wallet")
+}
+
+async fn status(pg: &PgPool, id: i64) -> i16 {
+    sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1")
+        .bind(id)
+        .fetch_one(pg)
+        .await
+        .expect("transfer row")
+}
+
+async fn wait_done(pg: &PgPool, id: i64, within: Duration) {
+    let deadline = std::time::Instant::now() + within;
+    while status(pg, id).await != i16::from(lightning_model::TransferStatus::Done.code()) {
+        assert!(std::time::Instant::now() < deadline, "transfer {id} never turned Done");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A fresh user on OMS shard 0 (even id) with `atoms` in the wallet.
+async fn shard0_user(pg: &PgPool, run: &str, atoms: i64) -> i64 {
+    for i in 0..8 {
+        let id: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+            .bind(format!("oms_mgmt_{run}_{i}@lightning.test"))
+            .fetch_one(pg)
+            .await
+            .expect("user");
+        if id % 2 == 0 {
+            sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', $2, 0)")
+                .bind(id)
+                .bind(atoms)
+                .execute(pg)
+                .await
+                .expect("wallet");
+            return id;
+        }
+    }
+    panic!("no even user id in 8 tries");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfers_over_the_management_port() {
+    let Some(jar) = jar_path() else {
+        eprintln!("skip: aeron-all jar not found");
+        return;
+    };
+    let Some(pg) = db::create_pool_sized(&pg_url(), 4).await.ok() else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    db::run_migrations(&pg).await.expect("migrations");
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+        eprintln!("skip: cannot start ArchivingMediaDriver");
+        return;
+    };
+    let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
+    let _drill_guard = DrillGuard::acquire();
+
+    let _engine = spawn("exchange-engine", &aeron_dir, &control, &[("ENGINE_IDLE_SPINS", "1000".into())]);
+    let mut pg_writer = spawn("pg-writer", &aeron_dir, &control, &[]);
+    let mut oms = spawn_oms(&aeron_dir, &control);
+    let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+    wait_mgmt_up(&http).await;
+
+    // Created after the OMS booted: boot still seeds a trading account from
+    // the wallet for users it finds (removed by a later task).
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let user = shard0_user(&pg, &run, 1_000_000).await;
+
+    // Token required.
+    let anonymous = http.get(url("/mgmt/v1/health")).send().await.expect("health").status();
+    assert_eq!(anonymous, reqwest::StatusCode::UNAUTHORIZED);
+    let health: Value = http.get(url("/mgmt/v1/health")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
+    assert_eq!(health, json!({"status": "ok", "service": "oms", "shard": 0}));
+    let no_token = http
+        .post(url("/mgmt/v1/transfers"))
+        .json(&json!({"user_id": user, "direction": "to_trading", "amount_atoms": 1, "client_transfer_id": "x"}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(no_token, reqwest::StatusCode::UNAUTHORIZED);
+
+    // A user of shard 1.
+    let misdirected = http
+        .post(url("/mgmt/v1/transfers"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"user_id": user + 1, "direction": "to_trading", "amount_atoms": 1, "client_transfer_id": "x"}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(misdirected, reqwest::StatusCode::MISDIRECTED_REQUEST);
+
+    // In: arrives in the trading account; a repeat changes nothing.
+    let first = transfer(&http, user, "to_trading", 600_000, "in-1").await;
+    let id_in = first["transfer_id"].as_i64().unwrap();
+    wait_done(&pg, id_in, Duration::from_secs(10)).await;
+    let again = transfer(&http, user, "to_trading", 600_000, "in-1").await;
+    assert_eq!((again["transfer_id"].as_i64(), again["status"].as_str()), (Some(id_in), Some("done")));
+    assert_eq!((wallet(&pg, user).await, equity(&http, user).await), (400_000, 600_000));
+
+    // Out while pg-writer is stopped: applied in memory, the row stays
+    // Pending. Then the OMS dies and restarts while pg-writer is still
+    // stopped; the sweep finishes the row and the wallet is credited once.
+    signal(&pg_writer, "-STOP");
+    let out = transfer(&http, user, "to_funding", 200_000, "out-1").await;
+    let id_out = out["transfer_id"].as_i64().unwrap();
+    assert_eq!(out["status"], "pending");
+    assert_eq!(equity(&http, user).await, 400_000);
+    // Older than the sweep threshold (5 s) before the new OMS's first pass.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    oms.kill9();
+    oms = spawn_oms(&aeron_dir, &control);
+    wait_mgmt_up(&http).await;
+    signal(&pg_writer, "-CONT");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if !pg_writer.is_running() {
+        // Its Aeron client may have timed out while stopped; a restarted
+        // pg-writer replays the journal instead.
+        pg_writer = spawn("pg-writer", &aeron_dir, &control, &[]);
+    }
+    wait_done(&pg, id_out, Duration::from_secs(60)).await;
+    assert_eq!(wallet(&pg, user).await, 600_000, "wallet credited exactly once");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(wallet(&pg, user).await, 600_000, "no second credit");
+    assert_eq!(equity(&http, user).await, 400_000, "trading account debited exactly once");
+
+    for sql in [
+        "DELETE FROM transfers WHERE user_id = $1",
+        "DELETE FROM risk_accounts WHERE user_id = $1",
+        "DELETE FROM accounts WHERE user_id = $1",
+    ] {
+        let _ = sqlx::query(sql).bind(user).execute(&pg).await;
+    }
+    let _ = sqlx::query("DELETE FROM users WHERE email LIKE $1")
+        .bind(format!("oms_mgmt_{run}_%"))
+        .execute(&pg)
+        .await;
+    drop((oms, pg_writer));
+    println!("OMS-MGMT-TRANSFER-TEST-RAN");
+}

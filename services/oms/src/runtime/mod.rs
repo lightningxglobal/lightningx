@@ -2010,12 +2010,27 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         anyhow::ensure!(config.shard_count == lightning_domain::counter_shard::counter_shard_count(), "OMS shard routing mismatch");
         let order_meta = open_order_meta.clone();
         let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
-        // Transfers reach the workers through their management queues.
+        // Transfers reach the workers through their management queues; the
+        // oms-mgmt thread starts after hydration (above), as the sweep needs.
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
         crate::gateway_link::start(config.clone(), state.clone(), is_owner, mgmt.clone()).await?;
         crate::mgmt::start(config, state, mgmt, database_url)?;
         tokio::signal::ctrl_c().await?;
         return Ok(());
+    }
+    // Single desk: the transfer sweep applies directly, like the REST route.
+    // Started after hydration (above): its first pass runs right away.
+    {
+        let state = state.clone();
+        let persist = persist_pub.clone();
+        let shard = (
+            lightning_domain::counter_shard::counter_shard_for_desk_id(state.desk_id),
+            lightning_domain::counter_shard::counter_shard_count(),
+        );
+        tokio::spawn(async move {
+            let exec = crate::transfer::Executor::Direct { engine: &state.risk_engine, queue: &persist };
+            crate::transfer::sweep::run(&state.transfers, &state.db, &exec, shard).await;
+        });
     }
     let app = router(state).layer(cors);
     let addr_str = format!("0.0.0.0:{port}");

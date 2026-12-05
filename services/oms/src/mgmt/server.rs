@@ -1,5 +1,5 @@
-//! The `oms-mgmt` runtime: the HTTP routes and the task that drains worker
-//! results every millisecond. Everything here runs
+//! The `oms-mgmt` runtime: the HTTP routes, the task that drains worker
+//! results every millisecond, and the transfer sweep. Everything here runs
 //! on that one thread, so the waiter map never crosses threads.
 
 use std::collections::HashMap;
@@ -238,7 +238,8 @@ async fn listen(ctx: Arc<Ctx>) {
     });
 }
 
-/// Body of the `oms-mgmt` thread.
+/// Body of the `oms-mgmt` thread. Start it only after the risk engine was
+/// hydrated: the sweep's first pass runs right away.
 pub(super) async fn run(config: Config, state: AppState, queues: MgmtQueues, database_url: String) {
     let db = match lightning_infra::db::create_pool_sized(&database_url, 2).await {
         Ok(db) => db,
@@ -249,13 +250,15 @@ pub(super) async fn run(config: Config, state: AppState, queues: MgmtQueues, dat
     };
     let shard = config.shard;
     let shards = OmsShardMap::new(config.shard_count).expect("shard count validated by Config");
+    let shard_count = config.shard_count;
     let waiters = Waiters::default();
     let dispatch = Arc::new(Dispatch { commands: queues.commands, config, waiters: waiters.clone() });
     tokio::spawn(drain_results(db.clone(), queues.results, waiters));
     let (transfers, engine) = (state.transfers, state.risk_engine);
     let ctx = Arc::new(Ctx { transfers, engine, db, dispatch, shard, shards });
-    listen(ctx).await;
-    std::future::pending::<()>().await;
+    listen(ctx.clone()).await;
+    let exec = Executor::Queue(&ctx.dispatch);
+    crate::transfer::sweep::run(&ctx.transfers, &ctx.db, &exec, (shard, shard_count)).await;
 }
 
 #[cfg(test)]

@@ -170,6 +170,10 @@ name = "oms_route"
 path = "tests/oms/oms_route.rs"
 
 [[test]]
+name = "oms_mgmt_transfer"
+path = "tests/oms/oms_mgmt_transfer.rs"
+
+[[test]]
 name = "counter_forward_routing"
 path = "tests/oms/counter_forward_routing.rs"
 

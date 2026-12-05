@@ -40,7 +40,8 @@ pub fn margin_state_frames(
                 symbol: *symbol,
                 side: pos.side.to_u8(),
                 leverage: pos.leverage,
-                _pad: [0; 6],
+                trading_account_no: 0,
+                _pad: [0; 4],
                 qty_lots: pos.qty_lots,
                 entry_price_ticks: pos.entry_price_ticks,
                 used_margin_atoms: pos.initial_margin,
@@ -53,6 +54,8 @@ pub fn margin_state_frames(
             frames.push(PersistFrame::position_delete(PositionDeletePayload {
                 user_id,
                 symbol: *symbol,
+                trading_account_no: 0,
+                _pad: [0; 6],
             }));
         }
     }

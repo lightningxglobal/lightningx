@@ -175,7 +175,9 @@ pub struct MatchingEventPayload {
 }
 
 /// Absolute swap-position state. Money in ATOMS (schema-022 convention),
-/// prices in ticks, quantities in lots. 56 bytes.
+/// prices in ticks, quantities in lots. `trading_account_no` took two of
+/// the former six padding bytes, so older frames read it as 0; writers
+/// ignore it for now. 64 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct PositionUpsertPayload {
@@ -183,7 +185,8 @@ pub struct PositionUpsertPayload {
     pub symbol: [u8; 16], // null-padded
     pub side: u8,         // 0 = long, 1 = short
     pub leverage: u8,
-    pub _pad: [u8; 6],
+    pub trading_account_no: u16,
+    pub _pad: [u8; 4],
     pub qty_lots: i64,
     pub entry_price_ticks: i64,
     pub used_margin_atoms: i64,
@@ -191,12 +194,17 @@ pub struct PositionUpsertPayload {
     pub cost_atoms: i64,
 }
 
-/// Position fully closed → DELETE (user_id, symbol). 24 bytes.
+/// Position fully closed → DELETE (user_id, symbol). `trading_account_no`
+/// was appended after the original 24 bytes; the frame's payload area is
+/// zero-filled, so older frames read it as 0. Writers ignore it for now.
+/// 32 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct PositionDeletePayload {
     pub user_id: i64,
     pub symbol: [u8; 16], // null-padded
+    pub trading_account_no: u16,
+    pub _pad: [u8; 6],
 }
 
 /// Absolute margin-account state. equity may be NEGATIVE (transient
@@ -274,6 +282,8 @@ const _: () = {
     assert!(size_of::<MatchingEventPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionUpsertPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionDeletePayload>() <= MAX_PAYLOAD);
+    assert!(size_of::<PositionUpsertPayload>() == 64);
+    assert!(size_of::<PositionDeletePayload>() == 32);
     assert!(size_of::<RiskAccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<RiskAccountSetPayload>() == 56);
     assert!(size_of::<TransferAppliedPayload>() == 88);
@@ -665,7 +675,8 @@ mod tests {
             symbol: pack_str("BTC_USDT"),
             side: 1, // short
             leverage: 20,
-            _pad: [0; 6],
+            trading_account_no: 0,
+            _pad: [0; 4],
             qty_lots: 1_000_000,
             entry_price_ticks: 5_000_000,
             used_margin_atoms: 25_000_000_000,
@@ -696,6 +707,8 @@ mod tests {
         let del = PositionDeletePayload {
             user_id: 42,
             symbol: pack_str("ETH_USDT"),
+            trading_account_no: 0,
+            _pad: [0; 6],
         };
         let f = PersistFrame::position_delete(del);
         let p = PersistFrame::from_bytes(f.as_bytes())
@@ -774,6 +787,63 @@ mod tests {
         let (auid, cash, ver, ano) = (a.user_id, a.cash_atoms, a.version, a.trading_account_no);
         assert_eq!((auid, cash, ver, ano), (9, 900, 12, 3));
         assert!(back.as_risk_account_set().is_none());
+    }
+
+    /// The trading account number sits in former padding (upsert) or after
+    /// the last field (delete): the frame and every older field keep their
+    /// place, and a frame written before the field existed reads 0.
+    #[test]
+    fn position_payloads_reserve_the_trading_account_number() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(FRAME_SIZE, 152);
+        assert_eq!(size_of::<PositionUpsertPayload>(), 64);
+        assert_eq!(
+            [
+                offset_of!(PositionUpsertPayload, user_id),
+                offset_of!(PositionUpsertPayload, symbol),
+                offset_of!(PositionUpsertPayload, side),
+                offset_of!(PositionUpsertPayload, leverage),
+                offset_of!(PositionUpsertPayload, trading_account_no),
+                offset_of!(PositionUpsertPayload, qty_lots),
+                offset_of!(PositionUpsertPayload, entry_price_ticks),
+                offset_of!(PositionUpsertPayload, used_margin_atoms),
+                offset_of!(PositionUpsertPayload, cost_atoms),
+            ],
+            [0, 8, 24, 25, 26, 32, 40, 48, 56],
+        );
+        assert_eq!(
+            [
+                offset_of!(PositionDeletePayload, user_id),
+                offset_of!(PositionDeletePayload, symbol),
+                offset_of!(PositionDeletePayload, trading_account_no),
+            ],
+            [0, 8, 24],
+        );
+
+        // Old layouts, written by hand: upsert with six zero pad bytes at
+        // 26, delete ending at 24. The rest of the payload is zero.
+        let old_frame = |kind: PersistKind, payload: &[u8]| {
+            let mut bytes = [0u8; FRAME_SIZE];
+            bytes[0] = kind as u8;
+            bytes[16..16 + payload.len()].copy_from_slice(payload);
+            PersistFrame::from_bytes(&bytes).expect("old frame parses")
+        };
+        let mut upsert = [0u8; 64];
+        upsert[..8].copy_from_slice(&42i64.to_le_bytes());
+        upsert[8..16].copy_from_slice(b"BTC_USDT");
+        upsert[24] = 1;
+        upsert[25] = 20;
+        upsert[32..40].copy_from_slice(&7i64.to_le_bytes());
+        let p = old_frame(PersistKind::PositionUpsert, &upsert).as_position_upsert().unwrap();
+        let (uid, side, lev, qty, no) = (p.user_id, p.side, p.leverage, p.qty_lots, p.trading_account_no);
+        assert_eq!((uid, side, lev, qty, no), (42, 1, 20, 7, 0));
+
+        let mut delete = [0u8; 24];
+        delete[..8].copy_from_slice(&42i64.to_le_bytes());
+        delete[8..16].copy_from_slice(b"ETH_USDT");
+        let p = old_frame(PersistKind::PositionDelete, &delete).as_position_delete().unwrap();
+        let (uid, no) = (p.user_id, p.trading_account_no);
+        assert_eq!((uid, unpack_str(&p.symbol), no), (42, "ETH_USDT", 0));
     }
 
     #[test]

@@ -83,7 +83,8 @@ fn position_frame(seq: u64, user_id: i64) -> PersistFrame {
         symbol: pack_str(POS_SYMBOL),
         side: 0,
         leverage: 10,
-        _pad: [0; 6],
+        trading_account_no: 0,
+        _pad: [0; 4],
         qty_lots: seq as i64, // strictly increasing → last wins
         entry_price_ticks: 5_000_000,
         used_margin_atoms: seq as i64 * 100,

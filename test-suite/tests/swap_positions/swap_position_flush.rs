@@ -57,7 +57,8 @@ fn pos_frame(user: i64, qty: i64, entry: i64, margin_atoms: i64) -> PersistFrame
         symbol: pack_str("BTC_USDT"),
         side: 0, // long
         leverage: 10,
-        _pad: [0; 6],
+        trading_account_no: 0,
+        _pad: [0; 4],
         qty_lots: qty,
         entry_price_ticks: entry,
         used_margin_atoms: margin_atoms,
@@ -155,6 +156,8 @@ async fn margin_frames_flush_exactly_once() {
         PersistFrame::position_delete(PositionDeletePayload {
             user_id: user,
             symbol: pack_str("BTC_USDT"),
+            trading_account_no: 0,
+            _pad: [0; 6],
         }),
         5
     )));
@@ -177,6 +180,8 @@ async fn margin_frames_flush_exactly_once() {
         PersistFrame::position_delete(PositionDeletePayload {
             user_id: user,
             symbol: pack_str("BTC_USDT"),
+            trading_account_no: 0,
+            _pad: [0; 6],
         }),
         7
     )));

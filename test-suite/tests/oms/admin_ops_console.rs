@@ -104,7 +104,13 @@ async fn register_login(http: &reqwest::Client, email: &str) -> String {
 }
 
 async fn place_status(http: &reqwest::Client, token: &str) -> reqwest::StatusCode {
-    http.post(format!("{}/api/orders", base()))
+    place_reply(http, token).await.0
+}
+
+/// The HTTP status and the `reason` of the reply (null when accepted).
+async fn place_reply(http: &reqwest::Client, token: &str) -> (reqwest::StatusCode, Value) {
+    let response = http
+        .post(format!("{}/api/orders", base()))
         .bearer_auth(token)
         .json(&json!({
             "symbol": SYMBOL, "side": "buy", "order_type": "limit",
@@ -112,8 +118,10 @@ async fn place_status(http: &reqwest::Client, token: &str) -> reqwest::StatusCod
         }))
         .send()
         .await
-        .expect("place")
-        .status()
+        .expect("place");
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    (status, body["reason"].clone())
 }
 
 async fn set_config(http: &reqwest::Client, body: Value) -> reqwest::StatusCode {
@@ -193,9 +201,10 @@ async fn halt_resume_and_fee_override_persist() {
     // Halt → order rejected at the REST edge.
     assert!(set_config(&http, json!({"symbol": SYMBOL, "trading_halted": true})).await.is_success());
     tokio::time::sleep(Duration::from_millis(200)).await;
+    // Refused before an id: 400 with the reason (21).
     assert_eq!(
-        place_status(&http, &token).await,
-        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        place_reply(&http, &token).await,
+        (reqwest::StatusCode::BAD_REQUEST, json!("instrument_not_trading")),
         "halted symbol must reject new orders"
     );
 
@@ -229,8 +238,8 @@ async fn halt_resume_and_fee_override_persist() {
     wait_rest_up(&http).await;
     // The reborn desk hydrated trading_halted=true → still rejects.
     assert_eq!(
-        place_status(&http, &token).await,
-        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        place_reply(&http, &token).await,
+        (reqwest::StatusCode::BAD_REQUEST, json!("instrument_not_trading")),
         "halt survives desk restart via hydrate"
     );
 

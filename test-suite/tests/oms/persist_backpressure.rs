@@ -5,7 +5,7 @@
 //! the persist stream after a few hundred frames, and the desk runs with
 //! `PERSIST_QUEUE_CAP=256` (admission gate at 128 queued frames). Expected:
 //!
-//!   * some orders are answered `system busy` (503) and have no row: they
+//!   * some orders are answered `system_busy` (503) and have no row: they
 //!     were refused before getting an id;
 //!   * no process panics or exits (the drain thread's publication stays
 //!     driven);
@@ -222,9 +222,10 @@ async fn writers_stopped_then_restarted_lose_no_row() {
     let _redis_writer = spawn("redis-writer", &aeron_dir, &control, &[]);
 
     // Refused orders have no row; every order that got an id has one: the
-    // placed ones and those whose engine answer timed out (504) or whose
-    // command could not be queued (502). Other answers (4xx, a 503 other
-    // than system busy) refuse before the id.
+    // placed ones, which now include those whose engine answer timed out or
+    // whose command could not be queued (both 200 with the order; 502/504
+    // only from an older OMS). Other answers (4xx, a 503 other than
+    // system_busy) refuse before the id.
     let owed: Vec<&str> = answers
         .iter()
         .filter(|(_, a)| matches!(a, Answer::Placed | Answer::Other(502 | 504)))

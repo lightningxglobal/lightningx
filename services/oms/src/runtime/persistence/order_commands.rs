@@ -193,5 +193,24 @@ mod tests {
         assert_eq!((qty, filled), (0.2, 0.2));
         assert_eq!(unpack_str(&row.symbol), "BTC_USDT");
         assert_eq!(unpack_str(&row.client_order_id), "c-1");
+
+        // Buy = 0: the byte old writers (huginn / muninn) decode.
+        db_upsert_order(
+            43,
+            77,
+            pack_str("BTC_USDT"),
+            Side::Buy,
+            pack_str("limit"),
+            50_000.0,
+            0.2,
+            0.0,
+            DbOrderStatus::Completed.as_u8(),
+            0.0,
+            pack_str("c-2"),
+            &persist,
+        );
+        let frame = persist.pop().expect("one frame");
+        let side = frame.as_order_upsert().expect("an insert frame").side;
+        assert_eq!(side, 0, "buy = 0");
     }
 }

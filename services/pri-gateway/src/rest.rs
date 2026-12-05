@@ -227,15 +227,6 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
                 body,
             )
         }
-        path if path.starts_with("/api/orders/") || path.starts_with("/api/trigger-orders/") => {
-            let claims = authenticated_user(service_token)?;
-            (
-                router.owner(claims.sub)?,
-                Some(claims.sub),
-                Principal::User(claims),
-                body,
-            )
-        }
         _ => return Err(StatusCode::NOT_FOUND),
     };
     router
@@ -279,4 +270,90 @@ fn authenticated_user(token: Option<&str>) -> Result<user_service::Claims, Statu
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossbeam_queue::ArrayQueue;
+    use dashmap::DashMap;
+    use lightning_transport::gateway_link::oms_link::OmsShardMap;
+    use lightning_transport::gateway_link::oms_rpc::packet_into_request;
+    use std::sync::atomic::AtomicU64;
+
+    const SHARDS: u16 = 4;
+    const USER: i64 = 7;
+
+    fn rest_router() -> RestRouter {
+        let gateway = Arc::new(Gateway {
+            id: 1,
+            epoch: 1,
+            shards: OmsShardMap::new(SHARDS).unwrap(),
+            next_connection: AtomicU64::new(1),
+            commands: ArrayQueue::new(8),
+            connections: DashMap::new(),
+            pending_rest: DashMap::new(),
+            api_keys: None,
+        });
+        RestRouter::new(gateway, SHARDS, None)
+    }
+
+    fn request(method: &str, uri: &str) -> Request {
+        let token = user_service::refresh_token(&user_service::Claims {
+            sub: USER,
+            email: String::new(),
+            exp: 0,
+        })
+        .unwrap();
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// The old path-parameter order routes are not forwarded to any OMS.
+    #[tokio::test]
+    async fn order_path_params_are_not_forwarded() {
+        let router = rest_router();
+        for (method, uri) in [
+            ("GET", "/api/orders/5"),
+            ("DELETE", "/api/orders/5"),
+            ("DELETE", "/api/trigger-orders/5"),
+            ("GET", "/api/trigger-orders/5"),
+        ] {
+            let result = forward_request(router.clone(), request(method, uri)).await;
+            assert_eq!(result.err(), Some(StatusCode::NOT_FOUND), "{method} {uri}");
+            assert!(router.gateway.commands.is_empty(), "{method} {uri} reached an OMS");
+        }
+    }
+
+    /// The query-parameter routes go to the caller's owning shard with the
+    /// query string intact.
+    #[tokio::test]
+    async fn order_query_routes_go_to_the_owner_shard() {
+        let owner = OmsShardMap::new(SHARDS).unwrap().owner(USER).unwrap();
+        for (method, uri) in [
+            ("GET", "/api/orders?order_id=5"),
+            ("DELETE", "/api/orders?order_id=5"),
+            ("DELETE", "/api/orders"),
+            ("GET", "/api/orders?status=untriggered"),
+            ("POST", "/api/trigger-orders"),
+        ] {
+            let router = rest_router();
+            let task = tokio::spawn(forward_request(router.clone(), request(method, uri)));
+            let command = loop {
+                if let Some(command) = router.gateway.commands.pop() {
+                    break command;
+                }
+                tokio::task::yield_now().await;
+            };
+            task.abort();
+            assert_eq!(command.shard, owner, "{method} {uri}");
+            let (forwarded, _) = packet_into_request(&command.payload).unwrap();
+            assert_eq!(forwarded.method().as_str(), method);
+            assert_eq!(forwarded.uri().to_string(), uri);
+        }
+    }
 }

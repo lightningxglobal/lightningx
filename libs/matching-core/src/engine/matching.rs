@@ -267,6 +267,10 @@ impl MatchingEngine {
 
     /// 批量撮合多个订单（最多40个），共享TradeEvent批处理以提升性能
     /// 所有订单的TradeEvent被收集到一个batch中，最后一次性发送
+    ///
+    /// Benchmarks only — not for a publishing engine: it consumes trade ids
+    /// (`trade_sequence`) without reporting `first_trade_id`, so its fills
+    /// cannot be published with their ids. Use `place_order(s)`.
     #[inline]
     pub fn match_orders_batch(
         &mut self,

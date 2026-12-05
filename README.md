@@ -273,6 +273,31 @@ Earlier changes in this version that set the deploy order (all one wipe deploy):
   pg-writer replays what it missed after a restart; without it, frames in the Aeron term buffer
   are lost to a pg-writer that dies before reading them.
 
+#### Engine trade ids
+
+A trade's id is the matching engine's per-symbol trade sequence: from 1, +1 per fill, carried
+by engine snapshots, journal replay and execution-log replay; a boot that seeds the books from
+PostgreSQL (no journal, no execution log) continues after `MAX(trade_id)` of the symbol in
+`trades`. The engine sends it in `TradeNotification.sequence` and, on a taker execution
+(OrderUpdate kind 6), in the 8 bytes that hold `remaining_qty` on the other kinds (always 0
+there before). The frame keeps its template and size and no OMS reads that slot on kind 6, so
+the engine and the OMS need not be upgraded together for it; an OMS reading an older engine
+sees "no trade id".
+
+- Upgrading the engine needs no execution-log wipe: replay accepts a recorded taker execution
+  without an id where the new engine produces one with its id.
+- Rolling the engine back across this change in execution-log mode (`MATCHER_EXECUTION_DIR`)
+  requires clearing the execution logs first: the older engine's replay sees the id bytes as a
+  divergence and stops.
+- No-rollback point: once the OMS writes trades by trade id, an engine older than this change
+  restarts its published ids at 1 on every boot and reuses stored ids; pg-writer counts the
+  collisions and the colliding trades are not stored.
+- A PostgreSQL-seeded engine boot is best effort: trades the OMS or pg-writer had not yet
+  written when the engine restarted are not in `MAX(trade_id)`, so their ids are issued again.
+  If only the engine restarted, the OMS may then skip a maker's settlement whose reused id is
+  not above the maker order's last seen trade id (`settle_trades.rs`, `last_maker_trade_seq`).
+  Journal and execution-log boots do not have this gap.
+
 #### Accounts and wipe
 
 - Before deploying it, wipe PostgreSQL, Redis, the Aeron archive and the matcher journal.

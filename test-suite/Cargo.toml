@@ -210,6 +210,10 @@ name = "transfer_repository"
 path = "tests/accounts/transfer_repository.rs"
 
 [[test]]
+name = "loss_is_not_withdrawable"
+path = "tests/accounts/loss_is_not_withdrawable.rs"
+
+[[test]]
 name = "account_service"
 path = "tests/account_service/account_service.rs"
 

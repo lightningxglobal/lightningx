@@ -199,6 +199,118 @@ pub async fn transfer_to_trading(http: &reqwest::Client, base: &str, token: &str
     }
 }
 
+/// The money on record in PostgreSQL for a set of users, read in one
+/// statement (one snapshot). Conservation: `wallets + trading_cash +
+/// pending_in` plus the insurance fund's change equals what was paid in.
+/// Fees and funding residue go to the insurance fund; realised PnL and
+/// funding payments move between the users' cash; a Pending transfer in
+/// has left the wallet but not yet reached the trading account, while a
+/// Pending transfer out has changed neither row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FundsOnRecord {
+    /// Σ USDT wallet balances (a withdrawal hold is still in the balance).
+    pub wallets: i64,
+    /// Σ `risk_accounts.cash_atoms`: trading-account equity without uPnL.
+    pub trading_cash: i64,
+    /// Σ amounts of the users' Pending transfers into trading.
+    pub pending_in: i64,
+    /// The global insurance fund.
+    pub insurance: i64,
+}
+
+impl FundsOnRecord {
+    pub fn users_total(&self) -> i64 {
+        self.wallets + self.trading_cash + self.pending_in
+    }
+}
+
+pub async fn funds_on_record(pg: &sqlx::PgPool, users: &[i64]) -> FundsOnRecord {
+    let (wallets, trading_cash, pending_in, insurance): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COALESCE(SUM(balance_atoms), 0)::bigint FROM accounts
+              WHERE user_id = ANY($1) AND asset = 'USDT'),
+            (SELECT COALESCE(SUM(cash_atoms), 0)::bigint FROM risk_accounts
+              WHERE user_id = ANY($1)),
+            (SELECT COALESCE(SUM(amount_atoms), 0)::bigint FROM transfers
+              WHERE user_id = ANY($1) AND direction = $2 AND status = $3),
+            (SELECT COALESCE(SUM(balance_atoms), 0)::bigint FROM insurance_fund)",
+    )
+    .bind(users)
+    .bind(i16::from(lightning_model::TransferDirection::ToTrading.code()))
+    .bind(i16::from(lightning_model::TransferStatus::Pending.code()))
+    .fetch_one(pg)
+    .await
+    .expect("funds on record");
+    FundsOnRecord { wallets, trading_cash, pending_in, insurance }
+}
+
+pub type WsSocket = fastwebsockets::WebSocket<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
+
+struct SpawnExecutor;
+
+impl<F: std::future::Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for SpawnExecutor {
+    fn execute(&self, future: F) {
+        tokio::spawn(future);
+    }
+}
+
+/// Opens `ws://127.0.0.1:<port>/ws` and authenticates with a JWT.
+pub async fn ws_connect(port: u16, token: &str) -> WsSocket {
+    use fastwebsockets::{Frame, handshake};
+    let address = format!("127.0.0.1:{port}");
+    let request = hyper::Request::builder()
+        .uri(format!("http://{address}/ws"))
+        .header("Host", &address)
+        .header("Upgrade", "websocket")
+        .header("Connection", "upgrade")
+        .header("Sec-WebSocket-Key", handshake::generate_key())
+        .header("Sec-WebSocket-Version", "13")
+        .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+        .expect("ws request");
+    let stream = tokio::net::TcpStream::connect(&address).await.expect("ws connect");
+    let (mut socket, _) = handshake::client(&SpawnExecutor, request, stream).await.expect("ws handshake");
+    let login = serde_json::json!({"type": "auth", "token": token}).to_string();
+    socket.write_frame(Frame::text(login.into_bytes().into())).await.expect("ws auth send");
+    let auth = tokio::time::timeout(Duration::from_secs(5), socket.read_frame())
+        .await
+        .expect("ws auth reply in time")
+        .expect("ws auth reply");
+    assert_eq!(
+        auth.payload.first(),
+        Some(&lightning_transport::wire::ws_sbe::AUTH_OK),
+        "ws auth failed"
+    );
+    socket
+}
+
+/// A trading-account update (frame type 16): (equity, available,
+/// used_margin, order_margin, unrealized_pnl, transferable, status).
+pub type AccountUpdate = (i64, i64, i64, i64, i64, i64, u8);
+
+/// Reads frames until a trading-account update satisfies `want`; other
+/// frames and non-matching updates are skipped. Panics after `within`,
+/// naming the last update seen.
+pub async fn ws_account_update(
+    socket: &mut WsSocket,
+    within: Duration,
+    want: impl Fn(&AccountUpdate) -> bool,
+) -> AccountUpdate {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut last = None;
+    loop {
+        let frame = tokio::time::timeout_at(deadline, socket.read_frame())
+            .await
+            .unwrap_or_else(|_| panic!("no matching trading-account update in {within:?}; last seen {last:?}"))
+            .expect("ws read");
+        if let Some(update) = lightning_transport::wire::ws_sbe::decode_trading_account_update(&frame.payload) {
+            if want(&update) {
+                return update;
+            }
+            last = Some(update);
+        }
+    }
+}
+
 /// Deterministic LCG for reproducible chaos timing.
 pub struct Lcg(pub u64);
 impl Lcg {

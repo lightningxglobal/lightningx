@@ -710,6 +710,24 @@ mod load_account_tests {
         println!("withdrawal-transfer race: done");
     }
 
+    /// Topping up the robot keeps its withdrawal holds.
+    #[tokio::test]
+    async fn robot_funds_keep_withdrawal_holds() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let (state, robot) = pg_user(&pg, Some(1_000)).await;
+        assert_eq!(request_withdrawal(&state, robot, 100).await.status(), StatusCode::OK);
+
+        let claims = user_service::Claims { sub: robot, email: "robot@lightningx.exchange".into(), exp: usize::MAX };
+        let response = with_principal(Principal::User(claims), handle_robot_funds(State(state), HeaderMap::new()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(wallet_atoms(&pg, robot).await, (10_000_000 * ONE_USDT, 101 * ONE_USDT));
+    }
+
     /// `/api/accounts` reads PostgreSQL, so a transfer shows at once.
     #[tokio::test]
     async fn accounts_show_a_transfer_at_once() {

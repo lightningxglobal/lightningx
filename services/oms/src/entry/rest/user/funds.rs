@@ -367,7 +367,6 @@ pub(crate) async fn handle_robot_funds(State(s): State<AppState>, headers: Heade
          VALUES ($1, 'USDT', 1000000000000000, 0)
          ON CONFLICT (user_id, asset) DO UPDATE
          SET balance_atoms = GREATEST(accounts.balance_atoms, EXCLUDED.balance_atoms),
-             frozen_atoms = 0,
              updated_at = NOW()",
     )
     .bind(user_id)

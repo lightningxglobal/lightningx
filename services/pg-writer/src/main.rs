@@ -256,6 +256,7 @@ async fn main() -> anyhow::Result<()> {
     let mut total_applied: u64 = 0;
     let mut total_flushes: u64 = 0;
     let mut last_log = Instant::now();
+    let mut last_parked_log = Instant::now();
     let mut last_reconcile = Instant::now();
 
     loop {
@@ -328,13 +329,17 @@ async fn main() -> anyhow::Result<()> {
                 let v = batch.seq_gap_frames;
                 move || v as f64
             });
+            lightning_infra::metrics::register_gauge("pgw_order_coid_conflicts_total", {
+                let v = batch.coid_conflicts();
+                move || v as f64
+            });
             let sc = batch.skip_counts();
             info!(
                 "pg-writer: applied={} flushes={} skipped={} bridge_dropped=0 bridge_backpressure={} queue_depth={} \
                  [unknown_kind={} upsert_bad_status={} upsert_bad_ts={} upsert_empty_str={} \
                  fill_bad_status={} account_empty_asset={} trade_empty_symbol={} \
                  trade_bad_ts={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={}] \
-                 ckpt[dup={} gap={} restarts={}]",
+                 ckpt[dup={} gap={} restarts={}] coid_conflicts={}",
                 total_applied,
                 total_flushes,
                 batch.skipped(),
@@ -355,8 +360,27 @@ async fn main() -> anyhow::Result<()> {
                 batch.duplicate_seq_frames,
                 batch.seq_gap_frames,
                 batch.publisher_restarts,
+                batch.coid_conflicts(),
             );
             last_log = Instant::now();
+        }
+
+        // Order status changes still waiting for their insert frame. A
+        // growing count or an old oldest row means inserts were lost.
+        if last_parked_log.elapsed() >= Duration::from_secs(60) {
+            last_parked_log = Instant::now();
+            match sqlx::query_as::<_, (i64, Option<String>)>(
+                "SELECT COUNT(*), MIN(parked_at)::text FROM order_parked_updates",
+            )
+            .fetch_one(&pg)
+            .await
+            {
+                Ok((rows, oldest)) => {
+                    lightning_infra::metrics::register_gauge("pgw_order_parked_updates", move || rows as f64);
+                    info!("order_parked_updates: rows={rows} oldest={oldest:?}");
+                }
+                Err(e) => warn!("order_parked_updates count failed: {e}"),
+            }
         }
 
         // Periodic account invariant sweep (read-only; see desk::reconcile).

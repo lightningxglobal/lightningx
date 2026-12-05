@@ -19,7 +19,14 @@ fn advance_order_state(old: &str, new: &str) -> String {
 /// which case the row is inserted already terminal). An existing row is
 /// only advanced, never reopened. Then apply the status/fill changes that
 /// were parked because they arrived before their insert.
-pub(crate) async fn flush_upserts(conn: &mut PgConnection, rows: &[UpsertRow]) -> anyhow::Result<usize> {
+///
+/// Returns the rows written and how many rows were stored without their
+/// client order id because another order already holds it (see
+/// [`clear_taken_client_ids`]).
+pub(crate) async fn flush_upserts(
+    conn: &mut PgConnection,
+    rows: &[UpsertRow],
+) -> anyhow::Result<(usize, u64)> {
     // One row per id — PG's ON CONFLICT DO UPDATE rejects batches that
     // touch the same row twice — and the most advanced state of the batch.
     let keep_idx = dedup_most_advanced_indices(rows, |r| (r.id, r.status, r.filled_atoms));
@@ -53,6 +60,7 @@ pub(crate) async fn flush_upserts(conn: &mut PgConnection, rows: &[UpsertRow]) -
         coids.push(r.client_order_id.clone());
         createds.push(r.created_at);
     }
+    let coid_conflicts = clear_taken_client_ids(&mut *conn, &ids, &user_ids, &mut coids).await?;
 
     let res = sqlx::query(&format!(
         r#"
@@ -115,7 +123,47 @@ pub(crate) async fn flush_upserts(conn: &mut PgConnection, rows: &[UpsertRow]) -
     .bind(&ids)
     .execute(&mut *conn)
     .await?;
-    Ok((res.rows_affected() + parked.rows_affected()) as usize)
+    Ok(((res.rows_affected() + parked.rows_affected()) as usize, coid_conflicts))
+}
+
+/// Drop the client order id of every row whose (user_id, client_order_id)
+/// another order already holds, in PG or earlier in this batch. The unique
+/// index on that pair would otherwise fail the whole batch on every retry
+/// and stop the lane for good. The first holder keeps the id; the
+/// newcomer's order is still stored, without it. Returns how many ids
+/// were dropped.
+async fn clear_taken_client_ids(
+    conn: &mut PgConnection,
+    ids: &[i64],
+    user_ids: &[i64],
+    coids: &mut [Option<String>],
+) -> anyhow::Result<u64> {
+    if coids.iter().all(Option::is_none) {
+        return Ok(0);
+    }
+    let taken: std::collections::HashSet<i64> = sqlx::query_scalar(
+        "SELECT t.id
+           FROM UNNEST($1::bigint[], $2::bigint[], $3::varchar[]) AS t(id, user_id, coid)
+           JOIN orders o ON o.user_id = t.user_id AND o.client_order_id = t.coid AND o.id <> t.id",
+    )
+    .bind(ids)
+    .bind(user_ids)
+    .bind(&*coids)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut dropped = 0;
+    for ((id, user_id), coid) in ids.iter().zip(user_ids).zip(coids.iter_mut()) {
+        let Some(c) = coid.as_deref() else { continue };
+        if taken.contains(id) || !seen.insert((*user_id, c.to_owned())) {
+            tracing::debug!(order_id = id, user_id, client_order_id = c, "client order id already taken; stored without it");
+            *coid = None;
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
 }
 
 /// Apply status/fill changes (fills, cancels, rejections). Only open rows
@@ -138,7 +186,7 @@ pub(crate) async fn flush_fills(conn: &mut PgConnection, rows: &[FillRow]) -> an
         filled_atoms.push(r.filled_atoms);
         statuses.push(r.status.to_string());
     }
-    let res = sqlx::query(&format!(
+    let updated = sqlx::query(&format!(
         r#"
         UPDATE orders AS o SET
             {advance},
@@ -146,14 +194,20 @@ pub(crate) async fn flush_fills(conn: &mut PgConnection, rows: &[FillRow]) -> an
         FROM UNNEST($1::bigint[], $2::bigint[], $3::varchar[])
             AS v(id, filled_atoms, status)
         WHERE o.id = v.id AND o.status IN ('PENDING','TRADING')
+        RETURNING o.id
         "#,
         advance = advance_order_state("o", "v"),
     ))
     .bind(&ids)
     .bind(&filled_atoms)
     .bind(&statuses)
-    .execute(&mut *conn)
-    .await?;
+    .fetch_all(&mut *conn)
+    .await?
+    .len();
+    // Every id moved an open row: nothing can need parking.
+    if updated == ids.len() {
+        return Ok(updated);
+    }
     let parked = sqlx::query(&format!(
         r#"
         INSERT INTO order_parked_updates AS p (id, filled_atoms, status)
@@ -174,12 +228,12 @@ pub(crate) async fn flush_fills(conn: &mut PgConnection, rows: &[FillRow]) -> an
     .execute(&mut *conn)
     .await?;
     if parked.rows_affected() > 0 {
-        tracing::info!(
+        tracing::debug!(
             parked = parked.rows_affected(),
             "order status changes parked until their insert frame lands"
         );
     }
-    Ok((res.rows_affected() + parked.rows_affected()) as usize)
+    Ok(updated + parked.rows_affected() as usize)
 }
 
 /// S3.3: apply one funding settlement inside the flush transaction.

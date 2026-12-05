@@ -43,6 +43,9 @@ pub struct PgWriteBatch {
     /// Huge forward jumps (publisher restarted with a fresh clock-seeded
     /// sequence) — informational, not data loss.
     pub publisher_restarts: u64,
+    /// Orders stored without their client order id because another order
+    /// already held it (committed flushes only).
+    pub coid_conflicts: u64,
 }
 
 impl PgWriteBatch {
@@ -126,8 +129,11 @@ impl PgWriteBatch {
         let mut tx = pool.begin().await?;
         let mut total = 0;
 
+        let mut coid_conflicts = 0;
         if !self.upserts.is_empty() {
-            total += flush_upserts(&mut *tx, &self.upserts).await?;
+            let (rows, conflicts) = flush_upserts(&mut *tx, &self.upserts).await?;
+            total += rows;
+            coid_conflicts = conflicts;
         }
         if !self.fills.is_empty() {
             total += flush_fills(&mut *tx, &self.fills).await?;
@@ -187,6 +193,10 @@ impl PgWriteBatch {
             flush_checkpoints(&mut tx, &self.pending_max_seq, self.lane).await?;
         }
         tx.commit().await?;
+        if coid_conflicts > 0 {
+            self.coid_conflicts += coid_conflicts;
+            warn_coid_conflicts(self.coid_conflicts);
+        }
 
         // COMMIT succeeded → promote the batch's checkpoint into the floor.
         for (publisher_id, seq) in self.pending_max_seq.drain() {
@@ -209,6 +219,22 @@ impl PgWriteBatch {
         self.pending_funding = None;
 
         Ok(total)
+    }
+}
+
+/// At most one warning per 10 s for client order id conflicts.
+fn warn_coid_conflicts(total: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 10 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::warn!(
+            total,
+            "orders stored without their client order id: another order already holds it"
+        );
     }
 }
 

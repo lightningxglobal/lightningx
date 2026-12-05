@@ -292,6 +292,86 @@ async fn cancel_before_insert_lands_the_row_already_cancelled() {
     cleanup(&pg, user_id).await;
 }
 
+/// A second order with a client order id another order already holds must
+/// not stop the lane: the unique (user_id, client_order_id) index would
+/// fail every retry of the batch forever. The newcomer is stored without
+/// a client id, counted, and the lane and its checkpoint move on.
+#[tokio::test]
+async fn duplicate_client_order_id_does_not_wedge_the_lane() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    const PUBLISHER: u16 = 64_062;
+    let _ = sqlx::query("DELETE FROM persist_checkpoints WHERE publisher_id = $1")
+        .bind(i32::from(PUBLISHER))
+        .execute(&pg)
+        .await;
+    let with_coid = |id: i64, coid: &str, seq: u64| {
+        let mut p = upsert(id, user_id, PENDING).as_order_upsert().unwrap();
+        p.client_order_id = pack_str(coid);
+        let mut f = PersistFrame::order_upsert(p);
+        f.publisher_id = PUBLISHER;
+        f.seq = seq;
+        f
+    };
+    let (first, second, third, fourth, fifth) = (
+        order_id(user_id, 1),
+        order_id(user_id, 2),
+        order_id(user_id, 3),
+        order_id(user_id, 4),
+        order_id(user_id, 5),
+    );
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&with_coid(first, "K", 1)));
+    batch.flush(&pg).await.expect("flush first");
+
+    // Taken by another order already in PG, and twice inside one batch.
+    assert!(batch.push(&with_coid(second, "K", 2)));
+    assert!(batch.push(&with_coid(third, "K2", 3)));
+    assert!(batch.push(&with_coid(fourth, "K2", 4)));
+    batch.flush(&pg).await.expect("a duplicate client id must not fail the flush");
+    assert_eq!(batch.coid_conflicts, 2);
+
+    let coids: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, client_order_id FROM orders WHERE user_id = $1 ORDER BY id",
+    )
+    .bind(user_id)
+    .fetch_all(&pg)
+    .await
+    .unwrap();
+    assert_eq!(
+        coids,
+        vec![
+            (first, Some("K".into())),
+            (second, None),
+            (third, Some("K2".into())),
+            (fourth, None),
+        ]
+    );
+
+    // The lane keeps going and the checkpoint follows.
+    assert!(batch.push(&with_coid(fifth, "K3", 5)));
+    batch.flush(&pg).await.expect("flush after the conflict");
+    let checkpoint: i64 =
+        sqlx::query_scalar("SELECT last_seq FROM persist_checkpoints WHERE publisher_id = $1")
+            .bind(i32::from(PUBLISHER))
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+    assert_eq!(checkpoint, 5);
+
+    let _ = sqlx::query("DELETE FROM persist_checkpoints WHERE publisher_id = $1")
+        .bind(i32::from(PUBLISHER))
+        .execute(&pg)
+        .await;
+    cleanup(&pg, user_id).await;
+}
+
 #[tokio::test]
 async fn account_set_is_refused_and_changes_nothing() {
     let Some(pg) = try_pg().await else {

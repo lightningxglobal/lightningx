@@ -562,7 +562,6 @@ async fn run_worker(
     let mut sessions = HashMap::<SessionKey, Session>::new();
     let mut admissions = HashMap::<(i64, String), Admission>::new();
     let mut history = VecDeque::<(i64, String)>::new();
-    let mut evicted = false;
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
     loop {
         let packet = commands.pop();
@@ -654,7 +653,10 @@ async fn run_worker(
                             }
                         } else {
                             let existing =
-                                if let Some((uid, key)) = order_key.as_ref().filter(|_| evicted) {
+                                // A client order id missing from the cache may still be
+                                // taken: evicted, or admitted before this process started
+                                // (order rows and their client ids are permanent in PG).
+                                if let Some((uid, key)) = order_key.as_ref() {
                                     sqlx::query_scalar::<_, i64>(
                                     "SELECT id FROM orders WHERE user_id=$1 AND client_order_id=$2",
                                 )
@@ -695,7 +697,6 @@ async fn run_worker(
                                         if history.len() == ADMISSION_CACHE_CAPACITY {
                                             let oldest = history.pop_front().unwrap();
                                             admissions.remove(&oldest);
-                                            evicted = true;
                                         }
                                         history.push_back(key.clone());
                                         admissions.insert(

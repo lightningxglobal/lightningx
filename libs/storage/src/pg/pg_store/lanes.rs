@@ -130,6 +130,11 @@ impl PgWriteLanes {
         self.lanes.iter().map(PgWriteBatch::skipped).sum()
     }
 
+    /// Orders stored without their client order id, all lanes.
+    pub fn coid_conflicts(&self) -> u64 {
+        self.lanes.iter().map(|lane| lane.coid_conflicts).sum()
+    }
+
     pub fn skip_counts(&self) -> SkipCounts {
         self.lanes.iter().fold(SkipCounts::default(), |sum, lane| sum + lane.skip_counts())
     }

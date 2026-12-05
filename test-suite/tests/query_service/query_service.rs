@@ -171,6 +171,16 @@ fn ids(body: &Value) -> Vec<i64> {
         .collect()
 }
 
+/// The `order_id` (a decimal string) of every order item.
+fn order_ids(body: &Value) -> Vec<i64> {
+    body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .map(|r| r["order_id"].as_str().expect("order_id string").parse().unwrap())
+        .collect()
+}
+
 /// The paging fields and the constant freshness fields of a list body.
 fn assert_page(body: &Value, page: i64, page_size: i64, total: i64, total_pages: i64) {
     assert_eq!(body["page"], page, "{body}");
@@ -361,27 +371,28 @@ async fn query_service_serves_a_users_own_data() {
 
     // Orders: newest first, status aliases, symbol filter, page size.
     let (_, body) = q("/api/orders".into(), a).await;
-    assert_eq!(ids(&body), [990450105, 990450104, 990450103, 990450102, 990450101]);
+    assert_eq!(order_ids(&body), [990450105, 990450104, 990450103, 990450102, 990450101]);
     assert_page(&body, 1, 20, 5, 1);
     let (_, body) = q("/api/orders?status=open".into(), a).await;
-    assert_eq!(ids(&body), [990450102, 990450101]);
+    assert_eq!(order_ids(&body), [990450102, 990450101]);
     assert_eq!(body["total"], 2);
     let (_, body) = q("/api/orders?status=history".into(), a).await;
-    assert_eq!(ids(&body), [990450105, 990450104, 990450103]);
+    assert_eq!(order_ids(&body), [990450105, 990450104, 990450103]);
     assert_eq!(body["total"], 3);
     let (_, body) = q("/api/orders?status=canceled".into(), a).await;
-    assert_eq!(ids(&body), [990450104]);
-    assert_eq!((&body["items"][0]["status"], &body["items"][0]["reason"]), (&json!(5), &json!(1)));
-    let (_, body) = q("/api/orders?status=CANCELED".into(), a).await;
-    assert_eq!(ids(&body), Vec::<i64>::new(), "an unknown status name matches nothing");
+    assert_eq!(order_ids(&body), [990450104]);
+    assert_eq!((&body["items"][0]["status"], &body["items"][0]["reason"]), (&json!("canceled"), &json!("user_canceled")));
+    let (status, body) = q("/api/orders?status=CANCELED".into(), a).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown status name is refused");
+    assert!(body["error"].is_string());
     let (_, body) = q("/api/orders?symbol=ETH_USDT".into(), a).await;
-    assert_eq!(ids(&body), [990450105, 990450104]);
+    assert_eq!(order_ids(&body), [990450105, 990450104]);
     assert_eq!(body["total"], 2);
     let (_, body) = q("/api/orders?limit=2".into(), a).await;
-    assert_eq!(ids(&body), [990450105, 990450104]);
+    assert_eq!(order_ids(&body), [990450105, 990450104]);
     assert_page(&body, 1, 2, 5, 3);
     let (_, body) = q("/api/orders?symbol=ETH_USDT&status=history&page_size=1".into(), a).await;
-    assert_eq!(ids(&body), [990450105]);
+    assert_eq!(order_ids(&body), [990450105]);
     assert_page(&body, 1, 1, 2, 2);
 
     // Paging over 45 orders, pairs sharing a created_at: pages are
@@ -393,24 +404,24 @@ async fn query_service_serves_a_users_own_data() {
         let (status, body) = q(format!("/api/orders?page={page}"), c).await;
         assert_eq!(status, StatusCode::OK);
         assert_page(&body, page, 20, 45, 3);
-        assert_eq!(ids(&body).len(), len);
-        seen.extend(ids(&body));
+        assert_eq!(order_ids(&body).len(), len);
+        seen.extend(order_ids(&body));
     }
     assert_eq!(seen, all);
     let (status, body) = q("/api/orders?page=4".into(), c).await;
     assert_eq!(status, StatusCode::OK);
     assert_page(&body, 4, 20, 45, 3);
-    assert_eq!(ids(&body), Vec::<i64>::new());
+    assert_eq!(order_ids(&body), Vec::<i64>::new());
     let (_, body) = q("/api/orders?page_size=200".into(), c).await;
-    assert_eq!(ids(&body), all);
+    assert_eq!(order_ids(&body), all);
     let open: Vec<i64> = all.iter().copied().filter(|id| (id - 990451000) % 3 != 0).collect();
     let (_, p1) = q("/api/orders?status=open&page_size=25".into(), c).await;
     let (_, p2) = q("/api/orders?status=open&page_size=25&page=2".into(), c).await;
     assert_page(&p1, 1, 25, 30, 2);
-    assert_eq!([ids(&p1), ids(&p2)].concat(), open);
+    assert_eq!([order_ids(&p1), order_ids(&p2)].concat(), open);
     let (_, body) = q("/api/orders?status=history&page_size=10&page=2".into(), c).await;
     assert_page(&body, 2, 10, 15, 2);
-    assert_eq!(ids(&body).len(), 5);
+    assert_eq!(order_ids(&body).len(), 5);
 
     // Refused paging parameters: 400 with a JSON error, never clamped.
     for bad in [
@@ -428,32 +439,38 @@ async fn query_service_serves_a_users_own_data() {
         }
     }
 
-    // One order by `id=`: the owner gets it as the single item; another
+    // One order by `order_id=`: the owner gets it as the single item; another
     // user's id is an empty page, exactly like an id that does not exist.
-    let (status, body) = q("/api/orders?id=990450101".into(), a).await;
+    let (status, body) = q("/api/orders?order_id=990450101".into(), a).await;
     assert_eq!(status, StatusCode::OK);
     assert_page(&body, 1, 20, 1, 1);
-    assert_eq!(ids(&body), [990450101]);
+    assert_eq!(order_ids(&body), [990450101]);
     let order = &body["items"][0];
     assert_eq!(order["client_order_id"], "qs-1");
-    assert_eq!(order["price_atoms"], 6_000_000_000_000_i64);
-    assert_eq!(order["quantity_atoms"], 10_000_000);
-    assert_eq!((&order["side"], &order["status"], &order["reason"]), (&json!(1), &json!(1), &Value::Null));
-    let (status, foreign) = q("/api/orders?id=990450201".into(), a).await;
+    assert_eq!(order["order_id"], "990450101");
+    assert_eq!(order["price"], "60000");
+    assert_eq!(order["quantity"], "0.1");
+    assert_eq!(order["filled_quantity"], "0");
+    assert_eq!((&order["side"], &order["status"], &order["reason"]), (&json!("buy"), &json!("pending"), &Value::Null));
+    assert_eq!((&order["type"], &order["time_in_force"], &order["source"]), (&json!("limit"), &json!("gtc"), &json!("api_rest")));
+    assert!(order.get("user_id").is_none(), "no user_id: {order}");
+    let (status, foreign) = q("/api/orders?order_id=990450201".into(), a).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, missing) = q("/api/orders?id=990459999".into(), a).await;
+    let (status, missing) = q("/api/orders?order_id=990459999".into(), a).await;
     assert_eq!(status, StatusCode::OK);
     for body in [&foreign, &missing] {
         assert_page(body, 1, 20, 0, 0);
-        assert_eq!(ids(body), Vec::<i64>::new());
+        assert_eq!(order_ids(body), Vec::<i64>::new());
     }
-    let (_, body) = q("/api/orders?id=990450201".into(), b).await;
-    assert_eq!(ids(&body), [990450201]);
-    let (_, body) = q("/api/orders?id=990450101&status=history".into(), a).await;
-    assert_eq!(body["total"], 0, "id combines with the other filters");
-    let (status, body) = q("/api/orders?id=abc".into(), a).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"].is_string());
+    let (_, body) = q("/api/orders?order_id=990450201".into(), b).await;
+    assert_eq!(order_ids(&body), [990450201]);
+    let (_, body) = q("/api/orders?order_id=990450101&status=history".into(), a).await;
+    assert_eq!(body["total"], 0, "order_id combines with the other filters");
+    for bad in ["abc", "0", "-1"] {
+        let (status, body) = q(format!("/api/orders?order_id={bad}"), a).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "order_id={bad}");
+        assert!(body["error"].is_string());
+    }
     // No path parameters: the old single-order path is not a route.
     let (status, _) = q("/api/orders/990450101".into(), a).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -491,7 +508,7 @@ async fn query_service_serves_a_users_own_data() {
         "/api/trading-account",
         "/api/positions",
         "/api/orders",
-        "/api/orders?id=990450101",
+        "/api/orders?order_id=990450101",
         "/api/trades",
         "/api/transfers",
     ];

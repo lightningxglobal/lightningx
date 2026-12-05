@@ -7,16 +7,16 @@ pub(super) struct OrderQuery {
     pub(super) status: Option<String>,
     /// One order by id; another user's id gives an empty page, like an
     /// id that does not exist.
-    pub(super) id: Option<String>,
+    pub(super) order_id: Option<String>,
     #[serde(flatten)]
     pub(super) paging: PageParams,
 }
 
-/// GET /api/orders — newest first (created_at, then id). `status=open`
-/// (codes 1, 2, 3) and `status=history` (4, 5, 6) are written as literals
-/// so the open filter matches the partial index `idx_orders_live`; any
-/// other value is an exact status name. `id=` selects
-/// one order (0 or 1 items).
+/// GET /api/orders — newest first (created_at, then id), each item in the
+/// customer shape of `order_json`. `status=` is `open` (codes 1, 2, 3),
+/// `history` (4, 5, 6) or one status name; anything else is a 400. The
+/// codes are written as literals so the open filter matches the partial
+/// index `idx_orders_live`. `order_id=` selects one order (0 or 1 items).
 pub(super) async fn handle_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -30,43 +30,41 @@ pub(super) async fn handle_orders(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let id = match q.id.as_deref().map(str::parse::<i64>) {
+    let order_id = match q.order_id.as_deref().map(str::parse::<i64>) {
         None => None,
-        Some(Ok(id)) => Some(id),
-        Some(Err(_)) => return bad_request("id must be an integer"),
+        Some(Ok(id)) if id > 0 => Some(id),
+        Some(_) => return bad_request("order_id must be a positive integer"),
     };
-    // `open` / `history` are the live / terminal statuses; any other value
-    // is one status name, and a name the model does not know matches no
-    // row (code 0 is never stored).
-    let (alias_clause, exact) = match q.status.as_deref() {
-        Some("open") => (" AND status IN (1, 2, 3)", None),
-        Some("history") => (" AND status IN (4, 5, 6)", None),
-        Some(name) => ("", Some(lightning_model::OrderStatus::from_name(name).map_or(0, |st| i16::from(st.code())))),
-        None => ("", None),
+    let status_clause = match q.status.as_deref() {
+        None => String::new(),
+        Some(name) => match lightning_storage::api_json::parse_status_filter(name) {
+            Some(codes) => {
+                let list: Vec<String> = codes.iter().map(i16::to_string).collect();
+                format!(" AND status IN ({})", list.join(", "))
+            }
+            None => return bad_request("status must be open, history or an order status name"),
+        },
     };
     let filter = format!(
         "WHERE user_id = $1 AND ($2::text IS NULL OR symbol = $2)
-           AND ($3::smallint IS NULL OR status = $3)
-           AND ($4::bigint IS NULL OR id = $4){alias_clause}"
+           AND ($3::bigint IS NULL OR id = $3){status_clause}"
     );
     let count_sql = capped_count_sql(&format!("SELECT 1 FROM orders {filter}"));
     let page_sql =
-        format!("SELECT * FROM orders {filter} ORDER BY created_at DESC, id DESC LIMIT $5 OFFSET $6");
+        format!("SELECT * FROM orders {filter} ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5");
 
     let read = async {
         let mut tx = snapshot(&s.db).await?;
         let counted = sqlx::query_scalar::<_, i64>(&count_sql)
             .bind(user_id)
             .bind(&q.symbol)
-            .bind(exact)
-            .bind(id)
+            .bind(order_id)
             .fetch_one(&mut *tx)
             .await?;
         let rows = sqlx::query_as::<_, DbOrder>(&page_sql)
             .bind(user_id)
             .bind(&q.symbol)
-            .bind(exact)
-            .bind(id)
+            .bind(order_id)
             .bind(paging.read_limit())
             .bind(paging.offset())
             .fetch_all(&mut *tx)
@@ -75,7 +73,7 @@ pub(super) async fn handle_orders(
     };
     match read.await {
         Ok((counted, rows)) => {
-            let items = rows.iter().map(|o| json!(o)).collect();
+            let items = rows.iter().map(lightning_storage::api_json::order_json).collect();
             (StatusCode::OK, Json(page_body(items, paging, counted))).into_response()
         }
         Err(e) => db_error(e),

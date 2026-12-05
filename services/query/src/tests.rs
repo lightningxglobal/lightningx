@@ -33,7 +33,11 @@ async fn user(pg: &PgPool, tag: &str) -> i64 {
 /// A BTC_USDT limit GTC order of 0.01 at 50,000. `side` and `status` are
 /// model codes (buy 1, sell 2; open 2, filled 4, rejected 6, ...).
 fn upsert(id: i64, user: i64, side: u8, status: u8, reason: u8, filled_atoms: i64) -> PersistFrame {
-    PersistFrame::order_upsert_v2(OrderUpsertV2Payload {
+    PersistFrame::order_upsert_v2(payload(id, user, side, status, reason, filled_atoms))
+}
+
+fn payload(id: i64, user: i64, side: u8, status: u8, reason: u8, filled_atoms: i64) -> OrderUpsertV2Payload {
+    OrderUpsertV2Payload {
         id,
         user_id: user,
         symbol: pack_str("BTC_USDT"),
@@ -53,7 +57,7 @@ fn upsert(id: i64, user: i64, side: u8, status: u8, reason: u8, filled_atoms: i6
         parent_order_id: 0,
         client_order_id: [0; 32],
         created_at_ms: 1_700_000_000_000,
-    })
+    }
 }
 
 /// Apply frames the way pg-writer does, one flush per frame.
@@ -65,7 +69,7 @@ async fn write(pg: &PgPool, frames: &[PersistFrame]) {
     }
 }
 
-async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
+fn bearer(user: i64) -> HeaderMap {
     let token = user_service::refresh_token(&user_service::Claims {
         sub: user,
         email: String::new(),
@@ -74,26 +78,51 @@ async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
     .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
-    let state = State(AppState { db: Arc::new(pg.clone()), revocations: None });
-    let paging = PageParams::default();
-    let response = if uri == "trades" {
-        handle_trades(state, headers, Query(TradeQuery { symbol: None, paging })).await
-    } else {
-        let status = (!uri.is_empty()).then(|| uri.to_string());
-        handle_orders(state, headers, Query(OrderQuery { symbol: None, status, id: None, paging })).await
-    };
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    serde_json::from_slice(&body).unwrap()
+    headers
 }
 
-/// (id, status code, reason code) of every row, sorted by id.
-fn ids_and_statuses(rows: &Value) -> Vec<(i64, i64, Option<i64>)> {
-    let mut out: Vec<(i64, i64, Option<i64>)> = rows["items"]
+/// GET /api/orders with `status=` and `order_id=`; the status and body.
+async fn orders(pg: &PgPool, user: i64, status: Option<&str>, order_id: Option<&str>) -> (StatusCode, Value) {
+    let state = State(AppState { db: Arc::new(pg.clone()), revocations: None });
+    let query = OrderQuery {
+        symbol: None,
+        status: status.map(str::to_string),
+        order_id: order_id.map(str::to_string),
+        paging: PageParams::default(),
+    };
+    let response = handle_orders(state, bearer(user), Query(query)).await;
+    let status = response.status();
+    (status, body_of(response).await)
+}
+
+/// `uri` is `trades`, or a `status=` value for GET /api/orders ("" for none).
+async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
+    let (status, body) = if uri == "trades" {
+        let state = State(AppState { db: Arc::new(pg.clone()), revocations: None });
+        let paging = PageParams::default();
+        let response = handle_trades(state, bearer(user), Query(TradeQuery { symbol: None, paging })).await;
+        let status = response.status();
+        (status, body_of(response).await)
+    } else {
+        orders(pg, user, (!uri.is_empty()).then_some(uri), None).await
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// (order_id, status name, reason name) of every item, sorted by id.
+fn ids_and_statuses(rows: &Value) -> Vec<(i64, String, Option<String>)> {
+    let mut out: Vec<(i64, String, Option<String>)> = rows["items"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| (r["id"].as_i64().unwrap(), r["status"].as_i64().unwrap(), r["reason"].as_i64()))
+        .map(|r| {
+            (
+                r["order_id"].as_str().unwrap().parse().unwrap(),
+                r["status"].as_str().unwrap().to_string(),
+                r["reason"].as_str().map(str::to_string),
+            )
+        })
         .collect();
     out.sort();
     out
@@ -144,15 +173,24 @@ async fn history_shows_closed_orders_and_trades_keep_their_order() {
     .await
     .unwrap();
 
+    let row = |id, status: &str, reason: Option<&str>| (id, status.to_string(), reason.map(str::to_string));
+    let (user_canceled, rejected_reason) = ("user_canceled", "insufficient_margin");
     let history = ids_and_statuses(&get(&pg, trader, "history").await);
     assert_eq!(
         history,
-        vec![(cancelled, 5, Some(1)), (taker, 4, None), (rejected, 6, Some(31))]
+        vec![
+            row(cancelled, "canceled", Some(user_canceled)),
+            row(taker, "filled", None),
+            row(rejected, "rejected", Some(rejected_reason)),
+        ]
     );
     let open_rows = ids_and_statuses(&get(&pg, trader, "open").await);
-    assert_eq!(open_rows, vec![(open, 2, None)]);
-    assert_eq!(ids_and_statuses(&get(&pg, trader, "canceled").await), vec![(cancelled, 5, Some(1))], "a status name");
-    assert!(ids_and_statuses(&get(&pg, trader, "CANCELED").await).is_empty(), "an unknown name matches nothing");
+    assert_eq!(open_rows, vec![row(open, "open", None)]);
+    assert_eq!(
+        ids_and_statuses(&get(&pg, trader, "canceled").await),
+        vec![row(cancelled, "canceled", Some(user_canceled))],
+        "a status name"
+    );
     assert_eq!(ids_and_statuses(&get(&pg, trader, "").await).len(), 4, "no filter: every order");
 
     // The filled taker's order row is there, so its trade is the trader's.
@@ -292,4 +330,142 @@ async fn pool_exhaustion_and_io_errors_are_503() {
 
     let io = sqlx::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"));
     assert_eq!(db_error(io).status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// The customer shape: names, decimal strings, string ids, no user id.
+#[tokio::test]
+async fn orders_json_uses_names_and_decimal_strings() {
+    let Some(pg) = try_pg().await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let trader = user(&pg, "json").await;
+    let id = 971_000_000_000 + trader * 10;
+    let mut p = payload(id, trader, 2, 3, 0, 250_000);
+    p.price_atoms = 6_500_000_000_000;
+    p.quantity_atoms = 1_000_000;
+    write(&pg, &[PersistFrame::order_upsert_v2(p)]).await;
+
+    let (status, body) = orders(&pg, trader, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let o = &items[0];
+    assert_eq!(o["order_id"], id.to_string());
+    assert_eq!(o["price"], "65000");
+    assert_eq!(o["quantity"], "0.01");
+    assert_eq!(o["filled_quantity"], "0.0025");
+    assert_eq!(o["status"], "partially_filled");
+    assert_eq!(o["side"], "sell");
+    assert_eq!(o["type"], "limit");
+    assert_eq!(o["time_in_force"], "gtc");
+    assert_eq!(o["source"], "api_rest");
+    assert_eq!(o["reduce_only"], false);
+    assert_eq!(o["created_at"], 1_700_000_000_000i64);
+    assert!(o.get("user_id").is_none(), "no user_id: {o}");
+    assert!(o.get("freeze_price").is_none());
+    for key in ["id", "price_atoms", "quantity_atoms", "filled_atoms", "order_type", "flags"] {
+        assert!(o.get(key).is_none(), "no {key}: {o}");
+    }
+    for key in ["items", "page", "page_size", "total", "total_capped", "total_pages", "source", "lag_note"] {
+        assert!(body.get(key).is_some(), "the page envelope keeps {key}");
+    }
+
+    cleanup(&pg, &[trader]).await;
+}
+
+/// `open` / `history` aliases and exact status names select by status.
+#[tokio::test]
+async fn orders_status_filter_aliases_and_names() {
+    let Some(pg) = try_pg().await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let trader = user(&pg, "status").await;
+    let base = 972_000_000_000 + trader * 10;
+    let (pending, open, partial, filled, canceled) = (base, base + 1, base + 2, base + 3, base + 4);
+    write(
+        &pg,
+        &[
+            upsert(pending, trader, 1, 1, 0, 0),
+            upsert(open, trader, 1, 2, 0, 0),
+            upsert(partial, trader, 1, 3, 0, 500_000),
+            upsert(filled, trader, 1, 4, 0, 1_000_000),
+            upsert(canceled, trader, 1, 2, 0, 0),
+            PersistFrame::order_fill_v2(OrderFillV2Payload { id: canceled, filled_atoms: 0, status: 5, reason: 1, _pad: [0; 6] }),
+        ],
+    )
+    .await;
+    let ids = |body: &Value| ids_and_statuses(body).into_iter().map(|r| r.0).collect::<Vec<i64>>();
+    assert_eq!(ids(&get(&pg, trader, "open").await), vec![pending, open, partial]);
+    assert_eq!(ids(&get(&pg, trader, "history").await), vec![filled, canceled]);
+    assert_eq!(ids(&get(&pg, trader, "partially_filled").await), vec![partial]);
+    assert_eq!(ids(&get(&pg, trader, "pending").await), vec![pending]);
+    assert_eq!(ids(&get(&pg, trader, "filled").await), vec![filled]);
+    assert!(ids(&get(&pg, trader, "untriggered").await).is_empty());
+    assert_eq!(ids(&get(&pg, trader, "").await).len(), 5);
+
+    cleanup(&pg, &[trader]).await;
+}
+
+/// A status that is neither an alias nor a status name is refused, and so
+/// is a malformed order id, before any database read (the pool here
+/// points nowhere).
+#[tokio::test]
+async fn orders_unknown_status_is_400() {
+    let pg = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    for bad in ["CANCELED", "cancelled", "3", "all", ""] {
+        let (status, body) = orders(&pg, 1, Some(bad), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "status={bad:?}");
+        assert!(body["error"].is_string(), "{body}");
+    }
+    for bad in ["abc", "0", "-5", "", "1.5"] {
+        let (status, body) = orders(&pg, 1, None, Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "order_id={bad:?}");
+        assert!(body["error"].is_string(), "{body}");
+    }
+}
+
+/// `order_id=` selects one of the caller's orders; another user's order
+/// and a missing id give an empty page; a malformed id is a 400.
+#[tokio::test]
+async fn orders_order_id_selects_one_and_hides_others() {
+    let Some(pg) = try_pg().await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let (a, b) = (user(&pg, "ida").await, user(&pg, "idb").await);
+    let base = 973_000_000_000 + a * 10;
+    let (mine, also_mine, theirs) = (base, base + 1, base + 2);
+    write(
+        &pg,
+        &[upsert(mine, a, 1, 2, 0, 0), upsert(also_mine, a, 2, 4, 0, 1_000_000), upsert(theirs, b, 1, 2, 0, 0)],
+    )
+    .await;
+
+    let (status, body) = orders(&pg, a, None, Some(&mine.to_string())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids_and_statuses(&body), vec![(mine, "open".to_string(), None)]);
+    assert_eq!(body["total"], 1);
+
+    let (status, body) = orders(&pg, a, None, Some(&theirs.to_string())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["items"].as_array().unwrap().is_empty(), "another user's order is hidden");
+    assert_eq!(body["total"], 0);
+    let (_, body) = orders(&pg, b, None, Some(&theirs.to_string())).await;
+    assert_eq!(body["items"].as_array().unwrap().len(), 1, "its owner sees it");
+
+    let (_, body) = orders(&pg, a, Some("history"), Some(&mine.to_string())).await;
+    assert!(body["items"].as_array().unwrap().is_empty(), "filters combine");
+    let (_, body) = orders(&pg, a, Some("history"), Some(&also_mine.to_string())).await;
+    assert_eq!(body["items"][0]["order_id"], also_mine.to_string());
+
+    for bad in ["abc", "0", "-5", "", "1.5"] {
+        let (status, _) = orders(&pg, a, None, Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "order_id={bad:?}");
+    }
+
+    cleanup(&pg, &[a, b]).await;
 }

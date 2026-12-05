@@ -440,7 +440,7 @@ pub(crate) async fn handle_place_order(
                 rules,
             ) else {
                 // Not enough visible depth to price a market order's margin.
-                return order_refused(OrderReason::InsufficientMargin);
+                return order_refused(OrderReason::PriceOutOfBand);
             };
             let margin_ticks = if engine_side == Side::Buy {
                 protection_ticks
@@ -1680,6 +1680,16 @@ mod margin_tests {
         let (status, body) = json_body(response.await.unwrap()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!((&body["price"], &body["quantity"], &body["status"]), (&json!("60000"), &json!("0.01"), &json!("open")));
+    }
+
+    /// No visible depth to price a market order: price_out_of_band.
+    #[tokio::test]
+    async fn rest_market_order_without_depth_is_price_out_of_band() {
+        let state = margin_state(7, 1_000);
+        let body = json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "market", "quantity": "0.01"});
+        let (status, got) = json_body(place_json(&state, 7, body).await.unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(got, json!({"error": "price_out_of_band", "reason": "price_out_of_band"}));
     }
 
     #[tokio::test]

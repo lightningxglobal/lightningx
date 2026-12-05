@@ -567,6 +567,27 @@ mod tests {
         }
     }
 
+    /// A market order with no visible depth to price its margin is refused
+    /// as price_out_of_band (28), alone or in a batch.
+    #[tokio::test]
+    async fn market_order_without_depth_is_price_out_of_band() {
+        use lightning_transport::wire::ws_sbe;
+        let state = margin_state(7, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let market = r#"{"type":"place_order","client_order_id":"m1","symbol":"BTC_USDT","side":"buy","order_type":"market","qty":"0.01"}"#;
+        let reply = oms_command(&state, &locks, 7, market).await.expect("a rejection");
+        assert_eq!(ws_sbe::decode_order_rejected(&reply).map(|(r, _)| r), Some(OrderReason::PriceOutOfBand));
+        let batch = format!(
+            r#"{{"type":"place_orders","batch_id":"b1","orders":[{}]}}"#,
+            market.replace(r#""type":"place_order","#, ""),
+        );
+        let reply = oms_command(&state, &locks, 7, &batch).await.expect("orders placed");
+        assert_eq!(reply[0], ws_sbe::ORDERS_PLACED);
+        // First entry: [coid u64][order_id u64][status][reason] after the 24-byte header.
+        assert_eq!((reply[1 + 24 + 16], reply[1 + 24 + 17]), (OrderStatus::Rejected.code(), 28));
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+    }
+
     /// WS JSON prices and quantities are decimal strings only: a JSON
     /// number is refused before an id, with its field's reason.
     #[tokio::test]

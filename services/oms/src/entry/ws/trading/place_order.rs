@@ -92,7 +92,7 @@ pub(super) async fn ws_place_order(
                 rules,
             ) else {
                 // Not enough visible depth to price a market order's margin.
-                return reject(OrderReason::InsufficientMargin);
+                return reject(OrderReason::PriceOutOfBand);
             };
             let margin_ticks = if engine_side == Side::Buy {
                 protection_ticks

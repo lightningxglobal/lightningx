@@ -114,7 +114,7 @@ pub(super) async fn ws_place_orders(
                             batch_fixed_shape.quantity_lots,
                             batch_rules,
                         ) else {
-                            rej!(OrderReason::InsufficientMargin);
+                            rej!(OrderReason::PriceOutOfBand);
                         };
                         let margin_ticks = if engine_side == Side::Buy {
                             protection_ticks

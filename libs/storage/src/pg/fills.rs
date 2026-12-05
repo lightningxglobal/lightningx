@@ -29,14 +29,15 @@ macro_rules! fill_filter {
     };
 }
 
-/// The list query; `idx_fills_user_created` serves its order.
+/// The list query; `idx_fills_user_created` serves its order (the last key,
+/// `liquidity`, only orders the two fills of one trade, e.g. a self-trade).
 pub const LIST_SQL: &str = concat!(
     "SELECT f.*, o.client_order_id
      FROM fills f LEFT JOIN orders o ON o.id = f.order_id
      WHERE ",
     fill_filter!(),
     "
-     ORDER BY f.created_at DESC, f.symbol, f.trade_id DESC
+     ORDER BY f.created_at DESC, f.symbol, f.trade_id DESC, f.liquidity
      LIMIT $4 OFFSET $5"
 );
 

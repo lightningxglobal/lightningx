@@ -65,6 +65,18 @@ const SEED: &[&str] = &[
  ON CONFLICT (symbol, trade_id) DO UPDATE SET buy_order_id = EXCLUDED.buy_order_id,
    sell_order_id = EXCLUDED.sell_order_id, taker_side = EXCLUDED.taker_side, created_at = EXCLUDED.created_at,
    price_atoms = EXCLUDED.price_atoms, quantity_atoms = EXCLUDED.quantity_atoms"#,
+    // The fills of those trades: one per side, the taker side by trade
+    // (liquidity maker 1 / taker 2); 303 is a self-trade of user A.
+    r#"INSERT INTO fills (symbol,trade_id,liquidity,order_id,user_id,side,price_atoms,quantity_atoms,fee_atoms,realized_pnl_atoms,created_at) VALUES
+ ('BTC_USDT',990450301,2,990450103,990450001,1,6050000000000,30000000,907500000,0,'2026-01-03T00:01:00Z'),
+ ('BTC_USDT',990450301,1,990450201,990450002,2,6050000000000,30000000,-363000000,150000000,'2026-01-03T00:01:00Z'),
+ ('BTC_USDT',990450302,2,990450102,990450001,2,6100000000000,5000000,152500000,0,'2026-01-03T00:02:00Z'),
+ ('BTC_USDT',990450302,1,990450201,990450002,1,6100000000000,5000000,0,-250000000,'2026-01-03T00:02:00Z'),
+ ('BTC_USDT',990450303,2,990450103,990450001,1,6050000000000,1000000,30250000,0,'2026-01-03T00:03:00Z'),
+ ('BTC_USDT',990450303,1,990450102,990450001,2,6050000000000,1000000,12100000,0,'2026-01-03T00:03:00Z')
+ ON CONFLICT (symbol, trade_id, liquidity) DO UPDATE SET order_id = EXCLUDED.order_id, user_id = EXCLUDED.user_id,
+   side = EXCLUDED.side, price_atoms = EXCLUDED.price_atoms, quantity_atoms = EXCLUDED.quantity_atoms,
+   fee_atoms = EXCLUDED.fee_atoms, realized_pnl_atoms = EXCLUDED.realized_pnl_atoms, created_at = EXCLUDED.created_at"#,
     // User C: 45 orders; every two share a created_at so the id breaks
     // the tie; every third is canceled, the rest open (30 open, 15
     // history).
@@ -444,7 +456,7 @@ async fn query_service_serves_a_users_own_data() {
         "page=abc",
         "page_size=5&limit=5",
     ] {
-        for list in ["/api/orders", "/api/trades", "/api/transfers", "/api/positions", "/api/funding-account"] {
+        for list in ["/api/orders", "/api/fills", "/api/trades", "/api/transfers", "/api/positions", "/api/funding-account"] {
             let (status, body) = q(format!("{list}?{bad}"), a).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{list}?{bad}");
             assert!(body["error"].is_string(), "{list}?{bad}: {body}");
@@ -487,25 +499,55 @@ async fn query_service_serves_a_users_own_data() {
     let (status, _) = q("/api/orders/990450101".into(), a).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Trades: the caller's side of each trade, newest first.
-    let (_, body) = q("/api/trades".into(), a).await;
-    assert_eq!(ids(&body), [990450303, 990450302, 990450301]);
-    assert_page(&body, 1, 20, 3, 1);
-    let t = &body["items"];
-    assert_eq!(t[2]["side"], "buy");
-    assert_eq!(t[1]["side"], "sell");
-    assert_eq!(t[2]["price"], 60500.0);
-    assert_eq!(t[2]["quantity"], 0.3);
-    assert_eq!(t[2]["value"], 18150.0);
-    let (_, body) = q("/api/trades?symbol=BTC_USDT&limit=1".into(), a).await;
-    assert_eq!(ids(&body), [990450303]);
-    assert_page(&body, 1, 1, 3, 3);
-    let (_, body) = q("/api/trades?page_size=2&page=2".into(), a).await;
-    assert_eq!(ids(&body), [990450301]);
-    let (_, body) = q("/api/trades".into(), b).await;
-    assert_eq!(ids(&body), [990450302, 990450301]);
-    assert_eq!(body["items"][1]["side"], "sell");
+    // Fills: one per side of each trade, newest first; /api/trades is the
+    // same handler. The self-trade 303 lists both of user A's fills.
+    let trade_ids = |body: &Value| -> Vec<(i64, String)> {
+        body["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .map(|r| {
+                (
+                    r["trade_id"].as_str().expect("trade_id string").parse().unwrap(),
+                    r["liquidity"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let (_, body) = q("/api/fills".into(), a).await;
+    let expected_a = [
+        (990450303, "maker".to_string()),
+        (990450303, "taker".to_string()),
+        (990450302, "taker".to_string()),
+        (990450301, "taker".to_string()),
+    ];
+    assert_eq!(trade_ids(&body), expected_a);
+    assert_page(&body, 1, 20, 4, 1);
+    let (_, trades) = q("/api/trades".into(), a).await;
+    assert_eq!(trades["items"], body["items"]);
+    let f = &body["items"][3];
+    assert_eq!(
+        (&f["symbol"], &f["order_id"], &f["side"], &f["price"], &f["quantity"]),
+        (&json!("BTC_USDT"), &json!("990450103"), &json!("buy"), &json!("60500"), &json!("0.3"))
+    );
+    assert_eq!((&f["fee"], &f["fee_asset"], &f["realized_pnl"]), (&json!("9.075"), &json!("USDT"), &json!("0")));
+    assert_eq!(f["time"], 1_767_398_460_000i64);
+    assert!(f["client_order_id"].is_null() && f.get("user_id").is_none(), "{f}");
+    let (_, body) = q("/api/fills?symbol=BTC_USDT&limit=1".into(), a).await;
+    assert_eq!(trade_ids(&body), [(990450303, "maker".to_string())]);
+    assert_page(&body, 1, 1, 4, 4);
+    let (_, body) = q("/api/fills?page_size=3&page=2".into(), a).await;
+    assert_eq!(trade_ids(&body), [(990450301, "taker".to_string())]);
+    let (_, body) = q("/api/fills?order_id=990450102".into(), a).await;
+    assert_eq!(trade_ids(&body), [(990450303, "maker".to_string()), (990450302, "taker".to_string())]);
+    let (_, body) = q("/api/fills".into(), b).await;
+    assert_eq!(trade_ids(&body), [(990450302, "maker".to_string()), (990450301, "maker".to_string())]);
     assert_eq!(body["items"][0]["side"], "buy");
+    assert_eq!(body["items"][1]["realized_pnl"], "1.5");
+    assert_eq!(body["items"][1]["fee"], "-3.63");
+    let (status, body) = q("/api/fills?order_id=abc".into(), a).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].is_string());
 
     // No token, a malformed token, and a token signed with another secret.
     let dev_default = jsonwebtoken::encode(
@@ -521,6 +563,7 @@ async fn query_service_serves_a_users_own_data() {
         "/api/positions",
         "/api/orders",
         "/api/orders?order_id=990450101",
+        "/api/fills",
         "/api/trades",
         "/api/transfers",
     ];
@@ -592,6 +635,7 @@ async fn query_service_serves_a_users_own_data() {
         "/api/accounts",
         "/api/orders",
         "/api/orders/990450101",
+        "/api/fills",
         "/api/trades",
         "/api/positions",
     ] {

@@ -118,8 +118,7 @@ pub(crate) async fn preload_open_orders(
          FROM orders WHERE status IN ('PENDING','TRADING')",
     )
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut executions = HashMap::<i64, Vec<(i64, i64)>>::new();
     // A single desk owns every user: shard 0 of 1.
     {

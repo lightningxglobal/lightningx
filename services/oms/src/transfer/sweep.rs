@@ -24,9 +24,12 @@ const PENDING_FOR_SECS: i64 = 5;
 const EVERY: Duration = Duration::from_secs(30);
 
 /// Boot: hydrates the risk engine (`shard` as for
-/// `hydrate_from_pg_for_shard`) and applies every Pending transfer of the
-/// users `owner` owns, whatever its age, by direct call under the user's
-/// state lock. Run before the process serves anything.
+/// `hydrate_from_pg_for_shard`), sets each account's order margin to what
+/// its restored open orders hold (`order_margins`, see
+/// `rebuild_order_margins`; a transfer out checks transferable), and
+/// applies every Pending transfer of the users `owner` owns, whatever its
+/// age, by direct call under the user's state lock. Run before the process
+/// serves anything.
 ///
 /// Why this applies each transfer exactly once:
 /// - The accounts and the Pending rows come from ONE `REPEATABLE READ`

@@ -84,6 +84,7 @@ pub(super) async fn ws_place_order(
     // Parse base/quote assets from symbol (e.g. "BTC_USDT" → "BTC", "USDT").
     // split_once skips the Vec heap allocation that splitn().collect() did.
     let (base_asset, quote_asset) = symbol.split_once('_').unwrap_or(("BTC", "USDT"));
+    // Listed: normalize_order_shape above rejected unlisted symbols.
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
 
     // Market orders are converted to protected IOC limits. The risk

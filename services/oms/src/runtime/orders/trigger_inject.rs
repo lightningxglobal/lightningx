@@ -33,7 +33,12 @@ pub(crate) async fn inject_trigger_order(
 ) {
     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
     use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
-    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
+    // Recovered triggers come from stored rows: skip an unlisted symbol
+    // (nothing is reserved for a trigger before this point).
+    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(symbol) else {
+        lightning_domain::symbol_rules::log_skipped_unlisted_symbol("trigger injection", symbol);
+        return;
+    };
     let sym16 = lightning_transport::wire::persist_event::pack_str(symbol);
     let mark = engine.mark_price_ticks(&sym16).unwrap_or(0);
     // Market triggers convert to an aggressive IOC limit 5% through the

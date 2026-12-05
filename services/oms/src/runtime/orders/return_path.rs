@@ -94,6 +94,7 @@ pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, 
         return false;
     }
     let symbol = unpack_str16(&meta.symbol).unwrap_or("BTC_USDT");
+    // Listed: an order's symbol (entry rejects unlisted symbols; the boot preload refuses stored ones).
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let (Ok(total), Ok(filled), Ok(cancelled)) = (
         rules.quantity_to_lots(meta.quantity),

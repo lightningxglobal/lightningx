@@ -144,7 +144,13 @@ pub(super) async fn handle_admin_force_close(
         )
             .into_response();
     };
-    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&req.symbol);
+    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Unknown symbol"})),
+        )
+            .into_response();
+    };
     let mark = s.risk_engine.mark_price_ticks(&sym16).unwrap_or(0);
     if mark <= 0 {
         return (
@@ -305,7 +311,13 @@ pub(super) async fn handle_debug_mark_price(
             .into_response();
     }
 
-    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&req.symbol);
+    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Unknown symbol"})),
+        )
+            .into_response();
+    };
     let price_ticks = (req.price / rules.price_tick).round() as i64;
 
     let mut sym_bytes = [0u8; 16];
@@ -352,6 +364,8 @@ pub(super) async fn handle_debug_mark_price(
 
         let sym_str_end = evt.symbol.iter().position(|&b| b == 0).unwrap_or(16);
         let sym_str = std::str::from_utf8(&evt.symbol[..sym_str_end]).unwrap_or("BTC_USDT");
+        // Listed: a position's symbol (entry rejects unlisted symbols and
+        // the boot hydrate refuses stored ones).
         let liq_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
 
         let liq_side: u8 = if evt.side == PositionSide::Long { 1 } else { 0 };

@@ -155,4 +155,15 @@ mod tests {
         assert_eq!(market_price_band_from_levels(&asks, 5), Some((100, 101)));
         assert_eq!(market_price_band_from_levels(&asks, 11), None);
     }
+
+    /// A binary order for an unlisted symbol still parses (no panic); the
+    /// order handler then rejects the symbol.
+    #[test]
+    fn binary_order_for_an_unlisted_symbol_parses() {
+        let bytes = lightning_transport::wire::ws_sbe::encode_client_place_order(9, "ZZZ_USDT", 0, 0, 100, 5);
+        match ClientMsg::parse_binary(&bytes) {
+            Some(ClientMsg::PlaceOrder { symbol, .. }) => assert_eq!(symbol, "ZZZ_USDT"),
+            _ => panic!("not a place order"),
+        }
+    }
 }

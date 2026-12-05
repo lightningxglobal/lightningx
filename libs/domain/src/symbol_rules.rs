@@ -115,6 +115,13 @@ impl SymbolRules {
         (maker, taker)
     }
 
+    /// Rules of a symbol already known to be listed. Panics on any other
+    /// symbol outside this crate's tests, so it is only for callers whose
+    /// symbol was validated upstream: order entry rejects unlisted symbols
+    /// (`normalize_order_shape`), the OMS and the engine refuse to start
+    /// with an unlisted `SYMBOLS` entry, and the OMS refuses to boot on a
+    /// stored position or open order in an unlisted symbol. Input or stored
+    /// data must use [`Self::try_for_symbol`].
     pub fn for_symbol(symbol: &str) -> Self {
         match Self::try_for_symbol(symbol) {
             Some(rules) => rules,
@@ -261,6 +268,31 @@ fn to_units(value: f64, step: f64, misaligned_error: &'static str) -> Result<i64
     }
 }
 
+/// The first entry of a configured symbol list (`SYMBOLS`) that has no
+/// rules. Services refuse to start on one: every later `for_symbol` on a
+/// configured symbol relies on it.
+pub fn first_unlisted<'a>(symbols: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    symbols.into_iter().find(|s| SymbolRules::try_for_symbol(s).is_none())
+}
+
+/// Logs an ERROR for a stored or received row in an unlisted symbol that
+/// the caller skips: at most once per symbol per minute. Cold paths only
+/// (takes a mutex).
+pub fn log_skipped_unlisted_symbol(context: &str, symbol: &str) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|poison| poison.into_inner());
+    let last = last.get_or_insert_with(HashMap::new);
+    let now = Instant::now();
+    if last.get(symbol).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60)) {
+        return;
+    }
+    last.insert(symbol.to_string(), now);
+    tracing::error!(symbol, "{context}: symbol is not listed; skipped");
+}
+
 /// Hard cap on symbol length, matching the `[u8; 16]` null-padded wire
 /// fields (NewOrderRequest, persist payloads, risk-engine keys). Input
 /// longer than this used to be SILENTLY truncated by pack_str16 — meaning
@@ -294,7 +326,7 @@ pub fn normalize_order_shape(
     quantity: f64,
 ) -> Result<FixedOrderShape, &'static str> {
     validate_symbol(symbol)?;
-    let rules = SymbolRules::for_symbol(symbol);
+    let rules = SymbolRules::try_for_symbol(symbol).ok_or("Unknown symbol")?;
     if quantity <= 0.0 || !quantity.is_finite() {
         return Err("quantity must be > 0");
     }
@@ -442,6 +474,24 @@ mod tests {
             validate_order_shape("btc_usdt", "market", None, 1.0).unwrap_err(),
             "symbol has invalid characters"
         );
+    }
+
+    /// A well-formed symbol that is not listed is rejected, not given the
+    /// test-build BTC defaults (and never reaches for_symbol's panic).
+    #[test]
+    fn first_unlisted_names_the_symbol_without_rules() {
+        assert_eq!(first_unlisted(["BTC_USDT", "ETH_USDT", "SOL_USDT"]), None);
+        assert_eq!(first_unlisted(["BTC_USDT", "ZZZ_USDT"]), Some("ZZZ_USDT"));
+        assert_eq!(first_unlisted(["BTC_USDT", ""]), Some(""));
+    }
+
+    #[test]
+    fn order_shape_rejects_unlisted_symbol() {
+        assert_eq!(
+            normalize_order_shape("ZZZ_USDT", "limit", Some(100.0), 1.0).unwrap_err(),
+            "Unknown symbol"
+        );
+        assert_eq!(validate_order_shape("ZZZ_USDT", "market", None, 1.0).unwrap_err(), "Unknown symbol");
     }
 
     #[test]

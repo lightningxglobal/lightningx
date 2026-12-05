@@ -658,6 +658,7 @@ pub(crate) fn run_return_recv(
                         meta.symbol.iter().position(|&b| b == 0).unwrap_or(16);
                     let sym_str = std::str::from_utf8(&meta.symbol[..sym_end])
                         .unwrap_or("BTC_USDT");
+                    // Listed: an order's symbol (entry rejects unlisted symbols; the boot preload refuses stored ones).
                     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
                     let fallback = [(0, fill_price, fill_qty)];
                     let fills = taker_fills.as_deref().filter(|fills| {

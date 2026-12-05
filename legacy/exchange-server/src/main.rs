@@ -239,7 +239,12 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 Side::Sell
             };
-            let rules = SymbolRules::for_symbol(&db_order.symbol);
+            // A stored order in an unlisted symbol cannot be restored.
+            let Some(rules) = SymbolRules::try_for_symbol(&db_order.symbol) else {
+                lightning_domain::symbol_rules::log_skipped_unlisted_symbol("order restore", &db_order.symbol);
+                skipped += 1;
+                continue;
+            };
             let price_ticks = match rules.price_to_ticks(db_order.price.unwrap_or(0.0)) {
                 Ok(v) => v,
                 Err(_) => {
@@ -311,8 +316,9 @@ async fn main() -> anyhow::Result<()> {
                     } else if let Some(p) = row_price.filter(|p| *p > 0.0) {
                         Some(p)
                     } else {
-                        let rules = SymbolRules::for_symbol(&symbol);
                         engines.get(&symbol).and_then(|e| {
+                            // Stored row: no price for an unlisted symbol.
+                            let rules = SymbolRules::try_for_symbol(&symbol)?;
                             let eng = e.value().lock().unwrap();
                             eng.get_top_levels(1, false)
                                 .first()

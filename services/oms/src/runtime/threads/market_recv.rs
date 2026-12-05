@@ -162,6 +162,7 @@ pub(crate) fn run_market_recv(
                         if best_bid > 0.0 && best_ask < f64::INFINITY {
                             let sym_str_end = sym_key.iter().position(|&b| b == 0).unwrap_or(16);
                             let sym_str = std::str::from_utf8(&sym_key[..sym_str_end]).unwrap_or("");
+                            // Listed: sent by an engine, which runs only SYMBOLS entries (checked at its boot).
                             let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
                             let mid_ticks = ((best_bid + best_ask) / 2.0 / rules.price_tick).round() as i64;
                             // S4.2: the mark is the mid CLAMPED into

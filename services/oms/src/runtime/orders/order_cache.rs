@@ -155,6 +155,15 @@ pub(crate) async fn preload_open_orders(
         if !owns_user(user_id) {
             continue;
         }
+        // Refuse the boot, in both modes: the order's margin cannot be
+        // derived, and if an engine still holds it its fills could not be
+        // settled.
+        if lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol).is_none() {
+            anyhow::bail!(
+                "open order {id} of user {user_id}: symbol {symbol:?} is not listed; \
+                 list it or close the order before starting the OMS"
+            );
+        }
         let mut sym_bytes = [0u8; 16];
         let sb = symbol.as_bytes();
         let n = sb.len().min(16);
@@ -210,6 +219,7 @@ pub(crate) fn order_margin_by_user(cache: &DashMap<u64, OrderRuntimeMeta>) -> Ha
 /// symbol's grid.
 fn full_order_margin(symbol: &str, freeze_price: f64, quantity: f64) -> i64 {
     use lightning_domain::risk::calc::{calc_initial_margin_atoms, calc_notional_atoms};
+    // Listed: preload_open_orders refused any other symbol first.
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let ticks = (freeze_price / rules.price_tick).round() as i64;
     let lots = (quantity / rules.quantity_step).round() as i64;
@@ -226,6 +236,7 @@ pub(crate) fn restored_order_margin(
 ) -> Result<i64, String> {
     use lightning_domain::risk::calc::{calc_initial_margin_atoms, calc_notional_atoms};
     use lightning_domain::symbol_rules::SymbolRules;
+    // Listed: preload_open_orders refused any other symbol first.
     let rules = SymbolRules::for_symbol(symbol);
     let price = rules.price_to_ticks(freeze_price)?;
     let total = rules.quantity_to_lots(quantity)?;

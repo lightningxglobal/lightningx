@@ -203,6 +203,7 @@ pub fn spawn_http_pollers(symbols: Vec<String>) -> Vec<Arc<SharedSource>> {
                     else {
                         continue;
                     };
+                    // Listed: SYMBOLS, checked at OMS boot.
                     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     let Ok(ticks) = rules.price_to_ticks(price) else { continue };
                     let now_ms = std::time::SystemTime::now()

@@ -214,6 +214,11 @@ async fn main() -> anyhow::Result<()> {
         .split(',')
         .map(|s| s.trim().to_string())
         .collect();
+    // Each symbol thread and the restore below take SymbolRules::for_symbol
+    // on these: refuse to start without rules.
+    if let Some(symbol) = lightning_domain::symbol_rules::first_unlisted(symbols.iter().map(String::as_str)) {
+        anyhow::bail!("SYMBOLS lists {symbol:?}, which has no symbol rules");
+    }
 
     tracing::info!("Connecting to database...");
     let pool = db::create_pool(&database_url).await?;
@@ -310,7 +315,13 @@ async fn main() -> anyhow::Result<()> {
         } else {
             Side::Sell
         };
-        let rules = SymbolRules::for_symbol(&db_order.symbol);
+        // A stored order in an unlisted symbol has no book here: skip it
+        // (an unconfigured symbol's orders are skipped the same way below).
+        let Some(rules) = SymbolRules::try_for_symbol(&db_order.symbol) else {
+            lightning_domain::symbol_rules::log_skipped_unlisted_symbol("engine order restore", &db_order.symbol);
+            skipped += 1;
+            continue;
+        };
         let price_ticks = match rules.price_to_ticks(db_order.price.unwrap_or(0.0)) {
             Ok(v) => v,
             Err(_) => {
@@ -363,6 +374,7 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             }
 
+            // Listed: engines are built only for SYMBOLS, checked above.
             let rules = SymbolRules::for_symbol(sym);
             let best_bid = bids
                 .first()

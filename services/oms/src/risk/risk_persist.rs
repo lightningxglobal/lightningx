@@ -322,8 +322,16 @@ async fn hydrate_on(
         let margin_atoms: i64 = row.get("used_margin_atoms");
         let cost_atoms: i64 = row.get("cost_atoms");
 
+        // An open position this build cannot price refuses the boot:
+        // skipping it would drop its exposure from margin, liquidation and
+        // funding while the account's used margin still counts it.
+        let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol_s) else {
+            anyhow::bail!(
+                "positions user {user_id}: symbol {symbol_s:?} is not listed; \
+                 list it or close the position before starting the OMS"
+            );
+        };
         // Recompute derived prices with the SAME calc path as on_fill.
-        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol_s);
         let notional = calc::calc_notional_atoms(entry, qty_lots, rules.notional_scale);
         let maint = calc::calc_maintenance_margin_atoms(notional, rules.maintenance_rate_bps);
         let liq =

@@ -38,6 +38,7 @@ pub(crate) fn run_order_send(
         let coid = req.client_order_id;
         let uid = req.participant_id;
         let sym = unpack_str16(&req.symbol).unwrap_or("");
+        // Listed: built by an entry path after normalize_order_shape.
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
         let freeze = if req.side == 0 {
             rules.ticks_to_price(req.price_ticks)
@@ -115,6 +116,8 @@ pub(crate) fn run_order_send(
                     let sym = std::str::from_utf8(&symbol)
                         .unwrap_or("")
                         .trim_end_matches('\0');
+                    // Listed: a liquidation closes a position, and positions
+                    // exist only in listed symbols (see for_symbol).
                     let sym_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     // Retrieve liq_price_ticks from pending_meta (set by tick task).
                     let liq_ticks = pending_meta
@@ -207,6 +210,8 @@ pub(crate) fn run_order_send(
                     };
 
                     // Position / OI caps mirror the direct WS path (O(1)).
+                    // Listed: the ingress desk ran normalize_order_shape
+                    // before forwarding.
                     let fwd_rules =
                         lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     if let Err(reason) = risk_engine_send.check_position_limit(

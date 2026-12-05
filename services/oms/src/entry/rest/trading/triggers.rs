@@ -50,7 +50,13 @@ pub(crate) async fn handle_place_trigger(
                 .into_response();
         }
     };
-    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&req.symbol);
+    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Unknown symbol"})),
+        )
+            .into_response();
+    };
     let Ok(trigger_ticks) = rules.price_to_ticks(req.trigger_price) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -228,4 +234,35 @@ pub(crate) async fn handle_list_triggers(State(s): State<AppState>, headers: Hea
         })
         .collect();
     (StatusCode::OK, Json(json!({"triggers": out}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+
+    /// A trigger on a well-formed but unlisted symbol is a 400, not a panic.
+    #[tokio::test]
+    async fn trigger_for_an_unlisted_symbol_is_rejected() {
+        let state = crate::entry::rest::test_state(7);
+        let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+        let req = PlaceTriggerRequest {
+            symbol: "ZZZ_USDT".into(),
+            side: "sell".into(),
+            order_type: "market".into(),
+            trigger_price: 100.0,
+            price: None,
+            quantity: 1.0,
+            trigger_when: None,
+        };
+        let response = tokio::spawn(with_principal(Principal::User(claims), async move {
+            handle_place_trigger(State(state), HeaderMap::new(), Json(req)).await.into_response()
+        }))
+        .await
+        .expect("handler must not panic");
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "Unknown symbol"}));
+    }
 }

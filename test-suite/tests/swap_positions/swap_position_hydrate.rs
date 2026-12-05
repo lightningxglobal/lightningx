@@ -18,9 +18,8 @@ use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 const PUBLISHER: u16 = 63_002;
-// A real symbol: SymbolRules::for_symbol panics on unknown symbols outside
-// the domain crate's own unit tests, so a synthetic one cannot be hydrated
-// here. The test deletes every BTC_USDT position row first, because the
+// A real symbol: the hydrate refuses a position in an unlisted symbol, so
+// a synthetic one cannot be hydrated here. The test deletes every BTC_USDT position row first, because the
 // full-table hydrate would otherwise count other suites' leftovers in the
 // open-interest assertion. Test binaries run one after another, so no
 // other suite is writing these rows meanwhile.
@@ -71,7 +70,7 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     cleanup(&pg, &[]).await; // reset fund + stale checkpoints
     // Clear every row for our symbol, including other suites' leftovers.
     // HYD_TEST is the synthetic symbol this test used before; rows it left
-    // behind make the hydrate panic on the unknown symbol.
+    // behind make the hydrate refuse the unlisted symbol.
     let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ('BTC_USDT', 'HYD_TEST')")
         .execute(&pg)
         .await;

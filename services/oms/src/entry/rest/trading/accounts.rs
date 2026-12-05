@@ -84,6 +84,7 @@ pub(crate) async fn handle_positions(State(s): State<AppState>, headers: HeaderM
         let Some(position) = s.risk_engine.positions.get(&(user_id, key)) else {
             continue;
         };
+        // Listed: valid_symbols comes from SYMBOLS, checked at boot.
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
         views.push(json!({
             "symbol": symbol,

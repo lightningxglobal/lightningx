@@ -314,8 +314,8 @@ async fn query_service_serves_a_users_own_data() {
     let (_, body) = q("/api/positions".into(), b).await;
     assert_eq!(body["total"], 1);
     assert_eq!(body["items"][0]["side"], "short");
-    // Other tests in this database settle every stored position and panic
-    // on a symbol the build does not list: remove the fixture positions.
+    // Other tests in this database hydrate every stored position, which
+    // refuses a symbol the build does not list: remove the fixture positions.
     sqlx::query(POSITIONS_CLEANUP).execute(&pg).await.expect("positions cleanup");
 
     // Transfers: newest first, codes decoded, a rejected one with reason.

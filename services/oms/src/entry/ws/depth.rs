@@ -2,6 +2,8 @@ use super::*;
 
 /// Build a depth snapshot SBE frame for the given symbol from the matching engine.
 pub(super) fn build_depth_sbe(engine: &Mutex<MatchingEngine>, symbol: &str) -> Vec<u8> {
+    // Listed: called only for a standalone engine's symbol, and engines
+    // are built only for SYMBOLS, which the OMS checks at boot.
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let (raw_bids, raw_asks) = {
         let eng = engine.lock().unwrap();
@@ -75,6 +77,7 @@ pub(super) fn snapshot_all_engines(
         .iter()
         .map(|entry| {
             let symbol = entry.key().clone();
+            // Listed: engines are built only for SYMBOLS (checked at boot).
             let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
             let eng = entry.value().lock().unwrap();
             let bids: Vec<_> = eng

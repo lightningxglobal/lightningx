@@ -120,7 +120,9 @@ pub(super) async fn ws_place_orders(
                 rej!("trading halted for this symbol");
             }
 
-            let batch_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
+            let Some(batch_rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol) else {
+                rej!("Unknown symbol");
+            };
 
             let batch_fixed_shape = match lightning_domain::symbol_rules::normalize_order_shape(
                 &symbol,
@@ -239,6 +241,7 @@ pub(super) async fn ws_place_orders(
             let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> =
                 smallvec::SmallVec::new();
             for v in validated {
+                // Listed: only orders whose symbol passed try_for_symbol above.
                 let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(
                     lightning_transport::unpack_str16(&v.meta.symbol).unwrap_or("BTC_USDT"),
                 );
@@ -406,6 +409,8 @@ pub(super) async fn ws_place_orders(
             .unwrap_or(0);
 
         let (base_asset, quote_asset) = symbol.split_once('_').unwrap_or(("BTC", "USDT"));
+        // Listed: a standalone engine exists for it, and engines are built
+        // only for SYMBOLS, which the OMS checks at boot.
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
 
         let best_opposing_price: Option<f64> = {

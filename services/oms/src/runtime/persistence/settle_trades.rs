@@ -35,6 +35,7 @@ pub(crate) fn db_batch_settle_trade(
         });
         let sym_end = e.symbol.iter().position(|&b| b == 0).unwrap_or(16);
         let sym_str = std::str::from_utf8(&e.symbol[..sym_end]).unwrap_or("BTC_USDT");
+        // Listed: sent by an engine, which runs only SYMBOLS entries (checked at its boot).
         let rules =
             lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
         let fp_ticks = (e.price / rules.price_tick).round() as i64;

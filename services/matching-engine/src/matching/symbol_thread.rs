@@ -52,6 +52,7 @@ pub(crate) fn spawn_symbol_thread(
             .unwrap_or_else(|e| panic!("[{}] md_pub: {}", symbol, e));
 
             let mut engine = engine;
+            // Listed: one of SYMBOLS, which main checks before spawning.
             let rules = SymbolRules::for_symbol(&symbol);
             // Metrics counters resolved ONCE (registry lookup takes a lock);
             // the hot path only calls .inc() (one relaxed atomic add).

@@ -106,6 +106,7 @@ pub(crate) fn publish_matching_order_event(
     meta: &OrderRuntimeMeta,
 ) {
     let symbol = unpack_str16(&meta.symbol).unwrap_or("BTC_USDT");
+    // Listed: an order's symbol (entry rejects unlisted symbols; the boot preload refuses stored ones).
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let event_kind = match kind {
         lightning_transport::order_update_kind::ACCEPTED => matching_event_kind::ACCEPTED,
@@ -172,6 +173,7 @@ pub(crate) fn publish_matching_order_event(
 
 pub(crate) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &SettleTradeEntry) {
     let symbol = unpack_str16(&trade.symbol).unwrap_or("BTC_USDT");
+    // Listed: sent by an engine, which runs only SYMBOLS entries (checked at its boot).
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let price_ticks = rules.price_to_ticks(trade.price)
         .unwrap_or_else(|_| (trade.price / rules.price_tick).round() as i64);

@@ -20,6 +20,8 @@ const SYM: &str = "FUND_TST";
 const SCALE: i64 = 1_000_000;
 const MARK: i64 = 5_000_001; // odd mark → per-position truncation differs
 const RATE: i64 = 100_000; // +0.01%: longs pay shorts
+/// A symbol no build lists, held by a user outside the settlement.
+const UNLISTED: &str = "ZZZ_FUND";
 
 async fn try_pg() -> Option<PgPool> {
     let url = std::env::var("DATABASE_URL")
@@ -39,6 +41,10 @@ async fn make_user(pg: &PgPool) -> i64 {
 }
 
 async fn seed(pg: &PgPool, user: i64, side: &str, qty: i64) {
+    seed_in(pg, user, SYM, side, qty).await;
+}
+
+async fn seed_in(pg: &PgPool, user: i64, symbol: &str, side: &str, qty: i64) {
     sqlx::query(
         "INSERT INTO positions
            (user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
@@ -46,7 +52,7 @@ async fn seed(pg: &PgPool, user: i64, side: &str, qty: i64) {
          VALUES ($1, $2, $3, $4, 5000000, 10, 1000, 10000)",
     )
     .bind(user)
-    .bind(SYM)
+    .bind(symbol)
     .bind(side)
     .bind(qty)
     .execute(pg)
@@ -79,7 +85,11 @@ async fn fund(pg: &PgPool) -> i64 {
 }
 
 async fn cleanup(pg: &PgPool, users: &[i64]) {
-    let _ = sqlx::query("DELETE FROM positions WHERE symbol = $1").bind(SYM).execute(pg).await;
+    let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ($1, $2)")
+        .bind(SYM)
+        .bind(UNLISTED)
+        .execute(pg)
+        .await;
     let _ = sqlx::query("DELETE FROM funding_history WHERE symbol = $1").bind(SYM).execute(pg).await;
     let _ = sqlx::query("DELETE FROM funding_state WHERE symbol = $1").bind(SYM).execute(pg).await;
     let _ = sqlx::query("DELETE FROM persist_checkpoints WHERE publisher_id = $1")
@@ -127,6 +137,11 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     seed(&pg, l2, "long", 66_667).await;
     seed(&pg, s1, "short", 99_999).await;
     seed(&pg, s2, "short", 1).await;
+    // A position in a symbol the build does not list: settlement of SYM
+    // must leave it alone and settle the others.
+    let stray = make_user(&pg).await;
+    seed_in(&pg, stray, UNLISTED, "long", 5).await;
+    let stray_before = equity(&pg, stray).await;
     let users = [l1, l2, s1, s2];
     let before: Vec<i64> = {
         let mut v = Vec::new();
@@ -242,9 +257,25 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         assert_eq!(cash, Some(eq), "user {u}: cash moves with funding");
         assert_eq!(version, 3, "user {u}: funding does not touch the version");
     }
-    // FUND_TST has no SymbolRules, so the hydrate cannot load its
-    // positions; the accounts are what this restart check is about.
-    let _ = sqlx::query("DELETE FROM positions WHERE symbol = $1").bind(SYM).execute(&pg).await;
+    // The unlisted symbol's row was never touched.
+    assert_eq!(equity(&pg, stray).await, stray_before, "unlisted position settled nothing");
+    let stray_qty: i64 = sqlx::query_scalar("SELECT qty_lots FROM positions WHERE user_id = $1")
+        .bind(stray)
+        .fetch_one(&pg)
+        .await
+        .expect("stray position");
+    assert_eq!(stray_qty, 5);
+    // A boot that finds an open position it cannot price refuses, naming
+    // it, instead of panicking or dropping the position.
+    let error = hydrate_from_pg(&RiskEngine::new(), &pg).await.expect_err("unlisted position").to_string();
+    assert!(error.contains(UNLISTED) || error.contains(SYM), "{error}");
+    // Neither FUND_TST nor ZZZ_FUND has SymbolRules; the accounts are what
+    // this restart check is about.
+    let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ($1, $2)")
+        .bind(SYM)
+        .bind(UNLISTED)
+        .execute(&pg)
+        .await;
     let engine = RiskEngine::new();
     hydrate_from_pg(&engine, &pg).await.expect("hydrate");
     for &u in &users {
@@ -258,6 +289,6 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         );
     }
 
-    cleanup(&pg, &users).await;
+    cleanup(&pg, &[l1, l2, s1, s2, stray]).await;
     println!("DONE settlement_is_atomic_exact_and_replay_safe");
 }

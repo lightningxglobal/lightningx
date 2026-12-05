@@ -416,6 +416,7 @@ pub(crate) async fn handle_place_order(
     let sym_parts: Vec<&str> = req.symbol.splitn(2, '_').collect();
     let base_asset = sym_parts.first().copied().unwrap_or("BTC");
     let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
+    // Listed: normalize_order_shape above rejected unlisted symbols.
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&req.symbol);
 
     // Use the same protected-market and margin-price rules as WebSocket.
@@ -1503,6 +1504,34 @@ mod margin_tests {
         assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, BUY_MARGIN);
         let persist = state.persist_pub.as_ref().unwrap();
         assert!(std::iter::from_fn(|| persist.pop()).all(|f| f.as_account_set().is_none()));
+    }
+
+    /// A well-formed symbol that is not listed is a 400, not a panic.
+    #[tokio::test]
+    async fn rest_order_for_an_unlisted_symbol_is_rejected() {
+        let state = margin_state(7, 1_000);
+        let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+        let req = PlaceOrderRequest {
+            symbol: "ZZZ_USDT".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            price: Some(50_000.0),
+            quantity: 0.01,
+            client_order_id: None,
+            reduce_only: false,
+        };
+        let s = state.clone();
+        let response = tokio::spawn(with_principal(Principal::User(claims), async move {
+            handle_place_order(State(s), HeaderMap::new(), Json(req)).await.into_response()
+        }))
+        .await
+        .expect("handler must not panic");
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "Unknown symbol"}));
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
     }
 
     #[tokio::test]

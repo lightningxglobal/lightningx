@@ -444,6 +444,30 @@ mod tests {
         assert_eq!(order_margin(&state, 7), 0);
     }
 
+    /// An order for a well-formed symbol that is not listed is rejected,
+    /// alone or in a batch, and reserves nothing.
+    #[tokio::test]
+    async fn ws_order_for_an_unlisted_symbol_is_rejected() {
+        let state = margin_state(7, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let unlisted = BUY.replace("BTC_USDT", "ZZZ_USDT");
+        let reply = oms_command(&state, &locks, 7, &unlisted).await;
+        assert_eq!(
+            reply,
+            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(0, "Unknown symbol")),
+        );
+
+        let batch = format!(
+            r#"{{"type":"place_orders","batch_id":"b1","orders":[{}]}}"#,
+            unlisted.replace(r#""type":"place_order","#, ""),
+        );
+        oms_command(&state, &locks, 7, &batch).await;
+
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.pending_meta.is_empty());
+        assert_eq!(order_margin(&state, 7), 0);
+    }
+
     #[tokio::test]
     async fn ws_batch_reserves_trading_margin_and_leaves_the_wallet_alone() {
         let state = margin_state(7, 1_000);
@@ -1354,6 +1378,35 @@ mod tests {
         cleanup_boot_user(&pg, user).await;
     }
 
+    /// An open order in a symbol this build does not list refuses the boot
+    /// in both modes: its margin and its fills cannot be computed.
+    #[tokio::test]
+    async fn preload_refuses_an_open_order_in_an_unlisted_symbol() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let order = boot_order_id();
+        insert_order(&pg, order, user, "PENDING", ONE_USDT / 100, 0).await;
+        sqlx::query("UPDATE orders SET symbol = 'ZZZ_USDT' WHERE id = $1")
+            .bind(order)
+            .execute(&pg)
+            .await
+            .unwrap();
+
+        for refuse_inconsistent in [false, true] {
+            let error = preload_open_orders(
+                &mut *pg.acquire().await.unwrap(), boot_shard(user), refuse_inconsistent, &DashMap::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("ZZZ_USDT") && error.contains(&order.to_string()), "{error}");
+        }
+        cleanup_boot_user(&pg, user).await;
+    }
+
     /// The persisted trading account of `user`: `cash` with `order_margin`
     /// reserved, at `version`.
     async fn insert_risk_account(pg: &sqlx::PgPool, user: i64, cash: i64, order_margin: i64, version: i64) {
@@ -1611,6 +1664,15 @@ pub fn run(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<()> {
 }
 
 async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<()> {
+    // Order, funding, ADL, mark and depth paths look up every configured
+    // symbol with SymbolRules::for_symbol: refuse to start without rules.
+    let configured =
+        std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string());
+    if let Some(symbol) = lightning_domain::symbol_rules::first_unlisted(
+        configured.split(',').map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        anyhow::bail!("SYMBOLS lists {symbol:?}, which has no symbol rules");
+    }
     let database_url = db::database_url_from_env()
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("DESK_PORT").unwrap_or_else(|_| "4003".to_owned());
@@ -2374,6 +2436,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             }
                         });
                         let rate_e9 = tracker.close_period(&cfg);
+                        // Listed: SYMBOLS, checked at boot.
                         let rules =
                             lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                         // Settlement set = this engine's positions NOW;
@@ -2812,6 +2875,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     if !adl_ready(&risk_engine_tick, &sym16) {
                         continue;
                     }
+                    // Listed: SYMBOLS, checked at boot.
                     let rules =
                         lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     let adl = risk_engine_tick.run_adl(
@@ -2927,6 +2991,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     let sym_str_end = evt.symbol.iter().position(|&b| b == 0).unwrap_or(16);
                     let sym_str =
                         std::str::from_utf8(&evt.symbol[..sym_str_end]).unwrap_or("BTC_USDT");
+                    // Listed: a position's symbol (see for_symbol).
                     let rules =
                         lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
 

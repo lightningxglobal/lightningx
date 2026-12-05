@@ -168,13 +168,15 @@ impl ClientMsg {
                 };
                 // Convert ticks/lots back to f64 so the shared PlaceOrder handler
                 // can validate + route. The round-trip is lossless for tick-aligned values.
-                let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
-                let price = if price_ticks == 0 {
-                    None
-                } else {
-                    Some(rules.ticks_to_price(price_ticks))
+                // An unlisted symbol has no grid to convert on; the order
+                // handler rejects the symbol before it reads price or qty.
+                let (price, qty) = match lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol) {
+                    Some(rules) => (
+                        (price_ticks != 0).then(|| rules.ticks_to_price(price_ticks)),
+                        rules.lots_to_quantity(quantity_lots),
+                    ),
+                    None => (None, 0.0),
                 };
-                let qty = rules.lots_to_quantity(quantity_lots);
                 Some(ClientMsg::PlaceOrder {
                     client_order_id: coid.to_string(),
                     symbol,

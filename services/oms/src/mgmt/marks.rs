@@ -197,6 +197,7 @@ fn check(
     }
     // Positive and on the tick grid. The symbol rules carry no price
     // ceiling, so there is no upper bound beyond the bands below.
+    // Listed: one of SYMBOLS (checked above), which the OMS checks at boot.
     let rules = SymbolRules::for_symbol(&entry.symbol);
     let ticks = rules
         .price_atoms_to_ticks(AmountAtoms::from_atoms(entry.price_atoms))

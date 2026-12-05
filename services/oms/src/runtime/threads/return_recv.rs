@@ -158,6 +158,7 @@ pub(crate) fn run_return_recv(
             None => None,
         };
         let private_order_id = private.map(|msg| msg.order_id);
+        let mut burst_messages = 0usize;
         // Process order updates — complete pending REST/WS requests.
         while let Some(msg) = if let Some(sub) = &mut order_update_sub {
             sub.poll()
@@ -165,6 +166,13 @@ pub(crate) fn run_return_recv(
             private.take()
         } {
             did_work = true;
+            // Single desk: a burst can be long; publish what it has staged
+            // every few messages, between per-message locks, so staging
+            // stays bounded and frames are not held back.
+            burst_messages += 1;
+            if !oms_mode && burst_messages % DESK_FLUSH_EVERY == 0 {
+                staged.flush(&persist_queue);
+            }
             // Copy packed struct fields to locals to avoid misaligned refs.
             let sequence: u64 = msg.sequence;
             if oms_user_locks.is_none() && !sequence_fence.observe(sequence, desk_id) {
@@ -888,6 +896,9 @@ pub(crate) fn run_return_recv(
         }
     }
 }
+
+/// Messages a single-desk burst handles between flushes of its staged frames.
+const DESK_FLUSH_EVERY: usize = 64;
 
 /// Publishes the burst's collected ACCEPTED inserts now if any of `ids`
 /// is among them. An order's insert frame must go out before any later

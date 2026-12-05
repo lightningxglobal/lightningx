@@ -102,7 +102,7 @@ mod tests {
 
         let uid = 7;
         let risk = RiskEngine::new();
-        risk.initialize_account(uid, 100);
+        risk.transfer_in(uid, 100, |_| {}).unwrap();
         risk.check_and_reserve_margin(uid, 30).unwrap();
 
         let rejected = OrderMeta {
@@ -235,7 +235,7 @@ mod tests {
         let vwap = Default::default();
         let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let risk = RiskEngine::new();
-        risk.initialize_account(1, 100_000_000_000);
+        risk.transfer_in(1, 100_000_000_000, |_| {}).unwrap();
         let config = ExchangeConfig::new();
         let first = SettleTradeEntry {
             sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
@@ -1082,21 +1082,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         }
     };
 
-    for entry in account_cache.iter() {
-        let user_id = *entry.key();
-        // S2: the risk engine speaks atoms — seed the ledger value verbatim.
-        let usdt_atoms = entry
-            .value()
-            .get("USDT")
-            .map(|amount| amount.balance_atoms)
-            .unwrap_or(0);
-        risk_engine.initialize_account(user_id, usdt_atoms);
-    }
-    tracing::info!(
-        "Risk engine initialized ({} accounts)",
-        risk_engine.account_count()
-    );
-    // S1.4: durable margin state overrides the naive balance seed. Rows in
+    // S1.4: trading accounts are never seeded from the wallet; at boot they
+    // come only from durable margin state. Rows in
     // risk_accounts/positions are authoritative — a desk that died with
     // open positions comes back field-equivalent (mark price re-converges
     // within one tick). Refusing to start on hydrate failure is deliberate:

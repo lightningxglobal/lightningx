@@ -271,21 +271,14 @@ pub(crate) async fn warm_account_cache_for(s: &AppState, user_id: i64) {
             .fetch_all(s.db.as_ref())
             .await
             .unwrap_or_default();
+    // S5 fix: users who registered AFTER desk startup had no risk
+    // account, so every margin-gated path — trigger firing first among
+    // them — rejected with "Account not found". Create it here, where both
+    // register and login already warm the cache. It starts at zero: money
+    // reaches it only by transfer from the wallet.
+    s.risk_engine.ensure_account(user_id);
     if rows.is_empty() {
         return;
-    }
-    // S5 fix: users who registered AFTER desk startup had no risk
-    // account (the seed loop runs once at boot), so every margin-gated
-    // path — trigger firing first among them — rejected with "Account
-    // not found". Initialize it here, where both register and login
-    // already warm the cache.
-    if !s.risk_engine.accounts.contains_key(&user_id) {
-        let usdt_atoms = rows
-            .iter()
-            .find(|(asset, _, _)| asset == "USDT")
-            .map(|(_, bal, _)| *bal)
-            .unwrap_or(0);
-        s.risk_engine.initialize_account(user_id, usdt_atoms);
     }
     let mut entry = s.account_cache.entry(user_id).or_insert_with(HashMap::new);
     for (asset, bal, frz) in rows {
@@ -293,10 +286,11 @@ pub(crate) async fn warm_account_cache_for(s: &AppState, user_id: i64) {
     }
 }
 
-/// Load a user's balances and risk account from PG unless they are already
-/// in memory. Unlike `warm_account_cache_for` it never replaces a balance
-/// that is already cached, so it is safe on paths that can run while the
-/// user has orders freezing funds (a second connection logging in).
+/// Load a user's balances from PG and create their trading account (at
+/// zero) unless they are already in memory. Unlike `warm_account_cache_for`
+/// it never replaces a balance that is already cached, so it is safe on
+/// paths that can run while the user has orders freezing funds (a second
+/// connection logging in).
 pub(crate) async fn load_account_if_absent(s: &AppState, user_id: i64) {
     if s.account_cache.contains_key(&user_id) && s.risk_engine.accounts.contains_key(&user_id) {
         return;
@@ -307,16 +301,9 @@ pub(crate) async fn load_account_if_absent(s: &AppState, user_id: i64) {
             .fetch_all(s.db.as_ref())
             .await
             .unwrap_or_default();
+    s.risk_engine.ensure_account(user_id);
     if rows.is_empty() {
         return;
-    }
-    if !s.risk_engine.accounts.contains_key(&user_id) {
-        let usdt_atoms = rows
-            .iter()
-            .find(|(asset, _, _)| asset == "USDT")
-            .map(|(_, bal, _)| *bal)
-            .unwrap_or(0);
-        s.risk_engine.initialize_account(user_id, usdt_atoms);
     }
     fill_absent_balances(&s.account_cache, user_id, rows);
 }
@@ -407,5 +394,132 @@ mod load_account_tests {
         let user = cache.get(&7).unwrap();
         assert_eq!(user["USDT"].available_atoms(), 600);
         assert_eq!(user["BTC"].available_atoms(), 5);
+    }
+
+    const ONE_USDT: i64 = 100_000_000;
+
+    async fn try_pg() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let pg = lightning_infra::db::create_pool_sized(&url, 4).await.ok()?;
+        lightning_infra::db::run_migrations(&pg).await.ok()?;
+        Some(pg)
+    }
+
+    /// A fresh user (optionally with a USDT wallet row) and an in-memory
+    /// state whose pool points at PostgreSQL.
+    async fn pg_user(pg: &PgPool, wallet_usdt: Option<i64>) -> (AppState, i64) {
+        // The clock is only µs-precise here and tests run in parallel.
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("oms_load_{nanos}_{seq}@lightning.test"))
+        .fetch_one(pg)
+        .await
+        .unwrap();
+        if let Some(usdt) = wallet_usdt {
+            sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', $2, 0)")
+                .bind(user)
+                .bind(usdt * ONE_USDT)
+                .execute(pg)
+                .await
+                .unwrap();
+        }
+        let mut state = test_state(user);
+        state.db = Arc::new(pg.clone());
+        (state, user)
+    }
+
+    fn trading_equity(state: &AppState, user: i64) -> Option<i64> {
+        state.risk_engine.account_snapshot(user).map(|s| s.equity)
+    }
+
+    #[tokio::test]
+    async fn a_funded_wallet_loads_with_an_empty_trading_account() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let (state, user) = pg_user(&pg, Some(10_000)).await;
+        load_account_if_absent(&state, user).await;
+        assert_eq!(trading_equity(&state, user), Some(0));
+
+        let (state, user) = pg_user(&pg, Some(10_000)).await;
+        warm_account_cache_for(&state, user).await;
+        assert_eq!(trading_equity(&state, user), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_user_without_a_wallet_row_gets_a_trading_account() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let (state, user) = pg_user(&pg, None).await;
+        load_account_if_absent(&state, user).await;
+        assert_eq!(trading_equity(&state, user), Some(0));
+
+        let (state, user) = pg_user(&pg, None).await;
+        warm_account_cache_for(&state, user).await;
+        assert_eq!(trading_equity(&state, user), Some(0));
+    }
+
+    #[tokio::test]
+    async fn loading_again_keeps_a_transferred_balance() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let (state, user) = pg_user(&pg, Some(10_000)).await;
+        load_account_if_absent(&state, user).await;
+        state.risk_engine.transfer_in(user, 500 * ONE_USDT, |_| {}).unwrap();
+
+        load_account_if_absent(&state, user).await;
+        warm_account_cache_for(&state, user).await;
+        assert_eq!(trading_equity(&state, user), Some(500 * ONE_USDT));
+    }
+
+    #[tokio::test]
+    async fn a_deposit_leaves_the_trading_account_unchanged() {
+        use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let (state, user) = pg_user(&pg, Some(0)).await;
+        load_account_if_absent(&state, user).await;
+        state.risk_engine.transfer_in(user, 100 * ONE_USDT, |_| {}).unwrap();
+        let before = state.risk_engine.account_snapshot(user).unwrap();
+
+        let req: DepositCreditRequest = serde_json::from_value(json!({
+            "chain": "test", "tx_hash": format!("load-{user}"), "user_id": user,
+            "asset": "USDT", "amount_atoms": 1_000 * ONE_USDT,
+        }))
+        .unwrap();
+        let response = with_principal(
+            Principal::DepositWatcher,
+            handle_deposit_credit(State(state.clone()), HeaderMap::new(), Json(req)),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let wallet: i64 = sqlx::query_scalar(
+            "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'",
+        )
+        .bind(user)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        assert_eq!(wallet, 1_000 * ONE_USDT, "the deposit credits the wallet");
+        let after = state.risk_engine.account_snapshot(user).unwrap();
+        assert_eq!((after.equity, after.cash), (before.equity, before.cash));
+        assert_eq!(after.equity, 100 * ONE_USDT);
     }
 }

@@ -30,17 +30,6 @@ const MAINT_BPS: i64 = 50;
 const A: i64 = 1_000_000;
 
 #[test]
-fn deposit_increases_available_margin_without_resetting_existing_reservations() {
-    let (engine, user_id) = make_engine_with_account(100);
-    assert!(engine.check_and_reserve_margin(user_id, 40).is_ok());
-    engine.credit_deposit(user_id, 50);
-    let account = engine.accounts.get(&user_id).unwrap();
-    assert_eq!(account.equity, 150);
-    assert_eq!(account.order_margin.load(Ordering::Relaxed), 40);
-    assert_eq!(account.available_margin.load(Ordering::Relaxed), 110);
-}
-
-#[test]
 fn initialize_account_sets_available_margin() {
     let (engine, user_id) = make_engine_with_account(100_000 * A);
     let state = engine.accounts.get(&user_id).unwrap();

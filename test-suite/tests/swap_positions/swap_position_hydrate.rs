@@ -218,11 +218,12 @@ async fn hydrated_engine_snapshots_still_reach_pg() {
     let b = RiskEngine::new();
     hydrate_from_pg(&b, &pg).await.expect("hydrate");
     assert_eq!(b.accounts.get(&user).unwrap().version.load(Ordering::Relaxed), 3);
-    b.credit_deposit(user, 500);
+    // The transfer stamps version 4, the frame below version 5.
+    b.transfer_in(user, 500, |_| {}).unwrap();
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&risk_account_frame(&b, user).unwrap()));
     batch.flush(&pg).await.expect("flush B");
-    assert_eq!(risk_row(&pg, user).await, (1_500, Some(1_500), 4), "post-restart snapshot applied");
+    assert_eq!(risk_row(&pg, user).await, (1_500, Some(1_500), 5), "post-restart snapshot applied");
 
     // Not cleanup(): it resets the insurance fund, which the round-trip
     // test in this binary may be asserting on concurrently.

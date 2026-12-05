@@ -166,8 +166,7 @@ async fn transfers_over_the_management_port() {
     let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
     wait_mgmt_up(&http).await;
 
-    // Created after the OMS booted: boot still seeds a trading account from
-    // the wallet for users it finds (removed by a later task).
+    // Created after the OMS booted; its trading account starts at zero.
     let run = uuid::Uuid::new_v4().simple().to_string();
     let user = shard0_user(&pg, &run, 1_000_000).await;
 

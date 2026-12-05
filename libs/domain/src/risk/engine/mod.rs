@@ -44,17 +44,12 @@ impl RiskEngine {
         self.insurance_fund_atoms.load(Ordering::Relaxed)
     }
 
+    /// Tests only: replaces the account with one holding the given equity.
+    /// Production code creates accounts with `ensure_account` and funds
+    /// them with `transfer_in`.
     pub fn initialize_account(&self, user_id: i64, usdt_balance_atoms: i64) {
         self.accounts
             .insert(user_id, AccountRiskState::new(user_id, usdt_balance_atoms));
-    }
-
-    /// Apply a newly committed USDT deposit to an already loaded account.
-    pub fn credit_deposit(&self, user_id: i64, amount_atoms: i64) {
-        if let Some(mut account) = self.accounts.get_mut(&user_id) {
-            account.equity += amount_atoms;
-            account.available_margin.fetch_add(amount_atoms, Ordering::Relaxed);
-        }
     }
 
     /// Capture an account for persistence and stamp it with the next
@@ -90,10 +85,6 @@ impl RiskEngine {
             version,
             status: acct.status,
         })
-    }
-
-    pub fn account_count(&self) -> usize {
-        self.accounts.len()
     }
 
     pub fn mark_price_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {

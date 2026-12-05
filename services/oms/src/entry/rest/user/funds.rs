@@ -94,17 +94,6 @@ pub(crate) async fn handle_deposit_credit(
             publish_wallet(*balance);
             true
         });
-        if req.asset == "USDT" {
-            s.risk_engine.credit_deposit(req.user_id, req.amount_atoms);
-            if let Some(pp) = s.persist_pub.as_ref() {
-                if let Some(frame) = crate::risk::risk_persist::risk_account_frame(
-                    &s.risk_engine,
-                    req.user_id,
-                ) {
-                    let _ = pp.push(frame);
-                }
-            }
-        }
         if !cached && s.persist_pub.is_some() {
             let frozen_atoms = sqlx::query_scalar::<_, i64>(
                 "SELECT frozen_atoms FROM accounts WHERE user_id = $1 AND asset = $2",

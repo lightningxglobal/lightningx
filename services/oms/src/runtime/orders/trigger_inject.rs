@@ -60,24 +60,15 @@ pub(crate) async fn inject_trigger_order(
         return;
     }
 
-    // S5.4: same margin gate as direct order entry. Lazy-init the risk
-    // account from the ledger when this user has never been seen by the
-    // margin engine in this process lifetime (e.g. registered while a
-    // previous desk incarnation was running).
+    // S5.4: same margin gate as direct order entry. Lazy-create the risk
+    // account (at zero) when this user has never been seen by the margin
+    // engine in this process lifetime (e.g. registered while a previous
+    // desk incarnation was running).
     let margin =
         crate::risk::trigger::firing_margin_atoms(
             exec_ticks, qty_lots, rules.notional_scale, rules.default_leverage,
         );
-    if !engine.accounts.contains_key(&user_id) {
-        let usdt: Option<i64> = sqlx::query_scalar(
-            "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'",
-        )
-        .bind(user_id)
-        .fetch_optional(pool.as_ref())
-        .await
-        .unwrap_or(None);
-        engine.initialize_account(user_id, usdt.unwrap_or(0));
-    }
+    engine.ensure_account(user_id);
     if engine.check_and_reserve_margin(user_id, margin).is_err() {
         tracing::warn!(
             "trigger {trigger_id}: margin reserve {margin} failed for user {user_id} — cancelled"

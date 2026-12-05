@@ -43,6 +43,13 @@ impl Drop for DriverGuard {
 /// Start an ArchivingMediaDriver with production durability settings
 /// (file.sync.level=2) on a unique control port + temp dirs.
 pub fn start_archiving_driver(jar: &str, control_port: u16) -> std::io::Result<DriverGuard> {
+    start_archiving_driver_with(jar, control_port, &[])
+}
+
+/// [`start_archiving_driver`] with extra `-D` system properties for the
+/// driver (e.g. a small IPC term so a stalled subscriber back-pressures
+/// publishers quickly).
+pub fn start_archiving_driver_with(jar: &str, control_port: u16, props: &[&str]) -> std::io::Result<DriverGuard> {
     let base = std::env::temp_dir().join(format!(
         "chaos-{}-{}-{}",
         control_port,
@@ -74,6 +81,7 @@ pub fn start_archiving_driver(jar: &str, control_port: u16) -> std::io::Result<D
         .arg("-Daeron.threading.mode=SHARED")
         .arg("-Daeron.archive.threading.mode=SHARED")
         .arg("-Daeron.shared.idle.strategy=sleep-ns")
+        .args(props)
         .arg("io.aeron.archive.ArchivingMediaDriver")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

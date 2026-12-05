@@ -284,9 +284,21 @@ def main():
             }).encode())
             with urlopen(req, timeout=10) as response:
                 transfer = json.load(response)
-            assert transfer["status"] == "done", transfer
-            with urlopen(Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth), timeout=5) as response:
-                listed = json.load(response)["transfers"]
+            # The reply comes from the PG row, which turns done only once
+            # pg-writer has stored the frame; pending is the usual answer.
+            assert transfer["status"] in ("pending", "done"), transfer
+            deadline = time.monotonic() + 10
+            while True:
+                with urlopen(Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth),
+                             timeout=5) as response:
+                    listed = json.load(response)["transfers"]
+                row = next((row for row in listed if row["client_transfer_id"] == f"smoke-{uid}"), None)
+                if row is not None and row["status"] == "done":
+                    break
+                assert row is None or row["status"] == "pending", listed
+                if time.monotonic() > deadline:
+                    raise AssertionError(f"transfer smoke-{uid} not done after 10 s: {listed}")
+                time.sleep(0.1)
             assert [row["transfer_id"] for row in listed] == [transfer["transfer_id"]], listed
             with urlopen(Request(f"http://127.0.0.1:{port}/api/trading-account", headers=auth), timeout=5) as response:
                 account = json.load(response)

@@ -193,6 +193,7 @@ pub struct JournalReplay {
 /// overlap.
 pub struct JournalReplayer {
     archive: AeronArchive,
+    client: Arc<AeronClient>,
 }
 
 impl JournalReplayer {
@@ -200,7 +201,7 @@ impl JournalReplayer {
     pub fn connect(client: &Arc<AeronClient>, config: &ArchiveConfig) -> Result<Self, String> {
         let archive =
             AeronArchive::connect(client, config).map_err(|e| format!("archive connect: {e}"))?;
-        Ok(Self { archive })
+        Ok(Self { archive, client: client.clone() })
     }
 
     /// `replay_range` against the recording's max recorded position,
@@ -215,6 +216,9 @@ impl JournalReplayer {
     ) -> Result<Option<(i64, i64)>, String> {
         let deadline = std::time::Instant::now() + RECORDER_CATCH_UP;
         loop {
+            // Drive this client's conductor while waiting (archive threading
+            // contract: the caller's thread does the client's work).
+            self.client.do_work();
             let max = self
                 .archive
                 .max_recorded_position(recording_id)

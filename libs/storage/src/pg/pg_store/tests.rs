@@ -75,11 +75,31 @@ fn absolute_wallet_and_fund_frames_are_refused() {
 }
 
 #[test]
-fn delete_pushes_id_only() {
+fn delete_frame_closes_the_order_as_rejected() {
     let f = PersistFrame::order_delete(OrderDeletePayload { id: 17 });
     let mut b = PgWriteBatch::new();
     assert!(b.push(&f));
-    assert_eq!(b.deletes, vec![17]);
+    assert_eq!(b.fills.len(), 1);
+    assert_eq!((b.fills[0].id, b.fills[0].status, b.fills[0].filled_atoms), (17, "REJECTED", 0));
+}
+
+#[test]
+fn dedup_keeps_the_most_advanced_order_state() {
+    fn fill(id: i64, status: &'static str, filled_atoms: i64) -> FillRow {
+        FillRow { id, filled: 0.0, filled_atoms, status }
+    }
+    let rows = vec![
+        fill(1, "COMPLETED", 10),
+        fill(1, "TRADING", 4), // late open frame after the terminal one
+        fill(2, "TRADING", 6),
+        fill(2, "TRADING", 3), // late smaller fill
+        fill(3, "TRADING", 2),
+        fill(3, "CANCELED", 2),
+    ];
+    let kept = dedup_most_advanced_indices(&rows, |r| (r.id, r.status, r.filled_atoms));
+    let picked: Vec<(i64, &str, i64)> =
+        kept.iter().map(|&i| (rows[i].id, rows[i].status, rows[i].filled_atoms)).collect();
+    assert_eq!(picked, vec![(1, "COMPLETED", 10), (2, "TRADING", 6), (3, "CANCELED", 2)]);
 }
 
 #[test]

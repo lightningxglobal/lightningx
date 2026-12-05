@@ -6,6 +6,12 @@ use super::*;
 // used a 1-indexed mapping which silently coerced everything to PENDING.
 pub(crate) const STATUS_NAMES: [&str; 5] = ["PENDING", "TRADING", "COMPLETED", "CANCELED", "REJECTED"];
 
+/// PENDING and TRADING: the order is live in the engine. Every other
+/// status is terminal, and a terminal row never changes again.
+pub(crate) fn is_open_status(status: &str) -> bool {
+    matches!(status, "PENDING" | "TRADING")
+}
+
 pub(crate) fn status_str(code: u8) -> Option<&'static str> {
     if (code as usize) < STATUS_NAMES.len() {
         Some(STATUS_NAMES[code as usize])

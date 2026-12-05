@@ -23,7 +23,9 @@ use std::mem::size_of;
 pub enum PersistKind {
     /// Active-order INSERT (full row) — new ACCEPTED order.
     OrderUpsert = 1,
-    /// Terminal-state DELETE (FILLED / REJECTED / CANCELLED).
+    /// The engine rejected the order. Carries only the id; pg-writer closes
+    /// the row as REJECTED (order rows are never deleted) and redis-writer
+    /// drops the order from its open-order sets.
     OrderDelete = 2,
     /// Account row absolute (user_id, asset) → balance, frozen.
     AccountSet = 3,

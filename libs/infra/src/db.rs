@@ -273,6 +273,12 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
         include_str!("../../../migrations/036_orders_open_index.sql"),
     )
     .await?;
+    apply_migration(
+        pool,
+        "037_order_parked_updates",
+        include_str!("../../../migrations/037_order_parked_updates.sql"),
+    )
+    .await?;
     Ok(())
 }
 

@@ -10,7 +10,8 @@ pub struct PgWriteBatch {
     /// exactly the positions as of its sequence point (S3.3 ordering).
     pub(crate) pending_funding: Option<lightning_transport::wire::persist_event::FundingSettledPayload>,
     pub(crate) upserts: Vec<UpsertRow>,
-    pub(crate) deletes: Vec<i64>,
+    /// Status/fill changes: OrderFillUpdate frames, and OrderDelete frames
+    /// as a REJECTED close (order rows are never deleted).
     pub(crate) fills: Vec<FillRow>,
     pub(crate) accounts: Vec<AccountRow>,
     pub(crate) trades: Vec<TradeRow>,
@@ -93,7 +94,6 @@ impl PgWriteBatch {
 
     pub fn len(&self) -> usize {
         self.upserts.len()
-            + self.deletes.len()
             + self.fills.len()
             + self.accounts.len()
             + self.trades.len()
@@ -128,9 +128,6 @@ impl PgWriteBatch {
 
         if !self.upserts.is_empty() {
             total += flush_upserts(&mut *tx, &self.upserts).await?;
-        }
-        if !self.deletes.is_empty() {
-            total += flush_deletes(&mut *tx, &self.deletes).await?;
         }
         if !self.fills.is_empty() {
             total += flush_fills(&mut *tx, &self.fills).await?;
@@ -200,7 +197,6 @@ impl PgWriteBatch {
         }
 
         self.upserts.clear();
-        self.deletes.clear();
         self.fills.clear();
         self.accounts.clear();
         self.trades.clear();
@@ -255,11 +251,29 @@ pub(crate) fn dedup_accounts_keep_last(rows: Vec<AccountRow>) -> Vec<AccountRow>
     out
 }
 
-pub(crate) fn dedup_keep_last_indices_by_id<T, F: Fn(&T) -> i64>(rows: &[T], key: F) -> Vec<usize> {
+/// One row per order id, the most advanced state of those in the batch:
+/// a terminal status beats an open one, then the larger filled quantity
+/// wins, then the later frame. Frames can arrive out of order (several
+/// publisher threads share the persist queue), so "last" alone could pick
+/// an older state. Returned indices are ascending.
+pub(crate) fn dedup_most_advanced_indices<T, F>(rows: &[T], key: F) -> Vec<usize>
+where
+    F: Fn(&T) -> (i64, &'static str, i64),
+{
     use std::collections::HashMap;
+    let rank = |i: usize| {
+        let (_, status, filled_atoms) = key(&rows[i]);
+        (!is_open_status(status), filled_atoms)
+    };
     let mut keep: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
     for (i, r) in rows.iter().enumerate() {
-        keep.insert(key(r), i);
+        let id = key(r).0;
+        match keep.get(&id) {
+            Some(&j) if rank(j) > rank(i) => {}
+            _ => {
+                keep.insert(id, i);
+            }
+        }
     }
     let mut keep_idx: Vec<usize> = keep.into_values().collect();
     keep_idx.sort_unstable();

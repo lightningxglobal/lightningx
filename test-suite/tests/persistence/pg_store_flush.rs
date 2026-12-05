@@ -44,6 +44,10 @@ async fn cleanup(pg: &PgPool, user_id: i64) {
         .bind(user_id)
         .execute(pg)
         .await;
+    let _ = sqlx::query("DELETE FROM order_parked_updates WHERE id BETWEEN $1 AND $1 + 99")
+        .bind(980_000_000_000 + user_id * 100)
+        .execute(pg)
+        .await;
     let _ = sqlx::query("DELETE FROM orders WHERE user_id=$1")
         .bind(user_id)
         .execute(pg)
@@ -76,8 +80,37 @@ fn upsert(id: i64, user_id: i64, status: u8) -> PersistFrame {
     })
 }
 
+const PENDING: u8 = 0;
+const TRADING: u8 = 1;
+const COMPLETED: u8 = 2;
+const CANCELED: u8 = 3;
+
+/// Order ids of one test user: rows are never deleted by the writer, so
+/// fixed ids would collide with rows a failed earlier run left behind.
+fn order_id(user_id: i64, n: i64) -> i64 {
+    980_000_000_000 + user_id * 100 + n
+}
+
+fn upsert_filled(id: i64, user_id: i64, status: u8, filled: f64) -> PersistFrame {
+    let mut p = upsert(id, user_id, status).as_order_upsert().unwrap();
+    p.filled = filled;
+    PersistFrame::order_upsert(p)
+}
+
+fn fill(id: i64, filled: f64, status: u8) -> PersistFrame {
+    PersistFrame::order_fill_update(OrderFillUpdatePayload { id, filled, status, _pad: [0; 7] })
+}
+
+async fn order_state(pg: &PgPool, id: i64) -> Option<(String, f64)> {
+    sqlx::query_as("SELECT status, filled FROM orders WHERE id=$1")
+        .bind(id)
+        .fetch_optional(pg)
+        .await
+        .expect("select order")
+}
+
 #[tokio::test]
-async fn upsert_then_fill_then_delete_round_trips_through_pg() {
+async fn upsert_then_fill_then_reject_round_trips_through_pg() {
     let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");
         return;
@@ -88,8 +121,8 @@ async fn upsert_then_fill_then_delete_round_trips_through_pg() {
         return;
     };
 
-    let id_a: i64 = 980_000_100_001;
-    let id_b: i64 = 980_000_100_002;
+    let id_a = order_id(user_id, 1);
+    let id_b = order_id(user_id, 2);
 
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&upsert(id_a, user_id, 0))); // PENDING (DbOrderStatus::Pending=0)
@@ -111,43 +144,150 @@ async fn upsert_then_fill_then_delete_round_trips_through_pg() {
 
     // Apply a fill update — only status and filled may change.
     let mut batch = PgWriteBatch::new();
-    let fill = PersistFrame::order_fill_update(OrderFillUpdatePayload {
-        id: id_a,
-        filled: 0.04,
-        status: 1, // TRADING (DbOrderStatus::Trading = 1)
-        _pad: [0; 7],
-    });
-    assert!(batch.push(&fill));
+    assert!(batch.push(&fill(id_a, 0.04, TRADING)));
     batch.flush(&pg).await.expect("flush fill");
 
-    let row: (String, f64) = sqlx::query_as("SELECT status, filled FROM orders WHERE id=$1")
-        .bind(id_a)
-        .fetch_one(&pg)
-        .await
-        .expect("select after fill");
-    assert_eq!(row.0, "TRADING");
-    assert!((row.1 - 0.04).abs() < 1e-9);
-
+    assert_eq!(order_state(&pg, id_a).await, Some(("TRADING".into(), 0.04)));
     // Other order untouched.
-    let row_b: (String, f64) = sqlx::query_as("SELECT status, filled FROM orders WHERE id=$1")
-        .bind(id_b)
-        .fetch_one(&pg)
-        .await
-        .expect("select other");
-    assert_eq!(row_b.0, "PENDING");
-    assert!(row_b.1.abs() < 1e-9);
+    assert_eq!(order_state(&pg, id_b).await, Some(("PENDING".into(), 0.0)));
 
-    // Delete one — verify single-row drop.
+    // An OrderDelete frame (an engine rejection) closes the row as
+    // REJECTED and keeps it, with the fill it had.
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&PersistFrame::order_delete(OrderDeletePayload { id: id_a })));
-    let removed = batch.flush(&pg).await.expect("flush delete");
-    assert_eq!(removed, 1);
-    let still: Option<(i64,)> = sqlx::query_as("SELECT id FROM orders WHERE id=$1")
-        .bind(id_a)
-        .fetch_optional(&pg)
-        .await
-        .expect("select after delete");
-    assert!(still.is_none(), "delete must remove the row");
+    let closed = batch.flush(&pg).await.expect("flush reject");
+    assert_eq!(closed, 1);
+    assert_eq!(order_state(&pg, id_a).await, Some(("REJECTED".into(), 0.04)));
+    assert_eq!(order_state(&pg, id_b).await, Some(("PENDING".into(), 0.0)));
+
+    cleanup(&pg, user_id).await;
+}
+
+#[tokio::test]
+async fn cancel_and_fill_keep_the_row_with_its_terminal_status() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let (filled, cancelled) = (order_id(user_id, 1), order_id(user_id, 2));
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(filled, user_id, PENDING)));
+    assert!(batch.push(&upsert(cancelled, user_id, PENDING)));
+    batch.flush(&pg).await.expect("flush upserts");
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(cancelled, 0.03, TRADING)));
+    batch.flush(&pg).await.expect("flush partial fill");
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(filled, 0.1, COMPLETED)));
+    assert!(batch.push(&fill(cancelled, 0.03, CANCELED)));
+    batch.flush(&pg).await.expect("flush terminal updates");
+
+    assert_eq!(order_state(&pg, filled).await, Some(("COMPLETED".into(), 0.1)));
+    assert_eq!(order_state(&pg, cancelled).await, Some(("CANCELED".into(), 0.03)));
+
+    cleanup(&pg, user_id).await;
+}
+
+#[tokio::test]
+async fn late_or_replayed_open_frames_do_not_reopen_a_closed_row() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let id = order_id(user_id, 1);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, PENDING)));
+    batch.flush(&pg).await.expect("flush upsert");
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(id, 0.1, COMPLETED)));
+    batch.flush(&pg).await.expect("flush fill");
+
+    // Replayed insert, then an older partial fill, each in its own batch.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, PENDING)));
+    batch.flush(&pg).await.expect("flush replayed upsert");
+    assert_eq!(order_state(&pg, id).await, Some(("COMPLETED".into(), 0.1)));
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(id, 0.04, TRADING)));
+    batch.flush(&pg).await.expect("flush late fill");
+    assert_eq!(order_state(&pg, id).await, Some(("COMPLETED".into(), 0.1)));
+
+    // The same disorder inside one batch: terminal frame first.
+    let other = order_id(user_id, 2);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(other, user_id, PENDING)));
+    assert!(batch.push(&fill(other, 0.02, CANCELED)));
+    assert!(batch.push(&fill(other, 0.01, TRADING)));
+    assert!(batch.push(&upsert(other, user_id, PENDING)));
+    batch.flush(&pg).await.expect("flush disordered batch");
+    assert_eq!(order_state(&pg, other).await, Some(("CANCELED".into(), 0.02)));
+
+    // An open row never loses fills to an older frame either.
+    let open = order_id(user_id, 3);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(open, user_id, PENDING)));
+    batch.flush(&pg).await.expect("flush upsert");
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(open, 0.05, TRADING)));
+    batch.flush(&pg).await.expect("flush fill");
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(open, 0.02, TRADING)));
+    assert!(batch.push(&upsert(open, user_id, PENDING)));
+    batch.flush(&pg).await.expect("flush late frames");
+    assert_eq!(order_state(&pg, open).await, Some(("TRADING".into(), 0.05)));
+
+    cleanup(&pg, user_id).await;
+}
+
+#[tokio::test]
+async fn cancel_before_insert_lands_the_row_already_cancelled() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let id = order_id(user_id, 1);
+    let rejected = order_id(user_id, 2);
+    // The terminal frames overtake the insert frames into an earlier batch.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(id, 0.02, CANCELED)));
+    assert!(batch.push(&PersistFrame::order_delete(OrderDeletePayload { id: rejected })));
+    batch.flush(&pg).await.expect("flush early cancel");
+    assert_eq!(order_state(&pg, id).await, None, "nothing to insert from a fill frame");
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, PENDING)));
+    assert!(batch.push(&upsert(rejected, user_id, PENDING)));
+    batch.flush(&pg).await.expect("flush late insert");
+    assert_eq!(order_state(&pg, id).await, Some(("CANCELED".into(), 0.02)));
+    assert_eq!(order_state(&pg, rejected).await, Some(("REJECTED".into(), 0.0)));
+    let parked: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM order_parked_updates WHERE id = ANY($1::bigint[])")
+            .bind(vec![id, rejected])
+            .fetch_one(&pg)
+            .await
+            .expect("count parked");
+    assert_eq!(parked, 0, "an applied parked update is consumed");
+
+    // A first-event insert (taker filled on arrival) lands terminal.
+    let taker = order_id(user_id, 3);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert_filled(taker, user_id, COMPLETED, 0.1)));
+    batch.flush(&pg).await.expect("flush taker");
+    assert_eq!(order_state(&pg, taker).await, Some(("COMPLETED".into(), 0.1)));
 
     cleanup(&pg, user_id).await;
 }

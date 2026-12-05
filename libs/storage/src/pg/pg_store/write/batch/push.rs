@@ -276,9 +276,17 @@ impl PgWriteBatch {
         true
     }
 
+    /// OrderDelete is what the OMS publishes when the engine rejects an
+    /// order (it carries only the id). Order rows are never deleted: the
+    /// frame closes the row as REJECTED and keeps the fill it has.
     pub(crate) fn push_delete(&mut self, p: &OrderDeletePayload) {
         let id: i64 = p.id;
-        self.deletes.push(id);
+        self.fills.push(FillRow {
+            id,
+            filled: 0.0,
+            filled_atoms: 0,
+            status: "REJECTED",
+        });
     }
 
     pub(crate) fn push_fill(&mut self, p: &OrderFillUpdatePayload) -> bool {

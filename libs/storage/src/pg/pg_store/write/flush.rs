@@ -1,11 +1,28 @@
 use super::*;
 
+/// SET list that moves an open order row `old` to the state `new` (both
+/// carry `status` and `filled_atoms`): the fill never shrinks, and an open
+/// state whose fill is behind the row's never replaces it. Callers only
+/// touch open rows (`old.status IN ('PENDING','TRADING')`), so a terminal
+/// row never changes again: a late or replayed frame cannot reopen it.
+fn advance_order_state(old: &str, new: &str) -> String {
+    format!(
+        "filled_atoms = GREATEST({old}.filled_atoms, {new}.filled_atoms),
+         status = CASE WHEN {new}.status IN ('PENDING','TRADING')
+                        AND {old}.filled_atoms > {new}.filled_atoms
+                       THEN {old}.status ELSE {new}.status END"
+    )
+}
+
+/// Insert order rows (the OMS publishes the full row on ACCEPTED, and on
+/// the first engine event of an order that filled or closed on arrival, in
+/// which case the row is inserted already terminal). An existing row is
+/// only advanced, never reopened. Then apply the status/fill changes that
+/// were parked because they arrived before their insert.
 pub(crate) async fn flush_upserts(conn: &mut PgConnection, rows: &[UpsertRow]) -> anyhow::Result<usize> {
-    // Dedup by id, keeping the LAST occurrence — PG's ON CONFLICT DO UPDATE
-    // rejects batches that touch the same row twice. "Last wins" is the
-    // semantics we want anyway: the final state per id reflects the
-    // newest event in the batch.
-    let keep_idx = dedup_keep_last_indices_by_id(rows, |r| r.id);
+    // One row per id — PG's ON CONFLICT DO UPDATE rejects batches that
+    // touch the same row twice — and the most advanced state of the batch.
+    let keep_idx = dedup_most_advanced_indices(rows, |r| (r.id, r.status, r.filled_atoms));
     // Pivot to column arrays for UNNEST — single SQL, server-side join.
     let n = keep_idx.len();
     let mut ids = Vec::with_capacity(n);
@@ -37,7 +54,7 @@ pub(crate) async fn flush_upserts(conn: &mut PgConnection, rows: &[UpsertRow]) -
         createds.push(r.created_at);
     }
 
-    let res = sqlx::query(
+    let res = sqlx::query(&format!(
         r#"
         INSERT INTO orders (id, user_id, symbol, side, order_type,
                             price_atoms, quantity_atoms, filled_atoms,
@@ -60,11 +77,12 @@ pub(crate) async fn flush_upserts(conn: &mut PgConnection, rows: &[UpsertRow]) -
                freeze_price_atoms, client_order_id, created_at)
         CROSS JOIN LATERAL (SELECT NOW() AS updated_at) u
         ON CONFLICT (id) DO UPDATE SET
-            status       = EXCLUDED.status,
-            filled_atoms = EXCLUDED.filled_atoms,
-            updated_at   = NOW()
+            {advance},
+            updated_at = NOW()
+        WHERE orders.status IN ('PENDING','TRADING')
         "#,
-    )
+        advance = advance_order_state("orders", "EXCLUDED"),
+    ))
     .bind(&ids)
     .bind(&user_ids)
     .bind(&symbols)
@@ -79,26 +97,36 @@ pub(crate) async fn flush_upserts(conn: &mut PgConnection, rows: &[UpsertRow]) -
     .bind(&createds)
     .execute(&mut *conn)
     .await?;
-    Ok(res.rows_affected() as usize)
+    // Every id now has a row, so whatever was parked for it applies.
+    let parked = sqlx::query(&format!(
+        r#"
+        WITH p AS (
+            DELETE FROM order_parked_updates WHERE id = ANY($1::bigint[])
+            RETURNING id, filled_atoms, status
+        )
+        UPDATE orders AS o SET
+            {advance},
+            updated_at = NOW()
+        FROM p
+        WHERE o.id = p.id AND o.status IN ('PENDING','TRADING')
+        "#,
+        advance = advance_order_state("o", "p"),
+    ))
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
+    Ok((res.rows_affected() + parked.rows_affected()) as usize)
 }
 
-pub(crate) async fn flush_deletes(conn: &mut PgConnection, ids: &[i64]) -> anyhow::Result<usize> {
-    // DELETE WHERE ANY tolerates duplicate ids, but trimming saves bytes.
-    let mut ids = ids.to_vec();
-    ids.sort_unstable();
-    ids.dedup();
-    let res = sqlx::query("DELETE FROM orders WHERE id = ANY($1::bigint[])")
-        .bind(&ids)
-        .execute(&mut *conn)
-        .await?;
-    Ok(res.rows_affected() as usize)
-}
-
+/// Apply status/fill changes (fills, cancels, rejections). Only open rows
+/// move, and only forward. A change for an order with no row yet (it
+/// overtook the insert frame) is parked in `order_parked_updates` and
+/// applied when the insert lands. Order rows are never deleted.
 pub(crate) async fn flush_fills(conn: &mut PgConnection, rows: &[FillRow]) -> anyhow::Result<usize> {
     // UPDATE FROM (UNNEST...) silently joins one VALUES row to the same
     // target row twice when duplicates exist; result is "one of the values
-    // wins, undefined which." We force last-wins explicitly.
-    let keep_idx = dedup_keep_last_indices_by_id(rows, |r| r.id);
+    // wins, undefined which." Keep one row per id: the most advanced.
+    let keep_idx = dedup_most_advanced_indices(rows, |r| (r.id, r.status, r.filled_atoms));
     let mut ids = Vec::with_capacity(keep_idx.len());
     let mut filleds = Vec::with_capacity(keep_idx.len());
     let mut filled_atoms = Vec::with_capacity(keep_idx.len());
@@ -110,23 +138,48 @@ pub(crate) async fn flush_fills(conn: &mut PgConnection, rows: &[FillRow]) -> an
         filled_atoms.push(r.filled_atoms);
         statuses.push(r.status.to_string());
     }
-    let res = sqlx::query(
+    let res = sqlx::query(&format!(
         r#"
         UPDATE orders AS o SET
-            filled_atoms = v.filled_atoms,
-            status       = v.status,
-            updated_at   = NOW()
+            {advance},
+            updated_at = NOW()
         FROM UNNEST($1::bigint[], $2::bigint[], $3::varchar[])
             AS v(id, filled_atoms, status)
-        WHERE o.id = v.id
+        WHERE o.id = v.id AND o.status IN ('PENDING','TRADING')
         "#,
-    )
+        advance = advance_order_state("o", "v"),
+    ))
     .bind(&ids)
     .bind(&filled_atoms)
     .bind(&statuses)
     .execute(&mut *conn)
     .await?;
-    Ok(res.rows_affected() as usize)
+    let parked = sqlx::query(&format!(
+        r#"
+        INSERT INTO order_parked_updates AS p (id, filled_atoms, status)
+        SELECT v.id, v.filled_atoms, v.status
+          FROM UNNEST($1::bigint[], $2::bigint[], $3::varchar[])
+            AS v(id, filled_atoms, status)
+         WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = v.id)
+        ON CONFLICT (id) DO UPDATE SET
+            {advance},
+            parked_at = NOW()
+        WHERE p.status IN ('PENDING','TRADING')
+        "#,
+        advance = advance_order_state("p", "EXCLUDED"),
+    ))
+    .bind(&ids)
+    .bind(&filled_atoms)
+    .bind(&statuses)
+    .execute(&mut *conn)
+    .await?;
+    if parked.rows_affected() > 0 {
+        tracing::info!(
+            parked = parked.rows_affected(),
+            "order status changes parked until their insert frame lands"
+        );
+    }
+    Ok((res.rows_affected() + parked.rows_affected()) as usize)
 }
 
 /// S3.3: apply one funding settlement inside the flush transaction.

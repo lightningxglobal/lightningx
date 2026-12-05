@@ -1,9 +1,5 @@
 use super::*;
 
-/// In-memory account cache: user_id → { asset → fixed-point balance }.
-/// Updated after every DB write so GET /api/balances never hits the DB.
-pub type AccountCache = Arc<DashMap<i64, HashMap<String, AccountBalance>>>;
-
 /// Shared Redis L1 connection. MultiplexedConnection is cheap-to-clone and
 /// safe under concurrent use, so each request handler clones its own copy
 /// before issuing commands. `None` means Redis is not available (e.g.
@@ -197,8 +193,6 @@ pub struct AppState {
     pub last_trade_price: Arc<DashMap<String, f64>>,
     /// Latency tracer checkpoints (desk-server side). None in standalone mode.
     pub tracer: Option<Arc<ExchangeTracer>>,
-    /// In-memory account balances: read path never touches DB after initial load.
-    pub account_cache: AccountCache,
     /// Symbols with live matching engines. Used to reject orders for unknown symbols
     /// before sending order_submitted, preventing phantom orders in clients.
     /// Empty set = all symbols allowed (standalone mode with local engines).
@@ -280,7 +274,6 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         last_ticker: Arc::new(DashMap::new()),
         last_trade_price: Arc::new(DashMap::new()),
         tracer: None,
-        account_cache: AccountCache::default(),
         valid_symbols: Arc::new(HashSet::new()),
         redis: None,
         rate_limiter: Arc::new(crate::entry::rate_limit::SharedRateLimiter::new(None, None)),

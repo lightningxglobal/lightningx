@@ -105,8 +105,7 @@ mod tests {
     use super::*;
     use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
 
-    /// Wallet balances are not positions: only the trading account's perp
-    /// positions are listed.
+    /// Only the trading account's perp positions are listed.
     #[tokio::test]
     async fn positions_list_only_trading_account_positions() {
         let uid = 7;
@@ -114,8 +113,6 @@ mod tests {
             valid_symbols: Arc::new(HashSet::from(["BTC_USDT".to_string()])),
             ..crate::entry::rest::test_state(uid)
         };
-        state.account_cache.entry(uid).or_default()
-            .insert("BTC".into(), AccountBalance::from_atoms(200_000_000, 0));
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         state.risk_engine.initialize_account(uid, 100_000_000_000);
         state.risk_engine.on_fill(

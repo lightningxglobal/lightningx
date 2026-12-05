@@ -4,7 +4,7 @@ use lightning_domain::symbol_rules::SymbolRules;
 use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_oms::entry::rest::{AccountCache, AppState, UserTxRegistry, router};
+use lightning_oms::entry::rest::{AppState, UserTxRegistry, router};
 use lightning_oms::entry::ws::market_data_broadcaster;
 use lightning_storage::pg::account_repository::AccountRepository;
 use sqlx::PgPool;
@@ -373,7 +373,6 @@ async fn main() -> anyhow::Result<()> {
         last_ticker: Arc::new(DashMap::new()),
         last_trade_price: Arc::new(DashMap::new()),
         tracer: None,
-        account_cache: AccountCache::default(),
         valid_symbols: Arc::new(std::collections::HashSet::new()),
         redis: None,
         persist_pub: None,

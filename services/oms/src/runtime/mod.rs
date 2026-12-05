@@ -1,8 +1,7 @@
 use aeron_wrapper::{AeronClient, Pub};
 use dashmap::DashMap;
-use lightning_domain::money::AccountBalance;
 use lightning_infra::db;
-use crate::entry::rest::{AccountCache, AppState, router};
+use crate::entry::rest::{AppState, router};
 use crate::entry::ws::market_data_broadcaster;
 use lightning_storage::order_state::{
     DbOrderStatus, db_status_from_update_kind, ws_status_from_update_kind,
@@ -634,26 +633,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             Ok(uid) => tracing::info!("Robot account ready (user_id={uid}, api_key={robot_api_key})"),
             Err(e) => tracing::warn!("Robot account setup failed: {e}"),
         }
-    }
-
-    // Pre-load all account balances into memory so GET /api/balances never touches DB.
-    let account_cache: AccountCache = AccountCache::default();
-    {
-        let rows: Vec<(i64, String, i64, i64)> =
-            sqlx::query_as("SELECT user_id, asset, balance_atoms, frozen_atoms FROM accounts")
-                .fetch_all(&pool)
-                .await
-                .unwrap_or_default();
-        for (uid, asset, bal, frz) in rows {
-            if !owns_user(uid) {
-                continue;
-            }
-            account_cache
-                .entry(uid)
-                .or_insert_with(HashMap::new)
-                .insert(asset, AccountBalance::from_atoms(bal, frz));
-        }
-        tracing::info!("Account cache loaded ({} rows)", account_cache.len());
     }
 
     let open_order_meta: std::sync::Arc<DashMap<u64, OrderRuntimeMeta>> =
@@ -1513,7 +1492,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         last_ticker: Arc::new(DashMap::new()),
         last_trade_price: Arc::new(DashMap::new()),
         tracer: tracer.clone(),
-        account_cache: account_cache.clone(),
         valid_symbols: Arc::new(valid_symbols),
         redis: redis_conn,
         persist_pub: Some(persist_pub.clone()),

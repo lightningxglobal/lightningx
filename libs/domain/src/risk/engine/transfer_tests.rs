@@ -263,3 +263,22 @@ fn stored_view_matches_the_marked_view_once_marks_are_applied() {
     assert_eq!((stored.unrealized_pnl, stored.order_margin), (-50, 300));
     assert_eq!(engine.stored_account_view(2), None);
 }
+
+/// The stored view is indicative between a fill and the next mark tick: a
+/// long bought above the mark carries no stored loss yet, so its pushed
+/// `transferable` exceeds what a transfer out allows, and the transfer
+/// re-checks at the mark and refuses it.
+#[test]
+fn stored_transferable_is_indicative_and_the_transfer_rechecks() {
+    let engine = engine_with(1000);
+    engine.update_mark_price(sym(b"BTC_USDT"), 950, SCALE);
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    let stored = engine.stored_account_view(UID).unwrap();
+    let marked = engine.account_view(UID).unwrap();
+    assert!(stored.transferable > marked.transferable, "{stored:?} vs {marked:?}");
+    assert_eq!(
+        engine.transfer_out(UID, stored.transferable, |_| {}),
+        Err(TransferRejectReason::InsufficientTransferable),
+    );
+    assert_eq!(engine.transfer_out(UID, marked.transferable, |_| {}), Ok(()));
+}

@@ -168,7 +168,9 @@ pub fn encode_balance_update(asset: &str, balance: f64, available: f64, frozen: 
 
 /// TRADING_ACCOUNT_UPDATE = 16  — the trading (margin) account in atoms,
 /// with the fields of `GET /api/trading-account`; `status` is the
-/// `RiskStatus` discriminant.
+/// `RiskStatus` discriminant. After a fill or funding the values are the
+/// account as stored, so `transferable` is indicative (it can exceed what
+/// a transfer out allows until the next mark tick); the transfer re-checks.
 /// [equity:i64][available:i64][used_margin:i64][order_margin:i64]
 /// [unrealized_pnl:i64][transferable:i64][status:u8]  → 50 B
 #[inline]

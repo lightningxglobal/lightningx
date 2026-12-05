@@ -121,7 +121,10 @@ impl RiskEngine {
     /// [`Self::account_view`] from the account alone: uPnL is the running
     /// total the last fill or mark tick left, not a revaluation of the
     /// positions. One account read and no walk over the positions map, so
-    /// fill settlement can afford it per fill.
+    /// fill settlement can afford it per fill. Its `transferable` is
+    /// indicative: until the next mark tick a fresh position carries no
+    /// stored loss, so it can exceed what [`Self::transfer_out`] allows;
+    /// the transfer re-checks at the mark (and refuses an unmarked symbol).
     pub fn stored_account_view(&self, user_id: i64) -> Option<AccountView> {
         let acct = self.accounts.get(&user_id)?;
         let available = acct.available_margin.load(Ordering::Relaxed);

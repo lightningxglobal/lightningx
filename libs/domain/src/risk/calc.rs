@@ -115,8 +115,13 @@ pub fn max_leverage_for_notional(notional_atoms: i64, tiers: &[(i64, u8)]) -> u8
 
 /// Parse "1000000:20,5000000:10,:5" (bounds in whole USDT) into atoms
 /// tiers. Unparseable entries are logged and skipped; an empty result means
-/// "no tiering" and callers should treat it as disabled.
+/// "no tiering" and callers should treat it as disabled. An unset or empty
+/// value is that default, not a misconfiguration.
 pub fn parse_risk_tiers(spec: &str) -> Vec<(i64, u8)> {
+    if spec.trim().is_empty() {
+        tracing::info!("RISK_TIERS unset: no leverage tiers");
+        return Vec::new();
+    }
     let tiers: Vec<(i64, u8)> = spec
         .split(',')
         .filter_map(|part| {

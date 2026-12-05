@@ -37,6 +37,13 @@ pub(crate) fn stored_frame(engine: &RiskEngine, user_id: i64) -> Option<Vec<u8>>
     engine.stored_account_view(user_id).map(frame)
 }
 
+/// Sends a frame from [`stored_frame`] to the user's local socket, if any.
+pub(crate) fn send_frame(user_tx: &UserTxRegistry, user_id: i64, frame: Vec<u8>) {
+    if let Some(tx) = user_tx.get(user_id) {
+        tx.try_send_droppable((frame, 0));
+    }
+}
+
 /// After a fill or a funding settlement: the account as stored (uPnL as
 /// the last fill or mark tick left it), without walking the positions.
 pub(crate) fn push_stored(user_tx: &UserTxRegistry, engine: &RiskEngine, user_id: i64) {
@@ -121,7 +128,10 @@ pub(crate) mod tests {
         let user_tx = UserTxRegistry::new();
         let mut rx = connect(&user_tx, 7, 1);
         push_stored(&user_tx, &engine, 7);
-        assert_eq!(rx.try_recv().unwrap().0, stored_frame(&engine, 7).unwrap());
+        let frame = stored_frame(&engine, 7).unwrap();
+        assert_eq!(rx.try_recv().unwrap().0, frame);
         assert_eq!(stored_frame(&engine, 8), None);
+        send_frame(&user_tx, 7, frame.clone());
+        assert_eq!(rx.try_recv().unwrap().0, frame);
     }
 }

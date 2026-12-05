@@ -17,11 +17,30 @@ pub(crate) async fn publish_rest_order_row(state: &AppState, order_id: u64, meta
 
 #[derive(Deserialize)]
 pub(crate) struct OrderQuery {
+    order_id: Option<String>,
     symbol: Option<String>,
     status: Option<String>,
     limit: Option<i64>,
 }
 
+/// An `order_id` query value: a positive integer, else None (→ 400).
+pub(crate) fn parse_order_id(raw: &str) -> Option<i64> {
+    raw.parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+fn bad_request(message: &str) -> axum::response::Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
+}
+
+fn orders_body(rows: &[DbOrder]) -> axum::response::Response {
+    let items: Vec<Value> = rows.iter().map(lightning_storage::api_json::order_json).collect();
+    (StatusCode::OK, Json(Value::Array(items))).into_response()
+}
+
+/// GET /api/orders — the caller's orders, newest first, as a JSON array
+/// of `order_json` items. Filters combine: `order_id=` (one order, 0 or 1
+/// items), `symbol=`, `status=` (`open`, `history` or a status name; else
+/// 400), `limit=` (default 50, at most 500).
 pub(crate) async fn handle_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -34,18 +53,38 @@ pub(crate) async fn handle_orders(
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
-    let limit_raw = match q.limit {
-        Some(v) => v,
-        None => 50,
+    let order_id = match q.order_id.as_deref().map(parse_order_id) {
+        None => None,
+        Some(Some(id)) => Some(id),
+        Some(None) => return bad_request("order_id must be a positive integer"),
     };
-    let limit = limit_raw.min(500);
+    let statuses = match q.status.as_deref().map(lightning_storage::api_json::parse_status_filter) {
+        None => None,
+        Some(Some(codes)) => Some(codes),
+        Some(None) => return bad_request("status must be open, history or an order status name"),
+    };
+    let limit = q.limit.unwrap_or(50).min(500);
 
-    // Fast path: status=open + Redis attached → read user_orders:{uid} (SET)
-    // + pipelined HGETALLs, no PG round-trip. Falls back to PG on any error.
-    let wants_open = matches!(q.status.as_deref(), Some("open"));
-    if wants_open {
-        if let Some(conn_template) = s.redis.as_ref() {
-            let mut conn = conn_template.clone();
+    // Fast paths from Redis, which holds live orders only: a hit there is
+    // fresher than PG (pg-writer may lag); a miss or an error falls
+    // through to PG, which also has terminal history.
+    if let Some(conn_template) = s.redis.as_ref() {
+        let mut conn = conn_template.clone();
+        if let Some(id) = order_id {
+            match lightning_storage::redis_store::get_order(&mut conn, id, user_id).await {
+                Ok(Some(order)) => {
+                    let symbol_ok = q.symbol.as_deref().is_none_or(|sym| order.symbol == sym);
+                    let status_ok = statuses.as_ref().is_none_or(|codes| codes.contains(&order.status));
+                    if symbol_ok && status_ok {
+                        return orders_body(std::slice::from_ref(&order));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    "Redis get_order failed for order_id={id} user_id={user_id}: {e} — falling back to PG"
+                ),
+            }
+        } else if q.status.as_deref() == Some("open") {
             match lightning_storage::redis_store::list_user_open_orders(
                 &mut conn,
                 user_id,
@@ -54,84 +93,29 @@ pub(crate) async fn handle_orders(
             )
             .await
             {
-                Ok(rows) => return (StatusCode::OK, Json(json!(rows))).into_response(),
-                Err(e) => {
-                    tracing::warn!(
-                        "Redis list_user_open_orders failed for user={user_id}: {e} — falling back to PG"
-                    );
-                }
+                Ok(rows) => return orders_body(&rows),
+                Err(e) => tracing::warn!(
+                    "Redis list_user_open_orders failed for user={user_id}: {e} — falling back to PG"
+                ),
             }
         }
     }
 
-    // `open` and `history` are the live and terminal statuses; any other
-    // value is one status name (an unknown name matches nothing).
-    let status_filter: Option<Vec<i16>> = match q.status.as_deref() {
-        Some("open") => Some(vec![1, 2, 3]),
-        Some("history") => Some(vec![4, 5, 6]),
-        Some(s) => Some(lightning_model::OrderStatus::from_name(s).map(|st| i16::from(st.code())).into_iter().collect()),
-        None => None,
-    };
-    let orders = match status_filter {
-        Some(statuses) => sqlx::query_as::<_, DbOrder>(
-            "SELECT * FROM orders WHERE user_id=$1 AND ($2::text IS NULL OR symbol=$2) AND status=ANY($3::smallint[]) ORDER BY created_at DESC LIMIT $4",
-        ).bind(user_id).bind(&q.symbol).bind(&statuses).bind(limit).fetch_all(s.db.as_ref()).await,
-        None => sqlx::query_as::<_, DbOrder>(
-            "SELECT * FROM orders WHERE user_id=$1 AND ($2::text IS NULL OR symbol=$2) ORDER BY created_at DESC LIMIT $3",
-        ).bind(user_id).bind(&q.symbol).bind(limit).fetch_all(s.db.as_ref()).await,
-    };
+    let statuses: Option<Vec<i16>> = statuses.map(|codes| codes.to_vec());
+    let orders = sqlx::query_as::<_, DbOrder>(
+        "SELECT * FROM orders WHERE user_id = $1 AND ($2::text IS NULL OR symbol = $2)
+           AND ($3::bigint IS NULL OR id = $3) AND ($4::smallint[] IS NULL OR status = ANY($4))
+         ORDER BY created_at DESC LIMIT $5",
+    )
+    .bind(user_id)
+    .bind(&q.symbol)
+    .bind(order_id)
+    .bind(&statuses)
+    .bind(limit)
+    .fetch_all(s.db.as_ref())
+    .await;
     match orders {
-        Ok(rows) => (StatusCode::OK, Json(json!(rows))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-pub(crate) async fn handle_order(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(order_id): Path<i64>,
-) -> impl IntoResponse {
-    let user_id = match auth_user(&headers) {
-        Ok(id) => id,
-        Err(e) => return e.into_response(),
-    };
-    if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
-        return e.into_response();
-    }
-
-    // Fast path: try Redis first when the order is still active. Redis only
-    // holds PENDING/TRADING orders, so missing-in-Redis (Ok(None)) doesn't
-    // imply 404 — we fall through to PG which has terminal-state history too.
-    if let Some(conn_template) = s.redis.as_ref() {
-        let mut conn = conn_template.clone();
-        match lightning_storage::redis_store::get_order(&mut conn, order_id, user_id).await {
-            Ok(Some(order)) => return (StatusCode::OK, Json(json!(order))).into_response(),
-            Ok(None) => { /* fall through to PG */ }
-            Err(e) => {
-                tracing::warn!(
-                    "Redis get_order failed for order_id={order_id} user_id={user_id}: {e} — falling back to PG"
-                );
-            }
-        }
-    }
-
-    let row = sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE id = $1 AND user_id = $2")
-        .bind(order_id)
-        .bind(user_id)
-        .fetch_optional(s.db.as_ref())
-        .await;
-
-    match row {
-        Ok(Some(order)) => (StatusCode::OK, Json(json!(order))).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "Order not found"})),
-        )
-            .into_response(),
+        Ok(rows) => orders_body(&rows),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -509,7 +493,7 @@ pub(crate) async fn handle_place_order(
     // asynchronously by the spin thread's BatchUpsertOrder when the engine
     // returns ACCEPTED (same path WS PlaceOrders uses). Redis L1 sees the
     // OrderUpsert frame before the engine round-trip completes (via
-    // publish_rest_order_row below), so GET /api/orders/:id can find it
+    // publish_rest_order_row below), so GET /api/orders?order_id= can find it
     // immediately.
     let now_utc = received_at;
     let to_atoms = |v: f64| AmountAtoms::from_f64_round(v).map(|a| a.atoms()).unwrap_or(0);
@@ -944,7 +928,7 @@ pub(crate) async fn handle_place_order(
         // longer waits for that. Build the response from in-memory state
         // (db_order assembled before Aeron send) + the engine ACK fields.
         // Redis already mirrors the row via publish_rest_order_row above
-        // for subsequent GET /api/orders/:id reads.
+        // for subsequent GET /api/orders?order_id= reads.
         let mut response_order = db_order.clone();
         response_order.status = i16::from(status.code());
         response_order.reason = reason.map(|r| i16::from(r.code()));
@@ -964,14 +948,31 @@ pub(crate) async fn handle_place_order(
         .into_response()
 }
 
-pub(crate) async fn handle_cancel_order(
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CancelQuery {
+    order_id: Option<String>,
+    symbol: Option<String>,
+}
+
+/// DELETE /api/orders — with `order_id=N` cancels that one order (an
+/// untriggered trigger order through `cancel_trigger`, a live order in
+/// the engine); without `order_id` cancels all of the caller's live
+/// orders (optional `symbol=`). An `order_id` that is not a positive
+/// integer, or an unknown parameter, is a 400 and cancels nothing.
+pub(crate) async fn handle_delete_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Path(order_id): Path<i64>,
-) -> impl IntoResponse {
+    Query(q): Query<CancelQuery>,
+) -> axum::response::Response {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
+    };
+    let order_id = match q.order_id.as_deref().map(parse_order_id) {
+        None => return cancel_all_orders(&s, user_id, q.symbol).await,
+        Some(None) => return bad_request("order_id must be a positive integer"),
+        Some(Some(id)) => id,
     };
     if let Err(reason) = s
         .rate_limiter
@@ -986,7 +987,28 @@ pub(crate) async fn handle_cancel_order(
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
+    let status: Result<Option<i16>, sqlx::Error> =
+        sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND user_id = $2")
+            .bind(order_id)
+            .bind(user_id)
+            .fetch_optional(s.db.as_ref())
+            .await;
+    match status {
+        Ok(Some(st)) if st == i16::from(OrderStatus::Untriggered.code()) => {
+            cancel_trigger_order(&s, user_id, order_id).await
+        }
+        Ok(_) => cancel_live_order(&s, user_id, order_id).await,
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
 
+/// Cancel one live (pending / open / partially filled) order; 404 when
+/// the caller has no such live order.
+async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::response::Response {
     // Fetch order details before cancelling so we know what to unfreeze.
     let order_row = sqlx::query(
         "SELECT symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
@@ -1140,26 +1162,20 @@ pub(crate) async fn handle_cancel_order(
     (StatusCode::OK, Json(json!({"cancelled": order_id}))).into_response()
 }
 
-/// DELETE /api/orders — cancel ALL open orders for the authenticated user.
+/// DELETE /api/orders without `order_id` — cancel ALL open orders for the
+/// authenticated user, optionally only in `symbol_filter`.
 ///
 /// Aeron mode: submits a batch-cancel to the engine asynchronously; fund release
 /// arrives via the CancelConfirmed path when each CANCELLED event comes back.
 /// Standalone mode: cancels each order synchronously and releases frozen funds.
-pub(crate) async fn handle_cancel_all_orders(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> impl IntoResponse {
-    let user_id = match auth_user(&headers) {
-        Ok(id) => id,
-        Err(e) => return e.into_response(),
-    };
+async fn cancel_all_orders(
+    s: &AppState,
+    user_id: i64,
+    symbol_filter: Option<String>,
+) -> axum::response::Response {
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
-
-    // Optional ?symbol= filter.
-    let symbol_filter: Option<String> = params.get("symbol").cloned();
 
     #[derive(sqlx::FromRow)]
     struct OpenOrder {

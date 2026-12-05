@@ -166,15 +166,10 @@ pub(crate) async fn handle_place_trigger(
     (StatusCode::OK, Json(json!({"id": id, "status": "untriggered"}))).into_response()
 }
 
-pub(crate) async fn handle_cancel_trigger(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Path(id): axum::extract::Path<i64>,
-) -> impl IntoResponse {
-    let user_id = match auth_user(&headers) {
-        Ok(id) => id,
-        Err(e) => return e.into_response(),
-    };
+/// Cancel one untriggered trigger order (`DELETE /api/orders?order_id=`
+/// dispatches here for a row in status `untriggered`); 404 when it is not
+/// the caller's or has fired meanwhile.
+pub(crate) async fn cancel_trigger_order(s: &AppState, user_id: i64, id: i64) -> axum::response::Response {
     // The trigger's book entry (its fields never change after insert).
     let row: Option<(String, i16, i64)> = sqlx::query_as(
         "SELECT symbol, trigger_direction, trigger_price_atoms
@@ -207,48 +202,6 @@ pub(crate) async fn handle_cancel_trigger(
         Json(json!({"id": id, "status": "canceled"})),
     )
         .into_response()
-}
-
-pub(crate) async fn handle_list_triggers(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let user_id = match auth_user(&headers) {
-        Ok(id) => id,
-        Err(e) => return e.into_response(),
-    };
-    // Trigger rows: every row with a trigger direction (a fired child has none).
-    let rows: Vec<(i64, String, i16, i16, i64, i16, Option<i64>, i64, i16, Option<i16>)> = sqlx::query_as(
-        "SELECT id, symbol, side, order_type, trigger_price_atoms, trigger_direction,
-                price_atoms, quantity_atoms, status, reason
-           FROM orders
-          WHERE user_id = $1 AND trigger_direction IS NOT NULL
-          ORDER BY created_at DESC LIMIT 200",
-    )
-    .bind(user_id)
-    .fetch_all(s.db.as_ref())
-    .await
-    .unwrap_or_default();
-    let name = |code: i16, of: fn(u8) -> Option<&'static str>| u8::try_from(code).ok().and_then(of);
-    let out: Vec<Value> = rows
-        .into_iter()
-        .filter_map(|(id, symbol, side, ot, trig, direction, price, qty, status, reason)| {
-            // Ticks and lots as before (Task 7 moves this list to decimal strings).
-            let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol) else {
-                lightning_domain::symbol_rules::log_skipped_unlisted_symbol("trigger list", &symbol);
-                return None;
-            };
-            Some(json!({
-                "id": id, "symbol": symbol,
-                "side": name(side, |c| Side::from_code(c).map(Side::name)),
-                "order_type": name(ot, |c| lightning_model::OrderType::from_code(c).map(|t| t.name())),
-                "trigger_price_ticks": trig / rules.price_tick_atoms,
-                "trigger_when": name(direction, |c| lightning_model::TriggerDirection::from_code(c).map(|d| d.name())),
-                "price_ticks": price.map(|p| p / rules.price_tick_atoms),
-                "qty_lots": qty / rules.quantity_step_atoms,
-                "status": name(status, |c| lightning_model::OrderStatus::from_code(c).map(|s| s.name())),
-                "reason": reason.and_then(|r| name(r, |c| lightning_model::OrderReason::from_code(c).map(|r| r.name()))),
-            }))
-        })
-        .collect();
-    (StatusCode::OK, Json(json!({"triggers": out}))).into_response()
 }
 
 #[cfg(test)]

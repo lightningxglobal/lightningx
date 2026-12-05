@@ -10,7 +10,7 @@ use lightning_transport::tracer::ExchangeTracer;
 use lightning_transport::{pack_str16, AeronCmd, OrderMeta, OrderUpdateMsg};
 use lightning_domain::user::user_service::{self, LoginRequest, RegisterRequest};
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, patch, post},

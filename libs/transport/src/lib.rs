@@ -8,6 +8,7 @@ pub mod wire;
 /// 用于屏蔽实际Aeron实现，通过trait定义来实现解耦和测试隔离
 pub use self::wire::sbe::{CancelOrderRequest, NewOrderRequest, TradeNotification};
 use lightning_model::{OrderReason, OrderUpdateKind, Side};
+pub use self::wire::sbe::{side_from_wire, side_to_wire, tif_from_wire, tif_to_wire};
 use lightning_matching_core::market_data::{Depth50SnapshotEvent, DepthSnapshotEvent, Level2SnapshotEvent};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -88,9 +89,10 @@ pub enum MarketDataMsg {
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct OrderUpdateMsg {
-    pub kind: u8, // OrderUpdateKind code
-    /// OrderReason code: set on REJECTED and on an IOC partial fill whose
-    /// remainder was dropped; 0 otherwise.
+    /// Update kind wire code (1..=6); equal to the `OrderUpdateKind` codes.
+    pub kind: u8,
+    /// Engine reject wire code (see `reject_reason_to_wire`); 0 when the
+    /// update is not a reject.
     pub reject_reason: u8,
     pub _pad1: [u8; 6],
     pub sequence: u64,
@@ -104,6 +106,51 @@ pub struct OrderUpdateMsg {
 }
 
 static_assertions::const_assert_eq!(std::mem::size_of::<OrderUpdateMsg>(), 72);
+
+/// Engine reject wire codes in `OrderUpdateMsg.reject_reason`. These are the
+/// codes engines have always sent; they never change, so engine and OMS
+/// upgrade independently. Several model reasons share one code.
+pub mod reject_wire {
+    pub const INVALID_ORDER: u8 = 2;
+    pub const NOT_FILLED: u8 = 3;
+    pub const SYMBOL_MISMATCH: u8 = 4;
+    pub const PRICE_OUT_OF_BAND: u8 = 7;
+    pub const ABOVE_MAX_ORDER: u8 = 8;
+    pub const TOO_MANY_OPEN_ORDERS: u8 = 9;
+    pub const CIRCUIT_BREAKER: u8 = 10;
+}
+
+/// Engine side: the wire code an engine reject reason is published with.
+pub fn reject_reason_to_wire(reason: OrderReason) -> u8 {
+    use reject_wire::*;
+    match reason {
+        OrderReason::EngineSymbolMismatch => SYMBOL_MISMATCH,
+        OrderReason::PriceOutOfBand => PRICE_OUT_OF_BAND,
+        OrderReason::AboveMaxOrderQty => ABOVE_MAX_ORDER,
+        OrderReason::TooManyOpenOrders => TOO_MANY_OPEN_ORDERS,
+        OrderReason::CircuitBreaker => CIRCUIT_BREAKER,
+        // Zero-fill IOC / market / FOK / PostOnly.
+        r if r.status() == lightning_model::OrderStatus::Canceled => NOT_FILLED,
+        // Invalid side / TIF / price / quantity, place_order errors.
+        _ => INVALID_ORDER,
+    }
+}
+
+/// OMS side: the model reason of an engine reject wire code; `None` for 0 or
+/// a code no engine sends.
+pub fn reject_reason_from_wire(code: u8) -> Option<OrderReason> {
+    use reject_wire::*;
+    Some(match code {
+        INVALID_ORDER => OrderReason::InvalidQuantity,
+        NOT_FILLED => OrderReason::IocRemainder,
+        SYMBOL_MISMATCH => OrderReason::EngineSymbolMismatch,
+        PRICE_OUT_OF_BAND => OrderReason::PriceOutOfBand,
+        ABOVE_MAX_ORDER => OrderReason::AboveMaxOrderQty,
+        TOO_MANY_OPEN_ORDERS => OrderReason::TooManyOpenOrders,
+        CIRCUIT_BREAKER => OrderReason::CircuitBreaker,
+        _ => return None,
+    })
+}
 
 impl OrderUpdateMsg {
     /// The update kind, or `None` for a code this build does not know.
@@ -167,11 +214,10 @@ impl OrderUpdateMsg {
         filled: f64,
         remaining: f64,
         ts: u64,
-        reason: Option<OrderReason>,
     ) -> Self {
         Self {
             kind: OrderUpdateKind::PartialFill.code(),
-            reject_reason: reason.map_or(0, OrderReason::code),
+            reject_reason: 0,
             _pad1: [0; 6],
             sequence: 0,
             order_id,
@@ -209,7 +255,7 @@ impl OrderUpdateMsg {
     pub fn rejected(client_order_id: u64, participant_id: u64, reason: OrderReason, ts: u64) -> Self {
         Self {
             kind: OrderUpdateKind::Rejected.code(),
-            reject_reason: reason.code(),
+            reject_reason: reject_reason_to_wire(reason),
             _pad1: [0; 6],
             sequence: 0,
             order_id: 0,
@@ -421,24 +467,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejected_update_carries_reason_code() {
+    fn rejected_update_carries_the_old_engine_code() {
         let msg = OrderUpdateMsg::rejected(7, 9, OrderReason::PriceOutOfBand, 1);
         let (reason, coid, pid) = (msg.reject_reason, msg.client_order_id, msg.participant_id);
-        assert_eq!(reason, 28);
+        assert_eq!(reason, 7);
         assert_eq!((coid, pid), (7, 9));
         assert_eq!(msg.kind(), Some(OrderUpdateKind::Rejected));
     }
 
+    /// The reject codes every engine reject path published before the model
+    /// reasons existed (a04960b symbol_thread.rs). Old OMSes and new ones read
+    /// the same bytes.
     #[test]
-    fn partial_fill_carries_optional_reason_and_unknown_kind_reads_none() {
-        let ioc = OrderUpdateMsg::partial_fill(1, 2, 3, 100.0, 1.0, 0.0, 4, Some(OrderReason::IocRemainder));
+    fn engine_reject_reasons_keep_their_old_wire_codes() {
+        let cases = [
+            (OrderReason::EngineSymbolMismatch, 4), // symbol mismatch
+            (OrderReason::InvalidQuantity, 2),      // quantity <= 0
+            (OrderReason::CircuitBreaker, 10),      // breaker halted
+            (OrderReason::PriceOutOfBand, 7),       // price band
+            (OrderReason::AboveMaxOrderQty, 8),     // lot / notional cap
+            (OrderReason::TooManyOpenOrders, 9),    // open-order cap
+            (OrderReason::InvalidPrice, 2),         // place_order errors
+            (OrderReason::InvalidOrderType, 2),
+            (OrderReason::SystemBusy, 2),
+            (OrderReason::InvalidSide, 2),          // new: unknown side byte
+            (OrderReason::IocRemainder, 3),         // zero-fill IOC / market
+            (OrderReason::FokNotFilled, 3),
+            (OrderReason::PostOnlyWouldTake, 3),
+        ];
+        for (reason, code) in cases {
+            let msg = OrderUpdateMsg::rejected(1, 2, reason, 3);
+            let got = msg.reject_reason;
+            assert_eq!(got, code, "{reason:?}");
+        }
+        for code in [2u8, 3, 4, 7, 8, 9, 10] {
+            let reason = reject_reason_from_wire(code).expect("known engine code");
+            assert_eq!(reject_reason_to_wire(reason), code, "round trip {code}");
+        }
+        assert_eq!(reject_reason_from_wire(0), None);
+        assert_eq!(reject_reason_from_wire(6), None, "retired STP code");
+    }
+
+    #[test]
+    fn partial_fill_and_other_updates_keep_reject_reason_zero_and_old_kinds() {
+        let ioc = OrderUpdateMsg::partial_fill(1, 2, 3, 100.0, 1.0, 0.0, 4);
         let reason = ioc.reject_reason;
-        assert_eq!(reason, OrderReason::IocRemainder.code());
-        assert_eq!(ioc.kind(), Some(OrderUpdateKind::PartialFill));
-        let gtc = OrderUpdateMsg::partial_fill(1, 2, 3, 100.0, 1.0, 2.0, 4, None);
-        let reason = gtc.reject_reason;
         assert_eq!(reason, 0);
-        let mut bad = gtc;
+        // Update kind bytes are the old constants (ACCEPTED=1 .. TAKER_EXECUTION=6).
+        let kinds = [
+            (OrderUpdateMsg::accepted(1, 2, 3, 4).kind, 1),
+            (OrderUpdateMsg::filled(1, 2, 3, 1.0, 1.0, 4).kind, 2),
+            (ioc.kind, 3),
+            (OrderUpdateMsg::cancelled(1, 2, 3, 1.0, 4).kind, 4),
+            (OrderUpdateMsg::rejected(1, 2, OrderReason::InvalidQuantity, 4).kind, 5),
+            (OrderUpdateMsg::taker_execution(1, 2, 3, 1.0, 1.0, 4).kind, 6),
+        ];
+        for (got, want) in kinds {
+            assert_eq!(got, want);
+        }
+        let mut bad = ioc;
         bad.kind = 0;
         assert_eq!(bad.kind(), None);
         bad.kind = 7;
@@ -455,8 +542,8 @@ mod tests {
             participant_id: 456,
             price_ticks: 10_050,       // 100.5 at tick=0.01
             quantity_lots: 10_000_000, // 10.0 at step=1e-6
-            side: 1,
-            time_in_force: 1,
+            side: 0,
+            time_in_force: 0,
             response_stream_id: 200,
             reduce_only: 0,
             _pad: [0; 9],
@@ -494,7 +581,7 @@ mod tests {
             maker_order_id: 20,
             price: 100.5,
             quantity: 5.0,
-            side: 1,
+            side: 0,
             _pad: [0; 7],
             symbol: [0; 16],
         };

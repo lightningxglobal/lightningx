@@ -120,7 +120,7 @@ mod sbe_encoding_tests {
             maker_order_id: 2,
             price: 50000.0,
             quantity: 15.0,
-            side: 2, // SELL
+            side: 1, // SELL
             _pad: [0; 7],
             symbol: *b"ETH_USDT\0\0\0\0\0\0\0\0",
         };
@@ -160,7 +160,7 @@ mod sbe_encoding_tests {
         assert_eq!(maker_order_id, 2);
         assert_eq!(price, 50000.0);
         assert_eq!(quantity, 15.0);
-        assert_eq!(side, 2);
+        assert_eq!(side, 1);
     }
 
     // Test Trade SBE decoding (client-side): 8-byte header + 64-byte body = 72 bytes
@@ -186,7 +186,7 @@ mod sbe_encoding_tests {
         data[32..40].copy_from_slice(&price.to_le_bytes());
         let quantity: f64 = 15.0;
         data[40..48].copy_from_slice(&quantity.to_le_bytes());
-        data[48] = 2; // side = SELL
+        data[48] = 1; // side = SELL
         // bytes 49..56 = _pad
         // bytes 56..72 = symbol
         let sym = b"ETH_USDT\0\0\0\0\0\0\0\0";
@@ -206,7 +206,7 @@ mod sbe_encoding_tests {
         assert_eq!(maker_order_id_parsed, 2);
         assert_eq!(price_parsed, 50000.0);
         assert_eq!(quantity_parsed, 15.0);
-        assert_eq!(side_parsed, 2);
+        assert_eq!(side_parsed, 1);
         assert_eq!(symbol_parsed, b"ETH_USDT\0\0\0\0\0\0\0\0");
     }
 
@@ -241,8 +241,8 @@ mod sbe_encoding_tests {
             participant_id: 2,
             price_ticks: 3,
             quantity_lots: 4,
-            side: 1,
-            time_in_force: 2,
+            side: 0,
+            time_in_force: 1,
             response_stream_id: 203,
             reduce_only: 0,
             _pad: [0; 9],
@@ -320,5 +320,93 @@ mod sbe_encoding_tests {
         assert_eq!(fill_qty, 20.5);
         assert_eq!(remaining_qty, 0.0);
         assert_eq!(timestamp, 9876543210);
+    }
+}
+
+/// Wire compatibility: frames byte-identical to what the a04960b code (the
+/// last version before the model codes) produced. Engine and OMS upgrade
+/// independently, so these bytes must never change.
+#[cfg(test)]
+mod wire_compat_golden {
+    use crate::wire::sbe::*;
+    use lightning_model::{Side, TimeInForce};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Captured from a04960b: `encode_new_order` of the request below with the
+    /// side / TIF bytes its OMS builders wrote (buy 0, sell 1; GTC 0 .. PostOnly 3).
+    const OLD_NEW_ORDER_FRAMES: [(Side, TimeInForce, &str); 8] = [
+        (Side::Buy, TimeInForce::GTC, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000000e9030000000000000000000000004254435f555344540000000000000000"),
+        (Side::Buy, TimeInForce::IOC, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000001e9030000000000000000000000004254435f555344540000000000000000"),
+        (Side::Buy, TimeInForce::FOK, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000002e9030000000000000000000000004254435f555344540000000000000000"),
+        (Side::Buy, TimeInForce::PostOnly, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000003e9030000000000000000000000004254435f555344540000000000000000"),
+        (Side::Sell, TimeInForce::GTC, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000100e9030000000000000000000000004254435f555344540000000000000000"),
+        (Side::Sell, TimeInForce::IOC, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000101e9030000000000000000000000004254435f555344540000000000000000"),
+        (Side::Sell, TimeInForce::FOK, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000102e9030000000000000000000000004254435f555344540000000000000000"),
+        (Side::Sell, TimeInForce::PostOnly, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000103e9030000000000000000000000004254435f555344540000000000000000"),
+    ];
+
+    /// Captured from a04960b: `encode_trade_notification`, taker side 0 / 1.
+    const OLD_TRADE_BUY: &str = "400014000100000009000000000000000a000000000000000b000000000000000000000000205940000000000000004000000000000000004254435f555344540000000000000000";
+    const OLD_TRADE_SELL: &str = "400014000100000009000000000000000a000000000000000b000000000000000000000000205940000000000000004001000000000000004254435f555344540000000000000000";
+
+    fn request(side: Side, tif: TimeInForce) -> NewOrderRequest {
+        NewOrderRequest {
+            client_order_id: 0x0102_0304_0506_0708,
+            participant_id: 42,
+            price_ticks: 5_000_000,
+            quantity_lots: 123,
+            side: side_to_wire(side),
+            time_in_force: tif_to_wire(tif),
+            response_stream_id: 1001,
+            reduce_only: 0,
+            _pad: [0; 9],
+            symbol: *b"BTC_USDT\0\0\0\0\0\0\0\0",
+        }
+    }
+
+    #[test]
+    fn new_order_frames_match_the_old_bytes() {
+        for (side, tif, old) in OLD_NEW_ORDER_FRAMES {
+            let mut buf = [0u8; 72];
+            encode_new_order(&request(side, tif), &mut buf).unwrap();
+            assert_eq!(hex(&buf), old, "{side:?} {tif:?}");
+        }
+    }
+
+    #[test]
+    fn old_new_order_frames_decode_to_the_same_side_and_tif() {
+        for (side, tif, old) in OLD_NEW_ORDER_FRAMES {
+            let bytes: Vec<u8> = (0..old.len()).step_by(2)
+                .map(|i| u8::from_str_radix(&old[i..i + 2], 16).unwrap())
+                .collect();
+            let req = decode_new_order(&bytes).expect("old frame decodes");
+            assert_eq!(side_from_wire(req.side), Some(side));
+            assert_eq!(tif_from_wire(req.time_in_force), Some(tif));
+        }
+    }
+
+    #[test]
+    fn trade_notification_side_byte_is_the_old_value() {
+        for (side, old) in [(Side::Buy, OLD_TRADE_BUY), (Side::Sell, OLD_TRADE_SELL)] {
+            let t = TradeNotification {
+                sequence: 9, taker_order_id: 10, maker_order_id: 11, price: 100.5,
+                quantity: 2.0, side: side_to_wire(side), _pad: [0; 7],
+                symbol: *b"BTC_USDT\0\0\0\0\0\0\0\0",
+            };
+            let mut buf = [0u8; 72];
+            encode_trade_notification(&t, &mut buf).unwrap();
+            assert_eq!(hex(&buf), old, "{side:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_wire_codes_do_not_decode() {
+        assert_eq!(side_from_wire(2), None);
+        assert_eq!(side_from_wire(255), None);
+        assert_eq!(tif_from_wire(4), None);
+        assert_eq!(tif_from_wire(255), None);
     }
 }

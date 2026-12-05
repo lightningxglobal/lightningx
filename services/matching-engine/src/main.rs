@@ -19,7 +19,7 @@ use lightning_matching_core::market_data::DepthSnapshotEvent;
 use lightning_matching_core::order::{Order, Side, TimeInForce};
 use lightning_transport::{
     InboundMsg, MarketDataPublisher, OrderSubscriber, OrderUpdateMsg, OrderUpdatePublisher,
-    TradePublisher,
+    TradePublisher, side_to_wire,
 };
 use lightning_transport::aeron::aeron_channels::{
     DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, METRICS_CHANNEL, METRICS_STREAM,

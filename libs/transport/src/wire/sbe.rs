@@ -4,6 +4,8 @@
 /// SBE Header: block_length(u16) | template_id(u16) | schema_id(u16) | version(u16)
 /// Schema ID = 1 (交易所标准), Version = 0
 
+use lightning_model::{Side, TimeInForce};
+
 pub const SCHEMA_ID: u16 = 1;
 pub const VERSION: u16 = 0;
 
@@ -50,8 +52,8 @@ pub struct NewOrderRequest {
     pub participant_id: u64,
     pub price_ticks: i64, // integer price in symbol tick units; 0 = market order
     pub quantity_lots: i64, // integer quantity in symbol lot units
-    pub side: u8,         // Side code: 1=Buy, 2=Sell (0 is rejected)
-    pub time_in_force: u8, // TimeInForce code: 1=GTC, 2=IOC, 3=FOK, 4=PostOnly
+    pub side: u8,         // wire code: 0=Buy, 1=Sell (side_to_wire)
+    pub time_in_force: u8, // wire code: 0=GTC, 1=IOC, 2=FOK, 3=PostOnly (tif_to_wire)
     pub response_stream_id: i32,
     /// reduce-only flag (S-testnet): 1 = the order may only REDUCE an
     /// existing opposite-side position, never open/increase/flip. The
@@ -62,6 +64,53 @@ pub struct NewOrderRequest {
 }
 
 static_assertions::const_assert_eq!(std::mem::size_of::<NewOrderRequest>(), 64);
+
+// Wire codes of the order side and time in force. They are the bytes every
+// OMS and engine version exchanges (`NewOrderRequest`, `TradeNotification`,
+// counter-forwarded orders, persist frames): never renumbered, so processes
+// upgrade independently. Model codes (`Side::code()`) are a different scheme.
+
+/// 0 = buy, 1 = sell.
+#[inline]
+pub fn side_to_wire(side: Side) -> u8 {
+    match side {
+        Side::Buy => 0,
+        Side::Sell => 1,
+    }
+}
+
+/// `None` for any byte other than 0 / 1.
+#[inline]
+pub fn side_from_wire(byte: u8) -> Option<Side> {
+    match byte {
+        0 => Some(Side::Buy),
+        1 => Some(Side::Sell),
+        _ => None,
+    }
+}
+
+/// 0 = GTC, 1 = IOC, 2 = FOK, 3 = PostOnly.
+#[inline]
+pub fn tif_to_wire(tif: TimeInForce) -> u8 {
+    match tif {
+        TimeInForce::GTC => 0,
+        TimeInForce::IOC => 1,
+        TimeInForce::FOK => 2,
+        TimeInForce::PostOnly => 3,
+    }
+}
+
+/// `None` for any byte above 3.
+#[inline]
+pub fn tif_from_wire(byte: u8) -> Option<TimeInForce> {
+    match byte {
+        0 => Some(TimeInForce::GTC),
+        1 => Some(TimeInForce::IOC),
+        2 => Some(TimeInForce::FOK),
+        3 => Some(TimeInForce::PostOnly),
+        _ => None,
+    }
+}
 
 // Inbound: 撤销委托
 #[repr(C, packed)]
@@ -144,7 +193,7 @@ pub struct TradeNotification {
     pub maker_order_id: u64,
     pub price: f64,
     pub quantity: f64,
-    pub side: u8, // taker Side code: 1=Buy, 2=Sell
+    pub side: u8, // taker side wire code: 0=Buy, 1=Sell (side_to_wire)
     pub _pad: [u8; 7],
     /// Symbol as null-padded ASCII, e.g. b"ETH_USDT\0\0\0\0\0\0\0\0"
     pub symbol: [u8; 16],

@@ -49,7 +49,7 @@ pub(crate) fn outside_price_band(
 /// Tracks the first trade price of a rolling window; if any trade within
 /// the window deviates more than `threshold_bps` from the window-open
 /// price, the symbol enters cancel-only mode for `cooldown_ns`. New orders
-/// are rejected (reject_reason 10) while halted; cancels always pass so
+/// are rejected (`circuit_breaker`, wire reject code 10) while halted; cancels always pass so
 /// participants can pull quotes. `threshold_bps == 0` disables.
 pub(crate) struct CircuitBreaker {
     pub(crate) threshold_bps: u32,

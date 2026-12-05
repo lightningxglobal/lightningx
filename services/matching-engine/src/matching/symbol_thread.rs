@@ -685,7 +685,6 @@ pub(crate) fn spawn_symbol_thread(
                                                 filled_qty,
                                                 total_qty - filled_qty,
                                                 ts,
-                                                None,
                                             )
                                         }
                                         // IOC / market partial: the remainder was dropped.
@@ -700,7 +699,6 @@ pub(crate) fn spawn_symbol_thread(
                                                 filled_qty,
                                                 0.0,
                                                 ts,
-                                                Some(OrderReason::IocRemainder),
                                             )
                                         }
                                         // Zero-fill IOC / market / FOK / PostOnly. The engine
@@ -711,10 +709,13 @@ pub(crate) fn spawn_symbol_thread(
                                         | OrderStatus::Untriggered => OrderUpdateMsg::rejected(
                                             req.client_order_id,
                                             req.participant_id,
-                                            // The engine always gives Canceled a reason
-                                            // (ioc_remainder / fok_not_filled /
-                                            // post_only_would_take).
-                                            result.reason.unwrap_or(OrderReason::SystemBusy),
+                                            {
+                                                // matching-core gives every Canceled a reason
+                                                // (ioc_remainder / fok_not_filled /
+                                                // post_only_would_take).
+                                                debug_assert!(result.reason.is_some());
+                                                result.reason.unwrap_or(OrderReason::IocRemainder)
+                                            },
                                             ts,
                                         ),
                                     };
@@ -745,7 +746,7 @@ pub(crate) fn spawn_symbol_thread(
                                             maker_order_id,
                                             price: fill_price,
                                             quantity: fill_qty,
-                                            side: req.side,
+                                            side: side_to_wire(side),
                                             _pad: [0; 7],
                                             symbol: sym_bytes_fixed,
                                         };

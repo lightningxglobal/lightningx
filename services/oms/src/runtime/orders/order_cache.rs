@@ -248,8 +248,11 @@ pub(crate) fn restored_order_margin(
     let margin_for = |ticks, lots| calc_initial_margin_atoms(
         calc_notional_atoms(ticks, lots, rules.notional_scale), rules.default_leverage,
     );
+    // Only the executed size matters: what is left rests at the stored
+    // price, and every later fill of a resting order is a maker fill at
+    // that price. (A sell that took liquidity above its limit would
+    // otherwise come back with less than its residual needs.)
     let mut executed_lots = 0_i64;
-    let mut remaining = margin_for(price, total);
     for (trade_price, trade_size) in trades {
         if trade_price <= 0 || trade_size <= 0
             || trade_price % rules.price_tick_atoms != 0
@@ -259,12 +262,61 @@ pub(crate) fn restored_order_margin(
         }
         let lots = trade_size / rules.quantity_step_atoms;
         executed_lots = executed_lots.checked_add(lots).ok_or("execution quantity overflow")?;
-        remaining = remaining.saturating_sub(margin_for(trade_price / rules.price_tick_atoms, lots));
     }
     if persisted_filled != executed_lots {
         return Err(format!(
             "persisted order fills and trades disagree: order filled {persisted_filled} lots, trades {executed_lots} lots"
         ));
     }
-    Ok(remaining.max(0))
+    Ok(margin_for(price, (total - executed_lots).max(0)).max(0))
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::restored_order_margin;
+    use lightning_domain::risk::calc::{calc_initial_margin_atoms, calc_notional_atoms};
+    use lightning_domain::symbol_rules::SymbolRules;
+
+    fn margin(price: f64, quantity: f64) -> i64 {
+        let rules = SymbolRules::for_symbol("BTC_USDT");
+        calc_initial_margin_atoms(
+            calc_notional_atoms(rules.price_to_ticks(price).unwrap(), rules.quantity_to_lots(quantity).unwrap(), rules.notional_scale),
+            rules.default_leverage,
+        )
+    }
+
+    fn trade(price: f64, quantity: f64) -> (i64, i64) {
+        let rules = SymbolRules::for_symbol("BTC_USDT");
+        (
+            rules.price_to_ticks(price).unwrap() * rules.price_tick_atoms,
+            rules.quantity_to_lots(quantity).unwrap() * rules.quantity_step_atoms,
+        )
+    }
+
+    /// A sell limit at 10,000 that took 0.01 at 100,000 on arrival rests
+    /// its other 0.01 at 10,000: that residual is what it still needs.
+    #[test]
+    fn sell_filled_above_its_limit_restores_the_residual_at_the_limit() {
+        let restored = restored_order_margin("BTC_USDT", 10_000.0, 0.02, 0.01, vec![trade(100_000.0, 0.01)]).unwrap();
+        assert_eq!(restored, margin(10_000.0, 0.01));
+        assert!(restored > 0);
+    }
+
+    /// A resting buy filled as maker at its limit: the residual at the limit.
+    #[test]
+    fn buy_maker_fill_at_the_limit_restores_the_residual() {
+        let restored = restored_order_margin("BTC_USDT", 50_000.0, 0.03, 0.01, vec![trade(50_000.0, 0.01)]).unwrap();
+        assert_eq!(restored, margin(50_000.0, 0.02));
+        let untouched = restored_order_margin("BTC_USDT", 50_000.0, 0.03, 0.0, vec![]).unwrap();
+        assert_eq!(untouched, margin(50_000.0, 0.03));
+    }
+
+    #[test]
+    fn fully_executed_order_restores_nothing() {
+        for (side_price, trade_price) in [(10_000.0, 100_000.0), (50_000.0, 49_000.0)] {
+            let restored =
+                restored_order_margin("BTC_USDT", side_price, 0.02, 0.02, vec![trade(trade_price, 0.02)]).unwrap();
+            assert_eq!(restored, 0, "limit {side_price}, filled at {trade_price}");
+        }
+    }
 }

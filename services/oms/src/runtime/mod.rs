@@ -1282,7 +1282,11 @@ mod tests {
     }
 
     /// A partly filled open order comes back with the margin its unfilled
-    /// part still held before the restart: what the fill path left.
+    /// part needs at its stored price. A buy that took 0.01 at 49,000 on
+    /// arrival held 1 USDT more before the restart (margin at 50,000 for
+    /// the whole order, less the fill's margin at 49,000); that surplus
+    /// would only have been released by the cancel, and the boot sets the
+    /// account's order margin to the restored sum.
     #[tokio::test]
     async fn desk_preload_restores_the_unfilled_part_of_a_partial_fill() {
         let Some(pg) = try_pg().await else {
@@ -1298,23 +1302,8 @@ mod tests {
         let restored = Arc::new(DashMap::new());
         preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
 
-        // The same order before the restart, through the runtime fill path.
-        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
-        let fill_margin = lightning_domain::risk::calc::calc_initial_margin_atoms(
-            lightning_domain::risk::calc::calc_notional_atoms(
-                (49_000.0 / rules.price_tick).round() as i64,
-                rules.quantity_to_lots(0.01).unwrap(),
-                rules.notional_scale,
-            ),
-            rules.default_leverage,
-        );
-        let live = DashMap::new();
-        remember_runtime_order(&live, 1, user, 50_000.0, 0.02, Side::Buy, sym("BTC_USDT"), 2 * BUY_MARGIN);
-        runtime_consume_fill_margin(&live, 1, 0.01, fill_margin);
-        let expected = runtime_meta(&live, 1).unwrap().remaining_margin_atoms;
-
-        assert_eq!(expected, 51 * ONE_USDT);
-        assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, expected);
+        // 0.01 left at 50,000.
+        assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
         cleanup_boot_user(&pg, user).await;
     }
 

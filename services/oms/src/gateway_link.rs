@@ -555,8 +555,8 @@ async fn run_worker(
     mgmt_results: Arc<ArrayQueue<crate::mgmt::MgmtResult>>,
     // Client order id dedupe for this worker's users (a user's orders always
     // come to the same worker, so no lock), preloaded from PG at boot: see
-    // entry::admissions. PG is checked for an id only once the map has
-    // evicted something, so the normal path does no database work.
+    // entry::admissions. The map is the whole dedupe window: the worker
+    // never reads PG.
     mut admissions: crate::entry::admissions::Admissions,
     rest_admissions: Arc<crate::entry::admissions::WorkerInbox>,
 ) {

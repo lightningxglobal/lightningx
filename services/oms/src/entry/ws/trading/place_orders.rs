@@ -93,19 +93,15 @@ pub(super) async fn ws_place_orders(
             };
             let content = crate::entry::admissions::OrderContent::of(&input.symbol, &order);
             if let (Some(admissions), Some(coid)) = (admissions.as_deref(), order.client_order_id) {
-                use crate::entry::admissions::{seen_with_fallback, Seen};
-                match seen_with_fallback(admissions, &state.db, user_id, coid, &content).await {
-                    Ok(Seen::New) => {}
+                use crate::entry::admissions::Seen;
+                match admissions.seen(user_id, coid, &content) {
+                    Seen::New => {}
                     // The same order again: its entry names the original.
-                    Ok(Seen::Same(order_id)) => {
+                    Seen::Same(order_id) => {
                         sbe_results.push((coid_slot, order_id, OrderStatus::Pending, None));
                         continue;
                     }
-                    Ok(Seen::Different) => rej!(OrderReason::DuplicateClientOrderId),
-                    Err(e) => {
-                        tracing::warn!("client order id check failed for user={user_id}: {e}");
-                        rej!(OrderReason::SystemBusy);
-                    }
+                    Seen::Different => rej!(OrderReason::DuplicateClientOrderId),
                 }
             }
             let symbol = input.symbol.clone();

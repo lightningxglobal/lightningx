@@ -1,16 +1,18 @@
 //! Client order id dedupe for a split-mode order worker (WS JSON, binary
 //! and batches). Each worker owns one `Admissions`: a user's orders always
 //! reach the same worker, so the map needs no lock. The single-desk WS
-//! path passes none and does not dedupe.
+//! path passes none and does not dedupe. The dedupe window is the map
+//! itself: an id evicted from it (or whose REST note was lost to a full
+//! inbox) is a new id. The worker never reads PG.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crossbeam_queue::ArrayQueue;
 
 use lightning_model::{ClientOrderId, OrderTerms, OrderType, Side};
-use lightning_domain::user::models::DbOrder;
 
 use crate::entry::order_input::CheckedOrder;
 
@@ -35,20 +37,6 @@ impl OrderContent {
             price_atoms: order.price.filter(|_| order.terms.order_type == OrderType::Limit).map(|p| p.atoms()),
             quantity_atoms: order.qty.atoms(),
         }
-    }
-
-    /// The content of a stored order; None when its codes are unknown.
-    pub(crate) fn of_row(row: &DbOrder) -> Option<Self> {
-        Self::of_columns(&StoredContent {
-            symbol: row.symbol.clone(),
-            side: row.side,
-            order_type: row.order_type,
-            time_in_force: row.time_in_force,
-            flags: row.flags,
-            source: row.source,
-            price_atoms: row.price_atoms,
-            quantity_atoms: row.quantity_atoms,
-        })
     }
 
     fn of_columns(row: &StoredContent) -> Option<Self> {
@@ -91,7 +79,7 @@ struct StoredContent {
 /// A client order id seen before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Seen {
-    /// Not admitted here (or evicted).
+    /// Not in this worker's map (never admitted here, or evicted).
     New,
     /// The same order: answer with this order id.
     Same(u64),
@@ -101,23 +89,96 @@ pub(crate) enum Seen {
 
 type Key = (i64, ClientOrderId);
 
+/// A hash table of fixed size: open addressing with linear probing and
+/// backward-shift deletion, so a removal leaves no tombstone and the
+/// table never grows or rehashes (a std `HashMap` under FIFO churn
+/// collects tombstones and rehashes: measured by the churn test). The
+/// caller keeps at most half the slots full.
+struct FixedMap {
+    slots: Box<[Option<(Key, (OrderContent, u64))>]>,
+    mask: usize,
+    hasher: std::collections::hash_map::RandomState,
+}
+
+impl FixedMap {
+    fn new(max_len: usize) -> Self {
+        let len = max_len.max(1).saturating_mul(2).next_power_of_two();
+        Self {
+            slots: (0..len).map(|_| None).collect(),
+            mask: len - 1,
+            hasher: std::collections::hash_map::RandomState::new(),
+        }
+    }
+
+    fn home(&self, key: &Key) -> usize {
+        self.hasher.hash_one(key) as usize & self.mask
+    }
+
+    /// `Ok(slot)` holding `key`, or `Err(slot)`: the empty slot it would go to.
+    fn find(&self, key: &Key) -> Result<usize, usize> {
+        let mut i = self.home(key);
+        loop {
+            match &self.slots[i] {
+                None => return Err(i),
+                Some((k, _)) if k == key => return Ok(i),
+                Some(_) => i = (i + 1) & self.mask,
+            }
+        }
+    }
+
+    fn get(&self, key: &Key) -> Option<&(OrderContent, u64)> {
+        self.find(key).ok().and_then(|i| self.slots[i].as_ref().map(|(_, v)| v))
+    }
+
+    fn insert(&mut self, key: Key, value: (OrderContent, u64)) {
+        let i = self.find(&key).unwrap_or_else(|empty| empty);
+        self.slots[i] = Some((key, value));
+    }
+
+    fn remove(&mut self, key: &Key) {
+        let Ok(mut hole) = self.find(key) else {
+            return;
+        };
+        self.slots[hole] = None;
+        // Shift back every later entry of the probe run whose home is not
+        // in (hole, j]: lookups never meet a gap before their entry.
+        let mut j = hole;
+        loop {
+            j = (j + 1) & self.mask;
+            let Some((k, _)) = &self.slots[j] else {
+                return;
+            };
+            let home = self.home(k);
+            let stays = if hole <= j { hole < home && home <= j } else { hole < home || home <= j };
+            if !stays {
+                self.slots[hole] = self.slots[j].take();
+                hole = j;
+            }
+        }
+    }
+}
+
 /// The orders a worker admitted, by (user, client order id), up to
-/// `capacity`; the oldest are evicted first. One lookup and, on admission,
-/// one insert and one queue push per order. Memory: a 48-byte key and a
-/// 56-byte value per map slot, and the map holds 2^20 entries in 2^21
-/// slots (≈220 MB), plus 48 bytes a key in the history queue (≈50 MB):
-/// about 270 MB per worker when full at 2^20.
+/// `capacity`; the oldest are evicted first (FIFO). One lookup and, on
+/// admission, one insert and one queue push per order. Both are allocated
+/// for `capacity` up front and never grow, so the worker never allocates
+/// or rehashes. Memory: 104 bytes a map slot (key, content, order id;
+/// checked in a test), 2^21 slots for 2^20 ids (≈220 MB), plus 48 bytes a
+/// key in the history queue (≈50 MB): about 270 MB per worker at 2^20,
+/// from boot.
 pub(crate) struct Admissions {
-    by_key: HashMap<Key, (OrderContent, u64)>,
+    by_key: FixedMap,
     history: VecDeque<Key>,
     capacity: usize,
-    /// Set once anything was evicted: from then on a miss is checked in PG.
-    pub(crate) evicted: bool,
 }
 
 impl Admissions {
     pub(crate) fn new(capacity: usize) -> Self {
-        Self { by_key: HashMap::new(), history: VecDeque::new(), capacity, evicted: false }
+        Self { by_key: FixedMap::new(capacity), history: VecDeque::with_capacity(capacity), capacity }
+    }
+
+    fn is_full(&self) -> bool {
+        self.history.len() >= self.capacity
     }
 
     pub(crate) fn seen(&self, user_id: i64, coid: ClientOrderId, content: &OrderContent) -> Seen {
@@ -130,45 +191,42 @@ impl Admissions {
 
     pub(crate) fn admit(&mut self, user_id: i64, coid: ClientOrderId, content: OrderContent, order_id: u64) {
         let key = (user_id, coid);
-        if self.by_key.insert(key, (content, order_id)).is_some() {
-            return; // already in the history
+        if self.by_key.get(&key).is_some() {
+            self.by_key.insert(key, (content, order_id)); // already in the history
+            return;
         }
-        if self.history.len() == self.capacity {
+        // Evict before inserting: the map never holds more than capacity.
+        if self.is_full() {
             if let Some(oldest) = self.history.pop_front() {
                 self.by_key.remove(&oldest);
             }
-            self.evicted = true;
         }
+        self.by_key.insert(key, (content, order_id));
         self.history.push_back(key);
     }
 
-    /// Records the orders REST admitted for this worker's users; if a note
-    /// was lost to a full inbox, a miss is checked in PG from now on.
+    /// Records the orders REST admitted for this worker's users.
     pub(crate) fn absorb(&mut self, inbox: &WorkerInbox) {
         while let Some(note) = inbox.notes.pop() {
             self.admit(note.user_id, note.coid, note.content, note.order_id);
         }
-        if inbox.overflowed.swap(false, Ordering::Relaxed) {
-            self.evicted = true;
-        }
     }
 
     /// Boot preload: records an order older than every one recorded so
-    /// far (rows arrive newest first). Past capacity the order is left out
-    /// and the map is marked evicted, so a miss is checked in PG.
+    /// far (rows arrive newest first). Past capacity the order is left out.
     fn admit_older(&mut self, user_id: i64, coid: ClientOrderId, content: OrderContent, order_id: u64) {
         let key = (user_id, coid);
-        if self.by_key.contains_key(&key) {
-            return;
-        }
-        if self.history.len() == self.capacity {
-            self.evicted = true;
+        if self.is_full() || self.by_key.get(&key).is_some() {
             return;
         }
         self.by_key.insert(key, (content, order_id));
         self.history.push_front(key);
     }
 }
+
+/// REST admission notes lost to a full worker inbox: the worker never
+/// learns those ids, so a WS repeat of one is placed as a new order.
+pub(crate) static ADMISSION_NOTES_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// An order REST admitted with a client order id, for the worker that
 /// owns the user (split mode).
@@ -180,10 +238,9 @@ struct AdmissionNote {
 }
 
 /// One worker's REST notes: a bounded lock-free queue the worker drains
-/// before each order command, and a flag set when a note did not fit.
+/// before each order command.
 pub(crate) struct WorkerInbox {
     notes: ArrayQueue<AdmissionNote>,
-    overflowed: AtomicBool,
 }
 
 impl WorkerInbox {
@@ -212,14 +269,14 @@ impl AdmissionInboxes {
         worker_of: impl Fn(i64) -> usize + Send + Sync + 'static,
     ) -> Box<[Arc<WorkerInbox>]> {
         let inboxes: Box<[Arc<WorkerInbox>]> = (0..workers)
-            .map(|_| Arc::new(WorkerInbox { notes: ArrayQueue::new(capacity), overflowed: AtomicBool::new(false) }))
+            .map(|_| Arc::new(WorkerInbox { notes: ArrayQueue::new(capacity) }))
             .collect();
         let installed = self.workers.get_or_init(|| (inboxes, Box::new(worker_of)));
         installed.0.clone()
     }
 
-    /// Tells the owning worker that REST admitted this order. A full inbox
-    /// marks the worker's map evicted rather than losing the note quietly.
+    /// Tells the owning worker that REST admitted this order. A note that
+    /// does not fit is dropped and counted ([`ADMISSION_NOTES_DROPPED`]).
     pub(crate) fn note(&self, user_id: i64, coid: ClientOrderId, content: OrderContent, order_id: u64) {
         let Some((inboxes, worker_of)) = self.workers.get() else {
             return;
@@ -228,7 +285,8 @@ impl AdmissionInboxes {
             return;
         };
         if inbox.notes.push(AdmissionNote { user_id, coid, content, order_id }).is_err() {
-            inbox.overflowed.store(true, Ordering::Relaxed);
+            let dropped = ADMISSION_NOTES_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(user_id, dropped, "client order id note dropped: worker inbox full");
         }
     }
 }
@@ -237,10 +295,9 @@ impl AdmissionInboxes {
 /// with a client order id of this shard's users (`shard` = (count, id):
 /// `mod(user_id, count) = id` in SQL, as the open-order preload and
 /// `OmsShardMap::owner`; None = no filter), assigned by `worker_of` (None
-/// = skip), up to `capacity` each, oldest evicted first. A map is marked
-/// evicted only when more than `capacity` such orders exist. Rows are
-/// streamed newest first (`idx_orders_client_order_id_id`). No SQL LIMIT:
-/// the cap is per worker, and one worker's users may hold every newest row.
+/// = skip), up to `capacity` each; older rows are left out. Reads at most
+/// `workers × capacity` rows, newest first (`idx_orders_client_order_id_id`):
+/// the total the maps can hold.
 pub(crate) async fn preload(
     db: &sqlx::PgPool,
     shard: Option<(u16, u16)>,
@@ -259,57 +316,33 @@ pub(crate) async fn preload(
     }
     let mut maps: Vec<Admissions> = (0..workers).map(|_| Admissions::new(capacity)).collect();
     let (count, id) = shard.map_or((1, 0), |(count, id)| (i64::from(count), i64::from(id)));
+    let limit = i64::try_from(workers.saturating_mul(capacity)).unwrap_or(i64::MAX);
     let mut rows = sqlx::query_as::<_, Row>(
         "SELECT id, user_id, client_order_id, symbol, side, order_type, time_in_force, flags, source,
                 price_atoms, quantity_atoms
            FROM orders WHERE client_order_id IS NOT NULL AND mod(user_id, $1::bigint) = $2
-          ORDER BY id DESC",
+          ORDER BY id DESC LIMIT $3",
     )
     .bind(count)
     .bind(id)
+    .bind(limit)
     .fetch(db);
     while let Some(row) = rows.try_next().await? {
         let Some(map) = worker_of(row.user_id).and_then(|w| maps.get_mut(w)) else {
             continue;
         };
-        if map.evicted {
-            continue; // full: older rows are left to the PG fallback
+        if map.is_full() {
+            continue; // older rows of this worker fall outside its window
         }
         let (Ok(coid), Some(content)) = (ClientOrderId::parse(&row.client_order_id), OrderContent::of_columns(&row.content)) else {
             continue;
         };
         map.admit_older(row.user_id, coid, content, row.id as u64);
-        if map.evicted && maps.iter().all(|m| m.evicted) {
+        if map.is_full() && maps.iter().all(Admissions::is_full) {
             break; // every map is full
         }
     }
     Ok(maps)
-}
-
-/// [`Admissions::seen`] plus, after an eviction, the PG row for a miss
-/// (only then: the normal path does no database work). `Err` = PG could
-/// not be read.
-pub(crate) async fn seen_with_fallback(
-    admissions: &Admissions,
-    db: &sqlx::PgPool,
-    user_id: i64,
-    coid: ClientOrderId,
-    content: &OrderContent,
-) -> Result<Seen, sqlx::Error> {
-    let seen = admissions.seen(user_id, coid, content);
-    if seen != Seen::New || !admissions.evicted {
-        return Ok(seen);
-    }
-    let row = sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE user_id=$1 AND client_order_id=$2")
-        .bind(user_id)
-        .bind(coid.as_str())
-        .fetch_optional(db)
-        .await?;
-    Ok(match row {
-        None => Seen::New,
-        Some(row) if OrderContent::of_row(&row).is_some_and(|c| c.same_order(content)) => Seen::Same(row.id as u64),
-        Some(_) => Seen::Different,
-    })
 }
 
 #[cfg(test)]
@@ -333,29 +366,59 @@ mod tests {
         assert_eq!(admissions.seen(7, coid, &one), Seen::Same(42));
         assert_eq!(admissions.seen(7, coid, &OrderContent::of("BTC_USDT", &checked("0.02"))), Seen::Different);
         assert_eq!(admissions.seen(8, coid, &one), Seen::New, "per user");
-        // Capacity 2: the third admission evicts the first.
+        // Capacity 2: the third admission evicts the first, which is then
+        // a new id (the map is the whole dedupe window).
         admissions.admit(8, coid, one, 43);
         admissions.admit(9, coid, one, 44);
-        assert!(admissions.evicted);
         assert_eq!(admissions.seen(7, coid, &one), Seen::New);
+        assert_eq!(admissions.seen(8, coid, &one), Seen::Same(43));
+        assert_eq!(admissions.seen(9, coid, &one), Seen::Same(44));
     }
 
-    /// Notes from REST reach the owning worker's map; a full inbox marks
-    /// that map evicted (PG fallback) instead of losing the note silently.
+    /// The map and the queue are sized at creation and FIFO churn far past
+    /// the capacity never grows them; the fixed table keeps every live id
+    /// findable through removals (backward shift) and forgets evicted ones.
     #[test]
-    fn rest_notes_reach_the_worker_and_overflow_marks_it_evicted() {
+    fn churn_never_grows_the_map_and_keeps_the_window() {
+        let capacity = 1 << 12;
+        let mut admissions = Admissions::new(capacity);
+        let (map_slots, queue_slots) = (admissions.by_key.slots.len(), admissions.history.capacity());
+        let one = OrderContent::of("BTC_USDT", &checked("0.01"));
+        let coid = |n: u64| ClientOrderId::parse(&n.to_string()).unwrap();
+        let total = 100 * capacity as u64;
+        for n in 0..total {
+            admissions.admit((n % 97) as i64, coid(n), one, n);
+        }
+        assert_eq!(admissions.by_key.slots.len(), map_slots);
+        assert_eq!(std::mem::size_of::<Option<(Key, (OrderContent, u64))>>(), 104, "the documented slot size");
+        assert_eq!(admissions.history.capacity(), queue_slots, "the queue never grew");
+        assert_eq!(admissions.by_key.slots.iter().filter(|s| s.is_some()).count(), capacity);
+        for n in total - capacity as u64..total {
+            assert_eq!(admissions.seen((n % 97) as i64, coid(n), &one), Seen::Same(n), "id {n} in the window");
+        }
+        for n in total - 2 * capacity as u64..total - capacity as u64 {
+            assert_eq!(admissions.seen((n % 97) as i64, coid(n), &one), Seen::New, "id {n} evicted");
+        }
+    }
+
+    /// Notes from REST reach the owning worker's map; a note that does not
+    /// fit a full inbox is dropped and counted.
+    #[test]
+    fn rest_notes_reach_the_worker_and_overflow_is_counted() {
         let inboxes = AdmissionInboxes::default();
         let coid = ClientOrderId::parse("k").unwrap();
         let one = OrderContent::of("BTC_USDT", &checked("0.01"));
         inboxes.note(7, coid, one, 41); // not installed (single desk): nothing
         let queues = inboxes.install(2, 1, |user| user as usize % 2);
         inboxes.note(7, coid, one, 42);
+        let dropped = ADMISSION_NOTES_DROPPED.load(Ordering::Relaxed);
         inboxes.note(9, coid, one, 43); // inbox 1 full
+        assert!(ADMISSION_NOTES_DROPPED.load(Ordering::Relaxed) > dropped, "the lost note is counted");
         let mut worker = Admissions::new(8);
         assert!(queues[0].is_empty());
         worker.absorb(&queues[1]);
         assert_eq!(worker.seen(7, coid, &one), Seen::Same(42));
-        assert!(worker.evicted, "the lost note forces the PG fallback");
+        assert_eq!(worker.seen(9, coid, &one), Seen::New, "the dropped note never reached the map");
     }
 
     async fn try_pg() -> Option<sqlx::PgPool> {
@@ -368,7 +431,7 @@ mod tests {
 
     /// After a restart the worker's map is rebuilt from PG: a repeat of a
     /// stored order is the same order, other content a duplicate, and only
-    /// more stored ids than the capacity marks the map evicted.
+    /// the newest `capacity` ids per worker are loaded.
     #[tokio::test]
     async fn preload_rebuilds_a_worker_map_from_pg() {
         let Some(pg) = try_pg().await else {
@@ -396,17 +459,18 @@ mod tests {
             .unwrap();
         }
         let only = |uid: i64| (uid == user).then_some(1);
-        let maps = preload(&pg, None, 2, 2, only).await.unwrap();
+        // The SQL LIMIT counts every row it reads: filter to this user's
+        // shard of a large count, so other tests' rows stay out.
+        let this_user = Some((65_519u16, u16::try_from(user.rem_euclid(65_519)).unwrap()));
+        let maps = preload(&pg, this_user, 2, 2, only).await.unwrap();
         assert_eq!(maps.len(), 2);
         let (k, map) = (ClientOrderId::parse("k").unwrap(), &maps[1]);
-        assert!(!map.evicted);
         assert_eq!(map.seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same((970_000_000_000 + 2 * user) as u64));
         assert_eq!(map.seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.02"))), Seen::Different);
         assert_eq!(maps[0].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New, "another worker's user");
 
-        // Capacity 1: the newest is kept, the older one marks the map evicted.
-        let maps = preload(&pg, None, 2, 1, only).await.unwrap();
-        assert!(maps[1].evicted);
+        // Capacity 1: the newest is kept, the older one is left out.
+        let maps = preload(&pg, this_user, 2, 1, only).await.unwrap();
         assert_eq!(maps[1].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New);
         let k2 = ClientOrderId::parse("k2").unwrap();
         assert!(matches!(maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same(_)));

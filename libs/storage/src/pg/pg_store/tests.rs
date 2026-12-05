@@ -192,18 +192,18 @@ fn transfer_applied_frame(transfer_id: i64, user_id: i64, direction: u8) -> Pers
 }
 
 #[test]
-fn transfer_applied_stages_transfer_and_account_rows() {
+fn transfer_applied_keeps_its_snapshot_with_the_transfer() {
     let mut b = PgWriteBatch::new();
     assert!(b.push(&transfer_applied_frame(11, 7, 2)));
     assert_eq!(b.transfers.len(), 1);
     assert_eq!(b.transfers[0].transfer_id, 11);
-    assert_eq!(b.risk_accounts.len(), 1);
-    assert_eq!(b.risk_accounts[0].user_id, 7);
-    assert_eq!(b.risk_accounts[0].version, 3);
-    assert_eq!(b.len(), 2);
+    // The snapshot rides with the transfer: written only if the row moves.
+    assert!(b.risk_accounts.is_empty());
+    assert_eq!((b.transfers[0].account.user_id, b.transfers[0].account.version), (7, 3));
+    assert_eq!(b.len(), 1);
     // Unknown direction code: the frame is malformed and skipped whole.
     assert!(!b.push(&transfer_applied_frame(12, 7, 9)));
-    assert_eq!(b.len(), 2);
+    assert_eq!(b.len(), 1);
     assert_eq!(b.skipped(), 1);
 }
 

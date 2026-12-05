@@ -505,8 +505,21 @@ async fn stale_risk_snapshot_is_ignored() {
 // ── TransferApplied: the wallet is credited at most once per transfer ──────
 
 fn transfer_applied(transfer_id: i64, user_id: i64, amount_atoms: i64, direction: u8, version: u64) -> PersistFrame {
+    transfer_applied_with(transfer_id, user_id, amount_atoms, direction, 1_000, version)
+}
+
+/// A `TransferApplied` frame whose account snapshot has `equity_atoms` at
+/// `version`.
+fn transfer_applied_with(
+    transfer_id: i64,
+    user_id: i64,
+    amount_atoms: i64,
+    direction: u8,
+    equity_atoms: i64,
+    version: u64,
+) -> PersistFrame {
     use lightning_transport::wire::persist_event::TransferAppliedPayload;
-    let account = risk_snapshot(user_id, 1_000, version).as_risk_account_set().expect("risk account");
+    let account = risk_snapshot(user_id, equity_atoms, version).as_risk_account_set().expect("risk account");
     PersistFrame::transfer_applied(TransferAppliedPayload {
         transfer_id,
         user_id,
@@ -666,7 +679,12 @@ async fn transfer_applied_for_rejected_row_does_nothing() {
     let Begin::Created(row) = repo.begin_to_funding(user_id, 300, "tr-1").await.expect("begin") else {
         panic!("expected a new row");
     };
-    // The reject lands first; the frame (and its replay) must not credit.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&risk_snapshot(user_id, 500, 3)));
+    batch.flush(&pg).await.expect("flush account v3");
+    // The reject lands first; the frame (and its replay) must not credit,
+    // and its newer account snapshot (the OMS that sent it no longer has
+    // that state) must not be written either.
     assert!(repo.reject(row.id, TransferRejectReason::InsufficientTransferable).await.expect("reject"));
     let to_funding = TransferDirection::ToFunding.code();
     for seq in [1, 2] {
@@ -677,7 +695,68 @@ async fn transfer_applied_for_rejected_row_does_nothing() {
     assert_eq!(transfer_status(&pg, row.id).await.0, TransferStatus::Rejected.code() as i16);
     assert_eq!(wallet_atoms(&pg, user_id).await, Some(1000));
     assert_eq!(transfer_in_audits(&pg, user_id, row.id).await, 0);
+    assert_eq!(risk_row(&pg, user_id).await, (500, Some(500), 3), "account unchanged");
 
     cleanup_transfers(&pg, user_id).await;
     println!("DONE transfer_applied_for_rejected_row_does_nothing");
+}
+
+#[tokio::test]
+async fn transfer_snapshot_is_written_only_by_the_frame_that_moves_the_row() {
+    use lightning_model::{TransferDirection, TransferStatus};
+    use lightning_storage::pg::transfer_repository::{Begin, TransferRepository};
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let repo = TransferRepository::new(&pg);
+    let to_funding = TransferDirection::ToFunding.code();
+    let begin = |client: &'static str| repo.begin_to_funding(user_id, 100, client);
+    let Begin::Created(first) = begin("tm-1").await.expect("begin") else { panic!("new row") };
+
+    // Two copies in one batch: the first moves the row and writes its
+    // snapshot; the second (even with a newer version) writes nothing.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&with_seq(transfer_applied_with(first.id, user_id, 100, to_funding, 900, 5), 1)));
+    assert!(batch.push(&with_seq(transfer_applied_with(first.id, user_id, 100, to_funding, 600, 6), 2)));
+    batch.flush(&pg).await.expect("flush two copies");
+    assert_eq!(transfer_status(&pg, first.id).await.0, TransferStatus::Done.code() as i16);
+    assert_eq!(risk_row(&pg, user_id).await, (900, Some(900), 5));
+    assert_eq!(wallet_atoms(&pg, user_id).await, Some(100));
+
+    // Replay of a Done row in a later batch: nothing changes.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&with_seq(transfer_applied_with(first.id, user_id, 100, to_funding, 111, 8), 3)));
+    batch.flush(&pg).await.expect("flush replay");
+    assert_eq!(risk_row(&pg, user_id).await, (900, Some(900), 5), "replay writes no snapshot");
+    assert_eq!(wallet_atoms(&pg, user_id).await, Some(100), "replay credits nothing");
+
+    // A moving transfer and plain snapshots of the same user in one batch:
+    // the highest version wins, whichever kind and order.
+    for (client, (plain, transfer), plain_first, expected) in [
+        ("tm-2", ((333, 9), (444, 10)), true, (444, 10)),
+        ("tm-3", ((666, 12), (555, 11)), false, (666, 12)),
+        ("tm-4", ((777, 14), (888, 13)), true, (777, 14)),
+    ] {
+        let Begin::Created(row) = begin(client).await.expect("begin") else { panic!("new row") };
+        let plain = risk_snapshot(user_id, plain.0, plain.1);
+        let moving = transfer_applied_with(row.id, user_id, 100, to_funding, transfer.0, transfer.1);
+        let frames = if plain_first { [plain, moving] } else { [moving, plain] };
+        let mut batch = PgWriteBatch::new();
+        for frame in &frames {
+            assert!(batch.push(frame));
+        }
+        batch.flush(&pg).await.expect("flush mixed batch");
+        assert_eq!(transfer_status(&pg, row.id).await.0, TransferStatus::Done.code() as i16);
+        let (equity, version) = expected;
+        assert_eq!(risk_row(&pg, user_id).await, (equity, Some(equity), version), "{client}");
+    }
+    assert_eq!(wallet_atoms(&pg, user_id).await, Some(400), "each transfer credited once");
+
+    cleanup_transfers(&pg, user_id).await;
+    println!("DONE transfer_snapshot_is_written_only_by_the_frame_that_moves_the_row");
 }

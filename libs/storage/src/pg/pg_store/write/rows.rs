@@ -191,8 +191,12 @@ pub(crate) struct RiskAccountRow {
 
 /// A `TransferApplied` frame's transfer. The flush reads user, asset,
 /// direction and amount back from the `transfers` row it moves out of
-/// Pending, so only the id is kept.
+/// Pending. `account` is written only if this frame moved the row.
 #[derive(Clone, Debug)]
 pub(crate) struct TransferAppliedRow {
     pub(crate) transfer_id: i64,
+    pub(crate) account: RiskAccountRow,
+    /// `risk_accounts.len()` when the frame was pushed: its place in frame
+    /// order among the plain account snapshots.
+    pub(crate) at: usize,
 }

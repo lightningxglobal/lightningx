@@ -387,17 +387,22 @@ pub(crate) async fn flush_positions(conn: &mut PgConnection, ops: &[PositionOp])
 /// moved the row (exactly one row changed) and the transfer is to-funding
 /// is the wallet credited (upsert: the wallet row may not exist yet) and a
 /// `transfer_in_w` audit row written. A replayed frame, a second copy in
-/// the same batch, or a frame for a row already Rejected changes nothing.
+/// the same batch, or a frame for a row already Rejected changes nothing,
+/// not even the account: a replay's snapshot was written by the first
+/// copy, and a frame for a Rejected row describes a state the OMS no
+/// longer has. Returns the rows written and the indexes in `rows` of the
+/// frames that moved their row, whose snapshots the caller writes.
 pub(crate) async fn apply_transfers(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     rows: &[TransferAppliedRow],
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<(usize, Vec<usize>)> {
     use lightning_model::{TransferDirection, TransferStatus};
     let done = i16::from(TransferStatus::Done.code());
     let pending = i16::from(TransferStatus::Pending.code());
     let to_funding = i16::from(TransferDirection::ToFunding.code());
     let mut total = 0usize;
-    for r in rows {
+    let mut moved_idx = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
         let moved: Option<(i64, String, i16, i64)> = sqlx::query_as(
             "UPDATE transfers SET status = $2, finished_at = NOW()
              WHERE id = $1 AND status = $3
@@ -409,8 +414,22 @@ pub(crate) async fn apply_transfers(
         .fetch_optional(&mut **tx)
         .await?;
         let Some((user_id, asset, direction, amount)) = moved else {
+            let status: Option<i16> = sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1")
+                .bind(r.transfer_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+            // Done is a normal replay. Rejected or missing means the OMS
+            // applied a transfer PG had already settled otherwise.
+            if status != Some(done) {
+                tracing::error!(
+                    transfer_id = r.transfer_id,
+                    ?status,
+                    "TransferApplied for a transfer that is not Pending: OMS memory and PG disagree; frame ignored"
+                );
+            }
             continue;
         };
+        moved_idx.push(i);
         total += 1;
         if direction == to_funding {
             sqlx::query(
@@ -437,7 +456,26 @@ pub(crate) async fn apply_transfers(
             total += 1;
         }
     }
-    Ok(total)
+    Ok((total, moved_idx))
+}
+
+/// The plain account snapshots plus those of the transfers in `moved`
+/// (indexes into `transfers`, ascending), in frame order.
+pub(crate) fn with_moved_snapshots(
+    plain: &[RiskAccountRow],
+    transfers: &[TransferAppliedRow],
+    moved: &[usize],
+) -> Vec<RiskAccountRow> {
+    let mut out = Vec::with_capacity(plain.len() + moved.len());
+    let mut next = moved.iter().map(|&i| &transfers[i]).peekable();
+    for (i, row) in plain.iter().enumerate() {
+        while let Some(t) = next.next_if(|t| t.at <= i) {
+            out.push(t.account.clone());
+        }
+        out.push(row.clone());
+    }
+    out.extend(next.map(|t| t.account.clone()));
+    out
 }
 
 /// Absolute margin-account rows; one row per user for the same ON CONFLICT

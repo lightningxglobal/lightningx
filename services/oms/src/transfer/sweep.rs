@@ -35,14 +35,21 @@ const EVERY: Duration = Duration::from_secs(30);
 ///   snapshot is absent from the hydrated account, and a Done row is in it
 ///   and is not re-delivered.
 /// - A late `TransferApplied` frame from the dead process, landing after
-///   this pass, is harmless. The money moves only on the row's Pending →
-///   Done transition, which happens once whichever frame (old or new)
-///   lands first; the other finds the row Done and moves nothing. When the
-///   transfer was the dead process's only change after the snapshot, its
-///   account snapshot has the same version as ours (hydrated version + 1)
-///   and pg-writer ignores a snapshot whose version is not newer than the
-///   stored one. (Other frames of the dead process still in flight are the
-///   general stale-hydrate case, not specific to transfers.)
+///   this pass, cannot apply the transfer a second time or contradict our
+///   decision. pg-writer moves money AND writes a frame's account snapshot
+///   only when that frame moves the row Pending → Done; a frame for a row
+///   already Done or Rejected writes nothing at all.
+///   - Boot applied it: whichever frame lands first (ours or the dead
+///     one) moves the row and writes its post-transfer account; the other
+///     writes nothing. Both describe the hydrated account plus this
+///     transfer, at the same version, if the transfer was the dead
+///     process's only change after the snapshot.
+///   - Boot refused it (the decision can differ, e.g. marks differ at
+///     boot): `reject` has already moved the row to Rejected, so the dead
+///     frame, with its debited account, writes nothing and PG keeps the
+///     account memory has.
+///   (Other frames of the dead process still in flight are the general
+///   stale-hydrate case, not specific to transfers.)
 pub(crate) async fn hydrate_and_redeliver(
     engine: &RiskEngine,
     db: &PgPool,
@@ -173,7 +180,6 @@ mod tests {
         for sql in [
             "DELETE FROM transfers WHERE user_id = $1",
             "DELETE FROM risk_accounts WHERE user_id = $1",
-            "DELETE FROM fund_audit WHERE user_id = $1",
             "DELETE FROM accounts WHERE user_id = $1",
             "DELETE FROM users WHERE id = $1",
         ] {
@@ -218,6 +224,39 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(stored, (Some(engine.account_view(user).unwrap().equity), 4), "risk_accounts equals memory");
+        cleanup(&pg, user).await;
+
+        // Boot refuses what the dead process accepted (here: transferable
+        // 100 < 200). The row is Rejected before the dead frame (account
+        // debited, newer version) lands; that frame must write nothing.
+        let (user, id) = setup(&pg, "refused", 100, 3, TransferStatus::Pending).await;
+        let (engine, queue) = boot(&pg, user).await;
+        assert!(queue.is_empty(), "a refusal emits no frame");
+        let row = TransferRepository::new(&pg).get(id).await.unwrap().unwrap();
+        assert_eq!(row.status, i16::from(TransferStatus::Rejected.code()));
+        let mut dead = ours;
+        dead.transfer_id = id;
+        dead.user_id = user;
+        dead.account.user_id = user;
+        dead.account.equity_atoms = -100;
+        dead.account.cash_atoms = -100;
+        flush(&pg, PersistFrame::transfer_applied(dead), seq + 2).await;
+        let wallet: i64 = sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
+            .bind(user)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(wallet, 1_000, "wallet unchanged");
+        let stored: (Option<i64>, i64) =
+            sqlx::query_as("SELECT cash_atoms, version FROM risk_accounts WHERE user_id = $1")
+                .bind(user)
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+        let memory = engine.account_view(user).unwrap().equity;
+        assert_eq!((memory, stored), (100, (Some(100), 3)), "PG account equals memory, not debited");
+        let row = TransferRepository::new(&pg).get(id).await.unwrap().unwrap();
+        assert_eq!(row.status, i16::from(TransferStatus::Rejected.code()));
         cleanup(&pg, user).await;
 
         // Mirror: Done row, post-transfer account. Nothing re-delivered.

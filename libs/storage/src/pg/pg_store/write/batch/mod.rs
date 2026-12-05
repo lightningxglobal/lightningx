@@ -18,7 +18,8 @@ pub struct PgWriteBatch {
     pub(crate) matching_events: Vec<MatchingEventRow>,
     pub(crate) position_ops: Vec<PositionOp>,
     pub(crate) risk_accounts: Vec<RiskAccountRow>,
-    /// Transfers to mark Done; their account snapshots go to `risk_accounts`.
+    /// Transfers to mark Done; a transfer's account snapshot is written
+    /// only when its row moves.
     pub(crate) transfers: Vec<TransferAppliedRow>,
     /// Absolute fund balance — last one in the batch wins.
     pub(crate) insurance_fund_atoms: Option<i64>,
@@ -167,11 +168,18 @@ impl PgWriteBatch {
         if !self.position_ops.is_empty() {
             total += flush_positions(&mut *tx, &self.position_ops).await?;
         }
-        if !self.risk_accounts.is_empty() {
-            total += flush_risk_accounts(&mut *tx, &self.risk_accounts).await?;
-        }
+        // Transfers before account snapshots: a TransferApplied frame's
+        // snapshot is written only if that frame moved its row to Done, and
+        // then through the same version-guarded merge as plain snapshots.
+        let mut moved = Vec::new();
         if !self.transfers.is_empty() {
-            total += apply_transfers(&mut tx, &self.transfers).await?;
+            let (rows, moved_idx) = apply_transfers(&mut tx, &self.transfers).await?;
+            total += rows;
+            moved = moved_idx;
+        }
+        let risk_accounts = with_moved_snapshots(&self.risk_accounts, &self.transfers, &moved);
+        if !risk_accounts.is_empty() {
+            total += flush_risk_accounts(&mut *tx, &risk_accounts).await?;
         }
         if let Some(balance) = self.insurance_fund_atoms {
             sqlx::query(

@@ -149,8 +149,8 @@ impl PgWriteBatch {
                 });
                 match decoded {
                     Some((transfer_id, account)) => {
-                        self.transfers.push(TransferAppliedRow { transfer_id });
-                        self.risk_accounts.push(account);
+                        let at = self.risk_accounts.len();
+                        self.transfers.push(TransferAppliedRow { transfer_id, account, at });
                         true
                     }
                     None => {

@@ -860,7 +860,11 @@ pub(crate) fn spawn_symbol_thread(
                         let events = captured.as_mut().unwrap();
                         let bodies: Vec<_> = events.iter().map(ExecutionEvent::encode).collect();
                         if let Some(record) = recovered {
-                            assert_eq!(record.events, bodies, "[{symbol}] execution replay diverged at {replay_next}");
+                            assert!(
+                                crate::execution_journal::replay_matches(&record.events, &bodies),
+                                "[{symbol}] execution replay diverged at {replay_next}: recorded {:?}, replayed {:?}",
+                                record.events, bodies,
+                            );
                             replay_next += 1;
                             if replay_next > replay_end {
                                 tracing::info!("[{symbol}] local execution replay complete: {replay_end} commands");

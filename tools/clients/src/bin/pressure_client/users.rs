@@ -55,7 +55,7 @@ pub(super) async fn ensure_user(
         user_id = body["user"]["id"]
             .as_i64()
             .ok_or_else(|| anyhow::anyhow!("register: no user.id"))?;
-        // Fresh accounts: fund via /api/test-funds (10000 USDT + 1 BTC).
+        // Fresh accounts: fund via /api/test-funds (10000 USDT).
         let _ = http
             .post(format!("{base_url}/api/test-funds"))
             .bearer_auth(&token)

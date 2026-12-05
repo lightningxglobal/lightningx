@@ -538,4 +538,43 @@ mod load_account_tests {
         .unwrap();
         assert_eq!(wallet, vec![("USDT".to_string(), 10_000 * ONE_USDT)]);
     }
+
+    async fn wallet_rows(pg: &PgPool, user: i64) -> Vec<(String, i64)> {
+        sqlx::query_as("SELECT asset, balance_atoms FROM accounts WHERE user_id = $1 ORDER BY asset")
+            .bind(user)
+            .fetch_all(pg)
+            .await
+            .unwrap()
+    }
+
+    /// Test and robot funds are USDT in the wallet, nothing else.
+    #[tokio::test]
+    async fn test_and_robot_funds_grant_only_usdt() {
+        use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let claims = |sub, email: &str| user_service::Claims { sub, email: email.into(), exp: usize::MAX };
+
+        let (state, user) = pg_user(&pg, None).await;
+        let response = with_principal(
+            Principal::User(claims(user, "")),
+            handle_test_funds(State(state), HeaderMap::new()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(wallet_rows(&pg, user).await, vec![("USDT".to_string(), 10_000 * ONE_USDT)]);
+
+        let (state, robot) = pg_user(&pg, None).await;
+        let response = with_principal(
+            Principal::User(claims(robot, "robot@lightningx.exchange")),
+            handle_robot_funds(State(state), HeaderMap::new()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(wallet_rows(&pg, robot).await, vec![("USDT".to_string(), 10_000_000 * ONE_USDT)]);
+    }
 }

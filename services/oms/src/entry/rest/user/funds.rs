@@ -402,14 +402,10 @@ pub(crate) async fn handle_test_funds(State(s): State<AppState>, headers: Header
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "You already have funds. Test funds can only be claimed when USDT balance is below 100."}))).into_response();
     }
 
-    // Credit 10,000 USDT, 1 BTC, 10 ETH, 100 SOL
+    // Credit 10,000 USDT to the wallet (no spot assets)
     let result = sqlx::query(
         "INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
-         VALUES
-            ($1, 'USDT', 1000000000000, 0),
-            ($1, 'BTC', 100000000, 0),
-            ($1, 'ETH', 1000000000, 0),
-            ($1, 'SOL', 10000000000, 0)
+         VALUES ($1, 'USDT', 1000000000000, 0)
          ON CONFLICT (user_id, asset) DO UPDATE
          SET balance_atoms = accounts.balance_atoms + EXCLUDED.balance_atoms,
              updated_at = NOW()",
@@ -421,7 +417,7 @@ pub(crate) async fn handle_test_funds(State(s): State<AppState>, headers: Header
     match result {
         Ok(_) => {
             s.account_cache.remove(&user_id); // reload on next read
-            (StatusCode::OK, Json(json!({"message": "Test funds granted: 10,000 USDT + 1 BTC + 10 ETH + 100 SOL", "usdt": 10000, "btc": 1, "eth": 10, "sol": 100}))).into_response()
+            (StatusCode::OK, Json(json!({"message": "Test funds granted: 10,000 USDT", "usdt": 10000}))).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -448,11 +444,7 @@ pub(crate) async fn handle_robot_funds(State(s): State<AppState>, headers: Heade
 
     let result = sqlx::query(
         "INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
-         VALUES
-            ($1, 'USDT', 1000000000000000, 0),
-            ($1, 'BTC', 1000000000000, 0),
-            ($1, 'ETH', 100000000000000, 0),
-            ($1, 'SOL', 1000000000000000, 0)
+         VALUES ($1, 'USDT', 1000000000000000, 0)
          ON CONFLICT (user_id, asset) DO UPDATE
          SET balance_atoms = GREATEST(accounts.balance_atoms, EXCLUDED.balance_atoms),
              frozen_atoms = 0,

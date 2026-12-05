@@ -112,7 +112,7 @@ impl Gateway {
                             == command.payload.get(1).copied().unwrap_or(0)
                         {
                             // Refused before OMS gave it an id.
-                            ws_sbe::encode_order_rejected(lightning_model::OrderReason::SystemBusy, None)
+                            unsent_order_rejection(&command.payload)
                         } else {
                             ws_sbe::encode_error("OMS transport unavailable")
                         };
@@ -123,5 +123,40 @@ impl Gateway {
             did_work = true;
         }
         Ok(did_work)
+    }
+}
+
+/// The reply to a binary place order the gateway could not send to the
+/// OMS: ORDER_REJECTED system_busy, echoing the frame's client order id
+/// (a non-zero u64, as its decimal string). `payload` is
+/// `[format][CLIENT_PLACE_ORDER frame]`.
+fn unsent_order_rejection(payload: &[u8]) -> Vec<u8> {
+    let coid = payload
+        .get(1..)
+        .and_then(ws_sbe::decode_client_place_order)
+        .map(|(coid, ..)| coid)
+        .filter(|&coid| coid != 0)
+        .and_then(|coid| lightning_model::ClientOrderId::parse(&coid.to_string()).ok());
+    ws_sbe::encode_order_rejected(lightning_model::OrderReason::SystemBusy, coid.as_ref())
+}
+
+#[cfg(test)]
+mod unsent_order_tests {
+    use super::*;
+
+    #[test]
+    fn unsent_order_rejection_echoes_the_client_order_id() {
+        let mut payload = vec![0u8];
+        payload.extend_from_slice(&ws_sbe::encode_client_place_order(51000, "BTC_USDT", 1, 1, 100, 1));
+        let (reason, coid) = ws_sbe::decode_order_rejected(&unsent_order_rejection(&payload)).unwrap();
+        assert_eq!(reason, lightning_model::OrderReason::SystemBusy);
+        assert_eq!(coid.map(|c| c.as_str().to_owned()), Some("51000".to_owned()));
+
+        let mut no_coid = vec![0u8];
+        no_coid.extend_from_slice(&ws_sbe::encode_client_place_order(0, "BTC_USDT", 1, 1, 100, 1));
+        assert_eq!(
+            ws_sbe::decode_order_rejected(&unsent_order_rejection(&no_coid)),
+            Some((lightning_model::OrderReason::SystemBusy, None)),
+        );
     }
 }

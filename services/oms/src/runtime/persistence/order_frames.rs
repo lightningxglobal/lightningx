@@ -300,15 +300,28 @@ mod tests {
         assert_eq!((meta.initial_margin_atoms, meta.liq_price_ticks), (0, 4_900_000));
     }
 
+    /// Remembering an order records its client order id in the same
+    /// update; re-remembering without one keeps it, and the cancel reason.
+    #[test]
+    fn remember_records_and_keeps_the_client_order_id() {
+        let cache = DashMap::new();
+        let coid = lightning_model::ClientOrderId::parse("k-1").ok();
+        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, coid);
+        note_cancel_reason(&cache, 5, OrderReason::LiquidationCanceled);
+        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 9, TimeInForce::GTC, None);
+        let meta = runtime_meta(&cache, 5).unwrap();
+        assert_eq!((meta.client_order_id, meta.cancel_reason, meta.remaining_margin_atoms), (coid, Some(OrderReason::LiquidationCanceled), 9));
+    }
+
     /// A cancel the OMS sent for its own reason closes the order with it.
     #[test]
     fn cancel_uses_requested_reason() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC);
+        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, None);
         runtime_bump_filled(&cache, 5, 0.25);
         note_cancel_reason(&cache, 5, OrderReason::LiquidationCanceled);
         // The engine's ACCEPTED re-records the order: the reason survives.
-        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC);
+        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, None);
         runtime_bump_filled(&cache, 5, 0.25);
 
         let staged = StagedPersistFrames::default();
@@ -330,7 +343,7 @@ mod tests {
 
         // Without a recorded reason, a cancel is the user's.
         let plain = DashMap::new();
-        remember_runtime_order(&plain, 6, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC);
+        remember_runtime_order(&plain, 6, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, None);
         assert_eq!(cancel_release_entry(&plain, 6).reason, OrderReason::UserCanceled);
     }
 

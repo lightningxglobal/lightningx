@@ -34,6 +34,9 @@ pub(crate) struct OrderRuntimeMeta {
     pub(crate) client_order_id: Option<lightning_model::ClientOrderId>,
 }
 
+/// Records an order in the cache, in one map update. A cancel reason noted
+/// before the engine answered stays with the order, and so does a client
+/// order id already recorded when `client_order_id` is `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn remember_runtime_order(
     cache: &DashMap<u64, OrderRuntimeMeta>,
@@ -45,39 +48,26 @@ pub(crate) fn remember_runtime_order(
     symbol: [u8; 16],
     initial_margin_atoms: i64,
     time_in_force: TimeInForce,
-) {
-    // A cancel reason noted before the engine answered stays with the
-    // order, and so does a client order id already recorded.
-    let (cancel_reason, client_order_id) =
-        cache.get(&order_id).map_or((None, None), |m| (m.cancel_reason, m.client_order_id));
-    cache.insert(
-        order_id,
-        OrderRuntimeMeta {
-            user_id,
-            freeze_price,
-            quantity,
-            filled: 0.0,
-            last_maker_trade_seq: None,
-            side,
-            symbol,
-            liq_price_ticks: 0,
-            remaining_margin_atoms: initial_margin_atoms,
-            cancel_reason,
-            time_in_force,
-            client_order_id,
-        },
-    );
-}
-
-/// Records the client order id of an order already in the cache.
-pub(crate) fn set_runtime_client_order_id(
-    cache: &DashMap<u64, OrderRuntimeMeta>,
-    order_id: u64,
     client_order_id: Option<lightning_model::ClientOrderId>,
 ) {
-    if let Some(mut meta) = cache.get_mut(&order_id) {
-        meta.client_order_id = client_order_id;
-    }
+    let fresh = |cancel_reason, client_order_id| OrderRuntimeMeta {
+        user_id,
+        freeze_price,
+        quantity,
+        filled: 0.0,
+        last_maker_trade_seq: None,
+        side,
+        symbol,
+        liq_price_ticks: 0,
+        remaining_margin_atoms: initial_margin_atoms,
+        cancel_reason,
+        time_in_force,
+        client_order_id,
+    };
+    cache
+        .entry(order_id)
+        .and_modify(|meta| *meta = fresh(meta.cancel_reason, client_order_id.or(meta.client_order_id)))
+        .or_insert_with(|| fresh(None, client_order_id));
 }
 
 /// Records why the OMS is about to send the engine a cancel for `order_id`

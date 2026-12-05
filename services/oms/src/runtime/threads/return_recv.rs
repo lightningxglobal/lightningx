@@ -298,8 +298,8 @@ pub(crate) fn run_return_recv(
                         meta_ref.symbol,
                         meta_ref.initial_margin_atoms,
                         meta_ref.terms.time_in_force,
+                        meta_ref.client_order_id,
                     );
-                    set_runtime_client_order_id(&order_meta_cache, order_id, meta_ref.client_order_id);
                     // remember_runtime_order always zeros liq_price_ticks;
                     // restore it so on_fill settles the user at the correct price.
                     if meta_ref.liq_price_ticks != 0 {

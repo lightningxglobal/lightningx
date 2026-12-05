@@ -54,6 +54,11 @@ pub enum PersistKind {
     FundingSettled = 11,
     TradeSidePnl = 12,
     InsuranceFundDelta = 13,
+    /// A wallet <-> trading-account transfer took effect in the OMS.
+    /// pg-writer marks the `transfers` row Done (only from Pending), credits
+    /// the wallet for a to-funding transfer, and applies the embedded
+    /// margin-account snapshot, all in one transaction.
+    TransferApplied = 14,
 }
 
 impl PersistKind {
@@ -72,6 +77,7 @@ impl PersistKind {
             11 => Some(Self::FundingSettled),
             12 => Some(Self::TradeSidePnl),
             13 => Some(Self::InsuranceFundDelta),
+            14 => Some(Self::TransferApplied),
             _ => None,
         }
     }
@@ -214,6 +220,22 @@ pub struct RiskAccountSetPayload {
     pub version: u64,
 }
 
+/// A transfer the OMS applied to a trading account, with that account's
+/// state after the transfer. `direction` is a
+/// `lightning_model::TransferDirection` code. 88 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct TransferAppliedPayload {
+    pub transfer_id: i64,
+    pub user_id: i64,
+    pub amount_atoms: i64,
+    pub direction: u8,
+    pub _pad: u8,
+    pub trading_account_no: u16,
+    pub _pad2: [u8; 4],
+    pub account: RiskAccountSetPayload,
+}
+
 /// Absolute insurance-fund balance (single global row, id pinned 1). 8 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -254,6 +276,7 @@ const _: () = {
     assert!(size_of::<PositionDeletePayload>() <= MAX_PAYLOAD);
     assert!(size_of::<RiskAccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<RiskAccountSetPayload>() == 56);
+    assert!(size_of::<TransferAppliedPayload>() == 88);
     assert!(size_of::<InsuranceFundSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<FundingSettledPayload>() <= MAX_PAYLOAD);
 };
@@ -420,6 +443,19 @@ impl PersistFrame {
         f
     }
 
+    pub fn transfer_applied(p: TransferAppliedPayload) -> Self {
+        let mut f = Self::zero();
+        f.kind = PersistKind::TransferApplied as u8;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                &p as *const _ as *const u8,
+                size_of::<TransferAppliedPayload>(),
+            )
+        };
+        f.payload[..bytes.len()].copy_from_slice(bytes);
+        f
+    }
+
     pub fn insurance_fund_set(p: InsuranceFundSetPayload) -> Self {
         let mut f = Self::zero();
         f.kind = PersistKind::InsuranceFundSet as u8;
@@ -527,6 +563,15 @@ impl PersistFrame {
         }
         Some(unsafe {
             std::ptr::read_unaligned(self.payload.as_ptr() as *const RiskAccountSetPayload)
+        })
+    }
+
+    pub fn as_transfer_applied(&self) -> Option<TransferAppliedPayload> {
+        if self.kind() != Some(PersistKind::TransferApplied) {
+            return None;
+        }
+        Some(unsafe {
+            std::ptr::read_unaligned(self.payload.as_ptr() as *const TransferAppliedPayload)
         })
     }
 
@@ -690,6 +735,45 @@ mod tests {
             .expect("fund roundtrip");
         let bal = p.balance_atoms;
         assert_eq!(bal, 777_000_000);
+    }
+
+    #[test]
+    fn transfer_applied_roundtrip() {
+        let account = RiskAccountSetPayload {
+            user_id: 9,
+            equity_atoms: 1_000,
+            used_margin_atoms: 0,
+            order_margin_atoms: 0,
+            status: 0,
+            _pad: 0,
+            trading_account_no: 3,
+            _pad2: [0; 4],
+            cash_atoms: 900,
+            version: 12,
+        };
+        let mut f = PersistFrame::transfer_applied(TransferAppliedPayload {
+            transfer_id: 77,
+            user_id: 9,
+            amount_atoms: 500,
+            direction: 2,
+            _pad: 0,
+            trading_account_no: 3,
+            _pad2: [0; 4],
+            account,
+        });
+        f.publisher_id = 4;
+        f.seq = 8;
+        let back = PersistFrame::from_bytes(f.as_bytes()).expect("parse");
+        assert_eq!(back.kind(), Some(PersistKind::TransferApplied));
+        assert_eq!(PersistKind::from_u8(14), Some(PersistKind::TransferApplied));
+        let p = back.as_transfer_applied().expect("transfer applied");
+        let (id, uid, amount, dir, no) =
+            (p.transfer_id, p.user_id, p.amount_atoms, p.direction, p.trading_account_no);
+        assert_eq!((id, uid, amount, dir, no), (77, 9, 500, 2, 3));
+        let a = p.account;
+        let (auid, cash, ver, ano) = (a.user_id, a.cash_atoms, a.version, a.trading_account_no);
+        assert_eq!((auid, cash, ver, ano), (9, 900, 12, 3));
+        assert!(back.as_risk_account_set().is_none());
     }
 
     #[test]

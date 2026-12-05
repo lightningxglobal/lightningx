@@ -15,6 +15,7 @@ pub(super) fn lane_of(frame: &PersistFrame, lanes: usize) -> usize {
         Some(PersistKind::PositionUpsert) => frame.as_position_upsert().map(|p| p.user_id),
         Some(PersistKind::PositionDelete) => frame.as_position_delete().map(|p| p.user_id),
         Some(PersistKind::RiskAccountSet) => frame.as_risk_account_set().map(|p| p.user_id),
+        Some(PersistKind::TransferApplied) => frame.as_transfer_applied().map(|p| p.user_id),
         _ => None,
     };
     key.map_or(0, |key| key.rem_euclid(lanes as i64) as usize)

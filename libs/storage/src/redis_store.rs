@@ -177,6 +177,10 @@ pub async fn apply_frame(
             // straight from PG on startup, so an L1 copy would just be a
             // second thing to reconcile. pg-writer owns these frames.
         }
+        Some(PersistKind::TransferApplied) => {
+            // Transfers live in PG only; pg-writer owns this frame. Returning
+            // Ok still advances the redis-writer cursor past it.
+        }
         None => {
             tracing::warn!("PersistFrame with unknown kind={}", frame.kind);
         }

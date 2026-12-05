@@ -165,3 +165,50 @@ fn push_upsert_row_skips_nonfinite() {
     assert!(!ok, "push_upsert_row should return false for NaN quantity");
     assert!(b.upserts.is_empty(), "no row must be staged when quantity is NaN");
 }
+
+fn transfer_applied_frame(transfer_id: i64, user_id: i64, direction: u8) -> PersistFrame {
+    use lightning_transport::wire::persist_event::{RiskAccountSetPayload, TransferAppliedPayload};
+    PersistFrame::transfer_applied(TransferAppliedPayload {
+        transfer_id,
+        user_id,
+        amount_atoms: 500,
+        direction,
+        _pad: 0,
+        trading_account_no: 0,
+        _pad2: [0; 4],
+        account: RiskAccountSetPayload {
+            user_id,
+            equity_atoms: 1_000,
+            used_margin_atoms: 0,
+            order_margin_atoms: 0,
+            status: 0,
+            _pad: 0,
+            trading_account_no: 0,
+            _pad2: [0; 4],
+            cash_atoms: 1_000,
+            version: 3,
+        },
+    })
+}
+
+#[test]
+fn transfer_applied_stages_transfer_and_account_rows() {
+    let mut b = PgWriteBatch::new();
+    assert!(b.push(&transfer_applied_frame(11, 7, 2)));
+    assert_eq!(b.transfers.len(), 1);
+    assert_eq!(b.transfers[0].transfer_id, 11);
+    assert_eq!(b.risk_accounts.len(), 1);
+    assert_eq!(b.risk_accounts[0].user_id, 7);
+    assert_eq!(b.risk_accounts[0].version, 3);
+    assert_eq!(b.len(), 2);
+    // Unknown direction code: the frame is malformed and skipped whole.
+    assert!(!b.push(&transfer_applied_frame(12, 7, 9)));
+    assert_eq!(b.len(), 2);
+    assert_eq!(b.skipped(), 1);
+}
+
+#[test]
+fn transfer_applied_routes_by_user() {
+    let frame = transfer_applied_frame(11, 7, 1);
+    assert_eq!(lane_of(&frame, 4), 3);
+}

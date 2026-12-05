@@ -188,3 +188,11 @@ pub(crate) struct RiskAccountRow {
     pub(crate) cash_atoms: Option<i64>,
     pub(crate) version: u64,
 }
+
+/// A `TransferApplied` frame's transfer. The flush reads user, asset,
+/// direction and amount back from the `transfers` row it moves out of
+/// Pending, so only the id is kept.
+#[derive(Clone, Debug)]
+pub(crate) struct TransferAppliedRow {
+    pub(crate) transfer_id: i64,
+}

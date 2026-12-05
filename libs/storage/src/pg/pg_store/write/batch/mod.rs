@@ -18,6 +18,8 @@ pub struct PgWriteBatch {
     pub(crate) matching_events: Vec<MatchingEventRow>,
     pub(crate) position_ops: Vec<PositionOp>,
     pub(crate) risk_accounts: Vec<RiskAccountRow>,
+    /// Transfers to mark Done; their account snapshots go to `risk_accounts`.
+    pub(crate) transfers: Vec<TransferAppliedRow>,
     /// Absolute fund balance — last one in the batch wins.
     pub(crate) insurance_fund_atoms: Option<i64>,
     pub(crate) insurance_fund_delta_atoms: i128,
@@ -100,6 +102,7 @@ impl PgWriteBatch {
             + self.matching_events.len()
             + self.position_ops.len()
             + self.risk_accounts.len()
+            + self.transfers.len()
             + usize::from(self.insurance_fund_atoms.is_some())
             + usize::from(self.insurance_fund_delta_atoms != 0)
             + usize::from(self.pending_funding.is_some())
@@ -167,6 +170,9 @@ impl PgWriteBatch {
         if !self.risk_accounts.is_empty() {
             total += flush_risk_accounts(&mut *tx, &self.risk_accounts).await?;
         }
+        if !self.transfers.is_empty() {
+            total += apply_transfers(&mut tx, &self.transfers).await?;
+        }
         if let Some(balance) = self.insurance_fund_atoms {
             sqlx::query(
                 "UPDATE insurance_fund SET balance_atoms = $1, updated_at = NOW() WHERE id = 1",
@@ -224,6 +230,7 @@ impl PgWriteBatch {
         self.matching_events.clear();
         self.position_ops.clear();
         self.risk_accounts.clear();
+        self.transfers.clear();
         self.insurance_fund_atoms = None;
         self.insurance_fund_delta_atoms = 0;
         self.pending_funding = None;

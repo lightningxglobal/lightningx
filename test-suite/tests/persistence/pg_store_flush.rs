@@ -501,3 +501,183 @@ async fn stale_risk_snapshot_is_ignored() {
     cleanup(&pg, user_id).await;
     println!("DONE stale_risk_snapshot_is_ignored");
 }
+
+// ── TransferApplied: the wallet is credited at most once per transfer ──────
+
+fn transfer_applied(transfer_id: i64, user_id: i64, amount_atoms: i64, direction: u8, version: u64) -> PersistFrame {
+    use lightning_transport::wire::persist_event::TransferAppliedPayload;
+    let account = risk_snapshot(user_id, 1_000, version).as_risk_account_set().expect("risk account");
+    PersistFrame::transfer_applied(TransferAppliedPayload {
+        transfer_id,
+        user_id,
+        amount_atoms,
+        direction,
+        _pad: 0,
+        trading_account_no: 0,
+        _pad2: [0; 4],
+        account,
+    })
+}
+
+fn with_seq(mut frame: PersistFrame, seq: u64) -> PersistFrame {
+    frame.publisher_id = 61;
+    frame.seq = seq;
+    frame
+}
+
+async fn transfer_status(pg: &PgPool, id: i64) -> (i16, bool) {
+    let (status, finished): (i16, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT status, finished_at FROM transfers WHERE id=$1")
+            .bind(id)
+            .fetch_one(pg)
+            .await
+            .expect("transfer row");
+    (status, finished.is_some())
+}
+
+async fn wallet_atoms(pg: &PgPool, user_id: i64) -> Option<i64> {
+    sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id=$1 AND asset='USDT'")
+        .bind(user_id)
+        .fetch_optional(pg)
+        .await
+        .expect("wallet")
+}
+
+async fn transfer_in_audits(pg: &PgPool, user_id: i64, id: i64) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM fund_audit WHERE user_id=$1 AND kind='transfer_in_w' AND ref_id=$2")
+        .bind(user_id)
+        .bind(id)
+        .fetch_one(pg)
+        .await
+        .expect("audit count")
+}
+
+async fn cleanup_transfers(pg: &PgPool, user_id: i64) {
+    for sql in ["DELETE FROM transfers WHERE user_id=$1", "DELETE FROM risk_accounts WHERE user_id=$1"] {
+        let _ = sqlx::query(sql).bind(user_id).execute(pg).await;
+    }
+    cleanup(pg, user_id).await;
+}
+
+#[tokio::test]
+async fn transfer_applied_to_funding_credits_wallet_once() {
+    use lightning_model::{TransferDirection, TransferRejectReason, TransferStatus};
+    use lightning_storage::pg::transfer_repository::{Begin, TransferRepository};
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let repo = TransferRepository::new(&pg);
+    let Begin::Created(row) = repo.begin_to_funding(user_id, 400, "tf-1").await.expect("begin") else {
+        panic!("expected a new row");
+    };
+    let to_funding = TransferDirection::ToFunding.code();
+    // No wallet row yet: the credit must create it.
+    assert_eq!(wallet_atoms(&pg, user_id).await, None);
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 400, to_funding, 5), 1)));
+    batch.flush(&pg).await.expect("flush first delivery");
+    assert_eq!(wallet_atoms(&pg, user_id).await, Some(400));
+    assert_eq!(transfer_status(&pg, row.id).await, (TransferStatus::Done.code() as i16, true));
+    assert_eq!(risk_row(&pg, user_id).await, (1_000, Some(1_000), 5), "embedded account applied");
+
+    // Replay after a restart: same transfer, a new sequence number.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 400, to_funding, 5), 2)));
+    batch.flush(&pg).await.expect("flush replay");
+    // Two copies inside one batch.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 400, to_funding, 5), 3)));
+    assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 400, to_funding, 5), 4)));
+    batch.flush(&pg).await.expect("flush double");
+    assert_eq!(wallet_atoms(&pg, user_id).await, Some(400), "credited exactly once");
+    assert_eq!(transfer_in_audits(&pg, user_id, row.id).await, 1);
+
+    // A reject arriving after the frame changes nothing.
+    assert!(!repo.reject(row.id, TransferRejectReason::AccountRestricted).await.expect("late reject"));
+    assert_eq!(wallet_atoms(&pg, user_id).await, Some(400));
+    assert_eq!(transfer_status(&pg, row.id).await.0, TransferStatus::Done.code() as i16);
+
+    cleanup_transfers(&pg, user_id).await;
+    println!("DONE transfer_applied_to_funding_credits_wallet_once");
+}
+
+#[tokio::test]
+async fn transfer_applied_to_trading_marks_done_without_touching_wallet() {
+    use lightning_model::{TransferDirection, TransferStatus};
+    use lightning_storage::pg::transfer_repository::{Begin, TransferRepository};
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 1000, 0)")
+        .bind(user_id)
+        .execute(&pg)
+        .await
+        .expect("fund wallet");
+    let repo = TransferRepository::new(&pg);
+    let Begin::Created(row) = repo.begin_to_trading(user_id, 600, "tt-1").await.expect("begin") else {
+        panic!("expected a new row");
+    };
+    assert_eq!(wallet_atoms(&pg, user_id).await, Some(400));
+
+    let to_trading = TransferDirection::ToTrading.code();
+    for seq in [1, 2] {
+        let mut batch = PgWriteBatch::new();
+        assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 600, to_trading, 2), seq)));
+        batch.flush(&pg).await.expect("flush");
+    }
+    assert_eq!(transfer_status(&pg, row.id).await, (TransferStatus::Done.code() as i16, true));
+    assert_eq!(wallet_atoms(&pg, user_id).await, Some(400), "wallet was debited at begin only");
+    assert_eq!(transfer_in_audits(&pg, user_id, row.id).await, 0);
+    assert_eq!(risk_row(&pg, user_id).await, (1_000, Some(1_000), 2));
+
+    cleanup_transfers(&pg, user_id).await;
+    println!("DONE transfer_applied_to_trading_marks_done_without_touching_wallet");
+}
+
+#[tokio::test]
+async fn transfer_applied_for_rejected_row_does_nothing() {
+    use lightning_model::{TransferDirection, TransferRejectReason, TransferStatus};
+    use lightning_storage::pg::transfer_repository::{Begin, TransferRepository};
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 1000, 0)")
+        .bind(user_id)
+        .execute(&pg)
+        .await
+        .expect("fund wallet");
+    let repo = TransferRepository::new(&pg);
+    let Begin::Created(row) = repo.begin_to_funding(user_id, 300, "tr-1").await.expect("begin") else {
+        panic!("expected a new row");
+    };
+    // The reject lands first; the frame (and its replay) must not credit.
+    assert!(repo.reject(row.id, TransferRejectReason::InsufficientTransferable).await.expect("reject"));
+    let to_funding = TransferDirection::ToFunding.code();
+    for seq in [1, 2] {
+        let mut batch = PgWriteBatch::new();
+        assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 300, to_funding, 4), seq)));
+        batch.flush(&pg).await.expect("flush");
+    }
+    assert_eq!(transfer_status(&pg, row.id).await.0, TransferStatus::Rejected.code() as i16);
+    assert_eq!(wallet_atoms(&pg, user_id).await, Some(1000));
+    assert_eq!(transfer_in_audits(&pg, user_id, row.id).await, 0);
+
+    cleanup_transfers(&pg, user_id).await;
+    println!("DONE transfer_applied_for_rejected_row_does_nothing");
+}

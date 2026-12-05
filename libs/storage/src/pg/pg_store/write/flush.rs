@@ -383,6 +383,63 @@ pub(crate) async fn flush_positions(conn: &mut PgConnection, ops: &[PositionOp])
     Ok(total)
 }
 
+/// Mark each transfer Done, only from Pending. Only when this statement
+/// moved the row (exactly one row changed) and the transfer is to-funding
+/// is the wallet credited (upsert: the wallet row may not exist yet) and a
+/// `transfer_in_w` audit row written. A replayed frame, a second copy in
+/// the same batch, or a frame for a row already Rejected changes nothing.
+pub(crate) async fn apply_transfers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rows: &[TransferAppliedRow],
+) -> anyhow::Result<usize> {
+    use lightning_model::{TransferDirection, TransferStatus};
+    let done = i16::from(TransferStatus::Done.code());
+    let pending = i16::from(TransferStatus::Pending.code());
+    let to_funding = i16::from(TransferDirection::ToFunding.code());
+    let mut total = 0usize;
+    for r in rows {
+        let moved: Option<(i64, String, i16, i64)> = sqlx::query_as(
+            "UPDATE transfers SET status = $2, finished_at = NOW()
+             WHERE id = $1 AND status = $3
+             RETURNING user_id, asset, direction, amount_atoms",
+        )
+        .bind(r.transfer_id)
+        .bind(done)
+        .bind(pending)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((user_id, asset, direction, amount)) = moved else {
+            continue;
+        };
+        total += 1;
+        if direction == to_funding {
+            sqlx::query(
+                "INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
+                 VALUES ($1, $2, $3, 0)
+                 ON CONFLICT (user_id, asset) DO UPDATE SET
+                    balance_atoms = accounts.balance_atoms + EXCLUDED.balance_atoms,
+                    updated_at = NOW()",
+            )
+            .bind(user_id)
+            .bind(&asset)
+            .bind(amount)
+            .execute(&mut **tx)
+            .await?;
+            crate::pg::account_repository::fund_audit(
+                tx,
+                user_id,
+                &asset,
+                "transfer_in_w",
+                amount,
+                r.transfer_id,
+            )
+            .await?;
+            total += 1;
+        }
+    }
+    Ok(total)
+}
+
 /// Absolute margin-account rows; one row per user for the same ON CONFLICT
 /// reason as accounts/positions. Keeps the highest version (last on ties,
 /// so legacy version-0 frames stay keep-last), and the upsert skips any

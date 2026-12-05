@@ -1,5 +1,21 @@
 use super::*;
 
+/// Decode a margin-account snapshot; None for an unknown status code.
+fn risk_account_row(
+    p: &lightning_transport::wire::persist_event::RiskAccountSetPayload,
+) -> Option<RiskAccountRow> {
+    let status = lightning_domain::risk::RiskStatus::from_u8(p.status)?.as_db_str();
+    Some(RiskAccountRow {
+        user_id: p.user_id,
+        equity_atoms: p.equity_atoms,
+        used_margin_atoms: p.used_margin_atoms,
+        order_margin_atoms: p.order_margin_atoms,
+        status,
+        cash_atoms: (p.version != 0).then_some(p.cash_atoms),
+        version: p.version,
+    })
+}
+
 impl PgWriteBatch {
     /// Accept one frame into the batch. Returns false when the frame is
     /// malformed and was skipped (still safe to keep batching).
@@ -109,32 +125,41 @@ impl PgWriteBatch {
                 }
             },
             Some(PersistKind::RiskAccountSet) => match frame.as_risk_account_set() {
-                Some(p) => {
-                    let status = match lightning_domain::risk::RiskStatus::from_u8(p.status) {
-                        Some(s) => s.as_db_str(),
-                        None => {
-                            self.skipped += 1;
-                            self.skip_counts.payload_decode_failed += 1;
-                            return false;
-                        }
-                    };
-                    self.risk_accounts.push(RiskAccountRow {
-                        user_id: p.user_id,
-                        equity_atoms: p.equity_atoms,
-                        used_margin_atoms: p.used_margin_atoms,
-                        order_margin_atoms: p.order_margin_atoms,
-                        status,
-                        cash_atoms: (p.version != 0).then_some(p.cash_atoms),
-                        version: p.version,
-                    });
-                    true
-                }
+                Some(p) => match risk_account_row(&p) {
+                    Some(row) => {
+                        self.risk_accounts.push(row);
+                        true
+                    }
+                    None => {
+                        self.skipped += 1;
+                        self.skip_counts.payload_decode_failed += 1;
+                        false
+                    }
+                },
                 None => {
                     self.skipped += 1;
                     self.skip_counts.payload_decode_failed += 1;
                     false
                 }
             },
+            Some(PersistKind::TransferApplied) => {
+                let decoded = frame.as_transfer_applied().and_then(|p| {
+                    lightning_model::TransferDirection::from_code(p.direction)?;
+                    Some((p.transfer_id, risk_account_row(&p.account)?))
+                });
+                match decoded {
+                    Some((transfer_id, account)) => {
+                        self.transfers.push(TransferAppliedRow { transfer_id });
+                        self.risk_accounts.push(account);
+                        true
+                    }
+                    None => {
+                        self.skipped += 1;
+                        self.skip_counts.payload_decode_failed += 1;
+                        false
+                    }
+                }
+            }
             Some(PersistKind::TradeSidePnl) => {
                 let Some(payload) = frame.as_trade_side_pnl() else {
                     return false;

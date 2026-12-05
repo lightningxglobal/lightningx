@@ -74,12 +74,14 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
         eprintln!("skip: no PG");
         return None;
     };
+    // Before migrating: the two tests of this binary never migrate (or
+    // run) at the same time.
+    let guard = DrillGuard::acquire();
     db::run_migrations(&pg).await.expect("migrations");
     let Ok(driver) = start_archiving_driver(&jar, control_port) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return None;
     };
-    let guard = DrillGuard::acquire();
     // Shared database: the engine of this run starts its order ids again,
     // and the OMS boot matches open orders to trades by order id. Close
     // what other runs left open; orders are never deleted.

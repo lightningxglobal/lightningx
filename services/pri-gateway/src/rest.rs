@@ -356,4 +356,24 @@ mod tests {
             assert_eq!(forwarded.uri().to_string(), uri);
         }
     }
+
+    /// A DELETE /api/orders body reaches the owner OMS unchanged, so the
+    /// OMS can refuse it (400) instead of seeing a bare "cancel all".
+    #[tokio::test]
+    async fn delete_orders_body_is_forwarded_for_the_oms_to_refuse() {
+        let router = rest_router();
+        let mut req = request("DELETE", "/api/orders");
+        *req.body_mut() = Body::from(r#"{"order_id":"5"}"#);
+        let task = tokio::spawn(forward_request(router.clone(), req));
+        let command = loop {
+            if let Some(command) = router.gateway.commands.pop() {
+                break command;
+            }
+            tokio::task::yield_now().await;
+        };
+        task.abort();
+        let (forwarded, _) = packet_into_request(&command.payload).unwrap();
+        let body = to_bytes(forwarded.into_body(), MAX_BODY).await.unwrap();
+        assert_eq!(&body[..], br#"{"order_id":"5"}"#);
+    }
 }

@@ -521,6 +521,18 @@ pub(crate) async fn handle_place_order(
     // collide regardless of the Postgres sequence value.
     let rest_order_id = s.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
     let db_order_id = rest_order_id;
+    // Split mode: the owning worker's dedupe map learns this order as soon
+    // as it has an id (before any await), so a WS repeat of the id is
+    // answered with it. If the order is refused later, the note names a
+    // rejected order, as a REST repeat answered from Redis / PG would.
+    if let Some(coid) = order.client_order_id {
+        s.admission_inboxes.note(
+            user_id,
+            coid,
+            crate::entry::admissions::OrderContent::of(&req.symbol, &order),
+            db_order_id as u64,
+        );
+    }
 
     // Build the DbOrder shape clients expect directly from the request —
     // PG INSERT is removed from the hot path. The row will be INSERT'd
@@ -922,17 +934,6 @@ pub(crate) async fn handle_place_order(
                 updated_at: chrono::Utc::now(),
                 ..db_order
             });
-        }
-
-        // Split mode: the owning worker's dedupe map learns this order, so
-        // a WS repeat of the id is answered with it.
-        if let Some(coid) = order.client_order_id {
-            s.admission_inboxes.note(
-                user_id,
-                coid,
-                crate::entry::admissions::OrderContent::of(&req.symbol, &order),
-                db_order_id as u64,
-            );
         }
 
         let update = match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {

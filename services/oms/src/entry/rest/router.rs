@@ -58,7 +58,8 @@ pub(super) fn trading_routes() -> Router<AppState> {
                 .delete(handle_delete_orders),
         )
         // Trades, positions & tickers
-        .route("/api/trades", get(handle_trades))
+        .route("/api/fills", get(handle_fills))
+        .route("/api/trades", get(handle_fills))
         .route("/api/positions", get(handle_positions))
         .route("/api/funding", get(handle_funding))
         .route("/api/trigger-orders", post(handle_place_trigger))

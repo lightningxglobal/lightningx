@@ -135,20 +135,23 @@ pub(crate) async fn handle_orders(
     }
 }
 
-// ─── Trades ───────────────────────────────────────────────────────────────────
+// ─── Fills ────────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-pub(crate) struct TradeQuery {
+pub(crate) struct FillQuery {
     symbol: Option<String>,
+    order_id: Option<String>,
     limit: Option<i64>,
 }
 
-/// GET /api/trades — the caller's trades, newest first. `symbol=`,
-/// `limit=` (default 50, at most 500); a malformed query is a 400.
-pub(crate) async fn handle_trades(
+/// GET /api/fills and GET /api/trades — the caller's fills, one per side of
+/// a trade (a self-trade lists both), newest first, as a JSON array of
+/// `fill_json` items. `symbol=`, `order_id=` (a positive integer), `limit=`
+/// (default 50, at most 500); a malformed query is a 400.
+pub(crate) async fn handle_fills(
     State(s): State<AppState>,
     headers: HeaderMap,
-    q: Result<Query<TradeQuery>, QueryRejection>,
+    q: Result<Query<FillQuery>, QueryRejection>,
 ) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
@@ -161,62 +164,35 @@ pub(crate) async fn handle_trades(
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
+    let order_id = match q.order_id.as_deref().map(parse_order_id) {
+        None => None,
+        Some(Some(id)) => Some(id),
+        Some(None) => return bad_request("order_id must be a positive integer"),
+    };
     let limit = match q.limit {
         None => 50,
         Some(limit) if limit > 0 => limit.min(500),
         Some(_) => return bad_request("limit must be a positive integer"),
     };
-    // DISTINCT ON (t.symbol, t.trade_id) collapses self-trades (same user on
-    // both sides) to a single row; the inner ORDER BY ..., o.id picks the
-    // buy side deterministically. The `side` column reflects which of the
-    // user's own orders matched this trade. Per-side realized PnL is on
-    // `fills` (migration 042); this list does not read it yet.
-    let trades = sqlx::query(
-        "SELECT * FROM (
-             SELECT DISTINCT ON (t.symbol, t.trade_id)
-                 t.trade_id, t.symbol, t.price, t.quantity, t.created_at,
-                 CASE WHEN o.id = t.buy_order_id THEN 'buy' ELSE 'sell' END AS side,
-                 o.client_order_id
-             FROM trades t
-             JOIN orders o ON o.id = t.buy_order_id OR o.id = t.sell_order_id
-             WHERE o.user_id = $1
-               AND ($2::text IS NULL OR t.symbol = $2)
-             ORDER BY t.symbol, t.trade_id, o.id
-         ) sub
-         ORDER BY created_at DESC LIMIT $3",
-    )
-    .bind(user_id)
-    .bind(&q.symbol)
-    .bind(limit)
-    .fetch_all(s.db.as_ref())
+    let filter = lightning_storage::pg::fills::FillFilter {
+        user_id,
+        symbol: q.symbol,
+        order_id,
+        limit,
+        offset: 0,
+    };
+    let rows = async {
+        let mut conn = s.db.acquire().await?;
+        lightning_storage::pg::fills::list_user_fills(&mut conn, &filter).await
+    }
     .await;
-
-    match trades {
+    match rows {
         Ok(rows) => {
-            let out: Vec<Value> = rows
+            let items: Vec<Value> = rows
                 .iter()
-                .map(|r| {
-                    use sqlx::Row;
-                    let price: f64 = r.get("price");
-                    let quantity: f64 = r.get("quantity");
-                    let client_order_id: Option<String> = r.get("client_order_id");
-                    let mut obj = json!({
-                        "id":         r.get::<i64, _>("trade_id"),
-                        "symbol":     r.get::<String, _>("symbol"),
-                        "price":      price,
-                        "quantity":   quantity,
-                        "value":      price * quantity,
-                        "realized_pnl": Value::Null,
-                        "side":       r.get::<String, _>("side"),
-                        "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
-                    });
-                    if let Some(coid) = client_order_id {
-                        obj["client_order_id"] = serde_json::Value::String(coid);
-                    }
-                    obj
-                })
+                .map(|(fill, coid)| lightning_storage::api_json::fill_json(fill, coid.as_deref()))
                 .collect();
-            (StatusCode::OK, Json(json!(out))).into_response()
+            (StatusCode::OK, Json(Value::Array(items))).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1768,5 +1744,128 @@ mod margin_tests {
         let (status, body) = json_body(response).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body["error"].is_string());
+    }
+}
+
+#[cfg(test)]
+mod fills_tests {
+    use super::*;
+    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+
+    async fn get(state: &AppState, uid: i64, query: &str) -> (StatusCode, Value) {
+        let state = state.clone();
+        let query = query.to_string();
+        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
+        let response = with_principal(Principal::User(claims), async move {
+            let q = Query::try_from_uri(&format!("/api/fills?{query}").parse().unwrap());
+            handle_fills(State(state), HeaderMap::new(), q).await.into_response()
+        })
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// `/api/trades` is the caller's fills in the customer shape, newest
+    /// first, one per side (a self-trade lists both), never another user's.
+    #[tokio::test]
+    async fn oms_trades_reads_fills() {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let Some(pg) = async {
+            let pg = lightning_infra::db::create_pool_sized(&url, 2).await.ok()?;
+            lightning_infra::db::run_migrations(&pg).await.ok()?;
+            Some(pg)
+        }
+        .await
+        else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let mut users = Vec::new();
+        for tag in ["a", "b"] {
+            let uid: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+                .bind(format!("oms_fills_{tag}_{nanos}@lightning.test"))
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+            users.push(uid);
+        }
+        let (uid, other) = (users[0], users[1]);
+        let base = 962_000_000_000 + uid * 10;
+        sqlx::query(
+            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                                 price_atoms, quantity_atoms, filled_atoms, client_order_id)
+             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 4, 5000000000000, 1000000, 1000000, 'F1')",
+        )
+        .bind(base)
+        .bind(uid)
+        .execute(&pg)
+        .await
+        .unwrap();
+        // Trade base+1 is a self-trade of `uid`; base+2 is `other`'s alone.
+        for (trade, liquidity, order, user, side, at) in [
+            (base + 1, 2_i16, base, uid, 1_i16, 1_700_000_000_i64),
+            (base + 1, 1, base + 9, uid, 2, 1_700_000_000),
+            (base + 2, 2, base + 8, other, 1, 1_700_000_005),
+        ] {
+            sqlx::query(
+                "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side, price_atoms,
+                                    quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
+                 VALUES ('BTC_USDT', $1, $2, $3, $4, $5, 5000000000000, 1000000, -2500, 150000000, to_timestamp($6))",
+            )
+            .bind(trade)
+            .bind(liquidity)
+            .bind(order)
+            .bind(user)
+            .bind(side)
+            .bind(at as f64)
+            .execute(&pg)
+            .await
+            .unwrap();
+        }
+        let state = AppState { db: Arc::new(pg.clone()), ..crate::entry::rest::test_state(uid) };
+
+        let (status, body) = get(&state, uid, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body.as_array().unwrap();
+        assert_eq!(items.len(), 2, "both sides of the self-trade, none of the other user's: {body}");
+        assert_eq!(items[0]["liquidity"], "maker", "same trade: liquidity breaks the tie");
+        assert_eq!(
+            items[1],
+            json!({
+                "trade_id": (base + 1).to_string(),
+                "symbol": "BTC_USDT",
+                "order_id": base.to_string(),
+                "client_order_id": "F1",
+                "side": "buy",
+                "liquidity": "taker",
+                "price": "50000",
+                "quantity": "0.01",
+                "fee": "-0.000025",
+                "fee_asset": "USDT",
+                "realized_pnl": "1.5",
+                "time": 1_700_000_000_000i64,
+            })
+        );
+        let (_, by_order) = get(&state, uid, &format!("order_id={base}&limit=1")).await;
+        assert_eq!(by_order.as_array().unwrap().len(), 1);
+        assert_eq!(by_order[0]["order_id"], base.to_string());
+        let (_, none) = get(&state, uid, "symbol=ETH_USDT").await;
+        assert!(none.as_array().unwrap().is_empty());
+        for bad in ["order_id=x", "order_id=0", "limit=0", "limit=abc"] {
+            let (status, body) = get(&state, uid, bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            assert!(body["error"].is_string());
+        }
+
+        for sql in [
+            "DELETE FROM fills WHERE user_id = ANY($1)",
+            "DELETE FROM orders WHERE user_id = ANY($1)",
+            "DELETE FROM users WHERE id = ANY($1)",
+        ] {
+            let _ = sqlx::query(sql).bind(&users).execute(&pg).await;
+        }
     }
 }

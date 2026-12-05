@@ -210,6 +210,7 @@ async fn forward_request(router: RestRouter, request: Request) -> Result<Respons
         "/api/accounts"
         | "/api/balances"
         | "/api/orders"
+        | "/api/fills"
         | "/api/trades"
         | "/api/positions"
         | "/api/withdrawals"
@@ -336,6 +337,8 @@ mod tests {
         let owner = OmsShardMap::new(SHARDS).unwrap().owner(USER).unwrap();
         for (method, uri) in [
             ("GET", "/api/orders?order_id=5"),
+            ("GET", "/api/fills?order_id=5"),
+            ("GET", "/api/trades"),
             ("DELETE", "/api/orders?order_id=5"),
             ("DELETE", "/api/orders"),
             ("GET", "/api/orders?status=untriggered"),

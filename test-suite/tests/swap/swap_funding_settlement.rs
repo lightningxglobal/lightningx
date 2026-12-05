@@ -109,6 +109,32 @@ async fn cleanup(pg: &PgPool, users: &[i64]) {
     }
 }
 
+/// Deletes the unlisted-symbol position rows (FUND_TST and ZZZ_FUND) on
+/// drop, also when an assertion panics: left behind, they make every
+/// later OMS hydrate on this database refuse to boot.
+struct UnlistedRowsGuard;
+
+impl Drop for UnlistedRowsGuard {
+    fn drop(&mut self) {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        // Own thread and runtime: drop may run inside the test's runtime.
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                if let Ok(pg) = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await {
+                    let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ($1, $2)")
+                        .bind(SYM)
+                        .bind(UNLISTED)
+                        .execute(&pg)
+                        .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
 fn frame(seq: u64, rate_e9: i64, settled_at_ms: i64) -> PersistFrame {
     let mut f = PersistFrame::funding_settled(FundingSettledPayload {
         symbol: pack_str(SYM),
@@ -129,7 +155,10 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         eprintln!("skip: no PG");
         return;
     };
+    // Clears leftovers of an earlier run (cleanup deletes both symbols'
+    // positions) and, through the guard, this run's rows however it ends.
     cleanup(&pg, &[]).await;
+    let _unlisted_rows = UnlistedRowsGuard;
     // Uneven partition of equal OI so truncation residue is non-trivial.
     let (l1, l2, s1, s2) =
         (make_user(&pg).await, make_user(&pg).await, make_user(&pg).await, make_user(&pg).await);

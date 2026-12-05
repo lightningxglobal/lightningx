@@ -116,7 +116,23 @@ impl SymbolRules {
     }
 
     pub fn for_symbol(symbol: &str) -> Self {
-        match symbol {
+        match Self::try_for_symbol(symbol) {
+            Some(rules) => rules,
+            None => {
+                // F1: unknown symbols must never silently return BTC params in production.
+                // In test builds, return BTC defaults for convenience (tests use synthetic symbols).
+                #[cfg(not(test))]
+                panic!("SymbolRules::for_symbol: unknown symbol {:?} -- add it to the match", symbol);
+                #[cfg(test)]
+                Self::btc_defaults()
+            }
+        }
+    }
+
+    /// Rules of a listed symbol, `None` for any other (no panic, no
+    /// test-build default).
+    pub fn try_for_symbol(symbol: &str) -> Option<Self> {
+        Some(match symbol {
             "BTC_USDT" => Self {
                 price_tick: 0.01,
                 quantity_step: 0.000001,
@@ -159,15 +175,8 @@ impl SymbolRules {
                 max_position_lots: 0,
                 max_symbol_oi_lots: 0,
             },
-            _ => {
-                // F1: unknown symbols must never silently return BTC params in production.
-                // In test builds, return BTC defaults for convenience (tests use synthetic symbols).
-                #[cfg(not(test))]
-                panic!("SymbolRules::for_symbol: unknown symbol {:?} -- add it to the match", symbol);
-                #[cfg(test)]
-                Self::btc_defaults()
-            }
-        }
+            _ => return None,
+        })
     }
 
     pub fn price_to_ticks(self, price: f64) -> Result<i64, &'static str> {
@@ -337,6 +346,16 @@ mod tests {
         let sol = SymbolRules::for_symbol("SOL_USDT");
         assert_eq!(sol.price_tick_atoms, 100_000);
         assert_eq!(sol.notional_scale, 10_000);
+    }
+
+    #[test]
+    fn try_for_symbol_knows_listed_symbols_only() {
+        for sym in ["BTC_USDT", "ETH_USDT", "SOL_USDT"] {
+            let rules = SymbolRules::try_for_symbol(sym).expect(sym);
+            assert_eq!(rules.price_tick_atoms, SymbolRules::for_symbol(sym).price_tick_atoms);
+        }
+        assert!(SymbolRules::try_for_symbol("OTHER").is_none());
+        assert!(SymbolRules::try_for_symbol("").is_none());
     }
 
     #[test]

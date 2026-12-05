@@ -338,9 +338,10 @@ query service paged list carry the same items) and `GET /api/fills` serves the s
 
 - The OMS single-desk feed and the `market-data-gateway` take the id from
   `TradeNotification.sequence`; no process-to-process wire byte changes in this task, so no
-  two processes have to be upgraded together for it. The `TradeNotification` the gateway reads
-  carries the id only if the engine is at the version of "Engine trade ids" above; an older
-  engine gives 0.
+  two processes have to be upgraded together for it. The `TradeNotification.sequence` the
+  gateway reads is the trade id only from an engine at the version of "Engine trade ids" above;
+  an older engine sends a per-symbol counter that restarts at 1 on every boot, so those ids
+  repeat after restarts and do not match the `fills` rows.
 - The OMS `GET /api/fills` and the query service read the `fills` table (migration 042), so they
   show rows only once the OMS writes them (see "Fills and trade rows").
 - Deploy as one wipe deploy with phase 1 (D9): wipe PostgreSQL, Redis, the Aeron archive, the

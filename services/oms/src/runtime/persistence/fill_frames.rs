@@ -44,8 +44,10 @@ pub(crate) fn fill_payload(
 }
 
 /// The trade row of one engine trade (`e.sequence` is its trade id,
-/// `e.side` the taker's side). Built only from the trade itself, so every
-/// publisher of one trade sends the same row.
+/// `e.side` the taker's side). Built only from the trade itself, so the
+/// taker's and the maker's owners publish the same row; only `ts_ms` is
+/// each publisher's own (no common trade time reaches both), and pg-writer
+/// keeps the first row per key and judges collisions without it.
 pub(crate) fn trade_payload(e: &SettleTradeEntry, ts_ms: i64) -> TradeInsertV2Payload {
     let (buy_order_id, sell_order_id) = match e.side {
         Side::Buy => (e.taker_id, e.maker_id),

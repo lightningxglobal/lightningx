@@ -695,7 +695,7 @@ pub(crate) fn run_return_recv(
                     if fills.first().is_some_and(|fill| fill.0 == 0) {
                         tracing::warn!(order_id, "taker execution details unavailable");
                     }
-                    for &(_maker_order_id, fill_price, fill_qty, trade_id) in fills {
+                    for &(maker_order_id, fill_price, fill_qty, trade_id) in fills {
                         let fp_ticks = (fill_price / rules.price_tick).round() as i64;
                         let fq_lots = rules.quantity_to_lots(fill_qty).unwrap_or(0);
                         if fq_lots <= 0 { continue; }
@@ -754,15 +754,38 @@ pub(crate) fn run_return_recv(
                             } else {
                                 0
                             };
-                            // The taker's side of the trade. Without the
-                            // engine's trade id there is no row key: none is
-                            // invented, the row is skipped and counted.
+                            // The taker's side of the trade, and the trade
+                            // row too (the maker's owner publishes the same
+                            // row; pg-writer keeps one per (symbol, trade id)),
+                            // so the row exists even if that owner lost the
+                            // maker order. Without the engine's trade id there
+                            // is no row key: none is invented, the fill row is
+                            // skipped and counted.
+                            let ts_ms = (update_ts / 1_000_000) as i64;
                             match trade_id {
-                                Some(trade_id) => publish_frame(&persist_pub, &PersistFrame::fill_insert(fill_payload(
-                                    meta.symbol, trade_id, order_id as i64, meta.user_id, meta.side,
-                                    lightning_model::Liquidity::Taker, fill_price, fill_qty, taker_fee, realized,
-                                    (update_ts / 1_000_000) as i64,
-                                ))),
+                                Some(trade_id) => {
+                                    publish_frame(&persist_pub, &PersistFrame::fill_insert(fill_payload(
+                                        meta.symbol, trade_id, order_id as i64, meta.user_id, meta.side,
+                                        lightning_model::Liquidity::Taker, fill_price, fill_qty, taker_fee, realized,
+                                        ts_ms,
+                                    )));
+                                    if maker_order_id != 0 {
+                                        publish_frame(&persist_pub, &PersistFrame::trade_insert_v2(trade_payload(
+                                            &SettleTradeEntry {
+                                                sequence: trade_id,
+                                                taker_id: order_id as i64,
+                                                maker_id: maker_order_id as i64,
+                                                taker_uid: meta.user_id,
+                                                maker_uid: 0,
+                                                price: fill_price,
+                                                qty: fill_qty,
+                                                side: meta.side,
+                                                symbol: meta.symbol,
+                                            },
+                                            ts_ms,
+                                        )));
+                                    }
+                                }
                                 None => count_fill_missing_trade_id(order_id),
                             }
                             risk_engine.charge_fee(meta.user_id, taker_fee);

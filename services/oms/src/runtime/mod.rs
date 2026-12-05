@@ -1230,11 +1230,18 @@ mod tests {
         assert!(t_fee > 0 && m_fee > 0, "fees under the default rates");
         let fund_after = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
         assert_eq!(fund_after - fund_before, t_fee + m_fee);
+        // The trade row from both sides' paths: the same row but for the
+        // publisher's own time.
         let trades: Vec<_> = frames.iter().filter_map(|f| f.as_trade_insert_v2()).collect();
-        assert_eq!(trades.len(), 1);
-        let (trade_id, buy, sell, taker_side) =
-            (trades[0].trade_id, trades[0].buy_order_id, trades[0].sell_order_id, trades[0].taker_side);
-        assert_eq!((trade_id, buy, sell, taker_side), (31, order_id as i64, MAKER_ORDER as i64, Side::Buy.code()));
+        assert_eq!(trades.len(), 2, "the taker's and the maker's paths each publish it");
+        let content = |p: &lightning_transport::wire::persist_event::TradeInsertV2Payload| {
+            (p.symbol, p.trade_id, p.buy_order_id, p.sell_order_id, p.price_atoms, p.quantity_atoms, p.taker_side)
+        };
+        assert_eq!(content(&trades[0]), content(&trades[1]));
+        assert_eq!(
+            content(&trades[0]),
+            (sym("BTC_USDT"), 31, order_id as i64, MAKER_ORDER as i64, 5_000_000_000_000, 1_000_000, Side::Buy.code()),
+        );
 
         // The taker's ORDER_UPDATE names the trade.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1248,6 +1255,56 @@ mod tests {
             std::thread::yield_now();
         };
         assert_eq!((update.status, update.trade_id), (OrderStatus::Filled, 31));
+    }
+
+    /// A taker sweeping three makers at three prices: fill i carries trade
+    /// id i and its own price, quantity and fee, and each trade gets its
+    /// row from the taker's path.
+    #[tokio::test]
+    async fn taker_sweep_publishes_one_fill_per_trade() {
+        let state = fill_state();
+        let locks = crate::gateway_link::new_user_locks();
+        oms_command(&state, &locks, TAKER, BUY).await;
+        let order_id = *state.pending_meta.iter().next().unwrap().key();
+        let events = spawn_return(&state, Arc::new(DashMap::new()));
+        // (maker order, price, qty, trade id); quantities add up to 0.01.
+        let sweep = [(501u64, 49_990.0, 0.003, 1u64), (502, 50_000.0, 0.003, 2), (503, 50_010.0, 0.004, 3)];
+        for (maker, price, qty, trade_id) in sweep {
+            events.send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
+                order_id, maker, TAKER as u64, price, qty, 0, trade_id,
+            ))).unwrap();
+        }
+        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
+            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
+            order_id, client_order_id: order_id, participant_id: TAKER as u64,
+            fill_price: 50_010.0, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
+        })).unwrap();
+
+        let frames = frames_until(&state, |frames| frames.iter().filter(|f| f.as_fill_insert().is_some()).count() == 3);
+        let fills: Vec<_> = frames.iter().filter_map(|f| f.as_fill_insert()).collect();
+        let trades: Vec<_> = frames.iter().filter_map(|f| f.as_trade_insert_v2()).collect();
+        assert_eq!((fills.len(), trades.len()), (3, 3));
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
+        let (_, taker_rate) = state.exchange_config.fee_rates_e6("BTC_USDT");
+        for (i, (maker, price, qty, trade_id)) in sweep.into_iter().enumerate() {
+            let notional = lightning_domain::risk::calc::calc_notional_atoms(
+                rules.price_to_ticks(price).unwrap(), rules.quantity_to_lots(qty).unwrap(), rules.notional_scale,
+            );
+            let fee = lightning_domain::risk::calc::fee_atoms_e6(notional, taker_rate);
+            let f = fills[i];
+            let (id, liquidity, order, user, price_atoms, qty_atoms, fee_atoms) =
+                (f.trade_id, f.liquidity, f.order_id, f.user_id, f.price_atoms, f.quantity_atoms, f.fee_atoms);
+            assert_eq!((id, liquidity, order, user), (trade_id, 2, order_id as i64, TAKER), "fill {i}");
+            assert_eq!(
+                (price_atoms, qty_atoms, fee_atoms),
+                ((price * 1e8).round() as i64, (qty * 1e8).round() as i64, fee),
+                "fill {i}",
+            );
+            assert!(fee > 0, "fill {i}");
+            let t = trades[i];
+            let (id, buy, sell, t_price) = (t.trade_id, t.buy_order_id, t.sell_order_id, t.price_atoms);
+            assert_eq!((id, buy, sell, t_price), (trade_id, order_id as i64, maker as i64, price_atoms), "trade {i}");
+        }
     }
 
     /// An engine that predates trade ids sends TAKER_EXECUTION without one:

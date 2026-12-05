@@ -196,7 +196,7 @@ mod tests {
             ..fired_trigger_meta(uid, 0)
         });
         refuse_unpublished_order(43, &pending, &cache, &risk, &persist);
-        assert_eq!(risk.account_view(uid).unwrap().status, RiskStatus::LiquidationPending);
+        assert_eq!(risk.account_view(uid).unwrap().status, RiskStatus::MarginCall);
         assert!(persist.pop().is_none(), "a liquidation order has no row to close");
     }
 
@@ -529,7 +529,7 @@ mod tests {
             register_liquidation(&state, order_id, user, FILL_QTY);
             events.send(liq_update(CANCELLED, order_id, user, 0.0, FILL_QTY)).unwrap();
             wait_for("cancel handled", || {
-                state.risk_engine.account_view(user).unwrap().status == RiskStatus::LiquidationPending
+                state.risk_engine.account_view(user).unwrap().status == RiskStatus::MarginCall
             });
         }
         let after = state.risk_engine.account_view(user).unwrap();
@@ -2780,6 +2780,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
 
                     if cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
                         pending_meta_tick.remove(&order_id);
+                        // Set Liquidating above; the next tick retries.
+                        risk_engine_tick.rearm_liquidation(evt.user_id);
                         tracing::warn!(
                             user_id = evt.user_id,
                             "liquidation order dropped: ring full"

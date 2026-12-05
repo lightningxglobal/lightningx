@@ -105,6 +105,16 @@ impl RiskEngine {
         true
     }
 
+    /// The account's liquidation order was cancelled, refused or never
+    /// sent. Moves `Liquidating` to `MarginCall`: still refused for
+    /// transfers out, and a status the next risk tick re-evaluates, so it
+    /// emits the liquidation again while the account stays below
+    /// maintenance (it emits only on entering `LiquidationPending`, so
+    /// that status would never be retried). Returns whether it changed.
+    pub fn rearm_liquidation(&self, user_id: i64) -> bool {
+        self.set_account_status_if(user_id, RiskStatus::Liquidating, RiskStatus::MarginCall)
+    }
+
     pub fn set_account_status_if(
         &self,
         user_id: i64,

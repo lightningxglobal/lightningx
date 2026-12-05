@@ -39,7 +39,13 @@ pub fn restore_account(
         used_margin,
         maintenance_margin: 0,
         unrealized_pnl: 0,
-        status,
+        // No liquidation order survives a restart (they are IOC), and the
+        // tick never retries an account already in these states: re-arm
+        // it so the tick re-evaluates it once marks arrive.
+        status: match status {
+            RiskStatus::Liquidating | RiskStatus::LiquidationPending => RiskStatus::MarginCall,
+            other => other,
+        },
         // B2: run_risk_tick skips this account until update_mark_price()
         // sets it, preventing false liquidations from stale equity right
         // after hydration.

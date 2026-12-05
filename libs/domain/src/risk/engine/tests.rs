@@ -1767,3 +1767,51 @@ fn flip_with_uneven_margin_split_creates_no_equity() {
     assert_eq!((order_margin, used), (0, fill_margin / 3));
     assert_eq!(available, 100_000 * A - fill_margin / 3);
 }
+
+// ── A liquidation that never ran is retried ─────────────────────────────
+
+/// A thin long, marked down until the tick emits its liquidation.
+fn liquidated_once() -> (Arc<RiskEngine>, i64) {
+    let engine = RiskEngine::new();
+    engine.initialize_account(1, 60_000 * A);
+    engine.check_and_reserve_margin(1, MARGIN_ATOMS).unwrap();
+    engine.on_fill(1, btc_sym(), 0, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
+        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    for _ in 0..200 {
+        // −$590 on 0.1 BTC: equity $10, under the $25 maintenance, above 0.
+        engine.update_mark_price(btc_sym(), 4_410_000, NOTIONAL_SCALE);
+        if !engine.run_risk_tick().is_empty() {
+            return (engine, 1);
+        }
+    }
+    panic!("never liquidated");
+}
+
+/// The liquidation order was cancelled, refused or never sent: re-arming
+/// the account makes the next tick emit it again. (LiquidationPending
+/// would not: the tick emits only on entering it.)
+#[test]
+fn rearmed_liquidation_is_emitted_again() {
+    let (engine, uid) = liquidated_once();
+    assert!(engine.run_risk_tick().is_empty(), "emitted only on entering LiquidationPending");
+    engine.set_account_status(uid, RiskStatus::Liquidating);
+    assert!(engine.run_risk_tick().is_empty(), "an order is in flight");
+
+    assert!(engine.rearm_liquidation(uid));
+    assert_ne!(engine.accounts.get(&uid).unwrap().status, RiskStatus::Normal, "transfers stay refused");
+    assert_eq!(engine.run_risk_tick().len(), 1);
+    assert!(!engine.rearm_liquidation(uid), "only a Liquidating account is re-armed");
+}
+
+/// No liquidation order survives a restart (they are IOC): a restored
+/// Liquidating or LiquidationPending account is re-armed, so the tick
+/// re-evaluates it once marks arrive instead of skipping it for ever.
+#[test]
+fn restored_liquidation_states_are_rearmed() {
+    for status in [RiskStatus::Liquidating, RiskStatus::LiquidationPending] {
+        let acct = restore_account(1, 100, 0, 0, Some(100), 1, status);
+        assert_eq!(acct.status, RiskStatus::MarginCall);
+    }
+    let acct = restore_account(1, 100, 0, 0, Some(100), 1, RiskStatus::Bankruptcy);
+    assert_eq!(acct.status, RiskStatus::Bankruptcy);
+}

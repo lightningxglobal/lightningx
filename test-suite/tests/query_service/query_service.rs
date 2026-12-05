@@ -29,6 +29,9 @@ const USER_C: i64 = 990450003;
 const USER_R: i64 = 990450004;
 
 /// Fixed rows with fixed ids and times; inserting twice changes nothing.
+/// Orders and trades are written back to their seeded state on a
+/// conflict: other tests close open orders, and a reused database must
+/// not keep this test's ones closed.
 const SEED: &[&str] = &[
     r#"INSERT INTO users (id,email,password_hash,created_at,updated_at) VALUES
  (990450001,'qs-a@query.test','x','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
@@ -41,17 +44,27 @@ const SEED: &[&str] = &[
  (990450013,990450002,'USDT',77700000000,0,'2026-01-02T00:00:00Z') ON CONFLICT DO NOTHING"#,
     // Codes: side buy 1 / sell 2, order_type limit 1 / market 2, status
     // pending 1 / partially_filled 3 / filled 4 / canceled 5 / rejected 6.
+    // 990450102 has filled 0.06, the sum of trades 302 and 303: an OMS
+    // boot restores the open orders it finds and checks fills against trades.
     r#"INSERT INTO orders (id,user_id,symbol,side,order_type,time_in_force,source,status,reason,created_at,updated_at,client_order_id,price_atoms,quantity_atoms,filled_atoms) VALUES
  (990450101,990450001,'BTC_USDT',1,1,1,1,1,NULL,'2026-01-03T00:00:01Z','2026-01-03T00:00:01Z','qs-1',6000000000000,10000000,0),
- (990450102,990450001,'BTC_USDT',2,1,1,1,3,NULL,'2026-01-03T00:00:02Z','2026-01-03T00:00:02Z',NULL,6100000000000,20000000,5000000),
+ (990450102,990450001,'BTC_USDT',2,1,1,1,3,NULL,'2026-01-03T00:00:02Z','2026-01-03T00:00:02Z',NULL,6100000000000,20000000,6000000),
  (990450103,990450001,'BTC_USDT',1,1,1,1,4,NULL,'2026-01-03T00:00:03Z','2026-01-03T00:00:03Z',NULL,6050000000000,30000000,30000000),
  (990450104,990450001,'ETH_USDT',2,1,1,1,5,1,'2026-01-03T00:00:04Z','2026-01-03T00:00:04Z',NULL,300000000000,100000000,0),
  (990450105,990450001,'ETH_USDT',1,2,2,1,6,31,'2026-01-03T00:00:05Z','2026-01-03T00:00:05Z',NULL,NULL,100000000,0),
- (990450201,990450002,'BTC_USDT',2,1,1,1,4,NULL,'2026-01-03T00:00:06Z','2026-01-03T00:00:06Z',NULL,6050000000000,30000000,30000000) ON CONFLICT DO NOTHING"#,
+ (990450201,990450002,'BTC_USDT',2,1,1,1,4,NULL,'2026-01-03T00:00:06Z','2026-01-03T00:00:06Z',NULL,6050000000000,30000000,30000000)
+ ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id, symbol = EXCLUDED.symbol, side = EXCLUDED.side,
+   order_type = EXCLUDED.order_type, time_in_force = EXCLUDED.time_in_force, source = EXCLUDED.source,
+   status = EXCLUDED.status, reason = EXCLUDED.reason, created_at = EXCLUDED.created_at,
+   updated_at = EXCLUDED.updated_at, client_order_id = EXCLUDED.client_order_id,
+   price_atoms = EXCLUDED.price_atoms, quantity_atoms = EXCLUDED.quantity_atoms, filled_atoms = EXCLUDED.filled_atoms"#,
     r#"INSERT INTO trades (trade_id,symbol,buy_order_id,sell_order_id,taker_side,created_at,price_atoms,quantity_atoms) VALUES
  (990450301,'BTC_USDT',990450103,990450201,1,'2026-01-03T00:01:00Z',6050000000000,30000000),
  (990450302,'BTC_USDT',990450201,990450102,2,'2026-01-03T00:02:00Z',6100000000000,5000000),
- (990450303,'BTC_USDT',990450103,990450102,1,'2026-01-03T00:03:00Z',6050000000000,1000000) ON CONFLICT DO NOTHING"#,
+ (990450303,'BTC_USDT',990450103,990450102,1,'2026-01-03T00:03:00Z',6050000000000,1000000)
+ ON CONFLICT (symbol, trade_id) DO UPDATE SET buy_order_id = EXCLUDED.buy_order_id,
+   sell_order_id = EXCLUDED.sell_order_id, taker_side = EXCLUDED.taker_side, created_at = EXCLUDED.created_at,
+   price_atoms = EXCLUDED.price_atoms, quantity_atoms = EXCLUDED.quantity_atoms"#,
     // User C: 45 orders; every two share a created_at so the id breaks
     // the tie; every third is canceled, the rest open (30 open, 15
     // history).
@@ -61,7 +74,11 @@ const SEED: &[&str] = &[
         CASE WHEN i % 3 = 0 THEN 1 END,
         TIMESTAMPTZ '2026-01-04T00:00:00Z' + (i / 2) * INTERVAL '1 second',
         TIMESTAMPTZ '2026-01-04T00:00:00Z', 6000000000000, 10000000, 0
- FROM generate_series(1, 45) AS i ON CONFLICT DO NOTHING"#,
+ FROM generate_series(1, 45) AS i
+ ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id, symbol = EXCLUDED.symbol, side = EXCLUDED.side,
+   order_type = EXCLUDED.order_type, time_in_force = EXCLUDED.time_in_force, source = EXCLUDED.source,
+   status = EXCLUDED.status, reason = EXCLUDED.reason, created_at = EXCLUDED.created_at,
+   updated_at = EXCLUDED.updated_at, price_atoms = EXCLUDED.price_atoms, quantity_atoms = EXCLUDED.quantity_atoms, filled_atoms = EXCLUDED.filled_atoms"#,
     r#"INSERT INTO positions (user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,updated_at) VALUES
  (990450001,'BTC_USDT','long',2500,6000000,10,1500000000,'2026-01-05T00:00:00Z'),
  (990450001,'ETH_USDT','short',30,300000,5,180000000,'2026-01-05T00:00:00Z'),
@@ -215,6 +232,9 @@ async fn query_service_serves_a_users_own_data() {
         eprintln!("skip: no PG");
         return;
     };
+    // Tests that boot an OMS close open orders before they start; hold the
+    // drill lock so none runs between this seed and the assertions.
+    let _drill = DrillGuard::acquire();
     db::run_migrations(&pg).await.expect("migrations");
     sqlx::query(POSITIONS_CLEANUP).execute(&pg).await.expect("positions cleanup");
     for sql in SEED {

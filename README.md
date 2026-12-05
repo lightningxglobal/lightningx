@@ -277,8 +277,8 @@ Earlier changes in this version that set the deploy order (all one wipe deploy):
 
 A trade's id is the matching engine's per-symbol trade sequence: from 1, +1 per fill, carried
 by engine snapshots, journal replay and execution-log replay; a boot that seeds the books from
-PostgreSQL (no journal, no execution log) continues after `MAX(trade_id)` of the symbol in
-`trades`. The engine sends it in `TradeNotification.sequence` and, on a taker execution
+PostgreSQL (no journal, no execution log) continues after the symbol's highest `trade_id` in
+`trades` or `fills`. The engine sends it in `TradeNotification.sequence` and, on a taker execution
 (OrderUpdate kind 6), in the 8 bytes that hold `remaining_qty` on the other kinds (always 0
 there before). The frame keeps its template and size and no OMS reads that slot on kind 6, so
 the engine and the OMS need not be upgraded together for it; an OMS reading an older engine
@@ -297,10 +297,31 @@ sees "no trade id".
   restarts its published ids at 1 on every boot and reuses stored ids; pg-writer counts the
   collisions and the colliding trades are not stored.
 - A PostgreSQL-seeded engine boot is best effort: trades the OMS or pg-writer had not yet
-  written when the engine restarted are not in `MAX(trade_id)`, so their ids are issued again.
+  written when the engine restarted are not in the stored maximum, so their ids are issued again.
   If only the engine restarted, the OMS may then skip a maker's settlement whose reused id is
   not above the maker order's last seen trade id (`settle_trades.rs`, `last_maker_trade_seq`).
   Journal and execution-log boots do not have this gap.
+
+#### Fills and trade rows
+
+The OMS publishes one `fills` row per side of every trade (persist kind 18: the side's fee and
+realized PnL, keyed by `(symbol, trade_id, liquidity)`) and the `trades` row (kind 17, keyed by
+`(symbol, trade_id)`), both under the engine's trade id. The maker's owner (OMS shard or desk)
+publishes the maker fill and the trade row; the taker's owner publishes the taker fill and the
+same trade row (pg-writer keeps one). Fees are computed from rates in millionths (configured
+bps × 100); the fills' fees are exactly what the insurance fund received. The retired kinds 4
+(trade insert) and 12 (trade side PnL) are no longer produced; writers count them as unknown.
+
+- Engine and OMS stay independently upgradeable: the engine↔OMS frames are unchanged by this.
+  A new engine with an older OMS works fully. A new OMS with an older engine settles every
+  fill correctly but writes no taker fill row (the older engine sends no trade id; each such
+  fill is counted in `oms_fill_missing_trade_id_total`). Upgrade the engine before or with the
+  OMS to get every fill row.
+- The OMS needs `pg-writer` and `redis-writer` at the version that knows kinds 17/18 (the
+  `fills` table and migration 042) running first; an older writer skips them as unknown.
+- No-rollback point: migration 042 (it drops `trade_side_pnl` and the trade fee columns and
+  re-keys `trades`). An OMS older than this change publishes only kinds 4/12, which the new
+  writers skip, so no trades or fills rows are written; rolling back past 042 needs a wipe.
 
 #### Accounts and wipe
 
@@ -337,11 +358,11 @@ restart so the migration runs again.
 
 #### Migration 039
 
-`039_trade_fees` adds `trade_side_pnl.fee_atoms` and replaces the `trades` CHECK so fees may
-be negative (maker rebates). Its `ALTER TABLE`s need a brief exclusive lock on `trades` and
-`trade_side_pnl`; the file sets `lock_timeout = '5s'` so it fails instead of queueing behind
-a long read and blocking every writer behind it. A timeout applies nothing (one
-transaction) and `pg-writer` exits at startup: rerun once the long reads have finished.
+`039_trade_fees` added `trade_side_pnl.fee_atoms` and the `trades` fee columns; migration
+042 drops `trade_side_pnl` and those columns again (fees and realized PnL now live on
+`fills`). On the wiped database of this version 039 only runs on the way to 042. It sets
+`lock_timeout = '5s'` so it fails instead of queueing behind a long read; a timeout applies
+nothing (one transaction) and `pg-writer` exits at startup: rerun once the reads have finished.
 
 ### Boot
 

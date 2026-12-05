@@ -12,6 +12,7 @@ Legend: 🔴 Critical (money-loss / data-corruption) · 🟠 High · 🟡 Medium
   `src/desk/account_repository.rs` — 4 account UPDATEs execute before `ON CONFLICT DO NOTHING` on trades. Replay skips the trade INSERT but still debits buyer / credits seller again.  
   **Fix**: wrap all 4 UPDATEs + trade INSERT in one transaction, gated on trade non-existence.  
   **Test**: call `settle_trade_atoms` twice with same (buy_order_id, sell_order_id); assert balances unchanged after second call.
+  **Update (data model phase 1)**: the guard is gone. `settle_trade_atoms` no longer inserts a trade row (pg-writer is the single writer of `trades` / `fills`, migration 042 re-keyed `trades` by `(symbol, trade_id)`), so a repeated call settles again. Its only callers are the legacy standalone paths (`legacy/exchange-server`); the OMS settles in memory.
 
 - [x] 🟠 **A2** `confirm_withdrawal` / `fail_withdrawal` use plain `+` not `checked_add`  
   `src/desk/account_repository.rs` ~line 250, 300 — inconsistent with `request_withdrawal` which uses `checked_add`.  

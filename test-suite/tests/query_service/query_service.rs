@@ -1,5 +1,10 @@
-//! Black-box test of the query service: a user's own balances, orders and
-//! trades read from PostgreSQL, and the same paths gone from lightning-data.
+//! Black-box test of the query service: a user's own funding and trading
+//! accounts, positions, orders, trades and transfers read from PostgreSQL,
+//! page by page; token revocation through Redis; and the private paths
+//! gone from lightning-data.
+//!
+//! The revocation cases need a Redis at QUERY_TEST_REDIS_URL (default
+//! redis://127.0.0.1:16379); without one they are skipped with a message.
 
 #[path = "../service_bin/mod.rs"]
 mod service_bin;
@@ -16,16 +21,20 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 const JWT: &str = "query-service-test-secret-0123456789abcdef0123456789abcdef000000";
-const QUERY_PORT: u16 = 14950;
-const DATA_PORT: u16 = 14951;
 const USER_A: i64 = 990450001;
 const USER_B: i64 = 990450002;
+/// Many orders, for paging.
+const USER_C: i64 = 990450003;
+/// Revoked during the test.
+const USER_R: i64 = 990450004;
 
 /// Fixed rows with fixed ids and times; inserting twice changes nothing.
 const SEED: &[&str] = &[
     r#"INSERT INTO users (id,email,password_hash,created_at,updated_at) VALUES
  (990450001,'qs-a@query.test','x','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
- (990450002,'qs-b@query.test','x','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z') ON CONFLICT DO NOTHING"#,
+ (990450002,'qs-b@query.test','x','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
+ (990450003,'qs-c@query.test','x','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
+ (990450004,'qs-r@query.test','x','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z') ON CONFLICT DO NOTHING"#,
     r#"INSERT INTO accounts (id,user_id,asset,balance_atoms,frozen_atoms,updated_at) VALUES
  (990450011,990450001,'USDT',1234500000000,34500000000,'2026-01-02T00:00:00Z'),
  (990450012,990450001,'BTC',150000000,0,'2026-01-02T00:00:00Z'),
@@ -41,18 +50,48 @@ const SEED: &[&str] = &[
  (990450301,'BTC_USDT',990450103,990450201,'2026-01-03T00:01:00Z',6050000000000,30000000,100,200),
  (990450302,'BTC_USDT',990450201,990450102,'2026-01-03T00:02:00Z',6100000000000,5000000,10,20),
  (990450303,'BTC_USDT',990450103,990450102,'2026-01-03T00:03:00Z',6050000000000,1000000,1,2) ON CONFLICT DO NOTHING"#,
+    // User C: 45 orders; every two share a created_at so the id breaks
+    // the tie; every third is CANCELED, the rest PENDING (30 open, 15
+    // history).
+    r#"INSERT INTO orders (id,user_id,symbol,side,order_type,status,created_at,updated_at,price_atoms,quantity_atoms,filled_atoms,freeze_price_atoms)
+ SELECT 990451000 + i, 990450003, 'BTC_USDT', 'BUY', 'LIMIT',
+        CASE WHEN i % 3 = 0 THEN 'CANCELED' ELSE 'PENDING' END,
+        TIMESTAMPTZ '2026-01-04T00:00:00Z' + (i / 2) * INTERVAL '1 second',
+        TIMESTAMPTZ '2026-01-04T00:00:00Z', 6000000000000, 10000000, 0, 0
+ FROM generate_series(1, 45) AS i ON CONFLICT DO NOTHING"#,
+    r#"INSERT INTO positions (user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,updated_at) VALUES
+ (990450001,'BTC_USDT','long',2500,6000000,10,1500000000,'2026-01-05T00:00:00Z'),
+ (990450001,'ETH_USDT','short',30,300000,5,180000000,'2026-01-05T00:00:00Z'),
+ (990450002,'BTC_USDT','short',1000,6100000,20,305000000,'2026-01-05T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    r#"INSERT INTO risk_accounts (user_id,equity_atoms,cash_atoms,used_margin_atoms,order_margin_atoms,status,updated_at) VALUES
+ (990450001,10500000000,10000000000,1680000000,320000000,'margin_call','2026-01-05T00:00:01Z') ON CONFLICT DO NOTHING"#,
+    r#"INSERT INTO transfers (id,user_id,trading_account_no,asset,direction,amount_atoms,status,reject_reason,client_transfer_id,created_at,finished_at) VALUES
+ (990450401,990450001,0,'USDT',1,5000000000,2,NULL,'qs-t1','2026-01-06T00:00:01Z','2026-01-06T00:00:02Z'),
+ (990450402,990450001,0,'USDT',2,99900000000,3,2,'qs-t2','2026-01-06T00:00:03Z','2026-01-06T00:00:04Z'),
+ (990450403,990450001,0,'USDT',2,100000000,1,NULL,'qs-t3','2026-01-06T00:00:05Z',NULL),
+ (990450404,990450002,0,'USDT',1,700000000,2,NULL,'qs-t4','2026-01-06T00:00:06Z','2026-01-06T00:00:07Z') ON CONFLICT DO NOTHING"#,
 ];
 
-fn token(user_id: i64) -> String {
-    jsonwebtoken::encode(
+fn token(user_id: i64) -> &'static str {
+    let t = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &json!({"sub": user_id, "email": "qs@query.test", "exp": 4102444800u64}),
         &jsonwebtoken::EncodingKey::from_secret(JWT.as_bytes()),
     )
-    .unwrap()
+    .unwrap();
+    Box::leak(t.into_boxed_str())
 }
 
-async fn spawn(bin: &'static str, port_var: &str, port: u16, ready_path: &str) -> ProcGuard {
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn spawn(bin: &'static str, port_var: &str, ready_path: &str, redis_url: Option<&str>) -> (ProcGuard, u16) {
+    let port = free_port();
     let mut cmd = Command::new(service_bin::path(bin));
     cmd.env("DATABASE_URL", pg_url())
         .env(port_var, port.to_string())
@@ -61,8 +100,12 @@ async fn spawn(bin: &'static str, port_var: &str, port: u16, ready_path: &str) -
         .env_remove("EXCHANGE_JWT_SECRET_FILE")
         .env_remove("EXCHANGE_ENV")
         .env_remove("JWT_SECRET")
+        .env_remove("REDIS_URL")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(url) = redis_url {
+        cmd.env("REDIS_URL", url);
+    }
     let guard = ProcGuard::spawn(bin, &mut cmd).expect("spawn service");
     let http = reqwest::Client::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
@@ -73,7 +116,7 @@ async fn spawn(bin: &'static str, port_var: &str, port: u16, ready_path: &str) -
             .await
         {
             if r.status().is_success() {
-                return guard;
+                return (guard, port);
             }
         }
         assert!(std::time::Instant::now() < deadline, "{bin} never came up");
@@ -91,12 +134,45 @@ async fn get(http: &reqwest::Client, port: u16, path: &str, token: Option<&str>)
     (status, r.json().await.unwrap_or(Value::Null))
 }
 
-fn ids(rows: &Value) -> Vec<i64> {
-    rows.as_array()
-        .expect("array")
+fn ids(body: &Value) -> Vec<i64> {
+    body["items"]
+        .as_array()
+        .expect("items array")
         .iter()
         .map(|r| r["id"].as_i64().unwrap())
         .collect()
+}
+
+/// The paging fields and the constant freshness fields of a list body.
+fn assert_page(body: &Value, page: i64, page_size: i64, total: i64, total_pages: i64) {
+    assert_eq!(body["page"], page, "{body}");
+    assert_eq!(body["page_size"], page_size, "{body}");
+    assert_eq!(body["total"], total, "{body}");
+    assert_eq!(body["total_pages"], total_pages, "{body}");
+    assert_fresh(body);
+}
+
+fn approx(v: &Value, want: f64) {
+    let got = v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"));
+    assert!((got - want).abs() < 1e-9 * want.abs().max(1.0), "{got} != {want}");
+}
+
+fn assert_fresh(body: &Value) {
+    assert!(body["as_of"].is_string(), "{body}");
+    assert_eq!(body["source"], "postgres");
+    assert_eq!(
+        body["lag_note"],
+        "written by pg-writer asynchronously; may trail the live OMS by seconds"
+    );
+}
+
+async fn redis_connection() -> Option<redis::aio::MultiplexedConnection> {
+    let url = std::env::var("QUERY_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+    let client = redis::Client::open(url).ok()?;
+    tokio::time::timeout(Duration::from_secs(2), client.get_multiplexed_async_connection())
+        .await
+        .ok()?
+        .ok()
 }
 
 #[tokio::test]
@@ -110,86 +186,219 @@ async fn query_service_serves_a_users_own_data() {
         sqlx::query(sql).execute(&pg).await.expect(sql);
     }
 
-    let _query = spawn("query-service", "QUERY_PORT", QUERY_PORT, "/health").await;
+    let (_query, port) = spawn("query-service", "QUERY_PORT", "/health", None).await;
     let http = reqwest::Client::new();
-    let (a, b) = (token(USER_A), token(USER_B));
-    let q = |path: &'static str, t: Option<&'static str>| get(&http, QUERY_PORT, path, t);
-    let a: &'static str = Box::leak(a.into_boxed_str());
-    let b: &'static str = Box::leak(b.into_boxed_str());
+    let (a, b, c) = (token(USER_A), token(USER_B), token(USER_C));
+    let q = |path: String, t: &'static str| {
+        let http = http.clone();
+        async move { get(&http, port, &path, Some(t)).await }
+    };
 
-    let (status, body) = q("/health", None).await;
+    let (status, body) = get(&http, port, "/health", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"status": "ok", "service": "query-service"}));
 
-    // Balances: only the caller's rows.
-    let (status, body) = q("/api/accounts", Some(a)).await;
-    assert_eq!(status, StatusCode::OK);
-    let mut assets: Vec<(String, i64, i64)> = body
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            assert_eq!(r["user_id"], USER_A);
-            (
-                r["asset"].as_str().unwrap().to_string(),
-                r["balance_atoms"].as_i64().unwrap(),
-                r["frozen_atoms"].as_i64().unwrap(),
-            )
-        })
-        .collect();
-    assets.sort();
-    assert_eq!(
-        assets,
-        [
-            ("BTC".to_string(), 150000000, 0),
-            ("USDT".to_string(), 1234500000000, 34500000000)
-        ]
-    );
-    let (_, body) = q("/api/accounts", Some(b)).await;
-    assert_eq!(body.as_array().unwrap().len(), 1);
-    assert_eq!(body[0]["balance_atoms"], 77700000000i64);
+    // Funding account: every wallet row of the caller, coins included;
+    // available = balance - frozen. /api/accounts is the same answer.
+    for path in ["/api/funding-account", "/api/accounts"] {
+        let (status, body) = q(path.into(), a).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_page(&body, 1, 20, 2, 1);
+        let rows: Vec<(String, i64, i64, i64, i64)> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                assert_eq!(r["user_id"], USER_A);
+                (
+                    r["asset"].as_str().unwrap().to_string(),
+                    r["balance_atoms"].as_i64().unwrap(),
+                    r["frozen_atoms"].as_i64().unwrap(),
+                    r["available_atoms"].as_i64().unwrap(),
+                    r["decimals"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("BTC".to_string(), 150000000, 0, 150000000, 8),
+                ("USDT".to_string(), 1234500000000, 34500000000, 1200000000000, 8)
+            ],
+            "{path}"
+        );
+    }
+    let (_, body) = q("/api/funding-account".into(), b).await;
+    assert_eq!(ids(&body), [990450013]);
+    let (_, body) = q("/api/funding-account".into(), c).await;
+    assert_page(&body, 1, 20, 0, 0);
 
-    // Orders: newest first, status aliases, symbol filter, limit.
-    let (_, body) = q("/api/orders", Some(a)).await;
+    // Trading account: the stored snapshot; available as the OMS
+    // restores it (cash - used - order margin).
+    let (status, body) = q("/api/trading-account".into(), a).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_fresh(&body);
+    assert_eq!(body["margin_asset"], "USDT");
+    assert_eq!(body["snapshot"], true);
+    assert_eq!(body["equity_atoms"], 10500000000i64);
+    assert_eq!(body["cash_atoms"], 10000000000i64);
+    assert_eq!(body["used_margin_atoms"], 1680000000i64);
+    assert_eq!(body["order_margin_atoms"], 320000000i64);
+    assert_eq!(body["available_atoms"], 8000000000i64);
+    assert_eq!(body["status"], "margin_call");
+    // No row: zeros and 'normal' as a default, flagged as no snapshot.
+    let (status, body) = q("/api/trading-account".into(), b).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["snapshot"], false);
+    assert_eq!(body["equity_atoms"], 0);
+    assert_eq!(body["available_atoms"], 0);
+    assert_eq!(body["status"], "normal");
+
+    // Positions: one row per symbol, raw units and display units.
+    let (status, body) = q("/api/positions".into(), a).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_page(&body, 1, 20, 2, 1);
+    assert_eq!(body["margin_asset"], "USDT");
+    assert!(body["mark_based_fields"].is_string());
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items[0]["symbol"], "BTC_USDT");
+    assert_eq!(items[0]["side"], "long");
+    assert_eq!(items[0]["qty_lots"], 2500);
+    assert_eq!(items[0]["entry_price_ticks"], 6000000);
+    assert_eq!(items[0]["leverage"], 10);
+    assert_eq!(items[0]["used_margin_atoms"], 1500000000i64);
+    approx(&items[0]["quantity"], 0.0025);
+    approx(&items[0]["entry_price"], 60000.0);
+    assert_eq!(items[0]["used_margin"], 15.0);
+    assert_eq!(items[1]["symbol"], "ETH_USDT");
+    assert_eq!(items[1]["side"], "short");
+    approx(&items[1]["quantity"], 0.003);
+    approx(&items[1]["entry_price"], 3000.0);
+    assert!(items[0].get("unrealized_pnl").is_none());
+    let (_, body) = q("/api/positions".into(), b).await;
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["items"][0]["side"], "short");
+
+    // Transfers: newest first, codes decoded, a rejected one with reason.
+    let (status, body) = q("/api/transfers".into(), a).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_page(&body, 1, 20, 3, 1);
+    assert_eq!(ids(&body), [990450403, 990450402, 990450401]);
+    let t = &body["items"];
+    assert_eq!(t[0]["status"], "pending");
+    assert_eq!(t[0]["direction"], "to_funding");
+    assert_eq!(t[0]["finished_at"], Value::Null);
+    assert_eq!(t[1]["status"], "rejected");
+    assert_eq!(t[1]["reject_reason"], "insufficient_transferable");
+    assert_eq!(t[1]["amount_atoms"], 99900000000i64);
+    assert_eq!(t[1]["client_transfer_id"], "qs-t2");
+    assert_eq!(t[2]["status"], "done");
+    assert_eq!(t[2]["direction"], "to_trading");
+    assert_eq!(t[2]["reject_reason"], Value::Null);
+    assert_eq!(t[2]["asset"], "USDT");
+    let (_, body) = q("/api/transfers?page_size=1&page=2".into(), a).await;
+    assert_eq!(ids(&body), [990450402]);
+    assert_page(&body, 2, 1, 3, 3);
+    let (_, body) = q("/api/transfers".into(), b).await;
+    assert_eq!(ids(&body), [990450404]);
+
+    // Orders: newest first, status aliases, symbol filter, page size.
+    let (_, body) = q("/api/orders".into(), a).await;
     assert_eq!(ids(&body), [990450105, 990450104, 990450103, 990450102, 990450101]);
-    let (_, body) = q("/api/orders?status=open", Some(a)).await;
+    assert_page(&body, 1, 20, 5, 1);
+    let (_, body) = q("/api/orders?status=open".into(), a).await;
     assert_eq!(ids(&body), [990450102, 990450101]);
-    let (_, body) = q("/api/orders?status=history", Some(a)).await;
+    assert_eq!(body["total"], 2);
+    let (_, body) = q("/api/orders?status=history".into(), a).await;
     assert_eq!(ids(&body), [990450105, 990450104, 990450103]);
-    let (_, body) = q("/api/orders?status=CANCELED", Some(a)).await;
+    assert_eq!(body["total"], 3);
+    let (_, body) = q("/api/orders?status=CANCELED".into(), a).await;
     assert_eq!(ids(&body), [990450104]);
-    let (_, body) = q("/api/orders?symbol=ETH_USDT", Some(a)).await;
+    let (_, body) = q("/api/orders?symbol=ETH_USDT".into(), a).await;
     assert_eq!(ids(&body), [990450105, 990450104]);
-    let (_, body) = q("/api/orders?limit=2", Some(a)).await;
+    assert_eq!(body["total"], 2);
+    let (_, body) = q("/api/orders?limit=2".into(), a).await;
     assert_eq!(ids(&body), [990450105, 990450104]);
-    let (_, body) = q("/api/orders?limit=100000", Some(a)).await;
+    assert_page(&body, 1, 2, 5, 3);
+    let (_, body) = q("/api/orders?symbol=ETH_USDT&status=history&page_size=1".into(), a).await;
+    assert_eq!(ids(&body), [990450105]);
+    assert_page(&body, 1, 1, 2, 2);
+
+    // Paging over 45 orders, pairs sharing a created_at: pages are
+    // disjoint, ordered newest first with the id breaking ties, and
+    // together they are every order once.
+    let all: Vec<i64> = (1..=45).rev().map(|i| 990451000 + i).collect();
+    let mut seen = Vec::new();
+    for (page, len) in [(1, 20), (2, 20), (3, 5)] {
+        let (status, body) = q(format!("/api/orders?page={page}"), c).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_page(&body, page, 20, 45, 3);
+        assert_eq!(ids(&body).len(), len);
+        seen.extend(ids(&body));
+    }
+    assert_eq!(seen, all);
+    let (status, body) = q("/api/orders?page=4".into(), c).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_page(&body, 4, 20, 45, 3);
+    assert_eq!(ids(&body), Vec::<i64>::new());
+    let (_, body) = q("/api/orders?page_size=200".into(), c).await;
+    assert_eq!(ids(&body), all);
+    let open: Vec<i64> = all.iter().copied().filter(|id| (id - 990451000) % 3 != 0).collect();
+    let (_, p1) = q("/api/orders?status=open&page_size=25".into(), c).await;
+    let (_, p2) = q("/api/orders?status=open&page_size=25&page=2".into(), c).await;
+    assert_page(&p1, 1, 25, 30, 2);
+    assert_eq!([ids(&p1), ids(&p2)].concat(), open);
+    let (_, body) = q("/api/orders?status=history&page_size=10&page=2".into(), c).await;
+    assert_page(&body, 2, 10, 15, 2);
     assert_eq!(ids(&body).len(), 5);
 
+    // Refused paging parameters: 400 with a JSON error, never clamped.
+    for bad in [
+        "page_size=0",
+        "page_size=201",
+        "limit=100000",
+        "page=0",
+        "page=abc",
+        "page_size=5&limit=5",
+    ] {
+        for list in ["/api/orders", "/api/trades", "/api/transfers", "/api/positions", "/api/funding-account"] {
+            let (status, body) = q(format!("{list}?{bad}"), a).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{list}?{bad}");
+            assert!(body["error"].is_string(), "{list}?{bad}: {body}");
+        }
+    }
+
     // One order: the owner sees it, anyone else gets 404.
-    let (status, body) = q("/api/orders/990450101", Some(a)).await;
+    let (status, body) = q("/api/orders/990450101".into(), a).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["client_order_id"], "qs-1");
     assert_eq!(body["price"], 60000.0);
     assert_eq!(body["quantity"], 0.1);
-    let (status, _) = q("/api/orders/990450201", Some(a)).await;
+    assert_fresh(&body);
+    let (status, _) = q("/api/orders/990450201".into(), a).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = q("/api/orders/990450201", Some(b)).await;
+    let (status, _) = q("/api/orders/990450201".into(), b).await;
     assert_eq!(status, StatusCode::OK);
 
     // Trades: the caller's side of each trade, newest first.
-    let (_, body) = q("/api/trades", Some(a)).await;
+    let (_, body) = q("/api/trades".into(), a).await;
     assert_eq!(ids(&body), [990450303, 990450302, 990450301]);
-    assert_eq!(body[2]["side"], "buy");
-    assert_eq!(body[1]["side"], "sell");
-    assert_eq!(body[2]["price"], 60500.0);
-    assert_eq!(body[2]["quantity"], 0.3);
-    assert_eq!(body[2]["value"], 18150.0);
-    let (_, body) = q("/api/trades?symbol=BTC_USDT&limit=1", Some(a)).await;
+    assert_page(&body, 1, 20, 3, 1);
+    let t = &body["items"];
+    assert_eq!(t[2]["side"], "buy");
+    assert_eq!(t[1]["side"], "sell");
+    assert_eq!(t[2]["price"], 60500.0);
+    assert_eq!(t[2]["quantity"], 0.3);
+    assert_eq!(t[2]["value"], 18150.0);
+    let (_, body) = q("/api/trades?symbol=BTC_USDT&limit=1".into(), a).await;
     assert_eq!(ids(&body), [990450303]);
-    let (_, body) = q("/api/trades", Some(b)).await;
+    assert_page(&body, 1, 1, 3, 3);
+    let (_, body) = q("/api/trades?page_size=2&page=2".into(), a).await;
+    assert_eq!(ids(&body), [990450301]);
+    let (_, body) = q("/api/trades".into(), b).await;
     assert_eq!(ids(&body), [990450302, 990450301]);
-    assert_eq!(body[1]["side"], "sell");
-    assert_eq!(body[0]["side"], "buy");
+    assert_eq!(body["items"][1]["side"], "sell");
+    assert_eq!(body["items"][0]["side"], "buy");
 
     // No token, a malformed token, and a token signed with another secret.
     let dev_default = jsonwebtoken::encode(
@@ -198,17 +407,64 @@ async fn query_service_serves_a_users_own_data() {
         &jsonwebtoken::EncodingKey::from_secret(b"exchange_jwt_secret_change_in_prod"),
     )
     .unwrap();
-    for path in ["/api/accounts", "/api/orders", "/api/orders/990450101", "/api/trades"] {
-        let (status, _) = get(&http, QUERY_PORT, path, None).await;
+    let private = [
+        "/api/funding-account",
+        "/api/accounts",
+        "/api/trading-account",
+        "/api/positions",
+        "/api/orders",
+        "/api/orders/990450101",
+        "/api/trades",
+        "/api/transfers",
+    ];
+    for path in private {
+        let (status, _) = get(&http, port, path, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} without a token");
-        let (status, _) = get(&http, QUERY_PORT, path, Some("bad.token.x")).await;
+        let (status, _) = get(&http, port, path, Some("bad.token.x")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with a malformed token");
-        let (status, _) = get(&http, QUERY_PORT, path, Some(&dev_default)).await;
+        let (status, _) = get(&http, port, path, Some(&dev_default)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with a foreign token");
     }
 
+    // Revocation, against a real Redis.
+    match redis_connection().await {
+        None => println!("skip: no Redis at QUERY_TEST_REDIS_URL, revocation not tested"),
+        Some(mut redis) => {
+            let url = std::env::var("QUERY_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+            let (_checked, checked_port) = spawn("query-service", "QUERY_PORT", "/health", Some(&url)).await;
+            let r = token(USER_R);
+            let key = lightning_domain::user::user_service::REDIS_REVOKED_KEY;
+            let _: () = redis::cmd("SREM").arg(key).arg(USER_R).query_async(&mut redis).await.unwrap();
+            for path in private {
+                let (status, _) = get(&http, checked_port, path, Some(r)).await;
+                assert_ne!(status, StatusCode::UNAUTHORIZED, "{path} before the revocation");
+            }
+            let _: () = redis::cmd("SADD").arg(key).arg(USER_R).query_async(&mut redis).await.unwrap();
+            for path in private {
+                let (status, body) = get(&http, checked_port, path, Some(r)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} after the revocation");
+                assert_eq!(body["error"], "token revoked");
+            }
+            // Others are unaffected.
+            let (status, _) = get(&http, checked_port, "/api/orders", Some(a)).await;
+            assert_eq!(status, StatusCode::OK);
+            let _: () = redis::cmd("SREM").arg(key).arg(USER_R).query_async(&mut redis).await.unwrap();
+            let (status, _) = get(&http, checked_port, "/api/orders", Some(r)).await;
+            assert_eq!(status, StatusCode::OK, "revocation lifted");
+            println!("QUERY-SERVICE-REVOCATION-RAN");
+        }
+    }
+
+    // A Redis that cannot be reached: 503, not a pass.
+    let dead = format!("redis://127.0.0.1:{}", free_port());
+    let (_dead, dead_port) = spawn("query-service", "QUERY_PORT", "/health", Some(&dead)).await;
+    let (status, _) = get(&http, dead_port, "/api/orders", Some(a)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = get(&http, dead_port, "/api/orders", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no token is still 401");
+
     // The private paths are gone from lightning-data.
-    let _data = spawn("lightning-data", "DATA_PORT", DATA_PORT, "/api/symbols").await;
+    let (_data, data_port) = spawn("lightning-data", "DATA_PORT", "/api/symbols", None).await;
     for path in [
         "/api/accounts",
         "/api/orders",
@@ -216,7 +472,7 @@ async fn query_service_serves_a_users_own_data() {
         "/api/trades",
         "/api/positions",
     ] {
-        let (status, _) = get(&http, DATA_PORT, path, Some(a)).await;
+        let (status, _) = get(&http, data_port, path, Some(a)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "lightning-data {path}");
     }
     println!("QUERY-SERVICE-TEST-RAN");

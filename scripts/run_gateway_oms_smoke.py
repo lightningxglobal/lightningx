@@ -356,12 +356,17 @@ def main():
             assert [(r["order_id"], r["status"], r["side"], r["price"], r["quantity"]) for r in rows] == [
                 (str(order_id), "open", "buy", "100", "2")], rows
             assert "user_id" not in rows[0], rows
-            for bad in ("abc", "0"):
+            # Malformed targets, an order_id with a symbol and any body are
+            # refused; none of them may fall through to cancel-all.
+            for bad, body in (("?order_id=abc", None), ("?order_id=0", None),
+                              (f"?order_id={order_id}&symbol=BTC_USDT", None),
+                              ("", {"order_id": str(order_id)})):
                 try:
-                    order_request("DELETE", f"/api/orders?order_id={bad}")
-                    raise AssertionError(f"DELETE /api/orders?order_id={bad} was accepted")
+                    order_request("DELETE", f"/api/orders{bad}", body)
+                    raise AssertionError(f"DELETE /api/orders{bad} body={body} was accepted")
                 except HTTPError as error:
                     assert error.code == 400, error.code
+                    assert "error" in json.load(error), bad
             assert sql(f"SELECT status FROM orders WHERE id={order_id}") == "2", "a refused cancel canceled"
             if matcher_restart:
                 name = "engine"
@@ -389,7 +394,8 @@ def main():
                 lambda: expected_ready in (output / f"{new_name}.log").read_text(),
                 f"{name} replay", child_processes,
             )
-            order_request("DELETE", f"/api/orders?order_id={order_id}")
+            reply = order_request("DELETE", f"/api/orders?order_id={order_id}")
+            assert reply == {"order_id": str(order_id), "status": "cancel_submitted"}, reply
             wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "5",
                      "cancel after matcher restart", child_processes)
             assert sql(f"SELECT count(*) FROM matching_events WHERE order_id={order_id}") == "2"

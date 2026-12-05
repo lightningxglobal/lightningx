@@ -283,7 +283,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         .json()
         .await
         .expect("t1 json");
-    let t1_id = t1["id"].as_i64().expect("t1 id");
+    let t1_id: i64 = t1["order_id"].as_str().and_then(|id| id.parse().ok()).expect("t1 order_id string");
 
     // Fires within a few polling ticks; the injected IOC sells into the
     // resting bid → a trade with the owner as a participant.
@@ -335,7 +335,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         .json()
         .await
         .expect("t2 json");
-    let t2_id = t2["id"].as_i64().expect("t2 id");
+    let t2_id: i64 = t2["order_id"].as_str().and_then(|id| id.parse().ok()).expect("t2 order_id string");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(trigger_status(&pg, t2_id).await, UNTRIGGERED, "deep stop stays armed");
 

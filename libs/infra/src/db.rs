@@ -377,6 +377,15 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/041_drop_trigger_orders.sql"),
     )
     .await?;
+    // Applied in list order, each skipped by name once recorded: a fresh
+    // database runs 042 before 043, and one that already has 043 still
+    // runs 042 (043 touches only `orders`).
+    apply_migration(
+        conn,
+        "042_trade_ids_fills",
+        include_str!("../../../migrations/042_trade_ids_fills.sql"),
+    )
+    .await?;
     apply_migration(
         conn,
         "043_orders_client_order_id_index",

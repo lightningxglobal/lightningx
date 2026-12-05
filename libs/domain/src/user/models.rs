@@ -51,15 +51,20 @@ pub struct DbOrder {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One `fills` row: one side of one trade. `liquidity` and `side` are
+/// `lightning_model` codes.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct DbTrade {
-    pub id: i64,
+pub struct DbFill {
     pub symbol: String,
-    pub buy_order_id: i64,
-    pub sell_order_id: i64,
-    pub price: f64,
-    pub quantity: f64,
-    pub buy_fee: f64,
-    pub sell_fee: f64,
+    pub trade_id: i64,
+    pub liquidity: i16,
+    pub order_id: i64,
+    pub user_id: i64,
+    pub trading_account_no: i16,
+    pub side: i16,
+    pub price_atoms: i64,
+    pub quantity_atoms: i64,
+    pub fee_atoms: i64,
+    pub realized_pnl_atoms: i64,
     pub created_at: DateTime<Utc>,
 }

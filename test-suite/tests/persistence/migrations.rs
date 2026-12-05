@@ -212,6 +212,117 @@ async fn migration_041_drops_trigger_orders_and_refuses_existing_rows() {
     pg.close().await;
 }
 
+async fn insert_trade(pg: &PgPool, trade_id: i64, taker_side: i16) {
+    sqlx::query(
+        "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
+                             price_atoms, quantity_atoms)
+         VALUES ('BTC_USDT', $1, 11, 12, $2, 5000000000000, 1000000)",
+    )
+    .bind(trade_id)
+    .bind(taker_side)
+    .execute(pg)
+    .await
+    .unwrap();
+}
+
+/// 042 recreates `trades`: on a database that still has trade rows it
+/// fails with a message naming the wipe and drops nothing.
+#[tokio::test]
+async fn migration_042_refuses_existing_trades() {
+    let Some((pg, _drop)) = fresh_migrated_db("refuse042").await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    insert_trade(&pg, 7, 1).await;
+    sqlx::query("DELETE FROM _schema_migrations WHERE version = '042_trade_ids_fills'")
+        .execute(&pg)
+        .await
+        .unwrap();
+
+    let error = lightning_infra::db::run_migrations(&pg).await.expect_err("042 must refuse").to_string();
+    assert!(error.contains("wipe the database before 042"), "{error}");
+
+    let kept: Vec<(String, i64)> =
+        sqlx::query_as("SELECT symbol, trade_id FROM trades").fetch_all(&pg).await.unwrap();
+    assert_eq!(kept, vec![("BTC_USDT".to_string(), 7)]);
+    let fills: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('fills')::text").fetch_one(&pg).await.unwrap();
+    assert_eq!(fills.as_deref(), Some("fills"), "the refused migration dropped nothing");
+    let applied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM _schema_migrations WHERE version = '042_trade_ids_fills'",
+    )
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(applied, 0, "a refused migration is not recorded");
+    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout").fetch_one(&pg).await.unwrap();
+    assert_eq!(lock_timeout, "0", "the refused migration left lock_timeout set");
+    pg.close().await;
+}
+
+/// `fills_readable` and `trades_readable` name every side and liquidity
+/// code exactly as `lightning_model` does, and a `fills` row reads into
+/// `DbFill`.
+#[tokio::test]
+async fn fills_readable_names() {
+    use lightning_model::{Liquidity, Side};
+    let Some((pg, _drop)) = fresh_migrated_db("fills_readable").await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let sides: Vec<Side> = (1..=u8::MAX).filter_map(Side::from_code).collect();
+    let liquidities: Vec<Liquidity> = (1..=u8::MAX).filter_map(Liquidity::from_code).collect();
+    assert_eq!((sides.len(), liquidities.len()), (2, 2));
+    let mut trade_id = 0i64;
+    for side in &sides {
+        for liquidity in &liquidities {
+            trade_id += 1;
+            sqlx::query(
+                "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side,
+                                    price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
+                 VALUES ('BTC_USDT', $1, $2, 11, 7, $3, 5000000000000, 1000000, -5, 0, NOW())",
+            )
+            .bind(trade_id)
+            .bind(i16::from(liquidity.code()))
+            .bind(i16::from(side.code()))
+            .execute(&pg)
+            .await
+            .unwrap();
+            let names: (String, String) = sqlx::query_as(
+                "SELECT side_name, liquidity_name FROM fills_readable WHERE trade_id = $1",
+            )
+            .bind(trade_id)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+            assert_eq!(names, (side.name().to_string(), liquidity.name().to_string()));
+        }
+        insert_trade(&pg, 100 + i64::from(side.code()), i16::from(side.code())).await;
+        let name: String = sqlx::query_scalar("SELECT taker_side_name FROM trades_readable WHERE trade_id = $1")
+            .bind(100 + i64::from(side.code()))
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(name, side.name());
+    }
+    let rows: Vec<lightning_domain::user::models::DbFill> =
+        sqlx::query_as("SELECT * FROM fills ORDER BY trade_id").fetch_all(&pg).await.unwrap();
+    assert_eq!(rows.len(), 4);
+    let first = &rows[0];
+    let got = (first.trade_id, first.liquidity, first.side, first.fee_atoms, first.trading_account_no);
+    assert_eq!(got, (1, 1, 1, -5, 0));
+    // The same (symbol, trade_id, liquidity) cannot be stored twice.
+    let duplicate = sqlx::query(
+        "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side,
+                            price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
+         VALUES ('BTC_USDT', 1, 1, 99, 7, 1, 5000000000000, 1000000, 0, 0, NOW())",
+    )
+    .execute(&pg)
+    .await;
+    assert!(duplicate.is_err(), "primary key (symbol, trade_id, liquidity)");
+    pg.close().await;
+}
+
 /// `orders_readable` names every status and reason exactly as
 /// `lightning_model` does.
 #[tokio::test]

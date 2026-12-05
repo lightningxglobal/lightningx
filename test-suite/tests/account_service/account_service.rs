@@ -147,12 +147,15 @@ async fn account_service_endpoints() {
         body["counter_shard_id"],
         lightning_domain::counter_shard::owner_shard_for_user_id(body["user"]["id"].as_i64().unwrap())
     );
-    let balances: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts WHERE user_id = $1")
-        .bind(body["user"]["id"].as_i64().unwrap())
-        .fetch_one(&pg)
-        .await
-        .unwrap();
-    assert_eq!(balances, 2, "register seeds USDT and BTC rows");
+    let wallet: Vec<(String, i64, i64)> =
+        sqlx::query_as("SELECT asset, balance_atoms, frozen_atoms FROM accounts WHERE user_id = $1 ORDER BY asset")
+            .bind(body["user"]["id"].as_i64().unwrap())
+            .fetch_all(&pg)
+            .await
+            .unwrap();
+    // No spot trading: registration funds only the USDT wallet (10,000).
+    assert_eq!(wallet, vec![("USDT".to_string(), 1_000_000_000_000, 0)], "register seeds one USDT wallet row");
+    assert!(wallet.iter().all(|(asset, _, _)| asset != "BTC"), "register must not seed a BTC row");
 
     let (status, body) = api.login(&email, PASSWORD).await;
     assert_eq!(status, StatusCode::OK);

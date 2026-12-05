@@ -52,8 +52,12 @@ fn locked_snapshot(user_id: i64, acct: &AccountRiskState) -> AccountSnapshot {
 
 impl RiskEngine {
     /// Creates the account with zero equity if it does not exist. Never
-    /// overwrites an existing one.
+    /// overwrites an existing one. Order entry calls this on every order,
+    /// so the common case takes only a shard read lock.
     pub fn ensure_account(&self, user_id: i64) {
+        if self.accounts.contains_key(&user_id) {
+            return;
+        }
         self.accounts
             .entry(user_id)
             .or_insert_with(|| AccountRiskState::new(user_id, 0));

@@ -1742,6 +1742,8 @@ dependencies = [
  "lightning-transport",
  "redis",
  "serde",
+ "serde_json",
+ "smallvec",
  "sqlx",
  "tracing",
 ]

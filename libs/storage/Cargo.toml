@@ -18,3 +18,5 @@ sqlx.workspace = true
 redis.workspace = true
 chrono.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true

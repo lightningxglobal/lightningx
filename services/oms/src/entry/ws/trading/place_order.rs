@@ -678,17 +678,9 @@ pub(super) async fn ws_place_order(
                         let _ = repo.release_frozen(user_id, quote_asset, over).await;
                     }
                 }
-                // Trade row + four account legs + fund audit: ONE transaction.
-                let (buy_oid, sell_oid) = if side == "buy" {
-                    (result.order_id as i64, maker_order_id as i64)
-                } else {
-                    (maker_order_id as i64, result.order_id as i64)
-                };
-                let trade_rec = lightning_storage::pg::account_repository::SettleTradeRecord {
-                    symbol: symbol.to_string(),
-                    buy_order_id: buy_oid,
-                    sell_order_id: sell_oid,
-                };
+                // Four account legs + fund audit in one transaction. No trade
+                // row: trades are keyed by the engine's trade id, which the
+                // standalone engine does not assign.
                 let _ = repo
                     .settle_trade_atoms(
                         buyer_id,
@@ -701,7 +693,7 @@ pub(super) async fn ws_place_order(
                             .unwrap_or(lightning_domain::money::AmountAtoms::ZERO),
                         lightning_domain::money::AmountAtoms::ZERO,
                         lightning_domain::money::AmountAtoms::ZERO,
-                        Some(&trade_rec),
+                        None,
                     )
                     .await;
 

@@ -87,17 +87,17 @@ pub(super) struct TradeQuery {
     pub(super) paging: PageParams,
 }
 
-/// The caller's trades, one row per trade. DISTINCT ON (t.id) collapses
-/// self-trades (same user on both sides) to a single row; ORDER BY t.id,
-/// o.id picks deterministically.
-const USER_TRADES: &str = "SELECT DISTINCT ON (t.id)
-         t.id, t.symbol, t.price, t.quantity, t.created_at,
+/// The caller's trades, one row per trade. DISTINCT ON (t.symbol,
+/// t.trade_id) collapses self-trades (same user on both sides) to a single
+/// row; ORDER BY ..., o.id picks deterministically. `id` is the trade id.
+const USER_TRADES: &str = "SELECT DISTINCT ON (t.symbol, t.trade_id)
+         t.trade_id AS id, t.symbol, t.price, t.quantity, t.created_at,
          CASE WHEN o.id = t.buy_order_id THEN 'buy' ELSE 'sell' END AS side
      FROM trades t
      JOIN orders o ON o.id = t.buy_order_id OR o.id = t.sell_order_id
      WHERE o.user_id = $1
        AND ($2::text IS NULL OR t.symbol = $2)
-     ORDER BY t.id, o.id";
+     ORDER BY t.symbol, t.trade_id, o.id";
 
 /// GET /api/trades — newest first (created_at, then id).
 pub(super) async fn handle_trades(

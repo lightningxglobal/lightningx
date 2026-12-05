@@ -234,17 +234,13 @@ pub(super) async fn handle_market_trades(
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(50).min(200);
     let rows = sqlx::query(
-        "SELECT t.id, t.symbol, t.price, t.quantity,
+        "SELECT t.trade_id AS id, t.symbol, t.price, t.quantity,
                 (EXTRACT(EPOCH FROM t.created_at)::bigint * 1000000
                  + EXTRACT(MICROSECONDS FROM t.created_at)::bigint % 1000000) AS ts_us,
-                CASE
-                    WHEN t.buy_order_id IS NULL OR t.sell_order_id IS NULL THEN 'buy'
-                    WHEN t.buy_order_id > t.sell_order_id THEN 'buy'
-                    ELSE 'sell'
-                END AS side
+                CASE t.taker_side WHEN 1 THEN 'buy' ELSE 'sell' END AS side
          FROM trades t
          WHERE ($1::text IS NULL OR t.symbol = $1)
-         ORDER BY t.created_at DESC, t.id DESC
+         ORDER BY t.created_at DESC, t.trade_id DESC
          LIMIT $2",
     )
     .bind(&q.symbol)

@@ -233,8 +233,10 @@ async fn settle_with_trade_record_is_atomic_and_idempotent() {
 
     let trade = lightning_storage::pg::account_repository::SettleTradeRecord {
         symbol: "BTC_USDT".into(),
+        trade_id: 955_000_001,
         buy_order_id: 955_000_001,
         sell_order_id: 955_000_002,
+        taker_side: 1,
     };
     repo.settle_trade_atoms(
         buyer, seller, "BTC", "USDT", price, qty,
@@ -244,17 +246,18 @@ async fn settle_with_trade_record_is_atomic_and_idempotent() {
     .expect("settle with trade");
 
     // Trade row landed with exact atoms, in the same transaction.
-    let (p_atoms, q_atoms): (i64, i64) = sqlx::query_as(
-        "SELECT price_atoms, quantity_atoms FROM trades
-          WHERE buy_order_id = $1 AND sell_order_id = $2",
+    let (p_atoms, q_atoms, buy, sell, taker_side): (i64, i64, i64, i64, i16) = sqlx::query_as(
+        "SELECT price_atoms, quantity_atoms, buy_order_id, sell_order_id, taker_side FROM trades
+          WHERE symbol = $1 AND trade_id = $2",
     )
-    .bind(trade.buy_order_id)
-    .bind(trade.sell_order_id)
+    .bind(&trade.symbol)
+    .bind(trade.trade_id)
     .fetch_one(&pg)
     .await
     .expect("trade row");
     assert_eq!(p_atoms, price.atoms());
     assert_eq!(q_atoms, qty.atoms());
+    assert_eq!((buy, sell, taker_side), (trade.buy_order_id, trade.sell_order_id, 1));
 
     // Fund audit: freeze ×2 + settle legs ×4, append-only.
     let audit_rows: i64 = sqlx::query_scalar(
@@ -271,13 +274,13 @@ async fn settle_with_trade_record_is_atomic_and_idempotent() {
         .await;
     assert!(mutate.is_err(), "fund_audit must be append-only");
 
-    // Idempotency: replaying the SAME trade pair is a no-op for the trades
-    // table (unique pair), regardless of which path delivers it.
+    // Idempotency: replaying the SAME trade is a no-op for the trades
+    // table (symbol, trade_id key), regardless of which path delivers it.
     let dup: i64 = sqlx::query_scalar(
-        "INSERT INTO trades (symbol, buy_order_id, sell_order_id,
-                             price_atoms, quantity_atoms)
-         VALUES ('BTC_USDT', $1, $2, $3, $4)
-         ON CONFLICT (buy_order_id, sell_order_id) DO NOTHING
+        "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id,
+                             taker_side, price_atoms, quantity_atoms)
+         VALUES ('BTC_USDT', $1, $1, $2, 1, $3, $4)
+         ON CONFLICT (symbol, trade_id) DO NOTHING
          RETURNING 1",
     )
     .bind(trade.buy_order_id)
@@ -288,7 +291,7 @@ async fn settle_with_trade_record_is_atomic_and_idempotent() {
     .await
     .expect("dup insert")
     .unwrap_or(0);
-    assert_eq!(dup, 0, "duplicate trade pair must not insert");
+    assert_eq!(dup, 0, "duplicate trade must not insert");
     let n: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM trades WHERE buy_order_id = $1")
             .bind(trade.buy_order_id)

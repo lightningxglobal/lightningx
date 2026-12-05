@@ -164,8 +164,9 @@ async fn history_shows_closed_orders_and_trades_keep_their_order() {
     )
     .await;
     sqlx::query(
-        "INSERT INTO trades (symbol, buy_order_id, sell_order_id, price_atoms, quantity_atoms)
-         VALUES ('BTC_USDT', $1, $2, 5000000000000, 1000000)",
+        "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
+                             price_atoms, quantity_atoms)
+         VALUES ('BTC_USDT', $1, $1, $2, 1, 5000000000000, 1000000)",
     )
     .bind(taker)
     .bind(maker_order)

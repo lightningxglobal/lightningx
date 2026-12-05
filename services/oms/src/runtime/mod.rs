@@ -1509,8 +1509,9 @@ mod tests {
 
     async fn insert_buy_trade(pg: &sqlx::PgPool, order: i64, price_atoms: i64, qty_atoms: i64) {
         sqlx::query(
-            "INSERT INTO trades (symbol, buy_order_id, price_atoms, quantity_atoms)
-             VALUES ('BTC_USDT', $1, $2, $3)",
+            "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
+                                 price_atoms, quantity_atoms)
+             VALUES ('BTC_USDT', $1, $1, 0, 1, $2, $3)",
         )
         .bind(order)
         .bind(price_atoms)

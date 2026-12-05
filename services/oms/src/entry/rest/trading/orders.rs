@@ -166,23 +166,22 @@ pub(crate) async fn handle_trades(
         Some(limit) if limit > 0 => limit.min(500),
         Some(_) => return bad_request("limit must be a positive integer"),
     };
-    // DISTINCT ON (t.id) collapses self-trades (same user on both sides) to a
-    // single row; the inner ORDER BY t.id, o.id picks the buy side
-    // deterministically. The `side` column reflects which of the user's own
-    // orders matched this trade.
+    // DISTINCT ON (t.symbol, t.trade_id) collapses self-trades (same user on
+    // both sides) to a single row; the inner ORDER BY ..., o.id picks the
+    // buy side deterministically. The `side` column reflects which of the
+    // user's own orders matched this trade. Per-side realized PnL lived in
+    // `trade_side_pnl` (dropped by 042); it comes back from `fills`.
     let trades = sqlx::query(
         "SELECT * FROM (
-             SELECT DISTINCT ON (t.id)
-                 t.id, t.symbol, t.price, t.quantity, t.created_at,
+             SELECT DISTINCT ON (t.symbol, t.trade_id)
+                 t.trade_id, t.symbol, t.price, t.quantity, t.created_at,
                  CASE WHEN o.id = t.buy_order_id THEN 'buy' ELSE 'sell' END AS side,
-                 o.client_order_id, p.realized_pnl_atoms
+                 o.client_order_id
              FROM trades t
              JOIN orders o ON o.id = t.buy_order_id OR o.id = t.sell_order_id
-             LEFT JOIN trade_side_pnl p ON p.buy_order_id = t.buy_order_id
-                 AND p.sell_order_id = t.sell_order_id AND p.order_id = o.id
              WHERE o.user_id = $1
                AND ($2::text IS NULL OR t.symbol = $2)
-             ORDER BY t.id, o.id
+             ORDER BY t.symbol, t.trade_id, o.id
          ) sub
          ORDER BY created_at DESC LIMIT $3",
     )
@@ -202,13 +201,12 @@ pub(crate) async fn handle_trades(
                     let quantity: f64 = r.get("quantity");
                     let client_order_id: Option<String> = r.get("client_order_id");
                     let mut obj = json!({
-                        "id":         r.get::<i64, _>("id"),
+                        "id":         r.get::<i64, _>("trade_id"),
                         "symbol":     r.get::<String, _>("symbol"),
                         "price":      price,
                         "quantity":   quantity,
                         "value":      price * quantity,
-                        "realized_pnl": r.get::<Option<i64>, _>("realized_pnl_atoms")
-                            .map(|atoms| AmountAtoms::from_atoms(atoms).to_f64()),
+                        "realized_pnl": Value::Null,
                         "side":       r.get::<String, _>("side"),
                         "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                     });
@@ -724,17 +722,9 @@ pub(crate) async fn handle_place_order(
             };
 
             if buyer_id > 0 && seller_id > 0 {
-                // Trade row + four account legs + fund audit: ONE transaction.
-                let (buy_oid, sell_oid) = if req.side == "buy" {
-                    (result.order_id as i64, maker_order_id as i64)
-                } else {
-                    (maker_order_id as i64, result.order_id as i64)
-                };
-                let trade_rec = lightning_storage::pg::account_repository::SettleTradeRecord {
-                    symbol: req.symbol.to_string(),
-                    buy_order_id: buy_oid,
-                    sell_order_id: sell_oid,
-                };
+                // Four account legs + fund audit in one transaction. No trade
+                // row: trades are keyed by the engine's trade id, which the
+                // standalone engine does not assign.
                 let _ = repo
                     .settle_trade_atoms(
                         buyer_id,
@@ -747,7 +737,7 @@ pub(crate) async fn handle_place_order(
                             .unwrap_or(lightning_domain::money::AmountAtoms::ZERO),
                         lightning_domain::money::AmountAtoms::ZERO,
                         lightning_domain::money::AmountAtoms::ZERO,
-                        Some(&trade_rec),
+                        None,
                     )
                     .await;
             }

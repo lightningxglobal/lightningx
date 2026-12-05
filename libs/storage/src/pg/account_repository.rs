@@ -11,12 +11,15 @@ use lightning_domain::user::models::DbAccount;
 use anyhow::{Result, anyhow};
 use sqlx::PgPool;
 
-/// Trade row recorded atomically with the settlement legs.
+/// Trade row recorded atomically with the settlement legs, keyed by
+/// (symbol, trade_id). `taker_side` is a `lightning_model::Side` code.
 #[derive(Debug, Clone)]
 pub struct SettleTradeRecord {
     pub symbol: String,
+    pub trade_id: i64,
     pub buy_order_id: i64,
     pub sell_order_id: i64,
+    pub taker_side: i16,
 }
 
 pub struct AccountRepository<'a> {
@@ -497,8 +500,8 @@ impl<'a> AccountRepository<'a> {
     ///               = seller_credit + fee_revenue.
     /// `trade`: when provided, the trade row is INSERTed in the SAME
     /// transaction as the four account legs (idempotent via the
-    /// (buy_order_id, sell_order_id) unique pair) — settlement and trade
-    /// record commit or roll back together.
+    /// (symbol, trade_id) key) — settlement and trade record commit or roll
+    /// back together.
     #[allow(clippy::too_many_arguments)]
     pub async fn settle_trade_atoms(
         &self,
@@ -521,20 +524,22 @@ impl<'a> AccountRepository<'a> {
         let mut tx = self.pool.begin().await?;
 
         // Idempotency anchor: insert the trade row FIRST.
-        // ON CONFLICT (buy_order_id, sell_order_id) DO NOTHING means a
+        // ON CONFLICT (symbol, trade_id) DO NOTHING means a
         // replayed call skips the INSERT (rows_affected == 0) and we
         // return early — the 4 account UPDATEs below are NOT re-executed,
         // so there is no double-debit/double-credit on replay.
         if let Some(t) = trade {
             let inserted = sqlx::query(
-                "INSERT INTO trades (symbol, buy_order_id, sell_order_id,
-                                     price_atoms, quantity_atoms)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (buy_order_id, sell_order_id) DO NOTHING",
+                "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id,
+                                     taker_side, price_atoms, quantity_atoms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (symbol, trade_id) DO NOTHING",
             )
             .bind(&t.symbol)
+            .bind(t.trade_id)
             .bind(t.buy_order_id)
             .bind(t.sell_order_id)
+            .bind(t.taker_side)
             .bind(price.atoms())
             .bind(quantity.atoms())
             .execute(&mut *tx)
@@ -660,7 +665,7 @@ mod tests {
     }
 
     /// Idempotent settle_trade_atoms (A1): calling with the same
-    /// (buy_order_id, sell_order_id) a second time must be a no-op.
+    /// (symbol, trade_id) a second time must be a no-op.
     /// Requires a live PostgreSQL database — skipped in unit-test runs.
     #[sqlx::test]
     #[ignore]
@@ -690,8 +695,10 @@ mod tests {
 
         let trade = SettleTradeRecord {
             symbol: "BTC_USDT".to_string(),
+            trade_id: 9001,
             buy_order_id: 9001,
             sell_order_id: 9002,
+            taker_side: 1,
         };
         let price = AmountAtoms::from_atoms(100_0000_0000i64); // 100 USDT
         let qty = AmountAtoms::from_atoms(1_0000_0000i64); // 1 BTC

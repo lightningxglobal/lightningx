@@ -56,18 +56,22 @@ fn upsert_with_unknown_status_is_skipped() {
 }
 
 #[test]
-fn empty_asset_account_is_skipped() {
-    let f = PersistFrame::account_set(AccountSetPayload {
+fn absolute_wallet_and_fund_frames_are_refused() {
+    use lightning_transport::wire::persist_event::{AccountSetPayload, InsuranceFundSetPayload};
+    let wallet = PersistFrame::account_set(AccountSetPayload {
         user_id: 3,
-        asset: pack_str(""),
+        asset: pack_str("USDT"),
         balance: 1.0,
         frozen: 0.0,
         balance_atoms: 100_000_000,
         frozen_atoms: 0,
     });
+    let fund = PersistFrame::insurance_fund_set(InsuranceFundSetPayload { balance_atoms: 5 });
     let mut b = PgWriteBatch::new();
-    assert!(!b.push(&f));
-    assert_eq!(b.skipped(), 1);
+    assert!(!b.push(&wallet));
+    assert!(!b.push(&fund));
+    assert_eq!((b.skipped(), b.skip_counts().refused_absolute), (2, 2));
+    assert!(b.is_empty());
 }
 
 #[test]

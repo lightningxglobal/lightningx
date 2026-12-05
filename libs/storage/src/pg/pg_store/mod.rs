@@ -21,7 +21,7 @@
 use lightning_domain::money::AmountAtoms;
 use lightning_transport::aeron::journal::JOURNAL_RESTART_JUMP;
 use lightning_transport::wire::persist_event::{
-    AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
+    MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
     OrderUpsertPayload, PersistFrame, PersistKind, TradeInsertPayload, unpack_str,
 };
 use chrono::{DateTime, TimeZone, Utc};

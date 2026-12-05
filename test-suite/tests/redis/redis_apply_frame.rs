@@ -111,7 +111,7 @@ async fn upsert_then_fill_then_delete_via_frames() {
 
 #[serial_test::serial]
 #[tokio::test]
-async fn account_set_overwrites_balance_and_frozen() {
+async fn account_set_is_refused_and_changes_nothing() {
     let Some(mut conn) = try_redis().await else {
         eprintln!("skip: no Redis");
         return;
@@ -119,6 +119,7 @@ async fn account_set_overwrites_balance_and_frozen() {
     let user_id: i64 = 4242;
     let asset = "USDT";
     let _: i64 = conn.del(key_account(user_id, asset)).await.unwrap_or(0);
+    let refused = lightning_storage::redis_store::refused_account_set_frames();
 
     let f = PersistFrame::account_set(AccountSetPayload {
         user_id,
@@ -128,42 +129,12 @@ async fn account_set_overwrites_balance_and_frozen() {
         balance_atoms: 10_050_000_000,
         frozen_atoms: 1_000_000_000,
     });
+    // Ok, so the redis-writer cursor moves past the frame.
     apply_frame(&mut conn, &f).await.unwrap();
-    let row: (String, String, String, String) = conn
-        .hget(
-            key_account(user_id, asset),
-            &["balance", "frozen", "balance_atoms", "frozen_atoms"],
-        )
-        .await
-        .unwrap();
-    assert_eq!(row.0, "100.5");
-    assert_eq!(row.1, "10");
-    assert_eq!(row.2, "10050000000");
-    assert_eq!(row.3, "1000000000");
 
-    // Second update — overwrites.
-    let f = PersistFrame::account_set(AccountSetPayload {
-        user_id,
-        asset: pack_str(asset),
-        balance: 99.0,
-        frozen: 9.5,
-        balance_atoms: 9_900_000_000,
-        frozen_atoms: 950_000_000,
-    });
-    apply_frame(&mut conn, &f).await.unwrap();
-    let row: (String, String, String, String) = conn
-        .hget(
-            key_account(user_id, asset),
-            &["balance", "frozen", "balance_atoms", "frozen_atoms"],
-        )
-        .await
-        .unwrap();
-    assert_eq!(row.0, "99");
-    assert_eq!(row.1, "9.5");
-    assert_eq!(row.2, "9900000000");
-    assert_eq!(row.3, "950000000");
-
-    let _: i64 = conn.del(key_account(user_id, asset)).await.unwrap_or(0);
+    let exists: bool = conn.exists(key_account(user_id, asset)).await.unwrap();
+    assert!(!exists, "an AccountSet frame wrote a wallet hash");
+    assert!(lightning_storage::redis_store::refused_account_set_frames() > refused);
 }
 
 #[serial_test::serial]

@@ -153,7 +153,7 @@ async fn upsert_then_fill_then_delete_round_trips_through_pg() {
 }
 
 #[tokio::test]
-async fn account_set_upserts() {
+async fn account_set_is_refused_and_changes_nothing() {
     let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");
         return;
@@ -162,8 +162,13 @@ async fn account_set_upserts() {
         eprintln!("skip: cannot make_user");
         return;
     };
+    sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 500, 0)")
+        .bind(user_id)
+        .execute(&pg)
+        .await
+        .expect("wallet row");
 
-    let f1 = PersistFrame::account_set(AccountSetPayload {
+    let mut frame = PersistFrame::account_set(AccountSetPayload {
         user_id,
         asset: pack_str("USDT"),
         balance: 1000.0,
@@ -171,9 +176,17 @@ async fn account_set_upserts() {
         balance_atoms: 100_000_000_000,
         frozen_atoms: 10_000_000_000,
     });
+    // A publisher id of its own: the checkpoint row is removed below.
+    frame.publisher_id = 64_061;
+    frame.seq = 1;
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&f1));
-    batch.flush(&pg).await.expect("flush insert");
+    assert!(!batch.push(&frame), "an AccountSet frame must be refused");
+    assert!(batch.is_empty());
+    assert_eq!(batch.skip_counts().refused_absolute, 1);
+    // The flush still moves the checkpoint past the refused frame.
+    batch.flush(&pg).await.expect("flush");
+    assert!(!batch.push(&frame), "the refused frame is behind the checkpoint");
+    assert_eq!(batch.skip_counts().refused_absolute, 1);
 
     let row: (i64, i64) = sqlx::query_as(
         "SELECT balance_atoms, frozen_atoms FROM accounts WHERE user_id=$1 AND asset='USDT'",
@@ -181,31 +194,11 @@ async fn account_set_upserts() {
     .bind(user_id)
     .fetch_one(&pg)
     .await
-    .expect("select after first upsert");
-    assert_eq!(row.0, 100_000_000_000);
-    assert_eq!(row.1, 10_000_000_000);
-
-    // Second set must overwrite.
-    let f2 = PersistFrame::account_set(AccountSetPayload {
-        user_id,
-        asset: pack_str("USDT"),
-        balance: 900.0,
-        frozen: 50.0,
-        balance_atoms: 90_000_000_000,
-        frozen_atoms: 5_000_000_000,
-    });
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&f2));
-    batch.flush(&pg).await.expect("flush update");
-    let row: (i64, i64) = sqlx::query_as(
-        "SELECT balance_atoms, frozen_atoms FROM accounts WHERE user_id=$1 AND asset='USDT'",
-    )
-    .bind(user_id)
-    .fetch_one(&pg)
-    .await
-    .expect("select after second upsert");
-    assert_eq!(row.0, 90_000_000_000);
-    assert_eq!(row.1, 5_000_000_000);
+    .expect("wallet row");
+    assert_eq!(row, (500, 0), "the wallet must not change");
+    let _ = sqlx::query("DELETE FROM persist_checkpoints WHERE publisher_id = 64061")
+        .execute(&pg)
+        .await;
 
     cleanup(&pg, user_id).await;
 }
@@ -217,21 +210,15 @@ async fn failed_flush_retains_batch_for_retry() {
         return;
     };
 
-    let f = PersistFrame::account_set(AccountSetPayload {
-        user_id: -9_999_999_001,
-        asset: pack_str("USDT"),
-        balance: 1000.0,
-        frozen: 100.0,
-        balance_atoms: 100_000_000_000,
-        frozen_atoms: 10_000_000_000,
-    });
+    // No such user: the risk_accounts row fails its foreign key.
+    let f = risk_snapshot(-9_999_999_001, 100, 1);
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&f));
     assert_eq!(batch.len(), 1);
 
     let err = batch.flush(&pg).await.expect_err("flush must fail on FK");
     assert!(
-        err.to_string().contains("accounts_user_id_fkey")
+        err.to_string().contains("risk_accounts_user_id_fkey")
             || err.to_string().contains("foreign key"),
         "unexpected error: {err}"
     );
@@ -381,14 +368,7 @@ async fn failed_flush_rolls_back_matching_event() {
         remaining_lots: 12_345,
         ts_ns: 1_700_000_001_000_000_000,
     })));
-    assert!(batch.push(&PersistFrame::account_set(AccountSetPayload {
-        user_id: -1,
-        asset: pack_str("USDT"),
-        balance: 100.0,
-        frozen: 0.0,
-        balance_atoms: 10_000_000_000,
-        frozen_atoms: 0,
-    })));
+    assert!(batch.push(&risk_snapshot(-1, 100, 1)));
 
     let err = batch.flush(&pg).await.expect_err("flush must fail on FK");
     assert!(

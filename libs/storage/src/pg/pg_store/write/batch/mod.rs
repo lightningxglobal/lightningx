@@ -21,8 +21,6 @@ pub struct PgWriteBatch {
     /// Transfers to mark Done; a transfer's account snapshot is written
     /// only when its row moves.
     pub(crate) transfers: Vec<TransferAppliedRow>,
-    /// Absolute fund balance — last one in the batch wins.
-    pub(crate) insurance_fund_atoms: Option<i64>,
     pub(crate) insurance_fund_delta_atoms: i128,
     pub(crate) skipped: u64,
     pub(crate) skip_counts: SkipCounts,
@@ -104,7 +102,6 @@ impl PgWriteBatch {
             + self.position_ops.len()
             + self.risk_accounts.len()
             + self.transfers.len()
-            + usize::from(self.insurance_fund_atoms.is_some())
             + usize::from(self.insurance_fund_delta_atoms != 0)
             + usize::from(self.pending_funding.is_some())
     }
@@ -119,24 +116,6 @@ impl PgWriteBatch {
 
     pub fn skip_counts(&self) -> SkipCounts {
         self.skip_counts
-    }
-
-    /// Drop any buffered rows but preserve the `skipped` counter. Used by
-    /// the writer loop after a flush error: we discard the in-flight batch
-    /// (to avoid an infinite retry loop on a poison frame) without losing
-    /// the lifetime stats.
-    pub fn clear_payloads(&mut self) {
-        self.upserts.clear();
-        self.deletes.clear();
-        self.fills.clear();
-        self.accounts.clear();
-        self.trades.clear();
-        self.trade_side_pnl.clear();
-        self.matching_events.clear();
-        // Dropped frames were never applied — the checkpoint must not
-        // advance past them (redelivery will re-admit; at-least-once on
-        // the explicit poison-drop path).
-        self.pending_max_seq.clear();
     }
 
     /// Apply everything to PG inside one transaction. Returns total rows
@@ -180,15 +159,6 @@ impl PgWriteBatch {
         let risk_accounts = with_moved_snapshots(&self.risk_accounts, &self.transfers, &moved);
         if !risk_accounts.is_empty() {
             total += flush_risk_accounts(&mut *tx, &risk_accounts).await?;
-        }
-        if let Some(balance) = self.insurance_fund_atoms {
-            sqlx::query(
-                "UPDATE insurance_fund SET balance_atoms = $1, updated_at = NOW() WHERE id = 1",
-            )
-            .bind(balance)
-            .execute(&mut *tx)
-            .await?;
-            total += 1;
         }
         if self.insurance_fund_delta_atoms != 0 {
             let delta = i64::try_from(self.insurance_fund_delta_atoms)?;
@@ -239,7 +209,6 @@ impl PgWriteBatch {
         self.position_ops.clear();
         self.risk_accounts.clear();
         self.transfers.clear();
-        self.insurance_fund_atoms = None;
         self.insurance_fund_delta_atoms = 0;
         self.pending_funding = None;
 

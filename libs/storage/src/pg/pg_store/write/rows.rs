@@ -108,6 +108,8 @@ pub struct SkipCounts {
     pub payload_decode_failed: u64,
     /// f64 → atoms conversion failed (non-finite or beyond i64 atoms range).
     pub amount_atoms_invalid: u64,
+    /// `AccountSet` and `InsuranceFundSet` frames, which are no longer applied.
+    pub refused_absolute: u64,
 }
 
 impl std::ops::Add for SkipCounts {
@@ -126,6 +128,7 @@ impl std::ops::Add for SkipCounts {
             matching_bad_timestamp: self.matching_bad_timestamp + other.matching_bad_timestamp,
             payload_decode_failed: self.payload_decode_failed + other.payload_decode_failed,
             amount_atoms_invalid: self.amount_atoms_invalid + other.amount_atoms_invalid,
+            refused_absolute: self.refused_absolute + other.refused_absolute,
         }
     }
 }
@@ -144,6 +147,7 @@ impl SkipCounts {
             + self.matching_bad_timestamp
             + self.payload_decode_failed
             + self.amount_atoms_invalid
+            + self.refused_absolute
     }
 }
 

@@ -128,10 +128,17 @@ pub async fn is_hydrated(conn: &mut redis::aio::MultiplexedConnection) -> anyhow
 // ── Frame application (used by redis-writer subscriber loop) ────────────────
 
 use lightning_transport::wire::persist_event::{
-    AccountSetPayload, OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
+    OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
     PersistFrame, PersistKind, TradeInsertPayload, unpack_str,
 };
 use lightning_domain::money::AmountAtoms;
+
+static REFUSED_ACCOUNT_SET_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `AccountSet` frames [`apply_frame`] has refused in this process.
+pub fn refused_account_set_frames() -> u64 {
+    REFUSED_ACCOUNT_SET_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Apply one PersistFrame to Redis L1. Idempotent and safe to replay
 /// (subscriber may see duplicates after Aeron lag recovery).
@@ -151,9 +158,11 @@ pub async fn apply_frame(
             }
         }
         Some(PersistKind::AccountSet) => {
-            if let Some(p) = frame.as_account_set() {
-                apply_account_set(conn, &p).await?;
-            }
+            // Nothing publishes wallet overwrites any more; one from an old
+            // process or archive would replace a live balance. Returning Ok
+            // still advances the redis-writer cursor past it.
+            REFUSED_ACCOUNT_SET_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!("AccountSet frame refused: wallet balances are no longer mirrored from the persist stream");
         }
         Some(PersistKind::OrderFillUpdate) => {
             if let Some(p) = frame.as_order_fill_update() {
@@ -317,47 +326,6 @@ async fn apply_order_fill_update(
                 ("updated_at_ms", now_ms.to_string()),
             ],
         )
-        .query_async::<()>(conn)
-        .await?;
-    Ok(())
-}
-
-async fn apply_account_set(
-    conn: &mut redis::aio::MultiplexedConnection,
-    p: &AccountSetPayload,
-) -> anyhow::Result<()> {
-    let user_id: i64 = p.user_id;
-    let balance: f64 = p.balance;
-    let frozen: f64 = p.frozen;
-    let balance_atoms = if p.balance_atoms == 0 && balance != 0.0 {
-        AmountAtoms::from_f64_round(balance)?.atoms()
-    } else {
-        p.balance_atoms
-    };
-    let frozen_atoms = if p.frozen_atoms == 0 && frozen != 0.0 {
-        AmountAtoms::from_f64_round(frozen)?.atoms()
-    } else {
-        p.frozen_atoms
-    };
-    let asset = unpack_str(&p.asset).to_owned();
-    if asset.is_empty() {
-        return Ok(());
-    }
-    // Display fields are projections of the atoms truth, never the other
-    // way around (the float payload fields are legacy wire baggage).
-    let balance = AmountAtoms::from_atoms(balance_atoms).to_f64();
-    let frozen = AmountAtoms::from_atoms(frozen_atoms).to_f64();
-    redis::pipe()
-        .hset_multiple(
-            key_account(user_id, &asset),
-            &[
-                ("balance", balance.to_string()),
-                ("frozen", frozen.to_string()),
-                ("balance_atoms", balance_atoms.to_string()),
-                ("frozen_atoms", frozen_atoms.to_string()),
-            ],
-        )
-        .sadd(key_user_assets(user_id), &asset)
         .query_async::<()>(conn)
         .await?;
     Ok(())

@@ -3,8 +3,8 @@
 //! stream; afterwards PG, Redis and the Archive journal must agree:
 //!
 //!   1. PG has EXACTLY all trades (none lost, none doubled);
-//!   2. PG accounts equal the last AccountSet value per user;
-//!   3. Redis accounts equal the same values (PG ↔ Redis diff = 0);
+//!   2. PG has no wallet row from the AccountSet frames (they are refused);
+//!   3. neither has Redis, once redis-writer has consumed every frame;
 //!   4. the journal-audit binary (journal ↔ checkpoints ↔ PG) exits 0.
 //!
 //! redis-writer recovery relies on its journal catch-up (added together
@@ -374,52 +374,45 @@ async fn both_writers_killed_pg_redis_journal_agree() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
-    // ── PG accounts equal the last AccountSet per user ─────────────────────
-    for (&user, &expect_atoms) in &last_set {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let got: Option<i64> = sqlx::query_scalar(
-                "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = $2",
-            )
-            .bind(user)
-            .bind(ASSET)
-            .fetch_optional(&pg)
-            .await
-            .expect("pg account");
-            if got == Some(expect_atoms) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "PG account user={user}: got {got:?}, want {expect_atoms}"
-            );
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
+    // ── AccountSet frames are refused: no wallet row in PG ─────────────────
+    for &user in last_set.keys() {
+        let got: Option<i64> = sqlx::query_scalar(
+            "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = $2",
+        )
+        .bind(user)
+        .bind(ASSET)
+        .fetch_optional(&pg)
+        .await
+        .expect("pg account");
+        assert_eq!(got, None, "pg-writer applied an AccountSet frame for user {user}");
     }
 
-    // ── Redis accounts equal the same values (diff = 0) ────────────────────
-    for (&user, &expect_atoms) in &last_set {
-        let key = format!("acct:{user}:{ASSET}");
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let got: Option<String> = redis::cmd("HGET")
-                .arg(&key)
-                .arg("balance_atoms")
-                .query_async(&mut redis_conn)
-                .await
-                .unwrap_or(None);
-            if got.as_deref().and_then(|s| s.parse::<i64>().ok()) == Some(expect_atoms) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Redis account user={user}: got {got:?}, want {expect_atoms}"
-            );
-            assert!(rdw.is_running(), "final redis-writer died");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+    // ── ... and none in Redis, once redis-writer has consumed every frame ──
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let floors = lightning_storage::redis_store::load_persist_floors(&mut redis_conn)
+            .await
+            .unwrap_or_default();
+        if floors.get(&PUBLISHER_ID) == Some(&TOTAL_FRAMES) {
+            break;
         }
+        assert!(
+            Instant::now() < deadline,
+            "Redis floor never reached the last seq: {:?}",
+            floors.get(&PUBLISHER_ID)
+        );
+        assert!(rdw.is_running(), "final redis-writer died");
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    eprintln!("chaos3w: PG ↔ Redis account diff = 0 for all {} users", users.len());
+    for &user in last_set.keys() {
+        let exists: bool = redis::cmd("EXISTS")
+            .arg(format!("acct:{user}:{ASSET}"))
+            .query_async(&mut redis_conn)
+            .await
+            .expect("redis exists");
+        assert!(!exists, "redis-writer applied an AccountSet frame for user {user}");
+    }
+    eprintln!("chaos3w: AccountSet frames refused by both writers for all {} users", users.len());
 
     // ── S1.7: swap-margin tables converged to the last-written values ───
     for (&user, &expect_qty) in &last_pos {

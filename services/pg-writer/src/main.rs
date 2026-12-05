@@ -333,7 +333,7 @@ async fn main() -> anyhow::Result<()> {
                 "pg-writer: applied={} flushes={} skipped={} bridge_dropped=0 bridge_backpressure={} queue_depth={} \
                  [unknown_kind={} upsert_bad_status={} upsert_bad_ts={} upsert_empty_str={} \
                  fill_bad_status={} account_empty_asset={} trade_empty_symbol={} \
-                 trade_bad_ts={} matching_empty_symbol={} matching_bad_ts={} decode_failed={}] \
+                 trade_bad_ts={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={}] \
                  ckpt[dup={} gap={} restarts={}]",
                 total_applied,
                 total_flushes,
@@ -351,6 +351,7 @@ async fn main() -> anyhow::Result<()> {
                 sc.matching_empty_symbol,
                 sc.matching_bad_timestamp,
                 sc.payload_decode_failed,
+                sc.refused_absolute,
                 batch.duplicate_seq_frames,
                 batch.seq_gap_frames,
                 batch.publisher_restarts,

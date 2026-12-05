@@ -10,7 +10,7 @@ use lightning_storage::redis_store::{
     key_user_coid, key_user_orders, list_user_accounts, list_user_open_orders,
 };
 use lightning_transport::wire::persist_event::{
-    AccountSetPayload, OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
+    OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
     PersistFrame, pack_str,
 };
 use lightning_domain::money::AmountAtoms;
@@ -61,15 +61,21 @@ fn upsert_frame(id: i64, user_id: i64, symbol: &str, price: f64, qty: f64) -> Pe
     })
 }
 
-fn account_set_frame(user_id: i64, asset: &str, balance: f64, frozen: f64) -> PersistFrame {
-    PersistFrame::account_set(AccountSetPayload {
-        user_id,
-        asset: pack_str(asset),
-        balance,
-        frozen,
-        balance_atoms: AmountAtoms::from_f64_round(balance).unwrap().atoms(),
-        frozen_atoms: AmountAtoms::from_f64_round(frozen).unwrap().atoms(),
-    })
+/// A wallet hash as redis-writer's hydrate from PostgreSQL writes it.
+async fn seed_account(
+    conn: &mut redis::aio::MultiplexedConnection,
+    user_id: i64,
+    asset: &str,
+    balance: f64,
+    frozen: f64,
+) {
+    let fields = [
+        ("balance", balance.to_string()),
+        ("frozen", frozen.to_string()),
+        ("balance_atoms", AmountAtoms::from_f64_round(balance).unwrap().atoms().to_string()),
+        ("frozen_atoms", AmountAtoms::from_f64_round(frozen).unwrap().atoms().to_string()),
+    ];
+    let _: () = conn.hset_multiple(key_account(user_id, asset), &fields).await.unwrap();
 }
 
 #[serial_test::serial]
@@ -239,12 +245,7 @@ async fn list_user_accounts_returns_seeded_assets() {
     purge_user(&mut conn, user_id, &[]).await;
 
     for (asset, balance, frozen) in &[("USDT", 1000.0, 100.0), ("BTC", 0.5, 0.05)] {
-        apply_frame(
-            &mut conn,
-            &account_set_frame(user_id, asset, *balance, *frozen),
-        )
-        .await
-        .unwrap();
+        seed_account(&mut conn, user_id, asset, *balance, *frozen).await;
     }
 
     let mut rows = list_user_accounts(&mut conn, user_id).await.unwrap();

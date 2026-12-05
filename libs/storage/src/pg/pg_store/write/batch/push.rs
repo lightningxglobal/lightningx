@@ -56,14 +56,10 @@ impl PgWriteBatch {
                     false
                 }
             },
-            Some(PersistKind::AccountSet) => match frame.as_account_set() {
-                Some(p) => self.push_account(&p),
-                None => {
-                    self.skipped += 1;
-                    self.skip_counts.payload_decode_failed += 1;
-                    false
-                }
-            },
+            // Wallets change only through transfers, deposits and
+            // withdrawals now. An absolute wallet overwrite can only come
+            // from an old process or an old archive and would undo them.
+            Some(PersistKind::AccountSet) => self.refuse_absolute("AccountSet"),
             Some(PersistKind::TradeInsert) => match frame.as_trade_insert() {
                 Some(p) => self.push_trade(&p),
                 None => {
@@ -181,18 +177,9 @@ impl PgWriteBatch {
                     false
                 }
             },
-            Some(PersistKind::InsuranceFundSet) => match frame.as_insurance_fund_set() {
-                Some(p) => {
-                    // Absolute value: the batch's last frame wins.
-                    self.insurance_fund_atoms = Some(p.balance_atoms);
-                    true
-                }
-                None => {
-                    self.skipped += 1;
-                    self.skip_counts.payload_decode_failed += 1;
-                    false
-                }
-            },
+            // The fund is maintained by deltas; an absolute value would
+            // overwrite it.
+            Some(PersistKind::InsuranceFundSet) => self.refuse_absolute("InsuranceFundSet"),
             Some(PersistKind::InsuranceFundDelta) => {
                 let Some(delta) = frame.as_insurance_fund_delta() else {
                     return false;
@@ -206,6 +193,15 @@ impl PgWriteBatch {
                 false
             }
         }
+    }
+
+    /// Skips a frame kind that is no longer applied. The frame passed
+    /// sequence admission, so the checkpoint still moves past it.
+    fn refuse_absolute(&mut self, kind: &'static str) -> bool {
+        self.skipped += 1;
+        self.skip_counts.refused_absolute += 1;
+        tracing::error!("{kind} frame refused: nothing publishes it any more and applying it would overwrite live balances");
+        false
     }
 
     pub(crate) fn push_upsert(&mut self, p: &OrderUpsertPayload) -> bool {
@@ -303,47 +299,6 @@ impl PgWriteBatch {
             filled,
             filled_atoms,
             status,
-        });
-        true
-    }
-
-    pub(crate) fn push_account(&mut self, p: &AccountSetPayload) -> bool {
-        let user_id: i64 = p.user_id;
-        let balance: f64 = p.balance;
-        let frozen: f64 = p.frozen;
-        let mut balance_atoms: i64 = p.balance_atoms;
-        let mut frozen_atoms: i64 = p.frozen_atoms;
-        let asset = unpack_str(&p.asset).to_owned();
-        if asset.is_empty() {
-            self.skipped += 1;
-            self.skip_counts.account_empty_asset += 1;
-            return false;
-        }
-        if balance_atoms == 0 && balance != 0.0 {
-            balance_atoms = match AmountAtoms::from_f64_round(balance) {
-                Ok(v) => v.atoms(),
-                Err(_) => {
-                    self.skipped += 1;
-                    self.skip_counts.payload_decode_failed += 1;
-                    return false;
-                }
-            };
-        }
-        if frozen_atoms == 0 && frozen != 0.0 {
-            frozen_atoms = match AmountAtoms::from_f64_round(frozen) {
-                Ok(v) => v.atoms(),
-                Err(_) => {
-                    self.skipped += 1;
-                    self.skip_counts.payload_decode_failed += 1;
-                    return false;
-                }
-            };
-        }
-        self.accounts.push(AccountRow {
-            user_id,
-            asset,
-            balance_atoms,
-            frozen_atoms,
         });
         true
     }

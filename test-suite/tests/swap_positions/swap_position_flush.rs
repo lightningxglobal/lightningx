@@ -1,7 +1,8 @@
 //! S1.3 integration — swap-margin frames flow through PgWriteBatch into
 //! PG exactly once. Covers: upsert→row, close→DELETE, keep-last dedup
-//! inside one batch, account upsert (incl. negative equity), fund update
-//! (incl. negative), and checkpoint-based replay rejection.
+//! inside one batch, account upsert (incl. negative equity), fund delta
+//! (incl. negative), a refused absolute fund value, and checkpoint-based
+//! replay rejection.
 
 use lightning_infra::db;
 use lightning_storage::pg::pg_store::{PgWriteBatch, load_checkpoints};
@@ -80,10 +81,15 @@ async fn margin_frames_flush_exactly_once() {
         .await;
     let user = make_user(&pg).await;
 
+    let fund_before: i64 = sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id = 1")
+        .fetch_one(&pg)
+        .await
+        .expect("fund");
     let mut batch = PgWriteBatch::new();
 
     // ── Batch 1: two upserts for the SAME key (keep-last must win),
-    //    an account row with NEGATIVE equity, and a fund update. ────────
+    //    an account row with NEGATIVE equity, and an absolute fund value,
+    //    which is refused (the fund moves by deltas only). ───────────────
     assert!(batch.push(&seq(pos_frame(user, 5, 49_000, 1_000_000), 1)));
     assert!(batch.push(&seq(pos_frame(user, 12, 50_500, 2_500_000), 2))); // survivor
     assert!(batch.push(&seq(
@@ -101,12 +107,13 @@ async fn margin_frames_flush_exactly_once() {
         }),
         3
     )));
-    assert!(batch.push(&seq(
+    assert!(!batch.push(&seq(
         PersistFrame::insurance_fund_set(InsuranceFundSetPayload {
-            balance_atoms: -777, // socialised-loss debt (migration 023)
+            balance_atoms: -777,
         }),
         4
     )));
+    assert_eq!(batch.skip_counts().refused_absolute, 1);
     batch.flush(&pg).await.expect("flush 1");
 
     let (qty, entry, margin, side): (i64, i64, i64, String) = sqlx::query_as(
@@ -134,7 +141,7 @@ async fn margin_frames_flush_exactly_once() {
         .fetch_one(&pg)
         .await
         .expect("fund");
-    assert_eq!(fund, -777);
+    assert_eq!(fund, fund_before, "an absolute fund frame must change nothing");
 
     // ── Replay of batch 1 (same seqs) must be FULLY deduplicated. ──────
     let mut replay = PgWriteBatch::new();
@@ -149,7 +156,8 @@ async fn margin_frames_flush_exactly_once() {
             .expect("row still intact");
     assert_eq!(qty_after, 12, "replayed frames must not change state");
 
-    // ── Batch 2: close the position → row DELETEd; fund restored. ──────
+    // ── Batch 2: close the position → row DELETEd; fund moved by a
+    //    delta (negative: socialised-loss debt, migration 023). ──────────
     let mut batch2 = PgWriteBatch::new();
     batch2.set_applied_floors(load_checkpoints(&pg).await.expect("floors"));
     assert!(batch2.push(&seq(
@@ -161,11 +169,13 @@ async fn margin_frames_flush_exactly_once() {
         }),
         5
     )));
-    assert!(batch2.push(&seq(
-        PersistFrame::insurance_fund_set(InsuranceFundSetPayload { balance_atoms: 0 }),
-        6
-    )));
+    assert!(batch2.push(&seq(PersistFrame::insurance_fund_delta(-777), 6)));
     batch2.flush(&pg).await.expect("flush 2");
+    let fund: i64 = sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id = 1")
+        .fetch_one(&pg)
+        .await
+        .expect("fund");
+    assert_eq!(fund, fund_before - 777);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM positions WHERE user_id = $1")
         .bind(user)
         .fetch_one(&pg)
@@ -185,6 +195,8 @@ async fn margin_frames_flush_exactly_once() {
         }),
         7
     )));
+    // Give the shared fund row back what batch 2 took.
+    assert!(batch3.push(&seq(PersistFrame::insurance_fund_delta(777), 8)));
     batch3.flush(&pg).await.expect("idempotent delete");
 
     cleanup(&pg, user).await;

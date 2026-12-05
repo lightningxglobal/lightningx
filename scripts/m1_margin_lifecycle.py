@@ -155,15 +155,23 @@ COMMIT;
         emit("summary", passed=sum(checks), failed=len(checks) - sum(checks))
         return 0 if all(checks) else 1
 
+    def api_order(rows, order_id):
+        """The /api/orders item with this id (order ids are decimal strings)."""
+        return next((r for r in rows if r["order_id"] == str(order_id)), {})
+
+    def qty(row, field):
+        """A decimal-string amount of an /api/orders item, None when absent."""
+        return Decimal(row[field]) if row.get(field) is not None else None
+
     def check_resting_order(state, order_id, filled):
-        row = next((r for r in users["buyer"]["active"] if r["id"] == order_id), {})
-        check("cancel_case.active_status", row.get("status"), "TRADING" if filled else "PENDING")
-        check("cancel_case.active_quantities", (row.get("quantity"), row.get("filled")), (5, filled))
+        row = api_order(users["buyer"]["active"], order_id)
+        check("cancel_case.active_status", row.get("status"), "partially_filled" if filled else "open")
+        check("cancel_case.active_quantities", (qty(row, "quantity"), qty(row, "filled_quantity")), (5, filled))
         pg = next((r for r in state["orders"] if r["id"] == order_id), {})
         check("cancel_case.active_pg_qty", (pg.get("quantity_atoms"), pg.get("filled_atoms")),
               (5 * ATOMS, filled * ATOMS))
         check("cancel_case.before_terminal_history",
-              any(r["id"] == order_id for r in users["buyer"]["history"]), False)
+              bool(api_order(users["buyer"]["history"], order_id)), False)
         check("cancel_case.trade_count_before", state["trades"], int(filled > 0))
         risk_margins = {r["user_id"]: r["order_margin_atoms"] for r in state["risk"]}
         check("cancel_case.risk_reservation_before", risk_margins.get(users["buyer"]["uid"]),
@@ -179,15 +187,15 @@ COMMIT;
 
     def check_cancel_case(order_id, filled, before):
         check_position_views("before", filled)
-        path = f"/api/orders/{order_id}"
+        path = f"/api/orders?order_id={order_id}"
         buyer = users["buyer"]["token"]
         code, _ = request(base, "DELETE", path, token=buyer)
         check("cancel_case.ack", code, 202)
         positions = 2 if filled else 0
         after = snapshot("cancel_case_done", (0, 0), positions, (0, 0))
         check("cancel_case.terminal_history",
-              [(r["status"], r["quantity"], r["filled"]) for r in users["buyer"]["history"]
-               if r["id"] == order_id], [("CANCELED", 5, filled)])
+              [(r["status"], qty(r, "quantity"), qty(r, "filled_quantity")) for r in users["buyer"]["history"]
+               if r["order_id"] == str(order_id)], [("canceled", 5, filled)])
         pg = next((r for r in after["orders"] if r["id"] == order_id), {})
         check("cancel_case.terminal_pg",
               (pg.get("status"), pg.get("quantity_atoms"), pg.get("filled_atoms")),
@@ -245,12 +253,12 @@ COMMIT;
     check("resting.risk_order_margin", next(
         (r["order_margin_atoms"] for r in resting["risk"] if r["user_id"] == users["buyer"]["uid"]), None),
         50 * ATOMS)
-    check("resting.cumulative", users["buyer"]["active"][0]["filled"] if users["buyer"]["active"] else None, 0)
+    check("resting.cumulative", qty(users["buyer"]["active"][0], "filled_quantity") if users["buyer"]["active"] else None, 0)
     code, duplicate = place("buyer", "buy", 5, 100, "open-long")
     check("resting.same_key", (code, duplicate.get("id")), (200, buy_id))
     snapshot("resting_after_retry", (1, 0), 0, (50, 0))
     check("seller.cannot_read_buyer_order",
-          request(base, "GET", f"/api/orders/{buy_id}", token=users["seller"]["token"])[0], 404)
+          request(base, "GET", f"/api/orders?order_id={buy_id}", token=users["seller"]["token"])[1], [])
 
     if cancel_scenario == "resting":
         current = snapshot("cancel_case_resting", (1, 0), 0, (50, 0))
@@ -263,7 +271,8 @@ COMMIT;
     opening = snapshot("partial_fill", (1, 0), 2, (30, 0))
     active = users["buyer"]["active"]
     check("partial_fill.maker_cumulative_and_remaining",
-          (active[0]["filled"], active[0]["quantity"] - active[0]["filled"]) if active else None, (2, 3))
+          (qty(active[0], "filled_quantity"), qty(active[0], "quantity") - qty(active[0], "filled_quantity"))
+          if active else None, (2, 3))
     check("partial_fill.positions", [(p["side"], p["qty_lots"], p["entry_price_ticks"], p["used_margin_atoms"])
                                       for p in opening["positions"]],
           [("long", 2_000_000, 10_000, 20 * ATOMS), ("short", 2_000_000, 10_000, 20 * ATOMS)])
@@ -271,7 +280,7 @@ COMMIT;
           [r["id"] for r in users["buyer"]["trades"]], [r["id"] for r in users["seller"]["trades"]])
     check("partial_fill.pg_trade_count", opening["trades"], 1)
     check("partial_fill.taker_history", [r["status"] for r in users["seller"]["history"]
-                                         if r["id"] == ask["id"]], ["COMPLETED"])
+                                         if r["order_id"] == str(ask["id"])], ["filled"])
     for role, side in (("buyer", "buy"), ("seller", "sell")):
         check(f"partial_fill.{role}.trade_details",
               [(r["side"], r["quantity"], r["price"]) for r in users[role]["trades"]],
@@ -281,11 +290,12 @@ COMMIT;
         check_resting_order(opening, buy_id, 2)
         return check_cancel_case(buy_id, 2, opening)
 
-    code, _ = request(base, "DELETE", f"/api/orders/{buy_id}", token=users["buyer"]["token"])
+    code, _ = request(base, "DELETE", f"/api/orders?order_id={buy_id}", token=users["buyer"]["token"])
     check("cancel.request", code, 202)
     cancelled = snapshot("cancel_remainder", (0, 0), 2, (0, 0))
     check("cancel.risk_order_margin", [r["order_margin_atoms"] for r in cancelled["risk"]], [0, 0])
-    check("cancel.history", [r["status"] for r in users["buyer"]["history"] if r["id"] == buy_id], ["CANCELED"])
+    check("cancel.history", [r["status"] for r in users["buyer"]["history"] if r["order_id"] == str(buy_id)],
+          ["canceled"])
 
     code, body = request(base, "POST", "/api/debug/mark-price", {"symbol": SYMBOL, "price": 103})
     check("mark.test_update", code, 200)

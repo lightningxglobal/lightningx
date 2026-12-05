@@ -351,6 +351,18 @@ def main():
                 "SELECT order_margin_atoms FROM risk_accounts WHERE user_id=5"
             ) or 0) > 0, "persisted order margin", child_processes)
             assert sql("SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'") == "0"
+            # Customer order reads: query parameters only, names and decimal strings.
+            rows = order_request("GET", f"/api/orders?order_id={order_id}")
+            assert [(r["order_id"], r["status"], r["side"], r["price"], r["quantity"]) for r in rows] == [
+                (str(order_id), "open", "buy", "100", "2")], rows
+            assert "user_id" not in rows[0], rows
+            for bad in ("abc", "0"):
+                try:
+                    order_request("DELETE", f"/api/orders?order_id={bad}")
+                    raise AssertionError(f"DELETE /api/orders?order_id={bad} was accepted")
+                except HTTPError as error:
+                    assert error.code == 400, error.code
+            assert sql(f"SELECT status FROM orders WHERE id={order_id}") == "2", "a refused cancel canceled"
             if matcher_restart:
                 name = "engine"
                 new_name = "engine-replay"
@@ -377,7 +389,7 @@ def main():
                 lambda: expected_ready in (output / f"{new_name}.log").read_text(),
                 f"{name} replay", child_processes,
             )
-            order_request("DELETE", f"/api/orders/{order_id}")
+            order_request("DELETE", f"/api/orders?order_id={order_id}")
             wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "5",
                      "cancel after matcher restart", child_processes)
             assert sql(f"SELECT count(*) FROM matching_events WHERE order_id={order_id}") == "2"

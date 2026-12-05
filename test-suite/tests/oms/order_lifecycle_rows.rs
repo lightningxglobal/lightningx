@@ -300,7 +300,7 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), 
     let resting = rest_place(&http, rest, &maker.1, "buy", 40_000.0).await;
     expect_row(pg, since_ns, "REST GTC", Key::Id(resting), OrderStatus::Open, None, OrderSource::ApiRest).await;
     let cancel = http
-        .delete(format!("{rest}/api/orders/{resting}"))
+        .delete(format!("{rest}/api/orders?order_id={resting}"))
         .bearer_auth(&maker.1)
         .send()
         .await

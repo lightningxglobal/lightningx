@@ -86,15 +86,16 @@ def main():
     # Wait for the order row used by REST cancel, and for the fill when accepted.
     deadline = time.monotonic() + 6
     while True:
-        status, row, _ = call("GET", f"/api/orders/{buy_id}", token=buyer)
-        if status == 200 and (sell_id is None or row.get("filled") == 2):
+        status, rows, _ = call("GET", f"/api/orders?order_id={buy_id}", token=buyer)
+        row = rows[0] if status == 200 and isinstance(rows, list) and rows else {}
+        if row and (sell_id is None or row.get("filled_quantity") == "2"):
             break
         if time.monotonic() >= deadline:
             break
         time.sleep(.05)
     emit("before_cancel", http=status, order=row)
-    check("buy.filled_before_cancel", row.get("filled"), 2)
-    status, body, elapsed = call("DELETE", f"/api/orders/{buy_id}", token=buyer)
+    check("buy.filled_before_cancel", row.get("filled_quantity"), "2")
+    status, body, elapsed = call("DELETE", f"/api/orders?order_id={buy_id}", token=buyer)
     emit("cancel", id=buy_id, http=status, response=body, elapsed_us=elapsed)
     check("cancel.submitted", status, 202)
     deadline = time.monotonic() + 6

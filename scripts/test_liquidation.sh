@@ -117,9 +117,9 @@ echo "  Order ID: $ORDER_ID"
 FILLED=false
 for i in $(seq 1 60); do
   sleep 0.5
-  ord=$(get "/api/orders/$ORDER_ID" 2>&1) || continue
-  status=$(echo "$ord" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status',''))" 2>/dev/null)
-  if [[ "$status" == "COMPLETED" || "$status" == "TRADING" ]]; then
+  ord=$(get "/api/orders?order_id=$ORDER_ID" 2>&1) || continue
+  status=$(echo "$ord" | python3 -c "import sys,json; rows=json.load(sys.stdin); print(rows[0]['status'] if rows else '')" 2>/dev/null)
+  if [[ "$status" == "filled" || "$status" == "partially_filled" ]]; then
     FILLED=true
     break
   fi

@@ -8,6 +8,7 @@
 //!   management queue, or a refusal whose refund failed. Dedup turns a
 //!   repeat into the recorded outcome.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crossbeam_queue::ArrayQueue;
@@ -17,7 +18,7 @@ use lightning_transport::wire::persist_event::PersistFrame;
 use sqlx::PgPool;
 
 use super::{Executor, TransferService};
-use crate::risk::risk_persist::{HydrateStats, hydrate_with_pending_transfers};
+use crate::risk::risk_persist::{HydrateStats, hydrate_with_pending_transfers, rebuild_order_margins};
 
 const PENDING_FOR_SECS: i64 = 5;
 const EVERY: Duration = Duration::from_secs(30);
@@ -57,8 +58,10 @@ pub(crate) async fn hydrate_and_redeliver(
     owner: (u16, u16),
     transfers: &TransferService,
     queue: &ArrayQueue<PersistFrame>,
+    order_margins: &HashMap<i64, i64>,
 ) -> anyhow::Result<HydrateStats> {
     let (stats, pending) = hydrate_with_pending_transfers(engine, db, shard, owner).await?;
+    rebuild_order_margins(engine, order_margins, queue);
     let repo = TransferRepository::new(db);
     let exec = Executor::Direct { engine, queue };
     for row in &pending {
@@ -164,7 +167,7 @@ mod tests {
         let queue = ArrayQueue::new(16);
         let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let shard = Some(((user % i64::from(SHARDS)) as u16, SHARDS));
-        hydrate_and_redeliver(&engine, pg, shard, shard.unwrap(), &transfers, &queue).await.unwrap();
+        hydrate_and_redeliver(&engine, pg, shard, shard.unwrap(), &transfers, &queue, &HashMap::new()).await.unwrap();
         (engine, queue)
     }
 

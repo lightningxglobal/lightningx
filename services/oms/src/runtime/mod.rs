@@ -757,6 +757,116 @@ mod tests {
         assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, expected);
         cleanup_boot_user(&pg, user).await;
     }
+
+    /// The persisted trading account of `user`: `cash` with `order_margin`
+    /// reserved, at `version`.
+    async fn insert_risk_account(pg: &sqlx::PgPool, user: i64, cash: i64, order_margin: i64, version: i64) {
+        sqlx::query(
+            "INSERT INTO risk_accounts (user_id, equity_atoms, used_margin_atoms, order_margin_atoms,
+                                        status, cash_atoms, version)
+             VALUES ($1, $2, 0, $3, 'normal', $2, $4)",
+        )
+        .bind(user)
+        .bind(cash)
+        .bind(order_margin)
+        .bind(version)
+        .execute(pg)
+        .await
+        .unwrap();
+    }
+
+    /// The boot sequence of async_main: preload, then hydrate and
+    /// re-deliver the Pending transfers.
+    async fn boot_user_shard(
+        pg: &sqlx::PgPool,
+        user: i64,
+    ) -> (Arc<lightning_domain::risk::RiskEngine>, crossbeam_queue::ArrayQueue<PersistFrame>) {
+        let cache = DashMap::new();
+        preload_open_orders(pg, boot_shard(user), &cache).await.unwrap();
+        let engine = lightning_domain::risk::RiskEngine::new();
+        let queue = crossbeam_queue::ArrayQueue::new(16);
+        let transfers = crate::transfer::TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let shard = boot_shard(user);
+        crate::transfer::sweep::hydrate_and_redeliver(
+            &engine, pg, shard, shard.unwrap(), &transfers, &queue, &order_margin_by_user(&cache),
+        )
+        .await
+        .unwrap();
+        (engine, queue)
+    }
+
+    /// Order 1 is open, order 2 was cancelled in PostgreSQL by the engine
+    /// with no event; the account was persisted with both reserved. Boot
+    /// keeps only order 1's margin, persists that with a newer version,
+    /// and only then re-delivers a Pending transfer out that needs it.
+    #[tokio::test]
+    async fn boot_rebuilds_order_margin_from_the_restored_open_orders() {
+        use lightning_storage::pg::transfer_repository::{Begin, TransferRepository};
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let (open, cancelled) = (boot_order_id(), boot_order_id());
+        insert_order(&pg, open, user, "PENDING", ONE_USDT / 100, 0).await;
+        insert_order(&pg, cancelled, user, "CANCELED", ONE_USDT / 100, 0).await;
+        insert_risk_account(&pg, user, 100 * ONE_USDT, 2 * BUY_MARGIN, 5).await;
+        sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 0, 0)")
+            .bind(user)
+            .execute(&pg)
+            .await
+            .unwrap();
+        // Transferable is 0 with both orders' margin and 50 with order 1's.
+        let Begin::Created(transfer) = TransferRepository::new(&pg)
+            .begin_to_funding(user, 30 * ONE_USDT, "boot-margin-1")
+            .await
+            .unwrap()
+        else {
+            panic!("expected a new transfer row");
+        };
+
+        let (engine, queue) = boot_user_shard(&pg, user).await;
+
+        let view = engine.account_view(user).unwrap();
+        assert_eq!(view.order_margin, BUY_MARGIN);
+        assert_eq!((view.available, view.transferable), (20 * ONE_USDT, 20 * ONE_USDT));
+        let frames: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(frames.len(), 2, "account snapshot, then the transfer");
+        let snapshot = frames[0].as_risk_account_set().expect("account snapshot first");
+        let (uid, order_margin, cash, version) =
+            (snapshot.user_id, snapshot.order_margin_atoms, snapshot.cash_atoms, snapshot.version);
+        assert_eq!((uid, order_margin, cash, version), (user, BUY_MARGIN, 100 * ONE_USDT, 6));
+        let applied = frames[1].as_transfer_applied().expect("transfer re-delivered");
+        let (tid, order_margin, version) =
+            (applied.transfer_id, applied.account.order_margin_atoms, applied.account.version);
+        assert_eq!((tid, order_margin, version), (transfer.id, BUY_MARGIN, 7));
+
+        let _ = sqlx::query("DELETE FROM transfers WHERE user_id = $1").bind(user).execute(&pg).await;
+        let _ = sqlx::query("DELETE FROM accounts WHERE user_id = $1").bind(user).execute(&pg).await;
+        cleanup_boot_user(&pg, user).await;
+    }
+
+    /// No open order left: a stale persisted order margin goes to 0.
+    #[tokio::test]
+    async fn boot_clears_a_stale_order_margin_without_open_orders() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        insert_order(&pg, boot_order_id(), user, "CANCELED", ONE_USDT / 100, 0).await;
+        insert_risk_account(&pg, user, 100 * ONE_USDT, 40 * ONE_USDT, 3).await;
+
+        let (engine, queue) = boot_user_shard(&pg, user).await;
+
+        let view = engine.account_view(user).unwrap();
+        assert_eq!((view.order_margin, view.available), (0, 100 * ONE_USDT));
+        let snapshot = queue.pop().and_then(|f| f.as_risk_account_set()).expect("account snapshot");
+        let (order_margin, version) = (snapshot.order_margin_atoms, snapshot.version);
+        assert_eq!((order_margin, version), (0, 4));
+        assert!(queue.is_empty());
+        cleanup_boot_user(&pg, user).await;
+    }
 }
 
 pub fn run(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<()> {
@@ -1299,6 +1409,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         transfer_owner,
         &transfers,
         &persist_pub,
+        &order_margin_by_user(&open_order_meta),
     )
     .await
     {

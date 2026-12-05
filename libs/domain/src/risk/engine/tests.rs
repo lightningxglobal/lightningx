@@ -1606,6 +1606,18 @@ fn account_snapshot_bumps_version_and_restore_keeps_it() {
     assert_eq!(restored.version.load(Ordering::Relaxed), 2);
 }
 
+#[test]
+fn rebuild_order_margin_moves_available_by_the_difference() {
+    let engine = RiskEngine::new();
+    engine.accounts.insert(7, restore_account(7, 1000, 100, 300, Some(1000), 4, RiskStatus::Normal));
+    assert!(engine.rebuild_order_margin(7, 120));
+    let view = engine.stored_account_view(7).unwrap();
+    assert_eq!((view.order_margin, view.available), (120, 780));
+    assert!(!engine.rebuild_order_margin(7, 120), "unchanged");
+    assert!(!engine.rebuild_order_margin(8, 0), "unknown user");
+    assert_eq!(engine.account_snapshot(7).unwrap().version, 5);
+}
+
 /// Snapshots race the hot path on `order_margin`. With order_margin only
 /// growing (reserve-only), a snapshot with a higher version must never
 /// show a smaller order_margin — otherwise a stale frame wins in PG.

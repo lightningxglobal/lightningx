@@ -177,6 +177,16 @@ pub(crate) async fn preload_open_orders(
     Ok(())
 }
 
+/// Σ `remaining_margin_atoms` of the open orders in `cache`, per user: what
+/// each trading account's order margin must be after the boot preload.
+pub(crate) fn order_margin_by_user(cache: &DashMap<u64, OrderRuntimeMeta>) -> HashMap<i64, i64> {
+    let mut by_user = HashMap::new();
+    for meta in cache.iter() {
+        *by_user.entry(meta.user_id).or_insert(0) += meta.remaining_margin_atoms;
+    }
+    by_user
+}
+
 pub(crate) fn restored_order_margin(
     symbol: &str,
     freeze_price: f64,

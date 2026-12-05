@@ -92,6 +92,29 @@ pub(crate) fn risk_account_payload(s: AccountSnapshot) -> RiskAccountSetPayload 
     }
 }
 
+/// Boot, after hydrate and before the Pending transfers are re-delivered:
+/// every hydrated account's order margin becomes the margin its restored
+/// open orders hold (`order_margins`, per user; none = 0). The hydrated
+/// value comes from `risk_accounts` and can include orders the engine
+/// closed in PostgreSQL without an event. A changed account is snapshotted
+/// with the next version, so pg-writer applies the corrected row.
+pub(crate) fn rebuild_order_margins(
+    engine: &RiskEngine,
+    order_margins: &std::collections::HashMap<i64, i64>,
+    queue: &crossbeam_queue::ArrayQueue<PersistFrame>,
+) {
+    let users: Vec<i64> = engine.accounts.iter().map(|acct| *acct.key()).collect();
+    for user_id in users {
+        let order_margin = order_margins.get(&user_id).copied().unwrap_or(0);
+        if engine.rebuild_order_margin(user_id, order_margin) {
+            if let Some(frame) = risk_account_frame(engine, user_id) {
+                use crate::runtime::PersistSink;
+                crate::runtime::SpinningQueue(queue).enqueue(frame);
+            }
+        }
+    }
+}
+
 /// Wait until pg-writer's checkpoint floors stop advancing (two identical
 /// reads `interval` apart) before hydrating — S1.4 startup-race guard.
 ///

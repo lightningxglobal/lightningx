@@ -1,9 +1,10 @@
 //! Rebuild an account from its persisted row — the pure half of the OMS
 //! hydrate, kept here so it can be unit-tested without PostgreSQL.
 
-use std::sync::atomic::{AtomicI64, AtomicU64};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use super::super::types::{AccountRiskState, RiskStatus};
+use super::RiskEngine;
 
 /// Returns `(equity, available)` for a restored account. uPnL restarts at
 /// 0, so equity restarts at cash and available excludes the uPnL that was
@@ -44,5 +45,24 @@ pub fn restore_account(
         // after hydration.
         mark_price_ever_updated: false,
         version: AtomicU64::new(version),
+    }
+}
+
+impl RiskEngine {
+    /// Boot only, before anything is served: set the account's order
+    /// margin to `order_margin`, the margin its restored open orders still
+    /// hold, and move available by the difference. The persisted value can
+    /// include orders that were closed without an event. Returns whether
+    /// it changed; false for an unknown user.
+    pub fn rebuild_order_margin(&self, user_id: i64, order_margin: i64) -> bool {
+        let Some(acct) = self.accounts.get_mut(&user_id) else {
+            return false;
+        };
+        let restored = acct.order_margin.swap(order_margin, Ordering::SeqCst);
+        if restored == order_margin {
+            return false;
+        }
+        acct.available_margin.fetch_add(restored - order_margin, Ordering::SeqCst);
+        true
     }
 }

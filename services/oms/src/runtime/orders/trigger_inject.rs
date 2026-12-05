@@ -668,7 +668,6 @@ mod pg_tests {
 
         let fired = fire_trigger_row(&pg, trigger, &child(taken, user)).await;
         let after_fire = status_reason(&pg, trigger).await;
-        let counted = TRIGGER_CHILD_ID_COLLISIONS.load(Ordering::Relaxed) - before;
 
         let engine = Arc::new(lightning_domain::risk::RiskEngine::new());
         engine.initialize_account(user, 1_000 * ONE_USDT);
@@ -680,6 +679,7 @@ mod pg_tests {
             rules.quantity_to_lots(0.01).unwrap(), /*already_marked=*/ false,
         )
         .await;
+        let counted = TRIGGER_CHILD_ID_COLLISIONS.load(Ordering::Relaxed) - before;
         let after_inject = status_reason(&pg, trigger).await;
         let holder: (i16, i16, Option<i64>) =
             sqlx::query_as("SELECT status, side, parent_order_id FROM orders WHERE id = $1")

@@ -108,8 +108,9 @@ def main():
     owner_restart = os.environ.get('OMS_SMOKE_OWNER_RESTART') == '1'
     secret = secrets.token_hex(32)
     deposit_secret = secrets.token_hex(32)
+    mgmt_token = secrets.token_hex(32)
     password = secrets.token_hex(20)
-    db_port, admin0, admin1, gateway7, gateway8 = free_ports(5)
+    db_port, admin0, admin1, gateway7, gateway8, mgmt0, mgmt1 = free_ports(7)
     container = f"oms-smoke-{secrets.token_hex(5)}"
     child_processes = []
     env = dict(os.environ,
@@ -122,7 +123,7 @@ def main():
         REDIS_URL="redis://127.0.0.1:1/0", EXCHANGE_JWT_SECRET=secret,
         ORDER_UPDATE_STREAM_COUNT="2", OMS_SHARD_COUNT="2", OMS_GATEWAY_IDS="7,8",
         WS_INLINE_ORDER_SUBMITTED="1", TEST_ENDPOINTS="1",
-        EXCHANGE_DEPOSIT_TOKEN=deposit_secret,
+        EXCHANGE_DEPOSIT_TOKEN=deposit_secret, OMS_MGMT_TOKEN=mgmt_token,
     )
 
     if legacy:
@@ -199,27 +200,31 @@ def main():
             start("desk-server", binaries / "desk-server", DESK_ID="0", DESK_PORT=str(gateway7))
             wait_for(lambda: ready(gateway7, "/metrics"), "legacy desk", child_processes)
         else:
-            for shard, port in enumerate((admin0, admin1)):
-                start(f"oms-{shard}", binaries / "oms", OMS_SHARD_ID=str(shard), OMS_ADMIN_PORT=str(port))
+            for shard, (port, mgmt) in enumerate(((admin0, mgmt0), (admin1, mgmt1))):
+                start(f"oms-{shard}", binaries / "oms", OMS_SHARD_ID=str(shard), OMS_ADMIN_PORT=str(port),
+                      MGMT_ADDR=f"127.0.0.1:{mgmt}")
                 wait_for(
                     lambda: "OMS ready on Aeron" in (output / f"oms-{shard}.log").read_text(),
                     f"OMS {shard}", child_processes,
                 )
             for instance, port in [(7, gateway7), (8, gateway8)]:
                 start(f"gateway-{instance}", binaries / "gateway", GATEWAY_ID=str(instance),
-                      GATEWAY_ADDR=f"127.0.0.1:{port}")
+                      GATEWAY_ADDR=f"127.0.0.1:{port}",
+                      GATEWAY_OMS_MGMT_TARGETS=f"127.0.0.1:{mgmt0},127.0.0.1:{mgmt1}")
                 wait_for(lambda: ready(port, "/health"), f"gateway {instance}", child_processes)
 
         lsof = shutil.which("lsof")
         if not legacy and lsof:
             for name, process in child_processes:
                 if name.startswith("oms-"):
+                    mgmt = (mgmt0, mgmt1)[int(name[len("oms-"):])]
                     listeners = subprocess.run(
-                        [lsof, "-nP", "-a", "-p", str(process.pid), "-iTCP", "-sTCP:LISTEN"],
+                        [lsof, "-nP", "-a", "-p", str(process.pid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
                         capture_output=True, text=True, check=False,
                     )
-                    assert listeners.returncode == 1 and not listeners.stdout, listeners.stdout
-            print("Both OMS processes have no TCP listeners", flush=True)
+                    ports = [line for line in listeners.stdout.splitlines() if line.startswith("n")]
+                    assert ports == [f"n127.0.0.1:{mgmt}"], listeners.stdout
+            print("Both OMS processes listen only on their management port", flush=True)
 
         if not legacy:
             request = Request(f"http://127.0.0.1:{admin1}/api/balances",
@@ -266,6 +271,27 @@ def main():
                     balances = json.load(response)
                 usdt = next(account for account in balances if account["asset"] == "USDT")
                 assert float(usdt["balance_str"]) == 10_000, balances
+
+        # Fund each trading account through the gateway, which forwards the
+        # transfer to the owning OMS shard's management port over HTTP.
+        transfer_atoms = 5_000 * 100_000_000
+        for uid, port in ((5, gateway7), (6, gateway8)):
+            auth = {"Authorization": f"Bearer {token(secret, uid)}", "Content-Type": "application/json"}
+            req = Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth, data=json.dumps({
+                "direction": "to_trading", "amount_atoms": transfer_atoms,
+                "client_transfer_id": f"smoke-{uid}",
+                "user_id": 11 - uid,  # the other user; ignored, the token decides
+            }).encode())
+            with urlopen(req, timeout=10) as response:
+                transfer = json.load(response)
+            assert transfer["status"] == "done", transfer
+            with urlopen(Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth), timeout=5) as response:
+                listed = json.load(response)["transfers"]
+            assert [row["transfer_id"] for row in listed] == [transfer["transfer_id"]], listed
+            with urlopen(Request(f"http://127.0.0.1:{port}/api/trading-account", headers=auth), timeout=5) as response:
+                account = json.load(response)
+            assert account["equity_atoms"] >= transfer_atoms, account
+        print("Both users funded their trading accounts through the gateway", flush=True)
 
         if matcher_restart or owner_restart:
             def order_request(method, path, body=None):

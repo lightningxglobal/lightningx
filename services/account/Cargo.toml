@@ -20,3 +20,6 @@ anyhow.workspace = true
 [[bin]]
 name = "account-service"
 path = "src/main.rs"
+
+[dev-dependencies]
+tower-service.workspace = true

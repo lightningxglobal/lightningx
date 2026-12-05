@@ -1,4 +1,5 @@
 use super::*;
+use lightning_infra::extract::QueryParams;
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
@@ -71,7 +72,7 @@ pub(super) struct KlinesQuery {
 
 pub(super) async fn handle_klines(
     State(s): State<AppState>,
-    Query(params): Query<KlinesQuery>,
+    QueryParams(params): QueryParams<KlinesQuery>,
 ) -> impl IntoResponse {
     let interval = params.interval.as_deref().unwrap_or("1m");
     // 1500 covers 24 hours of 1m bars, which the public gateway asks for at startup.
@@ -134,7 +135,7 @@ pub(super) struct AggTradesQuery {
 
 pub(super) async fn handle_agg_trades(
     State(s): State<AppState>,
-    Query(q): Query<AggTradesQuery>,
+    QueryParams(q): QueryParams<AggTradesQuery>,
 ) -> impl IntoResponse {
     let interval = q.interval.as_deref().unwrap_or("1s");
     let limit = q.limit.unwrap_or(60).clamp(1, 300);
@@ -230,7 +231,7 @@ pub(super) struct TradeQuery {
 
 pub(super) async fn handle_market_trades(
     State(s): State<AppState>,
-    Query(q): Query<TradeQuery>,
+    QueryParams(q): QueryParams<TradeQuery>,
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(50).min(200);
     let rows = sqlx::query(

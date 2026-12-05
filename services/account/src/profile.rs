@@ -20,7 +20,7 @@ pub(crate) struct UpdateProfileRequest {
 pub(crate) async fn handle_update_profile(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<UpdateProfileRequest>,
+    JsonBody(req): JsonBody<UpdateProfileRequest>,
 ) -> Response {
     let user_id = match auth_claims(&headers) {
         Ok(c) => c.sub,
@@ -41,7 +41,7 @@ pub(crate) struct KycRequest {
 pub(crate) async fn handle_submit_kyc(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<KycRequest>,
+    JsonBody(req): JsonBody<KycRequest>,
 ) -> Response {
     let user_id = match auth_claims(&headers) {
         Ok(c) => c.sub,
@@ -69,7 +69,7 @@ pub(crate) struct ChangePasswordRequest {
 pub(crate) async fn handle_change_password(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<ChangePasswordRequest>,
+    JsonBody(req): JsonBody<ChangePasswordRequest>,
 ) -> Response {
     let user_id = match auth_claims(&headers) {
         Ok(c) => c.sub,

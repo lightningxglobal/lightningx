@@ -11,6 +11,7 @@ use axum::{
     routing::{get, patch, post},
 };
 use lightning_domain::user::profile_service;
+use lightning_infra::extract::JsonBody;
 use lightning_domain::user::user_service::{self, LoginRequest, RegisterRequest};
 use serde::Deserialize;
 use serde_json::json;
@@ -72,4 +73,39 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower_service::Service;
+
+    /// A body that is not valid JSON is a JSON 400 on every route that
+    /// takes one; no database is reached.
+    #[tokio::test]
+    async fn refused_json_body_is_a_json_400() {
+        let lazy = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let mut app = router(AppState { db: Arc::new(lazy) });
+        for (method, uri) in [
+            ("POST", "/api/auth/register"),
+            ("POST", "/api/auth/login"),
+            ("PATCH", "/api/user/profile"),
+            ("POST", "/api/kyc"),
+            ("PATCH", "/api/user/password"),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{"))
+                .unwrap();
+            let response = app.call(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body["error"].is_string(), "{method} {uri}: {body}");
+        }
+    }
 }

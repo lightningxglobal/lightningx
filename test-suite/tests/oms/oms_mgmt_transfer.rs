@@ -105,6 +105,19 @@ async fn wallet(pg: &PgPool, user: i64) -> i64 {
         .expect("wallet")
 }
 
+/// Wallet plus trading cash as stored, in one snapshot. A Pending transfer
+/// out has changed neither, so this sum stays at what was paid in.
+async fn wallet_plus_cash(pg: &PgPool, user: i64) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT')
+              + COALESCE((SELECT cash_atoms FROM risk_accounts WHERE user_id = $1), 0)",
+    )
+    .bind(user)
+    .fetch_one(pg)
+    .await
+    .expect("wallet plus cash")
+}
+
 async fn status(pg: &PgPool, id: i64) -> i16 {
     sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1")
         .bind(id)
@@ -159,6 +172,14 @@ async fn transfers_over_the_management_port() {
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
     let _drill_guard = DrillGuard::acquire();
+    // Shared database: this run's engine starts order ids at 1 again, and
+    // the OMS boot matches open orders to trades by bare order id, so an
+    // open order another test left behind would meet that test's trades
+    // and stop the boot. Close leftovers; orders are never deleted.
+    sqlx::query("UPDATE orders SET status = 'CANCELED', updated_at = NOW() WHERE status IN ('PENDING', 'TRADING')")
+        .execute(&pg)
+        .await
+        .expect("close leftover open orders");
 
     let _engine = spawn("exchange-engine", &aeron_dir, &control, &[("ENGINE_IDLE_SPINS", "1000".into())]);
     let mut pg_writer = spawn("pg-writer", &aeron_dir, &control, &[]);
@@ -202,6 +223,7 @@ async fn transfers_over_the_management_port() {
     let again = transfer(&http, user, "to_trading", 600_000, "in-1").await;
     assert_eq!((again["transfer_id"].as_i64(), again["status"].as_str()), (Some(id_in), Some("done")));
     assert_eq!((wallet(&pg, user).await, equity(&http, user).await), (400_000, 600_000));
+    assert_eq!(wallet_plus_cash(&pg, user).await, 1_000_000);
 
     // Out while pg-writer is stopped: applied in memory, the row stays
     // Pending. The OMS dies and restarts at once while pg-writer is still
@@ -214,6 +236,12 @@ async fn transfers_over_the_management_port() {
     let id_out = out["transfer_id"].as_i64().unwrap();
     assert_eq!(out["status"], "pending");
     assert_eq!(equity(&http, user).await, 400_000);
+    // A client that timed out retries with the same id: the worker answers
+    // from the outcome it recorded and moves nothing a second time.
+    let retry = transfer(&http, user, "to_funding", 200_000, "out-1").await;
+    assert_eq!((retry["transfer_id"].as_i64(), retry["status"].as_str()), (Some(id_out), Some("pending")));
+    assert_eq!(equity(&http, user).await, 400_000, "a retry must not debit again");
+    assert_eq!(wallet_plus_cash(&pg, user).await, 1_000_000, "a Pending transfer out moved nothing in PG");
     oms.kill9();
     oms = spawn_oms(&aeron_dir, &control);
     wait_mgmt_up(&http).await;
@@ -229,6 +257,10 @@ async fn transfers_over_the_management_port() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(wallet(&pg, user).await, 600_000, "no second credit");
     assert_eq!(equity(&http, user).await, 400_000, "trading account debited exactly once");
+    let retry = transfer(&http, user, "to_funding", 200_000, "out-1").await;
+    assert_eq!((retry["transfer_id"].as_i64(), retry["status"].as_str()), (Some(id_out), Some("done")));
+    assert_eq!((wallet(&pg, user).await, equity(&http, user).await), (600_000, 400_000));
+    assert_eq!(wallet_plus_cash(&pg, user).await, 1_000_000, "wallet plus trading cash unchanged");
 
     for sql in [
         "DELETE FROM transfers WHERE user_id = $1",

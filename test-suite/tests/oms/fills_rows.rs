@@ -18,6 +18,12 @@
 //!      fills, both A's.
 //!
 //! The insurance fund grows by exactly the fees of the fills, every trade.
+//!
+//! Trade 1 also checks the ids customers see: the maker's WS ORDER_UPDATE
+//! (both modes, the split one through the gateway) and, single desk only
+//! (`DESK_PUBLIC_MARKET_DATA=1`), the public TRADE_MSG, bytes [41..49],
+//! carry the `trade_id` of the `fills` row. The split stack has no
+//! pub-gateway, so its TRADE_MSG is not checked here.
 
 #[path = "../service_bin/mod.rs"]
 mod service_bin;
@@ -30,6 +36,7 @@ use std::time::Duration;
 
 use common::*;
 use lightning_infra::db;
+use fastwebsockets::Frame;
 use lightning_model::{Liquidity, Side};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -315,9 +322,41 @@ async fn expect_fund(pg: &PgPool, fund_before: i64, fees: i64, what: &str) {
     }
 }
 
+/// Reads A's socket until the maker's ORDER_UPDATE for `maker_order` that
+/// carries a trade id (and, with `public`, a TRADE_MSG of `SYMBOL`) has
+/// arrived; the trade ids of the two, `0` when not asked for.
+async fn ws_trade_ids(socket: &mut WsSocket, maker_order: i64, public: bool) -> (u64, u64) {
+    use lightning_transport::wire::ws_sbe::{ORDER_UPDATE, TRADE_MSG, decode_order_update, sym8_to_str};
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let (mut update_id, mut trade_msg_id) = (0, 0);
+    while update_id == 0 || (public && trade_msg_id == 0) {
+        let frame = tokio::time::timeout_at(deadline, socket.read_frame())
+            .await
+            .unwrap_or_else(|_| panic!("ws: maker update id {update_id}, TRADE_MSG id {trade_msg_id} after 15 s"))
+            .expect("ws read");
+        let payload = &frame.payload[..];
+        match payload.first() {
+            Some(&ORDER_UPDATE) => {
+                if let Some(u) = decode_order_update(payload)
+                    && u.order_id == maker_order as u64
+                    && u.trade_id != 0
+                {
+                    update_id = u.trade_id;
+                }
+            }
+            Some(&TRADE_MSG) if payload.len() == 49 && sym8_to_str(&payload[33..41]) == SYMBOL => {
+                trade_msg_id = u64::from_le_bytes(payload[41..49].try_into().unwrap());
+            }
+            _ => {}
+        }
+    }
+    (update_id, trade_msg_id)
+}
+
 /// The scenario of the module docs: A (maker) and B are funded
-/// `(user_id, token)` pairs, `rest` the REST base URL.
-async fn scenario(pg: &PgPool, rest: &str, a: &(i64, String), b: &(i64, String)) {
+/// `(user_id, token)` pairs, `rest` the REST base URL, `ws_port` the port
+/// of the WS endpoint (`public`: it also serves public market data).
+async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, public: bool, a: &(i64, String), b: &(i64, String)) {
     let http = http_client();
     let fund_before = insurance_fund(pg).await;
     let maker = i16::from(Liquidity::Maker.code());
@@ -325,6 +364,12 @@ async fn scenario(pg: &PgPool, rest: &str, a: &(i64, String), b: &(i64, String))
     let (buy, sell) = (i16::from(Side::Buy.code()), i16::from(Side::Sell.code()));
 
     // 1. A rests a sell, B takes it: both open a position.
+    let mut socket = ws_connect(ws_port, &a.1).await;
+    if public {
+        let subscribe = json!({"type": "subscribe", "channels": [format!("trades.{SYMBOL}")]}).to_string();
+        socket.write_frame(Frame::text(subscribe.into_bytes().into())).await.expect("ws subscribe");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     let a_sell = rest_place(&http, rest, &a.1, "sell", "150").await;
     wait_status(pg, a_sell, lightning_model::OrderStatus::Open).await;
     let b_buy = rest_place(&http, rest, &b.1, "buy", "150").await;
@@ -338,6 +383,11 @@ async fn scenario(pg: &PgPool, rest: &str, a: &(i64, String), b: &(i64, String))
     }
     assert!(t.fee_atoms > 0, "the taker pays a fee: {t:?}");
     assert_eq!(trade_row(pg, first).await, (b_buy, a_sell, buy, 150 * ONE_USDT, QTY_ATOMS));
+    let (update_id, trade_msg_id) = ws_trade_ids(&mut socket, a_sell, public).await;
+    assert_eq!(update_id, first as u64, "the maker's ORDER_UPDATE carries the fills row's trade id");
+    if public {
+        assert_eq!(trade_msg_id, first as u64, "TRADE_MSG carries the fills row's trade id");
+    }
     let mut fees = m.fee_atoms + t.fee_atoms;
     expect_fund(pg, fund_before, fees, "trade 1").await;
 
@@ -417,7 +467,7 @@ async fn single_desk_fills() {
     }
     assert_eq!(users.len(), 2, "need two shard-0 users");
 
-    scenario(&pg, &rest, &users[0], &users[1]).await;
+    scenario(&pg, &rest, DESK_PORT, true, &users[0], &users[1]).await;
     println!("FILLS-ROWS-TEST-RAN single_desk_fills");
 }
 
@@ -482,6 +532,6 @@ async fn split_fills() {
     }
     let (a, b) = (a.expect("a shard-0 user"), b.expect("a shard-1 user"));
 
-    scenario(&pg, &rest, &a, &b).await;
+    scenario(&pg, &rest, GATEWAY_PORT, false, &a, &b).await;
     println!("FILLS-ROWS-TEST-RAN split_fills");
 }

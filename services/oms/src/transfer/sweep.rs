@@ -69,7 +69,7 @@ pub(crate) async fn hydrate_and_redeliver(
 ) -> anyhow::Result<HydrateStats> {
     let (stats, pending) =
         hydrate_with_pending_transfers(engine, db, shard, owner, open_orders, refuse_inconsistent_orders).await?;
-    rebuild_order_margins(engine, &order_margin_by_user(open_orders), queue);
+    rebuild_order_margins(engine, &order_margin_by_user(open_orders), owner, queue);
     let repo = TransferRepository::new(db);
     let exec = Executor::Direct { engine, queue };
     for row in &pending {

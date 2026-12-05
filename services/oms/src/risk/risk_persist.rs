@@ -120,17 +120,31 @@ pub(crate) fn risk_account_payload(s: AccountSnapshot) -> RiskAccountSetPayload 
 }
 
 /// Boot, after hydrate and before the Pending transfers are re-delivered:
-/// every hydrated account's order margin becomes the margin its restored
-/// open orders hold (`order_margins`, per user; none = 0). The hydrated
-/// value comes from `risk_accounts` and can include orders the engine
-/// closed in PostgreSQL without an event. A changed account is snapshotted
-/// with the next version, so pg-writer applies the corrected row.
+/// the order margin of every hydrated account `owner` (shard, shard count;
+/// the rule the Pending-transfer re-delivery uses) owns becomes the margin
+/// its restored open orders hold (`order_margins`, per user; none = 0).
+/// The hydrated value comes from `risk_accounts` and can include orders the
+/// engine closed in PostgreSQL without an event. A changed account is
+/// snapshotted with the next version, so pg-writer applies the corrected
+/// row. Accounts of other owners (several desks each hydrate every
+/// account) keep what was hydrated: their owner persists them, and a
+/// snapshot from here would carry this process's stale copy.
+///
+/// The restored margins use each symbol's current `default_leverage`, as
+/// the open orders' fills will; a leverage changed since an order was
+/// placed moves its reservation to the new value.
 pub(crate) fn rebuild_order_margins(
     engine: &RiskEngine,
     order_margins: &std::collections::HashMap<i64, i64>,
+    (shard, shard_count): (u16, u16),
     queue: &crossbeam_queue::ArrayQueue<PersistFrame>,
 ) {
-    let users: Vec<i64> = engine.accounts.iter().map(|acct| *acct.key()).collect();
+    let users: Vec<i64> = engine
+        .accounts
+        .iter()
+        .map(|acct| *acct.key())
+        .filter(|user_id| user_id % i64::from(shard_count) == i64::from(shard))
+        .collect();
     for user_id in users {
         let order_margin = order_margins.get(&user_id).copied().unwrap_or(0);
         if engine.rebuild_order_margin(user_id, order_margin) {

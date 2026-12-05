@@ -953,6 +953,53 @@ mod tests {
         assert_eq!(order_margin, BUY_MARGIN);
     }
 
+    /// Several desks each hydrate every account, but a desk rebuilds and
+    /// persists only the accounts it owns (the owner rule of the Pending
+    /// transfers); another desk's account keeps what was hydrated.
+    #[tokio::test]
+    async fn boot_rebuilds_only_the_accounts_this_process_owns() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        // Shard counts no other test uses; 2n fits the u16 owner count.
+        const N: u16 = 30_011;
+        let n = i64::from(N);
+        let owned = boot_user(&pg).await;
+        // Same hydrate shard (mod n), the other owner (mod 2n).
+        let other = owned + n;
+        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')")
+            .bind(other)
+            .bind(format!("oms_preload_other_{}@lightning.test", nanos()))
+            .execute(&pg)
+            .await
+            .unwrap();
+        for user in [owned, other] {
+            insert_risk_account(&pg, user, 100 * ONE_USDT, 40 * ONE_USDT, 3).await;
+        }
+
+        let engine = lightning_domain::risk::RiskEngine::new();
+        let queue = crossbeam_queue::ArrayQueue::new(16);
+        let transfers = crate::transfer::TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let shard = ((owned % n) as u16, N);
+        let owner = ((owned % (2 * n)) as u16, 2 * N);
+        crate::transfer::sweep::hydrate_and_redeliver(
+            &engine, &pg, Some(shard), owner, &transfers, &queue, &DashMap::new(), false,
+        )
+        .await
+        .unwrap();
+
+        let order_margin = |user| engine.account_view(user).unwrap().order_margin;
+        let snapshots: Vec<i64> = std::iter::from_fn(|| queue.pop())
+            .filter_map(|f| f.as_risk_account_set().map(|a| a.user_id))
+            .collect();
+        for user in [owned, other] {
+            cleanup_boot_user(&pg, user).await;
+        }
+        assert_eq!((order_margin(owned), order_margin(other)), (0, 40 * ONE_USDT));
+        assert_eq!(snapshots, vec![owned]);
+    }
+
     /// No open order left: a stale persisted order margin goes to 0.
     #[tokio::test]
     async fn boot_clears_a_stale_order_margin_without_open_orders() {

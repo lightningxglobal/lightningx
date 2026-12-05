@@ -11,15 +11,31 @@ pub(super) async fn ws_place_orders(
     let received_ms = crate::runtime::now_ms();
     let user_id = match session.user_id {
         Some(id) => id,
-        None => return Some(ws_sbe::encode_error("Not authenticated")),
+        None => return Some(ws_sbe::encode_auth_error("not authenticated")),
+    };
+    // Cap batch at 40 orders.
+    let orders = if orders.len() > 40 {
+        &orders[..40]
+    } else {
+        &orders[..]
+    };
+    // A refusal of the whole batch before any id: every order rejected
+    // with the reason.
+    let refuse_all = |reason: OrderReason| {
+        let results: Vec<_> = orders
+            .iter()
+            .map(|o| (coid_number(&PlaceOrderInput::from_json(o)), 0, OrderStatus::Rejected, Some(reason)))
+            .collect();
+        Some(ws_sbe::encode_orders_placed(&batch_id, &results))
     };
     // Batch costs one place-token per contained order.
     for _ in 0..orders.len() {
-        if let Err(reason) = state
+        if state
             .rate_limiter
             .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
+            .is_err()
         {
-            return Some(ws_sbe::encode_error(reason));
+            return refuse_all(OrderReason::RateLimited);
         }
     }
     if !is_user_owned_by_this_desk(state, user_id) {
@@ -29,13 +45,6 @@ pub(super) async fn ws_place_orders(
         )));
     }
 
-    // Cap batch at 40 orders.
-    let orders = if orders.len() > 40 {
-        &orders[..40]
-    } else {
-        &orders[..]
-    };
-
     // ── Aeron fast path: parse all → reserve margin → batch-publish ──────────────
     // All N SBE requests are published in one Aeron write so the engine sees the
     // full batch before the next 10ms depth snapshot.
@@ -43,7 +52,7 @@ pub(super) async fn ws_place_orders(
         // D12: refuse the whole batch before any id or reservation while
         // the persist queue is near full (no ids, no rows).
         if !crate::runtime::persist_admits(state.persist_pub.as_deref()) {
-            return Some(ws_sbe::encode_error("system busy"));
+            return refuse_all(OrderReason::SystemBusy);
         }
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use lightning_transport::OrderMeta;
@@ -514,6 +523,63 @@ mod tests {
     use crate::entry::ws::session::WsSession;
     use lightning_transport::wire::persist_event::PersistFrame;
     use std::sync::Arc;
+
+    fn batch_of(n: usize) -> Vec<serde_json::Value> {
+        (0..n)
+            .map(|i| serde_json::json!({
+                "client_order_id": format!("{}", 100 + i), "symbol": "BTC_USDT", "side": "buy",
+                "order_type": "limit", "price": "50000", "qty": "0.01",
+            }))
+            .collect()
+    }
+
+    /// (coid slot, order id, status, reason) of each ORDERS_PLACED entry.
+    fn entries(frame: &[u8]) -> Vec<(u64, u64, u8, u8)> {
+        assert_eq!(frame[0], ws_sbe::ORDERS_PLACED);
+        let count = u16::from_le_bytes([frame[17], frame[18]]) as usize;
+        (0..count)
+            .map(|i| {
+                let e = &frame[25 + 24 * i..25 + 24 * (i + 1)];
+                (u64::from_le_bytes(e[..8].try_into().unwrap()), u64::from_le_bytes(e[8..16].try_into().unwrap()), e[16], e[17])
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_batch_is_an_auth_error() {
+        let state = crate::entry::rest::test_state(7);
+        let mut session = WsSession::new();
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &state, None).await.unwrap();
+        assert_eq!(reply[0], ws_sbe::AUTH_ERROR);
+    }
+
+    /// A refusal of the whole batch (rate limit, D12 busy) answers every
+    /// order in ORDERS_PLACED with its reason, before any id.
+    #[tokio::test]
+    async fn whole_batch_refusals_name_their_reason_per_order() {
+        let mut session = WsSession::new();
+        session.user_id = Some(7);
+        let limited = AppState {
+            rate_limiter: Arc::new(crate::entry::rate_limit::SharedRateLimiter::new(
+                Some(crate::entry::rate_limit::RateLimitPolicy { requests_per_second: 1, burst_capacity: 1 }),
+                None,
+            )),
+            ..crate::entry::rest::test_state(7)
+        };
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &limited, None).await.unwrap();
+        assert_eq!(entries(&reply), vec![(100, 0, 6, 38), (101, 0, 6, 38)]);
+
+        let busy = crate::entry::rest::test_state(7);
+        let persist = busy.persist_pub.clone().unwrap();
+        let near_full = persist.capacity() - crate::runtime::admission_headroom(persist.capacity());
+        for _ in 0..near_full {
+            assert!(persist.push(PersistFrame::zero()).is_ok());
+        }
+        let next_id = busy.next_order_id.load(Ordering::Relaxed);
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &busy, None).await.unwrap();
+        assert_eq!(entries(&reply), vec![(100, 0, 6, 39), (101, 0, 6, 39)]);
+        assert_eq!(busy.next_order_id.load(Ordering::Relaxed), next_id, "no id allocated");
+    }
 
     /// D12: a batch whose rows are owed while the persist queue is full
     /// publishes them after releasing the user's lock — another thread

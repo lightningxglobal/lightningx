@@ -679,8 +679,8 @@ pub(super) async fn ws_place_order(
                     }
                 }
                 // Four account legs + fund audit in one transaction. No trade
-                // row: trades are keyed by the engine's trade id, which the
-                // standalone engine does not assign.
+                // row: pg-writer is the single writer of trades, and the
+                // standalone engine (legacy only) assigns no trade ids.
                 let _ = repo
                     .settle_trade_atoms(
                         buyer_id,
@@ -693,7 +693,6 @@ pub(super) async fn ws_place_order(
                             .unwrap_or(lightning_domain::money::AmountAtoms::ZERO),
                         lightning_domain::money::AmountAtoms::ZERO,
                         lightning_domain::money::AmountAtoms::ZERO,
-                        None,
                     )
                     .await;
 
@@ -787,22 +786,6 @@ pub(super) async fn ws_place_order(
                     let _ = tx.try_send((ws_sbe::encode_order_update(&maker_update), 0));
                 }
             }
-
-            // Insert trade record with both sides.
-            let (buy_oid, sell_oid) = if side == "buy" {
-                (Some(db_order_id), Some(maker_order_id as i64))
-            } else {
-                (Some(maker_order_id as i64), Some(db_order_id))
-            };
-            let _ = sqlx::query(
-                "INSERT INTO trades (symbol, buy_order_id, sell_order_id, price_atoms, quantity_atoms, created_at)
-                 VALUES ($1, $2, $3, $4, $5, NOW())",
-            )
-            .bind(&symbol).bind(buy_oid).bind(sell_oid)
-            .bind(lightning_domain::money::AmountAtoms::from_f64_round(fp).map(|a| a.atoms()).unwrap_or(0))
-            .bind(lightning_domain::money::AmountAtoms::from_f64_round(fq).map(|a| a.atoms()).unwrap_or(0))
-            .execute(state.db.as_ref())
-            .await;
         }
 
         // Release unfilled frozen amount for IOC/FOK that partially filled.

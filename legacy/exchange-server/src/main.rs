@@ -7,106 +7,10 @@ use lightning_matching_core::order::{Order, Side, TimeInForce};
 use lightning_oms::entry::rest::{AppState, UserTxRegistry, router};
 use lightning_oms::entry::ws::market_data_broadcaster;
 use lightning_storage::pg::account_repository::AccountRepository;
-use sqlx::PgPool;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
-
-/// Seed demo K-line trade history on first startup so charts show meaningful data.
-/// Idempotent: skips a symbol if it already has any trades in the DB.
-/// Does NOT place limit orders — the market-maker provides all live orderbook liquidity.
-async fn seed_demo_if_empty(pool: &PgPool) {
-    let eth_has_trades: bool =
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM trades WHERE symbol='ETH_USDT' LIMIT 1")
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0)
-            > 0;
-
-    let btc_has_trades: bool =
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM trades WHERE symbol='BTC_USDT' LIMIT 1")
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0)
-            > 0;
-
-    if eth_has_trades && btc_has_trades {
-        tracing::info!("Demo trade history already present, skipping seed");
-        return;
-    }
-
-    // Insert dense seed trade history (3 hours, every 25 s) so K-line charts
-    // show meaningful OHLCV variation across 1m / 5m / 15m / 1h intervals.
-    if !eth_has_trades {
-        let _ = sqlx::query(
-            "INSERT INTO trades (symbol, price_atoms, quantity_atoms, buy_fee_atoms, sell_fee_atoms, created_at)
-             SELECT 'ETH_USDT',
-                    ROUND((
-                    3000.0
-                      + 80.0 * sin(extract(epoch from ts) / 1800.0)
-                      + 15.0 * sin(extract(epoch from ts) /  300.0)
-                      +  4.0 * sin(extract(epoch from ts) /   60.0)
-                    ) * 100000000)::BIGINT,
-                    ROUND((0.05 + 0.08 * abs(sin(extract(epoch from ts) / 47.0))) * 100000000)::BIGINT,
-                    0, 0,
-                    ts + (((extract(epoch from ts)::bigint * 1337 + 271828) % 9999) * interval '1 microsecond')
-             FROM generate_series(
-                 NOW() - INTERVAL '3 hours',
-                 NOW() - INTERVAL '30 seconds',
-                 '25 seconds'::interval
-             ) AS gs(ts)",
-        )
-        .execute(pool)
-        .await;
-
-        let _ = sqlx::query(
-            "INSERT INTO trades (symbol, price_atoms, quantity_atoms, buy_fee_atoms, sell_fee_atoms, created_at)
-             SELECT 'SOL_USDT',
-                    ROUND((
-                    150.0
-                      + 6.0 * sin(extract(epoch from ts) / 1800.0)
-                      + 1.5 * sin(extract(epoch from ts) /  300.0)
-                      + 0.4 * sin(extract(epoch from ts) /   60.0)
-                    ) * 100000000)::BIGINT,
-                    ROUND((0.5 + 0.8 * abs(sin(extract(epoch from ts) / 53.0))) * 100000000)::BIGINT,
-                    0, 0,
-                    ts + (((extract(epoch from ts)::bigint * 2311 + 161803) % 9999) * interval '1 microsecond')
-             FROM generate_series(
-                 NOW() - INTERVAL '3 hours',
-                 NOW() - INTERVAL '30 seconds',
-                 '25 seconds'::interval
-             ) AS gs(ts)",
-        )
-        .execute(pool)
-        .await;
-        tracing::info!("Demo trade history seeded for ETH_USDT + SOL_USDT");
-    }
-
-    if !btc_has_trades {
-        let _ = sqlx::query(
-            "INSERT INTO trades (symbol, price_atoms, quantity_atoms, buy_fee_atoms, sell_fee_atoms, created_at)
-             SELECT 'BTC_USDT',
-                    ROUND((
-                    51000.0
-                      + 400.0 * sin(extract(epoch from ts) / 1800.0)
-                      +  80.0 * sin(extract(epoch from ts) /  300.0)
-                      +  20.0 * sin(extract(epoch from ts) /   60.0)
-                    ) * 100000000)::BIGINT,
-                    ROUND((0.002 + 0.004 * abs(sin(extract(epoch from ts) / 41.0))) * 100000000)::BIGINT,
-                    0, 0,
-                    ts + (((extract(epoch from ts)::bigint * 997 + 314159) % 9999) * interval '1 microsecond')
-             FROM generate_series(
-                 NOW() - INTERVAL '3 hours',
-                 NOW() - INTERVAL '30 seconds',
-                 '25 seconds'::interval
-             ) AS gs(ts)",
-        )
-        .execute(pool)
-        .await;
-        tracing::info!("Demo trade history seeded for BTC_USDT");
-    }
-}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -349,7 +253,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    seed_demo_if_empty(&pool).await;
 
     let read_pool = Arc::new(lightning_oms::conn::read_actor::ReadActorPool::new());
     let market_fanout = Arc::new(lightning_oms::entry::rest::MarketFanout::new_with_actors(

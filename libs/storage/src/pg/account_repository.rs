@@ -11,17 +11,6 @@ use lightning_domain::user::models::DbAccount;
 use anyhow::{Result, anyhow};
 use sqlx::PgPool;
 
-/// Trade row recorded atomically with the settlement legs, keyed by
-/// (symbol, trade_id). `taker_side` is a `lightning_model::Side` code.
-#[derive(Debug, Clone)]
-pub struct SettleTradeRecord {
-    pub symbol: String,
-    pub trade_id: i64,
-    pub buy_order_id: i64,
-    pub sell_order_id: i64,
-    pub taker_side: i16,
-}
-
 pub struct AccountRepository<'a> {
     pool: &'a PgPool,
 }
@@ -485,7 +474,6 @@ impl<'a> AccountRepository<'a> {
             AmountAtoms::from_f64_round(quantity)?,
             AmountAtoms::from_f64_round(buy_fee)?,
             AmountAtoms::from_f64_round(sell_fee)?,
-            None,
         )
         .await
     }
@@ -498,10 +486,7 @@ impl<'a> AccountRepository<'a> {
     /// Quote conservation holds by construction:
     ///   buyer_debit = cost + buy_fee = (cost - sell_fee) + (buy_fee + sell_fee)
     ///               = seller_credit + fee_revenue.
-    /// `trade`: when provided, the trade row is INSERTed in the SAME
-    /// transaction as the four account legs (idempotent via the
-    /// (symbol, trade_id) key) — settlement and trade record commit or roll
-    /// back together.
+    /// No trade row: pg-writer is the single writer of `trades` / `fills`.
     #[allow(clippy::too_many_arguments)]
     pub async fn settle_trade_atoms(
         &self,
@@ -513,7 +498,6 @@ impl<'a> AccountRepository<'a> {
         quantity: AmountAtoms,
         buy_fee: AmountAtoms,
         sell_fee: AmountAtoms,
-        trade: Option<&SettleTradeRecord>,
     ) -> Result<()> {
         let cost = price.checked_mul_scaled(quantity)?;
         let buyer_debit = cost.checked_add(buy_fee)?;
@@ -522,36 +506,6 @@ impl<'a> AccountRepository<'a> {
             return Err(anyhow!("sell fee exceeds trade cost"));
         }
         let mut tx = self.pool.begin().await?;
-
-        // Idempotency anchor: insert the trade row FIRST.
-        // ON CONFLICT (symbol, trade_id) DO NOTHING means a
-        // replayed call skips the INSERT (rows_affected == 0) and we
-        // return early — the 4 account UPDATEs below are NOT re-executed,
-        // so there is no double-debit/double-credit on replay.
-        if let Some(t) = trade {
-            let inserted = sqlx::query(
-                "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id,
-                                     taker_side, price_atoms, quantity_atoms)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (symbol, trade_id) DO NOTHING",
-            )
-            .bind(&t.symbol)
-            .bind(t.trade_id)
-            .bind(t.buy_order_id)
-            .bind(t.sell_order_id)
-            .bind(t.taker_side)
-            .bind(price.atoms())
-            .bind(quantity.atoms())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| anyhow!("settle trade insert: {e}"))?;
-
-            if inserted.rows_affected() == 0 {
-                // Duplicate — already settled. Skip all account updates.
-                tx.rollback().await.ok();
-                return Ok(());
-            }
-        }
 
         // Buyer: deduct frozen quote (cost + fee), credit base
         sqlx::query(
@@ -611,8 +565,9 @@ impl<'a> AccountRepository<'a> {
         .await
         .map_err(|e| anyhow!("settle stmt-4: {e}"))?;
 
-        // Fund audit: all four legs, same transaction.
-        let trade_ref = trade.map(|t| t.buy_order_id).unwrap_or(0);
+        // Fund audit: all four legs, same transaction. No trade to refer
+        // to (the legacy standalone engine assigns no trade ids).
+        let trade_ref = 0;
         fund_audit(&mut tx, buyer_id, quote_asset, "settle_debit", buyer_debit.atoms(), trade_ref)
             .await?;
         fund_audit(&mut tx, buyer_id, base_asset, "settle_credit", quantity.atoms(), trade_ref)
@@ -662,102 +617,5 @@ mod tests {
         assert!(i64::MAX.checked_add(1).is_none());
         assert!(i64::MAX.checked_add(0).is_some());
         assert_eq!(i64::MAX.checked_add(0).unwrap(), i64::MAX);
-    }
-
-    /// Idempotent settle_trade_atoms (A1): calling with the same
-    /// (symbol, trade_id) a second time must be a no-op.
-    /// Requires a live PostgreSQL database — skipped in unit-test runs.
-    #[sqlx::test]
-    #[ignore]
-    async fn test_settle_trade_atoms_idempotent(pool: sqlx::PgPool) {
-        use super::{AccountRepository, SettleTradeRecord};
-        use lightning_domain::money::AmountAtoms;
-
-        let repo = AccountRepository::new(&pool);
-
-        let buyer_id = 1i64;
-        let seller_id = 2i64;
-
-        // Seed accounts with enough balance/frozen.
-        sqlx::query(
-            "INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
-             VALUES ($1, 'USDT', 1000000, 1000000),
-                    ($2, 'BTC',  1000000, 1000000)
-             ON CONFLICT (user_id, asset) DO UPDATE
-               SET balance_atoms = EXCLUDED.balance_atoms,
-                   frozen_atoms  = EXCLUDED.frozen_atoms",
-        )
-        .bind(buyer_id)
-        .bind(seller_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let trade = SettleTradeRecord {
-            symbol: "BTC_USDT".to_string(),
-            trade_id: 9001,
-            buy_order_id: 9001,
-            sell_order_id: 9002,
-            taker_side: 1,
-        };
-        let price = AmountAtoms::from_atoms(100_0000_0000i64); // 100 USDT
-        let qty = AmountAtoms::from_atoms(1_0000_0000i64); // 1 BTC
-        let fee = AmountAtoms::from_atoms(0);
-
-        // First call — should settle.
-        repo.settle_trade_atoms(
-            buyer_id, seller_id, "BTC", "USDT", price, qty, fee, fee, Some(&trade),
-        )
-        .await
-        .unwrap();
-
-        // Snapshot balances after first call.
-        let buyer_usdt: i64 = sqlx::query_scalar(
-            "SELECT balance_atoms FROM accounts WHERE user_id=$1 AND asset='USDT'",
-        )
-        .bind(buyer_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        let seller_btc: i64 = sqlx::query_scalar(
-            "SELECT balance_atoms FROM accounts WHERE user_id=$1 AND asset='BTC'",
-        )
-        .bind(seller_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        // Second call — duplicate trade, must be a no-op.
-        repo.settle_trade_atoms(
-            buyer_id, seller_id, "BTC", "USDT", price, qty, fee, fee, Some(&trade),
-        )
-        .await
-        .unwrap();
-
-        let buyer_usdt_after: i64 = sqlx::query_scalar(
-            "SELECT balance_atoms FROM accounts WHERE user_id=$1 AND asset='USDT'",
-        )
-        .bind(buyer_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        let seller_btc_after: i64 = sqlx::query_scalar(
-            "SELECT balance_atoms FROM accounts WHERE user_id=$1 AND asset='BTC'",
-        )
-        .bind(seller_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        assert_eq!(
-            buyer_usdt, buyer_usdt_after,
-            "buyer USDT balance must not change on replay"
-        );
-        assert_eq!(
-            seller_btc, seller_btc_after,
-            "seller BTC balance must not change on replay"
-        );
     }
 }

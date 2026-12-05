@@ -20,6 +20,7 @@ mod service_bin;
 #[path = "../common/mod.rs"]
 mod common;
 
+use lightning_transport::{side_to_wire, tif_to_wire};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -56,8 +57,8 @@ fn order(id: u64, side: Side, price: i64, qty: i64, stream: i32, tif: TimeInForc
         participant_id: 7,
         price_ticks: price,
         quantity_lots: qty,
-        side: side.code(),
-        time_in_force: tif.code(),
+        side: side_to_wire(side),
+        time_in_force: tif_to_wire(tif),
         response_stream_id: stream,
         reduce_only: 0,
         _pad: [0; 9],

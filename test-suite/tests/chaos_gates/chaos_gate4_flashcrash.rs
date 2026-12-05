@@ -5,7 +5,7 @@
 //! Asserts the full lifecycle end-to-end through the wire:
 //!   1. trades at the anchor price flow normally;
 //!   2. a fill > ENGINE_CB_BPS away from the window anchor TRIPS the
-//!      breaker: new orders are rejected with reason circuit_breaker (42);
+//!      breaker: new orders are rejected with reject_reason 10 (circuit_breaker);
 //!   3. cancels still pass during the halt (participants can pull quotes);
 //!   4. after ENGINE_CB_COOLDOWN_MS, order flow resumes (ACCEPTED again).
 
@@ -15,6 +15,7 @@ mod service_bin;
 #[path = "../common/mod.rs"]
 mod common;
 
+use lightning_transport::{side_to_wire, tif_to_wire};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,7 +36,7 @@ const CONTROL_PORT: u16 = 18960;
 const SYMBOL: &str = "BTC_USDT";
 const CB_BPS: &str = "500"; // 5% intra-window move trips
 const CB_COOLDOWN_MS: u64 = 3_000;
-const REASON_CIRCUIT_BREAKER: u8 = 42; // OrderReason::CircuitBreaker
+const REASON_CIRCUIT_BREAKER: u8 = 10; // engine wire reject code since before the model codes
 
 fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     let mut cmd = Command::new(service_bin::path("exchange-engine"));
@@ -59,8 +60,8 @@ fn order(id: u64, side: Side, price_ticks: i64, qty_lots: i64, stream: i32) -> N
         participant_id: 9,
         price_ticks,
         quantity_lots: qty_lots,
-        side: side.code(),
-        time_in_force: TimeInForce::GTC.code(),
+        side: side_to_wire(side),
+        time_in_force: tif_to_wire(TimeInForce::GTC),
         response_stream_id: stream,
         reduce_only: 0,
         _pad: [0; 9],
@@ -161,6 +162,17 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
             })
         };
 
+        // ── 0. Bytes outside the wire code set are rejected, not defaulted ─
+        // Old-scheme reject code 2 (invalid order), as an old OMS expects.
+        for (side, tif) in [(2u8, 0u8), (255, 0), (0, 4), (1, 255)] {
+            let bad = NewOrderRequest { side, time_in_force: tif, ..order(next_id, Side::Buy, 10_000, 10, resp_stream) };
+            next_id += 1;
+            let (k, reason, _) = outcome(&mut order_pub, &mut updates, &client, &bad);
+            assert_eq!(k, Some(OrderUpdateKind::Rejected), "side {side} tif {tif} rejected");
+            assert_eq!(reason, 2, "side {side} tif {tif}: old invalid-order code");
+        }
+        eprintln!("flashcrash: invalid side / tif bytes rejected with code 2");
+
         // ── 1. Anchor the breaker window at 10000 ticks ──────────────────
         // Maker sell @10000 rests; buy @10000 fills → trade at anchor.
         let m1 = order(next_id, Side::Sell, 10_000, 10, resp_stream);
@@ -185,14 +197,14 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
         let t_trip = Instant::now();
         eprintln!("flashcrash: -6% print — breaker must now be tripped");
 
-        // ── 3. Halt: new orders rejected with circuit_breaker ──────────────────
+        // ── 3. Halt: new orders rejected with reason 10 ──────────────────
         let probe = order(next_id, Side::Buy, 9_400, 10, resp_stream);
         next_id += 1;
         let (k, reason, _) = outcome(&mut order_pub, &mut updates, &client, &probe);
         assert_eq!(k, Some(OrderUpdateKind::Rejected), "halt rejects new orders");
-        assert_eq!(reason, REASON_CIRCUIT_BREAKER, "reject reason circuit_breaker");
-        assert_eq!(OrderReason::from_code(reason), Some(OrderReason::CircuitBreaker));
-        eprintln!("flashcrash: new order rejected (circuit_breaker) — cancel-only confirmed");
+        assert_eq!(reason, REASON_CIRCUIT_BREAKER, "reject_reason 10");
+        assert_eq!(lightning_transport::reject_reason_from_wire(reason), Some(OrderReason::CircuitBreaker));
+        eprintln!("flashcrash: new order rejected (reason 10) — cancel-only confirmed");
 
         // ── 4. Cancels still pass during the halt ────────────────────────
         // Park a resting order from BEFORE the halt? We have none left —

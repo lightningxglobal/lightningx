@@ -24,7 +24,7 @@ use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
 use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 use lightning_transport::aeron::aeron_transport::{AeronOrderSubscriber, DeskOrderPublisher};
-use lightning_transport::{InboundMsg, OrderSubscriber};
+use lightning_transport::{InboundMsg, OrderSubscriber, side_from_wire, tif_from_wire};
 use lightning_transport::aeron::journal::{
     JournalRecorder, JournalReplayer, ORDERS_REPLAY_STREAM_OFFSET,
 };
@@ -130,7 +130,7 @@ fn apply(engine: &mut MatchingEngine, msg: &InboundMsg) {
         InboundMsg::NewOrder(req) => {
             // The engine rejects unknown side / TIF codes before the book.
             let (Some(side), Some(tif)) =
-                (Side::from_code(req.side), TimeInForce::from_code(req.time_in_force))
+                (side_from_wire(req.side), tif_from_wire(req.time_in_force))
             else {
                 return;
             };
@@ -231,8 +231,8 @@ fn replayed_engine_rebuilds_identical_book() {
                 participant_id: 1 + (rng.next() % 5),
                 price_ticks: 90 + (rng.next() % 21) as i64,
                 quantity_lots: 1 + (rng.next() % 50) as i64,
-                side: 1 + (rng.next() % 2) as u8,
-                time_in_force: 1 + (rng.next() % 4) as u8,
+                side: (rng.next() % 2) as u8,
+                time_in_force: (rng.next() % 4) as u8,
                 response_stream_id: 200,
                 reduce_only: 0,
                 _pad: [0; 9],

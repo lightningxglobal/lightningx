@@ -81,11 +81,13 @@ pub(crate) async fn batch_cancel_by_ids(
 
     // Batch UPDATE all matching orders in one query.
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let _ =
-        sqlx::query("DELETE FROM orders WHERE id = ANY($1) AND status IN ('PENDING','TRADING')")
-            .bind(&ids[..])
-            .execute(state.db.as_ref())
-            .await;
+    let _ = sqlx::query(
+        "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
+         WHERE id = ANY($1) AND status IN ('PENDING','TRADING')",
+    )
+    .bind(&ids[..])
+    .execute(state.db.as_ref())
+    .await;
 
     let repo = lightning_storage::pg::account_repository::AccountRepository::new(state.db.as_ref());
     let ts = unix_now();
@@ -201,11 +203,13 @@ pub(crate) async fn bulk_cancel(
 
     // Batch UPDATE all matching orders in one query.
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let _ =
-        sqlx::query("DELETE FROM orders WHERE id = ANY($1) AND status IN ('PENDING','TRADING')")
-            .bind(&ids[..])
-            .execute(state.db.as_ref())
-            .await;
+    let _ = sqlx::query(
+        "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
+         WHERE id = ANY($1) AND status IN ('PENDING','TRADING')",
+    )
+    .bind(&ids[..])
+    .execute(state.db.as_ref())
+    .await;
 
     let repo = lightning_storage::pg::account_repository::AccountRepository::new(state.db.as_ref());
     let ts = unix_now();
@@ -388,10 +392,13 @@ pub(super) async fn ws_cancel_order(
     let remaining = quantity - filled;
 
     // Update DB status.
-    let db_result = sqlx::query("DELETE FROM orders WHERE id = $1")
-        .bind(order_id)
-        .execute(state.db.as_ref())
-        .await;
+    let db_result = sqlx::query(
+        "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
+         WHERE id = $1 AND status IN ('PENDING','TRADING')",
+    )
+    .bind(order_id)
+    .execute(state.db.as_ref())
+    .await;
 
     if let Err(e) = db_result {
         return Some(ws_sbe::encode_error(&e.to_string()));

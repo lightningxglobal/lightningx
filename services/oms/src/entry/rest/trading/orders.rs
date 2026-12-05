@@ -593,10 +593,16 @@ pub(crate) async fn handle_place_order(
         let result = match engine_result {
             Ok(r) => r,
             Err(e) => {
-                let _ = sqlx::query("DELETE FROM orders WHERE id=$1")
-                    .bind(db_order_id)
-                    .execute(s.db.as_ref())
-                    .await;
+                // Order rows are never deleted. This path writes no row
+                // (persist_pub is None in standalone mode); close one if a
+                // caller ever did.
+                let _ = sqlx::query(
+                    "UPDATE orders SET status='REJECTED', updated_at=NOW()
+                     WHERE id=$1 AND status IN ('PENDING','TRADING')",
+                )
+                .bind(db_order_id)
+                .execute(s.db.as_ref())
+                .await;
                 s.risk_engine
                     .release_order_margin(user_id, initial_margin_atoms);
                 return (
@@ -906,10 +912,13 @@ pub(crate) async fn handle_place_order(
 
         if aeron_cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
             s.pending_orders.remove(&(db_order_id as u64));
-            let _ = sqlx::query("DELETE FROM orders WHERE id=$1")
-                .bind(db_order_id)
-                .execute(s.db.as_ref())
-                .await;
+            // The row went out on the persist stream above: close it as
+            // rejected through the same stream (pg-writer writes PG, and
+            // Redis drops it). Order rows are never deleted.
+            if let Some(pp) = s.persist_pub.as_ref() {
+                use lightning_transport::wire::persist_event::{OrderDeletePayload, PersistFrame};
+                let _ = pp.push(PersistFrame::order_delete(OrderDeletePayload { id: db_order_id }));
+            }
             s.pending_meta.remove(&(db_order_id as u64));
             s.risk_engine
                 .release_order_margin(user_id, initial_margin_atoms);
@@ -1054,7 +1063,8 @@ pub(crate) async fn handle_cancel_order(
     }
 
     let upd = sqlx::query(
-        "DELETE FROM orders WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
+        "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
+         WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
     )
     .bind(order_id)
     .bind(user_id)
@@ -1245,7 +1255,8 @@ pub(crate) async fn handle_cancel_all_orders(
 
         // Mark as CANCELLED in DB.
         let upd = sqlx::query(
-            "DELETE FROM orders WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
+            "UPDATE orders SET status = 'CANCELED', updated_at = NOW()
+             WHERE id = $1 AND user_id = $2 AND status IN ('PENDING','TRADING')",
         )
         .bind(row.id)
         .bind(user_id)
@@ -1372,5 +1383,32 @@ mod margin_tests {
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "Insufficient margin"}));
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+    }
+
+    /// The order's row was already published (pg-writer and Redis get it)
+    /// when the engine queue refuses it: the order is closed as rejected
+    /// through the same stream, not deleted behind pg-writer's back.
+    #[tokio::test]
+    async fn rest_order_the_engine_queue_refuses_is_closed_through_the_persist_stream() {
+        let state = AppState {
+            aeron_cmd_tx: Some(Arc::new(crossbeam_queue::ArrayQueue::new(1))),
+            ..margin_state(7, 1_000)
+        };
+        let full = lightning_transport::wire::sbe::CancelOrderRequest {
+            order_id: 0,
+            participant_id: 0,
+            response_stream_id: 0,
+            _pad: [0; 4],
+        };
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().push(AeronCmd::Cancel(full)).is_ok());
+
+        let response = place(&state, 7).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+        let persist = state.persist_pub.as_ref().unwrap();
+        let frames: Vec<lightning_transport::wire::persist_event::PersistFrame> = std::iter::from_fn(|| persist.pop()).collect();
+        let inserted = frames.iter().find_map(|f| f.as_order_upsert()).expect("row published").id;
+        let closed = frames.iter().find_map(|f| f.as_order_delete()).expect("row closed").id;
+        assert_eq!(closed, inserted);
     }
 }

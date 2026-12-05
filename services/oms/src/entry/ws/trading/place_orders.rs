@@ -498,10 +498,12 @@ pub(super) async fn ws_place_orders(
         };
         match freeze_result {
             Err(_e) => {
-                let _ = sqlx::query("DELETE FROM orders WHERE id=$1")
-                    .bind(db_order_id)
-                    .execute(state.db.as_ref())
-                    .await;
+                let _ = sqlx::query(
+                    "UPDATE orders SET status = 'REJECTED', updated_at = NOW() WHERE id = $1",
+                )
+                .bind(db_order_id)
+                .execute(state.db.as_ref())
+                .await;
                 sa_results.push((0, 0, ws_sbe::WS_STATUS_REJECTED));
                 continue;
             }
@@ -528,10 +530,12 @@ pub(super) async fn ws_place_orders(
         let result = match engine_result {
             Ok(r) => r,
             Err(_e) => {
-                let _ = sqlx::query("DELETE FROM orders WHERE id = $1")
-                    .bind(db_order_id)
-                    .execute(state.db.as_ref())
-                    .await;
+                let _ = sqlx::query(
+                    "UPDATE orders SET status = 'REJECTED', updated_at = NOW() WHERE id = $1",
+                )
+                .bind(db_order_id)
+                .execute(state.db.as_ref())
+                .await;
                 if side == "buy" {
                     let p = price.or(best_opposing_price).unwrap_or(0.0);
                     if p > 0.0 {

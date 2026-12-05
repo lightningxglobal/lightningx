@@ -507,10 +507,12 @@ pub(super) async fn ws_place_order(
         };
         match freeze_result {
             Err(e) => {
-                let _ = sqlx::query("DELETE FROM orders WHERE id=$1")
-                    .bind(db_order_id)
-                    .execute(state.db.as_ref())
-                    .await;
+                let _ = sqlx::query(
+                    "UPDATE orders SET status = 'REJECTED', updated_at = NOW() WHERE id = $1",
+                )
+                .bind(db_order_id)
+                .execute(state.db.as_ref())
+                .await;
                 return Some(ws_sbe::encode_order_rejected(0, &e.to_string()));
             }
             Ok(snapshot) if snapshot.balance_atoms > 0 || snapshot.frozen_atoms >= 0 => {
@@ -539,10 +541,12 @@ pub(super) async fn ws_place_order(
         match engine_result {
             Ok(r) => r,
             Err(e) => {
-                let _ = sqlx::query("DELETE FROM orders WHERE id = $1")
-                    .bind(db_order_id)
-                    .execute(state.db.as_ref())
-                    .await;
+                let _ = sqlx::query(
+                    "UPDATE orders SET status = 'REJECTED', updated_at = NOW() WHERE id = $1",
+                )
+                .bind(db_order_id)
+                .execute(state.db.as_ref())
+                .await;
                 if side == "buy" {
                     let p = price.unwrap_or(freeze_price_val);
                     if p > 0.0 {

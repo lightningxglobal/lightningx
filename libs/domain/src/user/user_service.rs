@@ -130,12 +130,10 @@ pub async fn register(
     .await
     .map_err(|e| anyhow!("Register failed: {}", e))?;
 
-    // Seed test funds: 10,000 USDT + 1 BTC for new users to trade immediately
+    // Seed test funds: 10,000 USDT in the wallet (no spot assets)
     sqlx::query(
         "INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
-         VALUES
-            ($1, 'USDT', 1000000000000, 0),
-            ($1, 'BTC', 100000000, 0)
+         VALUES ($1, 'USDT', 1000000000000, 0)
          ON CONFLICT DO NOTHING",
     )
     .bind(user.id)

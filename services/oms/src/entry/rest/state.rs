@@ -506,4 +506,36 @@ mod load_account_tests {
         assert_eq!((after.equity, after.cash), (before.equity, before.cash));
         assert_eq!(after.equity, 100 * ONE_USDT);
     }
+
+    /// Registration grants USDT to the wallet and nothing else.
+    #[tokio::test]
+    async fn registration_grants_only_usdt() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let req: RegisterRequest = serde_json::from_value(json!({
+            "email": format!("oms_register_{nanos}@lightning.test"),
+            "password": "registration-test",
+        }))
+        .unwrap();
+        let state = AppState { db: Arc::new(pg.clone()), ..crate::entry::rest::test_state(0) };
+        let response = handle_register(State(state), HeaderMap::new(), Json(req)).await.into_response();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let user = serde_json::from_slice::<Value>(&body).unwrap()["user"]["id"].as_i64().unwrap();
+        let wallet: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT asset, balance_atoms FROM accounts WHERE user_id = $1 ORDER BY asset",
+        )
+        .bind(user)
+        .fetch_all(&pg)
+        .await
+        .unwrap();
+        assert_eq!(wallet, vec![("USDT".to_string(), 10_000 * ONE_USDT)]);
+    }
 }

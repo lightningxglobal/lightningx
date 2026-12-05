@@ -123,15 +123,16 @@ fn decoders_survive_bitflips_of_valid_frames() {
 
 #[test]
 fn rejected_reason_with_invalid_utf8_does_not_panic() {
-    // decode_order_rejected extracts a String from attacker-controlled
+    // decode_order_rejected reads a client order id from attacker-controlled
     // bytes; invalid UTF-8 must be handled, not unwrapped.
-    let valid = ws_sbe::encode_order_rejected(42, "reason");
+    let coid = lightning_model::ClientOrderId::parse("reason").unwrap();
+    let valid = ws_sbe::encode_order_rejected(lightning_model::OrderReason::SystemBusy, Some(&coid));
     let mut corrupted = valid.clone();
     // Stomp the tail (where the reason text lives) with invalid UTF-8.
     let len = corrupted.len();
     for b in corrupted[len.saturating_sub(6)..].iter_mut() {
         *b = 0xFF;
     }
-    let _ = ws_sbe::decode_order_rejected(&corrupted);
-    let _ = ws_sbe::decode_order_rejected(&valid);
+    assert_eq!(ws_sbe::decode_order_rejected(&corrupted), None);
+    assert!(ws_sbe::decode_order_rejected(&valid).is_some());
 }

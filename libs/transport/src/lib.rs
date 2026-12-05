@@ -41,7 +41,9 @@ pub struct OrderMeta {
     /// Limit price, or the protective cap sent with a market / liquidation order.
     pub price: Option<f64>,
     pub qty: f64,
-    pub client_order_id: String,
+    /// `None` for system orders (trigger children, liquidations) and
+    /// customer orders sent without one.
+    pub client_order_id: Option<lightning_model::ClientOrderId>,
     pub freeze_price: f64,
     pub initial_margin_atoms: i64,
     /// Capacity on the submitting WebSocket for its first matching response.

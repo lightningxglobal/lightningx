@@ -28,12 +28,7 @@ pub const TICKER_MSG: u8 = 22;
 pub const KLINE_MSG: u8 = 23;
 pub const AGG_TRADE_MSG: u8 = 24;
 
-// ── Status byte constants for ORDER_UPDATE ───────────────────────────────────
-pub const WS_STATUS_OPEN: u8 = 0;
-pub const WS_STATUS_PARTIAL_FILL: u8 = 1;
-pub const WS_STATUS_FILLED: u8 = 2;
-pub const WS_STATUS_CANCELED: u8 = 3;
-pub const WS_STATUS_REJECTED: u8 = 4;
+use lightning_model::{ClientOrderId, OrderReason, OrderStatus};
 
 // ── Helper ───────────────────────────────────────────────────────────────────
 
@@ -72,7 +67,7 @@ pub fn encode_auth_error(reason: &str) -> Vec<u8> {
 
 /// ORDER_ACCEPTED = 3
 /// [order_id:u64][client_order_id:u64][price:f64][qty:f64][side:u8][_pad:7][symbol:u8×8][ts:u64]
-/// → 57 B
+/// → 57 B. `side` is a `Side` code (1 = buy, 2 = sell).
 #[inline]
 pub fn encode_order_accepted(
     order_id: u64,
@@ -96,16 +91,17 @@ pub fn encode_order_accepted(
     v
 }
 
-/// ORDER_REJECTED = 4  [client_order_id:u64][len:u8][reason_utf8 × len]  → 10+len
+/// ORDER_REJECTED = 4 — an order refused before it got an order id (it has
+/// no row). `[reason:u8][coid_len:u8][coid × coid_len]` → 3 + coid_len B.
+/// `reason` is an `OrderReason` code; `coid_len` 0 = no client order id.
 #[inline]
-pub fn encode_order_rejected(client_order_id: u64, reason: &str) -> Vec<u8> {
-    let b = reason.as_bytes();
-    let len = b.len().min(255) as u8;
-    let mut v = Vec::with_capacity(10 + len as usize);
+pub fn encode_order_rejected(reason: OrderReason, client_order_id: Option<&ClientOrderId>) -> Vec<u8> {
+    let coid = client_order_id.map_or(&[][..], |c| c.as_bytes());
+    let mut v = Vec::with_capacity(3 + coid.len());
     v.push(ORDER_REJECTED);
-    v.extend_from_slice(&client_order_id.to_le_bytes());
-    v.push(len);
-    v.extend_from_slice(&b[..len as usize]);
+    v.push(reason.code());
+    v.push(coid.len() as u8);
+    v.extend_from_slice(coid);
     v
 }
 
@@ -120,28 +116,59 @@ pub fn encode_order_submitted(order_id: u64, client_order_id: u64, ts: u64) -> V
     v
 }
 
+/// One order's state for an ORDER_UPDATE frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WsOrderUpdate {
+    pub order_id: u64,
+    pub status: OrderStatus,
+    pub reason: Option<OrderReason>,
+    pub client_order_id: Option<ClientOrderId>,
+    /// Cumulative filled quantity.
+    pub filled_qty: f64,
+    /// Price of the fill this update reports (0 when it reports none).
+    pub last_fill_price: f64,
+    /// Unix milliseconds.
+    pub ts_ms: u64,
+    /// 0 until trade ids are carried.
+    pub trade_id: u64,
+}
+
+/// Fixed part of an ORDER_UPDATE frame.
+pub const ORDER_UPDATE_FIXED_LEN: usize = 49;
+/// Longest ORDER_UPDATE frame (a 32-byte client order id).
+pub const ORDER_UPDATE_MAX_LEN: usize = ORDER_UPDATE_FIXED_LEN + ClientOrderId::MAX_LEN;
+
 /// ORDER_UPDATE = 6
-/// [order_id:u64][client_order_id:u64][status:u8][_pad:3][filled_qty:f64][avg_price:f64][ts:u64]
-/// → 45 B
+/// [order_id:u64][status:u8][reason:u8][coid_len:u8][_pad:5][filled_qty:f64]
+/// [last_fill_price:f64][ts_ms:u64][trade_id:u64][coid × coid_len]
+/// → 49 + coid_len B. `status` is an `OrderStatus` code, `reason` an
+/// `OrderReason` code (0 = none).
+///
+/// Writes into a caller-owned fixed buffer (no heap) and returns the frame
+/// length: for dedicated threads.
 #[inline]
-pub fn encode_order_update(
-    order_id: u64,
-    client_order_id: u64,
-    status: u8,
-    filled_qty: f64,
-    avg_price: f64,
-    ts: u64,
-) -> Vec<u8> {
-    let mut v = Vec::with_capacity(45);
-    v.push(ORDER_UPDATE);
-    v.extend_from_slice(&order_id.to_le_bytes());
-    v.extend_from_slice(&client_order_id.to_le_bytes());
-    v.push(status);
-    v.extend_from_slice(&[0u8; 3]); // _pad
-    v.extend_from_slice(&filled_qty.to_le_bytes());
-    v.extend_from_slice(&avg_price.to_le_bytes());
-    v.extend_from_slice(&ts.to_le_bytes());
-    v
+pub fn encode_order_update_into(u: &WsOrderUpdate, buf: &mut [u8; ORDER_UPDATE_MAX_LEN]) -> usize {
+    let coid = u.client_order_id.as_ref().map_or(&[][..], |c| c.as_bytes());
+    buf[0] = ORDER_UPDATE;
+    buf[1..9].copy_from_slice(&u.order_id.to_le_bytes());
+    buf[9] = u.status.code();
+    buf[10] = u.reason.map_or(0, |r| r.code());
+    buf[11] = coid.len() as u8;
+    buf[12..17].fill(0);
+    buf[17..25].copy_from_slice(&u.filled_qty.to_le_bytes());
+    buf[25..33].copy_from_slice(&u.last_fill_price.to_le_bytes());
+    buf[33..41].copy_from_slice(&u.ts_ms.to_le_bytes());
+    buf[41..49].copy_from_slice(&u.trade_id.to_le_bytes());
+    buf[49..49 + coid.len()].copy_from_slice(coid);
+    ORDER_UPDATE_FIXED_LEN + coid.len()
+}
+
+/// [`encode_order_update_into`] as an owned frame (tokio side).
+#[inline]
+pub fn encode_order_update(u: &WsOrderUpdate) -> Vec<u8> {
+    let mut buf = [0u8; ORDER_UPDATE_MAX_LEN];
+    let n = encode_order_update_into(u, &mut buf);
+    buf[..n].to_vec()
 }
 
 /// CANCEL_SUBMITTED = 7  [order_id:u64][ts:u64]  → 17 B
@@ -241,14 +268,19 @@ pub fn encode_error(message: &str) -> Vec<u8> {
 
 /// ORDERS_PLACED = 14
 /// [batch_id:u8×16][count:u16][_pad:6]
-/// [[client_order_id:u64][order_id:u64][status:u8][_pad:7]] × count
+/// [[client_order_id:u64][order_id:u64][status:u8][reason:u8][_pad:6]] × count
 ///
-/// `results` is (client_order_id, order_id, status)
+/// One entry per order of the request, in request order. `results` is
+/// (client_order_id, order_id, status, reason): `order_id` 0 for an order
+/// refused before it got an id (status `rejected` with its reason).
 #[inline]
-pub fn encode_orders_placed(batch_id: &str, results: &[(u64, u64, u8)]) -> Vec<u8> {
+pub fn encode_orders_placed(
+    batch_id: &str,
+    results: &[(u64, u64, OrderStatus, Option<OrderReason>)],
+) -> Vec<u8> {
     let count = results.len().min(u16::MAX as usize) as u16;
     let header = 1 + 16 + 2 + 6; // type + batch_id + count + pad
-    let per_entry = 8 + 8 + 1 + 7; // coid + oid + status + pad
+    let per_entry = 8 + 8 + 1 + 1 + 6; // coid + oid + status + reason + pad
     let cap = header + per_entry * count as usize;
     let mut v = Vec::with_capacity(cap);
     v.push(ORDERS_PLACED);
@@ -260,11 +292,12 @@ pub fn encode_orders_placed(batch_id: &str, results: &[(u64, u64, u8)]) -> Vec<u
     v.extend_from_slice(&bid);
     v.extend_from_slice(&count.to_le_bytes());
     v.extend_from_slice(&[0u8; 6]); // _pad
-    for &(coid, oid, status) in &results[..count as usize] {
+    for &(coid, oid, status, reason) in &results[..count as usize] {
         v.extend_from_slice(&coid.to_le_bytes());
         v.extend_from_slice(&oid.to_le_bytes());
-        v.push(status);
-        v.extend_from_slice(&[0u8; 7]); // _pad
+        v.push(status.code());
+        v.push(reason.map_or(0, |r| r.code()));
+        v.extend_from_slice(&[0u8; 6]); // _pad
     }
     v
 }
@@ -433,21 +466,35 @@ pub fn decode_msg_type(buf: &[u8]) -> Option<u8> {
     buf.first().copied()
 }
 
-/// Decode ORDER_UPDATE = 6
-/// Returns (order_id, client_order_id, status, filled_qty, avg_price, ts)
-pub fn decode_order_update(buf: &[u8]) -> Option<(u64, u64, u8, f64, f64, u64)> {
-    // 1 + 8 + 8 + 1 + 3 + 8 + 8 + 8 = 45
-    if buf.len() < 45 || buf[0] != ORDER_UPDATE {
+/// Decode ORDER_UPDATE = 6. `None` for a short or malformed frame, an
+/// unknown status or reason code, or an invalid client order id.
+pub fn decode_order_update(buf: &[u8]) -> Option<WsOrderUpdate> {
+    if buf.len() < ORDER_UPDATE_FIXED_LEN || buf[0] != ORDER_UPDATE {
         return None;
     }
-    let order_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
-    let client_order_id = u64::from_le_bytes(buf[9..17].try_into().ok()?);
-    let status = buf[17];
-    // skip 3 pad bytes at [18..21]
-    let filled_qty = f64::from_le_bytes(buf[21..29].try_into().ok()?);
-    let avg_price = f64::from_le_bytes(buf[29..37].try_into().ok()?);
-    let ts = u64::from_le_bytes(buf[37..45].try_into().ok()?);
-    Some((order_id, client_order_id, status, filled_qty, avg_price, ts))
+    let u64_at = |at: usize| buf[at..at + 8].try_into().ok().map(u64::from_le_bytes);
+    let f64_at = |at: usize| buf[at..at + 8].try_into().ok().map(f64::from_le_bytes);
+    let status = OrderStatus::from_code(buf[9])?;
+    let reason = match buf[10] {
+        0 => None,
+        code => Some(OrderReason::from_code(code)?),
+    };
+    let coid_len = usize::from(buf[11]);
+    let coid = buf.get(ORDER_UPDATE_FIXED_LEN..ORDER_UPDATE_FIXED_LEN + coid_len)?;
+    let client_order_id = match coid_len {
+        0 => None,
+        _ => Some(ClientOrderId::parse(std::str::from_utf8(coid).ok()?).ok()?),
+    };
+    Some(WsOrderUpdate {
+        order_id: u64_at(1)?,
+        status,
+        reason,
+        client_order_id,
+        filled_qty: f64_at(17)?,
+        last_fill_price: f64_at(25)?,
+        ts_ms: u64_at(33)?,
+        trade_id: u64_at(41)?,
+    })
 }
 
 /// Decode TRADING_ACCOUNT_UPDATE = 16
@@ -473,20 +520,20 @@ pub fn decode_order_accepted(buf: &[u8]) -> Option<(u64, u64)> {
     Some((order_id, client_order_id))
 }
 
-/// Decode ORDER_REJECTED = 4
-/// Returns (client_order_id, reason)
-pub fn decode_order_rejected(buf: &[u8]) -> Option<(u64, String)> {
-    // 1 + 8 + 1 = at least 10
-    if buf.len() < 10 || buf[0] != ORDER_REJECTED {
+/// Decode ORDER_REJECTED = 4. Returns (reason, client_order_id); `None`
+/// for a short frame, an unknown reason or an invalid client order id.
+pub fn decode_order_rejected(buf: &[u8]) -> Option<(OrderReason, Option<ClientOrderId>)> {
+    if buf.len() < 3 || buf[0] != ORDER_REJECTED {
         return None;
     }
-    let client_order_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
-    let len = buf[9] as usize;
-    if buf.len() < 10 + len {
-        return None;
-    }
-    let reason = String::from_utf8_lossy(&buf[10..10 + len]).into_owned();
-    Some((client_order_id, reason))
+    let reason = OrderReason::from_code(buf[1])?;
+    let len = usize::from(buf[2]);
+    let coid = buf.get(3..3 + len)?;
+    let client_order_id = match len {
+        0 => None,
+        _ => Some(ClientOrderId::parse(std::str::from_utf8(coid).ok()?).ok()?),
+    };
+    Some((reason, client_order_id))
 }
 
 /// Decode ORDER_SUBMITTED = 5
@@ -545,18 +592,6 @@ pub fn decode_symbol_from_agg_trade(buf: &[u8]) -> Option<&[u8]> {
         Some(&buf[1..9])
     } else {
         None
-    }
-}
-
-/// Map a WsOrderStatus string to its SBE status byte.
-#[inline]
-pub fn ws_status_byte_from_str(s: &str) -> u8 {
-    match s {
-        "OPEN" => WS_STATUS_OPEN,
-        "PARTIAL" | "PARTIAL_FILL" => WS_STATUS_PARTIAL_FILL,
-        "FILLED" => WS_STATUS_FILLED,
-        "CANCELED" => WS_STATUS_CANCELED,
-        _ => WS_STATUS_REJECTED,
     }
 }
 
@@ -696,8 +731,11 @@ pub const CLIENT_PING: u8 = 52;
 /// Layout: [msg_type:1][coid:u64][symbol:u8×8][side:u8][tif:u8][_pad:u16][price_ticks:i64][quantity_lots:i64]
 /// price_ticks: integer price in symbol tick units; 0 = market order
 /// quantity_lots: integer quantity in symbol lot units
-/// side: 0=Buy, 1=Sell
-/// tif:  0=GTC, 1=IOC, 2=FOK, 3=PostOnly
+/// side: a `Side` code (1 = buy, 2 = sell)
+/// tif:  a `TimeInForce` code (1 = gtc, 2 = ioc, 3 = fok, 4 = post_only)
+/// coid: the client order id as a decimal number; 0 = none
+/// Any other side or tif byte (0 included) is refused with `invalid_side` /
+/// `invalid_order_type`.
 #[inline]
 pub fn encode_client_place_order(
     coid: u64,
@@ -778,14 +816,14 @@ mod tests {
         //           qty=0.001     → 1_000 lots     (step=1e-6)
         let price_ticks: i64 = 6_500_000;
         let quantity_lots: i64 = 1_000;
-        let buf = encode_client_place_order(42, "BTC_USDT", 0, 0, price_ticks, quantity_lots);
+        let buf = encode_client_place_order(42, "BTC_USDT", 1, 1, price_ticks, quantity_lots);
         assert_eq!(buf.len(), 37);
         assert_eq!(buf[0], CLIENT_PLACE_ORDER);
         let (coid, sym, side, tif, pt, ql) = decode_client_place_order(&buf).unwrap();
         assert_eq!(coid, 42);
         assert_eq!(sym8_to_str(&sym), "BTC_USDT");
-        assert_eq!(side, 0);
-        assert_eq!(tif, 0);
+        assert_eq!(side, 1);
+        assert_eq!(tif, 1);
         assert_eq!(pt, price_ticks);
         assert_eq!(ql, quantity_lots);
     }
@@ -793,11 +831,96 @@ mod tests {
     #[test]
     fn client_place_order_market_has_zero_ticks() {
         // Market order: price_ticks=0
-        let buf = encode_client_place_order(99, "ETH_USDT", 1, 1, 0, 500);
+        let buf = encode_client_place_order(99, "ETH_USDT", 2, 2, 0, 500);
         let (_, _, _, tif, pt, ql) = decode_client_place_order(&buf).unwrap();
-        assert_eq!(tif, 1); // IOC
+        assert_eq!(tif, 2); // IOC
         assert_eq!(pt, 0); // market order
         assert_eq!(ql, 500);
+    }
+
+    /// The side and tif bytes are model codes; 0 is no code at all.
+    #[test]
+    fn client_place_order_uses_model_codes() {
+        use lightning_model::{Side, TimeInForce};
+        let buf = encode_client_place_order(7, "BTC_USDT", Side::Sell.code(), TimeInForce::PostOnly.code(), 1, 1);
+        assert_eq!((buf[17], buf[18]), (2, 4));
+        let (_, _, side, tif, _, _) = decode_client_place_order(&buf).unwrap();
+        assert_eq!((Side::from_code(side), TimeInForce::from_code(tif)), (Some(Side::Sell), Some(TimeInForce::PostOnly)));
+        let zero = encode_client_place_order(7, "BTC_USDT", 0, 0, 1, 1);
+        let (_, _, side, tif, _, _) = decode_client_place_order(&zero).unwrap();
+        assert_eq!((Side::from_code(side), TimeInForce::from_code(tif)), (None, None));
+    }
+
+    #[test]
+    fn order_update_roundtrip_with_coid_and_reason() {
+        let update = WsOrderUpdate {
+            order_id: 0x0102_0304_0506_0708,
+            status: OrderStatus::Canceled,
+            reason: Some(OrderReason::IocRemainder),
+            client_order_id: Some(ClientOrderId::parse("abc").unwrap()),
+            filled_qty: 0.25,
+            last_fill_price: 50_000.5,
+            ts_ms: 1_700_000_000_123,
+            trade_id: 9,
+        };
+        let buf = encode_order_update(&update);
+        assert_eq!(buf.len(), 52);
+        assert_eq!(buf[0], ORDER_UPDATE);
+        assert_eq!(&buf[1..9], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!((buf[9], buf[10], buf[11]), (5, 3, 3));
+        assert_eq!(&buf[12..17], &[0; 5]);
+        assert_eq!(&buf[17..25], &0.25f64.to_le_bytes());
+        assert_eq!(&buf[25..33], &50_000.5f64.to_le_bytes());
+        assert_eq!(&buf[33..41], &1_700_000_000_123u64.to_le_bytes());
+        assert_eq!(&buf[41..49], &9u64.to_le_bytes());
+        assert_eq!(&buf[49..], b"abc");
+        assert_eq!(decode_order_update(&buf), Some(update));
+
+        // No client order id, no reason: the fixed 49 bytes.
+        let plain = WsOrderUpdate { reason: None, client_order_id: None, status: OrderStatus::Open, ..update };
+        let buf = encode_order_update(&plain);
+        assert_eq!((buf.len(), buf[9], buf[10], buf[11]), (49, 2, 0, 0));
+        assert_eq!(decode_order_update(&buf), Some(plain));
+        // Truncated id bytes and unknown codes do not decode.
+        assert_eq!(decode_order_update(&encode_order_update(&update)[..51]), None);
+        let mut bad = encode_order_update(&plain);
+        bad[9] = 0;
+        assert_eq!(decode_order_update(&bad), None);
+    }
+
+    #[test]
+    fn order_rejected_layout() {
+        let coid = ClientOrderId::parse("k-1").unwrap();
+        let buf = encode_order_rejected(OrderReason::InvalidClientOrderId, Some(&coid));
+        assert_eq!(buf, [ORDER_REJECTED, 29, 3, b'k', b'-', b'1']);
+        assert_eq!(decode_order_rejected(&buf), Some((OrderReason::InvalidClientOrderId, Some(coid))));
+        let bare = encode_order_rejected(OrderReason::InsufficientMargin, None);
+        assert_eq!(bare, [ORDER_REJECTED, 31, 0]);
+        assert_eq!(decode_order_rejected(&bare), Some((OrderReason::InsufficientMargin, None)));
+        assert_eq!(decode_order_rejected(&buf[..5]), None);
+        assert_eq!(decode_order_rejected(&[ORDER_REJECTED, 0, 0]), None);
+    }
+
+    #[test]
+    fn orders_placed_carries_reason() {
+        let buf = encode_orders_placed(
+            "b1",
+            &[
+                (11, 11, OrderStatus::Pending, None),
+                (0, 0, OrderStatus::Rejected, Some(OrderReason::InsufficientMargin)),
+            ],
+        );
+        assert_eq!(buf.len(), 25 + 2 * 24, "entry size unchanged");
+        assert_eq!(&buf[1..3], b"b1");
+        assert_eq!(&buf[17..19], &2u16.to_le_bytes());
+        let first = &buf[25..49];
+        assert_eq!(&first[..8], &11u64.to_le_bytes());
+        assert_eq!(&first[8..16], &11u64.to_le_bytes());
+        assert_eq!((first[16], first[17]), (1, 0));
+        let second = &buf[49..73];
+        assert_eq!(&second[8..16], &0u64.to_le_bytes());
+        assert_eq!((second[16], second[17]), (6, 31));
+        assert_eq!(&second[18..], &[0; 6]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::wire::sbe::{CancelOrderRequest, NewOrderRequest};
-use lightning_model::{OrderFlags, OrderSource, OrderTerms, OrderType, TimeInForce};
+use lightning_model::{ClientOrderId, OrderFlags, OrderSource, OrderTerms, OrderType, TimeInForce};
 
 pub const COUNTER_FORWARD_KIND_NEW_ORDER: u8 = 1;
 pub const COUNTER_FORWARD_KIND_CANCEL: u8 = 2;
@@ -77,21 +77,6 @@ static_assertions::const_assert_eq!(std::mem::size_of::<CounterForwardNewOrder>(
 static_assertions::const_assert_eq!(std::mem::size_of::<CounterForwardCancel>(), 32);
 static_assertions::const_assert_eq!(std::mem::size_of::<CounterForwardWsFrame>(), 536);
 
-#[inline]
-pub fn pack_client_order_id(value: &str) -> (u8, [u8; COUNTER_FORWARD_MAX_CLIENT_ID]) {
-    let mut out = [0u8; COUNTER_FORWARD_MAX_CLIENT_ID];
-    let bytes = value.as_bytes();
-    let n = bytes.len().min(COUNTER_FORWARD_MAX_CLIENT_ID);
-    out[..n].copy_from_slice(&bytes[..n]);
-    (n as u8, out)
-}
-
-#[inline]
-pub fn unpack_client_order_id(len: u8, value: &[u8; COUNTER_FORWARD_MAX_CLIENT_ID]) -> &str {
-    let n = (len as usize).min(COUNTER_FORWARD_MAX_CLIENT_ID);
-    std::str::from_utf8(&value[..n]).unwrap_or("")
-}
-
 impl CounterForwardOrderMeta {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -104,9 +89,13 @@ impl CounterForwardOrderMeta {
         qty: f64,
         freeze_price: f64,
         initial_margin_atoms: i64,
-        client_order_id: &str,
+        client_order_id: Option<&ClientOrderId>,
     ) -> Self {
-        let (client_order_id_len, client_order_id) = pack_client_order_id(client_order_id);
+        // A validated id is at most COUNTER_FORWARD_MAX_CLIENT_ID bytes.
+        let coid = client_order_id.map_or(&[][..], |c| c.as_bytes());
+        let mut packed = [0u8; COUNTER_FORWARD_MAX_CLIENT_ID];
+        packed[..coid.len()].copy_from_slice(coid);
+        let (client_order_id_len, client_order_id) = (coid.len() as u8, packed);
         Self {
             user_id,
             symbol,
@@ -138,11 +127,12 @@ impl CounterForwardOrderMeta {
         })
     }
 
-    #[inline]
-    pub fn client_order_id_string(&self) -> String {
-        let len = self.client_order_id_len;
+    /// The forwarded client order id; `None` for none or bytes that are
+    /// not a valid id.
+    pub fn client_order_id(&self) -> Option<ClientOrderId> {
         let value = self.client_order_id;
-        unpack_client_order_id(len, &value).to_string()
+        let bytes = value.get(..usize::from(self.client_order_id_len))?;
+        ClientOrderId::parse(std::str::from_utf8(bytes).ok()?).ok()
     }
 }
 
@@ -216,9 +206,9 @@ mod tests {
             0.01,
             650.0,
             65000,
-            "client-order-1",
+            Some(&ClientOrderId::parse("client-order-1").unwrap()),
         );
-        assert_eq!(meta.client_order_id_string(), "client-order-1");
+        assert_eq!(meta.client_order_id().unwrap().as_str(), "client-order-1");
         assert_eq!(meta.terms(), Some(ws_limit()));
         assert_eq!({ meta.created_at_ms }, 1_700_000_000_123);
         assert_eq!({ meta.user_id }, 42);
@@ -240,7 +230,8 @@ mod tests {
     fn counter_forward_meta_size_unchanged() {
         assert_eq!(std::mem::size_of::<CounterForwardOrderMeta>(), 120);
         assert_eq!(std::mem::size_of::<CounterForwardNewOrder>(), 192);
-        let mut meta = CounterForwardOrderMeta::new(1, sym16("BTC_USDT"), 0, ws_limit(), 5, None, 1.0, 0.0, 0, "");
+        let mut meta = CounterForwardOrderMeta::new(1, sym16("BTC_USDT"), 0, ws_limit(), 5, None, 1.0, 0.0, 0, None);
+        assert_eq!(meta.client_order_id(), None);
         assert_eq!((meta.order_type, meta.time_in_force, meta.flags, meta.source), (1, 4, 1, 2));
         meta.source = 0;
         assert_eq!(meta.terms(), None, "an unknown code is not guessed");
@@ -286,7 +277,7 @@ mod tests {
             4.56,
             12.3,
             123,
-            "c-99",
+            Some(&ClientOrderId::parse("c-99").unwrap()),
         );
         let frame = CounterForwardNewOrder::new(1, req, meta);
         assert_eq!({ frame.kind }, COUNTER_FORWARD_KIND_NEW_ORDER);
@@ -296,7 +287,7 @@ mod tests {
             crate::aeron::aeron_channels::order_update_stream_for_desk(owner_desk)
         );
         assert_eq!({ frame.meta.user_id }, 42);
-        assert_eq!(frame.meta.client_order_id_string(), "c-99");
+        assert_eq!(frame.meta.client_order_id().unwrap().as_str(), "c-99");
     }
 
     #[test]

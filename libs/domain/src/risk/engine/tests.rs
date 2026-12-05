@@ -1748,3 +1748,22 @@ fn liquidation_fill_leaves_order_margin_alone() {
 
     assert_eq!(margin_parts(&engine, user), (97_000 * A, 3_000 * A, 0, 100_000 * A));
 }
+
+/// A close+flip at the entry price books no PnL, so equity stays put even
+/// when the flip's share of the fill margin does not divide evenly.
+#[test]
+fn flip_with_uneven_margin_split_creates_no_equity() {
+    let (engine, user) = make_engine_with_account(100_000 * A);
+    engine.check_and_reserve_margin(user, 2_000 * A).unwrap();
+    engine.on_fill(user, btc_sym(), 0, 50_000, 2, 2_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    // Sell 3 against a long of 2: the new short of 1 keeps 7·A/3 of the
+    // fill's margin (rounded down); the rest goes back to available.
+    let fill_margin = 7 * A + 1;
+    engine.check_and_reserve_margin(user, fill_margin).unwrap();
+    engine.on_fill(user, btc_sym(), 1, 50_000, 3, fill_margin, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+
+    let (available, order_margin, used, equity) = margin_parts(&engine, user);
+    assert_eq!(equity, 100_000 * A);
+    assert_eq!((order_margin, used), (0, fill_margin / 3));
+    assert_eq!(available, 100_000 * A - fill_margin / 3);
+}

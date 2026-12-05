@@ -159,19 +159,12 @@ impl RiskEngine {
         // Flip case: closed old position AND opened a new one on the opposite side.
         // The flip's new_pos.side == fill_side (e.g. closed long via sell → new Short pos).
         // For a simple partial close, new_pos.side is still the old side → flip_margin = 0.
-        let (flip_margin, flip_dust) = match &new_pos {
-            Some(p) if p.side == fill_side => {
-                let fm = p.initial_margin;
-                // A4: integer division truncates; the remainder (dust) would be silently
-                // lost. Credit it back to available_margin so the venue-wide sum is exact.
-                let dust = if fill_qty_lots > 0 {
-                    fill_margin_atoms * p.qty_lots % fill_qty_lots
-                } else {
-                    0
-                };
-                (fm, dust)
-            }
-            _ => (0, 0),
+        // Invariant: the flip keeps `flip_margin` in used and the whole rest
+        // of `consumed` goes back to available, so the truncated share loses
+        // nothing; crediting the division's remainder on top minted atoms.
+        let flip_margin = match &new_pos {
+            Some(p) if p.side == fill_side => p.initial_margin,
+            _ => 0,
         };
         if let Some(mut acct) = self.accounts.get_mut(&user_id) {
             use std::sync::atomic::Ordering::Relaxed;
@@ -197,7 +190,7 @@ impl RiskEngine {
                 // flows to socialization (run_adl) → insurance fund.
                 acct.available_margin.store(
                     old_av + consumed + released_used_margin + realized_pnl_cents
-                        - flip_margin + flip_dust,
+                        - flip_margin,
                     Relaxed,
                 );
                 // After forced liquidation close, let run_risk_tick re-evaluate status.

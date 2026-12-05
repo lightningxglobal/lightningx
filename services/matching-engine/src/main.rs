@@ -77,14 +77,18 @@ async fn cancel_unrestable_orders(pool: &sqlx::PgPool, symbols: &[String]) -> sq
 async fn seed_trade_sequences(
     pool: &sqlx::PgPool,
     engines: &mut HashMap<String, MatchingEngine>,
-) -> sqlx::Result<()> {
+) -> anyhow::Result<()> {
     for (symbol, engine) in engines.iter_mut() {
         let last: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1")
                 .bind(symbol.as_str())
                 .fetch_one(pool)
                 .await?;
-        engine.seed_trade_sequence(u64::try_from(last).unwrap_or(0));
+        // trades.trade_id has CHECK (> 0); a negative max means the table
+        // is not what this engine expects: refuse rather than restart at 1.
+        let last_id = u64::try_from(last)
+            .map_err(|_| anyhow::anyhow!("[{symbol}] negative MAX(trade_id) {last} in trades"))?;
+        engine.seed_trade_sequence(last_id);
         if last > 0 {
             tracing::info!("[{symbol}] trade ids continue after {last}");
         }

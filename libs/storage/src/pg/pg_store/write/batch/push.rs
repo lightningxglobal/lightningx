@@ -187,7 +187,8 @@ impl PgWriteBatch {
                 self.insurance_fund_delta_atoms += i128::from(delta);
                 true
             }
-            None => {
+            // Applied once the writer learns the V2 order frames.
+            Some(PersistKind::OrderUpsertV2 | PersistKind::OrderFillV2) | None => {
                 self.skipped += 1;
                 self.skip_counts.unknown_kind += 1;
                 false

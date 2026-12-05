@@ -190,7 +190,8 @@ pub async fn apply_frame(
             // Transfers live in PG only; pg-writer owns this frame. Returning
             // Ok still advances the redis-writer cursor past it.
         }
-        None => {
+        // Applied once the writer learns the V2 order frames.
+        Some(PersistKind::OrderUpsertV2 | PersistKind::OrderFillV2) | None => {
             tracing::warn!("PersistFrame with unknown kind={}", frame.kind);
         }
     }

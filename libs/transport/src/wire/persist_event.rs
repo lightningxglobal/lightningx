@@ -61,6 +61,13 @@ pub enum PersistKind {
     /// the wallet for a to-funding transfer, and applies the embedded
     /// margin-account snapshot, all in one transaction.
     TransferApplied = 14,
+    /// Full order row in model codes and atoms (`OrderUpsertV2Payload`):
+    /// the first frame of every order that got an id, including one the
+    /// engine rejected (`status = rejected`). Never dropped.
+    OrderUpsertV2 = 15,
+    /// Fill / status / reason change of a known order (`OrderFillV2Payload`).
+    /// Never dropped.
+    OrderFillV2 = 16,
 }
 
 impl PersistKind {
@@ -80,10 +87,63 @@ impl PersistKind {
             12 => Some(Self::TradeSidePnl),
             13 => Some(Self::InsuranceFundDelta),
             14 => Some(Self::TransferApplied),
+            15 => Some(Self::OrderUpsertV2),
+            16 => Some(Self::OrderFillV2),
             _ => None,
         }
     }
+
+    /// Kinds the producer must never drop: it spins until the persist
+    /// queue has room instead of counting a drop.
+    pub fn is_lossless(self) -> bool {
+        matches!(self, Self::TransferApplied | Self::OrderUpsertV2 | Self::OrderFillV2)
+    }
 }
+
+/// One order row, every enum a `lightning_model` code (0 = none only where
+/// noted), every amount in atoms. 120 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct OrderUpsertV2Payload {
+    pub id: i64,
+    pub user_id: i64,
+    pub symbol: [u8; 16], // null-padded
+    pub trading_account_no: u16,
+    pub side: u8,
+    pub order_type: u8,
+    pub time_in_force: u8,
+    pub flags: u8,
+    pub source: u8,
+    pub status: u8,
+    /// `OrderReason` code; 0 = none.
+    pub reason: u8,
+    pub client_order_id_len: u8,
+    pub _pad: [u8; 6],
+    /// 0 = none (a market order sent without a cap).
+    pub price_atoms: i64,
+    pub quantity_atoms: i64,
+    pub filled_atoms: i64,
+    /// 0 = none.
+    pub parent_order_id: i64,
+    /// First `client_order_id_len` bytes are the id.
+    pub client_order_id: [u8; 32],
+    pub created_at_ms: i64,
+}
+
+/// Fill / status / reason of a known order. 24 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct OrderFillV2Payload {
+    pub id: i64,
+    pub filled_atoms: i64,
+    pub status: u8,
+    /// `OrderReason` code; 0 = none.
+    pub reason: u8,
+    pub _pad: [u8; 6],
+}
+
+static_assertions::const_assert_eq!(size_of::<OrderUpsertV2Payload>(), 120);
+static_assertions::const_assert_eq!(size_of::<OrderFillV2Payload>(), 24);
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -288,6 +348,8 @@ const _: () = {
     assert!(size_of::<TransferAppliedPayload>() == 88);
     assert!(size_of::<InsuranceFundSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<FundingSettledPayload>() <= MAX_PAYLOAD);
+    assert!(size_of::<OrderUpsertV2Payload>() <= MAX_PAYLOAD);
+    assert!(size_of::<OrderFillV2Payload>() <= MAX_PAYLOAD);
 };
 
 #[repr(C, packed)]
@@ -496,6 +558,44 @@ impl PersistFrame {
 
     pub fn kind(&self) -> Option<PersistKind> {
         PersistKind::from_u8(self.kind)
+    }
+
+    pub fn order_upsert_v2(p: OrderUpsertV2Payload) -> Self {
+        let mut f = Self::zero();
+        f.kind = PersistKind::OrderUpsertV2 as u8;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<OrderUpsertV2Payload>())
+        };
+        f.payload[..bytes.len()].copy_from_slice(bytes);
+        f
+    }
+
+    pub fn order_fill_v2(p: OrderFillV2Payload) -> Self {
+        let mut f = Self::zero();
+        f.kind = PersistKind::OrderFillV2 as u8;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<OrderFillV2Payload>())
+        };
+        f.payload[..bytes.len()].copy_from_slice(bytes);
+        f
+    }
+
+    pub fn as_order_upsert_v2(&self) -> Option<OrderUpsertV2Payload> {
+        if self.kind() != Some(PersistKind::OrderUpsertV2) {
+            return None;
+        }
+        Some(unsafe {
+            std::ptr::read_unaligned(self.payload.as_ptr() as *const OrderUpsertV2Payload)
+        })
+    }
+
+    pub fn as_order_fill_v2(&self) -> Option<OrderFillV2Payload> {
+        if self.kind() != Some(PersistKind::OrderFillV2) {
+            return None;
+        }
+        Some(unsafe {
+            std::ptr::read_unaligned(self.payload.as_ptr() as *const OrderFillV2Payload)
+        })
     }
 
     pub fn as_order_upsert(&self) -> Option<OrderUpsertPayload> {
@@ -993,6 +1093,109 @@ mod tests {
         assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
         assert_eq!({ q.price_ticks }, 7_000_000);
         assert_eq!({ q.quantity_lots }, 12_345);
+    }
+
+    #[test]
+    fn v2_payload_sizes() {
+        use std::mem::offset_of;
+        assert_eq!(size_of::<OrderUpsertV2Payload>(), 120);
+        assert_eq!(size_of::<OrderFillV2Payload>(), 24);
+        assert_eq!(
+            [
+                offset_of!(OrderUpsertV2Payload, id),
+                offset_of!(OrderUpsertV2Payload, user_id),
+                offset_of!(OrderUpsertV2Payload, symbol),
+                offset_of!(OrderUpsertV2Payload, trading_account_no),
+                offset_of!(OrderUpsertV2Payload, side),
+                offset_of!(OrderUpsertV2Payload, order_type),
+                offset_of!(OrderUpsertV2Payload, time_in_force),
+                offset_of!(OrderUpsertV2Payload, flags),
+                offset_of!(OrderUpsertV2Payload, source),
+                offset_of!(OrderUpsertV2Payload, status),
+                offset_of!(OrderUpsertV2Payload, reason),
+                offset_of!(OrderUpsertV2Payload, client_order_id_len),
+                offset_of!(OrderUpsertV2Payload, price_atoms),
+                offset_of!(OrderUpsertV2Payload, quantity_atoms),
+                offset_of!(OrderUpsertV2Payload, filled_atoms),
+                offset_of!(OrderUpsertV2Payload, parent_order_id),
+                offset_of!(OrderUpsertV2Payload, client_order_id),
+                offset_of!(OrderUpsertV2Payload, created_at_ms),
+            ],
+            [0, 8, 16, 32, 34, 35, 36, 37, 38, 39, 40, 41, 48, 56, 64, 72, 80, 112],
+        );
+        assert_eq!(
+            [
+                offset_of!(OrderFillV2Payload, id),
+                offset_of!(OrderFillV2Payload, filled_atoms),
+                offset_of!(OrderFillV2Payload, status),
+                offset_of!(OrderFillV2Payload, reason),
+            ],
+            [0, 8, 16, 17],
+        );
+    }
+
+    #[test]
+    fn lossless_kinds() {
+        for (code, lossless) in
+            [(14, true), (15, true), (16, true), (3, false), (6, false), (9, false), (1, false), (4, false)]
+        {
+            let kind = PersistKind::from_u8(code).expect("known kind");
+            assert_eq!(kind.is_lossless(), lossless, "kind {code}");
+        }
+        assert_eq!(PersistKind::from_u8(15), Some(PersistKind::OrderUpsertV2));
+        assert_eq!(PersistKind::from_u8(16), Some(PersistKind::OrderFillV2));
+        assert_eq!(PersistKind::from_u8(17), None);
+    }
+
+    #[test]
+    fn v2_frames_roundtrip() {
+        let p = OrderUpsertV2Payload {
+            id: 42,
+            user_id: 7,
+            symbol: pack_str("BTC_USDT"),
+            trading_account_no: 3,
+            side: 2,
+            order_type: 1,
+            time_in_force: 4,
+            flags: 1,
+            source: 2,
+            status: 3,
+            reason: 0,
+            client_order_id_len: 8,
+            _pad: [0; 6],
+            price_atoms: 7_300_050_000_000,
+            quantity_atoms: 12_300_000,
+            filled_atoms: 4_500_000,
+            parent_order_id: 41,
+            client_order_id: pack_str("mm-abc-7"),
+            created_at_ms: 1_700_000_000_000,
+        };
+        let mut f = PersistFrame::order_upsert_v2(p);
+        f.publisher_id = 5;
+        f.seq = 77;
+        let back = PersistFrame::from_bytes(f.as_bytes()).expect("parse");
+        assert_eq!(back.kind(), Some(PersistKind::OrderUpsertV2));
+        let q = back.as_order_upsert_v2().expect("upsert v2");
+        let ids = (q.id, q.user_id, q.trading_account_no, q.parent_order_id, q.created_at_ms);
+        assert_eq!(ids, (42, 7, 3, 41, 1_700_000_000_000));
+        let codes = (q.side, q.order_type, q.time_in_force, q.flags, q.source, q.status, q.reason);
+        assert_eq!(codes, (2, 1, 4, 1, 2, 3, 0));
+        let amounts = (q.price_atoms, q.quantity_atoms, q.filled_atoms);
+        assert_eq!(amounts, (7_300_050_000_000, 12_300_000, 4_500_000));
+        assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
+        assert_eq!(q.client_order_id_len, 8);
+        assert_eq!(&q.client_order_id[..8], b"mm-abc-7");
+        assert!(back.as_order_fill_v2().is_none());
+        assert!(back.as_order_upsert().is_none());
+
+        let fill = OrderFillV2Payload { id: 42, filled_atoms: 12_300_000, status: 5, reason: 3, _pad: [0; 6] };
+        let back = PersistFrame::from_bytes(PersistFrame::order_fill_v2(fill).as_bytes()).expect("parse");
+        assert_eq!(back.kind(), Some(PersistKind::OrderFillV2));
+        let q = back.as_order_fill_v2().expect("fill v2");
+        let got = (q.id, q.filled_atoms, q.status, q.reason);
+        assert_eq!(got, (42, 12_300_000, 5, 3));
+        assert!(back.as_order_upsert_v2().is_none());
+        assert!(back.as_order_fill_update().is_none());
     }
 
     #[test]

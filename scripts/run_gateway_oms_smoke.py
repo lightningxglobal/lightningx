@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -217,9 +217,18 @@ def main():
                     data=json.dumps({"source": "smoke", "seq": 1, "marks": [
                         {"symbol": "BTC_USDT", "price_atoms": 100 * 100_000_000}]}).encode(),
                 )
-                with urlopen(post_mark, timeout=5) as response:
-                    answer = json.load(response)
-                    assert answer["accepted"] == 1, answer
+                # "OMS ready on Aeron" can be logged before the management
+                # port listens, so retry the first connection briefly.
+                for attempt in range(50):
+                    try:
+                        with urlopen(post_mark, timeout=5) as response:
+                            answer = json.load(response)
+                        break
+                    except URLError:
+                        if attempt == 49:
+                            raise
+                        time.sleep(0.1)
+                assert answer["accepted"] == 1, answer
             for instance, port in [(7, gateway7), (8, gateway8)]:
                 start(f"gateway-{instance}", binaries / "gateway", GATEWAY_ID=str(instance),
                       GATEWAY_ADDR=f"127.0.0.1:{port}",

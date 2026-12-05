@@ -56,7 +56,7 @@ fn reserve_margin_succeeds_when_sufficient() {
 fn reserve_margin_fails_when_insufficient() {
     let (engine, user_id) = make_engine_with_account(5_000 * A);
     let result = engine.check_and_reserve_margin(user_id, 10_000 * A);
-    assert!(result.is_err());
+    assert_eq!(result, Err(lightning_model::OrderReason::InsufficientMargin));
     let state = engine.accounts.get(&user_id).unwrap();
     use std::sync::atomic::Ordering::Relaxed;
     assert_eq!(state.available_margin.load(Relaxed), 5_000 * A);
@@ -137,7 +137,8 @@ fn liquidation_pending_account_rejected() {
     if let Some(mut entry) = engine.accounts.get_mut(&user_id) {
         entry.status = RiskStatus::LiquidationPending;
     }
-    assert!(engine.check_and_reserve_margin(user_id, 1_000 * A).is_err());
+    assert_eq!(engine.check_and_reserve_margin(user_id, 1_000 * A), Err(lightning_model::OrderReason::AccountRestricted));
+    assert_eq!(engine.check_and_reserve_margin(12_345, 1), Err(lightning_model::OrderReason::InsufficientMargin), "no account");
 }
 
 // ── on_fill tests ──────────────────────────────────────────────────────────
@@ -195,7 +196,7 @@ fn position_and_oi_limits_enforced_o1() {
 
     // No position yet: order up to the cap passes, beyond fails.
     assert!(engine.check_position_limit(uid, &sym, 100, 100).is_ok());
-    assert!(engine.check_position_limit(uid, &sym, 101, 100).is_err());
+    assert_eq!(engine.check_position_limit(uid, &sym, 101, 100), Err(lightning_model::OrderReason::PositionLimit));
 
     // Open 100k lots, cap 150k: 50k more ok, 50k+1 rejected.
     engine.on_fill(uid, sym, Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
@@ -205,7 +206,7 @@ fn position_and_oi_limits_enforced_o1() {
 
     // Market-wide OI cap counts everyone's positions.
     assert!(engine.check_symbol_oi_limit(&sym, QTY_LOTS, 2 * QTY_LOTS).is_ok());
-    assert!(engine.check_symbol_oi_limit(&sym, QTY_LOTS + 1, 2 * QTY_LOTS).is_err());
+    assert_eq!(engine.check_symbol_oi_limit(&sym, QTY_LOTS + 1, 2 * QTY_LOTS), Err(lightning_model::OrderReason::OpenInterestLimit));
 
     // Saturating add: no overflow panic at extreme values.
     assert!(engine.check_position_limit(uid, &sym, i64::MAX, 1).is_err());
@@ -680,7 +681,7 @@ fn adl_clears_bankrupt_position_and_conserves() {
 fn reduce_only_gate() {
     let (engine, uid) = setup_with_reserved(10_000_000 * A);
     // No position: reduce-only is rejected.
-    assert!(engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 10).is_err());
+    assert_eq!(engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 10), Err(lightning_model::OrderReason::ReduceOnlyWouldIncrease));
     // Open a LONG 100k.
     engine.on_fill(uid, btc_sym(), Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
         NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
@@ -692,7 +693,7 @@ fn reduce_only_gate() {
         "over-size reduce-only caps to the position"
     );
     // A BUY would INCREASE the long → rejected.
-    assert!(engine.check_reduce_only(uid, &btc_sym(), Side::Buy, 10).is_err());
+    assert_eq!(engine.check_reduce_only(uid, &btc_sym(), Side::Buy, 10), Err(lightning_model::OrderReason::ReduceOnlyWouldIncrease));
 }
 
 #[test]
@@ -704,7 +705,7 @@ fn leverage_tier_gate_counts_existing_exposure() {
     assert!(engine.check_leverage_tier(uid, &btc_sym(), small, NOTIONAL_SCALE, &tiers, 10).is_ok());
     // A $6000 order at 10x exceeds the 5_000-USDT/10x tier → only 5x.
     let big = 6_000 * 100_000_000;
-    assert!(engine.check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 10).is_err());
+    assert_eq!(engine.check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 10), Err(lightning_model::OrderReason::PositionLimit));
     assert!(engine.check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 5).is_ok());
     // Existing exposure counts: open $5,000, then even $1 more at 10x trips.
     engine.on_fill(uid, btc_sym(), Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,

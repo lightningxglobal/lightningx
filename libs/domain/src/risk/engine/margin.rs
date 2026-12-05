@@ -22,16 +22,19 @@ impl RiskEngine {
         &self,
         user_id: i64,
         initial_margin_atoms: i64,
-    ) -> Result<i64, &'static str> {
+    ) -> Result<i64, lightning_model::OrderReason> {
+        use lightning_model::OrderReason;
         use std::sync::atomic::Ordering;
-        let entry = self.accounts.get(&user_id).ok_or("Account not found")?;
+        // An account the engine does not hold has no margin to reserve.
+        let entry = self.accounts.get(&user_id).ok_or(OrderReason::InsufficientMargin)?;
         if !entry.can_place_order() {
-            return Err("Account in liquidation");
+            // In liquidation: no new exposure until it is resolved.
+            return Err(OrderReason::AccountRestricted);
         }
         loop {
             let cur = entry.available_margin.load(Ordering::Relaxed);
             if cur < initial_margin_atoms {
-                return Err("Insufficient margin");
+                return Err(OrderReason::InsufficientMargin);
             }
             if entry
                 .available_margin

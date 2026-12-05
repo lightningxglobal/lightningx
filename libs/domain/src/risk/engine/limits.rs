@@ -1,5 +1,5 @@
 use super::*;
-use lightning_model::Side;
+use lightning_model::{OrderReason, Side};
 
 impl RiskEngine {
     /// Hot path: lock-free reserve using CAS on `available_margin`.
@@ -23,7 +23,7 @@ impl RiskEngine {
         symbol: &[u8; 16],
         additional_lots: i64,
         max_position_lots: i64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), OrderReason> {
         if max_position_lots <= 0 {
             return Ok(());
         }
@@ -33,7 +33,7 @@ impl RiskEngine {
             .map(|p| p.qty_lots)
             .unwrap_or(0);
         if current.saturating_add(additional_lots) > max_position_lots {
-            return Err("Position limit exceeded");
+            return Err(OrderReason::PositionLimit);
         }
         Ok(())
     }
@@ -45,7 +45,7 @@ impl RiskEngine {
         symbol: &[u8; 16],
         additional_lots: i64,
         max_oi_lots: i64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), OrderReason> {
         if max_oi_lots <= 0 {
             return Ok(());
         }
@@ -54,7 +54,7 @@ impl RiskEngine {
             .saturating_add(additional_lots)
             > max_oi_lots
         {
-            return Err("Symbol open interest limit exceeded");
+            return Err(OrderReason::OpenInterestLimit);
         }
         Ok(())
     }
@@ -72,17 +72,17 @@ impl RiskEngine {
         symbol: &[u8; 16],
         order_side: Side,
         qty_lots: i64,
-    ) -> Result<i64, &'static str> {
+    ) -> Result<i64, OrderReason> {
         let pos = self
             .positions
             .get(&(user_id, *symbol))
-            .ok_or("reduce-only: no open position to reduce")?;
+            .ok_or(OrderReason::ReduceOnlyWouldIncrease)?;
         let reduces = match pos.side {
             PositionSide::Long => order_side == Side::Sell,  // sell reduces a long
             PositionSide::Short => order_side == Side::Buy, // buy reduces a short
         };
         if !reduces {
-            return Err("reduce-only: order would increase the position");
+            return Err(OrderReason::ReduceOnlyWouldIncrease);
         }
         Ok(qty_lots.min(pos.qty_lots))
     }
@@ -95,7 +95,7 @@ impl RiskEngine {
         notional_scale: i64,
         tiers: &[(i64, u8)],
         used_leverage: u8,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), OrderReason> {
         if tiers.is_empty() {
             return Ok(());
         }
@@ -108,7 +108,8 @@ impl RiskEngine {
             .unwrap_or(0);
         let total = current.saturating_add(add_notional_atoms.max(0));
         if calc::max_leverage_for_notional(total, tiers) < used_leverage {
-            return Err("Leverage exceeds risk tier for position size");
+            // The position would outgrow the tier this leverage is allowed in.
+            return Err(OrderReason::PositionLimit);
         }
         Ok(())
     }

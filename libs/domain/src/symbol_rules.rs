@@ -1,5 +1,6 @@
-use crate::money::AmountAtoms;
+use crate::money::{AMOUNT_SCALE, AmountAtoms};
 use lightning_matching_core::order::{Side, TimeInForce};
+use lightning_model::OrderReason;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SymbolRules {
@@ -53,11 +54,11 @@ impl FixedOrderInput {
         symbol: &str,
         side: Side,
         order_type: &str,
-        price: Option<f64>,
-        quantity: f64,
+        price: Option<AmountAtoms>,
+        quantity: AmountAtoms,
         time_in_force: TimeInForce,
         timestamp: u64,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, OrderReason> {
         let shape = normalize_order_shape(symbol, order_type, price, quantity)?;
         Ok(Self {
             id,
@@ -303,60 +304,44 @@ pub const MAX_SYMBOL_LEN: usize = 16;
 
 /// Validate a user-supplied symbol before it touches any fixed-width wire
 /// field or cache key. O(len), len ≤ a few bytes.
-pub fn validate_symbol(symbol: &str) -> Result<(), &'static str> {
-    if symbol.is_empty() {
-        return Err("symbol must not be empty");
-    }
-    if symbol.len() > MAX_SYMBOL_LEN {
-        return Err("symbol too long");
-    }
-    if !symbol
-        .bytes()
-        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return Err("symbol has invalid characters");
-    }
-    Ok(())
+pub fn validate_symbol(symbol: &str) -> Result<(), OrderReason> {
+    let well_formed = !symbol.is_empty()
+        && symbol.len() <= MAX_SYMBOL_LEN
+        && symbol.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if well_formed { Ok(()) } else { Err(OrderReason::InvalidSymbol) }
 }
 
+/// An entry request's price and quantity on the symbol's grid. Exact:
+/// both arrive as decimal strings parsed to atoms, and must divide the
+/// tick / lot size. A market order's price is ignored.
 pub fn normalize_order_shape(
     symbol: &str,
     order_type: &str,
-    price: Option<f64>,
-    quantity: f64,
-) -> Result<FixedOrderShape, &'static str> {
+    price: Option<AmountAtoms>,
+    quantity: AmountAtoms,
+) -> Result<FixedOrderShape, OrderReason> {
     validate_symbol(symbol)?;
-    let rules = SymbolRules::try_for_symbol(symbol).ok_or("Unknown symbol")?;
-    if quantity <= 0.0 || !quantity.is_finite() {
-        return Err("quantity must be > 0");
+    let rules = SymbolRules::try_for_symbol(symbol).ok_or(OrderReason::InvalidSymbol)?;
+    let quantity_lots = rules.quantity_atoms_to_lots(quantity).map_err(|_| OrderReason::InvalidQuantity)?;
+    if order_type == "market" {
+        return Ok(FixedOrderShape { price_ticks: None, quantity_lots });
     }
-    let quantity_lots = rules.quantity_to_lots(quantity)?;
-    if order_type != "market" {
-        let price = price.ok_or("price required for non-market orders")?;
-        if price <= 0.0 || !price.is_finite() {
-            return Err("price required for non-market orders");
-        }
-        let price_ticks = rules.price_to_ticks(price)?;
-        if price * quantity < rules.min_notional {
-            return Err("order notional is below minimum");
-        }
-        return Ok(FixedOrderShape {
-            price_ticks: Some(price_ticks),
-            quantity_lots,
-        });
+    let price = price.ok_or(OrderReason::InvalidPrice)?;
+    let price_ticks = rules.price_atoms_to_ticks(price).map_err(|_| OrderReason::InvalidPrice)?;
+    let notional_atoms = i128::from(price.atoms()) * i128::from(quantity.atoms()) / i128::from(AMOUNT_SCALE);
+    let min_notional_atoms = AmountAtoms::from_f64_round(rules.min_notional).map_or(0, |a| a.atoms());
+    if notional_atoms < i128::from(min_notional_atoms) {
+        return Err(OrderReason::BelowMinNotional);
     }
-    Ok(FixedOrderShape {
-        price_ticks: None,
-        quantity_lots,
-    })
+    Ok(FixedOrderShape { price_ticks: Some(price_ticks), quantity_lots })
 }
 
 pub fn validate_order_shape(
     symbol: &str,
     order_type: &str,
-    price: Option<f64>,
-    quantity: f64,
-) -> Result<(), &'static str> {
+    price: Option<AmountAtoms>,
+    quantity: AmountAtoms,
+) -> Result<(), OrderReason> {
     normalize_order_shape(symbol, order_type, price, quantity).map(|_| ())
 }
 
@@ -443,37 +428,31 @@ mod tests {
         assert!(r.ticks_to_price_atoms(i64::MAX).is_err());
     }
 
+    fn a(s: &str) -> AmountAtoms {
+        AmountAtoms::from_decimal_str(s).unwrap()
+    }
+
     #[test]
     fn symbol_validation_rejects_overlong_and_junk_input() {
         // The exact wire width must pass; one byte more must fail —
         // silent pack_str16 truncation is what this guards against.
         assert!(validate_symbol("ABCDEFGH_ABCDEFG").is_ok()); // 16 bytes
-        assert_eq!(
-            validate_symbol("ABCDEFGH_ABCDEFGH").unwrap_err(), // 17 bytes
-            "symbol too long"
-        );
+        assert_eq!(validate_symbol("ABCDEFGH_ABCDEFGH").unwrap_err(), OrderReason::InvalidSymbol); // 17 bytes
         assert!(validate_symbol("BTC_USDT").is_ok());
         assert!(validate_symbol("1000SHIB_USDT").is_ok());
-        assert_eq!(validate_symbol("").unwrap_err(), "symbol must not be empty");
+        assert_eq!(validate_symbol("").unwrap_err(), OrderReason::InvalidSymbol);
         for bad in ["btc_usdt", "BTC-USDT", "BTC USDT", "BTC\0USDT", "BTC.USDT"] {
-            assert_eq!(
-                validate_symbol(bad).unwrap_err(),
-                "symbol has invalid characters",
-                "must reject {bad:?}"
-            );
+            assert_eq!(validate_symbol(bad).unwrap_err(), OrderReason::InvalidSymbol, "must reject {bad:?}");
         }
     }
 
     #[test]
     fn order_shape_rejects_invalid_symbol_at_entry() {
         assert_eq!(
-            normalize_order_shape("ABCDEFGH_ABCDEFGH", "limit", Some(100.0), 1.0).unwrap_err(),
-            "symbol too long"
+            normalize_order_shape("ABCDEFGH_ABCDEFGH", "limit", Some(a("100")), a("1")).unwrap_err(),
+            OrderReason::InvalidSymbol
         );
-        assert_eq!(
-            validate_order_shape("btc_usdt", "market", None, 1.0).unwrap_err(),
-            "symbol has invalid characters"
-        );
+        assert_eq!(validate_order_shape("btc_usdt", "market", None, a("1")).unwrap_err(), OrderReason::InvalidSymbol);
     }
 
     /// A well-formed symbol that is not listed is rejected, not given the
@@ -488,15 +467,15 @@ mod tests {
     #[test]
     fn order_shape_rejects_unlisted_symbol() {
         assert_eq!(
-            normalize_order_shape("ZZZ_USDT", "limit", Some(100.0), 1.0).unwrap_err(),
-            "Unknown symbol"
+            normalize_order_shape("ZZZ_USDT", "limit", Some(a("100")), a("1")).unwrap_err(),
+            OrderReason::InvalidSymbol
         );
-        assert_eq!(validate_order_shape("ZZZ_USDT", "market", None, 1.0).unwrap_err(), "Unknown symbol");
+        assert_eq!(validate_order_shape("ZZZ_USDT", "market", None, a("1")).unwrap_err(), OrderReason::InvalidSymbol);
     }
 
     #[test]
     fn normalizes_btc_limit_to_ticks_and_lots() {
-        let shape = normalize_order_shape("BTC_USDT", "limit", Some(75893.60), 0.000123)
+        let shape = normalize_order_shape("BTC_USDT", "limit", Some(a("75893.60")), a("0.000123"))
             .expect("valid fixed shape");
         assert_eq!(shape.price_ticks, Some(7_589_360));
         assert_eq!(shape.quantity_lots, 123);
@@ -505,18 +484,41 @@ mod tests {
     #[test]
     fn rejects_misaligned_price_and_quantity() {
         assert_eq!(
-            normalize_order_shape("BTC_USDT", "limit", Some(100.001), 0.000123).unwrap_err(),
-            "price does not match tick size"
+            normalize_order_shape("BTC_USDT", "limit", Some(a("100.001")), a("0.1")).unwrap_err(),
+            OrderReason::InvalidPrice
         );
         assert_eq!(
-            normalize_order_shape("ETH_USDT", "limit", Some(100.01), 0.00001).unwrap_err(),
-            "quantity does not match lot size"
+            normalize_order_shape("ETH_USDT", "limit", Some(a("100.01")), a("0.00001")).unwrap_err(),
+            OrderReason::InvalidQuantity
         );
     }
 
     #[test]
+    fn missing_or_non_positive_amounts_carry_their_reason() {
+        assert_eq!(normalize_order_shape("BTC_USDT", "limit", None, a("1")).unwrap_err(), OrderReason::InvalidPrice);
+        assert_eq!(
+            normalize_order_shape("BTC_USDT", "limit", Some(a("0")), a("1")).unwrap_err(),
+            OrderReason::InvalidPrice
+        );
+        assert_eq!(
+            normalize_order_shape("BTC_USDT", "limit", Some(a("100")), a("0")).unwrap_err(),
+            OrderReason::InvalidQuantity
+        );
+        assert_eq!(
+            normalize_order_shape("BTC_USDT", "limit", Some(a("100")), a("-1")).unwrap_err(),
+            OrderReason::InvalidQuantity
+        );
+        // 100 × 0.04 = 4 < 5 minimum notional; 100 × 0.05 = 5 passes.
+        assert_eq!(
+            normalize_order_shape("BTC_USDT", "limit", Some(a("100")), a("0.04")).unwrap_err(),
+            OrderReason::BelowMinNotional
+        );
+        assert!(normalize_order_shape("BTC_USDT", "limit", Some(a("100")), a("0.05")).is_ok());
+    }
+
+    #[test]
     fn market_order_has_no_price_ticks() {
-        let shape = normalize_order_shape("ETH_USDT", "market", None, 0.001).unwrap();
+        let shape = normalize_order_shape("ETH_USDT", "market", None, a("0.001")).unwrap();
         assert_eq!(shape.price_ticks, None);
         assert_eq!(shape.quantity_lots, 10);
     }
@@ -528,8 +530,8 @@ mod tests {
             "BTC_USDT",
             Side::Buy,
             "limit",
-            Some(75893.60),
-            0.000123,
+            Some(a("75893.60")),
+            a("0.000123"),
             TimeInForce::GTC,
             12345,
         )
@@ -547,7 +549,7 @@ mod tests {
             Side::Sell,
             "market",
             None,
-            0.001,
+            a("0.001"),
             TimeInForce::IOC,
             12346,
         )

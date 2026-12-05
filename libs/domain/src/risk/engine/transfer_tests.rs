@@ -48,6 +48,7 @@ fn transferable_excludes_order_and_position_margin() {
     engine.check_and_reserve_margin(UID, 200).unwrap();
     // Half of the reserved order fills: 100 becomes position margin, 100 stays reserved.
     engine.on_fill(UID, sym(b"BTC_USDT"), 0, 1000, 1, 100, SCALE, 10, 50, 0);
+    engine.update_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
     let view = engine.account_view(UID).unwrap();
     assert_eq!(view.order_margin, 100);
     assert_eq!(view.used_margin, 100);
@@ -281,4 +282,29 @@ fn stored_transferable_is_indicative_and_the_transfer_rechecks() {
         Err(TransferRejectReason::InsufficientTransferable),
     );
     assert_eq!(engine.transfer_out(UID, marked.transferable, |_| {}), Ok(()));
+}
+
+/// What a query reports must match what a transfer would do: while a held
+/// symbol has never been marked, a transfer out is refused, so both views
+/// report nothing transferable and say the mark is missing.
+#[test]
+fn nothing_is_transferable_while_a_held_symbol_is_unmarked() {
+    let engine = engine_with(1000);
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    for view in [engine.account_view(UID).unwrap(), engine.stored_account_view(UID).unwrap()] {
+        assert_eq!((view.transferable, view.mark_available), (0, false), "{view:?}");
+        assert_eq!(view.available, 900);
+    }
+    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+
+    engine.update_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
+    for view in [engine.account_view(UID).unwrap(), engine.stored_account_view(UID).unwrap()] {
+        assert_eq!((view.transferable, view.mark_available), (900, true), "{view:?}");
+    }
+    // Another user's unmarked symbol does not matter.
+    engine.transfer_in(2, 1000, |_| {}).unwrap();
+    engine.check_and_reserve_margin(2, 100).unwrap();
+    engine.on_fill(2, sym(b"ETH_USDT"), 0, 1000, 1, 100, SCALE, 10, 50, 0);
+    assert!(engine.account_view(UID).unwrap().mark_available);
+    assert!(!engine.stored_account_view(2).unwrap().mark_available);
 }

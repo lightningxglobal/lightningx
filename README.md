@@ -208,7 +208,8 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
 - Only free margin can leave the trading account: `transferable = max(0, available +
   min(0, unrealized PnL))`. Floating profit never counts; floating loss does. With an open
   position and no mark price since the process started, every transfer out is refused
-  (`no_mark_price`).
+  (`no_mark_price`); `GET /api/trading-account` then reports `transferable_atoms: 0` and
+  `mark_available: false`, and `TRADING_ACCOUNT_UPDATE` reports `transferable` 0.
 - Transfers and `GET /api/trading-account` accept a JWT or an API key (`X-API-KEY`, plus
   `X-API-TIMESTAMP` and `X-API-SIGNATURE` for keys with a secret). The market maker, trade bot
   and pressure client transfer into trading at start.
@@ -358,7 +359,7 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | GET | `/api/accounts` | JWT | Funding wallet balances |
 | GET | `/api/balances` | JWT | Alias for `/api/accounts` |
 | GET/POST | `/api/transfers` | JWT or API key | List or create wallet ↔ trading-account transfers |
-| GET | `/api/trading-account` | JWT or API key | Trading account in atoms, including `transferable_atoms` |
+| GET | `/api/trading-account` | JWT or API key | Trading account in atoms, including `transferable_atoms` and `mark_available` |
 | GET | `/api/orders` | JWT | Open and past orders |
 | POST | `/api/orders` | JWT | Place order |
 | DELETE | `/api/orders` | JWT | Cancel all open orders for the authenticated user |

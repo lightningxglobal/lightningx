@@ -27,6 +27,9 @@ pub struct AccountView {
     pub unrealized_pnl: i64,
     pub transferable: i64,
     pub status: RiskStatus,
+    /// False while a held symbol has had no mark-price update in this
+    /// process; `transferable` is then 0, as a transfer out is refused.
+    pub mark_available: bool,
 }
 
 /// Only free margin may leave: a floating loss reduces it, a floating
@@ -75,6 +78,13 @@ impl RiskEngine {
             .collect()
     }
 
+    /// Whether any held symbol has had no mark-price update in this process.
+    fn holds_unmarked_symbol(&self, user_id: i64) -> bool {
+        self.held_symbols(user_id)
+            .iter()
+            .any(|symbol| !self.mark_updated_symbols.contains_key(symbol))
+    }
+
     /// Unrealized PnL of the user's positions, each revalued at the
     /// symbol's current mark price — not the account's running total,
     /// which can drift, nor the position's stored value, which a fill
@@ -118,7 +128,7 @@ impl RiskEngine {
     }
 
     pub fn account_view(&self, user_id: i64) -> Option<AccountView> {
-        let (upnl, _) = self.positions_upnl(user_id);
+        let (upnl, unmarked) = self.positions_upnl(user_id);
         let acct = self.accounts.get(&user_id)?;
         let available = acct.available_margin.load(Ordering::Relaxed);
         Some(AccountView {
@@ -127,8 +137,10 @@ impl RiskEngine {
             used_margin: acct.used_margin,
             order_margin: acct.order_margin.load(Ordering::Relaxed),
             unrealized_pnl: upnl,
-            transferable: transferable(available, upnl),
+            // Invariant: never more than transfer_out would allow now.
+            transferable: if unmarked { 0 } else { transferable(available, upnl) },
             status: acct.status,
+            mark_available: !unmarked,
         })
     }
 
@@ -138,8 +150,11 @@ impl RiskEngine {
     /// fill settlement can afford it per fill. Its `transferable` is
     /// indicative: until the next mark tick a fresh position carries no
     /// stored loss, so it can exceed what [`Self::transfer_out`] allows;
-    /// the transfer re-checks at the mark (and refuses an unmarked symbol).
+    /// the transfer re-checks at the mark. While a held symbol is unmarked
+    /// it reports 0, as the transfer would refuse.
     pub fn stored_account_view(&self, user_id: i64) -> Option<AccountView> {
+        // Read before the account guard (lock order).
+        let unmarked = self.holds_unmarked_symbol(user_id);
         let acct = self.accounts.get(&user_id)?;
         let available = acct.available_margin.load(Ordering::Relaxed);
         Some(AccountView {
@@ -148,8 +163,9 @@ impl RiskEngine {
             used_margin: acct.used_margin,
             order_margin: acct.order_margin.load(Ordering::Relaxed),
             unrealized_pnl: acct.unrealized_pnl,
-            transferable: transferable(available, acct.unrealized_pnl),
+            transferable: if unmarked { 0 } else { transferable(available, acct.unrealized_pnl) },
             status: acct.status,
+            mark_available: !unmarked,
         })
     }
 

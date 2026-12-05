@@ -126,6 +126,7 @@ pub(crate) fn trading_account_json(engine: &lightning_domain::risk::RiskEngine, 
             "unrealized_pnl_atoms": v.unrealized_pnl,
             "transferable_atoms": v.transferable,
             "status": v.status.as_db_str(),
+            "mark_available": v.mark_available,
         }),
         None => json!({
             "equity_atoms": 0,
@@ -135,6 +136,31 @@ pub(crate) fn trading_account_json(engine: &lightning_domain::risk::RiskEngine, 
             "unrealized_pnl_atoms": 0,
             "transferable_atoms": 0,
             "status": lightning_domain::risk::RiskStatus::Normal.as_db_str(),
+            "mark_available": true,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With a position in a never-marked symbol the query promises no
+    /// transfer out, as the transfer would refuse it (`no_mark_price`).
+    #[test]
+    fn trading_account_reports_a_missing_mark() {
+        let engine = lightning_domain::risk::RiskEngine::new();
+        engine.transfer_in(7, 1_000, |_| {}).unwrap();
+        engine.check_and_reserve_margin(7, 100).unwrap();
+        let symbol = lightning_transport::pack_str16("BTC_USDT");
+        engine.on_fill(7, symbol, 0, 1_000, 1, 100, 1_000_000, 10, 50, 0);
+        let json = trading_account_json(&engine, 7);
+        assert_eq!((&json["transferable_atoms"], &json["mark_available"]), (&json!(0), &json!(false)));
+        assert_eq!(json["available_atoms"], 900);
+
+        engine.update_mark_price(symbol, 1_000, 1_000_000);
+        let json = trading_account_json(&engine, 7);
+        assert_eq!((&json["transferable_atoms"], &json["mark_available"]), (&json!(900), &json!(true)));
+        assert_eq!(trading_account_json(&engine, 8)["mark_available"], true);
     }
 }

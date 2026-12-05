@@ -1,5 +1,2 @@
--- Customer order lists (query service) filter by user and page newest
--- first by (created_at, id). Without this index a user with a long
--- history is read in full and sorted on every page.
-CREATE INDEX IF NOT EXISTS idx_orders_user_created
-    ON orders (user_id, created_at DESC, id DESC);
+-- Customer order lists (query service) filter by user and page newest first by (created_at, id). CONCURRENTLY: no write lock while it builds; it must stay the only statement in this file (sent as one simple-protocol statement, outside a transaction). A failed build leaves an INVALID index: see README, "Migration 038".
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_user_created ON orders (user_id, created_at DESC, id DESC);

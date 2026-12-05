@@ -67,8 +67,10 @@ static_assertions::const_assert_eq!(std::mem::size_of::<NewOrderRequest>(), 64);
 
 // Wire codes of the order side and time in force. They are the bytes every
 // OMS and engine version exchanges (`NewOrderRequest`, `TradeNotification`,
-// counter-forwarded orders, persist frames): never renumbered, so processes
-// upgrade independently. Model codes (`Side::code()`) are a different scheme.
+// counter-forwarded orders): never renumbered, so processes upgrade
+// independently. Model codes (`Side::code()`) are a different scheme; the
+// persist frames that carry a side or terms (kinds 15–18, `*V2` / `FillInsert`)
+// and the customer WS frames use model codes, not these.
 
 /// 0 = buy, 1 = sell.
 #[inline]

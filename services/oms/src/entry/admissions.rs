@@ -286,7 +286,10 @@ impl AdmissionInboxes {
         };
         if inbox.notes.push(AdmissionNote { user_id, coid, content, order_id }).is_err() {
             let dropped = ADMISSION_NOTES_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::warn!(user_id, dropped, "client order id note dropped: worker inbox full");
+            // Rate-limited: the first drop, then one line per 10,000.
+            if dropped == 1 || dropped % 10_000 == 0 {
+                tracing::warn!(user_id, dropped, "client order id note dropped: worker inbox full");
+            }
         }
     }
 }

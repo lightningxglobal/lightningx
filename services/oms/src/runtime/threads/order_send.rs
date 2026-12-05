@@ -221,11 +221,17 @@ pub(crate) fn run_order_send(
                         }
                     };
 
+                    // An unknown side or unknown terms cannot be stored
+                    // (orders.side / order_type are constrained): such an
+                    // order has an id but no row. The ingress validated
+                    // both, so this means mismatched versions: counted.
                     let Some(side) = lightning_transport::side_from_wire(req.side) else {
+                        count_forward_refusal_without_row(order_id, "invalid side");
                         reject("invalid side");
                         continue;
                     };
                     let Some(row_meta) = order_meta_from_forward(meta, side) else {
+                        count_forward_refusal_without_row(order_id, "invalid order type");
                         reject("invalid order type");
                         continue;
                     };
@@ -517,5 +523,17 @@ pub(crate) fn run_order_send(
             metric_drained = 0;
             metric_max_len = len;
         }
+    }
+}
+
+/// A forwarded order refused before it could be described as a row.
+fn count_forward_refusal_without_row(order_id: u64, reason: &str) {
+    static COUNTER: std::sync::OnceLock<Arc<lightning_infra::metrics::Counter>> = std::sync::OnceLock::new();
+    let counter = COUNTER
+        .get_or_init(|| lightning_infra::metrics::counter("oms_forward_refusals_without_row_total"));
+    counter.inc();
+    let n = counter.get();
+    if n == 1 || n % 10_000 == 0 {
+        tracing::warn!(order_id, reason, n, "forwarded order refused without a row (version mismatch?)");
     }
 }

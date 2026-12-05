@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-lightning-storage.workspace = true
 lightning-matching-core.workspace = true
 lightning-infra.workspace = true
 lightning-domain.workspace = true

@@ -1596,7 +1596,6 @@ dependencies = [
  "lightning-domain",
  "lightning-infra",
  "lightning-matching-core",
- "lightning-storage",
  "lightning-transport",
  "sqlx",
  "tokio",

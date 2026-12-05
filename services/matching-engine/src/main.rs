@@ -16,7 +16,6 @@ use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, OrderStatus, PoolConfig};
 use lightning_matching_core::market_data::DepthSnapshotEvent;
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_transport::{
     InboundMsg, MarketDataPublisher, OrderSubscriber, OrderUpdateMsg, OrderUpdatePublisher,
     TradePublisher,
@@ -222,9 +221,11 @@ async fn main() -> anyhow::Result<()> {
 
     // Cancel stale bot orders from previous session.
     if execution_dir.is_none() {
-        let repo = AccountRepository::new(&pool);
-        let bot_stale: Vec<(i64, i64, String, String, f64, f64, f64)> = sqlx::query_as(
-            "SELECT o.id, o.user_id, o.symbol, o.side, o.quantity, o.filled, COALESCE(o.freeze_price, COALESCE(o.price, 0.0))
+        // The engine never touches wallets: order margin lives in the
+        // trading account, and the wallet's frozen amount is withdrawal
+        // holds only.
+        let bot_stale: Vec<i64> = sqlx::query_scalar(
+            "SELECT o.id
              FROM orders o
              JOIN users u ON u.id = o.user_id
              WHERE o.status IN ('PENDING','TRADING')
@@ -232,30 +233,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .fetch_all(&pool).await.unwrap_or_default();
 
-        // Release frozen funds per order (must be per-row: different amounts per user/asset),
-        // then cancel all stale bot orders in one bulk UPDATE instead of N individual queries.
-        for (_, user_id, symbol, side, quantity, filled, per_unit_price) in &bot_stale {
-            let remaining = quantity - filled;
-            if remaining > 0.0 {
-                let sym_parts: Vec<&str> = symbol.splitn(2, '_').collect();
-                let base_asset = sym_parts.first().copied().unwrap_or("BTC");
-                let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
-                if side == "sell" {
-                    let _ = repo.release_frozen(*user_id, base_asset, remaining).await;
-                } else if *per_unit_price > 0.0 {
-                    let _ = repo
-                        .release_frozen(*user_id, quote_asset, per_unit_price * remaining)
-                        .await;
-                }
-            }
-        }
+        // Cancel all stale bot orders in one bulk UPDATE.
         if !bot_stale.is_empty() {
-            let ids: Vec<i64> = bot_stale.iter().map(|(id, ..)| *id).collect();
             let _ = sqlx::query(
                 "UPDATE orders SET status='CANCELED', updated_at=NOW()
                  WHERE id = ANY($1)",
             )
-            .bind(&ids)
+            .bind(&bot_stale)
             .execute(&pool)
             .await;
             tracing::warn!(
@@ -369,7 +353,6 @@ async fn main() -> anyhow::Result<()> {
     // desk-server writing an order to DB and the engine receiving it via Aeron.
     // If bid >= ask for any symbol, cancel all orders for that symbol and rebuild fresh.
     {
-        let repo = AccountRepository::new(&pool);
         let mut crossed_fixed = 0usize;
         for (sym, eng) in engines.iter_mut() {
             let bids = eng.get_top_levels(1, true);
@@ -396,38 +379,15 @@ async fn main() -> anyhow::Result<()> {
                 best_ask
             );
 
-            #[allow(clippy::type_complexity)]
-            let open_orders: Vec<(i64, i64, String, f64, f64, Option<f64>, f64)> = sqlx::query_as(
-                "SELECT id, user_id, side, quantity, filled, price, freeze_price
-                     FROM orders WHERE symbol=$1 AND status IN ('PENDING','TRADING')",
+            let open_orders: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM orders WHERE symbol=$1 AND status IN ('PENDING','TRADING')",
             )
             .bind(sym.as_str())
             .fetch_all(&pool)
             .await
             .unwrap_or_default();
 
-            let sym_parts: Vec<&str> = sym.splitn(2, '_').collect();
-            let base_asset = sym_parts.first().copied().unwrap_or("BTC");
-            let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
-
-            for (id, user_id, side, quantity, filled, price, freeze_price) in &open_orders {
-                let remaining = quantity - filled;
-                if remaining > 0.0 {
-                    if side == "sell" {
-                        let _ = repo.release_frozen(*user_id, base_asset, remaining).await;
-                    } else {
-                        let fp = if *freeze_price > 0.0 {
-                            Some(*freeze_price)
-                        } else {
-                            price.filter(|&p| p > 0.0)
-                        };
-                        if let Some(p) = fp {
-                            let _ = repo
-                                .release_frozen(*user_id, quote_asset, p * remaining)
-                                .await;
-                        }
-                    }
-                }
+            for id in &open_orders {
                 let _ = sqlx::query(
                     "UPDATE orders SET status='CANCELED', updated_at=NOW() WHERE id=$1",
                 )
@@ -450,37 +410,15 @@ async fn main() -> anyhow::Result<()> {
 
     // Cancel stale market orders from crash.
     {
-        let repo = AccountRepository::new(&pool);
-        let stale: Vec<(i64, i64, String, String, f64, f64, Option<f64>, f64)> = sqlx::query_as(
-            "SELECT id, user_id, symbol, side, quantity, filled, price, freeze_price
-             FROM orders WHERE status IN ('PENDING','TRADING') AND order_type='market'",
+        let stale: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM orders WHERE status IN ('PENDING','TRADING') AND order_type='market'",
         )
         .fetch_all(&pool)
         .await
         .unwrap_or_default();
 
         let mut cleaned = 0usize;
-        for (id, user_id, symbol, side, quantity, filled, row_price, freeze_price) in stale {
-            let remaining = quantity - filled;
-            if remaining > 0.0 {
-                let sym_parts: Vec<&str> = symbol.splitn(2, '_').collect();
-                let base_asset = sym_parts.first().copied().unwrap_or("BTC");
-                let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
-                if side == "sell" {
-                    let _ = repo.release_frozen(user_id, base_asset, remaining).await;
-                } else {
-                    let p = if freeze_price > 0.0 {
-                        Some(freeze_price)
-                    } else {
-                        row_price.filter(|p| *p > 0.0)
-                    };
-                    if let Some(p) = p {
-                        let _ = repo
-                            .release_frozen(user_id, quote_asset, p * remaining)
-                            .await;
-                    }
-                }
-            }
+        for id in stale {
             let _ =
                 sqlx::query("UPDATE orders SET status='CANCELED', updated_at=NOW() WHERE id=$1")
                     .bind(id)

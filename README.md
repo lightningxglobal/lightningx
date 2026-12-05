@@ -260,6 +260,14 @@ If it is `false`: `DROP INDEX CONCURRENTLY idx_orders_user_created;`, then
 `DELETE FROM _schema_migrations WHERE version = '038_orders_user_created_index';`, and
 restart so the migration runs again.
 
+#### Migration 039
+
+`039_trade_fees` adds `trade_side_pnl.fee_atoms` and replaces the `trades` CHECK so fees may
+be negative (maker rebates). Its `ALTER TABLE`s need a brief exclusive lock on `trades` and
+`trade_side_pnl`; the file sets `lock_timeout = '5s'` so it fails instead of queueing behind
+a long read and blocking every writer behind it. A timeout applies nothing (one
+transaction) and `pg-writer` exits at startup: rerun once the long reads have finished.
+
 ### Boot
 
 Each trading account's order margin is rebuilt from its open orders. A boot fails (on
@@ -273,6 +281,10 @@ otherwise `'CANCELED'`; check that the user's `positions` and `risk_accounts` ro
 restart (Redis may still list the order as open until it is rebuilt). A single desk logs
 such an order and restores it with its full initial margin instead, which is 0 for a
 liquidation order.
+
+A position or open order in a symbol this build does not list also refuses the boot, in
+both modes; the log names the user, the order and the symbol. List the symbol or close the
+row before restarting.
 
 ### Management channel
 

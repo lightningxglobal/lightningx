@@ -1,3 +1,10 @@
+-- Fail fast instead of queueing behind long reads: the ALTER TABLEs below
+-- need a brief ACCESS EXCLUSIVE lock on trades and trade_side_pnl, and a
+-- queued one would block every writer behind it. The whole file is one
+-- transaction, so a timeout applies nothing; RESET at the end keeps the
+-- setting off the pooled connection that ran it.
+SET lock_timeout = '5s';
+
 -- Per-side trading fees. pg-writer stores each side's fee on the trade row
 -- (trades.buy_fee_atoms / sell_fee_atoms). The trade row and the two side
 -- frames are published by different threads and can land in any order or
@@ -21,3 +28,5 @@ BEGIN
             CHECK (price_atoms >= 0 AND quantity_atoms >= 0) NOT VALID;
     END IF;
 END $$;
+
+RESET lock_timeout;

@@ -593,6 +593,36 @@ mod tests {
         assert_eq!(m.remaining_margin_atoms, 0);
     }
 
+    /// Single desk funding: the users' equity moves by their deltas in
+    /// memory and the residue stays out of the engine's unpublished fund
+    /// changes (pg-writer posts it once, from the FundingSettled frame).
+    #[test]
+    fn desk_funding_applies_the_deltas_and_leaves_the_residue_to_pg_writer() {
+        use lightning_domain::risk::funding::{FundingDelta, FundingSettlement};
+        let engine = lightning_domain::risk::RiskEngine::new();
+        engine.initialize_account(1, 1_000);
+        engine.initialize_account(2, 1_000);
+        let settlement = FundingSettlement {
+            deltas: vec![
+                FundingDelta { user_id: 1, equity_delta_atoms: -7 },
+                FundingDelta { user_id: 2, equity_delta_atoms: 6 },
+            ],
+            long_paid_atoms: 7,
+            short_received_atoms: 6,
+            residue_atoms: 1,
+        };
+
+        apply_desk_funding(&engine, &crate::entry::rest::UserTxRegistry::new(), &settlement);
+
+        let equity = |uid| engine.stored_account_view(uid).unwrap().equity;
+        assert_eq!((equity(1), equity(2)), (993, 1_006));
+        let marker = crate::risk::risk_persist::margin_state_frames(&engine, 1, &sym("BTC_USDT")).pop().unwrap();
+        assert!(
+            crate::risk::risk_persist::fund_frame_for_publish(&engine, marker).is_none(),
+            "no fund delta from the desk: the residue is pg-writer's",
+        );
+    }
+
     // ── Open orders restored at boot (PostgreSQL) ────────────────────────
     /// A shard count no other test uses, so other tests' open orders stay
     /// out of the preload.
@@ -1020,6 +1050,22 @@ mod tests {
         assert_eq!((order_margin, version), (0, 4));
         assert!(queue.is_empty());
         cleanup_boot_user(&pg, user).await;
+    }
+}
+
+/// Single desk: apply a funding settlement of this engine's positions in
+/// memory and push the changed accounts. Only the per-user deltas: the
+/// residue is posted to the fund by pg-writer with the FundingSettled
+/// frame, and adding it to the engine's unpublished fund changes would
+/// post it twice.
+fn apply_desk_funding(
+    engine: &lightning_domain::risk::RiskEngine,
+    user_tx: &crate::entry::rest::UserTxRegistry,
+    settlement: &lightning_domain::risk::funding::FundingSettlement,
+) {
+    for delta in &settlement.deltas {
+        lightning_domain::risk::funding::apply_delta_in_memory(engine, delta);
+        crate::risk::account_push::push_stored(user_tx, engine, delta.user_id);
     }
 }
 
@@ -1728,7 +1774,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let funding_view: Arc<DashMap<String, (i64, i64, i64)>> = Arc::new(DashMap::new());
     if oms_shard.is_none_or(|(id, _)| id == 0) {
         use lightning_domain::risk::funding::{
-            apply_delta_in_memory, compute_settlement, load_funding_schedule, FundingConfig,
+            compute_settlement, load_funding_schedule, FundingConfig,
             FundingScheduler, PremiumTracker,
         };
         let cfg = FundingConfig::from_env()
@@ -1833,13 +1879,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             rate_e9,
                         );
                         if !oms_mode {
-                            // The residue is posted to the fund by pg-writer
-                            // with this frame; adding it to the engine's
-                            // unpublished fund changes would post it twice.
-                            for delta in &settlement.deltas {
-                                apply_delta_in_memory(&engine_f, delta);
-                                crate::risk::account_push::push_stored(&user_tx_f, &engine_f, delta.user_id);
-                            }
+                            apply_desk_funding(&engine_f, &user_tx_f, &settlement);
                         }
                         let frame = lightning_transport::wire::persist_event::PersistFrame::funding_settled(
                             lightning_transport::wire::persist_event::FundingSettledPayload {

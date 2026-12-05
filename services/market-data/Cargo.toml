@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 lightning-transport.workspace = true
+lightning-domain.workspace = true
+lightning-model.workspace = true
 lightning-infra.workspace = true
 aeron-wrapper.workspace = true
 tracing.workspace = true

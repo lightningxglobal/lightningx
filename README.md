@@ -173,7 +173,7 @@ Integration tests that launch services build the required workspace binaries on 
 | `oms` | User-sharded order handling, balances, positions, and matching acknowledgments |
 | `desk-server` | Combined private counter gateway and OMS |
 | `market-data-gateway` | Public live market-data WebSocket: trades, depth, ticker, kline, aggregate trade fanout |
-| `lightning-data` | Slow/cold REST data service: public market history (tickers, symbols, klines, trades) from PostgreSQL |
+| `lightning-data` | Slow/cold REST data service: public market history (tickers, symbols, klines, trades) from PostgreSQL; `GET /api/market-trades?symbol=&limit=` answers `[{trade_id, symbol, price, quantity, side, time}]` (ids and amounts as strings, `side` the taker's, `time` Unix ms) |
 | `query-service` | Read-only REST service for a user's own funding and trading accounts, positions, orders, trades and transfers from PostgreSQL (see [Query service](#query-service)) |
 | `market-maker` | Mirrors Binance top-20 depth into LightningX via diff-based order management |
 | `kline-service` | Aggregates trades from Aeron into OHLCV candles and persists to PostgreSQL |
@@ -359,7 +359,7 @@ bps × 100); the fills' fees are exactly what the insurance fund received. The r
   writers skip, so no trades or fills rows are written; rolling back past 042 needs a wipe.
   The readers of `trades` / `fills` must be at this version too: `query-service` and
   `lightning-data` (an older `lightning-data` selects `trades.id`, which 042 removes, so its
-  `/api/market/trades` fails).
+  `/api/market-trades` fails).
 
 #### Customer fills and trade ids (phase 2 of the data-model change)
 

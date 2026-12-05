@@ -229,16 +229,37 @@ pub(super) struct TradeQuery {
     pub(super) limit: Option<i64>,
 }
 
+/// One public trade in the customer shape (D2): `trade_id` as a string, the
+/// symbol, price and quantity as decimal strings, the taker's side by name,
+/// `time` in Unix milliseconds.
+fn market_trade_json(
+    trade_id: i64,
+    symbol: &str,
+    price_atoms: i64,
+    quantity_atoms: i64,
+    taker_side: i16,
+    time_ms: i64,
+) -> Value {
+    use lightning_domain::money::AmountAtoms;
+    let side = u8::try_from(taker_side).ok().and_then(lightning_model::Side::from_code);
+    json!({
+        "trade_id": trade_id.to_string(),
+        "symbol": symbol,
+        "price": AmountAtoms::from_atoms(price_atoms).to_decimal_string(),
+        "quantity": AmountAtoms::from_atoms(quantity_atoms).to_decimal_string(),
+        "side": side.map(lightning_model::Side::name),
+        "time": time_ms,
+    })
+}
+
 pub(super) async fn handle_market_trades(
     State(s): State<AppState>,
     QueryParams(q): QueryParams<TradeQuery>,
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(50).min(200);
     let rows = sqlx::query(
-        "SELECT t.trade_id AS id, t.symbol, t.price, t.quantity,
-                (EXTRACT(EPOCH FROM t.created_at)::bigint * 1000000
-                 + EXTRACT(MICROSECONDS FROM t.created_at)::bigint % 1000000) AS ts_us,
-                CASE t.taker_side WHEN 1 THEN 'buy' ELSE 'sell' END AS side
+        "SELECT t.trade_id, t.symbol, t.price_atoms, t.quantity_atoms, t.taker_side,
+                (EXTRACT(EPOCH FROM t.created_at) * 1000)::bigint AS time_ms
          FROM trades t
          WHERE ($1::text IS NULL OR t.symbol = $1)
          ORDER BY t.created_at DESC, t.trade_id DESC
@@ -255,13 +276,14 @@ pub(super) async fn handle_market_trades(
             let out: Vec<Value> = rows
                 .iter()
                 .map(|r| {
-                    json!({
-                        "id":    r.get::<i64, _>("id"),
-                        "price": r.get::<f64, _>("price"),
-                        "qty":   r.get::<f64, _>("quantity"),
-                        "side":  r.get::<String, _>("side"),
-                        "ts":    r.get::<i64, _>("ts_us"),
-                    })
+                    market_trade_json(
+                        r.get("trade_id"),
+                        r.get("symbol"),
+                        r.get("price_atoms"),
+                        r.get("quantity_atoms"),
+                        r.get("taker_side"),
+                        r.get("time_ms"),
+                    )
                 })
                 .collect();
             (StatusCode::OK, Json(json!(out))).into_response()
@@ -271,5 +293,29 @@ pub(super) async fn handle_market_trades(
             Json(json!({"error": e.to_string()})),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A public trade as customers see it: string trade id, the symbol,
+    /// decimal-string price and quantity, side by name, Unix ms time.
+    #[test]
+    fn market_trade_json_is_the_customer_shape() {
+        let v = market_trade_json(7, "BTC_USDT", 5_000_050_000_000, 1_000_000, 2, 1_700_000_000_123);
+        assert_eq!(
+            v,
+            json!({
+                "trade_id": "7",
+                "symbol": "BTC_USDT",
+                "price": "50000.5",
+                "quantity": "0.01",
+                "side": "sell",
+                "time": 1_700_000_000_123_i64,
+            })
+        );
+        assert_eq!(market_trade_json(8, "ETH_USDT", 100_000_000, 100_000_000, 1, 0)["side"], "buy");
     }
 }

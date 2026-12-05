@@ -62,7 +62,41 @@ pub(super) async fn ensure_user(
             .send()
             .await;
     }
+    transfer_to_trading(http, base_url, idx, &token).await?;
     Ok(UserToken { user_id, token })
+}
+
+/// Move 10,000 USDT from the user's wallet into the trading account. A
+/// wallet already emptied by an earlier run is only a warning; any other
+/// failure fails this user's setup.
+async fn transfer_to_trading(
+    http: &reqwest::Client,
+    base_url: &str,
+    idx: usize,
+    token: &str,
+) -> anyhow::Result<()> {
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let client_transfer_id = format!("pressure-{idx}-{}", started.as_secs());
+    let resp = http
+        .post(format!("{base_url}/api/transfers"))
+        .bearer_auth(token)
+        .json(&json!({
+            "direction": "to_trading",
+            "amount_atoms": 1_000_000_000_000_i64,
+            "client_transfer_id": client_transfer_id,
+        }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: Value = resp.json().await?;
+    match body["status"].as_str() {
+        Some("pending" | "done") if status.is_success() => Ok(()),
+        Some("rejected") if body["reject_reason"] == "insufficient_funding" => {
+            warn!("transfer {client_transfer_id} rejected: wallet has too little");
+            Ok(())
+        }
+        _ => anyhow::bail!("transfer {client_transfer_id} failed: {status} {body}"),
+    }
 }
 
 /// Read PRESSURE_TOKENS_CSV (lines `user_id,idx`), self-sign JWT for each

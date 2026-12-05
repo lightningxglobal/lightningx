@@ -160,6 +160,43 @@ async fn run_symbol(cfg: &'static SymbolConfig, exchange_ws_url: String) {
     }
 }
 
+// ── Startup transfer ──────────────────────────────────────────────────────────
+
+/// Move `MM_TRANSFER_ATOMS` (default 10,000 USDT) from the robot wallet into
+/// its trading account once at startup. A wallet already emptied by an
+/// earlier run is only a warning; any other failure stops the market maker.
+async fn transfer_to_trading() -> anyhow::Result<()> {
+    let amount_atoms: i64 = match std::env::var("MM_TRANSFER_ATOMS") {
+        Ok(v) => v.parse()?,
+        Err(_) => 1_000_000_000_000,
+    };
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let client_transfer_id = format!("mm-{}", started.as_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/api/transfers", exchange_url()))
+        .header("X-API-KEY", robot_api_key())
+        .json(&json!({
+            "direction": "to_trading",
+            "amount_atoms": amount_atoms,
+            "client_transfer_id": client_transfer_id,
+        }))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: Value = resp.json().await?;
+    match body["status"].as_str() {
+        Some("pending" | "done") if status.is_success() => {
+            info!("transfer {client_transfer_id}: {amount_atoms} atoms to the trading account");
+        }
+        Some("rejected") if body["reject_reason"] == "insufficient_funding" => {
+            warn!("transfer {client_transfer_id} rejected: wallet has too little; trading with what the account holds");
+        }
+        _ => anyhow::bail!("transfer {client_transfer_id} failed: {status} {body}"),
+    }
+    Ok(())
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 #[tokio::main]
@@ -169,6 +206,7 @@ async fn main() -> anyhow::Result<()> {
         "LightningX Market Maker starting… api_key={}",
         robot_api_key()
     );
+    transfer_to_trading().await?;
 
     let ws_url = exchange_ws_url();
     let handles: Vec<_> = SYMBOLS

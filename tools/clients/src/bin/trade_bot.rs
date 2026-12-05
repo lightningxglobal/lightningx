@@ -135,6 +135,36 @@ async fn login(http: &Client, base: &str) -> anyhow::Result<String> {
     login_with(http, base, ROBOT_EMAIL, ROBOT_PASSWORD).await
 }
 
+/// Move 10,000 USDT from the wallet into the trading account once at
+/// startup. A wallet already emptied by an earlier run is only a warning;
+/// any other failure stops the bot.
+async fn transfer_to_trading(http: &Client, base: &str, token: &str) -> anyhow::Result<()> {
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let client_transfer_id = format!("bot-{}", started.as_secs());
+    let resp = http
+        .post(format!("{base}/api/transfers"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "direction": "to_trading",
+            "amount_atoms": 1_000_000_000_000_i64,
+            "client_transfer_id": client_transfer_id,
+        }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await?;
+    match body["status"].as_str() {
+        Some("pending" | "done") if status.is_success() => {
+            info!("transfer {client_transfer_id} to the trading account accepted");
+        }
+        Some("rejected") if body["reject_reason"] == "insufficient_funding" => {
+            warn!("transfer {client_transfer_id} rejected: wallet has too little; trading with what the account holds");
+        }
+        _ => anyhow::bail!("transfer {client_transfer_id} failed: {status} {body}"),
+    }
+    Ok(())
+}
+
 /// Return a pseudo-random multiplier in [1.0, 2.0] based on seed.
 /// Uses a simple LCG to avoid pulling in a rand crate.
 fn qty_jitter(seed: u64) -> f64 {
@@ -199,6 +229,7 @@ async fn main() -> anyhow::Result<()> {
         .header("Authorization", format!("Bearer {token}"))
         .send()
         .await;
+    transfer_to_trading(&http, &base, &token).await?;
 
     info!(
         "Starting trade loop ({}ms interval, {} symbols in parallel)",

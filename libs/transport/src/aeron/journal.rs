@@ -172,17 +172,25 @@ pub struct JournalReplay {
     pub bounded_to: i64,
 }
 
-/// Journal consumer: lists and replays every recording of the persist
-/// stream. A publisher restart creates a new session → a new recording, so
-/// a complete catch-up replays ALL matching recordings in recording-id
-/// (creation) order; the consumer's checkpoint floor drops duplicates.
+/// Journal consumer: lists and replays every recording of a stream (the
+/// persist stream for pg-writer / redis-writer, the orders stream for the
+/// matching engine). A publisher restart creates a new session → a new
+/// recording, so a complete catch-up replays ALL matching recordings in
+/// recording-id (creation) order.
 ///
 /// Correct gap-free consumption order (without replay-merge):
 /// 1. create the LIVE subscription first but do NOT poll it yet — frames
 ///    arriving during the replay wait in its image buffer;
-/// 2. for each recording in order: replay_bounded + consume to dry;
-/// 3. start polling the live subscription. Overlap between replay tail and
-///    live head is dropped by the checkpoint floor.
+/// 2. for each recording in order: replay + consume to dry;
+/// 3. start polling the live subscription.
+///
+/// A still-active recording overlaps the live image from its join position
+/// on. Consumers with a checkpoint floor (pg-writer: frames at or below a
+/// committed checkpoint are dropped) may replay to max-recorded and let the
+/// floor drop the overlap. A consumer without one — the matching engine —
+/// must replay exactly up to the join position (`replay_bounded_to` /
+/// `replay_from` with `upper`), which fails rather than leave a gap or an
+/// overlap.
 pub struct JournalReplayer {
     archive: AeronArchive,
 }

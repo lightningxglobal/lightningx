@@ -174,7 +174,7 @@ Integration tests that launch services build the required workspace binaries on 
 | `desk-server` | Combined private counter gateway and OMS |
 | `market-data-gateway` | Public live market-data WebSocket: trades, depth, ticker, kline, aggregate trade fanout |
 | `lightning-data` | Slow/cold REST data service: public market history (tickers, symbols, klines, trades) from PostgreSQL |
-| `query-service` | Read-only REST service for a user's own balances, orders and trades from PostgreSQL |
+| `query-service` | Read-only REST service for a user's own funding and trading accounts, positions, orders, trades and transfers from PostgreSQL (see [Query service](#query-service)) |
 | `market-maker` | Mirrors Binance top-20 depth into LightningX via diff-based order management |
 | `kline-service` | Aggregates trades from Aeron into OHLCV candles and persists to PostgreSQL |
 | `trade-bot` | Demo user that places random orders to keep the book active |
@@ -508,6 +508,37 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | GET | `/metrics` | — | Process metrics |
 
 See [`docs/api/README.md`](docs/api/README.md) and [`docs/api/openapi.yaml`](docs/api/openapi.yaml) for the testnet-oriented API guide and machine-readable schema.
+
+### Query service
+
+`query-service` (`QUERY_PORT`, default 4050) answers a customer's read-only queries from
+PostgreSQL. The rows are written by pg-writer asynchronously, so an answer may trail the live
+OMS by seconds; every answer says so with `"source": "postgres"`, a constant `lag_note`, and
+`as_of` (server time of the answer). Mark-based values (mark price, unrealised PnL,
+liquidation price, transferable) are not stored and come only from the OMS.
+
+| Path | Answer |
+|---|---|
+| `GET /api/funding-account` | Funding wallet, one row per asset the user holds a row for (USDT and coins): `balance_atoms`, `frozen_atoms` (held by in-flight withdrawals), `available_atoms` = balance − frozen, `decimals` (8 for every asset: atoms are 1e-8) |
+| `GET /api/accounts` | Alias of `/api/funding-account`, same answer |
+| `GET /api/trading-account` | Last stored snapshot of the trading account, which is margined in USDT only (`"margin_asset": "USDT"`): `equity_atoms`, `cash_atoms`, `used_margin_atoms` (position margin; per position in `/api/positions`), `order_margin_atoms`, `available_atoms` (cash − used − order margin, as the OMS restores it), `status`. A user with no stored row gets zeros, status `normal` and `"snapshot": false`: a default, not a stored fact |
+| `GET /api/positions` | Perpetual positions, one per symbol, by symbol: `side`, `qty_lots`, `entry_price_ticks`, `leverage`, `used_margin_atoms`, plus `quantity`, `entry_price`, `used_margin` |
+| `GET /api/orders?status=&symbol=` | Orders. `status=open` (PENDING, TRADING), `status=history` (COMPLETED, CANCELED, REJECTED), or one exact status |
+| `GET /api/orders/:id` | One order; 404 if it is not the caller's |
+| `GET /api/trades?symbol=` | The caller's trades with the caller's `side` |
+| `GET /api/transfers` | Funding ↔ trading transfers: `direction` (`to_trading`/`to_funding`), `amount_atoms`, `status` (`pending`/`done`/`rejected`), `reject_reason` (null unless rejected), `client_transfer_id`, `created_at`, `finished_at` |
+
+- **Auth**: `Authorization: Bearer <JWT>` on every path but `/health`; each answer holds only the
+  caller's own rows. A user in the Redis set `auth:revoked` gets 401, checked per request on one
+  shared connection; if Redis cannot be read the answer is 503. `REDIS_URL` unset or empty
+  turns the revocation check off.
+- **Paging** (every list): `page` (from 1, default 1) and `page_size` (1–200, default 20;
+  `limit` is accepted as an alias). Anything else is a 400, never clamped. Lists answer
+  `{"items", "page", "page_size", "total", "total_pages", "as_of", "source", "lag_note"}`;
+  `total` counts all rows under the same filters, and a page past the last has empty `items`.
+- **Order**: orders and trades newest first by `created_at` then `id`; transfers by `id`
+  descending; positions by symbol; funding rows by asset. Paging is by offset, so rows written
+  while a client pages can shift rows between pages.
 
 ---
 

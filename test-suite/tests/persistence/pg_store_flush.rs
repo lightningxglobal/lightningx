@@ -366,6 +366,49 @@ async fn terminal_row_never_reopens() {
     cleanup(&pg, user_id).await;
 }
 
+/// An untriggered (7) trigger row belongs to the OMS trigger SQL: no
+/// frame for its id (an id collision) ever moves it, and nothing is parked.
+#[tokio::test]
+async fn untriggered_row_is_never_moved_by_frames() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let id = order_id(user_id, 1);
+    sqlx::query(
+        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, price_atoms,
+                             quantity_atoms, trigger_price_atoms, trigger_direction, status)
+         VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 7000000000000, $3, 7100000000000, 1, 7)",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(QTY)
+    .execute(&pg)
+    .await
+    .expect("insert untriggered row");
+
+    for frame in [
+        upsert(id, user_id, PENDING),
+        upsert(id, user_id, OPEN),
+        upsert_filled(id, user_id, PARTIALLY_FILLED, 5_000_000),
+        fill(id, QTY, FILLED, 0),
+        fill(id, 0, CANCELED, OrderReason::UserCanceled.code()),
+        fill(id, 0, REJECTED, OrderReason::PriceOutOfBand.code()),
+    ] {
+        let mut batch = PgWriteBatch::new();
+        assert!(batch.push(&frame));
+        batch.flush(&pg).await.expect("flush frame");
+        assert_eq!(order_state(&pg, id).await, Some((7, None, 0)));
+    }
+    assert_eq!(parked_count(&pg, &[id]).await, 0);
+
+    cleanup(&pg, user_id).await;
+}
+
 /// A canceled or rejected state without a reason is stored with a NULL
 /// reason and counted.
 #[tokio::test]

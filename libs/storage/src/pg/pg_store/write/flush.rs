@@ -31,9 +31,11 @@ fn overfill(new: &str) -> String {
 }
 
 /// Row filter of [`advance_order_state`]: filled (4), canceled (5) and
-/// rejected (6) rows never change.
+/// rejected (6) rows never change, and neither do untriggered (7) trigger
+/// rows, which only the OMS trigger SQL writes (no frame carries a trigger
+/// id; this guards against an id collision).
 fn not_terminal(alias: &str) -> String {
-    format!("{alias}.status NOT IN (4, 5, 6)")
+    format!("{alias}.status NOT IN (4, 5, 6, 7)")
 }
 
 /// Insert order rows (the OMS publishes the full row as the first frame of

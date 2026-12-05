@@ -16,6 +16,7 @@ import secrets
 import subprocess as sp
 import tempfile
 import time
+from urllib.request import Request, urlopen
 
 from run_gateway_oms_smoke import free_ports, token, wait_for
 
@@ -75,6 +76,32 @@ def cases():
         yield Case(f"pipeline-2-w0-{delay}", 2, 24, delay, 60_000, True, 4)
     for shards, count, delay in ((6, 24, 200), (8, 48, 800), (8, 48, 400)):
         yield Case(f"matched-{shards}-{count}-{delay}", shards, count, delay, 144_000, False, 4)
+
+
+def fund_trading_account(port, jwt, client_transfer_id, amount_atoms):
+    """Move USDT from the wallet into the trading account through the client
+    port and wait until the transfer row is done."""
+    auth = {"Authorization": f"Bearer {jwt}", "Content-Type": "application/json"}
+    req = Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth, data=json.dumps({
+        "direction": "to_trading", "amount_atoms": amount_atoms,
+        "client_transfer_id": client_transfer_id,
+    }).encode())
+    with urlopen(req, timeout=10) as response:
+        transfer = json.load(response)
+    # pending is the usual answer; the row turns done once pg-writer stores it.
+    assert transfer["status"] in ("pending", "done"), transfer
+    deadline = time.monotonic() + 10
+    while True:
+        with urlopen(Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth),
+                     timeout=5) as response:
+            listed = json.load(response)["transfers"]
+        row = next((row for row in listed if row["client_transfer_id"] == client_transfer_id), None)
+        if row is not None and row["status"] == "done":
+            return
+        assert row is None or row["status"] == "pending", listed
+        if time.monotonic() > deadline:
+            raise AssertionError(f"transfer {client_transfer_id} not done after 10 s: {listed}")
+        time.sleep(0.1)
 
 
 def pairs(path):
@@ -201,8 +228,9 @@ async def run_with_idle(probe, env, sensors, log, client_timeout):
 
 def run_case(case, layout, args, directory, aeron_dir):
     gateways = case.gateways or case.shards
-    ports = free_ports(1 + max(gateways, case.shards))
-    pg_port, client_ports = ports[0], ports[1:]
+    ports = free_ports(1 + max(gateways, case.shards) + case.shards)
+    pg_port, client_ports = ports[0], ports[1:1 + max(gateways, case.shards)]
+    mgmt_ports = ports[1 + max(gateways, case.shards):]
     secret, password = secrets.token_hex(32), secrets.token_hex(20)
     db = f"oms-bench-{secrets.token_hex(5)}"
     children = []
@@ -221,6 +249,7 @@ def run_case(case, layout, args, directory, aeron_dir):
         TOKIO_WORKER_THREADS="2", TOKIO_EVENT_INTERVAL="7", WS_WRITE_BATCH="1",
         WS_INLINE_ORDER_SUBMITTED="1", WS_PERSONAL_QUEUE_CAP="4096",
         REDIS_URL="", PG_WRITER_QUEUE="4194304", PG_RECONCILE_SECS="0",
+        OMS_MGMT_TOKEN=secrets.token_hex(32),
         RUST_LOG=os.environ.get("OMS_BENCH_RUST_LOG",
                                 "warn,lightning_exchange::gateway=info,lightning_exchange::oms=info"),
     )
@@ -280,12 +309,14 @@ def run_case(case, layout, args, directory, aeron_dir):
         if layout == "split":
             for shard in range(case.shards):
                 name = f"oms-{shard}"
-                start(name, args.bin_dir / "oms", OMS_SHARD_ID=str(shard))
+                start(name, args.bin_dir / "oms", OMS_SHARD_ID=str(shard),
+                      MGMT_ADDR=f"127.0.0.1:{mgmt_ports[shard]}")
                 wait_for(lambda: "OMS ready on Aeron" in (directory / f"{name}.log").read_text(),
                          name, children)
             for index in range(gateways):
                 start(f"gateway-{index}", args.bin_dir / "gateway", GATEWAY_ID=str(index),
-                      GATEWAY_ADDR=f"127.0.0.1:{client_ports[index]}")
+                      GATEWAY_ADDR=f"127.0.0.1:{client_ports[index]}",
+                      GATEWAY_OMS_MGMT_TARGETS=",".join(f"127.0.0.1:{port}" for port in mgmt_ports))
                 wait_for(lambda: ready(client_ports[index]), f"gateway {index}", children)
         else:
             for shard in range(case.shards):
@@ -299,6 +330,10 @@ def run_case(case, layout, args, directory, aeron_dir):
             return client_ports[(uid + 1) % gateways]
 
         credentials = [(select_port(uid), token(secret, uid)) for uid in trade_uids]
+        # Trading accounts are funded only by transfers: move each trading
+        # user's whole wallet in before the probe places orders.
+        for uid, (port, key) in zip(trade_uids, credentials):
+            fund_trading_account(port, key, f"bench-{uid}", available)
         idle_sessions = [(select_port(uid), token(secret, uid))
                          for uid in range(first_uid+case.sockets, first_uid+case.sockets+case.idle)]
         actual_env = dict(env, WS_PROBE_PORT=str(client_ports[0]), WS_PROBE_WARMUP=str(warm),

@@ -11,17 +11,43 @@ created after its startup load.
 
 Prints WS-LOGIN-WARM-OK and exits 0 when the order is accepted.
 """
-import base64, json, os, socket, struct, sys, urllib.request, uuid
+import base64, json, os, socket, struct, sys, time, urllib.request, uuid
 
 # The desk answers an accepted order with ORDER_SUBMITTED when inline acks
 # are on, otherwise with the engine's ORDER_UPDATE.
 AUTH_OK, ORDER_ACCEPTED, ORDER_REJECTED, ORDER_SUBMITTED, ORDER_UPDATE, ERROR_MSG = 1, 3, 4, 5, 6, 13
 
 
-def post(url, body):
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+def post(url, body, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, json.dumps(body).encode(), headers)
     with urllib.request.urlopen(req, timeout=10) as r:
         return json.load(r)
+
+
+def transfer_to_trading(base, token, amount_atoms):
+    """Move USDT from the wallet into the trading account and wait until the
+    transfer row is done (pending is the usual first answer)."""
+    client_transfer_id = f"wswarm-{uuid.uuid4().hex}"
+    reply = post(base + "/api/transfers", {"direction": "to_trading", "amount_atoms": amount_atoms,
+                                           "client_transfer_id": client_transfer_id}, token)
+    if reply.get("status") not in ("pending", "done"):
+        raise SystemExit(f"FAIL: transfer not accepted: {reply}")
+    deadline = time.monotonic() + 10
+    while True:
+        req = urllib.request.Request(base + "/api/transfers", headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            listed = json.load(r)["transfers"]
+        row = next((row for row in listed if row["client_transfer_id"] == client_transfer_id), None)
+        if row is not None and row["status"] == "done":
+            return
+        if row is not None and row["status"] != "pending":
+            raise SystemExit(f"FAIL: transfer {client_transfer_id} failed: {listed}")
+        if time.monotonic() > deadline:
+            raise SystemExit(f"FAIL: transfer {client_transfer_id} not done after 10 s: {listed}")
+        time.sleep(0.1)
 
 
 class Ws:
@@ -88,6 +114,9 @@ def main():
     frame = ws.wait_for({AUTH_OK, 2})
     if frame[0] != AUTH_OK:
         raise SystemExit(f"FAIL: WebSocket auth rejected: {frame[1:]!r}")
+    # Only a transfer funds the trading account; do it after the WebSocket
+    # login so that login is still what loads the user on the desk.
+    transfer_to_trading(f"http://{desk}", reg["token"], 1_000_000_000_000)
     ws.send_text(json.dumps({
         "type": "place_order", "client_order_id": uuid.uuid4().hex[:16], "symbol": "BTC_USDT",
         "side": "buy", "order_type": "limit", "price": 40000.0, "qty": 0.001}))

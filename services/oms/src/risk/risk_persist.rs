@@ -146,6 +146,37 @@ pub async fn hydrate_from_pg_for_shard(
     pool: &sqlx::PgPool,
     shard: Option<(u16, u16)>,
 ) -> anyhow::Result<HydrateStats> {
+    hydrate_on(engine, &mut *pool.acquire().await?, shard).await
+}
+
+/// Boot hydrate plus the Pending transfers of the users `owner` (shard,
+/// shard count) owns, all read in ONE `REPEATABLE READ` snapshot. pg-writer
+/// commits a transfer's account snapshot and the row's Pending → Done in
+/// one transaction, so in this snapshot a Pending row is not in the
+/// hydrated account and a Done row is.
+pub async fn hydrate_with_pending_transfers(
+    engine: &RiskEngine,
+    pool: &sqlx::PgPool,
+    shard: Option<(u16, u16)>,
+    owner: (u16, u16),
+) -> anyhow::Result<(HydrateStats, Vec<lightning_storage::pg::transfer_repository::TransferRow>)> {
+    use lightning_storage::pg::transfer_repository::TransferRepository;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let stats = hydrate_on(engine, &mut tx, shard).await?;
+    let pending =
+        TransferRepository::pending_for_shard_on(&mut *tx, u32::from(owner.0), u32::from(owner.1), 0).await?;
+    tx.commit().await?;
+    Ok((stats, pending))
+}
+
+async fn hydrate_on(
+    engine: &RiskEngine,
+    conn: &mut sqlx::PgConnection,
+    shard: Option<(u16, u16)>,
+) -> anyhow::Result<HydrateStats> {
     let owns_user = |uid| shard.is_none_or(|(id, count)| uid > 0 && uid % i64::from(count) == i64::from(id));
     use lightning_domain::risk::calc;
     use lightning_domain::risk::engine::restore_account;
@@ -159,7 +190,7 @@ pub async fn hydrate_from_pg_for_shard(
                 cash_atoms, version
            FROM risk_accounts",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     for row in rows {
         let user_id: i64 = row.get("user_id");
@@ -191,7 +222,7 @@ pub async fn hydrate_from_pg_for_shard(
                 used_margin_atoms, cost_atoms
            FROM positions",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     // Account-level maintenance margin is the SUM over the user's
     // positions. on_fill maintains it incrementally; hydrate must
@@ -266,7 +297,7 @@ pub async fn hydrate_from_pg_for_shard(
     // ── Insurance fund ──────────────────────────────────────────────────
     let fund_atoms: i64 =
         sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id = 1")
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
     stats.insurance_fund_atoms = fund_atoms;
     engine

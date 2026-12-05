@@ -241,6 +241,17 @@ impl<'a> TransferRepository<'a> {
         shard_count: u32,
         older_than_secs: i64,
     ) -> Result<Vec<TransferRow>> {
+        Self::pending_for_shard_on(self.pool, shard, shard_count, older_than_secs).await
+    }
+
+    /// [`Self::pending_for_shard`] on any executor, e.g. inside a snapshot
+    /// transaction.
+    pub async fn pending_for_shard_on<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        shard: u32,
+        shard_count: u32,
+        older_than_secs: i64,
+    ) -> Result<Vec<TransferRow>> {
         Ok(sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM transfers
              WHERE status = 1 AND user_id % $2 = $1
@@ -250,7 +261,7 @@ impl<'a> TransferRepository<'a> {
         .bind(i64::from(shard))
         .bind(i64::from(shard_count))
         .bind(older_than_secs)
-        .fetch_all(self.pool)
+        .fetch_all(executor)
         .await?)
     }
 }

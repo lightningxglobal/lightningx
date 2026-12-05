@@ -1,29 +1,74 @@
-//! Finishes transfers left Pending: a reply lost to a timeout, a crash
-//! between the wallet step and the engine step, or a refusal whose refund
-//! failed. Each pass re-delivers this shard's rows Pending for more than
-//! [`PENDING_FOR_SECS`]; Dedup turns a repeat into the recorded outcome.
+//! Finishes transfers left Pending.
 //!
-//! Why re-delivery is safe across a restart (Dedup starts empty): the
-//! first pass runs only after the risk engine was hydrated from PG.
-//! pg-writer stores a `TransferApplied` frame's account snapshot and turns
-//! the row Done in one transaction, and every later snapshot of that
-//! account follows the frame on the same per-user lane. So an account read
-//! by hydration contains the transfer only if the row was already Done
-//! when it was read, and a row this sweep (reading later) still sees
-//! Pending was not in the hydrated account: applying it once is right.
+//! - At boot, [`hydrate_and_redeliver`] applies the Pending rows read in
+//!   the same snapshot as the hydrated accounts: rows a dead process may
+//!   or may not have applied.
+//! - While running, [`run`] re-delivers rows Pending for more than
+//!   [`PENDING_FOR_SECS`] every 30 s: a reply lost to a timeout, a full
+//!   management queue, or a refusal whose refund failed. Dedup turns a
+//!   repeat into the recorded outcome.
 
 use std::time::Duration;
 
+use crossbeam_queue::ArrayQueue;
+use lightning_domain::risk::RiskEngine;
 use lightning_storage::pg::transfer_repository::TransferRepository;
+use lightning_transport::wire::persist_event::PersistFrame;
 use sqlx::PgPool;
 
 use super::{Executor, TransferService};
+use crate::risk::risk_persist::{HydrateStats, hydrate_with_pending_transfers};
 
 const PENDING_FOR_SECS: i64 = 5;
 const EVERY: Duration = Duration::from_secs(30);
 
-/// Re-delivers every Pending row of `shard` older than the threshold.
-/// Call only after the risk engine has been hydrated.
+/// Boot: hydrates the risk engine (`shard` as for
+/// `hydrate_from_pg_for_shard`) and applies every Pending transfer of the
+/// users `owner` owns, whatever its age, by direct call under the user's
+/// state lock. Run before the process serves anything.
+///
+/// Why this applies each transfer exactly once:
+/// - The accounts and the Pending rows come from ONE `REPEATABLE READ`
+///   snapshot. pg-writer commits a transfer's account snapshot and the
+///   row's Pending → Done in one transaction, and later snapshots of that
+///   account follow it on the same per-user lane. So a row Pending in the
+///   snapshot is absent from the hydrated account, and a Done row is in it
+///   and is not re-delivered.
+/// - A late `TransferApplied` frame from the dead process, landing after
+///   this pass, is harmless. The money moves only on the row's Pending →
+///   Done transition, which happens once whichever frame (old or new)
+///   lands first; the other finds the row Done and moves nothing. When the
+///   transfer was the dead process's only change after the snapshot, its
+///   account snapshot has the same version as ours (hydrated version + 1)
+///   and pg-writer ignores a snapshot whose version is not newer than the
+///   stored one. (Other frames of the dead process still in flight are the
+///   general stale-hydrate case, not specific to transfers.)
+pub(crate) async fn hydrate_and_redeliver(
+    engine: &RiskEngine,
+    db: &PgPool,
+    shard: Option<(u16, u16)>,
+    owner: (u16, u16),
+    transfers: &TransferService,
+    queue: &ArrayQueue<PersistFrame>,
+) -> anyhow::Result<HydrateStats> {
+    let (stats, pending) = hydrate_with_pending_transfers(engine, db, shard, owner).await?;
+    let repo = TransferRepository::new(db);
+    let exec = Executor::Direct { engine, queue };
+    for row in &pending {
+        // An error leaves the row Pending with its outcome in Dedup; the
+        // periodic sweep finishes it.
+        if let Err((status, error)) = transfers.execute(&repo, &exec, row).await {
+            tracing::warn!(transfer_id = row.id, %status, %error, "boot transfer re-delivery failed");
+        }
+    }
+    if !pending.is_empty() {
+        tracing::info!(rows = pending.len(), "re-delivered Pending transfers from the hydrate snapshot");
+    }
+    Ok(stats)
+}
+
+/// Every 30 s, re-delivers the Pending rows of `shard` older than the
+/// threshold. Start after [`hydrate_and_redeliver`].
 pub(crate) async fn run(
     transfers: &TransferService,
     db: &PgPool,
@@ -32,6 +77,7 @@ pub(crate) async fn run(
 ) {
     let repo = TransferRepository::new(db);
     loop {
+        tokio::time::sleep(EVERY).await;
         match repo
             .pending_for_shard(u32::from(shard), u32::from(shard_count), PENDING_FOR_SECS)
             .await
@@ -48,6 +94,139 @@ pub(crate) async fn run(
             }
             Err(error) => tracing::warn!(%error, "transfer sweep: reading Pending rows failed"),
         }
-        tokio::time::sleep(EVERY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightning_model::TransferStatus;
+    use lightning_storage::pg::pg_store::PgWriteBatch;
+    use lightning_storage::pg::transfer_repository::Begin;
+
+    /// A shard count no other test uses, so leftover rows of other tests
+    /// stay out of this test's shard.
+    const SHARDS: u16 = 65_521;
+
+    async fn try_pg() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let pg = lightning_infra::db::create_pool_sized(&url, 4).await.ok()?;
+        lightning_infra::db::run_migrations(&pg).await.ok()?;
+        Some(pg)
+    }
+
+    /// A user with 1 000 in the wallet, a trading account of `cash` at
+    /// `version`, and a 200 to_funding transfer in `status`.
+    async fn setup(pg: &PgPool, tag: &str, cash: i64, version: i64, status: TransferStatus) -> (i64, i64) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let user: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+            .bind(format!("oms_boot_{tag}_{nanos}@lightning.test"))
+            .fetch_one(pg)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 1000, 0)")
+            .bind(user)
+            .execute(pg)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO risk_accounts (user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status, cash_atoms, version)
+             VALUES ($1, $2, 0, 0, 'normal', $2, $3)",
+        )
+        .bind(user)
+        .bind(cash)
+        .bind(version)
+        .execute(pg)
+        .await
+        .unwrap();
+        let Begin::Created(row) = TransferRepository::new(pg).begin_to_funding(user, 200, "boot-1").await.unwrap() else {
+            panic!("expected a new transfer row");
+        };
+        sqlx::query("UPDATE transfers SET status = $2 WHERE id = $1")
+            .bind(row.id)
+            .bind(i16::from(status.code()))
+            .execute(pg)
+            .await
+            .unwrap();
+        (user, row.id)
+    }
+
+    async fn boot(pg: &PgPool, user: i64) -> (std::sync::Arc<RiskEngine>, ArrayQueue<PersistFrame>) {
+        let engine = RiskEngine::new();
+        let queue = ArrayQueue::new(16);
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks());
+        let shard = Some(((user % i64::from(SHARDS)) as u16, SHARDS));
+        hydrate_and_redeliver(&engine, pg, shard, shard.unwrap(), &transfers, &queue).await.unwrap();
+        (engine, queue)
+    }
+
+    async fn flush(pg: &PgPool, mut frame: PersistFrame, seq: u64) {
+        frame.publisher_id = 62;
+        frame.seq = seq;
+        let mut batch = PgWriteBatch::new();
+        assert!(batch.push(&frame));
+        batch.flush(pg).await.unwrap();
+    }
+
+    async fn cleanup(pg: &PgPool, user: i64) {
+        for sql in [
+            "DELETE FROM transfers WHERE user_id = $1",
+            "DELETE FROM risk_accounts WHERE user_id = $1",
+            "DELETE FROM fund_audit WHERE user_id = $1",
+            "DELETE FROM accounts WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(user).execute(pg).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_redelivers_exactly_the_pending_rows_of_the_hydrate_snapshot() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+
+        // Pending row, pre-transfer account (cash 500, version 3).
+        let (user, id) = setup(&pg, "pending", 500, 3, TransferStatus::Pending).await;
+        let (engine, queue) = boot(&pg, user).await;
+        let frames: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(frames.len(), 1, "one TransferApplied frame");
+        let ours = frames[0].as_transfer_applied().unwrap();
+        let (tid, cash, version) = (ours.transfer_id, ours.account.cash_atoms, ours.account.version);
+        assert_eq!((tid, cash, version), (id, 300, 4));
+        assert_eq!(engine.account_view(user).unwrap().equity, 300, "applied once in memory");
+
+        // The dead process's frame for the same transfer lands late (same
+        // content: it applied the transfer to the same account), then ours.
+        let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        flush(&pg, frames[0], seq).await;
+        flush(&pg, frames[0], seq + 1).await;
+        let wallet: i64 = sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
+            .bind(user)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(wallet, 1_200, "wallet credited exactly once");
+        let row = TransferRepository::new(&pg).get(id).await.unwrap().unwrap();
+        assert_eq!(row.status, i16::from(TransferStatus::Done.code()));
+        let stored: (Option<i64>, i64) =
+            sqlx::query_as("SELECT cash_atoms, version FROM risk_accounts WHERE user_id = $1")
+                .bind(user)
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+        assert_eq!(stored, (Some(engine.account_view(user).unwrap().equity), 4), "risk_accounts equals memory");
+        cleanup(&pg, user).await;
+
+        // Mirror: Done row, post-transfer account. Nothing re-delivered.
+        let (user, _) = setup(&pg, "done", 300, 4, TransferStatus::Done).await;
+        let (engine, queue) = boot(&pg, user).await;
+        assert!(queue.is_empty(), "a Done row is not re-delivered");
+        assert_eq!(engine.account_view(user).unwrap().equity, 300);
+        cleanup(&pg, user).await;
+
+        println!("BOOT_REDELIVER_PG_OK");
     }
 }

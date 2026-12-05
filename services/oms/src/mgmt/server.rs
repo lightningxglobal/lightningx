@@ -238,8 +238,7 @@ async fn listen(ctx: Arc<Ctx>) {
     });
 }
 
-/// Body of the `oms-mgmt` thread. Start it only after the risk engine was
-/// hydrated: the sweep's first pass runs right away.
+/// Body of the `oms-mgmt` thread.
 pub(super) async fn run(config: Config, state: AppState, queues: MgmtQueues, database_url: String) {
     let db = match lightning_infra::db::create_pool_sized(&database_url, 2).await {
         Ok(db) => db,

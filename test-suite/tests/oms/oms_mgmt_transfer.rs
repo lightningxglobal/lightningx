@@ -1,8 +1,8 @@
 //! Task 8 — the OMS management port end to end: matching engine, pg-writer
 //! and one split-mode OMS shard (0 of 2), driven over HTTP only. Transfers
 //! run on the owning order worker; a transfer whose frame is stuck behind a
-//! stopped pg-writer, across an OMS SIGKILL + restart, credits the wallet
-//! exactly once and is finished by the sweep.
+//! stopped pg-writer, across an OMS SIGKILL + immediate restart, credits
+//! the wallet once and debits the trading account once.
 
 #[path = "../service_bin/mod.rs"]
 mod service_bin;
@@ -205,15 +205,16 @@ async fn transfers_over_the_management_port() {
     assert_eq!((wallet(&pg, user).await, equity(&http, user).await), (400_000, 600_000));
 
     // Out while pg-writer is stopped: applied in memory, the row stays
-    // Pending. Then the OMS dies and restarts while pg-writer is still
-    // stopped; the sweep finishes the row and the wallet is credited once.
+    // Pending. The OMS dies and restarts at once while pg-writer is still
+    // stopped: its hydrate snapshot has the pre-transfer account and the
+    // Pending row, so boot re-applies the transfer. The dead process's
+    // frame may then land after ours or before: either way the wallet is
+    // credited once and the trading account debited once.
     signal(&pg_writer, "-STOP");
     let out = transfer(&http, user, "to_funding", 200_000, "out-1").await;
     let id_out = out["transfer_id"].as_i64().unwrap();
     assert_eq!(out["status"], "pending");
     assert_eq!(equity(&http, user).await, 400_000);
-    // Older than the sweep threshold (5 s) before the new OMS's first pass.
-    tokio::time::sleep(Duration::from_secs(6)).await;
     oms.kill9();
     oms = spawn_oms(&aeron_dir, &control);
     wait_mgmt_up(&http).await;

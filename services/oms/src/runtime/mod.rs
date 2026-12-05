@@ -960,7 +960,30 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             "pg-writer checkpoints still advancing after 10s — hydrating anyway              (reconcile will flag any staleness)"
         );
     }
-    match crate::risk::risk_persist::hydrate_from_pg_for_shard(&risk_engine, &pool, oms_shard).await {
+    // Fill/cancel settlement and transfers for one user take the same lock.
+    // Split mode shares its workers' table; a single desk gets its own.
+    let user_locks = oms
+        .as_ref()
+        .map_or_else(crate::gateway_link::new_user_locks, |config| config.user_locks());
+    let transfers = Arc::new(crate::transfer::TransferService::new(user_locks.clone()));
+    // The users whose transfers this process finishes: its OMS shard, or
+    // the counter shard of this desk.
+    let transfer_owner = oms_shard.unwrap_or((
+        lightning_domain::counter_shard::counter_shard_for_desk_id(desk_id as u16),
+        lightning_domain::counter_shard::counter_shard_count(),
+    ));
+    // Hydrate and re-deliver the Pending transfers of the same snapshot,
+    // before anything is served (see transfer::sweep::hydrate_and_redeliver).
+    match crate::transfer::sweep::hydrate_and_redeliver(
+        &risk_engine,
+        &pool,
+        oms_shard,
+        transfer_owner,
+        &transfers,
+        &persist_pub,
+    )
+    .await
+    {
         Ok(stats) => tracing::info!(
             "Risk engine hydrated: {} accounts, {} positions, insurance fund {} cents",
             stats.accounts,
@@ -1264,11 +1287,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         });
     }
 
-    // Fill/cancel settlement and transfers for one user take the same lock.
-    // Split mode shares its workers' table; a single desk gets its own.
-    let user_locks = oms
-        .as_ref()
-        .map_or_else(crate::gateway_link::new_user_locks, |config| config.user_locks());
     let desk_user_locks = (!oms_mode).then(|| user_locks.clone());
     let state = AppState {
         db: Arc::new(pool),
@@ -1303,7 +1321,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         risk_tiers: Arc::new(lightning_domain::risk::calc::parse_risk_tiers(
             &std::env::var("RISK_TIERS").unwrap_or_default(),
         )),
-        transfers: Arc::new(crate::transfer::TransferService::new(user_locks.clone())),
+        transfers,
     };
 
     // DB worker thread removed. PR5 took every PG SQL call out of
@@ -2010,26 +2028,21 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         anyhow::ensure!(config.shard_count == lightning_domain::counter_shard::counter_shard_count(), "OMS shard routing mismatch");
         let order_meta = open_order_meta.clone();
         let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
-        // Transfers reach the workers through their management queues; the
-        // oms-mgmt thread starts after hydration (above), as the sweep needs.
+        // Transfers reach the workers through their management queues.
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
         crate::gateway_link::start(config.clone(), state.clone(), is_owner, mgmt.clone()).await?;
         crate::mgmt::start(config, state, mgmt, database_url)?;
         tokio::signal::ctrl_c().await?;
         return Ok(());
     }
-    // Single desk: the transfer sweep applies directly, like the REST route.
-    // Started after hydration (above): its first pass runs right away.
+    // Single desk: the periodic transfer sweep applies directly, like the
+    // REST route.
     {
         let state = state.clone();
         let persist = persist_pub.clone();
-        let shard = (
-            lightning_domain::counter_shard::counter_shard_for_desk_id(state.desk_id),
-            lightning_domain::counter_shard::counter_shard_count(),
-        );
         tokio::spawn(async move {
             let exec = crate::transfer::Executor::Direct { engine: &state.risk_engine, queue: &persist };
-            crate::transfer::sweep::run(&state.transfers, &state.db, &exec, shard).await;
+            crate::transfer::sweep::run(&state.transfers, &state.db, &exec, transfer_owner).await;
         });
     }
     let app = router(state).layer(cors);

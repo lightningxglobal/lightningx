@@ -739,6 +739,20 @@ pub(crate) fn run_return_recv(
                 }
             }
 
+            // A forwarded order's ingress desk holds the user's socket. The
+            // terminal step below forgets the route, so look it up now.
+            let forward_to = settled_user.and_then(|_| {
+                let ingress = forward_origin_recv
+                    .get(&order_id)
+                    .map(|e| *e.value())
+                    .or_else(|| forward_origin_recv.get(&client_order_id).map(|e| *e.value()))?;
+                let public_order_id = engine_to_public_recv
+                    .get(&order_id)
+                    .map(|e| *e.value())
+                    .unwrap_or(client_order_id);
+                Some((ingress, public_order_id))
+            });
+
             if kind == order_update_kind::FILLED
                 || terminal_ioc_partial
                 || kind == order_update_kind::CANCELLED
@@ -771,6 +785,19 @@ pub(crate) fn run_return_recv(
             }
             if let Some(user_id) = settled_user {
                 crate::risk::account_push::push_stored(&user_tx, &risk_engine, user_id);
+                if let Some((ingress, public_order_id)) = forward_to
+                    && let Some(account) =
+                        crate::risk::account_push::stored_frame(&risk_engine, user_id)
+                    && let Some(frame) =
+                        CounterForwardWsFrame::new(user_id, public_order_id, &account)
+                    && let Some(pub_) = counter_forward_resp_pubs.get_mut(&ingress)
+                    && pub_.publish_ws_frame(&frame).is_err()
+                {
+                    log_counter_forward_publish_failure(
+                        &counter_forward_response_failures,
+                        "owner_account_to_ingress",
+                    );
+                }
             }
         }
 

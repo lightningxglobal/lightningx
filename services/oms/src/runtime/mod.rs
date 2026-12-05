@@ -1878,6 +1878,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let pending_meta_tick = state.pending_meta.clone();
         let liq_cmd_tick = state.liq_cmd_tx.clone();
         let persist_pub_tick = persist_pub.clone();
+        let user_tx_tick = state.user_tx.clone();
         let user_locks_tick = user_locks.clone();
         let symbols_tick: Vec<String> = std::env::var("SYMBOLS")
             .unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string())
@@ -1933,6 +1934,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             {
                                 publish_frame(&persist_pub_tick, &frame);
                             }
+                            crate::risk::account_push::push_stored(&user_tx_tick, &risk_engine_tick, uid);
                         }
                     }
                 }

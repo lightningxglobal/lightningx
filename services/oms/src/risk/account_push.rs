@@ -9,6 +9,18 @@ use lightning_transport::wire::ws_sbe::encode_trading_account_update;
 
 use crate::entry::rest::UserTxRegistry;
 
+fn frame(v: AccountView) -> Vec<u8> {
+    encode_trading_account_update(
+        v.equity,
+        v.available,
+        v.used_margin,
+        v.order_margin,
+        v.unrealized_pnl,
+        v.transferable,
+        v.status.to_u8(),
+    )
+}
+
 /// Reads the account only when the user is connected.
 fn push(user_tx: &UserTxRegistry, user_id: i64, view: impl FnOnce() -> Option<AccountView>) {
     let Some(tx) = user_tx.get(user_id) else {
@@ -17,16 +29,12 @@ fn push(user_tx: &UserTxRegistry, user_id: i64, view: impl FnOnce() -> Option<Ac
     let Some(v) = view() else {
         return;
     };
-    let frame = encode_trading_account_update(
-        v.equity,
-        v.available,
-        v.used_margin,
-        v.order_margin,
-        v.unrealized_pnl,
-        v.transferable,
-        v.status.to_u8(),
-    );
-    let _ = tx.try_send((frame, 0));
+    let _ = tx.try_send((frame(v), 0));
+}
+
+/// The frame [`push_stored`] sends, for a socket on another desk.
+pub(crate) fn stored_frame(engine: &RiskEngine, user_id: i64) -> Option<Vec<u8>> {
+    engine.stored_account_view(user_id).map(frame)
 }
 
 /// After a fill or a funding settlement: the account as stored (uPnL as
@@ -78,5 +86,18 @@ pub(crate) mod tests {
         push_stored(&user_tx, &engine, 7);
         push_marked(&user_tx, &engine, 7); // channel full: dropped
         assert_eq!(pushed(&mut rx), vec![as_pushed(engine.account_view(7).unwrap())]);
+    }
+
+    /// What a forwarded fill sends to the ingress desk is the frame a local
+    /// socket gets; an unknown account has none.
+    #[test]
+    fn stored_frame_is_the_local_push() {
+        let engine = RiskEngine::new();
+        engine.transfer_in(7, 1_000, |_| {}).unwrap();
+        let user_tx = UserTxRegistry::new();
+        let mut rx = connect(&user_tx, 7, 1);
+        push_stored(&user_tx, &engine, 7);
+        assert_eq!(rx.try_recv().unwrap().0, stored_frame(&engine, 7).unwrap());
+        assert_eq!(stored_frame(&engine, 8), None);
     }
 }

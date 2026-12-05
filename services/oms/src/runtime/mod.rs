@@ -389,21 +389,13 @@ mod tests {
     const FILL_PRICE: f64 = 50_000.0;
     const FILL_QTY: f64 = 0.01;
 
-    /// Taker 7 and maker 8, each with a trading account and a wallet that
-    /// holds USDT and BTC with part of it frozen (withdrawal holds).
+    /// Taker 7 and maker 8, each with a trading account.
     fn fill_state() -> AppState {
         let state = crate::entry::rest::test_state(TAKER);
         for uid in [TAKER, MAKER] {
             state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
-            let mut wallet = state.account_cache.entry(uid).or_default();
-            wallet.insert("USDT".into(), AccountBalance::from_atoms(1_000 * ONE_USDT, 30 * ONE_USDT));
-            wallet.insert("BTC".into(), AccountBalance::from_atoms(2 * ONE_USDT, ONE_USDT / 2));
         }
         state
-    }
-
-    fn wallet_rows(state: &AppState, uid: i64) -> HashMap<String, AccountBalance> {
-        state.account_cache.get(&uid).unwrap().clone()
     }
 
     /// Resting sell of the maker, as the entry path would have left it.
@@ -462,13 +454,8 @@ mod tests {
         }))
     }
 
-    fn assert_settled_in_trading_accounts_only(
-        state: &AppState,
-        wallets: &[HashMap<String, AccountBalance>; 2],
-        frames: &[PersistFrame],
-    ) {
-        for (uid, before) in [TAKER, MAKER].into_iter().zip(wallets) {
-            assert_eq!(&wallet_rows(state, uid), before, "wallet of user {uid} changed");
+    fn assert_settled_in_trading_accounts_only(state: &AppState, frames: &[PersistFrame]) {
+        for uid in [TAKER, MAKER] {
             assert!(state.risk_engine.positions.get(&(uid, sym("BTC_USDT"))).is_some());
         }
         assert_eq!(order_margin(state, MAKER), 0);
@@ -489,7 +476,6 @@ mod tests {
             let order_id = *state.pending_meta.iter().next().unwrap().key();
             let meta_cache = Arc::new(DashMap::new());
             rest_maker_order(&state, &meta_cache);
-            let wallets = [wallet_rows(&state, TAKER), wallet_rows(&state, MAKER)];
 
             let (events, rx) = crossbeam_channel::unbounded();
             let (public, public_rx) = crossbeam_channel::unbounded();
@@ -528,7 +514,7 @@ mod tests {
             let frames = frames_until(&state, |frames| {
                 position_frame_for(frames, TAKER) && position_frame_for(frames, MAKER)
             });
-            assert_settled_in_trading_accounts_only(&state, &wallets, &frames);
+            assert_settled_in_trading_accounts_only(&state, &frames);
         }
     }
 
@@ -541,7 +527,6 @@ mod tests {
             let meta_cache = Arc::new(DashMap::new());
             rest_maker_order(&state, &meta_cache);
             remember_runtime_order(&meta_cache, 600, TAKER, FILL_PRICE, FILL_QTY, 0, sym("BTC_USDT"), 0);
-            let wallets = [wallet_rows(&state, TAKER), wallet_rows(&state, MAKER)];
 
             let (public, public_rx) = crossbeam_channel::unbounded();
             let desk_id = lightning_domain::counter_shard::owner_shard_for_user_id(MAKER) as u64;
@@ -551,8 +536,6 @@ mod tests {
             let frames = frames_until(&state, |frames| {
                 position_frame_for(frames, MAKER) && frames.iter().any(|f| f.as_trade_insert().is_some())
             });
-            assert_eq!(&wallet_rows(&state, TAKER), &wallets[0]);
-            assert_eq!(&wallet_rows(&state, MAKER), &wallets[1]);
             assert!(state.risk_engine.positions.get(&(MAKER, sym("BTC_USDT"))).is_some());
             assert_eq!(order_margin(&state, MAKER), 0);
             assert!(frames.iter().all(|f| f.as_account_set().is_none()), "wallet frame published");

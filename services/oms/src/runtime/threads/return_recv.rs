@@ -199,8 +199,8 @@ pub(crate) fn run_return_recv(
                 && remaining_qty <= 0.0;
             // Owner-filter: every desk subscribes to OrderUpdate via
             // Aeron fan-out, so without this check each desk re-runs
-            // user_tx routing + persist publish + account_cache
-            // mutate for ALL orders — 4 desks = 4× duplicate work
+            // user_tx routing + persist publish + risk updates
+            // for ALL orders — 4 desks = 4× duplicate work
             // and 4× write amplification into pg-writer/redis-writer.
             //
             // Skip if neither (a) the user has a live WS connection

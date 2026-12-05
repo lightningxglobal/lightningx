@@ -124,6 +124,7 @@ def main():
         ORDER_UPDATE_STREAM_COUNT="2", OMS_SHARD_COUNT="2", OMS_GATEWAY_IDS="7,8",
         WS_INLINE_ORDER_SUBMITTED="1", TEST_ENDPOINTS="1",
         EXCHANGE_DEPOSIT_TOKEN=deposit_secret, OMS_MGMT_TOKEN=mgmt_token,
+        MARK_STALE_MS="3600000",
     )
 
     if legacy:
@@ -207,6 +208,18 @@ def main():
                     lambda: "OMS ready on Aeron" in (output / f"oms-{shard}.log").read_text(),
                     f"OMS {shard}", child_processes,
                 )
+                # Split OMSes get marks only by POST; without one, transfers
+                # out with a position are refused (no_mark_price). One post
+                # at the scenarios' trade price; MARK_STALE_MS keeps it fresh.
+                post_mark = Request(
+                    f"http://127.0.0.1:{mgmt}/mgmt/v1/mark-prices",
+                    headers={"Authorization": f"Bearer {mgmt_token}", "Content-Type": "application/json"},
+                    data=json.dumps({"source": "smoke", "seq": 1, "marks": [
+                        {"symbol": "BTC_USDT", "price_atoms": 100 * 100_000_000}]}).encode(),
+                )
+                with urlopen(post_mark, timeout=5) as response:
+                    answer = json.load(response)
+                    assert answer["accepted"] == 1, answer
             for instance, port in [(7, gateway7), (8, gateway8)]:
                 start(f"gateway-{instance}", binaries / "gateway", GATEWAY_ID=str(instance),
                       GATEWAY_ADDR=f"127.0.0.1:{port}",

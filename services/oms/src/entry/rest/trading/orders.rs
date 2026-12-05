@@ -828,6 +828,8 @@ pub(crate) async fn handle_place_order(
                 engine_side.code(),
                 now_us,
                 &req.symbol,
+                // One frame sums the fills of this order: no single trade id.
+                0,
             ));
         }
 

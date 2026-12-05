@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn market_channel_maps_sbe_frames() {
         assert_eq!(
-            market_channel(&ws_sbe::encode_trade(1.0, 2.0, 0, 123, "BTC_USDT")),
+            market_channel(&ws_sbe::encode_trade(1.0, 2.0, 0, 123, "BTC_USDT", 7)),
             Some("trades.BTC_USDT".to_string())
         );
         assert_eq!(

@@ -96,7 +96,7 @@ pub(crate) fn run_market_recv(
             if public_market_data_enabled {
                 market_fanout.send_owned(lightning_transport::wire::ws_sbe::encode_trade(
                     // Customer TRADE_MSG uses the model side code (1 = buy, 2 = sell).
-                    price, qty, side.code(), ts, symbol_str,
+                    price, qty, side.code(), ts, symbol_str, trade.sequence,
                 ));
                 last_trade_price.insert(symbol_str.to_string(), price);
                 {

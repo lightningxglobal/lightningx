@@ -42,7 +42,7 @@ pub(super) fn spawn_aeron_public_loop(
                     if let Some(side) = side.filter(|_| state.market_fanout.subscriber_count() != 0) {
                         state
                             .market_fanout
-                            .send_owned(ws_sbe::encode_trade(price, qty, side, ts, symbol));
+                            .send_owned(ws_sbe::encode_trade(price, qty, side, ts, symbol, trade.sequence));
                     }
                     state
                         .klines

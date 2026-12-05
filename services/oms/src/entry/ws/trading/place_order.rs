@@ -811,6 +811,8 @@ pub(super) async fn ws_place_order(
             taker_side.code(),
             ts,
             &symbol,
+            // One frame sums the fills of this order: no single trade id.
+            0,
         ));
 
         // Live ticker/kline/agg updates are produced from trade events,

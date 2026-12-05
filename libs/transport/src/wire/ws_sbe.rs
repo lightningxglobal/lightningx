@@ -335,11 +335,12 @@ pub fn encode_order_depth_resp(
 }
 
 /// TRADE_MSG = 20
-/// [price:f64][qty:f64][side:u8][_pad:7][ts:u64][symbol:u8×8]  → 41 B
-/// side: taker Side code, 1=Buy, 2=Sell
+/// [price:f64][qty:f64][side:u8][_pad:7][ts:u64][symbol:u8×8][trade_id:u64]  → 49 B
+/// side: taker Side code, 1=Buy, 2=Sell. `trade_id`: the engine's per-symbol
+/// trade id (0 = unknown, e.g. one frame summing several trades).
 #[inline]
-pub fn encode_trade(price: f64, qty: f64, side: u8, ts: u64, symbol: &str) -> Vec<u8> {
-    let mut v = Vec::with_capacity(41);
+pub fn encode_trade(price: f64, qty: f64, side: u8, ts: u64, symbol: &str, trade_id: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(49);
     v.push(TRADE_MSG);
     v.extend_from_slice(&price.to_le_bytes());
     v.extend_from_slice(&qty.to_le_bytes());
@@ -347,6 +348,7 @@ pub fn encode_trade(price: f64, qty: f64, side: u8, ts: u64, symbol: &str) -> Ve
     v.extend_from_slice(&[0u8; 7]); // _pad
     v.extend_from_slice(&ts.to_le_bytes());
     v.extend_from_slice(&pack8(symbol));
+    v.extend_from_slice(&trade_id.to_le_bytes());
     v
 }
 
@@ -560,7 +562,7 @@ pub fn decode_symbol_from_depth(buf: &[u8]) -> Option<&[u8]> {
 
 /// Extract symbol bytes from a TRADE_MSG frame (bytes [33..41]).
 pub fn decode_symbol_from_trade(buf: &[u8]) -> Option<&[u8]> {
-    // TRADE_MSG: [type:1][price:8][qty:8][side:1][_pad:7][ts:8][symbol:8]
+    // TRADE_MSG: [type:1][price:8][qty:8][side:1][_pad:7][ts:8][symbol:8][trade_id:8]
     if buf.len() >= 41 && buf[0] == TRADE_MSG {
         Some(&buf[33..41])
     } else {
@@ -796,6 +798,20 @@ pub fn decode_client_cancel_order(buf: &[u8]) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trade_msg_appends_trade_id() {
+        let buf = encode_trade(65_000.5, 0.25, 2, 1_700_000_000_000_000, "BTC_USDT", 0x0102_0304_0506_0708);
+        assert_eq!(buf.len(), 49);
+        assert_eq!(buf[0], TRADE_MSG);
+        assert_eq!(f64::from_le_bytes(buf[1..9].try_into().unwrap()), 65_000.5);
+        assert_eq!(f64::from_le_bytes(buf[9..17].try_into().unwrap()), 0.25);
+        assert_eq!(buf[17], 2);
+        assert_eq!(u64::from_le_bytes(buf[25..33].try_into().unwrap()), 1_700_000_000_000_000);
+        assert_eq!(decode_symbol_from_trade(&buf), Some(&buf[33..41]));
+        assert_eq!(sym8_to_str(&buf[33..41]), "BTC_USDT");
+        assert_eq!(u64::from_le_bytes(buf[41..49].try_into().unwrap()), 0x0102_0304_0506_0708);
+    }
 
     #[test]
     fn trading_account_update_layout_and_roundtrip() {

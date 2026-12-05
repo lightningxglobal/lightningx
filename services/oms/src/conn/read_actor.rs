@@ -146,7 +146,7 @@ mod tests {
             Some("depth.ETH_USDT".to_string())
         );
         assert_eq!(
-            market_channel(&ws_sbe::encode_trade(1.0, 2.0, 0, 123, "SOL_USDT")),
+            market_channel(&ws_sbe::encode_trade(1.0, 2.0, 0, 123, "SOL_USDT", 7)),
             Some("trades.SOL_USDT".to_string())
         );
         assert_eq!(market_channel(&[0]), None);

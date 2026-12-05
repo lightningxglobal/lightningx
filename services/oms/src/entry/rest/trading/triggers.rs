@@ -32,59 +32,44 @@ pub(crate) async fn handle_place_trigger(
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
+    use lightning_model::OrderReason;
+    let invalid = |reason: OrderReason| {
+        (StatusCode::BAD_REQUEST, Json(json!({"error": reason.name(), "reason": reason.name()}))).into_response()
+    };
     let side = match req.side.as_str() {
         "buy" => Side::Buy,
         "sell" => Side::Sell,
         _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "side must be buy|sell"})),
-            )
-                .into_response();
+            return invalid(OrderReason::InvalidSide);
         }
     };
     let is_market = match req.order_type.as_str() {
         "market" => true,
         "limit" => false,
         _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "order_type must be limit|market"})),
-            )
-                .into_response();
+            return invalid(OrderReason::InvalidOrderType);
         }
     };
     let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Unknown symbol"})),
-        )
-            .into_response();
+        return invalid(OrderReason::InvalidSymbol);
     };
     use crate::entry::order_input::Amount;
-    let invalid = |reason: lightning_model::OrderReason| {
-        (StatusCode::BAD_REQUEST, Json(json!({"error": reason.name(), "reason": reason.name()}))).into_response()
-    };
     let price_ticks_of = |amount: Amount| match amount {
         Amount::Value(atoms) => rules.price_atoms_to_ticks(atoms).ok(),
         Amount::Absent | Amount::Invalid => None,
     };
     let Some(trigger_ticks) = price_ticks_of(Amount::from_json(req.trigger_price.as_ref())) else {
-        return invalid(lightning_model::OrderReason::InvalidPrice);
+        return invalid(OrderReason::InvalidPrice);
     };
     let limit_price = Amount::from_json(req.price.as_ref());
     let price_ticks = match (is_market, limit_price) {
         (true, _) => None,
         (false, Amount::Absent) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "limit trigger requires price"})),
-            )
-                .into_response();
+            return invalid(OrderReason::InvalidPrice);
         }
         (false, price) => match price_ticks_of(price) {
             Some(t) => Some(t),
-            None => return invalid(lightning_model::OrderReason::InvalidPrice),
+            None => return invalid(OrderReason::InvalidPrice),
         },
     };
     let qty_lots = match Amount::from_json(req.quantity.as_ref()) {
@@ -92,25 +77,17 @@ pub(crate) async fn handle_place_trigger(
         Amount::Absent | Amount::Invalid => None,
     };
     let Some(qty_lots) = qty_lots else {
-        return invalid(lightning_model::OrderReason::InvalidQuantity);
+        return invalid(OrderReason::InvalidQuantity);
     };
     if qty_lots <= 0 || trigger_ticks <= 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "must be positive"})),
-        )
-            .into_response();
+        return invalid(OrderReason::InvalidQuantity);
     }
     let direction = match req.trigger_when.as_deref() {
         None => crate::risk::trigger::default_stop_loss_direction(side),
         Some(w) => match lightning_model::TriggerDirection::from_name(w) {
             Some(d) => d,
             None => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": "trigger_when must be rising|falling"})),
-                )
-                    .into_response();
+                return invalid(OrderReason::InvalidOrderType);
             }
         },
     };
@@ -143,11 +120,9 @@ pub(crate) async fn handle_place_trigger(
     .execute(s.db.as_ref())
     .await
     {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response();
+        tracing::warn!("trigger order insert failed: {e}");
+        let busy = OrderReason::SystemBusy;
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": busy.name(), "reason": busy.name()}))).into_response();
     }
     // Memory AFTER durable insert: a crash in between just re-hydrates it.
     s.trigger_books
@@ -243,7 +218,10 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "Unknown symbol"}));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "invalid_symbol", "reason": "invalid_symbol"}),
+        );
     }
 
     /// Trigger prices and quantities are decimal strings only.
@@ -257,6 +235,14 @@ mod tests {
                     "trigger_price": "100", "price": 99, "quantity": "1"}), "invalid_price"),
             (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
                     "trigger_price": "100", "quantity": 1}), "invalid_quantity"),
+            (json!({"symbol": "BTC_USDT", "side": "long", "order_type": "market",
+                    "trigger_price": "100", "quantity": "1"}), "invalid_side"),
+            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "stop",
+                    "trigger_price": "100", "quantity": "1"}), "invalid_order_type"),
+            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
+                    "trigger_price": "100", "quantity": "1"}), "invalid_price"),
+            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
+                    "trigger_price": "100", "quantity": "1", "trigger_when": "sideways"}), "invalid_order_type"),
         ] {
             let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
             let req: PlaceTriggerRequest = serde_json::from_value(body).unwrap();

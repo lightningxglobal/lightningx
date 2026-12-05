@@ -521,8 +521,8 @@ liquidation price, transferable) are not stored and come only from the OMS.
 |---|---|
 | `GET /api/funding-account` | Funding wallet, one row per asset the user holds a row for (USDT and coins): `balance_atoms`, `frozen_atoms` (held by in-flight withdrawals), `available_atoms` = balance − frozen, `decimals` (8 for every asset: atoms are 1e-8) |
 | `GET /api/accounts` | Alias of `/api/funding-account`, same answer |
-| `GET /api/trading-account` | Last stored snapshot of the trading account, which is margined in USDT only (`"margin_asset": "USDT"`): `equity_atoms`, `cash_atoms`, `used_margin_atoms` (position margin; per position in `/api/positions`), `order_margin_atoms`, `available_atoms` (cash − used − order margin, as the OMS restores it), `status`. A user with no stored row gets zeros, status `normal` and `"snapshot": false`: a default, not a stored fact |
-| `GET /api/positions` | Perpetual positions, one per symbol, by symbol: `side`, `qty_lots`, `entry_price_ticks`, `leverage`, `used_margin_atoms`, plus `quantity`, `entry_price`, `used_margin` |
+| `GET /api/trading-account` | Last stored snapshot of the trading account, which is margined in USDT only (`"margin_asset": "USDT"`): `equity_atoms`, `cash_atoms`, `used_margin_atoms` (position margin; per position in `/api/positions`), `order_margin_atoms`, `available_atoms` (cash − used − order margin, as the OMS restores it), `status`. `equity_atoms` includes unrealised PnL as of the last snapshot, `available_atoms` does not (`snapshot_note` says so). A user with no stored row gets zeros, status `normal` and `"snapshot": false`: a default, not a stored fact |
+| `GET /api/positions` | Perpetual positions, one per symbol, by symbol: `side`, `qty_lots`, `entry_price_ticks`, `leverage`, `used_margin_atoms`, plus `quantity`, `entry_price`, `used_margin` (`quantity`/`entry_price` are null for a symbol this build does not list) |
 | `GET /api/orders?status=&symbol=&id=` | Orders. `status=open` (PENDING, TRADING), `status=history` (COMPLETED, CANCELED, REJECTED), or one exact status. One order is `id=<order_id>`: the same list answer with 0 or 1 items; another user's id gives an empty page, like an id that does not exist |
 | `GET /api/trades?symbol=` | The caller's trades with the caller's `side` |
 | `GET /api/transfers` | Funding ↔ trading transfers: `direction` (`to_trading`/`to_funding`), `amount_atoms`, `status` (`pending`/`done`/`rejected`), `reject_reason` (null unless rejected), `client_transfer_id`, `created_at`, `finished_at` |
@@ -531,12 +531,19 @@ liquidation price, transferable) are not stored and come only from the OMS.
   parameters (an unknown path is a 404).
 - **Auth**: `Authorization: Bearer <JWT>` on every path but `/health`; each answer holds only the
   caller's own rows. A user in the Redis set `auth:revoked` gets 401, checked per request on one
-  shared connection; if Redis cannot be read the answer is 503. `REDIS_URL` unset or empty
-  turns the revocation check off.
+  shared connection; if Redis cannot be read the answer is 503. `REDIS_URL` unset means
+  `redis://127.0.0.1:6379/0` (as in the OMS and the account service); only an explicitly empty
+  `REDIS_URL` turns the revocation check off (warned at startup).
 - **Paging** (every list): `page` (from 1, default 1) and `page_size` (1–200, default 20;
   `limit` is accepted as an alias). Anything else is a 400, never clamped. Lists answer
-  `{"items", "page", "page_size", "total", "total_pages", "as_of", "source", "lag_note"}`;
-  `total` counts all rows under the same filters, and a page past the last has empty `items`.
+  `{"items", "page", "page_size", "total", "total_capped", "total_pages", "as_of", "source",
+  "lag_note"}`; `total` counts rows under the same filters, and a page past the last has empty
+  `items`. Each list reads its total and its page in one snapshot.
+- **Limits**: counts stop at 10,000 rows: `total` is at most 10,000 and `total_capped: true`
+  says there are more. Rows past the first 10,000 are unreachable by design: a page starting
+  at or past row 10,000 (page > 10000 / page_size) is empty. Each SQL statement is cut off after
+  `QUERY_STATEMENT_TIMEOUT_MS` (default 2000) and answered 503; other database errors answer
+  a generic 500 `internal error`.
 - **Order**: orders and trades newest first by `created_at` then `id`; transfers by `id`
   descending; positions by symbol; funding rows by asset. Paging is by offset, so rows written
   while a client pages can shift rows between pages.

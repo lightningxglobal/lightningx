@@ -134,6 +134,11 @@ impl PgWriteLanes {
         self.lanes.iter().map(|lane| lane.coid_conflicts).sum()
     }
 
+    /// Order fills clamped to the order quantity, all lanes.
+    pub fn fill_clamps(&self) -> u64 {
+        self.lanes.iter().map(|lane| lane.fill_clamps).sum()
+    }
+
     pub fn skip_counts(&self) -> SkipCounts {
         self.lanes.iter().fold(SkipCounts::default(), |sum, lane| sum + lane.skip_counts())
     }

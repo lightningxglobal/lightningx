@@ -1,22 +1,33 @@
 use super::*;
 
 /// SET list that moves an order row `old` to the state `new` (both carry
-/// `status`, `reason` and `filled_atoms`): the fill never shrinks; a live
+/// `status`, `reason` and `filled_atoms`): the fill never shrinks and,
+/// when `old` is an `orders` row, never passes its quantity (a larger
+/// fill is clamped, see [`overfill`], instead of failing the CHECK and
+/// wedging the lane); a live
 /// `new` whose fill is behind the row's, or a `pending` `new` over an
 /// `open` / `partially_filled` row, keeps the row's status and reason;
 /// otherwise status and reason come from `new`. Callers only touch rows
 /// that are not terminal ([`not_terminal`]), so a terminal row never
 /// changes again: a late or replayed frame cannot reopen it.
-fn advance_order_state(old: &str, new: &str) -> String {
+fn advance_order_state(old: &str, new: &str, clamp_to_quantity: bool) -> String {
     let keep = format!(
         "({new}.status IN (1, 2, 3) AND {old}.filled_atoms > {new}.filled_atoms)
          OR ({new}.status = 1 AND {old}.status IN (2, 3))"
     );
+    let filled = format!("GREATEST({old}.filled_atoms, {new}.filled_atoms)");
+    let filled = if clamp_to_quantity { format!("LEAST({old}.quantity_atoms, {filled})") } else { filled };
     format!(
-        "filled_atoms = GREATEST({old}.filled_atoms, {new}.filled_atoms),
+        "filled_atoms = {filled},
          status = CASE WHEN {keep} THEN {old}.status ELSE {new}.status END,
          reason = CASE WHEN {keep} THEN {old}.reason ELSE {new}.reason END"
     )
+}
+
+/// RETURNING expression of an `orders` update from `new`: true when the
+/// fill was clamped to the quantity.
+fn overfill(new: &str) -> String {
+    format!("{new}.filled_atoms > o.quantity_atoms")
 }
 
 /// Row filter of [`advance_order_state`]: filled (4), canceled (5) and
@@ -31,13 +42,14 @@ fn not_terminal(alias: &str) -> String {
 /// Then apply the status/fill changes that were parked because they
 /// arrived before their insert.
 ///
-/// Returns the rows written and how many rows were stored without their
+/// Returns the rows written, how many rows were stored without their
 /// client order id because another order already holds it (see
-/// [`clear_taken_client_ids`]).
+/// [`clear_taken_client_ids`]), and how many parked fills were clamped to
+/// the order's quantity.
 pub(crate) async fn flush_upserts(
     conn: &mut PgConnection,
     rows: &[UpsertRow],
-) -> anyhow::Result<(usize, u64)> {
+) -> anyhow::Result<(usize, u64, u64)> {
     // One row per id — PG's ON CONFLICT DO UPDATE rejects batches that
     // touch the same row twice — and the most advanced state of the batch.
     let keep_idx = dedup_most_advanced_indices(rows, |r| (r.id, r.status, r.filled_atoms));
@@ -115,7 +127,7 @@ pub(crate) async fn flush_upserts(
             updated_at = NOW()
         WHERE {guard}
         "#,
-        advance = advance_order_state("orders", "EXCLUDED"),
+        advance = advance_order_state("orders", "EXCLUDED", false),
         guard = not_terminal("orders"),
     ))
     .bind(&ids)
@@ -149,14 +161,17 @@ pub(crate) async fn flush_upserts(
             updated_at = NOW()
         FROM p
         WHERE o.id = p.id AND {guard}
+        RETURNING {overfill}
         "#,
-        advance = advance_order_state("o", "p"),
+        advance = advance_order_state("o", "p", true),
         guard = not_terminal("o"),
+        overfill = overfill("p"),
     ))
     .bind(&ids)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(((res.rows_affected() + parked.rows_affected()) as usize, coid_conflicts))
+    let clamped = parked.iter().filter(|r| sqlx::Row::get::<bool, _>(*r, 0)).count() as u64;
+    Ok((res.rows_affected() as usize + parked.len(), coid_conflicts, clamped))
 }
 
 /// Drop the client order id of every row whose (user_id, client_order_id)
@@ -203,8 +218,9 @@ async fn clear_taken_client_ids(
 /// are not terminal move, and only forward. A change for an order with no
 /// row yet (it overtook the insert frame) is parked in
 /// `order_parked_updates`, reason included, and applied when the insert
-/// lands. Order rows are never deleted.
-pub(crate) async fn flush_order_fills(conn: &mut PgConnection, rows: &[FillRow]) -> anyhow::Result<usize> {
+/// lands. Order rows are never deleted. Returns the rows written and how
+/// many fills were clamped to their order's quantity.
+pub(crate) async fn flush_order_fills(conn: &mut PgConnection, rows: &[FillRow]) -> anyhow::Result<(usize, u64)> {
     // UPDATE FROM (UNNEST...) silently joins one VALUES row to the same
     // target row twice when duplicates exist; result is "one of the values
     // wins, undefined which." Keep one row per id: the most advanced.
@@ -228,21 +244,23 @@ pub(crate) async fn flush_order_fills(conn: &mut PgConnection, rows: &[FillRow])
         FROM UNNEST($1::bigint[], $2::bigint[], $3::smallint[], $4::smallint[])
             AS v(id, filled_atoms, status, reason)
         WHERE o.id = v.id AND {guard}
-        RETURNING o.id
+        RETURNING {overfill}
         "#,
-        advance = advance_order_state("o", "v"),
+        advance = advance_order_state("o", "v", true),
         guard = not_terminal("o"),
+        overfill = overfill("v"),
     ))
     .bind(&ids)
     .bind(&filled_atoms)
     .bind(&statuses)
     .bind(&reasons)
     .fetch_all(&mut *conn)
-    .await?
-    .len();
+    .await?;
+    let clamped = updated.iter().filter(|r| sqlx::Row::get::<bool, _>(*r, 0)).count() as u64;
+    let updated = updated.len();
     // Every id moved a row: nothing can need parking.
     if updated == ids.len() {
-        return Ok(updated);
+        return Ok((updated, clamped));
     }
     let parked = sqlx::query(&format!(
         r#"
@@ -256,7 +274,7 @@ pub(crate) async fn flush_order_fills(conn: &mut PgConnection, rows: &[FillRow])
             parked_at = NOW()
         WHERE {guard}
         "#,
-        advance = advance_order_state("p", "EXCLUDED"),
+        advance = advance_order_state("p", "EXCLUDED", false),
         guard = not_terminal("p"),
     ))
     .bind(&ids)
@@ -271,7 +289,7 @@ pub(crate) async fn flush_order_fills(conn: &mut PgConnection, rows: &[FillRow])
             "order status changes parked until their insert frame lands"
         );
     }
-    Ok(updated + parked.rows_affected() as usize)
+    Ok((updated + parked.rows_affected() as usize, clamped))
 }
 
 /// S3.3: apply one funding settlement inside the flush transaction.

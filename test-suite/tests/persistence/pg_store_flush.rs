@@ -244,6 +244,39 @@ async fn fill_before_insert_is_parked_with_reason() {
     cleanup(&pg, user_id).await;
 }
 
+/// A fill frame past the order's quantity (a publisher bug) is clamped to
+/// the quantity and counted: the CHECK would otherwise fail the flush and
+/// the lane would retry it forever. Same for a parked fill applied when
+/// the insert lands.
+#[tokio::test]
+async fn overfill_is_clamped_and_counted() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let (id, parked) = (order_id(user_id, 1), order_id(user_id, 2));
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, OPEN)));
+    assert!(batch.push(&fill(parked, QTY + 7, FILLED, 0)));
+    batch.flush(&pg).await.expect("flush insert and early overfill");
+    assert!(batch.push(&fill(id, QTY + 5, FILLED, 0)));
+    batch.flush(&pg).await.expect("an overfill must not fail the flush");
+    assert!(batch.is_empty(), "nothing left to retry");
+    assert_eq!(order_state(&pg, id).await, Some((4, None, QTY)));
+    assert_eq!(batch.fill_clamps, 1);
+
+    assert!(batch.push(&upsert(parked, user_id, OPEN)));
+    batch.flush(&pg).await.expect("an overfill applied from parking must not fail the flush");
+    assert_eq!(order_state(&pg, parked).await, Some((4, None, QTY)));
+    assert_eq!(batch.fill_clamps, 2);
+
+    cleanup(&pg, user_id).await;
+}
+
 /// A late `pending` frame never replaces `open`, in later batches and in
 /// the same batch.
 #[tokio::test]

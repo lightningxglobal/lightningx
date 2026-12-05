@@ -333,6 +333,10 @@ async fn main() -> anyhow::Result<()> {
                 let v = batch.coid_conflicts();
                 move || v as f64
             });
+            lightning_infra::metrics::register_gauge("pgw_order_fill_clamped_total", {
+                let v = batch.fill_clamps();
+                move || v as f64
+            });
             let sc = batch.skip_counts();
             info!(
                 "pg-writer: applied={} flushes={} skipped={} bridge_dropped=0 bridge_backpressure={} queue_depth={} \
@@ -340,7 +344,7 @@ async fn main() -> anyhow::Result<()> {
                  fill_bad_status={} account_empty_asset={} trade_empty_symbol={} \
                  trade_bad_ts={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={} \
                  amount_invalid={}] terminal_without_reason={} upsert_bad_client_order_id={} \
-                 ckpt[dup={} gap={} restarts={}] coid_conflicts={}",
+                 ckpt[dup={} gap={} restarts={}] coid_conflicts={} fill_clamped={}",
                 total_applied,
                 total_flushes,
                 batch.skipped(),
@@ -365,6 +369,7 @@ async fn main() -> anyhow::Result<()> {
                 batch.seq_gap_frames,
                 batch.publisher_restarts,
                 batch.coid_conflicts(),
+                batch.fill_clamps(),
             );
             last_log = Instant::now();
         }

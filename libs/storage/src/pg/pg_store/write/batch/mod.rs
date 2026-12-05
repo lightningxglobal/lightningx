@@ -45,6 +45,9 @@ pub struct PgWriteBatch {
     /// Orders stored without their client order id because another order
     /// already held it (committed flushes only).
     pub coid_conflicts: u64,
+    /// Fill frames whose fill passed the order's quantity, stored clamped
+    /// to the quantity (committed flushes only). Nonzero = a publisher bug.
+    pub fill_clamps: u64,
 }
 
 impl PgWriteBatch {
@@ -129,13 +132,17 @@ impl PgWriteBatch {
         let mut total = 0;
 
         let mut coid_conflicts = 0;
+        let mut fill_clamps = 0;
         if !self.upserts.is_empty() {
-            let (rows, conflicts) = flush_upserts(&mut *tx, &self.upserts).await?;
+            let (rows, conflicts, clamped) = flush_upserts(&mut *tx, &self.upserts).await?;
             total += rows;
             coid_conflicts = conflicts;
+            fill_clamps += clamped;
         }
         if !self.fills.is_empty() {
-            total += flush_order_fills(&mut *tx, &self.fills).await?;
+            let (rows, clamped) = flush_order_fills(&mut *tx, &self.fills).await?;
+            total += rows;
+            fill_clamps += clamped;
         }
         if !self.accounts.is_empty() {
             total += flush_accounts(&mut *tx, &self.accounts).await?;
@@ -217,6 +224,14 @@ impl PgWriteBatch {
         if coid_conflicts > 0 {
             self.coid_conflicts += coid_conflicts;
             warn_coid_conflicts(self.coid_conflicts);
+        }
+        if fill_clamps > 0 {
+            self.fill_clamps += fill_clamps;
+            tracing::error!(
+                clamped = fill_clamps,
+                total = self.fill_clamps,
+                "order fills past the order quantity stored clamped to the quantity"
+            );
         }
 
         // COMMIT succeeded → promote the batch's checkpoint into the floor.

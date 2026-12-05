@@ -169,8 +169,22 @@ pub async fn start(
     });
 
     let shard = config.shard;
+    // Each worker's client order id map starts from PG, so a reused id is
+    // still recognised after a restart. Without PG the OMS does not start
+    // (like the open-order preload): an empty map would place repeats.
+    let shards = OmsShardMap::new(config.shard_count)?;
+    let mut admissions = crate::entry::admissions::preload(
+        &state.db,
+        config.workers,
+        ADMISSION_CACHE_CAPACITY,
+        |user| (shards.owner(user) == Ok(config.shard)).then(|| config.worker_index(user)),
+    )
+    .await
+    .context("preload client order ids from PostgreSQL")?
+    .into_iter();
     let mut commands = Vec::with_capacity(config.workers);
     for index in 0..config.workers {
+        let worker_admissions = admissions.next().expect("one map per worker");
         let queue = Arc::new(ArrayQueue::new(COMMANDS_PER_WORKER));
         commands.push(queue.clone());
         let worker_state = state.clone();
@@ -193,6 +207,7 @@ pub async fn start(
                     locks,
                     mgmt_commands,
                     mgmt_results,
+                    worker_admissions,
                 ))
             })?;
     }
@@ -530,16 +545,13 @@ async fn run_worker(
     locks: Arc<[UserLock]>,
     mgmt: Arc<ArrayQueue<crate::mgmt::MgmtCommand>>,
     mgmt_results: Arc<ArrayQueue<crate::mgmt::MgmtResult>>,
+    // Client order id dedupe for this worker's users (a user's orders always
+    // come to the same worker, so no lock), preloaded from PG at boot: see
+    // entry::admissions. PG is checked for an id only once the map has
+    // evicted something, so the normal path does no database work.
+    mut admissions: crate::entry::admissions::Admissions,
 ) {
     let mut sessions = HashMap::<SessionKey, Session>::new();
-    // Client order id dedupe for this worker's users (a user's orders always
-    // come to the same worker, so no lock): see entry::admissions.
-    let mut admissions = crate::entry::admissions::Admissions::new(ADMISSION_CACHE_CAPACITY);
-    // PG is checked for a client order id only once the admission cache
-    // has evicted something: this is a dedicated order worker and does no
-    // database work on the normal path. A reused id after an OMS restart is
-    // not caught here; pg-writer then stores the second order without its
-    // client id (it never stops a writer lane), which is the safety net.
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
     loop {
         let packet = commands.pop();

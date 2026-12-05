@@ -35,6 +35,19 @@ impl OrderContent {
 
     /// The content of a stored order; None when its codes are unknown.
     pub(crate) fn of_row(row: &DbOrder) -> Option<Self> {
+        Self::of_columns(&StoredContent {
+            symbol: row.symbol.clone(),
+            side: row.side,
+            order_type: row.order_type,
+            time_in_force: row.time_in_force,
+            flags: row.flags,
+            source: row.source,
+            price_atoms: row.price_atoms,
+            quantity_atoms: row.quantity_atoms,
+        })
+    }
+
+    fn of_columns(row: &StoredContent) -> Option<Self> {
         let code = |c: i16| u8::try_from(c).ok();
         let terms = OrderTerms {
             order_type: OrderType::from_code(code(row.order_type)?)?,
@@ -56,6 +69,19 @@ impl OrderContent {
         let strip = |c: &Self| Self { terms: OrderTerms { source: lightning_model::OrderSource::ApiWs, ..c.terms }, ..*c };
         strip(self) == strip(other)
     }
+}
+
+/// The order columns that make up [`OrderContent`].
+#[derive(sqlx::FromRow)]
+struct StoredContent {
+    symbol: String,
+    side: i16,
+    order_type: i16,
+    time_in_force: i16,
+    flags: i16,
+    source: i16,
+    price_atoms: Option<i64>,
+    quantity_atoms: i64,
 }
 
 /// A client order id seen before.
@@ -111,6 +137,67 @@ impl Admissions {
         }
         self.history.push_back(key);
     }
+
+    /// Boot preload: records an order older than every one recorded so
+    /// far (rows arrive newest first). Past capacity the order is left out
+    /// and the map is marked evicted, so a miss is checked in PG.
+    fn admit_older(&mut self, user_id: i64, coid: ClientOrderId, content: OrderContent, order_id: u64) {
+        let key = (user_id, coid);
+        if self.by_key.contains_key(&key) {
+            return;
+        }
+        if self.history.len() == self.capacity {
+            self.evicted = true;
+            return;
+        }
+        self.by_key.insert(key, (content, order_id));
+        self.history.push_front(key);
+    }
+}
+
+/// One map per order worker, filled from PG at boot: the newest orders
+/// with a client order id whose user `worker_of` assigns to a worker (None
+/// = not this shard's user), up to `capacity` each, oldest evicted first.
+/// A map is marked evicted only when more than `capacity` such orders
+/// exist. Rows are streamed newest first (`idx_orders_client_order_id_id`).
+pub(crate) async fn preload(
+    db: &sqlx::PgPool,
+    workers: usize,
+    capacity: usize,
+    worker_of: impl Fn(i64) -> Option<usize>,
+) -> Result<Vec<Admissions>, sqlx::Error> {
+    use futures::TryStreamExt;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: i64,
+        user_id: i64,
+        client_order_id: String,
+        #[sqlx(flatten)]
+        content: StoredContent,
+    }
+    let mut maps: Vec<Admissions> = (0..workers).map(|_| Admissions::new(capacity)).collect();
+    let mut rows = sqlx::query_as::<_, Row>(
+        "SELECT id, user_id, client_order_id, symbol, side, order_type, time_in_force, flags, source,
+                price_atoms, quantity_atoms
+           FROM orders WHERE client_order_id IS NOT NULL ORDER BY id DESC",
+    )
+    .fetch(db);
+    while let Some(row) = rows.try_next().await? {
+        let Some(map) = worker_of(row.user_id).and_then(|w| maps.get_mut(w)) else {
+            continue;
+        };
+        if map.evicted {
+            continue; // full: older rows are left to the PG fallback
+        }
+        let (Ok(coid), Some(content)) = (ClientOrderId::parse(&row.client_order_id), OrderContent::of_columns(&row.content)) else {
+            continue;
+        };
+        map.admit_older(row.user_id, coid, content, row.id as u64);
+        if map.evicted && maps.iter().all(|m| m.evicted) {
+            break; // every map is full
+        }
+    }
+    Ok(maps)
 }
 
 /// [`Admissions::seen`] plus, after an eviction, the PG row for a miss
@@ -165,5 +252,59 @@ mod tests {
         admissions.admit(9, coid, one, 44);
         assert!(admissions.evicted);
         assert_eq!(admissions.seen(7, coid, &one), Seen::New);
+    }
+
+    async fn try_pg() -> Option<sqlx::PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let pg = lightning_infra::db::create_pool_sized(&url, 2).await.ok()?;
+        lightning_infra::db::run_migrations(&pg).await.ok()?;
+        Some(pg)
+    }
+
+    /// After a restart the worker's map is rebuilt from PG: a repeat of a
+    /// stored order is the same order, other content a duplicate, and only
+    /// more stored ids than the capacity marks the map evicted.
+    #[tokio::test]
+    async fn preload_rebuilds_a_worker_map_from_pg() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let user: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+            .bind(format!("preload_coid_{nanos}@lightning.test"))
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        // Two stored orders: "k" (0.01 at 50000) older, "k2" newer.
+        for (offset, coid) in [(0, "k"), (1, "k2")] {
+            sqlx::query(
+                "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                                     price_atoms, quantity_atoms, client_order_id)
+                 VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 2, 2, 5000000000000, 1000000, $3)",
+            )
+            .bind(970_000_000_000 + 2 * user + offset)
+            .bind(user)
+            .bind(coid)
+            .execute(&pg)
+            .await
+            .unwrap();
+        }
+        let only = |uid: i64| (uid == user).then_some(1);
+        let maps = preload(&pg, 2, 2, only).await.unwrap();
+        assert_eq!(maps.len(), 2);
+        let (k, map) = (ClientOrderId::parse("k").unwrap(), &maps[1]);
+        assert!(!map.evicted);
+        assert_eq!(map.seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same((970_000_000_000 + 2 * user) as u64));
+        assert_eq!(map.seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.02"))), Seen::Different);
+        assert_eq!(maps[0].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New, "another worker's user");
+
+        // Capacity 1: the newest is kept, the older one marks the map evicted.
+        let maps = preload(&pg, 2, 1, only).await.unwrap();
+        assert!(maps[1].evicted);
+        assert_eq!(maps[1].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New);
+        let k2 = ClientOrderId::parse("k2").unwrap();
+        assert!(matches!(maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same(_)));
     }
 }

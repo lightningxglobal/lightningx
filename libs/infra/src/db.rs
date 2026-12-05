@@ -377,6 +377,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/041_drop_trigger_orders.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "043_orders_client_order_id_index",
+        include_str!("../../../migrations/043_orders_client_order_id_index.sql"),
+    )
+    .await?;
     Ok(())
 }
 

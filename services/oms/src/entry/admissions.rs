@@ -295,9 +295,11 @@ impl AdmissionInboxes {
 /// with a client order id of this shard's users (`shard` = (count, id):
 /// `mod(user_id, count) = id` in SQL, as the open-order preload and
 /// `OmsShardMap::owner`; None = no filter), assigned by `worker_of` (None
-/// = skip), up to `capacity` each; older rows are left out. Reads at most
-/// `workers × capacity` rows, newest first (`idx_orders_client_order_id_id`):
-/// the total the maps can hold.
+/// = skip), up to `capacity` each (exactly each worker's newest
+/// `capacity`); older rows are left out. Rows are streamed newest first
+/// (`idx_orders_client_order_id_id`) until every map is full. No SQL
+/// LIMIT: the cap is per worker, and one worker's users may hold every
+/// newest row.
 pub(crate) async fn preload(
     db: &sqlx::PgPool,
     shard: Option<(u16, u16)>,
@@ -316,16 +318,14 @@ pub(crate) async fn preload(
     }
     let mut maps: Vec<Admissions> = (0..workers).map(|_| Admissions::new(capacity)).collect();
     let (count, id) = shard.map_or((1, 0), |(count, id)| (i64::from(count), i64::from(id)));
-    let limit = i64::try_from(workers.saturating_mul(capacity)).unwrap_or(i64::MAX);
     let mut rows = sqlx::query_as::<_, Row>(
         "SELECT id, user_id, client_order_id, symbol, side, order_type, time_in_force, flags, source,
                 price_atoms, quantity_atoms
            FROM orders WHERE client_order_id IS NOT NULL AND mod(user_id, $1::bigint) = $2
-          ORDER BY id DESC LIMIT $3",
+          ORDER BY id DESC",
     )
     .bind(count)
     .bind(id)
-    .bind(limit)
     .fetch(db);
     while let Some(row) = rows.try_next().await? {
         let Some(map) = worker_of(row.user_id).and_then(|w| maps.get_mut(w)) else {
@@ -459,10 +459,7 @@ mod tests {
             .unwrap();
         }
         let only = |uid: i64| (uid == user).then_some(1);
-        // The SQL LIMIT counts every row it reads: filter to this user's
-        // shard of a large count, so other tests' rows stay out.
-        let this_user = Some((65_519u16, u16::try_from(user.rem_euclid(65_519)).unwrap()));
-        let maps = preload(&pg, this_user, 2, 2, only).await.unwrap();
+        let maps = preload(&pg, None, 2, 2, only).await.unwrap();
         assert_eq!(maps.len(), 2);
         let (k, map) = (ClientOrderId::parse("k").unwrap(), &maps[1]);
         assert_eq!(map.seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same((970_000_000_000 + 2 * user) as u64));
@@ -470,7 +467,7 @@ mod tests {
         assert_eq!(maps[0].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New, "another worker's user");
 
         // Capacity 1: the newest is kept, the older one is left out.
-        let maps = preload(&pg, this_user, 2, 1, only).await.unwrap();
+        let maps = preload(&pg, None, 2, 1, only).await.unwrap();
         assert_eq!(maps[1].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New);
         let k2 = ClientOrderId::parse("k2").unwrap();
         assert!(matches!(maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same(_)));

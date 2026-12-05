@@ -10,7 +10,7 @@ use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{delete, get};
 use axum::{Json, Router};
 use crossbeam_queue::ArrayQueue;
 use lightning_domain::risk::RiskEngine;
@@ -225,6 +225,7 @@ fn router(ctx: Arc<Ctx>, token: Arc<str>) -> Router {
         .route("/mgmt/v1/transfers", get(list_transfers).post(create_transfer))
         .route("/mgmt/v1/trading-account", get(trading_account))
         .route("/mgmt/v1/mark-prices", get(super::marks::get_marks).post(super::marks::post_marks))
+        .route("/mgmt/v1/mark-prices/:symbol/reference", delete(super::marks::release_reference))
         .layer(middleware::from_fn_with_state(token, require_token))
         .with_state(ctx)
 }
@@ -376,7 +377,7 @@ mod tests {
         let dispatch = Arc::new(Dispatch { commands: queues.commands, config, waiters: waiters.clone() });
         tokio::spawn(drain_results(pg.clone(), queues.results, waiters));
         let shards = OmsShardMap::new(2).unwrap();
-        let marks = Marks::new(vec!["BTC_USDT".into()], Duration::from_secs(30), 1000, 3000);
+        let marks = Marks::new(vec!["BTC_USDT".into()], Duration::from_secs(30), 1000, 1000, Duration::from_secs(10), 5000);
         let ctx = Arc::new(Ctx { transfers, engine: engine.clone(), db: pg.clone(), dispatch, shard, shards, marks });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -451,7 +452,7 @@ mod tests {
             waiters: Waiters::default(),
         });
         let db = PgPool::connect_lazy("postgres://user:password@localhost:5432/mydb").unwrap();
-        let marks = Marks::new(vec!["BTC_USDT".into()], stale, 1000, 3000);
+        let marks = Marks::new(vec!["BTC_USDT".into()], stale, 1000, 1000, Duration::from_secs(10), 5000);
         let shards = OmsShardMap::new(1).unwrap();
         let ctx = Arc::new(Ctx { transfers, engine: engine.clone(), db, dispatch, shard: 0, shards, marks });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -611,8 +612,8 @@ mod tests {
         );
         assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000), "the last mark stays for liquidation");
 
-        // The stale value no longer bounds the next one.
-        let moved = marks("idx", 2, &[("BTC_USDT", PRICE * 12 / 10)]);
+        // Checked against the engine's anchor now: +5% is within 10%.
+        let moved = marks("idx", 2, &[("BTC_USDT", PRICE * 21 / 20)]);
         assert_eq!(post_marks(&base, Some(TOKEN), moved).await.1["accepted"], 1);
         stale_after(long);
         drain(&engine, &queues);
@@ -644,11 +645,11 @@ mod tests {
         assert_eq!(post_marks(&base, Some(TOKEN), bad).await.1, ignored("BTC_USDT", "out_of_band"));
         assert_eq!(get_json(&base, "/mgmt/v1/mark-prices").await["marks"], json!([]));
         assert_eq!(drain(&engine, &queues), 0);
-        // +25% from the anchor: within 30%, and not measured against the refused value.
-        let fixed = marks("idx", 2, &[("BTC_USDT", PRICE * 5 / 4)]);
+        // +5% from the anchor: within 10%, and not measured against the refused value.
+        let fixed = marks("idx", 2, &[("BTC_USDT", PRICE * 21 / 20)]);
         assert_eq!(post_marks(&base, Some(TOKEN), fixed).await.1["accepted"], 1);
         drain(&engine, &queues);
-        assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000 * 5 / 4));
+        assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000 * 21 / 20));
         assert!(engine.account_view(7).unwrap().mark_available);
 
         let (base, engine, queues, _) = mark_server(Duration::from_secs(30)).await;
@@ -660,11 +661,14 @@ mod tests {
 
     /// A move beyond MARK_MAX_JUMP_BPS is refused and disputes the symbol
     /// at once (no transfers out at the old price); the third consecutive
-    /// post that agrees with the first refused one is accepted, and its
-    /// application ends the dispute.
+    /// post that agrees with the first refused one, at least
+    /// MARK_CONFIRM_MIN_MS after it, is accepted, and its application ends
+    /// the dispute.
     #[tokio::test]
     async fn a_large_move_blocks_transfers_then_is_followed_after_three_posts() {
-        let (base, engine, queues, _) = mark_server(Duration::from_secs(30)).await;
+        let (base, engine, queues, ctx) = mark_server(Duration::from_secs(30)).await;
+        let span = Duration::from_millis(300);
+        ctx.marks.set_confirm_min(span);
         hold_btc(&engine);
         assert_eq!(post_marks(&base, Some(TOKEN), marks("idx", 1, &[("BTC_USDT", PRICE)])).await.1["accepted"], 1);
         drain(&engine, &queues);
@@ -680,6 +684,7 @@ mod tests {
         );
         let second = marks("idx", 3, &[("BTC_USDT", crash - 100_000_000_000)]); // agrees within 10%
         assert_eq!(post_marks(&base, Some(TOKEN), second).await.1, ignored("BTC_USDT", "out_of_band"));
+        tokio::time::sleep(span).await;
         let third = marks("idx", 4, &[("BTC_USDT", crash)]);
         assert_eq!(post_marks(&base, Some(TOKEN), third).await.1["accepted"], 1);
         assert!(!engine.account_view(7).unwrap().mark_available, "until the worker applies it");
@@ -693,6 +698,113 @@ mod tests {
             assert_eq!(post_marks(&base, Some(TOKEN), post).await.1, ignored("BTC_USDT", "out_of_band"), "{seq}");
         }
         println!("MARK_FOLLOW_OK");
+    }
+
+    /// Posts against a reference of 45 000 (accepted and applied), with
+    /// the confirm span shrunk to `span`.
+    async fn crashed_server(span: Duration) -> (String, Arc<RiskEngine>, MgmtQueues, Arc<Ctx>) {
+        let (base, engine, queues, ctx) = mark_server(Duration::from_secs(30)).await;
+        ctx.marks.set_confirm_min(span);
+        hold_btc(&engine);
+        assert_eq!(post_marks(&base, Some(TOKEN), marks("idx", 1, &[("BTC_USDT", PRICE)])).await.1["accepted"], 1);
+        drain(&engine, &queues);
+        (base, engine, queues, ctx)
+    }
+
+    const CRASH: i64 = PRICE * 8 / 10;
+
+    /// Neither repeating the symbol in one body nor replaying a refused
+    /// post counts towards confirmation.
+    #[tokio::test]
+    async fn repeats_and_replays_do_not_confirm_a_move() {
+        let (base, _engine, _queues, _) = crashed_server(Duration::ZERO).await;
+        let thrice = marks("idx", 2, &[("BTC_USDT", CRASH), ("BTC_USDT", CRASH), ("BTC_USDT", CRASH)]);
+        let answer = post_marks(&base, Some(TOKEN), thrice).await.1;
+        let reasons: Vec<&str> = answer["ignored"].as_array().unwrap().iter().map(|i| i["reason"].as_str().unwrap()).collect();
+        assert_eq!((answer["accepted"].as_i64(), reasons), (Some(0), vec!["out_of_band", "duplicate_symbol", "duplicate_symbol"]));
+        for _ in 0..3 {
+            let replay = marks("idx", 2, &[("BTC_USDT", CRASH)]);
+            assert_eq!(post_marks(&base, Some(TOKEN), replay).await.1, ignored("BTC_USDT", "stale_seq"));
+        }
+        // Counted posts need rising seqs: 2 was the first, 3 and 4 confirm.
+        let third = marks("idx", 3, &[("BTC_USDT", CRASH)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), third).await.1, ignored("BTC_USDT", "out_of_band"));
+        let fourth = marks("idx", 4, &[("BTC_USDT", CRASH)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), fourth).await.1["accepted"], 1);
+        println!("MARK_REPEAT_OK");
+    }
+
+    /// Three agreeing posts closer together than MARK_CONFIRM_MIN_MS are
+    /// refused; a run whose first post is older than MARK_STALE_MS starts
+    /// over instead of confirming.
+    #[tokio::test]
+    async fn confirmation_needs_time_and_expires() {
+        let (base, _engine, _queues, _) = crashed_server(Duration::from_secs(60)).await;
+        for seq in 2..=5 {
+            let post = marks("idx", seq, &[("BTC_USDT", CRASH)]);
+            assert_eq!(post_marks(&base, Some(TOKEN), post).await.1, ignored("BTC_USDT", "out_of_band"), "{seq}");
+        }
+
+        let (base, _engine, _queues, ctx) = crashed_server(Duration::ZERO).await;
+        for seq in 2..=3 {
+            let post = marks("idx", seq, &[("BTC_USDT", CRASH)]);
+            assert_eq!(post_marks(&base, Some(TOKEN), post).await.1, ignored("BTC_USDT", "out_of_band"));
+        }
+        // The run's first post (and the reference) age past the threshold:
+        // the next post starts a new run against the engine's anchor.
+        ctx.marks.set_stale_after(Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let late = marks("idx", 4, &[("BTC_USDT", CRASH)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), late).await.1, ignored("BTC_USDT", "out_of_band"));
+        println!("MARK_CONFIRM_TIME_OK");
+    }
+
+    /// A move beyond MARK_CONFIRM_MAX_BPS is never confirmed; the operator
+    /// releases the symbol's reference, and the next post is accepted.
+    #[tokio::test]
+    async fn a_huge_move_needs_the_operator() {
+        let (base, engine, queues, _) = crashed_server(Duration::ZERO).await;
+        let huge = PRICE * 4 / 10; // -60%
+        for seq in 2..=5 {
+            let post = marks("idx", seq, &[("BTC_USDT", huge)]);
+            assert_eq!(post_marks(&base, Some(TOKEN), post).await.1, ignored("BTC_USDT", "out_of_band"), "{seq}");
+        }
+        let release = |token: &'static str| {
+            http().delete(format!("{base}/mgmt/v1/mark-prices/BTC_USDT/reference")).bearer_auth(token).send()
+        };
+        assert_eq!(release("wrong").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let unknown = http().delete(format!("{base}/mgmt/v1/mark-prices/DOGE_USDT/reference")).bearer_auth(TOKEN);
+        assert_eq!(unknown.send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(release(TOKEN).await.unwrap().status(), StatusCode::OK);
+        let post = marks("idx", 6, &[("BTC_USDT", huge)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), post).await.1["accepted"], 1);
+        drain(&engine, &queues);
+        assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000 * 4 / 10));
+        assert!(engine.account_view(7).unwrap().mark_available);
+        // Only the next post: the one after is banded again.
+        let back = marks("idx", 7, &[("BTC_USDT", PRICE)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), back).await.1, ignored("BTC_USDT", "out_of_band"));
+        println!("MARK_RELEASE_OK");
+    }
+
+    /// A confirmed post dropped as queue_full leaves the run in place: the
+    /// next agreeing post is accepted at once.
+    #[tokio::test]
+    async fn a_dropped_confirmation_keeps_the_run() {
+        let (base, engine, queues, _) = crashed_server(Duration::ZERO).await;
+        for seq in 2..=3 {
+            let post = marks("idx", seq, &[("BTC_USDT", CRASH)]);
+            assert_eq!(post_marks(&base, Some(TOKEN), post).await.1, ignored("BTC_USDT", "out_of_band"));
+        }
+        let filler =
+            MgmtCommand::MarkPrice { symbol: BTC, price_ticks: 4_500_000, notional_scale: 1_000_000, dispute_epoch: 0 };
+        while queues.commands[0].push(filler).is_ok() {}
+        let dropped = marks("idx", 4, &[("BTC_USDT", CRASH)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), dropped).await.1, ignored("BTC_USDT", "queue_full"));
+        drain(&engine, &queues);
+        let again = marks("idx", 5, &[("BTC_USDT", CRASH)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), again).await.1["accepted"], 1);
+        println!("MARK_DROP_RUN_OK");
     }
 
     /// A seq beyond 2^53, or more than 10^12 above the source's last one,

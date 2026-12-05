@@ -177,7 +177,6 @@ mod tests {
             client_order_id: "rejected".into(),
             freeze_price: 0.0,
             initial_margin_atoms: 20,
-            provisional_persisted: true,
             first_reply_slot: None,
             liq_price_ticks: 0,
         };
@@ -212,7 +211,6 @@ mod tests {
             client_order_id: "trig-1".into(),
             freeze_price: 47_500.0,
             initial_margin_atoms: margin,
-            provisional_persisted: false,
             first_reply_slot: None,
             liq_price_ticks: 0,
         }
@@ -976,7 +974,6 @@ mod tests {
             client_order_id: "trigger-900".into(),
             freeze_price: FILL_PRICE * 0.95,
             initial_margin_atoms: LOW_RESERVE,
-            provisional_persisted: false,
             first_reply_slot: None,
             liq_price_ticks: 0,
         });
@@ -1021,7 +1018,6 @@ mod tests {
             client_order_id: "trig-1".into(),
             freeze_price: FILL_PRICE * 0.95,
             initial_margin_atoms: LOW_RESERVE,
-            provisional_persisted: false,
             first_reply_slot: None,
             liq_price_ticks: 0,
         });

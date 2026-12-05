@@ -201,7 +201,6 @@ pub(super) async fn handle_admin_force_close(
             client_order_id: String::new(),
             freeze_price: 0.0,
             initial_margin_atoms: 0,
-            provisional_persisted: false,
             first_reply_slot: None,
             liq_price_ticks: 0,
         },

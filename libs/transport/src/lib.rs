@@ -44,8 +44,6 @@ pub struct OrderMeta {
     pub client_order_id: String,
     pub freeze_price: f64,
     pub initial_margin_atoms: i64,
-    /// REST publishes the order and reservation before matching acknowledges it.
-    pub provisional_persisted: bool,
     /// Capacity on the submitting WebSocket for its first matching response.
     pub first_reply_slot: Option<gateway_link::ws_reply::WsReplySlot>,
     /// Non-zero only for forced-liquidation orders.

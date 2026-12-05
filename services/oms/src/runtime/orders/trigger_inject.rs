@@ -176,7 +176,6 @@ pub(crate) async fn inject_trigger_order(
             // The margin above was reserved at the execution price.
             freeze_price: price_f,
             initial_margin_atoms: margin,
-            provisional_persisted: false,
             first_reply_slot: None,
             liq_price_ticks: 0,
         },

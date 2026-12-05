@@ -24,7 +24,6 @@ pub(crate) fn order_meta_from_forward(
         client_order_id: meta.client_order_id_string(),
         freeze_price,
         initial_margin_atoms,
-        provisional_persisted: false,
         first_reply_slot: None,
         liq_price_ticks: 0,
     })

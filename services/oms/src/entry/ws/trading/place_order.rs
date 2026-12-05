@@ -355,7 +355,6 @@ pub(super) async fn ws_place_order(
                     client_order_id: client_order_id.clone(),
                     freeze_price: freeze_price_val,
                     initial_margin_atoms,
-                    provisional_persisted: false,
                     first_reply_slot: Some(first_reply_slot),
                     liq_price_ticks: 0,
                 },

@@ -526,7 +526,6 @@ pub(crate) async fn handle_place_order(
         client_order_id: req.client_order_id.clone().unwrap_or_default(),
         freeze_price,
         initial_margin_atoms,
-        provisional_persisted: s.persist_pub.is_some(),
         first_reply_slot: None,
         liq_price_ticks: 0,
     };

@@ -160,7 +160,6 @@ pub(crate) fn liquidation_order_meta(
         client_order_id: format!("liq-{order_id}"),
         freeze_price: 0.0,
         initial_margin_atoms: 0,
-        provisional_persisted: false,
         first_reply_slot: None,
         liq_price_ticks,
     }
@@ -193,7 +192,6 @@ mod tests {
             client_order_id: "c-1".into(),
             freeze_price: 50_000.0,
             initial_margin_atoms,
-            provisional_persisted: false,
             first_reply_slot: None,
             liq_price_ticks: 0,
         }
@@ -264,7 +262,6 @@ mod tests {
         risk.check_and_reserve_margin(7, 30).unwrap();
         let staged = StagedPersistFrames::default();
         let meta = ws_meta(7, 30);
-        assert!(!meta.provisional_persisted);
 
         release_rejected_reservation(7, &meta, &risk, &staged, OrderReason::PriceOutOfBand);
 
@@ -288,7 +285,6 @@ mod tests {
     fn rest_provisional_frame_is_pending() {
         let meta = OrderMeta {
             terms: OrderTerms { source: OrderSource::ApiRest, ..ws_meta(7, 0).terms },
-            provisional_persisted: true,
             ..ws_meta(7, 0)
         };
         let row = order_upsert_frame(11, &meta, OrderStatus::Pending, None, 0.0).as_order_upsert_v2().unwrap();

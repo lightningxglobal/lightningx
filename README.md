@@ -395,15 +395,12 @@ nothing (one transaction) and `pg-writer` exits at startup: rerun once the reads
 
 Each trading account's order margin is rebuilt from its open orders. A boot fails (on
 purpose; restart once `pg-writer` has caught up) when a transfer the previous process
-applied turns Done in PostgreSQL after the boot read it Pending. In split mode the OMS also
-refuses to boot when an open order row cannot be restored (the log names the order), for
-example a liquidation order left open with price 0 after a crash between ACCEPTED and its
-terminal update. To clear it: check `trades` for that order id; set `filled_atoms` to the
-sum of their `quantity_atoms` and `status` to `'COMPLETED'` if that is the whole quantity,
-otherwise `'CANCELED'`; check that the user's `positions` and `risk_accounts` rows agree; then
-restart (Redis may still list the order as open until it is rebuilt). A single desk logs
-such an order and restores it with its full initial margin instead, which is 0 for a
-liquidation order.
+applied turns Done in PostgreSQL after the boot read it Pending. An open order whose remaining
+margin cannot be derived (its `filled_atoms` disagree with its `trades` rows, as after a
+PG-seeded engine reused trade ids, or a value off the tick/lot grid) does not stop the boot, in
+either mode: it is logged as an error (the log names the order), counted
+(`ORDERS_RESTORED_WITH_FULL_MARGIN`) and restored with its full initial margin, which is never
+below what it still holds (over-reserving only delays a transfer out until the order ends).
 
 A position or open order in a symbol this build does not list also refuses the boot, in
 both modes; the log names the user, the order and the symbol. List the symbol or close the

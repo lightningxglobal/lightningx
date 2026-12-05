@@ -230,7 +230,6 @@ pub(crate) async fn hydrate_with_pending_transfers(
     shard: Option<(u16, u16)>,
     owner: (u16, u16),
     open_orders: &dashmap::DashMap<u64, crate::runtime::OrderRuntimeMeta>,
-    refuse_inconsistent_orders: bool,
 ) -> anyhow::Result<(HydrateStats, Vec<lightning_storage::pg::transfer_repository::TransferRow>)> {
     use lightning_storage::pg::transfer_repository::TransferRepository;
     let mut tx = pool.begin().await?;
@@ -238,7 +237,7 @@ pub(crate) async fn hydrate_with_pending_transfers(
         .execute(&mut *tx)
         .await?;
     let stats = hydrate_on(engine, &mut tx, shard).await?;
-    crate::runtime::preload_open_orders(&mut tx, shard, refuse_inconsistent_orders, open_orders).await?;
+    crate::runtime::preload_open_orders(&mut tx, shard, open_orders).await?;
     let pending =
         TransferRepository::pending_for_shard_on(&mut *tx, u32::from(owner.0), u32::from(owner.1), 0).await?;
     tx.commit().await?;

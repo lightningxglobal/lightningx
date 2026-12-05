@@ -1745,7 +1745,7 @@ mod tests {
         insert_order(&pg, order, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
 
         let cache = Arc::new(DashMap::new());
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &cache).await.unwrap();
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &cache).await.unwrap();
         assert_eq!(runtime_meta(&cache, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
 
         // The hydrated account holds that order's margin. The user is
@@ -1807,7 +1807,7 @@ mod tests {
         let restored = DashMap::new();
         let shard = boot_shard(user);
         crate::risk::risk_persist::hydrate_with_pending_transfers(
-            &engine, &pg, shard, shard.unwrap(), &restored, /*refuse_inconsistent=*/ true,
+            &engine, &pg, shard, shard.unwrap(), &restored,
         )
         .await
         .expect("closed rows must not refuse the boot");
@@ -1838,7 +1838,7 @@ mod tests {
         insert_buy_trade(&pg, order, 49_000 * ONE_USDT, ONE_USDT / 100).await;
 
         let restored = Arc::new(DashMap::new());
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &restored).await.unwrap();
 
         // 0.01 left at 50,000.
         assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
@@ -1881,7 +1881,7 @@ mod tests {
         }
 
         let restored = DashMap::new();
-        let result = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), true, &restored).await;
+        let result = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &restored).await;
         cleanup_boot_user(&pg, user).await;
         result.expect("an order in flight must not refuse the boot");
         for id in [uncapped, capped, ioc, fok] {
@@ -1951,17 +1951,18 @@ mod tests {
         assert_eq!(pending.get(&(order as u64)).unwrap().freeze_price, 50_000.0);
 
         let restored = DashMap::new();
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &restored).await.unwrap();
         assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
         assert!(runtime_meta(&restored, trigger as u64).is_none(), "a trigger row is never a live order");
         cleanup_boot_user(&pg, user).await;
     }
 
-    /// Single desk: an open order whose fills disagree with its trades
-    /// rows does not stop the boot. It is restored with its full initial
-    /// margin (never below what it still holds); the others as usual.
+    /// Both modes: an open order whose fills disagree with its trades rows
+    /// (as after a PG-seeded engine reused trade ids) does not stop the
+    /// boot. It is restored with its full initial margin (never below what
+    /// it still holds) and counted; the others as usual.
     #[tokio::test]
-    async fn desk_preload_restores_an_inconsistent_order_with_its_full_margin() {
+    async fn preload_restores_an_inconsistent_order_with_its_full_margin() {
         let Some(pg) = try_pg().await else {
             println!("skip: no PostgreSQL");
             return;
@@ -1972,14 +1973,17 @@ mod tests {
         insert_order(&pg, broken, user, lightning_model::OrderStatus::PartiallyFilled, 2 * ONE_USDT / 100, ONE_USDT / 100).await;
         insert_order(&pg, fine, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
 
+        let counted = crate::runtime::orders::ORDERS_RESTORED_WITH_FULL_MARGIN.load(std::sync::atomic::Ordering::Relaxed);
         let restored = DashMap::new();
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
+        let result = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &restored).await;
+        cleanup_boot_user(&pg, user).await;
+        result.expect("an inconsistent order must not refuse the boot");
         assert_eq!(runtime_meta(&restored, broken as u64).unwrap().remaining_margin_atoms, 2 * BUY_MARGIN);
         assert_eq!(runtime_meta(&restored, fine as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
-
-        // Split mode keeps refusing.
-        assert!(preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), true, &DashMap::new()).await.is_err());
-        cleanup_boot_user(&pg, user).await;
+        assert!(
+            crate::runtime::orders::ORDERS_RESTORED_WITH_FULL_MARGIN.load(std::sync::atomic::Ordering::Relaxed) > counted,
+            "the fallback is counted"
+        );
     }
 
     /// An open order in a symbol this build does not list refuses the boot
@@ -1999,15 +2003,11 @@ mod tests {
             .await
             .unwrap();
 
-        for refuse_inconsistent in [false, true] {
-            let error = preload_open_orders(
-                &mut *pg.acquire().await.unwrap(), boot_shard(user), refuse_inconsistent, &DashMap::new(),
-            )
+        let error = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &DashMap::new())
             .await
             .unwrap_err()
             .to_string();
-            assert!(error.contains("ZZZ_USDT") && error.contains(&order.to_string()), "{error}");
-        }
+        assert!(error.contains("ZZZ_USDT") && error.contains(&order.to_string()), "{error}");
         cleanup_boot_user(&pg, user).await;
     }
 
@@ -2039,7 +2039,7 @@ mod tests {
         let transfers = crate::transfer::TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let shard = boot_shard(user);
         crate::transfer::sweep::hydrate_and_redeliver(
-            &engine, pg, shard, shard.unwrap(), &transfers, &queue, &DashMap::new(), false,
+            &engine, pg, shard, shard.unwrap(), &transfers, &queue, &DashMap::new(),
         )
         .await
         .unwrap();
@@ -2148,7 +2148,7 @@ mod tests {
         let shard = ((owned % n) as u16, N);
         let owner = ((owned % (2 * n)) as u16, 2 * N);
         crate::transfer::sweep::hydrate_and_redeliver(
-            &engine, &pg, Some(shard), owner, &transfers, &queue, &DashMap::new(), false,
+            &engine, &pg, Some(shard), owner, &transfers, &queue, &DashMap::new(),
         )
         .await
         .unwrap();
@@ -2781,7 +2781,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         &transfers,
         &persist_pub,
         &open_order_meta,
-        oms_mode,
     )
     .await
     {

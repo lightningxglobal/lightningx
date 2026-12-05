@@ -27,8 +27,7 @@ const EVERY: Duration = Duration::from_secs(30);
 
 /// Boot: hydrates the risk engine (`shard` as for
 /// `hydrate_from_pg_for_shard`) and restores the open orders into
-/// `open_orders` from the same snapshot (`refuse_inconsistent_orders` as
-/// for `preload_open_orders`), sets each account's order margin to what
+/// `open_orders` from the same snapshot (see `preload_open_orders`), sets each account's order margin to what
 /// its restored open orders hold (see `rebuild_order_margins`; a transfer
 /// out checks transferable), and
 /// applies every Pending transfer of the users `owner` owns, whatever its
@@ -70,10 +69,9 @@ pub(crate) async fn hydrate_and_redeliver(
     transfers: &TransferService,
     queue: &ArrayQueue<PersistFrame>,
     open_orders: &DashMap<u64, OrderRuntimeMeta>,
-    refuse_inconsistent_orders: bool,
 ) -> anyhow::Result<HydrateStats> {
     let (stats, pending) =
-        hydrate_with_pending_transfers(engine, db, shard, owner, open_orders, refuse_inconsistent_orders).await?;
+        hydrate_with_pending_transfers(engine, db, shard, owner, open_orders).await?;
     rebuild_order_margins(engine, &order_margin_by_user(open_orders), owner, queue);
     redeliver(engine, db, transfers, queue, &pending).await?;
     Ok(stats)
@@ -206,7 +204,7 @@ mod tests {
         let queue = ArrayQueue::new(16);
         let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let shard = Some(((user % i64::from(SHARDS)) as u16, SHARDS));
-        hydrate_and_redeliver(&engine, pg, shard, shard.unwrap(), &transfers, &queue, &DashMap::new(), false).await.unwrap();
+        hydrate_and_redeliver(&engine, pg, shard, shard.unwrap(), &transfers, &queue, &DashMap::new()).await.unwrap();
         (engine, queue)
     }
 
@@ -309,7 +307,7 @@ mod tests {
         let (engine, queue) = (RiskEngine::new(), ArrayQueue::new(16));
         let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let (_, pending) =
-            hydrate_with_pending_transfers(&engine, &pg, shard, shard.unwrap(), &DashMap::new(), false).await.unwrap();
+            hydrate_with_pending_transfers(&engine, &pg, shard, shard.unwrap(), &DashMap::new()).await.unwrap();
         assert_eq!(pending.iter().map(|row| row.id).collect::<Vec<_>>(), vec![id]);
         dead.transfer_id = id;
         dead.user_id = user;

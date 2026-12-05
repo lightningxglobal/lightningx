@@ -133,15 +133,12 @@ pub(crate) fn remove_runtime_order(cache: &DashMap<u64, OrderRuntimeMeta>, order
 /// until the next event for them lands.
 ///
 /// An order whose remaining margin cannot be derived (its fills disagree
-/// with its trades rows, or a value off the tick/lot grid) refuses the
-/// boot when `refuse_inconsistent` (split mode). Otherwise (single desk)
-/// it is logged and restored with its full initial margin, which is never
-/// below what it still holds: over-reserving only delays a transfer until
-/// the order is cancelled or filled.
+/// with its trades rows, e.g. after a PG-seeded engine reused trade ids,
+/// or a value off the tick/lot grid) does not stop the boot, in either
+/// mode: see [`margin_or_full`].
 pub(crate) async fn preload_open_orders(
     conn: &mut sqlx::PgConnection,
     oms_shard: Option<(u16, u16)>,
-    refuse_inconsistent: bool,
     open_order_meta: &DashMap<u64, OrderRuntimeMeta>,
 ) -> anyhow::Result<()> {
     let owns_user = move |uid| oms_shard.is_none_or(|(shard, count)| {
@@ -216,24 +213,14 @@ pub(crate) async fn preload_open_orders(
             executions.remove(&id);
             0
         } else {
-            match restored_order_margin(
+            let restored = restored_order_margin(
                 &symbol,
                 freeze_price.unwrap_or(0.0),
                 quantity,
                 filled,
                 executions.remove(&id).unwrap_or_default(),
-            ) {
-                Ok(margin) => margin,
-                Err(error) if refuse_inconsistent => anyhow::bail!("restore order {id}: {error}"),
-                Err(error) => {
-                    let margin = full_order_margin(&symbol, freeze_price.unwrap_or(0.0), quantity);
-                    tracing::error!(
-                        order_id = id, user_id, %error, restored_margin_atoms = margin,
-                        "open order restored with its full initial margin"
-                    );
-                    margin
-                }
-            }
+            );
+            margin_or_full(id, user_id, &symbol, freeze_price.unwrap_or(0.0), quantity, restored)
         };
         open_order_meta.insert(
             id as u64,
@@ -258,6 +245,39 @@ pub(crate) async fn preload_open_orders(
         );
     }
     Ok(())
+}
+
+/// Open orders restored with their full initial margin because their
+/// remaining margin could not be derived (see [`margin_or_full`]).
+pub(crate) static ORDERS_RESTORED_WITH_FULL_MARGIN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The margin a restored open order holds: `restored` when it could be
+/// derived, otherwise (logged as an error and counted in
+/// [`ORDERS_RESTORED_WITH_FULL_MARGIN`]) its full initial margin, which is
+/// never below what it still holds: over-reserving only delays a transfer
+/// until the order is cancelled or filled. Availability over refusal: the
+/// known cause is best-effort trade id reuse by a PG-seeded engine.
+fn margin_or_full(
+    order_id: i64,
+    user_id: i64,
+    symbol: &str,
+    freeze_price: f64,
+    quantity: f64,
+    restored: Result<i64, String>,
+) -> i64 {
+    match restored {
+        Ok(margin) => margin,
+        Err(error) => {
+            let margin = full_order_margin(symbol, freeze_price, quantity);
+            let count = ORDERS_RESTORED_WITH_FULL_MARGIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            tracing::error!(
+                order_id, user_id, %error, restored_margin_atoms = margin, count,
+                "open order restored with its full initial margin"
+            );
+            margin
+        }
+    }
 }
 
 /// Σ `remaining_margin_atoms` of the open orders in `cache`, per user: what
@@ -369,5 +389,20 @@ mod restore_tests {
                 restored_order_margin("BTC_USDT", side_price, 0.02, 0.02, vec![trade(trade_price, 0.02)]).unwrap();
             assert_eq!(restored, 0, "limit {side_price}, filled at {trade_price}");
         }
+    }
+
+    /// Fills that disagree with the trades rows (a PG-seeded engine reused
+    /// trade ids, so pg-writer kept the older row): the order is restored
+    /// with its full initial margin and counted, never refused.
+    #[test]
+    fn disagreeing_fills_fall_back_to_the_full_margin_and_are_counted() {
+        use super::{margin_or_full, ORDERS_RESTORED_WITH_FULL_MARGIN};
+        use std::sync::atomic::Ordering;
+        let disagree = restored_order_margin("BTC_USDT", 50_000.0, 0.02, 0.01, vec![]);
+        assert!(disagree.is_err());
+        let before = ORDERS_RESTORED_WITH_FULL_MARGIN.load(Ordering::Relaxed);
+        assert_eq!(margin_or_full(1, 2, "BTC_USDT", 50_000.0, 0.02, disagree), margin(50_000.0, 0.02));
+        assert!(ORDERS_RESTORED_WITH_FULL_MARGIN.load(Ordering::Relaxed) > before, "counted");
+        assert_eq!(margin_or_full(1, 2, "BTC_USDT", 50_000.0, 0.02, Ok(7)), 7, "a derived margin is kept");
     }
 }

@@ -837,7 +837,7 @@ mod pg_tests {
         let restored = DashMap::new();
         // This user's shard only: other tests' rows share the database.
         let shard = Some(((user % 65_519) as u16, 65_519));
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), shard, false, &restored).await.unwrap();
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), shard, &restored).await.unwrap();
         let preloaded = order_margin_by_user(&restored).get(&user).copied().unwrap_or(0);
         engine.check_and_reserve_margin(user, preloaded).unwrap();
 

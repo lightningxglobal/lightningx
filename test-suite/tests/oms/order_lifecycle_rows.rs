@@ -89,6 +89,14 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
         .execute(&pg)
         .await
         .expect("close leftover open orders");
+    // The engine of this run also starts its response sequences again, and
+    // pg-writer keeps the first row per (response_stream_id, sequence): a
+    // row an earlier run left on stream 200 (shard 0, both modes) would
+    // make this run's event with the same sequence vanish.
+    sqlx::query("DELETE FROM matching_events WHERE response_stream_id = 200")
+        .execute(&pg)
+        .await
+        .expect("clear earlier runs' shard-0 matching events");
     Some((pg, driver, guard))
 }
 
@@ -194,9 +202,11 @@ async fn fetch_row(pg: &PgPool, key: &Key<'_>) -> Option<Row> {
 
 /// Waits until the row has `status` and `reason`, then checks what every
 /// row must carry: its source, a price, and a created_at no later than the
-/// engine's first event for it.
+/// engine's first event for it at or after `since_ns` (this run's start;
+/// other runs' events can carry the same order id).
 async fn expect_row(
     pg: &PgPool,
+    since_ns: i64,
     what: &str,
     key: Key<'_>,
     status: OrderStatus,
@@ -223,12 +233,15 @@ async fn expect_row(
 
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let engine_ns = loop {
-        let first: Option<i64> =
-            sqlx::query_scalar("SELECT MIN(ts_ns) FROM matching_events WHERE client_order_id = $1")
-                .bind(row.id)
-                .fetch_one(pg)
-                .await
-                .expect("engine events");
+        let first: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(ts_ns) FROM matching_events
+              WHERE response_stream_id = 200 AND client_order_id = $1 AND ts_ns >= $2",
+        )
+        .bind(row.id)
+        .bind(since_ns)
+        .fetch_one(pg)
+        .await
+        .expect("engine events");
         if let Some(ns) = first {
             break ns;
         }
@@ -279,10 +292,11 @@ async fn ws_place(socket: &mut WsSocket, client_order_id: &str, time_in_force: &
 async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), taker: &(i64, String)) {
     let http = http_client();
     let run = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let since_ns = chrono::Utc::now().timestamp_nanos_opt().expect("ns clock");
 
     // 1. REST GTC rests, then a REST cancel.
     let resting = rest_place(&http, rest, &maker.1, "buy", 40_000.0).await;
-    expect_row(pg, "REST GTC", Key::Id(resting), OrderStatus::Open, None, OrderSource::ApiRest).await;
+    expect_row(pg, since_ns, "REST GTC", Key::Id(resting), OrderStatus::Open, None, OrderSource::ApiRest).await;
     let cancel = http
         .delete(format!("{rest}/api/orders/{resting}"))
         .bearer_auth(&maker.1)
@@ -291,7 +305,7 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), 
         .expect("cancel");
     assert!(cancel.status().is_success(), "cancel: {}", cancel.status());
     expect_row(
-        pg, "REST cancel", Key::Id(resting),
+        pg, since_ns, "REST cancel", Key::Id(resting),
         OrderStatus::Canceled, Some(OrderReason::UserCanceled), OrderSource::ApiRest,
     )
     .await;
@@ -301,17 +315,17 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), 
     let ioc = format!("ioc-{run}");
     ws_place(&mut socket, &ioc, "ioc", 50_000.0).await;
     expect_row(
-        pg, "WS IOC", Key::ClientOrderId(taker.0, &ioc),
+        pg, since_ns, "WS IOC", Key::ClientOrderId(taker.0, &ioc),
         OrderStatus::Canceled, Some(OrderReason::IocRemainder), OrderSource::ApiWs,
     )
     .await;
 
     // 3. REST cross: the maker's sell rests, the taker's buy takes it.
     let sell = rest_place(&http, rest, &maker.1, "sell", 50_000.0).await;
-    expect_row(pg, "REST maker", Key::Id(sell), OrderStatus::Open, None, OrderSource::ApiRest).await;
+    expect_row(pg, since_ns, "REST maker", Key::Id(sell), OrderStatus::Open, None, OrderSource::ApiRest).await;
     let buy = rest_place(&http, rest, &taker.1, "buy", 50_000.0).await;
     for (what, id) in [("REST taker", buy), ("REST maker filled", sell)] {
-        let row = expect_row(pg, what, Key::Id(id), OrderStatus::Filled, None, OrderSource::ApiRest).await;
+        let row = expect_row(pg, since_ns, what, Key::Id(id), OrderStatus::Filled, None, OrderSource::ApiRest).await;
         assert_eq!(row.filled_atoms, row.quantity_atoms, "{what}: fully filled");
     }
 
@@ -319,7 +333,7 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), 
     let band = format!("band-{run}");
     ws_place(&mut socket, &band, "gtc", 60_000.0).await;
     let rejected = expect_row(
-        pg, "WS out of band", Key::ClientOrderId(taker.0, &band),
+        pg, since_ns, "WS out of band", Key::ClientOrderId(taker.0, &band),
         OrderStatus::Rejected, Some(OrderReason::PriceOutOfBand), OrderSource::ApiWs,
     )
     .await;

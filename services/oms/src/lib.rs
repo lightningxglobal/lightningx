@@ -4,6 +4,7 @@ pub mod conn;
 pub mod entry;
 pub mod exchange_config;
 pub mod gateway_link;
+pub mod mgmt;
 pub mod positions;
 pub mod risk;
 pub mod runtime;

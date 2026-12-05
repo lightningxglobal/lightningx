@@ -69,6 +69,11 @@ impl Config {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_tests(shard: u16, shard_count: u16, workers: usize) -> Self {
+        Self { shard, shard_count, gateways: vec![0], workers, user_locks: new_user_locks() }
+    }
+
     pub fn worker_count(&self) -> usize {
         self.workers
     }
@@ -151,7 +156,12 @@ struct Session {
 
 type OrderOwner = Arc<dyn Fn(i64, u64) -> bool + Send + Sync>;
 
-pub async fn start(config: Config, state: AppState, is_owner: OrderOwner) -> Result<()> {
+pub async fn start(
+    config: Config,
+    state: AppState,
+    is_owner: OrderOwner,
+    mgmt: crate::mgmt::MgmtQueues,
+) -> Result<()> {
     let replies = Arc::new(ArrayQueue::new(REPLY_QUEUE));
     let subscriptions = Arc::new(DashMap::new());
     let mut rest = crate::entry::rest::rest_router(state.clone());
@@ -196,6 +206,8 @@ pub async fn start(config: Config, state: AppState, is_owner: OrderOwner) -> Res
         let is_owner = is_owner.clone();
         let subscriptions = subscriptions.clone();
         let locks = config.user_locks();
+        let mgmt_commands = mgmt.commands[index].clone();
+        let mgmt_results = mgmt.results.clone();
         let runtime = tokio::runtime::Handle::current();
         std::thread::Builder::new()
             .name(format!("oms-{shard}-order-{index}"))
@@ -207,6 +219,8 @@ pub async fn start(config: Config, state: AppState, is_owner: OrderOwner) -> Res
                     is_owner,
                     subscriptions,
                     locks,
+                    mgmt_commands,
+                    mgmt_results,
                 ))
             })?;
     }
@@ -541,6 +555,8 @@ async fn run_worker(
     is_owner: OrderOwner,
     users: UserSubscriptions,
     locks: Arc<[UserLock]>,
+    mgmt: Arc<ArrayQueue<crate::mgmt::MgmtCommand>>,
+    mgmt_results: Arc<ArrayQueue<crate::mgmt::MgmtResult>>,
 ) {
     let mut sessions = HashMap::<SessionKey, Session>::new();
     let mut admissions = HashMap::<(i64, String), Admission>::new();
@@ -548,8 +564,18 @@ async fn run_worker(
     let mut evicted = false;
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
     loop {
-        let Some(packet) = commands.pop() else {
-            idle.idle(false);
+        let packet = commands.pop();
+        let did_mgmt = state.persist_pub.as_deref().is_some_and(|persist| {
+            crate::mgmt::drain_one_mgmt(
+                &mgmt,
+                &mgmt_results,
+                &state.transfers,
+                &state.risk_engine,
+                &crate::runtime::SpinningQueue(persist),
+            )
+        });
+        let Some(packet) = packet else {
+            idle.idle(did_mgmt);
             continue;
         };
         idle.idle(true);

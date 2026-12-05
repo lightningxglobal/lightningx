@@ -10,4 +10,5 @@ mod dedup;
 mod service;
 
 pub use dedup::{Dedup, Outcome};
+pub(crate) use service::Executor;
 pub use service::{TransferReply, TransferService};

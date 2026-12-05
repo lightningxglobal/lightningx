@@ -66,7 +66,7 @@ pub(crate) async fn handle_create_transfer(
     }
 }
 
-fn transfer_json(row: &TransferRow) -> Value {
+pub(crate) fn transfer_json(row: &TransferRow) -> Value {
     let name = |code: i16, f: fn(u8) -> Option<&'static str>| u8::try_from(code).ok().and_then(f);
     json!({
         "transfer_id": row.id,
@@ -112,7 +112,12 @@ pub(crate) async fn handle_trading_account(
         Ok(id) => id,
         Err(e) => return e,
     };
-    let body = match s.risk_engine.account_view(user_id) {
+    (StatusCode::OK, Json(trading_account_json(&s.risk_engine, user_id))).into_response()
+}
+
+/// The in-memory trading account in atoms; zeros for a user without one.
+pub(crate) fn trading_account_json(engine: &lightning_domain::risk::RiskEngine, user_id: i64) -> Value {
+    match engine.account_view(user_id) {
         Some(v) => json!({
             "equity_atoms": v.equity,
             "available_atoms": v.available,
@@ -131,6 +136,5 @@ pub(crate) async fn handle_trading_account(
             "transferable_atoms": 0,
             "status": lightning_domain::risk::RiskStatus::Normal.as_db_str(),
         }),
-    };
-    (StatusCode::OK, Json(body)).into_response()
+    }
 }

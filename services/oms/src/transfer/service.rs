@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use super::{Dedup, Outcome};
 use crate::entry::rest::AppState;
 use crate::gateway_link::{UserLock, user_state_lock};
+use crate::mgmt::{Delivery, Dispatch, MgmtCommand};
 use crate::runtime::{PersistSink, SpinningQueue};
 
 /// Applies a transfer to the in-memory trading account and emits its
@@ -76,6 +77,15 @@ pub struct TransferReply {
     pub reject_reason: Option<&'static str>,
 }
 
+/// Where the in-memory step of a Pending row runs.
+pub(crate) enum Executor<'a> {
+    /// Single desk: on the calling thread, under the user's state lock.
+    Direct { engine: &'a RiskEngine, queue: &'a ArrayQueue<PersistFrame> },
+    /// Split mode: on the owning order worker, through its management
+    /// queue. The results task refunds a refusal before it answers.
+    Queue(&'a Dispatch),
+}
+
 pub struct TransferService {
     dedup: Dedup,
     locks: Arc<[UserLock]>,
@@ -106,9 +116,7 @@ impl TransferService {
         apply_in_memory(engine, &self.dedup, sink, row_id, user, direction, amount)
     }
 
-    /// Full flow: `begin_*` → apply in memory → `reject` when the engine
-    /// refused. A repeated `client_id` converges on the first attempt's
-    /// outcome.
+    /// Single-desk entry: [`Self::submit_with`] on the calling thread.
     pub async fn submit(
         &self,
         state: &AppState,
@@ -120,16 +128,60 @@ impl TransferService {
         let Some(queue) = state.persist_pub.as_ref() else {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "transfers need the persist stream".into()));
         };
-        self.submit_to(&state.db, &state.risk_engine, queue, user, direction, amount, client_id)
+        let exec = Executor::Direct { engine: &state.risk_engine, queue };
+        self.submit_with(&state.db, &exec, user, direction, amount, client_id)
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn submit_to(
+    /// Runs a Pending row's in-memory step on `exec`. Returns `false` when
+    /// no answer came in time: the row stays Pending for the sweep. The
+    /// wallet is refunded (`reject`) only for the engine's own refusal.
+    pub(crate) async fn execute(
+        &self,
+        repo: &TransferRepository<'_>,
+        exec: &Executor<'_>,
+        row: &TransferRow,
+    ) -> Result<bool, (StatusCode, String)> {
+        let direction = u8::try_from(row.direction)
+            .ok()
+            .and_then(TransferDirection::from_code)
+            .ok_or_else(|| internal(format!("transfer {} has direction {}", row.id, row.direction)))?;
+        match exec {
+            Executor::Direct { engine, queue } => {
+                let sink = SpinningQueue(queue);
+                let outcome = self.apply_locked(engine, &sink, row.id, row.user_id, direction, row.amount_atoms);
+                // Any error leaves the row Pending; a retry converges on
+                // the recorded outcome.
+                if let Outcome::Rejected(reason) = outcome {
+                    repo.reject(row.id, reason).await.map_err(internal)?;
+                }
+                Ok(true)
+            }
+            Executor::Queue(dispatch) => {
+                let command = MgmtCommand {
+                    transfer_id: row.id,
+                    user_id: row.user_id,
+                    amount: row.amount_atoms,
+                    direction: direction.code(),
+                };
+                match dispatch.run(command).await {
+                    Delivery::Answered => Ok(true),
+                    Delivery::TimedOut => Ok(false),
+                    Delivery::QueueFull => {
+                        Err((StatusCode::SERVICE_UNAVAILABLE, "OMS management queue full".into()))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Full flow: `begin_*` → apply in memory → `reject` when the engine
+    /// refused. A repeated `client_id` converges on the first attempt's
+    /// outcome.
+    pub(crate) async fn submit_with(
         &self,
         db: &PgPool,
-        engine: &RiskEngine,
-        queue: &ArrayQueue<PersistFrame>,
+        exec: &Executor<'_>,
         user: i64,
         direction: TransferDirection,
         amount: i64,
@@ -153,27 +205,15 @@ impl TransferService {
         if row.status != i16::from(TransferStatus::Pending.code()) {
             return Ok(reply_from_row(&row));
         }
-        let outcome = self.apply_locked(
-            engine,
-            &SpinningQueue(queue),
-            row.id,
-            user,
-            direction,
-            row.amount_atoms,
-        );
-        // Refund only on the engine's own refusal; any error leaves the row
-        // Pending and a retry converges on the recorded outcome.
-        if let Outcome::Rejected(reason) = outcome
-            && repo.reject(row.id, reason).await.map_err(internal)?
-        {
+        if !self.execute(&repo, exec, &row).await? {
             return Ok(TransferReply {
                 transfer_id: row.id,
-                status: TransferStatus::Rejected.name(),
-                reject_reason: Some(reason.name()),
+                status: TransferStatus::Pending.name(),
+                reject_reason: None,
             });
         }
-        // Applied (or the row already left Pending): an applied row turns
-        // Done once pg-writer has stored the TransferApplied frame.
+        // A refusal is already refunded; an applied row turns Done once
+        // pg-writer has stored the TransferApplied frame.
         let row = repo
             .get(row.id)
             .await
@@ -370,8 +410,9 @@ mod tests {
         let engine = RiskEngine::new();
         let queue = ArrayQueue::new(16);
         let service = TransferService::new(crate::gateway_link::new_user_locks());
+        let exec = Executor::Direct { engine: &engine, queue: &queue };
         let submit = |direction, amount, client_id: &'static str| {
-            service.submit_to(&pg, &engine, &queue, user, direction, amount, client_id)
+            service.submit_with(&pg, &exec, user, direction, amount, client_id)
         };
 
         // In: wallet debited once, trading account credited once.

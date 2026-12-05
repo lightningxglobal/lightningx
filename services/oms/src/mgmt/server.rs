@@ -1,0 +1,387 @@
+//! The `oms-mgmt` runtime: the HTTP routes and the task that drains worker
+//! results every millisecond. Everything here runs
+//! on that one thread, so the waiter map never crosses threads.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use crossbeam_queue::ArrayQueue;
+use lightning_domain::risk::RiskEngine;
+use lightning_model::{TransferDirection, TransferRejectReason};
+use lightning_storage::pg::transfer_repository::TransferRepository;
+use lightning_transport::gateway_link::oms_link::OmsShardMap;
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::sync::oneshot;
+
+use super::{MgmtCommand, MgmtQueues, MgmtResult};
+use crate::entry::rest::{AppState, trading_account_json, transfer_json};
+use crate::gateway_link::Config;
+use crate::transfer::{Executor, TransferService};
+
+const LOG_TARGET: &str = "lightning_exchange::oms::mgmt";
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
+const MIN_TOKEN_LEN: usize = 32;
+
+type Waiters = Arc<Mutex<HashMap<i64, oneshot::Sender<()>>>>;
+
+/// What became of a command handed to a worker.
+pub(crate) enum Delivery {
+    /// The results task has handled the worker's answer (a refusal is
+    /// already refunded), or a newer waiter for the same id replaced this
+    /// one. Either way the row says what happened.
+    Answered,
+    TimedOut,
+    QueueFull,
+}
+
+/// Hands commands to the owning worker and waits for the results task.
+pub(crate) struct Dispatch {
+    commands: Box<[Arc<ArrayQueue<MgmtCommand>>]>,
+    config: Config,
+    waiters: Waiters,
+}
+
+impl Dispatch {
+    pub(crate) async fn run(&self, command: MgmtCommand) -> Delivery {
+        let id = command.transfer_id;
+        let (tx, rx) = oneshot::channel();
+        self.waiters.lock().insert(id, tx);
+        if self.commands[self.config.worker_index(command.user_id)].push(command).is_err() {
+            self.waiters.lock().remove(&id);
+            return Delivery::QueueFull;
+        }
+        match tokio::time::timeout(ANSWER_WITHIN, rx).await {
+            Ok(_) => Delivery::Answered,
+            Err(_) => {
+                self.waiters.lock().remove(&id);
+                Delivery::TimedOut
+            }
+        }
+    }
+}
+
+/// Every millisecond: refund each refused transfer, then wake its waiter.
+/// Refunding here rather than in the request means a dropped connection or
+/// a timed-out request never leaves a debited wallet without its refund.
+async fn drain_results(db: PgPool, results: Arc<ArrayQueue<MgmtResult>>, waiters: Waiters) {
+    let repo = TransferRepository::new(&db);
+    let mut tick = tokio::time::interval(Duration::from_millis(1));
+    loop {
+        tick.tick().await;
+        while let Some(result) = results.pop() {
+            if let Some(reason) = TransferRejectReason::from_code(result.outcome)
+                && let Err(error) = repo.reject(result.transfer_id, reason).await
+            {
+                // The row stays Pending; the sweep re-delivers it and Dedup
+                // returns the same refusal.
+                tracing::warn!(target: LOG_TARGET, transfer_id = result.transfer_id, %error, "transfer refund failed");
+            }
+            if let Some(waiter) = waiters.lock().remove(&result.transfer_id) {
+                let _ = waiter.send(());
+            }
+        }
+    }
+}
+
+struct Ctx {
+    transfers: Arc<TransferService>,
+    engine: Arc<RiskEngine>,
+    db: PgPool,
+    dispatch: Arc<Dispatch>,
+    shard: u16,
+    shards: OmsShardMap,
+}
+
+impl Ctx {
+    /// 421 unless this shard owns `user`.
+    fn owned(&self, user: i64) -> Result<(), Response> {
+        if self.shards.owner(user) == Ok(self.shard) {
+            return Ok(());
+        }
+        Err(error(StatusCode::MISDIRECTED_REQUEST, "user belongs to another OMS shard"))
+    }
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+/// Constant-time comparison of the bearer token.
+fn same_token(given: &[u8], expected: &[u8]) -> bool {
+    given.len() == expected.len()
+        && given.iter().zip(expected).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+async fn require_token(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    match given {
+        Some(given) if same_token(given.as_bytes(), token.as_bytes()) => next.run(request).await,
+        _ => error(StatusCode::UNAUTHORIZED, "unauthorized"),
+    }
+}
+
+async fn health(State(ctx): State<Arc<Ctx>>) -> Json<Value> {
+    Json(json!({"status": "ok", "service": "oms", "shard": ctx.shard}))
+}
+
+#[derive(Deserialize)]
+struct TransferBody {
+    user_id: i64,
+    direction: String,
+    amount_atoms: i64,
+    client_transfer_id: String,
+}
+
+async fn create_transfer(State(ctx): State<Arc<Ctx>>, Json(body): Json<TransferBody>) -> Response {
+    if let Err(response) = ctx.owned(body.user_id) {
+        return response;
+    }
+    let direction = match body.direction.as_str() {
+        "to_trading" => TransferDirection::ToTrading,
+        "to_funding" => TransferDirection::ToFunding,
+        _ => return error(StatusCode::BAD_REQUEST, "direction must be to_trading or to_funding"),
+    };
+    if body.amount_atoms <= 0 {
+        return error(StatusCode::BAD_REQUEST, "amount_atoms must be positive");
+    }
+    if body.client_transfer_id.is_empty() || body.client_transfer_id.len() > 64 {
+        return error(StatusCode::BAD_REQUEST, "client_transfer_id must be 1 to 64 bytes");
+    }
+    let exec = Executor::Queue(&ctx.dispatch);
+    match ctx
+        .transfers
+        .submit_with(&ctx.db, &exec, body.user_id, direction, body.amount_atoms, &body.client_transfer_id)
+        .await
+    {
+        Ok(reply) => Json(json!({
+            "transfer_id": reply.transfer_id,
+            "status": reply.status,
+            "reject_reason": reply.reject_reason,
+        }))
+        .into_response(),
+        Err((status, message)) => error(status, &message),
+    }
+}
+
+#[derive(Deserialize)]
+struct UserQuery {
+    user_id: i64,
+    limit: Option<i64>,
+}
+
+async fn list_transfers(State(ctx): State<Arc<Ctx>>, Query(q): Query<UserQuery>) -> Response {
+    if let Err(response) = ctx.owned(q.user_id) {
+        return response;
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    match TransferRepository::new(&ctx.db).list_for_user(q.user_id, limit).await {
+        Ok(rows) => {
+            let out: Vec<Value> = rows.iter().map(transfer_json).collect();
+            Json(json!({"transfers": out})).into_response()
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn trading_account(State(ctx): State<Arc<Ctx>>, Query(q): Query<UserQuery>) -> Response {
+    if let Err(response) = ctx.owned(q.user_id) {
+        return response;
+    }
+    Json(trading_account_json(&ctx.engine, q.user_id)).into_response()
+}
+
+fn router(ctx: Arc<Ctx>, token: Arc<str>) -> Router {
+    Router::new()
+        .route("/mgmt/v1/health", get(health))
+        .route("/mgmt/v1/transfers", get(list_transfers).post(create_transfer))
+        .route("/mgmt/v1/trading-account", get(trading_account))
+        .layer(middleware::from_fn_with_state(token, require_token))
+        .with_state(ctx)
+}
+
+/// Binds `MGMT_ADDR` when it is set and `OMS_MGMT_TOKEN` is long enough.
+async fn listen(ctx: Arc<Ctx>) {
+    let Ok(addr) = std::env::var("MGMT_ADDR") else {
+        return;
+    };
+    let token = std::env::var("OMS_MGMT_TOKEN").unwrap_or_default();
+    if token.len() < MIN_TOKEN_LEN {
+        tracing::error!(target: LOG_TARGET, "OMS_MGMT_TOKEN must be at least {MIN_TOKEN_LEN} characters; management port not started");
+        return;
+    }
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(target: LOG_TARGET, %addr, %error, "management port bind failed");
+            return;
+        }
+    };
+    tracing::info!(target: LOG_TARGET, %addr, "OMS management port listening");
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, router(ctx, token.into())).await {
+            tracing::error!(target: LOG_TARGET, %error, "management port stopped");
+        }
+    });
+}
+
+/// Body of the `oms-mgmt` thread.
+pub(super) async fn run(config: Config, state: AppState, queues: MgmtQueues, database_url: String) {
+    let db = match lightning_infra::db::create_pool_sized(&database_url, 2).await {
+        Ok(db) => db,
+        Err(error) => {
+            tracing::error!(target: LOG_TARGET, %error, "management PG pool failed");
+            std::process::exit(1);
+        }
+    };
+    let shard = config.shard;
+    let shards = OmsShardMap::new(config.shard_count).expect("shard count validated by Config");
+    let waiters = Waiters::default();
+    let dispatch = Arc::new(Dispatch { commands: queues.commands, config, waiters: waiters.clone() });
+    tokio::spawn(drain_results(db.clone(), queues.results, waiters));
+    let (transfers, engine) = (state.transfers, state.risk_engine);
+    let ctx = Arc::new(Ctx { transfers, engine, db, dispatch, shard, shards });
+    listen(ctx).await;
+    std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mgmt::drain_one_mgmt;
+    use crate::runtime::SpinningQueue;
+    use lightning_transport::wire::persist_event::PersistFrame;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const TOKEN: &str = "mgmt-test-token-0123456789abcdef0123456789";
+
+    async fn try_pg() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let pg = lightning_infra::db::create_pool_sized(&url, 4).await.ok()?;
+        lightning_infra::db::run_migrations(&pg).await.ok()?;
+        Some(pg)
+    }
+
+    async fn wallet(pg: &PgPool, user: i64) -> i64 {
+        sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
+            .bind(user)
+            .fetch_one(pg)
+            .await
+            .unwrap()
+    }
+
+    /// The routes against PostgreSQL, with a thread standing in for the
+    /// order worker. No pg-writer runs, so applied rows stay Pending.
+    #[tokio::test]
+    async fn routes_run_transfers_on_the_worker() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let user: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+            .bind(format!("oms_mgmt_{nanos}@lightning.test"))
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 1000, 0)")
+            .bind(user)
+            .execute(&pg)
+            .await
+            .unwrap();
+        let (shard, foreign) = ((user % 2) as u16, user + 1);
+
+        let engine = RiskEngine::new();
+        let transfers = Arc::new(TransferService::new(crate::gateway_link::new_user_locks()));
+        let queues = MgmtQueues::new(1);
+        let persist = Arc::new(ArrayQueue::<PersistFrame>::new(16));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let (commands, results) = (queues.commands[0].clone(), queues.results.clone());
+            let (transfers, engine, persist, stop) = (transfers.clone(), engine.clone(), persist.clone(), stop.clone());
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if !drain_one_mgmt(&commands, &results, &transfers, &engine, &SpinningQueue(&persist)) {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+        let waiters = Waiters::default();
+        let config = Config::for_tests(shard, 2, 1);
+        let dispatch = Arc::new(Dispatch { commands: queues.commands, config, waiters: waiters.clone() });
+        tokio::spawn(drain_results(pg.clone(), queues.results, waiters));
+        let shards = OmsShardMap::new(2).unwrap();
+        let ctx = Arc::new(Ctx { transfers, engine: engine.clone(), db: pg.clone(), dispatch, shard, shards });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, router(ctx, TOKEN.into())).into_future());
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let get = |path: String, token: &'static str| http.get(format!("{base}{path}")).bearer_auth(token).send();
+        let post = |body: Value| {
+            http.post(format!("{base}/mgmt/v1/transfers")).bearer_auth(TOKEN).json(&body).send()
+        };
+        let transfer = |direction: &str, amount: i64, client: &str| {
+            json!({"user_id": user, "direction": direction, "amount_atoms": amount, "client_transfer_id": client})
+        };
+
+        let health = get("/mgmt/v1/health".into(), "wrong").await.unwrap();
+        assert_eq!(health.status(), StatusCode::UNAUTHORIZED);
+        let health: Value = get("/mgmt/v1/health".into(), TOKEN).await.unwrap().json().await.unwrap();
+        assert_eq!(health, json!({"status": "ok", "service": "oms", "shard": shard}));
+
+        // In: applied on the worker once, the wallet debited once.
+        let first: Value = post(transfer("to_trading", 600, "in-1")).await.unwrap().json().await.unwrap();
+        let again: Value = post(transfer("to_trading", 600, "in-1")).await.unwrap().json().await.unwrap();
+        assert_eq!((&first["status"], &first["transfer_id"]), (&json!("pending"), &again["transfer_id"]));
+        assert_eq!((wallet(&pg, user).await, engine.account_view(user).unwrap().equity), (400, 600));
+        assert_eq!(persist.len(), 1);
+
+        // Out beyond the transferable amount: refused on the worker, the
+        // row rejected by the results task before the reply is read.
+        let out: Value = post(transfer("to_funding", 900, "out-1")).await.unwrap().json().await.unwrap();
+        assert_eq!((&out["status"], &out["reject_reason"]), (&json!("rejected"), &json!("insufficient_transferable")));
+
+        let account: Value = get(format!("/mgmt/v1/trading-account?user_id={user}"), TOKEN)
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(account["equity_atoms"], 600);
+        let list: Value = get(format!("/mgmt/v1/transfers?user_id={user}"), TOKEN)
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(list["transfers"].as_array().unwrap().len(), 2);
+
+        let misdirected = post(json!({"user_id": foreign, "direction": "to_trading", "amount_atoms": 1, "client_transfer_id": "x"}));
+        assert_eq!(misdirected.await.unwrap().status(), StatusCode::MISDIRECTED_REQUEST);
+        let misdirected = get(format!("/mgmt/v1/trading-account?user_id={foreign}"), TOKEN).await.unwrap();
+        assert_eq!(misdirected.status(), StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(post(transfer("sideways", 1, "bad")).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        for sql in [
+            "DELETE FROM transfers WHERE user_id = $1",
+            "DELETE FROM accounts WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(user).execute(&pg).await;
+        }
+        println!("MGMT_ROUTES_PG_OK");
+    }
+}

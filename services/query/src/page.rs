@@ -3,8 +3,7 @@ use super::*;
 pub(super) const DEFAULT_PAGE_SIZE: i64 = 20;
 pub(super) const MAX_PAGE_SIZE: i64 = 200;
 /// Lists count at most this many rows and never return rows past it:
-/// `total` stops here (`total_capped`), and a page starting at or past it
-/// is empty without being read.
+/// `total` stops here (`total_capped`), and reads stop at this row.
 pub(super) const COUNT_CAP: i64 = 10_000;
 pub(super) const SOURCE: &str = "postgres";
 pub(super) const LAG_NOTE: &str =
@@ -64,10 +63,11 @@ impl Paging {
         (self.page - 1) * self.page_size
     }
 
-    /// Rows to read for this page: 0 once the page starts at or past
-    /// `COUNT_CAP`, so a deep offset is never scanned.
+    /// Rows to read for this page: never past row `COUNT_CAP`, so a page
+    /// is empty when `(page - 1) * page_size >= COUNT_CAP` and a deep
+    /// offset is never scanned.
     pub(super) fn read_limit(self) -> i64 {
-        if self.offset() >= COUNT_CAP { 0 } else { self.page_size }
+        self.page_size.min(COUNT_CAP - self.offset()).max(0)
     }
 }
 

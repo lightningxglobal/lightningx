@@ -211,6 +211,9 @@ fn pages_past_the_cap_read_nothing() {
     assert_eq!(Paging { page: 51, page_size: 200 }.read_limit(), 0);
     assert_eq!(Paging { page: 500, page_size: 20 }.read_limit(), 20);
     assert_eq!(Paging { page: 501, page_size: 20 }.read_limit(), 0);
+    // A page that straddles the cap stops at row 10000.
+    assert_eq!(Paging { page: 334, page_size: 30 }.read_limit(), 10);
+    assert_eq!(Paging { page: 335, page_size: 30 }.read_limit(), 0);
 }
 
 async fn body_of(response: Response) -> Value {

@@ -319,3 +319,37 @@ async fn normal_close_writes_no_marker() {
 
     clear(&mut conn, user_id, &[filled, cancelled, closed_on_arrival]).await;
 }
+
+
+/// The live upsert runs as a server-side script loaded once; after a
+/// script cache flush (a Redis restart, SCRIPT FLUSH) it is reloaded and
+/// the upsert still lands, and a closed order is still not recreated.
+#[serial_test::serial]
+#[tokio::test]
+async fn live_upsert_survives_a_script_cache_flush() {
+    let Some(mut conn) = try_redis().await else {
+        eprintln!("skip: no Redis");
+        return;
+    };
+    let user_id: i64 = 993_006;
+    let (open, overtaken) = (990_000_000_006_001_i64, 990_000_000_006_002_i64);
+    clear(&mut conn, user_id, &[open, overtaken]).await;
+
+    let _: () = redis::cmd("SCRIPT").arg("FLUSH").query_async(&mut conn).await.unwrap();
+    apply_frame(&mut conn, &upsert_v2(open, user_id, OrderStatus::Open.code(), 0, "flush-1")).await.unwrap();
+    assert!(is_held(&mut conn, user_id, open).await);
+    let fields: HashMap<String, String> = conn.hgetall(key_order(open)).await.unwrap();
+    assert_eq!(fields.get("status").map(String::as_str), Some("2"));
+    assert_eq!(fields.get("client_order_id").map(String::as_str), Some("flush-1"));
+    let coid: Option<i64> = conn.hget(key_user_coid(user_id), "flush-1").await.unwrap();
+    assert_eq!(coid, Some(open));
+
+    let _: () = redis::cmd("SCRIPT").arg("FLUSH").query_async(&mut conn).await.unwrap();
+    apply_frame(&mut conn, &fill_v2(overtaken, 0, OrderStatus::Canceled.code(), OrderReason::UserCanceled.code()))
+        .await
+        .unwrap();
+    apply_frame(&mut conn, &upsert_v2(overtaken, user_id, OrderStatus::Open.code(), 0, "")).await.unwrap();
+    assert!(!is_held(&mut conn, user_id, overtaken).await);
+
+    clear(&mut conn, user_id, &[open, overtaken]).await;
+}

@@ -329,22 +329,43 @@ async fn apply_order_upsert(
         pipe.query_async::<()>(conn).await?;
         return Ok(());
     }
-    // Its close overtook this frame (see `key_order_closed`): stays
-    // closed. One writer applies frames in order, so check-then-write is
-    // safe.
-    let closed: bool = conn.exists(key_order_closed(id)).await?;
-    if closed {
-        return Ok(());
+    // One round trip: the script skips an order whose close overtook
+    // this frame (see `key_order_closed`), else writes the hash, both
+    // open-order sets and the client order id. EVALSHA; reloaded by
+    // `invoke_async` after NOSCRIPT.
+    let mut invocation = live_upsert_script().key(key_order_closed(id));
+    invocation
+        .key(key_order(id))
+        .key(KEY_ACTIVE_ORDERS)
+        .key(key_user_orders(user_id))
+        .key(key_user_coid(user_id))
+        .arg(id)
+        .arg(coid.unwrap_or(""));
+    for (field, value) in order_hash_fields(p, created_at_ms) {
+        invocation.arg(field).arg(value);
     }
-    let mut pipe = redis::pipe();
-    pipe.hset_multiple(key_order(id), &order_hash_fields(p, created_at_ms)).ignore();
-    pipe.sadd(KEY_ACTIVE_ORDERS, id).ignore();
-    pipe.sadd(key_user_orders(user_id), id).ignore();
-    if let Some(c) = coid {
-        pipe.hset(key_user_coid(user_id), c, id).ignore();
-    }
-    pipe.query_async::<()>(conn).await?;
+    invocation.invoke_async::<()>(conn).await?;
     Ok(())
+}
+
+/// Live order upsert as one script. KEYS: closed marker, order hash,
+/// active-orders set, user's open-order set, user's client-order-id
+/// hash. ARGV: id, client order id ("" = none), then hash field/value
+/// pairs.
+fn live_upsert_script() -> &'static redis::Script {
+    static SCRIPT: std::sync::OnceLock<redis::Script> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        redis::Script::new(
+            r#"
+            if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+            redis.call('HSET', KEYS[2], unpack(ARGV, 3))
+            redis.call('SADD', KEYS[3], ARGV[1])
+            redis.call('SADD', KEYS[4], ARGV[1])
+            if ARGV[2] ~= '' then redis.call('HSET', KEYS[5], ARGV[2], ARGV[1]) end
+            return 1
+            "#,
+        )
+    })
 }
 
 /// Remove a closed order from Redis: its HASH, the open-order sets and the

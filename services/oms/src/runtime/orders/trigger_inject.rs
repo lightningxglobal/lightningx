@@ -33,10 +33,18 @@ pub(crate) async fn inject_trigger_order(
 ) {
     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
     use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
-    // Recovered triggers come from stored rows: skip an unlisted symbol
+    // Recovered triggers come from stored rows. An unlisted symbol can never
+    // fire: close the row with a reason, as the no-mark branch below does
     // (nothing is reserved for a trigger before this point).
     let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(symbol) else {
         lightning_domain::symbol_rules::log_skipped_unlisted_symbol("trigger injection", symbol);
+        let _ = sqlx::query(
+            "UPDATE trigger_orders SET status='cancelled', cancel_reason='unknown symbol'
+              WHERE id=$1 AND status IN ('pending','triggered')",
+        )
+        .bind(trigger_id)
+        .execute(pool.as_ref())
+        .await;
         return;
     };
     let sym16 = lightning_transport::wire::persist_event::pack_str(symbol);

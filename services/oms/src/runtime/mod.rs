@@ -1330,6 +1330,47 @@ mod tests {
         cleanup_boot_user(&pg, user).await;
     }
 
+    /// A recovered 'triggered' row in a symbol this build does not list is
+    /// closed with a reason, not skipped on every boot, and reserves nothing.
+    #[tokio::test]
+    async fn recovered_trigger_in_an_unlisted_symbol_is_cancelled() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let (trigger, order) = (boot_order_id(), boot_order_id());
+        sqlx::query(
+            "INSERT INTO trigger_orders (id, user_id, symbol, side, order_type, trigger_price_ticks,
+                                         trigger_when, price_ticks, qty_lots, status, triggered_order_id)
+             VALUES ($1, $2, 'ZZZ_USDT', 'buy', 'limit', 100, 'rising', 100, 5, 'triggered', $3)",
+        )
+        .bind(trigger)
+        .bind(user)
+        .bind(order)
+        .execute(&pg)
+        .await
+        .unwrap();
+        let engine = lightning_domain::risk::RiskEngine::new();
+        engine.initialize_account(user, 1_000 * ONE_USDT);
+        inject_trigger_order(
+            &Arc::new(pg.clone()), &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(), 0,
+            trigger, order, user, "ZZZ_USDT", 0, false, Some(100), 5, /*already_marked=*/ true,
+        )
+        .await;
+
+        let (status, reason): (String, Option<String>) =
+            sqlx::query_as("SELECT status, cancel_reason FROM trigger_orders WHERE id = $1")
+                .bind(trigger)
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+        let _ = sqlx::query("DELETE FROM trigger_orders WHERE id = $1").bind(trigger).execute(&pg).await;
+        cleanup_boot_user(&pg, user).await;
+        assert_eq!((status.as_str(), reason.as_deref()), ("cancelled", Some("unknown symbol")));
+        assert_eq!(engine.account_view(user).unwrap().order_margin, 0);
+    }
+
     /// Rows already written by trigger firing carry freeze price 0: the
     /// preload restores them at the order price.
     #[tokio::test]

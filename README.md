@@ -285,7 +285,11 @@ the engine and the OMS need not be upgraded together for it; an OMS reading an o
 sees "no trade id".
 
 - Upgrading the engine needs no execution-log wipe: replay accepts a recorded taker execution
-  without an id where the new engine produces one with its id.
+  without an id where the new engine produces one with its id. This assumes the old log was
+  only ever replayed from genesis (which execution-log mode always does): older engines
+  published a per-boot trade counter from 0, equal to the engine's trade sequence only then.
+  Otherwise the recorded trade notifications diverge on replay and the execution logs must be
+  cleared.
 - Rolling the engine back across this change in execution-log mode (`MATCHER_EXECUTION_DIR`)
   requires clearing the execution logs first: the older engine's replay sees the id bytes as a
   divergence and stops.

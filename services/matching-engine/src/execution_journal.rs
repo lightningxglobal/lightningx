@@ -48,6 +48,13 @@ impl Event {
 /// trade id (slot zero) matches the same frame carrying its id. The paired
 /// trade event on TRADE_STREAM still compares byte for byte, so the id stays
 /// checked.
+///
+/// That is why an old log replays without a wipe only if its recorded
+/// `TradeNotification.sequence` equals the engine's trade sequence: older
+/// engines published a per-boot counter from 0, which equals it only
+/// because an execution log is always replayed from genesis (the counter
+/// advanced through the replay too). A log whose recorded trade ids came
+/// from anything else diverges on TRADE_STREAM and must be cleared.
 pub fn replay_matches(recorded: &[(i32, Vec<u8>)], produced: &[(i32, Vec<u8>)]) -> bool {
     recorded.len() == produced.len()
         && recorded.iter().zip(produced).all(|((rec_stream, rec), (new_stream, new))| {

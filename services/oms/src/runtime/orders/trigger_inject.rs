@@ -121,9 +121,8 @@ pub(crate) async fn cancel_trigger(pool: &sqlx::PgPool, user_id: i64, trigger_id
     Ok(done == 1)
 }
 
-/// Recovery found a child the engine never answered, and it cannot be
-/// re-sent: close it `rejected` with `reason`. Only a still-`pending`
-/// trigger child is touched (it never reached the book, as far as PG knows).
+/// Recovery found a child the engine never answered: close it `rejected`
+/// with `reason`. Only a still-`pending` trigger child is touched.
 async fn refuse_recovered_child(pool: &sqlx::PgPool, order_id: i64, reason: OrderReason) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE orders SET status = 6, reason = $2, updated_at = NOW()
@@ -136,21 +135,9 @@ async fn refuse_recovered_child(pool: &sqlx::PgPool, order_id: i64, reason: Orde
     Ok(())
 }
 
-/// Close what a refused firing leaves: the trigger row, or on recovery
-/// (`already_marked`) the child that was never answered.
-async fn close_unsent(
-    pool: &sqlx::PgPool,
-    trigger_id: i64,
-    order_id: i64,
-    already_marked: bool,
-    reason: OrderReason,
-) {
-    let result = if already_marked {
-        refuse_recovered_child(pool, order_id, reason).await
-    } else {
-        refuse_trigger(pool, trigger_id, reason).await
-    };
-    if let Err(e) = result {
+/// Close a trigger whose firing was refused (nothing was sent).
+async fn close_unsent(pool: &sqlx::PgPool, trigger_id: i64, reason: OrderReason) {
+    if let Err(e) = refuse_trigger(pool, trigger_id, reason).await {
         tracing::error!("trigger {trigger_id}: closing it as {} failed: {e}", reason.name());
     }
 }
@@ -211,24 +198,18 @@ pub(crate) struct InterruptedChild {
     pub(crate) trigger_id: i64,
     pub(crate) order_id: i64,
     pub(crate) user_id: i64,
-    pub(crate) symbol: String,
-    pub(crate) side: i16,
-    pub(crate) order_type: i16,
-    pub(crate) price_atoms: Option<i64>,
-    pub(crate) quantity_atoms: i64,
 }
 
 /// Restart recovery: children (`source = trigger`, still `pending`) of
 /// fired triggers (`canceled` / `triggered`) with no `matching_events` row
 /// — the OMS died between the firing commit and the engine's answer. The
 /// close and the child insert commit together, so a fired trigger without
-/// a child row cannot exist. Recovery still relies on `matching_events`,
-/// which are lossy frames (pre-existing): an event lost on the way means a
-/// re-send the engine refuses as a duplicate id.
+/// a child row cannot exist. An absent event does not prove the engine
+/// never saw the child (`matching_events` can lose rows), so recovery
+/// never re-sends one: see [`close_interrupted_child`].
 pub(crate) async fn interrupted_children(pool: &sqlx::PgPool) -> sqlx::Result<Vec<InterruptedChild>> {
-    let rows: Vec<(i64, i64, i64, String, i16, i16, Option<i64>, i64)> = sqlx::query_as(
-        "SELECT c.parent_order_id, c.id, c.user_id, c.symbol, c.side, c.order_type,
-                c.price_atoms, c.quantity_atoms
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT c.parent_order_id, c.id, c.user_id
            FROM orders c
            JOIN orders p ON p.id = c.parent_order_id
           WHERE c.source = 3 AND c.status = 1
@@ -240,18 +221,37 @@ pub(crate) async fn interrupted_children(pool: &sqlx::PgPool) -> sqlx::Result<Ve
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(trigger_id, order_id, user_id, symbol, side, order_type, price_atoms, quantity_atoms)| {
-            InterruptedChild { trigger_id, order_id, user_id, symbol, side, order_type, price_atoms, quantity_atoms }
-        })
+        .map(|(trigger_id, order_id, user_id)| InterruptedChild { trigger_id, order_id, user_id })
         .collect())
 }
 
-/// S5.3/S5.4 — convert one fired (or recovery-interrupted) trigger into a
-/// real order. `fire_trigger_row` is the exactly-once anchor: only its
-/// winner proceeds. Margin is reserved BEFORE it; a reserve failure
-/// rejects the trigger with a reason instead of injecting a doomed order
-/// (S5.4). With `already_marked` (recovery) the trigger is already closed
-/// and its child row exists: only the reservation and the send happen.
+/// Recovery of an interrupted child is at-most-once: the child may have
+/// reached the engine (and a market / IOC child may already have traded),
+/// and nothing in PG proves it did not, so it is never re-sent. It is
+/// closed `rejected` / `system_busy` and the margin the boot preload
+/// restored for it is released.
+pub(crate) async fn close_interrupted_child(
+    pool: &sqlx::PgPool,
+    engine: &lightning_domain::risk::RiskEngine,
+    runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
+    child: &InterruptedChild,
+) {
+    if let Some((_, restored)) = runtime_meta_cache.remove(&(child.order_id as u64)) {
+        engine.release_order_margin(child.user_id, restored.remaining_margin_atoms);
+    }
+    if let Err(e) = refuse_recovered_child(pool, child.order_id, OrderReason::SystemBusy).await {
+        tracing::error!(
+            "trigger {}: closing interrupted child {} failed: {e}",
+            child.trigger_id,
+            child.order_id
+        );
+    }
+}
+
+/// S5.3/S5.4 — convert one fired trigger into a real order.
+/// `fire_trigger_row` is the exactly-once anchor: only its winner
+/// proceeds. Margin is reserved BEFORE it; a reserve failure rejects the
+/// trigger with a reason instead of injecting a doomed order (S5.4).
 ///
 /// Returns true when the firing transaction failed: the row is still
 /// untriggered in PG, and the caller puts the trigger back in its book.
@@ -273,26 +273,17 @@ pub(crate) async fn inject_trigger_order(
     is_market: bool,
     price_ticks: Option<i64>,
     qty_lots: i64,
-    already_marked: bool,
 ) -> bool {
     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
     use lightning_transport::{AeronCmd, OrderMeta};
     // The child order's created_at: when the OMS fired the trigger.
     let fired_ms = crate::runtime::now_ms();
-    // Recovery: the boot preload restored the pending child with its
-    // margin. Hand that back, so the reservation below is the only one
-    // (the child holds its margin once, as on a first firing).
-    if already_marked {
-        if let Some((_, restored)) = runtime_meta_cache.remove(&(order_id as u64)) {
-            engine.release_order_margin(user_id, restored.remaining_margin_atoms);
-        }
-    }
     // Recovered rows can be in a symbol this build does not list: such a
     // trigger can never fire; close it with a reason, as the no-mark branch
     // below does (nothing is reserved for a trigger before this point).
     let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(symbol) else {
         lightning_domain::symbol_rules::log_skipped_unlisted_symbol("trigger injection", symbol);
-        close_unsent(pool, trigger_id, order_id, already_marked, OrderReason::InvalidSymbol).await;
+        close_unsent(pool, trigger_id, OrderReason::InvalidSymbol).await;
         return false;
     };
     let sym16 = lightning_transport::wire::persist_event::pack_str(symbol);
@@ -305,7 +296,7 @@ pub(crate) async fn inject_trigger_order(
         _ => {
             if mark <= 0 {
                 tracing::warn!("trigger {trigger_id}: no mark for market conversion — rejected");
-                close_unsent(pool, trigger_id, order_id, already_marked, OrderReason::NoMarkPrice).await;
+                close_unsent(pool, trigger_id, OrderReason::NoMarkPrice).await;
                 return false;
             }
             match side {
@@ -331,7 +322,7 @@ pub(crate) async fn inject_trigger_order(
         tracing::warn!(
             "trigger {trigger_id}: margin reserve {margin} failed for user {user_id} — rejected"
         );
-        close_unsent(pool, trigger_id, order_id, already_marked, OrderReason::InsufficientMargin).await;
+        close_unsent(pool, trigger_id, OrderReason::InsufficientMargin).await;
         return false;
     }
 
@@ -349,31 +340,28 @@ pub(crate) async fn inject_trigger_order(
         flags: OrderFlags::default(),
         source: OrderSource::Trigger,
     };
-    // Exactly-once anchor and the durable child row BEFORE the publish
-    // (the recovery footprint); recovery already holds both.
-    if !already_marked {
-        let child = ChildOrderRow {
-            id: order_id,
-            user_id,
-            symbol: symbol.to_string(),
-            side,
-            terms,
-            price_atoms: exec_ticks * rules.price_tick_atoms,
-            quantity_atoms: qty_lots * rules.quantity_step_atoms,
-        };
-        match fire_trigger_row(pool.as_ref(), trigger_id, &child).await {
-            Ok(true) => {}
-            Ok(false) => {
-                // Lost the race to a user cancel — give the margin back.
-                engine.release_order_margin(user_id, margin);
-                return false;
-            }
-            Err(e) => {
-                // The row stays untriggered in PG: back to the book.
-                tracing::error!("trigger {trigger_id}: firing transaction failed: {e}");
-                engine.release_order_margin(user_id, margin);
-                return true;
-            }
+    // Exactly-once anchor and the durable child row BEFORE the publish.
+    let child = ChildOrderRow {
+        id: order_id,
+        user_id,
+        symbol: symbol.to_string(),
+        side,
+        terms,
+        price_atoms: exec_ticks * rules.price_tick_atoms,
+        quantity_atoms: qty_lots * rules.quantity_step_atoms,
+    };
+    match fire_trigger_row(pool.as_ref(), trigger_id, &child).await {
+        Ok(true) => {}
+        Ok(false) => {
+            // Lost the race to a user cancel — give the margin back.
+            engine.release_order_margin(user_id, margin);
+            return false;
+        }
+        Err(e) => {
+            // The row stays untriggered in PG: back to the book.
+            tracing::error!("trigger {trigger_id}: firing transaction failed: {e}");
+            engine.release_order_margin(user_id, margin);
+            return true;
         }
     }
 
@@ -679,7 +667,7 @@ mod pg_tests {
         let back_to_book = inject_trigger_order(
             &Arc::new(pg.clone()), &engine, &None, &pending, &DashMap::new(), 0, trigger, taken, user,
             "BTC_USDT", Side::Buy, false, Some(rules.price_to_ticks(50_000.0).unwrap()),
-            rules.quantity_to_lots(0.01).unwrap(), /*already_marked=*/ false,
+            rules.quantity_to_lots(0.01).unwrap(),
         )
         .await;
         let counted = TRIGGER_CHILD_ID_COLLISIONS.load(Ordering::Relaxed) - before;
@@ -720,7 +708,7 @@ mod pg_tests {
         inject_trigger_order(
             &Arc::new(pg.clone()), &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(), 0,
             trigger, order, user, "BTC_USDT", Side::Buy, true, None,
-            rules.quantity_to_lots(0.01).unwrap(), /*already_marked=*/ false,
+            rules.quantity_to_lots(0.01).unwrap(),
         )
         .await;
         let parent = status_reason(&pg, trigger).await;
@@ -793,16 +781,7 @@ mod pg_tests {
 
         assert_eq!(
             found,
-            vec![InterruptedChild {
-                trigger_id: lost_t,
-                order_id: lost_c,
-                user_id: user,
-                symbol: "BTC_USDT".into(),
-                side: 1,
-                order_type: 1,
-                price_atoms: Some(50_000 * ONE_USDT),
-                quantity_atoms: ONE_USDT / 100,
-            }]
+            vec![InterruptedChild { trigger_id: lost_t, order_id: lost_c, user_id: user }]
         );
         assert_eq!(hydrated, vec![armed], "only the untriggered row is hydrated");
     }
@@ -838,10 +817,12 @@ mod pg_tests {
         assert_eq!(single_desk, vec![trigger], "a single desk owns every user");
     }
 
-    /// Recovery re-sends a pending GTC child that the boot preload already
-    /// restored with its margin: the margin is held once, not twice.
+    /// After an OMS restart a pending trigger child with no engine answer
+    /// is closed rejected / system_busy, never re-sent (at-most-once: a
+    /// market / IOC child may already have traded), and the margin the
+    /// boot preload restored for it is released.
     #[tokio::test]
-    async fn recovered_child_reserves_its_margin_once() {
+    async fn interrupted_child_is_closed_not_resent() {
         let Some(pg) = try_pg().await else {
             println!("skip: no PostgreSQL");
             return;
@@ -860,54 +841,25 @@ mod pg_tests {
         let preloaded = order_margin_by_user(&restored).get(&user).copied().unwrap_or(0);
         engine.check_and_reserve_margin(user, preloaded).unwrap();
 
-        let rules = btc();
-        let pending = Arc::new(DashMap::new());
-        inject_trigger_order(
-            &Arc::new(pg.clone()), &engine, &None, &pending, &restored, 0, trigger, order, user,
-            "BTC_USDT", Side::Buy, false, Some(rules.price_to_ticks(50_000.0).unwrap()),
-            rules.quantity_to_lots(0.01).unwrap(), /*already_marked=*/ true,
-        )
-        .await;
+        let found: Vec<InterruptedChild> = interrupted_children(&pg)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.user_id == user)
+            .collect();
+        assert_eq!(found, vec![InterruptedChild { trigger_id: trigger, order_id: order, user_id: user }]);
+        close_interrupted_child(&pg, &engine, &restored, &found[0]).await;
+        let parent = status_reason(&pg, trigger).await;
         let child_row = status_reason(&pg, order).await;
+        let again: Vec<InterruptedChild> =
+            interrupted_children(&pg).await.unwrap().into_iter().filter(|c| c.user_id == user).collect();
         cleanup(&pg, user).await;
 
         assert_eq!(preloaded, BUY_MARGIN, "the preload restored the child's margin");
-        assert_eq!(engine.account_view(user).unwrap().order_margin, BUY_MARGIN, "held once");
-        let meta = restored.get(&(order as u64)).expect("runtime meta for the re-sent child");
-        assert_eq!(meta.remaining_margin_atoms, BUY_MARGIN);
-        assert!(pending.contains_key(&(order as u64)));
-        assert_eq!(child_row, Some((1, None)), "the child stays pending until the engine answers");
-    }
-
-    /// A recovered child in a symbol this build does not list is closed
-    /// rejected / invalid_symbol, and reserves nothing. In production the
-    /// boot refuses before recovery runs (preload_open_orders bails on a
-    /// live order in an unlisted symbol); this covers the injection path.
-    #[tokio::test]
-    async fn recovered_child_in_an_unlisted_symbol_is_rejected() {
-        let Some(pg) = try_pg().await else {
-            println!("skip: no PostgreSQL");
-            return;
-        };
-        let user = user(&pg).await;
-        let (trigger, order) = (test_id(), test_id());
-        insert_trigger(&pg, trigger, user, "ZZZ_USDT", false).await;
-        let mut row = child(order, user);
-        row.symbol = "ZZZ_USDT".into();
-        assert!(fire_trigger_row(&pg, trigger, &row).await.unwrap());
-        let engine = Arc::new(lightning_domain::risk::RiskEngine::new());
-        engine.initialize_account(user, 1_000 * ONE_USDT);
-        inject_trigger_order(
-            &Arc::new(pg.clone()), &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(), 0,
-            trigger, order, user, "ZZZ_USDT", Side::Buy, false, Some(100), 5, /*already_marked=*/ true,
-        )
-        .await;
-        let parent = status_reason(&pg, trigger).await;
-        let child_row = status_reason(&pg, order).await;
-        cleanup(&pg, user).await;
-
         assert_eq!(parent, Some((5, Some(9))), "the fired trigger stays canceled / triggered");
-        assert_eq!(child_row, Some((6, Some(20))), "rejected / invalid_symbol");
-        assert_eq!(engine.account_view(user).unwrap().order_margin, 0);
+        assert_eq!(child_row, Some((6, Some(39))), "the child is rejected / system_busy");
+        assert_eq!(engine.account_view(user).unwrap().order_margin, 0, "its margin is released");
+        assert!(!restored.contains_key(&(order as u64)), "no runtime meta: nothing was re-sent");
+        assert!(again.is_empty(), "a closed child is not recovered again");
     }
 }

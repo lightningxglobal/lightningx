@@ -1927,7 +1927,7 @@ mod tests {
         .unwrap();
         inject_trigger_order(
             &Arc::new(pg.clone()), &engine, &None, &pending, &live, 0, trigger, order, user, "BTC_USDT", Side::Buy,
-            false, Some(price_ticks), qty_lots, /*already_marked=*/ false,
+            false, Some(price_ticks), qty_lots,
         )
         .await;
         let parent: (i16, Option<i16>) = sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1")
@@ -3689,9 +3689,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // periodic task is off by default and only handles depth snapshots.
     // ── S5: trigger hydrate + recovery + firing task ───────────────────
     {
-        use crate::risk::trigger::{
-            firing_margin_atoms, needs_reinjection,
-        };
+        use crate::risk::trigger::firing_margin_atoms;
         use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
         let pool_t = state.db.clone();
         let runtime_meta_t = open_order_meta.clone();
@@ -3714,14 +3712,14 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 books.entry(symbol).or_default().lock().insert(direction, trigger);
             }
             // Recovery: children of fired triggers the engine never answered
-            // (the desk died between the firing commit and the publish) —
-            // re-send with the SAME id.
+            // (the desk died between the firing commit and the answer) are
+            // closed, never re-sent: at-most-once (close_interrupted_child).
             let orphans = interrupted_children(pool_t.as_ref()).await.unwrap_or_else(|e| {
                 tracing::error!("trigger recovery query failed: {e}");
                 Vec::new()
             });
             tracing::info!(
-                "trigger hydrate: {} untriggered, {} interrupted firing(s) to recover",
+                "trigger hydrate: {} untriggered, {} interrupted firing(s) to close",
                 hydrated,
                 orphans.len()
             );
@@ -3729,20 +3727,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 if !owns_user(c.user_id) {
                     continue;
                 }
-                debug_assert!(needs_reinjection(true, false, true));
-                let side = if c.side == i16::from(Side::Buy.code()) { Side::Buy } else { Side::Sell };
-                // An unlisted symbol has no ticks; the injection closes it.
-                let (price, qty) = match lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&c.symbol) {
-                    Some(r) => (c.price_atoms.map(|p| p / r.price_tick_atoms), c.quantity_atoms / r.quantity_step_atoms),
-                    None => (None, 0),
-                };
-                inject_trigger_order(
-                    &pool_t, &engine_t, &cmd_tx_t, &pending_meta_t, &runtime_meta_t,
-                    resp_stream_t, c.trigger_id, c.order_id, c.user_id, &c.symbol, side,
-                    c.order_type == i16::from(lightning_model::OrderType::Market.code()),
-                    price, qty, /*already_marked=*/ true,
-                )
-                .await;
+                close_interrupted_child(pool_t.as_ref(), &engine_t, &runtime_meta_t, &c).await;
             }
 
             // Firing loop: 50ms mark polling per symbol book.
@@ -3783,7 +3768,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                 &pool_t, &engine_t, &cmd_tx_t, &pending_meta_t, &runtime_meta_t,
                                 resp_stream_t, t.id, oid, t.user_id, &symbol, t.side,
                                 t.is_market, t.price_ticks, t.qty_lots,
-                                /*already_marked=*/ false,
                             )
                             .await;
                             // Still untriggered in PG: fires on a later tick

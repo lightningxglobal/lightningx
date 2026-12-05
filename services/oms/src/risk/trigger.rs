@@ -10,8 +10,10 @@
 //! moves the row `untriggered → canceled / triggered` (`WHERE status =
 //! untriggered`) and inserts the child order (`pending`, source
 //! `trigger`, `parent_order_id` = the trigger); only the winner injects
-//! it (`fire_trigger_row`). Restart recovery (`needs_reinjection`)
-//! re-sends a child still `pending` with no `matching_events` row.
+//! it (`fire_trigger_row`). Restart recovery is at-most-once: a child
+//! still `pending` with no `matching_events` row may have reached the
+//! engine, so it is closed `rejected` / `system_busy` (its margin
+//! released), never re-sent (`close_interrupted_child`).
 
 use lightning_domain::risk::PositionSide;
 use lightning_model::{Side, TriggerDirection};
@@ -113,27 +115,6 @@ impl TriggerBook {
         }
         fired
     }
-}
-
-/// Restart-recovery decision for the child of a fired trigger: re-send it
-/// ONLY when the engine provably never saw it. `has_orders_row` /
-/// `has_matching_event` are the two footprints an injected order leaves.
-///
-/// The child row is inserted in the same transaction that closes the
-/// trigger, so a fired trigger always has a child row; recovery asks with
-/// `has_orders_row = true` and `is_pending_submission = true` (the child is
-/// still `pending`: inserted, but no engine answer was ever persisted).
-/// `matching_events` are lossy frames (pre-existing), so an absent event
-/// is the best evidence available, not a proof.
-pub fn needs_reinjection(has_orders_row: bool, has_matching_event: bool, is_pending_submission: bool) -> bool {
-    if is_pending_submission {
-        // Half-injection: INSERT succeeded but Aeron publish did not.
-        // Re-inject regardless of whether the orders row exists.
-        // Exception: if a matching_event exists the engine already accepted
-        // it despite the publish crash; do not double-inject.
-        return !has_matching_event;
-    }
-    !has_orders_row && !has_matching_event
 }
 
 /// S5.4 — margin the firing order must reserve before injection, atoms.
@@ -251,37 +232,6 @@ mod tests {
         let fired = book.due(0);
         assert_eq!(fired.len(), 100_000);
         assert!(book.is_empty());
-    }
-
-    #[test]
-    fn recovery_truth_table() {
-        // is_pending_submission = false (normal path).
-        assert!(needs_reinjection(false, false, false), "no footprint → re-inject");
-        assert!(!needs_reinjection(true, false, false), "orders row → already injected");
-        assert!(!needs_reinjection(false, true, false), "matching event → already injected");
-        assert!(!needs_reinjection(true, true, false));
-    }
-
-    #[test]
-    fn test_needs_reinjection_pending_submission() {
-        // D1: half-injection — INSERT succeeded, Aeron publish crashed.
-        // Re-inject even though the orders row already exists.
-        assert!(
-            needs_reinjection(true, false, true),
-            "pending_submission overrides has_orders_row: must re-inject"
-        );
-        // Also re-inject when both footprints are missing and pending_submission is true.
-        assert!(needs_reinjection(false, false, true));
-        // A matching_event means the engine already accepted it — do NOT re-inject
-        // even if submission_status is stale.
-        assert!(
-            !needs_reinjection(false, true, true),
-            "matching_event is the strongest proof of delivery: skip re-inject"
-        );
-        assert!(
-            !needs_reinjection(true, true, true),
-            "matching_event present: skip re-inject regardless of pending_submission"
-        );
     }
 
     #[test]

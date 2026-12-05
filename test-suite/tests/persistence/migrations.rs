@@ -101,3 +101,150 @@ async fn fresh_and_migrated_databases_end_with_the_same_schema() {
     assert_eq!(migration_names(&fresh).await, files, "every file applied, nothing else");
     fresh.close().await;
 }
+
+/// A scratch database `migrations_test_<pid>_<tag>` with every migration
+/// applied; dropped when the guard drops.
+async fn fresh_migrated_db(tag: &str) -> Option<(PgPool, DropDatabase)> {
+    let admin = PgPoolOptions::new().max_connections(1).connect(&base_url()).await.ok()?;
+    let name = format!("migrations_test_{}_{tag}", std::process::id());
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {name}")).execute(&admin).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+    let guard = DropDatabase(name.clone());
+    let url = match base_url().rsplit_once('/') {
+        Some((server, _)) => format!("{server}/{name}"),
+        None => panic!("DATABASE_URL has no database name"),
+    };
+    let pg = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+    lightning_infra::db::run_migrations(&pg).await.expect("migrate empty db");
+    Some((pg, guard))
+}
+
+async fn insert_user(pg: &PgPool) -> i64 {
+    sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ('m040@lightning.test', 'x') RETURNING id")
+        .fetch_one(pg)
+        .await
+        .unwrap()
+}
+
+/// A limit GTC buy from the REST API with the given status and reason.
+async fn insert_order(pg: &PgPool, id: i64, user: i64, status: i16, reason: Option<i16>) {
+    sqlx::query(
+        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+                             price_atoms, quantity_atoms, status, reason)
+         VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 5000000000000, 1000000, $3, $4)",
+    )
+    .bind(id)
+    .bind(user)
+    .bind(status)
+    .bind(reason)
+    .execute(pg)
+    .await
+    .unwrap();
+}
+
+/// 040 recreates `orders`: on a database that still has order rows it
+/// fails with a message naming the wipe and drops nothing.
+#[tokio::test]
+async fn migration_040_refuses_existing_orders() {
+    let Some((pg, _drop)) = fresh_migrated_db("refuse040").await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let user = insert_user(&pg).await;
+    insert_order(&pg, 1, user, 2, None).await;
+    sqlx::query("DELETE FROM _schema_migrations WHERE version = '040_orders_codes'")
+        .execute(&pg)
+        .await
+        .unwrap();
+
+    let error = lightning_infra::db::run_migrations(&pg).await.expect_err("040 must refuse").to_string();
+    assert!(error.contains("wipe"), "{error}");
+
+    let kept: Vec<(i64, i16)> = sqlx::query_as("SELECT id, status FROM orders").fetch_all(&pg).await.unwrap();
+    assert_eq!(kept, vec![(1, 2)]);
+    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout").fetch_one(&pg).await.unwrap();
+    assert_eq!(lock_timeout, "0", "the refused migration left lock_timeout set");
+    pg.close().await;
+}
+
+/// `orders_readable` names every status and reason exactly as
+/// `lightning_model` does.
+#[tokio::test]
+async fn readable_view_names_match_model() {
+    use lightning_model::{OrderReason, OrderStatus, OrderType, Side, TimeInForce, OrderSource};
+    let Some((pg, _drop)) = fresh_migrated_db("readable").await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let user = insert_user(&pg).await;
+    let statuses: Vec<OrderStatus> = (1..=u8::MAX).filter_map(OrderStatus::from_code).collect();
+    let reasons: Vec<OrderReason> = (1..=u8::MAX).filter_map(OrderReason::from_code).collect();
+    assert_eq!((statuses.len(), reasons.len()), (7, 32));
+    let mut id = 0;
+    for status in &statuses {
+        id += 1;
+        insert_order(&pg, id, user, i16::from(status.code()), None).await;
+        let name: String = sqlx::query_scalar("SELECT status_name FROM orders_readable WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(name, status.name(), "status {}", status.code());
+    }
+    for reason in &reasons {
+        id += 1;
+        insert_order(&pg, id, user, i16::from(reason.status().code()), Some(i16::from(reason.code()))).await;
+        let name: String = sqlx::query_scalar("SELECT reason_name FROM orders_readable WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(name, reason.name(), "reason {}", reason.code());
+    }
+    // The other names of the fixed row: buy, limit, gtc, api_rest.
+    let names: (String, String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT side_name, order_type_name, time_in_force_name, source_name, trigger_direction_name
+           FROM orders_readable WHERE id = 1",
+    )
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(
+        names,
+        (
+            Side::Buy.name().into(),
+            OrderType::Limit.name().into(),
+            TimeInForce::GTC.name().into(),
+            OrderSource::ApiRest.name().into(),
+            None
+        )
+    );
+    // Every other code of the small enums, through the view as well.
+    for (column, codes) in [
+        ("side", (1..=u8::MAX).filter_map(Side::from_code).map(|v| (v.code(), v.name())).collect::<Vec<_>>()),
+        ("order_type", (1..=u8::MAX).filter_map(OrderType::from_code).map(|v| (v.code(), v.name())).collect()),
+        ("time_in_force", (1..=u8::MAX).filter_map(TimeInForce::from_code).map(|v| (v.code(), v.name())).collect()),
+        ("source", (1..=u8::MAX).filter_map(OrderSource::from_code).map(|v| (v.code(), v.name())).collect()),
+        (
+            "trigger_direction",
+            (1..=u8::MAX)
+                .filter_map(lightning_model::TriggerDirection::from_code)
+                .map(|v| (v.code(), v.name()))
+                .collect(),
+        ),
+    ] {
+        for (code, expected) in codes {
+            sqlx::query(&format!("UPDATE orders SET {column} = $1 WHERE id = 1"))
+                .bind(i16::from(code))
+                .execute(&pg)
+                .await
+                .unwrap();
+            let name: String = sqlx::query_scalar(&format!("SELECT {column}_name FROM orders_readable WHERE id = 1"))
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+            assert_eq!(name, expected, "{column} {code}");
+        }
+    }
+    pg.close().await;
+}

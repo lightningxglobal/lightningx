@@ -291,6 +291,12 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
         include_str!("../../../migrations/039_trade_fees.sql"),
     )
     .await?;
+    apply_migration(
+        pool,
+        "040_orders_codes",
+        include_str!("../../../migrations/040_orders_codes.sql"),
+    )
+    .await?;
     Ok(())
 }
 

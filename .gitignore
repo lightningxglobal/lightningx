@@ -32,3 +32,5 @@ test_overflow
 # OS
 .DS_Store
 .claude/
+__pycache__/
+*.pyc

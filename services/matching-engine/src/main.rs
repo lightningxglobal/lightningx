@@ -92,6 +92,25 @@ async fn seed_trade_sequences(
     Ok(())
 }
 
+/// Wait until a symbol thread ends — panicked (boot failure, replay
+/// divergence, …) or returned — and describe it. Polls `is_finished`, so the
+/// symbol threads themselves are untouched.
+async fn watch_symbol_threads(
+    mut handles: Vec<(String, std::thread::JoinHandle<()>)>,
+    poll: Duration,
+) -> String {
+    loop {
+        if let Some(i) = handles.iter().position(|(_, handle)| handle.is_finished()) {
+            let (symbol, handle) = handles.swap_remove(i);
+            return match handle.join() {
+                Ok(()) => format!("matching thread for {symbol} returned"),
+                Err(_) => format!("matching thread for {symbol} panicked"),
+            };
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 /// The stored `MAX(trade_id)` as the engine's last trade id. trades.trade_id
 /// has CHECK (> 0), so a negative max means the table is not what this
 /// engine expects: refuse rather than restart ids at 1.
@@ -246,6 +265,30 @@ mod tests {
         engine.place_order(Order::new(1, Side::Sell, 100, 1, TimeInForce::GTC, 1)).unwrap();
         let fill = engine.place_order(Order::new(2, Side::Buy, 100, 1, TimeInForce::IOC, 2)).unwrap();
         assert_eq!((fill.fills.len(), fill.first_trade_id), (1, 10));
+    }
+
+    /// The watchdog reports the first symbol thread that ends, panicked or
+    /// returned, while the others keep running.
+    #[tokio::test]
+    async fn watchdog_reports_a_dead_symbol_thread() {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let alive = std::thread::spawn(move || {
+            let _ = stop_rx.recv();
+        });
+        let dead = std::thread::spawn(|| panic!("boot failed"));
+        let handles = vec![("AAA_USDT".to_string(), alive), ("BBB_USDT".to_string(), dead)];
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            watch_symbol_threads(handles, Duration::from_millis(10)),
+        )
+        .await
+        .expect("watchdog fires");
+        assert!(report.contains("BBB_USDT") && report.contains("panicked"), "{report}");
+        let _ = stop_tx.send(());
+
+        let returned = std::thread::spawn(|| {});
+        let report = watch_symbol_threads(vec![("CCC_USDT".to_string(), returned)], Duration::from_millis(10)).await;
+        assert!(report.contains("CCC_USDT") && report.contains("returned"), "{report}");
     }
 
     #[test]
@@ -690,16 +733,17 @@ async fn main() -> anyhow::Result<()> {
     // every ttl/3; symbol threads read the epoch atomic each loop. Losing a
     // held lease is fatal by design: exit, restart as standby, catch up
     // from the journal (which standby mode requires anyway).
+    let lease_holder = format!(
+        "engine-{}-{}",
+        std::process::id(),
+        std::env::var("HOSTNAME").unwrap_or_default()
+    );
     let leadership: Option<LeadershipHandle> = if leader_election {
         let epoch = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1));
         let handle = LeadershipHandle {
             epoch: epoch.clone(),
         };
-        let holder = format!(
-            "engine-{}-{}",
-            std::process::id(),
-            std::env::var("HOSTNAME").unwrap_or_default()
-        );
+        let holder = lease_holder.clone();
         let lease_pool = lease_pool_keep.clone();
         let ttl: f64 = std::env::var("EXCHANGE_LEASE_TTL_SECS")
             .ok()
@@ -790,7 +834,7 @@ async fn main() -> anyhow::Result<()> {
             snap_bound,
             execution_dir.as_ref().map(|dir| symbol_execution_path(dir, symbol)).transpose()?,
         );
-        handles.push(handle);
+        handles.push((symbol.clone(), handle));
     }
 
     // Metrics endpoint (Prometheus text; scraped by VictoriaMetrics).
@@ -798,8 +842,29 @@ async fn main() -> anyhow::Result<()> {
         lightning_infra::metrics::spawn_metrics_listener(addr);
     }
 
-    tokio::signal::ctrl_c().await?;
-    tracing::info!("Shutting down exchange engine...");
-
-    Ok(())
+    // A symbol thread that ends (a panic only logs through the panic hook)
+    // must take the process down: otherwise it stays up — and, with
+    // election, keeps renewing the lease — while that symbol executes
+    // nothing. Release a held lease first so a standby takes over without
+    // waiting out the TTL (exit alone would leave it to expire).
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            tracing::info!("Shutting down exchange engine...");
+            Ok(())
+        }
+        dead = watch_symbol_threads(handles, Duration::from_millis(100)) => {
+            tracing::error!("{dead} — exiting");
+            if leader_election {
+                let release = lightning_infra::leader::release(&lease_pool_keep, "engine", &lease_holder);
+                if let Ok(Err(e)) | Err(e) = tokio::time::timeout(Duration::from_secs(1), release)
+                    .await
+                    .map_err(anyhow::Error::from)
+                {
+                    tracing::warn!("lease release failed: {e} — it expires after its TTL");
+                }
+            }
+            std::process::exit(70);
+        }
+    }
 }

@@ -23,7 +23,7 @@ pub(crate) struct DepositCreditRequest {
 pub(crate) async fn handle_deposit_credit(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<DepositCreditRequest>,
+    JsonBody(req): JsonBody<DepositCreditRequest>,
 ) -> impl IntoResponse {
     if !deposit_service_authorized(&headers) {
         return (
@@ -111,7 +111,7 @@ pub(crate) struct WithdrawalRequest {
 pub(crate) async fn handle_request_withdrawal(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<WithdrawalRequest>,
+    JsonBody(req): JsonBody<WithdrawalRequest>,
 ) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
@@ -196,7 +196,7 @@ pub(crate) async fn handle_withdrawal_status(
     State(s): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<i64>,
-    Json(req): Json<WithdrawalStatusRequest>,
+    JsonBody(req): JsonBody<WithdrawalStatusRequest>,
 ) -> impl IntoResponse {
     if !deposit_service_authorized(&headers) {
         return (

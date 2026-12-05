@@ -400,7 +400,7 @@ mod load_account_tests {
         .unwrap();
         let response = with_principal(
             Principal::DepositWatcher,
-            handle_deposit_credit(State(state.clone()), HeaderMap::new(), Json(req)),
+            handle_deposit_credit(State(state.clone()), HeaderMap::new(), JsonBody(req)),
         )
         .await
         .into_response();
@@ -436,7 +436,7 @@ mod load_account_tests {
         }))
         .unwrap();
         let state = AppState { db: Arc::new(pg.clone()), ..crate::entry::rest::test_state(0) };
-        let response = handle_register(State(state), HeaderMap::new(), Json(req)).await.into_response();
+        let response = handle_register(State(state), HeaderMap::new(), JsonBody(req)).await.into_response();
 
         assert_eq!(response.status(), StatusCode::CREATED);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -508,7 +508,7 @@ mod load_account_tests {
         .unwrap();
         let response = with_principal(
             Principal::DepositWatcher,
-            handle_deposit_credit(State(state.clone()), HeaderMap::new(), Json(req)),
+            handle_deposit_credit(State(state.clone()), HeaderMap::new(), JsonBody(req)),
         )
         .await
         .into_response();
@@ -522,7 +522,7 @@ mod load_account_tests {
         .unwrap();
         with_principal(
             user_principal(user),
-            handle_request_withdrawal(State(state.clone()), HeaderMap::new(), Json(req)),
+            handle_request_withdrawal(State(state.clone()), HeaderMap::new(), JsonBody(req)),
         )
         .await
         .into_response()
@@ -537,7 +537,7 @@ mod load_account_tests {
                 State(state.clone()),
                 HeaderMap::new(),
                 axum::extract::Path(id),
-                Json(req),
+                JsonBody(req),
             ),
         )
         .await
@@ -633,7 +633,7 @@ mod load_account_tests {
             let req: WithdrawalRequest = serde_json::from_value(req).unwrap();
             let response = with_principal(
                 user_principal(7),
-                handle_request_withdrawal(State(state.clone()), HeaderMap::new(), Json(req)),
+                handle_request_withdrawal(State(state.clone()), HeaderMap::new(), JsonBody(req)),
             )
             .await
             .into_response();

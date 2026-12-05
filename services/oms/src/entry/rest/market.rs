@@ -84,7 +84,7 @@ pub(super) struct KlinesQuery {
 
 pub(super) async fn handle_klines(
     State(s): State<AppState>,
-    Query(params): Query<KlinesQuery>,
+    QueryParams(params): QueryParams<KlinesQuery>,
 ) -> impl IntoResponse {
     let interval = params.interval.unwrap_or_else(|| "1m".to_string());
     let limit = params.limit.unwrap_or(200).min(1000);

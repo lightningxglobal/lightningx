@@ -19,7 +19,7 @@ pub(super) struct SetConfigRequest {
 pub(super) async fn handle_admin_set_config(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<SetConfigRequest>,
+    JsonBody(req): JsonBody<SetConfigRequest>,
 ) -> impl IntoResponse {
     if !admin_authorized(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({"error": "admin only"}))).into_response();
@@ -114,7 +114,7 @@ pub(super) struct ForceCloseRequest {
 pub(super) async fn handle_admin_force_close(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<ForceCloseRequest>,
+    JsonBody(req): JsonBody<ForceCloseRequest>,
 ) -> impl IntoResponse {
     if !admin_authorized(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({"error": "admin only"}))).into_response();
@@ -259,7 +259,7 @@ pub(super) struct RevokeRequest {
 pub(super) async fn handle_admin_revoke(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<RevokeRequest>,
+    JsonBody(req): JsonBody<RevokeRequest>,
 ) -> impl IntoResponse {
     // TODO(dual-control): sensitive admin ops should require two-person
     // approval — single admin token for now. Policy + approver roles are
@@ -292,7 +292,7 @@ pub(super) async fn handle_admin_revoke(
 pub(super) async fn handle_admin_unrevoke(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<RevokeRequest>,
+    JsonBody(req): JsonBody<RevokeRequest>,
 ) -> impl IntoResponse {
     if !admin_authorized(&headers) {
         return (
@@ -344,7 +344,7 @@ pub(super) struct DebugMarkPriceReq {
 /// without a live market data feed.
 pub(super) async fn handle_debug_mark_price(
     State(s): State<AppState>,
-    Json(req): Json<DebugMarkPriceReq>,
+    JsonBody(req): JsonBody<DebugMarkPriceReq>,
 ) -> impl IntoResponse {
     if std::env::var("TEST_ENDPOINTS").as_deref() != Ok("1") {
         return (

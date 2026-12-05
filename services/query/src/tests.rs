@@ -421,8 +421,13 @@ async fn refused_query_string_is_a_json_400() {
     let state = AppState { db: Arc::new(lazy), revocations: None };
     let uri: axum::http::Uri = "/x?symbol=A&symbol=B".parse().unwrap();
     let fills = handle_fills(State(state.clone()), bearer(1), Query::try_from_uri(&uri)).await;
-    let orders = handle_orders(State(state), bearer(1), Query::try_from_uri(&uri)).await;
-    for response in [fills, orders] {
+    let orders = handle_orders(State(state.clone()), bearer(1), Query::try_from_uri(&uri)).await;
+    let (funding, positions, transfers) = (
+        handle_funding_account(State(state.clone()), bearer(1), Query::try_from_uri(&"/x?page=1&page=2".parse().unwrap())).await,
+        handle_positions(State(state.clone()), bearer(1), Query::try_from_uri(&"/x?page=1&page=2".parse().unwrap())).await,
+        handle_transfers(State(state), bearer(1), Query::try_from_uri(&"/x?page=1&page=2".parse().unwrap())).await,
+    );
+    for response in [fills, orders, funding, positions, transfers] {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(body_of(response).await["error"].is_string());
     }

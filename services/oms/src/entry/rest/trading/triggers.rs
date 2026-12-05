@@ -23,7 +23,7 @@ pub(crate) struct PlaceTriggerRequest {
 pub(crate) async fn handle_place_trigger(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<PlaceTriggerRequest>,
+    JsonBody(req): JsonBody<PlaceTriggerRequest>,
 ) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
@@ -211,7 +211,7 @@ mod tests {
             trigger_when: None,
         };
         let response = tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_trigger(State(state), HeaderMap::new(), Json(req)).await.into_response()
+            handle_place_trigger(State(state), HeaderMap::new(), JsonBody(req)).await.into_response()
         }))
         .await
         .expect("handler must not panic");
@@ -248,7 +248,7 @@ mod tests {
             let req: PlaceTriggerRequest = serde_json::from_value(body).unwrap();
             let s = state.clone();
             let response = tokio::spawn(with_principal(Principal::User(claims), async move {
-                handle_place_trigger(State(s), HeaderMap::new(), Json(req)).await.into_response()
+                handle_place_trigger(State(s), HeaderMap::new(), JsonBody(req)).await.into_response()
             }))
             .await
             .unwrap();

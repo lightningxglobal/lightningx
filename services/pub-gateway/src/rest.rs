@@ -50,8 +50,14 @@ pub(super) async fn handle_tickers(State(s): State<AppState>) -> Response {
 /// been loaded; until then the data service answers.
 pub(super) async fn handle_klines(
     State(s): State<AppState>,
-    Query(q): Query<KlinesQuery>,
+    q: Result<Query<KlinesQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(rejection) => {
+            return (rejection.status(), Json(json!({"error": rejection.body_text()}))).into_response();
+        }
+    };
     let interval = q.interval.as_deref().unwrap_or("1m");
     let Some(idx) = interval_index(interval) else {
         return Json(json!([])).into_response();
@@ -120,7 +126,7 @@ mod tests {
             interval: interval.map(str::to_string),
             limit,
         };
-        body(handle_klines(State(s.clone()), Query(q)).await).await
+        body(handle_klines(State(s.clone()), Ok(Query(q))).await).await
     }
 
     fn put_ticker(s: &AppState, symbol: &str, last: f64) {

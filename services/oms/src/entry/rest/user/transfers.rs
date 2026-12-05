@@ -42,7 +42,7 @@ async fn transfer_user(s: &AppState, headers: &HeaderMap) -> Result<i64, axum::r
 pub(crate) async fn handle_create_transfer(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<TransferRequest>,
+    JsonBody(req): JsonBody<TransferRequest>,
 ) -> impl IntoResponse {
     let user_id = match transfer_user(&s, &headers).await {
         Ok(id) => id,
@@ -96,7 +96,7 @@ pub(crate) fn transfer_json(row: &TransferRow) -> Value {
 pub(crate) async fn handle_list_transfers(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<TransferListQuery>,
+    QueryParams(q): QueryParams<TransferListQuery>,
 ) -> impl IntoResponse {
     let user_id = match transfer_user(&s, &headers).await {
         Ok(id) => id,
@@ -174,7 +174,7 @@ mod tests {
         }))
         .unwrap();
         let response = with_principal(Principal::User(claims), async move {
-            handle_create_transfer(State(state), HeaderMap::new(), Json(req)).await.into_response()
+            handle_create_transfer(State(state), HeaderMap::new(), JsonBody(req)).await.into_response()
         })
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);

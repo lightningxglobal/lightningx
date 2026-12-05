@@ -3,7 +3,7 @@ use super::*;
 pub(crate) async fn handle_register(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<RegisterRequest>,
+    JsonBody(req): JsonBody<RegisterRequest>,
 ) -> impl IntoResponse {
     let ip = headers
         .get("x-real-ip")
@@ -41,7 +41,7 @@ pub(crate) async fn handle_register(
 
 pub(crate) async fn handle_login(
     State(s): State<AppState>,
-    Json(req): Json<LoginRequest>,
+    JsonBody(req): JsonBody<LoginRequest>,
 ) -> impl IntoResponse {
     let email = req.email.clone();
     match user_service::login(&s.db, req).await {

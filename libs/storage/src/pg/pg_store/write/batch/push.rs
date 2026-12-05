@@ -181,7 +181,7 @@ impl PgWriteBatch {
             // (the V2 frames replace them; an old archive may still hold
             // them) and the retired trade kinds 4 and 12 (replaced by 17
             // and 18).
-            Some(PersistKind::TradeInsert | PersistKind::TradeSidePnl) | None => {
+            None => {
                 self.skipped += 1;
                 self.skip_counts.unknown_kind += 1;
                 false

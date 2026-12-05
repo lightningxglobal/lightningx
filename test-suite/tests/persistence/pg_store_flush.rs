@@ -13,7 +13,7 @@ use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
     AccountSetPayload, FillInsertPayload, MatchingEventPayload,
     OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame,
-    RiskAccountSetPayload, TradeInsertPayload, TradeInsertV2Payload, TradeSidePnlPayload, pack_str,
+    RiskAccountSetPayload, TradeInsertV2Payload, pack_str,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -941,27 +941,16 @@ async fn trade_v2_insert_and_collision_is_counted() {
 /// counted as unknown and write nothing.
 #[test]
 fn retired_trade_kinds_are_unknown() {
-    let retired = [
-        PersistFrame::trade_insert(TradeInsertPayload {
-            buy_order_id: 1,
-            sell_order_id: 2,
-            symbol: pack_str("BTC_USDT"),
-            price: 70_000.0,
-            qty: 0.01,
-            ts_ms: 1_700_000_001_000,
-        }),
-        PersistFrame::trade_side_pnl(TradeSidePnlPayload {
-            buy_order_id: 1,
-            sell_order_id: 2,
-            order_id: 1,
-            realized_pnl_atoms: 5,
-            fee_atoms: 7,
-        }),
-    ];
     let mut batch = PgWriteBatch::new();
-    for (frame, kind) in retired.iter().zip([4u8, 12]) {
+    for kind in [4u8, 12] {
+        // An old OMS's frame: the kind byte, a payload the writer never reads.
+        let mut bytes = PersistFrame::zero().as_bytes().to_vec();
+        bytes[0] = kind;
+        bytes[16..24].copy_from_slice(&1i64.to_le_bytes());
+        let frame = PersistFrame::from_bytes(&bytes).expect("a whole frame");
         assert_eq!(frame.kind, kind);
-        assert!(!batch.push(frame), "kind {kind}");
+        assert!(frame.kind().is_none());
+        assert!(!batch.push(&frame), "kind {kind}");
     }
     assert_eq!(batch.skip_counts().unknown_kind, 2);
     assert_eq!(batch.skipped(), 2);

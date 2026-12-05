@@ -3,7 +3,7 @@ use super::*;
 // Self-trade prevention is intentionally NOT done in the matching hot path.
 // Compliance runs its own offline, non-realtime surveillance; the engine's
 // job is to attach sufficient metadata to every trade (both user ids are
-// denormalized onto the trades table via TradeInsertPayload). A realtime
+// recorded on the fills table, one row per side of every trade). A realtime
 // book scan per inbound order would be O(crossing orders) — unacceptable.
 
 /// Reference price for the band check, O(1):

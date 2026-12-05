@@ -273,12 +273,7 @@ pub async fn apply_frame(
             REFUSED_ACCOUNT_SET_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::error!("AccountSet frame refused: wallet balances are no longer mirrored from the persist stream");
         }
-        Some(
-            PersistKind::TradeInsert
-            | PersistKind::TradeSidePnl
-            | PersistKind::TradeInsertV2
-            | PersistKind::FillInsert,
-        ) => {
+        Some(PersistKind::TradeInsertV2 | PersistKind::FillInsert) => {
             // trades aren't held in Redis (append-only history); skip.
             // pg-writer is responsible for trades and fills.
         }
@@ -300,7 +295,8 @@ pub async fn apply_frame(
             // Ok still advances the redis-writer cursor past it.
         }
         // Unknown kinds, among them the retired order kinds 1, 2 and 5 (the
-        // V2 frames replace them): skipped; returning Ok advances the cursor.
+        // V2 frames replace them) and the retired trade kinds 4 and 12
+        // (17 and 18 replace them): skipped; returning Ok advances the cursor.
         None => {
             UNKNOWN_KIND_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!("PersistFrame with unknown kind={}", frame.kind);

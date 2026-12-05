@@ -21,13 +21,11 @@ use std::mem::size_of;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PersistKind {
-    // 1 (order upsert), 2 (order delete) and 5 (order fill update) are
-    // retired: reserved, never reused. Writers count them as unknown.
+    // 1 (order upsert), 2 (order delete), 4 (trade insert), 5 (order fill
+    // update) and 12 (trade side PnL) are retired: reserved, never reused.
+    // Writers count them as unknown.
     /// Account row absolute (user_id, asset) → balance, frozen.
     AccountSet = 3,
-    /// Retired: replaced by `TradeInsertV2` (17). The OMS still sends it
-    /// until it publishes kind 17; writers count it as an unknown kind.
-    TradeInsert = 4,
     /// Append-only matching output event for audit/replay scaffolding.
     MatchingEvent = 6,
     /// Swap position row absolute (user_id, symbol) — open / size change /
@@ -48,9 +46,6 @@ pub enum PersistKind {
     /// transaction — single-frame atomicity, exactly-once via the seq
     /// floor (S3.3).
     FundingSettled = 11,
-    /// Retired: replaced by `FillInsert` (18). The OMS still sends it
-    /// until it publishes kind 18; writers count it as an unknown kind.
-    TradeSidePnl = 12,
     InsuranceFundDelta = 13,
     /// A wallet <-> trading-account transfer took effect in the OMS.
     /// pg-writer marks the `transfers` row Done (only from Pending), credits
@@ -75,14 +70,12 @@ impl PersistKind {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             3 => Some(Self::AccountSet),
-            4 => Some(Self::TradeInsert),
             6 => Some(Self::MatchingEvent),
             7 => Some(Self::PositionUpsert),
             8 => Some(Self::PositionDelete),
             9 => Some(Self::RiskAccountSet),
             10 => Some(Self::InsuranceFundSet),
             11 => Some(Self::FundingSettled),
-            12 => Some(Self::TradeSidePnl),
             13 => Some(Self::InsuranceFundDelta),
             14 => Some(Self::TransferApplied),
             15 => Some(Self::OrderUpsertV2),
@@ -204,31 +197,6 @@ pub struct AccountSetPayload {
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-pub struct TradeInsertPayload {
-    pub buy_order_id: i64,
-    pub sell_order_id: i64,
-    pub symbol: [u8; 16], // null-padded
-    pub price: f64,
-    pub qty: f64,
-    pub ts_ms: i64,
-}
-
-/// One side of one fill: the realized PnL and the trading fee that side
-/// was charged (atoms; negative = rebate). `fee_atoms` was appended after
-/// the original 32 bytes; the payload area is zero-filled, so older frames
-/// read it as 0. 40 bytes.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct TradeSidePnlPayload {
-    pub buy_order_id: i64,
-    pub sell_order_id: i64,
-    pub order_id: i64,
-    pub realized_pnl_atoms: i64,
-    pub fee_atoms: i64,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
 pub struct MatchingEventPayload {
     pub sequence: u64,
     pub response_stream_id: i32,
@@ -345,9 +313,6 @@ pub const MAX_PAYLOAD: usize = 136;
 const _: () = {
     // Compile-time check that every payload fits in the union.
     assert!(size_of::<AccountSetPayload>() <= MAX_PAYLOAD);
-    assert!(size_of::<TradeInsertPayload>() <= MAX_PAYLOAD);
-    assert!(size_of::<TradeSidePnlPayload>() <= MAX_PAYLOAD);
-    assert!(size_of::<TradeSidePnlPayload>() == 40);
     assert!(size_of::<MatchingEventPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionUpsertPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionDeletePayload>() <= MAX_PAYLOAD);
@@ -409,16 +374,6 @@ impl PersistFrame {
         f
     }
 
-    pub fn trade_insert(p: TradeInsertPayload) -> Self {
-        let mut f = Self::zero();
-        f.kind = PersistKind::TradeInsert as u8;
-        let bytes = unsafe {
-            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<TradeInsertPayload>())
-        };
-        f.payload[..bytes.len()].copy_from_slice(bytes);
-        f
-    }
-
     pub fn matching_event(p: MatchingEventPayload) -> Self {
         let mut f = Self::zero();
         f.kind = PersistKind::MatchingEvent as u8;
@@ -430,30 +385,6 @@ impl PersistFrame {
         };
         f.payload[..bytes.len()].copy_from_slice(bytes);
         f
-    }
-
-    pub fn trade_side_pnl(p: TradeSidePnlPayload) -> Self {
-        let mut f = Self::zero();
-        f.kind = PersistKind::TradeSidePnl as u8;
-        f.payload[..8].copy_from_slice(&p.buy_order_id.to_le_bytes());
-        f.payload[8..16].copy_from_slice(&p.sell_order_id.to_le_bytes());
-        f.payload[16..24].copy_from_slice(&p.order_id.to_le_bytes());
-        f.payload[24..32].copy_from_slice(&p.realized_pnl_atoms.to_le_bytes());
-        f.payload[32..40].copy_from_slice(&p.fee_atoms.to_le_bytes());
-        f
-    }
-
-    pub fn as_trade_side_pnl(&self) -> Option<TradeSidePnlPayload> {
-        if self.kind() != Some(PersistKind::TradeSidePnl) {
-            return None;
-        }
-        Some(TradeSidePnlPayload {
-            buy_order_id: i64::from_le_bytes(self.payload[..8].try_into().ok()?),
-            sell_order_id: i64::from_le_bytes(self.payload[8..16].try_into().ok()?),
-            order_id: i64::from_le_bytes(self.payload[16..24].try_into().ok()?),
-            realized_pnl_atoms: i64::from_le_bytes(self.payload[24..32].try_into().ok()?),
-            fee_atoms: i64::from_le_bytes(self.payload[32..40].try_into().ok()?),
-        })
     }
 
     pub fn position_upsert(p: PositionUpsertPayload) -> Self {
@@ -620,15 +551,6 @@ impl PersistFrame {
         Some(unsafe { std::ptr::read_unaligned(self.payload.as_ptr() as *const AccountSetPayload) })
     }
 
-    pub fn as_trade_insert(&self) -> Option<TradeInsertPayload> {
-        if self.kind() != Some(PersistKind::TradeInsert) {
-            return None;
-        }
-        Some(unsafe {
-            std::ptr::read_unaligned(self.payload.as_ptr() as *const TradeInsertPayload)
-        })
-    }
-
     pub fn as_matching_event(&self) -> Option<MatchingEventPayload> {
         if self.kind() != Some(PersistKind::MatchingEvent) {
             return None;
@@ -741,39 +663,6 @@ mod tests {
 
     /// S1.2: every swap-margin frame round-trips the wire byte-exactly,
     /// the cast helpers enforce kind, and truncation never parses.
-    #[test]
-    fn trade_side_pnl_preserves_signed_atoms_and_side() {
-        let frame = PersistFrame::trade_side_pnl(TradeSidePnlPayload {
-            buy_order_id: 12,
-            sell_order_id: 8,
-            order_id: 8,
-            realized_pnl_atoms: -500_000_000,
-            fee_atoms: -25_000,
-        });
-        let back = PersistFrame::from_bytes(frame.as_bytes()).expect("parse");
-        let decoded = back.as_trade_side_pnl().expect("trade side PnL");
-        let (buy, sell, order, pnl, fee) = (
-            decoded.buy_order_id, decoded.sell_order_id,
-            decoded.order_id, decoded.realized_pnl_atoms, decoded.fee_atoms,
-        );
-        assert_eq!((buy, sell, order, pnl, fee), (12, 8, 8, -500_000_000, -25_000));
-    }
-
-    /// A frame from a publisher that predates `fee_atoms` (32-byte
-    /// payload, rest of the area zero) reads as no fee.
-    #[test]
-    fn trade_side_pnl_without_fee_reads_zero_fee() {
-        let mut bytes = [0u8; FRAME_SIZE];
-        bytes[0] = PersistKind::TradeSidePnl as u8;
-        bytes[16..24].copy_from_slice(&12i64.to_le_bytes());
-        bytes[24..32].copy_from_slice(&8i64.to_le_bytes());
-        bytes[32..40].copy_from_slice(&12i64.to_le_bytes());
-        bytes[40..48].copy_from_slice(&700i64.to_le_bytes());
-        let decoded = PersistFrame::from_bytes(&bytes).unwrap().as_trade_side_pnl().unwrap();
-        let (order, pnl, fee) = (decoded.order_id, decoded.realized_pnl_atoms, decoded.fee_atoms);
-        assert_eq!((order, pnl, fee), (12, 700, 0));
-    }
-
     #[test]
     fn swap_margin_frames_roundtrip() {
         let pos = PositionUpsertPayload {
@@ -969,10 +858,11 @@ mod tests {
         assert_eq!({ back.as_order_fill_v2().unwrap().id }, 9);
     }
 
-    /// Kinds 1, 2 and 5 are retired: they decode as unknown and are never reused.
+    /// Kinds 1, 2, 4, 5 and 12 are retired: they decode as unknown and are
+    /// never reused.
     #[test]
-    fn retired_order_kinds_are_unknown() {
-        for retired in [1u8, 2, 5] {
+    fn retired_kinds_are_unknown() {
+        for retired in [1u8, 2, 4, 5, 12] {
             assert_eq!(PersistKind::from_u8(retired), None, "{retired}");
         }
     }
@@ -996,24 +886,6 @@ mod tests {
         assert!(({ q.frozen } - 100.0).abs() < 1e-9);
         assert_eq!({ q.balance_atoms }, 1_234_560_000_000);
         assert_eq!({ q.frozen_atoms }, 10_000_000_000);
-    }
-
-    #[test]
-    fn trade_insert_roundtrip() {
-        let p = TradeInsertPayload {
-            buy_order_id: 100,
-            sell_order_id: 101,
-            symbol: pack_str("BTC_USDT"),
-            price: 73000.0,
-            qty: 0.001,
-            ts_ms: 1_700_000_000_000,
-        };
-        let f = PersistFrame::trade_insert(p);
-        let back = PersistFrame::from_bytes(f.as_bytes()).expect("parse");
-        let q = back.as_trade_insert().expect("trade");
-        assert_eq!({ q.buy_order_id }, 100);
-        assert_eq!({ q.sell_order_id }, 101);
-        assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
     }
 
     #[test]
@@ -1088,7 +960,7 @@ mod tests {
     #[test]
     fn lossless_kinds() {
         for (code, lossless) in
-            [(14, true), (15, true), (16, true), (17, true), (18, true), (3, false), (6, false), (9, false), (4, false)]
+            [(14, true), (15, true), (16, true), (17, true), (18, true), (3, false), (6, false), (9, false), (13, false)]
         {
             let kind = PersistKind::from_u8(code).expect("known kind");
             assert_eq!(kind.is_lossless(), lossless, "kind {code}");

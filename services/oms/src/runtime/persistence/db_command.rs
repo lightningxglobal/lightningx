@@ -77,8 +77,9 @@ pub(crate) enum DbCmd {
         count: u8,
     },
     /// Batched settlement for N fills emitted in the same engine burst:
-    /// maker margin and positions in the trading accounts, plus one
-    /// TradeInsert per fill for pg-writer. No PG, no wallet.
+    /// maker margin and positions in the trading accounts, plus the
+    /// maker's FillInsert and one TradeInsertV2 per fill for pg-writer. No
+    /// PG, no wallet.
     BatchSettleTrade {
         entries: [SettleTradeEntry; 64],
         count: u8,

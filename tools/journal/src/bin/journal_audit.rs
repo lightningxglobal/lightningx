@@ -11,7 +11,7 @@
 //!
 //! Exit code 0 = consistent; 1 = discrepancies found (details on stdout).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +23,6 @@ use lightning_transport::aeron::aeron_transport::PersistSubscriber;
 use lightning_transport::aeron::journal::{
     JournalReplayer, JOURNAL_RESTART_JUMP, archive_config_from_env,
 };
-use lightning_transport::wire::persist_event::PersistKind;
 
 /// Private replay stream for audits — never collides with live (31) or
 /// writer catch-up replays.
@@ -32,7 +31,9 @@ const AUDIT_REPLAY_STREAM: i32 = 32;
 #[derive(Default, Debug)]
 struct PubStats {
     frames: u64,
-    trades: u64,
+    /// Trade-row frames (kind 17). Each trade is published twice (by the
+    /// maker's and the taker's owner), so this is not a trade count.
+    trade_frames: u64,
     min_seq: u64,
     max_seq: u64,
     gaps: u64,
@@ -50,7 +51,9 @@ async fn main() -> anyhow::Result<()> {
     let pg = db::create_pool_sized(&pg_url, 2).await?;
 
     // Replay + statistics on a blocking thread (archive threading contract).
-    let stats: HashMap<u16, PubStats> = tokio::task::spawn_blocking(move || {
+    // Also the distinct (symbol, trade_id) of every kind-17 frame: the
+    // number of trades, comparable with the rows of `trades`.
+    let (stats, distinct_trades) = tokio::task::spawn_blocking(move || {
         let client = Arc::new(AeronClient::new(&aeron_dir()).expect("AeronClient"));
         let mut replayer = JournalReplayer::connect(&client, &cfg).expect("archive connect");
         let recordings = replayer
@@ -59,6 +62,7 @@ async fn main() -> anyhow::Result<()> {
         println!("journal-audit: {} recording(s)", recordings.len());
 
         let mut stats: HashMap<u16, PubStats> = HashMap::new();
+        let mut distinct_trades: HashSet<([u8; 16], u64)> = HashSet::new();
         for rec in &recordings {
             let Some(_r) = replayer
                 .replay_bounded(rec, PERSIST_CHANNEL, AUDIT_REPLAY_STREAM)
@@ -79,8 +83,9 @@ async fn main() -> anyhow::Result<()> {
                     let seq: u64 = frame.seq;
                     let e = stats.entry(publisher).or_default();
                     e.frames += 1;
-                    if frame.kind() == Some(PersistKind::TradeInsertV2) {
-                        e.trades += 1;
+                    if let Some(trade) = frame.as_trade_insert_v2() {
+                        e.trade_frames += 1;
+                        distinct_trades.insert((trade.symbol, trade.trade_id));
                     }
                     if seq != 0 {
                         if e.min_seq == 0 || seq < e.min_seq {
@@ -108,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        stats
+        (stats, distinct_trades.len() as u64)
     })
     .await?;
 
@@ -117,8 +122,8 @@ async fn main() -> anyhow::Result<()> {
 
     for (publisher, s) in &stats {
         println!(
-            "publisher {publisher}: frames={} trades={} seq=[{}..{}] gaps={}",
-            s.frames, s.trades, s.min_seq, s.max_seq, s.gaps
+            "publisher {publisher}: frames={} trade_frames={} seq=[{}..{}] gaps={}",
+            s.frames, s.trade_frames, s.min_seq, s.max_seq, s.gaps
         );
         match floors.get(publisher) {
             Some(&floor) if floor > s.max_seq => {
@@ -152,8 +157,8 @@ async fn main() -> anyhow::Result<()> {
     let trades_in_pg: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades")
         .fetch_one(&pg)
         .await?;
-    let journal_trades: u64 = stats.values().map(|s| s.trades).sum();
-    println!("trades: journal={journal_trades} pg={trades_in_pg}");
+    let journal_trades = distinct_trades;
+    println!("trades (distinct symbol, trade_id): journal={journal_trades} pg={trades_in_pg}");
     if (trades_in_pg as u64) < journal_trades {
         println!("  !! PG holds FEWER trades than the journal delivered");
         inconsistent = true;

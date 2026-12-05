@@ -1803,3 +1803,126 @@ mod outcome_table {
         assert_eq!(rs[3].reason, None);
     }
 }
+
+// ── Trade ids: the engine's trade_sequence, gap-free across restore ─────────
+mod trade_ids {
+    use super::*;
+
+    /// The trade ids of one placement: `first_trade_id .. + fills.len()`.
+    fn ids(r: &PlaceOrderResult) -> Vec<u64> {
+        if r.fills.is_empty() {
+            assert_eq!(r.first_trade_id, 0, "no fills → first_trade_id 0");
+            return Vec::new();
+        }
+        (0..r.fills.len() as u64).map(|i| r.first_trade_id + i).collect()
+    }
+
+    fn engine() -> MatchingEngine {
+        MatchingEngine::new(PoolConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn trade_ids_are_sequential_per_engine() {
+        let mut e = engine();
+        for id in 1..=3 {
+            let r = e.place_order(Order::new(id, Side::Sell, 100 + id as i64, 1, TimeInForce::GTC, id)).unwrap();
+            assert_eq!(r.first_trade_id, 0, "resting order has no trade id");
+        }
+        e.place_order(Order::new(4, Side::Sell, 110, 5, TimeInForce::GTC, 4)).unwrap();
+        let sweep = e.place_order(Order::new(5, Side::Buy, 103, 3, TimeInForce::IOC, 5)).unwrap();
+        assert_eq!(sweep.fills.len(), 3);
+        assert_eq!(sweep.first_trade_id, 1);
+        assert_eq!(e.last_trade_id(), 3);
+        let next = e.place_order(Order::new(6, Side::Buy, 110, 2, TimeInForce::IOC, 6)).unwrap();
+        assert_eq!(next.fills.len(), 1);
+        assert_eq!(next.first_trade_id, 4);
+        assert_eq!(e.last_trade_id(), 4);
+    }
+
+    #[test]
+    fn trade_ids_continue_after_snapshot_restore() {
+        let mut a = engine();
+        for id in 1..=4 {
+            a.place_order(Order::new(id, Side::Sell, 100, 1, TimeInForce::GTC, id)).unwrap();
+        }
+        let r = a.place_order(Order::new(5, Side::Buy, 100, 3, TimeInForce::IOC, 5)).unwrap();
+        assert_eq!(ids(&r), vec![1, 2, 3]);
+
+        let snap = a.snapshot_resting();
+        let mut b = engine();
+        assert_eq!(b.restore_resting(&snap), 1);
+        assert_eq!(b.last_trade_id(), 3);
+        let r = b.place_order(Order::new(6, Side::Buy, 100, 1, TimeInForce::IOC, 6)).unwrap();
+        assert_eq!(ids(&r), vec![4]);
+    }
+
+    /// Deterministic command list: (side, price, qty, tif). Prices straddle
+    /// 100 so roughly half the orders cross.
+    fn commands(n: usize) -> Vec<Order> {
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        (1..=n as u64)
+            .map(|id| {
+                let side = if next() % 2 == 0 { Side::Buy } else { Side::Sell };
+                let price = 95 + (next() % 11) as i64;
+                let qty = 1 + (next() % 5) as i64;
+                let tif = if next() % 4 == 0 { TimeInForce::IOC } else { TimeInForce::GTC };
+                Order::new(id, side, price, qty, tif, id)
+            })
+            .collect()
+    }
+
+    fn apply(e: &mut MatchingEngine, orders: &[Order]) -> Vec<u64> {
+        orders.iter().flat_map(|o| ids(&e.place_order(*o).unwrap())).collect()
+    }
+
+    #[test]
+    fn snapshot_plus_tail_replay_yields_same_ids_as_full_replay() {
+        let cmds = commands(200);
+        let mut a = engine();
+        let full = apply(&mut a, &cmds);
+        assert!(full.len() >= 20, "fixture must produce ≥ 20 trades, got {}", full.len());
+        assert_eq!(full, (1..=full.len() as u64).collect::<Vec<_>>(), "gap-free from 1");
+
+        let (head, tail) = cmds.split_at(cmds.len() / 2);
+        let mut b = engine();
+        let mut split = apply(&mut b, head);
+        let snap = b.snapshot_resting();
+        let mut c = engine();
+        c.restore_resting(&snap);
+        split.extend(apply(&mut c, tail));
+        assert_eq!(split, full, "snapshot + tail replay = full replay");
+        assert_eq!(c.last_trade_id(), a.last_trade_id());
+    }
+
+    #[test]
+    fn seed_trade_sequence_sets_next_id() {
+        let mut e = engine();
+        e.seed_trade_sequence(41);
+        assert_eq!(e.last_trade_id(), 41);
+        e.place_order(Order::new(1, Side::Sell, 100, 1, TimeInForce::GTC, 1)).unwrap();
+        let r = e.place_order(Order::new(2, Side::Buy, 100, 1, TimeInForce::IOC, 2)).unwrap();
+        assert_eq!(ids(&r), vec![42]);
+        // The snapshot carries the seeded sequence.
+        assert_eq!(e.snapshot_resting().trade_sequence, 42);
+    }
+
+    #[test]
+    fn batch_placement_reports_trade_ids() {
+        let mut e = engine();
+        for id in 1..=3 {
+            e.place_order(Order::new(id, Side::Sell, 100, 1, TimeInForce::GTC, id)).unwrap();
+        }
+        let mut batch: SmallVec<[Order; 40]> = SmallVec::new();
+        batch.push(Order::new(10, Side::Buy, 100, 2, TimeInForce::IOC, 10));
+        batch.push(Order::new(11, Side::Buy, 90, 1, TimeInForce::GTC, 11));
+        batch.push(Order::new(12, Side::Buy, 100, 1, TimeInForce::IOC, 12));
+        let rs = e.place_orders(batch).unwrap();
+        assert_eq!(ids(&rs[0]), vec![1, 2]);
+        assert_eq!(ids(&rs[1]), Vec::<u64>::new());
+        assert_eq!(ids(&rs[2]), vec![3]);
+    }
+}

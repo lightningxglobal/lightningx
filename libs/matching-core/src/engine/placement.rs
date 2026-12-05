@@ -14,9 +14,10 @@ impl MatchingEngine {
         }
 
         self.affected_makers_buf.clear();
+        let first_trade_id = self.trade_sequence + 1;
 
         // 处理市价单或限价单
-        let result = if order.is_market {
+        let mut result = if order.is_market {
             self.handle_market_order(order)?
         } else {
             // 处理限价单：按不同的委托类型
@@ -28,6 +29,7 @@ impl MatchingEngine {
             }
         };
 
+        result.set_first_trade_id(first_trade_id);
         self.maybe_sample_depth();
         Ok(result)
     }
@@ -55,7 +57,8 @@ impl MatchingEngine {
         // 批量处理订单，使用内部affected_makers缓冲区
         for order in orders.into_iter() {
             self.affected_makers_buf.clear();
-            let result = if order.is_market {
+            let first_trade_id = self.trade_sequence + 1;
+            let mut result = if order.is_market {
                 self.handle_market_order(order)?
             } else {
                 match order.time_in_force {
@@ -65,6 +68,7 @@ impl MatchingEngine {
                     TimeInForce::GTC => self.handle_gtc(order)?,
                 }
             };
+            result.set_first_trade_id(first_trade_id);
             results.push(result);
         }
 
@@ -83,6 +87,7 @@ impl MatchingEngine {
             status,
             reason,
             fills: self.fills_buf.clone(),
+            first_trade_id: 0,
         })
     }
 
@@ -108,6 +113,7 @@ impl MatchingEngine {
                     status: OrderStatus::Canceled,
                     reason: Some(OrderReason::PostOnlyWouldTake),
                     fills: SmallVec::new(),
+            first_trade_id: 0,
                 });
             }
         }
@@ -128,6 +134,7 @@ impl MatchingEngine {
             status: OrderStatus::Open,
             reason: None,
             fills: SmallVec::new(),
+            first_trade_id: 0,
         })
     }
 
@@ -159,6 +166,7 @@ impl MatchingEngine {
                 status: OrderStatus::Canceled,
                 reason: Some(OrderReason::FokNotFilled),
                 fills: SmallVec::new(),
+            first_trade_id: 0,
             });
         }
 
@@ -170,6 +178,7 @@ impl MatchingEngine {
             status: OrderStatus::Filled,
             reason: None,
             fills: self.fills_buf.clone(),
+            first_trade_id: 0,
         })
     }
 
@@ -185,6 +194,7 @@ impl MatchingEngine {
             status,
             reason,
             fills: self.fills_buf.clone(),
+            first_trade_id: 0,
         })
     }
 
@@ -214,6 +224,7 @@ impl MatchingEngine {
             status,
             reason: None,
             fills: self.fills_buf.clone(),
+            first_trade_id: 0,
         })
     }
 

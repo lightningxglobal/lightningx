@@ -205,6 +205,19 @@ impl MatchingEngine {
         n
     }
 
+    /// Id of the last trade this engine produced (0 before the first).
+    #[inline]
+    pub fn last_trade_id(&self) -> u64 {
+        self.trade_sequence
+    }
+
+    /// Continue trade ids after `last_trade_id` (the highest id already
+    /// stored for this symbol). Used at boot when no snapshot or journal
+    /// carries the sequence; the next fill gets `last_trade_id + 1`.
+    pub fn seed_trade_sequence(&mut self, last_trade_id: u64) {
+        self.trade_sequence = last_trade_id;
+    }
+
     /// 验证订单有效性
     #[inline(always)]
     fn validate_order(&self, order: &Order) -> OrderResult<()> {
@@ -293,6 +306,18 @@ pub struct PlaceOrderResult {
     pub reason: Option<OrderReason>,
     /// Individual fills produced by this order: (maker_order_id, fill_price, fill_qty).
     pub fills: SmallVec<[(u64, PriceTicks, QuantityLots); 16]>,
+    /// Trade id of `fills[0]`; fill `i` has id `first_trade_id + i`. 0 when
+    /// there are no fills. Trade ids are the engine's `trade_sequence`:
+    /// per symbol, from 1, +1 per fill, carried by snapshots.
+    pub first_trade_id: u64,
+}
+
+impl PlaceOrderResult {
+    /// `first` is `trade_sequence + 1` captured before matching.
+    #[inline(always)]
+    pub(crate) fn set_first_trade_id(&mut self, first: u64) {
+        self.first_trade_id = if self.fills.is_empty() { 0 } else { first };
+    }
 }
 
 /// 成交记录

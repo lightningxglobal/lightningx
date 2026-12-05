@@ -1,17 +1,231 @@
 use super::*;
-use lightning_model::{OrderFlags, OrderSource, OrderTerms, OrderType};
+use lightning_model::{OrderFlags, OrderReason, OrderSource, OrderTerms, OrderType, TriggerDirection};
 
-#[allow(clippy::too_many_arguments)]
-/// Now pure-sync — every PG SQL call was already removed by PR5; what
-/// remains is publish_frame (Aeron offer ~1µs), risk-engine DashMap
-/// updates, and user_tx.try_send. Callable directly
-/// from the recv-spin thread; no need for a separate db-worker thread
-/// or tokio::spawn wrapping. Saves one thread + one rtrb hop per command.
-/// S5.3/S5.4 — convert one fired (or recovery-orphaned) trigger into a
-/// real order. The PG status flip is the exactly-once anchor: only the
-/// rows_affected==1 winner proceeds. Margin is reserved BEFORE the flip;
-/// a reserve failure cancels the trigger with reason instead of
-/// injecting a doomed order (S5.4).
+// A trigger (stop / take-profit) is an `orders` row with status
+// `untriggered` (7) until it fires, is canceled, or is refused (design D8).
+// The SQL below is the only writer of trigger rows: no persist frame ever carries a trigger id (the id never reaches the
+// engine, `pending_meta` or the runtime meta), so pg-writer never touches
+// these rows. Every UPDATE is guarded by `status = 7`, so a trigger row
+// only ever moves untriggered → canceled / rejected, once. The child order
+// is a normal order: inserted `pending` here, then written by pg-writer.
+
+/// The child order a fired trigger becomes, as its `orders` row stores it.
+#[derive(Debug, Clone)]
+pub(crate) struct ChildOrderRow {
+    pub(crate) id: i64,
+    pub(crate) user_id: i64,
+    pub(crate) symbol: String,
+    pub(crate) side: Side,
+    pub(crate) terms: OrderTerms,
+    /// The limit, or a market trigger's protective cap.
+    pub(crate) price_atoms: i64,
+    pub(crate) quantity_atoms: i64,
+}
+
+/// Fire trigger `trigger_id`: in one transaction close it (`canceled`,
+/// reason `triggered`) and insert its child (`pending`, `parent_order_id`
+/// = the trigger). `Ok(false)` when the row is no longer untriggered (a
+/// user cancel or another firing won): nothing is written.
+pub(crate) async fn fire_trigger_row(
+    pool: &sqlx::PgPool,
+    trigger_id: i64,
+    child: &ChildOrderRow,
+) -> sqlx::Result<bool> {
+    let mut tx = pool.begin().await?;
+    let closed = sqlx::query(
+        "UPDATE orders SET status = 5, reason = 9, updated_at = NOW()
+          WHERE id = $1 AND status = 7",
+    )
+    .bind(trigger_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if closed != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, flags, source,
+                             price_atoms, quantity_atoms, filled_atoms, parent_order_id, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, 1)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(child.id)
+    .bind(child.user_id)
+    .bind(&child.symbol)
+    .bind(i16::from(child.side.code()))
+    .bind(i16::from(child.terms.order_type.code()))
+    .bind(i16::from(child.terms.time_in_force.code()))
+    .bind(i16::from(child.terms.flags.0))
+    .bind(i16::from(child.terms.source.code()))
+    .bind(child.price_atoms)
+    .bind(child.quantity_atoms)
+    .bind(trigger_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Close an untriggered row that cannot fire: `rejected` with `reason`
+/// (`InvalidSymbol`, `NoMarkPrice`, `InsufficientMargin`). No-op on a row
+/// that is no longer untriggered.
+pub(crate) async fn refuse_trigger(
+    pool: &sqlx::PgPool,
+    trigger_id: i64,
+    reason: OrderReason,
+) -> sqlx::Result<()> {
+    debug_assert_eq!(reason.status(), lightning_model::OrderStatus::Rejected);
+    sqlx::query(
+        "UPDATE orders SET status = 6, reason = $2, updated_at = NOW()
+          WHERE id = $1 AND status = 7",
+    )
+    .bind(trigger_id)
+    .bind(i16::from(reason.code()))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// User cancel: `canceled` / `user_canceled` if the row is still
+/// untriggered and the user's. `false` when it already fired or ended, or
+/// is not the user's.
+pub(crate) async fn cancel_trigger(pool: &sqlx::PgPool, user_id: i64, trigger_id: i64) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
+          WHERE id = $1 AND user_id = $2 AND status = 7",
+    )
+    .bind(trigger_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(done == 1)
+}
+
+/// Recovery found a child the engine never answered, and it cannot be
+/// re-sent: close it `rejected` with `reason`. Only a still-`pending`
+/// trigger child is touched (it never reached the book, as far as PG knows).
+async fn refuse_recovered_child(pool: &sqlx::PgPool, order_id: i64, reason: OrderReason) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE orders SET status = 6, reason = $2, updated_at = NOW()
+          WHERE id = $1 AND status = 1 AND source = 3",
+    )
+    .bind(order_id)
+    .bind(i16::from(reason.code()))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Close what a refused firing leaves: the trigger row, or on recovery
+/// (`already_marked`) the child that was never answered.
+async fn close_unsent(
+    pool: &sqlx::PgPool,
+    trigger_id: i64,
+    order_id: i64,
+    already_marked: bool,
+    reason: OrderReason,
+) {
+    let result = if already_marked {
+        refuse_recovered_child(pool, order_id, reason).await
+    } else {
+        refuse_trigger(pool, trigger_id, reason).await
+    };
+    if let Err(e) = result {
+        tracing::error!("trigger {trigger_id}: closing it as {} failed: {e}", reason.name());
+    }
+}
+
+/// Every untriggered row whose symbol this build lists, for the firing
+/// books: (symbol, direction, trigger). Rows in an unlisted symbol stay
+/// untriggered and are skipped (their ticks cannot be derived).
+pub(crate) async fn load_untriggered(
+    pool: &sqlx::PgPool,
+) -> sqlx::Result<Vec<(String, TriggerDirection, crate::risk::trigger::PendingTrigger)>> {
+    let rows: Vec<(i64, i64, String, i16, i16, Option<i64>, i64, Option<i64>, Option<i16>)> = sqlx::query_as(
+        "SELECT id, user_id, symbol, side, order_type, price_atoms, quantity_atoms,
+                trigger_price_atoms, trigger_direction
+           FROM orders WHERE status = 7",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, user_id, symbol, side, order_type, price, qty, trigger, direction) in rows {
+        let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol) else {
+            lightning_domain::symbol_rules::log_skipped_unlisted_symbol("trigger hydrate", &symbol);
+            continue;
+        };
+        let side = u8::try_from(side).ok().and_then(Side::from_code);
+        let direction = direction.and_then(|d| u8::try_from(d).ok()).and_then(TriggerDirection::from_code);
+        let (Some(side), Some(direction), Some(trigger)) = (side, direction, trigger) else {
+            tracing::error!("untriggered order {id}: no side, trigger direction or trigger price — skipped");
+            continue;
+        };
+        out.push((
+            symbol,
+            direction,
+            crate::risk::trigger::PendingTrigger {
+                id,
+                user_id,
+                side,
+                is_market: order_type == i16::from(OrderType::Market.code()),
+                trigger_price_ticks: trigger / rules.price_tick_atoms,
+                price_ticks: price.map(|p| p / rules.price_tick_atoms),
+                qty_lots: qty / rules.quantity_step_atoms,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+/// The child of a fired trigger that was inserted but never answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InterruptedChild {
+    pub(crate) trigger_id: i64,
+    pub(crate) order_id: i64,
+    pub(crate) user_id: i64,
+    pub(crate) symbol: String,
+    pub(crate) side: i16,
+    pub(crate) order_type: i16,
+    pub(crate) price_atoms: Option<i64>,
+    pub(crate) quantity_atoms: i64,
+}
+
+/// Restart recovery: children (`source = trigger`, still `pending`) of
+/// fired triggers (`canceled` / `triggered`) with no `matching_events` row
+/// — the OMS died between the firing commit and the engine's answer. The
+/// close and the child insert commit together, so a fired trigger without
+/// a child row cannot exist. Recovery still relies on `matching_events`,
+/// which are lossy frames (pre-existing): an event lost on the way means a
+/// re-send the engine refuses as a duplicate id.
+pub(crate) async fn interrupted_children(pool: &sqlx::PgPool) -> sqlx::Result<Vec<InterruptedChild>> {
+    let rows: Vec<(i64, i64, i64, String, i16, i16, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT c.parent_order_id, c.id, c.user_id, c.symbol, c.side, c.order_type,
+                c.price_atoms, c.quantity_atoms
+           FROM orders c
+           JOIN orders p ON p.id = c.parent_order_id
+          WHERE c.source = 3 AND c.status = 1
+            AND p.status = 5 AND p.reason = 9
+            AND NOT EXISTS (SELECT 1 FROM matching_events m WHERE m.order_id = c.id)
+          ORDER BY c.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(trigger_id, order_id, user_id, symbol, side, order_type, price_atoms, quantity_atoms)| {
+            InterruptedChild { trigger_id, order_id, user_id, symbol, side, order_type, price_atoms, quantity_atoms }
+        })
+        .collect())
+}
+
+/// S5.3/S5.4 — convert one fired (or recovery-interrupted) trigger into a
+/// real order. `fire_trigger_row` is the exactly-once anchor: only its
+/// winner proceeds. Margin is reserved BEFORE it; a reserve failure
+/// rejects the trigger with a reason instead of injecting a doomed order
+/// (S5.4). With `already_marked` (recovery) the trigger is already closed
+/// and its child row exists: only the reservation and the send happen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn inject_trigger_order(
     pool: &std::sync::Arc<sqlx::PgPool>,
@@ -36,18 +250,20 @@ pub(crate) async fn inject_trigger_order(
     use lightning_transport::{AeronCmd, OrderMeta};
     // The child order's created_at: when the OMS fired the trigger.
     let fired_ms = crate::runtime::now_ms();
-    // Recovered triggers come from stored rows. An unlisted symbol can never
-    // fire: close the row with a reason, as the no-mark branch below does
-    // (nothing is reserved for a trigger before this point).
+    // Recovery: the boot preload restored the pending child with its
+    // margin. Hand that back, so the reservation below is the only one
+    // (the child holds its margin once, as on a first firing).
+    if already_marked {
+        if let Some((_, restored)) = runtime_meta_cache.remove(&(order_id as u64)) {
+            engine.release_order_margin(user_id, restored.remaining_margin_atoms);
+        }
+    }
+    // Recovered rows can be in a symbol this build does not list: such a
+    // trigger can never fire; close it with a reason, as the no-mark branch
+    // below does (nothing is reserved for a trigger before this point).
     let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(symbol) else {
         lightning_domain::symbol_rules::log_skipped_unlisted_symbol("trigger injection", symbol);
-        let _ = sqlx::query(
-            "UPDATE trigger_orders SET status='cancelled', cancel_reason='unknown symbol'
-              WHERE id=$1 AND status IN ('pending','triggered')",
-        )
-        .bind(trigger_id)
-        .execute(pool.as_ref())
-        .await;
+        close_unsent(pool, trigger_id, order_id, already_marked, OrderReason::InvalidSymbol).await;
         return;
     };
     let sym16 = lightning_transport::wire::persist_event::pack_str(symbol);
@@ -59,14 +275,8 @@ pub(crate) async fn inject_trigger_order(
         (false, Some(p)) => p,
         _ => {
             if mark <= 0 {
-                tracing::warn!("trigger {trigger_id}: no mark for market conversion — cancelled");
-                let _ = sqlx::query(
-                    "UPDATE trigger_orders SET status='cancelled', cancel_reason='no mark'
-                      WHERE id=$1 AND status IN ('pending','triggered')",
-                )
-                .bind(trigger_id)
-                .execute(pool.as_ref())
-                .await;
+                tracing::warn!("trigger {trigger_id}: no mark for market conversion — rejected");
+                close_unsent(pool, trigger_id, order_id, already_marked, OrderReason::NoMarkPrice).await;
                 return;
             }
             match side {
@@ -90,39 +300,12 @@ pub(crate) async fn inject_trigger_order(
     engine.ensure_account(user_id);
     if engine.check_and_reserve_margin(user_id, margin).is_err() {
         tracing::warn!(
-            "trigger {trigger_id}: margin reserve {margin} failed for user {user_id} — cancelled"
+            "trigger {trigger_id}: margin reserve {margin} failed for user {user_id} — rejected"
         );
-        let _ = sqlx::query(
-            "UPDATE trigger_orders SET status='cancelled', cancel_reason='insufficient margin'
-              WHERE id=$1 AND status IN ('pending','triggered')",
-        )
-        .bind(trigger_id)
-        .execute(pool.as_ref())
-        .await;
+        close_unsent(pool, trigger_id, order_id, already_marked, OrderReason::InsufficientMargin).await;
         return;
     }
 
-    // Exactly-once anchor (skipped when recovery already holds the flip).
-    if !already_marked {
-        let flipped = sqlx::query(
-            "UPDATE trigger_orders
-                SET status='triggered', triggered_order_id=$2, triggered_at=NOW()
-              WHERE id=$1 AND status='pending'",
-        )
-        .bind(trigger_id)
-        .bind(order_id)
-        .execute(pool.as_ref())
-        .await
-        .map(|r| r.rows_affected() == 1)
-        .unwrap_or(false);
-        if !flipped {
-            // Lost the race to a user cancel — give the margin back.
-            engine.release_order_margin(user_id, margin);
-            return;
-        }
-    }
-
-    // Durable order row BEFORE the publish (the recovery footprint).
     let price_f = exec_ticks as f64 * rules.price_tick;
     let qty_f = rules.lots_to_quantity(qty_lots);
     // The child of trigger `trigger_id`: pending until the engine answers.
@@ -131,28 +314,38 @@ pub(crate) async fn inject_trigger_order(
     } else {
         (OrderType::Limit, TimeInForce::GTC)
     };
-    if let Err(e) = sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
-                             price_atoms, quantity_atoms, filled_atoms, parent_order_id, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, 1)
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(order_id)
-    .bind(user_id)
-    .bind(symbol)
-    .bind(i16::from(side.code()))
-    .bind(i16::from(order_type.code()))
-    .bind(i16::from(tif.code()))
-    .bind(i16::from(OrderSource::Trigger.code()))
-    .bind(exec_ticks * rules.price_tick_atoms)
-    .bind(qty_lots * rules.quantity_step_atoms)
-    .bind(trigger_id)
-    .execute(pool.as_ref())
-    .await
-    {
-        tracing::error!("trigger {trigger_id}: orders insert failed: {e}");
-        engine.release_order_margin(user_id, margin);
-        return;
+    let terms = OrderTerms {
+        order_type,
+        time_in_force: tif,
+        flags: OrderFlags::default(),
+        source: OrderSource::Trigger,
+    };
+    // Exactly-once anchor and the durable child row BEFORE the publish
+    // (the recovery footprint); recovery already holds both.
+    if !already_marked {
+        let child = ChildOrderRow {
+            id: order_id,
+            user_id,
+            symbol: symbol.to_string(),
+            side,
+            terms,
+            price_atoms: exec_ticks * rules.price_tick_atoms,
+            quantity_atoms: qty_lots * rules.quantity_step_atoms,
+        };
+        match fire_trigger_row(pool.as_ref(), trigger_id, &child).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // Lost the race to a user cancel — give the margin back.
+                engine.release_order_margin(user_id, margin);
+                return;
+            }
+            Err(e) => {
+                // The row stays untriggered in PG; it fires again after a restart.
+                tracing::error!("trigger {trigger_id}: firing transaction failed: {e}");
+                engine.release_order_margin(user_id, margin);
+                return;
+            }
+        }
     }
 
     pending_meta.insert(
@@ -161,12 +354,7 @@ pub(crate) async fn inject_trigger_order(
             user_id,
             symbol: sym16,
             side,
-            terms: OrderTerms {
-                order_type,
-                time_in_force: tif,
-                flags: OrderFlags::default(),
-                source: OrderSource::Trigger,
-            },
+            terms,
             created_at_ms: fired_ms,
             parent_order_id: Some(trigger_id as u64),
             // The limit, or a market trigger's cap.
@@ -241,13 +429,13 @@ pub(crate) fn due_if_admitted(
 #[cfg(test)]
 mod due_tests {
     use super::*;
-    use crate::risk::trigger::{PendingTrigger, TriggerBook, TriggerWhen};
+    use crate::risk::trigger::{PendingTrigger, TriggerBook};
     use lightning_transport::wire::persist_event::PersistFrame;
 
     #[test]
     fn due_triggers_wait_in_the_book_while_the_persist_queue_is_near_full() {
         let mut book = TriggerBook::default();
-        book.insert(TriggerWhen::Rising, PendingTrigger {
+        book.insert(TriggerDirection::Rising, PendingTrigger {
             id: 1, user_id: 7, side: Side::Buy, is_market: true,
             trigger_price_ticks: 100, price_ticks: None, qty_lots: 1,
         });
@@ -263,5 +451,335 @@ mod due_tests {
         let fired = due_if_admitted(&mut book, 150, Some(&queue));
         assert_eq!(fired.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1]);
         assert!(book.is_empty());
+    }
+}
+
+/// PostgreSQL tests (skip without PG at DATABASE_URL).
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const ONE_USDT: i64 = 100_000_000;
+    /// 50,000 × 0.01 at 10× leverage.
+    const BUY_MARGIN: i64 = 50 * ONE_USDT;
+
+    async fn try_pg() -> Option<sqlx::PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let pg = lightning_infra::db::create_pool_sized(&url, 4).await.ok()?;
+        lightning_infra::db::run_migrations(&pg).await.ok()?;
+        Some(pg)
+    }
+
+    fn nanos() -> u128 {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            + u128::from(CALLS.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Ids far above the live sequence, distinct per call.
+    fn test_id() -> i64 {
+        9_100_000_000_000_000 + (nanos() % 100_000_000_000_000) as i64
+    }
+
+    async fn user(pg: &sqlx::PgPool) -> i64 {
+        sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+            .bind(format!("oms_trigger_{}@lightning.test", nanos()))
+            .fetch_one(pg)
+            .await
+            .unwrap()
+    }
+
+    async fn cleanup(pg: &sqlx::PgPool, user: i64) {
+        for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
+            let _ = sqlx::query(sql).bind(user).execute(pg).await;
+        }
+    }
+
+    fn btc() -> lightning_domain::symbol_rules::SymbolRules {
+        lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT")
+    }
+
+    /// An untriggered BTC_USDT trigger as the REST entry stores it: a buy of
+    /// 0.01, limit 50,000 (or market without a price), rising at 51,000.
+    async fn insert_trigger(pg: &sqlx::PgPool, id: i64, user: i64, symbol: &str, market: bool) {
+        let (order_type, tif, price) = if market { (2i16, 2i16, None) } else { (1, 1, Some(50_000 * ONE_USDT)) };
+        sqlx::query(
+            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+                                 price_atoms, quantity_atoms, trigger_price_atoms, trigger_direction, status)
+             VALUES ($1, $2, $3, 1, $4, $5, 1, $6, $7, $8, 1, 7)",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(symbol)
+        .bind(order_type)
+        .bind(tif)
+        .bind(price)
+        .bind(ONE_USDT / 100)
+        .bind(51_000 * ONE_USDT)
+        .execute(pg)
+        .await
+        .unwrap();
+    }
+
+    fn child(id: i64, user: i64) -> ChildOrderRow {
+        ChildOrderRow {
+            id,
+            user_id: user,
+            symbol: "BTC_USDT".into(),
+            side: Side::Buy,
+            terms: OrderTerms {
+                order_type: OrderType::Limit,
+                time_in_force: TimeInForce::GTC,
+                flags: OrderFlags::default(),
+                source: OrderSource::Trigger,
+            },
+            price_atoms: 50_000 * ONE_USDT,
+            quantity_atoms: ONE_USDT / 100,
+        }
+    }
+
+    async fn status_reason(pg: &sqlx::PgPool, id: i64) -> Option<(i16, Option<i16>)> {
+        sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1").bind(id).fetch_optional(pg).await.unwrap()
+    }
+
+    /// Two firings of one trigger race: exactly one wins; the trigger ends
+    /// canceled/triggered and has exactly one child (pending, source
+    /// trigger, parent = the trigger).
+    #[tokio::test]
+    async fn fire_closes_parent_and_inserts_child_once() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = user(&pg).await;
+        let (trigger, a, b) = (test_id(), test_id(), test_id());
+        insert_trigger(&pg, trigger, user, "BTC_USDT", false).await;
+
+        let (child_a, child_b) = (child(a, user), child(b, user));
+        let (first, second) = tokio::join!(
+            fire_trigger_row(&pg, trigger, &child_a),
+            fire_trigger_row(&pg, trigger, &child_b),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        let parent = status_reason(&pg, trigger).await;
+        let children: Vec<(i64, i16, i16, Option<i64>, i16, Option<i64>)> = sqlx::query_as(
+            "SELECT id, status, source, parent_order_id, time_in_force, price_atoms
+               FROM orders WHERE parent_order_id = $1",
+        )
+        .bind(trigger)
+        .fetch_all(&pg)
+        .await
+        .unwrap();
+        cleanup(&pg, user).await;
+
+        assert!(first ^ second, "exactly one firing wins: {first} {second}");
+        assert_eq!(parent, Some((5, Some(9))), "trigger ends canceled / triggered");
+        let winner = if first { a } else { b };
+        assert_eq!(children, vec![(winner, 1, 3, Some(trigger), 1, Some(50_000 * ONE_USDT))]);
+    }
+
+    /// A user cancel that lands first wins: the firing writes nothing.
+    #[tokio::test]
+    async fn fire_loses_to_user_cancel() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = user(&pg).await;
+        let (trigger, order) = (test_id(), test_id());
+        insert_trigger(&pg, trigger, user, "BTC_USDT", false).await;
+
+        let other_user_cancel = cancel_trigger(&pg, user + 1, trigger).await.unwrap();
+        let cancelled = cancel_trigger(&pg, user, trigger).await.unwrap();
+        let fired = fire_trigger_row(&pg, trigger, &child(order, user)).await.unwrap();
+        let cancel_again = cancel_trigger(&pg, user, trigger).await.unwrap();
+        let parent = status_reason(&pg, trigger).await;
+        let child_row = status_reason(&pg, order).await;
+        cleanup(&pg, user).await;
+
+        assert!(!other_user_cancel, "another user's cancel touches nothing");
+        assert!(cancelled);
+        assert!(!fired, "a canceled trigger never fires");
+        assert!(!cancel_again, "a closed trigger is not canceled twice");
+        assert_eq!(parent, Some((5, Some(1))), "canceled / user_canceled");
+        assert_eq!(child_row, None, "no child row");
+    }
+
+    /// A market trigger firing with no mark is rejected / no_mark_price,
+    /// reserves nothing and gets no child; a closed row is never reopened.
+    #[tokio::test]
+    async fn refusal_closes_parent_as_rejected() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = user(&pg).await;
+        let (trigger, order) = (test_id(), test_id());
+        insert_trigger(&pg, trigger, user, "BTC_USDT", true).await;
+        let engine = Arc::new(lightning_domain::risk::RiskEngine::new());
+        engine.initialize_account(user, 1_000 * ONE_USDT);
+        let rules = btc();
+        inject_trigger_order(
+            &Arc::new(pg.clone()), &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(), 0,
+            trigger, order, user, "BTC_USDT", Side::Buy, true, None,
+            rules.quantity_to_lots(0.01).unwrap(), /*already_marked=*/ false,
+        )
+        .await;
+        let parent = status_reason(&pg, trigger).await;
+        let child_row = status_reason(&pg, order).await;
+        // A later refusal or cancel of the closed row changes nothing.
+        refuse_trigger(&pg, trigger, OrderReason::InsufficientMargin).await.unwrap();
+        let cancelled = cancel_trigger(&pg, user, trigger).await.unwrap();
+        let after = status_reason(&pg, trigger).await;
+        cleanup(&pg, user).await;
+
+        assert_eq!(parent, Some((6, Some(37))), "rejected / no_mark_price");
+        assert_eq!(child_row, None);
+        assert_eq!(engine.account_view(user).unwrap().order_margin, 0);
+        assert!(!cancelled);
+        assert_eq!(after, Some((6, Some(37))), "never reopened or overwritten");
+    }
+
+    /// Recovery picks the pending child of a fired trigger with no
+    /// matching event, and nothing else.
+    #[tokio::test]
+    async fn recovery_finds_child_without_matching_event() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = user(&pg).await;
+        let (lost_t, lost_c) = (test_id(), test_id());
+        let (seen_t, seen_c) = (test_id(), test_id());
+        let armed = test_id();
+        for (t, c) in [(lost_t, lost_c), (seen_t, seen_c)] {
+            insert_trigger(&pg, t, user, "BTC_USDT", false).await;
+            assert!(fire_trigger_row(&pg, t, &child(c, user)).await.unwrap());
+        }
+        insert_trigger(&pg, armed, user, "BTC_USDT", false).await;
+        // The engine accepted `seen_c`: its event reached matching_events.
+        sqlx::query(
+            "INSERT INTO matching_events (sequence, response_stream_id, event_kind, order_id, symbol, ts_ns)
+             VALUES ($1, -7, 1, $2, 'BTC_USDT', 0)",
+        )
+        .bind(seen_c)
+        .bind(seen_c)
+        .execute(&pg)
+        .await
+        .unwrap();
+
+        let found: Vec<InterruptedChild> = interrupted_children(&pg)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.user_id == user)
+            .collect();
+        let hydrated: Vec<i64> = load_untriggered(&pg)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, _, t)| t.user_id == user)
+            .map(|(symbol, direction, t)| {
+                assert_eq!((symbol.as_str(), direction), ("BTC_USDT", TriggerDirection::Rising));
+                assert_eq!(t.trigger_price_ticks, btc().price_to_ticks(51_000.0).unwrap());
+                assert_eq!(t.price_ticks, Some(btc().price_to_ticks(50_000.0).unwrap()));
+                assert_eq!(t.qty_lots, btc().quantity_to_lots(0.01).unwrap());
+                t.id
+            })
+            .collect();
+        let _ = sqlx::query("DELETE FROM matching_events WHERE response_stream_id = -7 AND order_id = $1")
+            .bind(seen_c)
+            .execute(&pg)
+            .await;
+        cleanup(&pg, user).await;
+
+        assert_eq!(
+            found,
+            vec![InterruptedChild {
+                trigger_id: lost_t,
+                order_id: lost_c,
+                user_id: user,
+                symbol: "BTC_USDT".into(),
+                side: 1,
+                order_type: 1,
+                price_atoms: Some(50_000 * ONE_USDT),
+                quantity_atoms: ONE_USDT / 100,
+            }]
+        );
+        assert_eq!(hydrated, vec![armed], "only the untriggered row is hydrated");
+    }
+
+    /// Recovery re-sends a pending GTC child that the boot preload already
+    /// restored with its margin: the margin is held once, not twice.
+    #[tokio::test]
+    async fn recovered_child_reserves_its_margin_once() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = user(&pg).await;
+        let (trigger, order) = (test_id(), test_id());
+        insert_trigger(&pg, trigger, user, "BTC_USDT", false).await;
+        assert!(fire_trigger_row(&pg, trigger, &child(order, user)).await.unwrap());
+        let engine = Arc::new(lightning_domain::risk::RiskEngine::new());
+        engine.initialize_account(user, 1_000 * ONE_USDT);
+        // The boot: preload the open orders, rebuild the order margin.
+        let restored = DashMap::new();
+        // This user's shard only: other tests' rows share the database.
+        let shard = Some(((user % 65_519) as u16, 65_519));
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), shard, false, &restored).await.unwrap();
+        let preloaded = order_margin_by_user(&restored).get(&user).copied().unwrap_or(0);
+        engine.check_and_reserve_margin(user, preloaded).unwrap();
+
+        let rules = btc();
+        let pending = Arc::new(DashMap::new());
+        inject_trigger_order(
+            &Arc::new(pg.clone()), &engine, &None, &pending, &restored, 0, trigger, order, user,
+            "BTC_USDT", Side::Buy, false, Some(rules.price_to_ticks(50_000.0).unwrap()),
+            rules.quantity_to_lots(0.01).unwrap(), /*already_marked=*/ true,
+        )
+        .await;
+        let child_row = status_reason(&pg, order).await;
+        cleanup(&pg, user).await;
+
+        assert_eq!(preloaded, BUY_MARGIN, "the preload restored the child's margin");
+        assert_eq!(engine.account_view(user).unwrap().order_margin, BUY_MARGIN, "held once");
+        let meta = restored.get(&(order as u64)).expect("runtime meta for the re-sent child");
+        assert_eq!(meta.remaining_margin_atoms, BUY_MARGIN);
+        assert!(pending.contains_key(&(order as u64)));
+        assert_eq!(child_row, Some((1, None)), "the child stays pending until the engine answers");
+    }
+
+    /// A recovered child in a symbol this build does not list is closed
+    /// rejected / invalid_symbol, and reserves nothing.
+    #[tokio::test]
+    async fn recovered_child_in_an_unlisted_symbol_is_rejected() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = user(&pg).await;
+        let (trigger, order) = (test_id(), test_id());
+        insert_trigger(&pg, trigger, user, "ZZZ_USDT", false).await;
+        let mut row = child(order, user);
+        row.symbol = "ZZZ_USDT".into();
+        assert!(fire_trigger_row(&pg, trigger, &row).await.unwrap());
+        let engine = Arc::new(lightning_domain::risk::RiskEngine::new());
+        engine.initialize_account(user, 1_000 * ONE_USDT);
+        inject_trigger_order(
+            &Arc::new(pg.clone()), &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(), 0,
+            trigger, order, user, "ZZZ_USDT", Side::Buy, false, Some(100), 5, /*already_marked=*/ true,
+        )
+        .await;
+        let parent = status_reason(&pg, trigger).await;
+        let child_row = status_reason(&pg, order).await;
+        cleanup(&pg, user).await;
+
+        assert_eq!(parent, Some((5, Some(9))), "the fired trigger stays canceled / triggered");
+        assert_eq!(child_row, Some((6, Some(20))), "rejected / invalid_symbol");
+        assert_eq!(engine.account_view(user).unwrap().order_margin, 0);
     }
 }

@@ -5,20 +5,19 @@
 //! boundary plus O(k) for the k orders that actually fire — never a full
 //! scan (checklist S5.2 forbids ≥O(n) here).
 //!
-//! Exactly-once firing is anchored in PG, not memory: the desk performs
-//! `UPDATE … SET status='triggered', triggered_order_id=$oid WHERE id=$id
-//! AND status='pending'` and only a rows_affected==1 winner injects the
-//! order. Restart recovery (`needs_reinjection`) re-injects a
-//! 'triggered' row only when its pre-allocated order id is provably
-//! absent from both `orders` and `matching_events` — an injected order
-//! ALWAYS leaves one of those footprints (the desk inserts the orders
-//! row before publishing; the engine's ACCEPT appends a matching event).
+//! A trigger is an `orders` row with status `untriggered` (design D8).
+//! Exactly-once firing is anchored in PG, not memory: one transaction
+//! moves the row `untriggered → canceled / triggered` (`WHERE status =
+//! untriggered`) and inserts the child order (`pending`, source
+//! `trigger`, `parent_order_id` = the trigger); only the winner injects
+//! it (`fire_trigger_row`). Restart recovery (`needs_reinjection`)
+//! re-sends a child still `pending` with no `matching_events` row.
 
 use lightning_domain::risk::PositionSide;
-use lightning_model::Side;
+use lightning_model::{Side, TriggerDirection};
 use std::collections::BTreeMap;
 
-/// In-memory copy of a pending trigger row (what firing needs).
+/// In-memory copy of an untriggered row (what firing needs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTrigger {
     pub id: i64,
@@ -32,40 +31,14 @@ pub struct PendingTrigger {
     pub qty_lots: i64,
 }
 
-/// Which side of the mark the trigger arms on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerWhen {
-    /// Fire when mark >= trigger (buy-stop / short take-profit).
-    Rising,
-    /// Fire when mark <= trigger (sell-stop / long take-profit).
-    Falling,
-}
-
-impl TriggerWhen {
-    pub fn as_db_str(self) -> &'static str {
-        match self {
-            TriggerWhen::Rising => "rising",
-            TriggerWhen::Falling => "falling",
-        }
-    }
-
-    pub fn from_db_str(s: &str) -> Option<Self> {
-        Some(match s {
-            "rising" => TriggerWhen::Rising,
-            "falling" => TriggerWhen::Falling,
-            _ => return None,
-        })
-    }
-
-    /// The conventional default for a STOP-LOSS order when the user doesn't
-    /// specify a direction: a stop-loss protects an existing position, so a
-    /// SELL trigger fires on the way DOWN and a BUY trigger on the way UP.
-    /// Take-profit orders use the opposite direction and must pass it explicitly.
-    pub fn default_stop_loss_direction(side: Side) -> Self {
-        match side {
-            Side::Buy => TriggerWhen::Rising,
-            Side::Sell => TriggerWhen::Falling,
-        }
+/// The conventional direction of a STOP-LOSS when the user doesn't give
+/// one: a stop-loss protects an existing position, so a SELL trigger fires
+/// on the way DOWN (falling) and a BUY trigger on the way UP (rising).
+/// Take-profit orders use the opposite direction and must pass it explicitly.
+pub fn default_stop_loss_direction(side: Side) -> TriggerDirection {
+    match side {
+        Side::Buy => TriggerDirection::Rising,
+        Side::Sell => TriggerDirection::Falling,
     }
 }
 
@@ -79,20 +52,20 @@ pub struct TriggerBook {
 }
 
 impl TriggerBook {
-    pub fn insert(&mut self, when: TriggerWhen, t: PendingTrigger) {
+    pub fn insert(&mut self, direction: TriggerDirection, t: PendingTrigger) {
         let key = (t.trigger_price_ticks, t.id);
-        match when {
-            TriggerWhen::Rising => self.rising.insert(key, t),
-            TriggerWhen::Falling => self.falling.insert(key, t),
+        match direction {
+            TriggerDirection::Rising => self.rising.insert(key, t),
+            TriggerDirection::Falling => self.falling.insert(key, t),
         };
     }
 
     /// Remove by id (user cancel). O(log n) given the trigger price.
-    pub fn remove(&mut self, when: TriggerWhen, trigger_price_ticks: i64, id: i64) -> bool {
+    pub fn remove(&mut self, direction: TriggerDirection, trigger_price_ticks: i64, id: i64) -> bool {
         let key = (trigger_price_ticks, id);
-        match when {
-            TriggerWhen::Rising => self.rising.remove(&key).is_some(),
-            TriggerWhen::Falling => self.falling.remove(&key).is_some(),
+        match direction {
+            TriggerDirection::Rising => self.rising.remove(&key).is_some(),
+            TriggerDirection::Falling => self.falling.remove(&key).is_some(),
         }
     }
 
@@ -141,17 +114,16 @@ impl TriggerBook {
     }
 }
 
-/// Restart-recovery decision for a 'triggered' row: re-inject ONLY when
-/// the pre-allocated order id left no footprint. `has_orders_row` /
-/// `has_matching_event` are the two EXISTS probes (see module docs for
-/// why their union is complete).
+/// Restart-recovery decision for the child of a fired trigger: re-send it
+/// ONLY when the engine provably never saw it. `has_orders_row` /
+/// `has_matching_event` are the two footprints an injected order leaves.
 ///
-/// `is_pending_submission` would reflect a `submission_status =
-/// 'pending_submission'` column on the trigger_orders row. No such column
-/// exists (its migration was never registered and has been removed), so
-/// every caller passes false. When true it would mean the orders-table INSERT happened but the Aeron publish
-/// crashed before completing — the half-injected order must be re-sent even
-/// though `has_orders_row` is already true.
+/// The child row is inserted in the same transaction that closes the
+/// trigger, so a fired trigger always has a child row; recovery asks with
+/// `has_orders_row = true` and `is_pending_submission = true` (the child is
+/// still `pending`: inserted, but no engine answer was ever persisted).
+/// `matching_events` are lossy frames (pre-existing), so an absent event
+/// is the best evidence available, not a proof.
 pub fn needs_reinjection(has_orders_row: bool, has_matching_event: bool, is_pending_submission: bool) -> bool {
     if is_pending_submission {
         // Half-injection: INSERT succeeded but Aeron publish did not.
@@ -205,7 +177,7 @@ mod tests {
     fn falling_fires_at_or_below_trigger_only() {
         let mut book = TriggerBook::default();
         for (id, trig) in [(1, 4_900_000), (2, 4_950_000), (3, 4_800_000)] {
-            book.insert(TriggerWhen::Falling, t(id, trig));
+            book.insert(TriggerDirection::Falling, t(id, trig));
         }
         // Mark drops to 4_900_000: triggers at 4_900_000 and 4_950_000
         // are touched (mark <= trigger); 4_800_000 still armed.
@@ -223,8 +195,8 @@ mod tests {
     #[test]
     fn rising_fires_at_or_above_trigger_only() {
         let mut book = TriggerBook::default();
-        book.insert(TriggerWhen::Rising, t(1, 5_100_000));
-        book.insert(TriggerWhen::Rising, t(2, 5_200_000));
+        book.insert(TriggerDirection::Rising, t(1, 5_100_000));
+        book.insert(TriggerDirection::Rising, t(2, 5_200_000));
         assert!(book.due(5_099_999).is_empty(), "below both");
         let fired = book.due(5_100_000);
         assert_eq!(fired.len(), 1, "touch fires");
@@ -236,8 +208,8 @@ mod tests {
     #[test]
     fn has_due_peeks_exactly_what_due_would_pop() {
         let mut book = TriggerBook::default();
-        book.insert(TriggerWhen::Rising, t(1, 5_100_000));
-        book.insert(TriggerWhen::Falling, t(2, 4_900_000));
+        book.insert(TriggerDirection::Rising, t(1, 5_100_000));
+        book.insert(TriggerDirection::Falling, t(2, 4_900_000));
         for mark in [4_900_001, 5_099_999] {
             assert!(!book.has_due(mark), "nothing due at {mark}");
         }
@@ -250,9 +222,9 @@ mod tests {
     #[test]
     fn cancel_removes_without_firing() {
         let mut book = TriggerBook::default();
-        book.insert(TriggerWhen::Falling, t(1, 4_900_000));
-        assert!(book.remove(TriggerWhen::Falling, 4_900_000, 1));
-        assert!(!book.remove(TriggerWhen::Falling, 4_900_000, 1), "second cancel is a no-op");
+        book.insert(TriggerDirection::Falling, t(1, 4_900_000));
+        assert!(book.remove(TriggerDirection::Falling, 4_900_000, 1));
+        assert!(!book.remove(TriggerDirection::Falling, 4_900_000, 1), "second cancel is a no-op");
         assert!(book.due(0).is_empty(), "cancelled trigger never fires");
     }
 
@@ -263,7 +235,7 @@ mod tests {
         // here (loose, but catches an accidental full scan immediately).
         let mut book = TriggerBook::default();
         for id in 0..100_000 {
-            book.insert(TriggerWhen::Falling, t(id, 1_000_000 + id));
+            book.insert(TriggerDirection::Falling, t(id, 1_000_000 + id));
         }
         let start = std::time::Instant::now();
         for mark in 6_000_000..6_010_000 {
@@ -313,8 +285,8 @@ mod tests {
 
     #[test]
     fn default_stop_loss_direction_matches_stop_semantics() {
-        assert_eq!(TriggerWhen::default_stop_loss_direction(Side::Buy), TriggerWhen::Rising, "buy-stop");
-        assert_eq!(TriggerWhen::default_stop_loss_direction(Side::Sell), TriggerWhen::Falling, "sell-stop");
+        assert_eq!(default_stop_loss_direction(Side::Buy), TriggerDirection::Rising, "buy-stop");
+        assert_eq!(default_stop_loss_direction(Side::Sell), TriggerDirection::Falling, "sell-stop");
     }
 
     /// D5 — keep-last dedup out-of-order delivery.
@@ -329,7 +301,7 @@ mod tests {
     /// inside the row and only overwrite when the incoming seq is higher.
     #[test]
     fn dedup_keep_last_out_of_order_documents_push_order_semantics() {
-        // Simulate two updates for the same trigger_orders row (same id=42).
+        // Simulate two updates for the same trigger row (same id=42).
         // seq=2 (newer state) arrives and is pushed first.
         // seq=1 (older state) arrives later due to network reorder and is pushed second.
         struct TriggerState {

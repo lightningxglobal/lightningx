@@ -1,9 +1,10 @@
 //! S5 drill — trigger orders end to end against the REAL topology:
 //!
 //!   1. a sell-stop whose trigger the mark already satisfies fires
-//!      immediately: status flips pending→triggered exactly once and the
-//!      injected order TRADES (margin gate included);
-//!   2. a deep sell-stop stays pending, survives `kill -9` of the desk
+//!      immediately: its `orders` row moves untriggered → canceled /
+//!      triggered exactly once and its child order (parent_order_id = the
+//!      trigger) TRADES (margin gate included);
+//!   2. a deep sell-stop stays untriggered, survives `kill -9` of the desk
 //!      (hydrate), and fires after the restart when the market is walked
 //!      down through its trigger — proving the book is rebuilt and the
 //!      firing loop still works in the reborn process.
@@ -161,12 +162,40 @@ async fn cancel_all(http: &reqwest::Client, token: &str) {
         .await;
 }
 
-async fn trigger_status(pg: &sqlx::PgPool, id: i64) -> String {
-    sqlx::query_scalar("SELECT status FROM trigger_orders WHERE id = $1")
+/// (status, reason) of the trigger's `orders` row.
+async fn trigger_status(pg: &sqlx::PgPool, id: i64) -> (i16, Option<i16>) {
+    sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1")
         .bind(id)
         .fetch_one(pg)
         .await
         .expect("trigger status")
+}
+
+const UNTRIGGERED: (i16, Option<i16>) = (7, None);
+/// canceled / triggered.
+const FIRED: (i16, Option<i16>) = (5, Some(9));
+
+/// The fired trigger's child: (id, status, reason, source) once it is
+/// terminal — filled, or canceled / ioc_remainder.
+async fn settled_child(pg: &sqlx::PgPool, trigger: i64) -> (i64, i16, Option<i16>, i16) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let rows: Vec<(i64, i16, Option<i16>, i16)> =
+            sqlx::query_as("SELECT id, status, reason, source FROM orders WHERE parent_order_id = $1")
+                .bind(trigger)
+                .fetch_all(pg)
+                .await
+                .expect("child");
+        assert!(rows.len() <= 1, "one child per trigger: {rows:?}");
+        if let Some(&row) = rows.first() {
+            if row.1 == 4 || (row.1, row.2) == (5, Some(3)) {
+                assert_eq!(row.3, 3, "child source = trigger");
+                return row;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "trigger {trigger}: child never settled: {rows:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -188,8 +217,9 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     let control = driver.control_channel.clone();
     let _drill_guard = common::DrillGuard::acquire();
     // Clean residue on our symbol.
+    // Close (never delete) leftover triggers on our symbol, so they do not fire here.
     for sql in [
-        "DELETE FROM trigger_orders WHERE symbol = $1",
+        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE symbol = $1 AND status = 7",
         "DELETE FROM positions WHERE symbol = $1",
         "DELETE FROM funding_state WHERE symbol = $1",
         "DELETE FROM funding_history WHERE symbol = $1",
@@ -259,19 +289,13 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     // resting bid → a trade with the owner as a participant.
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
-        if trigger_status(&pg, t1_id).await == "triggered" {
+        if trigger_status(&pg, t1_id).await == FIRED {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "T1 never fired");
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    let injected: i64 = sqlx::query_scalar(
-        "SELECT triggered_order_id FROM trigger_orders WHERE id = $1",
-    )
-    .bind(t1_id)
-    .fetch_one(&pg)
-    .await
-    .expect("injected id");
+    let (injected, ..) = settled_child(&pg, t1_id).await;
     // The swap-native trade footprint: the owner's SHORT position lands
     // in PG via the margin-frame path (maker/taker on_fill → frames →
     // pg-writer). (trades-table rows in the split topology have a known
@@ -313,7 +337,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         .expect("t2 json");
     let t2_id = t2["id"].as_i64().expect("t2 id");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(trigger_status(&pg, t2_id).await, "pending", "deep stop stays armed");
+    assert_eq!(trigger_status(&pg, t2_id).await, UNTRIGGERED, "deep stop stays armed");
 
     desk.kill9();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -321,10 +345,10 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     wait_rest_up(&http).await;
     assert_eq!(
         trigger_status(&pg, t2_id).await,
-        "pending",
-        "pending trigger survives the crash"
+        UNTRIGGERED,
+        "untriggered row survives the crash"
     );
-    eprintln!("chaos-trig: T2 pending across kill -9 — walking the market down");
+    eprintln!("chaos-trig: T2 untriggered across kill -9 — walking the market down");
 
     // Walk the mark down through 46_000: replace the market 45k/45.2k.
     cancel_all(&http, &mover).await;
@@ -333,7 +357,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
 
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if trigger_status(&pg, t2_id).await == "triggered" {
+        if trigger_status(&pg, t2_id).await == FIRED {
             break;
         }
         assert!(
@@ -361,6 +385,8 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    let (t2_child, ..) = settled_child(&pg, t2_id).await;
+    assert_ne!(t2_child, injected);
     // The owner ends with a SHORT position from the two fired stops.
     let pos: Option<(String, i64)> = sqlx::query_as(
         "SELECT side, qty_lots FROM positions WHERE user_id = $1 AND symbol = $2",
@@ -371,6 +397,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     .await
     .expect("owner position");
     eprintln!("CHAOS-TRIG PASS: T1 fired+traded, T2 survived kill -9 and fired+traded (owner pos: {pos:?})");
+    eprintln!("CHAOS-TRIGGER-FIRE-TEST-RAN");
 
     // Test hygiene: drop this run's accounts so account_reconcile's
     // top-100 hanging-frozen check isn't crowded out by drill residue.
@@ -388,15 +415,6 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     .await;
     let _ = sqlx::query(
         "DELETE FROM orders WHERE user_id IN (SELECT id FROM users WHERE email LIKE $1)",
-    )
-    .bind(format!("chaos_trig_{run}_%"))
-    .execute(&pg)
-    .await;
-    // D4: also clean up trigger_orders rows created by this drill run so that
-    // account_reconcile and recovery-reinjection scans are not crowded out by
-    // drill residue across runs.
-    let _ = sqlx::query(
-        "DELETE FROM trigger_orders WHERE user_id IN (SELECT id FROM users WHERE email LIKE $1)",
     )
     .bind(format!("chaos_trig_{run}_%"))
     .execute(&pg)

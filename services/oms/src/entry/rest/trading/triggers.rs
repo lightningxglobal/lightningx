@@ -98,10 +98,10 @@ pub(crate) async fn handle_place_trigger(
         )
             .into_response();
     }
-    let when = match req.trigger_when.as_deref() {
-        None => crate::risk::trigger::TriggerWhen::default_stop_loss_direction(side),
-        Some(w) => match crate::risk::trigger::TriggerWhen::from_db_str(w) {
-            Some(w) => w,
+    let direction = match req.trigger_when.as_deref() {
+        None => crate::risk::trigger::default_stop_loss_direction(side),
+        Some(w) => match lightning_model::TriggerDirection::from_name(w) {
+            Some(d) => d,
             None => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -112,22 +112,31 @@ pub(crate) async fn handle_place_trigger(
         },
     };
 
+    // An untriggered `orders` row (design D8); its child gets its own id
+    // when it fires. A market trigger's child is IOC.
+    let (order_type, tif) = if is_market {
+        (lightning_model::OrderType::Market, TimeInForce::IOC)
+    } else {
+        (lightning_model::OrderType::Limit, TimeInForce::GTC)
+    };
     let id = s.next_order_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
     if let Err(e) = sqlx::query(
-        "INSERT INTO trigger_orders
-            (id, user_id, symbol, side, order_type, trigger_price_ticks, trigger_when,
-             price_ticks, qty_lots)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO orders
+            (id, user_id, symbol, side, order_type, time_in_force, source, price_atoms,
+             quantity_atoms, trigger_price_atoms, trigger_direction, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 7)",
     )
     .bind(id)
     .bind(user_id)
     .bind(&req.symbol)
-    .bind(side.name())
-    .bind(&req.order_type)
-    .bind(trigger_ticks)
-    .bind(when.as_db_str())
-    .bind(price_ticks)
-    .bind(qty_lots)
+    .bind(i16::from(side.code()))
+    .bind(i16::from(order_type.code()))
+    .bind(i16::from(tif.code()))
+    .bind(i16::from(lightning_model::OrderSource::ApiRest.code()))
+    .bind(price_ticks.map(|p| p * rules.price_tick_atoms))
+    .bind(qty_lots * rules.quantity_step_atoms)
+    .bind(trigger_ticks * rules.price_tick_atoms)
+    .bind(i16::from(direction.code()))
     .execute(s.db.as_ref())
     .await
     {
@@ -143,7 +152,7 @@ pub(crate) async fn handle_place_trigger(
         .or_default()
         .lock()
         .insert(
-            when,
+            direction,
             crate::risk::trigger::PendingTrigger {
                 id,
                 user_id,
@@ -154,7 +163,7 @@ pub(crate) async fn handle_place_trigger(
                 qty_lots,
             },
         );
-    (StatusCode::OK, Json(json!({"id": id, "status": "pending"}))).into_response()
+    (StatusCode::OK, Json(json!({"id": id, "status": "untriggered"}))).into_response()
 }
 
 pub(crate) async fn handle_cancel_trigger(
@@ -166,33 +175,36 @@ pub(crate) async fn handle_cancel_trigger(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    // PG decides the race against firing: only a 'pending' row cancels.
-    let row: Option<(String, String, i64)> = sqlx::query_as(
-        "UPDATE trigger_orders
-            SET status = 'cancelled', cancel_reason = 'user'
-          WHERE id = $1 AND user_id = $2 AND status = 'pending'
-          RETURNING symbol, trigger_when, trigger_price_ticks",
+    // The trigger's book entry (its fields never change after insert).
+    let row: Option<(String, i16, i64)> = sqlx::query_as(
+        "SELECT symbol, trigger_direction, trigger_price_atoms
+           FROM orders WHERE id = $1 AND user_id = $2 AND status = 7",
     )
     .bind(id)
     .bind(user_id)
     .fetch_optional(s.db.as_ref())
     .await
     .unwrap_or(None);
-    let Some((symbol, when_s, trig)) = row else {
+    // PG decides the race against firing: only an untriggered row cancels.
+    let cancelled = match row {
+        Some(_) => crate::runtime::cancel_trigger(s.db.as_ref(), user_id, id).await.unwrap_or(false),
+        None => false,
+    };
+    let Some((symbol, direction, trigger_atoms)) = row.filter(|_| cancelled) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "not found, not yours, or already fired"})),
         )
             .into_response();
     };
-    if let Some(book) = s.trigger_books.get(&symbol) {
-        if let Some(when) = crate::risk::trigger::TriggerWhen::from_db_str(&when_s) {
-            book.lock().remove(when, trig, id);
-        }
+    let direction = u8::try_from(direction).ok().and_then(lightning_model::TriggerDirection::from_code);
+    let rules = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol);
+    if let (Some(book), Some(direction), Some(rules)) = (s.trigger_books.get(&symbol), direction, rules) {
+        book.lock().remove(direction, trigger_atoms / rules.price_tick_atoms, id);
     }
     (
         StatusCode::OK,
-        Json(json!({"id": id, "status": "cancelled"})),
+        Json(json!({"id": id, "status": "canceled"})),
     )
         .into_response()
 }
@@ -202,35 +214,35 @@ pub(crate) async fn handle_list_triggers(State(s): State<AppState>, headers: Hea
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    let rows: Vec<(
-        i64,
-        String,
-        String,
-        String,
-        i64,
-        String,
-        Option<i64>,
-        i64,
-        String,
-    )> = sqlx::query_as(
-        "SELECT id, symbol, side, order_type, trigger_price_ticks, trigger_when,
-                    price_ticks, qty_lots, status
-               FROM trigger_orders
-              WHERE user_id = $1
-              ORDER BY created_at DESC LIMIT 200",
-        )
-        .bind(user_id)
-        .fetch_all(s.db.as_ref())
-        .await
-        .unwrap_or_default();
+    // Trigger rows: every row with a trigger direction (a fired child has none).
+    let rows: Vec<(i64, String, i16, i16, i64, i16, Option<i64>, i64, i16, Option<i16>)> = sqlx::query_as(
+        "SELECT id, symbol, side, order_type, trigger_price_atoms, trigger_direction,
+                price_atoms, quantity_atoms, status, reason
+           FROM orders
+          WHERE user_id = $1 AND trigger_direction IS NOT NULL
+          ORDER BY created_at DESC LIMIT 200",
+    )
+    .bind(user_id)
+    .fetch_all(s.db.as_ref())
+    .await
+    .unwrap_or_default();
+    let name = |code: i16, of: fn(u8) -> Option<&'static str>| u8::try_from(code).ok().and_then(of);
     let out: Vec<Value> = rows
         .into_iter()
-        .map(|(id, symbol, side, ot, trig, when, price, qty, status)| {
-            json!({
-                "id": id, "symbol": symbol, "side": side, "order_type": ot,
-                "trigger_price_ticks": trig, "trigger_when": when,
-                "price_ticks": price, "qty_lots": qty, "status": status,
-            })
+        .filter_map(|(id, symbol, side, ot, trig, direction, price, qty, status, reason)| {
+            // Ticks and lots as before (Task 7 moves this list to decimal strings).
+            let rules = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol)?;
+            Some(json!({
+                "id": id, "symbol": symbol,
+                "side": name(side, |c| Side::from_code(c).map(Side::name)),
+                "order_type": name(ot, |c| lightning_model::OrderType::from_code(c).map(|t| t.name())),
+                "trigger_price_ticks": trig / rules.price_tick_atoms,
+                "trigger_when": name(direction, |c| lightning_model::TriggerDirection::from_code(c).map(|d| d.name())),
+                "price_ticks": price.map(|p| p / rules.price_tick_atoms),
+                "qty_lots": qty / rules.quantity_step_atoms,
+                "status": name(status, |c| lightning_model::OrderStatus::from_code(c).map(|s| s.name())),
+                "reason": reason.and_then(|r| name(r, |c| lightning_model::OrderReason::from_code(c).map(|r| r.name()))),
+            }))
         })
         .collect();
     (StatusCode::OK, Json(json!({"triggers": out}))).into_response()

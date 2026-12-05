@@ -170,7 +170,8 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
     let _drill_guard = common::DrillGuard::acquire();
     for sql in [
         "DELETE FROM positions WHERE symbol = $1",
-        "DELETE FROM trigger_orders WHERE symbol = $1",
+        // Close (never delete) leftover triggers on the symbol.
+        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE symbol = $1 AND status = 7",
         "DELETE FROM funding_state WHERE symbol = $1",
     ] {
         let _ = sqlx::query(sql).bind(SYMBOL).execute(&pg).await;

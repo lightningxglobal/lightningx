@@ -52,7 +52,7 @@ pub(crate) use persistence::{
 #[cfg(test)]
 pub(crate) use persistence::admission_headroom;
 pub(crate) use orders::{
-    OrderRuntimeMeta, order_margin_by_user, order_meta_from_forward, preload_open_orders,
+    OrderRuntimeMeta, cancel_trigger, order_margin_by_user, order_meta_from_forward, preload_open_orders,
     release_rejected_reservation,
 };
 use threads::*;
@@ -1414,11 +1414,31 @@ mod tests {
         let price_ticks = rules.price_to_ticks(50_000.0).unwrap();
         let qty_lots = rules.quantity_to_lots(0.01).unwrap();
         let trigger = boot_order_id();
+        // The untriggered row: buy 0.01 limit 50,000, rising at 51,000.
+        sqlx::query(
+            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, price_atoms,
+                                 quantity_atoms, trigger_price_atoms, trigger_direction, status)
+             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, $3, $4, $5, 1, 7)",
+        )
+        .bind(trigger)
+        .bind(user)
+        .bind(50_000 * ONE_USDT)
+        .bind(ONE_USDT / 100)
+        .bind(51_000 * ONE_USDT)
+        .execute(&pg)
+        .await
+        .unwrap();
         inject_trigger_order(
             &Arc::new(pg.clone()), &engine, &None, &pending, &live, 0, trigger, order, user, "BTC_USDT", Side::Buy,
-            false, Some(price_ticks), qty_lots, /*already_marked=*/ true,
+            false, Some(price_ticks), qty_lots, /*already_marked=*/ false,
         )
         .await;
+        let parent: (i16, Option<i16>) = sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1")
+            .bind(trigger)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(parent, (5, Some(9)), "the trigger ends canceled / triggered");
 
         assert_eq!(engine.account_view(user).unwrap().order_margin, BUY_MARGIN);
         let stored: (Option<i64>, i16, i16, i16, i16, i16, Option<i64>, i16) = sqlx::query_as(
@@ -1437,47 +1457,6 @@ mod tests {
         preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
         assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
         cleanup_boot_user(&pg, user).await;
-    }
-
-    /// A recovered 'triggered' row in a symbol this build does not list is
-    /// closed with a reason, not skipped on every boot, and reserves nothing.
-    #[tokio::test]
-    async fn recovered_trigger_in_an_unlisted_symbol_is_cancelled() {
-        let Some(pg) = try_pg().await else {
-            println!("skip: no PostgreSQL");
-            return;
-        };
-        let user = boot_user(&pg).await;
-        let (trigger, order) = (boot_order_id(), boot_order_id());
-        sqlx::query(
-            "INSERT INTO trigger_orders (id, user_id, symbol, side, order_type, trigger_price_ticks,
-                                         trigger_when, price_ticks, qty_lots, status, triggered_order_id)
-             VALUES ($1, $2, 'ZZZ_USDT', 'buy', 'limit', 100, 'rising', 100, 5, 'triggered', $3)",
-        )
-        .bind(trigger)
-        .bind(user)
-        .bind(order)
-        .execute(&pg)
-        .await
-        .unwrap();
-        let engine = lightning_domain::risk::RiskEngine::new();
-        engine.initialize_account(user, 1_000 * ONE_USDT);
-        inject_trigger_order(
-            &Arc::new(pg.clone()), &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(), 0,
-            trigger, order, user, "ZZZ_USDT", Side::Buy, false, Some(100), 5, /*already_marked=*/ true,
-        )
-        .await;
-
-        let (status, reason): (String, Option<String>) =
-            sqlx::query_as("SELECT status, cancel_reason FROM trigger_orders WHERE id = $1")
-                .bind(trigger)
-                .fetch_one(&pg)
-                .await
-                .unwrap();
-        let _ = sqlx::query("DELETE FROM trigger_orders WHERE id = $1").bind(trigger).execute(&pg).await;
-        cleanup_boot_user(&pg, user).await;
-        assert_eq!((status.as_str(), reason.as_deref()), ("cancelled", Some("unknown symbol")));
-        assert_eq!(engine.account_view(user).unwrap().order_margin, 0);
     }
 
     /// Single desk: an open order whose fills disagree with its trades
@@ -3213,7 +3192,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // ── S5: trigger hydrate + recovery + firing task ───────────────────
     {
         use crate::risk::trigger::{
-            firing_margin_atoms, needs_reinjection, PendingTrigger, TriggerWhen,
+            firing_margin_atoms, needs_reinjection,
         };
         use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
         let pool_t = state.db.clone();
@@ -3226,74 +3205,42 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let resp_stream_t = state.response_stream_id;
         let persist_t = state.persist_pub.clone();
         tokio::spawn(async move {
-            // Hydrate pending triggers.
-            let rows: Vec<(
-                i64,
-                i64,
-                String,
-                String,
-                String,
-                i64,
-                String,
-                Option<i64>,
-                i64,
-            )> = sqlx::query_as(
-                "SELECT id, user_id, symbol, side, order_type, trigger_price_ticks,
-                            trigger_when, price_ticks, qty_lots
-                       FROM trigger_orders WHERE status = 'pending'",
-                )
-                .fetch_all(pool_t.as_ref())
-                .await
-            .unwrap_or_default();
+            // Hydrate the untriggered rows into the firing books.
+            let rows = load_untriggered(pool_t.as_ref()).await.unwrap_or_else(|e| {
+                tracing::error!("trigger hydrate failed: {e}");
+                Vec::new()
+            });
             let hydrated = rows.len();
-            for (id, user_id, symbol, side_s, ot, trig, when_s, price, qty) in rows {
-                let Some(when) = TriggerWhen::from_db_str(&when_s) else {
-                    continue;
-                };
-                books.entry(symbol).or_default().lock().insert(
-                    when,
-                    PendingTrigger {
-                        id,
-                        user_id,
-                        side: if side_s == "buy" { Side::Buy } else { Side::Sell },
-                        is_market: ot == "market",
-                        trigger_price_ticks: trig,
-                        price_ticks: price,
-                        qty_lots: qty,
-                    },
-                );
+            for (symbol, direction, trigger) in rows {
+                books.entry(symbol).or_default().lock().insert(direction, trigger);
             }
-            // Recovery: 'triggered' rows whose injected order left NO
-            // footprint (desk died between the status flip and the
-            // publish) — re-inject with the SAME pre-allocated id.
-            let orphans: Vec<(i64, i64, i64, String, String, Option<i64>, i64, String)> =
-                sqlx::query_as(
-                    r#"SELECT t.id, t.triggered_order_id, t.user_id, t.symbol, t.side,
-                              t.price_ticks, t.qty_lots, t.order_type
-                         FROM trigger_orders t
-                        WHERE t.status = 'triggered'
-                          AND t.triggered_order_id IS NOT NULL
-                          AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = t.triggered_order_id)
-                          AND NOT EXISTS (SELECT 1 FROM matching_events m
-                                           WHERE m.order_id = t.triggered_order_id)"#,
-                )
-                .fetch_all(pool_t.as_ref())
-                .await
-                .unwrap_or_default();
+            // Recovery: children of fired triggers the engine never answered
+            // (the desk died between the firing commit and the publish) —
+            // re-send with the SAME id.
+            let orphans = interrupted_children(pool_t.as_ref()).await.unwrap_or_else(|e| {
+                tracing::error!("trigger recovery query failed: {e}");
+                Vec::new()
+            });
             tracing::info!(
-                "trigger hydrate: {} pending, {} interrupted firing(s) to recover",
+                "trigger hydrate: {} untriggered, {} interrupted firing(s) to recover",
                 hydrated,
                 orphans.len()
             );
-            for (tid, oid, user_id, symbol, side_s, price, qty, ot) in orphans {
-                if !owns_user(user_id) {
+            for c in orphans {
+                if !owns_user(c.user_id) {
                     continue;
                 }
-                debug_assert!(needs_reinjection(false, false, false));
-                let side = if side_s == "buy" { Side::Buy } else { Side::Sell };
+                debug_assert!(needs_reinjection(true, false, true));
+                let side = if c.side == i16::from(Side::Buy.code()) { Side::Buy } else { Side::Sell };
+                // An unlisted symbol has no ticks; the injection closes it.
+                let (price, qty) = match lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&c.symbol) {
+                    Some(r) => (c.price_atoms.map(|p| p / r.price_tick_atoms), c.quantity_atoms / r.quantity_step_atoms),
+                    None => (None, 0),
+                };
                 inject_trigger_order(
                     &pool_t, &engine_t, &cmd_tx_t, &pending_meta_t, &runtime_meta_t,
-                    resp_stream_t, tid, oid, user_id, &symbol, side, ot == "market",
+                    resp_stream_t, c.trigger_id, c.order_id, c.user_id, &c.symbol, side,
+                    c.order_type == i16::from(lightning_model::OrderType::Market.code()),
                     price, qty, /*already_marked=*/ true,
                 )
                 .await;

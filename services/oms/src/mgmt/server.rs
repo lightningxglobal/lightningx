@@ -216,26 +216,39 @@ fn router(ctx: Arc<Ctx>, token: Arc<str>) -> Router {
         .with_state(ctx)
 }
 
-/// Binds `MGMT_ADDR` when it is set and `OMS_MGMT_TOKEN` is long enough.
-async fn listen(ctx: Arc<Ctx>) {
-    let Ok(addr) = std::env::var("MGMT_ADDR") else {
-        return;
+/// Binds `addr` (`MGMT_ADDR`) when it is set. A set address with a token
+/// shorter than [`MIN_TOKEN_LEN`] or a failed bind is an error: an OMS whose
+/// management port was asked for but cannot run would trade with no
+/// transfers possible.
+async fn bind(addr: Option<String>, token: String) -> anyhow::Result<Option<(tokio::net::TcpListener, Arc<str>)>> {
+    let Some(addr) = addr else {
+        return Ok(None);
     };
-    let token = std::env::var("OMS_MGMT_TOKEN").unwrap_or_default();
     if token.len() < MIN_TOKEN_LEN {
-        tracing::error!(target: LOG_TARGET, "OMS_MGMT_TOKEN must be at least {MIN_TOKEN_LEN} characters; management port not started");
-        return;
+        anyhow::bail!("OMS_MGMT_TOKEN must be at least {MIN_TOKEN_LEN} characters when MGMT_ADDR is set");
     }
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
-        Ok(listener) => listener,
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|error| anyhow::anyhow!("management port bind on {addr} failed: {error}"))?;
+    tracing::info!(target: LOG_TARGET, %addr, "OMS management port listening");
+    Ok(Some((listener, token.into())))
+}
+
+/// Serves the routes when `MGMT_ADDR` is set; exits the process when it is
+/// set but the port cannot start.
+async fn listen(ctx: Arc<Ctx>) {
+    let addr = std::env::var("MGMT_ADDR").ok();
+    let token = std::env::var("OMS_MGMT_TOKEN").unwrap_or_default();
+    let (listener, token) = match bind(addr, token).await {
+        Ok(Some(bound)) => bound,
+        Ok(None) => return,
         Err(error) => {
-            tracing::error!(target: LOG_TARGET, %addr, %error, "management port bind failed");
-            return;
+            tracing::error!(target: LOG_TARGET, %error, "management port not started");
+            std::process::exit(1);
         }
     };
-    tracing::info!(target: LOG_TARGET, %addr, "OMS management port listening");
     tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, router(ctx, token.into())).await {
+        if let Err(error) = axum::serve(listener, router(ctx, token)).await {
             tracing::error!(target: LOG_TARGET, %error, "management port stopped");
         }
     });
@@ -272,6 +285,20 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const TOKEN: &str = "mgmt-test-token-0123456789abcdef0123456789";
+
+    /// `MGMT_ADDR` unset: no listener. Set with a short token or an address
+    /// that cannot be bound: an error, which fails the boot.
+    #[tokio::test]
+    async fn a_requested_management_port_that_cannot_start_is_an_error() {
+        assert!(bind(None, String::new()).await.unwrap().is_none());
+        let short = bind(Some("127.0.0.1:0".into()), "short".into()).await;
+        assert!(short.unwrap_err().to_string().contains("OMS_MGMT_TOKEN"));
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = taken.local_addr().unwrap().to_string();
+        let bound = bind(Some(addr), TOKEN.into()).await;
+        assert!(bound.unwrap_err().to_string().contains("bind"));
+        assert!(bind(Some("127.0.0.1:0".into()), TOKEN.into()).await.unwrap().is_some());
+    }
 
     async fn try_pg() -> Option<PgPool> {
         let url = std::env::var("DATABASE_URL")

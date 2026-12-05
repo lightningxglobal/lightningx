@@ -240,7 +240,7 @@ Account- and transfer-related settings (not a complete list).
 | `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1`: subscribe to depth and trades. The depth mid is the only live mark-price feed; without it accounts with positions get no mark, so transfers out are refused (`no_mark_price`), uPnL stays at the fill price and the liquidation check skips them |
 | `TEST_ENDPOINTS` | `desk-server`, `oms`, `gateway` | `1`: enable `POST /api/debug/mark-price` |
 | `WITHDRAW_FEE_ATOMS` | `desk-server`, `oms` | Flat withdrawal fee added to the amount and frozen with it; default `100000000` (1 USDT) |
-| `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`); unset = not served |
+| `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`); unset = not served; set but unusable (short token, bind failure) = the OMS exits |
 | `OMS_MGMT_TOKEN` | `oms`, `gateway` | Bearer token of the management port, at least 32 characters |
 | `GATEWAY_OMS_MGMT_TARGETS` | `gateway` | Management `host:port` of each OMS shard, in shard order; unset = transfer routes answer 503 |
 | `MM_TRANSFER_ATOMS` | `market-maker` | Amount moved into trading at start; default `1000000000000` (10,000 USDT) |

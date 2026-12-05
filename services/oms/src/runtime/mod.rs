@@ -3222,6 +3222,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let next_id_t = state.next_order_id.clone();
         let pending_meta_t = state.pending_meta.clone();
         let resp_stream_t = state.response_stream_id;
+        let persist_t = state.persist_pub.clone();
         tokio::spawn(async move {
             // Hydrate pending triggers.
             let rows: Vec<(
@@ -3312,7 +3313,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         if book.is_empty() {
                             continue;
                         }
-                        book.due(mark)
+                        // D12: checked per symbol per tick, before any
+                        // trigger leaves the book.
+                        due_if_admitted(&mut book, mark, persist_t.as_deref())
                     };
                     for t in fired {
                         let oid = next_id_t

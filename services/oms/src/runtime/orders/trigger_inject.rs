@@ -222,3 +222,44 @@ pub(crate) async fn inject_trigger_order(
         );
     }
 }
+
+/// The triggers of `book` due at `mark`, if the persist queue admits new
+/// orders (D12). Otherwise none fire: they stay in the book, get no id and
+/// reserve nothing, and fire on a later tick.
+pub(crate) fn due_if_admitted(
+    book: &mut crate::risk::trigger::TriggerBook,
+    mark: i64,
+    persist: Option<&crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>,
+) -> Vec<crate::risk::trigger::PendingTrigger> {
+    if !persist_admits(persist) {
+        return Vec::new();
+    }
+    book.due(mark)
+}
+
+#[cfg(test)]
+mod due_tests {
+    use super::*;
+    use crate::risk::trigger::{PendingTrigger, TriggerBook, TriggerWhen};
+    use lightning_transport::wire::persist_event::PersistFrame;
+
+    #[test]
+    fn due_triggers_wait_in_the_book_while_the_persist_queue_is_near_full() {
+        let mut book = TriggerBook::default();
+        book.insert(TriggerWhen::Rising, PendingTrigger {
+            id: 1, user_id: 7, side: Side::Buy, is_market: true,
+            trigger_price_ticks: 100, price_ticks: None, qty_lots: 1,
+        });
+        let queue = crossbeam_queue::ArrayQueue::new(64);
+        for _ in 0..queue.capacity() - admission_headroom(queue.capacity()) {
+            assert!(queue.push(PersistFrame::zero()).is_ok());
+        }
+        assert!(due_if_admitted(&mut book, 150, Some(&queue)).is_empty());
+        assert_eq!(book.len(), 1, "the due trigger stays in the book");
+
+        queue.pop();
+        let fired = due_if_admitted(&mut book, 150, Some(&queue));
+        assert_eq!(fired.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1]);
+        assert!(book.is_empty());
+    }
+}

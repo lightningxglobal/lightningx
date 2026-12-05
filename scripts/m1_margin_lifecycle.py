@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Check the local BTC_USDT margin lifecycle using REST and read-only PostgreSQL."""
+"""Check the local BTC_USDT margin lifecycle using REST and read-only PostgreSQL.
+
+Flow: log in (the harness registers both users with a wallet balance),
+transfer the wallets into the trading accounts, then trade. Orders reserve
+margin only in the trading account, so wallet frozen amounts stay 0 for the
+whole order lifecycle; trading-account checks use deltas from the funded
+state and the order margin, never absolute equity.
+"""
 import json
 import os
 import subprocess
@@ -82,39 +89,61 @@ COMMIT;
                 return state
             time.sleep(.05)
 
-    def snapshot(stage, open_counts, futures_positions, expected_frozen):
+    def order_margins(pg):
+        margins = {r["user_id"]: r["order_margin_atoms"] for r in pg["risk"]}
+        return tuple(margins.get(users[role]["uid"], 0) for role in users)
+
+    def snapshot(stage, open_counts, futures_positions, expected_margin, expected_cash=(0, 0)):
+        """expected_margin: each role's trading-account order margin in USDT;
+        expected_cash: each role's wallet USDT balance in PostgreSQL."""
+        margin_atoms = tuple(int(Decimal(m) * ATOMS) for m in expected_margin)
         state = await_state(lambda pg: len(pg["positions"]) == futures_positions
-                            and all(row["frozen_atoms"] == expected_frozen[index] * ATOMS
-                                    for index, row in enumerate(r for r in pg["wallet"] if r["asset"] == "USDT")))
+                            and order_margins(pg) == margin_atoms)
         check(f"{stage}.pg.position_count", len(state["positions"]), futures_positions)
         check(f"{stage}.pg.net_lots",
               sum(p["qty_lots"] * (1 if p["side"] == "long" else -1) for p in state["positions"]), 0)
+        check(f"{stage}.pg.order_margin", order_margins(state), margin_atoms)
         emit("pg", stage=stage, **state)
         for index, role in enumerate(users):
             wallet = get(role, "/api/balances")
+            trading = get(role, "/api/trading-account")
             positions = get(role, "/api/positions")
             active = get(role, f"/api/orders?symbol={SYMBOL}&status=open")
             history = get(role, f"/api/orders?symbol={SYMBOL}&status=history")
             trades = get(role, f"/api/trades?symbol={SYMBOL}")
-            emit("account", stage=stage, role=role, wallet=wallet, positions=positions,
-                 active=active, history=history, trades=trades)
+            emit("account", stage=stage, role=role, wallet=wallet, trading=trading,
+                 positions=positions, active=active, history=history, trades=trades)
             check(f"{stage}.{role}.active_count", len(active), open_counts[index])
-            usd_cash = next((Decimal(row["balance_str"]) for row in wallet if row["asset"] == "USDT"), None)
-            expected_cash = 1000 if role == "buyer" else (0 if stage == "before_place" else 100)
-            check(f"{stage}.{role}.cash_balance", usd_cash, expected_cash)
+            check(f"{stage}.{role}.order_margin", trading["order_margin_atoms"], margin_atoms[index])
+            pg_wallet = [r for r in state["wallet"] if r["user_id"] == users[role]["uid"]]
+            pg_cash = next((r["balance_atoms"] for r in pg_wallet if r["asset"] == "USDT"), None)
+            check(f"{stage}.{role}.cash_balance", pg_cash, expected_cash[index] * ATOMS)
+            check(f"{stage}.{role}.pg_frozen", [r["frozen_atoms"] for r in pg_wallet],
+                  [0] * len(pg_wallet))
             for row in wallet:
                 asset = row["asset"]
                 balance, frozen, available = (int(Decimal(row[f"{field}_str"]) * ATOMS)
                                                for field in ("balance", "frozen", "available"))
                 check(f"{stage}.{role}.{asset}.available", available, balance - frozen)
-                pg = next((r for r in state["wallet"] if r["user_id"] == users[role]["uid"]
-                           and r["asset"] == asset), None)
-                check(f"{stage}.{role}.{asset}.api_pg",
-                      (balance, frozen), (pg["balance_atoms"], pg["frozen_atoms"]) if pg else None)
-                if asset == "USDT":
-                    check(f"{stage}.{role}.frozen", frozen, expected_frozen[index] * ATOMS)
+                check(f"{stage}.{role}.{asset}.frozen", frozen, 0)
             users[role].update(active=active, history=history, trades=trades, positions=positions)
         return state
+
+    def transfer_to_trading(role, amount):
+        token = users[role]["token"]
+        client_id = f"{run}-{role}"
+        code, body = request(base, "POST", "/api/transfers", {
+            "direction": "to_trading", "amount_atoms": amount * ATOMS, "client_transfer_id": client_id,
+        }, token)
+        check(f"transfer.{role}.accepted", (code, body.get("status") in ("pending", "done")), (200, True))
+        deadline = time.monotonic() + 10
+        while True:
+            listed = get(role, "/api/transfers")["transfers"]
+            row = next((r for r in listed if r["client_transfer_id"] == client_id), {})
+            if row.get("status") != "pending" or time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
+        check(f"transfer.{role}.done", row.get("status"), "done")
 
     def place(role, side, quantity, price, name, reduce_only=False, token=None):
         return request(base, "POST", "/api/orders", {
@@ -189,7 +218,7 @@ COMMIT;
             raise RuntimeError(f"{role} login failed: HTTP {code}")
         users[role] = {"uid": int(data["user"]["id"]), "token": data["token"]}
 
-    snapshot("before_place", (0, 0), 0, (0, 0))
+    snapshot("before_funding", (0, 0), 0, (0, 0), expected_cash=(1000, 0))
     code, _ = place("seller", "sell", 2, 100, "open-short")
     check("reject_zero_margin", code, 400)
     deposit = {"chain": "m1-local", "tx_hash": run, "user_id": users["seller"]["uid"],
@@ -198,6 +227,13 @@ COMMIT;
         code, data = request(base, "POST", "/api/deposit/credit", deposit,
                              os.environ["EXCHANGE_DEPOSIT_TOKEN"])
         check(f"deposit.{expected}", (code, data.get("credited")), (200, expected))
+    snapshot("deposited", (0, 0), 0, (0, 0), expected_cash=(1000, 100))
+
+    # Trading money comes only from transfers: move both wallets in.
+    transfer_to_trading("buyer", 1000)
+    transfer_to_trading("seller", 100)
+    funded = snapshot("funded", (0, 0), 0, (0, 0))
+    funded_equity = {r["user_id"]: r["equity_atoms"] for r in funded["risk"]}
 
     code, bid = place("buyer", "buy", 5, 100, "open-long")
     if code != 201:
@@ -260,8 +296,8 @@ COMMIT;
         code, close = place("buyer", "sell", qty, price, f"close-long-{index}", reduce_only=True)
         if code != 201:
             raise RuntimeError(f"close rest failed: {code} {close}")
-    close_frozen = sum(Decimal(price * qty) / 10 for price, qty in close_levels)
-    snapshot("close_resting", (len(close_levels), 0), 2, (close_frozen, 0))
+    close_margin = sum(Decimal(price * qty) / 10 for price, qty in close_levels)
+    snapshot("close_resting", (len(close_levels), 0), 2, (close_margin, 0))
     for role, expected in (("buyer", 6), ("seller", -6)):
         pos = next((row for row in users[role]["positions"] if row["symbol"] == SYMBOL and "side" in row), {})
         check(f"mark.{role}.unrealized_pnl", pos.get("unrealized_pnl"), expected)
@@ -276,9 +312,10 @@ COMMIT;
     expected_count = 1 + len(close_levels)
     realized_loss = sum((100 - price) * qty for price, qty in close_levels)
     check("closed.pg_trade_count", closing["trades"], expected_count)
-    check("closed.risk_equity_after_realized_pnl",
-          [(r["equity_atoms"], r["used_margin_atoms"], r["order_margin_atoms"]) for r in closing["risk"]],
-          [((1000 - realized_loss) * ATOMS, 0, 0), ((100 + realized_loss) * ATOMS, 0, 0)])
+    check("closed.risk_equity_change_is_realized_pnl",
+          [(r["equity_atoms"] - funded_equity[r["user_id"]], r["used_margin_atoms"], r["order_margin_atoms"])
+           for r in closing["risk"]],
+          [(-realized_loss * ATOMS, 0, 0), (realized_loss * ATOMS, 0, 0)])
     for role, sign in (("buyer", 1), ("seller", -1)):
         rows = users[role]["trades"]
         check(f"closed.{role}.trade_count", len(rows), expected_count)

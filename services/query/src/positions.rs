@@ -88,10 +88,10 @@ pub(super) async fn handle_positions(
                         "qty_lots": p.qty_lots,
                         "entry_price_ticks": p.entry_price_ticks,
                         "leverage": p.leverage,
-                        "used_margin_atoms": p.used_margin_atoms,
-                        "quantity": rules.map(|r| r.lots_to_quantity(p.qty_lots)),
-                        "entry_price": rules.map(|r| r.ticks_to_price(p.entry_price_ticks)),
-                        "used_margin": AmountAtoms::from_atoms(p.used_margin_atoms).to_f64(),
+                        // Decimal strings (D2); null for an unlisted symbol.
+                        "quantity": rules.and_then(|r| r.lots_to_quantity_atoms(p.qty_lots).ok()).map(AmountAtoms::to_decimal_string),
+                        "entry_price": rules.and_then(|r| r.ticks_to_price_atoms(p.entry_price_ticks).ok()).map(AmountAtoms::to_decimal_string),
+                        "used_margin": AmountAtoms::from_atoms(p.used_margin_atoms).to_decimal_string(),
                         "updated_at": p.updated_at,
                     })
                 })

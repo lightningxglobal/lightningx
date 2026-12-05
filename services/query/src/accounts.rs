@@ -1,14 +1,10 @@
 use super::*;
-use lightning_domain::money::{AMOUNT_SCALE, AccountBalance};
-
-/// Every asset is stored in atoms of 1e-8 (`AMOUNT_SCALE`); a client
-/// divides by 10^decimals to display it.
-const ASSET_DECIMALS: u32 = AMOUNT_SCALE.ilog10();
+use lightning_domain::money::{AccountBalance, AmountAtoms};
 
 /// GET /api/funding-account (alias GET /api/accounts) — the funding
 /// wallet: one row per asset the user has a row for, USDT and coins
-/// alike. `frozen_atoms` is held by in-flight withdrawals; available is
-/// balance − frozen, from the stored columns only.
+/// alike, amounts as decimal strings (D2). `frozen` is held by in-flight
+/// withdrawals; available is balance − frozen, from the stored columns only.
 pub(super) async fn handle_funding_account(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -46,14 +42,14 @@ pub(super) async fn handle_funding_account(
                 .iter()
                 .map(|a| {
                     let amount = AccountBalance::from_atoms(a.balance_atoms, a.frozen_atoms);
+                    let decimal = |atoms| AmountAtoms::from_atoms(atoms).to_decimal_string();
                     json!({
                         "id": a.id,
                         "user_id": a.user_id,
                         "asset": a.asset,
-                        "balance_atoms": a.balance_atoms,
-                        "frozen_atoms": a.frozen_atoms,
-                        "available_atoms": amount.available_atoms(),
-                        "decimals": ASSET_DECIMALS,
+                        "balance": decimal(a.balance_atoms),
+                        "frozen": decimal(a.frozen_atoms),
+                        "available": decimal(amount.available_atoms()),
                         "updated_at": a.updated_at,
                     })
                 })

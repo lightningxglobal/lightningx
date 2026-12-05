@@ -12,7 +12,8 @@ struct RiskAccountRow {
 }
 
 /// GET /api/trading-account — the last persisted snapshot of the USDT
-/// margined trading account. `available_atoms` is what the OMS restores
+/// margined trading account, amounts as decimal strings named like the
+/// OMS's GET /api/trading-account (D2). `available` is what the OMS restores
 /// from these columns (`hydrate_values`: cash − used − order margin, or
 /// equity − used − order margin for rows without cash). A user without a
 /// row gets zeros and status `normal`, like the OMS endpoint, with
@@ -29,6 +30,7 @@ pub(super) async fn handle_trading_account(State(s): State<AppState>, headers: H
     .bind(user_id)
     .fetch_optional(s.db.as_ref())
     .await;
+    let decimal = |atoms| lightning_domain::money::AmountAtoms::from_atoms(atoms).to_decimal_string();
     let body = match row {
         Ok(Some(r)) => {
             let (_, available) =
@@ -36,11 +38,11 @@ pub(super) async fn handle_trading_account(State(s): State<AppState>, headers: H
             json!({
                 "margin_asset": MARGIN_ASSET,
                 "snapshot": true,
-                "equity_atoms": r.equity_atoms,
-                "cash_atoms": r.cash_atoms,
-                "used_margin_atoms": r.used_margin_atoms,
-                "order_margin_atoms": r.order_margin_atoms,
-                "available_atoms": available,
+                "equity": decimal(r.equity_atoms),
+                "cash": r.cash_atoms.map(decimal),
+                "used_margin": decimal(r.used_margin_atoms),
+                "order_margin": decimal(r.order_margin_atoms),
+                "available": decimal(available),
                 "status": r.status,
                 "updated_at": r.updated_at,
             })
@@ -48,11 +50,11 @@ pub(super) async fn handle_trading_account(State(s): State<AppState>, headers: H
         Ok(None) => json!({
             "margin_asset": MARGIN_ASSET,
             "snapshot": false,
-            "equity_atoms": 0,
-            "cash_atoms": 0,
-            "used_margin_atoms": 0,
-            "order_margin_atoms": 0,
-            "available_atoms": 0,
+            "equity": "0",
+            "cash": "0",
+            "used_margin": "0",
+            "order_margin": "0",
+            "available": "0",
             "status": "normal",
             "updated_at": null,
         }),
@@ -60,8 +62,8 @@ pub(super) async fn handle_trading_account(State(s): State<AppState>, headers: H
     };
     let mut body = detail_body(body);
     body["snapshot_note"] = json!(
-        "equity_atoms includes unrealised PnL as of the last stored snapshot; \
-         available_atoms (cash - used margin - order margin) excludes it"
+        "equity includes unrealised PnL as of the last stored snapshot; \
+         available (cash - used margin - order margin) excludes it"
     );
     body["mark_based_fields"] = json!(
         "unrealized_pnl and transferable need a live mark price; read them from the OMS GET /api/trading-account"

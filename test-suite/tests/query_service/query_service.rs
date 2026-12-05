@@ -191,11 +191,6 @@ fn assert_page(body: &Value, page: i64, page_size: i64, total: i64, total_pages:
     assert_fresh(body);
 }
 
-fn approx(v: &Value, want: f64) {
-    let got = v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"));
-    assert!((got - want).abs() < 1e-9 * want.abs().max(1.0), "{got} != {want}");
-}
-
 fn assert_fresh(body: &Value) {
     assert!(body["as_of"].is_string(), "{body}");
     assert_eq!(body["source"], "postgres");
@@ -244,27 +239,22 @@ async fn query_service_serves_a_users_own_data() {
         let (status, body) = q(path.into(), a).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         assert_page(&body, 1, 20, 2, 1);
-        let rows: Vec<(String, i64, i64, i64, i64)> = body["items"]
+        // Amounts are decimal strings with no `_atoms` field left.
+        let rows: Vec<(String, String, String, String)> = body["items"]
             .as_array()
             .unwrap()
             .iter()
             .map(|r| {
                 assert_eq!(r["user_id"], USER_A);
-                (
-                    r["asset"].as_str().unwrap().to_string(),
-                    r["balance_atoms"].as_i64().unwrap(),
-                    r["frozen_atoms"].as_i64().unwrap(),
-                    r["available_atoms"].as_i64().unwrap(),
-                    r["decimals"].as_i64().unwrap(),
-                )
+                assert!(r.as_object().unwrap().keys().all(|k| !k.ends_with("_atoms")), "{r}");
+                let text = |k: &str| r[k].as_str().unwrap_or_else(|| panic!("{k}: {r}")).to_string();
+                (text("asset"), text("balance"), text("frozen"), text("available"))
             })
             .collect();
+        let row = |a: &str, b: &str, f: &str, v: &str| (a.to_string(), b.to_string(), f.to_string(), v.to_string());
         assert_eq!(
             rows,
-            [
-                ("BTC".to_string(), 150000000, 0, 150000000, 8),
-                ("USDT".to_string(), 1234500000000, 34500000000, 1200000000000, 8)
-            ],
+            [row("BTC", "1.5", "0", "1.5"), row("USDT", "12345", "345", "12000")],
             "{path}"
         );
     }
@@ -280,19 +270,21 @@ async fn query_service_serves_a_users_own_data() {
     assert_fresh(&body);
     assert_eq!(body["margin_asset"], "USDT");
     assert_eq!(body["snapshot"], true);
-    assert_eq!(body["equity_atoms"], 10500000000i64);
-    assert_eq!(body["cash_atoms"], 10000000000i64);
-    assert_eq!(body["used_margin_atoms"], 1680000000i64);
-    assert_eq!(body["order_margin_atoms"], 320000000i64);
-    assert_eq!(body["available_atoms"], 8000000000i64);
+    // Decimal strings named like the OMS's GET /api/trading-account.
+    assert_eq!(body["equity"], "105");
+    assert_eq!(body["cash"], "100");
+    assert_eq!(body["used_margin"], "16.8");
+    assert_eq!(body["order_margin"], "3.2");
+    assert_eq!(body["available"], "80");
+    assert!(body.as_object().unwrap().keys().all(|k| !k.ends_with("_atoms")), "{body}");
     assert_eq!(body["status"], "margin_call");
     assert!(body["snapshot_note"].as_str().unwrap().contains("unrealised PnL"));
     // No row: zeros and 'normal' as a default, flagged as no snapshot.
     let (status, body) = q("/api/trading-account".into(), b).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["snapshot"], false);
-    assert_eq!(body["equity_atoms"], 0);
-    assert_eq!(body["available_atoms"], 0);
+    assert_eq!(body["equity"], "0");
+    assert_eq!(body["available"], "0");
     assert_eq!(body["status"], "normal");
 
     // Positions: one row per symbol, raw units and display units.
@@ -307,14 +299,14 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(items[0]["qty_lots"], 2500);
     assert_eq!(items[0]["entry_price_ticks"], 6000000);
     assert_eq!(items[0]["leverage"], 10);
-    assert_eq!(items[0]["used_margin_atoms"], 1500000000i64);
-    approx(&items[0]["quantity"], 0.0025);
-    approx(&items[0]["entry_price"], 60000.0);
-    assert_eq!(items[0]["used_margin"], 15.0);
+    assert!(items[0].get("used_margin_atoms").is_none());
+    assert_eq!(items[0]["quantity"], "0.0025");
+    assert_eq!(items[0]["entry_price"], "60000");
+    assert_eq!(items[0]["used_margin"], "15");
     assert_eq!(items[1]["symbol"], "ETH_USDT");
     assert_eq!(items[1]["side"], "short");
-    approx(&items[1]["quantity"], 0.003);
-    approx(&items[1]["entry_price"], 3000.0);
+    assert_eq!(items[1]["quantity"], "0.003");
+    assert_eq!(items[1]["entry_price"], "3000");
     assert!(items[0].get("unrealized_pnl").is_none());
     // Unknown symbol: raw fields, null display fields, no failure.
     let (status, body) = q("/api/positions".into(), c).await;
@@ -323,7 +315,7 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(body["items"][0]["qty_lots"], 7);
     assert_eq!(body["items"][0]["quantity"], Value::Null);
     assert_eq!(body["items"][0]["entry_price"], Value::Null);
-    assert_eq!(body["items"][0]["used_margin"], 0.5);
+    assert_eq!(body["items"][0]["used_margin"], "0.5");
     let (_, body) = q("/api/positions".into(), b).await;
     assert_eq!(body["total"], 1);
     assert_eq!(body["items"][0]["side"], "short");

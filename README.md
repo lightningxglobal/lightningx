@@ -214,7 +214,7 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
 - Only free margin can leave the trading account: `transferable = max(0, available +
   min(0, unrealized PnL))`. Floating profit never counts; floating loss does. With an open
   position and no mark price since the process started, or a posted mark older than
-  `MARK_STALE_MS` (see Mark prices), every transfer out is refused (`no_mark_price`); `GET /api/trading-account` then reports `transferable_atoms: 0` and
+  `MARK_STALE_MS` (see Mark prices), every transfer out is refused (`no_mark_price`); `GET /api/trading-account` then reports `transferable: "0"` and
   `mark_available: false`, and `TRADING_ACCOUNT_UPDATE` reports `transferable` 0.
 - Transfers and `GET /api/trading-account` accept a JWT or an API key (`X-API-KEY`, plus
   `X-API-TIMESTAMP` and `X-API-SIGNATURE` for keys with a secret). The market maker, trade bot
@@ -245,6 +245,7 @@ engine and the OMS may be upgraded independently for this change.
 | REST `POST /api/orders` body (decimal strings) and reply (`200` + order JSON, error bodies by reason name), WS JSON `place_order` amounts, `POST /api/trigger-orders` amounts | OMS | OMS and the customer clients |
 | Transfer body `amount` (decimal string) and transfer lists' `amount` | `pri-gateway` parses the body and still sends `amount_atoms` to the OMS management port (that internal format is unchanged, so `pri-gateway` and the OMS need not go together for this); OMS and query service write the lists | each of `pri-gateway`, the OMS and the query service with the customer clients |
 | `POST /api/withdrawals` `amount` (decimal string), withdrawal replies' `amount` / `fee`, `GET /api/trading-account` amounts (decimal strings, no `_atoms` suffix; the OMS management `/mgmt/v1/trading-account` view is built by the same function) | OMS | OMS and the customer clients (and any admin tool reading the management view) |
+| Query service `GET /api/trading-account`, `/api/funding-account` (`/api/accounts`), `/api/positions` amounts (decimal strings, no `_atoms` fields; `decimals` dropped) | query service | query service and the customer clients |
 | `CounterForwardOrderMeta` client order id bytes (OMS shard → OMS shard, layout unchanged) | OMS shards | all OMS shards (as before) |
 
 `pub-gateway` only builds market-data frames (`TRADE` side is a `Side` code since the trade
@@ -582,7 +583,7 @@ customer as an `ORDER_UPDATE` (status `rejected` or `canceled` with its reason),
 | GET | `/api/accounts` | JWT | Funding wallet balances |
 | GET | `/api/balances` | JWT | Alias for `/api/accounts` |
 | GET/POST | `/api/transfers` | JWT or API key | List or create wallet ↔ trading-account transfers |
-| GET | `/api/trading-account` | JWT or API key | Trading account in atoms, including `transferable_atoms` and `mark_available` |
+| GET | `/api/trading-account` | JWT or API key | Trading account: `equity`, `available`, `used_margin`, `order_margin`, `unrealized_pnl`, `transferable` (decimal strings), `status`, `mark_available` |
 | GET | `/api/orders` | JWT | The caller's orders; filters `order_id`, `symbol`, `status` (`open`, `history` or a status name, e.g. `untriggered` for pending trigger orders), `limit` |
 | POST | `/api/orders` | JWT | Place order. Body `symbol`, `side`, `order_type`, `price` / `quantity` (decimal strings), `client_order_id`, `reduce_only`. `200` with the order (as `GET /api/orders` shows it) once it has an id, whatever its status; refused before an id: `400` `{"error": reason, "reason": reason}` (`429` for `rate_limited`, `503` for `system_busy` / `engine_unavailable`) |
 | DELETE | `/api/orders` | JWT | `?order_id=N` cancels one order (trigger orders too); without `order_id` cancels all open orders (optional `symbol`) |
@@ -617,13 +618,13 @@ liquidation price, transferable) are not stored and come only from the OMS.
 
 | Path | Answer |
 |---|---|
-| `GET /api/funding-account` | Funding wallet, one row per asset the user holds a row for (USDT and coins): `balance_atoms`, `frozen_atoms` (held by in-flight withdrawals), `available_atoms` = balance − frozen, `decimals` (8 for every asset: atoms are 1e-8) |
+| `GET /api/funding-account` | Funding wallet, one row per asset the user holds a row for (USDT and coins): `balance`, `frozen` (held by in-flight withdrawals), `available` = balance − frozen, as decimal strings |
 | `GET /api/accounts` | Alias of `/api/funding-account`, same answer |
-| `GET /api/trading-account` | Last stored snapshot of the trading account, which is margined in USDT only (`"margin_asset": "USDT"`): `equity_atoms`, `cash_atoms`, `used_margin_atoms` (position margin; per position in `/api/positions`), `order_margin_atoms`, `available_atoms` (cash − used − order margin, as the OMS restores it), `status`. `equity_atoms` includes unrealised PnL as of the last snapshot, `available_atoms` does not (`snapshot_note` says so). A user with no stored row gets zeros, status `normal` and `"snapshot": false`: a default, not a stored fact |
-| `GET /api/positions` | Perpetual positions, one per symbol, by symbol: `side`, `qty_lots`, `entry_price_ticks`, `leverage`, `used_margin_atoms`, plus `quantity`, `entry_price`, `used_margin` (`quantity`/`entry_price` are null for a symbol this build does not list) |
+| `GET /api/trading-account` | Last stored snapshot of the trading account, which is margined in USDT only (`"margin_asset": "USDT"`): decimal strings named as in the OMS answer: `equity`, `cash`, `used_margin` (position margin; per position in `/api/positions`), `order_margin`, `available` (cash − used − order margin, as the OMS restores it), plus `status`. `equity` includes unrealised PnL as of the last snapshot, `available` does not (`snapshot_note` says so). A user with no stored row gets zeros, status `normal` and `"snapshot": false`: a default, not a stored fact |
+| `GET /api/positions` | Perpetual positions, one per symbol, by symbol: `side`, `qty_lots`, `entry_price_ticks`, `leverage`, plus `quantity`, `entry_price`, `used_margin` as decimal strings (`quantity`/`entry_price` are null for a symbol this build does not list) |
 | `GET /api/orders?status=&symbol=&id=` | Orders. `status=open` (PENDING, TRADING), `status=history` (COMPLETED, CANCELED, REJECTED), or one exact status. One order is `id=<order_id>`: the same list answer with 0 or 1 items; another user's id gives an empty page, like an id that does not exist |
 | `GET /api/trades?symbol=` | The caller's trades with the caller's `side` |
-| `GET /api/transfers` | Funding ↔ trading transfers: `direction` (`to_trading`/`to_funding`), `amount_atoms`, `status` (`pending`/`done`/`rejected`), `reject_reason` (null unless rejected), `client_transfer_id`, `created_at`, `finished_at` |
+| `GET /api/transfers` | Funding ↔ trading transfers: `direction` (`to_trading`/`to_funding`), `amount` (decimal string), `status` (`pending`/`done`/`rejected`), `reject_reason` (null unless rejected), `client_transfer_id`, `created_at`, `finished_at` |
 
 - **Addressing**: fixed paths only, every selector is a query parameter; there are no path
   parameters (an unknown path is a 404).

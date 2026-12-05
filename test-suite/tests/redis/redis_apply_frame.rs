@@ -258,9 +258,8 @@ async fn fill_update_on_missing_id_is_noop() {
 }
 
 /// A close that overtakes the order's live upsert (the fill or cancel
-/// frame lands first) leaves no open order behind: the late live upsert
-/// does not recreate it. The same for a late live upsert after a terminal
-/// insert.
+/// frame lands first, e.g. after a dropped insert or on a cold start)
+/// leaves no open order behind: the late live upsert does not recreate it.
 #[serial_test::serial]
 #[tokio::test]
 async fn late_live_upsert_does_not_resurrect_a_closed_order() {
@@ -269,9 +268,8 @@ async fn late_live_upsert_does_not_resurrect_a_closed_order() {
         return;
     };
     let user_id: i64 = 993_004;
-    let (overtaken, inserted_closed, open) =
-        (990_000_000_004_001_i64, 990_000_000_004_002_i64, 990_000_000_004_003_i64);
-    clear(&mut conn, user_id, &[overtaken, inserted_closed, open]).await;
+    let (overtaken, open) = (990_000_000_004_001_i64, 990_000_000_004_003_i64);
+    clear(&mut conn, user_id, &[overtaken, open]).await;
 
     apply_frame(&mut conn, &fill_v2(overtaken, 0, OrderStatus::Canceled.code(), OrderReason::UserCanceled.code()))
         .await
@@ -281,15 +279,43 @@ async fn late_live_upsert_does_not_resurrect_a_closed_order() {
     let coid: Option<i64> = conn.hget(key_user_coid(user_id), "late-1").await.unwrap();
     assert_eq!(coid, None, "no client order id entry for a closed order");
 
-    apply_frame(&mut conn, &upsert_v2(inserted_closed, user_id, OrderStatus::Filled.code(), 5_000_000, ""))
-        .await
-        .unwrap();
-    apply_frame(&mut conn, &upsert_v2(inserted_closed, user_id, OrderStatus::Open.code(), 0, "")).await.unwrap();
-    assert!(!is_held(&mut conn, user_id, inserted_closed).await, "a filled order stays closed");
-
     // An order never closed is still stored.
     apply_frame(&mut conn, &upsert_v2(open, user_id, OrderStatus::Open.code(), 0, "")).await.unwrap();
     assert!(is_held(&mut conn, user_id, open).await);
 
-    clear(&mut conn, user_id, &[overtaken, inserted_closed, open]).await;
+    clear(&mut conn, user_id, &[overtaken, open]).await;
+}
+
+/// The usual close (the order is in Redis; or its first frame is already
+/// terminal) leaves no marker behind: a marker is written only for the
+/// anomaly above, so Redis does not grow with every closed order.
+#[serial_test::serial]
+#[tokio::test]
+async fn normal_close_writes_no_marker() {
+    let Some(mut conn) = try_redis().await else {
+        eprintln!("skip: no Redis");
+        return;
+    };
+    let user_id: i64 = 993_005;
+    let (filled, cancelled, closed_on_arrival) =
+        (990_000_000_005_001_i64, 990_000_000_005_002_i64, 990_000_000_005_003_i64);
+    clear(&mut conn, user_id, &[filled, cancelled, closed_on_arrival]).await;
+
+    for id in [filled, cancelled] {
+        apply_frame(&mut conn, &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, "")).await.unwrap();
+    }
+    apply_frame(&mut conn, &fill_v2(filled, 5_000_000, OrderStatus::Filled.code(), 0)).await.unwrap();
+    apply_frame(&mut conn, &fill_v2(cancelled, 0, OrderStatus::Canceled.code(), OrderReason::UserCanceled.code()))
+        .await
+        .unwrap();
+    apply_frame(&mut conn, &upsert_v2(closed_on_arrival, user_id, OrderStatus::Filled.code(), 5_000_000, ""))
+        .await
+        .unwrap();
+    for id in [filled, cancelled, closed_on_arrival] {
+        assert!(!is_held(&mut conn, user_id, id).await, "{id} closed");
+        let marker: bool = conn.exists(key_order_closed(id)).await.unwrap();
+        assert!(!marker, "{id}: no marker for a normal close");
+    }
+
+    clear(&mut conn, user_id, &[filled, cancelled, closed_on_arrival]).await;
 }

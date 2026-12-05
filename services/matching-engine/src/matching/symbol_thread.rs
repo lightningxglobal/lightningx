@@ -236,44 +236,21 @@ pub(crate) fn spawn_symbol_thread(
                         // the snapshot's own recording, replay only the
                         // tail from snap_pos (replay_from); newer
                         // recordings replay in full (below).
-                        if let Some((snap_rec, snap_pos)) = snap_bound {
-                            if rec.recording_id < snap_rec {
-                                continue; // fully reflected in the snapshot
-                            }
-                            if rec.recording_id == snap_rec {
-                                match replayer.replay_from(
-                                    &rec, snap_pos, &orders_channel(), journal_replay_stream,
-                                ) {
-                                    Ok(Some(r)) => {
-                                        tracing::info!(
-                                            "[{}] journal: snapshot-bounded replay of recording {} from pos {}",
-                                            symbol, r.recording_id, snap_pos
-                                        );
-                                        replay_sub = Some(
-                                            AeronOrderSubscriber::new_for_replay(
-                                                client.clone(),
-                                                &orders_channel(),
-                                                journal_replay_stream,
-                                            )
-                                            .unwrap_or_else(|e| panic!("[{symbol}] replay sub: {e}")),
-                                        );
-                                    }
-                                    Ok(None) => continue, // nothing past the snapshot
-                                    Err(e) => panic!("[{symbol}] snapshot-bounded replay: {e}"),
-                                }
-                                continue;
-                            }
-                            // rec.recording_id > snap_rec → full replay below.
+                        if snap_bound.is_some_and(|(snap_rec, _)| rec.recording_id < snap_rec) {
+                            continue; // fully reflected in the snapshot
                         }
                         // Hand-off boundary: if this recording's session is
                         // STILL ACTIVE, the live subscription also receives
                         // its frames from the image's join position onward.
-                        // Replay must stop AT the join position — replaying
-                        // to max-recorded would apply the overlap twice
-                        // (caught by the Gate-2 engine chaos drill). Wait
-                        // for the session's image to join so the boundary
-                        // is known; on timeout (publication vanished since
-                        // listing) fall back to a full replay — nothing
+                        // Replay — full or snapshot-bounded tail — must stop
+                        // AT the join position: replaying to max-recorded
+                        // would apply the overlap twice (caught by the Gate-2
+                        // engine chaos drill for the full replay, and by the
+                        // snapshot drill for the tail: a command sent during
+                        // the boot executed silently in the replay and again
+                        // live). Wait for the session's image to join so the
+                        // boundary is known; on timeout (publication vanished
+                        // since listing) fall back to max-recorded — nothing
                         // live overlaps a dead publication.
                         let upper = if rec.stopped_at_ms().is_none() {
                             let deadline =
@@ -300,6 +277,34 @@ pub(crate) fn spawn_symbol_thread(
                         } else {
                             None
                         };
+                        if let Some((snap_rec, snap_pos)) = snap_bound
+                            && rec.recording_id == snap_rec
+                        {
+                            match replayer.replay_from(
+                                &rec, snap_pos, upper, &orders_channel(), journal_replay_stream,
+                            ) {
+                                Ok(Some(r)) => {
+                                    tracing::info!(
+                                        "[{}] journal: snapshot-bounded replay of recording {} from pos {} to {} (live join {:?})",
+                                        symbol, r.recording_id, snap_pos, r.bounded_to, upper
+                                    );
+                                    replay_sub = Some(
+                                        AeronOrderSubscriber::new_for_replay(
+                                            client.clone(),
+                                            &orders_channel(),
+                                            journal_replay_stream,
+                                        )
+                                        .unwrap_or_else(|e| panic!("[{symbol}] replay sub: {e}")),
+                                    );
+                                }
+                                Ok(None) => tracing::info!(
+                                    "[{}] journal: nothing to replay past snapshot pos {} (live join {:?})",
+                                    symbol, snap_pos, upper
+                                ),
+                                Err(e) => panic!("[{symbol}] snapshot-bounded replay: {e}"),
+                            }
+                            continue;
+                        }
                         match replayer.replay_bounded_to(
                             &rec,
                             upper,

@@ -754,8 +754,8 @@ async fn main() -> anyhow::Result<()> {
                 Ok(Some((snap, rec_id, pos))) => {
                     let n = engine.restore_resting(&snap);
                     tracing::info!(
-                        "[{}] snapshot restored: {} resting orders, journal recording {} pos {}",
-                        symbol, n, rec_id, pos
+                        "[{}] snapshot restored: {} resting orders, trade_sequence {}, journal recording {} pos {}",
+                        symbol, n, snap.trade_sequence, rec_id, pos
                     );
                     Some((rec_id, pos))
                 }

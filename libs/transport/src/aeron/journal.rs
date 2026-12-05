@@ -229,10 +229,15 @@ impl JournalReplayer {
     /// book from a snapshot taken at journal position `from_position`, so
     /// only frames AFTER it must be replayed. Returns None if nothing
     /// remains beyond `from_position`.
+    ///
+    /// `upper` is the live join position of a still-active recording, as in
+    /// [`Self::replay_bounded_to`]: frames from it on arrive live, so the
+    /// replay stops there or they would be applied twice.
     pub fn replay_from(
         &mut self,
         recording: &RecordingSummary,
         from_position: i64,
+        upper: Option<i64>,
         replay_channel: &str,
         replay_stream_id: i32,
     ) -> Result<Option<JournalReplay>, String> {
@@ -247,10 +252,9 @@ impl JournalReplayer {
                 from_position, recording.start_position
             ));
         }
-        let start = from_position;
-        if max <= start {
+        let Some((start, length)) = replay_range(from_position, max, upper) else {
             return Ok(None);
-        }
+        };
         let replay_session_id = self
             .archive
             .start_replay(
@@ -259,14 +263,14 @@ impl JournalReplayer {
                 replay_stream_id,
                 ReplayParams {
                     position: Some(start),
-                    length: Some(max - start),
+                    length: Some(length),
                 },
             )
             .map_err(|e| format!("start_replay: {e}"))?;
         Ok(Some(JournalReplay {
             recording_id: recording.recording_id,
             replay_session_id,
-            bounded_to: max,
+            bounded_to: start + length,
         }))
     }
 
@@ -328,6 +332,14 @@ impl JournalReplayer {
     }
 }
 
+/// The range `(position, length)` to replay from `start`: up to the max
+/// recorded position, capped at `upper` (the live join position of a
+/// still-active recording). `None` when nothing is left to replay.
+fn replay_range(start: i64, max: i64, upper: Option<i64>) -> Option<(i64, i64)> {
+    let end = upper.map_or(max, |upper| upper.min(max));
+    (end > start).then_some((start, end - start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +371,20 @@ mod tests {
             PERSIST_REPLAY_STREAM,
             crate::aeron::aeron_channels::PERSIST_STREAM
         );
+    }
+
+    /// A snapshot-bounded tail replay of a still-active recording must stop
+    /// at the live join position like a full replay: frames from the join
+    /// on reach the engine through the live subscription, so replaying them
+    /// too executes them twice (two trade ids per fill, the first silent).
+    #[test]
+    fn snapshot_tail_replay_stops_at_the_live_join() {
+        // (start, max recorded, live join) → (position, length)
+        assert_eq!(replay_range(100, 500, Some(300)), Some((100, 200)));
+        assert_eq!(replay_range(100, 500, None), Some((100, 400)), "publication gone: replay to max");
+        assert_eq!(replay_range(100, 500, Some(900)), Some((100, 400)), "join past max");
+        assert_eq!(replay_range(300, 500, Some(300)), None, "everything past the snapshot is live");
+        assert_eq!(replay_range(500, 500, None), None);
     }
 
     /// C1: replay_from must return an error when from_position < recording

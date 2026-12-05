@@ -1,16 +1,16 @@
-//! Query service: read-only access to a user's own balances, orders and
-//! trades, served from PostgreSQL. Other processes write the data; this
-//! one never changes it.
+//! Query service: read-only access to a user's own funding and trading
+//! accounts, positions, orders, trades and transfers, served from
+//! PostgreSQL. Other processes write the data; this one never changes it.
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
 };
+use lightning_domain::user::models::DbAccount;
 use lightning_domain::user::user_service;
 use lightning_infra::db;
-use lightning_storage::pg::account_repository::AccountRepository;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -20,12 +20,20 @@ use tower_http::cors::{Any, CorsLayer};
 mod accounts;
 mod auth;
 mod orders;
+mod page;
+mod positions;
 #[cfg(test)]
 mod tests;
+mod trading_account;
+mod transfers;
 
 use accounts::*;
 use auth::*;
 use orders::*;
+use page::*;
+use positions::*;
+use trading_account::*;
+use transfers::*;
 
 #[derive(Clone)]
 struct AppState {
@@ -36,8 +44,12 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/orders", get(handle_orders))
         .route("/api/orders/:id", get(handle_order))
-        .route("/api/accounts", get(handle_accounts))
+        .route("/api/funding-account", get(handle_funding_account))
+        .route("/api/accounts", get(handle_funding_account))
+        .route("/api/trading-account", get(handle_trading_account))
+        .route("/api/positions", get(handle_positions))
         .route("/api/trades", get(handle_trades))
+        .route("/api/transfers", get(handle_transfers))
         .route(
             "/health",
             get(|| async { Json(json!({"status": "ok", "service": "query-service"})) }),

@@ -1,0 +1,81 @@
+use super::*;
+use lightning_domain::money::AmountAtoms;
+use lightning_domain::symbol_rules::SymbolRules;
+
+const MARK_BASED_FIELDS: &str = "mark_price, unrealized_pnl and liquidation_price need a live \
+    mark price and are not stored; read them from the OMS GET /api/positions";
+
+/// Rules of a listed symbol; `None` for a symbol the build does not know
+/// (`SymbolRules::for_symbol` panics on those).
+fn rules(symbol: &str) -> Option<SymbolRules> {
+    std::panic::catch_unwind(|| SymbolRules::for_symbol(symbol)).ok()
+}
+
+#[derive(sqlx::FromRow)]
+struct PositionRow {
+    symbol: String,
+    side: String,
+    qty_lots: i64,
+    entry_price_ticks: i64,
+    leverage: i16,
+    used_margin_atoms: i64,
+    updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// GET /api/positions — the stored perpetual positions, one per symbol,
+/// ordered by symbol. Raw lots/ticks/atoms plus the display fields the
+/// OMS positions endpoint uses (`quantity`, `entry_price`, `used_margin`).
+pub(super) async fn handle_positions(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(p): Query<PageParams>,
+) -> Response {
+    let user_id = match auth_user(&s, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let paging = match Paging::parse(&p) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM positions WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(s.db.as_ref())
+        .await;
+    let rows = sqlx::query_as::<_, PositionRow>(
+        "SELECT symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, updated_at
+         FROM positions WHERE user_id = $1 ORDER BY symbol LIMIT $2 OFFSET $3",
+    )
+    .bind(user_id)
+    .bind(paging.page_size)
+    .bind(paging.offset())
+    .fetch_all(s.db.as_ref())
+    .await;
+    match (total, rows) {
+        (Ok(total), Ok(rows)) => {
+            let items = rows
+                .iter()
+                .map(|p| {
+                    let rules = rules(&p.symbol);
+                    json!({
+                        "symbol": p.symbol,
+                        "side": p.side,
+                        "qty_lots": p.qty_lots,
+                        "entry_price_ticks": p.entry_price_ticks,
+                        "leverage": p.leverage,
+                        "used_margin_atoms": p.used_margin_atoms,
+                        "quantity": rules.map(|r| r.lots_to_quantity(p.qty_lots)),
+                        "entry_price": rules.map(|r| r.ticks_to_price(p.entry_price_ticks)),
+                        "used_margin": AmountAtoms::from_atoms(p.used_margin_atoms).to_f64(),
+                        "updated_at": p.updated_at,
+                    })
+                })
+                .collect();
+            let mut body = page_body(items, paging, total);
+            body["margin_asset"] = json!(MARGIN_ASSET);
+            body["mark_based_fields"] = json!(MARK_BASED_FIELDS);
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        (Err(e), _) | (_, Err(e)) => db_error(e),
+    }
+}

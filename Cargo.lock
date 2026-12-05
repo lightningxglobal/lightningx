@@ -1699,6 +1699,7 @@ dependencies = [
  "chrono",
  "lightning-domain",
  "lightning-infra",
+ "lightning-model",
  "lightning-storage",
  "lightning-transport",
  "serde",

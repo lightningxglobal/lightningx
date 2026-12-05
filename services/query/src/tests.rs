@@ -66,15 +66,12 @@ async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
     let mut headers = HeaderMap::new();
     headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
     let state = State(AppState { db: Arc::new(pg.clone()) });
+    let paging = PageParams::default();
     let response = if uri == "trades" {
-        handle_trades(state, headers, Query(TradeQuery { symbol: None, limit: None }))
-            .await
-            .into_response()
+        handle_trades(state, headers, Query(TradeQuery { symbol: None, paging })).await
     } else {
         let status = (!uri.is_empty()).then(|| uri.to_string());
-        handle_orders(state, headers, Query(OrderQuery { symbol: None, status, limit: None }))
-            .await
-            .into_response()
+        handle_orders(state, headers, Query(OrderQuery { symbol: None, status, paging })).await
     };
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -82,7 +79,7 @@ async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
 }
 
 fn ids_and_statuses(rows: &Value) -> Vec<(i64, String)> {
-    let mut out: Vec<(i64, String)> = rows
+    let mut out: Vec<(i64, String)> = rows["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -151,11 +148,49 @@ async fn history_shows_closed_orders_and_trades_keep_their_order() {
 
     // The filled taker's order row is there, so its trade is the trader's.
     let trades = get(&pg, trader, "trades").await;
-    let trades = trades.as_array().unwrap();
+    let trades = trades["items"].as_array().unwrap();
     assert_eq!(trades.len(), 1);
     assert_eq!(trades[0]["side"], "buy");
     let maker_trades = get(&pg, maker, "trades").await;
-    assert_eq!(maker_trades.as_array().unwrap()[0]["side"], "sell");
+    assert_eq!(maker_trades["items"][0]["side"], "sell");
 
     cleanup(&pg, &[trader, maker]).await;
+}
+
+fn params(page: Option<&str>, page_size: Option<&str>, limit: Option<&str>) -> PageParams {
+    PageParams {
+        page: page.map(str::to_string),
+        page_size: page_size.map(str::to_string),
+        limit: limit.map(str::to_string),
+    }
+}
+
+#[test]
+fn paging_defaults_alias_and_refusals() {
+    let ok = |p: PageParams| Paging::parse(&p).ok().map(|p| (p.page, p.page_size, p.offset()));
+    assert_eq!(ok(params(None, None, None)), Some((1, 20, 0)));
+    assert_eq!(ok(params(Some("3"), Some("200"), None)), Some((3, 200, 400)));
+    assert_eq!(ok(params(None, None, Some("7"))), Some((1, 7, 0)), "limit is an alias");
+    for bad in [
+        params(None, Some("0"), None),
+        params(None, Some("201"), None),
+        params(None, Some("x"), None),
+        params(None, None, Some("100000")),
+        params(Some("0"), None, None),
+        params(Some("-1"), None, None),
+        params(Some(&i64::MAX.to_string()), None, None),
+        params(None, Some("5"), Some("5")),
+    ] {
+        let response = Paging::parse(&bad).unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[test]
+fn page_body_counts_pages() {
+    let p = Paging { page: 2, page_size: 20 };
+    let body = page_body(vec![], p, 41);
+    assert_eq!(body["total_pages"], 3);
+    assert_eq!(body["source"], "postgres");
+    assert_eq!(page_body(vec![], p, 0)["total_pages"], 0);
 }

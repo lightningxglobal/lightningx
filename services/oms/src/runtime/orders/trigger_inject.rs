@@ -110,7 +110,7 @@ pub(crate) async fn inject_trigger_order(
     if let Err(e) = sqlx::query(
         "INSERT INTO orders (id, user_id, symbol, side, order_type,
                              price_atoms, quantity_atoms, filled_atoms, status, freeze_price_atoms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'TRADING', 0)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'TRADING', $6)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(order_id)
@@ -138,7 +138,8 @@ pub(crate) async fn inject_trigger_order(
             price: Some(price_f),
             qty: qty_f,
             client_order_id: format!("trig-{trigger_id}"),
-            freeze_price: 0.0,
+            // The margin above was reserved at the execution price.
+            freeze_price: price_f,
             initial_margin_atoms: margin,
             provisional_persisted: false,
             first_reply_slot: None,
@@ -154,7 +155,7 @@ pub(crate) async fn inject_trigger_order(
         runtime_meta_cache,
         order_id as u64,
         user_id,
-        0.0,
+        price_f,
         qty_f,
         side,
         sym16,

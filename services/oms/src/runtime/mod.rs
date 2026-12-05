@@ -758,6 +758,69 @@ mod tests {
         cleanup_boot_user(&pg, user).await;
     }
 
+    /// A fired trigger-limit order rests with the margin reserved at its
+    /// execution price; its row and its runtime meta carry that price as
+    /// the freeze price, so a restart restores the same margin.
+    #[tokio::test]
+    async fn fired_trigger_limit_order_keeps_its_margin_price() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let order = boot_order_id();
+        let engine = lightning_domain::risk::RiskEngine::new();
+        engine.initialize_account(user, 1_000 * ONE_USDT);
+        let pending = Arc::new(DashMap::new());
+        let live = DashMap::new();
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
+        let price_ticks = rules.price_to_ticks(50_000.0).unwrap();
+        let qty_lots = rules.quantity_to_lots(0.01).unwrap();
+        inject_trigger_order(
+            &Arc::new(pg.clone()), &engine, &None, &pending, &live, 0, 0, order, user, "BTC_USDT", 0,
+            false, Some(price_ticks), qty_lots, /*already_marked=*/ true,
+        )
+        .await;
+
+        assert_eq!(engine.account_view(user).unwrap().order_margin, BUY_MARGIN);
+        let stored: i64 = sqlx::query_scalar("SELECT freeze_price_atoms FROM orders WHERE id = $1")
+            .bind(order)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(stored, 50_000 * ONE_USDT);
+        assert_eq!(runtime_meta(&live, order as u64).unwrap().freeze_price, 50_000.0);
+        assert_eq!(pending.get(&(order as u64)).unwrap().freeze_price, 50_000.0);
+
+        let restored = DashMap::new();
+        preload_open_orders(&pg, boot_shard(user), &restored).await.unwrap();
+        assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+        cleanup_boot_user(&pg, user).await;
+    }
+
+    /// Rows already written by trigger firing carry freeze price 0: the
+    /// preload restores them at the order price.
+    #[tokio::test]
+    async fn preload_restores_a_zero_freeze_price_at_the_order_price() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let order = boot_order_id();
+        insert_order(&pg, order, user, "TRADING", ONE_USDT / 100, 0).await;
+        sqlx::query("UPDATE orders SET freeze_price_atoms = 0, order_type = 'trigger-limit' WHERE id = $1")
+            .bind(order)
+            .execute(&pg)
+            .await
+            .unwrap();
+
+        let restored = DashMap::new();
+        preload_open_orders(&pg, boot_shard(user), &restored).await.unwrap();
+        assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+        cleanup_boot_user(&pg, user).await;
+    }
+
     /// The persisted trading account of `user`: `cash` with `order_margin`
     /// reserved, at `version`.
     async fn insert_risk_account(pg: &sqlx::PgPool, user: i64, cash: i64, order_margin: i64, version: i64) {

@@ -113,7 +113,8 @@ pub(crate) async fn preload_open_orders(
     });
     let rows: Vec<(i64, i64, String, String, Option<f64>, f64, f64)> = sqlx::query_as(
         "SELECT id, user_id, symbol, side,
-                COALESCE(freeze_price, COALESCE(price, 0.0)) AS freeze_price,
+                -- Fired trigger orders were written with freeze price 0.
+                COALESCE(NULLIF(freeze_price, 0), price, 0.0) AS freeze_price,
                 quantity, filled
          FROM orders WHERE status IN ('PENDING','TRADING')",
     )

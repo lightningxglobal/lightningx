@@ -500,7 +500,7 @@ mod tests {
     /// accepted mark reaches worker 0 and revalues the holder there.
     #[tokio::test]
     async fn posted_marks_are_validated_and_applied_on_the_worker() {
-        let (base, engine, queues, _) = mark_server(Duration::from_secs(30)).await;
+        let (base, engine, queues, _) = mark_server(Duration::from_secs(3600)).await;
         engine.transfer_in(7, 10_000_000_000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 1_000_000_000).unwrap();
         engine.on_fill(7, BTC, 0, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
@@ -639,7 +639,7 @@ mod tests {
     /// so the correction that follows it is accepted. No anchor: accepted.
     #[tokio::test]
     async fn a_bad_first_mark_is_refused_against_the_anchor() {
-        let (base, engine, queues, _) = mark_server(Duration::from_secs(30)).await;
+        let (base, engine, queues, _) = mark_server(Duration::from_secs(3600)).await;
         hold_btc(&engine);
         let bad = marks("idx", 1, &[("BTC_USDT", PRICE * 2)]);
         assert_eq!(post_marks(&base, Some(TOKEN), bad).await.1, ignored("BTC_USDT", "out_of_band"));
@@ -652,7 +652,7 @@ mod tests {
         assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000 * 21 / 20));
         assert!(engine.account_view(7).unwrap().mark_available);
 
-        let (base, engine, queues, _) = mark_server(Duration::from_secs(30)).await;
+        let (base, engine, queues, _) = mark_server(Duration::from_secs(3600)).await;
         let anywhere = marks("idx", 1, &[("BTC_USDT", PRICE * 2)]);
         assert_eq!(post_marks(&base, Some(TOKEN), anywhere).await.1["accepted"], 1, "nothing to compare with");
         assert_eq!(drain(&engine, &queues), 1);
@@ -666,7 +666,7 @@ mod tests {
     /// the dispute.
     #[tokio::test]
     async fn a_large_move_blocks_transfers_then_is_followed_after_three_posts() {
-        let (base, engine, queues, ctx) = mark_server(Duration::from_secs(30)).await;
+        let (base, engine, queues, ctx) = mark_server(Duration::from_secs(3600)).await;
         let span = Duration::from_millis(300);
         ctx.marks.set_confirm_min(span);
         hold_btc(&engine);
@@ -703,7 +703,7 @@ mod tests {
     /// Posts against a reference of 45 000 (accepted and applied), with
     /// the confirm span shrunk to `span`.
     async fn crashed_server(span: Duration) -> (String, Arc<RiskEngine>, MgmtQueues, Arc<Ctx>) {
-        let (base, engine, queues, ctx) = mark_server(Duration::from_secs(30)).await;
+        let (base, engine, queues, ctx) = mark_server(Duration::from_secs(3600)).await;
         ctx.marks.set_confirm_min(span);
         hold_btc(&engine);
         assert_eq!(post_marks(&base, Some(TOKEN), marks("idx", 1, &[("BTC_USDT", PRICE)])).await.1["accepted"], 1);
@@ -811,7 +811,7 @@ mod tests {
     /// is refused so one bad post cannot lock a (source, symbol) pair.
     #[tokio::test]
     async fn a_runaway_seq_is_refused() {
-        let (base, _engine, _queues, _) = mark_server(Duration::from_secs(30)).await;
+        let (base, _engine, _queues, _) = mark_server(Duration::from_secs(3600)).await;
         let huge = marks("idx", u64::MAX, &[("BTC_USDT", PRICE)]);
         assert_eq!(post_marks(&base, Some(TOKEN), huge).await.1, ignored("BTC_USDT", "bad_seq"));
         let over = marks("idx", (1 << 53) + 1, &[("BTC_USDT", PRICE)]);

@@ -122,7 +122,9 @@ pub(super) async fn forward(
                 .http
                 .get(format!("{base}/mgmt/v1/transfers"))
                 .query(&[("user_id", user)]);
-            match query.get("limit").map(|limit| limit.parse::<i64>()) {
+            // An empty `limit=` means the default, like an absent one.
+            let limit = query.get("limit").filter(|limit| !limit.is_empty());
+            match limit.map(|limit| limit.parse::<i64>()) {
                 None => call,
                 Some(Ok(limit)) => call.query(&[("limit", limit)]),
                 Some(Err(_)) => return error(StatusCode::BAD_REQUEST, "limit must be an integer"),
@@ -138,7 +140,8 @@ pub(super) async fn forward(
 }
 
 /// Returns the management reply as-is, except that a 401 (the gateway's
-/// token is wrong) and a transport failure or timeout become 502.
+/// token is wrong), a 421 (the target list is not in shard order) and a
+/// transport failure or timeout become 502.
 async fn send(call: reqwest::RequestBuilder, shard: u16) -> Response {
     let unavailable = || error(StatusCode::BAD_GATEWAY, "OMS management port unavailable");
     let reply = match call.send().await {
@@ -151,6 +154,10 @@ async fn send(call: reqwest::RequestBuilder, shard: u16) -> Response {
     let status = reply.status();
     if status == StatusCode::UNAUTHORIZED {
         tracing::error!(target: LOG_TARGET, shard, "OMS management port rejected OMS_MGMT_TOKEN");
+        return unavailable();
+    }
+    if status == StatusCode::MISDIRECTED_REQUEST {
+        tracing::error!(target: LOG_TARGET, shard, "GATEWAY_OMS_MGMT_TARGETS is not in shard order");
         return unavailable();
     }
     let content_type = reply.headers().get(header::CONTENT_TYPE).cloned();
@@ -326,8 +333,17 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
+        let response = forward(
+            &gateway,
+            Some(&client),
+            request(Method::GET, "/api/transfers?limit=", Some(5), None),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2].0, "/mgmt/v1/transfers?user_id=5");
         assert_eq!(seen[0].0, "/mgmt/v1/transfers");
         assert_eq!(
             seen[0].2,
@@ -372,6 +388,21 @@ mod tests {
         let headers = format!("{:?}", response.headers());
         let body = body_json(response).await.to_string();
         assert!(!headers.contains(TOKEN) && !body.contains(TOKEN));
+    }
+
+    #[tokio::test]
+    async fn management_421_is_502() {
+        let (addr, seen) = fake_mgmt(0, StatusCode::MISDIRECTED_REQUEST).await;
+        let client = MgmtClient::new(&addr, TOKEN.into(), 1).unwrap();
+
+        let response = forward(
+            &gateway(1),
+            Some(&client),
+            request(Method::GET, "/api/trading-account", Some(5), None),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

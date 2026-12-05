@@ -6,7 +6,6 @@ pub(crate) fn run_order_send(
     order_meta_cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
     pending_orders: Arc<DashMap<u64, tokio::sync::oneshot::Sender<lightning_transport::OrderUpdateMsg>>>,
     pending_meta: Arc<DashMap<u64, lightning_transport::OrderMeta>>,
-    account_cache_send: Arc<DashMap<i64, std::collections::HashMap<String, lightning_domain::money::AccountBalance>>>,
     risk_engine_send: Arc<lightning_domain::risk::RiskEngine>,
     user_tx: Arc<crate::entry::rest::UserTxRegistry>,
     persist_local_rejection: Arc<crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>,
@@ -178,14 +177,7 @@ pub(crate) fn run_order_send(
                     let sym = std::str::from_utf8(&symbol)
                         .unwrap_or("")
                         .trim_end_matches('\0');
-                    let (_, quote_asset) = sym.split_once('_').unwrap_or(("BTC", "USDT"));
                     let initial_margin_atoms = meta.initial_margin_atoms;
-                    // atoms → USDT is 1e8 (S2); the old /100.0 was a
-                    // cents-era leftover that inflated the freeze by
-                    // 1e6× and silently rejected every cross-desk
-                    // order (found while wiring S5).
-                    let margin_usdt =
-                        AmountAtoms::from_atoms(initial_margin_atoms).to_f64();
                     let mut reject = |reason: &str| {
                         if let Some(frame) = CounterForwardWsFrame::new(
                             user_id,
@@ -268,11 +260,6 @@ pub(crate) fn run_order_send(
                         reject(reason);
                         continue;
                     }
-                    if !try_freeze_cache(&account_cache_send, user_id, quote_asset, margin_usdt) {
-                        risk_engine_send.release_order_margin(user_id, initial_margin_atoms);
-                        reject("Insufficient balance");
-                        continue;
-                    }
                     remember_runtime_order(
                         &order_meta_cache,
                         order_id,
@@ -291,7 +278,6 @@ pub(crate) fn run_order_send(
                             forward_origin_send.remove(&order_id);
                             remove_runtime_order(&order_meta_cache, order_id, order_id);
                             risk_engine_send.release_order_margin(user_id, initial_margin_atoms);
-                            release_cache_frozen(&account_cache_send, user_id, quote_asset, margin_usdt);
                             log_counter_forward_publish_failure(
                                 &counter_forward_publish_failures,
                                 "owner_to_engine_new_order",
@@ -303,7 +289,6 @@ pub(crate) fn run_order_send(
                         forward_origin_send.remove(&order_id);
                         remove_runtime_order(&order_meta_cache, order_id, order_id);
                         risk_engine_send.release_order_margin(user_id, initial_margin_atoms);
-                        release_cache_frozen(&account_cache_send, user_id, quote_asset, margin_usdt);
                         reject(&format!("No engine for symbol: {}", sym));
                     }
                 }

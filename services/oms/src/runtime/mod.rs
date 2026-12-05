@@ -1545,7 +1545,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let pending_orders = state.pending_orders.clone();
         let persist_local_rejection = persist_pub.clone();
         let user_tx = state.user_tx.clone();
-        let account_cache_send = account_cache.clone();
         let risk_engine_send = state.risk_engine.clone();
         let counter_forward_channel_send = cf_channel.clone();
         let spin_tracer = tracer.clone();
@@ -1575,7 +1574,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     order_meta_cache,
                     pending_orders,
                     pending_meta,
-                    account_cache_send,
                     risk_engine_send,
                     user_tx,
                     persist_local_rejection,

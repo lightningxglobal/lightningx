@@ -334,10 +334,12 @@ fn a_posted_mark_is_set_directly() {
 fn a_stale_posted_mark_counts_as_no_mark() {
     let engine = engine_with(1000);
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
-    engine.set_mark_stale_after_ms(20);
     engine.set_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
     assert_eq!(engine.account_view(UID).unwrap().transferable, 900);
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    // Aged by the threshold, not by racing the clock: at 0 ms any mark at
+    // least 1 ms old is stale.
+    engine.set_mark_stale_after_ms(0);
+    std::thread::sleep(std::time::Duration::from_millis(2));
     for view in [engine.account_view(UID).unwrap(), engine.stored_account_view(UID).unwrap()] {
         assert_eq!((view.transferable, view.mark_available), (0, false), "{view:?}");
     }
@@ -345,6 +347,44 @@ fn a_stale_posted_mark_counts_as_no_mark() {
     // The last mark is still the one liquidation uses.
     assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1000));
 
+    engine.set_mark_stale_after_ms(30_000);
     engine.set_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
     assert_eq!(engine.transfer_out(UID, 900, |_| {}), Ok(()));
+}
+
+/// While posts of a symbol are being refused as out of band, its mark
+/// counts as no mark. Only a mark accepted after the latest dispute clears
+/// it: one accepted earlier but applied later does not.
+#[test]
+fn a_disputed_mark_counts_as_no_mark_until_a_later_accepted_one() {
+    let engine = engine_with(1000);
+    open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
+    let btc = sym(b"BTC_USDT");
+    let before = engine.mark_dispute_epoch(&btc);
+    engine.set_mark_price(btc, 1000, SCALE);
+    let epoch = engine.dispute_mark(btc);
+    for view in [engine.account_view(UID).unwrap(), engine.stored_account_view(UID).unwrap()] {
+        assert_eq!((view.transferable, view.mark_available), (0, false), "{view:?}");
+    }
+    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+    engine.clear_mark_dispute(btc, before);
+    assert!(!engine.account_view(UID).unwrap().mark_available, "accepted before the dispute");
+    engine.clear_mark_dispute(btc, epoch);
+    assert!(engine.account_view(UID).unwrap().mark_available);
+    assert_eq!(engine.transfer_out(UID, 900, |_| {}), Ok(()));
+}
+
+/// The reference for a first posted mark: the last mark, else a fill's
+/// seed, else a holder's entry price (hydrated positions seed nothing).
+#[test]
+fn mark_anchor_falls_back_to_a_holders_entry_price() {
+    let engine = engine_with(1000);
+    let btc = sym(b"BTC_USDT");
+    assert_eq!(engine.mark_anchor_ticks(&btc), None);
+    open_long(&engine, btc, 1000, 100);
+    assert_eq!(engine.mark_anchor_ticks(&btc), Some(1000));
+    engine.mark_prices.remove(&btc); // as after a hydrate
+    assert_eq!(engine.mark_anchor_ticks(&btc), Some(1000));
+    engine.set_mark_price(btc, 1100, SCALE);
+    assert_eq!(engine.mark_anchor_ticks(&btc), Some(1100));
 }

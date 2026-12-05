@@ -81,10 +81,14 @@ impl RiskEngine {
 
     /// The scale of the symbol's mark if it may be used for transfers out
     /// and the account view: there has been a mark-price update in this
-    /// process and, if it was posted, it is not stale. The single place
-    /// that decides "this symbol has a mark". O(1); reads the clock only
-    /// for a posted mark.
+    /// process, the symbol is not disputed and, if the mark was posted, it
+    /// is not stale. The single place that decides "this symbol has a
+    /// mark". O(1): two map reads, one after the other; reads the clock
+    /// only for a posted mark.
     fn usable_mark_scale(&self, symbol: &[u8; 16]) -> Option<i64> {
+        if self.mark_disputed(symbol) {
+            return None;
+        }
         let mark = self.mark_updated_symbols.get(symbol)?;
         if mark.source == MarkSource::Posted && self.is_stale(&mark) {
             return None;

@@ -32,6 +32,11 @@ pub struct RiskEngine {
     /// transfers out and the account view (`MARK_STALE_MS`). Liquidation
     /// keeps using the last mark regardless.
     mark_stale_after_ms: AtomicU64,
+    /// Symbol → (epoch, disputed). The management side disputes a symbol
+    /// while it refuses posts as out of band; until a mark accepted after
+    /// the latest dispute is applied, the symbol counts as having no mark
+    /// for transfers out and the account view. Liquidation ignores it.
+    mark_disputes: DashMap<[u8; 16], (u64, bool)>,
 }
 
 /// Where a symbol's mark last came from.
@@ -63,6 +68,7 @@ impl RiskEngine {
             insurance_fund_atoms: AtomicI64::new(0),
             mark_updated_symbols: DashMap::new(),
             mark_stale_after_ms: AtomicU64::new(DEFAULT_MARK_STALE_MS),
+            mark_disputes: DashMap::new(),
         })
     }
 

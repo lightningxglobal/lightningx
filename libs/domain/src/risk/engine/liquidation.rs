@@ -183,6 +183,48 @@ impl RiskEngine {
             .is_some_and(|m| m.source == MarkSource::Posted && self.is_stale(&m))
     }
 
+    /// The price a first posted mark is checked against: the current mark
+    /// (a fill seeds it), else the entry price of one holder of the symbol
+    /// (hydrated positions seed no mark). None when nobody holds it.
+    pub fn mark_anchor_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {
+        if let Some(mark) = self.mark_prices.get(symbol).map(|v| *v) {
+            return Some(mark);
+        }
+        // No guard nested: the index guard is dropped before positions.
+        let holder = {
+            let holders = self.symbol_position_index.get(symbol)?;
+            holders.iter().next().copied()?
+        };
+        self.positions.get(&(holder, *symbol)).map(|p| p.entry_price_ticks)
+    }
+
+    /// Marks the symbol disputed and returns the new dispute epoch.
+    pub fn dispute_mark(&self, symbol: [u8; 16]) -> u64 {
+        let mut dispute = self.mark_disputes.entry(symbol).or_insert((0, false));
+        dispute.0 += 1;
+        dispute.1 = true;
+        dispute.0
+    }
+
+    /// The current dispute epoch; a mark accepted now carries it.
+    pub fn mark_dispute_epoch(&self, symbol: &[u8; 16]) -> u64 {
+        self.mark_disputes.get(symbol).map_or(0, |d| d.0)
+    }
+
+    /// Ends the dispute if no new one was raised since the mark carrying
+    /// `epoch` was accepted.
+    pub fn clear_mark_dispute(&self, symbol: [u8; 16], epoch: u64) {
+        if let Some(mut dispute) = self.mark_disputes.get_mut(&symbol)
+            && dispute.0 == epoch
+        {
+            dispute.1 = false;
+        }
+    }
+
+    pub(super) fn mark_disputed(&self, symbol: &[u8; 16]) -> bool {
+        self.mark_disputes.get(symbol).is_some_and(|d| d.1)
+    }
+
     pub fn set_mark_stale_after_ms(&self, ms: u64) {
         self.mark_stale_after_ms.store(ms, Ordering::Relaxed);
     }

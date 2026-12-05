@@ -321,7 +321,6 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | GET | `/api/klines` | — | Historical OHLCV candles |
 | POST | `/api/test-funds` | JWT | Add sandbox funds to the authenticated user |
 | POST | `/api/robot-funds` | Robot JWT | Fund the market-maker service account |
-| POST | `/api/seed-demo` | — | Seed demo data for local/testnet runs |
 | POST | `/api/debug/mark-price` | Test-only | Force mark price when `TEST_ENDPOINTS=1` |
 | GET | `/metrics` | — | Process metrics |
 

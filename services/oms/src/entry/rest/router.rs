@@ -79,9 +79,26 @@ pub(super) fn trading_routes() -> Router<AppState> {
         .route("/api/user/password", patch(handle_change_password))
         .route("/api/test-funds", post(handle_test_funds))
         .route("/api/robot-funds", post(handle_robot_funds))
-        .route("/api/seed-demo", post(handle_seed_demo))
         // Debug endpoint: only active when TEST_ENDPOINTS=1 env var is set.
         // Forces mark price for a symbol — used by integration tests to drive
         // liquidations without relying on live market data.
         .route("/api/debug/mark-price", post(handle_debug_mark_price))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower_service::Service;
+
+    /// Demo seeding froze wallet funds and inserted orders the engine never
+    /// saw; it is not served any more.
+    #[tokio::test]
+    async fn demo_seeding_is_not_routed() {
+        let mut app = router(crate::entry::rest::test_state(1));
+        let request = axum::http::Request::post("/api/seed-demo")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.call(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 }

@@ -213,6 +213,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string())
         .split(',')
         .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .collect();
     // Each symbol thread and the restore below take SymbolRules::for_symbol
     // on these: refuse to start without rules.

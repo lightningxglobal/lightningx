@@ -192,10 +192,22 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         // Readiness: the reborn engine publishes into new publications, and
         // whatever it publishes before this test's subscriptions connect is
         // lost. Probe with a non-crossing IOC (zero fill, no trade id
-        // consumed) until the reborn engine answers that probe on the
-        // response stream; only an update for a probe id counts.
+        // consumed) until the reborn engine answers on the response stream;
+        // only an update for a probe or boot-window id counts.
+        //
+        // Boot window: meanwhile, every ~2 ms, publish a resting GTC buy of
+        // 1 lot at 100 (above the bids, below the asks) with its own id. The
+        // archive records them whether or not the engine runs, so they land
+        // before, inside or after the boot's replay/live hand-off. Each must
+        // be applied exactly once: a copy applied twice (replay + live) is
+        // refused by the engine as a duplicate id, published as a REJECTED
+        // update for that id; and the sell below must fill each exactly once.
         const PROBE_BASE: u64 = 9_100_000;
+        const BOOT_BASE: u64 = 9_200_000;
         let mut probe_id = PROBE_BASE;
+        let mut boot_ids: Vec<u64> = Vec::new();
+        let mut boot_rejects: Vec<u64> = Vec::new();
+        let mut next_boot = BOOT_BASE;
         wait_for("reborn engine answers a non-crossing probe", Duration::from_secs(60), || {
             let probe = req(probe_id, Side::Buy, 100, 1, resp_stream, TimeInForce::IOC);
             client.do_work();
@@ -203,19 +215,29 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
             eprintln!("probe {probe_id} published={sent}");
             probe_id += 1;
             let until = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < until {
+            let mut ready = false;
+            while Instant::now() < until && !ready {
                 client.do_work();
+                let boot = req(next_boot, Side::Buy, 100, 1, resp_stream, TimeInForce::GTC);
+                if order_pub.publish_new_order(&boot).is_ok() {
+                    boot_ids.push(next_boot);
+                    next_boot += 1;
+                }
                 updates.do_work();
                 while let Some(m) = updates.poll() {
                     let (kind, coid) = (m.kind, m.client_order_id);
                     eprintln!("readiness update kind={kind} client={coid}");
-                    if coid >= PROBE_BASE {
-                        return Some(());
+                    if coid >= BOOT_BASE && m.kind() == Some(OrderUpdateKind::Rejected) {
+                        boot_rejects.push(coid);
                     }
+                    ready |= coid >= PROBE_BASE;
                 }
+                std::thread::sleep(Duration::from_millis(2));
             }
-            None
+            ready.then_some(())
         });
+        eprintln!("boot window: published {} boot orders {:?}..", boot_ids.len(), boot_ids.first());
+        assert!(!boot_ids.is_empty(), "boot-window orders must be published");
 
         // After restart the reborn engine restored its book from the
         // snapshot (no genesis replay). PROVE the restored liquidity is
@@ -268,6 +290,9 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
                 let kind = m.kind();
                 let (order, coid) = (m.order_id, m.client_order_id);
                 eprintln!("post-restart update kind={} order={order} client={coid} trade_id={:?}", { m.kind }, m.taker_trade_id());
+                if coid >= BOOT_BASE && kind == Some(OrderUpdateKind::Rejected) {
+                    boot_rejects.push(coid);
+                }
                 if kind == Some(OrderUpdateKind::TakerExecution) && order == cross_id {
                     cross_ids.push(m.taker_trade_id().expect("a new engine's taker execution carries its trade id"));
                 }
@@ -306,6 +331,46 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
                 "trade stream ids {stream_cross:?} disagree with taker executions {cross_ids:?}"
             );
         }
+
+        // Boot window, part 2: one IOC sell at 100 takes every resting bid
+        // at 100, i.e. the boot-window orders. Each must fill exactly once
+        // (1 lot, one trade id each), and the ids continue right after the
+        // cross's, so nothing consumed an id in between.
+        let sweep_id = 9_300_000u64;
+        let sweep = req(sweep_id, Side::Sell, 100, boot_ids.len() as i64 + 5, resp_stream, TimeInForce::IOC);
+        wait_for("publish boot-window sweep", Duration::from_secs(5), || {
+            client.do_work();
+            order_pub.publish_new_order(&sweep).ok()
+        });
+        let mut swept: Vec<(u64, u64)> = Vec::new(); // (maker, trade id)
+        let sweep_filled = wait_for("boot-window sweep answers", Duration::from_secs(10), || {
+            client.do_work();
+            updates.do_work();
+            while let Some(m) = updates.poll() {
+                let kind = m.kind();
+                let (order, coid) = (m.order_id, m.client_order_id);
+                eprintln!("sweep update kind={} order={order} client={coid} trade_id={:?}", { m.kind }, m.taker_trade_id());
+                if coid >= BOOT_BASE && coid != sweep_id && kind == Some(OrderUpdateKind::Rejected) {
+                    boot_rejects.push(coid);
+                }
+                if kind == Some(OrderUpdateKind::TakerExecution) && order == sweep_id {
+                    swept.push((coid, m.taker_trade_id().expect("trade id")));
+                }
+                if coid == sweep_id && kind != Some(OrderUpdateKind::TakerExecution) {
+                    let q: f64 = m.fill_qty;
+                    return Some(q);
+                }
+            }
+            None
+        });
+        assert!(boot_rejects.is_empty(), "boot-window orders applied twice (duplicate rejects): {boot_rejects:?}");
+        let mut makers: Vec<u64> = swept.iter().map(|&(maker, _)| maker).collect();
+        makers.sort_unstable();
+        assert_eq!(makers, boot_ids, "every boot-window order rests exactly once ({sweep_filled} filled)");
+        let sweep_ids: Vec<u64> = swept.iter().map(|&(_, id)| id).collect();
+        let last_cross = *cross_ids.last().unwrap();
+        let expected: Vec<u64> = (1..=sweep_ids.len() as u64).map(|i| last_cross + i).collect();
+        assert_eq!(sweep_ids, expected, "no trade id consumed between the cross and the sweep");
         drop(engine);
         filled
     })

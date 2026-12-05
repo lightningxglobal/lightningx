@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use common::*;
 use lightning_infra::db;
+use lightning_domain::money::AmountAtoms;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -94,7 +95,8 @@ async fn equity(http: &reqwest::Client, user: i64) -> i64 {
         .json()
         .await
         .expect("trading account json");
-    account["equity_atoms"].as_i64().expect("equity")
+    let equity = account["equity"].as_str().expect("equity is a decimal string");
+    AmountAtoms::from_decimal_str(equity).expect("equity decimal").atoms()
 }
 
 async fn wallet(pg: &PgPool, user: i64) -> i64 {

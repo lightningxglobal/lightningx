@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use common::*;
 use lightning_infra::db;
+use lightning_domain::money::AmountAtoms;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -54,6 +55,12 @@ fn url(path: &str) -> String {
 
 async fn get(http: &reqwest::Client, path: &str) -> Value {
     http.get(url(path)).bearer_auth(TOKEN).send().await.expect(path).json().await.expect(path)
+}
+
+/// The `transferable` decimal string of a trading-account view, in atoms.
+fn transferable(account: &Value) -> i64 {
+    let text = account["transferable"].as_str().unwrap_or_else(|| panic!("transferable: {account}"));
+    AmountAtoms::from_decimal_str(text).expect("transferable decimal").atoms()
 }
 
 async fn wait_mgmt_up(http: &reqwest::Client) {
@@ -194,7 +201,7 @@ async fn posted_marks_gate_transfers_out() {
     let marks = get(&http, "/mgmt/v1/mark-prices").await;
     assert_eq!((&marks["marks"][0]["source"], &marks["marks"][0]["fresh"]), (&json!("e2e"), &json!(true)));
     // Profit is not transferable: only free cash is.
-    assert_eq!(account["transferable_atoms"], CASH - MARGIN, "{account}");
+    assert_eq!(transferable(&account), CASH - MARGIN, "{account}");
     let too_much = transfer_out(&http, user, CASH - MARGIN + 1, "out-too-much").await;
     assert_eq!(too_much["reject_reason"], "insufficient_transferable");
     let out = transfer_out(&http, user, 10 * ONE_USDT, "out-marked").await;
@@ -204,7 +211,7 @@ async fn posted_marks_gate_transfers_out() {
     tokio::time::sleep(Duration::from_millis(STALE_MS + 500)).await;
     assert_eq!(get(&http, "/mgmt/v1/health").await["marks_fresh"], false);
     let account = get(&http, &path).await;
-    assert_eq!((&account["mark_available"], &account["transferable_atoms"]), (&json!(false), &json!(0)));
+    assert_eq!((&account["mark_available"], transferable(&account)), (&json!(false), 0));
     let stale = transfer_out(&http, user, ONE_USDT, "out-stale").await;
     assert_eq!((&stale["status"], &stale["reject_reason"]), (&json!("rejected"), &json!("no_mark_price")));
 

@@ -1307,6 +1307,41 @@ mod tests {
         cleanup_boot_user(&pg, user).await;
     }
 
+    /// A market order in flight at the crash is live in PostgreSQL with no
+    /// price (or a cap). It never rests, so it holds no margin after the
+    /// restart, and it must not refuse a split-mode boot.
+    #[tokio::test]
+    async fn preload_restores_live_market_orders_with_no_margin() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let (uncapped, capped) = (boot_order_id(), boot_order_id());
+        for (id, price) in [(uncapped, None), (capped, Some(50_000 * ONE_USDT))] {
+            sqlx::query(
+                "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                                     price_atoms, quantity_atoms)
+                 VALUES ($1, $2, 'BTC_USDT', 1, 2, 2, 1, 1, $3, $4)",
+            )
+            .bind(id)
+            .bind(user)
+            .bind(price)
+            .bind(ONE_USDT / 100)
+            .execute(&pg)
+            .await
+            .unwrap();
+        }
+
+        let restored = DashMap::new();
+        let result = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), true, &restored).await;
+        cleanup_boot_user(&pg, user).await;
+        result.expect("a live market order must not refuse the boot");
+        for id in [uncapped, capped] {
+            assert_eq!(runtime_meta(&restored, id as u64).unwrap().remaining_margin_atoms, 0, "order {id}");
+        }
+    }
+
     /// A fired trigger-limit order rests with the margin reserved at its
     /// execution price; its row stores that price (the child of the
     /// trigger: pending, source trigger, parent = trigger id) and its

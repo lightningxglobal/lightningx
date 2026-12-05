@@ -121,8 +121,8 @@ pub(crate) async fn preload_open_orders(
     // The margin price of a restored order is its stored price: a limit
     // order's limit, a capped market order's cap (migration 040 dropped
     // the separate freeze price).
-    let rows: Vec<(i64, i64, String, i16, Option<f64>, f64, f64)> = sqlx::query_as(
-        "SELECT id, user_id, symbol, side,
+    let rows: Vec<(i64, i64, String, i16, i16, Option<f64>, f64, f64)> = sqlx::query_as(
+        "SELECT id, user_id, symbol, side, order_type,
                 price_atoms::float8 / 1e8::float8 AS freeze_price,
                 quantity_atoms::float8 / 1e8::float8 AS quantity,
                 filled_atoms::float8 / 1e8::float8 AS filled
@@ -153,7 +153,7 @@ pub(crate) async fn preload_open_orders(
             executions.entry(order).or_default().push((price, size));
         }
     }
-    for (id, user_id, symbol, side, freeze_price, quantity, filled) in rows {
+    for (id, user_id, symbol, side, order_type, freeze_price, quantity, filled) in rows {
         if !owns_user(user_id) {
             continue;
         }
@@ -173,22 +173,30 @@ pub(crate) async fn preload_open_orders(
         let Some(side) = u8::try_from(side).ok().and_then(Side::from_code) else {
             anyhow::bail!("open order {id} of user {user_id}: unknown side code {side}");
         };
-        let remaining_margin_atoms = match restored_order_margin(
-            &symbol,
-            freeze_price.unwrap_or(0.0),
-            quantity,
-            filled,
-            executions.remove(&id).unwrap_or_default(),
-        ) {
-            Ok(margin) => margin,
-            Err(error) if refuse_inconsistent => anyhow::bail!("restore order {id}: {error}"),
-            Err(error) => {
-                let margin = full_order_margin(&symbol, freeze_price.unwrap_or(0.0), quantity);
-                tracing::error!(
-                    order_id = id, user_id, %error, restored_margin_atoms = margin,
-                    "open order restored with its full initial margin"
-                );
-                margin
+        // A market order (in flight at the crash, with or without a price
+        // cap) never rests: it holds no margin after the restart.
+        let market = order_type == i16::from(lightning_model::OrderType::Market.code());
+        let remaining_margin_atoms = if market || freeze_price.is_none() {
+            executions.remove(&id);
+            0
+        } else {
+            match restored_order_margin(
+                &symbol,
+                freeze_price.unwrap_or(0.0),
+                quantity,
+                filled,
+                executions.remove(&id).unwrap_or_default(),
+            ) {
+                Ok(margin) => margin,
+                Err(error) if refuse_inconsistent => anyhow::bail!("restore order {id}: {error}"),
+                Err(error) => {
+                    let margin = full_order_margin(&symbol, freeze_price.unwrap_or(0.0), quantity);
+                    tracing::error!(
+                        order_id = id, user_id, %error, restored_margin_atoms = margin,
+                        "open order restored with its full initial margin"
+                    );
+                    margin
+                }
             }
         };
         open_order_meta.insert(

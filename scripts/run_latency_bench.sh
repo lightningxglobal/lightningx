@@ -71,7 +71,7 @@ trap cleanup EXIT
 
 # ── Reset DB ──────────────────────────────────────────────────────────────────
 psql "$DATABASE_URL" -c \
-  "UPDATE orders SET status='CANCELED', updated_at=NOW() WHERE status IN ('PENDING','TRADING');" \
+  "UPDATE orders SET status=5, reason=2, updated_at=NOW() WHERE status IN (1,2,3);" \
   >/dev/null 2>&1 || true
 
 # ── Start exchange-engine ──────────────────────────────────────────────────────

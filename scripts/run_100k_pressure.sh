@@ -87,9 +87,9 @@ pkill -f "exchange-engine|desk-server|market-data-gateway|redis-writer|pg-writer
 sleep 1
 if $IS_LINUX; then
   docker exec work-postgres-1 psql -U user mydb -c \
-    "UPDATE orders SET status='CANCELED', updated_at=NOW() WHERE status IN ('PENDING','TRADING');"
+    "UPDATE orders SET status=5, reason=2, updated_at=NOW() WHERE status IN (1,2,3);"
 else
-  psql "$DATABASE_URL" -c "UPDATE orders SET status='CANCELED', updated_at=NOW() WHERE status IN ('PENDING','TRADING');"
+  psql "$DATABASE_URL" -c "UPDATE orders SET status=5, reason=2, updated_at=NOW() WHERE status IN (1,2,3);"
   psql "$DATABASE_URL" -c "UPDATE accounts SET frozen=0, updated_at=NOW() WHERE frozen <> 0;"
 fi
 

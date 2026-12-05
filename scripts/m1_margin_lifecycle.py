@@ -191,7 +191,7 @@ COMMIT;
         pg = next((r for r in after["orders"] if r["id"] == order_id), {})
         check("cancel_case.terminal_pg",
               (pg.get("status"), pg.get("quantity_atoms"), pg.get("filled_atoms")),
-              ("CANCELED", 5 * ATOMS, filled * ATOMS))
+              (5, 5 * ATOMS, filled * ATOMS))  # 5 = canceled
         check("cancel_case.risk_reservations_after",
               [r["order_margin_atoms"] for r in after["risk"]], [0, 0])
         check("cancel_case.same_position", after["positions"], before["positions"])

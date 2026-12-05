@@ -353,9 +353,9 @@ def run_case(case, layout, args, directory, aeron_dir):
                      "PG matching events", children)
         except RuntimeError as error:
             stats["pg_wait_error"] = str(error)
-        status = "PENDING" if case.interval else "CANCELED"
+        status = 2 if case.interval else 5  # open / canceled
         row_counts = sql(f"""
-            SELECT count(*), count(*) FILTER (WHERE status='{status}' AND filled_atoms=0)
+            SELECT count(*), count(*) FILTER (WHERE status={status} AND filled_atoms=0)
               FROM orders;
             SELECT count(*), count(*) FILTER (WHERE response_stream_id<>200+mod(participant_id,{case.shards}))
               FROM matching_events;

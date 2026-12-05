@@ -345,7 +345,7 @@ def main():
             if matcher_restart:
                 journal = output / "executions" / "BTC_USDT.log"
                 assert journal.is_file(), "matcher did not commit its execution to the local journal"
-            wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "PENDING",
+            wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "2",
                      "resting order in PostgreSQL", child_processes)
             wait_for(lambda: int(sql(
                 "SELECT order_margin_atoms FROM risk_accounts WHERE user_id=5"
@@ -378,7 +378,7 @@ def main():
                 f"{name} replay", child_processes,
             )
             order_request("DELETE", f"/api/orders/{order_id}")
-            wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "CANCELED",
+            wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "5",
                      "cancel after matcher restart", child_processes)
             assert sql(f"SELECT count(*) FROM matching_events WHERE order_id={order_id}") == "2"
             assert sql(f"SELECT COUNT(*) FROM matching_events WHERE order_id={order_id} AND response_stream_id <> 201") == "0"
@@ -465,7 +465,7 @@ def main():
             SELECT count(*) FROM matching_events
             WHERE response_stream_id <> 200 + (participant_id % 2)
         """) == "0"
-        assert sql("SELECT count(*) FROM orders WHERE status = 'CANCELED'") == "24"
+        assert sql("SELECT count(*) FROM orders WHERE status = 5") == "24"
         wait_for(lambda: sql(
             "SELECT COALESCE(sum(order_margin_atoms), 0) FROM risk_accounts WHERE user_id IN (5, 6)"
         ) == "0", "order margin released", child_processes)

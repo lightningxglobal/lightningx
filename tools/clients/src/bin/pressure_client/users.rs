@@ -62,7 +62,7 @@ pub(super) async fn ensure_user(
             .send()
             .await;
     }
-    transfer_to_trading(http, base_url, idx, &token).await?;
+    transfer_to_trading(http, base_url, user_id, &token).await?;
     Ok(UserToken { user_id, token })
 }
 
@@ -72,11 +72,12 @@ pub(super) async fn ensure_user(
 async fn transfer_to_trading(
     http: &reqwest::Client,
     base_url: &str,
-    idx: usize,
+    user_id: i64,
     token: &str,
 ) -> anyhow::Result<()> {
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let client_transfer_id = format!("pressure-{idx}-{}", started.as_secs());
+    let client_transfer_id =
+        format!("pressure-{user_id}-{}-{}", std::process::id(), started.as_secs());
     let resp = http
         .post(format!("{base_url}/api/transfers"))
         .bearer_auth(token)
@@ -88,9 +89,14 @@ async fn transfer_to_trading(
         .send()
         .await?;
     let status = resp.status();
-    let body: Value = resp.json().await?;
+    let text = resp.text().await?;
+    if !status.is_success() {
+        anyhow::bail!("transfer {client_transfer_id} failed: {status} {text}");
+    }
+    let body: Value = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("transfer {client_transfer_id}: {e}: {status} {text}"))?;
     match body["status"].as_str() {
-        Some("pending" | "done") if status.is_success() => Ok(()),
+        Some("pending" | "done") => Ok(()),
         Some("rejected") if body["reject_reason"] == "insufficient_funding" => {
             warn!("transfer {client_transfer_id} rejected: wallet has too little");
             Ok(())
@@ -187,14 +193,39 @@ pub(super) fn setup_users_from_csv(cfg: &Config, path: &str) -> anyhow::Result<A
 pub(super) async fn setup_users(cfg: &Config) -> anyhow::Result<Arc<Vec<UserToken>>> {
     // Fast path: pre-built CSV + local JWT sign. Used for 400K+ load tests
     // where HTTP register/login would dominate setup time.
-    if let Ok(path) = std::env::var("PRESSURE_TOKENS_CSV") {
-        return setup_users_from_csv(cfg, &path);
-    }
-
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(64)
         .build()?;
+    use futures::stream::{FuturesUnordered, StreamExt};
+    let parallel = env_usize("PRESSURE_SETUP_PARALLEL", 32).max(1);
+
+    if let Ok(path) = std::env::var("PRESSURE_TOKENS_CSV") {
+        // The self-signed tokens are bearer tokens too: fund each user's
+        // trading account the same way, dropping a user whose transfer fails
+        // as ensure_user does.
+        let loaded = setup_users_from_csv(cfg, &path)?;
+        let started = Instant::now();
+        let funded: Vec<UserToken> = futures::stream::iter(loaded.iter().cloned())
+            .map(|u| {
+                let http = &http;
+                async move {
+                    match transfer_to_trading(http, &cfg.base_url, u.user_id, &u.token).await {
+                        Ok(()) => Some(u),
+                        Err(e) => {
+                            warn!("user {}: {e}", u.user_id);
+                            None
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(parallel)
+            .filter_map(|u| async move { u })
+            .collect()
+            .await;
+        info!("setup: funded {} / {} CSV users in {:?}", funded.len(), loaded.len(), started.elapsed());
+        return Ok(Arc::new(funded));
+    }
 
     info!(
         "setup: ensuring {} test users at offset {}…",
@@ -205,8 +236,6 @@ pub(super) async fn setup_users(cfg: &Config) -> anyhow::Result<Arc<Vec<UserToke
 
     // Run setup in bounded parallel batches; this is outside the measured
     // WebSocket path.
-    use futures::stream::{FuturesUnordered, StreamExt};
-    let parallel = env_usize("PRESSURE_SETUP_PARALLEL", 32).max(1);
     let mut pending: FuturesUnordered<_> = (0..parallel.min(cfg.users))
         .map(|i| ensure_user(&http, &cfg.base_url, cfg.user_offset + i))
         .collect();

@@ -163,8 +163,10 @@ async fn run_symbol(cfg: &'static SymbolConfig, exchange_ws_url: String) {
 // ── Startup transfer ──────────────────────────────────────────────────────────
 
 /// Move `MM_TRANSFER_ATOMS` (default 10,000 USDT) from the robot wallet into
-/// its trading account once at startup. A wallet already emptied by an
-/// earlier run is only a warning; any other failure stops the market maker.
+/// its trading account once at startup. Connect errors, timeouts and 5xx
+/// answers are retried with backoff and the same `client_transfer_id`, so the
+/// market maker can start before the desk. A wallet already emptied by an
+/// earlier run is only a warning; any other answer stops the market maker.
 async fn transfer_to_trading() -> anyhow::Result<()> {
     let amount_atoms: i64 = match std::env::var("MM_TRANSFER_ATOMS") {
         Ok(v) => v.parse()?,
@@ -172,21 +174,47 @@ async fn transfer_to_trading() -> anyhow::Result<()> {
     };
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let client_transfer_id = format!("mm-{}", started.as_secs());
-    let resp = reqwest::Client::new()
-        .post(format!("{}/api/transfers", exchange_url()))
-        .header("X-API-KEY", robot_api_key())
-        .json(&json!({
-            "direction": "to_trading",
-            "amount_atoms": amount_atoms,
-            "client_transfer_id": client_transfer_id,
-        }))
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?;
-    let status = resp.status();
-    let body: Value = resp.json().await?;
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let retryable = |e: &reqwest::Error| e.is_connect() || e.is_timeout();
+    let mut backoff = Duration::from_secs(1);
+    let (status, text) = loop {
+        let sent = http
+            .post(format!("{}/api/transfers", exchange_url()))
+            .header("X-API-KEY", robot_api_key())
+            .json(&json!({
+                "direction": "to_trading",
+                "amount_atoms": amount_atoms,
+                "client_transfer_id": client_transfer_id,
+            }))
+            .send()
+            .await;
+        let attempt = match sent {
+            Ok(resp) => {
+                let status = resp.status();
+                resp.text().await.map(|text| (status, text))
+            }
+            Err(e) => Err(e),
+        };
+        match attempt {
+            Ok((status, text)) if status.is_server_error() => {
+                warn!("transfer {client_transfer_id}: {status} {text}; retrying in {backoff:?}");
+            }
+            Ok(answer) => break answer,
+            Err(e) if retryable(&e) => {
+                warn!("transfer {client_transfer_id}: {e}; retrying in {backoff:?}");
+            }
+            Err(e) => return Err(e.into()),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    };
+    if !status.is_success() {
+        anyhow::bail!("transfer {client_transfer_id} failed: {status} {text}");
+    }
+    let body: Value = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("transfer {client_transfer_id}: {e}: {status} {text}"))?;
     match body["status"].as_str() {
-        Some("pending" | "done") if status.is_success() => {
+        Some("pending" | "done") => {
             info!("transfer {client_transfer_id}: {amount_atoms} atoms to the trading account");
         }
         Some("rejected") if body["reject_reason"] == "insufficient_funding" => {

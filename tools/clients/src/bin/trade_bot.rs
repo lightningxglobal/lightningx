@@ -140,7 +140,7 @@ async fn login(http: &Client, base: &str) -> anyhow::Result<String> {
 /// any other failure stops the bot.
 async fn transfer_to_trading(http: &Client, base: &str, token: &str) -> anyhow::Result<()> {
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let client_transfer_id = format!("bot-{}", started.as_secs());
+    let client_transfer_id = format!("bot-{}-{}", std::process::id(), started.as_secs());
     let resp = http
         .post(format!("{base}/api/transfers"))
         .header("Authorization", format!("Bearer {token}"))
@@ -152,9 +152,14 @@ async fn transfer_to_trading(http: &Client, base: &str, token: &str) -> anyhow::
         .send()
         .await?;
     let status = resp.status();
-    let body: serde_json::Value = resp.json().await?;
+    let text = resp.text().await?;
+    if !status.is_success() {
+        anyhow::bail!("transfer {client_transfer_id} failed: {status} {text}");
+    }
+    let body: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("transfer {client_transfer_id}: {e}: {status} {text}"))?;
     match body["status"].as_str() {
-        Some("pending" | "done") if status.is_success() => {
+        Some("pending" | "done") => {
             info!("transfer {client_transfer_id} to the trading account accepted");
         }
         Some("rejected") if body["reject_reason"] == "insufficient_funding" => {

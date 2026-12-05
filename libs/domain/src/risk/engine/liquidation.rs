@@ -1,4 +1,5 @@
 use super::*;
+use smallvec::SmallVec;
 
 impl RiskEngine {
     /// S6.3 — leverage risk tiers: bigger total notional ⇒ less leverage
@@ -126,6 +127,36 @@ impl RiskEngine {
         events
     }
 
+    /// Bankruptcy is sticky (the risk tick skips it), so an account the
+    /// tick found insolvent stays bankrupt even after the mark recovers.
+    /// Before a deferred ADL runs at a new mark, each bankrupt holder of
+    /// the symbol whose equity at the current mark is positive again goes
+    /// back to MarginCall, the status `rearm_liquidation` uses: refused for
+    /// transfers out and re-evaluated by the next tick. Returns how many.
+    /// O(holders of the symbol) shared reads, like `run_adl`'s own scan
+    /// on every tick; a write only for an account it moves.
+    pub fn reprieve_solvent_bankrupts(&self, symbol: [u8; 16]) -> usize {
+        let holders: SmallVec<[i64; 16]> = match self.symbol_position_index.get(&symbol) {
+            Some(set) => set.iter().copied().collect(),
+            None => return 0,
+        };
+        let solvent = |acct: &AccountRiskState| acct.status == RiskStatus::Bankruptcy && acct.equity > 0;
+        let mut reprieved = 0;
+        for uid in holders {
+            if !self.accounts.get(&uid).is_some_and(|acct| solvent(&acct)) {
+                continue;
+            }
+            // Re-checked under the write guard.
+            if let Some(mut acct) = self.accounts.get_mut(&uid)
+                && solvent(&acct)
+            {
+                acct.status = RiskStatus::MarginCall;
+                reprieved += 1;
+            }
+        }
+        reprieved
+    }
+
     // -------------------------------------------------------------------------
     // Phase 3: mark price + incremental unrealized PnL + risk tick
     // -------------------------------------------------------------------------
@@ -221,7 +252,7 @@ impl RiskEngine {
         }
     }
 
-    pub(super) fn mark_disputed(&self, symbol: &[u8; 16]) -> bool {
+    pub fn mark_disputed(&self, symbol: &[u8; 16]) -> bool {
         self.mark_disputes.get(symbol).is_some_and(|d| d.1)
     }
 

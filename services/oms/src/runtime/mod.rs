@@ -66,18 +66,47 @@ mod tests {
 
     /// ADL settles counterparties at the bankruptcy price; it must not run
     /// on a stale posted mark. Depth marks and fresh posted marks allow it.
+    /// A deferred ADL runs only at a fresh, undisputed posted mark, and
+    /// first lets an account that is solvent again at that mark out of
+    /// Bankruptcy, so it is not deleveraged at the stale price's verdict.
+    #[test]
+    fn deferred_adl_rechecks_bankruptcy_at_the_fresh_mark() {
+        use lightning_domain::risk::RiskStatus;
+        let engine = lightning_domain::risk::RiskEngine::new();
+        let btc = sym("BTC_USDT");
+        engine.transfer_in(1, 1000, |_| {}).unwrap();
+        engine.check_and_reserve_margin(1, 100).unwrap();
+        engine.on_fill(1, btc, 0, 1000, 10, 100, 1_000_000, 10, 50, 0);
+        engine.set_mark_price(btc, 800, 1_000_000);
+        let _ = engine.run_risk_tick();
+        let status = || engine.accounts.get(&1).unwrap().status;
+        assert_eq!(status(), RiskStatus::Bankruptcy);
+
+        engine.set_mark_stale_after_ms(0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(!adl_ready(&engine, &btc), "stale posted mark");
+        engine.set_mark_stale_after_ms(30_000);
+        engine.dispute_mark(btc);
+        engine.set_mark_price(btc, 1000, 1_000_000);
+        assert!(!adl_ready(&engine, &btc), "disputed");
+        assert_eq!(status(), RiskStatus::Bankruptcy, "nothing decided while gated");
+        engine.clear_mark_dispute(btc, engine.mark_dispute_epoch(&btc));
+        assert!(adl_ready(&engine, &btc));
+        assert_eq!(status(), RiskStatus::MarginCall, "solvent at the fresh mark");
+    }
+
     #[test]
     fn adl_waits_for_a_fresh_posted_mark() {
         let engine = lightning_domain::risk::RiskEngine::new();
         let btc = sym("BTC_USDT");
-        assert!(adl_allowed(&engine, &btc), "no mark: run_adl finds nothing to do anyway");
+        assert!(adl_ready(&engine, &btc), "no mark: run_adl finds nothing to do anyway");
         engine.update_mark_price(btc, 1000, 1_000_000);
-        assert!(adl_allowed(&engine, &btc));
+        assert!(adl_ready(&engine, &btc));
         engine.set_mark_price(btc, 1000, 1_000_000);
-        assert!(adl_allowed(&engine, &btc));
+        assert!(adl_ready(&engine, &btc));
         engine.set_mark_stale_after_ms(0);
         std::thread::sleep(std::time::Duration::from_millis(2));
-        assert!(!adl_allowed(&engine, &btc));
+        assert!(!adl_ready(&engine, &btc));
     }
 
     /// B4 and B5 guard depth-fed marks only. A posted mark is the index
@@ -1402,11 +1431,21 @@ mod tests {
     }
 }
 
-/// Whether the 10 ms tick may run ADL for the symbol. ADL closes
-/// counterparties at the bankruptcy price, so it waits while the symbol's
-/// posted mark is stale; plain liquidation keeps using that mark.
-fn adl_allowed(engine: &lightning_domain::risk::RiskEngine, symbol: &[u8; 16]) -> bool {
-    !engine.posted_mark_is_stale(symbol)
+/// Whether the 10 ms tick may run ADL for the symbol now. ADL closes
+/// counterparties at the bankruptcy price, so for a posted mark it waits
+/// while that mark is stale or disputed (plain liquidation keeps using
+/// it). Once it may run, bankrupt holders that are solvent again at the
+/// current posted mark are first moved back to MarginCall, so a deferral
+/// never deleverages on the old verdict. Depth marks are not gated.
+fn adl_ready(engine: &lightning_domain::risk::RiskEngine, symbol: &[u8; 16]) -> bool {
+    if !engine.mark_is_posted(symbol) {
+        return true;
+    }
+    if engine.posted_mark_is_stale(symbol) || engine.mark_disputed(symbol) {
+        return false;
+    }
+    engine.reprieve_solvent_bankrupts(*symbol);
+    true
 }
 
 /// Why the 10 ms risk tick must not send a liquidation order, if it must
@@ -2671,7 +2710,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 // liquidation IOC couldn't fill (rare; cold path).
                 for sym in symbols_tick.iter() {
                     let sym16 = lightning_transport::wire::persist_event::pack_str(sym);
-                    if !adl_allowed(&risk_engine_tick, &sym16) {
+                    if !adl_ready(&risk_engine_tick, &sym16) {
                         continue;
                     }
                     let rules =

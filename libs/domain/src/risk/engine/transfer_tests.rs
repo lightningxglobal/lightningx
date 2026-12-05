@@ -388,3 +388,25 @@ fn mark_anchor_falls_back_to_a_holders_entry_price() {
     engine.set_mark_price(btc, 1100, SCALE);
     assert_eq!(engine.mark_anchor_ticks(&btc), Some(1100));
 }
+
+/// Bankruptcy is sticky: the risk tick no longer re-evaluates it. When the
+/// mark recovers before ADL runs, an account that is solvent again at the
+/// current mark is moved back to MarginCall (as `rearm_liquidation` does),
+/// so ADL finds nothing to close; one still insolvent stays bankrupt.
+#[test]
+fn a_bankrupt_account_solvent_at_the_current_mark_is_reprieved() {
+    let engine = engine_with(1000);
+    let btc = sym(b"BTC_USDT");
+    engine.check_and_reserve_margin(UID, 100).unwrap();
+    engine.on_fill(UID, btc, 0, 1000, 10, 100, SCALE, 10, 50, 0);
+    engine.set_mark_price(btc, 800, SCALE); // -2000: equity below zero
+    let _ = engine.run_risk_tick();
+    assert_eq!(engine.accounts.get(&UID).unwrap().status, RiskStatus::Bankruptcy);
+    assert_eq!(engine.reprieve_solvent_bankrupts(btc), 0, "still insolvent");
+    assert_eq!(engine.accounts.get(&UID).unwrap().status, RiskStatus::Bankruptcy);
+
+    engine.set_mark_price(btc, 1000, SCALE);
+    assert_eq!(engine.reprieve_solvent_bankrupts(btc), 1);
+    assert_eq!(engine.accounts.get(&UID).unwrap().status, RiskStatus::MarginCall);
+    assert!(engine.run_adl(btc, SCALE, 10, 50, |_| ()).is_empty());
+}

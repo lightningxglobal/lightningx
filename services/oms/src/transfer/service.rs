@@ -12,13 +12,13 @@ use super::{Dedup, Outcome};
 use crate::entry::rest::{AppState, UserTxRegistry};
 use crate::gateway_link::{UserLock, user_state_lock};
 use crate::mgmt::{Delivery, Dispatch};
-use crate::runtime::{PersistSink, SpinningQueue};
+use crate::runtime::PersistSink;
 
 /// Applies a transfer to the in-memory trading account and emits its
 /// `TransferApplied` frame. Runs the engine only if `dedup` has no outcome
 /// for `row_id` yet, and records the engine's answer there. The frame is
 /// enqueued while the account's guard is held, so pass a sink that never
-/// drops ([`SpinningQueue`]) outside tests.
+/// drops ([`crate::runtime::SpinningQueue`]) outside tests.
 pub(crate) fn apply_in_memory(
     engine: &RiskEngine,
     dedup: &Dedup,
@@ -144,17 +144,24 @@ impl TransferService {
         direction: TransferDirection,
         amount: i64,
     ) -> Outcome {
-        let _guard = user_state_lock(&self.locks, user)
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        // Every call for this user holds the lock, so no other call can
-        // record this id between the check and the apply.
-        let first = self.dedup.get(row_id).is_none();
-        let outcome = apply_in_memory(engine, &self.dedup, sink, row_id, user, direction, amount);
-        if first && outcome == Outcome::Applied {
-            crate::risk::account_push::push_marked(&self.user_tx, engine, user);
-        }
+        // Frames are staged under the lock and handed to `sink` after it
+        // is released (D12: never publish under a lock).
+        let staged = crate::runtime::StagedPersistFrames::default();
+        let outcome = {
+            let _guard = user_state_lock(&self.locks, user)
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            // Every call for this user holds the lock, so no other call can
+            // record this id between the check and the apply.
+            let first = self.dedup.get(row_id).is_none();
+            let outcome = apply_in_memory(engine, &self.dedup, &staged, row_id, user, direction, amount);
+            if first && outcome == Outcome::Applied {
+                crate::risk::account_push::push_marked(&self.user_tx, engine, user);
+            }
+            outcome
+        };
+        staged.forward_to(sink);
         outcome
     }
 
@@ -190,8 +197,10 @@ impl TransferService {
             .ok_or_else(|| internal(format!("transfer {} has direction {}", row.id, row.direction)))?;
         match exec {
             Executor::Direct { engine, queue } => {
-                let sink = SpinningQueue(queue);
-                let outcome = self.apply_locked(engine, &sink, row.id, row.user_id, direction, row.amount_atoms);
+                // A tokio task: stage, then publish without spinning.
+                let staged = crate::runtime::StagedPersistFrames::default();
+                let outcome = self.apply_locked(engine, &staged, row.id, row.user_id, direction, row.amount_atoms);
+                crate::runtime::publish_owed(Some(queue), staged).await;
                 // Any error leaves the row Pending; a retry converges on
                 // the recorded outcome.
                 // The caller answers from the row, so a refusal PostgreSQL
@@ -287,6 +296,38 @@ mod tests {
 
     fn equity(engine: &RiskEngine, user: i64) -> i64 {
         engine.account_view(user).expect("account").equity
+    }
+
+    /// D12: a transfer frame that waits for queue room waits after the
+    /// user's lock is released, so other work for the user goes on.
+    #[test]
+    fn a_waiting_transfer_frame_does_not_hold_the_user_lock() {
+        let engine = RiskEngine::new();
+        let queue = std::sync::Arc::new(ArrayQueue::new(1));
+        assert!(queue.push(PersistFrame::zero()).is_ok());
+        let locks = crate::gateway_link::new_user_locks();
+        let service = std::sync::Arc::new(TransferService::new(locks.clone(), Default::default()));
+        let worker = std::thread::spawn({
+            let (engine, queue, service) = (engine.clone(), queue.clone(), service.clone());
+            move || {
+                let sink = crate::runtime::SpinningQueue(&queue);
+                service.apply_locked(&engine, &sink, 41, 5, TransferDirection::ToTrading, 700)
+            }
+        });
+        // The worker applied the transfer and now waits for queue room.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while engine.account_view(5).is_none_or(|a| a.equity != 700) {
+            assert!(std::time::Instant::now() < deadline, "transfer never applied");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!worker.is_finished(), "its frame is still owed");
+        let lock = user_state_lock(&locks, 5);
+        assert!(lock.state.try_lock().is_ok(), "the user's lock is free while it waits");
+
+        assert!(queue.pop().is_some());
+        assert_eq!(worker.join().unwrap(), Outcome::Applied);
+        assert_eq!(queue.pop().and_then(|f| f.as_transfer_applied()).map(|p| p.transfer_id), Some(41));
     }
 
     #[test]

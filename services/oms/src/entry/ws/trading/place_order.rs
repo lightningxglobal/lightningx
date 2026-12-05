@@ -190,6 +190,12 @@ pub(super) async fn ws_place_order(
             ));
         }
 
+        // D12: refuse before the id and the reservation while the persist
+        // queue is near full (no id, no row).
+        if !crate::runtime::persist_admits(state.persist_pub.as_deref()) {
+            return Some(ws_sbe::encode_order_rejected(0, "system busy"));
+        }
+
         if !is_local_owner {
             let Some(counter_forward_tx) = &state.counter_forward_tx else {
                 return Some(ws_sbe::encode_order_rejected(
@@ -241,13 +247,15 @@ pub(super) async fn ws_place_order(
                 // Nothing was reserved here; the owner reserves.
                 use crate::runtime::PersistSink;
                 if let Some(meta) = crate::runtime::order_meta_from_forward(meta, engine_side) {
-                    state.persist_pub.enqueue(crate::runtime::order_upsert_frame(
+                    let staged = crate::runtime::StagedPersistFrames::default();
+                    staged.enqueue(crate::runtime::order_upsert_frame(
                         order_id,
                         &meta,
                         OrderStatus::Rejected,
                         Some(lightning_model::OrderReason::SystemBusy),
                         0.0,
                     ));
+                    crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
                 }
                 return Some(ws_sbe::encode_order_rejected(0, "system busy"));
             }
@@ -304,6 +312,9 @@ pub(super) async fn ws_place_order(
         let Some(first_reply_slot) = personal_tx.clone().reserve_owned().await else {
             return Some(ws_sbe::encode_order_rejected(0, "reply queue unavailable"));
         };
+        // Frames owed by this admission are staged under the locks and
+        // published after they are released (D12).
+        let staged = crate::runtime::StagedPersistFrames::default();
         let admit = || {
             let _guard = user_lock.map(|lock| lock.state.lock().unwrap_or_else(|poison| poison.into_inner()));
             if let Err(reason) = state
@@ -371,7 +382,7 @@ pub(super) async fn ws_place_order(
                         order_id,
                         &meta,
                         &state.risk_engine,
-                        &state.persist_pub,
+                        &staged,
                         lightning_model::OrderReason::SystemBusy,
                     );
                 }
@@ -420,12 +431,14 @@ pub(super) async fn ws_place_order(
             }
             reply
         };
-        return if let Some(lock) = user_lock {
+        let reply = if let Some(lock) = user_lock {
             let _output = lock.replies.lock().unwrap_or_else(|poison| poison.into_inner());
             lightning_transport::gateway_link::ws_reply::with_reply_backpressure(admit)
         } else {
             admit()
         };
+        crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
+        return reply;
     }
 
     // ── Standalone engine path: DB + freeze + local matching ─────────────

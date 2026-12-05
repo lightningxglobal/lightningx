@@ -40,6 +40,11 @@ pub(super) async fn ws_place_orders(
     // All N SBE requests are published in one Aeron write so the engine sees the
     // full batch before the next 10ms depth snapshot.
     if state.aeron_cmd_tx.is_some() {
+        // D12: refuse the whole batch before any id or reservation while
+        // the persist queue is near full (no ids, no rows).
+        if !crate::runtime::persist_admits(state.persist_pub.as_deref()) {
+            return Some(ws_sbe::encode_error("system busy"));
+        }
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use lightning_transport::OrderMeta;
 
@@ -228,6 +233,9 @@ pub(super) async fn ws_place_orders(
             });
         }
 
+        // Frames owed by this admission are staged under the locks and
+        // published after they are released (D12).
+        let staged = crate::runtime::StagedPersistFrames::default();
         let admit_batch = || {
             let _guard = user_lock.map(|lock| lock.state.lock().unwrap_or_else(|poison| poison.into_inner()));
             // Phase 2 + 3: margin reservation + build aeron_batch (no DB on hot path).
@@ -303,7 +311,7 @@ pub(super) async fn ws_place_orders(
                                     order_id,
                                     &meta,
                                     &state.risk_engine,
-                                    &state.persist_pub,
+                                    &staged,
                                     lightning_model::OrderReason::SystemBusy,
                                 );
                             }
@@ -317,12 +325,14 @@ pub(super) async fn ws_place_orders(
 
             Some(ws_sbe::encode_orders_placed(&batch_id, &sbe_results))
         };
-        return if let Some(lock) = user_lock {
+        let reply = if let Some(lock) = user_lock {
             let _output = lock.replies.lock().unwrap_or_else(|poison| poison.into_inner());
             lightning_transport::gateway_link::ws_reply::with_reply_backpressure(admit_batch)
         } else {
             admit_batch()
         };
+        crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
+        return reply;
     }
 
     // ── Standalone engine path ─────────────────────────────────────────────────────
@@ -588,4 +598,82 @@ pub(super) async fn ws_place_orders(
     }
 
     Some(ws_sbe::encode_orders_placed(&batch_id, &sa_results))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::ws::session::WsSession;
+    use lightning_transport::wire::persist_event::PersistFrame;
+    use std::sync::Arc;
+
+    /// D12: a batch whose rows are owed while the persist queue is full
+    /// publishes them after releasing the user's lock — another thread
+    /// takes the lock meanwhile — and loses none of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owed_batch_rows_wait_for_the_queue_outside_the_user_lock() {
+        const USER: i64 = 8;
+        const ORDERS: usize = 10;
+        let state = AppState {
+            // A full engine queue: the batch is refused after its ids.
+            aeron_cmd_tx: Some(Arc::new(crossbeam_queue::ArrayQueue::new(1))),
+            persist_pub: Some(Arc::new(crossbeam_queue::ArrayQueue::new(16))),
+            ..crate::entry::rest::test_state(USER)
+        };
+        state.risk_engine.initialize_account(USER, 1_000_000 * 100_000_000);
+        let busy = lightning_transport::wire::sbe::CancelOrderRequest {
+            order_id: 0, participant_id: 0, response_stream_id: 0, _pad: [0; 4],
+        };
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().push(lightning_transport::AeronCmd::Cancel(busy)).is_ok());
+        // Just below the gate: admitted, but the rows overflow the queue.
+        let persist = state.persist_pub.clone().unwrap();
+        let below_gate = persist.capacity() - crate::runtime::admission_headroom(persist.capacity()) - 1;
+        for _ in 0..below_gate {
+            assert!(persist.push(PersistFrame::zero()).is_ok());
+        }
+        assert!(below_gate + ORDERS > persist.capacity());
+
+        let locks = crate::gateway_link::new_user_locks();
+        let orders: Vec<serde_json::Value> = (0..ORDERS)
+            .map(|i| serde_json::json!({
+                "client_order_id": format!("b{i}"), "symbol": "BTC_USDT", "side": "buy",
+                "order_type": "limit", "price": 50_000.0, "qty": 0.01,
+            }))
+            .collect();
+        let batch = tokio::spawn({
+            let (state, locks) = (state.clone(), locks.clone());
+            async move {
+                let mut session = WsSession::new();
+                session.user_id = Some(USER);
+                let lock = crate::gateway_link::user_state_lock(&locks, USER);
+                ws_place_orders("batch".into(), orders, &mut session, &state, Some(lock)).await
+            }
+        });
+
+        // The batch is waiting for queue room: the queue is full...
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !persist.is_full() {
+            assert!(std::time::Instant::now() < deadline, "the batch never filled the queue");
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!batch.is_finished(), "rows are still owed");
+        // ...and it holds neither of the user's locks.
+        let lock = crate::gateway_link::user_state_lock(&locks, USER);
+        assert!(lock.state.try_lock().is_ok(), "state lock free while waiting");
+        assert!(lock.replies.try_lock().is_ok(), "reply lock free while waiting");
+
+        // Draining lets every owed row through.
+        let mut rows = Vec::new();
+        while !batch.is_finished() || !persist.is_empty() {
+            if let Some(frame) = persist.pop() {
+                rows.extend(frame.as_order_upsert_v2().map(|p| (p.status, p.reason, p.source)));
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+        batch.await.unwrap();
+        assert_eq!(rows, vec![(6, 39, 2); ORDERS], "every order closed rejected / system_busy");
+        assert_eq!(state.risk_engine.account_snapshot(USER).unwrap().order_margin, 0);
+    }
 }

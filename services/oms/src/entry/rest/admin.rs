@@ -165,6 +165,14 @@ pub(super) async fn handle_admin_force_close(
         Side::Buy => mark + mark / 20,
         Side::Sell => mark - mark / 20,
     };
+    // D12: refuse before the id while the persist queue is near full.
+    if !crate::runtime::persist_admits(s.persist_pub.as_deref()) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "system busy"})),
+        )
+            .into_response();
+    }
     let order_id = s
         .next_order_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -210,13 +218,15 @@ pub(super) async fn handle_admin_force_close(
         .is_err()
     {
         if let Some((_, meta)) = s.pending_meta.remove(&order_id) {
+            let staged = crate::runtime::StagedPersistFrames::default();
             crate::runtime::release_rejected_reservation(
                 order_id,
                 &meta,
                 &s.risk_engine,
-                &s.persist_pub,
+                &staged,
                 lightning_model::OrderReason::SystemBusy,
             );
+            crate::runtime::publish_owed(s.persist_pub.as_deref(), staged).await;
         }
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -388,6 +398,11 @@ pub(super) async fn handle_debug_mark_price(
         if evt.liq_price_ticks == 0 {
             continue;
         }
+        // D12: no liquidation order (no id) while the persist queue is
+        // near full; the account is not marked, so the risk tick retries.
+        if !crate::runtime::persist_admits(s.persist_pub.as_deref()) {
+            continue;
+        }
 
         s.risk_engine
             .set_account_status(evt.user_id, lightning_domain::risk::RiskStatus::Liquidating);
@@ -430,13 +445,15 @@ pub(super) async fn handle_debug_mark_price(
         );
         if cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
             if let Some((_, meta)) = s.pending_meta.remove(&order_id) {
+                let staged = crate::runtime::StagedPersistFrames::default();
                 crate::runtime::release_rejected_reservation(
                     order_id,
                     &meta,
                     &s.risk_engine,
-                    &s.persist_pub,
+                    &staged,
                     lightning_model::OrderReason::SystemBusy,
                 );
+                crate::runtime::publish_owed(s.persist_pub.as_deref(), staged).await;
             }
         }
     }

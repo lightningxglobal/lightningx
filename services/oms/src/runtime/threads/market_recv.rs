@@ -24,6 +24,14 @@ pub(crate) fn run_market_recv(
     rt_pub: tokio::runtime::Handle,
     desk_user_locks: Option<Arc<[crate::gateway_link::UserLock]>>,
 ) {
+    // The conductors this thread drives stay driven while it spins on a
+    // full persist queue.
+    for client in [trade_sub.as_ref().map(|sub| sub.client()), depth_sub.as_ref().map(|sub| sub.client())]
+        .into_iter()
+        .flatten()
+    {
+        drive_conductor_while_spinning(client);
+    }
     pin_current_thread_to_core("DESK_RECV_PUBLIC_CORE", &thread_name_recv_pub);
     let mut live_market_data = LiveMarketData::default();
     let mut settle_batch: [SettleTradeEntry; 64] = [SettleTradeEntry {

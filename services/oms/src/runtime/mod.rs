@@ -46,7 +46,8 @@ use os::*;
 use orders::*;
 use persistence::*;
 pub(crate) use persistence::{
-    PersistSink, SpinningQueue, liquidation_order_meta, now_ms, order_upsert_frame, update_outcome,
+    PersistSink, SpinningQueue, StagedPersistFrames, liquidation_order_meta, now_ms, order_upsert_frame,
+    admission_headroom, persist_admits, publish_owed, update_outcome,
 };
 pub(crate) use orders::{
     OrderRuntimeMeta, order_margin_by_user, order_meta_from_forward, preload_open_orders,
@@ -3107,6 +3108,13 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         }
                     }
 
+                    // D12: no liquidation order (no id) while the persist
+                    // queue is near full; the account is not marked, so a
+                    // later tick retries.
+                    if !persist_admits(Some(&persist_pub_tick)) {
+                        continue;
+                    }
+
                     // Mark account as Liquidating immediately so no new orders can be placed.
                     if let Some(mut acct) = risk_engine_tick.accounts.get_mut(&evt.user_id) {
                         acct.status = lightning_domain::risk::RiskStatus::Liquidating;
@@ -3169,10 +3177,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         // and the account is re-armed (set Liquidating
                         // above) so the next tick retries.
                         if let Some((_, meta)) = pending_meta_tick.remove(&order_id) {
+                            let staged = StagedPersistFrames::default();
                             release_rejected_reservation(
-                                order_id, &meta, &risk_engine_tick, &persist_pub_tick,
+                                order_id, &meta, &risk_engine_tick, &staged,
                                 OrderReason::SystemBusy,
                             );
+                            publish_owed(Some(&persist_pub_tick), staged).await;
                         }
                         tracing::warn!(
                             user_id = evt.user_id,

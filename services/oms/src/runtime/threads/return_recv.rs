@@ -26,13 +26,19 @@ pub(crate) fn run_return_recv(
     if !oms_mode {
         pin_current_thread_to_core("DESK_RECV_CORE", &thread_name_recv);
     }
+    // Frames are staged while user locks are held and published after
+    // the burst (D12: never publish under a lock), in both modes.
     let persist_queue = persist_pub;
+    // The conductors this thread drives stay driven while it spins on a
+    // full persist queue.
+    for client in [order_update_sub.as_ref().map(|sub| sub.client()), counter_forward_resp_sub.as_ref().map(|sub| sub.client())]
+        .into_iter()
+        .flatten()
+    {
+        drive_conductor_while_spinning(client);
+    }
     let staged = StagedPersistFrames::default();
-    let persist_pub = if oms_mode {
-        ReturnPersist::Oms(&staged)
-    } else {
-        ReturnPersist::Desk(&persist_queue)
-    };
+    let persist_pub = &staged;
     let mut deferred_maker_fills: HashMap<u64, Vec<SettleTradeEntry>> = HashMap::new();
     let mut deferred_cancels: HashMap<u64, OrderUpdateMsg> = HashMap::new();
     let settle_maker = |entry| {
@@ -872,10 +878,10 @@ pub(crate) fn run_return_recv(
                 let _output = user_lock.map(|lock| lock.replies.lock().expect("OMS user reply lock poisoned"));
                 lightning_transport::gateway_link::ws_reply::with_reply_backpressure(process_returns);
             }
-            staged.flush(&persist_queue);
         } else {
             process_returns();
         }
+        staged.flush(&persist_queue);
 
         if !oms_mode {
             idle.idle(did_work);

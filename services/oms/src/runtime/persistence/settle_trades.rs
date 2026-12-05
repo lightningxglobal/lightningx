@@ -13,6 +13,26 @@ pub(crate) fn db_batch_settle_trade(
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
     user_locks: Option<&[crate::gateway_link::UserLock]>,
 ) {
+    // Frames are staged while the makers' locks are held and handed to
+    // the caller's sink at the end (D12: never publish under a lock).
+    let sink = persist_pub;
+    let staged = StagedPersistFrames::default();
+    let persist_pub = &staged;
+    settle_staged(entries, count, user_tx, persist_pub, risk_engine, exchange_config_pdc, runtime_meta_cache, user_locks);
+    staged.forward_to(sink);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_staged(
+    entries: [SettleTradeEntry; 64],
+    count: u8,
+    user_tx: &crate::entry::rest::UserTxRegistry,
+    persist_pub: &StagedPersistFrames,
+    risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
+    exchange_config_pdc: &std::sync::Arc<crate::exchange_config::ExchangeConfig>,
+    runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
+    user_locks: Option<&[crate::gateway_link::UserLock]>,
+) {
     // PR5d: in-memory settlement, no PG.
     // S1.6: MAKER margin updates run over ALL maker-resolvable
     // entries, NOT the both-sides filter below. The engine emits

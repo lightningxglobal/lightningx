@@ -4,16 +4,13 @@ use super::*;
 
 /// Publish the new order's row (`pending`) on the persist stream before the
 /// engine round-trip, so Redis and PG know the order while it is in flight.
-/// Never dropped (D12). No-op without a persist stream (standalone mode).
-pub(crate) fn publish_rest_order_row(state: &AppState, order_id: u64, meta: &OrderMeta) {
+/// Never dropped and never spinning (D12). No-op without a persist stream
+/// (standalone mode).
+pub(crate) async fn publish_rest_order_row(state: &AppState, order_id: u64, meta: &OrderMeta) {
     use crate::runtime::PersistSink;
-    state.persist_pub.enqueue(crate::runtime::order_upsert_frame(
-        order_id,
-        meta,
-        OrderStatus::Pending,
-        None,
-        0.0,
-    ));
+    let staged = crate::runtime::StagedPersistFrames::default();
+    staged.enqueue(crate::runtime::order_upsert_frame(order_id, meta, OrderStatus::Pending, None, 0.0));
+    crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
 }
 
 // ─── Orders ───────────────────────────────────────────────────────────────────
@@ -483,6 +480,11 @@ pub(crate) async fn handle_place_order(
     ) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
     }
+    // D12: refuse before the id and the reservation while the persist
+    // queue is near full (no id, no row).
+    if !crate::runtime::persist_admits(s.persist_pub.as_deref()) {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "system busy"}))).into_response();
+    }
     if let Err(reason) = s
         .risk_engine
         .check_and_reserve_margin(user_id, initial_margin_atoms)
@@ -555,7 +557,7 @@ pub(crate) async fn handle_place_order(
     // Mirror the new row to Redis L1 immediately, before the engine round-trip.
     // Standalone mode (persist_pub=None) skips this; Aeron mode keeps Redis
     // in sync without waiting for the DB worker's batch path.
-    publish_rest_order_row(&s, db_order_id as u64, &meta);
+    publish_rest_order_row(&s, db_order_id as u64, &meta).await;
 
     // ── Route to engine: local (standalone) vs Aeron (desk) ──────────────────
     if let Some(engine) = engine_opt {
@@ -893,13 +895,15 @@ pub(crate) async fn handle_place_order(
             // rejected through the same stream (pg-writer writes PG, and
             // Redis drops it). Order rows are never deleted.
             if let Some((_, meta)) = s.pending_meta.remove(&(db_order_id as u64)) {
+                let staged = crate::runtime::StagedPersistFrames::default();
                 crate::runtime::release_rejected_reservation(
                     db_order_id as u64,
                     &meta,
                     &s.risk_engine,
-                    &s.persist_pub,
+                    &staged,
                     lightning_model::OrderReason::SystemBusy,
                 );
+                crate::runtime::publish_owed(s.persist_pub.as_deref(), staged).await;
             }
             return (
                 StatusCode::BAD_GATEWAY,
@@ -1557,5 +1561,35 @@ mod margin_tests {
         assert_eq!((closed.1, closed.2), (6, 39), "rejected, system_busy");
         assert_eq!(pending.4, closed.4, "created_at is the receive time, unchanged");
         assert!(pending.4 > 0);
+    }
+
+    /// D12 admission gate: with the persist queue at capacity − headroom,
+    /// a new order is refused as system busy before it gets an id or a
+    /// reservation, and nothing is published for it.
+    #[tokio::test]
+    async fn rest_order_is_refused_before_its_id_when_the_persist_queue_is_near_full() {
+        let state = margin_state(7, 1_000);
+        let persist = state.persist_pub.as_ref().unwrap();
+        let near_full = persist.capacity() - crate::runtime::admission_headroom(persist.capacity());
+        let filler = lightning_transport::wire::persist_event::PersistFrame::zero();
+        for _ in 0..near_full {
+            assert!(persist.push(filler).is_ok());
+        }
+        let next_id = state.next_order_id.load(Ordering::Relaxed);
+
+        let response = place(&state, 7).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "system busy"}));
+        assert_eq!(state.next_order_id.load(Ordering::Relaxed), next_id, "no id allocated");
+        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0, "nothing reserved");
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert_eq!(persist.len(), near_full, "no row published");
+
+        // One frame drained: below the gate again, the order is admitted.
+        persist.pop();
+        let response = place(&state, 7);
+        accept_submitted(&state, 7).await;
+        assert_eq!(response.await.unwrap().status(), StatusCode::CREATED);
     }
 }

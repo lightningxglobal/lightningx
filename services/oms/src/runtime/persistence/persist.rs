@@ -45,13 +45,15 @@ impl PersistSink for Arc<crossbeam_queue::ArrayQueue<PersistFrame>> {
         if frame.kind().is_some_and(PersistKind::is_lossless) {
             push_spinning(self, frame);
         } else if self.push(frame).is_err() {
-            let dropped = persist_frames_dropped();
-            dropped.inc();
-            let n = dropped.get();
-            if n % 100_000 == 0 {
-                tracing::warn!("persist queue full — dropped {n} frames");
-            }
+            count_dropped_frame();
         }
+    }
+}
+
+/// A sink behind a reference is the sink.
+impl<T: PersistSink + ?Sized> PersistSink for &T {
+    fn enqueue(&self, frame: PersistFrame) {
+        (**self).enqueue(frame);
     }
 }
 
@@ -79,25 +81,149 @@ impl StagedPersistFrames {
             push_spinning(queue, frame);
         }
     }
+
+    /// Hands the staged frames to `sink`, in order. Called once the locks
+    /// held while staging are released (D12: never publish under a lock).
+    pub(crate) fn forward_to(&self, sink: &impl PersistSink) {
+        for frame in self.0.borrow_mut().drain(..) {
+            sink.enqueue(frame);
+        }
+    }
 }
 
-/// Pushes `frame`, spinning while the queue is full: the frame is never dropped.
-/// A pure spin (no yield, no sleep): dedicated threads make no syscalls.
-/// If pg-writer stops draining for long, every thread publishing order
-/// frames stalls here until it drains again (counted once per wait).
+// ── D12 on tokio threads: admission gate + publishing that yields ────────────
+
+/// Queue slots the admission gate keeps free (`persist_admits`), so frames
+/// owed by orders already admitted find room without waiting:
+///
+/// * an entry enqueues at most 2 frames per order between its gate check and
+///   its last enqueue (the row, and its rejected close on a refusal), a WS
+///   batch at most 40 orders → 80 frames; there is no `.await` between the
+///   check and the enqueue, so at most one window per tokio worker or OMS
+///   order worker is open at a time: 64 threads × 80 = 5,120 frames;
+/// * the rest (3,072) covers the return path of the orders just admitted
+///   (accepted row, account snapshot, terminal fill: 3 frames each).
+///
+/// A queue smaller than twice this keeps half of itself free instead.
+pub(crate) const ADMISSION_HEADROOM_FRAMES: usize = 8_192;
+
+pub(crate) fn admission_headroom(capacity: usize) -> usize {
+    ADMISSION_HEADROOM_FRAMES.min(capacity / 2)
+}
+
+/// D12 admission gate, checked before an order gets an id or reserves
+/// margin: `false` (answer system busy; no id, no row) once the persist
+/// queue holds `capacity − headroom` frames or more.
+pub(crate) fn persist_admits(queue: Option<&crossbeam_queue::ArrayQueue<PersistFrame>>) -> bool {
+    let Some(queue) = queue else {
+        return true;
+    };
+    let admits = queue.len() < queue.capacity() - admission_headroom(queue.capacity());
+    if !admits {
+        static COUNTER: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
+        let refused = COUNTER.get_or_init(|| lightning_infra::metrics::counter("persist_admission_refusals_total"));
+        refused.inc();
+        let n = refused.get();
+        if n == 1 || n % 10_000 == 0 {
+            tracing::warn!(n, "persist queue near full: new orders refused as system busy");
+        }
+    }
+    admits
+}
+
+/// Publishes frames staged on a tokio thread (or an OMS order worker's
+/// `block_on`). A lossless frame that finds the queue full yields to the
+/// runtime and retries — it is never dropped and never spins a worker;
+/// other kinds drop and are counted, like [`PersistSink`] for the queue.
+pub(crate) async fn publish_owed(
+    queue: Option<&crossbeam_queue::ArrayQueue<PersistFrame>>,
+    frames: StagedPersistFrames,
+) {
+    let Some(queue) = queue else {
+        return;
+    };
+    for mut frame in frames.0.into_inner() {
+        if !frame.kind().is_some_and(PersistKind::is_lossless) {
+            if queue.push(frame).is_err() {
+                count_dropped_frame();
+            }
+            continue;
+        }
+        let mut waited = false;
+        while let Err(pending) = queue.push(frame) {
+            if !waited {
+                waited = true;
+                count_lossless_wait();
+            }
+            frame = pending;
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+// ── D12 on dedicated threads: spin, but keep the thread's conductors driven ──
+
+thread_local! {
+    /// Aeron clients this thread drives (conductor-invoker mode). A thread
+    /// spinning in `push_spinning` keeps driving them, so a long wait never
+    /// starves their conductors into a client liveness timeout.
+    static SPIN_CONDUCTORS: std::cell::RefCell<smallvec::SmallVec<[Arc<aeron_wrapper::AeronClient>; 4]>> =
+        std::cell::RefCell::new(smallvec::SmallVec::new());
+}
+
+/// Registers a client the calling (dedicated) thread drives, so its spins
+/// on a full persist queue keep calling `do_work` on it. Each thread only
+/// ever drives its own clients: no new concurrent driver.
+pub(crate) fn drive_conductor_while_spinning(client: &Arc<aeron_wrapper::AeronClient>) {
+    SPIN_CONDUCTORS.with(|clients| {
+        let mut clients = clients.borrow_mut();
+        if !clients.iter().any(|known| Arc::ptr_eq(known, client)) {
+            clients.push(client.clone());
+        }
+    });
+}
+
+fn drive_spin_conductors() {
+    SPIN_CONDUCTORS.with(|clients| {
+        for client in clients.borrow().iter() {
+            client.do_work();
+        }
+    });
+}
+
+fn count_dropped_frame() {
+    let dropped = persist_frames_dropped();
+    dropped.inc();
+    let n = dropped.get();
+    if n % 100_000 == 0 {
+        tracing::warn!("persist queue full — dropped {n} frames");
+    }
+}
+
+fn count_lossless_wait() {
+    let waits = persist_lossless_waits();
+    waits.inc();
+    let n = waits.get();
+    if n == 1 || n % 100_000 == 0 {
+        tracing::warn!("persist queue full — lossless frame waiting for room (waits: {n})");
+    }
+}
+
+/// Pushes `frame`, spinning while the queue is full: the frame is never
+/// dropped. For dedicated threads only (tokio code uses `publish_owed`),
+/// never under a lock. No yield, no sleep; the conductors the thread
+/// registered (`drive_conductor_while_spinning`) are driven each turn. If
+/// pg-writer stops draining for long, the thread stalls here until it
+/// drains again (counted once per wait).
 pub(crate) fn push_spinning(queue: &crossbeam_queue::ArrayQueue<PersistFrame>, mut frame: PersistFrame) {
     let mut waited = false;
     while let Err(pending) = queue.push(frame) {
         if !waited {
             waited = true;
-            let waits = persist_lossless_waits();
-            waits.inc();
-            let n = waits.get();
-            if n == 1 || n % 100_000 == 0 {
-                tracing::warn!("persist queue full — lossless frame waiting for room (waits: {n})");
-            }
+            count_lossless_wait();
         }
         frame = pending;
+        drive_spin_conductors();
         std::hint::spin_loop();
     }
 }
@@ -109,20 +235,6 @@ pub(crate) struct SpinningQueue<'a>(pub(crate) &'a crossbeam_queue::ArrayQueue<P
 impl PersistSink for SpinningQueue<'_> {
     fn enqueue(&self, frame: PersistFrame) {
         push_spinning(self.0, frame);
-    }
-}
-
-pub(crate) enum ReturnPersist<'a> {
-    Desk(&'a Arc<crossbeam_queue::ArrayQueue<PersistFrame>>),
-    Oms(&'a StagedPersistFrames),
-}
-
-impl PersistSink for ReturnPersist<'_> {
-    fn enqueue(&self, frame: PersistFrame) {
-        match self {
-            Self::Desk(queue) => queue.enqueue(frame),
-            Self::Oms(staged) => staged.enqueue(frame),
-        }
     }
 }
 
@@ -275,6 +387,59 @@ mod tests {
             order_id: 1, client_order_id: 1, participant_id: 1, counterparty_order_id: 0,
             symbol: pack_str("BTC_USDT"), price_ticks: 1, quantity_lots: 1, remaining_lots: 1, ts_ns: 1,
         })
+    }
+
+    /// D12 on tokio: an owed frame that finds the queue full yields to the
+    /// runtime instead of spinning — on a one-thread runtime the task that
+    /// drains the queue still runs — and the frame is published, not dropped.
+    #[test]
+    fn owed_frames_yield_while_the_queue_is_full() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
+        assert!(queue.push(fill_frame(1)).is_ok());
+        let staged = StagedPersistFrames::default();
+        staged.enqueue(fill_frame(2));
+        staged.enqueue(lossy_frame());
+        let dropped = persist_frames_dropped().get();
+        let popped = runtime.block_on(async {
+            let publisher = tokio::spawn({
+                let queue = queue.clone();
+                async move { publish_owed(Some(&queue), staged).await }
+            });
+            let drainer = tokio::spawn({
+                let queue = queue.clone();
+                async move {
+                    loop {
+                        if let Some(frame) = queue.pop() {
+                            return frame;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            let popped = drainer.await.unwrap();
+            publisher.await.unwrap();
+            popped
+        });
+        assert_eq!(popped.as_order_fill_v2().map(|p| p.id), Some(1));
+        assert_eq!(queue.pop().and_then(|f| f.as_order_fill_v2()).map(|p| p.id), Some(2));
+        assert!(queue.pop().is_none(), "the lossy frame found the queue full");
+        assert!(persist_frames_dropped().get() > dropped);
+    }
+
+    /// The admission gate closes at capacity − headroom.
+    #[test]
+    fn admission_gate_closes_at_capacity_minus_headroom() {
+        assert_eq!(admission_headroom(1 << 20), ADMISSION_HEADROOM_FRAMES);
+        assert_eq!(admission_headroom(64), 32);
+        let queue = crossbeam_queue::ArrayQueue::new(64);
+        for _ in 0..31 {
+            assert!(queue.push(lossy_frame()).is_ok());
+        }
+        assert!(persist_admits(Some(&queue)));
+        assert!(queue.push(lossy_frame()).is_ok());
+        assert!(!persist_admits(Some(&queue)));
+        assert!(persist_admits(None), "standalone: no persist stream, no gate");
     }
 
     /// D12: a full queue holds an order frame back, never drops it.

@@ -26,6 +26,14 @@ pub(crate) fn run_order_send(
     mut counter_forward_cmd_pubs: std::collections::HashMap<u16, lightning_transport::aeron::aeron_transport::CounterForwardPublisher>,
 ) {
     pin_current_thread_to_core("DESK_SEND_CORE", &thread_name_send);
+    // The conductors this thread drives stay driven while it spins on a
+    // full persist queue.
+    if let Some(sub) = &counter_forward_cmd_sub {
+        drive_conductor_while_spinning(sub.client());
+    }
+    if oms_mode {
+        drive_conductor_while_spinning(&order_client);
+    }
     let mut idle = lightning_infra::idle::Idle::from_env(if oms_mode { "OMS_AERON_SPIN" } else { "DESK_SPIN" });
     let mut metric_last = std::time::Instant::now();
     let mut metric_drained: u64 = 0;

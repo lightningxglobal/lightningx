@@ -34,22 +34,19 @@ pub(super) async fn ws_place_orders(
         &orders[..]
     };
 
-    // ── Aeron fast path: parse all → parallel DB freeze → batch-publish ──────────
-    // All DB freezes run concurrently (bids freeze USDT, asks freeze BTC — different
-    // rows so they don't contend). Then all N SBE requests are published in one Aeron
-    // write so the engine sees the full batch before the next 10ms depth snapshot.
+    // ── Aeron fast path: parse all → reserve margin → batch-publish ──────────────
+    // All N SBE requests are published in one Aeron write so the engine sees the
+    // full batch before the next 10ms depth snapshot.
     if state.aeron_cmd_tx.is_some() {
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use lightning_transport::{pack_str16, OrderMeta};
 
         struct V {
             order_id: u64,
-            freeze_asset: String,
-            freeze_amount: f64,
             initial_margin_atoms: i64,
             notional_atoms: i64,
             sbe_req: SbeNewOrder,
-            meta: OrderMeta, // used for pending_meta.insert on freeze success
+            meta: OrderMeta, // used for pending_meta.insert once margin is reserved
         }
 
         // (client_order_id_num, order_id, status_byte): collected in order for encode_orders_placed
@@ -123,8 +120,6 @@ pub(super) async fn ws_place_orders(
                 rej!("trading halted for this symbol");
             }
 
-            let (_base_asset, quote_asset) =
-                symbol.split_once('_').unwrap_or(("BTC", "USDT"));
             let batch_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
 
             let batch_fixed_shape = match lightning_domain::symbol_rules::normalize_order_shape(
@@ -191,10 +186,6 @@ pub(super) async fn ws_place_orders(
                 rej!("Unable to determine margin requirement");
             }
 
-            let margin_usdt =
-                lightning_domain::money::AmountAtoms::from_atoms(batch_initial_margin_atoms)
-                    .to_f64();
-
             let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
             let mut sym_bytes = [0u8; 16];
             let sb = symbol.as_bytes();
@@ -235,8 +226,6 @@ pub(super) async fn ws_place_orders(
             };
             validated.push(V {
                 order_id,
-                freeze_asset: quote_asset.to_owned(),
-                freeze_amount: margin_usdt,
                 initial_margin_atoms: batch_initial_margin_atoms,
                 notional_atoms: batch_notional_atoms,
                 sbe_req,
@@ -246,7 +235,7 @@ pub(super) async fn ws_place_orders(
 
         let admit_batch = || {
             let _guard = user_lock.map(|lock| lock.state.lock().unwrap_or_else(|poison| poison.into_inner()));
-            // Phase 2 + 3: in-memory freeze check + build aeron_batch (no DB on hot path).
+            // Phase 2 + 3: margin reservation + build aeron_batch (no DB on hot path).
             let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> =
                 smallvec::SmallVec::new();
             for v in validated {
@@ -289,43 +278,12 @@ pub(super) async fn ws_place_orders(
                     .risk_engine
                     .check_and_reserve_margin(user_id, v.initial_margin_atoms)
                     .is_ok();
-                if margin_reserved
-                    && try_freeze_cache(
-                        &state.account_cache,
-                        user_id,
-                        &v.freeze_asset,
-                        v.freeze_amount,
-                    )
-                {
-                    if let Some(user_assets) = state.account_cache.get(&user_id) {
-                        if let Some(snapshot) =
-                            user_assets.get(v.freeze_asset.as_str()).copied()
-                        {
-                            let bal = snapshot.balance();
-                            let frz = snapshot.frozen();
-                            if let Some(tx) = state.user_tx.get(user_id) {
-                                let _ = tx.try_send((
-                                    ws_sbe::encode_balance_update(
-                                        &v.freeze_asset,
-                                        bal,
-                                        bal - frz,
-                                        frz,
-                                    ),
-                                    0,
-                                ));
-                            }
-                        }
-                    }
+                if margin_reserved {
                     let order_id = v.order_id;
                     sbe_results.push((order_id, order_id, ws_sbe::WS_STATUS_OPEN));
                     state.pending_meta.insert(v.order_id, v.meta);
                     aeron_batch.push(v.sbe_req);
                 } else {
-                    if margin_reserved {
-                        state
-                            .risk_engine
-                            .release_order_margin(user_id, v.initial_margin_atoms);
-                    }
                     sbe_results.push((0, 0, ws_sbe::WS_STATUS_REJECTED));
                 }
             }
@@ -346,19 +304,6 @@ pub(super) async fn ws_place_orders(
                                 state.risk_engine.release_order_margin(
                                     meta.user_id,
                                     meta.initial_margin_atoms,
-                                );
-                                let symbol = lightning_transport::unpack_str16(&meta.symbol)
-                                    .unwrap_or("BTC_USDT");
-                                let (_, quote) =
-                                    symbol.split_once('_').unwrap_or(("BTC", "USDT"));
-                                release_cache_frozen(
-                                    &state.account_cache,
-                                    meta.user_id,
-                                    quote,
-                                    lightning_domain::money::AmountAtoms::from_atoms(
-                                        meta.initial_margin_atoms,
-                                    )
-                                    .to_f64(),
                                 );
                             }
                         }

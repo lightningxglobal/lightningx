@@ -373,6 +373,26 @@ mod tests {
         assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(1_000_000 * ONE_USDT, 0));
     }
 
+    #[tokio::test]
+    async fn ws_batch_reserves_trading_margin_and_leaves_the_wallet_alone() {
+        let state = margin_state(7, 1_000, 0);
+        let locks = crate::gateway_link::new_user_locks();
+        let order = |coid: &str| {
+            BUY.replace(r#""type":"place_order","#, "").replace("c1", coid)
+        };
+        let batch = format!(
+            r#"{{"type":"place_orders","batch_id":"b1","orders":[{},{}]}}"#,
+            order("c1"),
+            order("c2"),
+        );
+        oms_command(&state, &locks, 7, &batch).await;
+
+        assert_eq!(state.pending_meta.len(), 2);
+        assert_eq!(order_margin(&state, 7), 2 * BUY_MARGIN);
+        assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(0, 0));
+        assert!(drain_frames(&state).iter().all(|f| f.as_account_set().is_none()));
+    }
+
     #[test]
     fn runtime_fill_consumes_only_remaining_order_margin() {
         let cache = DashMap::new();

@@ -1,39 +1,5 @@
 use super::*;
 
-pub(crate) fn try_freeze_cache(
-    cache: &crate::entry::rest::AccountCache,
-    user_id: i64,
-    asset: &str,
-    amount: f64,
-) -> bool {
-    if amount <= 0.0 {
-        return true;
-    }
-    let Some(mut entry) = cache.get_mut(&user_id) else {
-        return false;
-    };
-    let Some(kv) = entry.get_mut(asset) else {
-        return false;
-    };
-    let Ok(amount_atoms) = AmountAtoms::from_f64_round(amount) else {
-        return false;
-    };
-    kv.try_freeze_atoms(amount_atoms.atoms())
-}
-
-pub(crate) fn release_cache_frozen(cache: &crate::entry::rest::AccountCache, user_id: i64, asset: &str, amount: f64) {
-    if amount <= 0.0 {
-        return;
-    }
-    if let Some(mut entry) = cache.get_mut(&user_id) {
-        if let Some(kv) = entry.get_mut(asset) {
-            if let Ok(amount_atoms) = AmountAtoms::from_f64_round(amount) {
-                kv.release_atoms(amount_atoms.atoms());
-            }
-        }
-    }
-}
-
 /// Run an authenticated command received on the OMS's internal route.
 pub async fn handle_oms_order(
     user_id: i64,

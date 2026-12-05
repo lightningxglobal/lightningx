@@ -1,7 +1,7 @@
 use lightning_storage::pg::account_repository::AccountRepository;
 use crate::entry::rest::AppState;
 use lightning_domain::counter_shard::owner_shard_for_user_id;
-use lightning_domain::money::{AccountBalance, AmountAtoms};
+use lightning_domain::money::AccountBalance;
 use crate::conn::read_actor::{ConnMarketInfo, ReadConn};
 use lightning_matching_core::engine::{MatchingEngine, OrderStatus};
 use lightning_matching_core::order::{Order, Side, TimeInForce};

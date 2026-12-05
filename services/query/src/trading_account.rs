@@ -59,6 +59,10 @@ pub(super) async fn handle_trading_account(State(s): State<AppState>, headers: H
         Err(e) => return db_error(e),
     };
     let mut body = detail_body(body);
+    body["snapshot_note"] = json!(
+        "equity_atoms includes unrealised PnL as of the last stored snapshot; \
+         available_atoms (cash - used margin - order margin) excludes it"
+    );
     body["mark_based_fields"] = json!(
         "unrealized_pnl and transferable need a live mark price; read them from the OMS GET /api/trading-account"
     );

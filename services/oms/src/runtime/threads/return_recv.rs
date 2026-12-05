@@ -37,7 +37,7 @@ pub(crate) fn run_return_recv(
     {
         drive_conductor_while_spinning(client);
     }
-    let staged = StagedPersistFrames::default();
+    let staged = SettlementStagedFrames::default();
     let persist_pub = &staged;
     let mut deferred_maker_fills: HashMap<u64, Vec<SettleTradeEntry>> = HashMap::new();
     let mut deferred_cancels: HashMap<u64, OrderUpdateMsg> = HashMap::new();

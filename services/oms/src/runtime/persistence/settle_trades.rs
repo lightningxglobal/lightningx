@@ -16,7 +16,7 @@ pub(crate) fn db_batch_settle_trade(
     // Frames are staged while the makers' locks are held and handed to
     // the caller's sink at the end (D12: never publish under a lock).
     let sink = persist_pub;
-    let staged = StagedPersistFrames::default();
+    let staged = SettlementStagedFrames::default();
     let persist_pub = &staged;
     settle_staged(entries, count, user_tx, persist_pub, risk_engine, exchange_config_pdc, runtime_meta_cache, user_locks);
     staged.forward_to(sink);
@@ -27,7 +27,7 @@ fn settle_staged(
     entries: [SettleTradeEntry; 64],
     count: u8,
     user_tx: &crate::entry::rest::UserTxRegistry,
-    persist_pub: &StagedPersistFrames,
+    persist_pub: &SettlementStagedFrames,
     risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_pdc: &std::sync::Arc<crate::exchange_config::ExchangeConfig>,
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,

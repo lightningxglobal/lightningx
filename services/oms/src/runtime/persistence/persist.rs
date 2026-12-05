@@ -47,20 +47,34 @@ impl<T: PersistSink> PersistSink for Option<T> {
     }
 }
 
-/// Frames staged under a lock, published after it. 32 inline frames
-/// (152 B each, ~4.9 KB on the stack or in the future holding them) keep a
-/// normal taker sweep on the return thread off the heap: per execution a
-/// fill, a trade row and the margin frames; a burst beyond that spills.
-#[derive(Default)]
-pub(crate) struct StagedPersistFrames(std::cell::RefCell<smallvec::SmallVec<[PersistFrame; 32]>>);
+/// Frames staged under a lock, published after it. `A` is the inline
+/// array: frames past it spill to the heap.
+pub(crate) struct StagedFrames<A: smallvec::Array<Item = PersistFrame>>(std::cell::RefCell<smallvec::SmallVec<A>>);
 
-impl PersistSink for StagedPersistFrames {
+/// Entry paths (tokio tasks, OMS order workers): 8 inline frames. Many of
+/// these are held across an `.await`, so the inline array is part of the
+/// task's future (8 × 152 B ≈ 1.2 KB).
+pub(crate) type StagedPersistFrames = StagedFrames<[PersistFrame; 8]>;
+
+/// Fill settlement on the dedicated return / market threads: 32 inline
+/// frames (≈ 4.9 KB in that thread's frame, never in a future) keep a
+/// normal taker sweep off the heap — per execution a fill, a trade row and
+/// the margin frames; a longer burst spills.
+pub(crate) type SettlementStagedFrames = StagedFrames<[PersistFrame; 32]>;
+
+impl<A: smallvec::Array<Item = PersistFrame>> Default for StagedFrames<A> {
+    fn default() -> Self {
+        Self(std::cell::RefCell::new(smallvec::SmallVec::new()))
+    }
+}
+
+impl<A: smallvec::Array<Item = PersistFrame>> PersistSink for StagedFrames<A> {
     fn enqueue(&self, frame: PersistFrame) {
         self.0.borrow_mut().push(frame);
     }
 }
 
-impl StagedPersistFrames {
+impl<A: smallvec::Array<Item = PersistFrame>> StagedFrames<A> {
     pub(crate) fn flush(&self, queue: &crossbeam_queue::ArrayQueue<PersistFrame>) {
         for frame in self.0.borrow_mut().drain(..) {
             push_spinning(queue, frame);

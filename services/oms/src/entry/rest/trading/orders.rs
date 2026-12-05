@@ -169,8 +169,8 @@ pub(crate) async fn handle_trades(
     // DISTINCT ON (t.symbol, t.trade_id) collapses self-trades (same user on
     // both sides) to a single row; the inner ORDER BY ..., o.id picks the
     // buy side deterministically. The `side` column reflects which of the
-    // user's own orders matched this trade. Per-side realized PnL lived in
-    // `trade_side_pnl` (dropped by 042); it comes back from `fills`.
+    // user's own orders matched this trade. Per-side realized PnL is on
+    // `fills` (migration 042); this list does not read it yet.
     let trades = sqlx::query(
         "SELECT * FROM (
              SELECT DISTINCT ON (t.symbol, t.trade_id)

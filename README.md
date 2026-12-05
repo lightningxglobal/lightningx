@@ -523,11 +523,12 @@ liquidation price, transferable) are not stored and come only from the OMS.
 | `GET /api/accounts` | Alias of `/api/funding-account`, same answer |
 | `GET /api/trading-account` | Last stored snapshot of the trading account, which is margined in USDT only (`"margin_asset": "USDT"`): `equity_atoms`, `cash_atoms`, `used_margin_atoms` (position margin; per position in `/api/positions`), `order_margin_atoms`, `available_atoms` (cash − used − order margin, as the OMS restores it), `status`. A user with no stored row gets zeros, status `normal` and `"snapshot": false`: a default, not a stored fact |
 | `GET /api/positions` | Perpetual positions, one per symbol, by symbol: `side`, `qty_lots`, `entry_price_ticks`, `leverage`, `used_margin_atoms`, plus `quantity`, `entry_price`, `used_margin` |
-| `GET /api/orders?status=&symbol=` | Orders. `status=open` (PENDING, TRADING), `status=history` (COMPLETED, CANCELED, REJECTED), or one exact status |
-| `GET /api/orders/:id` | One order; 404 if it is not the caller's |
+| `GET /api/orders?status=&symbol=&id=` | Orders. `status=open` (PENDING, TRADING), `status=history` (COMPLETED, CANCELED, REJECTED), or one exact status. One order is `id=<order_id>`: the same list answer with 0 or 1 items; another user's id gives an empty page, like an id that does not exist |
 | `GET /api/trades?symbol=` | The caller's trades with the caller's `side` |
 | `GET /api/transfers` | Funding ↔ trading transfers: `direction` (`to_trading`/`to_funding`), `amount_atoms`, `status` (`pending`/`done`/`rejected`), `reject_reason` (null unless rejected), `client_transfer_id`, `created_at`, `finished_at` |
 
+- **Addressing**: fixed paths only, every selector is a query parameter; there are no path
+  parameters (an unknown path is a 404).
 - **Auth**: `Authorization: Bearer <JWT>` on every path but `/health`; each answer holds only the
   caller's own rows. A user in the Redis set `auth:revoked` gets 401, checked per request on one
   shared connection; if Redis cannot be read the answer is 503. `REDIS_URL` unset or empty

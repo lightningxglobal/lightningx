@@ -3,7 +3,7 @@
 //! PostgreSQL. Other processes write the data; this one never changes it.
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -46,7 +46,6 @@ struct AppState {
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/orders", get(handle_orders))
-        .route("/api/orders/:id", get(handle_order))
         .route("/api/funding-account", get(handle_funding_account))
         .route("/api/accounts", get(handle_funding_account))
         .route("/api/trading-account", get(handle_trading_account))

@@ -368,17 +368,34 @@ async fn query_service_serves_a_users_own_data() {
         }
     }
 
-    // One order: the owner sees it, anyone else gets 404.
-    let (status, body) = q("/api/orders/990450101".into(), a).await;
+    // One order by `id=`: the owner gets it as the single item; another
+    // user's id is an empty page, exactly like an id that does not exist.
+    let (status, body) = q("/api/orders?id=990450101".into(), a).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["client_order_id"], "qs-1");
-    assert_eq!(body["price"], 60000.0);
-    assert_eq!(body["quantity"], 0.1);
-    assert_fresh(&body);
-    let (status, _) = q("/api/orders/990450201".into(), a).await;
+    assert_page(&body, 1, 20, 1, 1);
+    assert_eq!(ids(&body), [990450101]);
+    let order = &body["items"][0];
+    assert_eq!(order["client_order_id"], "qs-1");
+    assert_eq!(order["price"], 60000.0);
+    assert_eq!(order["quantity"], 0.1);
+    let (status, foreign) = q("/api/orders?id=990450201".into(), a).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, missing) = q("/api/orders?id=990459999".into(), a).await;
+    assert_eq!(status, StatusCode::OK);
+    for body in [&foreign, &missing] {
+        assert_page(body, 1, 20, 0, 0);
+        assert_eq!(ids(body), Vec::<i64>::new());
+    }
+    let (_, body) = q("/api/orders?id=990450201".into(), b).await;
+    assert_eq!(ids(&body), [990450201]);
+    let (_, body) = q("/api/orders?id=990450101&status=history".into(), a).await;
+    assert_eq!(body["total"], 0, "id combines with the other filters");
+    let (status, body) = q("/api/orders?id=abc".into(), a).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].is_string());
+    // No path parameters: the old single-order path is not a route.
+    let (status, _) = q("/api/orders/990450101".into(), a).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = q("/api/orders/990450201".into(), b).await;
-    assert_eq!(status, StatusCode::OK);
 
     // Trades: the caller's side of each trade, newest first.
     let (_, body) = q("/api/trades".into(), a).await;
@@ -413,7 +430,7 @@ async fn query_service_serves_a_users_own_data() {
         "/api/trading-account",
         "/api/positions",
         "/api/orders",
-        "/api/orders/990450101",
+        "/api/orders?id=990450101",
         "/api/trades",
         "/api/transfers",
     ];

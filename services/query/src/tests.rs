@@ -71,7 +71,7 @@ async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
         handle_trades(state, headers, Query(TradeQuery { symbol: None, paging })).await
     } else {
         let status = (!uri.is_empty()).then(|| uri.to_string());
-        handle_orders(state, headers, Query(OrderQuery { symbol: None, status, paging })).await
+        handle_orders(state, headers, Query(OrderQuery { symbol: None, status, id: None, paging })).await
     };
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();

@@ -5,6 +5,9 @@ use lightning_domain::user::models::DbOrder;
 pub(super) struct OrderQuery {
     pub(super) symbol: Option<String>,
     pub(super) status: Option<String>,
+    /// One order by id; another user's id gives an empty page, like an
+    /// id that does not exist.
+    pub(super) id: Option<String>,
     #[serde(flatten)]
     pub(super) paging: PageParams,
 }
@@ -12,7 +15,8 @@ pub(super) struct OrderQuery {
 /// GET /api/orders — newest first (created_at, then id). `status=open`
 /// (PENDING, TRADING) and `status=history` (COMPLETED, CANCELED, REJECTED)
 /// are written as literals so the open filter matches the partial index
-/// `idx_orders_open`; any other value is an exact status.
+/// `idx_orders_open`; any other value is an exact status. `id=` selects
+/// one order (0 or 1 items).
 pub(super) async fn handle_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -26,6 +30,11 @@ pub(super) async fn handle_orders(
         Ok(p) => p,
         Err(e) => return e,
     };
+    let id = match q.id.as_deref().map(str::parse::<i64>) {
+        None => None,
+        Some(Ok(id)) => Some(id),
+        Some(Err(_)) => return bad_request("id must be an integer"),
+    };
     let (alias_clause, exact) = match q.status.as_deref() {
         Some("open") => (" AND status IN ('PENDING', 'TRADING')", None),
         Some("history") => (" AND status IN ('COMPLETED', 'CANCELED', 'REJECTED')", None),
@@ -33,22 +42,25 @@ pub(super) async fn handle_orders(
     };
     let filter = format!(
         "WHERE user_id = $1 AND ($2::text IS NULL OR symbol = $2)
-           AND ($3::text IS NULL OR status = $3){alias_clause}"
+           AND ($3::text IS NULL OR status = $3)
+           AND ($4::bigint IS NULL OR id = $4){alias_clause}"
     );
     let count_sql = format!("SELECT COUNT(*) FROM orders {filter}");
     let page_sql =
-        format!("SELECT * FROM orders {filter} ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5");
+        format!("SELECT * FROM orders {filter} ORDER BY created_at DESC, id DESC LIMIT $5 OFFSET $6");
 
     let total = sqlx::query_scalar::<_, i64>(&count_sql)
         .bind(user_id)
         .bind(&q.symbol)
         .bind(exact)
+        .bind(id)
         .fetch_one(s.db.as_ref())
         .await;
     let rows = sqlx::query_as::<_, DbOrder>(&page_sql)
         .bind(user_id)
         .bind(&q.symbol)
         .bind(exact)
+        .bind(id)
         .bind(paging.page_size)
         .bind(paging.offset())
         .fetch_all(s.db.as_ref())
@@ -60,29 +72,6 @@ pub(super) async fn handle_orders(
             (StatusCode::OK, Json(page_body(items, paging, total))).into_response()
         }
         (Err(e), _) | (_, Err(e)) => db_error(e),
-    }
-}
-
-pub(super) async fn handle_order(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(order_id): Path<i64>,
-) -> Response {
-    let user_id = match auth_user(&s, &headers).await {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
-
-    let row = sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE id = $1 AND user_id = $2")
-        .bind(order_id)
-        .bind(user_id)
-        .fetch_optional(s.db.as_ref())
-        .await;
-
-    match row {
-        Ok(Some(order)) => (StatusCode::OK, Json(detail_body(json!(order)))).into_response(),
-        Ok(None) => error(StatusCode::NOT_FOUND, "Order not found"),
-        Err(e) => db_error(e),
     }
 }
 

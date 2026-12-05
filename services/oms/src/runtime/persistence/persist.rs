@@ -142,7 +142,6 @@ const OWED_YIELDS_BEFORE_SLEEP: u32 = 8;
 /// runtime and retries, then sleeps 1 ms between tries once the stall
 /// lasts — it is never dropped and never spins a worker;
 /// other kinds drop and are counted, like [`PersistSink`] for the queue.
-
 pub(crate) async fn publish_owed(
     queue: Option<&crossbeam_queue::ArrayQueue<PersistFrame>>,
     frames: StagedPersistFrames,
@@ -403,9 +402,6 @@ mod tests {
         })
     }
 
-    /// D12 on tokio: an owed frame that finds the queue full yields to the
-    /// runtime instead of spinning — on a one-thread runtime the task that
-    /// drains the queue still runs — and the frame is published, not dropped.
     #[test]
     fn owed_frames_back_off_with_a_sleep_during_a_long_stall() {
         // Paused time advances only while every task sleeps: a publisher
@@ -436,6 +432,9 @@ mod tests {
         assert_eq!(published, Ok(Some(2)), "the publisher must sleep, not spin");
     }
 
+    /// D12 on tokio: an owed frame that finds the queue full yields to the
+    /// runtime instead of spinning — on a one-thread runtime the task that
+    /// drains the queue still runs — and the frame is published, not dropped.
     #[test]
     fn owed_frames_yield_while_the_queue_is_full() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();

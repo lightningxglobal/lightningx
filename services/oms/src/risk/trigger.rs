@@ -135,9 +135,10 @@ impl TriggerBook {
 /// `has_matching_event` are the two EXISTS probes (see module docs for
 /// why their union is complete).
 ///
-/// `is_pending_submission` reflects a `submission_status = 'pending_submission'`
-/// column on the trigger_orders row (see migrations/032_add_trigger_submission_status.sql).
-/// When true it means the orders-table INSERT happened but the Aeron publish
+/// `is_pending_submission` would reflect a `submission_status =
+/// 'pending_submission'` column on the trigger_orders row. No such column
+/// exists (its migration was never registered and has been removed), so
+/// every caller passes false. When true it would mean the orders-table INSERT happened but the Aeron publish
 /// crashed before completing — the half-injected order must be re-sent even
 /// though `has_orders_row` is already true.
 pub fn needs_reinjection(has_orders_row: bool, has_matching_event: bool, is_pending_submission: bool) -> bool {

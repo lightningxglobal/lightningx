@@ -305,3 +305,28 @@ async fn apply_migration(pool: &PgPool, version: &str, sql: &str) -> Result<(), 
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    /// Every file in `migrations/` is applied by `run_migrations`: a file
+    /// left out of the list above never runs anywhere.
+    #[test]
+    fn every_migration_file_is_registered() {
+        let source = include_str!("db.rs");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../migrations");
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("migrations dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sql") {
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).expect("utf-8 name");
+            let registered = format!("\"{stem}\",\n        include_str!(\"../../../migrations/{stem}.sql\")");
+            if !source.contains(&registered) {
+                missing.push(stem.to_string());
+            }
+        }
+        missing.sort();
+        assert!(missing.is_empty(), "migrations not registered in run_migrations: {missing:?}");
+    }
+}

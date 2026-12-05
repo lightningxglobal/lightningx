@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use super::{Dedup, Outcome};
 use crate::entry::rest::{AppState, UserTxRegistry};
 use crate::gateway_link::{UserLock, user_state_lock};
-use crate::mgmt::{Delivery, Dispatch, MgmtCommand};
+use crate::mgmt::{Delivery, Dispatch};
 use crate::runtime::{PersistSink, SpinningQueue};
 
 /// Applies a transfer to the in-memory trading account and emits its
@@ -202,13 +202,7 @@ impl TransferService {
                 Ok(true)
             }
             Executor::Queue(dispatch) => {
-                let command = MgmtCommand {
-                    transfer_id: row.id,
-                    user_id: row.user_id,
-                    amount: row.amount_atoms,
-                    direction: direction.code(),
-                };
-                match dispatch.run(command).await {
+                match dispatch.transfer(row.id, row.user_id, row.amount_atoms, direction.code()).await {
                     Delivery::Answered => Ok(true),
                     Delivery::TimedOut => Ok(false),
                     Delivery::QueueFull => {

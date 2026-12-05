@@ -15,20 +15,37 @@ use crate::transfer::{Outcome, TransferService};
 const COMMANDS_PER_WORKER: usize = 1024;
 const RESULTS: usize = 4096;
 
+/// A command for an order worker. This channel is the permanent route for
+/// every management command (transfers, marks, later snapshots, pausing
+/// the OMS or a symbol). A new kind is a new variant here, one arm in the
+/// match in [`drain_one_mgmt`] and one HTTP route, and must keep to this
+/// contract: fixed size with no heap data (symbols are `[u8; 16]`);
+/// applied only on the worker, inside that match; bounded, cheap work per
+/// command (the worker takes one per loop); an answer, if one is needed,
+/// goes to the result queue as a [`MgmtResult`] carrying a correlation id.
 #[derive(Clone, Copy)]
-pub struct MgmtCommand {
-    pub transfer_id: i64,
-    pub user_id: i64,
-    pub amount: i64,
-    /// `TransferDirection` code.
-    pub direction: u8,
+pub enum MgmtCommand {
+    Transfer {
+        transfer_id: i64,
+        user_id: i64,
+        amount: i64,
+        /// `TransferDirection` code.
+        direction: u8,
+    },
+    /// A posted mark price, already validated by the management side.
+    /// Fire and forget: no result.
+    MarkPrice { symbol: [u8; 16], price_ticks: i64, notional_scale: i64 },
 }
 
+/// A worker's answer to a command; the variant is the kind, the id
+/// correlates it with the waiting request.
 #[derive(Clone, Copy)]
-pub struct MgmtResult {
-    pub transfer_id: i64,
-    /// 0 = applied, otherwise the `TransferRejectReason` code.
-    pub outcome: u8,
+pub enum MgmtResult {
+    Transfer {
+        transfer_id: i64,
+        /// 0 = applied, otherwise the `TransferRejectReason` code.
+        outcome: u8,
+    },
 }
 
 #[derive(Clone)]
@@ -49,9 +66,10 @@ impl MgmtQueues {
     }
 }
 
-/// Takes at most one management command, applies it under the user's
-/// state lock and pushes its result (spinning while the result queue is
-/// full). Returns whether a command was taken.
+/// Takes at most one management command and applies it: the single
+/// dispatch point for every kind. A transfer runs under the user's state
+/// lock and pushes its result (spinning while the result queue is full).
+/// Returns whether a command was taken.
 pub(crate) fn drain_one_mgmt(
     commands: &ArrayQueue<MgmtCommand>,
     results: &ArrayQueue<MgmtResult>,
@@ -62,31 +80,36 @@ pub(crate) fn drain_one_mgmt(
     let Some(command) = commands.pop() else {
         return false;
     };
-    let outcome = match TransferDirection::from_code(command.direction) {
-        Some(direction) => transfers.apply_locked(
-            engine,
-            sink,
-            command.transfer_id,
-            command.user_id,
-            direction,
-            command.amount,
-        ),
-        // Commands are built from `TransferDirection::code`, so this does
-        // not happen; answer anyway so no waiter hangs. Nothing was applied.
-        None => Outcome::Rejected(TransferRejectReason::InvalidAmount),
-    };
-    let mut result = MgmtResult {
-        transfer_id: command.transfer_id,
-        outcome: match outcome {
-            Outcome::Applied => 0,
-            Outcome::Rejected(reason) => reason.code(),
-        },
-    };
+    match command {
+        MgmtCommand::Transfer { transfer_id, user_id, amount, direction } => {
+            let outcome = match TransferDirection::from_code(direction) {
+                Some(direction) => {
+                    transfers.apply_locked(engine, sink, transfer_id, user_id, direction, amount)
+                }
+                // Commands are built from `TransferDirection::code`, so this does
+                // not happen; answer anyway so no waiter hangs. Nothing was applied.
+                None => Outcome::Rejected(TransferRejectReason::InvalidAmount),
+            };
+            let outcome = match outcome {
+                Outcome::Applied => 0,
+                Outcome::Rejected(reason) => reason.code(),
+            };
+            push_result(results, MgmtResult::Transfer { transfer_id, outcome });
+        }
+        // Revalues the symbol's holders (O(holders)); the 10 ms risk tick
+        // picks up any liquidation.
+        MgmtCommand::MarkPrice { symbol, price_ticks, notional_scale } => {
+            engine.set_mark_price(symbol, price_ticks, notional_scale);
+        }
+    }
+    true
+}
+
+fn push_result(results: &ArrayQueue<MgmtResult>, mut result: MgmtResult) {
     while let Err(full) = results.push(result) {
         result = full;
         std::hint::spin_loop();
     }
-    true
 }
 
 #[cfg(test)]
@@ -101,7 +124,13 @@ mod tests {
     }
 
     fn command(transfer_id: i64, direction: TransferDirection, amount: i64) -> MgmtCommand {
-        MgmtCommand { transfer_id, user_id: 7, amount, direction: direction.code() }
+        MgmtCommand::Transfer { transfer_id, user_id: 7, amount, direction: direction.code() }
+    }
+
+    fn transfer_result(result: MgmtResult) -> (i64, u8) {
+        match result {
+            MgmtResult::Transfer { transfer_id, outcome } => (transfer_id, outcome),
+        }
     }
 
     /// The worker loop pops one order, then takes at most one management
@@ -133,7 +162,7 @@ mod tests {
         assert!(!drain_one_mgmt(commands, results, &transfers, &engine, &Discard));
 
         let outcomes: Vec<_> = std::iter::from_fn(|| results.pop())
-            .map(|r| (r.transfer_id, r.outcome))
+            .map(transfer_result)
             .collect();
         let refused = TransferRejectReason::InsufficientTransferable.code();
         assert_eq!(outcomes, [(1, 0), (2, refused), (3, 0)]);
@@ -145,11 +174,32 @@ mod tests {
         let engine = RiskEngine::new();
         let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let queues = MgmtQueues::new(1);
-        let bad = MgmtCommand { transfer_id: 4, user_id: 7, amount: 1, direction: 99 };
+        let bad = MgmtCommand::Transfer { transfer_id: 4, user_id: 7, amount: 1, direction: 99 };
         queues.commands[0].push(bad).ok().unwrap();
         assert!(drain_one_mgmt(&queues.commands[0], &queues.results, &transfers, &engine, &Discard));
         let result = queues.results.pop().expect("a result for the waiter");
-        assert_eq!((result.transfer_id, result.outcome), (4, TransferRejectReason::InvalidAmount.code()));
+        assert_eq!(transfer_result(result), (4, TransferRejectReason::InvalidAmount.code()));
         assert!(engine.account_view(7).is_none(), "nothing applied");
+    }
+
+    /// A posted mark is applied on the worker as given: the holder's
+    /// unrealised PnL follows it, and it answers nothing.
+    #[test]
+    fn a_posted_mark_revalues_holders_on_the_worker() {
+        const SCALE: i64 = 1_000_000;
+        let symbol = *b"BTC_USDT\0\0\0\0\0\0\0\0";
+        let engine = RiskEngine::new();
+        engine.transfer_in(7, 1000, |_| {}).unwrap();
+        engine.check_and_reserve_margin(7, 100).unwrap();
+        engine.on_fill(7, symbol, 0, 1000, 1, 100, SCALE, 10, 50, 0);
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let queues = MgmtQueues::new(1);
+        let mark = MgmtCommand::MarkPrice { symbol, price_ticks: 1250, notional_scale: SCALE };
+        queues.commands[0].push(mark).ok().unwrap();
+        assert!(drain_one_mgmt(&queues.commands[0], &queues.results, &transfers, &engine, &Discard));
+        assert_eq!(engine.mark_price_ticks(&symbol), Some(1250));
+        let view = engine.account_view(7).unwrap();
+        assert_eq!((view.unrealized_pnl, view.mark_available), (250, true));
+        assert!(queues.results.is_empty());
     }
 }

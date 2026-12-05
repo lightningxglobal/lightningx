@@ -52,18 +52,25 @@ pub(crate) struct Dispatch {
 }
 
 impl Dispatch {
-    pub(crate) async fn run(&self, command: MgmtCommand) -> Delivery {
-        let id = command.transfer_id;
+    /// The one way a route hands a command to a worker. False when that
+    /// worker's queue is full; the command was not taken.
+    pub(crate) fn enqueue(&self, worker: usize, command: MgmtCommand) -> bool {
+        self.commands[worker].push(command).is_ok()
+    }
+
+    /// Hands a transfer to the user's worker and waits for its result.
+    pub(crate) async fn transfer(&self, transfer_id: i64, user_id: i64, amount: i64, direction: u8) -> Delivery {
         let (tx, rx) = oneshot::channel();
-        self.waiters.lock().insert(id, tx);
-        if self.commands[self.config.worker_index(command.user_id)].push(command).is_err() {
-            self.waiters.lock().remove(&id);
+        self.waiters.lock().insert(transfer_id, tx);
+        let command = MgmtCommand::Transfer { transfer_id, user_id, amount, direction };
+        if !self.enqueue(self.config.worker_index(user_id), command) {
+            self.waiters.lock().remove(&transfer_id);
             return Delivery::QueueFull;
         }
         match tokio::time::timeout(ANSWER_WITHIN, rx).await {
             Ok(_) => Delivery::Answered,
             Err(_) => {
-                self.waiters.lock().remove(&id);
+                self.waiters.lock().remove(&transfer_id);
                 Delivery::TimedOut
             }
         }
@@ -79,17 +86,18 @@ async fn drain_results(db: PgPool, results: Arc<ArrayQueue<MgmtResult>>, waiters
     loop {
         tick.tick().await;
         while let Some(result) = results.pop() {
+            let MgmtResult::Transfer { transfer_id, outcome } = result;
             // A refusal PostgreSQL settled as Done is logged there; the
             // request answers from the row either way.
-            if let Some(reason) = TransferRejectReason::from_code(result.outcome)
+            if let Some(reason) = TransferRejectReason::from_code(outcome)
                 && let Err(error) =
-                    crate::transfer::record_refusal(&repo, result.transfer_id, reason).await
+                    crate::transfer::record_refusal(&repo, transfer_id, reason).await
             {
                 // The row stays Pending; the sweep re-delivers it and Dedup
                 // returns the same refusal.
-                tracing::warn!(target: LOG_TARGET, transfer_id = result.transfer_id, %error, "transfer refund failed");
+                tracing::warn!(target: LOG_TARGET, transfer_id, %error, "transfer refund failed");
             }
-            if let Some(waiter) = waiters.lock().remove(&result.transfer_id) {
+            if let Some(waiter) = waiters.lock().remove(&transfer_id) {
                 let _ = waiter.send(());
             }
         }

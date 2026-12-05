@@ -287,16 +287,27 @@ POST /mgmt/v1/mark-prices        Authorization: Bearer $OMS_MGMT_TOKEN
   the tick grid; the symbol rules have no price ceiling), `stale_seq` (`seq` not above the
   last accepted one of this source for this symbol; replays are harmless), `bad_seq` (`seq`
   above 2^53 or more than 10^12 above that last one; a poster that lost its seq starts over
-  under a new `source`), `out_of_band` (see below), `queue_full` (worker 0's management queue
-  is full: the mark is dropped and a warning logged at most once a second; post again).
+  under a new `source`), `duplicate_symbol` (the symbol already appeared earlier in the same
+  body; only the first is evaluated), `out_of_band` (see below), `queue_full` (worker 0's
+  management queue is full: the mark is dropped and a warning logged at most once a second;
+  post again).
 - Band: a mark more than `MARK_MAX_JUMP_BPS` from the symbol's last accepted posted value is
   `out_of_band`. With no such value, or one older than `MARK_STALE_MS`, the mark is checked
   instead against the engine's anchor (its current mark, else a holder's entry price) within
-  `MARK_FIRST_JUMP_BPS`; with no anchor at all (nobody holds the symbol) it is accepted. A
-  refused mark never becomes the reference. While posts are refused as `out_of_band` the
-  symbol counts as having no mark for transfers out (`no_mark_price`, `mark_available: false`)
-  until an accepted mark is applied. A real large move is followed on the 3rd consecutive post
-  that agrees with the first refused one within `MARK_MAX_JUMP_BPS`.
+  `MARK_FIRST_JUMP_BPS` (default 10%, the same as the steady band; at 10x leverage
+  maintenance and bankruptcy are about 9.5% apart, so raise it only knowingly); with no anchor
+  at all (nobody holds the symbol) it is accepted. A refused mark never becomes the reference.
+  While posts are refused as `out_of_band` the symbol counts as having no mark for transfers
+  out (`no_mark_price`, `mark_available: false`) until an accepted mark is applied.
+- Following a real large move: an out-of-band post is accepted when it is the 3rd consecutive
+  out-of-band post of the symbol that agrees with the first of them within
+  `MARK_MAX_JUMP_BPS`, each with a higher `seq` than the last counted one of its source (a
+  replay of a refused post is `stale_seq`), at least `MARK_CONFIRM_MIN_MS` after the first,
+  and no more than `MARK_CONFIRM_MAX_BPS` from the reference. A run whose first post is older
+  than `MARK_STALE_MS` starts over. A move beyond `MARK_CONFIRM_MAX_BPS` needs an operator:
+  after checking the price, `DELETE /mgmt/v1/mark-prices/{symbol}/reference` (same token) lets
+  the next valid post of that symbol through with no band; restarting the poster or using a
+  new `source` does not. Transfers out of its holders stay refused until then.
 - `accepted` marks are applied by worker 0 right after the answer: set as given (no
   smoothing), unrealised PnL recomputed for the symbol's holders; the 10 ms risk tick then
   liquidates as needed. Marks are not persisted.
@@ -317,7 +328,9 @@ POST /mgmt/v1/mark-prices        Authorization: Bearer $OMS_MGMT_TOKEN
   holders (`no_mark_price`, `transferable_atoms: 0`, `mark_available: false`). Liquidation
   deliberately keeps using the last posted mark, however old, and the risk tick logs an error
   per stale symbol once a minute: a stale mark is a risk the operator must watch through
-  `marks_fresh`. ADL does not run for a symbol while its posted mark is stale. For symbols whose mark was posted the `INDEX_SOURCES` and
+  `marks_fresh`. ADL does not run for a symbol while its posted mark is stale or disputed;
+  when it may run again, bankrupt holders that are solvent at the current mark go back to
+  margin call first instead of being deleveraged. For symbols whose mark was posted the `INDEX_SOURCES` and
   `MARK_FREEZE_THRESHOLD_SECS` liquidation gates do not apply; they still guard depth marks.
 - After an OMS restart there are no marks until the first post: transfers out with a position
   are refused and accounts are not liquidated. Someone must post: at least every
@@ -345,7 +358,9 @@ Account- and transfer-related settings (not a complete list).
 | `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). Its mid is the single desk's mark-price feed; a split OMS takes marks from `POST /mgmt/v1/mark-prices` and does not need it |
 | `MARK_STALE_MS` | `oms` | A posted mark older than this blocks transfers out of its holders; default `30000` |
 | `MARK_MAX_JUMP_BPS` | `oms` | A posted mark further than this from the last fresh one is ignored (`out_of_band`); default `1000` (10%) |
-| `MARK_FIRST_JUMP_BPS` | `oms` | Band for a first posted mark (or one after the last went stale) around the engine's anchor; default `3000` (30%) |
+| `MARK_FIRST_JUMP_BPS` | `oms` | Band for a first posted mark (or one after the last went stale) around the engine's anchor; default `1000` (10%) |
+| `MARK_CONFIRM_MIN_MS` | `oms` | Least time between the first and the confirming post of a large move; default `10000` |
+| `MARK_CONFIRM_MAX_BPS` | `oms` | Largest move from the reference that posts can confirm; beyond it the operator releases the reference; default `5000` (50%) |
 | `TEST_ENDPOINTS` | `desk-server`, `oms`, `gateway` | `1`: enable `POST /api/debug/mark-price` |
 | `WITHDRAW_FEE_ATOMS` | `desk-server`, `oms` | Flat withdrawal fee added to the amount and frozen with it; default `100000000` (1 USDT) |
 | `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`, `/mgmt/v1/mark-prices`); unset = not served; set but unusable (short token, bind failure) = the OMS exits |

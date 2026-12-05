@@ -4,18 +4,6 @@ use super::*;
 /// Updated after every DB write so GET /api/balances never hits the DB.
 pub type AccountCache = Arc<DashMap<i64, HashMap<String, AccountBalance>>>;
 
-/// Running VWAP of a user's BUY fills per (user_id, base_asset).
-/// Updated on every BatchSettleTrade so GET /api/positions can compute
-/// entry_price = weighted_sum / qty_sum in O(1) instead of a 90ms
-/// PG aggregate over the trades table.
-#[derive(Default, Clone, Copy, Debug)]
-pub struct VwapStats {
-    pub weighted_sum: f64, // Σ price * qty
-    pub qty_sum: f64,      // Σ qty
-}
-
-pub type VwapCache = Arc<DashMap<(i64, String), VwapStats>>;
-
 /// Shared Redis L1 connection. MultiplexedConnection is cheap-to-clone and
 /// safe under concurrent use, so each request handler clones its own copy
 /// before issuing commands. `None` means Redis is not available (e.g.
@@ -236,9 +224,6 @@ pub struct AppState {
     /// held for O(log n) operations only.
     pub trigger_books:
         Arc<DashMap<String, parking_lot::Mutex<crate::risk::trigger::TriggerBook>>>,
-    /// Per (user_id, base_asset) running VWAP of BUY fills. Updated by
-    /// the spin thread on every BatchSettleTrade. Read by /api/positions.
-    pub vwap_cache: VwapCache,
     /// Write actor pool: N tokio tasks each driving M connections via
     /// FuturesUnordered. Handler tasks call write_pool.register() to hand
     /// off their WebSocket write half; all outgoing frames then go through
@@ -368,7 +353,6 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         funding_view: Arc::new(DashMap::new()),
         exchange_config: crate::exchange_config::ExchangeConfig::new(),
         trigger_books: Arc::new(DashMap::new()),
-        vwap_cache: VwapCache::default(),
         write_pool: Arc::new(crate::conn::write_actor::WriteActorPool::new()),
         read_pool,
         risk_engine: lightning_domain::risk::RiskEngine::new(),

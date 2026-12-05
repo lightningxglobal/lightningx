@@ -87,19 +87,9 @@ pub(crate) async fn handle_positions(State(s): State<AppState>, headers: HeaderM
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
-    // All-in-memory path — was a 3-query PG call (90ms p50). Each piece:
-    //   • (balance, frozen) from account_cache (DashMap)
-    //   • current_price from last_trade_price (DashMap, spin-thread maintained)
-    //   • entry_price from vwap_cache (DashMap, spin-thread maintained from
-    //     BUY fills in BatchSettleTrade) — preload happens at boot from
-    //     `SELECT user_id, base_asset, SUM(price*qty), SUM(qty) FROM trades`.
-    let positions = crate::positions::all_positions_in_memory(
-        user_id,
-        &s.account_cache,
-        s.last_trade_price.as_ref(),
-        &s.vwap_cache,
-    );
-    let mut views: Vec<Value> = positions.into_iter().map(|position| json!(position)).collect();
+    // Perp positions of the trading account, from the risk engine. Wallet
+    // balances are not positions (there is no spot trading).
+    let mut views: Vec<Value> = Vec::new();
     for symbol in s.valid_symbols.iter() {
         let key = pack_str16(symbol);
         let Some(position) = s.risk_engine.positions.get(&(user_id, key)) else {
@@ -119,4 +109,41 @@ pub(crate) async fn handle_positions(State(s): State<AppState>, headers: HeaderM
         }));
     }
     (StatusCode::OK, Json(json!(views))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+
+    /// Wallet balances are not positions: only the trading account's perp
+    /// positions are listed.
+    #[tokio::test]
+    async fn positions_list_only_trading_account_positions() {
+        let uid = 7;
+        let state = AppState {
+            valid_symbols: Arc::new(HashSet::from(["BTC_USDT".to_string()])),
+            ..crate::entry::rest::test_state(uid)
+        };
+        state.account_cache.entry(uid).or_default()
+            .insert("BTC".into(), AccountBalance::from_atoms(200_000_000, 0));
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
+        state.risk_engine.initialize_account(uid, 100_000_000_000);
+        state.risk_engine.on_fill(
+            uid, pack_str16("BTC_USDT"), 0, (50_000.0 / rules.price_tick) as i64,
+            rules.quantity_to_lots(0.01).unwrap(), 5_000_000_000, rules.notional_scale,
+            rules.default_leverage, rules.maintenance_rate_bps, 0,
+        );
+
+        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
+        let response = with_principal(Principal::User(claims), async {
+            handle_positions(State(state), HeaderMap::new()).await.into_response()
+        }).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["symbol"], "BTC_USDT");
+        assert_eq!(rows[0]["side"], "long");
+    }
 }

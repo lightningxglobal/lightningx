@@ -3,7 +3,7 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 /// Now pure-sync — every PG SQL call was already removed by PR5; what
 /// remains is publish_frame (Aeron offer ~1µs), DashMap updates on
-/// account_cache + vwap_cache, and user_tx.try_send. Callable directly
+/// account_cache, and user_tx.try_send. Callable directly
 /// from the recv-spin thread; no need for a separate db-worker thread
 /// or tokio::spawn wrapping. Saves one thread + one rtrb hop per command.
 /// S5.3/S5.4 — convert one fired (or recovery-orphaned) trigger into a

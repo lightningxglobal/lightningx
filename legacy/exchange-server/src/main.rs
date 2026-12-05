@@ -377,7 +377,6 @@ async fn main() -> anyhow::Result<()> {
         valid_symbols: Arc::new(std::collections::HashSet::new()),
         redis: None,
         persist_pub: None,
-        vwap_cache: Arc::new(dashmap::DashMap::new()),
         write_pool: Arc::new(lightning_oms::conn::write_actor::WriteActorPool::new()),
         read_pool,
         risk_engine: lightning_domain::risk::RiskEngine::new(),

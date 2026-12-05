@@ -696,37 +696,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         tracing::info!("Account cache loaded ({} rows)", account_cache.len());
     }
 
-    // Preload VWAP from the trades table so /api/positions returns the
-    // correct entry_price even immediately after restart (before any new
-    // fills land). Single PG aggregate at boot — never touches PG again.
-    let vwap_cache: crate::entry::rest::VwapCache =
-        std::sync::Arc::new(dashmap::DashMap::new());
-    {
-        let rows: Vec<(i64, String, f64, f64)> = sqlx::query_as(
-            "SELECT o.user_id, SPLIT_PART(t.symbol, '_', 1) AS base_asset,
-                    SUM(t.price * t.quantity) AS weighted_sum,
-                    SUM(t.quantity)            AS qty_sum
-             FROM trades t JOIN orders o ON o.id = t.buy_order_id
-             GROUP BY o.user_id, base_asset",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
-        for (uid, base, w, q) in rows {
-            if !owns_user(uid) {
-                continue;
-            }
-            vwap_cache.insert(
-                (uid, base),
-                crate::entry::rest::VwapStats {
-                    weighted_sum: w,
-                    qty_sum: q,
-                },
-            );
-        }
-        tracing::info!("VWAP cache loaded ({} (user, base) keys)", vwap_cache.len());
-    }
-
     let open_order_meta: std::sync::Arc<DashMap<u64, OrderRuntimeMeta>> =
         std::sync::Arc::new(DashMap::new());
     let forwarded_order_origin: std::sync::Arc<DashMap<u64, u16>> =
@@ -1591,7 +1560,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         funding_view: funding_view.clone(),
         trigger_books: trigger_books.clone(),
         exchange_config: exchange_config.clone(),
-        vwap_cache: vwap_cache.clone(),
         write_pool: Arc::new(crate::conn::write_actor::WriteActorPool::new()),
         read_pool,
         risk_engine: risk_engine.clone(),

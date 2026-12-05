@@ -5,7 +5,6 @@
 //! (i.e. the cost basis). When the user has never bought (only received test
 //! funds), `entry_price` is 0.0 and PnL fields are returned as `None`.
 
-use crate::entry::rest::{AccountCache, VwapCache};
 use serde::Serialize;
 use sqlx::PgPool;
 
@@ -21,60 +20,6 @@ pub struct Position {
     pub market_value: Option<f64>,
     pub unrealized_pnl: Option<f64>,
     pub unrealized_pnl_pct: Option<f64>,
-}
-
-/// All non-USDT positions with non-zero balance for the user. In-memory
-/// only — pulls fixed-point balances from account_cache, current_price from
-/// last_trade_price, and entry_price from the running vwap_cache. This
-/// replaces a 3-query PG path (the 3rd of which was a 90ms aggregate
-/// over the trades table per call).
-pub fn all_positions_in_memory(
-    user_id: i64,
-    account_cache: &AccountCache,
-    last_trade_price: &dashmap::DashMap<String, f64>,
-    vwap_cache: &VwapCache,
-) -> Vec<Position> {
-    let Some(assets_ref) = account_cache.get(&user_id) else {
-        return Vec::new();
-    };
-    let mut out: Vec<Position> = Vec::with_capacity(assets_ref.len());
-    for (asset, amount) in assets_ref.iter() {
-        let balance = amount.balance();
-        let frozen = amount.frozen();
-        if asset == "USDT" || balance <= 0.0 {
-            continue;
-        }
-        let symbol = format!("{}_USDT", asset);
-        let current_price: Option<f64> = last_trade_price.get(&symbol).map(|v| *v);
-        let vwap = vwap_cache
-            .get(&(user_id, asset.clone()))
-            .map(|v| (v.weighted_sum, v.qty_sum))
-            .unwrap_or((0.0, 0.0));
-        let entry_price = if vwap.1 > 0.0 { vwap.0 / vwap.1 } else { 0.0 };
-        let available = balance - frozen;
-        let market_value = current_price.map(|p| p * balance);
-        let (unrealized_pnl, unrealized_pnl_pct) = match current_price {
-            Some(c) if entry_price > 0.0 => (
-                Some((c - entry_price) * available),
-                Some((c - entry_price) / entry_price * 100.0),
-            ),
-            _ => (None, None),
-        };
-        out.push(Position {
-            asset: asset.clone(),
-            symbol,
-            quantity: balance,
-            frozen,
-            available,
-            entry_price,
-            current_price,
-            market_value,
-            unrealized_pnl,
-            unrealized_pnl_pct,
-        });
-    }
-    out.sort_by(|a, b| a.asset.cmp(&b.asset));
-    out
 }
 
 /// Build a Position row for one base asset (PG fallback path — used by

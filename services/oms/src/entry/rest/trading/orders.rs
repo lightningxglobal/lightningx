@@ -2,9 +2,9 @@ use super::*;
 
 // ─── PersistEvent helpers (REST → Aeron → redis-writer) ──────────────────────
 
-/// Publish OrderUpsert + AccountSet frames to the persist stream so Redis
-/// L1 stays in sync with PG. Called by REST POST /api/orders after the
-/// row lands in PG. No-op when persist_pub is None (standalone mode).
+/// Publish an OrderUpsert frame to the persist stream so Redis L1 stays in
+/// sync with PG. Called by REST POST /api/orders after the row lands in PG.
+/// No-op when persist_pub is None (standalone mode).
 ///
 /// We deliberately publish from REST (not the DB worker batch path) so
 /// Redis sees the new order before the engine response round-trip, which
@@ -14,7 +14,6 @@ pub(crate) fn publish_rest_order_upsert(
     db_order: &DbOrder,
     user_id: i64,
     freeze_price: f64,
-    quote_asset: &str,
 ) {
     use lightning_transport::wire::persist_event::{pack_str, OrderUpsertPayload, PersistFrame};
     let Some(pp) = state.persist_pub.as_ref() else {
@@ -50,24 +49,6 @@ pub(crate) fn publish_rest_order_upsert(
         created_at_ms: db_order.created_at.timestamp_millis(),
     };
     let _ = pp.push(PersistFrame::order_upsert(upsert));
-
-    // AccountSet: only the side that was frozen. Read balance/frozen from
-    // the in-memory cache which the freeze step already updated with the
-    // PG-RETURNING value. Skip publishing if the cache entry is somehow
-    // missing — better silent than fabricated.
-    let asset = quote_asset;
-    let snapshot: Option<AccountBalance> = state
-        .account_cache
-        .get(&user_id)
-        .and_then(|entry| entry.get(asset).copied());
-    if let Some(snapshot) = snapshot {
-        match account_set_payload(user_id, asset, snapshot.balance(), snapshot.frozen()) {
-            Ok(acc) => {
-                let _ = pp.push(PersistFrame::account_set(acc));
-            }
-            Err(e) => tracing::warn!("skip AccountSet persist frame: {e}"),
-        }
-    }
 }
 
 pub(crate) fn account_set_payload(
@@ -554,20 +535,7 @@ pub(crate) async fn handle_place_order(
         return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
     }
 
-    // Mirror the reservation into the USDT account cache. RiskEngine remains
-    // authoritative; this keeps balance views and persistence in sync.
     let repo = AccountRepository::new(s.db.as_ref());
-    let freeze_asset = quote_asset;
-    let freeze_amount = AmountAtoms::from_atoms(initial_margin_atoms).to_f64();
-    if !try_freeze_cache(&s.account_cache, user_id, freeze_asset, freeze_amount) {
-        s.risk_engine
-            .release_order_margin(user_id, initial_margin_atoms);
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Insufficient balance"})),
-        )
-            .into_response();
-    }
 
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -606,7 +574,7 @@ pub(crate) async fn handle_place_order(
     // Mirror the new row to Redis L1 immediately, before the engine round-trip.
     // Standalone mode (persist_pub=None) skips this; Aeron mode keeps Redis
     // in sync without waiting for the DB worker's batch path.
-    publish_rest_order_upsert(&s, &db_order, user_id, freeze_price, quote_asset);
+    publish_rest_order_upsert(&s, &db_order, user_id, freeze_price);
 
     // ── Route to engine: local (standalone) vs Aeron (desk) ──────────────────
     if let Some(engine) = engine_opt {
@@ -625,7 +593,6 @@ pub(crate) async fn handle_place_order(
             Err(reason) => {
                 s.risk_engine
                     .release_order_margin(user_id, initial_margin_atoms);
-                release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
                 return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
             }
         };
@@ -652,7 +619,6 @@ pub(crate) async fn handle_place_order(
                     .await;
                 s.risk_engine
                     .release_order_margin(user_id, initial_margin_atoms);
-                release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({"error": e.to_string()})),
@@ -680,7 +646,6 @@ pub(crate) async fn handle_place_order(
         if result.status == OrderStatus::Rejected {
             s.risk_engine
                 .release_order_margin(user_id, initial_margin_atoms);
-            release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": "Rejected by matching engine"})),
@@ -720,7 +685,6 @@ pub(crate) async fn handle_place_order(
                 rules.maintenance_rate_bps,
                 0,
             );
-            release_cache_frozen(&s.account_cache, user_id, quote_asset, fill_margin);
 
             let maker_uid: Option<i64> =
                 sqlx::query_scalar("SELECT user_id FROM orders WHERE id=$1")
@@ -802,7 +766,6 @@ pub(crate) async fn handle_place_order(
             if remaining_margin > 0 {
                 s.risk_engine
                     .release_order_margin(user_id, remaining_margin);
-                release_cache_frozen(&s.account_cache, user_id, quote_asset, remaining_margin);
             }
         }
 
@@ -967,7 +930,6 @@ pub(crate) async fn handle_place_order(
             s.pending_meta.remove(&(db_order_id as u64));
             s.risk_engine
                 .release_order_margin(user_id, initial_margin_atoms);
-            release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"error": "Aeron channel closed"})),
@@ -1017,7 +979,6 @@ pub(crate) async fn handle_place_order(
     // Neither engine nor Aeron — should not happen.
     s.risk_engine
         .release_order_margin(user_id, initial_margin_atoms);
-    release_cache_frozen(&s.account_cache, user_id, quote_asset, initial_margin_atoms);
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({"error": "No matching engine configured"})),
@@ -1365,4 +1326,101 @@ pub(crate) async fn handle_cancel_all_orders(
     }
 
     (StatusCode::OK, Json(json!({"cancelled": cancelled}))).into_response()
+}
+
+#[cfg(test)]
+mod margin_tests {
+    use super::*;
+    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+
+    const ONE_USDT: i64 = 100_000_000;
+    /// 50,000 × 0.01 at 10× leverage.
+    const BUY_MARGIN: i64 = 50 * ONE_USDT;
+
+    fn margin_state(uid: i64, trading_usdt: i64, wallet_usdt: i64) -> AppState {
+        let state = crate::entry::rest::test_state(uid);
+        state.risk_engine.initialize_account(uid, trading_usdt * ONE_USDT);
+        state.account_cache.entry(uid).or_default().insert(
+            "USDT".into(),
+            AccountBalance::from_atoms(wallet_usdt * ONE_USDT, 0),
+        );
+        state
+    }
+
+    fn place(state: &AppState, uid: i64) -> tokio::task::JoinHandle<axum::response::Response> {
+        let state = state.clone();
+        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
+        let req = PlaceOrderRequest {
+            symbol: "BTC_USDT".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            price: Some(50_000.0),
+            quantity: 0.01,
+            client_order_id: None,
+            reduce_only: false,
+        };
+        tokio::spawn(with_principal(Principal::User(claims), async move {
+            handle_place_order(State(state), HeaderMap::new(), Json(req)).await.into_response()
+        }))
+    }
+
+    fn wallet(state: &AppState, uid: i64) -> AccountBalance {
+        state.account_cache.get(&uid).unwrap()["USDT"]
+    }
+
+    /// Waits for the order to reach the engine queue, checks the
+    /// reservation, then answers the waiting request with ACCEPTED.
+    async fn accept_submitted(state: &AppState, uid: i64) {
+        let queue = state.aeron_cmd_tx.as_ref().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let req = loop {
+            if let Some(AeronCmd::NewOrder(req)) = queue.pop() {
+                break req;
+            }
+            assert!(std::time::Instant::now() < deadline, "order never reached the engine queue");
+            tokio::task::yield_now().await;
+        };
+        let order_id = req.client_order_id;
+        let (_, waiter) = state.pending_orders.remove(&order_id).unwrap();
+        let mut accepted = OrderUpdateMsg::rejected(order_id, uid as u64, 0, 0);
+        accepted.kind = lightning_transport::order_update_kind::ACCEPTED;
+        accepted.order_id = order_id;
+        let _ = waiter.send(accepted);
+    }
+
+    #[tokio::test]
+    async fn rest_order_reserves_trading_margin_and_leaves_the_wallet_alone() {
+        let state = margin_state(7, 1_000, 1_000);
+        let response = place(&state, 7);
+        accept_submitted(&state, 7).await;
+
+        assert_eq!(response.await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, BUY_MARGIN);
+        assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(1_000 * ONE_USDT, 0));
+        let persist = state.persist_pub.as_ref().unwrap();
+        assert!(std::iter::from_fn(|| persist.pop()).all(|f| f.as_account_set().is_none()));
+    }
+
+    #[tokio::test]
+    async fn rest_order_is_accepted_with_an_empty_wallet() {
+        let state = margin_state(7, 1_000, 0);
+        let response = place(&state, 7);
+        accept_submitted(&state, 7).await;
+
+        assert_eq!(response.await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, BUY_MARGIN);
+        assert_eq!(wallet(&state, 7), AccountBalance::from_atoms(0, 0));
+    }
+
+    #[tokio::test]
+    async fn rest_order_over_trading_margin_is_rejected_with_the_risk_reason() {
+        let state = margin_state(7, 10, 1_000_000);
+        let response = place(&state, 7).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "Insufficient margin"}));
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+    }
 }

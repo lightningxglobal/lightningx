@@ -338,42 +338,58 @@ pub(crate) fn fill_absent_balances(
 
 // ─── Accounts ─────────────────────────────────────────────────────────────────
 
-/// Atomic in-memory freeze: returns true if balance had enough to cover
-/// `amount` (mutates `frozen += amount`), false otherwise (no mutation).
-/// Mirror of the WS-handler helper of the same name; kept local so REST
-/// hot path doesn't reach across modules for it.
-pub(super) fn try_freeze_cache(cache: &AccountCache, user_id: i64, asset: &str, amount: f64) -> bool {
-    if amount <= 0.0 {
-        return true;
-    }
-    let Some(mut entry) = cache.get_mut(&user_id) else {
-        return false;
-    };
-    let Some(kv) = entry.get_mut(asset) else {
-        return false;
-    };
-    let Ok(amount_atoms) = AmountAtoms::from_f64_round(amount) else {
-        return false;
-    };
-    kv.try_freeze_atoms(amount_atoms.atoms())
-}
-
-pub(super) fn release_cache_frozen(cache: &AccountCache, user_id: i64, asset: &str, amount_atoms: i64) {
-    if amount_atoms <= 0 {
-        return;
-    }
-    if let Some(mut entry) = cache.get_mut(&user_id) {
-        if let Some(balance) = entry.get_mut(asset) {
-            balance.release_atoms(amount_atoms);
-        }
-    }
-}
-
 pub(super) fn cache_set_snapshot(cache: &AccountCache, user_id: i64, asset: &str, snapshot: AccountBalance) {
     cache
         .entry(user_id)
         .or_insert_with(HashMap::new)
         .insert(asset.to_string(), snapshot);
+}
+
+/// In-memory state for order-entry unit tests: owns `user_id`, has an
+/// engine command queue and a persist queue, and never touches PostgreSQL
+/// (the pool is lazy and points nowhere). Needs a tokio runtime.
+#[cfg(test)]
+pub(crate) fn test_state(user_id: i64) -> AppState {
+    let read_pool = Arc::new(crate::conn::read_actor::ReadActorPool::new());
+    AppState {
+        db: Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+                .expect("lazy pool"),
+        ),
+        engines: None,
+        market_fanout: Arc::new(MarketFanout::new_with_actors(Vec::new())),
+        public_market_data_enabled: false,
+        response_stream_id: 0,
+        desk_id: lightning_domain::counter_shard::owner_shard_for_user_id(user_id),
+        user_tx: Arc::new(UserTxRegistry::new()),
+        next_order_id: Arc::new(AtomicU64::new(1)),
+        aeron_cmd_tx: Some(Arc::new(crossbeam_queue::ArrayQueue::new(16))),
+        counter_forward_tx: None,
+        liq_cmd_tx: None,
+        pending_meta: Arc::new(DashMap::new()),
+        pending_orders: Arc::new(DashMap::new()),
+        last_depth: Arc::new(DashMap::new()),
+        last_ticker: Arc::new(DashMap::new()),
+        last_trade_price: Arc::new(DashMap::new()),
+        tracer: None,
+        account_cache: AccountCache::default(),
+        valid_symbols: Arc::new(HashSet::new()),
+        redis: None,
+        rate_limiter: Arc::new(crate::entry::rate_limit::SharedRateLimiter::new(None, None)),
+        persist_pub: Some(Arc::new(crossbeam_queue::ArrayQueue::new(64))),
+        funding_view: Arc::new(DashMap::new()),
+        exchange_config: crate::exchange_config::ExchangeConfig::new(),
+        trigger_books: Arc::new(DashMap::new()),
+        vwap_cache: VwapCache::default(),
+        write_pool: Arc::new(crate::conn::write_actor::WriteActorPool::new()),
+        read_pool,
+        risk_engine: lightning_domain::risk::RiskEngine::new(),
+        risk_tiers: Arc::new(Vec::new()),
+        transfers: Arc::new(crate::transfer::TransferService::new(
+            crate::gateway_link::new_user_locks(),
+        )),
+    }
 }
 
 #[cfg(test)]

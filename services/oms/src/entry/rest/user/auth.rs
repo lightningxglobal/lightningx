@@ -20,8 +20,8 @@ pub(crate) async fn handle_register(
                 json!({"email": resp.user.email}),
             )
             .await;
-            // Warm account_cache so the user's first order doesn't trip
-            // try_freeze_cache's cache-miss path.
+            // Warm account_cache and the risk account so the user's first
+            // order finds them in memory.
             if lightning_domain::counter_shard::is_user_owned_by_desk(resp.user.id, s.desk_id) {
                 warm_account_cache_for(&s, resp.user.id).await;
             }

@@ -22,6 +22,7 @@ mod auth;
 mod orders;
 mod page;
 mod positions;
+mod revocation;
 #[cfg(test)]
 mod tests;
 mod trading_account;
@@ -38,6 +39,8 @@ use transfers::*;
 #[derive(Clone)]
 struct AppState {
     db: Arc<PgPool>,
+    /// `None`: REDIS_URL unset or empty, no revocation check.
+    revocations: Option<Arc<revocation::Revocations>>,
 }
 
 fn router(state: AppState) -> Router {
@@ -73,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
     let pool = db::create_pool(&database_url).await?;
     let state = AppState {
         db: Arc::new(pool),
+        revocations: revocation::Revocations::from_env().await?.map(Arc::new),
     };
 
     let cors = CorsLayer::new()

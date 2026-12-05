@@ -65,7 +65,7 @@ async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
     .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
-    let state = State(AppState { db: Arc::new(pg.clone()) });
+    let state = State(AppState { db: Arc::new(pg.clone()), revocations: None });
     let paging = PageParams::default();
     let response = if uri == "trades" {
         handle_trades(state, headers, Query(TradeQuery { symbol: None, paging })).await

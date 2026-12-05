@@ -8,6 +8,7 @@ lightning-infra.workspace = true
 lightning-domain.workspace = true
 lightning-storage.workspace = true
 lightning-model.workspace = true
+redis.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio.workspace = true

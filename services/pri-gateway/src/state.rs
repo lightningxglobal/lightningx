@@ -111,7 +111,8 @@ impl Gateway {
                         } else if ws_sbe::CLIENT_PLACE_ORDER
                             == command.payload.get(1).copied().unwrap_or(0)
                         {
-                            ws_sbe::encode_order_rejected(0, "OMS transport unavailable")
+                            // Refused before OMS gave it an id.
+                            ws_sbe::encode_order_rejected(lightning_model::OrderReason::SystemBusy, None)
                         } else {
                             ws_sbe::encode_error("OMS transport unavailable")
                         };

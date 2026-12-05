@@ -33,13 +33,13 @@ pub(super) fn spawn_aeron_public_loop(
                     did_work = true;
                     let price = trade.price;
                     let qty = trade.quantity;
-                    let side = trade.side;
+                    let side = customer_trade_side(trade.side);
                     let sym_end = trade.symbol.iter().position(|&b| b == 0).unwrap_or(16);
                     let symbol =
                         std::str::from_utf8(&trade.symbol[..sym_end]).unwrap_or("BTC_USDT");
                     let ts = unix_now_micros();
 
-                    if state.market_fanout.subscriber_count() != 0 {
+                    if let Some(side) = side.filter(|_| state.market_fanout.subscriber_count() != 0) {
                         state
                             .market_fanout
                             .send_owned(ws_sbe::encode_trade(price, qty, side, ts, symbol));
@@ -118,4 +118,23 @@ pub(super) fn spawn_aeron_public_loop(
             }
         })?;
     Ok(())
+}
+
+/// Customer TRADE_MSG side from the engine's trade side byte: the engine
+/// wire uses 0 = buy, 1 = sell; customers get the model code (1 = buy,
+/// 2 = sell). `None` for a byte no engine sends (no frame is published).
+fn customer_trade_side(wire_side: u8) -> Option<u8> {
+    lightning_transport::side_from_wire(wire_side).map(|side| side.code())
+}
+
+#[cfg(test)]
+mod customer_side_tests {
+    use super::customer_trade_side;
+
+    #[test]
+    fn engine_wire_side_becomes_the_customer_code() {
+        assert_eq!(customer_trade_side(0), Some(1));
+        assert_eq!(customer_trade_side(1), Some(2));
+        assert_eq!(customer_trade_side(2), None);
+    }
 }

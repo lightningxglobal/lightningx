@@ -200,6 +200,7 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
         "DELETE FROM funding_history WHERE symbol = $1",
         "DELETE FROM funding_state WHERE symbol = $1",
         "DELETE FROM trades WHERE symbol = $1",
+        "DELETE FROM fills WHERE symbol = $1",
     ] {
         let _ = sqlx::query(sql).bind(SYMBOL).execute(&pg).await;
     }

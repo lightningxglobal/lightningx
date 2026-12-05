@@ -190,6 +190,10 @@ name = "order_lifecycle_rows"
 path = "tests/oms/order_lifecycle_rows.rs"
 
 [[test]]
+name = "fills_rows"
+path = "tests/oms/fills_rows.rs"
+
+[[test]]
 name = "counter_forward_routing"
 path = "tests/oms/counter_forward_routing.rs"
 

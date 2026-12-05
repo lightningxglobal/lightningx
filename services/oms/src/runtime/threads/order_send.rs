@@ -42,7 +42,7 @@ pub(crate) fn run_order_send(
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
         // An entry path builds `req.side` from a `Side`; an unknown code never
         // reaches the engine.
-        let (reject_reason, reason) = match (Side::from_code(req.side), publishers.get_mut(sym)) {
+        let (reject_reason, reason) = match (lightning_transport::side_from_wire(req.side), publishers.get_mut(sym)) {
             (None, _) => (OrderReason::InvalidSide, "invalid side".to_string()),
             (Some(side), Some(publisher)) => {
                 let freeze = match side {
@@ -117,7 +117,7 @@ pub(crate) fn run_order_send(
                     let quantity_lots: i64 = req.quantity_lots;
                     let symbol: [u8; 16] = req.symbol;
                     // The liquidation tick task builds `req.side` from a `Side`.
-                    let Some(side) = Side::from_code(req.side) else {
+                    let Some(side) = lightning_transport::side_from_wire(req.side) else {
                         tracing::error!("liq-ring: order {order_id} with unknown side code {} dropped", { req.side });
                         refuse_unpublished_order(
                             order_id, &pending_meta, &order_meta_cache,
@@ -221,7 +221,7 @@ pub(crate) fn run_order_send(
                         }
                     };
 
-                    let Some(side) = Side::from_code(req.side) else {
+                    let Some(side) = lightning_transport::side_from_wire(req.side) else {
                         reject("invalid side");
                         continue;
                     };

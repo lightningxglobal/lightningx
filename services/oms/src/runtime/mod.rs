@@ -348,6 +348,34 @@ mod tests {
         assert!(runtime_meta(&cache, 5).is_none());
     }
 
+    /// The maker settles on the side recorded with its own order, not on
+    /// the opposite of the trade's taker side byte.
+    #[test]
+    fn maker_settles_on_its_own_recorded_side() {
+        use lightning_domain::risk::{PositionSide, RiskEngine};
+        use crate::exchange_config::ExchangeConfig;
+
+        let cache = DashMap::new();
+        let symbol = sym("BTC_USDT");
+        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000);
+        let users = Default::default();
+        let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
+        let risk = RiskEngine::new();
+        risk.transfer_in(1, 100_000_000_000, |_| {}).unwrap();
+        let config = ExchangeConfig::new();
+        // Inconsistent taker side (also buy): the maker must still go long.
+        let fill = SettleTradeEntry {
+            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
+            price: 100.0, qty: 2.0, side: Side::Buy, symbol,
+        };
+        process_db_cmd(
+            DbCmd::BatchSettleTrade { entries: [fill; 64], count: 1 },
+            &users, &persist, &risk, &config, &cache,
+        );
+        let side = risk.positions.get(&(1, symbol)).map(|p| p.side);
+        assert_eq!(side, Some(PositionSide::Long));
+    }
+
     /// A single desk settles maker fills under the maker's user lock, the
     /// one transfers take (see transfer::service).
     #[test]
@@ -699,7 +727,7 @@ mod tests {
     fn trade_notification() -> lightning_transport::wire::sbe::TradeNotification {
         lightning_transport::wire::sbe::TradeNotification {
             sequence: 1, taker_order_id: 600, maker_order_id: MAKER_ORDER,
-            price: FILL_PRICE, quantity: FILL_QTY, side: Side::Buy.code(), _pad: [0; 7], symbol: sym("BTC_USDT"),
+            price: FILL_PRICE, quantity: FILL_QTY, side: lightning_transport::side_to_wire(Side::Buy), _pad: [0; 7], symbol: sym("BTC_USDT"),
         }
     }
 
@@ -2711,8 +2739,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     let taker_uid = runtime_user_id(&cache, taker_id as u64);
                     let mut symbol = [0; 16];
                     symbol.copy_from_slice(&trade.symbol[..16]);
-                    let Some(side) = Side::from_code(trade.side) else {
-                        tracing::error!("trade {} with unknown side code {} dropped", { trade.sequence }, { trade.side });
+                    let Some(side) = lightning_transport::side_from_wire(trade.side) else {
+                        count_unknown_side_trade(trade.sequence, trade.side);
                         continue;
                     };
                     let event = SettleTradeEntry {
@@ -3050,8 +3078,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         participant_id: evt.user_id as u64,
                         price_ticks: evt.liq_price_ticks,
                         quantity_lots: tranche_lots,
-                        side: liq_side.code(),
-                        time_in_force: TimeInForce::IOC.code(),
+                        side: lightning_transport::side_to_wire(liq_side),
+                        time_in_force: lightning_transport::tif_to_wire(TimeInForce::IOC),
                         response_stream_id,
                         reduce_only: 0,
                         _pad: [0; 9],

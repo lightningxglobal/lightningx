@@ -43,7 +43,6 @@ pub(crate) fn db_batch_settle_trade(
         if fq_lots <= 0 {
             continue;
         }
-        let maker_side = e.side.opposite();
         let notional = lightning_domain::risk::calc::calc_notional_atoms(
             fp_ticks,
             fq_lots,
@@ -63,6 +62,8 @@ pub(crate) fn db_batch_settle_trade(
             continue;
         }
         meta.last_maker_trade_seq = Some(e.sequence);
+        // The maker settles on its own recorded side, not one inferred from the trade.
+        let maker_side = meta.side;
         let filled_lots = rules.quantity_to_lots(meta.filled).unwrap_or(0)
             .saturating_add(fq_lots);
         let total_lots = rules.quantity_to_lots(meta.quantity).unwrap_or(filled_lots);

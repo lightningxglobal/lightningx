@@ -49,8 +49,8 @@ pub(crate) fn run_market_recv(
             did_work = true;
             let price: f64 = trade.price;
             let qty: f64 = trade.quantity;
-            let Some(side) = Side::from_code(trade.side) else {
-                tracing::error!("trade {} with unknown side code {} dropped", { trade.sequence }, { trade.side });
+            let Some(side) = lightning_transport::side_from_wire(trade.side) else {
+                count_unknown_side_trade(trade.sequence, trade.side);
                 continue;
             };
             let taker_id = trade.taker_order_id as i64;
@@ -87,6 +87,7 @@ pub(crate) fn run_market_recv(
             }
             if public_market_data_enabled {
                 market_fanout.send_owned(lightning_transport::wire::ws_sbe::encode_trade(
+                    // Customer TRADE_MSG uses the model side code (1 = buy, 2 = sell).
                     price, qty, side.code(), ts, symbol_str,
                 ));
                 last_trade_price.insert(symbol_str.to_string(), price);

@@ -103,11 +103,11 @@ pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, 
     filled < total.saturating_sub(cancelled)
 }
 
-/// The reason of an engine REJECTED update. A reject without a known reason
-/// (an engine that predates reason codes, or a corrupt frame) reads as
+/// The model reason of an engine REJECTED update's wire code. A reject
+/// without a known code (0, the retired 6, a corrupt frame) reads as
 /// `engine_unavailable` and is counted.
 pub(crate) fn engine_reject_reason(code: u8) -> OrderReason {
-    match OrderReason::from_code(code) {
+    match lightning_transport::reject_reason_from_wire(code) {
         Some(reason) => reason,
         None => {
             static WITHOUT_REASON: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
@@ -116,6 +116,18 @@ pub(crate) fn engine_reject_reason(code: u8) -> OrderReason {
                 .inc();
             OrderReason::EngineUnavailable
         }
+    }
+}
+
+/// A trade notification whose taker side byte is not a wire side code is
+/// dropped (settling it on a guessed side would corrupt positions); counted.
+pub(crate) fn count_unknown_side_trade(sequence: u64, side_byte: u8) {
+    static DROPPED: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
+    let counter = DROPPED.get_or_init(|| lightning_infra::metrics::counter("trade_unknown_side_dropped"));
+    counter.inc();
+    let n = counter.get();
+    if n == 1 || n % 10_000 == 0 {
+        tracing::error!("trade {sequence} with unknown side byte {side_byte} dropped (total {n})");
     }
 }
 
@@ -142,12 +154,18 @@ mod engine_reject_reason_tests {
     fn engine_reject_reason_maps_codes() {
         let unknown = lightning_infra::metrics::counter("engine_reject_without_reason");
         let before = unknown.get();
-        assert_eq!(engine_reject_reason(28), OrderReason::PriceOutOfBand);
-        assert_eq!(engine_reject_reason(42), OrderReason::CircuitBreaker);
+        // Old engine wire codes (unchanged on the wire).
+        assert_eq!(engine_reject_reason(2), OrderReason::InvalidQuantity);
         assert_eq!(engine_reject_reason(3), OrderReason::IocRemainder);
+        assert_eq!(engine_reject_reason(4), OrderReason::EngineSymbolMismatch);
+        assert_eq!(engine_reject_reason(7), OrderReason::PriceOutOfBand);
+        assert_eq!(engine_reject_reason(8), OrderReason::AboveMaxOrderQty);
+        assert_eq!(engine_reject_reason(9), OrderReason::TooManyOpenOrders);
+        assert_eq!(engine_reject_reason(10), OrderReason::CircuitBreaker);
         assert_eq!(unknown.get(), before, "known codes are not counted");
         assert_eq!(engine_reject_reason(0), OrderReason::EngineUnavailable);
+        assert_eq!(engine_reject_reason(6), OrderReason::EngineUnavailable);
         assert_eq!(engine_reject_reason(200), OrderReason::EngineUnavailable);
-        assert!(unknown.get() >= before + 2, "reasonless rejects are counted");
+        assert!(unknown.get() >= before + 3, "reasonless rejects are counted");
     }
 }

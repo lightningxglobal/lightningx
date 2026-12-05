@@ -26,8 +26,7 @@ pub(super) fn db_upsert_order(
             id,
             user_id,
             symbol,
-            // Interim until Task 4: the old pg-writer / redis-writer read 0 = buy, 1 = sell.
-            side: side.code() - 1,
+            side: lightning_transport::side_to_wire(side),
             status,
             _pad: [0; 6],
             order_type,
@@ -79,8 +78,7 @@ pub(super) fn db_batch_upsert_order(
                 id: e.id,
                 user_id: e.user_id,
                 symbol: e.symbol,
-                // Interim until Task 4: the old pg-writer / redis-writer read 0 = buy, 1 = sell.
-                side: e.side.code() - 1,
+                side: lightning_transport::side_to_wire(e.side),
                 status: e.status,
                 _pad: [0; 6],
                 order_type: e.order_type,
@@ -190,7 +188,7 @@ mod tests {
         let row = frame.as_order_upsert().expect("an insert frame, not a fill update");
         let (id, user_id, side, status, qty, filled) =
             (row.id, row.user_id, row.side, row.status, row.qty, row.filled);
-        // Old 0-based writer side byte: sell = 1 (interim until Task 4).
+        // Persist-frame side wire code: sell = 1.
         assert_eq!((id, user_id, side, status), (42, 77, 1, DbOrderStatus::Completed.as_u8()));
         assert_eq!((qty, filled), (0.2, 0.2));
         assert_eq!(unpack_str(&row.symbol), "BTC_USDT");

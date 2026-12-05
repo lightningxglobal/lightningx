@@ -685,7 +685,7 @@ mod tests {
         insert_order(&pg, order, user, "PENDING", ONE_USDT / 100, 0).await;
 
         let cache = Arc::new(DashMap::new());
-        preload_open_orders(&pg, boot_shard(user), &cache).await.unwrap();
+        preload_open_orders(&pg, boot_shard(user), false, &cache).await.unwrap();
         assert_eq!(runtime_meta(&cache, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
 
         // The hydrated account holds that order's margin. The user is
@@ -736,7 +736,7 @@ mod tests {
         insert_buy_trade(&pg, order, 49_000 * ONE_USDT, ONE_USDT / 100).await;
 
         let restored = Arc::new(DashMap::new());
-        preload_open_orders(&pg, boot_shard(user), &restored).await.unwrap();
+        preload_open_orders(&pg, boot_shard(user), false, &restored).await.unwrap();
 
         // The same order before the restart, through the runtime fill path.
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
@@ -793,7 +793,7 @@ mod tests {
         assert_eq!(pending.get(&(order as u64)).unwrap().freeze_price, 50_000.0);
 
         let restored = DashMap::new();
-        preload_open_orders(&pg, boot_shard(user), &restored).await.unwrap();
+        preload_open_orders(&pg, boot_shard(user), false, &restored).await.unwrap();
         assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
         cleanup_boot_user(&pg, user).await;
     }
@@ -816,8 +816,33 @@ mod tests {
             .unwrap();
 
         let restored = DashMap::new();
-        preload_open_orders(&pg, boot_shard(user), &restored).await.unwrap();
+        preload_open_orders(&pg, boot_shard(user), false, &restored).await.unwrap();
         assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+        cleanup_boot_user(&pg, user).await;
+    }
+
+    /// Single desk: an open order whose fills disagree with its trades
+    /// rows does not stop the boot. It is restored with its full initial
+    /// margin (never below what it still holds); the others as usual.
+    #[tokio::test]
+    async fn desk_preload_restores_an_inconsistent_order_with_its_full_margin() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let (broken, fine) = (boot_order_id(), boot_order_id());
+        // 0.01 of 0.02 filled, but no trades row.
+        insert_order(&pg, broken, user, "TRADING", 2 * ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_order(&pg, fine, user, "PENDING", ONE_USDT / 100, 0).await;
+
+        let restored = DashMap::new();
+        preload_open_orders(&pg, boot_shard(user), false, &restored).await.unwrap();
+        assert_eq!(runtime_meta(&restored, broken as u64).unwrap().remaining_margin_atoms, 2 * BUY_MARGIN);
+        assert_eq!(runtime_meta(&restored, fine as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+
+        // Split mode keeps refusing.
+        assert!(preload_open_orders(&pg, boot_shard(user), true, &DashMap::new()).await.is_err());
         cleanup_boot_user(&pg, user).await;
     }
 
@@ -845,7 +870,7 @@ mod tests {
         user: i64,
     ) -> (Arc<lightning_domain::risk::RiskEngine>, crossbeam_queue::ArrayQueue<PersistFrame>) {
         let cache = DashMap::new();
-        preload_open_orders(pg, boot_shard(user), &cache).await.unwrap();
+        preload_open_orders(pg, boot_shard(user), false, &cache).await.unwrap();
         let engine = lightning_domain::risk::RiskEngine::new();
         let queue = crossbeam_queue::ArrayQueue::new(16);
         let transfers = crate::transfer::TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
@@ -1017,7 +1042,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         std::sync::Arc::new(DashMap::new());
     let forwarded_engine_to_public: std::sync::Arc<DashMap<u64, u64>> =
         std::sync::Arc::new(DashMap::new());
-    preload_open_orders(&pool, oms_shard, &open_order_meta).await?;
+    preload_open_orders(&pool, oms_shard, oms_mode, &open_order_meta).await?;
     tracing::info!(
         "Order runtime cache preloaded ({} open orders)",
         open_order_meta.len()

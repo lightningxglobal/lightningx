@@ -103,9 +103,17 @@ pub(crate) fn remove_runtime_order(cache: &DashMap<u64, OrderRuntimeMeta>, order
 /// paths can resolve user_id + freeze_price + qty + side without a PG
 /// hit. Surviving restart-time orders may briefly have stale `filled`
 /// until the next event for them lands.
+///
+/// An order whose remaining margin cannot be derived (its fills disagree
+/// with its trades rows, or a value off the tick/lot grid) refuses the
+/// boot when `refuse_inconsistent` (split mode). Otherwise (single desk)
+/// it is logged and restored with its full initial margin, which is never
+/// below what it still holds: over-reserving only delays a transfer until
+/// the order is cancelled or filled.
 pub(crate) async fn preload_open_orders(
     pool: &sqlx::PgPool,
     oms_shard: Option<(u16, u16)>,
+    refuse_inconsistent: bool,
     open_order_meta: &DashMap<u64, OrderRuntimeMeta>,
 ) -> anyhow::Result<()> {
     let owns_user = move |uid| oms_shard.is_none_or(|(shard, count)| {
@@ -152,13 +160,24 @@ pub(crate) async fn preload_open_orders(
         let n = sb.len().min(16);
         sym_bytes[..n].copy_from_slice(&sb[..n]);
         let side_byte: u8 = if side == "buy" { 0 } else { 1 };
-        let remaining_margin_atoms = restored_order_margin(
+        let remaining_margin_atoms = match restored_order_margin(
             &symbol,
             freeze_price.unwrap_or(0.0),
             quantity,
             filled,
             executions.remove(&id).unwrap_or_default(),
-        ).map_err(|error| anyhow::anyhow!("restore order {id}: {error}"))?;
+        ) {
+            Ok(margin) => margin,
+            Err(error) if refuse_inconsistent => anyhow::bail!("restore order {id}: {error}"),
+            Err(error) => {
+                let margin = full_order_margin(&symbol, freeze_price.unwrap_or(0.0), quantity);
+                tracing::error!(
+                    order_id = id, user_id, %error, restored_margin_atoms = margin,
+                    "open order restored with its full initial margin"
+                );
+                margin
+            }
+        };
         open_order_meta.insert(
             id as u64,
             OrderRuntimeMeta {
@@ -187,13 +206,24 @@ pub(crate) fn order_margin_by_user(cache: &DashMap<u64, OrderRuntimeMeta>) -> Ha
     by_user
 }
 
+/// Initial margin of the whole order at its freeze price, rounded onto the
+/// symbol's grid.
+fn full_order_margin(symbol: &str, freeze_price: f64, quantity: f64) -> i64 {
+    use lightning_domain::risk::calc::{calc_initial_margin_atoms, calc_notional_atoms};
+    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
+    let ticks = (freeze_price / rules.price_tick).round() as i64;
+    let lots = (quantity / rules.quantity_step).round() as i64;
+    calc_initial_margin_atoms(calc_notional_atoms(ticks, lots, rules.notional_scale), rules.default_leverage)
+        .max(0)
+}
+
 pub(crate) fn restored_order_margin(
     symbol: &str,
     freeze_price: f64,
     quantity: f64,
     filled: f64,
     trades: Vec<(i64, i64)>,
-) -> Result<i64, &'static str> {
+) -> Result<i64, String> {
     use lightning_domain::risk::calc::{calc_initial_margin_atoms, calc_notional_atoms};
     use lightning_domain::symbol_rules::SymbolRules;
     let rules = SymbolRules::for_symbol(symbol);
@@ -210,14 +240,16 @@ pub(crate) fn restored_order_margin(
             || trade_price % rules.price_tick_atoms != 0
             || trade_size % rules.quantity_step_atoms != 0
         {
-            return Err("persisted trade does not match symbol tick and lot sizes");
+            return Err("persisted trade does not match symbol tick and lot sizes".into());
         }
         let lots = trade_size / rules.quantity_step_atoms;
         executed_lots = executed_lots.checked_add(lots).ok_or("execution quantity overflow")?;
         remaining = remaining.saturating_sub(margin_for(trade_price / rules.price_tick_atoms, lots));
     }
     if persisted_filled != executed_lots {
-        return Err("persisted order fills and trades disagree");
+        return Err(format!(
+            "persisted order fills and trades disagree: order filled {persisted_filled} lots, trades {executed_lots} lots"
+        ));
     }
     Ok(remaining.max(0))
 }

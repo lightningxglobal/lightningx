@@ -717,28 +717,22 @@ pub(crate) fn run_return_recv(
                                 rules.maintenance_rate_bps,
                                 meta.liq_price_ticks,
                             );
-                            if maker_order_id != 0 {
-                                publish_trade_side_pnl(
-                                    &persist_pub, client_order_id as i64, maker_order_id as i64,
-                                    meta.side, client_order_id as i64, realized,
-                                );
-                            }
                             // S7: taker fee (liquidation orders pay
                             // none — their spread already funds the
                             // exchange).
-                            if meta.liq_price_ticks == 0 {
+                            let taker_fee = if meta.liq_price_ticks == 0 {
                                 let (_, taker_bps) = exchange_config_recv.fee_bps(sym_str);
-                                let fill_notional =
-                                    lightning_domain::risk::calc::calc_notional_atoms(
-                                        fp_ticks, fq_lots, rules.notional_scale,
-                                    );
-                                risk_engine.charge_fee(
-                                    meta.user_id,
-                                    lightning_domain::risk::calc::fee_atoms(
-                                        fill_notional, taker_bps,
-                                    ),
+                                lightning_domain::risk::calc::fee_atoms(notional, taker_bps)
+                            } else {
+                                0
+                            };
+                            if maker_order_id != 0 {
+                                publish_trade_side_pnl(
+                                    &persist_pub, client_order_id as i64, maker_order_id as i64,
+                                    meta.side, client_order_id as i64, realized, taker_fee,
                                 );
                             }
+                            risk_engine.charge_fee(meta.user_id, taker_fee);
                         // S1.3: persist the margin state this fill
                         // produced. Absolute-state frames (position
                         // row, account row, insurance fund) ride the

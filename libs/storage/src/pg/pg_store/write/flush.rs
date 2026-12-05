@@ -728,8 +728,19 @@ pub(crate) async fn flush_trades(conn: &mut PgConnection, rows: &[TradeRow]) -> 
     let res = sqlx::query(
         r#"
         INSERT INTO trades (symbol, buy_order_id, sell_order_id,
-                            price_atoms, quantity_atoms, created_at)
-        SELECT * FROM UNNEST(
+                            price_atoms, quantity_atoms, created_at,
+                            buy_fee_atoms, sell_fee_atoms)
+        SELECT t.*,
+               -- A side flushed before its trade row left its fee here.
+               COALESCE((SELECT p.fee_atoms FROM trade_side_pnl p
+                          WHERE p.buy_order_id = t.buy_order_id
+                            AND p.sell_order_id = t.sell_order_id
+                            AND p.order_id = t.buy_order_id), 0),
+               COALESCE((SELECT p.fee_atoms FROM trade_side_pnl p
+                          WHERE p.buy_order_id = t.buy_order_id
+                            AND p.sell_order_id = t.sell_order_id
+                            AND p.order_id = t.sell_order_id), 0)
+        FROM UNNEST(
             $1::varchar[],
             $2::bigint[],
             $3::bigint[],

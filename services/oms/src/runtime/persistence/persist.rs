@@ -7,6 +7,7 @@ pub(crate) fn publish_trade_side_pnl(
     taker_side: u8,
     order_id: i64,
     atoms: i64,
+    fee_atoms: i64,
 ) {
     use lightning_transport::wire::persist_event::TradeSidePnlPayload;
     let (buy_order_id, sell_order_id) = if taker_side == 0 {
@@ -15,7 +16,7 @@ pub(crate) fn publish_trade_side_pnl(
         (maker_id, taker_id)
     };
     publish_frame(persist, &PersistFrame::trade_side_pnl(TradeSidePnlPayload {
-        buy_order_id, sell_order_id, order_id, realized_pnl_atoms: atoms,
+        buy_order_id, sell_order_id, order_id, realized_pnl_atoms: atoms, fee_atoms,
     }));
 }
 

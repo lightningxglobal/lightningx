@@ -10,7 +10,7 @@ use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
     AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
     OrderUpsertPayload, PersistFrame, RiskAccountSetPayload, TradeInsertPayload,
-    matching_event_kind, pack_str,
+    TradeSidePnlPayload, matching_event_kind, pack_str,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -491,6 +491,91 @@ async fn trade_insert_lands() {
     assert!((row.4 - 0.0123).abs() < 1e-9);
 
     cleanup(&pg, user_id).await;
+}
+
+fn trade_frame(buy_id: i64, sell_id: i64) -> PersistFrame {
+    PersistFrame::trade_insert(TradeInsertPayload {
+        buy_order_id: buy_id,
+        sell_order_id: sell_id,
+        symbol: pack_str("BTC_USDT"),
+        price: 70_000.0,
+        qty: 0.01,
+        ts_ms: 1_700_000_001_000,
+    })
+}
+
+fn side_frame(buy_id: i64, sell_id: i64, order_id: i64, fee_atoms: i64) -> PersistFrame {
+    PersistFrame::trade_side_pnl(TradeSidePnlPayload {
+        buy_order_id: buy_id,
+        sell_order_id: sell_id,
+        order_id,
+        realized_pnl_atoms: 0,
+        fee_atoms,
+    })
+}
+
+async fn trade_fees(pg: &PgPool, buy_id: i64, sell_id: i64) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT buy_fee_atoms, sell_fee_atoms FROM trades WHERE buy_order_id=$1 AND sell_order_id=$2",
+    )
+    .bind(buy_id)
+    .bind(sell_id)
+    .fetch_one(pg)
+    .await
+    .expect("select trade fees")
+}
+
+async fn clear_trade(pg: &PgPool, buy_id: i64, sell_id: i64) {
+    for table in ["trades", "trade_side_pnl"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE buy_order_id=$1 AND sell_order_id=$2"))
+            .bind(buy_id)
+            .bind(sell_id)
+            .execute(pg)
+            .await
+            .expect("clear trade");
+    }
+}
+
+/// Each side's fee lands on the trade row, whichever batch carries the
+/// trade and whichever carries the side: the taker and maker sides are
+/// published by different threads. A maker rebate is stored negative.
+#[tokio::test]
+async fn trade_row_carries_both_sides_fees() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let (buy_fee, sell_fee) = (35_000, -7_000);
+    // Batches, in order, by frame: T = trade, B = buy side, S = sell side.
+    let orders: [&[&[char]]; 4] = [
+        &[&['T', 'B', 'S']],
+        &[&['B', 'S'], &['T']],
+        &[&['T'], &['S'], &['B']],
+        &[&['B'], &['T'], &['S']],
+    ];
+    for (n, batches) in orders.iter().enumerate() {
+        let buy_id = 980_000_210_001 + 10 * n as i64;
+        let sell_id = buy_id + 1;
+        clear_trade(&pg, buy_id, sell_id).await;
+        for frames in batches.iter() {
+            let mut batch = PgWriteBatch::new();
+            for f in frames.iter() {
+                let frame = match f {
+                    'T' => trade_frame(buy_id, sell_id),
+                    'B' => side_frame(buy_id, sell_id, buy_id, buy_fee),
+                    _ => side_frame(buy_id, sell_id, sell_id, sell_fee),
+                };
+                assert!(batch.push(&frame));
+            }
+            batch.flush(&pg).await.expect("flush");
+        }
+        assert_eq!(
+            trade_fees(&pg, buy_id, sell_id).await,
+            (buy_fee, sell_fee),
+            "batches {batches:?}"
+        );
+        clear_trade(&pg, buy_id, sell_id).await;
+    }
 }
 
 #[tokio::test]

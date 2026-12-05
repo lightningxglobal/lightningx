@@ -774,6 +774,67 @@ mod tests {
         }
     }
 
+    /// Each side's PnL frame carries the fee charge_fee took from that side;
+    /// together they are what the insurance fund received.
+    #[tokio::test]
+    async fn side_frames_carry_the_fees_charged() {
+        use lightning_transport::order_update_kind::FILLED;
+        let state = fill_state();
+        let locks = crate::gateway_link::new_user_locks();
+        oms_command(&state, &locks, TAKER, BUY).await;
+        let order_id = *state.pending_meta.iter().next().unwrap().key();
+        let meta_cache = Arc::new(DashMap::new());
+        rest_maker_order(&state, &meta_cache);
+        let fund_before = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
+
+        let (events, rx) = crossbeam_channel::unbounded();
+        {
+            let s = state.clone();
+            let locks = locks.clone();
+            // run_return_recv never returns; the thread ends with the test binary.
+            std::thread::spawn(move || run_return_recv(
+                true, "test-return".into(), s.persist_pub.clone().unwrap(),
+                s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
+                meta_cache, HashMap::new(), None, None, s.desk_id as u64,
+                Some(rx), Some(locks), None, s.pending_meta.clone(), s.pending_orders.clone(),
+                Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
+                0, None,
+            ));
+        }
+        // As the engine sends a crossing order: its execution against the
+        // maker, then its terminal update, both under the OMS order id.
+        events.send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
+            order_id, MAKER_ORDER, TAKER as u64, FILL_PRICE, FILL_QTY, 0,
+        ))).unwrap();
+        events.send(OmsReturnEvent::Trade(SettleTradeEntry {
+            sequence: 1, taker_id: order_id as i64, maker_id: MAKER_ORDER as i64,
+            taker_uid: TAKER, maker_uid: MAKER, price: FILL_PRICE, qty: FILL_QTY, side: 0,
+            symbol: sym("BTC_USDT"),
+        })).unwrap();
+        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
+            kind: FILLED, reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            order_id, client_order_id: order_id, participant_id: TAKER as u64,
+            fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
+        })).unwrap();
+
+        let side_fee = |frames: &[PersistFrame], id: u64| {
+            frames.iter().filter_map(|f| f.as_trade_side_pnl()).find_map(|p| {
+                let (order, fee) = (p.order_id, p.fee_atoms);
+                (order == id as i64).then_some(fee)
+            })
+        };
+        let frames = frames_until(&state, |frames| {
+            side_fee(frames, order_id).is_some() && side_fee(frames, MAKER_ORDER).is_some()
+        });
+        let (taker_fee, maker_fee) =
+            (side_fee(&frames, order_id).unwrap(), side_fee(&frames, MAKER_ORDER).unwrap());
+        assert_eq!(taker_fee, fee_of_one_fill(&state, true));
+        assert_eq!(maker_fee, fee_of_one_fill(&state, false));
+        assert!(taker_fee > 0 && maker_fee > 0, "fees under the default rates");
+        let fund_after = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
+        assert_eq!(fund_after - fund_before, taker_fee + maker_fee);
+    }
+
     /// A full personal channel drops the maker's push; the fill settles.
     #[test]
     fn maker_settlement_with_a_full_channel_still_settles() {

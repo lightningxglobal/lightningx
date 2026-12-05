@@ -108,7 +108,17 @@ pub(crate) fn db_batch_settle_trade(
             rules.maintenance_rate_bps,
             0, // makers are never the liquidation order
         );
-        publish_trade_side_pnl(persist_pub, e.taker_id, e.maker_id, e.side, e.maker_id, realized);
+        // S7: maker fee on this fill's notional → insurance fund.
+        let (maker_bps, _) = exchange_config_pdc.fee_bps(sym_str);
+        let fill_notional = lightning_domain::risk::calc::calc_notional_atoms(
+            fp_ticks,
+            fq_lots,
+            rules.notional_scale,
+        );
+        let maker_fee = lightning_domain::risk::calc::fee_atoms(fill_notional, maker_bps);
+        publish_trade_side_pnl(
+            persist_pub, e.taker_id, e.maker_id, e.side, e.maker_id, realized, maker_fee,
+        );
         if let Some(meta) = runtime_meta(runtime_meta_cache, e.maker_id as u64) {
             if meta.filled >= meta.quantity {
                 if meta.remaining_margin_atoms > 0 {
@@ -118,17 +128,7 @@ pub(crate) fn db_batch_settle_trade(
                 runtime_meta_cache.remove(&(e.maker_id as u64));
             }
         }
-        // S7: maker fee on this fill's notional → insurance fund.
-        let (maker_bps, _) = exchange_config_pdc.fee_bps(sym_str);
-        let fill_notional = lightning_domain::risk::calc::calc_notional_atoms(
-            fp_ticks,
-            fq_lots,
-            rules.notional_scale,
-        );
-        risk_engine.charge_fee(
-            e.maker_uid,
-            lightning_domain::risk::calc::fee_atoms(fill_notional, maker_bps),
-        );
+        risk_engine.charge_fee(e.maker_uid, maker_fee);
         for frame in crate::risk::risk_persist::margin_state_frames(
             risk_engine,
             e.maker_uid,

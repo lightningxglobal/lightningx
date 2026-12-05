@@ -149,6 +149,10 @@ pub struct TradeInsertPayload {
     pub ts_ms: i64,
 }
 
+/// One side of one fill: the realized PnL and the trading fee that side
+/// was charged (atoms; negative = rebate). `fee_atoms` was appended after
+/// the original 32 bytes; the payload area is zero-filled, so older frames
+/// read it as 0. 40 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct TradeSidePnlPayload {
@@ -156,6 +160,7 @@ pub struct TradeSidePnlPayload {
     pub sell_order_id: i64,
     pub order_id: i64,
     pub realized_pnl_atoms: i64,
+    pub fee_atoms: i64,
 }
 
 #[repr(C, packed)]
@@ -280,6 +285,7 @@ const _: () = {
     assert!(size_of::<AccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<TradeInsertPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<TradeSidePnlPayload>() <= MAX_PAYLOAD);
+    assert!(size_of::<TradeSidePnlPayload>() == 40);
     assert!(size_of::<OrderFillUpdatePayload>() <= MAX_PAYLOAD);
     assert!(size_of::<MatchingEventPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionUpsertPayload>() <= MAX_PAYLOAD);
@@ -401,6 +407,7 @@ impl PersistFrame {
         f.payload[8..16].copy_from_slice(&p.sell_order_id.to_le_bytes());
         f.payload[16..24].copy_from_slice(&p.order_id.to_le_bytes());
         f.payload[24..32].copy_from_slice(&p.realized_pnl_atoms.to_le_bytes());
+        f.payload[32..40].copy_from_slice(&p.fee_atoms.to_le_bytes());
         f
     }
 
@@ -413,6 +420,7 @@ impl PersistFrame {
             sell_order_id: i64::from_le_bytes(self.payload[8..16].try_into().ok()?),
             order_id: i64::from_le_bytes(self.payload[16..24].try_into().ok()?),
             realized_pnl_atoms: i64::from_le_bytes(self.payload[24..32].try_into().ok()?),
+            fee_atoms: i64::from_le_bytes(self.payload[32..40].try_into().ok()?),
         })
     }
 
@@ -661,13 +669,30 @@ mod tests {
             sell_order_id: 8,
             order_id: 8,
             realized_pnl_atoms: -500_000_000,
+            fee_atoms: -25_000,
         });
-        let decoded = frame.as_trade_side_pnl().expect("trade side PnL");
-        let (buy, sell, order, pnl) = (
+        let back = PersistFrame::from_bytes(frame.as_bytes()).expect("parse");
+        let decoded = back.as_trade_side_pnl().expect("trade side PnL");
+        let (buy, sell, order, pnl, fee) = (
             decoded.buy_order_id, decoded.sell_order_id,
-            decoded.order_id, decoded.realized_pnl_atoms,
+            decoded.order_id, decoded.realized_pnl_atoms, decoded.fee_atoms,
         );
-        assert_eq!((buy, sell, order, pnl), (12, 8, 8, -500_000_000));
+        assert_eq!((buy, sell, order, pnl, fee), (12, 8, 8, -500_000_000, -25_000));
+    }
+
+    /// A frame from a publisher that predates `fee_atoms` (32-byte
+    /// payload, rest of the area zero) reads as no fee.
+    #[test]
+    fn trade_side_pnl_without_fee_reads_zero_fee() {
+        let mut bytes = [0u8; FRAME_SIZE];
+        bytes[0] = PersistKind::TradeSidePnl as u8;
+        bytes[16..24].copy_from_slice(&12i64.to_le_bytes());
+        bytes[24..32].copy_from_slice(&8i64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&12i64.to_le_bytes());
+        bytes[40..48].copy_from_slice(&700i64.to_le_bytes());
+        let decoded = PersistFrame::from_bytes(&bytes).unwrap().as_trade_side_pnl().unwrap();
+        let (order, pnl, fee) = (decoded.order_id, decoded.realized_pnl_atoms, decoded.fee_atoms);
+        assert_eq!((order, pnl, fee), (12, 700, 0));
     }
 
     #[test]

@@ -4,7 +4,9 @@
 //! desk calls [`margin_state_frames`] and publishes the returned frames.
 //! Frames carry ABSOLUTE state (not deltas), so consumers stay idempotent
 //! under journal replay and at-least-once delivery; "position absent" maps
-//! to PositionDelete because schema 022 defines flat as "no row".
+//! to PositionDelete because schema 022 defines flat as "no row". The
+//! insurance fund is the exception: it is published as deltas (see
+//! [`fund_frame_for_publish`]).
 //!
 //! Units: the engine, the frames and the schema all speak ATOMS
 //! (1e-8 USDT) since S2 — this module copies values through verbatim,
@@ -21,9 +23,9 @@ use std::sync::atomic::Ordering;
 /// persist frames, in apply-safe order:
 ///   1. position upsert/delete for that symbol,
 ///   2. the user's account row,
-///   3. the insurance fund (only changed by liquidations, but it is one
-///      cheap absolute frame — publishing it unconditionally beats a
-///      "did the fund change?" protocol).
+///   3. the insurance fund marker: the persist thread replaces it with
+///      the fund's change since its last one ([`fund_frame_for_publish`]),
+///      or drops it when there is none.
 ///
 /// Read-only and O(1): two DashMap point reads + one atomic load.
 pub fn margin_state_frames(
@@ -70,15 +72,20 @@ pub fn margin_state_frames(
 }
 
 /// Persist thread, the one consumer of the persist queue, before it
-/// sequences a frame. In OMS mode an insurance-fund frame becomes the
-/// delta the engine accumulated since the last one, or None when nothing
-/// changed; every other frame passes through.
-pub(crate) fn fund_frame_for_publish(
-    engine: &RiskEngine,
-    frame: PersistFrame,
-    oms_mode: bool,
-) -> Option<PersistFrame> {
-    if oms_mode && frame.as_insurance_fund_set().is_some() {
+/// sequences a frame. An insurance-fund frame becomes the delta the engine
+/// accumulated since the last one, or None when nothing changed; every
+/// other frame passes through.
+///
+/// In the OMS runtime `insurance_fund_atoms` holds only the changes not
+/// yet published (hydrate starts it at 0; the balance lives in
+/// PostgreSQL). Fee, liquidation-spread and deficit changes `fetch_add`
+/// into it on any thread; this single `swap(0)` takes each of them exactly
+/// once, and pg-writer adds the deltas, so their order no longer matters.
+/// Publishing the absolute value instead let several threads' frames
+/// reach the queue in the opposite order to their reads, and pg-writer
+/// kept the older, smaller fund.
+pub(crate) fn fund_frame_for_publish(engine: &RiskEngine, frame: PersistFrame) -> Option<PersistFrame> {
+    if frame.as_insurance_fund_set().is_some() {
         let delta = engine.insurance_fund_atoms.swap(0, Ordering::AcqRel);
         if delta == 0 {
             return None;
@@ -341,14 +348,14 @@ async fn hydrate_on(
     }
 
     // ── Insurance fund ──────────────────────────────────────────────────
+    // Reported only: the engine's fund counts the changes not yet
+    // published, which start at 0 (see `fund_frame_for_publish`).
     let fund_atoms: i64 =
         sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id = 1")
             .fetch_one(&mut *conn)
             .await?;
     stats.insurance_fund_atoms = fund_atoms;
-    engine
-        .insurance_fund_atoms
-        .store(stats.insurance_fund_atoms, Ordering::Relaxed);
+    engine.insurance_fund_atoms.store(0, Ordering::Relaxed);
 
     Ok(stats)
 }
@@ -451,5 +458,90 @@ mod tests {
     fn symbol_roundtrip_helper_matches_pack() {
         let packed = pack_str("ETH_USDT");
         assert_eq!(unpack_sym(&packed), "ETH_USDT");
+    }
+
+    async fn try_pg() -> Option<sqlx::PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let pg = lightning_infra::db::create_pool_sized(&url, 4).await.ok()?;
+        lightning_infra::db::run_migrations(&pg).await.ok()?;
+        Some(pg)
+    }
+
+    async fn stored_fund(pg: &sqlx::PgPool) -> i64 {
+        sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id = 1")
+            .fetch_one(pg)
+            .await
+            .unwrap()
+    }
+
+    /// Single desk: several threads charge fees and publish their frames
+    /// into the one persist queue, where they can sit in any order. Applied
+    /// in the order that is worst for absolute values (largest first), and
+    /// in the reverse, PostgreSQL must end with its fund plus every fee.
+    #[tokio::test]
+    async fn desk_fund_frames_in_any_order_keep_every_fee() {
+        use lightning_storage::pg::pg_store::PgWriteBatch;
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        const THREADS: i64 = 4;
+        const FEES_PER_THREAD: i64 = 50;
+        for largest_first in [true, false] {
+            // Boot as async_main does; a shard no user is in.
+            let engine = RiskEngine::new();
+            hydrate_from_pg_for_shard(&engine, &pg, Some((65_000, 65_001))).await.unwrap();
+            let before = stored_fund(&pg).await;
+            for uid in 1..=THREADS {
+                engine.initialize_account(uid, 1_000_000);
+            }
+            let mut frames: Vec<PersistFrame> = std::thread::scope(|scope| {
+                let workers: Vec<_> = (1..=THREADS)
+                    .map(|uid| {
+                        let engine = &engine;
+                        scope.spawn(move || {
+                            let mut frames = Vec::new();
+                            for fee in 1..=FEES_PER_THREAD {
+                                engine.charge_fee(uid, fee);
+                                // The fund's frame; the users are not in PG.
+                                frames.extend(margin_state_frames(engine, uid, &SYM).pop());
+                            }
+                            frames
+                        })
+                    })
+                    .collect();
+                workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+            });
+            let fees = THREADS * FEES_PER_THREAD * (FEES_PER_THREAD + 1) / 2;
+            frames.sort_by_key(|f| {
+                let balance = f.as_insurance_fund_set().map_or(0, |p| p.balance_atoms);
+                if largest_first { -balance } else { balance }
+            });
+
+            let mut batch = PgWriteBatch::new();
+            let mut seq = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as u64;
+            for frame in frames {
+                let Some(mut frame) = fund_frame_for_publish(&engine, frame) else {
+                    continue;
+                };
+                seq += 1;
+                frame.publisher_id = 60;
+                frame.seq = seq;
+                assert!(batch.push(&frame));
+            }
+            batch.flush(&pg).await.unwrap();
+
+            let after = stored_fund(&pg).await;
+            sqlx::query("UPDATE insurance_fund SET balance_atoms = $1 WHERE id = 1")
+                .bind(before)
+                .execute(&pg)
+                .await
+                .unwrap();
+            assert_eq!(after - before, fees, "largest first: {largest_first}");
+        }
     }
 }

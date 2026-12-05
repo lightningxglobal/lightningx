@@ -1081,7 +1081,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         did_work = true;
                         persist_seq += 1;
                         let Some(mut sequenced) = crate::risk::risk_persist::fund_frame_for_publish(
-                            &insurance_changes, frame, oms_mode,
+                            &insurance_changes, frame,
                         ) else {
                             persist_seq -= 1;
                             continue;
@@ -1418,10 +1418,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         Err(e) => panic!("risk hydrate failed — refusing to trade blind: {e}"),
     }
 
-    if oms_mode {
-        risk_engine.insurance_fund_atoms.store(0, Ordering::Release);
-    }
-
     // Per-user order-entry rate limiter (WS_RL_* env; off by default).
     // Restore persisted buckets so a restart doesn't mint fresh budgets,
     // and snapshot them back to Redis every 2s.
@@ -1580,7 +1576,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let funding_view: Arc<DashMap<String, (i64, i64, i64)>> = Arc::new(DashMap::new());
     if oms_shard.is_none_or(|(id, _)| id == 0) {
         use lightning_domain::risk::funding::{
-            apply_in_memory, compute_settlement, load_funding_schedule, FundingConfig,
+            apply_delta_in_memory, compute_settlement, load_funding_schedule, FundingConfig,
             FundingScheduler, PremiumTracker,
         };
         let cfg = FundingConfig::from_env()
@@ -1685,8 +1681,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             rate_e9,
                         );
                         if !oms_mode {
-                            apply_in_memory(&engine_f, &settlement);
+                            // The residue is posted to the fund by pg-writer
+                            // with this frame; adding it to the engine's
+                            // unpublished fund changes would post it twice.
                             for delta in &settlement.deltas {
+                                apply_delta_in_memory(&engine_f, delta);
                                 crate::risk::account_push::push_stored(&user_tx_f, &engine_f, delta.user_id);
                             }
                         }

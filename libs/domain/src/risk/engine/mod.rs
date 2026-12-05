@@ -17,7 +17,9 @@ pub struct RiskEngine {
     /// order-entry OI cap check.
     pub symbol_oi_lots: DashMap<[u8; 16], AtomicI64>,
     /// Insurance fund balance in cents.  Positive = surplus absorbed from profitable
-    /// liquidations; negative = fund debt from socialised losses.
+    /// liquidations; negative = fund debt from socialised losses. The OMS
+    /// runtime keeps only the changes not yet published here and posts them
+    /// to PostgreSQL as deltas, where the balance lives.
     pub insurance_fund_atoms: AtomicI64,
     /// Symbol → notional_scale, for symbols that have had a mark-price
     /// update in this process. A fill seeds `mark_prices` with its own

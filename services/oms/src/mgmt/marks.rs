@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::MgmtCommand;
 use super::server::{Ctx, LOG_TARGET, error};
@@ -57,14 +58,26 @@ struct Book {
 pub(crate) struct Marks {
     /// The configured symbols (`SYMBOLS`); any other is unknown.
     symbols: Vec<String>,
-    stale_after: Duration,
+    stale_after_ms: AtomicU64,
     max_jump_bps: i64,
     book: Mutex<Book>,
 }
 
 impl Marks {
     pub(crate) fn new(symbols: Vec<String>, stale_after: Duration, max_jump_bps: i64) -> Self {
-        Self { symbols, stale_after, max_jump_bps, book: Mutex::default() }
+        let stale_after_ms = AtomicU64::new(stale_after.as_millis() as u64);
+        Self { symbols, stale_after_ms, max_jump_bps, book: Mutex::default() }
+    }
+
+    fn stale_after(&self) -> Duration {
+        Duration::from_millis(self.stale_after_ms.load(Ordering::Relaxed))
+    }
+
+    /// Tests age marks by shrinking the threshold instead of racing a
+    /// wall clock against slow HTTP round trips.
+    #[cfg(test)]
+    pub(crate) fn set_stale_after(&self, stale_after: Duration) {
+        self.stale_after_ms.store(stale_after.as_millis() as u64, Ordering::Relaxed);
     }
 
     pub(crate) fn from_env() -> Self {
@@ -83,7 +96,7 @@ impl Marks {
     pub(crate) fn all_fresh(&self) -> bool {
         let book = self.book.lock();
         self.symbols.iter().all(|symbol| {
-            book.last.get(&pack_str::<16>(symbol)).is_some_and(|m| m.at.elapsed() <= self.stale_after)
+            book.last.get(&pack_str::<16>(symbol)).is_some_and(|m| m.at.elapsed() <= self.stale_after())
         })
     }
 }
@@ -117,7 +130,7 @@ fn check(marks: &Marks, book: &Book, source: &str, seq: u64, entry: &MarkEntry) 
     }
     // Against the last posted value, unless there is none or it is stale.
     if let Some(previous) = book.last.get(&symbol)
-        && previous.at.elapsed() <= marks.stale_after
+        && previous.at.elapsed() <= marks.stale_after()
     {
         let moved = (i128::from(entry.price_atoms) - i128::from(previous.price_atoms)).abs() * 10_000;
         if moved > i128::from(marks.max_jump_bps) * i128::from(previous.price_atoms) {
@@ -197,7 +210,7 @@ pub(super) async fn get_marks(State(ctx): State<Arc<Ctx>>) -> Json<Value> {
                     "age_ms": age.as_millis() as u64,
                     "source": m.source,
                     "seq": m.seq,
-                    "fresh": age <= marks.stale_after,
+                    "fresh": age <= marks.stale_after(),
                 }))
             })
             .collect()

@@ -440,7 +440,7 @@ mod tests {
     /// The mark routes need no database: a lazy pool never connects.
     /// Returns the base URL, the engine and worker 0's queue, which the
     /// test drains itself in place of the worker.
-    async fn mark_server(stale: Duration) -> (String, Arc<RiskEngine>, MgmtQueues) {
+    async fn mark_server(stale: Duration) -> (String, Arc<RiskEngine>, MgmtQueues, Arc<Ctx>) {
         let engine = RiskEngine::new();
         engine.set_mark_stale_after_ms(stale.as_millis() as u64);
         let transfers = Arc::new(TransferService::new(crate::gateway_link::new_user_locks(), Default::default()));
@@ -456,8 +456,8 @@ mod tests {
         let ctx = Arc::new(Ctx { transfers, engine: engine.clone(), db, dispatch, shard: 0, shards, marks });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(axum::serve(listener, router(ctx, TOKEN.into())).into_future());
-        (base, engine, queues)
+        tokio::spawn(axum::serve(listener, router(ctx.clone(), TOKEN.into())).into_future());
+        (base, engine, queues, ctx)
     }
 
     fn drain(engine: &RiskEngine, queues: &MgmtQueues) -> usize {
@@ -470,8 +470,7 @@ mod tests {
         n
     }
 
-    /// One client: building one per request can take longer than the
-    /// stale threshold under test.
+    /// One client for every request (building one is slow).
     fn http() -> &'static reqwest::Client {
         static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
         CLIENT.get_or_init(|| reqwest::Client::builder().no_proxy().build().unwrap())
@@ -500,7 +499,7 @@ mod tests {
     /// accepted mark reaches worker 0 and revalues the holder there.
     #[tokio::test]
     async fn posted_marks_are_validated_and_applied_on_the_worker() {
-        let (base, engine, queues) = mark_server(Duration::from_secs(30)).await;
+        let (base, engine, queues, _) = mark_server(Duration::from_secs(30)).await;
         engine.transfer_in(7, 10_000_000_000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 1_000_000_000).unwrap();
         engine.on_fill(7, BTC, 0, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
@@ -576,12 +575,16 @@ mod tests {
     /// A posted mark older than MARK_STALE_MS: the GET route and health
     /// say so, the trading account reports nothing transferable and the
     /// transfer out is refused; a big move is accepted again; a new post
-    /// restores everything.
+    /// restores everything. The mark is aged by shrinking the threshold
+    /// on both sides, so slow HTTP round trips cannot flip the result.
     #[tokio::test]
     async fn a_stale_posted_mark_blocks_transfers_out() {
-        // Local HTTP round trips can take ~100 ms on a loaded machine.
-        let stale = Duration::from_secs(3);
-        let (base, engine, queues) = mark_server(stale).await;
+        let (long, short) = (Duration::from_secs(60), Duration::from_millis(50));
+        let (base, engine, queues, ctx) = mark_server(long).await;
+        let stale_after = |threshold: Duration| {
+            ctx.marks.set_stale_after(threshold);
+            engine.set_mark_stale_after_ms(threshold.as_millis() as u64);
+        };
         engine.transfer_in(7, 10_000_000_000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 1_000_000_000).unwrap();
         engine.on_fill(7, BTC, 0, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
@@ -595,7 +598,8 @@ mod tests {
         assert_eq!(account().await["mark_available"], true);
         assert_ne!(account().await["transferable_atoms"], 0);
 
-        tokio::time::sleep(stale + Duration::from_millis(100)).await;
+        stale_after(short);
+        tokio::time::sleep(short * 2).await;
         assert_eq!(health().await["marks_fresh"], false);
         assert_eq!(get_json(&base, "/mgmt/v1/mark-prices").await["marks"][0]["fresh"], false);
         let view = account().await;
@@ -609,6 +613,7 @@ mod tests {
         // The stale value no longer bounds the next one.
         let moved = marks("idx", 2, &[("BTC_USDT", PRICE * 12 / 10)]);
         assert_eq!(post_marks(&base, Some(TOKEN), moved).await.1["accepted"], 1);
+        stale_after(long);
         drain(&engine, &queues);
         assert_eq!(account().await["mark_available"], true);
         assert_eq!(engine.transfer_out(7, 1, |_| {}), Ok(()));

@@ -4,22 +4,23 @@
 //! rather than dumping the `Order` memory layout (which has private
 //! padding): a snapshot must survive struct-layout churn.
 //!
-//!   [u8;4] magic "ESN2"
+//!   [u8;4] magic "ESN1"
 //!   u64    next_order_id
 //!   u64    trade_sequence
 //!   u32    order_count
 //!   order_count × {
-//!     u64 id, u8 side (model `Side` code), u8 tif (model `TimeInForce`
-//!     code), i64 price_ticks,
+//!     u64 id, u8 side(0=buy,1=sell), u8 tif(0..3), i64 price_ticks,
 //!     i64 quantity_lots, u64 timestamp
 //!   }
 
 use crate::engine::EngineSnapshot;
 use crate::order::{Order, Side, TimeInForce};
 
-// ESN2: side / TIF bytes are lightning-model codes (1-based). ESN1 used
-// 0-based bytes and is refused (the deploy wipes snapshots).
-const MAGIC: &[u8; 4] = b"ESN2";
+// ESN1 is shared by every engine version, in both directions: a rolled-back
+// or older standby engine loads a snapshot a newer one wrote and vice versa.
+// Side / TIF bytes are the order-wire codes (buy 0, sell 1; GTC 0 ..
+// PostOnly 3), never the model codes. Do not change this layout.
+const MAGIC: &[u8; 4] = b"ESN1";
 
 pub fn serialize(snap: &EngineSnapshot) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + snap.orders.len() * 34);
@@ -29,8 +30,16 @@ pub fn serialize(snap: &EngineSnapshot) -> Vec<u8> {
     out.extend_from_slice(&(snap.orders.len() as u32).to_le_bytes());
     for o in &snap.orders {
         out.extend_from_slice(&o.id.to_le_bytes());
-        out.push(o.side.code());
-        out.push(o.time_in_force.code());
+        out.push(match o.side {
+            Side::Buy => 0,
+            Side::Sell => 1,
+        });
+        out.push(match o.time_in_force {
+            TimeInForce::GTC => 0,
+            TimeInForce::IOC => 1,
+            TimeInForce::FOK => 2,
+            TimeInForce::PostOnly => 3,
+        });
         out.extend_from_slice(&o.price_ticks.to_le_bytes());
         out.extend_from_slice(&o.quantity_lots.to_le_bytes());
         out.extend_from_slice(&o.timestamp.to_le_bytes());
@@ -52,8 +61,18 @@ pub fn deserialize(buf: &[u8]) -> Option<EngineSnapshot> {
             return None;
         }
         let id = u64::from_le_bytes(buf[p..p + 8].try_into().ok()?);
-        let side = Side::from_code(buf[p + 8])?;
-        let tif = TimeInForce::from_code(buf[p + 9])?;
+        let side = match buf[p + 8] {
+            0 => Side::Buy,
+            1 => Side::Sell,
+            _ => return None,
+        };
+        let tif = match buf[p + 9] {
+            0 => TimeInForce::GTC,
+            1 => TimeInForce::IOC,
+            2 => TimeInForce::FOK,
+            3 => TimeInForce::PostOnly,
+            _ => return None,
+        };
         let price_ticks = i64::from_le_bytes(buf[p + 10..p + 18].try_into().ok()?);
         let quantity_lots = i64::from_le_bytes(buf[p + 18..p + 26].try_into().ok()?);
         let timestamp = u64::from_le_bytes(buf[p + 26..p + 34].try_into().ok()?);
@@ -153,41 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_uses_model_codes_and_refuses_esn1() {
-        let snap = EngineSnapshot {
-            orders: vec![Order::new(7, Side::Buy, 49_000, 10, TimeInForce::GTC, 100)],
-            next_order_id: 8,
-            trade_sequence: 3,
-        };
-        let bytes = serialize(&snap);
-        assert_eq!(&bytes[0..4], b"ESN2");
-        // Order record starts after the 24-byte header: u64 id, then side, then TIF.
-        assert_eq!(bytes[24 + 8], 1, "buy = model code 1");
-        assert_eq!(bytes[24 + 9], 1, "gtc = model code 1");
-
-        let sell = EngineSnapshot {
-            orders: vec![Order::new(9, Side::Sell, 50_000, 1, TimeInForce::PostOnly, 1)],
-            ..EngineSnapshot::default()
-        };
-        let sell_bytes = serialize(&sell);
-        assert_eq!(sell_bytes[24 + 8], 2, "sell = model code 2");
-        assert_eq!(sell_bytes[24 + 9], 4, "post_only = model code 4");
-
-        // An old ESN1 buffer (otherwise well formed) is refused.
-        let mut old = bytes.clone();
-        old[0..4].copy_from_slice(b"ESN1");
-        assert!(deserialize(&old).is_none());
-
-        // Zero (the old buy / gtc byte) is not a valid code.
-        let mut zero_side = bytes.clone();
-        zero_side[24 + 8] = 0;
-        assert!(deserialize(&zero_side).is_none());
-        let mut zero_tif = bytes;
-        zero_tif[24 + 9] = 0;
-        assert!(deserialize(&zero_tif).is_none());
-    }
-
-    #[test]
     fn rejects_garbage() {
         assert!(deserialize(b"").is_none());
         assert!(deserialize(b"XXXX____________________").is_none());
@@ -195,5 +179,46 @@ mod tests {
         b[20] = 0xE8;
         b[21] = 0x03;
         assert!(deserialize(&b).is_none());
+    }
+
+    /// Bytes produced by the ad66658 serializer for `golden_book()`.
+    /// Old and new engines must read each other's snapshots (rollbacks,
+    /// mixed-version standbys), so these bytes never change.
+    const AD66658_SNAPSHOT: &str = "45534e310b000000000000002a00000000000000040000000700000000000000000068bf0000000000000a0000000000000064000000000000000800000000000000010338c7000000000000030000000000000065000000000000000900000000000000000174bd000000000000010000000000000066000000000000000a00000000000000010220cb00000000000002000000000000006700000000000000";
+
+    fn golden_book() -> EngineSnapshot {
+        EngineSnapshot {
+            orders: vec![
+                Order::new(7, Side::Buy, 49_000, 10, TimeInForce::GTC, 100),
+                Order::new(8, Side::Sell, 51_000, 3, TimeInForce::PostOnly, 101),
+                Order::new(9, Side::Buy, 48_500, 1, TimeInForce::IOC, 102),
+                Order::new(10, Side::Sell, 52_000, 2, TimeInForce::FOK, 103),
+            ],
+            next_order_id: 11,
+            trade_sequence: 42,
+        }
+    }
+
+    fn unhex(hex: &str) -> Vec<u8> {
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn serializes_exactly_the_ad66658_bytes() {
+        assert_eq!(serialize(&golden_book()), unhex(AD66658_SNAPSHOT));
+    }
+
+    #[test]
+    fn reads_an_ad66658_snapshot() {
+        let snap = deserialize(&unhex(AD66658_SNAPSHOT)).expect("old snapshot loads");
+        let want = golden_book();
+        assert_eq!((snap.next_order_id, snap.trade_sequence), (11, 42));
+        assert_eq!(snap.orders.len(), want.orders.len());
+        for (got, want) in snap.orders.iter().zip(&want.orders) {
+            assert_eq!(
+                (got.id, got.side, got.time_in_force, got.price_ticks, got.quantity_lots, got.timestamp),
+                (want.id, want.side, want.time_in_force, want.price_ticks, want.quantity_lots, want.timestamp),
+            );
+        }
     }
 }

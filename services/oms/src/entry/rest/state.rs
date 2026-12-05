@@ -580,16 +580,134 @@ mod load_account_tests {
 
     // ── The wallet is PostgreSQL-only ────────────────────────────────────
 
-    use lightning_storage::pg::transfer_repository::TransferRepository;
+    use lightning_storage::pg::pg_store::PgWriteBatch;
+    use lightning_storage::pg::transfer_repository::{Begin, TransferRepository};
     use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
 
     fn user_principal(user: i64) -> Principal {
         Principal::User(user_service::Claims { sub: user, email: String::new(), exp: usize::MAX })
     }
 
+    async fn deposit(state: &AppState, user: i64, tx_hash: &str, usdt: i64) {
+        let req: DepositCreditRequest = serde_json::from_value(json!({
+            "chain": "test", "tx_hash": format!("{tx_hash}-{user}"), "user_id": user,
+            "asset": "USDT", "amount_atoms": usdt * ONE_USDT,
+        }))
+        .unwrap();
+        let response = with_principal(
+            Principal::DepositWatcher,
+            handle_deposit_credit(State(state.clone()), HeaderMap::new(), Json(req)),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    async fn request_withdrawal(state: &AppState, user: i64, usdt: i64) -> axum::response::Response {
+        let req: WithdrawalRequest = serde_json::from_value(json!({
+            "asset": "USDT", "chain": "test", "to_address": "addr", "amount_atoms": usdt * ONE_USDT,
+        }))
+        .unwrap();
+        with_principal(
+            user_principal(user),
+            handle_request_withdrawal(State(state.clone()), HeaderMap::new(), Json(req)),
+        )
+        .await
+        .into_response()
+    }
+
+    async fn set_withdrawal_status(state: &AppState, id: i64, status: &str) {
+        let req: WithdrawalStatusRequest =
+            serde_json::from_value(json!({"status": status, "tx_hash": "0xabc"})).unwrap();
+        let response = with_principal(
+            Principal::DepositWatcher,
+            handle_withdrawal_status(
+                State(state.clone()),
+                HeaderMap::new(),
+                axum::extract::Path(id),
+                Json(req),
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK, "withdrawal {id} -> {status}");
+    }
+
     async fn body_json(response: axum::response::Response) -> Value {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    /// What the persistence writer does with the frames the OMS queued:
+    /// it applies them to PostgreSQL later, after other writes landed.
+    async fn apply_queued_frames(state: &AppState, pg: &PgPool) {
+        let queue = state.persist_pub.as_ref().unwrap();
+        let mut batch = PgWriteBatch::new();
+        while let Some(frame) = queue.pop() {
+            assert!(batch.push(&frame));
+        }
+        batch.flush(pg).await.unwrap();
+    }
+
+    async fn wallet_atoms(pg: &PgPool, user: i64) -> (i64, i64) {
+        sqlx::query_as("SELECT balance_atoms, frozen_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
+            .bind(user)
+            .fetch_one(pg)
+            .await
+            .unwrap()
+    }
+
+    /// A deposit must not resurrect money a transfer moved out of the
+    /// wallet, however late the persistence writer catches up.
+    #[tokio::test]
+    async fn a_deposit_keeps_an_earlier_transfer_debit() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let (state, user) = pg_user(&pg, None).await;
+        load_account_if_absent(&state, user).await;
+
+        deposit(&state, user, "first", 1_000).await;
+        let begin = TransferRepository::new(&pg)
+            .begin_to_trading(user, 400 * ONE_USDT, &format!("to-trading-{user}"))
+            .await
+            .unwrap();
+        assert!(matches!(begin, Begin::Created(ref row) if row.reject_reason.is_none()));
+        apply_queued_frames(&state, &pg).await;
+        deposit(&state, user, "second", 1_000).await;
+        apply_queued_frames(&state, &pg).await;
+
+        assert_eq!(wallet_atoms(&pg, user).await, (1_600 * ONE_USDT, 0));
+        println!("deposit-after-transfer: done");
+    }
+
+    /// A withdrawal request and a transfer to trading racing on the same
+    /// wallet can never take more than its balance together.
+    #[tokio::test]
+    async fn a_withdrawal_and_a_transfer_never_overdraw_the_wallet() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        for round in 0..10 {
+            let (state, user) = pg_user(&pg, Some(1_000)).await;
+            let repo = TransferRepository::new(&pg);
+            let client_id = format!("race-{user}-{round}");
+            let (withdrawal, transfer) = tokio::join!(
+                request_withdrawal(&state, user, 700),
+                repo.begin_to_trading(user, 700 * ONE_USDT, &client_id),
+            );
+            apply_queued_frames(&state, &pg).await;
+
+            let withdrew = withdrawal.status() == StatusCode::OK;
+            let transferred = matches!(transfer.unwrap(), Begin::Created(row) if row.reject_reason.is_none());
+            assert!(withdrew != transferred, "exactly one of the two fits (round {round})");
+            let (balance, frozen) = wallet_atoms(&pg, user).await;
+            let expected = if withdrew { (1_000 * ONE_USDT, 701 * ONE_USDT) } else { (300 * ONE_USDT, 0) };
+            assert_eq!((balance, frozen), expected, "round {round}");
+        }
+        println!("withdrawal-transfer race: done");
     }
 
     /// `/api/accounts` reads PostgreSQL, so a transfer shows at once.
@@ -613,5 +731,40 @@ mod load_account_tests {
         let after = body_json(get().await.into_response()).await;
         assert_eq!(after, json!([balance_json("USDT", AccountBalance::from_atoms(750 * ONE_USDT, 0))]));
         println!("accounts-after-transfer: done");
+    }
+
+    /// Deposits and every withdrawal step change the wallet in SQL only:
+    /// nothing publishes an absolute wallet balance.
+    #[tokio::test]
+    async fn deposits_and_withdrawals_publish_no_wallet_balance() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let (state, user) = pg_user(&pg, None).await;
+        load_account_if_absent(&state, user).await;
+        let queue = state.persist_pub.clone().unwrap();
+        let assert_no_wallet_frame = |step: &str| {
+            let frames: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
+            assert!(frames.iter().all(|f| f.as_account_set().is_none()), "{step} published a wallet balance");
+        };
+
+        deposit(&state, user, "publish", 1_000).await;
+        assert_no_wallet_frame("deposit");
+
+        let confirmed = body_json(request_withdrawal(&state, user, 100).await).await["id"].as_i64().unwrap();
+        assert_no_wallet_frame("withdrawal request");
+        set_withdrawal_status(&state, confirmed, "approved").await;
+        set_withdrawal_status(&state, confirmed, "confirmed").await;
+        assert_no_wallet_frame("withdrawal confirm");
+
+        let failed = body_json(request_withdrawal(&state, user, 100).await).await["id"].as_i64().unwrap();
+        assert_no_wallet_frame("withdrawal request");
+        set_withdrawal_status(&state, failed, "failed").await;
+        assert_no_wallet_frame("withdrawal fail");
+
+        // 1000 − (100 + 1 fee) confirmed; the failed one is released.
+        assert_eq!(wallet_atoms(&pg, user).await, (899 * ONE_USDT, 0));
+        println!("no-wallet-frames: done");
     }
 }

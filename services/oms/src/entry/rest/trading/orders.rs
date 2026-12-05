@@ -51,24 +51,6 @@ pub(crate) fn publish_rest_order_upsert(
     let _ = pp.push(PersistFrame::order_upsert(upsert));
 }
 
-pub(crate) fn account_set_payload(
-    user_id: i64,
-    asset: &str,
-    balance: f64,
-    frozen: f64,
-) -> anyhow::Result<lightning_transport::wire::persist_event::AccountSetPayload> {
-    use lightning_transport::wire::persist_event::pack_str;
-
-    Ok(lightning_transport::wire::persist_event::AccountSetPayload {
-        user_id,
-        asset: pack_str(asset),
-        balance,
-        frozen,
-        balance_atoms: AmountAtoms::from_f64_round(balance)?.atoms(),
-        frozen_atoms: AmountAtoms::from_f64_round(frozen)?.atoms(),
-    })
-}
-
 // ─── Orders ───────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]

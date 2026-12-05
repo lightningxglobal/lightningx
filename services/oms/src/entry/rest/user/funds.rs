@@ -16,10 +16,10 @@ pub(crate) struct DepositCreditRequest {
 
 /// The narrow deposit interface (T-deposit): the off-chain watcher calls
 /// this ONCE per confirmed on-chain transfer. Idempotent by
-/// (chain, tx_hash, log_index); credits the user's virtual sub-account in
-/// one transaction (balance + fund_audit + deposit row) and publishes an
-/// AccountSet frame so Redis + every desk converge. The matching engine
-/// is never involved.
+/// (chain, tx_hash, log_index); credits the user's wallet in one
+/// transaction (balance + fund_audit + deposit row). The wallet lives in
+/// PostgreSQL only, so nothing is published. The matching engine is never
+/// involved.
 pub(crate) async fn handle_deposit_credit(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -70,41 +70,6 @@ pub(crate) async fn handle_deposit_credit(
     };
 
     if credited {
-        let publish_wallet = |snapshot: AccountBalance| {
-            if let Some(pp) = s.persist_pub.as_ref() {
-                let _ = pp.push(lightning_transport::wire::persist_event::PersistFrame::account_set(
-                    lightning_transport::wire::persist_event::AccountSetPayload {
-                        user_id: req.user_id,
-                        asset: lightning_transport::wire::persist_event::pack_str(&req.asset),
-                        balance: snapshot.balance(),
-                        frozen: snapshot.frozen(),
-                        balance_atoms: snapshot.balance_atoms,
-                        frozen_atoms: snapshot.frozen_atoms,
-                    },
-                ));
-            }
-        };
-        // Preserve live order freezes and queue the snapshot before another
-        // order can change this cached wallet.
-        let cached = s.account_cache.get_mut(&req.user_id).is_some_and(|mut assets| {
-            let Some(balance) = assets.get_mut(&req.asset) else {
-                return false;
-            };
-            balance.balance_atoms = new_balance;
-            publish_wallet(*balance);
-            true
-        });
-        if !cached && s.persist_pub.is_some() {
-            let frozen_atoms = sqlx::query_scalar::<_, i64>(
-                "SELECT frozen_atoms FROM accounts WHERE user_id = $1 AND asset = $2",
-            )
-            .bind(req.user_id)
-            .bind(&req.asset)
-            .fetch_one(s.db.as_ref())
-            .await
-            .unwrap_or(0);
-            publish_wallet(AccountBalance::from_atoms(new_balance, frozen_atoms));
-        }
         user_service::audit(
             &s.db,
             Some(req.user_id),
@@ -173,20 +138,7 @@ pub(crate) async fn handle_request_withdrawal(
         )
         .await
     {
-        Ok((id, bal)) => {
-            // The freeze changed `frozen` — converge L1 + other desks.
-            s.account_cache.remove(&user_id);
-            if let Some(pp) = s.persist_pub.as_ref() {
-                if let Ok(mut p) =
-                    account_set_payload(user_id, &req.asset, bal.balance(), bal.frozen())
-                {
-                    p.balance_atoms = bal.balance_atoms;
-                    p.frozen_atoms = bal.frozen_atoms;
-                    let _ = pp.push(lightning_transport::wire::persist_event::PersistFrame::account_set(
-                        p,
-                    ));
-                }
-            }
+        Ok((id, _)) => {
             user_service::audit(
                 &s.db,
                 Some(user_id),
@@ -256,16 +208,15 @@ pub(crate) async fn handle_withdrawal_status(
             .into_response();
     }
     let repo = lightning_storage::pg::account_repository::AccountRepository::new(s.db.as_ref());
-    // Find the owning user for cache/frame convergence on terminal moves.
-    let owner: Option<(i64, String)> =
-        sqlx::query_as("SELECT user_id, asset FROM withdrawals WHERE id = $1")
-            .bind(id)
-            .fetch_optional(s.db.as_ref())
-            .await
-            .unwrap_or(None);
+    // Only the desk that owns the withdrawal's user may move it.
+    let owner: Option<i64> = sqlx::query_scalar("SELECT user_id FROM withdrawals WHERE id = $1")
+        .bind(id)
+        .fetch_optional(s.db.as_ref())
+        .await
+        .unwrap_or(None);
 
-    if let Some((user, _)) = owner.as_ref() {
-        if let Err(error) = ensure_user_owned_by_this_desk(*user, s.desk_id) {
+    if let Some(user) = owner {
+        if let Err(error) = ensure_user_owned_by_this_desk(user, s.desk_id) {
             return error.into_response();
         }
     }
@@ -297,34 +248,6 @@ pub(crate) async fn handle_withdrawal_status(
     };
     match result {
         Ok(changed) => {
-            // On confirm/fail the balance/frozen moved — converge L1 +
-            // publish AccountSet for the owner.
-            if changed && (req.status == "confirmed" || req.status == "failed") {
-                if let Some((user_id, asset)) = owner {
-                    s.account_cache.remove(&user_id);
-                    if let (Some(pp), Ok((bal, frz))) = (
-                        s.persist_pub.as_ref(),
-                        sqlx::query_as::<_, (i64, i64)>(
-                            "SELECT balance_atoms, frozen_atoms FROM accounts
-                              WHERE user_id = $1 AND asset = $2",
-                        )
-                        .bind(user_id)
-                        .bind(&asset)
-                        .fetch_one(s.db.as_ref())
-                        .await,
-                    ) {
-                        if let Ok(mut p) =
-                            account_set_payload(user_id, &asset, bal as f64 / 1e8, frz as f64 / 1e8)
-                        {
-                            p.balance_atoms = bal;
-                            p.frozen_atoms = frz;
-                            let _ = pp.push(
-                                lightning_transport::wire::persist_event::PersistFrame::account_set(p),
-                            );
-                        }
-                    }
-                }
-            }
             (
                 StatusCode::OK,
                 Json(json!({"id": id, "status": req.status, "changed": changed})),
@@ -415,10 +338,7 @@ pub(crate) async fn handle_test_funds(State(s): State<AppState>, headers: Header
     .await;
 
     match result {
-        Ok(_) => {
-            s.account_cache.remove(&user_id); // reload on next read
-            (StatusCode::OK, Json(json!({"message": "Test funds granted: 10,000 USDT", "usdt": 10000}))).into_response()
-        }
+        Ok(_) => (StatusCode::OK, Json(json!({"message": "Test funds granted: 10,000 USDT", "usdt": 10000}))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -455,10 +375,7 @@ pub(crate) async fn handle_robot_funds(State(s): State<AppState>, headers: Heade
     .await;
 
     match result {
-        Ok(_) => {
-            s.account_cache.remove(&user_id); // reload on next read
-            (StatusCode::OK, Json(json!({"ok": true}))).into_response()
-        }
+        Ok(_) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),

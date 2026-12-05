@@ -275,6 +275,55 @@ mod tests {
         assert_eq!(equity(&engine, 7), 400);
     }
 
+    /// ADL closes a counterparty through `on_fill` (position removed, then
+    /// the account settled). A transfer out for that user must wait for the
+    /// whole leg and see the closed position.
+    #[test]
+    fn transfer_waits_for_an_adl_leg_of_the_same_user() {
+        const A: i64 = 1_000_000;
+        const SCALE: i64 = 1_000_000;
+        let (sym, price, qty, margin) = (*b"BTC_USDT\0\0\0\0\0\0\0\0", 5_000_000, 100_000, 50_000 * A);
+        let engine = RiskEngine::new();
+        engine.initialize_account(1, 60_000 * A);
+        engine.check_and_reserve_margin(1, margin).unwrap();
+        engine.on_fill(1, sym, 0, price, qty, margin, SCALE, 10, 50, 0);
+        engine.initialize_account(2, 1_000_000 * A);
+        engine.check_and_reserve_margin(2, margin).unwrap();
+        engine.on_fill(2, sym, 1, price, qty, margin, SCALE, 10, 50, 0);
+        for _ in 0..400 {
+            engine.update_mark_price(sym, 4_000_000, SCALE);
+        }
+        let _ = engine.run_risk_tick();
+        assert!(engine.positions.get(&(2, sym)).is_some());
+
+        let locks = crate::gateway_link::new_user_locks();
+        let service = TransferService::new(locks.clone());
+        let (started, leg_running) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let (service, engine) = (&service, &engine);
+            let transfer = s.spawn(move || {
+                leg_running.recv().unwrap();
+                let frames = Frames::default();
+                let outcome = service.apply_locked(engine, &frames, 9, 2, TransferDirection::ToFunding, 1);
+                let used = frames.0.borrow()[0].as_transfer_applied().unwrap().account.used_margin_atoms;
+                (outcome, used)
+            });
+            let events = engine.run_adl(sym, SCALE, 10, 50, |uid| {
+                let guard = user_state_lock(&locks, uid).state.lock().unwrap();
+                if uid == 2 {
+                    started.send(()).unwrap();
+                    // Give the transfer time to run inside the leg if it could.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                guard
+            });
+            assert_eq!(events[0].counterparty_user_id, 2);
+            let (outcome, used) = transfer.join().unwrap();
+            assert_eq!(outcome, Outcome::Applied);
+            assert_eq!(used, 0, "transfer ran before the ADL leg finished");
+        });
+    }
+
     async fn try_pg() -> Option<PgPool> {
         let url = std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());

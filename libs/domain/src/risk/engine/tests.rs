@@ -642,7 +642,7 @@ fn adl_clears_bankrupt_position_and_conserves() {
     );
     assert!(engine.positions.get(&(1, btc_sym())).is_some(), "position hangs pre-ADL");
 
-    let events = engine.run_adl(btc_sym(), NOTIONAL_SCALE, LEVERAGE, MAINT_BPS);
+    let events = engine.run_adl(btc_sym(), NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, |_| ());
     assert!(!events.is_empty(), "ADL must fire");
     // Highest score (user 2: bigger uPnL per margin) deleverages first.
     assert_eq!(events[0].counterparty_user_id, 2);

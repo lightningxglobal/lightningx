@@ -687,6 +687,8 @@ pub(crate) fn run_return_recv(
                 || kind == order_update_kind::PARTIAL_FILL
             {
                 if let Some(meta) = runtime_meta(&order_meta_cache, order_id) {
+                    // The single-desk lock above is keyed on the participant.
+                    debug_assert!(desk_user_locks.is_none() || meta.user_id == participant_id as i64);
                     let sym_end =
                         meta.symbol.iter().position(|&b| b == 0).unwrap_or(16);
                     let sym_str = std::str::from_utf8(&meta.symbol[..sym_end])

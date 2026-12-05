@@ -1303,7 +1303,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         risk_tiers: Arc::new(lightning_domain::risk::calc::parse_risk_tiers(
             &std::env::var("RISK_TIERS").unwrap_or_default(),
         )),
-        transfers: Arc::new(crate::transfer::TransferService::new(user_locks)),
+        transfers: Arc::new(crate::transfer::TransferService::new(user_locks.clone())),
     };
 
     // DB worker thread removed. PR5 took every PG SQL call out of
@@ -1647,6 +1647,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let pending_meta_tick = state.pending_meta.clone();
         let liq_cmd_tick = state.liq_cmd_tx.clone();
         let persist_pub_tick = persist_pub.clone();
+        let user_locks_tick = user_locks.clone();
         let symbols_tick: Vec<String> = std::env::var("SYMBOLS")
             .unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string())
             .split(',')
@@ -1675,6 +1676,13 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         rules.notional_scale,
                         rules.default_leverage,
                         rules.maintenance_rate_bps,
+                        // Each leg under its user's lock, like fill settlement.
+                        |uid| {
+                            crate::gateway_link::user_state_lock(&user_locks_tick, uid)
+                                .state
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                        },
                     );
                     for ev in adl {
                         tracing::warn!(

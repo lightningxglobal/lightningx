@@ -17,12 +17,18 @@ impl RiskEngine {
     /// when a bankrupt position exists. Conservation: every pair books
     /// the SAME fill value on both legs, and the socialization step
     /// moves the deficit fund-ward — Σequity + fund is unchanged.
-    pub fn run_adl(
+    ///
+    /// `lock_user(uid)` returns a guard held while that user's leg is
+    /// applied (fills and transfers must not interleave, see transfer.rs).
+    /// One user at a time: no two guards are ever alive together. Callers
+    /// without such locks pass `|_| ()`.
+    pub fn run_adl<G>(
         &self,
         symbol: [u8; 16],
         notional_scale: i64,
         leverage: u8,
         maintenance_rate_bps: i64,
+        lock_user: impl Fn(i64) -> G,
     ) -> Vec<super::super::types::AdlEvent> {
         use super::super::types::{AdlEvent, PositionSide};
         let mut events = Vec::new();
@@ -76,17 +82,23 @@ impl RiskEngine {
                 // Counterparty: forced close at the bankruptcy price
                 // (normal PnL against their own cost basis).
                 let close_side_cand = if b_side == PositionSide::Long { 0 } else { 1 };
-                self.on_fill(
-                    cand_uid, symbol, close_side_cand, bkrpt_price, take, 0,
-                    notional_scale, leverage, maintenance_rate_bps, 0,
-                );
+                {
+                    let _guard = lock_user(cand_uid);
+                    self.on_fill(
+                        cand_uid, symbol, close_side_cand, bkrpt_price, take, 0,
+                        notional_scale, leverage, maintenance_rate_bps, 0,
+                    );
+                }
                 // Bankrupt: settled at the same price (liq path, zero
                 // spread → no fund movement on this leg).
                 let close_side_b = if b_side == PositionSide::Long { 1 } else { 0 };
-                self.on_fill(
-                    bankrupt_uid, symbol, close_side_b, bkrpt_price, take, 0,
-                    notional_scale, leverage, maintenance_rate_bps, bkrpt_price,
-                );
+                {
+                    let _guard = lock_user(bankrupt_uid);
+                    self.on_fill(
+                        bankrupt_uid, symbol, close_side_b, bkrpt_price, take, 0,
+                        notional_scale, leverage, maintenance_rate_bps, bkrpt_price,
+                    );
+                }
                 events.push(AdlEvent {
                     bankrupt_user_id: bankrupt_uid,
                     counterparty_user_id: cand_uid,
@@ -98,6 +110,7 @@ impl RiskEngine {
 
             // Socialize whatever deficit remains: the account is zeroed,
             // the fund absorbs the loss (possibly going negative).
+            let _guard = lock_user(bankrupt_uid);
             if let Some(mut acct) = self.accounts.get_mut(&bankrupt_uid) {
                 use std::sync::atomic::Ordering::Relaxed;
                 if acct.equity < 0 {

@@ -270,7 +270,7 @@ fn marathon_trades_fees_funding_liquidations_conserve_exactly() {
                     matched_trade(&engine, b, s, close, ev.qty_lots, ev.user_id, ev.liq_price_ticks);
                 }
                 // ADL any bankrupt remainder.
-                let _ = engine.run_adl(SYM, SCALE, LEV, MBPS);
+                let _ = engine.run_adl(SYM, SCALE, LEV, MBPS, |_| ());
             }
         }
     }

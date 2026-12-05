@@ -3,7 +3,9 @@
 //! `kill -9` the engine; on restart it RESTORES from the snapshot and
 //! replays only the journal tail (not genesis). The reborn book must be
 //! identical to the pre-crash book (a resting order from before the
-//! snapshot is still cancellable), and a snapshot row must exist.
+//! snapshot is still cancellable), and a snapshot row must exist. Trade
+//! ids continue across the restart: the first trade after it carries the
+//! last pre-restart trade id + 1.
 
 #[path = "../service_bin/mod.rs"]
 mod service_bin;
@@ -22,8 +24,11 @@ use lightning_infra::db;
 use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
+    trade_channel, TRADE_STREAM,
 };
-use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
+use lightning_transport::aeron::aeron_transport::{
+    DeskOrderPublisher, DeskOrderUpdateSubscriber, DeskTradeSubscriber,
+};
 use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 
 const CONTROL_PORT: u16 = 19050;
@@ -93,6 +98,8 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         let mut updates =
             DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), resp_stream)
                 .expect("updates");
+        let mut trades = DeskTradeSubscriber::new(client.clone(), &trade_channel(), TRADE_STREAM)
+            .expect("trades");
         let mut engine = spawn_engine(&aeron_dir, &control).expect("engine");
 
         // Warm-up (IOC probes, zero footprint).
@@ -131,6 +138,26 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
             std::thread::sleep(Duration::from_millis(5));
         }
 
+        // Trade before the snapshot: an IOC buy at 104 crosses the lowest
+        // sells (odd i: sells rest at 104, 106, 108, 110). Record the
+        // highest trade id published before the crash.
+        let pre_id = 8_000_000u64;
+        let pre = req(pre_id, Side::Buy, 104, 3, resp_stream, TimeInForce::IOC);
+        wait_for("publish pre-crash cross", Duration::from_secs(5), || {
+            client.do_work();
+            order_pub.publish_new_order(&pre).ok()
+        });
+        let mut last_pre_trade_id = 0u64;
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            client.do_work();
+            trades.do_work();
+            while let Some(t) = trades.poll() {
+                last_pre_trade_id = last_pre_trade_id.max({ t.sequence });
+            }
+        }
+        assert!(last_pre_trade_id > 0, "the pre-crash cross must trade");
+
         // Let at least one snapshot fire (interval 2s).
         std::thread::sleep(Duration::from_secs(4));
         eprintln!("snapshot: 40-order book built, ≥1 snapshot taken — SIGKILL engine");
@@ -167,6 +194,22 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
             None
         });
         assert!(filled > 0.0, "crossing buy must fill against snapshot-restored liquidity ({filled})");
+        // The cross's trades follow its order update on the trade stream.
+        let first_post_trade_id = wait_for("post-restart trade", Duration::from_secs(10), || {
+            client.do_work();
+            trades.do_work();
+            while let Some(t) = trades.poll() {
+                if { t.taker_order_id } == cross_id {
+                    return Some({ t.sequence });
+                }
+            }
+            None
+        });
+        assert_eq!(
+            first_post_trade_id,
+            last_pre_trade_id + 1,
+            "trade ids continue across snapshot restore"
+        );
         drop(engine);
         filled
     })
@@ -181,6 +224,7 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         .expect("snapshot count");
     assert!(snaps >= 1, "at least one engine snapshot persisted");
     eprintln!("CHAOS-SNAPSHOT PASS: restored book from snapshot ({snaps} rows), order {result} survived");
+    println!("CHAOS-ENGINE-SNAPSHOT-TEST-RAN");
     let _ = sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
         .bind(SYMBOL)
         .execute(&pg)

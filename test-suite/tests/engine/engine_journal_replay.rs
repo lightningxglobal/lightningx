@@ -10,7 +10,11 @@
 //!   2. engine A consumes the LIVE stream and matches as it goes;
 //!   3. "crash": engine A's book snapshot is taken, everything dropped;
 //!   4. engine B starts empty, replays the recording through the same
-//!      handler logic, then its book must equal A's snapshot exactly.
+//!      handler logic, then its book must equal A's snapshot exactly, and
+//!      it must have produced the same trade ids (gap-free from 1).
+//!
+//! The two tests run the workload on their own driver, control port and
+//! stream so they can run in parallel.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -29,8 +33,9 @@ use lightning_transport::aeron::journal::{
     JournalRecorder, JournalReplayer, ORDERS_REPLAY_STREAM_OFFSET,
 };
 
-const CONTROL_PORT: u16 = 18930;
-const ORDERS_STREAM: i32 = 977; // test-private stream id
+// Test-private control ports and stream ids, one pair per test.
+const BOOK_RUN: (u16, i32) = (18930, 977);
+const TRADE_ID_RUN: (u16, i32) = (18931, 979);
 const OPS: u64 = 300;
 
 fn jar_path() -> Option<String> {
@@ -61,7 +66,7 @@ impl Drop for DriverGuard {
     }
 }
 
-fn start_archiving_driver(jar: &str) -> std::io::Result<(DriverGuard, String)> {
+fn start_archiving_driver(jar: &str, control_port: u16) -> std::io::Result<(DriverGuard, String)> {
     let base = std::env::temp_dir().join(format!(
         "engine-journal-{}-{}",
         std::process::id(),
@@ -83,7 +88,7 @@ fn start_archiving_driver(jar: &str) -> std::io::Result<(DriverGuard, String)> {
         .arg(format!("-Daeron.dir={aeron_dir}"))
         .arg(format!("-Daeron.archive.dir={archive_dir}"))
         .arg(format!(
-            "-Daeron.archive.control.channel=aeron:udp?endpoint=localhost:{CONTROL_PORT}"
+            "-Daeron.archive.control.channel=aeron:udp?endpoint=localhost:{control_port}"
         ))
         .arg("-Daeron.archive.replication.channel=aeron:udp?endpoint=localhost:0")
         .arg("-Daeron.archive.recording.events.enabled=false")
@@ -124,8 +129,9 @@ impl Lcg {
 /// The exact inbound-message application the engine loop performs
 /// (place/cancel + integer order construction). Shared by the live and the
 /// replay consumers in this test so divergence can only come from
-/// transport/recording — which is what we are testing.
-fn apply(engine: &mut MatchingEngine, msg: &InboundMsg) {
+/// transport/recording — which is what we are testing. Appends the trade id
+/// of every fill (`first_trade_id + i`) to `trade_ids`.
+fn apply(engine: &mut MatchingEngine, msg: &InboundMsg, trade_ids: &mut Vec<u64>) {
     match msg {
         InboundMsg::NewOrder(req) => {
             // The engine rejects unknown side / TIF codes before the book.
@@ -145,7 +151,10 @@ fn apply(engine: &mut MatchingEngine, msg: &InboundMsg) {
             } else {
                 Order::new(client_order_id, side, price_ticks, quantity_lots, tif, 0)
             };
-            let _ = engine.place_order(order);
+            if let Ok(result) = engine.place_order(order) {
+                let fills = result.fills.len() as u64;
+                trade_ids.extend((0..fills).map(|i| result.first_trade_id + i));
+            }
         }
         InboundMsg::CancelOrder(req) => {
             let order_id: u64 = req.order_id;
@@ -159,6 +168,7 @@ fn drain(
     sub: &mut AeronOrderSubscriber,
     engine: &mut MatchingEngine,
     quiet: Duration,
+    trade_ids: &mut Vec<u64>,
 ) -> u64 {
     let mut applied = 0u64;
     let mut last = Instant::now();
@@ -169,7 +179,7 @@ fn drain(
         while let Some(msg) = sub.poll() {
             got = true;
             applied += 1;
-            apply(engine, &msg);
+            apply(engine, &msg, trade_ids);
         }
         if got {
             last = Instant::now();
@@ -181,32 +191,43 @@ fn drain(
     }
 }
 
-#[test]
-fn replayed_engine_rebuilds_identical_book() {
+/// What the live engine A and the replayed engine B ended with.
+struct RoundTrip {
+    snap_a: lightning_matching_core::engine::EngineSnapshot,
+    bids_a: Vec<(i64, i64)>,
+    asks_a: Vec<(i64, i64)>,
+    trade_ids_a: Vec<u64>,
+    engine_b: MatchingEngine,
+    trade_ids_b: Vec<u64>,
+}
+
+/// Record the workload, consume it live (A), "crash", replay it (B).
+/// `None` when no ArchivingMediaDriver can run here (skip).
+fn journal_round_trip((control_port, orders_stream): (u16, i32)) -> Option<RoundTrip> {
     let Some(jar) = jar_path() else {
         eprintln!("skip: aeron-all jar not found");
-        return;
+        return None;
     };
-    let Ok((_driver, aeron_dir)) = start_archiving_driver(&jar) else {
+    let Ok((_driver, aeron_dir)) = start_archiving_driver(&jar, control_port) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
-        return;
+        return None;
     };
     let client = wait_for("media driver", Duration::from_secs(20), || {
         AeronClient::new(&aeron_dir).ok().map(Arc::new)
     });
     let config = aeron_wrapper::ArchiveConfig {
-        control_request_channel: format!("aeron:udp?endpoint=localhost:{CONTROL_PORT}"),
+        control_request_channel: format!("aeron:udp?endpoint=localhost:{control_port}"),
         ..aeron_wrapper::ArchiveConfig::default()
     };
 
     // Live consumer FIRST (engine A's input), then the recording, then flow.
-    let mut live_sub = AeronOrderSubscriber::new(client.clone(), "aeron:ipc", ORDERS_STREAM)
+    let mut live_sub = AeronOrderSubscriber::new(client.clone(), "aeron:ipc", orders_stream)
         .expect("live subscriber");
     let _recorder = wait_for("archive connect", Duration::from_secs(20), || {
-        JournalRecorder::start(&client, &config, "aeron:ipc", ORDERS_STREAM).ok()
+        JournalRecorder::start(&client, &config, "aeron:ipc", orders_stream).ok()
     });
     let mut publisher =
-        DeskOrderPublisher::new(client.clone(), "aeron:ipc", ORDERS_STREAM).expect("publisher");
+        DeskOrderPublisher::new(client.clone(), "aeron:ipc", orders_stream).expect("publisher");
     std::thread::sleep(Duration::from_millis(500)); // recording sub joins
 
     // ── publish a deterministic mixed workload ───────────────────────────
@@ -248,7 +269,9 @@ fn replayed_engine_rebuilds_identical_book() {
 
     // ── engine A: live consumption ───────────────────────────────────────
     let mut engine_a = MatchingEngine::new(PoolConfig::default()).unwrap();
-    let live_applied = drain(&client, &mut live_sub, &mut engine_a, Duration::from_secs(2));
+    let mut trade_ids_a = Vec::new();
+    let live_applied =
+        drain(&client, &mut live_sub, &mut engine_a, Duration::from_secs(2), &mut trade_ids_a);
     assert_eq!(live_applied, OPS, "engine A must see the whole workload");
     // C4: capture the FULL engine state (not just top-100 levels) before "crash".
     let snap_a = engine_a.snapshot_resting();
@@ -263,13 +286,14 @@ fn replayed_engine_rebuilds_identical_book() {
     // ── engine B: rebuild from the journal ───────────────────────────────
     let mut replayer = JournalReplayer::connect(&client, &config).expect("replayer");
     let recordings = replayer
-        .recordings("aeron", ORDERS_STREAM)
+        .recordings("aeron", orders_stream)
         .expect("list recordings");
     assert!(!recordings.is_empty(), "input recording must exist");
 
-    let replay_stream = ORDERS_STREAM + ORDERS_REPLAY_STREAM_OFFSET;
+    let replay_stream = orders_stream + ORDERS_REPLAY_STREAM_OFFSET;
     let mut engine_b = MatchingEngine::new(PoolConfig::default()).unwrap();
     let mut replay_applied = 0u64;
+    let mut trade_ids_b = Vec::new();
     for rec in &recordings {
         let Some(_r) = replayer
             .replay_bounded(rec, "aeron:ipc", replay_stream)
@@ -287,7 +311,7 @@ fn replayed_engine_rebuilds_identical_book() {
             while let Some(msg) = replay_sub.poll() {
                 got = true;
                 replay_applied += 1;
-                apply(&mut engine_b, &msg);
+                apply(&mut engine_b, &msg, &mut trade_ids_b);
             }
             if !got {
                 if replay_sub.replay_image_closed() {
@@ -298,6 +322,14 @@ fn replayed_engine_rebuilds_identical_book() {
         }
     }
     assert_eq!(replay_applied, OPS, "journal must re-deliver every input op");
+    Some(RoundTrip { snap_a, bids_a, asks_a, trade_ids_a, engine_b, trade_ids_b })
+}
+
+#[test]
+fn replayed_engine_rebuilds_identical_book() {
+    let Some(RoundTrip { snap_a, bids_a, asks_a, engine_b, .. }) = journal_round_trip(BOOK_RUN) else {
+        return;
+    };
 
     // ── the property: bit-identical book state ───────────────────────────
     let snap_b = engine_b.snapshot_resting();
@@ -325,4 +357,23 @@ fn replayed_engine_rebuilds_identical_book() {
         snap_a.orders.len(),
         "resting order count must match after replay"
     );
+}
+
+/// Closes the gap behind BUGFIX_CHECKLIST C4: replay reproduces the trade
+/// ids themselves, not only the final counter.
+#[test]
+fn replayed_engine_reproduces_trade_ids() {
+    let Some(RoundTrip { trade_ids_a, engine_b, trade_ids_b, .. }) = journal_round_trip(TRADE_ID_RUN)
+    else {
+        return;
+    };
+    assert!(!trade_ids_a.is_empty(), "workload must produce trades");
+    assert_eq!(
+        trade_ids_a,
+        (1..=trade_ids_a.len() as u64).collect::<Vec<_>>(),
+        "live trade ids are gap-free from 1"
+    );
+    assert_eq!(trade_ids_b, trade_ids_a, "replay reproduces every trade id");
+    assert_eq!(engine_b.last_trade_id(), trade_ids_a.len() as u64);
+    println!("ENGINE-JOURNAL-TRADE-IDS-TEST-RAN ({} trades)", trade_ids_a.len());
 }

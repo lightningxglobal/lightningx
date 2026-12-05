@@ -25,7 +25,7 @@ use lightning_storage::pg::pg_store::{PgWriteBatch, load_checkpoints};
 use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM};
 use lightning_transport::aeron::aeron_transport::{PersistPublisher, PersistSubscriber};
 use lightning_transport::aeron::journal::{JournalReplayer, PERSIST_REPLAY_STREAM};
-use lightning_transport::wire::persist_event::{PersistFrame, TradeInsertPayload, pack_str};
+use lightning_transport::wire::persist_event::{PersistFrame, TradeInsertV2Payload, pack_str};
 use sqlx::PgPool;
 
 const CONTROL_PORT: u16 = 18920;
@@ -118,12 +118,15 @@ fn wait_for<T>(what: &str, timeout: Duration, mut probe: impl FnMut() -> Option<
 }
 
 fn frame(seq: u64) -> PersistFrame {
-    let mut f = PersistFrame::trade_insert(TradeInsertPayload {
+    let mut f = PersistFrame::trade_insert_v2(TradeInsertV2Payload {
+        symbol: pack_str("BTC_USDT"),
+        trade_id: (ORDER_ID_BASE + seq as i64) as u64,
         buy_order_id: ORDER_ID_BASE + seq as i64,
         sell_order_id: ORDER_ID_BASE + seq as i64 + 1_000_000,
-        symbol: pack_str("BTC_USDT"),
-        price: 100.0 + seq as f64,
-        qty: 0.001,
+        price_atoms: (100 + seq as i64) * 100_000_000,
+        quantity_atoms: 100_000,
+        taker_side: 1,
+        _pad: [0; 7],
         ts_ms: 1_700_000_000_000 + seq as i64,
     });
     f.publisher_id = PUBLISHER_ID;

@@ -768,53 +768,138 @@ pub(crate) async fn flush_accounts(conn: &mut PgConnection, rows: &[AccountRow])
     Ok(res.rows_affected() as usize)
 }
 
-pub(crate) async fn flush_trades(conn: &mut PgConnection, rows: &[TradeRow]) -> anyhow::Result<usize> {
-    let mut buys = Vec::with_capacity(rows.len());
-    let mut sells = Vec::with_capacity(rows.len());
-    let mut syms = Vec::with_capacity(rows.len());
-    let mut price_atoms = Vec::with_capacity(rows.len());
-    let mut qty_atoms = Vec::with_capacity(rows.len());
-    let mut createds = Vec::with_capacity(rows.len());
+/// Insert trades keyed by (symbol, trade_id); a key already stored keeps
+/// its row. Returns (rows inserted, collisions): frames whose key holds a
+/// trade with other orders, price or quantity, in PG or earlier in this
+/// batch. An identical frame (a replay) is not a collision.
+pub(crate) async fn flush_trades(conn: &mut PgConnection, rows: &[TradeRow]) -> anyhow::Result<(usize, u64)> {
+    use std::collections::HashMap;
+    let mut first: HashMap<(&str, i64), &TradeRow> = HashMap::with_capacity(rows.len());
+    let mut collisions = 0u64;
+    let mut keep = Vec::with_capacity(rows.len());
     for r in rows {
+        match first.get(&(r.symbol.as_str(), r.trade_id)) {
+            None => {
+                first.insert((r.symbol.as_str(), r.trade_id), r);
+                keep.push(r);
+            }
+            Some(earlier) if same_trade(earlier, r) => {}
+            Some(_) => collisions += 1,
+        }
+    }
+    let mut syms = Vec::with_capacity(keep.len());
+    let mut ids = Vec::with_capacity(keep.len());
+    let mut buys = Vec::with_capacity(keep.len());
+    let mut sells = Vec::with_capacity(keep.len());
+    let mut taker_sides = Vec::with_capacity(keep.len());
+    let mut price_atoms = Vec::with_capacity(keep.len());
+    let mut qty_atoms = Vec::with_capacity(keep.len());
+    let mut createds = Vec::with_capacity(keep.len());
+    for r in keep {
+        syms.push(r.symbol.clone());
+        ids.push(r.trade_id);
         buys.push(r.buy_order_id);
         sells.push(r.sell_order_id);
-        syms.push(r.symbol.clone());
+        taker_sides.push(r.taker_side);
         price_atoms.push(r.price_atoms);
-        qty_atoms.push(r.qty_atoms);
+        qty_atoms.push(r.quantity_atoms);
+        createds.push(r.created_at);
+    }
+    // The outer SELECT reads `trades` as it was before this statement, so
+    // it compares each frame only against rows stored by earlier flushes.
+    let (inserted, stored_collisions): (i64, i64) = sqlx::query_as(
+        r#"
+        WITH incoming AS (
+            SELECT * FROM UNNEST(
+                $1::text[], $2::bigint[], $3::bigint[], $4::bigint[],
+                $5::smallint[], $6::bigint[], $7::bigint[], $8::timestamptz[]
+            ) AS t(symbol, trade_id, buy_order_id, sell_order_id,
+                   taker_side, price_atoms, quantity_atoms, created_at)
+        ), inserted AS (
+            INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id,
+                                taker_side, price_atoms, quantity_atoms, created_at)
+            SELECT * FROM incoming
+            ON CONFLICT (symbol, trade_id) DO NOTHING
+            RETURNING 1
+        )
+        SELECT (SELECT COUNT(*) FROM inserted),
+               (SELECT COUNT(*) FROM incoming i
+                  JOIN trades t ON t.symbol = i.symbol AND t.trade_id = i.trade_id
+                 WHERE (t.buy_order_id, t.sell_order_id, t.price_atoms, t.quantity_atoms)
+                       IS DISTINCT FROM
+                       (i.buy_order_id, i.sell_order_id, i.price_atoms, i.quantity_atoms))
+        "#,
+    )
+    .bind(&syms)
+    .bind(&ids)
+    .bind(&buys)
+    .bind(&sells)
+    .bind(&taker_sides)
+    .bind(&price_atoms)
+    .bind(&qty_atoms)
+    .bind(&createds)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((inserted as usize, collisions + stored_collisions as u64))
+}
+
+/// The columns a trade id collision is judged on.
+fn same_trade(a: &TradeRow, b: &TradeRow) -> bool {
+    (a.buy_order_id, a.sell_order_id, a.price_atoms, a.quantity_atoms)
+        == (b.buy_order_id, b.sell_order_id, b.price_atoms, b.quantity_atoms)
+}
+
+/// Insert one row per side of a trade; a (symbol, trade_id, liquidity)
+/// already stored keeps its row (a replay writes nothing).
+pub(crate) async fn flush_trade_fills(conn: &mut PgConnection, rows: &[TradeFillRow]) -> anyhow::Result<usize> {
+    let mut syms = Vec::with_capacity(rows.len());
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut liquidity = Vec::with_capacity(rows.len());
+    let mut orders = Vec::with_capacity(rows.len());
+    let mut users = Vec::with_capacity(rows.len());
+    let mut accounts = Vec::with_capacity(rows.len());
+    let mut sides = Vec::with_capacity(rows.len());
+    let mut price_atoms = Vec::with_capacity(rows.len());
+    let mut qty_atoms = Vec::with_capacity(rows.len());
+    let mut fees = Vec::with_capacity(rows.len());
+    let mut pnl = Vec::with_capacity(rows.len());
+    let mut createds = Vec::with_capacity(rows.len());
+    for r in rows {
+        syms.push(r.symbol.clone());
+        ids.push(r.trade_id);
+        liquidity.push(r.liquidity);
+        orders.push(r.order_id);
+        users.push(r.user_id);
+        accounts.push(r.trading_account_no);
+        sides.push(r.side);
+        price_atoms.push(r.price_atoms);
+        qty_atoms.push(r.quantity_atoms);
+        fees.push(r.fee_atoms);
+        pnl.push(r.realized_pnl_atoms);
         createds.push(r.created_at);
     }
     let res = sqlx::query(
         r#"
-        INSERT INTO trades (symbol, buy_order_id, sell_order_id,
-                            price_atoms, quantity_atoms, created_at,
-                            buy_fee_atoms, sell_fee_atoms)
-        SELECT t.*,
-               -- A side flushed before its trade row left its fee here.
-               COALESCE((SELECT p.fee_atoms FROM trade_side_pnl p
-                          WHERE p.buy_order_id = t.buy_order_id
-                            AND p.sell_order_id = t.sell_order_id
-                            AND p.order_id = t.buy_order_id), 0),
-               COALESCE((SELECT p.fee_atoms FROM trade_side_pnl p
-                          WHERE p.buy_order_id = t.buy_order_id
-                            AND p.sell_order_id = t.sell_order_id
-                            AND p.order_id = t.sell_order_id), 0)
-        FROM UNNEST(
-            $1::varchar[],
-            $2::bigint[],
-            $3::bigint[],
-            $4::bigint[],
-            $5::bigint[],
-            $6::timestamptz[]
-        ) AS t(symbol, buy_order_id, sell_order_id,
-               price_atoms, quantity_atoms, created_at)
-        ON CONFLICT (buy_order_id, sell_order_id) DO NOTHING
+        INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, trading_account_no,
+                           side, price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
+        SELECT * FROM UNNEST(
+            $1::text[], $2::bigint[], $3::smallint[], $4::bigint[], $5::bigint[], $6::smallint[],
+            $7::smallint[], $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::timestamptz[]
+        )
+        ON CONFLICT (symbol, trade_id, liquidity) DO NOTHING
         "#,
     )
     .bind(&syms)
-    .bind(&buys)
-    .bind(&sells)
+    .bind(&ids)
+    .bind(&liquidity)
+    .bind(&orders)
+    .bind(&users)
+    .bind(&accounts)
+    .bind(&sides)
     .bind(&price_atoms)
     .bind(&qty_atoms)
+    .bind(&fees)
+    .bind(&pnl)
     .bind(&createds)
     .execute(&mut *conn)
     .await?;

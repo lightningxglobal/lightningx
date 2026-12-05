@@ -25,7 +25,8 @@ pub enum PersistKind {
     // retired: reserved, never reused. Writers count them as unknown.
     /// Account row absolute (user_id, asset) → balance, frozen.
     AccountSet = 3,
-    /// Append a trade row.
+    /// Retired: replaced by `TradeInsertV2` (17). The OMS still sends it
+    /// until it publishes kind 17; writers count it as an unknown kind.
     TradeInsert = 4,
     /// Append-only matching output event for audit/replay scaffolding.
     MatchingEvent = 6,
@@ -47,6 +48,8 @@ pub enum PersistKind {
     /// transaction — single-frame atomicity, exactly-once via the seq
     /// floor (S3.3).
     FundingSettled = 11,
+    /// Retired: replaced by `FillInsert` (18). The OMS still sends it
+    /// until it publishes kind 18; writers count it as an unknown kind.
     TradeSidePnl = 12,
     InsuranceFundDelta = 13,
     /// A wallet <-> trading-account transfer took effect in the OMS.
@@ -61,6 +64,11 @@ pub enum PersistKind {
     /// Fill / status / reason change of a known order (`OrderFillV2Payload`).
     /// Never dropped.
     OrderFillV2 = 16,
+    /// One trade keyed by `(symbol, trade_id)` (`TradeInsertV2Payload`).
+    /// Never dropped.
+    TradeInsertV2 = 17,
+    /// One side of one trade (`FillInsertPayload`). Never dropped.
+    FillInsert = 18,
 }
 
 impl PersistKind {
@@ -79,6 +87,8 @@ impl PersistKind {
             14 => Some(Self::TransferApplied),
             15 => Some(Self::OrderUpsertV2),
             16 => Some(Self::OrderFillV2),
+            17 => Some(Self::TradeInsertV2),
+            18 => Some(Self::FillInsert),
             _ => None,
         }
     }
@@ -86,7 +96,14 @@ impl PersistKind {
     /// Kinds the producer must never drop: it spins until the persist
     /// queue has room instead of counting a drop.
     pub fn is_lossless(self) -> bool {
-        matches!(self, Self::TransferApplied | Self::OrderUpsertV2 | Self::OrderFillV2)
+        matches!(
+            self,
+            Self::TransferApplied
+                | Self::OrderUpsertV2
+                | Self::OrderFillV2
+                | Self::TradeInsertV2
+                | Self::FillInsert
+        )
     }
 }
 
@@ -132,8 +149,47 @@ pub struct OrderFillV2Payload {
     pub _pad: [u8; 6],
 }
 
+/// One trade: the engine's per-symbol `trade_sequence` is `trade_id`.
+/// `taker_side` is a `lightning_model::Side` code. 72 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct TradeInsertV2Payload {
+    pub symbol: [u8; 16], // null-padded
+    pub trade_id: u64,
+    pub buy_order_id: i64,
+    pub sell_order_id: i64,
+    pub price_atoms: i64,
+    pub quantity_atoms: i64,
+    pub taker_side: u8,
+    pub _pad: [u8; 7],
+    pub ts_ms: i64,
+}
+
+/// One side of one trade. `side` is a `lightning_model::Side` code,
+/// `liquidity` a `lightning_model::Liquidity` code. 88 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct FillInsertPayload {
+    pub symbol: [u8; 16], // null-padded
+    pub trade_id: u64,
+    pub order_id: i64,
+    pub user_id: i64,
+    pub trading_account_no: u16,
+    pub side: u8,
+    pub liquidity: u8,
+    pub _pad: [u8; 4],
+    pub price_atoms: i64,
+    pub quantity_atoms: i64,
+    /// Signed; negative = rebate.
+    pub fee_atoms: i64,
+    pub realized_pnl_atoms: i64,
+    pub ts_ms: i64,
+}
+
 static_assertions::const_assert_eq!(size_of::<OrderUpsertV2Payload>(), 120);
 static_assertions::const_assert_eq!(size_of::<OrderFillV2Payload>(), 24);
+static_assertions::const_assert_eq!(size_of::<TradeInsertV2Payload>(), 72);
+static_assertions::const_assert_eq!(size_of::<FillInsertPayload>(), 88);
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -304,6 +360,8 @@ const _: () = {
     assert!(size_of::<FundingSettledPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<OrderUpsertV2Payload>() <= MAX_PAYLOAD);
     assert!(size_of::<OrderFillV2Payload>() <= MAX_PAYLOAD);
+    assert!(size_of::<TradeInsertV2Payload>() <= MAX_PAYLOAD);
+    assert!(size_of::<FillInsertPayload>() <= MAX_PAYLOAD);
 };
 
 #[repr(C, packed)]
@@ -517,6 +575,42 @@ impl PersistFrame {
         Some(unsafe {
             std::ptr::read_unaligned(self.payload.as_ptr() as *const OrderFillV2Payload)
         })
+    }
+
+    pub fn trade_insert_v2(p: TradeInsertV2Payload) -> Self {
+        let mut f = Self::zero();
+        f.kind = PersistKind::TradeInsertV2 as u8;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<TradeInsertV2Payload>())
+        };
+        f.payload[..bytes.len()].copy_from_slice(bytes);
+        f
+    }
+
+    pub fn fill_insert(p: FillInsertPayload) -> Self {
+        let mut f = Self::zero();
+        f.kind = PersistKind::FillInsert as u8;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<FillInsertPayload>())
+        };
+        f.payload[..bytes.len()].copy_from_slice(bytes);
+        f
+    }
+
+    pub fn as_trade_insert_v2(&self) -> Option<TradeInsertV2Payload> {
+        if self.kind() != Some(PersistKind::TradeInsertV2) {
+            return None;
+        }
+        Some(unsafe {
+            std::ptr::read_unaligned(self.payload.as_ptr() as *const TradeInsertV2Payload)
+        })
+    }
+
+    pub fn as_fill_insert(&self) -> Option<FillInsertPayload> {
+        if self.kind() != Some(PersistKind::FillInsert) {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(self.payload.as_ptr() as *const FillInsertPayload) })
     }
 
     pub fn as_account_set(&self) -> Option<AccountSetPayload> {
@@ -994,14 +1088,14 @@ mod tests {
     #[test]
     fn lossless_kinds() {
         for (code, lossless) in
-            [(14, true), (15, true), (16, true), (3, false), (6, false), (9, false), (4, false)]
+            [(14, true), (15, true), (16, true), (17, true), (18, true), (3, false), (6, false), (9, false), (4, false)]
         {
             let kind = PersistKind::from_u8(code).expect("known kind");
             assert_eq!(kind.is_lossless(), lossless, "kind {code}");
         }
         assert_eq!(PersistKind::from_u8(15), Some(PersistKind::OrderUpsertV2));
         assert_eq!(PersistKind::from_u8(16), Some(PersistKind::OrderFillV2));
-        assert_eq!(PersistKind::from_u8(17), None);
+        assert_eq!(PersistKind::from_u8(19), None);
     }
 
     #[test]
@@ -1051,6 +1145,100 @@ mod tests {
         let got = (q.id, q.filled_atoms, q.status, q.reason);
         assert_eq!(got, (42, 12_300_000, 5, 3));
         assert!(back.as_order_upsert_v2().is_none());
+    }
+
+    #[test]
+    fn trade_payload_sizes() {
+        use std::mem::offset_of;
+        assert_eq!(size_of::<TradeInsertV2Payload>(), 72);
+        assert_eq!(size_of::<FillInsertPayload>(), 88);
+        assert_eq!(
+            [
+                offset_of!(TradeInsertV2Payload, symbol),
+                offset_of!(TradeInsertV2Payload, trade_id),
+                offset_of!(TradeInsertV2Payload, buy_order_id),
+                offset_of!(TradeInsertV2Payload, sell_order_id),
+                offset_of!(TradeInsertV2Payload, price_atoms),
+                offset_of!(TradeInsertV2Payload, quantity_atoms),
+                offset_of!(TradeInsertV2Payload, taker_side),
+                offset_of!(TradeInsertV2Payload, ts_ms),
+            ],
+            [0, 16, 24, 32, 40, 48, 56, 64],
+        );
+        assert_eq!(
+            [
+                offset_of!(FillInsertPayload, symbol),
+                offset_of!(FillInsertPayload, trade_id),
+                offset_of!(FillInsertPayload, order_id),
+                offset_of!(FillInsertPayload, user_id),
+                offset_of!(FillInsertPayload, trading_account_no),
+                offset_of!(FillInsertPayload, side),
+                offset_of!(FillInsertPayload, liquidity),
+                offset_of!(FillInsertPayload, price_atoms),
+                offset_of!(FillInsertPayload, quantity_atoms),
+                offset_of!(FillInsertPayload, fee_atoms),
+                offset_of!(FillInsertPayload, realized_pnl_atoms),
+                offset_of!(FillInsertPayload, ts_ms),
+            ],
+            [0, 16, 24, 32, 40, 42, 43, 48, 56, 64, 72, 80],
+        );
+    }
+
+    /// Kinds 17 and 18 decode, are never dropped, and round-trip every
+    /// field; each cast refuses the other kind.
+    #[test]
+    fn trade_kinds_are_lossless() {
+        assert_eq!(PersistKind::from_u8(17), Some(PersistKind::TradeInsertV2));
+        assert_eq!(PersistKind::from_u8(18), Some(PersistKind::FillInsert));
+        assert!(PersistKind::TradeInsertV2.is_lossless());
+        assert!(PersistKind::FillInsert.is_lossless());
+
+        let trade = TradeInsertV2Payload {
+            symbol: pack_str("BTC_USDT"),
+            trade_id: 9_000_000_001,
+            buy_order_id: 11,
+            sell_order_id: 12,
+            price_atoms: 7_000_000_000_000,
+            quantity_atoms: 1_000_000,
+            taker_side: 2,
+            _pad: [0; 7],
+            ts_ms: 1_700_000_000_123,
+        };
+        let mut f = PersistFrame::trade_insert_v2(trade);
+        f.publisher_id = 2;
+        f.seq = 5;
+        let back = PersistFrame::from_bytes(f.as_bytes()).expect("parse");
+        assert_eq!(back.kind(), Some(PersistKind::TradeInsertV2));
+        let q = back.as_trade_insert_v2().expect("trade v2");
+        let got = (q.trade_id, q.buy_order_id, q.sell_order_id, q.price_atoms, q.quantity_atoms, q.taker_side, q.ts_ms);
+        assert_eq!(got, (9_000_000_001, 11, 12, 7_000_000_000_000, 1_000_000, 2, 1_700_000_000_123));
+        assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
+        assert!(back.as_fill_insert().is_none());
+
+        let fill = FillInsertPayload {
+            symbol: pack_str("ETH_USDT"),
+            trade_id: 3,
+            order_id: 11,
+            user_id: 7,
+            trading_account_no: 2,
+            side: 1,
+            liquidity: 2,
+            _pad: [0; 4],
+            price_atoms: 350_000_000_000,
+            quantity_atoms: 20_000_000,
+            fee_atoms: -1_750,
+            realized_pnl_atoms: -42,
+            ts_ms: 1_700_000_000_456,
+        };
+        let back = PersistFrame::from_bytes(PersistFrame::fill_insert(fill).as_bytes()).expect("parse");
+        assert_eq!(back.kind(), Some(PersistKind::FillInsert));
+        let q = back.as_fill_insert().expect("fill");
+        let ids = (q.trade_id, q.order_id, q.user_id, q.trading_account_no, q.side, q.liquidity);
+        assert_eq!(ids, (3, 11, 7, 2, 1, 2));
+        let amounts = (q.price_atoms, q.quantity_atoms, q.fee_atoms, q.realized_pnl_atoms, q.ts_ms);
+        assert_eq!(amounts, (350_000_000_000, 20_000_000, -1_750, -42, 1_700_000_000_456));
+        assert_eq!(unpack_str(&q.symbol), "ETH_USDT");
+        assert!(back.as_trade_insert_v2().is_none());
     }
 
     #[test]

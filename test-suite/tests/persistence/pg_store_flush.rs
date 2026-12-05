@@ -7,13 +7,13 @@
 //! is unreachable.
 
 use lightning_model::{
-    MatchingEventKind, OrderFlags, OrderReason, OrderSource, OrderType, Side, TimeInForce,
+    Liquidity, MatchingEventKind, OrderFlags, OrderReason, OrderSource, OrderType, Side, TimeInForce,
 };
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
-    AccountSetPayload, MatchingEventPayload,
+    AccountSetPayload, FillInsertPayload, MatchingEventPayload,
     OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame,
-    RiskAccountSetPayload, TradeInsertPayload, TradeSidePnlPayload, pack_str,
+    RiskAccountSetPayload, TradeInsertPayload, TradeInsertV2Payload, TradeSidePnlPayload, pack_str,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -43,10 +43,6 @@ async fn make_user(pg: &PgPool) -> Option<i64> {
 }
 
 async fn cleanup(pg: &PgPool, user_id: i64) {
-    let _ = sqlx::query("DELETE FROM trades WHERE buy_order_id IN (SELECT id FROM orders WHERE user_id=$1) OR sell_order_id IN (SELECT id FROM orders WHERE user_id=$1)")
-        .bind(user_id)
-        .execute(pg)
-        .await;
     let _ = sqlx::query("DELETE FROM order_parked_updates WHERE id BETWEEN $1 AND $1 + 99")
         .bind(980_000_000_000 + user_id * 100)
         .execute(pg)
@@ -746,232 +742,267 @@ async fn failed_flush_retains_batch_for_retry() {
     assert_eq!(batch.len(), 1, "failed flush must keep accepted frames");
 }
 
-#[tokio::test]
-async fn trade_insert_lands() {
-    let Some(pg) = try_pg().await else {
-        eprintln!("skip: no PG");
-        return;
-    };
-    let Some(user_id) = make_user(&pg).await else {
-        eprintln!("skip: cannot make_user");
-        return;
-    };
-
-    let buy_id: i64 = 980_000_200_001;
-    let sell_id: i64 = 980_000_200_002;
-    // The (buy, sell) pair is now UNIQUE (migration 019): clear residue from
-    // previous runs or the idempotent insert reports 0 rows.
-    let _ = sqlx::query("DELETE FROM trades WHERE buy_order_id=$1 AND sell_order_id=$2")
-        .bind(buy_id)
-        .bind(sell_id)
-        .execute(&pg)
-        .await;
-    let f = PersistFrame::trade_insert(TradeInsertPayload {
-        buy_order_id: buy_id,
-        sell_order_id: sell_id,
-        symbol: pack_str("BTC_USDT"),
-        price: 70123.5,
-        qty: 0.0123,
-        ts_ms: 1_700_000_001_000,
-    });
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&f));
-    let n = batch.flush(&pg).await.expect("flush trade");
-    assert_eq!(n, 1);
-
-    let row: (String, i64, i64, f64, f64) = sqlx::query_as(
-        "SELECT symbol, buy_order_id, sell_order_id, price, quantity FROM trades WHERE buy_order_id=$1 AND sell_order_id=$2",
-    )
-    .bind(buy_id)
-    .bind(sell_id)
-    .fetch_one(&pg)
-    .await
-    .expect("select trade");
-    assert_eq!(row.0, "BTC_USDT");
-    assert!((row.3 - 70123.5).abs() < 1e-9);
-    assert!((row.4 - 0.0123).abs() < 1e-9);
-
-    cleanup(&pg, user_id).await;
-}
-
-fn trade_frame(buy_id: i64, sell_id: i64) -> PersistFrame {
-    PersistFrame::trade_insert(TradeInsertPayload {
-        buy_order_id: buy_id,
-        sell_order_id: sell_id,
-        symbol: pack_str("BTC_USDT"),
-        price: 70_000.0,
-        qty: 0.01,
+fn trade_v2(symbol: &str, trade_id: u64, buy: i64, sell: i64) -> PersistFrame {
+    PersistFrame::trade_insert_v2(TradeInsertV2Payload {
+        symbol: pack_str(symbol),
+        trade_id,
+        buy_order_id: buy,
+        sell_order_id: sell,
+        price_atoms: 7_000_000_000_000,
+        quantity_atoms: 1_000_000,
+        taker_side: Side::Sell.code(),
+        _pad: [0; 7],
         ts_ms: 1_700_000_001_000,
     })
 }
 
-fn side_frame(buy_id: i64, sell_id: i64, order_id: i64, fee_atoms: i64) -> PersistFrame {
-    PersistFrame::trade_side_pnl(TradeSidePnlPayload {
-        buy_order_id: buy_id,
-        sell_order_id: sell_id,
+/// One side of trade `trade_id`: 0.01 at 70,000, fee 35_000 atoms
+/// (taker) or a -7_000 rebate (maker).
+fn fill_frame(symbol: &str, trade_id: u64, order_id: i64, user_id: i64, side: Side, liquidity: Liquidity) -> PersistFrame {
+    PersistFrame::fill_insert(FillInsertPayload {
+        symbol: pack_str(symbol),
+        trade_id,
         order_id,
-        realized_pnl_atoms: 0,
-        fee_atoms,
+        user_id,
+        trading_account_no: 2,
+        side: side.code(),
+        liquidity: liquidity.code(),
+        _pad: [0; 4],
+        price_atoms: 7_000_000_000_000,
+        quantity_atoms: 1_000_000,
+        fee_atoms: if liquidity == Liquidity::Taker { 35_000 } else { -7_000 },
+        realized_pnl_atoms: if side == Side::Sell { -1_234 } else { 0 },
+        ts_ms: 1_700_000_001_000,
     })
 }
 
-async fn trade_fees(pg: &PgPool, buy_id: i64, sell_id: i64) -> (i64, i64) {
-    sqlx::query_as(
-        "SELECT buy_fee_atoms, sell_fee_atoms FROM trades WHERE buy_order_id=$1 AND sell_order_id=$2",
-    )
-    .bind(buy_id)
-    .bind(sell_id)
-    .fetch_one(pg)
-    .await
-    .expect("select trade fees")
-}
-
-async fn clear_trade(pg: &PgPool, buy_id: i64, sell_id: i64) {
-    for table in ["trades", "trade_side_pnl"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE buy_order_id=$1 AND sell_order_id=$2"))
-            .bind(buy_id)
-            .bind(sell_id)
+/// Removes every trade and fill row of a test's own symbol.
+async fn clear_symbol(pg: &PgPool, symbol: &str) {
+    for table in ["trades", "fills"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE symbol = $1"))
+            .bind(symbol)
             .execute(pg)
             .await
-            .expect("clear trade");
+            .expect("clear symbol");
     }
 }
 
-/// Each side's fee lands on the trade row, whichever batch carries the
-/// trade and whichever carries the side: the taker and maker sides are
-/// published by different threads. A maker rebate is stored negative.
+/// (liquidity, order_id, user_id, trading_account_no, side, price, qty,
+/// fee, realized PnL) of every fill of `symbol`, by trade id then liquidity.
+#[allow(clippy::type_complexity)]
+async fn fill_rows(pg: &PgPool, symbol: &str) -> Vec<(i64, i16, i64, i64, i16, i16, i64, i64, i64, i64)> {
+    sqlx::query_as(
+        "SELECT trade_id, liquidity, order_id, user_id, trading_account_no, side,
+                price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms
+           FROM fills WHERE symbol = $1 ORDER BY trade_id, liquidity",
+    )
+    .bind(symbol)
+    .fetch_all(pg)
+    .await
+    .expect("select fills")
+}
+
+/// Both sides of a trade land as one row each, every column from the
+/// frame; the same frames again write nothing.
 #[tokio::test]
-async fn trade_row_carries_both_sides_fees() {
+async fn fill_insert_rows_and_idempotent_replay() {
     let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");
         return;
     };
-    let (buy_fee, sell_fee) = (35_000, -7_000);
-    // Batches, in order, by frame: T = trade, B = buy side, S = sell side.
-    let orders: [&[&[char]]; 4] = [
-        &[&['T', 'B', 'S']],
-        &[&['B', 'S'], &['T']],
-        &[&['T'], &['S'], &['B']],
-        &[&['B'], &['T'], &['S']],
+    const SYMBOL: &str = "PGWT_FILLS";
+    clear_symbol(&pg, SYMBOL).await;
+    let frames = [
+        fill_frame(SYMBOL, 5, 101, 7, Side::Buy, Liquidity::Maker),
+        fill_frame(SYMBOL, 5, 102, 8, Side::Sell, Liquidity::Taker),
     ];
-    for (n, batches) in orders.iter().enumerate() {
-        let buy_id = 980_000_210_001 + 10 * n as i64;
-        let sell_id = buy_id + 1;
-        clear_trade(&pg, buy_id, sell_id).await;
-        for frames in batches.iter() {
-            let mut batch = PgWriteBatch::new();
-            for f in frames.iter() {
-                let frame = match f {
-                    'T' => trade_frame(buy_id, sell_id),
-                    'B' => side_frame(buy_id, sell_id, buy_id, buy_fee),
-                    _ => side_frame(buy_id, sell_id, sell_id, sell_fee),
-                };
-                assert!(batch.push(&frame));
-            }
-            batch.flush(&pg).await.expect("flush");
-        }
-        assert_eq!(
-            trade_fees(&pg, buy_id, sell_id).await,
-            (buy_fee, sell_fee),
-            "batches {batches:?}"
-        );
-        clear_trade(&pg, buy_id, sell_id).await;
+    let mut batch = PgWriteBatch::new();
+    for f in &frames {
+        assert!(batch.push(f));
     }
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.flush(&pg).await.expect("flush fills"), 2);
+    let expected = vec![
+        (5, 1, 101, 7, 2, 1, 7_000_000_000_000, 1_000_000, -7_000, 0),
+        (5, 2, 102, 8, 2, 2, 7_000_000_000_000, 1_000_000, 35_000, -1_234),
+    ];
+    assert_eq!(fill_rows(&pg, SYMBOL).await, expected);
+    let created: Vec<i64> = sqlx::query_scalar(
+        "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::bigint FROM fills WHERE symbol = $1",
+    )
+    .bind(SYMBOL)
+    .fetch_all(&pg)
+    .await
+    .unwrap();
+    assert_eq!(created, vec![1_700_000_001_000; 2]);
+
+    // Replay: the same frames again.
+    for f in &frames {
+        assert!(batch.push(f));
+    }
+    assert_eq!(batch.flush(&pg).await.expect("replay"), 0, "a replay writes nothing");
+    assert_eq!(fill_rows(&pg, SYMBOL).await, expected);
+    assert_eq!(batch.trade_id_collisions, 0);
+    clear_symbol(&pg, SYMBOL).await;
 }
 
-/// Drops a scratch database however the test ends.
-struct DropDatabase(String);
-
-impl Drop for DropDatabase {
-    fn drop(&mut self) {
-        let name = self.0.clone();
-        // Own thread and runtime: drop may run inside the test's runtime.
-        let _ = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            rt.block_on(async {
-                if let Some(admin) = try_pg().await {
-                    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                        .execute(&admin)
-                        .await;
-                }
-            });
-        })
-        .join();
-    }
-}
-
-/// (inserts, updates) on `trades` in `url`'s database, once the statistics
-/// show `inserts` rows: a backend reports its counts when it exits.
-async fn trade_row_writes(url: &str, inserts: i64) -> (i64, i64) {
-    let pg = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(url).await.unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        sqlx::query("SELECT pg_stat_clear_snapshot()").execute(&pg).await.unwrap();
-        let counts: (i64, i64) = sqlx::query_as(
-            "SELECT n_tup_ins, n_tup_upd FROM pg_stat_user_tables WHERE relname = 'trades'",
-        )
+/// A self-trade (one user on both sides) keeps both fills: they differ by
+/// liquidity.
+#[tokio::test]
+async fn self_trade_keeps_both_fills() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    const SYMBOL: &str = "PGWT_SELF";
+    clear_symbol(&pg, SYMBOL).await;
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&trade_v2(SYMBOL, 9, 201, 202)));
+    assert!(batch.push(&fill_frame(SYMBOL, 9, 201, 7, Side::Buy, Liquidity::Maker)));
+    assert!(batch.push(&fill_frame(SYMBOL, 9, 202, 7, Side::Sell, Liquidity::Taker)));
+    assert_eq!(batch.flush(&pg).await.expect("flush"), 3);
+    let rows = fill_rows(&pg, SYMBOL).await;
+    assert_eq!(rows.len(), 2);
+    let sides: Vec<(i16, i64, i64, i16)> = rows.iter().map(|r| (r.1, r.2, r.3, r.5)).collect();
+    assert_eq!(sides, vec![(1, 201, 7, 1), (2, 202, 7, 2)]);
+    let trades: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades WHERE symbol = $1")
+        .bind(SYMBOL)
         .fetch_one(&pg)
         .await
         .unwrap();
-        if counts.0 >= inserts || std::time::Instant::now() > deadline {
-            pg.close().await;
-            return counts;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    assert_eq!(trades, 1);
+    clear_symbol(&pg, SYMBOL).await;
 }
 
-/// The common case, a trade and both its sides in one flush, writes the
-/// trade row once with its fees; replaying them writes nothing. A trade
-/// stored in an earlier flush is updated once when its sides arrive.
-/// Counted in a scratch database so no other test's writes interfere.
+/// A trade lands with every column; a second frame with the same
+/// (symbol, trade_id) but other content keeps the first row and is
+/// counted, whether it arrives in a later flush or the same one. An
+/// identical replay is not a collision.
 #[tokio::test]
-async fn same_flush_trade_is_inserted_with_fees_and_never_updated() {
-    let Some(admin) = try_pg().await else {
+async fn trade_v2_insert_and_collision_is_counted() {
+    let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");
         return;
     };
-    let name = format!("trade_fee_writes_{}", std::process::id());
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name}")).execute(&admin).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
-    let _drop_database = DropDatabase(name.clone());
-    let base = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
-    let url = format!("{}/{name}", base.rsplit_once('/').unwrap().0);
-    let connect = || sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url);
-    let pg = connect().await.unwrap();
-    lightning_infra::db::run_migrations(&pg).await.unwrap();
-    pg.close().await;
-    let (buy_fee, sell_fee) = (35_000, -7_000);
-    let flush = |frames: Vec<PersistFrame>| async move {
-        let pg = connect().await.unwrap();
-        let mut batch = PgWriteBatch::new();
-        for f in &frames {
-            assert!(batch.push(f));
+    const SYMBOL: &str = "PGWT_COLLIDE";
+    clear_symbol(&pg, SYMBOL).await;
+    let stored = |trade_id: i64| {
+        let pg = pg.clone();
+        async move {
+            sqlx::query_as::<_, (i64, i64, i16, i64, i64, f64, f64)>(
+                "SELECT buy_order_id, sell_order_id, taker_side, price_atoms, quantity_atoms, price, quantity
+                   FROM trades WHERE symbol = $1 AND trade_id = $2",
+            )
+            .bind(SYMBOL)
+            .bind(trade_id)
+            .fetch_all(&pg)
+            .await
+            .unwrap()
         }
-        batch.flush(&pg).await.expect("flush");
-        pg.close().await;
-    };
-    let all = |buy: i64, sell: i64| {
-        vec![trade_frame(buy, sell), side_frame(buy, sell, buy, buy_fee), side_frame(buy, sell, sell, sell_fee)]
     };
 
-    let (buy, sell) = (1, 2);
-    flush(all(buy, sell)).await;
-    flush(all(buy, sell)).await; // replay
-    let pg = connect().await.unwrap();
-    assert_eq!(trade_fees(&pg, buy, sell).await, (buy_fee, sell_fee));
-    pg.close().await;
-    assert_eq!(trade_row_writes(&url, 1).await, (1, 0), "one insert, no update");
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&trade_v2(SYMBOL, 1, 11, 12)));
+    assert_eq!(batch.flush(&pg).await.expect("flush trade"), 1);
+    assert_eq!(stored(1).await, vec![(11, 12, 2, 7_000_000_000_000, 1_000_000, 70_000.0, 0.01)]);
+    let created: i64 = sqlx::query_scalar(
+        "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::bigint FROM trades WHERE symbol = $1",
+    )
+    .bind(SYMBOL)
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(created, 1_700_000_001_000);
 
-    let (buy, sell) = (3, 4);
-    flush(vec![trade_frame(buy, sell)]).await;
-    flush(all(buy, sell)[1..].to_vec()).await;
-    flush(all(buy, sell)[1..].to_vec()).await; // replay
-    let pg = connect().await.unwrap();
-    assert_eq!(trade_fees(&pg, buy, sell).await, (buy_fee, sell_fee));
-    pg.close().await;
-    assert_eq!(trade_row_writes(&url, 2).await, (2, 1), "earlier trade updated once");
+    // Same key, other orders: the first row stays, the frame is counted.
+    assert!(batch.push(&trade_v2(SYMBOL, 1, 21, 22)));
+    assert_eq!(batch.flush(&pg).await.expect("a collision must not fail the flush"), 0);
+    assert_eq!(batch.trade_id_collisions, 1);
+    assert_eq!(stored(1).await.len(), 1);
+    assert_eq!((stored(1).await[0].0, stored(1).await[0].1), (11, 12));
+
+    // An identical replay is not a collision.
+    assert!(batch.push(&trade_v2(SYMBOL, 1, 11, 12)));
+    assert_eq!(batch.flush(&pg).await.expect("replay"), 0);
+    assert_eq!(batch.trade_id_collisions, 1);
+
+    // Both inside one flush: the first frame wins, the second is counted.
+    assert!(batch.push(&trade_v2(SYMBOL, 2, 31, 32)));
+    assert!(batch.push(&trade_v2(SYMBOL, 2, 41, 42)));
+    assert!(batch.push(&trade_v2(SYMBOL, 2, 31, 32)));
+    assert_eq!(batch.flush(&pg).await.expect("flush"), 1);
+    assert_eq!(batch.trade_id_collisions, 2);
+    let second = stored(2).await;
+    assert_eq!((second.len(), second[0].0, second[0].1), (1, 31, 32));
+    clear_symbol(&pg, SYMBOL).await;
+}
+
+/// The retired trade kinds 4 (trade insert) and 12 (trade side PnL) are
+/// counted as unknown and write nothing.
+#[test]
+fn retired_trade_kinds_are_unknown() {
+    let retired = [
+        PersistFrame::trade_insert(TradeInsertPayload {
+            buy_order_id: 1,
+            sell_order_id: 2,
+            symbol: pack_str("BTC_USDT"),
+            price: 70_000.0,
+            qty: 0.01,
+            ts_ms: 1_700_000_001_000,
+        }),
+        PersistFrame::trade_side_pnl(TradeSidePnlPayload {
+            buy_order_id: 1,
+            sell_order_id: 2,
+            order_id: 1,
+            realized_pnl_atoms: 5,
+            fee_atoms: 7,
+        }),
+    ];
+    let mut batch = PgWriteBatch::new();
+    for (frame, kind) in retired.iter().zip([4u8, 12]) {
+        assert_eq!(frame.kind, kind);
+        assert!(!batch.push(frame), "kind {kind}");
+    }
+    assert_eq!(batch.skip_counts().unknown_kind, 2);
+    assert_eq!(batch.skipped(), 2);
+    assert!(batch.is_empty());
+}
+
+/// Frames the table CHECKs would refuse (and so fail every retry of the
+/// flush) are skipped and counted instead.
+#[test]
+fn invalid_trade_frames_are_skipped() {
+    let mut batch = PgWriteBatch::new();
+    let mutate_trade: [fn(&mut TradeInsertV2Payload); 5] = [
+        |p| p.trade_id = 0,
+        |p| p.trade_id = u64::MAX,
+        |p| p.taker_side = 0,
+        |p| p.price_atoms = 0,
+        |p| p.quantity_atoms = -1,
+    ];
+    for mutate in mutate_trade {
+        let mut p = trade_v2("BTC_USDT", 1, 1, 2).as_trade_insert_v2().unwrap();
+        mutate(&mut p);
+        assert!(!batch.push(&PersistFrame::trade_insert_v2(p)));
+    }
+    let mutate_fill: [fn(&mut FillInsertPayload); 4] = [
+        |p| p.liquidity = 3,
+        |p| p.side = 0,
+        |p| p.trading_account_no = u16::MAX,
+        |p| p.symbol = [0; 16],
+    ];
+    for mutate in mutate_fill {
+        let mut p = fill_frame("BTC_USDT", 1, 1, 7, Side::Buy, Liquidity::Maker).as_fill_insert().unwrap();
+        mutate(&mut p);
+        assert!(!batch.push(&PersistFrame::fill_insert(p)));
+    }
+    let counts = batch.skip_counts();
+    assert_eq!(
+        (counts.trade_bad_code, counts.amount_atoms_invalid, counts.trade_empty_symbol),
+        (6, 2, 1)
+    );
+    assert_eq!(batch.skipped(), 9);
+    assert!(batch.is_empty());
 }
 
 #[tokio::test]

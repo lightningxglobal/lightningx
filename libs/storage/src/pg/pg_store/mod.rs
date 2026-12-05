@@ -20,13 +20,17 @@
 //! - `client_order_id_len == 0` → NULL; an id `ClientOrderId::parse`
 //!   refuses → NULL, counted.
 //! - The retired kinds 1, 2 and 5 are counted as unknown and skipped.
+//!
+//! Trade frames: `TradeInsertV2` (17) → `trades` keyed by
+//! `(symbol, trade_id)`; `FillInsert` (18) → `fills`, one row per side.
+//! The retired kinds 4 (trade insert) and 12 (trade side PnL) are counted
+//! as unknown and skipped.
 
-use lightning_domain::money::AmountAtoms;
-use lightning_model::{ClientOrderId, OrderSource, OrderStatus, OrderType, Side, TimeInForce};
+use lightning_model::{ClientOrderId, Liquidity, OrderSource, OrderStatus, OrderType, Side, TimeInForce};
 use lightning_transport::aeron::journal::JOURNAL_RESTART_JUMP;
 use lightning_transport::wire::persist_event::{
-    MatchingEventPayload, OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame, PersistKind,
-    TradeInsertPayload, unpack_str,
+    FillInsertPayload, MatchingEventPayload, OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame,
+    PersistKind, TradeInsertV2Payload, unpack_str,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use sqlx::{PgConnection, PgPool};

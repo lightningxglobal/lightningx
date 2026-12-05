@@ -7,8 +7,10 @@ pub(super) fn lane_of(frame: &PersistFrame, lanes: usize) -> usize {
     let key = match frame.kind() {
         Some(PersistKind::OrderUpsertV2) => frame.as_order_upsert_v2().map(|p| p.id),
         Some(PersistKind::OrderFillV2) => frame.as_order_fill_v2().map(|p| p.id),
-        Some(PersistKind::TradeInsert) => frame.as_trade_insert().map(|p| p.buy_order_id),
-        Some(PersistKind::TradeSidePnl) => frame.as_trade_side_pnl().map(|p| p.buy_order_id),
+        // A trade and its fills share a lane, so one lane sees every frame
+        // of a (symbol, trade_id) key and can tell a collision.
+        Some(PersistKind::TradeInsertV2) => frame.as_trade_insert_v2().map(|p| p.trade_id as i64),
+        Some(PersistKind::FillInsert) => frame.as_fill_insert().map(|p| p.trade_id as i64),
         Some(PersistKind::MatchingEvent) => frame.as_matching_event().map(|p| p.sequence as i64),
         Some(PersistKind::AccountSet) => frame.as_account_set().map(|p| p.user_id),
         Some(PersistKind::PositionUpsert) => frame.as_position_upsert().map(|p| p.user_id),
@@ -132,6 +134,11 @@ impl PgWriteLanes {
     /// Orders stored without their client order id, all lanes.
     pub fn coid_conflicts(&self) -> u64 {
         self.lanes.iter().map(|lane| lane.coid_conflicts).sum()
+    }
+
+    /// Trade frames whose (symbol, trade_id) already held another trade, all lanes.
+    pub fn trade_id_collisions(&self) -> u64 {
+        self.lanes.iter().map(|lane| lane.trade_id_collisions).sum()
     }
 
     /// Order fills clamped to the order quantity, all lanes.

@@ -14,7 +14,8 @@ pub struct PgWriteBatch {
     pub(crate) fills: Vec<FillRow>,
     pub(crate) accounts: Vec<AccountRow>,
     pub(crate) trades: Vec<TradeRow>,
-    pub(crate) trade_side_pnl: Vec<lightning_transport::wire::persist_event::TradeSidePnlPayload>,
+    /// One side of one trade (`FillInsert` frames).
+    pub(crate) trade_fills: Vec<TradeFillRow>,
     pub(crate) matching_events: Vec<MatchingEventRow>,
     pub(crate) position_ops: Vec<PositionOp>,
     pub(crate) risk_accounts: Vec<RiskAccountRow>,
@@ -48,6 +49,10 @@ pub struct PgWriteBatch {
     /// Fill frames whose fill passed the order's quantity, stored clamped
     /// to the quantity (committed flushes only). Nonzero = a publisher bug.
     pub fill_clamps: u64,
+    /// Trade frames whose (symbol, trade_id) already held a trade with
+    /// other orders, price or quantity; the stored row is kept (committed
+    /// flushes only). Nonzero = a trade id was reused upstream.
+    pub trade_id_collisions: u64,
 }
 
 impl PgWriteBatch {
@@ -102,7 +107,7 @@ impl PgWriteBatch {
             + self.fills.len()
             + self.accounts.len()
             + self.trades.len()
-            + self.trade_side_pnl.len()
+            + self.trade_fills.len()
             + self.matching_events.len()
             + self.position_ops.len()
             + self.risk_accounts.len()
@@ -147,43 +152,14 @@ impl PgWriteBatch {
         if !self.accounts.is_empty() {
             total += flush_accounts(&mut *tx, &self.accounts).await?;
         }
-        // Side rows before trades: see the UPDATE below.
-        if !self.trade_side_pnl.is_empty() {
-            let buys: Vec<_> = self.trade_side_pnl.iter().map(|p| p.buy_order_id).collect();
-            let sells: Vec<_> = self.trade_side_pnl.iter().map(|p| p.sell_order_id).collect();
-            let orders: Vec<_> = self.trade_side_pnl.iter().map(|p| p.order_id).collect();
-            let pnl: Vec<_> = self.trade_side_pnl.iter().map(|p| p.realized_pnl_atoms).collect();
-            let fees: Vec<_> = self.trade_side_pnl.iter().map(|p| p.fee_atoms).collect();
-            total += sqlx::query(
-                "INSERT INTO trade_side_pnl (buy_order_id, sell_order_id, order_id, realized_pnl_atoms, fee_atoms)
-                 SELECT * FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[])
-                 ON CONFLICT (buy_order_id, sell_order_id, order_id) DO NOTHING",
-            )
-            .bind(&buys).bind(&sells).bind(&orders).bind(pnl).bind(&fees)
-            .execute(&mut *tx).await?.rows_affected() as usize;
-            // Trade rows stored by an earlier flush take each side's fee;
-            // this batch's trade rows (inserted below) and later ones read
-            // it in flush_trades, so the common case writes each row once.
-            // Unchanged fees (a replay) write nothing.
-            sqlx::query(
-                "UPDATE trades t
-                    SET buy_fee_atoms  = COALESCE(s.buy_fee, t.buy_fee_atoms),
-                        sell_fee_atoms = COALESCE(s.sell_fee, t.sell_fee_atoms)
-                   FROM (SELECT b, s,
-                                MAX(fee) FILTER (WHERE o = b) AS buy_fee,
-                                MAX(fee) FILTER (WHERE o = s) AS sell_fee
-                           FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[])
-                                AS u(b, s, o, fee)
-                          GROUP BY b, s) s
-                  WHERE t.buy_order_id = s.b AND t.sell_order_id = s.s
-                    AND (t.buy_fee_atoms, t.sell_fee_atoms) IS DISTINCT FROM
-                        (COALESCE(s.buy_fee, t.buy_fee_atoms), COALESCE(s.sell_fee, t.sell_fee_atoms))",
-            )
-            .bind(buys).bind(sells).bind(orders).bind(fees)
-            .execute(&mut *tx).await?;
-        }
+        let mut trade_id_collisions = 0;
         if !self.trades.is_empty() {
-            total += flush_trades(&mut *tx, &self.trades).await?;
+            let (rows, collisions) = flush_trades(&mut *tx, &self.trades).await?;
+            total += rows;
+            trade_id_collisions = collisions;
+        }
+        if !self.trade_fills.is_empty() {
+            total += flush_trade_fills(&mut *tx, &self.trade_fills).await?;
         }
         if !self.matching_events.is_empty() {
             total += flush_matching_events(&mut *tx, &self.matching_events).await?;
@@ -225,6 +201,14 @@ impl PgWriteBatch {
             self.coid_conflicts += coid_conflicts;
             warn_coid_conflicts(self.coid_conflicts);
         }
+        if trade_id_collisions > 0 {
+            self.trade_id_collisions += trade_id_collisions;
+            tracing::error!(
+                collisions = trade_id_collisions,
+                total = self.trade_id_collisions,
+                "trade frames for a (symbol, trade_id) that already holds another trade: stored row kept"
+            );
+        }
         if fill_clamps > 0 {
             self.fill_clamps += fill_clamps;
             tracing::error!(
@@ -246,7 +230,7 @@ impl PgWriteBatch {
         self.fills.clear();
         self.accounts.clear();
         self.trades.clear();
-        self.trade_side_pnl.clear();
+        self.trade_fills.clear();
         self.matching_events.clear();
         self.position_ops.clear();
         self.risk_accounts.clear();

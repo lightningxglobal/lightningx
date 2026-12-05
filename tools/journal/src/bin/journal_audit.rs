@@ -79,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
                     let seq: u64 = frame.seq;
                     let e = stats.entry(publisher).or_default();
                     e.frames += 1;
-                    if frame.kind() == Some(PersistKind::TradeInsert) {
+                    if frame.kind() == Some(PersistKind::TradeInsertV2) {
                         e.trades += 1;
                     }
                     if seq != 0 {

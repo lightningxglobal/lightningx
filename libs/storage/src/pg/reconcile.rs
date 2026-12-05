@@ -41,7 +41,8 @@ pub struct ReconcileReport {
     pub hanging_frozen: Vec<HangingFrozenRow>,
     /// trades rows whose float and atoms columns disagree (sample of ids).
     pub trades_drift_total: i64,
-    pub trades_drift_ids: Vec<i64>,
+    /// `symbol:trade_id` of the first drifted trades (trade ids are per symbol).
+    pub trades_drift_keys: Vec<String>,
     /// orders with filled_atoms > quantity_atoms — over-fill is a settlement
     /// bug. Monitored here instead of a CHECK constraint during the
     /// dual-write window (see migration 014).
@@ -209,8 +210,9 @@ pub async fn check_account_invariants(pool: &PgPool) -> Result<ReconcileReport> 
     .fetch_one(pool)
     .await?;
     if report.trades_drift_total > 0 {
-        report.trades_drift_ids = sqlx::query_scalar(&format!(
-            "SELECT id FROM trades WHERE {trades_drift_filter} ORDER BY id LIMIT {REPORT_ROW_LIMIT}"
+        report.trades_drift_keys = sqlx::query_scalar(&format!(
+            "SELECT symbol || ':' || trade_id FROM trades WHERE {trades_drift_filter}
+              ORDER BY symbol, trade_id LIMIT {REPORT_ROW_LIMIT}"
         ))
         .fetch_all(pool)
         .await?;

@@ -1,4 +1,5 @@
 use super::*;
+use lightning_domain::money::AmountAtoms;
 use lightning_model::OrderReason;
 use lightning_transport::wire::persist_event::pack_str;
 
@@ -240,6 +241,46 @@ fn order_frames_route_by_order_id() {
     assert_eq!(lane_of(&upsert_frame(7), 4), 3);
     assert_eq!(lane_of(&fill, 4), 3);
     assert_eq!(lane_of(&upsert_frame(8), 4), 0);
+}
+
+/// A trade and both its fills share the lane of their trade id, whatever
+/// the order ids are.
+#[test]
+fn trade_frames_route_by_trade_id() {
+    let trade = |trade_id: u64| {
+        PersistFrame::trade_insert_v2(TradeInsertV2Payload {
+            symbol: pack_str("BTC_USDT"),
+            trade_id,
+            buy_order_id: 8,
+            sell_order_id: 13,
+            price_atoms: 1,
+            quantity_atoms: 1,
+            taker_side: 1,
+            _pad: [0; 7],
+            ts_ms: 0,
+        })
+    };
+    let fill = |trade_id: u64, order_id: i64| {
+        PersistFrame::fill_insert(FillInsertPayload {
+            symbol: pack_str("BTC_USDT"),
+            trade_id,
+            order_id,
+            user_id: 5,
+            trading_account_no: 0,
+            side: 1,
+            liquidity: 1,
+            _pad: [0; 4],
+            price_atoms: 1,
+            quantity_atoms: 1,
+            fee_atoms: 0,
+            realized_pnl_atoms: 0,
+            ts_ms: 0,
+        })
+    };
+    assert_eq!(lane_of(&trade(7), 4), 3);
+    assert_eq!(lane_of(&fill(7, 8), 4), 3);
+    assert_eq!(lane_of(&fill(7, 13), 4), 3);
+    assert_eq!(lane_of(&trade(9), 4), 1);
 }
 
 fn transfer_applied_frame(transfer_id: i64, user_id: i64, direction: u8) -> PersistFrame {

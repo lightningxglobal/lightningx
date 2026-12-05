@@ -49,8 +49,16 @@ impl PgWriteBatch {
             // withdrawals now. An absolute wallet overwrite can only come
             // from an old process or an old archive and would undo them.
             Some(PersistKind::AccountSet) => self.refuse_absolute("AccountSet"),
-            Some(PersistKind::TradeInsert) => match frame.as_trade_insert() {
+            Some(PersistKind::TradeInsertV2) => match frame.as_trade_insert_v2() {
                 Some(p) => self.push_trade(&p),
+                None => {
+                    self.skipped += 1;
+                    self.skip_counts.payload_decode_failed += 1;
+                    false
+                }
+            },
+            Some(PersistKind::FillInsert) => match frame.as_fill_insert() {
+                Some(p) => self.push_trade_fill(&p),
                 None => {
                     self.skipped += 1;
                     self.skip_counts.payload_decode_failed += 1;
@@ -145,13 +153,6 @@ impl PgWriteBatch {
                     }
                 }
             }
-            Some(PersistKind::TradeSidePnl) => {
-                let Some(payload) = frame.as_trade_side_pnl() else {
-                    return false;
-                };
-                self.trade_side_pnl.push(payload);
-                true
-            }
             Some(PersistKind::FundingSettled) => match frame.as_funding_settled() {
                 Some(p) => {
                     // The caller (pg-writer main loop) guarantees batch
@@ -177,8 +178,10 @@ impl PgWriteBatch {
                 true
             }
             // Unknown kinds, among them the retired order kinds 1, 2 and 5
-            // (the V2 frames replace them; an old archive may still hold them).
-            None => {
+            // (the V2 frames replace them; an old archive may still hold
+            // them) and the retired trade kinds 4 and 12 (replaced by 17
+            // and 18).
+            Some(PersistKind::TradeInsert | PersistKind::TradeSidePnl) | None => {
                 self.skipped += 1;
                 self.skip_counts.unknown_kind += 1;
                 false
@@ -296,36 +299,86 @@ impl PgWriteBatch {
         Some(i16::from(reason))
     }
 
-    pub(crate) fn push_trade(&mut self, p: &TradeInsertPayload) -> bool {
-        let buy_order_id: i64 = p.buy_order_id;
-        let sell_order_id: i64 = p.sell_order_id;
-        let price: f64 = p.price;
-        let qty: f64 = p.qty;
-        let ts_ms: i64 = p.ts_ms;
-        let symbol = unpack_str(&p.symbol).to_owned();
+    /// The symbol, trade id and time shared by trade and fill frames,
+    /// checked the way the tables' CHECKs would (a refused row would fail
+    /// every retry of the flush). None: skipped and counted.
+    fn trade_key(&mut self, symbol: &[u8; 16], trade_id: u64, ts_ms: i64) -> Option<(String, i64, DateTime<Utc>)> {
+        let symbol = unpack_str(symbol).to_owned();
         if symbol.is_empty() {
             self.skipped += 1;
             self.skip_counts.trade_empty_symbol += 1;
-            return false;
+            return None;
         }
+        let Some(trade_id) = i64::try_from(trade_id).ok().filter(|&id| id > 0) else {
+            self.skipped += 1;
+            self.skip_counts.trade_bad_code += 1;
+            return None;
+        };
         let Some(created_at) = from_unix_ms(ts_ms) else {
             self.skipped += 1;
             self.skip_counts.trade_bad_timestamp += 1;
+            return None;
+        };
+        Some((symbol, trade_id, created_at))
+    }
+
+    pub(crate) fn push_trade(&mut self, p: &TradeInsertV2Payload) -> bool {
+        let (price_atoms, quantity_atoms) = (p.price_atoms, p.quantity_atoms);
+        let Some((symbol, trade_id, created_at)) = self.trade_key(&p.symbol, p.trade_id, p.ts_ms) else {
             return false;
         };
-        let (Some(price_atoms), Some(qty_atoms)) = (to_atoms(price), to_atoms(qty)) else {
+        if Side::from_code(p.taker_side).is_none() {
+            self.skipped += 1;
+            self.skip_counts.trade_bad_code += 1;
+            return false;
+        }
+        if price_atoms <= 0 || quantity_atoms <= 0 {
             self.skipped += 1;
             self.skip_counts.amount_atoms_invalid += 1;
             return false;
-        };
+        }
         self.trades.push(TradeRow {
-            buy_order_id,
-            sell_order_id,
             symbol,
-            price,
-            qty,
+            trade_id,
+            buy_order_id: p.buy_order_id,
+            sell_order_id: p.sell_order_id,
+            taker_side: i16::from(p.taker_side),
             price_atoms,
-            qty_atoms,
+            quantity_atoms,
+            created_at,
+        });
+        true
+    }
+
+    pub(crate) fn push_trade_fill(&mut self, p: &FillInsertPayload) -> bool {
+        let (price_atoms, quantity_atoms) = (p.price_atoms, p.quantity_atoms);
+        let Some((symbol, trade_id, created_at)) = self.trade_key(&p.symbol, p.trade_id, p.ts_ms) else {
+            return false;
+        };
+        let trading_account_no = i16::try_from(p.trading_account_no).ok();
+        let valid_codes = Side::from_code(p.side).is_some() && Liquidity::from_code(p.liquidity).is_some();
+        let Some(trading_account_no) = trading_account_no.filter(|_| valid_codes) else {
+            self.skipped += 1;
+            self.skip_counts.trade_bad_code += 1;
+            return false;
+        };
+        if price_atoms <= 0 || quantity_atoms <= 0 {
+            self.skipped += 1;
+            self.skip_counts.amount_atoms_invalid += 1;
+            return false;
+        }
+        self.trade_fills.push(TradeFillRow {
+            symbol,
+            trade_id,
+            liquidity: i16::from(p.liquidity),
+            order_id: p.order_id,
+            user_id: p.user_id,
+            trading_account_no,
+            side: i16::from(p.side),
+            price_atoms,
+            quantity_atoms,
+            fee_atoms: p.fee_atoms,
+            realized_pnl_atoms: p.realized_pnl_atoms,
             created_at,
         });
         true

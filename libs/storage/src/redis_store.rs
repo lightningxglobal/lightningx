@@ -273,9 +273,14 @@ pub async fn apply_frame(
             REFUSED_ACCOUNT_SET_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::error!("AccountSet frame refused: wallet balances are no longer mirrored from the persist stream");
         }
-        Some(PersistKind::TradeInsert | PersistKind::TradeSidePnl) => {
+        Some(
+            PersistKind::TradeInsert
+            | PersistKind::TradeSidePnl
+            | PersistKind::TradeInsertV2
+            | PersistKind::FillInsert,
+        ) => {
             // trades aren't held in Redis (append-only history); skip.
-            // pg-writer is responsible for trades.
+            // pg-writer is responsible for trades and fills.
         }
         Some(PersistKind::MatchingEvent) => {
             // Append-only audit/replay scaffold; pg-writer owns durable storage.

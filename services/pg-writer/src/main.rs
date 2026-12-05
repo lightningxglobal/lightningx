@@ -337,14 +337,18 @@ async fn main() -> anyhow::Result<()> {
                 let v = batch.fill_clamps();
                 move || v as f64
             });
+            lightning_infra::metrics::register_gauge("pgw_trade_id_collisions_total", {
+                let v = batch.trade_id_collisions();
+                move || v as f64
+            });
             let sc = batch.skip_counts();
             info!(
                 "pg-writer: applied={} flushes={} skipped={} bridge_dropped=0 bridge_backpressure={} queue_depth={} \
                  [unknown_kind={} upsert_bad_code={} upsert_bad_ts={} upsert_empty_str={} \
                  fill_bad_status={} account_empty_asset={} trade_empty_symbol={} \
-                 trade_bad_ts={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={} \
+                 trade_bad_ts={} trade_bad_code={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={} \
                  amount_invalid={}] terminal_without_reason={} upsert_bad_client_order_id={} \
-                 ckpt[dup={} gap={} restarts={}] coid_conflicts={} fill_clamped={}",
+                 ckpt[dup={} gap={} restarts={}] coid_conflicts={} fill_clamped={} trade_id_collisions={}",
                 total_applied,
                 total_flushes,
                 batch.skipped(),
@@ -358,6 +362,7 @@ async fn main() -> anyhow::Result<()> {
                 sc.account_empty_asset,
                 sc.trade_empty_symbol,
                 sc.trade_bad_timestamp,
+                sc.trade_bad_code,
                 sc.matching_empty_symbol,
                 sc.matching_bad_timestamp,
                 sc.payload_decode_failed,
@@ -370,6 +375,7 @@ async fn main() -> anyhow::Result<()> {
                 batch.publisher_restarts,
                 batch.coid_conflicts(),
                 batch.fill_clamps(),
+                batch.trade_id_collisions(),
             );
             last_log = Instant::now();
         }
@@ -430,8 +436,8 @@ async fn main() -> anyhow::Result<()> {
                         report.trades_drift_total,
                         report.orders_overfill_total,
                     );
-                    if !report.trades_drift_ids.is_empty() {
-                        error!("reconcile: trades drift ids={:?}", report.trades_drift_ids);
+                    if !report.trades_drift_keys.is_empty() {
+                        error!("reconcile: trades drift keys={:?}", report.trades_drift_keys);
                     }
                     if !report.orders_overfill_ids.is_empty() {
                         error!(

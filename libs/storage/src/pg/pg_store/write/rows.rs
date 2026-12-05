@@ -9,12 +9,6 @@ pub(crate) fn from_unix_ms(ms: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_millis_opt(ms).single()
 }
 
-/// Boundary f64 → atoms. None on non-finite/out-of-range input; callers
-/// skip the frame and bump `amount_atoms_invalid`.
-pub(crate) fn to_atoms(value: f64) -> Option<i64> {
-    AmountAtoms::from_f64_round(value).ok().map(|a| a.atoms())
-}
-
 /// Decoded `OrderUpsertV2` row, ready for batch SQL. Enum columns are
 /// model codes.
 pub(crate) struct UpsertRow {
@@ -52,14 +46,32 @@ pub(crate) struct AccountRow {
     pub(crate) frozen_atoms: i64,
 }
 
+/// Decoded `TradeInsertV2` row. `taker_side` is a model code.
 pub(crate) struct TradeRow {
+    pub(crate) symbol: String,
+    pub(crate) trade_id: i64,
     pub(crate) buy_order_id: i64,
     pub(crate) sell_order_id: i64,
-    pub(crate) symbol: String,
-    pub(crate) price: f64,
-    pub(crate) qty: f64,
+    pub(crate) taker_side: i16,
     pub(crate) price_atoms: i64,
-    pub(crate) qty_atoms: i64,
+    pub(crate) quantity_atoms: i64,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+/// Decoded `FillInsert` row: one side of one trade. `side` and
+/// `liquidity` are model codes.
+pub(crate) struct TradeFillRow {
+    pub(crate) symbol: String,
+    pub(crate) trade_id: i64,
+    pub(crate) liquidity: i16,
+    pub(crate) order_id: i64,
+    pub(crate) user_id: i64,
+    pub(crate) trading_account_no: i16,
+    pub(crate) side: i16,
+    pub(crate) price_atoms: i64,
+    pub(crate) quantity_atoms: i64,
+    pub(crate) fee_atoms: i64,
+    pub(crate) realized_pnl_atoms: i64,
     pub(crate) created_at: DateTime<Utc>,
 }
 
@@ -95,8 +107,12 @@ pub struct SkipCounts {
     pub upsert_empty_string: u64,
     pub fill_bad_status: u64,
     pub account_empty_asset: u64,
+    /// Trade or fill frame with an empty symbol.
     pub trade_empty_symbol: u64,
     pub trade_bad_timestamp: u64,
+    /// Trade or fill frame with trade id 0 or beyond `i64`, an unknown
+    /// side / liquidity code, or a trading account number beyond the column.
+    pub trade_bad_code: u64,
     pub matching_empty_symbol: u64,
     pub matching_bad_timestamp: u64,
     pub payload_decode_failed: u64,
@@ -120,6 +136,7 @@ impl std::ops::Add for SkipCounts {
             account_empty_asset: self.account_empty_asset + other.account_empty_asset,
             trade_empty_symbol: self.trade_empty_symbol + other.trade_empty_symbol,
             trade_bad_timestamp: self.trade_bad_timestamp + other.trade_bad_timestamp,
+            trade_bad_code: self.trade_bad_code + other.trade_bad_code,
             matching_empty_symbol: self.matching_empty_symbol + other.matching_empty_symbol,
             matching_bad_timestamp: self.matching_bad_timestamp + other.matching_bad_timestamp,
             payload_decode_failed: self.payload_decode_failed + other.payload_decode_failed,
@@ -139,6 +156,7 @@ impl SkipCounts {
             + self.account_empty_asset
             + self.trade_empty_symbol
             + self.trade_bad_timestamp
+            + self.trade_bad_code
             + self.matching_empty_symbol
             + self.matching_bad_timestamp
             + self.payload_decode_failed

@@ -3206,7 +3206,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let persist_t = state.persist_pub.clone();
         tokio::spawn(async move {
             // Hydrate the untriggered rows into the firing books.
-            let rows = load_untriggered(pool_t.as_ref()).await.unwrap_or_else(|e| {
+            // Only this shard's users (split mode): see load_untriggered.
+            let rows = load_untriggered(pool_t.as_ref(), oms_shard).await.unwrap_or_else(|e| {
                 tracing::error!("trigger hydrate failed: {e}");
                 Vec::new()
             });

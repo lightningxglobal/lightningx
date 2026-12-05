@@ -137,17 +137,25 @@ async fn close_unsent(
     }
 }
 
-/// Every untriggered row whose symbol this build lists, for the firing
-/// books: (symbol, direction, trigger). Rows in an unlisted symbol stay
-/// untriggered and are skipped (their ticks cannot be derived).
+/// Every untriggered row of the users `oms_shard` (shard, shard count)
+/// owns whose symbol this build lists, for the firing books: (symbol,
+/// direction, trigger). `None` (single desk) owns every user. Rows in an
+/// unlisted symbol stay untriggered and are skipped (their ticks cannot be
+/// derived). Another shard's rows are never loaded: a shard that does not
+/// hold the user's account must not fire (and so close) their trigger.
 pub(crate) async fn load_untriggered(
     pool: &sqlx::PgPool,
+    oms_shard: Option<(u16, u16)>,
 ) -> sqlx::Result<Vec<(String, TriggerDirection, crate::risk::trigger::PendingTrigger)>> {
+    // Same ownership formula as preload_open_orders: shard 0 of 1 owns all.
+    let (shard, count) = oms_shard.unwrap_or((0, 1));
     let rows: Vec<(i64, i64, String, i16, i16, Option<i64>, i64, Option<i64>, Option<i16>)> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, price_atoms, quantity_atoms,
                 trigger_price_atoms, trigger_direction
-           FROM orders WHERE status = 7",
+           FROM orders WHERE status = 7 AND mod(user_id, $1::bigint) = $2",
     )
+    .bind(i64::from(count))
+    .bind(i64::from(shard))
     .fetch_all(pool)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -677,7 +685,7 @@ mod pg_tests {
             .into_iter()
             .filter(|c| c.user_id == user)
             .collect();
-        let hydrated: Vec<i64> = load_untriggered(&pg)
+        let hydrated: Vec<i64> = load_untriggered(&pg, None)
             .await
             .unwrap()
             .into_iter()
@@ -710,6 +718,37 @@ mod pg_tests {
             }]
         );
         assert_eq!(hydrated, vec![armed], "only the untriggered row is hydrated");
+    }
+
+    /// Split mode: a shard hydrates only the untriggered rows of the users
+    /// it owns; another shard's rows never reach its firing books.
+    #[tokio::test]
+    async fn hydrate_loads_only_the_owning_shards_triggers() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = user(&pg).await;
+        let trigger = test_id();
+        insert_trigger(&pg, trigger, user, "BTC_USDT", false).await;
+        const SHARDS: u16 = 65_519;
+        let owner = Some(((user % i64::from(SHARDS)) as u16, SHARDS));
+        let other = Some((((user + 1) % i64::from(SHARDS)) as u16, SHARDS));
+        let ids = |rows: Vec<(String, TriggerDirection, crate::risk::trigger::PendingTrigger)>| -> Vec<i64> {
+            rows.into_iter().filter(|(_, _, t)| t.user_id == user).map(|(_, _, t)| t.id).collect()
+        };
+        let by_owner = ids(load_untriggered(&pg, owner).await.unwrap());
+        let by_other = load_untriggered(&pg, other).await.unwrap();
+        let single_desk = ids(load_untriggered(&pg, None).await.unwrap());
+        cleanup(&pg, user).await;
+
+        assert_eq!(by_owner, vec![trigger], "the owner hydrates the row");
+        assert!(
+            by_other.iter().all(|(_, _, t)| t.user_id % i64::from(SHARDS) == (user + 1) % i64::from(SHARDS)),
+            "a non-owner shard hydrates only its own users' rows"
+        );
+        assert!(by_other.iter().all(|(_, _, t)| t.id != trigger), "nor this one");
+        assert_eq!(single_desk, vec![trigger], "a single desk owns every user");
     }
 
     /// Recovery re-sends a pending GTC child that the boot preload already

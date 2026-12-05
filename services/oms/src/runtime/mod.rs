@@ -47,8 +47,10 @@ use orders::*;
 use persistence::*;
 pub(crate) use persistence::{
     PersistSink, SpinningQueue, StagedPersistFrames, liquidation_order_meta, now_ms, order_upsert_frame,
-    admission_headroom, persist_admits, publish_owed, update_outcome,
+    persist_admits, publish_owed, update_outcome,
 };
+#[cfg(test)]
+pub(crate) use persistence::admission_headroom;
 pub(crate) use orders::{
     OrderRuntimeMeta, order_margin_by_user, order_meta_from_forward, preload_open_orders,
     release_rejected_reservation,

@@ -221,6 +221,14 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
 Deployment: upgrade `pg-writer` and `redis-writer` before the OMS and gateways. The split
 was introduced on a wiped database; there is no balance migration.
 
+Boot: each trading account's order margin is rebuilt from its open orders. In split mode the
+OMS refuses to boot when an open order row cannot be restored (the log names the order), for
+example a liquidation order left open with price 0 after a crash between ACCEPTED and its
+terminal update. To clear it: check `trades` for that order id, set the row to a terminal
+status with `filled` equal to the sum of its trades, check that the user's position and
+`risk_accounts` row agree, and restart. A single desk logs such an order and restores it with
+its full initial margin instead.
+
 ---
 
 ## Environment Variables

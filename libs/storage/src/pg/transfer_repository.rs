@@ -231,6 +231,27 @@ impl<'a> TransferRepository<'a> {
         .await?)
     }
 
+    /// One page of the user's transfers, newest first: `limit` rows after
+    /// skipping `offset`.
+    pub async fn page_for_user(&self, user: i64, limit: i64, offset: i64) -> Result<Vec<TransferRow>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM transfers WHERE user_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3"
+        ))
+        .bind(user)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool)
+        .await?)
+    }
+
+    /// Number of the user's transfers.
+    pub async fn count_for_user(&self, user: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM transfers WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(self.pool)
+            .await?)
+    }
+
     /// Pending transfers at least `older_than_secs` old whose user belongs to
     /// `shard`, oldest first. Same mapping as the OMS shard map:
     /// `user_id % shard_count`. `status = 1` (Pending) is a literal so the

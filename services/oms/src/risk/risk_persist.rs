@@ -496,12 +496,14 @@ mod tests {
     }
 
     /// Single desk: several threads charge fees and publish their frames
-    /// into the one persist queue, where they can sit in any order. Applied
-    /// in the order that is worst for absolute values (largest first), and
-    /// in the reverse, PostgreSQL must end with its fund plus every fee.
+    /// into the one persist queue while the persist thread converts them,
+    /// so swaps interleave with the charges. The published frames are then
+    /// applied in the order worst for absolute values (largest first), and
+    /// in the reverse: PostgreSQL must end with its fund plus every fee.
     #[tokio::test]
     async fn desk_fund_frames_in_any_order_keep_every_fee() {
         use lightning_storage::pg::pg_store::PgWriteBatch;
+        use std::sync::atomic::AtomicUsize;
         let Some(pg) = try_pg().await else {
             println!("skip: no PostgreSQL");
             return;
@@ -516,27 +518,47 @@ mod tests {
             for uid in 1..=THREADS {
                 engine.initialize_account(uid, 1_000_000);
             }
+            let queue = crossbeam_queue::ArrayQueue::new(1024);
+            let producing = AtomicUsize::new(THREADS as usize);
             let mut frames: Vec<PersistFrame> = std::thread::scope(|scope| {
-                let workers: Vec<_> = (1..=THREADS)
-                    .map(|uid| {
-                        let engine = &engine;
-                        scope.spawn(move || {
-                            let mut frames = Vec::new();
-                            for fee in 1..=FEES_PER_THREAD {
-                                engine.charge_fee(uid, fee);
-                                // The fund's frame; the users are not in PG.
-                                frames.extend(margin_state_frames(engine, uid, &SYM).pop());
+                for uid in 1..=THREADS {
+                    let (engine, queue, producing) = (&engine, &queue, &producing);
+                    scope.spawn(move || {
+                        for fee in 1..=FEES_PER_THREAD {
+                            engine.charge_fee(uid, fee);
+                            // The fund's frame; the users are not in PG.
+                            let marker = margin_state_frames(engine, uid, &SYM).pop().unwrap();
+                            while queue.push(marker).is_err() {
+                                std::thread::yield_now();
                             }
-                            frames
-                        })
+                        }
+                        producing.fetch_sub(1, Ordering::Release);
+                    });
+                }
+                // The persist thread.
+                scope
+                    .spawn(|| {
+                        let mut published = Vec::new();
+                        loop {
+                            let done = producing.load(Ordering::Acquire) == 0;
+                            match queue.pop() {
+                                Some(frame) => published.extend(fund_frame_for_publish(&engine, frame)),
+                                None if done => break published,
+                                None => std::thread::yield_now(),
+                            }
+                        }
                     })
-                    .collect();
-                workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+                    .join()
+                    .unwrap()
             });
             let fees = THREADS * FEES_PER_THREAD * (FEES_PER_THREAD + 1) / 2;
             frames.sort_by_key(|f| {
-                let balance = f.as_insurance_fund_set().map_or(0, |p| p.balance_atoms);
-                if largest_first { -balance } else { balance }
+                let value = f
+                    .as_insurance_fund_set()
+                    .map(|p| p.balance_atoms)
+                    .or(f.as_insurance_fund_delta())
+                    .unwrap_or(0);
+                if largest_first { -value } else { value }
             });
 
             let mut batch = PgWriteBatch::new();
@@ -544,10 +566,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_micros() as u64;
-            for frame in frames {
-                let Some(mut frame) = fund_frame_for_publish(&engine, frame) else {
-                    continue;
-                };
+            for mut frame in frames {
                 seq += 1;
                 frame.publisher_id = 60;
                 frame.seq = seq;

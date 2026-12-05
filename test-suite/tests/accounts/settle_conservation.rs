@@ -194,3 +194,151 @@ async fn random_settle_sequence_conserves_funds_exactly() {
     cleanup(&pg, &users).await;
     println!("settle_conservation: done");
 }
+
+// ── The wallet / trading-account split ─────────────────────────────────────
+//
+// Money enters a trading account only by a transfer and fills never touch
+// the wallet, so the law is: Σ wallets + Σ trading cash + Σ Pending
+// transfers in + the insurance fund's change == what was paid in. Fees and
+// funding residue go to the insurance fund; realised PnL moves between
+// users' cash. A Pending transfer in has left the wallet but not reached
+// the trading account; a Pending transfer out has changed neither row
+// (pg-writer credits the wallet and stores the debited cash in one
+// transaction). Driven here through the OMS's transfer repository and
+// pg-writer's batch, the two writers of these rows.
+
+mod pending_transfers {
+    use super::*;
+    use lightning_model::{TransferDirection, TransferRejectReason};
+    use lightning_storage::pg::pg_store::PgWriteBatch;
+    use lightning_storage::pg::transfer_repository::{Begin, TransferRepository, TransferRow};
+    use lightning_transport::wire::persist_event::{PersistFrame, RiskAccountSetPayload, TransferAppliedPayload};
+
+    const PAID_IN: i64 = 1_000;
+
+    fn created(begin: Begin) -> TransferRow {
+        match begin {
+            Begin::Created(row) => row,
+            Begin::Existing(row) | Begin::Conflict(row) => panic!("transfer {} already existed", row.id),
+        }
+    }
+
+    fn account(user_id: i64, cash_atoms: i64, version: u64) -> RiskAccountSetPayload {
+        RiskAccountSetPayload {
+            user_id,
+            equity_atoms: cash_atoms,
+            used_margin_atoms: 0,
+            order_margin_atoms: 0,
+            status: 0,
+            _pad: 0,
+            trading_account_no: 0,
+            _pad2: [0; 4],
+            cash_atoms,
+            version,
+        }
+    }
+
+    fn applied(row: &TransferRow, direction: TransferDirection, cash_after: i64, version: u64) -> PersistFrame {
+        PersistFrame::transfer_applied(TransferAppliedPayload {
+            transfer_id: row.id,
+            user_id: row.user_id,
+            amount_atoms: row.amount_atoms,
+            direction: direction.code(),
+            _pad: 0,
+            trading_account_no: 0,
+            _pad2: [0; 4],
+            account: account(row.user_id, cash_after, version),
+        })
+    }
+
+    async fn write(pg: &PgPool, frames: &[PersistFrame]) {
+        let mut batch = PgWriteBatch::new();
+        for frame in frames {
+            assert!(batch.push(frame), "batch refused a frame");
+        }
+        batch.flush(pg).await.expect("flush");
+    }
+
+    /// Σ wallets + Σ trading cash + Σ Pending transfers in, and the fund.
+    async fn on_record(pg: &PgPool, users: &[i64]) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT
+                (SELECT COALESCE(SUM(balance_atoms), 0)::bigint FROM accounts
+                  WHERE user_id = ANY($1) AND asset = 'USDT')
+              + (SELECT COALESCE(SUM(cash_atoms), 0)::bigint FROM risk_accounts WHERE user_id = ANY($1))
+              + (SELECT COALESCE(SUM(amount_atoms), 0)::bigint FROM transfers
+                  WHERE user_id = ANY($1) AND direction = $2 AND status = $3),
+                (SELECT balance_atoms FROM insurance_fund WHERE id = 1)",
+        )
+        .bind(users)
+        .bind(i16::from(TransferDirection::ToTrading.code()))
+        .bind(i16::from(lightning_model::TransferStatus::Pending.code()))
+        .fetch_one(pg)
+        .await
+        .expect("funds on record")
+    }
+
+    #[tokio::test]
+    async fn transfers_fills_and_fees_conserve_funds() {
+        let Some(pg) = try_pg().await else {
+            eprintln!("skip: no PG");
+            return;
+        };
+        let (Some(a), Some(b)) = (make_user(&pg).await, make_user(&pg).await) else {
+            eprintln!("skip: cannot create users");
+            return;
+        };
+        let users = [a, b];
+        seed_account(&pg, a, "USDT", PAID_IN).await;
+        seed_account(&pg, b, "USDT", PAID_IN).await;
+        let (_, fund_before) = on_record(&pg, &users).await;
+        let conserved = |step: &'static str| {
+            let pg = pg.clone();
+            async move {
+                let (held, fund) = on_record(&pg, &users).await;
+                assert_eq!(held + (fund - fund_before), 2 * PAID_IN, "not conserved after {step}");
+            }
+        };
+        conserved("seeding").await;
+
+        let repo = TransferRepository::new(&pg);
+        let a_in = created(repo.begin_to_trading(a, 600, "cons-a-in").await.expect("begin a in"));
+        conserved("a transfer in left the wallet (Pending)").await;
+        let b_refused = created(repo.begin_to_trading(b, 500, "cons-b-refused").await.expect("begin b in"));
+        assert!(repo.reject(b_refused.id, TransferRejectReason::AccountRestricted).await.expect("reject"));
+        conserved("a refused transfer in was refunded").await;
+        let b_in = created(repo.begin_to_trading(b, 500, "cons-b-in").await.expect("begin b in again"));
+        write(&pg, &[applied(&a_in, TransferDirection::ToTrading, 600, 1)]).await;
+        conserved("one transfer in applied, one Pending").await;
+        write(&pg, &[applied(&b_in, TransferDirection::ToTrading, 500, 1)]).await;
+        conserved("both transfers in applied").await;
+
+        // A fill: a loses 50 to b; the taker fee 7 and maker fee 3 go to
+        // the insurance fund.
+        write(
+            &pg,
+            &[
+                PersistFrame::risk_account_set(account(a, 600 - 50 - 7, 2)),
+                PersistFrame::risk_account_set(account(b, 500 + 50 - 3, 2)),
+                PersistFrame::insurance_fund_delta(10),
+            ],
+        )
+        .await;
+        conserved("a fill with fees").await;
+
+        let a_out = created(repo.begin_to_funding(a, 543, "cons-a-out").await.expect("begin a out"));
+        conserved("a transfer out is Pending (nothing moved in PG yet)").await;
+        write(&pg, &[applied(&a_out, TransferDirection::ToFunding, 0, 3)]).await;
+        conserved("the transfer out credited the wallet").await;
+        assert_eq!(sum_balances(&pg, &[a], "USDT").await.0, 400 + 543);
+
+        for sql in ["DELETE FROM transfers WHERE user_id = ANY($1)", "DELETE FROM risk_accounts WHERE user_id = ANY($1)"] {
+            let _ = sqlx::query(sql).bind(&users[..]).execute(&pg).await;
+        }
+        let _ = sqlx::query("UPDATE insurance_fund SET balance_atoms = balance_atoms - 10 WHERE id = 1")
+            .execute(&pg)
+            .await;
+        cleanup(&pg, &users).await;
+        println!("transfer_conservation: done");
+    }
+}

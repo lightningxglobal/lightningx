@@ -7,7 +7,8 @@
 
 use lightning_model::{OrderReason, OrderSource, OrderStatus, OrderType, Side, TimeInForce};
 use lightning_storage::redis_store::{
-    KEY_ACTIVE_ORDERS, apply_frame, key_account, key_order, key_user_coid, key_user_orders,
+    KEY_ACTIVE_ORDERS, apply_frame, key_account, key_order, key_order_closed, key_user_coid,
+    key_user_orders,
 };
 use lightning_transport::wire::persist_event::{
     AccountSetPayload, OrderDeletePayload, OrderFillUpdatePayload, OrderFillV2Payload,
@@ -56,6 +57,7 @@ fn fill_v2(id: i64, filled_atoms: i64, status: u8, reason: u8) -> PersistFrame {
 async fn clear(conn: &mut redis::aio::MultiplexedConnection, user_id: i64, ids: &[i64]) {
     for &id in ids {
         let _: i64 = conn.del(key_order(id)).await.unwrap_or(0);
+        let _: i64 = conn.del(key_order_closed(id)).await.unwrap_or(0);
         let _: i64 = conn.srem(KEY_ACTIVE_ORDERS, id).await.unwrap_or(0);
         let _: i64 = conn.srem(key_user_orders(user_id), id).await.unwrap_or(0);
     }
@@ -253,4 +255,41 @@ async fn fill_update_on_missing_id_is_noop() {
     // the schema fields, so applying to a non-existent id is a no-op.
     let exists: bool = conn.exists(key_order(id)).await.unwrap();
     assert!(!exists, "fill update must not create a partial HASH");
+}
+
+/// A close that overtakes the order's live upsert (the fill or cancel
+/// frame lands first) leaves no open order behind: the late live upsert
+/// does not recreate it. The same for a late live upsert after a terminal
+/// insert.
+#[serial_test::serial]
+#[tokio::test]
+async fn late_live_upsert_does_not_resurrect_a_closed_order() {
+    let Some(mut conn) = try_redis().await else {
+        eprintln!("skip: no Redis");
+        return;
+    };
+    let user_id: i64 = 993_004;
+    let (overtaken, inserted_closed, open) =
+        (990_000_000_004_001_i64, 990_000_000_004_002_i64, 990_000_000_004_003_i64);
+    clear(&mut conn, user_id, &[overtaken, inserted_closed, open]).await;
+
+    apply_frame(&mut conn, &fill_v2(overtaken, 0, OrderStatus::Canceled.code(), OrderReason::UserCanceled.code()))
+        .await
+        .unwrap();
+    apply_frame(&mut conn, &upsert_v2(overtaken, user_id, OrderStatus::Open.code(), 0, "late-1")).await.unwrap();
+    assert!(!is_held(&mut conn, user_id, overtaken).await, "a canceled order stays closed");
+    let coid: Option<i64> = conn.hget(key_user_coid(user_id), "late-1").await.unwrap();
+    assert_eq!(coid, None, "no client order id entry for a closed order");
+
+    apply_frame(&mut conn, &upsert_v2(inserted_closed, user_id, OrderStatus::Filled.code(), 5_000_000, ""))
+        .await
+        .unwrap();
+    apply_frame(&mut conn, &upsert_v2(inserted_closed, user_id, OrderStatus::Open.code(), 0, "")).await.unwrap();
+    assert!(!is_held(&mut conn, user_id, inserted_closed).await, "a filled order stays closed");
+
+    // An order never closed is still stored.
+    apply_frame(&mut conn, &upsert_v2(open, user_id, OrderStatus::Open.code(), 0, "")).await.unwrap();
+    assert!(is_held(&mut conn, user_id, open).await);
+
+    clear(&mut conn, user_id, &[overtaken, inserted_closed, open]).await;
 }

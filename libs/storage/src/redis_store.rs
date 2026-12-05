@@ -107,6 +107,15 @@ pub async fn store_rate_buckets(
 pub fn key_order(id: i64) -> String {
     format!("order:{id}")
 }
+/// Marker of an order closed recently: a live upsert that arrives after
+/// the close (frames of one order can overtake each other) must not
+/// recreate it. Expires after [`CLOSED_ORDER_TTL_SECS`].
+pub fn key_order_closed(id: i64) -> String {
+    format!("order_closed:{id}")
+}
+/// How long a closed-order marker lives: far longer than any reordering
+/// between two frames of one order.
+pub const CLOSED_ORDER_TTL_SECS: u64 = 600;
 pub fn key_user_orders(user_id: i64) -> String {
     format!("user_orders:{user_id}")
 }
@@ -309,6 +318,7 @@ async fn apply_order_upsert(
     // whatever is there.
     if !status.is_live() {
         let mut pipe = redis::pipe();
+        pipe.set_ex(key_order_closed(id), 1, CLOSED_ORDER_TTL_SECS).ignore();
         pipe.del(key_order(id)).ignore();
         pipe.srem(KEY_ACTIVE_ORDERS, id).ignore();
         pipe.srem(key_user_orders(user_id), id).ignore();
@@ -316,6 +326,12 @@ async fn apply_order_upsert(
             pipe.hdel(key_user_coid(user_id), c).ignore();
         }
         pipe.query_async::<()>(conn).await?;
+        return Ok(());
+    }
+    // Closed already (its close overtook this frame): stays closed. One
+    // writer applies frames in order, so check-then-write is safe.
+    let closed: bool = conn.exists(key_order_closed(id)).await?;
+    if closed {
         return Ok(());
     }
     let mut pipe = redis::pipe();
@@ -363,6 +379,11 @@ async fn apply_order_fill(
     let Some(status) = OrderStatus::from_code(p.status) else {
         return Ok(());
     };
+    // A close is remembered even when the order is not here yet (it
+    // overtook the insert): the late insert must not recreate it.
+    if !status.is_live() {
+        conn.set_ex::<_, _, ()>(key_order_closed(id), 1, CLOSED_ORDER_TTL_SECS).await?;
+    }
     // Only update the changing fields. Skip if the order isn't in
     // Redis (could happen during cold-start replay; OK to drop).
     let exists: bool = conn.exists(key_order(id)).await.unwrap_or(false);

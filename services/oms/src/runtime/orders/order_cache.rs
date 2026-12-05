@@ -30,6 +30,8 @@ pub(crate) struct OrderRuntimeMeta {
     /// Narrows the engine's coarse "not filled" reject code when the
     /// placement metadata is gone (see `engine_reject_reason`).
     pub(crate) time_in_force: TimeInForce,
+    /// Carried on every ORDER_UPDATE the customer gets for this order.
+    pub(crate) client_order_id: Option<lightning_model::ClientOrderId>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -44,8 +46,10 @@ pub(crate) fn remember_runtime_order(
     initial_margin_atoms: i64,
     time_in_force: TimeInForce,
 ) {
-    // A cancel reason noted before the engine answered stays with the order.
-    let cancel_reason = cache.get(&order_id).and_then(|m| m.cancel_reason);
+    // A cancel reason noted before the engine answered stays with the
+    // order, and so does a client order id already recorded.
+    let (cancel_reason, client_order_id) =
+        cache.get(&order_id).map_or((None, None), |m| (m.cancel_reason, m.client_order_id));
     cache.insert(
         order_id,
         OrderRuntimeMeta {
@@ -60,8 +64,20 @@ pub(crate) fn remember_runtime_order(
             remaining_margin_atoms: initial_margin_atoms,
             cancel_reason,
             time_in_force,
+            client_order_id,
         },
     );
+}
+
+/// Records the client order id of an order already in the cache.
+pub(crate) fn set_runtime_client_order_id(
+    cache: &DashMap<u64, OrderRuntimeMeta>,
+    order_id: u64,
+    client_order_id: Option<lightning_model::ClientOrderId>,
+) {
+    if let Some(mut meta) = cache.get_mut(&order_id) {
+        meta.client_order_id = client_order_id;
+    }
 }
 
 /// Records why the OMS is about to send the engine a cancel for `order_id`
@@ -144,11 +160,13 @@ pub(crate) async fn preload_open_orders(
     // The margin price of a restored order is its stored price: a limit
     // order's limit, a capped market order's cap (migration 040 dropped
     // the separate freeze price).
-    let rows: Vec<(i64, i64, String, i16, i16, i16, Option<f64>, f64, f64)> = sqlx::query_as(
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(i64, i64, String, i16, i16, i16, Option<f64>, f64, f64, Option<String>)> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, time_in_force,
                 price_atoms::float8 / 1e8::float8 AS freeze_price,
                 quantity_atoms::float8 / 1e8::float8 AS quantity,
-                filled_atoms::float8 / 1e8::float8 AS filled
+                filled_atoms::float8 / 1e8::float8 AS filled,
+                client_order_id
          FROM orders WHERE status IN (1, 2, 3)",
     )
     .fetch_all(&mut *conn)
@@ -176,7 +194,7 @@ pub(crate) async fn preload_open_orders(
             executions.entry(order).or_default().push((price, size));
         }
     }
-    for (id, user_id, symbol, side, order_type, time_in_force, freeze_price, quantity, filled) in rows {
+    for (id, user_id, symbol, side, order_type, time_in_force, freeze_price, quantity, filled, coid) in rows {
         if !owns_user(user_id) {
             continue;
         }
@@ -244,6 +262,8 @@ pub(crate) async fn preload_open_orders(
                     .ok()
                     .and_then(TimeInForce::from_code)
                     .unwrap_or(TimeInForce::GTC),
+                // pg-writer stores only valid ids.
+                client_order_id: coid.as_deref().and_then(|c| lightning_model::ClientOrderId::parse(c).ok()),
             },
         );
     }

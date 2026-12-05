@@ -72,16 +72,11 @@ pub(crate) fn order_upsert_frame(
     reason: Option<OrderReason>,
     filled_qty: f64,
 ) -> PersistFrame {
-    // An id that does not fit is stored as none (pg-writer counts an
-    // invalid one), never truncated.
-    let coid = meta.client_order_id.as_bytes();
+    // Entry validated the id (at most 32 bytes): copied whole, never cut.
+    let coid = meta.client_order_id.as_ref().map_or(&[][..], |c| c.as_bytes());
     let mut client_order_id = [0u8; 32];
-    let client_order_id_len = if coid.len() <= client_order_id.len() {
-        client_order_id[..coid.len()].copy_from_slice(coid);
-        coid.len() as u8
-    } else {
-        0
-    };
+    client_order_id[..coid.len()].copy_from_slice(coid);
+    let client_order_id_len = coid.len() as u8;
     PersistFrame::order_upsert_v2(OrderUpsertV2Payload {
         id: order_id as i64,
         user_id: meta.user_id,
@@ -138,7 +133,6 @@ pub(crate) fn liquidation_order_meta(
     side: Side,
     liq_price_ticks: i64,
     quantity: f64,
-    order_id: u64,
 ) -> OrderMeta {
     // Listed: a liquidation closes a position, and positions exist only in
     // listed symbols (see for_symbol).
@@ -157,7 +151,8 @@ pub(crate) fn liquidation_order_meta(
         parent_order_id: None,
         price: Some(rules.ticks_to_price(liq_price_ticks)),
         qty: quantity,
-        client_order_id: format!("liq-{order_id}"),
+        // A system order carries no client order id.
+        client_order_id: None,
         freeze_price: 0.0,
         initial_margin_atoms: 0,
         first_reply_slot: None,
@@ -189,7 +184,7 @@ mod tests {
             parent_order_id: None,
             price: Some(50_000.0),
             qty: 0.02,
-            client_order_id: "c-1".into(),
+            client_order_id: Some(lightning_model::ClientOrderId::parse("c-1").unwrap()),
             freeze_price: 50_000.0,
             initial_margin_atoms,
             first_reply_slot: None,
@@ -294,7 +289,7 @@ mod tests {
 
     #[test]
     fn liquidation_row_records_cap_price() {
-        let meta = liquidation_order_meta(7, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.5, 31);
+        let meta = liquidation_order_meta(7, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.5);
         let row = order_upsert_frame(31, &meta, OrderStatus::Open, None, 0.0).as_order_upsert_v2().unwrap();
         let (order_type, tif, source, price, side) =
             (row.order_type, row.time_in_force, row.source, row.price_atoms, row.side);
@@ -339,14 +334,18 @@ mod tests {
         assert_eq!(cancel_release_entry(&plain, 6).reason, OrderReason::UserCanceled);
     }
 
-    /// Client order ids longer than a row holds are stored as none, never cut.
+    /// A 32-byte client order id fills the row's field whole; a system
+    /// order (liquidation) has none.
     #[test]
-    fn long_client_order_id_is_not_truncated() {
-        let meta = OrderMeta { client_order_id: "x".repeat(33), ..ws_meta(7, 0) };
-        let row = order_upsert_frame(1, &meta, OrderStatus::Pending, None, 0.0).as_order_upsert_v2().unwrap();
-        assert_eq!(row.client_order_id_len, 0);
-        let meta = OrderMeta { client_order_id: "y".repeat(32), parent_order_id: Some(77), ..ws_meta(7, 0) };
+    fn client_order_id_is_copied_whole() {
+        let full = lightning_model::ClientOrderId::parse(&"y".repeat(32)).unwrap();
+        let meta = OrderMeta { client_order_id: Some(full), parent_order_id: Some(77), ..ws_meta(7, 0) };
         let row = order_upsert_frame(1, &meta, OrderStatus::Pending, None, 0.0).as_order_upsert_v2().unwrap();
         assert_eq!((row.client_order_id_len, row.parent_order_id), (32, 77));
+        assert_eq!(&row.client_order_id[..], "y".repeat(32).as_bytes());
+        let liq = liquidation_order_meta(7, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.5);
+        assert!(liq.client_order_id.is_none());
+        let row = order_upsert_frame(31, &liq, OrderStatus::Open, None, 0.0).as_order_upsert_v2().unwrap();
+        assert_eq!(row.client_order_id_len, 0);
     }
 }

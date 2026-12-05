@@ -21,7 +21,7 @@ pub(crate) fn order_meta_from_forward(
         parent_order_id: None,
         price: if price > 0.0 { Some(price) } else { None },
         qty,
-        client_order_id: meta.client_order_id_string(),
+        client_order_id: meta.client_order_id(),
         freeze_price,
         initial_margin_atoms,
         first_reply_slot: None,

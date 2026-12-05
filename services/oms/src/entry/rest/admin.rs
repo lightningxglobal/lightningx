@@ -206,7 +206,7 @@ pub(super) async fn handle_admin_force_close(
             parent_order_id: None,
             price: Some(rules.ticks_to_price(exec)),
             qty: rules.lots_to_quantity(qty),
-            client_order_id: String::new(),
+            client_order_id: None,
             freeze_price: 0.0,
             initial_margin_atoms: 0,
             first_reply_slot: None,
@@ -440,7 +440,6 @@ pub(super) async fn handle_debug_mark_price(
                 liq_side,
                 evt.liq_price_ticks,
                 liq_rules.lots_to_quantity(evt.qty_lots),
-                order_id,
             ),
         );
         if cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {

@@ -299,6 +299,7 @@ pub(crate) fn run_return_recv(
                         meta_ref.initial_margin_atoms,
                         meta_ref.terms.time_in_force,
                     );
+                    set_runtime_client_order_id(&order_meta_cache, order_id, meta_ref.client_order_id);
                     // remember_runtime_order always zeros liq_price_ticks;
                     // restore it so on_fill settles the user at the correct price.
                     if meta_ref.liq_price_ticks != 0 {
@@ -329,6 +330,37 @@ pub(crate) fn run_return_recv(
                 continue;
             };
             let ioc_closed = kind == OrderUpdateKind::PartialFill && status == OrderStatus::Canceled;
+            // The customer's view of this update (status / reason from
+            // update_outcome, the order's client order id, cumulative fill).
+            let ws_update = {
+                let client_order_id = ws_meta.as_ref().and_then(|m| m.client_order_id)
+                    .or_else(|| known_order.and_then(|k| k.client_order_id));
+                let filled_before = known_order.map_or(0.0, |k| k.filled);
+                let fill = matches!(kind, OrderUpdateKind::PartialFill | OrderUpdateKind::Filled);
+                lightning_transport::wire::ws_sbe::WsOrderUpdate {
+                    order_id,
+                    status,
+                    reason,
+                    client_order_id,
+                    filled_qty: match kind {
+                        _ if fill => filled_before + fill_qty,
+                        OrderUpdateKind::Canceled => filled_before,
+                        _ => 0.0,
+                    },
+                    last_fill_price: if fill { fill_price } else { 0.0 },
+                    // Engine timestamps are Unix nanoseconds.
+                    ts_ms: update_ts / 1_000_000,
+                    trade_id: 0,
+                }
+            };
+            // Fixed buffer: no heap here; only the personal channel takes
+            // an owned frame.
+            let mut frame_buf = [0u8; lightning_transport::wire::ws_sbe::ORDER_UPDATE_MAX_LEN];
+            let mut frame_for = |order_id: u64| {
+                let update = lightning_transport::wire::ws_sbe::WsOrderUpdate { order_id, ..ws_update };
+                let n = lightning_transport::wire::ws_sbe::encode_order_update_into(&update, &mut frame_buf);
+                frame_buf[..n].to_vec()
+            };
             if let Some(meta) = ws_meta
                 .as_ref()
                 .map(|m| OrderRuntimeMeta {
@@ -343,6 +375,7 @@ pub(crate) fn run_return_recv(
                     liq_price_ticks: m.liq_price_ticks,
                     cancel_reason: None,
                     time_in_force: m.terms.time_in_force,
+                    client_order_id: m.client_order_id,
                 })
                 .or_else(|| runtime_meta(&order_meta_cache, order_id))
             {
@@ -369,15 +402,11 @@ pub(crate) fn run_return_recv(
             // WS notification on the recv spin thread.
             if kind == OrderUpdateKind::Accepted {
                 // if let Some(ref t) = spin_tracer { t.record(MS_WS_UPDATE_SEND, client_order_id); }
-                let ts = msg.timestamp;
                 let public_order_id = engine_to_public_recv
                     .get(&order_id)
                     .map(|e| *e.value())
                     .unwrap_or(order_id);
-                let upd = lightning_transport::wire::ws_sbe::encode_order_update(
-                    public_order_id, 0, lightning_transport::wire::ws_sbe::WS_STATUS_OPEN,
-                    fill_qty, fill_price, ts,
-                );
+                let upd = frame_for(public_order_id);
                 if let Some(ingress) = forward_origin_recv
                     .get(&order_id)
                     .map(|e| *e.value())
@@ -552,19 +581,12 @@ pub(crate) fn run_return_recv(
             }
 
             if let Some(slot) = first_reply_slot {
-                let (reply_order_id, status) = if kind == OrderUpdateKind::Rejected {
-                    (client_order_id, lightning_transport::wire::ws_sbe::WS_STATUS_REJECTED)
-                } else if ioc_closed {
-                    (order_id, lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED)
-                } else {
-                    (order_id, lightning_transport::wire::ws_sbe::ws_status_byte_from_str(
-                        ws_status_from_update_kind(kind).as_str(),
-                    ))
-                };
-                let frame = lightning_transport::wire::ws_sbe::encode_order_update(
-                    reply_order_id, 0, status, fill_qty, fill_price, update_ts,
-                );
-                slot.send((frame, client_order_id));
+                // A REJECTED update has order_id 0: the order's id is the
+                // OMS id it was sent with. Status / reason as for every
+                // update, so an engine refusal with a canceled-range reason
+                // reads canceled here too.
+                let reply_order_id = if kind == OrderUpdateKind::Rejected { client_order_id } else { order_id };
+                slot.send((frame_for(reply_order_id), client_order_id));
             } else if !update_pushed {
                 // Push order_update to user's personal WS channel.
                 let user_id = participant_id as i64;
@@ -584,17 +606,8 @@ pub(crate) fn run_return_recv(
                     }
                 }
                 if let Some(tx) = maybe_tx {
-                    let status_byte = if ioc_closed {
-                        lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED
-                    } else {
-                        lightning_transport::wire::ws_sbe::ws_status_byte_from_str(
-                            ws_status_from_update_kind(kind).as_str(),
-                        )
-                    };
-                    let ts = msg.timestamp;
-                    let upd = lightning_transport::wire::ws_sbe::encode_order_update(
-                        order_id, 0, status_byte, fill_qty, fill_price, ts,
-                    );
+                    let reply_order_id = if kind == OrderUpdateKind::Rejected { client_order_id } else { order_id };
+                    let upd = frame_for(reply_order_id);
                     if let Some(ingress) = forward_origin_recv
                         .get(&order_id)
                         .map(|e| *e.value())
@@ -604,9 +617,7 @@ pub(crate) fn run_return_recv(
                             .get(&order_id)
                             .map(|e| *e.value())
                             .unwrap_or(client_order_id);
-                        let upd = lightning_transport::wire::ws_sbe::encode_order_update(
-                            public_order_id, 0, status_byte, fill_qty, fill_price, ts,
-                        );
+                        let upd = frame_for(public_order_id);
                         if let Some(frame) =
                             CounterForwardWsFrame::new(user_id, public_order_id, &upd)
                         {
@@ -631,21 +642,11 @@ pub(crate) fn run_return_recv(
                     .map(|e| *e.value())
                     .or_else(|| forward_origin_recv.get(&client_order_id).map(|e| *e.value()))
                 {
-                    let status_byte = if ioc_closed {
-                        lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED
-                    } else {
-                        lightning_transport::wire::ws_sbe::ws_status_byte_from_str(
-                            ws_status_from_update_kind(kind).as_str(),
-                        )
-                    };
-                    let ts = msg.timestamp;
                     let public_order_id = engine_to_public_recv
                         .get(&order_id)
                         .map(|e| *e.value())
                         .unwrap_or(client_order_id);
-                    let upd = lightning_transport::wire::ws_sbe::encode_order_update(
-                        public_order_id, 0, status_byte, fill_qty, fill_price, ts,
-                    );
+                    let upd = frame_for(public_order_id);
                     if let Some(frame) =
                         CounterForwardWsFrame::new(user_id, public_order_id, &upd)
                     {

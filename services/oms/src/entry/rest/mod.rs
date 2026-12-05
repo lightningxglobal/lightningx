@@ -5,7 +5,6 @@ use lightning_matching_core::engine::MatchingEngine;
 use lightning_model::OrderStatus;
 use lightning_domain::user::models::DbOrder;
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_storage::order_state::ws_status_from_engine;
 use lightning_transport::tracer::ExchangeTracer;
 use lightning_transport::{pack_str16, AeronCmd, OrderMeta, OrderUpdateMsg};
 use lightning_domain::user::user_service::{self, LoginRequest, RegisterRequest};
@@ -37,5 +36,7 @@ pub use router::*;
 use admin::*;
 use market::*;
 use trading::*;
+#[cfg(test)]
+pub(crate) use trading::{handle_place_order, PlaceOrderRequest};
 use user::*;
 pub(crate) use user::{trading_account_json, transfer_json};

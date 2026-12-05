@@ -5,8 +5,9 @@ use lightning_domain::money::AccountBalance;
 use crate::conn::read_actor::{ConnMarketInfo, ReadConn};
 use lightning_matching_core::engine::MatchingEngine;
 use lightning_model::OrderStatus;
-use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_storage::order_state::{WsOrderStatus, ws_status_from_engine};
+use lightning_matching_core::order::{Order, Side};
+use crate::entry::order_input::{Amount, PlaceOrderInput};
+use lightning_model::{ClientOrderId, OrderReason};
 use lightning_transport::aeron::counter_forward::{
     CounterForwardCancel, CounterForwardMsg, CounterForwardNewOrder, CounterForwardOrderMeta,
 };
@@ -69,29 +70,41 @@ mod tests {
 
     #[test]
     fn parse_place_order_fast_handles_pressure_shape() {
+        use crate::entry::order_input::Amount;
+        use lightning_domain::money::AmountAtoms;
         let msg = ClientMsg::parse(
-            r#"{"type":"place_order","client_order_id":"p7-11","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":5000.0,"qty":0.001}"#,
+            r#"{"type":"place_order","client_order_id":"p7-11","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"5000.0","qty":"0.001"}"#,
         )
         .unwrap();
         match msg {
-            ClientMsg::PlaceOrder {
-                client_order_id,
-                symbol,
-                side,
-                order_type,
-                price,
-                qty,
-                ..
-            } => {
-                assert_eq!(client_order_id, "p7-11");
-                assert_eq!(symbol, "BTC_USDT");
-                assert_eq!(side, "buy");
-                assert_eq!(order_type, "limit");
-                assert_eq!(price, Some(5000.0));
-                assert_eq!(qty, 0.001);
+            ClientMsg::PlaceOrder(input) => {
+                assert_eq!(input.client_order_id.as_deref(), Some("p7-11"));
+                assert_eq!(input.symbol, "BTC_USDT");
+                assert_eq!(input.side, "buy");
+                assert_eq!(input.order_type, "limit");
+                assert_eq!(input.price, Amount::Value(AmountAtoms::from_atoms(500_000_000_000)));
+                assert_eq!(input.qty, Amount::Value(AmountAtoms::from_atoms(100_000)));
             }
             _ => panic!("expected place_order"),
         }
+    }
+
+    /// Price and quantity are decimal strings only: a JSON number parses
+    /// (fast path or full parser) to an invalid amount, rejected later.
+    #[test]
+    fn ws_json_numbers_parse_as_invalid_amounts() {
+        use crate::entry::order_input::Amount;
+        for text in [
+            r#"{"type":"place_order","client_order_id":"a","symbol":"BTC_USDT","side":"buy","price":5000.0,"qty":"1"}"#,
+            r#"{"type":"place_order","client_order_id":7,"symbol":"BTC_USDT","side":"buy","price":5000,"qty":"1"}"#,
+        ] {
+            let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(text) else { panic!("not a place order") };
+            assert_eq!(input.price, Amount::Invalid, "{text}");
+        }
+        let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(
+            r#"{"type":"place_order","client_order_id":7,"symbol":"BTC_USDT","side":"buy","price":"1","qty":1}"#,
+        ) else { panic!("not a place order") };
+        assert_eq!((input.qty, input.client_order_id.as_deref()), (Amount::Invalid, Some("")));
     }
 
     #[test]
@@ -159,10 +172,31 @@ mod tests {
     /// order handler then rejects the symbol.
     #[test]
     fn binary_order_for_an_unlisted_symbol_parses() {
-        let bytes = lightning_transport::wire::ws_sbe::encode_client_place_order(9, "ZZZ_USDT", 0, 0, 100, 5);
+        let bytes = lightning_transport::wire::ws_sbe::encode_client_place_order(9, "ZZZ_USDT", 1, 1, 100, 5);
         match ClientMsg::parse_binary(&bytes) {
-            Some(ClientMsg::PlaceOrder { symbol, .. }) => assert_eq!(symbol, "ZZZ_USDT"),
+            Some(ClientMsg::PlaceOrder(input)) => assert_eq!(input.symbol, "ZZZ_USDT"),
             _ => panic!("not a place order"),
         }
+    }
+
+    /// Binary side / tif bytes are model codes. A zero byte still parses,
+    /// so the handler can answer it with its reason; the u64 client order
+    /// id becomes its decimal string, 0 none.
+    #[test]
+    fn binary_order_reads_model_codes() {
+        use lightning_transport::wire::ws_sbe::encode_client_place_order;
+        let parse = |bytes: &[u8]| match ClientMsg::parse_binary(bytes) {
+            Some(ClientMsg::PlaceOrder(input)) => input,
+            _ => panic!("not a place order"),
+        };
+        let input = parse(&encode_client_place_order(42, "BTC_USDT", 2, 3, 100, 5));
+        assert_eq!((input.side.as_str(), input.order_type.as_str()), ("sell", "fok"));
+        assert_eq!(input.client_order_id.as_deref(), Some("42"));
+        let input = parse(&encode_client_place_order(0, "BTC_USDT", 1, 1, 100, 5));
+        assert_eq!((input.side.as_str(), input.order_type.as_str(), input.client_order_id), ("buy", "limit", None));
+        let input = parse(&encode_client_place_order(1, "BTC_USDT", 0, 0, 100, 5));
+        assert_eq!((input.side.as_str(), input.order_type.as_str()), ("", ""));
+        let market = parse(&encode_client_place_order(1, "BTC_USDT", 1, 2, 0, 5));
+        assert_eq!(market.order_type, "market");
     }
 }

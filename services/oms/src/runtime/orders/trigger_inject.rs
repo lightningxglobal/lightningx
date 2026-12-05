@@ -389,7 +389,9 @@ pub(crate) async fn inject_trigger_order(
             // The limit, or a market trigger's cap.
             price: Some(price_f),
             qty: qty_f,
-            client_order_id: format!("trig-{trigger_id}"),
+            // A system order carries no client order id; `parent_order_id`
+            // links it to its trigger.
+            client_order_id: None,
             // The margin above was reserved at the execution price.
             freeze_price: price_f,
             initial_margin_atoms: margin,

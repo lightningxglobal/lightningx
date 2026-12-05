@@ -50,8 +50,8 @@ pub(crate) fn run_order_send(
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
         // An entry path builds `req.side` from a `Side`; an unknown code never
         // reaches the engine.
-        let (reject_reason, reason) = match (lightning_transport::side_from_wire(req.side), publishers.get_mut(sym)) {
-            (None, _) => (OrderReason::InvalidSide, "invalid side".to_string()),
+        let reject_reason = match (lightning_transport::side_from_wire(req.side), publishers.get_mut(sym)) {
+            (None, _) => OrderReason::InvalidSide,
             (Some(side), Some(publisher)) => {
                 let freeze = match side {
                     Side::Buy => rules.ticks_to_price(req.price_ticks),
@@ -72,16 +72,18 @@ pub(crate) fn run_order_send(
                         if n == 1 || n % 10_000 == 0 {
                             tracing::warn!(coid, sym, ?error, n, "local order publish failed");
                         }
-                        (OrderReason::SystemBusy, "system busy".into())
+                        OrderReason::SystemBusy
                     }
                 }
             }
-            (Some(_), None) => (OrderReason::InvalidSymbol, format!("No engine for symbol: {sym}")),
+            (Some(_), None) => OrderReason::InvalidSymbol,
         };
         let rest_waiter = pending_orders.remove(&coid);
         let mut first_reply_slot = None;
+        let mut client_order_id = None;
         if let Some((_, mut meta)) = pending_meta.remove(&coid) {
             first_reply_slot = meta.first_reply_slot.take();
+            client_order_id = meta.client_order_id;
             release_rejected_reservation(
                 coid, &meta, &risk_engine_send, &persist_local_rejection, reject_reason,
             );
@@ -92,12 +94,15 @@ pub(crate) fn run_order_send(
                 lightning_transport::OrderUpdateMsg::rejected(coid, uid, reject_reason, 0);
             let _ = waiter.send(rejected);
         }
+        // The order has an id (`coid` is the OMS order id) and its row is
+        // closed: the customer gets its final ORDER_UPDATE.
+        let rejection = || {
+            closed_order_frame(coid, client_order_id, reject_reason)
+        };
         if let Some(slot) = first_reply_slot {
-            let rejection = lightning_transport::wire::ws_sbe::encode_order_rejected(coid, &reason);
-            slot.send((rejection, coid));
+            slot.send((rejection(), coid));
         } else if let Some(tx) = user_tx.get(uid as i64) {
-            let rejection = lightning_transport::wire::ws_sbe::encode_order_rejected(coid, &reason);
-            if tx.try_send((rejection, coid)).is_err() {
+            if tx.try_send((rejection(), coid)).is_err() {
                 let n = local_replies_lost.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n % 10_000 == 0 {
                     tracing::warn!(coid, n, "failed to queue local order rejection");
@@ -215,12 +220,13 @@ pub(crate) fn run_order_send(
                         .unwrap_or("")
                         .trim_end_matches('\0');
                     let initial_margin_atoms = meta.initial_margin_atoms;
-                    let mut reject = |reason: &str| {
-                        if let Some(frame) = CounterForwardWsFrame::new(
-                            user_id,
-                            order_id,
-                            &lightning_transport::wire::ws_sbe::encode_order_rejected(0, reason),
-                        ) {
+                    // The order got its id at the ingress desk: a refusal is
+                    // its final ORDER_UPDATE.
+                    let forwarded_coid = meta.client_order_id();
+                    let mut reject = |reason: OrderReason| {
+                        let mut buf = [0u8; lightning_transport::wire::ws_sbe::ORDER_UPDATE_MAX_LEN];
+                        let n = encode_closed_order(order_id, forwarded_coid, reason, &mut buf);
+                        if let Some(frame) = CounterForwardWsFrame::new(user_id, order_id, &buf[..n]) {
                             if let Some(pub_) = counter_forward_resp_pubs.get_mut(&ingress_desk_id) {
                                 if pub_.publish_ws_frame(&frame).is_err() {
                                     log_counter_forward_publish_failure(
@@ -238,12 +244,12 @@ pub(crate) fn run_order_send(
                     // both, so this means mismatched versions: counted.
                     let Some(side) = lightning_transport::side_from_wire(req.side) else {
                         count_forward_refusal_without_row(order_id, "invalid side");
-                        reject("invalid side");
+                        reject(OrderReason::InvalidSide);
                         continue;
                     };
                     let Some(row_meta) = order_meta_from_forward(meta, side) else {
                         count_forward_refusal_without_row(order_id, "invalid order type");
-                        reject("invalid order type");
+                        reject(OrderReason::InvalidOrderType);
                         continue;
                     };
                     // The order got its id at the ingress desk: every refusal
@@ -265,7 +271,7 @@ pub(crate) fn run_order_send(
                         req.quantity_lots,
                         fwd_rules.max_position_lots,
                     ) {
-                        refuse_row(OrderReason::PositionLimit);
+                        refuse_row(reason);
                         reject(reason);
                         continue;
                     }
@@ -274,7 +280,7 @@ pub(crate) fn run_order_send(
                         req.quantity_lots,
                         fwd_rules.max_symbol_oi_lots,
                     ) {
-                        refuse_row(OrderReason::OpenInterestLimit);
+                        refuse_row(reason);
                         reject(reason);
                         continue;
                     }
@@ -284,7 +290,7 @@ pub(crate) fn run_order_send(
                     // so they are allowed through a halt.
                     if req.reduce_only == 0 && exchange_config_send.is_halted(sym) {
                         refuse_row(OrderReason::InstrumentNotTrading);
-                        reject("trading halted for this symbol");
+                        reject(OrderReason::InstrumentNotTrading);
                         continue;
                     }
                     // reduce-only gate (testnet): reject orders
@@ -296,7 +302,7 @@ pub(crate) fn run_order_send(
                         ) {
                             Ok(_capped) => {}
                             Err(reason) => {
-                                refuse_row(OrderReason::ReduceOnlyWouldIncrease);
+                                refuse_row(reason);
                                 reject(reason);
                                 continue;
                             }
@@ -318,12 +324,12 @@ pub(crate) fn run_order_send(
                         risk_tiers_send.as_slice(),
                         fwd_rules.default_leverage,
                     ) {
-                        refuse_row(OrderReason::PositionLimit);
+                        refuse_row(reason);
                         reject(reason);
                         continue;
                     }
                     if let Err(reason) = risk_engine_send.check_and_reserve_margin(user_id, initial_margin_atoms) {
-                        refuse_row(OrderReason::InsufficientMargin);
+                        refuse_row(reason);
                         reject(reason);
                         continue;
                     }
@@ -347,17 +353,17 @@ pub(crate) fn run_order_send(
                                 &counter_forward_publish_failures,
                                 "owner_to_engine_new_order",
                             );
-                            Some((OrderReason::SystemBusy, "system busy".to_string()))
+                            Some(OrderReason::SystemBusy)
                         }
-                        None => Some((OrderReason::InvalidSymbol, format!("No engine for symbol: {}", sym))),
+                        None => Some(OrderReason::InvalidSymbol),
                     };
-                    if let Some((reason, text)) = refused {
+                    if let Some(reason) = refused {
                         forward_origin_send.remove(&order_id);
                         refuse_unpublished_order(
                             order_id, &pending_meta, &order_meta_cache,
                             &risk_engine_send, &persist_local_rejection, reason,
                         );
-                        reject(&text);
+                        reject(reason);
                     }
                 }
                 CounterForwardMsg::Cancel(fwd) => {
@@ -417,14 +423,13 @@ pub(crate) fn run_order_send(
                                 &counter_forward_publish_failures,
                                 "ingress_to_owner_new_order",
                             );
+                            // The order has its id (and this desk sent no row
+                            // for it): it ends rejected / system_busy.
                             if let Some(tx) = user_tx.get(user_id) {
-                                let _ = tx.try_send((
-                                    lightning_transport::wire::ws_sbe::encode_order_rejected(
-                                        order_id,
-                                        "system busy",
-                                    ),
-                                    order_id,
-                                ));
+                                let frame = closed_order_frame(
+                                    order_id, fwd.meta.client_order_id(), OrderReason::SystemBusy,
+                                );
+                                let _ = tx.try_send((frame, order_id));
                             }
                         }
                     }
@@ -548,4 +553,38 @@ fn count_forward_refusal_without_row(order_id: u64, reason: &str) {
     if n == 1 || n % 10_000 == 0 {
         tracing::warn!(order_id, reason, n, "forwarded order refused without a row (version mismatch?)");
     }
+}
+
+/// The final ORDER_UPDATE of an order refused after it got its id, into a
+/// fixed buffer (no heap on this thread).
+fn encode_closed_order(
+    order_id: u64,
+    client_order_id: Option<lightning_model::ClientOrderId>,
+    reason: OrderReason,
+    buf: &mut [u8; lightning_transport::wire::ws_sbe::ORDER_UPDATE_MAX_LEN],
+) -> usize {
+    lightning_transport::wire::ws_sbe::encode_order_update_into(
+        &lightning_transport::wire::ws_sbe::WsOrderUpdate {
+            order_id,
+            status: reason.status(),
+            reason: Some(reason),
+            client_order_id,
+            filled_qty: 0.0,
+            last_fill_price: 0.0,
+            ts_ms: crate::runtime::now_ms() as u64,
+            trade_id: 0,
+        },
+        buf,
+    )
+}
+
+/// [`encode_closed_order`] as the owned frame a personal channel takes.
+fn closed_order_frame(
+    order_id: u64,
+    client_order_id: Option<lightning_model::ClientOrderId>,
+    reason: OrderReason,
+) -> Vec<u8> {
+    let mut buf = [0u8; lightning_transport::wire::ws_sbe::ORDER_UPDATE_MAX_LEN];
+    let n = encode_closed_order(order_id, client_order_id, reason, &mut buf);
+    buf[..n].to_vec()
 }

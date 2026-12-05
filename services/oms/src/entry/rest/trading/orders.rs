@@ -1,4 +1,7 @@
 use super::*;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use crate::entry::order_input::{Amount, CheckedOrder, PlaceOrderInput};
+use lightning_model::OrderReason;
 
 // ─── PersistEvent helpers (REST → Aeron → redis-writer) ──────────────────────
 
@@ -27,8 +30,6 @@ pub(crate) struct OrderQuery {
 pub(crate) fn parse_order_id(raw: &str) -> Option<i64> {
     raw.parse::<i64>().ok().filter(|&id| id > 0)
 }
-
-use axum::extract::rejection::QueryRejection;
 
 fn bad_request(message: &str) -> axum::response::Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
@@ -142,19 +143,29 @@ pub(crate) struct TradeQuery {
     limit: Option<i64>,
 }
 
+/// GET /api/trades — the caller's trades, newest first. `symbol=`,
+/// `limit=` (default 50, at most 500); a malformed query is a 400.
 pub(crate) async fn handle_trades(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<TradeQuery>,
+    q: Result<Query<TradeQuery>, QueryRejection>,
 ) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(rejection) => return bad_request(&rejection.body_text()),
+    };
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
-    let limit = q.limit.unwrap_or(50).min(500);
+    let limit = match q.limit {
+        None => 50,
+        Some(limit) if limit > 0 => limit.min(500),
+        Some(_) => return bad_request("limit must be a positive integer"),
+    };
     // DISTINCT ON (t.id) collapses self-trades (same user on both sides) to a
     // single row; the inner ORDER BY t.id, o.id picks the buy side
     // deterministically. The `side` column reflects which of the user's own
@@ -219,16 +230,68 @@ pub(crate) async fn handle_trades(
 
 // ─── Order placement ──────────────────────────────────────────────────────────
 
+/// POST /api/orders body. Price and quantity are decimal strings only.
 #[derive(Deserialize)]
 pub(crate) struct PlaceOrderRequest {
     symbol: String,
     side: String,
     order_type: String,
-    price: Option<f64>,
-    quantity: f64,
-    client_order_id: Option<String>,
+    #[serde(default)]
+    price: Option<Value>,
+    #[serde(default)]
+    quantity: Option<Value>,
+    #[serde(default)]
+    client_order_id: Option<Value>,
     #[serde(default)]
     reduce_only: bool,
+}
+
+impl PlaceOrderRequest {
+    fn input(&self) -> PlaceOrderInput {
+        PlaceOrderInput {
+            // A client order id that is not a string is invalid, like "".
+            client_order_id: self.client_order_id.as_ref().map(|c| c.as_str().unwrap_or("").to_owned()),
+            symbol: self.symbol.clone(),
+            side: self.side.clone(),
+            order_type: self.order_type.clone(),
+            time_in_force: None,
+            price: Amount::from_json(self.price.as_ref()),
+            qty: Amount::from_json(self.quantity.as_ref()),
+            reduce_only: self.reduce_only,
+        }
+    }
+}
+
+/// An order refused before it got an id (it has no row): 400 with the
+/// reason's name; a retryable refusal keeps its retry status (429 rate
+/// limited, 503 busy / engine unavailable).
+fn order_refused(reason: OrderReason) -> axum::response::Response {
+    let status = match reason {
+        OrderReason::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        OrderReason::SystemBusy | OrderReason::EngineUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({"error": reason.name(), "reason": reason.name()}))).into_response()
+}
+
+/// The order with an id, as the customer sees it.
+fn order_body(order: &DbOrder) -> axum::response::Response {
+    (StatusCode::OK, Json(lightning_storage::api_json::order_json(order))).into_response()
+}
+
+/// Whether a stored order has the content of a repeated request: same
+/// symbol, side, type, time in force, flags, quantity, and (limit orders)
+/// price. A market order's stored price is its protective cap, so it is
+/// not compared.
+fn same_content(existing: &DbOrder, symbol: &str, order: &CheckedOrder) -> bool {
+    existing.symbol == symbol
+        && existing.side == i16::from(order.side.code())
+        && existing.order_type == i16::from(order.terms.order_type.code())
+        && existing.time_in_force == i16::from(order.terms.time_in_force.code())
+        && existing.flags == i16::from(order.terms.flags.0)
+        && existing.quantity_atoms == order.qty.atoms()
+        && (order.terms.order_type == lightning_model::OrderType::Market
+            || existing.price_atoms == order.price.map(|p| p.atoms()))
 }
 
 /// The open order Redis maps `client_order_id` to. `Ok(None)`: no live
@@ -249,10 +312,13 @@ async fn live_client_order(
     }
 }
 
+/// POST /api/orders. A refusal before the order id is a 4xx/503 with the
+/// reason (see `order_refused`); once the order has an id the answer is
+/// 200 with the order (`order_json`), whatever its status.
 pub(crate) async fn handle_place_order(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<PlaceOrderRequest>,
+    req: Result<Json<PlaceOrderRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     // The order's created_at: when the OMS received it.
     let received_at = chrono::Utc::now();
@@ -260,50 +326,42 @@ pub(crate) async fn handle_place_order(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    if let Err(reason) = s
+    let Json(req) = match req {
+        Ok(req) => req,
+        Err(rejection) => return bad_request(&rejection.body_text()),
+    };
+    if s
         .rate_limiter
         .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
+        .is_err()
     {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error": reason})),
-        )
-            .into_response();
+        return order_refused(OrderReason::RateLimited);
     }
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
     s.risk_engine.ensure_account(user_id);
 
+    let order = match crate::entry::order_input::check_order(&req.input(), lightning_model::OrderSource::ApiRest) {
+        Ok(order) => order,
+        Err((reason, _)) => return order_refused(reason),
+    };
     // T2 halt gate: a halted symbol rejects order ENTRY at the REST edge
     // (cancels still work; reduce-only de-risking is allowed through).
     if !req.reduce_only && s.exchange_config.is_halted(&req.symbol) {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "trading halted for this symbol"})),
-        )
-            .into_response();
+        return order_refused(OrderReason::InstrumentNotTrading);
     }
-    let fixed_shape = match lightning_domain::symbol_rules::normalize_order_shape(
-        &req.symbol,
-        &req.order_type,
-        req.price,
-        req.quantity,
-    ) {
-        Ok(shape) => shape,
-        Err(reason) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
-        }
-    };
+    let fixed_shape = order.shape;
 
     // Idempotent client order ids: Redis holds the ids of OPEN orders only
     // (its memory stays bounded); a miss is checked in PG, whose unique
     // (user_id, client_order_id) index makes it one indexed lookup and which
-    // keeps closed orders. A known id answers with the existing order. A
-    // read error fails the request (503, the client retries) instead of
+    // keeps closed orders. A known id with the same content answers with
+    // the existing order; with other content it is refused as a duplicate.
+    // A read error fails the request (503, the client retries) instead of
     // treating the id as new. A retry racing the first insert's persistence
     // (neither Redis nor PG has it yet) can still execute twice.
-    if let Some(client_order_id) = req.client_order_id.as_deref().filter(|c| !c.is_empty()) {
+    if let Some(client_order_id) = order.client_order_id.as_ref().map(|c| c.as_str()) {
         let live = match s.redis.as_ref() {
             Some(redis) => live_client_order(&mut redis.clone(), user_id, client_order_id).await,
             None => Ok(None),
@@ -320,42 +378,18 @@ pub(crate) async fn handle_place_order(
             other => other,
         };
         match known {
-            Ok(Some(order)) => return (StatusCode::OK, Json(json!(order))).into_response(),
+            Ok(Some(existing)) if same_content(&existing, &req.symbol, &order) => return order_body(&existing),
+            Ok(Some(_)) => return order_refused(OrderReason::DuplicateClientOrderId),
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!("client order id check failed for user={user_id}: {e}");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error": "client order id check unavailable; retry"})),
-                )
-                    .into_response();
+                return order_refused(OrderReason::SystemBusy);
             }
         }
     }
 
-    let engine_side = match req.side.as_str() {
-        "buy" => Side::Buy,
-        "sell" => Side::Sell,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "invalid side"})),
-            )
-                .into_response();
-        }
-    };
-    let Ok(terms) = lightning_domain::order_terms::order_terms_from_request(
-        &req.order_type,
-        None,
-        req.reduce_only,
-        lightning_model::OrderSource::ApiRest,
-    ) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "unknown order_type"})),
-        )
-            .into_response();
-    };
+    let engine_side = order.side;
+    let terms = order.terms;
     let tif = terms.time_in_force;
 
     // In Aeron mode we don't have a local engine; in standalone mode we do.
@@ -365,17 +399,13 @@ pub(crate) async fn handle_place_order(
         .and_then(|m| m.get(&req.symbol).map(|e| e.value().clone()));
 
     if s.engines.is_some() && engine_opt.is_none() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("Unknown symbol: {}", req.symbol)})),
-        )
-            .into_response();
+        return order_refused(OrderReason::InvalidSymbol);
     }
 
     let sym_parts: Vec<&str> = req.symbol.splitn(2, '_').collect();
     let base_asset = sym_parts.first().copied().unwrap_or("BTC");
     let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
-    // Listed: normalize_order_shape above rejected unlisted symbols.
+    // Listed: check_order above rejected unlisted symbols.
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&req.symbol);
 
     // Use the same protected-market and margin-price rules as WebSocket.
@@ -409,11 +439,8 @@ pub(crate) async fn handle_place_order(
                 fixed_shape.quantity_lots,
                 rules,
             ) else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": "Insufficient visible depth for market-order margin"})),
-                )
-                    .into_response();
+                // Not enough visible depth to price a market order's margin.
+                return order_refused(OrderReason::InsufficientMargin);
             };
             let margin_ticks = if engine_side == Side::Buy {
                 protection_ticks
@@ -432,11 +459,8 @@ pub(crate) async fn handle_place_order(
     let initial_margin_atoms =
         lightning_domain::risk::calc::calc_initial_margin_atoms(notional_atoms, rules.default_leverage);
     if initial_margin_atoms <= 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Unable to determine margin requirement"})),
-        )
-            .into_response();
+        // A margin that rounds to nothing: the order is too small.
+        return order_refused(OrderReason::BelowMinNotional);
     }
     let sym16 = lightning_transport::pack_str16(&req.symbol);
     if let Err(reason) = s.risk_engine.check_position_limit(
@@ -445,14 +469,14 @@ pub(crate) async fn handle_place_order(
         fixed_shape.quantity_lots,
         rules.max_position_lots,
     ) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+        return order_refused(reason);
     }
     if let Err(reason) = s.risk_engine.check_symbol_oi_limit(
         &sym16,
         fixed_shape.quantity_lots,
         rules.max_symbol_oi_lots,
     ) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+        return order_refused(reason);
     }
     if req.reduce_only {
         if let Err(reason) = s.risk_engine.check_reduce_only(
@@ -461,7 +485,7 @@ pub(crate) async fn handle_place_order(
             engine_side,
             fixed_shape.quantity_lots,
         ) {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+            return order_refused(reason);
         }
     }
     if let Err(reason) = s.risk_engine.check_leverage_tier(
@@ -472,18 +496,18 @@ pub(crate) async fn handle_place_order(
         s.risk_tiers.as_slice(),
         rules.default_leverage,
     ) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+        return order_refused(reason);
     }
     // D12: refuse before the id and the reservation while the persist
     // queue is near full (no id, no row).
     if !crate::runtime::persist_admits(s.persist_pub.as_deref()) {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "system busy"}))).into_response();
+        return order_refused(OrderReason::SystemBusy);
     }
     if let Err(reason) = s
         .risk_engine
         .check_and_reserve_margin(user_id, initial_margin_atoms)
     {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+        return order_refused(reason);
     }
 
     let repo = AccountRepository::new(s.db.as_ref());
@@ -518,8 +542,8 @@ pub(crate) async fn handle_place_order(
         created_at_ms: received_at.timestamp_millis(),
         parent_order_id: None,
         price: Some(sent_price),
-        qty: req.quantity,
-        client_order_id: req.client_order_id.clone().unwrap_or_default(),
+        qty: order.qty.to_f64(),
+        client_order_id: order.client_order_id,
         freeze_price,
         initial_margin_atoms,
         first_reply_slot: None,
@@ -536,14 +560,14 @@ pub(crate) async fn handle_place_order(
         flags: i16::from(terms.flags.0),
         source: i16::from(terms.source.code()),
         price_atoms: Some(to_atoms(sent_price)).filter(|&p| p > 0),
-        quantity_atoms: to_atoms(req.quantity),
+        quantity_atoms: order.qty.atoms(),
         filled_atoms: 0,
         trigger_price_atoms: None,
         trigger_direction: None,
         parent_order_id: None,
         status: i16::from(OrderStatus::Pending.code()),
         reason: None,
-        client_order_id: req.client_order_id.clone(),
+        client_order_id: order.client_order_id.map(|c| c.as_str().to_owned()),
         created_at: now_utc,
         updated_at: now_utc,
     };
@@ -561,8 +585,8 @@ pub(crate) async fn handle_place_order(
             &req.symbol,
             engine_side,
             &req.order_type,
-            req.price,
-            req.quantity,
+            order.price,
+            order.qty,
             tif,
             now_ns,
         ) {
@@ -570,7 +594,7 @@ pub(crate) async fn handle_place_order(
             Err(reason) => {
                 s.risk_engine
                     .release_order_margin(user_id, initial_margin_atoms);
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+                return order_refused(reason);
             }
         };
         let engine_order = Order::new(
@@ -603,11 +627,8 @@ pub(crate) async fn handle_place_order(
                 .await;
                 s.risk_engine
                     .release_order_margin(user_id, initial_margin_atoms);
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": e.to_string()})),
-                )
-                    .into_response();
+                tracing::warn!("standalone engine refused order {db_order_id}: {e}");
+                return order_refused(OrderReason::SystemBusy);
             }
         };
 
@@ -628,15 +649,17 @@ pub(crate) async fn handle_place_order(
         .execute(s.db.as_ref())
         .await;
 
-        // Zero-fill IOC / market / FOK / PostOnly (formerly `Rejected`).
+        let engine_view = DbOrder {
+            status: i16::from(result.status.code()),
+            reason: result.reason.map(|r| i16::from(r.code())),
+            filled_atoms: AmountAtoms::from_f64_round(filled_qty).map_or(0, |a| a.atoms()),
+            ..db_order.clone()
+        };
+        // Zero-fill IOC / market / FOK / PostOnly: canceled with its reason.
         if result.status == OrderStatus::Canceled && result.filled_lots == 0 {
             s.risk_engine
                 .release_order_margin(user_id, initial_margin_atoms);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Rejected by matching engine"})),
-            )
-                .into_response();
+            return order_body(&engine_view);
         }
 
         // ── Settle fills (standalone path) ────────────────────────────────────
@@ -823,26 +846,19 @@ pub(crate) async fn handle_place_order(
 
         crate::entry::ws::broadcast_depth_pub(&s, &req.symbol);
 
-        let ws_status = ws_status_from_engine(&result);
         if let Some(tx) = s.user_tx.get(user_id) {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros() as u64)
-                .unwrap_or(0);
-            let status_byte = lightning_transport::wire::ws_sbe::ws_status_byte_from_str(ws_status.as_str());
-            let _ = tx
-                .send((
-                    lightning_transport::wire::ws_sbe::encode_order_update(
-                        db_order_id as u64,
-                        0,
-                        status_byte,
-                        filled_qty,
-                        0.0,
-                        ts,
-                    ),
-                    0,
-                ))
-                .await;
+            // The engine's status and reason: an IOC partial is terminal.
+            let update = lightning_transport::wire::ws_sbe::WsOrderUpdate {
+                order_id: db_order_id as u64,
+                status: result.status,
+                reason: result.reason,
+                client_order_id: order.client_order_id,
+                filled_qty,
+                last_fill_price: 0.0,
+                ts_ms: crate::runtime::now_ms() as u64,
+                trade_id: 0,
+            };
+            let _ = tx.send((lightning_transport::wire::ws_sbe::encode_order_update(&update), 0)).await;
         }
 
         return match sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE id=$1")
@@ -850,8 +866,8 @@ pub(crate) async fn handle_place_order(
             .fetch_one(s.db.as_ref())
             .await
         {
-            Ok(o) => (StatusCode::CREATED, Json(json!(o))).into_response(),
-            Err(_) => (StatusCode::CREATED, Json(json!({"id": db_order_id}))).into_response(),
+            Ok(o) => order_body(&o),
+            Err(_) => order_body(&engine_view),
         };
     }
 
@@ -899,30 +915,22 @@ pub(crate) async fn handle_place_order(
                 );
                 crate::runtime::publish_owed(s.persist_pub.as_deref(), staged).await;
             }
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": "Aeron channel closed"})),
-            )
-                .into_response();
+            // The order has an id and its row is closed: answer with it.
+            return order_body(&DbOrder {
+                status: i16::from(OrderStatus::Rejected.code()),
+                reason: Some(i16::from(OrderReason::SystemBusy.code())),
+                updated_at: chrono::Utc::now(),
+                ..db_order
+            });
         }
 
         let update = match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
             Ok(Ok(msg)) => msg,
-            Ok(Err(_)) => {
+            // No engine answer in time: the order is still pending; its
+            // outcome arrives on the WS stream and in GET /api/orders.
+            Ok(Err(_)) | Err(_) => {
                 s.pending_orders.remove(&(db_order_id as u64));
-                return (
-                    StatusCode::GATEWAY_TIMEOUT,
-                    Json(json!({"error": "Order response channel closed"})),
-                )
-                    .into_response();
-            }
-            Err(_) => {
-                s.pending_orders.remove(&(db_order_id as u64));
-                return (
-                    StatusCode::GATEWAY_TIMEOUT,
-                    Json(json!({"error": "Order response timeout"})),
-                )
-                    .into_response();
+                return order_body(&db_order);
             }
         };
 
@@ -945,7 +953,7 @@ pub(crate) async fn handle_place_order(
         response_order.filled_atoms = AmountAtoms::from_f64_round(fill_qty).map(|a| a.atoms()).unwrap_or(0);
         response_order.updated_at = chrono::Utc::now();
 
-        return (StatusCode::CREATED, Json(json!(response_order))).into_response();
+        return order_body(&response_order);
     }
 
     // Neither engine nor Aeron — should not happen.
@@ -1160,26 +1168,26 @@ async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::r
     // Notify the user's WS subscribers (other tabs, etc.) that the order is
     // gone — the WS path does this too, this brings the REST path in line.
     if let Some(tx) = s.user_tx.get(user_id) {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
-            .unwrap_or(0);
-        let _ = tx
-            .send((
-                lightning_transport::wire::ws_sbe::encode_order_update(
-                    order_id as u64,
-                    0,
-                    lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED,
-                    0.0,
-                    0.0,
-                    ts,
-                ),
-                0,
-            ))
-            .await;
+        let _ = tx.send((user_canceled_update(order_id as u64), 0)).await;
     }
 
     (StatusCode::OK, Json(json!({"order_id": order_id.to_string(), "status": "canceled"}))).into_response()
+}
+
+/// ORDER_UPDATE for an order the user canceled (standalone mode, which
+/// keeps no client order id).
+fn user_canceled_update(order_id: u64) -> Vec<u8> {
+    use lightning_transport::wire::ws_sbe;
+    ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+        order_id,
+        status: OrderStatus::Canceled,
+        reason: Some(OrderReason::UserCanceled),
+        client_order_id: None,
+        filled_qty: 0.0,
+        last_fill_price: 0.0,
+        ts_ms: crate::runtime::now_ms() as u64,
+        trade_id: 0,
+    })
 }
 
 /// DELETE /api/orders without `order_id` — cancel ALL open orders for the
@@ -1314,23 +1322,7 @@ async fn cancel_all_orders(
 
         // Notify open WS connections for this user.
         if let Some(tx) = s.user_tx.get(user_id) {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros() as u64)
-                .unwrap_or(0);
-            let _ = tx
-                .send((
-                    lightning_transport::wire::ws_sbe::encode_order_update(
-                        row.id as u64,
-                        0,
-                        lightning_transport::wire::ws_sbe::WS_STATUS_CANCELED,
-                        0.0,
-                        0.0,
-                        ts,
-                    ),
-                    0,
-                ))
-                .await;
+            let _ = tx.send((user_canceled_update(row.id as u64), 0)).await;
         }
     }
 
@@ -1344,20 +1336,27 @@ mod client_order_id_tests {
 
     const ONE_USDT: i64 = 100_000_000;
 
-    fn place_with_client_id(state: &AppState, uid: i64, client_order_id: &str) -> tokio::task::JoinHandle<axum::response::Response> {
-        let state = state.clone();
-        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
-        let req = PlaceOrderRequest {
+    fn request(client_order_id: &str) -> PlaceOrderRequest {
+        PlaceOrderRequest {
             symbol: "BTC_USDT".into(),
             side: "buy".into(),
             order_type: "limit".into(),
-            price: Some(50_000.0),
-            quantity: 0.01,
-            client_order_id: Some(client_order_id.into()),
+            price: Some(json!("50000")),
+            quantity: Some(json!("0.01")),
+            client_order_id: Some(json!(client_order_id)),
             reduce_only: false,
-        };
+        }
+    }
+
+    fn place_with_client_id(state: &AppState, uid: i64, client_order_id: &str) -> tokio::task::JoinHandle<axum::response::Response> {
+        place_request(state, uid, request(client_order_id))
+    }
+
+    fn place_request(state: &AppState, uid: i64, req: PlaceOrderRequest) -> tokio::task::JoinHandle<axum::response::Response> {
+        let state = state.clone();
+        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
         tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_order(State(state), HeaderMap::new(), Json(req)).await.into_response()
+            handle_place_order(State(state), HeaderMap::new(), Ok(Json(req))).await.into_response()
         }))
     }
 
@@ -1417,7 +1416,17 @@ mod client_order_id_tests {
 
         let response = place_with_client_id(&state, uid, "K").await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(body(response).await["id"], json!(order_id));
+        assert_eq!(body(response).await["order_id"], json!(order_id.to_string()));
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "no second order");
+
+        // The same id with other content is a duplicate, not the order.
+        let other = PlaceOrderRequest { quantity: Some(json!("0.02")), ..request("K") };
+        let response = place_request(&state, uid, other).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body(response).await,
+            json!({"error": "duplicate_client_order_id", "reason": "duplicate_client_order_id"}),
+        );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "no second order");
 
         for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
@@ -1485,13 +1494,13 @@ mod margin_tests {
             symbol: "BTC_USDT".into(),
             side: "buy".into(),
             order_type: "limit".into(),
-            price: Some(50_000.0),
-            quantity: 0.01,
+            price: Some(json!("50000")),
+            quantity: Some(json!("0.01")),
             client_order_id: None,
             reduce_only: false,
         };
         tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_order(State(state), HeaderMap::new(), Json(req)).await.into_response()
+            handle_place_order(State(state), HeaderMap::new(), Ok(Json(req))).await.into_response()
         }))
     }
 
@@ -1519,7 +1528,12 @@ mod margin_tests {
         let response = place(&state, 7);
         accept_submitted(&state, 7).await;
 
-        assert_eq!(response.await.unwrap().status(), StatusCode::CREATED);
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((&body["status"], &body["reason"]), (&json!("open"), &Value::Null));
+        assert_eq!((&body["price"], &body["quantity"]), (&json!("50000"), &json!("0.01")));
         assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, BUY_MARGIN);
         let persist = state.persist_pub.as_ref().unwrap();
         assert!(std::iter::from_fn(|| persist.pop()).all(|f| f.as_account_set().is_none()));
@@ -1534,21 +1548,24 @@ mod margin_tests {
             symbol: "ZZZ_USDT".into(),
             side: "buy".into(),
             order_type: "limit".into(),
-            price: Some(50_000.0),
-            quantity: 0.01,
+            price: Some(json!("50000")),
+            quantity: Some(json!("0.01")),
             client_order_id: None,
             reduce_only: false,
         };
         let s = state.clone();
         let response = tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_order(State(s), HeaderMap::new(), Json(req)).await.into_response()
+            handle_place_order(State(s), HeaderMap::new(), Ok(Json(req))).await.into_response()
         }))
         .await
         .expect("handler must not panic");
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "Unknown symbol"}));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "invalid_symbol", "reason": "invalid_symbol"}),
+        );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
     }
@@ -1560,7 +1577,10 @@ mod margin_tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "Insufficient margin"}));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "insufficient_margin", "reason": "insufficient_margin"}),
+        );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
     }
@@ -1583,7 +1603,11 @@ mod margin_tests {
         assert!(state.aeron_cmd_tx.as_ref().unwrap().push(AeronCmd::Cancel(full)).is_ok());
 
         let response = place(&state, 7).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        // The order has an id: 200 with the order, closed rejected.
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((&body["status"], &body["reason"]), (&json!("rejected"), &json!("system_busy")));
         assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
         let persist = state.persist_pub.as_ref().unwrap();
         let rows: Vec<_> = std::iter::from_fn(|| persist.pop())
@@ -1616,7 +1640,10 @@ mod margin_tests {
         let response = place(&state, 7).await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "system busy"}));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "system_busy", "reason": "system_busy"}),
+        );
         assert_eq!(state.next_order_id.load(Ordering::Relaxed), next_id, "no id allocated");
         assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0, "nothing reserved");
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
@@ -1626,6 +1653,91 @@ mod margin_tests {
         persist.pop();
         let response = place(&state, 7);
         accept_submitted(&state, 7).await;
-        assert_eq!(response.await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+    }
+
+    fn place_json(state: &AppState, uid: i64, body: Value) -> tokio::task::JoinHandle<axum::response::Response> {
+        let state = state.clone();
+        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
+        let req: PlaceOrderRequest = serde_json::from_value(body).unwrap();
+        tokio::spawn(with_principal(Principal::User(claims), async move {
+            handle_place_order(State(state), HeaderMap::new(), Ok(Json(req))).await.into_response()
+        }))
+    }
+
+    async fn json_body(response: axum::response::Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn rest_place_accepts_decimal_strings() {
+        let state = margin_state(7, 1_000);
+        let response = place_json(&state, 7, json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit",
+                                                     "price": "60000", "quantity": "0.01"}));
+        accept_submitted(&state, 7).await;
+        let (status, body) = json_body(response.await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!((&body["price"], &body["quantity"], &body["status"]), (&json!("60000"), &json!("0.01"), &json!("open")));
+    }
+
+    #[tokio::test]
+    async fn rest_place_rejects_json_numbers() {
+        let state = margin_state(7, 1_000);
+        let next_id = state.next_order_id.load(Ordering::Relaxed);
+        for (body, reason) in [
+            (json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit", "price": 60000, "quantity": "0.01"}), "invalid_price"),
+            (json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit", "price": "60000", "quantity": 0.01}), "invalid_quantity"),
+            (json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "market", "quantity": 0.01}), "invalid_quantity"),
+        ] {
+            let (status, got) = json_body(place_json(&state, 7, body).await.unwrap()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(got, json!({"error": reason, "reason": reason}));
+        }
+        assert_eq!(state.next_order_id.load(Ordering::Relaxed), next_id, "no id allocated");
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+    }
+
+    /// Client order ids are validated whole (never truncated): an invalid
+    /// one is refused before an id is allocated.
+    #[tokio::test]
+    async fn rest_invalid_client_order_id_is_refused_before_an_id() {
+        let state = margin_state(7, 1_000);
+        let next_id = state.next_order_id.load(Ordering::Relaxed);
+        for coid in [json!("a".repeat(33)), json!("é"), json!(""), json!("a b"), json!(7)] {
+            let body = json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit",
+                              "price": "50000", "quantity": "0.01", "client_order_id": coid});
+            let (status, got) = json_body(place_json(&state, 7, body).await.unwrap()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(got["reason"], json!("invalid_client_order_id"));
+        }
+        assert_eq!(state.next_order_id.load(Ordering::Relaxed), next_id, "no id allocated");
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+    }
+
+    /// A malformed body (here: no symbol) is a 400 JSON error.
+    #[tokio::test]
+    async fn rest_malformed_body_is_a_json_400() {
+        let state = margin_state(7, 1_000);
+        let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+        let rejection = {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"side":"buy"}"#))
+                .unwrap();
+            <Json<PlaceOrderRequest> as axum::extract::FromRequest<()>>::from_request(request, &()).await.err().expect("a rejection")
+        };
+        let s = state.clone();
+        let response = tokio::spawn(with_principal(Principal::User(claims), async move {
+            handle_place_order(State(s), HeaderMap::new(), Err(rejection)).await.into_response()
+        }))
+        .await
+        .unwrap();
+        let (status, body) = json_body(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].is_string());
     }
 }

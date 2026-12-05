@@ -114,27 +114,71 @@ struct Admission {
     ack: Vec<u8>,
 }
 
-fn order_key(packet: &[u8]) -> Option<String> {
+type AdmissionKey = (i64, lightning_model::ClientOrderId);
+
+/// The orders this worker admitted, by (user, client order id), up to
+/// `capacity`; the oldest are evicted first.
+pub(crate) struct Admissions {
+    by_key: HashMap<AdmissionKey, Admission>,
+    history: VecDeque<AdmissionKey>,
+    capacity: usize,
+    /// Set once anything was evicted: from then on a miss is checked in PG.
+    pub(crate) evicted: bool,
+}
+
+impl Admissions {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self { by_key: HashMap::new(), history: VecDeque::new(), capacity, evicted: false }
+    }
+
+    /// The reply to a known client order id: the original acknowledgement
+    /// for an identical request, a `duplicate_client_order_id` rejection
+    /// for other content. None for an id not admitted here.
+    pub(crate) fn answer(&self, key: &AdmissionKey, request: &[u8]) -> Option<Vec<u8>> {
+        let admission = self.by_key.get(key)?;
+        Some(if admission.request == request {
+            admission.ack.clone()
+        } else {
+            lightning_transport::wire::ws_sbe::encode_order_rejected(
+                lightning_model::OrderReason::DuplicateClientOrderId,
+                Some(&key.1),
+            )
+        })
+    }
+
+    pub(crate) fn admit(&mut self, key: AdmissionKey, request: Vec<u8>, ack: Vec<u8>) {
+        if self.history.len() == self.capacity {
+            if let Some(oldest) = self.history.pop_front() {
+                self.by_key.remove(&oldest);
+            }
+            self.evicted = true;
+        }
+        self.history.push_back(key);
+        self.by_key.insert(key, Admission { request, ack });
+    }
+}
+
+/// The client order id of a place-order command, when it has a valid one:
+/// the admission key. An invalid id gets no key; the order handler rejects
+/// it (`invalid_client_order_id`).
+pub(crate) fn order_key(packet: &[u8]) -> Option<lightning_model::ClientOrderId> {
     use lightning_transport::wire::ws_sbe;
     let (&format, body) = packet.split_first()?;
-    match format {
+    let key = match format {
         0 => {
             let (id, ..) = ws_sbe::decode_client_place_order(body)?;
-            (id != 0).then(|| id.to_string())
+            (id != 0).then(|| id.to_string())?
         }
         1 => {
             let json: serde_json::Value = serde_json::from_slice(body).ok()?;
-            if json["type"] == "place_order" {
-                json["client_order_id"]
-                    .as_str()
-                    .filter(|key| !key.is_empty())
-                    .map(str::to_owned)
-            } else {
-                None
+            if json["type"] != "place_order" {
+                return None;
             }
+            json["client_order_id"].as_str()?.to_owned()
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    lightning_model::ClientOrderId::parse(&key).ok()
 }
 
 type SessionKey = (u16, u64, u64);
@@ -560,14 +604,12 @@ async fn run_worker(
     mgmt_results: Arc<ArrayQueue<crate::mgmt::MgmtResult>>,
 ) {
     let mut sessions = HashMap::<SessionKey, Session>::new();
-    let mut admissions = HashMap::<(i64, String), Admission>::new();
-    let mut history = VecDeque::<(i64, String)>::new();
+    let mut admissions = Admissions::new(ADMISSION_CACHE_CAPACITY);
     // PG is checked for a client order id only once the admission cache
     // has evicted something: this is a dedicated order worker and does no
     // database work on the normal path. A reused id after an OMS restart is
     // not caught here; pg-writer then stores the second order without its
     // client id (it never stops a writer lane), which is the safety net.
-    let mut evicted = false;
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
     loop {
         let packet = commands.pop();
@@ -646,40 +688,36 @@ async fn run_worker(
                     .map(|key| (user, key));
                 let payload = match session {
                     Some(session) => {
-                        if let Some(receipt) =
-                            order_key.as_ref().and_then(|key| admissions.get(key))
+                        if let Some(answer) =
+                            order_key.as_ref().and_then(|key| admissions.answer(key, &packet.payload))
                         {
-                            if receipt.request == packet.payload {
-                                Some(receipt.ack.clone())
-                            } else {
-                                Some(lightning_transport::wire::ws_sbe::encode_order_rejected(
-                                    0,
-                                    "client order key has different content",
-                                ))
-                            }
+                            Some(answer)
                         } else {
                             let existing =
-                                if let Some((uid, key)) = order_key.as_ref().filter(|_| evicted) {
+                                if let Some((uid, key)) = order_key.as_ref().filter(|_| admissions.evicted) {
                                     sqlx::query_scalar::<_, i64>(
                                     "SELECT id FROM orders WHERE user_id=$1 AND client_order_id=$2",
                                 )
                                 .bind(uid)
-                                .bind(key)
+                                .bind(key.as_str())
                                 .fetch_optional(state.db.as_ref())
                                 .await
                                 } else {
                                     Ok(None)
                                 };
+                            let coid = order_key.as_ref().map(|(_, coid)| coid);
                             match existing {
+                                // Its content is not compared here: the
+                                // customer queries the existing order.
                                 Ok(Some(_)) => Some(lightning_transport::wire::ws_sbe::encode_order_rejected(
-                                    0,
-                                    "client order key already exists; query order status",
+                                    lightning_model::OrderReason::DuplicateClientOrderId,
+                                    coid,
                                 )),
                                 Err(error) => {
                                     tracing::warn!(target: LOG_TARGET, %error, user, "failed to verify existing client order key");
                                     Some(lightning_transport::wire::ws_sbe::encode_order_rejected(
-                                        0,
-                                        "client order key check unavailable",
+                                        lightning_model::OrderReason::SystemBusy,
+                                        coid,
                                     ))
                                 }
                                 Ok(None) => {
@@ -697,19 +735,7 @@ async fn run_worker(
                                             ack.first() == Some(&lightning_transport::wire::ws_sbe::ORDER_SUBMITTED)
                                         }))
                                     {
-                                        if history.len() == ADMISSION_CACHE_CAPACITY {
-                                            let oldest = history.pop_front().unwrap();
-                                            admissions.remove(&oldest);
-                                            evicted = true;
-                                        }
-                                        history.push_back(key.clone());
-                                        admissions.insert(
-                                            key,
-                                            Admission {
-                                                request: packet.payload,
-                                                ack: ack.clone(),
-                                            },
-                                        );
+                                        admissions.admit(key, packet.payload, ack.clone());
                                     }
                                     response
                                 }

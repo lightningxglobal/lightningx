@@ -94,22 +94,27 @@ fn settle_staged(
         let consumed = fill_margin.max(0).min(meta.remaining_margin_atoms);
         meta.remaining_margin_atoms -= consumed;
         let complete = filled_lots >= total_lots;
+        let client_order_id = meta.client_order_id;
         drop(meta);
 
-        let (status, ws_status) = if complete {
-            (OrderStatus::Filled, lightning_transport::wire::ws_sbe::WS_STATUS_FILLED)
-        } else {
-            (OrderStatus::PartiallyFilled, lightning_transport::wire::ws_sbe::WS_STATUS_PARTIAL_FILL)
-        };
+        let status = if complete { OrderStatus::Filled } else { OrderStatus::PartiallyFilled };
         publish_frame(persist_pub, &order_fill_frame(e.maker_id as u64, cumulative, status, None));
         if let Some(tx) = user_tx.get(e.maker_uid) {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros() as u64)
-                .unwrap_or(0);
-            let _ = tx.try_send((lightning_transport::wire::ws_sbe::encode_order_update(
-                e.maker_id as u64, 0, ws_status, cumulative, e.price, ts,
-            ), 0));
+            use lightning_transport::wire::ws_sbe;
+            // Fixed buffer: this runs on the return thread. The personal
+            // channel itself carries an owned frame.
+            let mut frame = [0u8; ws_sbe::ORDER_UPDATE_MAX_LEN];
+            let n = ws_sbe::encode_order_update_into(&ws_sbe::WsOrderUpdate {
+                order_id: e.maker_id as u64,
+                status,
+                reason: None,
+                client_order_id,
+                filled_qty: cumulative,
+                last_fill_price: e.price,
+                ts_ms: now_ms() as u64,
+                trade_id: 0,
+            }, &mut frame);
+            let _ = tx.try_send((frame[..n].to_vec(), 0));
         }
 
         let realized = risk_engine.on_fill_reserved(

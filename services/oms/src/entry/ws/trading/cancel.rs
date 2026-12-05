@@ -90,7 +90,6 @@ pub(crate) async fn batch_cancel_by_ids(
     .await;
 
     let repo = lightning_storage::pg::account_repository::AccountRepository::new(state.db.as_ref());
-    let ts = unix_now();
     let count = rows.len();
 
     for order in rows {
@@ -108,14 +107,7 @@ pub(crate) async fn batch_cancel_by_ids(
         }
 
         let _ = personal_tx.try_send((
-            ws_sbe::encode_order_update(
-                order.id as u64,
-                0,
-                ws_sbe::WS_STATUS_CANCELED,
-                order.filled,
-                0.0,
-                ts,
-            ),
+            canceled_update(order.id as u64, order.filled),
             0,
         ));
     }
@@ -212,7 +204,6 @@ pub(crate) async fn bulk_cancel(
     .await;
 
     let repo = lightning_storage::pg::account_repository::AccountRepository::new(state.db.as_ref());
-    let ts = unix_now();
     let count = rows.len();
 
     for order in rows {
@@ -233,14 +224,7 @@ pub(crate) async fn bulk_cancel(
 
         // Push order_update to the caller's personal channel.
         let _ = personal_tx.try_send((
-            ws_sbe::encode_order_update(
-                order.id as u64,
-                0,
-                ws_sbe::WS_STATUS_CANCELED,
-                order.filled,
-                0.0,
-                ts,
-            ),
+            canceled_update(order.id as u64, order.filled),
             0,
         ));
     }
@@ -471,14 +455,7 @@ pub(super) async fn ws_cancel_order(
         }
     }
 
-    Some(ws_sbe::encode_order_update(
-        order_id as u64,
-        0,
-        ws_sbe::WS_STATUS_CANCELED,
-        0.0,
-        0.0,
-        unix_now(),
-    ))
+    Some(canceled_update(order_id as u64, 0.0))
 }
 
 pub(super) async fn ws_batch_cancel(
@@ -502,4 +479,19 @@ pub(super) async fn ws_batch_cancel(
     }
     let n = batch_cancel_by_ids(user_id, &order_ids, state, &personal_tx).await;
     Some(ws_sbe::encode_batch_cancel_ok(n as u32))
+}
+
+/// ORDER_UPDATE for an order the user canceled (standalone mode, which
+/// keeps no client order id).
+fn canceled_update(order_id: u64, filled_qty: f64) -> Vec<u8> {
+    ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+        order_id,
+        status: OrderStatus::Canceled,
+        reason: Some(OrderReason::UserCanceled),
+        client_order_id: None,
+        filled_qty,
+        last_fill_price: 0.0,
+        ts_ms: now_ms(),
+        trade_id: 0,
+    })
 }

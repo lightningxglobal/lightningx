@@ -20,16 +20,14 @@ pub(super) fn is_user_owned_by_this_desk(state: &AppState, user_id: i64) -> bool
     lightning_domain::counter_shard::is_user_owned_by_desk(user_id, state.desk_id)
 }
 
-#[inline]
-pub(super) fn ws_status_to_byte(status: lightning_storage::order_state::WsOrderStatus) -> u8 {
-    use lightning_storage::order_state::WsOrderStatus;
-    match status {
-        WsOrderStatus::Open => ws_sbe::WS_STATUS_OPEN,
-        WsOrderStatus::Partial | WsOrderStatus::PartialFill => ws_sbe::WS_STATUS_PARTIAL_FILL,
-        WsOrderStatus::Filled => ws_sbe::WS_STATUS_FILLED,
-        WsOrderStatus::Canceled => ws_sbe::WS_STATUS_CANCELED,
-        WsOrderStatus::Rejected => ws_sbe::WS_STATUS_REJECTED,
-    }
+/// An order refused before it got an id: ORDER_REJECTED with its reason.
+pub(super) fn order_rejected(reason: OrderReason, client_order_id: Option<ClientOrderId>) -> Option<Vec<u8>> {
+    Some(ws_sbe::encode_order_rejected(reason, client_order_id.as_ref()))
+}
+
+/// The ORDER_UPDATE timestamp: Unix milliseconds now.
+pub(super) fn now_ms() -> u64 {
+    crate::runtime::now_ms() as u64
 }
 
 // ─── Per-connection session state ─────────────────────────────────────────────

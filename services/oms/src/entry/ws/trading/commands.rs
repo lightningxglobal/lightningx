@@ -139,28 +139,8 @@ pub(crate) async fn handle_client_message(
 
         ClientMsg::Ping => Some(ws_sbe::encode_pong()),
 
-        ClientMsg::PlaceOrder {
-            client_order_id,
-            symbol,
-            side,
-            order_type,
-            time_in_force,
-            price,
-            qty,
-        } => {
-            ws_place_order(
-                client_order_id,
-                symbol,
-                side,
-                order_type,
-                time_in_force,
-                price,
-                qty,
-                session,
-                state,
-                personal_tx,
-                user_lock,
-            ).await
+        ClientMsg::PlaceOrder(input) => {
+            ws_place_order(input, session, state, personal_tx, user_lock).await
         }
 
         ClientMsg::CancelSymbol { symbol } => {

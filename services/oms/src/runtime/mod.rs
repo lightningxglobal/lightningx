@@ -3,7 +3,6 @@ use dashmap::DashMap;
 use lightning_infra::db;
 use crate::entry::rest::{AppState, router};
 use crate::entry::ws::market_data_broadcaster;
-use lightning_storage::order_state::ws_status_from_update_kind;
 use lightning_model::{MatchingEventKind, OrderReason, OrderStatus, OrderUpdateKind, Side, TimeInForce};
 use lightning_transport::{AeronCmd, OrderUpdateMsg};
 use lightning_transport::aeron::aeron_channels::{
@@ -177,7 +176,7 @@ mod tests {
             parent_order_id: None,
             price: None,
             qty: 1.0,
-            client_order_id: "rejected".into(),
+            client_order_id: None,
             freeze_price: 0.0,
             initial_margin_atoms: 20,
             first_reply_slot: None,
@@ -211,7 +210,7 @@ mod tests {
             parent_order_id: Some(9),
             price: Some(47_500.0),
             qty: 0.01,
-            client_order_id: "trig-1".into(),
+            client_order_id: None,
             freeze_price: 47_500.0,
             initial_margin_atoms: margin,
             first_reply_slot: None,
@@ -262,7 +261,7 @@ mod tests {
         assert!(pending.is_empty() && cache.is_empty());
 
         risk.set_account_status(uid, RiskStatus::Liquidating);
-        pending.insert(43, liquidation_order_meta(uid, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.01, 43));
+        pending.insert(43, liquidation_order_meta(uid, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.01));
         refuse_unpublished_order(43, &pending, &cache, &risk, &persist, OrderReason::SystemBusy);
         assert_eq!(risk.account_view(uid).unwrap().status, RiskStatus::MarginCall);
         // D7: the liquidation order got an id, so it has a row too.
@@ -427,7 +426,7 @@ mod tests {
 
     // ── Orders reserve margin in the trading account only ────────────────
     const ONE_USDT: i64 = 100_000_000;
-    const BUY: &str = r#"{"type":"place_order","client_order_id":"c1","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":50000.0,"qty":0.01}"#;
+    const BUY: &str = r#"{"type":"place_order","client_order_id":"c1","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"0.01"}"#;
     /// 50,000 × 0.01 at 10× leverage.
     const BUY_MARGIN: i64 = 50 * ONE_USDT;
 
@@ -446,18 +445,190 @@ mod tests {
         std::iter::from_fn(|| persist.pop()).collect()
     }
 
+    fn c1() -> lightning_model::ClientOrderId {
+        lightning_model::ClientOrderId::parse("c1").unwrap()
+    }
+
     async fn oms_command(
         state: &AppState,
         locks: &[crate::gateway_link::UserLock],
         uid: i64,
         json: &str,
     ) -> Option<Vec<u8>> {
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        oms_command_with_replies(state, locks, uid, json).await.0
+    }
+
+    /// [`oms_command`], keeping the session's reply channel (the first
+    /// engine reply arrives there).
+    async fn oms_command_with_replies(
+        state: &AppState,
+        locks: &[crate::gateway_link::UserLock],
+        uid: i64,
+        json: &str,
+    ) -> (Option<Vec<u8>>, tokio::sync::mpsc::Receiver<(Vec<u8>, u64)>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
         let reply = lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(tx);
         let mut packet = vec![1u8];
         packet.extend_from_slice(json.as_bytes());
         let lock = crate::gateway_link::user_state_lock(locks, uid);
-        crate::entry::ws::handle_oms_order(uid, &packet, state, &reply, |_| true, lock).await
+        (crate::entry::ws::handle_oms_order(uid, &packet, state, &reply, |_| true, lock).await, rx)
+    }
+
+    /// Client order ids are checked whole, never truncated: an invalid one
+    /// is an ORDER_REJECTED invalid_client_order_id (29) before any id is
+    /// allocated. An identical repeat of an admitted order gets the
+    /// original acknowledgement (its order id); other content under the
+    /// same id is a duplicate_client_order_id.
+    #[tokio::test]
+    async fn client_order_id_is_validated_not_truncated() {
+        use lightning_transport::wire::ws_sbe;
+        let state = margin_state(7, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let next_id = state.next_order_id.load(std::sync::atomic::Ordering::Relaxed);
+        for coid in ["a".repeat(33), "é".into(), String::new(), "a b".into()] {
+            let order = BUY.replace(r#""c1""#, &serde_json::to_string(&coid).unwrap());
+            let reply = oms_command(&state, &locks, 7, &order).await.expect("a rejection");
+            assert_eq!(reply[0], ws_sbe::ORDER_REJECTED, "{coid:?}");
+            assert_eq!(reply[1], 29, "{coid:?}");
+            assert_eq!(ws_sbe::decode_order_rejected(&reply), Some((OrderReason::InvalidClientOrderId, None)));
+        }
+        assert_eq!(state.next_order_id.load(std::sync::atomic::Ordering::Relaxed), next_id, "no id allocated");
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert_eq!(order_margin(&state, 7), 0);
+
+        // A 32-character id is whole, not cut.
+        let longest = "b".repeat(32);
+        let mut packet = vec![1u8];
+        packet.extend_from_slice(BUY.replace("c1", &longest).as_bytes());
+        let key = crate::gateway_link::order_key(&packet).expect("a valid key");
+        assert_eq!(key.as_str(), longest);
+
+        // The split worker's admission cache: identical repeat → the
+        // original acknowledgement; other content → duplicate.
+        oms_command(&state, &locks, 7, std::str::from_utf8(&packet[1..]).unwrap()).await;
+        let order_id = *state.pending_meta.iter().next().unwrap().key();
+        let mut admissions = crate::gateway_link::Admissions::new(4);
+        admissions.admit((7, key), packet.clone(), ws_sbe::encode_order_submitted(order_id, order_id, 1));
+        let repeat = admissions.answer(&(7, key), &packet).expect("known id");
+        assert_eq!(ws_sbe::decode_order_submitted(&repeat).map(|(id, ..)| id), Some(order_id));
+        let mut other = vec![1u8];
+        other.extend_from_slice(BUY.replace("c1", &longest).replace(r#""0.01""#, r#""0.02""#).as_bytes());
+        let duplicate = admissions.answer(&(7, key), &other).expect("known id");
+        assert_eq!(ws_sbe::decode_order_rejected(&duplicate), Some((OrderReason::DuplicateClientOrderId, Some(key))));
+        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1, "one order reached the engine");
+    }
+
+    /// Every entry refusal names its reason: unlisted symbol 20, halted 21,
+    /// insufficient margin 31, reduce-only increase 35, off-tick price 24.
+    #[tokio::test]
+    async fn entry_rejections_carry_reasons() {
+        use lightning_transport::wire::ws_sbe;
+        let locks = crate::gateway_link::new_user_locks();
+        let reason_of = |reply: Option<Vec<u8>>| ws_sbe::decode_order_rejected(&reply.expect("a rejection")).map(|(r, _)| r.code());
+
+        let state = margin_state(7, 1_000);
+        let unlisted = oms_command(&state, &locks, 7, &BUY.replace("BTC_USDT", "ZZZ_USDT")).await;
+        assert_eq!(reason_of(unlisted), Some(20));
+        let off_tick = oms_command(&state, &locks, 7, &BUY.replace(r#""50000""#, r#""50000.001""#)).await;
+        assert_eq!(reason_of(off_tick), Some(24));
+        state.exchange_config.set("BTC_USDT", crate::exchange_config::SymbolControl { trading_halted: true, ..Default::default() });
+        let halted = oms_command(&state, &locks, 7, BUY).await;
+        assert_eq!(reason_of(halted), Some(21));
+
+        let poor = margin_state(8, 10);
+        let insufficient = oms_command(&poor, &locks, 8, BUY).await;
+        assert_eq!(reason_of(insufficient), Some(31));
+
+        // Reduce-only exists on REST: no position, so it would increase.
+        let rest = margin_state(9, 1_000);
+        let claims = lightning_domain::user::user_service::Claims { sub: 9, email: String::new(), exp: usize::MAX };
+        let req: crate::entry::rest::PlaceOrderRequest = serde_json::from_value(serde_json::json!({
+            "symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
+            "price": "50000", "quantity": "0.01", "reduce_only": true,
+        })).unwrap();
+        let s = rest.clone();
+        let response = tokio::spawn(lightning_transport::gateway_link::oms_rpc::with_principal(
+            lightning_transport::gateway_link::oms_rpc::Principal::User(claims),
+            async move {
+                axum::response::IntoResponse::into_response(
+                    crate::entry::rest::handle_place_order(axum::extract::State(s), axum::http::HeaderMap::new(), Ok(axum::Json(req))).await,
+                )
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(OrderReason::from_name(body["reason"].as_str().unwrap()).map(|r| r.code()), Some(35));
+
+        for state in [&state, &poor, &rest] {
+            assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        }
+    }
+
+    /// WS JSON prices and quantities are decimal strings only: a JSON
+    /// number is refused before an id, with its field's reason.
+    #[tokio::test]
+    async fn ws_json_place_rejects_json_numbers() {
+        use lightning_transport::wire::ws_sbe;
+        let state = margin_state(7, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let next_id = state.next_order_id.load(std::sync::atomic::Ordering::Relaxed);
+        for (order, reason) in [
+            (BUY.replace(r#""50000""#, "50000"), OrderReason::InvalidPrice),
+            (BUY.replace(r#""0.01""#, "0.01"), OrderReason::InvalidQuantity),
+        ] {
+            let reply = oms_command(&state, &locks, 7, &order).await.expect("a rejection");
+            assert_eq!(ws_sbe::decode_order_rejected(&reply), Some((reason, Some(c1()))), "{order}");
+        }
+        assert_eq!(state.next_order_id.load(std::sync::atomic::Ordering::Relaxed), next_id, "no id allocated");
+        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert_eq!(order_margin(&state, 7), 0);
+
+        // The same order with strings is admitted.
+        oms_command(&state, &locks, 7, BUY).await;
+        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1);
+    }
+
+    /// The first reply to an order the engine refused with a canceled-range
+    /// reason (an IOC that found nothing: ioc_remainder) reads canceled /
+    /// ioc_remainder, as its row does, with the order's id and client id.
+    #[tokio::test]
+    async fn first_reply_to_an_engine_refusal_carries_the_order_outcome() {
+        use lightning_transport::wire::ws_sbe;
+        let uid = 7;
+        let state = margin_state(uid, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        let ioc = BUY.replace(r#""order_type":"limit""#, r#""order_type":"ioc""#);
+        let (reply, mut replies) = oms_command_with_replies(&state, &locks, uid, &ioc).await;
+        assert_eq!(reply, None, "the first reply comes from the engine");
+        let order_id = *state.pending_meta.iter().next().unwrap().key();
+
+        let events = spawn_return(&state, Arc::new(DashMap::new()));
+        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
+            kind: OrderUpdateKind::Rejected.code(),
+            reject_reason: lightning_transport::reject_wire::NOT_FILLED, exact_reason: 0,
+            _pad1: [0; 5], sequence: 0, order_id: 0, client_order_id: order_id,
+            participant_id: uid as u64, fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.0,
+            timestamp: 1_700_000_000_123_000_000,
+        })).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (frame, tag) = loop {
+            if let Ok(message) = replies.try_recv() {
+                break message;
+            }
+            assert!(std::time::Instant::now() < deadline, "no first reply");
+            std::thread::yield_now();
+        };
+        assert_eq!(tag, order_id);
+        let update = ws_sbe::decode_order_update(&frame).expect("an ORDER_UPDATE");
+        assert_eq!(update.order_id, order_id);
+        assert_eq!((update.status, update.reason), (OrderStatus::Canceled, Some(OrderReason::IocRemainder)));
+        assert_eq!(update.client_order_id, Some(c1()));
+        assert_eq!(update.ts_ms, 1_700_000_000_123, "Unix ms");
+        wait_for("the reservation is released", || order_margin(&state, uid) == 0);
     }
 
     #[tokio::test]
@@ -479,7 +650,7 @@ mod tests {
 
         assert_eq!(
             reply,
-            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(0, "Insufficient margin")),
+            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(OrderReason::InsufficientMargin, Some(&c1()))),
         );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         assert_eq!(order_margin(&state, 7), 0);
@@ -495,7 +666,7 @@ mod tests {
         let reply = oms_command(&state, &locks, 7, &unlisted).await;
         assert_eq!(
             reply,
-            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(0, "Unknown symbol")),
+            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(OrderReason::InvalidSymbol, Some(&c1()))),
         );
 
         let batch = format!(
@@ -603,7 +774,7 @@ mod tests {
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         state.pending_meta.insert(order_id, lightning_transport::OrderMeta {
             initial_margin_atoms: BUY_MARGIN,
-            ..liquidation_order_meta(user, sym("BTC_USDT"), Side::Sell, rules.price_to_ticks(LIQ_PRICE).unwrap(), qty, order_id)
+            ..liquidation_order_meta(user, sym("BTC_USDT"), Side::Sell, rules.price_to_ticks(LIQ_PRICE).unwrap(), qty)
         });
     }
 
@@ -1009,7 +1180,7 @@ mod tests {
             parent_order_id: Some(899),
             price: None,
             qty: FILL_QTY,
-            client_order_id: "trigger-900".into(),
+            client_order_id: None,
             freeze_price: FILL_PRICE * 0.95,
             initial_margin_atoms: LOW_RESERVE,
             first_reply_slot: None,
@@ -1053,7 +1224,7 @@ mod tests {
             parent_order_id: Some(900),
             price: Some(FILL_PRICE * 0.95),
             qty: FILL_QTY,
-            client_order_id: "trig-1".into(),
+            client_order_id: None,
             freeze_price: FILL_PRICE * 0.95,
             initial_margin_atoms: LOW_RESERVE,
             first_reply_slot: None,
@@ -3150,7 +3321,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             liq_side,
                             evt.liq_price_ticks,
                             rules.lots_to_quantity(tranche_lots),
-                            order_id,
                         ),
                     );
 

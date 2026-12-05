@@ -5,9 +5,13 @@ pub(crate) struct PlaceTriggerRequest {
     symbol: String,
     side: String,       // "buy" | "sell"
     order_type: String, // "limit" | "market"
-    trigger_price: f64,
-    price: Option<f64>, // required for limit
-    quantity: f64,
+    /// Decimal strings only (a JSON number is invalid).
+    #[serde(default)]
+    trigger_price: Option<Value>,
+    #[serde(default)]
+    price: Option<Value>, // required for limit
+    #[serde(default)]
+    quantity: Option<Value>,
     /// "rising" | "falling"; default = stop semantics for the side.
     trigger_when: Option<String>,
 }
@@ -57,39 +61,38 @@ pub(crate) async fn handle_place_trigger(
         )
             .into_response();
     };
-    let Ok(trigger_ticks) = rules.price_to_ticks(req.trigger_price) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "trigger_price off tick"})),
-        )
-            .into_response();
+    use crate::entry::order_input::Amount;
+    let invalid = |reason: lightning_model::OrderReason| {
+        (StatusCode::BAD_REQUEST, Json(json!({"error": reason.name(), "reason": reason.name()}))).into_response()
     };
-    let price_ticks = match (is_market, req.price) {
+    let price_ticks_of = |amount: Amount| match amount {
+        Amount::Value(atoms) => rules.price_atoms_to_ticks(atoms).ok(),
+        Amount::Absent | Amount::Invalid => None,
+    };
+    let Some(trigger_ticks) = price_ticks_of(Amount::from_json(req.trigger_price.as_ref())) else {
+        return invalid(lightning_model::OrderReason::InvalidPrice);
+    };
+    let limit_price = Amount::from_json(req.price.as_ref());
+    let price_ticks = match (is_market, limit_price) {
         (true, _) => None,
-        (false, Some(p)) => match rules.price_to_ticks(p) {
-            Ok(t) => Some(t),
-            Err(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": "price off tick"})),
-                )
-                    .into_response();
-            }
-        },
-        (false, None) => {
+        (false, Amount::Absent) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": "limit trigger requires price"})),
             )
                 .into_response();
         }
+        (false, price) => match price_ticks_of(price) {
+            Some(t) => Some(t),
+            None => return invalid(lightning_model::OrderReason::InvalidPrice),
+        },
     };
-    let Ok(qty_lots) = rules.quantity_to_lots(req.quantity) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "quantity off step"})),
-        )
-            .into_response();
+    let qty_lots = match Amount::from_json(req.quantity.as_ref()) {
+        Amount::Value(atoms) => rules.quantity_atoms_to_lots(atoms).ok(),
+        Amount::Absent | Amount::Invalid => None,
+    };
+    let Some(qty_lots) = qty_lots else {
+        return invalid(lightning_model::OrderReason::InvalidQuantity);
     };
     if qty_lots <= 0 || trigger_ticks <= 0 {
         return (
@@ -227,9 +230,9 @@ mod tests {
             symbol: "ZZZ_USDT".into(),
             side: "sell".into(),
             order_type: "market".into(),
-            trigger_price: 100.0,
+            trigger_price: Some(json!("100")),
             price: None,
-            quantity: 1.0,
+            quantity: Some(json!("1")),
             trigger_when: None,
         };
         let response = tokio::spawn(with_principal(Principal::User(claims), async move {
@@ -241,5 +244,31 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "Unknown symbol"}));
+    }
+
+    /// Trigger prices and quantities are decimal strings only.
+    #[tokio::test]
+    async fn trigger_rejects_json_numbers() {
+        let state = crate::entry::rest::test_state(7);
+        for (body, reason) in [
+            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
+                    "trigger_price": 100, "quantity": "1"}), "invalid_price"),
+            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
+                    "trigger_price": "100", "price": 99, "quantity": "1"}), "invalid_price"),
+            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
+                    "trigger_price": "100", "quantity": 1}), "invalid_quantity"),
+        ] {
+            let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+            let req: PlaceTriggerRequest = serde_json::from_value(body).unwrap();
+            let s = state.clone();
+            let response = tokio::spawn(with_principal(Principal::User(claims), async move {
+                handle_place_trigger(State(s), HeaderMap::new(), Json(req)).await.into_response()
+            }))
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": reason, "reason": reason}));
+        }
     }
 }

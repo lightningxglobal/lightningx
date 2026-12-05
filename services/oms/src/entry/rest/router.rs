@@ -276,7 +276,7 @@ mod tests {
             pg_state(user),
             "POST",
             "/api/trigger-orders",
-            r#"{"symbol":"BTC_USDT","side":"sell","order_type":"market","trigger_price":48000,"quantity":0.01}"#,
+            r#"{"symbol":"BTC_USDT","side":"sell","order_type":"market","trigger_price":"48000","quantity":"0.01"}"#,
         )
         .await;
         let placed = (placed.status(), body_json(placed).await);

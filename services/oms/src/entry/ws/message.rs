@@ -20,15 +20,7 @@ pub(crate) enum ClientMsg {
     Unsubscribe {
         channels: Vec<String>,
     },
-    PlaceOrder {
-        client_order_id: String,
-        symbol: String,
-        side: String,
-        order_type: String,
-        time_in_force: Option<String>,
-        price: Option<f64>,
-        qty: f64,
-    },
+    PlaceOrder(PlaceOrderInput),
     PlaceOrders {
         batch_id: String,
         orders: Vec<serde_json::Value>,
@@ -94,24 +86,10 @@ impl ClientMsg {
                     .collect();
                 Some(ClientMsg::Unsubscribe { channels })
             }
-            "place_order" => Some(ClientMsg::PlaceOrder {
-                client_order_id: v.get("client_order_id")?.as_str()?.to_owned(),
-                symbol: v.get("symbol")?.as_str()?.to_owned(),
-                side: v.get("side")?.as_str()?.to_owned(),
-                order_type: v
-                    .get("order_type")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("limit")
-                    .to_owned(),
-                // Optional separate time_in_force field (e.g. "GTC", "IOC", "FOK").
-                // Takes effect only when order_type is "limit" or "gtc".
-                time_in_force: v
-                    .get("time_in_force")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_ascii_lowercase()),
-                price: v.get("price").and_then(|p| p.as_f64()),
-                qty: v.get("qty").or_else(|| v.get("quantity"))?.as_f64()?,
-            }),
+            // A separate time_in_force ("GTC", "IOC", "FOK", ...) takes
+            // effect only when order_type is "limit" or "gtc". Missing or
+            // malformed fields are rejected with their reason by the handler.
+            "place_order" => Some(ClientMsg::PlaceOrder(PlaceOrderInput::from_json(&v))),
             "place_orders" => {
                 let batch_id = v
                     .get("batch_id")
@@ -153,39 +131,39 @@ impl ClientMsg {
                 let (coid, sym, side_byte, tif_byte, price_ticks, quantity_lots) =
                     ws_sbe::decode_client_place_order(bytes)?;
                 let symbol = ws_sbe::sym8_to_str(&sym).to_owned();
-                let side = match side_byte {
-                    0 => "buy",
-                    1 => "sell",
-                    _ => return None,
+                // Model codes; anything else (0 included) is left for the
+                // handler to reject as invalid_side / invalid_order_type.
+                let side = lightning_model::Side::from_code(side_byte).map_or("", |s| s.name()).to_owned();
+                let order_type = match lightning_model::TimeInForce::from_code(tif_byte) {
+                    None => "",
+                    Some(_) if price_ticks == 0 => "market",
+                    Some(lightning_model::TimeInForce::GTC) => "limit",
+                    Some(tif) => tif.name(),
                 }
                 .to_owned();
-                let (order_type, time_in_force) = match tif_byte {
-                    0 => ("limit".to_owned(), None),
-                    1 => ("ioc".to_owned(), None),
-                    2 => ("fok".to_owned(), None),
-                    3 => ("post_only".to_owned(), None),
-                    _ => return None,
-                };
-                // Convert ticks/lots back to f64 so the shared PlaceOrder handler
-                // can validate + route. The round-trip is lossless for tick-aligned values.
-                // An unlisted symbol has no grid to convert on; the order
-                // handler rejects the symbol before it reads price or qty.
+                // Ticks / lots to exact atoms on the symbol's grid. An
+                // unlisted symbol has no grid; the handler rejects the
+                // symbol before it reads price or qty.
                 let (price, qty) = match lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol) {
                     Some(rules) => (
-                        (price_ticks != 0).then(|| rules.ticks_to_price(price_ticks)),
-                        rules.lots_to_quantity(quantity_lots),
+                        match price_ticks {
+                            0 => Amount::Absent,
+                            ticks => rules.ticks_to_price_atoms(ticks).map_or(Amount::Invalid, Amount::Value),
+                        },
+                        rules.lots_to_quantity_atoms(quantity_lots).map_or(Amount::Invalid, Amount::Value),
                     ),
-                    None => (None, 0.0),
+                    None => (Amount::Absent, Amount::Absent),
                 };
-                Some(ClientMsg::PlaceOrder {
-                    client_order_id: coid.to_string(),
+                Some(ClientMsg::PlaceOrder(PlaceOrderInput {
+                    client_order_id: (coid != 0).then(|| coid.to_string()),
                     symbol,
                     side,
                     order_type,
-                    time_in_force,
+                    time_in_force: None,
                     price,
                     qty,
-                })
+                    reduce_only: false,
+                }))
             }
             ws_sbe::CLIENT_CANCEL_ORDER => {
                 let order_id = ws_sbe::decode_client_cancel_order(bytes)?;
@@ -197,18 +175,41 @@ impl ClientMsg {
     }
 }
 
+/// The common place_order shape without building a JSON tree. `None`
+/// (fall back to the full parser) when a field is not in the plain shape.
 pub(super) fn parse_place_order_fast(text: &str) -> Option<ClientMsg> {
-    Some(ClientMsg::PlaceOrder {
-        client_order_id: json_str_field(text, "client_order_id")?.to_owned(),
+    let client_order_id = match find_json_key(text, "client_order_id") {
+        None => None,
+        Some(_) => Some(json_str_field(text, "client_order_id")?.to_owned()),
+    };
+    let qty = match json_amount_field(text, "qty") {
+        Amount::Absent => json_amount_field(text, "quantity"),
+        qty => qty,
+    };
+    Some(ClientMsg::PlaceOrder(PlaceOrderInput {
+        client_order_id,
         symbol: json_str_field(text, "symbol")?.to_owned(),
         side: json_str_field(text, "side")?.to_owned(),
         order_type: json_str_field(text, "order_type")
             .unwrap_or("limit")
             .to_owned(),
         time_in_force: json_str_field(text, "time_in_force").map(|s| s.to_ascii_lowercase()),
-        price: json_f64_field(text, "price"),
-        qty: json_f64_field(text, "qty").or_else(|| json_f64_field(text, "quantity"))?,
-    })
+        price: json_amount_field(text, "price"),
+        qty,
+        reduce_only: false,
+    }))
+}
+
+/// A price / quantity field: absent, a decimal string, or anything else
+/// (a JSON number included) as invalid.
+pub(super) fn json_amount_field(text: &str, key: &str) -> Amount {
+    if find_json_key(text, key).is_none() {
+        return Amount::Absent;
+    }
+    match json_str_field(text, key) {
+        Some(s) => Amount::from_str(s),
+        None => Amount::Invalid,
+    }
 }
 
 pub(super) fn json_str_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -219,20 +220,6 @@ pub(super) fn json_str_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     rest = rest.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(&rest[..end])
-}
-
-pub(super) fn json_f64_field(text: &str, key: &str) -> Option<f64> {
-    let key_pos = find_json_key(text, key)?;
-    let mut rest = &text[key_pos + key.len() + 2..];
-    rest = rest.trim_start();
-    rest = rest.strip_prefix(':')?.trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
-        .unwrap_or(rest.len());
-    if end == 0 {
-        return None;
-    }
-    rest[..end].parse().ok()
 }
 
 pub(super) fn json_i64_field(text: &str, key: &str) -> Option<i64> {

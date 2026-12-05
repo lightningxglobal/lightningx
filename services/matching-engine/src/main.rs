@@ -37,10 +37,126 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The price at which a live stored order rests in a book, or None for
+/// one that never rests: a market order, an IOC or FOK limit, or a limit
+/// with no price.
+fn resting_price_atoms(order: &DbOrder) -> Option<i64> {
+    use lightning_model::{OrderType, TimeInForce as ModelTif};
+    let limit = order.order_type == i16::from(OrderType::Limit.code());
+    let rests = [ModelTif::GTC, ModelTif::PostOnly]
+        .iter()
+        .any(|tif| order.time_in_force == i16::from(tif.code()));
+    order.price_atoms.filter(|_| limit && rests)
+}
+
+/// Close every live order that `resting_price_atoms` does not seed: it was
+/// in flight at the crash and can never rest. Canceled by the operator
+/// (admin_canceled), like the crossed-book cleanup.
+async fn cancel_unrestable_orders(pool: &sqlx::PgPool) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
+          WHERE status IN (1, 2, 3)
+            AND (order_type = 2 OR time_in_force IN (2, 3) OR price_atoms IS NULL)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lightning_matching_core::engine::PoolConfig;
+
+    fn stored(order_type: i16, time_in_force: i16, price_atoms: Option<i64>) -> DbOrder {
+        let now = sqlx::types::chrono::Utc::now();
+        DbOrder {
+            id: 1,
+            user_id: 1,
+            trading_account_no: 0,
+            symbol: "BTC_USDT".into(),
+            side: 1,
+            order_type,
+            time_in_force,
+            flags: 0,
+            source: 1,
+            price_atoms,
+            quantity_atoms: 1_000_000,
+            filled_atoms: 0,
+            trigger_price_atoms: None,
+            trigger_direction: None,
+            parent_order_id: None,
+            status: 2,
+            reason: None,
+            client_order_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Only a priced limit GTC or post-only order rests in a book.
+    #[test]
+    fn only_resting_orders_are_seeded() {
+        let price = Some(5_000_000_000_000);
+        assert_eq!(resting_price_atoms(&stored(1, 1, price)), price, "limit gtc");
+        assert_eq!(resting_price_atoms(&stored(1, 4, price)), price, "limit post_only");
+        assert_eq!(resting_price_atoms(&stored(1, 2, price)), None, "limit ioc");
+        assert_eq!(resting_price_atoms(&stored(1, 3, price)), None, "limit fok");
+        assert_eq!(resting_price_atoms(&stored(2, 2, price)), None, "capped market");
+        assert_eq!(resting_price_atoms(&stored(2, 2, None)), None, "market");
+    }
+
+    /// Boot closes every live row that can never rest (market, IOC, FOK)
+    /// with admin_canceled, and leaves resting and closed rows alone.
+    #[tokio::test]
+    async fn boot_cancels_live_orders_that_cannot_rest() {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let Ok(pool) = db::create_pool_sized(&url, 2).await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        db::run_migrations(&pool).await.unwrap();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let user: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+            .bind(format!("engine_boot_{nanos}@lightning.test"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        // (order_type, time_in_force, status): market, limit IOC, limit
+        // FOK, limit GTC, limit post-only, a filled market.
+        let rows = [(2, 2, 1), (1, 2, 2), (1, 3, 1), (1, 1, 3), (1, 4, 2), (2, 2, 4)];
+        let base = 940_000_000_000 + user * 10;
+        for (i, (order_type, tif, status)) in rows.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                                     price_atoms, quantity_atoms, filled_atoms)
+                 VALUES ($1, $2, 'BTC_USDT', 1, $3, $4, 1, $5, 5000000000000, 1000000,
+                         CASE WHEN $5 = 4 THEN 1000000 ELSE 0 END)",
+            )
+            .bind(base + i as i64)
+            .bind(user)
+            .bind(*order_type as i16)
+            .bind(*tif as i16)
+            .bind(*status as i16)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let cancelled = cancel_unrestable_orders(&pool).await;
+        let after: Vec<(i16, Option<i16>)> =
+            sqlx::query_as("SELECT status, reason FROM orders WHERE user_id = $1 ORDER BY id")
+                .bind(user)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
+            let _ = sqlx::query(sql).bind(user).execute(&pool).await;
+        }
+        assert!(cancelled.unwrap() >= 3);
+        assert_eq!(after, vec![(5, Some(2)), (5, Some(2)), (5, Some(2)), (3, None), (2, None), (4, None)]);
+    }
 
     #[test]
     fn price_band_rejects_only_aggressive_extremes() {
@@ -303,10 +419,7 @@ async fn main() -> anyhow::Result<()> {
     let mut restored = 0usize;
     let mut skipped = 0usize;
     for db_order in &rows {
-        // Market orders never rest, and only a priced order has a level.
-        let Some(price_atoms) = db_order.price_atoms.filter(|_| {
-            db_order.order_type != i16::from(lightning_model::OrderType::Market.code())
-        }) else {
+        let Some(price_atoms) = resting_price_atoms(db_order) else {
             skipped += 1;
             continue;
         };
@@ -424,30 +537,11 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Cancel stale market orders from crash.
-    {
-        let stale: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM orders WHERE status IN (1, 2, 3) AND order_type = 2",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
-
-        let mut cleaned = 0usize;
-        for id in stale {
-            let _ =
-                sqlx::query(
-                    "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
-                     WHERE id = $1 AND status IN (1, 2, 3)",
-                )
-                    .bind(id)
-                    .execute(&pool)
-                    .await;
-            cleaned += 1;
-        }
-        if cleaned > 0 {
-            tracing::warn!("Cleaned up {} stale market orders", cleaned);
-        }
+    // Cancel stale market / IOC / FOK orders from crash: never seeded.
+    match cancel_unrestable_orders(&pool).await {
+        Ok(0) => {}
+        Ok(cleaned) => tracing::warn!("Cleaned up {} stale market / IOC / FOK orders", cleaned),
+        Err(e) => tracing::error!("stale order cleanup failed: {e}"),
     }
 
     // Keep one handle for the leader-election lease task (below).

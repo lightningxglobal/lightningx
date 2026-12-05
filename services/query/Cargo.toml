@@ -21,3 +21,6 @@ anyhow.workspace = true
 [[bin]]
 name = "query-service"
 path = "src/main.rs"
+
+[dev-dependencies]
+lightning-transport.workspace = true

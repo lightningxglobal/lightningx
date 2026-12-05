@@ -20,6 +20,8 @@ use tower_http::cors::{Any, CorsLayer};
 mod accounts;
 mod auth;
 mod orders;
+#[cfg(test)]
+mod tests;
 
 use accounts::*;
 use auth::*;

@@ -1,0 +1,161 @@
+//! Order history over PostgreSQL, with the rows written by pg-writer's
+//! batch from persist frames. Order rows are permanent: pg-writer closes
+//! them (CANCELED / COMPLETED / REJECTED) instead of deleting them, so
+//! history and the trades join see closed orders. Skips without
+//! PostgreSQL at DATABASE_URL.
+use super::*;
+use lightning_storage::pg::pg_store::PgWriteBatch;
+use lightning_transport::wire::persist_event::{
+    OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload, PersistFrame, pack_str,
+};
+
+async fn try_pg() -> Option<PgPool> {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+    let pg = db::create_pool_sized(&url, 2).await.ok()?;
+    db::run_migrations(&pg).await.ok()?;
+    Some(pg)
+}
+
+async fn user(pg: &PgPool, tag: &str) -> i64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+        .bind(format!("query_{tag}_{nanos}@lightning.test"))
+        .fetch_one(pg)
+        .await
+        .unwrap()
+}
+
+fn upsert(id: i64, user: i64, side: u8, status: u8, filled: f64) -> PersistFrame {
+    PersistFrame::order_upsert(OrderUpsertPayload {
+        id,
+        user_id: user,
+        symbol: pack_str("BTC_USDT"),
+        side,
+        status,
+        _pad: [0; 6],
+        order_type: pack_str("limit"),
+        price: 50_000.0,
+        qty: 0.01,
+        filled,
+        freeze_price: 50_000.0,
+        client_order_id: pack_str(""),
+        created_at_ms: 1_700_000_000_000,
+    })
+}
+
+/// Apply frames the way pg-writer does, one flush per frame.
+async fn write(pg: &PgPool, frames: &[PersistFrame]) {
+    for frame in frames {
+        let mut batch = PgWriteBatch::new();
+        assert!(batch.push(frame));
+        batch.flush(pg).await.unwrap();
+    }
+}
+
+async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
+    let token = user_service::refresh_token(&user_service::Claims {
+        sub: user,
+        email: String::new(),
+        exp: 0,
+    })
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let state = State(AppState { db: Arc::new(pg.clone()) });
+    let response = if uri == "trades" {
+        handle_trades(state, headers, Query(TradeQuery { symbol: None, limit: None }))
+            .await
+            .into_response()
+    } else {
+        let status = (!uri.is_empty()).then(|| uri.to_string());
+        handle_orders(state, headers, Query(OrderQuery { symbol: None, status, limit: None }))
+            .await
+            .into_response()
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn ids_and_statuses(rows: &Value) -> Vec<(i64, String)> {
+    let mut out: Vec<(i64, String)> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["id"].as_i64().unwrap(), r["status"].as_str().unwrap().to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
+async fn cleanup(pg: &PgPool, users: &[i64]) {
+    for sql in [
+        "DELETE FROM trades WHERE buy_order_id IN (SELECT id FROM orders WHERE user_id = ANY($1))",
+        "DELETE FROM orders WHERE user_id = ANY($1)",
+        "DELETE FROM users WHERE id = ANY($1)",
+    ] {
+        let _ = sqlx::query(sql).bind(users).execute(pg).await;
+    }
+}
+
+#[tokio::test]
+async fn history_shows_closed_orders_and_trades_keep_their_order() {
+    let Some(pg) = try_pg().await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let (trader, maker) = (user(&pg, "trader").await, user(&pg, "maker").await);
+    let base = 970_000_000_000 + trader * 10;
+    let (open, cancelled, taker, rejected, maker_order) = (base, base + 1, base + 2, base + 3, base + 4);
+    let cancel = OrderFillUpdatePayload { id: cancelled, filled: 0.004, status: 3, _pad: [0; 7] };
+    write(
+        &pg,
+        &[
+            upsert(open, trader, 0, 0, 0.0),
+            upsert(cancelled, trader, 0, 0, 0.0),
+            PersistFrame::order_fill_update(cancel),
+            // A taker filled on arrival: its first frame is the closed row.
+            upsert(taker, trader, 0, 2, 0.01),
+            upsert(rejected, trader, 0, 0, 0.0),
+            PersistFrame::order_delete(OrderDeletePayload { id: rejected }),
+            upsert(maker_order, maker, 1, 1, 0.01),
+        ],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO trades (symbol, buy_order_id, sell_order_id, price_atoms, quantity_atoms)
+         VALUES ('BTC_USDT', $1, $2, 5000000000000, 1000000)",
+    )
+    .bind(taker)
+    .bind(maker_order)
+    .execute(&pg)
+    .await
+    .unwrap();
+
+    let history = ids_and_statuses(&get(&pg, trader, "history").await);
+    assert_eq!(
+        history,
+        vec![
+            (cancelled, "CANCELED".to_string()),
+            (taker, "COMPLETED".to_string()),
+            (rejected, "REJECTED".to_string()),
+        ]
+    );
+    let open_rows = ids_and_statuses(&get(&pg, trader, "open").await);
+    assert_eq!(open_rows, vec![(open, "PENDING".to_string())]);
+    assert_eq!(ids_and_statuses(&get(&pg, trader, "").await).len(), 4, "no filter: every order");
+
+    // The filled taker's order row is there, so its trade is the trader's.
+    let trades = get(&pg, trader, "trades").await;
+    let trades = trades.as_array().unwrap();
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0]["side"], "buy");
+    let maker_trades = get(&pg, maker, "trades").await;
+    assert_eq!(maker_trades.as_array().unwrap()[0]["side"], "sell");
+
+    cleanup(&pg, &[trader, maker]).await;
+}

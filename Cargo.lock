@@ -1700,6 +1700,7 @@ dependencies = [
  "lightning-domain",
  "lightning-infra",
  "lightning-storage",
+ "lightning-transport",
  "serde",
  "serde_json",
  "sqlx",

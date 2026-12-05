@@ -129,6 +129,77 @@ mod tests {
         assert_eq!(risk.check_and_reserve_margin(uid, 90), Ok(90));
     }
 
+    fn fired_trigger_meta(uid: i64, margin: i64) -> lightning_transport::OrderMeta {
+        lightning_transport::OrderMeta {
+            user_id: uid,
+            symbol: sym("BTC_USDT"),
+            side: 1,
+            order_type: lightning_transport::pack_str16("trigger-market"),
+            price: Some(47_500.0),
+            qty: 0.01,
+            client_order_id: "trig-1".into(),
+            freeze_price: 47_500.0,
+            initial_margin_atoms: margin,
+            provisional_persisted: false,
+            first_reply_slot: None,
+            liq_price_ticks: 0,
+        }
+    }
+
+    fn rejected_status_of(frame: &PersistFrame) -> Option<(i64, u8)> {
+        frame.as_order_fill_update().map(|u| (u.id, u.status))
+    }
+
+    /// A fired trigger's row is written TRADING before it is published.
+    /// The engine's refusal must close the row (through pg-writer), or
+    /// every boot reserves its margin again for an order nobody holds.
+    #[test]
+    fn rejected_trigger_order_closes_its_row() {
+        let (uid, risk) = (7, lightning_domain::risk::RiskEngine::new());
+        risk.transfer_in(uid, 100, |_| {}).unwrap();
+        risk.check_and_reserve_margin(uid, 30).unwrap();
+        let persist = Arc::new(crossbeam_queue::ArrayQueue::new(4));
+
+        release_rejected_reservation(42, &fired_trigger_meta(uid, 30), &risk, &persist);
+
+        let frame = persist.pop().expect("terminal status for the trigger row");
+        assert_eq!(rejected_status_of(&frame), Some((42, DbOrderStatus::Rejected.as_u8())));
+        assert!(persist.pop().is_none());
+        assert_eq!(risk.account_view(uid).unwrap().order_margin, 0);
+    }
+
+    /// The liquidation ring could not publish an order: a fired trigger
+    /// gives its margin back and closes its row; a liquidation order puts
+    /// the account back where the next risk tick retries it.
+    #[test]
+    fn unpublished_liquidation_ring_orders_are_undone() {
+        use lightning_domain::risk::RiskStatus;
+        let (uid, risk) = (7, lightning_domain::risk::RiskEngine::new());
+        risk.transfer_in(uid, 100, |_| {}).unwrap();
+        risk.check_and_reserve_margin(uid, 30).unwrap();
+        let (pending, cache) = (DashMap::new(), DashMap::new());
+        let persist = Arc::new(crossbeam_queue::ArrayQueue::new(4));
+        pending.insert(42, fired_trigger_meta(uid, 30));
+        remember_runtime_order(&cache, 42, uid, 47_500.0, 0.01, 1, sym("BTC_USDT"), 30);
+
+        refuse_unpublished_order(42, &pending, &cache, &risk, &persist);
+
+        assert_eq!(rejected_status_of(&persist.pop().unwrap()), Some((42, DbOrderStatus::Rejected.as_u8())));
+        assert_eq!(risk.account_view(uid).unwrap().order_margin, 0);
+        assert!(pending.is_empty() && cache.is_empty());
+
+        risk.set_account_status(uid, RiskStatus::Liquidating);
+        pending.insert(43, lightning_transport::OrderMeta {
+            order_type: lightning_transport::pack_str16("liq-sell"),
+            initial_margin_atoms: 0,
+            liq_price_ticks: 4_900_000,
+            ..fired_trigger_meta(uid, 0)
+        });
+        refuse_unpublished_order(43, &pending, &cache, &risk, &persist);
+        assert_eq!(risk.account_view(uid).unwrap().status, RiskStatus::LiquidationPending);
+        assert!(persist.pop().is_none(), "a liquidation order has no row to close");
+    }
+
     #[test]
     fn oms_cancel_waits_for_maker_fill_before_releasing_remainder() {
         let cache = DashMap::new();

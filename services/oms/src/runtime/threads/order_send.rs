@@ -136,19 +136,30 @@ pub(crate) fn run_order_send(
                             m.liq_price_ticks = liq_ticks;
                         }
                     }
-                    match order_pubs.get_mut(sym) {
-                        Some(pub_) => {
-                            if let Err(e) = publish_matching_command(oms_mode, pub_, |publisher| {
-                                publisher.publish_new_order(&req)
-                            }) {
+                    let published = match order_pubs.get_mut(sym) {
+                        Some(pub_) => match publish_matching_command(oms_mode, pub_, |publisher| {
+                            publisher.publish_new_order(&req)
+                        }) {
+                            Ok(()) => true,
+                            Err(e) => {
                                 tracing::error!(
                                     "liq-ring publish failed for order {order_id} ({sym}): {e:?}"
                                 );
+                                false
                             }
+                        },
+                        None => {
+                            tracing::error!(
+                                "liq-ring: no order publisher for symbol '{sym}' (order {order_id})"
+                            );
+                            false
                         }
-                        None => tracing::error!(
-                            "liq-ring: no order publisher for symbol '{sym}' (order {order_id})"
-                        ),
+                    };
+                    if !published {
+                        refuse_unpublished_order(
+                            order_id, &pending_meta, &order_meta_cache,
+                            &risk_engine_send, &persist_local_rejection,
+                        );
                     }
                 }
                 _ => {} // liquidation ring carries only NewOrder

@@ -292,3 +292,48 @@ async fn concurrent_starters_migrate_an_empty_database() {
     }
 }
 
+
+/// A starter cancelled while waiting for the migration lock closes its
+/// connection rather than returning it to the pool; a starter that released
+/// the lock returns its connection, holding nothing.
+#[tokio::test]
+async fn a_cancelled_starter_does_not_return_its_connection_to_the_pool() {
+    use sqlx::Connection;
+    let Some((pg, _drop_database)) = fresh_migrated_db("cancel").await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let mut holder = sqlx::PgConnection::connect_with(&pg.connect_options()).await.unwrap();
+    let key: i64 = 0x6c69_6768_746e_6d67;
+    let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(key)
+        .fetch_one(&mut holder)
+        .await
+        .unwrap();
+    assert!(held);
+
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        lightning_infra::db::run_migrations(&pg),
+    )
+    .await;
+    assert!(waited.is_err(), "the starter waits while the lock is held");
+    assert_eq!(pg.size(), 0, "the cancelled starter's connection was closed");
+
+    sqlx::query("SELECT pg_advisory_unlock($1)").bind(key).execute(&mut holder).await.unwrap();
+    lightning_infra::db::run_migrations(&pg).await.expect("migrate once the lock is free");
+    assert_eq!(pg.size(), 1, "the connection went back to the pool");
+    let still_held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks
+          WHERE locktype = 'advisory' AND objsubid = 1
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND ((classid::bigint << 32) | objid::bigint) = $1",
+    )
+    .bind(key)
+    .fetch_one(&mut holder)
+    .await
+    .unwrap();
+    assert_eq!(still_held, 0, "nobody holds the migration lock");
+    holder.close().await.unwrap();
+    pg.close().await;
+}

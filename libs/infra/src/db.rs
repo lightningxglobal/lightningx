@@ -58,29 +58,70 @@ pub async fn create_pool_sized(database_url: &str, max_conns: u32) -> Result<PgP
 /// OMS shards, account service): a session advisory lock on one connection
 /// makes them migrate one after another, so none races another creating
 /// the same table. The lock is released before the connection returns to
-/// the pool; if releasing fails, the connection is closed instead.
+/// the pool; otherwise the connection is closed instead. A waiter logs the
+/// holder's pid about every 10 s.
 pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
+    let mut guard = MigrationLockConn { conn: Some(pool.acquire().await?), unlocked: false };
+    let conn = guard.conn.as_mut().expect("held until drop");
     // Polled, not a blocking pg_advisory_lock: a waiting statement is an
     // open transaction, and a migration with CREATE INDEX CONCURRENTLY
     // waits for every open transaction to end — a deadlock.
+    let mut last_log = std::time::Instant::now();
     while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
         .bind(MIGRATIONS_LOCK_KEY)
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut **conn)
         .await?
     {
+        if last_log.elapsed() >= std::time::Duration::from_secs(10) {
+            last_log = std::time::Instant::now();
+            let holder = migration_lock_holder(conn).await;
+            tracing::warn!(holder_pid = ?holder, "still waiting for the migration lock");
+        }
         // Short, so a concurrent index build waits at most this long.
-        sqlx::query("SELECT pg_sleep(0.05)").execute(&mut *conn).await?;
+        sqlx::query("SELECT pg_sleep(0.05)").execute(&mut **conn).await?;
     }
-    let applied = apply_all_migrations(&mut conn).await;
-    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+    let applied = apply_all_migrations(conn).await;
+    let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
         .bind(MIGRATIONS_LOCK_KEY)
-        .execute(&mut *conn)
+        .fetch_one(&mut **conn)
         .await;
-    if unlocked.is_err() {
-        drop(conn.detach());
-    }
+    guard.unlocked = matches!(unlocked, Ok(true));
     applied
+}
+
+/// The connection holding (or about to hold) the migration lock. Unless the
+/// lock was released, dropping it — on an error, a panic or a cancelled
+/// future — closes the connection instead of returning it to the pool, so
+/// no pooled connection keeps the lock.
+struct MigrationLockConn {
+    conn: Option<PoolConnection<Postgres>>,
+    unlocked: bool,
+}
+
+impl Drop for MigrationLockConn {
+    fn drop(&mut self) {
+        if !self.unlocked {
+            if let Some(conn) = self.conn.take() {
+                drop(conn.detach());
+            }
+        }
+    }
+}
+
+/// Backend pid holding the migration lock, if it can be read.
+async fn migration_lock_holder(conn: &mut PoolConnection<Postgres>) -> Option<i32> {
+    sqlx::query_scalar::<_, i32>(
+        "SELECT pid FROM pg_locks
+          WHERE locktype = 'advisory' AND granted AND objsubid = 1
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND ((classid::bigint << 32) | objid::bigint) = $1
+          LIMIT 1",
+    )
+    .bind(MIGRATIONS_LOCK_KEY)
+    .fetch_optional(&mut **conn)
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Advisory-lock key serializing `run_migrations` across processes.

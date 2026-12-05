@@ -121,8 +121,8 @@ pub(crate) async fn preload_open_orders(
     // The margin price of a restored order is its stored price: a limit
     // order's limit, a capped market order's cap (migration 040 dropped
     // the separate freeze price).
-    let rows: Vec<(i64, i64, String, i16, i16, Option<f64>, f64, f64)> = sqlx::query_as(
-        "SELECT id, user_id, symbol, side, order_type,
+    let rows: Vec<(i64, i64, String, i16, i16, i16, Option<f64>, f64, f64)> = sqlx::query_as(
+        "SELECT id, user_id, symbol, side, order_type, time_in_force,
                 price_atoms::float8 / 1e8::float8 AS freeze_price,
                 quantity_atoms::float8 / 1e8::float8 AS quantity,
                 filled_atoms::float8 / 1e8::float8 AS filled
@@ -153,7 +153,7 @@ pub(crate) async fn preload_open_orders(
             executions.entry(order).or_default().push((price, size));
         }
     }
-    for (id, user_id, symbol, side, order_type, freeze_price, quantity, filled) in rows {
+    for (id, user_id, symbol, side, order_type, time_in_force, freeze_price, quantity, filled) in rows {
         if !owns_user(user_id) {
             continue;
         }
@@ -173,10 +173,15 @@ pub(crate) async fn preload_open_orders(
         let Some(side) = u8::try_from(side).ok().and_then(Side::from_code) else {
             anyhow::bail!("open order {id} of user {user_id}: unknown side code {side}");
         };
-        // A market order (in flight at the crash, with or without a price
-        // cap) never rests: it holds no margin after the restart.
-        let market = order_type == i16::from(lightning_model::OrderType::Market.code());
-        let remaining_margin_atoms = if market || freeze_price.is_none() {
+        // An order in flight at the crash that can never rest (a market
+        // order, with or without a price cap, or an IOC / FOK limit) holds
+        // no margin after the restart: the engine boot cancels it.
+        use lightning_model::{OrderType, TimeInForce as ModelTif};
+        let market = order_type == i16::from(OrderType::Market.code());
+        let immediate = [ModelTif::IOC, ModelTif::FOK]
+            .iter()
+            .any(|tif| time_in_force == i16::from(tif.code()));
+        let remaining_margin_atoms = if market || immediate || freeze_price.is_none() {
             executions.remove(&id);
             0
         } else {

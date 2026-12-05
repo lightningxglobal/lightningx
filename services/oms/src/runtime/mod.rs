@@ -1307,25 +1307,34 @@ mod tests {
         cleanup_boot_user(&pg, user).await;
     }
 
-    /// A market order in flight at the crash is live in PostgreSQL with no
-    /// price (or a cap). It never rests, so it holds no margin after the
-    /// restart, and it must not refuse a split-mode boot.
+    /// An order in flight at the crash that can never rest (a market order
+    /// with no price or a cap, an IOC or FOK limit) is live in PostgreSQL.
+    /// It holds no margin after the restart (the engine boot cancels it
+    /// and seeds only GTC / post-only limits), and it must not refuse a
+    /// split-mode boot.
     #[tokio::test]
-    async fn preload_restores_live_market_orders_with_no_margin() {
+    async fn preload_restores_unrestable_orders_with_no_margin() {
         let Some(pg) = try_pg().await else {
             println!("skip: no PostgreSQL");
             return;
         };
         let user = boot_user(&pg).await;
-        let (uncapped, capped) = (boot_order_id(), boot_order_id());
-        for (id, price) in [(uncapped, None), (capped, Some(50_000 * ONE_USDT))] {
+        let (uncapped, capped, ioc, fok, gtc) =
+            (boot_order_id(), boot_order_id(), boot_order_id(), boot_order_id(), boot_order_id());
+        // (id, order_type, time_in_force, price)
+        let price = Some(50_000 * ONE_USDT);
+        for (id, order_type, tif, price) in
+            [(uncapped, 2, 2, None), (capped, 2, 2, price), (ioc, 1, 2, price), (fok, 1, 3, price), (gtc, 1, 1, price)]
+        {
             sqlx::query(
                 "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
                                      price_atoms, quantity_atoms)
-                 VALUES ($1, $2, 'BTC_USDT', 1, 2, 2, 1, 1, $3, $4)",
+                 VALUES ($1, $2, 'BTC_USDT', 1, $3, $4, 1, 1, $5, $6)",
             )
             .bind(id)
             .bind(user)
+            .bind(order_type as i16)
+            .bind(tif as i16)
             .bind(price)
             .bind(ONE_USDT / 100)
             .execute(&pg)
@@ -1336,10 +1345,11 @@ mod tests {
         let restored = DashMap::new();
         let result = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), true, &restored).await;
         cleanup_boot_user(&pg, user).await;
-        result.expect("a live market order must not refuse the boot");
-        for id in [uncapped, capped] {
+        result.expect("an order in flight must not refuse the boot");
+        for id in [uncapped, capped, ioc, fok] {
             assert_eq!(runtime_meta(&restored, id as u64).unwrap().remaining_margin_atoms, 0, "order {id}");
         }
+        assert_eq!(runtime_meta(&restored, gtc as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
     }
 
     /// A fired trigger-limit order rests with the margin reserved at its

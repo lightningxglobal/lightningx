@@ -10,8 +10,7 @@ pub struct PgWriteBatch {
     /// exactly the positions as of its sequence point (S3.3 ordering).
     pub(crate) pending_funding: Option<lightning_transport::wire::persist_event::FundingSettledPayload>,
     pub(crate) upserts: Vec<UpsertRow>,
-    /// Status/fill changes: OrderFillUpdate frames, and OrderDelete frames
-    /// as a REJECTED close (order rows are never deleted).
+    /// Status / reason / fill changes (`OrderFillV2` frames).
     pub(crate) fills: Vec<FillRow>,
     pub(crate) accounts: Vec<AccountRow>,
     pub(crate) trades: Vec<TradeRow>,
@@ -136,7 +135,7 @@ impl PgWriteBatch {
             coid_conflicts = conflicts;
         }
         if !self.fills.is_empty() {
-            total += flush_fills(&mut *tx, &self.fills).await?;
+            total += flush_order_fills(&mut *tx, &self.fills).await?;
         }
         if !self.accounts.is_empty() {
             total += flush_accounts(&mut *tx, &self.accounts).await?;
@@ -300,18 +299,19 @@ pub(crate) fn dedup_accounts_keep_last(rows: Vec<AccountRow>) -> Vec<AccountRow>
 }
 
 /// One row per order id, the most advanced state of those in the batch:
-/// a terminal status beats an open one, then the larger filled quantity
-/// wins, then the later frame. Frames can arrive out of order (several
-/// publisher threads share the persist queue), so "last" alone could pick
-/// an older state. Returned indices are ascending.
+/// a terminal status beats a live one, then the larger filled quantity
+/// wins, then any status beats `pending`, then the later frame. Frames can
+/// arrive out of order (several publisher threads share the persist
+/// queue), so "last" alone could pick an older state. Returned indices are
+/// ascending.
 pub(crate) fn dedup_most_advanced_indices<T, F>(rows: &[T], key: F) -> Vec<usize>
 where
-    F: Fn(&T) -> (i64, &'static str, i64),
+    F: Fn(&T) -> (i64, i16, i64),
 {
     use std::collections::HashMap;
     let rank = |i: usize| {
         let (_, status, filled_atoms) = key(&rows[i]);
-        (!is_open_status(status), filled_atoms)
+        (is_terminal_code(status), filled_atoms, status != i16::from(OrderStatus::Pending.code()))
     };
     let mut keep: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
     for (i, r) in rows.iter().enumerate() {

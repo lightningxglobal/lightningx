@@ -5,9 +5,8 @@ use super::*;
 /// frames stay on lane 0.
 pub(super) fn lane_of(frame: &PersistFrame, lanes: usize) -> usize {
     let key = match frame.kind() {
-        Some(PersistKind::OrderUpsert) => frame.as_order_upsert().map(|p| p.id),
-        Some(PersistKind::OrderDelete) => frame.as_order_delete().map(|p| p.id),
-        Some(PersistKind::OrderFillUpdate) => frame.as_order_fill_update().map(|p| p.id),
+        Some(PersistKind::OrderUpsertV2) => frame.as_order_upsert_v2().map(|p| p.id),
+        Some(PersistKind::OrderFillV2) => frame.as_order_fill_v2().map(|p| p.id),
         Some(PersistKind::TradeInsert) => frame.as_trade_insert().map(|p| p.buy_order_id),
         Some(PersistKind::TradeSidePnl) => frame.as_trade_side_pnl().map(|p| p.buy_order_id),
         Some(PersistKind::MatchingEvent) => frame.as_matching_event().map(|p| p.sequence as i64),

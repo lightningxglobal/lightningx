@@ -39,9 +39,6 @@ pub struct HangingFrozenRow {
 pub struct ReconcileReport {
     pub hanging_frozen_total: i64,
     pub hanging_frozen: Vec<HangingFrozenRow>,
-    /// orders rows whose float and atoms columns disagree (sample of ids).
-    pub orders_drift_total: i64,
-    pub orders_drift_ids: Vec<i64>,
     /// trades rows whose float and atoms columns disagree (sample of ids).
     pub trades_drift_total: i64,
     pub trades_drift_ids: Vec<i64>,
@@ -55,7 +52,6 @@ pub struct ReconcileReport {
 impl ReconcileReport {
     pub fn is_clean(&self) -> bool {
         self.hanging_frozen_total == 0
-            && self.orders_drift_total == 0
             && self.trades_drift_total == 0
             && self.orders_overfill_total == 0
     }
@@ -187,28 +183,7 @@ pub async fn check_account_invariants(pool: &PgPool) -> Result<ReconcileReport> 
         .await?;
     }
 
-    // -- Check 3: orders float/atoms drift + over-fill ----------------------
-    let orders_drift_filter = format!(
-        "ABS(ROUND(quantity * {scale}) - quantity_atoms) > {tol}
-          OR ABS(ROUND(filled * {scale}) - filled_atoms) > {tol}
-          OR (price IS NOT NULL AND price_atoms IS NOT NULL
-              AND ABS(ROUND(price * {scale}) - price_atoms) > {tol})",
-        scale = AMOUNT_SCALE,
-        tol = DRIFT_TOLERANCE_ATOMS,
-    );
-    report.orders_drift_total = sqlx::query_scalar::<_, i64>(&format!(
-        "SELECT COUNT(*) FROM orders WHERE {orders_drift_filter}"
-    ))
-    .fetch_one(pool)
-    .await?;
-    if report.orders_drift_total > 0 {
-        report.orders_drift_ids = sqlx::query_scalar(&format!(
-            "SELECT id FROM orders WHERE {orders_drift_filter} ORDER BY id LIMIT {REPORT_ROW_LIMIT}"
-        ))
-        .fetch_all(pool)
-        .await?;
-    }
-
+    // -- Check 3: orders over-fill (orders keep atoms only since 040) -------
     report.orders_overfill_total =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM orders WHERE filled_atoms > quantity_atoms")
             .fetch_one(pool)

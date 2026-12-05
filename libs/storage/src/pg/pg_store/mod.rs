@@ -13,16 +13,20 @@
 //!   negative timestamp) are skipped with a warn; we never insert
 //!   sentinel rows just to keep counters happy.
 //!
-//! Wire-format conventions inherited from `redis_store`:
-//! - `OrderUpsertPayload.price == 0.0` → `orders.price = NULL` (market order).
-//! - `client_order_id` empty string → NULL.
-//! - `status` byte → `'PENDING' | 'TRADING' | 'COMPLETED' | 'CANCELED' | 'REJECTED'`.
+//! Order frames (`OrderUpsertV2`, `OrderFillV2`) carry `lightning_model`
+//! codes, stored as they are in the SMALLINT columns:
+//! - `price_atoms == 0` → `orders.price_atoms = NULL` (market order sent
+//!   without a cap); `parent_order_id == 0` and `reason == 0` → NULL.
+//! - `client_order_id_len == 0` → NULL; an id `ClientOrderId::parse`
+//!   refuses → NULL, counted.
+//! - The retired kinds 1, 2 and 5 are counted as unknown and skipped.
 
 use lightning_domain::money::AmountAtoms;
+use lightning_model::{ClientOrderId, OrderSource, OrderStatus, OrderType, Side, TimeInForce};
 use lightning_transport::aeron::journal::JOURNAL_RESTART_JUMP;
 use lightning_transport::wire::persist_event::{
-    MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
-    OrderUpsertPayload, PersistFrame, PersistKind, TradeInsertPayload, unpack_str,
+    MatchingEventPayload, OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame, PersistKind,
+    TradeInsertPayload, unpack_str,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use sqlx::{PgConnection, PgPool};

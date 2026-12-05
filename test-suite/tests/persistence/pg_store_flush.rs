@@ -6,12 +6,14 @@
 //! postgres://user:password@localhost:5432/mydb). Skips gracefully when PG
 //! is unreachable.
 
-use lightning_model::MatchingEventKind;
+use lightning_model::{
+    MatchingEventKind, OrderFlags, OrderReason, OrderSource, OrderType, Side, TimeInForce,
+};
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
     AccountSetPayload, MatchingEventPayload, OrderDeletePayload, OrderFillUpdatePayload,
-    OrderUpsertPayload, PersistFrame, RiskAccountSetPayload, TradeInsertPayload,
-    TradeSidePnlPayload, pack_str,
+    OrderFillV2Payload, OrderUpsertPayload, OrderUpsertV2Payload, PersistFrame,
+    RiskAccountSetPayload, TradeInsertPayload, TradeSidePnlPayload, pack_str,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -63,13 +65,386 @@ async fn cleanup(pg: &PgPool, user_id: i64) {
         .await;
 }
 
+const PENDING: u8 = 1;
+const OPEN: u8 = 2;
+const PARTIALLY_FILLED: u8 = 3;
+const FILLED: u8 = 4;
+const CANCELED: u8 = 5;
+const REJECTED: u8 = 6;
+
+/// 0.1 BTC in atoms.
+const QTY: i64 = 10_000_000;
+
+/// A limit GTC buy of 0.1 BTC_USDT at 70,000 from the REST API.
+fn upsert_payload(id: i64, user_id: i64, status: u8) -> OrderUpsertV2Payload {
+    OrderUpsertV2Payload {
+        id,
+        user_id,
+        symbol: pack_str("BTC_USDT"),
+        trading_account_no: 0,
+        side: Side::Buy.code(),
+        order_type: OrderType::Limit.code(),
+        time_in_force: TimeInForce::GTC.code(),
+        flags: 0,
+        source: OrderSource::ApiRest.code(),
+        status,
+        reason: 0,
+        client_order_id_len: 0,
+        _pad: [0; 6],
+        price_atoms: 7_000_000_000_000,
+        quantity_atoms: QTY,
+        filled_atoms: 0,
+        parent_order_id: 0,
+        client_order_id: [0; 32],
+        created_at_ms: 1_700_000_000_000,
+    }
+}
+
 fn upsert(id: i64, user_id: i64, status: u8) -> PersistFrame {
-    PersistFrame::order_upsert(OrderUpsertPayload {
+    PersistFrame::order_upsert_v2(upsert_payload(id, user_id, status))
+}
+
+/// Order ids of one test user: rows are never deleted by the writer, so
+/// fixed ids would collide with rows a failed earlier run left behind.
+fn order_id(user_id: i64, n: i64) -> i64 {
+    980_000_000_000 + user_id * 100 + n
+}
+
+fn upsert_filled(id: i64, user_id: i64, status: u8, filled_atoms: i64) -> PersistFrame {
+    let mut p = upsert_payload(id, user_id, status);
+    p.filled_atoms = filled_atoms;
+    PersistFrame::order_upsert_v2(p)
+}
+
+fn with_client_order_id(mut p: OrderUpsertV2Payload, coid: &str) -> OrderUpsertV2Payload {
+    p.client_order_id = pack_str(coid);
+    p.client_order_id_len = coid.len() as u8;
+    p
+}
+
+fn fill(id: i64, filled_atoms: i64, status: u8, reason: u8) -> PersistFrame {
+    PersistFrame::order_fill_v2(OrderFillV2Payload { id, filled_atoms, status, reason, _pad: [0; 6] })
+}
+
+/// (status, reason, filled_atoms) of the row.
+async fn order_state(pg: &PgPool, id: i64) -> Option<(i16, Option<i16>, i64)> {
+    sqlx::query_as("SELECT status, reason, filled_atoms FROM orders WHERE id=$1")
+        .bind(id)
+        .fetch_optional(pg)
+        .await
+        .expect("select order")
+}
+
+async fn parked_count(pg: &PgPool, ids: &[i64]) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM order_parked_updates WHERE id = ANY($1::bigint[])")
+        .bind(ids)
+        .fetch_one(pg)
+        .await
+        .expect("count parked")
+}
+
+/// An upsert stores every column of the frame, as codes and atoms.
+#[tokio::test]
+async fn upsert_v2_inserts_full_row() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let (id, parent, market) = (order_id(user_id, 1), order_id(user_id, 2), order_id(user_id, 3));
+    let mut p = with_client_order_id(upsert_payload(id, user_id, PARTIALLY_FILLED), "mm-7.a:b_c");
+    p.trading_account_no = 3;
+    p.side = Side::Sell.code();
+    p.time_in_force = TimeInForce::PostOnly.code();
+    p.flags = OrderFlags::REDUCE_ONLY;
+    p.source = OrderSource::Trigger.code();
+    p.filled_atoms = 4_000_000;
+    p.parent_order_id = parent;
+    let mut m = upsert_payload(market, user_id, CANCELED);
+    m.order_type = OrderType::Market.code();
+    m.time_in_force = TimeInForce::IOC.code();
+    m.source = OrderSource::Liquidation.code();
+    m.price_atoms = 0;
+    m.reason = OrderReason::IocRemainder.code();
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&PersistFrame::order_upsert_v2(p)));
+    assert!(batch.push(&PersistFrame::order_upsert_v2(m)));
+    assert_eq!(batch.flush(&pg).await.expect("flush"), 2);
+
+    let codes: (i64, i16, String, i16, i16, i16, i16, i16, i16, Option<i16>, Option<i16>) = sqlx::query_as(
+        "SELECT user_id, trading_account_no, symbol, side, order_type, time_in_force, flags, source,
+                status, reason, trigger_direction
+           FROM orders WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pg)
+    .await
+    .expect("row codes");
+    assert_eq!(codes, (user_id, 3, "BTC_USDT".into(), 2, 1, 4, 1, 3, 3, None, None));
+    let rest: (Option<i64>, i64, i64, Option<i64>, Option<i64>, Option<String>, i64) = sqlx::query_as(
+        "SELECT price_atoms, quantity_atoms, filled_atoms, trigger_price_atoms, parent_order_id,
+                client_order_id, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint
+           FROM orders WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pg)
+    .await
+    .expect("row amounts");
+    assert_eq!(
+        rest,
+        (Some(7_000_000_000_000), QTY, 4_000_000, None, Some(parent), Some("mm-7.a:b_c".into()), 1_700_000_000_000)
+    );
+    let market_row: (i16, i16, i16, Option<i64>, i16, Option<i16>, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT order_type, time_in_force, source, price_atoms, status, reason, parent_order_id, client_order_id
+           FROM orders WHERE id = $1",
+    )
+    .bind(market)
+    .fetch_one(&pg)
+    .await
+    .expect("market row");
+    assert_eq!(market_row, (2, 2, 4, None, 5, Some(3), None, None), "0 price / parent / id stored as NULL");
+
+    cleanup(&pg, user_id).await;
+}
+
+/// A terminal fill frame that overtakes its insert is parked with its
+/// reason, and the insert lands the row already terminal.
+#[tokio::test]
+async fn fill_before_insert_is_parked_with_reason() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let id = order_id(user_id, 1);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(id, 0, CANCELED, OrderReason::UserCanceled.code())));
+    batch.flush(&pg).await.expect("flush early cancel");
+    assert_eq!(order_state(&pg, id).await, None, "nothing to insert from a fill frame");
+    let parked: (i16, Option<i16>, i64) =
+        sqlx::query_as("SELECT status, reason, filled_atoms FROM order_parked_updates WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pg)
+            .await
+            .expect("parked row");
+    assert_eq!(parked, (5, Some(1), 0));
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, OPEN)));
+    batch.flush(&pg).await.expect("flush late insert");
+    assert_eq!(order_state(&pg, id).await, Some((5, Some(1), 0)));
+    assert_eq!(parked_count(&pg, &[id]).await, 0, "an applied parked update is consumed");
+
+    cleanup(&pg, user_id).await;
+}
+
+/// A late `pending` frame never replaces `open`, in later batches and in
+/// the same batch.
+#[tokio::test]
+async fn late_pending_does_not_regress_open() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let (id, same_batch) = (order_id(user_id, 1), order_id(user_id, 2));
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, OPEN)));
+    batch.flush(&pg).await.expect("flush open");
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, PENDING)));
+    batch.flush(&pg).await.expect("flush late pending");
+    assert_eq!(order_state(&pg, id).await, Some((2, None, 0)));
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(same_batch, user_id, OPEN)));
+    assert!(batch.push(&upsert(same_batch, user_id, PENDING)));
+    batch.flush(&pg).await.expect("flush both");
+    assert_eq!(order_state(&pg, same_batch).await, Some((2, None, 0)));
+
+    // Pending never replaces partially_filled either, and a live frame with
+    // fewer fills keeps the row's status.
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(id, 3_000_000, PARTIALLY_FILLED, 0)));
+    batch.flush(&pg).await.expect("flush partial");
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(id, 3_000_000, PENDING, 0)));
+    assert!(batch.push(&upsert_filled(id, user_id, OPEN, 1_000_000)));
+    batch.flush(&pg).await.expect("flush late frames");
+    assert_eq!(order_state(&pg, id).await, Some((3, None, 3_000_000)));
+
+    cleanup(&pg, user_id).await;
+}
+
+/// Once terminal, a row never changes: not by a parked terminal state
+/// applied at insert, not by later live or replayed frames.
+#[tokio::test]
+async fn terminal_row_never_reopens() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let id = order_id(user_id, 1);
+    let band = OrderReason::PriceOutOfBand.code();
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill(id, 0, REJECTED, band)));
+    batch.flush(&pg).await.expect("flush reject");
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, OPEN)));
+    batch.flush(&pg).await.expect("flush insert");
+    assert_eq!(order_state(&pg, id).await, Some((6, Some(28), 0)));
+
+    for frame in [
+        upsert(id, user_id, OPEN),
+        upsert_filled(id, user_id, PARTIALLY_FILLED, 5_000_000),
+        fill(id, QTY, FILLED, 0),
+        fill(id, 0, CANCELED, OrderReason::UserCanceled.code()),
+    ] {
+        let mut batch = PgWriteBatch::new();
+        assert!(batch.push(&frame));
+        batch.flush(&pg).await.expect("flush later frame");
+        assert_eq!(order_state(&pg, id).await, Some((6, Some(28), 0)));
+    }
+
+    // A filled row stays filled whatever arrives in the same batch.
+    let other = order_id(user_id, 2);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(other, user_id, PENDING)));
+    assert!(batch.push(&fill(other, QTY, FILLED, 0)));
+    assert!(batch.push(&fill(other, 2_000_000, PARTIALLY_FILLED, 0)));
+    assert!(batch.push(&upsert(other, user_id, OPEN)));
+    batch.flush(&pg).await.expect("flush disordered batch");
+    assert_eq!(order_state(&pg, other).await, Some((4, None, QTY)));
+    assert_eq!(parked_count(&pg, &[id, other]).await, 0);
+
+    cleanup(&pg, user_id).await;
+}
+
+/// A canceled or rejected state without a reason is stored with a NULL
+/// reason and counted.
+#[tokio::test]
+async fn terminal_without_reason_is_counted() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let id = order_id(user_id, 1);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, CANCELED)));
+    assert_eq!(batch.skip_counts().terminal_without_reason, 1);
+    assert_eq!(batch.skipped(), 0, "the frame is stored, not skipped");
+    batch.flush(&pg).await.expect("flush");
+    assert_eq!(order_state(&pg, id).await, Some((5, None, 0)));
+
+    // A fill frame counts the same way; filled needs no reason.
+    let other = order_id(user_id, 2);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(other, user_id, OPEN)));
+    assert!(batch.push(&fill(other, QTY, FILLED, 0)));
+    assert_eq!(batch.skip_counts().terminal_without_reason, 0);
+    let rejected = order_id(user_id, 3);
+    assert!(batch.push(&upsert(rejected, user_id, OPEN)));
+    assert!(batch.push(&fill(rejected, 0, REJECTED, 0)));
+    assert_eq!(batch.skip_counts().terminal_without_reason, 1);
+    batch.flush(&pg).await.expect("flush");
+    assert_eq!(order_state(&pg, rejected).await, Some((6, None, 0)));
+
+    cleanup(&pg, user_id).await;
+}
+
+/// A client order id that `ClientOrderId::parse` refuses is stored as NULL
+/// and counted; the order itself is stored.
+#[tokio::test]
+async fn invalid_client_order_id_is_stored_null() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let (id, good) = (order_id(user_id, 1), order_id(user_id, 2));
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&PersistFrame::order_upsert_v2(with_client_order_id(upsert_payload(id, user_id, OPEN), "a b"))));
+    assert!(batch.push(&PersistFrame::order_upsert_v2(with_client_order_id(upsert_payload(good, user_id, OPEN), "a-b"))));
+    assert_eq!(batch.skip_counts().upsert_bad_client_order_id, 1);
+    // A length byte beyond the field is refused the same way.
+    let mut long = with_client_order_id(upsert_payload(order_id(user_id, 3), user_id, OPEN), "x");
+    long.client_order_id_len = 33;
+    assert!(batch.push(&PersistFrame::order_upsert_v2(long)));
+    assert_eq!(batch.skip_counts().upsert_bad_client_order_id, 2);
+    batch.flush(&pg).await.expect("flush");
+
+    let coids: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, client_order_id FROM orders WHERE user_id = $1 ORDER BY id")
+            .bind(user_id)
+            .fetch_all(&pg)
+            .await
+            .unwrap();
+    assert_eq!(coids, vec![(id, None), (good, Some("a-b".into())), (order_id(user_id, 3), None)]);
+
+    cleanup(&pg, user_id).await;
+}
+
+/// Unknown codes skip the upsert (`upsert_bad_code`); nothing is written.
+#[test]
+fn upsert_with_unknown_code_is_skipped() {
+    let mutations: [fn(&mut OrderUpsertV2Payload); 6] = [
+        |p| p.status = 0,
+        |p| p.status = 8,
+        |p| p.side = 0,
+        |p| p.order_type = 3,
+        |p| p.time_in_force = 5,
+        |p| p.source = 7,
+    ];
+    let mut batch = PgWriteBatch::new();
+    for mutate in mutations {
+        let mut p = upsert_payload(1, 7, OPEN);
+        mutate(&mut p);
+        assert!(!batch.push(&PersistFrame::order_upsert_v2(p)));
+    }
+    assert_eq!(batch.skip_counts().upsert_bad_code, 6);
+    assert_eq!(batch.skipped(), 6);
+    assert!(batch.is_empty());
+}
+
+/// The retired kinds 1 (OrderUpsert), 2 (OrderDelete) and 5
+/// (OrderFillUpdate) are counted as unknown and write nothing.
+#[tokio::test]
+async fn retired_kinds_are_unknown() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let id = order_id(user_id, 1);
+    let old_upsert = PersistFrame::order_upsert(OrderUpsertPayload {
         id,
         user_id,
         symbol: pack_str("BTC_USDT"),
         side: 0,
-        status,
+        status: 0,
         _pad: [0; 6],
         order_type: pack_str("limit"),
         price: 70000.0,
@@ -78,36 +453,20 @@ fn upsert(id: i64, user_id: i64, status: u8) -> PersistFrame {
         freeze_price: 70000.0,
         client_order_id: pack_str(""),
         created_at_ms: 1_700_000_000_000,
-    })
-}
+    });
+    let old_delete = PersistFrame::order_delete(OrderDeletePayload { id });
+    let old_fill = PersistFrame::order_fill_update(OrderFillUpdatePayload { id, filled: 0.1, status: 2, _pad: [0; 7] });
+    let mut batch = PgWriteBatch::new();
+    for frame in [old_upsert, old_delete, old_fill] {
+        assert!(!batch.push(&frame));
+    }
+    assert_eq!(batch.skip_counts().unknown_kind, 3);
+    assert!(batch.is_empty());
+    batch.flush(&pg).await.expect("flush");
+    assert_eq!(order_state(&pg, id).await, None);
+    assert_eq!(parked_count(&pg, &[id]).await, 0);
 
-const PENDING: u8 = 0;
-const TRADING: u8 = 1;
-const COMPLETED: u8 = 2;
-const CANCELED: u8 = 3;
-
-/// Order ids of one test user: rows are never deleted by the writer, so
-/// fixed ids would collide with rows a failed earlier run left behind.
-fn order_id(user_id: i64, n: i64) -> i64 {
-    980_000_000_000 + user_id * 100 + n
-}
-
-fn upsert_filled(id: i64, user_id: i64, status: u8, filled: f64) -> PersistFrame {
-    let mut p = upsert(id, user_id, status).as_order_upsert().unwrap();
-    p.filled = filled;
-    PersistFrame::order_upsert(p)
-}
-
-fn fill(id: i64, filled: f64, status: u8) -> PersistFrame {
-    PersistFrame::order_fill_update(OrderFillUpdatePayload { id, filled, status, _pad: [0; 7] })
-}
-
-async fn order_state(pg: &PgPool, id: i64) -> Option<(String, f64)> {
-    sqlx::query_as("SELECT status, filled FROM orders WHERE id=$1")
-        .bind(id)
-        .fetch_optional(pg)
-        .await
-        .expect("select order")
+    cleanup(&pg, user_id).await;
 }
 
 #[tokio::test]
@@ -116,7 +475,6 @@ async fn upsert_then_fill_then_reject_round_trips_through_pg() {
         eprintln!("skip: no PG");
         return;
     };
-    // Need to bootstrap an accounts row to satisfy CHECK on flush_accounts.
     let Some(user_id) = make_user(&pg).await else {
         eprintln!("skip: cannot make_user");
         return;
@@ -126,46 +484,33 @@ async fn upsert_then_fill_then_reject_round_trips_through_pg() {
     let id_b = order_id(user_id, 2);
 
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&upsert(id_a, user_id, 0))); // PENDING (DbOrderStatus::Pending=0)
-    assert!(batch.push(&upsert(id_b, user_id, 0)));
+    assert!(batch.push(&upsert(id_a, user_id, PENDING)));
+    assert!(batch.push(&upsert(id_b, user_id, PENDING)));
     let written = batch.flush(&pg).await.expect("flush upserts");
     assert_eq!(written, 2);
+    assert_eq!(order_state(&pg, id_a).await, Some((1, None, 0)));
 
-    // Verify rows landed with the right status.
-    let rows: Vec<(i64, String, f64)> = sqlx::query_as(
-        "SELECT id, status, COALESCE(price, -1) FROM orders WHERE id = ANY($1::bigint[]) ORDER BY id",
-    )
-    .bind(&vec![id_a, id_b])
-    .fetch_all(&pg)
-    .await
-    .expect("select after upsert");
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].1, "PENDING");
-    assert_eq!(rows[0].2, 70000.0);
-
-    // Apply a fill update — only status and filled may change.
+    // Apply a fill update — only status, reason and filled may change.
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&fill(id_a, 0.04, TRADING)));
+    assert!(batch.push(&fill(id_a, 4_000_000, PARTIALLY_FILLED, 0)));
     batch.flush(&pg).await.expect("flush fill");
-
-    assert_eq!(order_state(&pg, id_a).await, Some(("TRADING".into(), 0.04)));
+    assert_eq!(order_state(&pg, id_a).await, Some((3, None, 4_000_000)));
     // Other order untouched.
-    assert_eq!(order_state(&pg, id_b).await, Some(("PENDING".into(), 0.0)));
+    assert_eq!(order_state(&pg, id_b).await, Some((1, None, 0)));
 
-    // An OrderDelete frame (an engine rejection) closes the row as
-    // REJECTED and keeps it, with the fill it had.
+    // A rejection closes the row and keeps it, with the fill it had.
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&PersistFrame::order_delete(OrderDeletePayload { id: id_a })));
-    let closed = batch.flush(&pg).await.expect("flush reject");
-    assert_eq!(closed, 1);
-    assert_eq!(order_state(&pg, id_a).await, Some(("REJECTED".into(), 0.04)));
-    assert_eq!(order_state(&pg, id_b).await, Some(("PENDING".into(), 0.0)));
+    assert!(batch.push(&fill(id_a, 0, REJECTED, OrderReason::EngineUnavailable.code())));
+    assert_eq!(batch.flush(&pg).await.expect("flush reject"), 1);
+    assert_eq!(order_state(&pg, id_a).await, Some((6, Some(41), 4_000_000)));
+    assert_eq!(order_state(&pg, id_b).await, Some((1, None, 0)));
 
     cleanup(&pg, user_id).await;
 }
 
+/// A first-event insert (taker filled on arrival) lands terminal.
 #[tokio::test]
-async fn cancel_and_fill_keep_the_row_with_its_terminal_status() {
+async fn first_event_insert_lands_terminal() {
     let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");
         return;
@@ -174,122 +519,11 @@ async fn cancel_and_fill_keep_the_row_with_its_terminal_status() {
         eprintln!("skip: cannot make_user");
         return;
     };
-    let (filled, cancelled) = (order_id(user_id, 1), order_id(user_id, 2));
+    let taker = order_id(user_id, 1);
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&upsert(filled, user_id, PENDING)));
-    assert!(batch.push(&upsert(cancelled, user_id, PENDING)));
-    batch.flush(&pg).await.expect("flush upserts");
-
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&fill(cancelled, 0.03, TRADING)));
-    batch.flush(&pg).await.expect("flush partial fill");
-
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&fill(filled, 0.1, COMPLETED)));
-    assert!(batch.push(&fill(cancelled, 0.03, CANCELED)));
-    batch.flush(&pg).await.expect("flush terminal updates");
-
-    assert_eq!(order_state(&pg, filled).await, Some(("COMPLETED".into(), 0.1)));
-    assert_eq!(order_state(&pg, cancelled).await, Some(("CANCELED".into(), 0.03)));
-
-    cleanup(&pg, user_id).await;
-}
-
-#[tokio::test]
-async fn late_or_replayed_open_frames_do_not_reopen_a_closed_row() {
-    let Some(pg) = try_pg().await else {
-        eprintln!("skip: no PG");
-        return;
-    };
-    let Some(user_id) = make_user(&pg).await else {
-        eprintln!("skip: cannot make_user");
-        return;
-    };
-    let id = order_id(user_id, 1);
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&upsert(id, user_id, PENDING)));
-    batch.flush(&pg).await.expect("flush upsert");
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&fill(id, 0.1, COMPLETED)));
-    batch.flush(&pg).await.expect("flush fill");
-
-    // Replayed insert, then an older partial fill, each in its own batch.
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&upsert(id, user_id, PENDING)));
-    batch.flush(&pg).await.expect("flush replayed upsert");
-    assert_eq!(order_state(&pg, id).await, Some(("COMPLETED".into(), 0.1)));
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&fill(id, 0.04, TRADING)));
-    batch.flush(&pg).await.expect("flush late fill");
-    assert_eq!(order_state(&pg, id).await, Some(("COMPLETED".into(), 0.1)));
-
-    // The same disorder inside one batch: terminal frame first.
-    let other = order_id(user_id, 2);
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&upsert(other, user_id, PENDING)));
-    assert!(batch.push(&fill(other, 0.02, CANCELED)));
-    assert!(batch.push(&fill(other, 0.01, TRADING)));
-    assert!(batch.push(&upsert(other, user_id, PENDING)));
-    batch.flush(&pg).await.expect("flush disordered batch");
-    assert_eq!(order_state(&pg, other).await, Some(("CANCELED".into(), 0.02)));
-
-    // An open row never loses fills to an older frame either.
-    let open = order_id(user_id, 3);
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&upsert(open, user_id, PENDING)));
-    batch.flush(&pg).await.expect("flush upsert");
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&fill(open, 0.05, TRADING)));
-    batch.flush(&pg).await.expect("flush fill");
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&fill(open, 0.02, TRADING)));
-    assert!(batch.push(&upsert(open, user_id, PENDING)));
-    batch.flush(&pg).await.expect("flush late frames");
-    assert_eq!(order_state(&pg, open).await, Some(("TRADING".into(), 0.05)));
-
-    cleanup(&pg, user_id).await;
-}
-
-#[tokio::test]
-async fn cancel_before_insert_lands_the_row_already_cancelled() {
-    let Some(pg) = try_pg().await else {
-        eprintln!("skip: no PG");
-        return;
-    };
-    let Some(user_id) = make_user(&pg).await else {
-        eprintln!("skip: cannot make_user");
-        return;
-    };
-    let id = order_id(user_id, 1);
-    let rejected = order_id(user_id, 2);
-    // The terminal frames overtake the insert frames into an earlier batch.
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&fill(id, 0.02, CANCELED)));
-    assert!(batch.push(&PersistFrame::order_delete(OrderDeletePayload { id: rejected })));
-    batch.flush(&pg).await.expect("flush early cancel");
-    assert_eq!(order_state(&pg, id).await, None, "nothing to insert from a fill frame");
-
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&upsert(id, user_id, PENDING)));
-    assert!(batch.push(&upsert(rejected, user_id, PENDING)));
-    batch.flush(&pg).await.expect("flush late insert");
-    assert_eq!(order_state(&pg, id).await, Some(("CANCELED".into(), 0.02)));
-    assert_eq!(order_state(&pg, rejected).await, Some(("REJECTED".into(), 0.0)));
-    let parked: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM order_parked_updates WHERE id = ANY($1::bigint[])")
-            .bind(vec![id, rejected])
-            .fetch_one(&pg)
-            .await
-            .expect("count parked");
-    assert_eq!(parked, 0, "an applied parked update is consumed");
-
-    // A first-event insert (taker filled on arrival) lands terminal.
-    let taker = order_id(user_id, 3);
-    let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&upsert_filled(taker, user_id, COMPLETED, 0.1)));
+    assert!(batch.push(&upsert_filled(taker, user_id, FILLED, QTY)));
     batch.flush(&pg).await.expect("flush taker");
-    assert_eq!(order_state(&pg, taker).await, Some(("COMPLETED".into(), 0.1)));
-
+    assert_eq!(order_state(&pg, taker).await, Some((4, None, QTY)));
     cleanup(&pg, user_id).await;
 }
 
@@ -313,9 +547,7 @@ async fn duplicate_client_order_id_does_not_wedge_the_lane() {
         .execute(&pg)
         .await;
     let with_coid = |id: i64, coid: &str, seq: u64| {
-        let mut p = upsert(id, user_id, PENDING).as_order_upsert().unwrap();
-        p.client_order_id = pack_str(coid);
-        let mut f = PersistFrame::order_upsert(p);
+        let mut f = PersistFrame::order_upsert_v2(with_client_order_id(upsert_payload(id, user_id, PENDING), coid));
         f.publisher_id = PUBLISHER;
         f.seq = seq;
         f

@@ -29,26 +29,15 @@ impl PgWriteBatch {
     /// Decode one frame that already passed sequence admission.
     pub(crate) fn push_admitted(&mut self, frame: &PersistFrame) -> bool {
         match frame.kind() {
-            Some(PersistKind::OrderUpsert) => match frame.as_order_upsert() {
-                Some(p) => self.push_upsert(&p),
+            Some(PersistKind::OrderUpsertV2) => match frame.as_order_upsert_v2() {
+                Some(p) => self.push_order_upsert_v2(&p),
                 None => {
                     self.skipped += 1;
                     self.skip_counts.payload_decode_failed += 1;
                     false
                 }
             },
-            Some(PersistKind::OrderDelete) => match frame.as_order_delete() {
-                Some(p) => {
-                    self.push_delete(&p);
-                    true
-                }
-                None => {
-                    self.skipped += 1;
-                    self.skip_counts.payload_decode_failed += 1;
-                    false
-                }
-            },
-            Some(PersistKind::OrderFillUpdate) => match frame.as_order_fill_update() {
+            Some(PersistKind::OrderFillV2) => match frame.as_order_fill_v2() {
                 Some(p) => self.push_fill(&p),
                 None => {
                     self.skipped += 1;
@@ -187,8 +176,10 @@ impl PgWriteBatch {
                 self.insurance_fund_delta_atoms += i128::from(delta);
                 true
             }
-            // Applied once the writer learns the V2 order frames.
-            Some(PersistKind::OrderUpsertV2 | PersistKind::OrderFillV2) | None => {
+            // Retired order kinds: the V2 frames replace them (an old
+            // archive or process may still send them).
+            Some(PersistKind::OrderUpsert | PersistKind::OrderDelete | PersistKind::OrderFillUpdate)
+            | None => {
                 self.skipped += 1;
                 self.skip_counts.unknown_kind += 1;
                 false
@@ -205,19 +196,20 @@ impl PgWriteBatch {
         false
     }
 
-    pub(crate) fn push_upsert(&mut self, p: &OrderUpsertPayload) -> bool {
-        let id: i64 = p.id;
-        let user_id: i64 = p.user_id;
-        let side: u8 = p.side;
-        let status_code: u8 = p.status;
-        let price: f64 = p.price;
-        let qty: f64 = p.qty;
-        let filled: f64 = p.filled;
-        let freeze_price: f64 = p.freeze_price;
-        let created_at_ms: i64 = p.created_at_ms;
-        let Some(status) = status_str(status_code) else {
+    /// Stage one order row. Also the entry for rows that do not come
+    /// from a frame (the Redis backfill), so they get the same checks.
+    pub fn push_order_upsert_v2(&mut self, p: &OrderUpsertV2Payload) -> bool {
+        let (id, user_id, created_at_ms) = (p.id, p.user_id, p.created_at_ms);
+        let (price_atoms, quantity_atoms, filled_atoms) = (p.price_atoms, p.quantity_atoms, p.filled_atoms);
+        let valid_codes = OrderStatus::from_code(p.status).is_some()
+            && Side::from_code(p.side).is_some()
+            && OrderType::from_code(p.order_type).is_some()
+            && TimeInForce::from_code(p.time_in_force).is_some()
+            && OrderSource::from_code(p.source).is_some();
+        let trading_account_no = i16::try_from(p.trading_account_no).ok();
+        let Some(trading_account_no) = trading_account_no.filter(|_| valid_codes) else {
             self.skipped += 1;
-            self.skip_counts.upsert_bad_status += 1;
+            self.skip_counts.upsert_bad_code += 1;
             return false;
         };
         let Some(created_at) = from_unix_ms(created_at_ms) else {
@@ -226,90 +218,83 @@ impl PgWriteBatch {
             return false;
         };
         let symbol = unpack_str(&p.symbol).to_owned();
-        let order_type = unpack_str(&p.order_type).to_owned();
-        let coid = unpack_str(&p.client_order_id).to_owned();
-        if symbol.is_empty() || order_type.is_empty() {
+        if symbol.is_empty() {
             self.skipped += 1;
             self.skip_counts.upsert_empty_string += 1;
             return false;
         }
-        // price=0 is the documented sentinel for "market order" (NULL in PG).
-        let pg_price = if price == 0.0 { None } else { Some(price) };
-        let coid_opt = if coid.is_empty() { None } else { Some(coid) };
-        let (Some(quantity_atoms), Some(filled_atoms)) = (to_atoms(qty), to_atoms(filled)) else {
+        // The table's CHECKs would fail the whole batch on every retry.
+        if quantity_atoms <= 0 || price_atoms < 0 || !(0..=quantity_atoms).contains(&filled_atoms) {
             self.skipped += 1;
             self.skip_counts.amount_atoms_invalid += 1;
             return false;
-        };
-        let price_atoms = match pg_price {
-            None => None,
-            Some(v) => match to_atoms(v) {
-                Some(a) => Some(a),
-                None => {
-                    self.skipped += 1;
-                    self.skip_counts.amount_atoms_invalid += 1;
-                    return false;
+        }
+        let client_order_id = match p.client_order_id_len {
+            0 => None,
+            len => {
+                let parsed = p
+                    .client_order_id
+                    .get(..usize::from(len))
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|s| ClientOrderId::parse(s).ok());
+                if parsed.is_none() {
+                    self.skip_counts.upsert_bad_client_order_id += 1;
                 }
-            },
+                parsed.map(|c| c.as_str().to_owned())
+            }
         };
-        let Some(freeze_price_atoms) = to_atoms(freeze_price) else {
-            self.skipped += 1;
-            self.skip_counts.amount_atoms_invalid += 1;
-            return false;
-        };
+        let reason = self.reason_of(p.status, p.reason);
         self.upserts.push(UpsertRow {
             id,
             user_id,
+            trading_account_no,
             symbol,
-            side: side_str(side),
-            order_type,
-            price: pg_price,
-            quantity: qty,
-            filled,
-            price_atoms,
+            side: i16::from(p.side),
+            order_type: i16::from(p.order_type),
+            time_in_force: i16::from(p.time_in_force),
+            flags: i16::from(p.flags),
+            source: i16::from(p.source),
+            price_atoms: (price_atoms != 0).then_some(price_atoms),
             quantity_atoms,
             filled_atoms,
-            status,
-            freeze_price_atoms,
-            client_order_id: coid_opt,
+            parent_order_id: (p.parent_order_id != 0).then_some(p.parent_order_id),
+            status: i16::from(p.status),
+            reason,
+            client_order_id,
             created_at,
         });
         true
     }
 
-    /// OrderDelete is what the OMS publishes when the engine rejects an
-    /// order (it carries only the id). Order rows are never deleted: the
-    /// frame closes the row as REJECTED and keeps the fill it has.
-    pub(crate) fn push_delete(&mut self, p: &OrderDeletePayload) {
-        let id: i64 = p.id;
-        self.fills.push(FillRow {
-            id,
-            filled: 0.0,
-            filled_atoms: 0,
-            status: "REJECTED",
-        });
-    }
-
-    pub(crate) fn push_fill(&mut self, p: &OrderFillUpdatePayload) -> bool {
-        let id: i64 = p.id;
-        let filled: f64 = p.filled;
-        let Some(status) = status_str(p.status) else {
+    pub(crate) fn push_fill(&mut self, p: &OrderFillV2Payload) -> bool {
+        let (id, filled_atoms) = (p.id, p.filled_atoms);
+        if OrderStatus::from_code(p.status).is_none() {
             self.skipped += 1;
             self.skip_counts.fill_bad_status += 1;
             return false;
-        };
-        let Some(filled_atoms) = to_atoms(filled) else {
+        }
+        if filled_atoms < 0 {
             self.skipped += 1;
             self.skip_counts.amount_atoms_invalid += 1;
             return false;
-        };
-        self.fills.push(FillRow {
-            id,
-            filled,
-            filled_atoms,
-            status,
-        });
+        }
+        let reason = self.reason_of(p.status, p.reason);
+        self.fills.push(FillRow { id, filled_atoms, status: i16::from(p.status), reason });
         true
+    }
+
+    /// Stored reason of a frame: 0 is none. A canceled / rejected state
+    /// should always carry one; without it the row is still stored, and
+    /// counted. A code this build does not know is kept as sent: a newer
+    /// publisher may know it.
+    fn reason_of(&mut self, status: u8, reason: u8) -> Option<i16> {
+        if reason == 0 {
+            if matches!(OrderStatus::from_code(status), Some(OrderStatus::Canceled | OrderStatus::Rejected)) {
+                self.skip_counts.terminal_without_reason += 1;
+            }
+            return None;
+        }
+        Some(i16::from(reason))
     }
 
     pub(crate) fn push_trade(&mut self, p: &TradeInsertPayload) -> bool {
@@ -383,67 +368,6 @@ impl PgWriteBatch {
             quantity_lots,
             remaining_lots,
             ts_ns: ts_ns as i64,
-        });
-        true
-    }
-
-    /// Public hook for backfill: stage a fully-decoded row from Redis
-    /// into the upsert buffer without going through PersistFrame parsing.
-    /// Used by `backfill_from_redis` below.
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_upsert_row(
-        &mut self,
-        id: i64,
-        user_id: i64,
-        symbol: String,
-        side: &'static str,
-        order_type: String,
-        price: Option<f64>,
-        quantity: f64,
-        filled: f64,
-        status: &'static str,
-        freeze_price: f64,
-        client_order_id: Option<String>,
-        created_at: DateTime<Utc>,
-    ) -> bool {
-        let quantity_atoms = match to_atoms(quantity) {
-            Some(v) => v,
-            None => {
-                tracing::warn!("push_upsert_row: to_atoms failed for quantity, skipping");
-                return false;
-            }
-        };
-        let filled_atoms = match to_atoms(filled) {
-            Some(v) => v,
-            None => {
-                tracing::warn!("push_upsert_row: to_atoms failed for filled, skipping");
-                return false;
-            }
-        };
-        let freeze_price_atoms = match to_atoms(freeze_price) {
-            Some(v) => v,
-            None => {
-                tracing::warn!("push_upsert_row: to_atoms failed for freeze_price, skipping");
-                return false;
-            }
-        };
-        let price_atoms = price.and_then(to_atoms);
-        self.upserts.push(UpsertRow {
-            id,
-            user_id,
-            symbol,
-            side,
-            order_type,
-            price,
-            quantity,
-            filled,
-            price_atoms,
-            quantity_atoms,
-            filled_atoms,
-            status,
-            freeze_price_atoms,
-            client_order_id,
-            created_at,
         });
         true
     }

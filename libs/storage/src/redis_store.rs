@@ -117,6 +117,93 @@ pub fn key_user_coid(user_id: i64) -> String {
     format!("user_coid:{user_id}")
 }
 
+/// Fields of `HASH order:{id}`, every value a decimal string: the columns
+/// of the `orders` row, enums as `lightning_model` codes, amounts in atoms.
+/// `price_atoms`, `parent_order_id` and `reason` are 0 for none,
+/// `client_order_id` is empty for none.
+pub fn order_hash_fields(
+    p: &lightning_transport::wire::persist_event::OrderUpsertV2Payload,
+    updated_at_ms: i64,
+) -> [(&'static str, String); 17] {
+    let (user_id, price, qty, filled, parent, created) =
+        (p.user_id, p.price_atoms, p.quantity_atoms, p.filled_atoms, p.parent_order_id, p.created_at_ms);
+    let account_no = p.trading_account_no;
+    [
+        ("user_id", user_id.to_string()),
+        ("trading_account_no", account_no.to_string()),
+        ("symbol", unpack_str(&p.symbol).to_owned()),
+        ("side", p.side.to_string()),
+        ("order_type", p.order_type.to_string()),
+        ("time_in_force", p.time_in_force.to_string()),
+        ("flags", p.flags.to_string()),
+        ("source", p.source.to_string()),
+        ("price_atoms", price.to_string()),
+        ("quantity_atoms", qty.to_string()),
+        ("filled_atoms", filled.to_string()),
+        ("parent_order_id", parent.to_string()),
+        ("status", p.status.to_string()),
+        ("reason", p.reason.to_string()),
+        ("client_order_id", payload_client_order_id(p).unwrap_or_default().to_owned()),
+        ("created_at_ms", created.to_string()),
+        ("updated_at_ms", updated_at_ms.to_string()),
+    ]
+}
+
+/// The payload's client order id if `ClientOrderId::parse` accepts it.
+fn payload_client_order_id(
+    p: &lightning_transport::wire::persist_event::OrderUpsertV2Payload,
+) -> Option<&str> {
+    let bytes = p.client_order_id.get(..usize::from(p.client_order_id_len))?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    lightning_model::ClientOrderId::parse(text).ok().map(|_| text)
+}
+
+/// Decode `HASH order:{id}` (see [`order_hash_fields`]) back into the frame
+/// payload. None when a field is missing or does not parse: an incomplete
+/// hash is never filled in with invented values.
+pub fn order_payload_from_hash(
+    id: i64,
+    h: &std::collections::HashMap<String, String>,
+) -> Option<lightning_transport::wire::persist_event::OrderUpsertV2Payload> {
+    fn field<T: std::str::FromStr>(h: &std::collections::HashMap<String, String>, name: &str) -> Option<T> {
+        h.get(name)?.parse().ok()
+    }
+    let coid = h.get("client_order_id")?;
+    let mut client_order_id = [0u8; 32];
+    let client_order_id_len = if coid.is_empty() {
+        0
+    } else {
+        let parsed = lightning_model::ClientOrderId::parse(coid).ok()?;
+        client_order_id[..parsed.as_bytes().len()].copy_from_slice(parsed.as_bytes());
+        parsed.as_bytes().len() as u8
+    };
+    let symbol = h.get("symbol")?;
+    if symbol.is_empty() || symbol.len() > 16 {
+        return None;
+    }
+    Some(lightning_transport::wire::persist_event::OrderUpsertV2Payload {
+        id,
+        user_id: field(h, "user_id")?,
+        symbol: lightning_transport::wire::persist_event::pack_str(symbol),
+        trading_account_no: field(h, "trading_account_no")?,
+        side: field(h, "side")?,
+        order_type: field(h, "order_type")?,
+        time_in_force: field(h, "time_in_force")?,
+        flags: field(h, "flags")?,
+        source: field(h, "source")?,
+        status: field(h, "status")?,
+        reason: field(h, "reason")?,
+        client_order_id_len,
+        _pad: [0; 6],
+        price_atoms: field(h, "price_atoms")?,
+        quantity_atoms: field(h, "quantity_atoms")?,
+        filled_atoms: field(h, "filled_atoms")?,
+        parent_order_id: field(h, "parent_order_id")?,
+        client_order_id,
+        created_at_ms: field(h, "created_at_ms")?,
+    })
+}
+
 /// True if Redis already has a non-empty `active_orders` set, meaning a
 /// previous instance hydrated it. False means cold (empty) → we should
 /// rehydrate from PG.

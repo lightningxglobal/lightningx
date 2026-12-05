@@ -336,9 +336,10 @@ async fn main() -> anyhow::Result<()> {
             let sc = batch.skip_counts();
             info!(
                 "pg-writer: applied={} flushes={} skipped={} bridge_dropped=0 bridge_backpressure={} queue_depth={} \
-                 [unknown_kind={} upsert_bad_status={} upsert_bad_ts={} upsert_empty_str={} \
+                 [unknown_kind={} upsert_bad_code={} upsert_bad_ts={} upsert_empty_str={} \
                  fill_bad_status={} account_empty_asset={} trade_empty_symbol={} \
-                 trade_bad_ts={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={}] \
+                 trade_bad_ts={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={} \
+                 amount_invalid={}] terminal_without_reason={} upsert_bad_client_order_id={} \
                  ckpt[dup={} gap={} restarts={}] coid_conflicts={}",
                 total_applied,
                 total_flushes,
@@ -346,7 +347,7 @@ async fn main() -> anyhow::Result<()> {
                 bridge_pauses.load(Ordering::Relaxed),
                 queue.len(),
                 sc.unknown_kind,
-                sc.upsert_bad_status,
+                sc.upsert_bad_code,
                 sc.upsert_bad_timestamp,
                 sc.upsert_empty_string,
                 sc.fill_bad_status,
@@ -357,6 +358,9 @@ async fn main() -> anyhow::Result<()> {
                 sc.matching_bad_timestamp,
                 sc.payload_decode_failed,
                 sc.refused_absolute,
+                sc.amount_atoms_invalid,
+                sc.terminal_without_reason,
+                sc.upsert_bad_client_order_id,
                 batch.duplicate_seq_frames,
                 batch.seq_gap_frames,
                 batch.publisher_restarts,
@@ -416,15 +420,11 @@ async fn main() -> anyhow::Result<()> {
                     lightning_infra::metrics::counter("pgw_reconcile_violations_total").inc();
                     error!(
                         "reconcile: INVARIANT VIOLATIONS — hanging_frozen={} \
-                         orders_drift={} trades_drift={} orders_overfill={}",
+                         trades_drift={} orders_overfill={}",
                         report.hanging_frozen_total,
-                        report.orders_drift_total,
                         report.trades_drift_total,
                         report.orders_overfill_total,
                     );
-                    if !report.orders_drift_ids.is_empty() {
-                        error!("reconcile: orders drift ids={:?}", report.orders_drift_ids);
-                    }
                     if !report.trades_drift_ids.is_empty() {
                         error!("reconcile: trades drift ids={:?}", report.trades_drift_ids);
                     }

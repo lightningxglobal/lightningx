@@ -1,27 +1,8 @@
 use super::*;
 
-// Status encoding matches `DbOrderStatus` (0-indexed) which is what
-// desk-server actually publishes on the wire — see
-// crate::order_state::DbOrderStatus. Earlier drafts of this module
-// used a 1-indexed mapping which silently coerced everything to PENDING.
-pub(crate) const STATUS_NAMES: [&str; 5] = ["PENDING", "TRADING", "COMPLETED", "CANCELED", "REJECTED"];
-
-/// PENDING and TRADING: the order is live in the engine. Every other
-/// status is terminal, and a terminal row never changes again.
-pub(crate) fn is_open_status(status: &str) -> bool {
-    matches!(status, "PENDING" | "TRADING")
-}
-
-pub(crate) fn status_str(code: u8) -> Option<&'static str> {
-    if (code as usize) < STATUS_NAMES.len() {
-        Some(STATUS_NAMES[code as usize])
-    } else {
-        None
-    }
-}
-
-pub(crate) fn side_str(code: u8) -> &'static str {
-    if code == 0 { "buy" } else { "sell" }
+/// Terminal statuses (filled, canceled, rejected) as stored codes.
+pub(crate) fn is_terminal_code(status: i16) -> bool {
+    u8::try_from(status).ok().and_then(OrderStatus::from_code).is_some_and(OrderStatus::is_terminal)
 }
 
 pub(crate) fn from_unix_ms(ms: i64) -> Option<DateTime<Utc>> {
@@ -34,33 +15,34 @@ pub(crate) fn to_atoms(value: f64) -> Option<i64> {
     AmountAtoms::from_f64_round(value).ok().map(|a| a.atoms())
 }
 
-/// Decoded upsert row, ready for batch SQL.
+/// Decoded `OrderUpsertV2` row, ready for batch SQL. Enum columns are
+/// model codes.
 pub(crate) struct UpsertRow {
     pub(crate) id: i64,
     pub(crate) user_id: i64,
+    pub(crate) trading_account_no: i16,
     pub(crate) symbol: String,
-    pub(crate) side: &'static str,
-    pub(crate) order_type: String,
-    pub(crate) price: Option<f64>,
-    pub(crate) quantity: f64,
-    pub(crate) filled: f64,
-    /// Fixed-point twins, derived once at row construction (the persist
-    /// payload still carries f64 — carrying ticks/lots natively is part of
-    /// the P2 wire upgrade). Authoritative columns in PG.
+    pub(crate) side: i16,
+    pub(crate) order_type: i16,
+    pub(crate) time_in_force: i16,
+    pub(crate) flags: i16,
+    pub(crate) source: i16,
     pub(crate) price_atoms: Option<i64>,
     pub(crate) quantity_atoms: i64,
     pub(crate) filled_atoms: i64,
-    pub(crate) status: &'static str,
-    pub(crate) freeze_price_atoms: i64,
+    pub(crate) parent_order_id: Option<i64>,
+    pub(crate) status: i16,
+    pub(crate) reason: Option<i16>,
     pub(crate) client_order_id: Option<String>,
     pub(crate) created_at: DateTime<Utc>,
 }
 
+/// Decoded `OrderFillV2` change.
 pub(crate) struct FillRow {
     pub(crate) id: i64,
-    pub(crate) filled: f64,
     pub(crate) filled_atoms: i64,
-    pub(crate) status: &'static str,
+    pub(crate) status: i16,
+    pub(crate) reason: Option<i16>,
 }
 
 pub(crate) struct AccountRow {
@@ -102,7 +84,13 @@ pub(crate) struct MatchingEventRow {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SkipCounts {
     pub unknown_kind: u64,
-    pub upsert_bad_status: u64,
+    /// Order upsert with an unknown status / side / type / tif / source
+    /// code (or a trading account number beyond the column); skipped.
+    pub upsert_bad_code: u64,
+    /// Canceled / rejected state without a reason; stored with NULL reason.
+    pub terminal_without_reason: u64,
+    /// Client order id that `ClientOrderId::parse` refuses; stored NULL.
+    pub upsert_bad_client_order_id: u64,
     pub upsert_bad_timestamp: u64,
     pub upsert_empty_string: u64,
     pub fill_bad_status: u64,
@@ -123,7 +111,9 @@ impl std::ops::Add for SkipCounts {
     fn add(self, other: Self) -> Self {
         Self {
             unknown_kind: self.unknown_kind + other.unknown_kind,
-            upsert_bad_status: self.upsert_bad_status + other.upsert_bad_status,
+            upsert_bad_code: self.upsert_bad_code + other.upsert_bad_code,
+            terminal_without_reason: self.terminal_without_reason + other.terminal_without_reason,
+            upsert_bad_client_order_id: self.upsert_bad_client_order_id + other.upsert_bad_client_order_id,
             upsert_bad_timestamp: self.upsert_bad_timestamp + other.upsert_bad_timestamp,
             upsert_empty_string: self.upsert_empty_string + other.upsert_empty_string,
             fill_bad_status: self.fill_bad_status + other.fill_bad_status,
@@ -142,7 +132,7 @@ impl std::ops::Add for SkipCounts {
 impl SkipCounts {
     pub fn total(&self) -> u64 {
         self.unknown_kind
-            + self.upsert_bad_status
+            + self.upsert_bad_code
             + self.upsert_bad_timestamp
             + self.upsert_empty_string
             + self.fill_bad_status

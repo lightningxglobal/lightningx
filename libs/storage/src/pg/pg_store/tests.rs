@@ -1,13 +1,112 @@
 use super::*;
-use lightning_transport::wire::persist_event::pack_str;
+use lightning_model::OrderReason;
+use lightning_transport::wire::persist_event::{
+    pack_str, OrderDeletePayload, OrderFillUpdatePayload, OrderUpsertPayload,
+};
 
-fn upsert_frame(id: i64) -> PersistFrame {
-    PersistFrame::order_upsert(OrderUpsertPayload {
+fn upsert_payload(id: i64) -> OrderUpsertV2Payload {
+    OrderUpsertV2Payload {
         id,
         user_id: 7,
         symbol: pack_str("BTC_USDT"),
+        trading_account_no: 0,
+        side: Side::Buy.code(),
+        order_type: OrderType::Limit.code(),
+        time_in_force: TimeInForce::GTC.code(),
+        flags: 0,
+        source: OrderSource::ApiWs.code(),
+        status: OrderStatus::Pending.code(),
+        reason: 0,
+        client_order_id_len: 0,
+        _pad: [0; 6],
+        price_atoms: 7_000_000_000_000,
+        quantity_atoms: 10_000_000,
+        filled_atoms: 0,
+        parent_order_id: 0,
+        client_order_id: [0; 32],
+        created_at_ms: 1_700_000_000_000,
+    }
+}
+
+fn upsert_frame(id: i64) -> PersistFrame {
+    PersistFrame::order_upsert_v2(upsert_payload(id))
+}
+
+#[test]
+fn push_decodes_upsert_into_row() {
+    let mut b = PgWriteBatch::new();
+    assert!(b.push(&upsert_frame(42)));
+    assert_eq!(b.upserts.len(), 1);
+    let row = &b.upserts[0];
+    assert_eq!((row.id, row.user_id, row.symbol.as_str()), (42, 7, "BTC_USDT"));
+    assert_eq!((row.side, row.order_type, row.time_in_force, row.source), (1, 1, 1, 2));
+    assert_eq!((row.status, row.reason), (1, None));
+    assert_eq!((row.price_atoms, row.quantity_atoms, row.filled_atoms), (Some(7_000_000_000_000), 10_000_000, 0));
+    assert_eq!((row.parent_order_id, row.client_order_id.as_deref()), (None, None));
+}
+
+#[test]
+fn upsert_with_zero_price_becomes_null() {
+    let mut p = upsert_payload(99);
+    p.price_atoms = 0;
+    let mut b = PgWriteBatch::new();
+    assert!(b.push(&PersistFrame::order_upsert_v2(p)));
+    assert_eq!(b.upserts[0].price_atoms, None, "zero sentinel → NULL");
+}
+
+#[test]
+fn upsert_with_unknown_status_is_skipped() {
+    let mut p = upsert_payload(1);
+    p.status = 99;
+    let mut b = PgWriteBatch::new();
+    assert!(!b.push(&PersistFrame::order_upsert_v2(p)));
+    assert_eq!((b.skipped(), b.skip_counts().upsert_bad_code), (1, 1));
+    assert!(b.is_empty());
+}
+
+/// Amounts the table's CHECKs would refuse are skipped here instead of
+/// failing the whole batch on every retry.
+#[test]
+fn upsert_with_impossible_amounts_is_skipped() {
+    let mutations: [fn(&mut OrderUpsertV2Payload); 4] = [
+        |p| p.quantity_atoms = 0,
+        |p| p.price_atoms = -1,
+        |p| p.filled_atoms = -1,
+        |p| p.filled_atoms = p.quantity_atoms + 1,
+    ];
+    let mut b = PgWriteBatch::new();
+    for mutate in mutations {
+        let mut p = upsert_payload(1);
+        mutate(&mut p);
+        assert!(!b.push(&PersistFrame::order_upsert_v2(p)));
+    }
+    assert_eq!((b.skipped(), b.skip_counts().amount_atoms_invalid), (4, 4));
+    let mut p = upsert_payload(1);
+    p.symbol = [0; 16];
+    assert!(!b.push(&PersistFrame::order_upsert_v2(p)));
+    assert_eq!(b.skip_counts().upsert_empty_string, 1);
+    assert!(b.is_empty());
+}
+
+/// A trading account number the SMALLINT column cannot hold is a bad code.
+#[test]
+fn upsert_with_out_of_range_trading_account_is_skipped() {
+    let mut p = upsert_payload(1);
+    p.trading_account_no = u16::MAX;
+    let mut b = PgWriteBatch::new();
+    assert!(!b.push(&PersistFrame::order_upsert_v2(p)));
+    assert_eq!(b.skip_counts().upsert_bad_code, 1);
+}
+
+/// The retired kinds are unknown; nothing is staged.
+#[test]
+fn retired_order_kinds_are_unknown() {
+    let old_upsert = PersistFrame::order_upsert(OrderUpsertPayload {
+        id: 1,
+        user_id: 7,
+        symbol: pack_str("BTC_USDT"),
         side: 0,
-        status: 0, // PENDING (DbOrderStatus::Pending = 0)
+        status: 0,
         _pad: [0; 6],
         order_type: pack_str("limit"),
         price: 70000.0,
@@ -16,42 +115,14 @@ fn upsert_frame(id: i64) -> PersistFrame {
         freeze_price: 70000.0,
         client_order_id: pack_str(""),
         created_at_ms: 1_700_000_000_000,
-    })
-}
-
-#[test]
-fn push_decodes_upsert_into_row() {
+    });
+    let old_delete = PersistFrame::order_delete(OrderDeletePayload { id: 1 });
+    let old_fill = PersistFrame::order_fill_update(OrderFillUpdatePayload { id: 1, filled: 0.1, status: 2, _pad: [0; 7] });
     let mut b = PgWriteBatch::new();
-    assert!(b.push(&upsert_frame(42)));
-    assert_eq!(b.upserts.len(), 1);
-    assert_eq!(b.upserts[0].id, 42);
-    assert_eq!(b.upserts[0].symbol, "BTC_USDT");
-    assert_eq!(b.upserts[0].status, "PENDING");
-    assert_eq!(b.upserts[0].price, Some(70000.0));
-}
-
-#[test]
-fn upsert_with_zero_price_becomes_null() {
-    let mut f = upsert_frame(99);
-    if let Some(mut p) = f.as_order_upsert() {
-        p.price = 0.0;
-        f = PersistFrame::order_upsert(p);
+    for frame in [old_upsert, old_delete, old_fill] {
+        assert!(!b.push(&frame));
     }
-    let mut b = PgWriteBatch::new();
-    assert!(b.push(&f));
-    assert_eq!(b.upserts[0].price, None, "zero sentinel → NULL");
-}
-
-#[test]
-fn upsert_with_unknown_status_is_skipped() {
-    let mut f = upsert_frame(1);
-    if let Some(mut p) = f.as_order_upsert() {
-        p.status = 99;
-        f = PersistFrame::order_upsert(p);
-    }
-    let mut b = PgWriteBatch::new();
-    assert!(!b.push(&f));
-    assert_eq!(b.skipped(), 1);
+    assert_eq!((b.skipped(), b.skip_counts().unknown_kind), (3, 3));
     assert!(b.is_empty());
 }
 
@@ -75,31 +146,41 @@ fn absolute_wallet_and_fund_frames_are_refused() {
 }
 
 #[test]
-fn delete_frame_closes_the_order_as_rejected() {
-    let f = PersistFrame::order_delete(OrderDeletePayload { id: 17 });
+fn fill_frame_carries_status_and_reason() {
+    let f = PersistFrame::order_fill_v2(OrderFillV2Payload {
+        id: 17,
+        filled_atoms: 3,
+        status: OrderStatus::Rejected.code(),
+        reason: OrderReason::PriceOutOfBand.code(),
+        _pad: [0; 6],
+    });
     let mut b = PgWriteBatch::new();
     assert!(b.push(&f));
     assert_eq!(b.fills.len(), 1);
-    assert_eq!((b.fills[0].id, b.fills[0].status, b.fills[0].filled_atoms), (17, "REJECTED", 0));
+    let row = &b.fills[0];
+    assert_eq!((row.id, row.status, row.reason, row.filled_atoms), (17, 6, Some(28), 3));
+    assert_eq!(b.skip_counts().terminal_without_reason, 0);
 }
 
 #[test]
 fn dedup_keeps_the_most_advanced_order_state() {
-    fn fill(id: i64, status: &'static str, filled_atoms: i64) -> FillRow {
-        FillRow { id, filled: 0.0, filled_atoms, status }
+    fn fill(id: i64, status: i16, filled_atoms: i64) -> FillRow {
+        FillRow { id, filled_atoms, status, reason: None }
     }
     let rows = vec![
-        fill(1, "COMPLETED", 10),
-        fill(1, "TRADING", 4), // late open frame after the terminal one
-        fill(2, "TRADING", 6),
-        fill(2, "TRADING", 3), // late smaller fill
-        fill(3, "TRADING", 2),
-        fill(3, "CANCELED", 2),
+        fill(1, 4, 10),
+        fill(1, 3, 4), // late open frame after the terminal one
+        fill(2, 3, 6),
+        fill(2, 3, 3), // late smaller fill
+        fill(3, 3, 2),
+        fill(3, 5, 2),
+        fill(4, 2, 0),
+        fill(4, 1, 0), // late pending after open
     ];
     let kept = dedup_most_advanced_indices(&rows, |r| (r.id, r.status, r.filled_atoms));
-    let picked: Vec<(i64, &str, i64)> =
+    let picked: Vec<(i64, i16, i64)> =
         kept.iter().map(|&i| (rows[i].id, rows[i].status, rows[i].filled_atoms)).collect();
-    assert_eq!(picked, vec![(1, "COMPLETED", 10), (2, "TRADING", 6), (3, "CANCELED", 2)]);
+    assert_eq!(picked, vec![(1, 4, 10), (2, 3, 6), (3, 5, 2), (4, 2, 0)]);
 }
 
 #[test]
@@ -154,40 +235,21 @@ fn dedup_accounts_keeps_last_per_user_asset() {
 
 #[test]
 fn fill_with_unknown_status_skipped() {
-    // Wire encoding is 0..=4 (DbOrderStatus). 99 is out-of-range.
-    let f = PersistFrame::order_fill_update(OrderFillUpdatePayload {
-        id: 5,
-        filled: 0.1,
-        status: 99,
-        _pad: [0; 7],
-    });
+    // OrderStatus codes are 1..=7; 0 and 99 are not statuses.
     let mut b = PgWriteBatch::new();
-    assert!(!b.push(&f));
-    assert_eq!(b.skipped(), 1);
+    for status in [0, 99] {
+        let f = PersistFrame::order_fill_v2(OrderFillV2Payload { id: 5, filled_atoms: 1, status, reason: 0, _pad: [0; 6] });
+        assert!(!b.push(&f));
+    }
+    assert_eq!((b.skipped(), b.skip_counts().fill_bad_status), (2, 2));
 }
 
-/// A3: push_upsert_row must return false (not silently store 0 atoms)
-/// when the quantity is non-finite (NaN / infinity).
 #[test]
-fn push_upsert_row_skips_nonfinite() {
-    use chrono::Utc;
-    let mut b = PgWriteBatch::new();
-    let ok = b.push_upsert_row(
-        1,
-        7,
-        "BTC_USDT".to_string(),
-        "buy",
-        "limit".to_string(),
-        Some(70000.0),
-        f64::NAN, // non-finite quantity
-        0.0,
-        "PENDING",
-        70000.0,
-        None,
-        Utc::now(),
-    );
-    assert!(!ok, "push_upsert_row should return false for NaN quantity");
-    assert!(b.upserts.is_empty(), "no row must be staged when quantity is NaN");
+fn order_frames_route_by_order_id() {
+    let fill = PersistFrame::order_fill_v2(OrderFillV2Payload { id: 7, filled_atoms: 0, status: 2, reason: 0, _pad: [0; 6] });
+    assert_eq!(lane_of(&upsert_frame(7), 4), 3);
+    assert_eq!(lane_of(&fill, 4), 3);
+    assert_eq!(lane_of(&upsert_frame(8), 4), 0);
 }
 
 fn transfer_applied_frame(transfer_id: i64, user_id: i64, direction: u8) -> PersistFrame {

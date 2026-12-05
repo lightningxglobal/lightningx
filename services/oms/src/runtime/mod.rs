@@ -48,6 +48,7 @@ use os::*;
 use orders::*;
 use persistence::*;
 pub(crate) use persistence::{PersistSink, SpinningQueue};
+pub(crate) use orders::{OrderRuntimeMeta, order_margin_by_user, preload_open_orders};
 use threads::*;
 
 macro_rules! counter_forward_debug {
@@ -685,7 +686,7 @@ mod tests {
         insert_order(&pg, order, user, "PENDING", ONE_USDT / 100, 0).await;
 
         let cache = Arc::new(DashMap::new());
-        preload_open_orders(&pg, boot_shard(user), false, &cache).await.unwrap();
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &cache).await.unwrap();
         assert_eq!(runtime_meta(&cache, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
 
         // The hydrated account holds that order's margin. The user is
@@ -736,7 +737,7 @@ mod tests {
         insert_buy_trade(&pg, order, 49_000 * ONE_USDT, ONE_USDT / 100).await;
 
         let restored = Arc::new(DashMap::new());
-        preload_open_orders(&pg, boot_shard(user), false, &restored).await.unwrap();
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
 
         // The same order before the restart, through the runtime fill path.
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
@@ -793,7 +794,7 @@ mod tests {
         assert_eq!(pending.get(&(order as u64)).unwrap().freeze_price, 50_000.0);
 
         let restored = DashMap::new();
-        preload_open_orders(&pg, boot_shard(user), false, &restored).await.unwrap();
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
         assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
         cleanup_boot_user(&pg, user).await;
     }
@@ -816,7 +817,7 @@ mod tests {
             .unwrap();
 
         let restored = DashMap::new();
-        preload_open_orders(&pg, boot_shard(user), false, &restored).await.unwrap();
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
         assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
         cleanup_boot_user(&pg, user).await;
     }
@@ -837,12 +838,12 @@ mod tests {
         insert_order(&pg, fine, user, "PENDING", ONE_USDT / 100, 0).await;
 
         let restored = DashMap::new();
-        preload_open_orders(&pg, boot_shard(user), false, &restored).await.unwrap();
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
         assert_eq!(runtime_meta(&restored, broken as u64).unwrap().remaining_margin_atoms, 2 * BUY_MARGIN);
         assert_eq!(runtime_meta(&restored, fine as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
 
         // Split mode keeps refusing.
-        assert!(preload_open_orders(&pg, boot_shard(user), true, &DashMap::new()).await.is_err());
+        assert!(preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), true, &DashMap::new()).await.is_err());
         cleanup_boot_user(&pg, user).await;
     }
 
@@ -863,20 +864,18 @@ mod tests {
         .unwrap();
     }
 
-    /// The boot sequence of async_main: preload, then hydrate and
-    /// re-deliver the Pending transfers.
+    /// The boot sequence of async_main: hydrate, restore the open orders
+    /// and re-deliver the Pending transfers.
     async fn boot_user_shard(
         pg: &sqlx::PgPool,
         user: i64,
     ) -> (Arc<lightning_domain::risk::RiskEngine>, crossbeam_queue::ArrayQueue<PersistFrame>) {
-        let cache = DashMap::new();
-        preload_open_orders(pg, boot_shard(user), false, &cache).await.unwrap();
         let engine = lightning_domain::risk::RiskEngine::new();
         let queue = crossbeam_queue::ArrayQueue::new(16);
         let transfers = crate::transfer::TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let shard = boot_shard(user);
         crate::transfer::sweep::hydrate_and_redeliver(
-            &engine, pg, shard, shard.unwrap(), &transfers, &queue, &order_margin_by_user(&cache),
+            &engine, pg, shard, shard.unwrap(), &transfers, &queue, &DashMap::new(), false,
         )
         .await
         .unwrap();
@@ -932,6 +931,26 @@ mod tests {
         let _ = sqlx::query("DELETE FROM transfers WHERE user_id = $1").bind(user).execute(&pg).await;
         let _ = sqlx::query("DELETE FROM accounts WHERE user_id = $1").bind(user).execute(&pg).await;
         cleanup_boot_user(&pg, user).await;
+    }
+
+    /// A quick restart: pg-writer lands the dead process's order row after
+    /// the open orders were read but before the hydrate (the account
+    /// snapshot that reserves its margin came first). Boot must keep it.
+    #[tokio::test]
+    async fn boot_keeps_an_order_row_that_lands_before_the_hydrate() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        insert_risk_account(&pg, user, 100 * ONE_USDT, BUY_MARGIN, 2).await;
+        // Lands where async_main used to have read the open orders already.
+        insert_order(&pg, boot_order_id(), user, "PENDING", ONE_USDT / 100, 0).await;
+
+        let (engine, _) = boot_user_shard(&pg, user).await;
+        let order_margin = engine.account_view(user).unwrap().order_margin;
+        cleanup_boot_user(&pg, user).await;
+        assert_eq!(order_margin, BUY_MARGIN);
     }
 
     /// No open order left: a stale persisted order margin goes to 0.
@@ -1034,6 +1053,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         }
     }
 
+    // Filled by the boot hydrate, from the same snapshot as the accounts.
     let open_order_meta: std::sync::Arc<DashMap<u64, OrderRuntimeMeta>> =
         std::sync::Arc::new(DashMap::new());
     let forwarded_order_origin: std::sync::Arc<DashMap<u64, u16>> =
@@ -1042,12 +1062,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         std::sync::Arc::new(DashMap::new());
     let forwarded_engine_to_public: std::sync::Arc<DashMap<u64, u64>> =
         std::sync::Arc::new(DashMap::new());
-    preload_open_orders(&pool, oms_shard, oms_mode, &open_order_meta).await?;
-    tracing::info!(
-        "Order runtime cache preloaded ({} open orders)",
-        open_order_meta.len()
-    );
-
     // ── Aeron setup ───────────────────────────────────────────────────────────
     let client = Arc::new(
         AeronClient::new(&aeron_dir())
@@ -1484,8 +1498,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         lightning_domain::counter_shard::counter_shard_for_desk_id(desk_id as u16),
         lightning_domain::counter_shard::counter_shard_count(),
     ));
-    // Hydrate and re-deliver the Pending transfers of the same snapshot,
-    // before anything is served (see transfer::sweep::hydrate_and_redeliver).
+    // Hydrate, restore the open orders and re-deliver the Pending transfers
+    // of the same snapshot, before anything is served (see
+    // transfer::sweep::hydrate_and_redeliver).
     match crate::transfer::sweep::hydrate_and_redeliver(
         &risk_engine,
         &pool,
@@ -1493,14 +1508,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         transfer_owner,
         &transfers,
         &persist_pub,
-        &order_margin_by_user(&open_order_meta),
+        &open_order_meta,
+        oms_mode,
     )
     .await
     {
         Ok(stats) => tracing::info!(
-            "Risk engine hydrated: {} accounts, {} positions, insurance fund {} cents",
+            "Risk engine hydrated: {} accounts, {} positions, {} open orders, insurance fund {} cents",
             stats.accounts,
             stats.positions,
+            open_order_meta.len(),
             stats.insurance_fund_atoms
         ),
         Err(e) => panic!("risk hydrate failed — refusing to trade blind: {e}"),

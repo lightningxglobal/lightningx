@@ -111,7 +111,7 @@ pub(crate) fn remove_runtime_order(cache: &DashMap<u64, OrderRuntimeMeta>, order
 /// below what it still holds: over-reserving only delays a transfer until
 /// the order is cancelled or filled.
 pub(crate) async fn preload_open_orders(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     oms_shard: Option<(u16, u16)>,
     refuse_inconsistent: bool,
     open_order_meta: &DashMap<u64, OrderRuntimeMeta>,
@@ -126,7 +126,7 @@ pub(crate) async fn preload_open_orders(
                 quantity, filled
          FROM orders WHERE status IN ('PENDING','TRADING')",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     let mut executions = HashMap::<i64, Vec<(i64, i64)>>::new();
     // A single desk owns every user: shard 0 of 1.
@@ -145,7 +145,7 @@ pub(crate) async fn preload_open_orders(
         )
         .bind(i64::from(count))
         .bind(i64::from(shard))
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
         for (order, price, size) in fills {
             executions.entry(order).or_default().push((price, size));

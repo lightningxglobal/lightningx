@@ -4,19 +4,22 @@
 //! rather than dumping the `Order` memory layout (which has private
 //! padding): a snapshot must survive struct-layout churn.
 //!
-//!   [u8;4] magic "ESN1"
+//!   [u8;4] magic "ESN2"
 //!   u64    next_order_id
 //!   u64    trade_sequence
 //!   u32    order_count
 //!   order_count × {
-//!     u64 id, u8 side(0=buy,1=sell), u8 tif(0..3), i64 price_ticks,
+//!     u64 id, u8 side (model `Side` code), u8 tif (model `TimeInForce`
+//!     code), i64 price_ticks,
 //!     i64 quantity_lots, u64 timestamp
 //!   }
 
 use crate::engine::EngineSnapshot;
 use crate::order::{Order, Side, TimeInForce};
 
-const MAGIC: &[u8; 4] = b"ESN1";
+// ESN2: side / TIF bytes are lightning-model codes (1-based). ESN1 used
+// 0-based bytes and is refused (the deploy wipes snapshots).
+const MAGIC: &[u8; 4] = b"ESN2";
 
 pub fn serialize(snap: &EngineSnapshot) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + snap.orders.len() * 34);
@@ -26,16 +29,8 @@ pub fn serialize(snap: &EngineSnapshot) -> Vec<u8> {
     out.extend_from_slice(&(snap.orders.len() as u32).to_le_bytes());
     for o in &snap.orders {
         out.extend_from_slice(&o.id.to_le_bytes());
-        out.push(match o.side {
-            Side::Buy => 0,
-            Side::Sell => 1,
-        });
-        out.push(match o.time_in_force {
-            TimeInForce::GTC => 0,
-            TimeInForce::IOC => 1,
-            TimeInForce::FOK => 2,
-            TimeInForce::PostOnly => 3,
-        });
+        out.push(o.side.code());
+        out.push(o.time_in_force.code());
         out.extend_from_slice(&o.price_ticks.to_le_bytes());
         out.extend_from_slice(&o.quantity_lots.to_le_bytes());
         out.extend_from_slice(&o.timestamp.to_le_bytes());
@@ -57,18 +52,8 @@ pub fn deserialize(buf: &[u8]) -> Option<EngineSnapshot> {
             return None;
         }
         let id = u64::from_le_bytes(buf[p..p + 8].try_into().ok()?);
-        let side = match buf[p + 8] {
-            0 => Side::Buy,
-            1 => Side::Sell,
-            _ => return None,
-        };
-        let tif = match buf[p + 9] {
-            0 => TimeInForce::GTC,
-            1 => TimeInForce::IOC,
-            2 => TimeInForce::FOK,
-            3 => TimeInForce::PostOnly,
-            _ => return None,
-        };
+        let side = Side::from_code(buf[p + 8])?;
+        let tif = TimeInForce::from_code(buf[p + 9])?;
         let price_ticks = i64::from_le_bytes(buf[p + 10..p + 18].try_into().ok()?);
         let quantity_lots = i64::from_le_bytes(buf[p + 18..p + 26].try_into().ok()?);
         let timestamp = u64::from_le_bytes(buf[p + 26..p + 34].try_into().ok()?);
@@ -165,6 +150,41 @@ mod tests {
             assert_eq!(a.timestamp, b.timestamp);
             assert_eq!(a.time_in_force, b.time_in_force);
         }
+    }
+
+    #[test]
+    fn snapshot_uses_model_codes_and_refuses_esn1() {
+        let snap = EngineSnapshot {
+            orders: vec![Order::new(7, Side::Buy, 49_000, 10, TimeInForce::GTC, 100)],
+            next_order_id: 8,
+            trade_sequence: 3,
+        };
+        let bytes = serialize(&snap);
+        assert_eq!(&bytes[0..4], b"ESN2");
+        // Order record starts after the 24-byte header: u64 id, then side, then TIF.
+        assert_eq!(bytes[24 + 8], 1, "buy = model code 1");
+        assert_eq!(bytes[24 + 9], 1, "gtc = model code 1");
+
+        let sell = EngineSnapshot {
+            orders: vec![Order::new(9, Side::Sell, 50_000, 1, TimeInForce::PostOnly, 1)],
+            ..EngineSnapshot::default()
+        };
+        let sell_bytes = serialize(&sell);
+        assert_eq!(sell_bytes[24 + 8], 2, "sell = model code 2");
+        assert_eq!(sell_bytes[24 + 9], 4, "post_only = model code 4");
+
+        // An old ESN1 buffer (otherwise well formed) is refused.
+        let mut old = bytes.clone();
+        old[0..4].copy_from_slice(b"ESN1");
+        assert!(deserialize(&old).is_none());
+
+        // Zero (the old buy / gtc byte) is not a valid code.
+        let mut zero_side = bytes.clone();
+        zero_side[24 + 8] = 0;
+        assert!(deserialize(&zero_side).is_none());
+        let mut zero_tif = bytes;
+        zero_tif[24 + 9] = 0;
+        assert!(deserialize(&zero_tif).is_none());
     }
 
     #[test]

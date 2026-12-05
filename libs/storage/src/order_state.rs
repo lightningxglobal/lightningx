@@ -1,4 +1,5 @@
-use lightning_matching_core::engine::OrderStatus;
+use lightning_matching_core::engine::PlaceOrderResult;
+use lightning_model::OrderStatus;
 use lightning_transport::order_update_kind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,27 +81,34 @@ pub const fn ws_status_from_update_kind(kind: u8) -> WsOrderStatus {
     }
 }
 
-pub const fn db_status_from_engine(status: OrderStatus) -> DbOrderStatus {
-    match status {
-        OrderStatus::Accepted => DbOrderStatus::Pending,
+// Temporary (deleted in Tasks 5/8): these keep the DB / WS status of the
+// in-process engine path exactly as before the model statuses. They take the
+// whole result because a partially filled IOC and a zero-fill IOC are both
+// `Canceled`; only `filled_lots` tells the old PartiallyFilled from Rejected.
+pub fn db_status_from_engine(result: &PlaceOrderResult) -> DbOrderStatus {
+    match result.status {
+        OrderStatus::Open => DbOrderStatus::Pending,
         OrderStatus::PartiallyFilled => DbOrderStatus::Trading,
         OrderStatus::Filled => DbOrderStatus::Completed,
-        OrderStatus::Cancelled => DbOrderStatus::Canceled,
-        OrderStatus::Rejected => DbOrderStatus::Rejected,
+        OrderStatus::Canceled if result.filled_lots > 0 => DbOrderStatus::Trading,
+        // The engine never reports Pending / Rejected / Untriggered.
+        OrderStatus::Canceled
+        | OrderStatus::Rejected
+        | OrderStatus::Pending
+        | OrderStatus::Untriggered => DbOrderStatus::Rejected,
     }
 }
 
-pub const fn ws_status_from_engine(
-    status: OrderStatus,
-    cancelled_after_fill: bool,
-) -> WsOrderStatus {
-    match status {
-        OrderStatus::Accepted => WsOrderStatus::Open,
+pub fn ws_status_from_engine(result: &PlaceOrderResult) -> WsOrderStatus {
+    match result.status {
+        OrderStatus::Open => WsOrderStatus::Open,
         OrderStatus::PartiallyFilled => WsOrderStatus::PartialFill,
         OrderStatus::Filled => WsOrderStatus::Filled,
-        OrderStatus::Cancelled if cancelled_after_fill => WsOrderStatus::PartialFill,
-        OrderStatus::Cancelled => WsOrderStatus::Canceled,
-        OrderStatus::Rejected => WsOrderStatus::Rejected,
+        OrderStatus::Canceled if result.filled_lots > 0 => WsOrderStatus::PartialFill,
+        OrderStatus::Canceled
+        | OrderStatus::Rejected
+        | OrderStatus::Pending
+        | OrderStatus::Untriggered => WsOrderStatus::Rejected,
     }
 }
 
@@ -115,6 +123,7 @@ pub const fn maker_ws_status_from_db_status(status: &str) -> WsOrderStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lightning_model::OrderReason;
 
     #[test]
     fn maps_aeron_update_kind_to_db_and_ws_status() {
@@ -136,19 +145,48 @@ mod tests {
         );
     }
 
+    fn engine_result(status: OrderStatus, filled_lots: i64) -> PlaceOrderResult {
+        let reason = match status {
+            OrderStatus::Canceled => Some(OrderReason::IocRemainder),
+            _ => None,
+        };
+        PlaceOrderResult {
+            order_id: 1,
+            filled_lots,
+            status,
+            reason,
+            fills: Default::default(),
+        }
+    }
+
+    // Until Tasks 5/8 replace these mappers, the DB / WS status of every
+    // engine outcome must stay what the old Accepted / PartiallyFilled /
+    // Filled / Rejected statuses produced.
     #[test]
-    fn maps_engine_status_to_db_and_ws_status() {
-        assert_eq!(
-            db_status_from_engine(OrderStatus::Filled),
-            DbOrderStatus::Completed
-        );
-        assert_eq!(
-            ws_status_from_engine(OrderStatus::Cancelled, true),
-            WsOrderStatus::PartialFill
-        );
-        assert_eq!(
-            ws_status_from_engine(OrderStatus::Cancelled, false),
-            WsOrderStatus::Canceled
-        );
+    fn maps_engine_result_to_db_and_ws_status_as_before() {
+        let cases = [
+            // GTC / PostOnly rests untouched (old Accepted)
+            (engine_result(OrderStatus::Open, 0), DbOrderStatus::Pending, WsOrderStatus::Open),
+            // GTC partial, rests (old PartiallyFilled)
+            (
+                engine_result(OrderStatus::PartiallyFilled, 3),
+                DbOrderStatus::Trading,
+                WsOrderStatus::PartialFill,
+            ),
+            // fully filled (old Filled)
+            (engine_result(OrderStatus::Filled, 5), DbOrderStatus::Completed, WsOrderStatus::Filled),
+            // IOC / market partial, remainder dropped (old PartiallyFilled)
+            (
+                engine_result(OrderStatus::Canceled, 3),
+                DbOrderStatus::Trading,
+                WsOrderStatus::PartialFill,
+            ),
+            // IOC / market / FOK / PostOnly without fill (old Rejected)
+            (engine_result(OrderStatus::Canceled, 0), DbOrderStatus::Rejected, WsOrderStatus::Rejected),
+        ];
+        for (result, db, ws) in cases {
+            assert_eq!(db_status_from_engine(&result), db, "{result:?}");
+            assert_eq!(ws_status_from_engine(&result), ws, "{result:?}");
+        }
     }
 }

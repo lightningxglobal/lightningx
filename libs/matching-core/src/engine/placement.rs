@@ -75,19 +75,13 @@ impl MatchingEngine {
     #[inline]
     pub(super) fn handle_market_order(&mut self, order: Order) -> OrderResult<PlaceOrderResult> {
         let filled_lots = self.match_order(order)?;
-
-        let status = if filled_lots >= order.quantity_lots {
-            OrderStatus::Filled
-        } else if filled_lots > 0 {
-            OrderStatus::PartiallyFilled
-        } else {
-            OrderStatus::Rejected
-        };
+        let (status, reason) = ioc_outcome(filled_lots, order.quantity_lots);
 
         Ok(PlaceOrderResult {
             order_id: order.id,
             filled_lots: filled_lots,
             status,
+            reason,
             fills: self.fills_buf.clone(),
         })
     }
@@ -111,7 +105,8 @@ impl MatchingEngine {
                 return Ok(PlaceOrderResult {
                     order_id: order.id,
                     filled_lots: 0,
-                    status: OrderStatus::Rejected,
+                    status: OrderStatus::Canceled,
+                    reason: Some(OrderReason::PostOnlyWouldTake),
                     fills: SmallVec::new(),
                 });
             }
@@ -130,7 +125,8 @@ impl MatchingEngine {
         Ok(PlaceOrderResult {
             order_id: order.id,
             filled_lots: 0,
-            status: OrderStatus::Accepted,
+            status: OrderStatus::Open,
+            reason: None,
             fills: SmallVec::new(),
         })
     }
@@ -160,7 +156,8 @@ impl MatchingEngine {
             return Ok(PlaceOrderResult {
                 order_id: order.id,
                 filled_lots: 0,
-                status: OrderStatus::Rejected,
+                status: OrderStatus::Canceled,
+                reason: Some(OrderReason::FokNotFilled),
                 fills: SmallVec::new(),
             });
         }
@@ -171,6 +168,7 @@ impl MatchingEngine {
             order_id: order.id,
             filled_lots: filled_lots,
             status: OrderStatus::Filled,
+            reason: None,
             fills: self.fills_buf.clone(),
         })
     }
@@ -179,19 +177,13 @@ impl MatchingEngine {
     #[inline]
     pub(super) fn handle_ioc(&mut self, order: Order) -> OrderResult<PlaceOrderResult> {
         let filled_lots = self.match_order(order)?;
-
-        let status = if filled_lots >= order.quantity_lots {
-            OrderStatus::Filled
-        } else if filled_lots > 0 {
-            OrderStatus::PartiallyFilled
-        } else {
-            OrderStatus::Rejected
-        };
+        let (status, reason) = ioc_outcome(filled_lots, order.quantity_lots);
 
         Ok(PlaceOrderResult {
             order_id: order.id,
             filled_lots: filled_lots,
             status,
+            reason,
             fills: self.fills_buf.clone(),
         })
     }
@@ -213,13 +205,14 @@ impl MatchingEngine {
         } else if filled_lots > 0 {
             OrderStatus::PartiallyFilled
         } else {
-            OrderStatus::Accepted
+            OrderStatus::Open
         };
 
         Ok(PlaceOrderResult {
             order_id: order.id,
             filled_lots: filled_lots,
             status,
+            reason: None,
             fills: self.fills_buf.clone(),
         })
     }
@@ -280,5 +273,19 @@ impl MatchingEngine {
     pub(super) fn publish_event(&self, _event: &MatchingEvent) {
         // 在当前实现中，我们不连接Aeron。
         // 在生产环境中，这里会将事件发送到Aeron。
+    }
+}
+
+/// Outcome of an order that never rests (IOC or market): fully filled, or
+/// canceled with whatever it filled and the remainder dropped.
+#[inline(always)]
+fn ioc_outcome(
+    filled_lots: QuantityLots,
+    quantity_lots: QuantityLots,
+) -> (OrderStatus, Option<OrderReason>) {
+    if filled_lots >= quantity_lots {
+        (OrderStatus::Filled, None)
+    } else {
+        (OrderStatus::Canceled, Some(OrderReason::IocRemainder))
     }
 }

@@ -620,7 +620,7 @@ pub(crate) async fn handle_place_order(
             }
         };
 
-        let db_status = db_status_from_engine(result.status).as_str();
+        let db_status = db_status_from_engine(&result).as_str();
         let filled_qty = rules.lots_to_quantity(result.filled_lots);
 
         let _ = sqlx::query(
@@ -636,7 +636,8 @@ pub(crate) async fn handle_place_order(
         .execute(s.db.as_ref())
         .await;
 
-        if result.status == OrderStatus::Rejected {
+        // Zero-fill IOC / market / FOK / PostOnly (formerly `Rejected`).
+        if result.status == OrderStatus::Canceled && result.filled_lots == 0 {
             s.risk_engine
                 .release_order_margin(user_id, initial_margin_atoms);
             return (
@@ -753,10 +754,10 @@ pub(crate) async fn handle_place_order(
             }
         }
 
+        // An IOC partial now ends `Canceled` with a fill (zero-fill returned above).
         let terminal_ioc_partial = fixed_order.time_in_force == TimeInForce::IOC
-            && result.status == OrderStatus::PartiallyFilled;
-        if matches!(result.status, OrderStatus::Cancelled | OrderStatus::Filled)
-            || terminal_ioc_partial
+            && result.status == OrderStatus::Canceled;
+        if result.status == OrderStatus::Filled || terminal_ioc_partial
         {
             let remaining_margin = initial_margin_atoms.saturating_sub(consumed_margin_atoms);
             if remaining_margin > 0 {
@@ -831,7 +832,7 @@ pub(crate) async fn handle_place_order(
 
         crate::entry::ws::broadcast_depth_pub(&s, &req.symbol);
 
-        let ws_status = ws_status_from_engine(result.status, false);
+        let ws_status = ws_status_from_engine(&result);
         if let Some(tx) = s.user_tx.get(user_id) {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

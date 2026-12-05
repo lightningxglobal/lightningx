@@ -554,7 +554,7 @@ pub(super) async fn ws_place_orders(
             }
         };
 
-        let db_status = db_status_from_engine(result.status).as_str();
+        let db_status = db_status_from_engine(&result).as_str();
         let filled_qty = rules.lots_to_quantity(result.filled_lots);
         let _ = sqlx::query(
             "UPDATE orders SET status = $1, filled_atoms = $2, updated_at = NOW() WHERE id = $3",
@@ -565,7 +565,8 @@ pub(super) async fn ws_place_orders(
         .execute(state.db.as_ref())
         .await;
 
-        if result.status == OrderStatus::Rejected {
+        // Zero-fill IOC / market / FOK / PostOnly (formerly `Rejected`).
+        if result.status == OrderStatus::Canceled && result.filled_lots == 0 {
             if side == "buy" {
                 let p = price.or(best_opposing_price).unwrap_or(0.0);
                 if p > 0.0 {

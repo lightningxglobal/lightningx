@@ -105,7 +105,7 @@ fn test_market_order_empty_book() {
     let buy_market = Order::new_market(1, Side::Buy, 10, 0);
     let result = engine.place_order(buy_market).unwrap();
 
-    assert_eq!(result.status, OrderStatus::Rejected);
+    assert_eq!(result.status, OrderStatus::Canceled);
     assert_eq!(result.filled_lots, 0);
 }
 
@@ -120,7 +120,7 @@ fn test_market_sell_empty_book_rejected() {
     let sell_market = Order::new_market(1, Side::Sell, 10, 0);
     let result = engine.place_order(sell_market).unwrap();
 
-    assert_eq!(result.status, OrderStatus::Rejected);
+    assert_eq!(result.status, OrderStatus::Canceled);
     assert_eq!(result.filled_lots, 0);
 }
 
@@ -136,7 +136,7 @@ fn test_market_buy_with_only_bids_rejected() {
     let buy_market = Order::new_market(2, Side::Buy, 5, 0);
     let result = engine.place_order(buy_market).unwrap();
 
-    assert_eq!(result.status, OrderStatus::Rejected);
+    assert_eq!(result.status, OrderStatus::Canceled);
     assert_eq!(result.filled_lots, 0);
 }
 
@@ -173,7 +173,7 @@ fn test_market_sell_with_only_asks_rejected() {
     let sell_market = Order::new_market(2, Side::Sell, 5, 0);
     let result = engine.place_order(sell_market).unwrap();
 
-    assert_eq!(result.status, OrderStatus::Rejected);
+    assert_eq!(result.status, OrderStatus::Canceled);
     assert_eq!(result.filled_lots, 0);
 }
 
@@ -190,7 +190,7 @@ fn test_market_order_partial_fill() {
     let buy_market = Order::new_market(2, Side::Buy, 10, 0);
     let result = engine.place_order(buy_market).unwrap();
 
-    assert_eq!(result.status, OrderStatus::PartiallyFilled);
+    assert_eq!(result.status, OrderStatus::Canceled);
     assert_eq!(result.filled_lots, 5);
 }
 
@@ -454,7 +454,7 @@ fn test_stale_cache_does_not_miss_cheaper_ask() {
         .unwrap();
     assert_eq!(
         r0.status,
-        OrderStatus::Rejected,
+        OrderStatus::Canceled,
         "no match at 74,333.80 when cheapest ask is 74,333.90"
     );
 
@@ -575,7 +575,7 @@ fn test_stale_cache_does_not_miss_higher_bid() {
     let r0 = engine
         .place_order(Order::new(10, Side::Sell, 90, 1, TimeInForce::IOC, 0))
         .unwrap();
-    assert_eq!(r0.status, OrderStatus::Rejected);
+    assert_eq!(r0.status, OrderStatus::Canceled);
 
     // Add new bid@100 (better than cached 80).  Cache must be invalidated.
     engine
@@ -597,7 +597,7 @@ fn test_stale_cache_does_not_miss_higher_bid() {
 // ── Round 1: IOC semantics ─────────────────────────────────────────────────
 
 #[test]
-fn test_ioc_partial_fill_returns_partially_filled() {
+fn test_ioc_partial_fill_returns_canceled_with_fill() {
     let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
 
     // 3 lots available
@@ -605,11 +605,11 @@ fn test_ioc_partial_fill_returns_partially_filled() {
         .place_order(Order::new(1, Side::Sell, 100, 3, TimeInForce::GTC, 0))
         .unwrap();
 
-    // IOC wants 5, only 3 available → PartiallyFilled, no resting remainder
+    // IOC wants 5, only 3 available → Canceled with 3 filled, no resting remainder
     let r = engine
         .place_order(Order::new(10, Side::Buy, 100, 5, TimeInForce::IOC, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::PartiallyFilled);
+    assert_eq!(r.status, OrderStatus::Canceled);
     assert_eq!(r.filled_lots, 3);
 
     // The ask at 100 is fully consumed, nothing left in book for either side
@@ -631,7 +631,7 @@ fn test_ioc_no_liquidity_rejected() {
     let r = engine
         .place_order(Order::new(1, Side::Buy, 100, 5, TimeInForce::IOC, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Rejected);
+    assert_eq!(r.status, OrderStatus::Canceled);
     assert_eq!(r.filled_lots, 0);
     assert!(
         engine.get_top_levels(5, true).is_empty(),
@@ -686,7 +686,7 @@ fn test_fok_rejected_when_depth_insufficient() {
     let r = engine
         .place_order(Order::new(10, Side::Buy, 100, 5, TimeInForce::FOK, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Rejected);
+    assert_eq!(r.status, OrderStatus::Canceled);
     assert_eq!(r.filled_lots, 0);
 }
 
@@ -702,7 +702,7 @@ fn test_fok_rejection_does_not_consume_makers() {
     let r = engine
         .place_order(Order::new(10, Side::Buy, 100, 5, TimeInForce::FOK, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Rejected);
+    assert_eq!(r.status, OrderStatus::Canceled);
 
     let asks = engine.get_top_levels(5, false);
     assert_eq!(
@@ -760,7 +760,7 @@ fn test_fok_rejected_when_price_not_crossable() {
     let r = engine
         .place_order(Order::new(10, Side::Buy, 105, 5, TimeInForce::FOK, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Rejected);
+    assert_eq!(r.status, OrderStatus::Canceled);
 
     let asks = engine.get_top_levels(5, false);
     assert_eq!(asks, vec![(110, 5)], "ask must be intact");
@@ -780,7 +780,7 @@ fn test_post_only_buy_rejected_when_crosses_ask() {
     let r = engine
         .place_order(Order::new(10, Side::Buy, 100, 3, TimeInForce::PostOnly, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Rejected);
+    assert_eq!(r.status, OrderStatus::Canceled);
     assert_eq!(r.filled_lots, 0);
 
     // The ask must still be intact (PostOnly never partially fills)
@@ -802,7 +802,7 @@ fn test_post_only_buy_rejected_when_price_above_best_ask() {
     let r = engine
         .place_order(Order::new(10, Side::Buy, 110, 3, TimeInForce::PostOnly, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Rejected);
+    assert_eq!(r.status, OrderStatus::Canceled);
 
     let asks = engine.get_top_levels(5, false);
     assert_eq!(asks, vec![(100, 5)], "ask must be intact");
@@ -820,7 +820,7 @@ fn test_post_only_buy_accepted_when_below_best_ask() {
     let r = engine
         .place_order(Order::new(10, Side::Buy, 90, 3, TimeInForce::PostOnly, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Accepted);
+    assert_eq!(r.status, OrderStatus::Open);
     assert_eq!(r.filled_lots, 0);
 
     let bids = engine.get_top_levels(5, true);
@@ -834,7 +834,7 @@ fn test_post_only_accepted_with_empty_book() {
     let r = engine
         .place_order(Order::new(1, Side::Sell, 100, 5, TimeInForce::PostOnly, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Accepted);
+    assert_eq!(r.status, OrderStatus::Open);
 
     let asks = engine.get_top_levels(5, false);
     assert_eq!(asks, vec![(100, 5)]);
@@ -852,7 +852,7 @@ fn test_post_only_sell_rejected_when_crosses_bid() {
     let r = engine
         .place_order(Order::new(10, Side::Sell, 100, 3, TimeInForce::PostOnly, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Rejected);
+    assert_eq!(r.status, OrderStatus::Canceled);
 
     let bids = engine.get_top_levels(5, true);
     assert_eq!(bids, vec![(100, 5)], "bid must be intact");
@@ -896,7 +896,7 @@ fn test_gtc_no_match_rests_full_order() {
     let r = engine
         .place_order(Order::new(2, Side::Buy, 90, 5, TimeInForce::GTC, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Accepted);
+    assert_eq!(r.status, OrderStatus::Open);
     assert_eq!(r.filled_lots, 0);
 
     let bids = engine.get_top_levels(5, true);
@@ -1262,7 +1262,7 @@ fn test_cancelled_slot_reused_by_new_order() {
     let r = engine
         .place_order(Order::new(4, Side::Buy, 65, 5, TimeInForce::GTC, 0))
         .unwrap();
-    assert_eq!(r.status, OrderStatus::Accepted);
+    assert_eq!(r.status, OrderStatus::Open);
     assert_eq!(engine.stats().pools.orders_capacity, 2);
 
     let bids = engine.get_top_levels(5, true);
@@ -1617,4 +1617,189 @@ fn test_match_orders_batch_mixed_limit_and_market() {
 
     // 10 remaining in ask
     assert_eq!(engine.get_top_levels(5, false), vec![(100, 10)]);
+}
+
+// ── Outcome table: model status + reason per place_order result ────────────
+
+mod outcome_table {
+    use super::*;
+    use lightning_model::{OrderReason, OrderStatus};
+
+    #[test]
+    fn gtc_untouched_is_open() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        let r = engine
+            .place_order(Order::new(1, Side::Buy, 100, 5, TimeInForce::GTC, 0))
+            .unwrap();
+        assert_eq!(r.status, OrderStatus::Open);
+        assert_eq!(r.reason, None);
+        assert_eq!(r.filled_lots, 0);
+        assert!(r.fills.is_empty());
+        assert!(engine.contains_order(1), "GTC rests on the book");
+        assert_eq!(engine.get_top_levels(5, true), vec![(100, 5)]);
+    }
+
+    #[test]
+    fn post_only_untouched_is_open() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        let r = engine
+            .place_order(Order::new(1, Side::Sell, 100, 5, TimeInForce::PostOnly, 0))
+            .unwrap();
+        assert_eq!(r.status, OrderStatus::Open);
+        assert_eq!(r.reason, None);
+        assert!(engine.contains_order(1));
+    }
+
+    #[test]
+    fn gtc_partial_rests_partially_filled() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        engine
+            .place_order(Order::new(1, Side::Sell, 100, 3, TimeInForce::GTC, 0))
+            .unwrap();
+        let r = engine
+            .place_order(Order::new(10, Side::Buy, 100, 10, TimeInForce::GTC, 0))
+            .unwrap();
+        assert_eq!(r.status, OrderStatus::PartiallyFilled);
+        assert_eq!(r.reason, None);
+        assert_eq!(r.filled_lots, 3);
+        assert_eq!(r.fills.len(), 1);
+        assert!(engine.contains_order(10), "remainder rests");
+        assert_eq!(engine.get_top_levels(5, true), vec![(100, 7)]);
+    }
+
+    #[test]
+    fn fully_filled_has_no_reason() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        engine
+            .place_order(Order::new(1, Side::Sell, 100, 20, TimeInForce::GTC, 0))
+            .unwrap();
+        for (id, tif) in [
+            (10, TimeInForce::GTC),
+            (11, TimeInForce::IOC),
+            (12, TimeInForce::FOK),
+        ] {
+            let r = engine
+                .place_order(Order::new(id, Side::Buy, 100, 5, tif, 0))
+                .unwrap();
+            assert_eq!(r.status, OrderStatus::Filled, "{tif:?}");
+            assert_eq!(r.reason, None, "{tif:?}");
+            assert_eq!(r.filled_lots, 5, "{tif:?}");
+        }
+        let r = engine.place_order(Order::new_market(13, Side::Buy, 5, 0)).unwrap();
+        assert_eq!(r.status, OrderStatus::Filled);
+        assert_eq!(r.reason, None);
+    }
+
+    #[test]
+    fn ioc_without_liquidity_is_canceled_ioc_remainder() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        let r = engine
+            .place_order(Order::new(1, Side::Buy, 100, 5, TimeInForce::IOC, 0))
+            .unwrap();
+        assert_eq!(r.status, OrderStatus::Canceled);
+        assert_eq!(r.reason, Some(OrderReason::IocRemainder));
+        assert_eq!(r.filled_lots, 0);
+        assert!(r.fills.is_empty());
+        assert!(!engine.contains_order(1), "IOC never rests");
+    }
+
+    #[test]
+    fn ioc_partial_is_canceled_with_fill() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        engine
+            .place_order(Order::new(1, Side::Sell, 100, 3, TimeInForce::GTC, 0))
+            .unwrap();
+        let r = engine
+            .place_order(Order::new(10, Side::Buy, 100, 5, TimeInForce::IOC, 0))
+            .unwrap();
+        assert_eq!(r.status, OrderStatus::Canceled);
+        assert_eq!(r.reason, Some(OrderReason::IocRemainder));
+        assert_eq!(r.filled_lots, 3);
+        assert_eq!(r.fills.len(), 1);
+        assert!(!engine.contains_order(10), "IOC remainder is dropped");
+        assert!(engine.get_top_levels(5, true).is_empty());
+    }
+
+    #[test]
+    fn market_partial_is_canceled_with_fill() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        engine
+            .place_order(Order::new(1, Side::Sell, 100, 5, TimeInForce::GTC, 0))
+            .unwrap();
+        let r = engine.place_order(Order::new_market(2, Side::Buy, 10, 0)).unwrap();
+        assert_eq!(r.status, OrderStatus::Canceled);
+        assert_eq!(r.reason, Some(OrderReason::IocRemainder));
+        assert!(r.filled_lots > 0);
+        assert_eq!(r.filled_lots, 5);
+        assert!(!engine.contains_order(2), "market remainder is dropped");
+    }
+
+    #[test]
+    fn market_without_liquidity_is_canceled_ioc_remainder() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        let r = engine.place_order(Order::new_market(1, Side::Sell, 10, 0)).unwrap();
+        assert_eq!(r.status, OrderStatus::Canceled);
+        assert_eq!(r.reason, Some(OrderReason::IocRemainder));
+        assert_eq!(r.filled_lots, 0);
+    }
+
+    #[test]
+    fn fok_unfillable_is_canceled_fok_not_filled() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        engine
+            .place_order(Order::new(1, Side::Sell, 100, 3, TimeInForce::GTC, 0))
+            .unwrap();
+        let bids_before = engine.get_top_levels(5, true);
+        let asks_before = engine.get_top_levels(5, false);
+        let r = engine
+            .place_order(Order::new(10, Side::Buy, 100, 5, TimeInForce::FOK, 0))
+            .unwrap();
+        assert_eq!(r.status, OrderStatus::Canceled);
+        assert_eq!(r.reason, Some(OrderReason::FokNotFilled));
+        assert_eq!(r.filled_lots, 0);
+        assert!(r.fills.is_empty());
+        assert_eq!(engine.get_top_levels(5, true), bids_before, "book unchanged");
+        assert_eq!(engine.get_top_levels(5, false), asks_before, "book unchanged");
+        assert!(engine.contains_order(1), "maker untouched");
+        assert!(!engine.contains_order(10));
+    }
+
+    #[test]
+    fn post_only_crossing_is_canceled_post_only_would_take() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        engine
+            .place_order(Order::new(1, Side::Sell, 100, 5, TimeInForce::GTC, 0))
+            .unwrap();
+        let r = engine
+            .place_order(Order::new(10, Side::Buy, 100, 3, TimeInForce::PostOnly, 0))
+            .unwrap();
+        assert_eq!(r.status, OrderStatus::Canceled);
+        assert_eq!(r.reason, Some(OrderReason::PostOnlyWouldTake));
+        assert_eq!(r.filled_lots, 0);
+        assert!(!engine.contains_order(10));
+        assert_eq!(engine.get_top_levels(5, false), vec![(100, 5)], "ask untouched");
+    }
+
+    #[test]
+    fn batch_placement_reports_the_same_outcomes() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        engine
+            .place_order(Order::new(1, Side::Sell, 100, 3, TimeInForce::GTC, 0))
+            .unwrap();
+        let mut batch: SmallVec<[Order; 40]> = SmallVec::new();
+        batch.push(Order::new(10, Side::Buy, 100, 5, TimeInForce::FOK, 0));
+        batch.push(Order::new(11, Side::Buy, 100, 5, TimeInForce::PostOnly, 0));
+        batch.push(Order::new(12, Side::Buy, 100, 5, TimeInForce::IOC, 0));
+        batch.push(Order::new(13, Side::Buy, 90, 5, TimeInForce::GTC, 0));
+        let rs = engine.place_orders(batch).unwrap();
+        assert_eq!(rs[0].status, OrderStatus::Canceled);
+        assert_eq!(rs[0].reason, Some(OrderReason::FokNotFilled));
+        assert_eq!(rs[1].status, OrderStatus::Canceled);
+        assert_eq!(rs[1].reason, Some(OrderReason::PostOnlyWouldTake));
+        assert_eq!(rs[2].status, OrderStatus::Canceled);
+        assert_eq!(rs[2].reason, Some(OrderReason::IocRemainder));
+        assert_eq!(rs[2].filled_lots, 3);
+        assert_eq!(rs[3].status, OrderStatus::Open);
+        assert_eq!(rs[3].reason, None);
+    }
 }

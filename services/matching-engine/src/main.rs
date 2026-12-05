@@ -13,7 +13,8 @@ use execution_journal::Event as ExecutionEvent;
 use lightning_domain::user::models::DbOrder;
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_infra::db;
-use lightning_matching_core::engine::{MatchingEngine, OrderStatus, PoolConfig};
+use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
+use lightning_model::OrderStatus;
 use lightning_matching_core::market_data::DepthSnapshotEvent;
 use lightning_matching_core::order::{Order, Side, TimeInForce};
 use lightning_transport::{

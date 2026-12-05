@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 lightning-matching-core.workspace = true
+lightning-model.workspace = true
 lightning-infra.workspace = true
 lightning-domain.workspace = true
 lightning-transport.workspace = true

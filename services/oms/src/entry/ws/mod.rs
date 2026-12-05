@@ -3,7 +3,8 @@ use crate::entry::rest::AppState;
 use lightning_domain::counter_shard::owner_shard_for_user_id;
 use lightning_domain::money::AccountBalance;
 use crate::conn::read_actor::{ConnMarketInfo, ReadConn};
-use lightning_matching_core::engine::{MatchingEngine, OrderStatus};
+use lightning_matching_core::engine::MatchingEngine;
+use lightning_model::OrderStatus;
 use lightning_matching_core::order::{Order, Side, TimeInForce};
 use lightning_storage::order_state::{
     db_status_from_engine, maker_ws_status_from_db_status, ws_status_from_engine,

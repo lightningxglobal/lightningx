@@ -565,7 +565,7 @@ pub(super) async fn ws_place_order(
     // partially fill come back as Cancelled with filled>0 — the
     // meaningful event for the trader is the partial fill, not the
     // trailing cancel of the remainder, so surface PARTIAL_FILL.
-    let db_status = db_status_from_engine(result.status).as_str();
+    let db_status = db_status_from_engine(&result).as_str();
     let filled_qty = rules.lots_to_quantity(result.filled_lots);
 
     // Update DB with fill info.
@@ -578,7 +578,8 @@ pub(super) async fn ws_place_order(
     .execute(state.db.as_ref())
     .await;
 
-    if result.status == OrderStatus::Rejected {
+    // Zero-fill IOC / market / FOK / PostOnly (formerly `Rejected`).
+    if result.status == OrderStatus::Canceled && result.filled_lots == 0 {
         // Release frozen funds — no fills occurred.
         if side == "buy" {
             let p = price.unwrap_or(freeze_price_val);
@@ -773,8 +774,10 @@ pub(super) async fn ws_place_order(
         }
 
         // Release unfilled frozen amount for IOC/FOK that partially filled.
-        if result.status == OrderStatus::Cancelled || result.status == OrderStatus::Rejected
-        {
+        // Formerly `Cancelled || Rejected`, which never held here (the engine
+        // never produced `Cancelled`; `Rejected` returned above). Translated
+        // literally so this path keeps its behaviour.
+        if result.status == OrderStatus::Canceled && result.filled_lots == 0 {
             let unfilled = qty - total_filled;
             if unfilled > 0.0 {
                 let (rel_asset, rel_amount) = if side == "buy" {
@@ -802,7 +805,7 @@ pub(super) async fn ws_place_order(
 
         // Push order_update + balance_update to this user's personal channel.
         let ws_status_byte =
-            ws_status_to_byte(ws_status_from_engine(result.status, filled_qty > 0.0));
+            ws_status_to_byte(ws_status_from_engine(&result));
         if let Some(tx) = state.user_tx.get(user_id) {
             let _ = tx.try_send((
                 ws_sbe::encode_order_update(
@@ -863,7 +866,7 @@ pub(super) async fn ws_place_order(
                 ));
             }
         }
-    } else if result.status == OrderStatus::Accepted {
+    } else if result.status == OrderStatus::Open {
         // GTC limit order resting in the book. Frozen funds STAY frozen
         // until it fills or the user cancels — releasing here would
         // double-spend when the maker fills later.

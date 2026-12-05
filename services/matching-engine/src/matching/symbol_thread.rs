@@ -615,7 +615,7 @@ pub(crate) fn spawn_symbol_thread(
                                     let filled_qty = rules.lots_to_quantity(result.filled_lots);
                                     let total_qty = rules.lots_to_quantity(req.quantity_lots);
                                     let update = match result.status {
-                                        OrderStatus::Accepted => {
+                                        OrderStatus::Open => {
                                             if uid_map
                                                 .insert(
                                                     result.order_id,
@@ -651,28 +651,18 @@ pub(crate) fn spawn_symbol_thread(
                                             )
                                         }
                                         OrderStatus::PartiallyFilled => {
-                                            // IOC never rests. Encode remaining=0 so the desk can
-                                            // apply the fill and then release the residual margin.
                                             // GTC partials remain live and need cancel routing.
-                                            let remaining = if req.time_in_force == 1 {
-                                                0.0
-                                            } else {
-                                                if uid_map
-                                                    .insert(
-                                                        result.order_id,
-                                                        (req.participant_id, response_stream_id),
-                                                    )
-                                                    .is_none()
-                                                {
-                                                    open_count_inc(
-                                                        &mut open_counts,
-                                                        req.participant_id,
-                                                    );
-                                                }
-                                                total_qty - filled_qty
-                                            };
-                                            if remaining > 0.0 {
-                                                debug_assert!(req.time_in_force != 1);
+                                            if uid_map
+                                                .insert(
+                                                    result.order_id,
+                                                    (req.participant_id, response_stream_id),
+                                                )
+                                                .is_none()
+                                            {
+                                                open_count_inc(
+                                                    &mut open_counts,
+                                                    req.participant_id,
+                                                );
                                             }
                                             OrderUpdateMsg::partial_fill(
                                                 result.order_id,
@@ -680,25 +670,30 @@ pub(crate) fn spawn_symbol_thread(
                                                 req.participant_id,
                                                 last_price,
                                                 filled_qty,
-                                                remaining,
-                                                ts,
-                                            )
-                                        }
-                                        OrderStatus::Cancelled => {
-                                            if let Some((pid, _)) =
-                                                uid_map.remove(&result.order_id)
-                                            {
-                                                open_count_dec(&mut open_counts, pid);
-                                            }
-                                            OrderUpdateMsg::cancelled(
-                                                result.order_id,
-                                                req.client_order_id,
-                                                req.participant_id,
                                                 total_qty - filled_qty,
                                                 ts,
                                             )
                                         }
-                                        OrderStatus::Rejected => OrderUpdateMsg::rejected(
+                                        // IOC / market partial: the remainder was dropped.
+                                        // Encode remaining=0 so the desk can apply the fill
+                                        // and then release the residual margin.
+                                        OrderStatus::Canceled if result.filled_lots > 0 => {
+                                            OrderUpdateMsg::partial_fill(
+                                                result.order_id,
+                                                req.client_order_id,
+                                                req.participant_id,
+                                                last_price,
+                                                filled_qty,
+                                                0.0,
+                                                ts,
+                                            )
+                                        }
+                                        // Zero-fill IOC / market / FOK / PostOnly. The engine
+                                        // never reports Rejected / Pending / Untriggered.
+                                        OrderStatus::Canceled
+                                        | OrderStatus::Rejected
+                                        | OrderStatus::Pending
+                                        | OrderStatus::Untriggered => OrderUpdateMsg::rejected(
                                             req.client_order_id,
                                             req.participant_id,
                                             3,

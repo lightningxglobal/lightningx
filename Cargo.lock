@@ -1577,6 +1577,7 @@ name = "lightning-matching-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "lightning-model",
  "parking_lot",
  "rand 0.8.6",
  "rtrb",
@@ -1596,6 +1597,7 @@ dependencies = [
  "lightning-domain",
  "lightning-infra",
  "lightning-matching-core",
+ "lightning-model",
  "lightning-transport",
  "sqlx",
  "tokio",

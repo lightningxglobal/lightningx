@@ -3,7 +3,8 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::engine::{MatchingEngine, OrderStatus, PoolConfig};
+    use crate::engine::{MatchingEngine, PoolConfig};
+    use lightning_model::OrderStatus;
     use crate::error::MatchingEngineError;
     use crate::order::{Order, Side, TimeInForce};
 

@@ -1,25 +1,7 @@
 pub type PriceTicks = i64;
 pub type QuantityLots = i64;
 
-/// 订单方向
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    Buy,
-    Sell,
-}
-
-/// 委托类型
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimeInForce {
-    /// Good Till Cancel - 一直有效直到成交或撤销
-    GTC,
-    /// Immediate Or Cancel - 立即成交，未成交部分取消
-    IOC,
-    /// Fill Or Kill - 全部成交或完全取消
-    FOK,
-    /// Post-Only - 只挂单，不吃单
-    PostOnly,
-}
+pub use lightning_model::{Side, TimeInForce};
 
 /// 订单结构，64字节对齐
 #[repr(C, align(64))]

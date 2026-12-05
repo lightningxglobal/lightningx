@@ -9,6 +9,7 @@ use crate::book::orderbook_impl::OrderBookWrapper;
 use crate::book::pools::Pools;
 use crate::book::skiplist::{SkipList, SortOrder};
 use crate::time_provider;
+use lightning_model::{OrderReason, OrderStatus};
 use crate::trade::Trade;
 use rtrb::Producer;
 use smallvec::SmallVec;
@@ -287,18 +288,11 @@ pub struct PlaceOrderResult {
     pub order_id: u64,
     pub filled_lots: QuantityLots,
     pub status: OrderStatus,
+    /// Why the order ended `Canceled` (IOC/market remainder, FOK, PostOnly);
+    /// `None` for `Open`, `PartiallyFilled` and `Filled`.
+    pub reason: Option<OrderReason>,
     /// Individual fills produced by this order: (maker_order_id, fill_price, fill_qty).
     pub fills: SmallVec<[(u64, PriceTicks, QuantityLots); 16]>,
-}
-
-/// 订单状态
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OrderStatus {
-    Accepted,
-    PartiallyFilled,
-    Filled,
-    Rejected,
-    Cancelled,
 }
 
 /// 成交记录

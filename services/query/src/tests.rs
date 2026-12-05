@@ -90,7 +90,7 @@ async fn orders(pg: &PgPool, user: i64, status: Option<&str>, order_id: Option<&
         order_id: order_id.map(str::to_string),
         paging: PageParams::default(),
     };
-    let response = handle_orders(state, bearer(user), Query(query)).await;
+    let response = handle_orders(state, bearer(user), Ok(Query(query))).await;
     let status = response.status();
     (status, body_of(response).await)
 }
@@ -103,7 +103,7 @@ async fn fills(pg: &PgPool, user: i64, symbol: Option<&str>, order_id: Option<&s
         order_id: order_id.map(str::to_string),
         paging: PageParams::default(),
     };
-    let response = handle_fills(state, bearer(user), Query(query)).await;
+    let response = handle_fills(state, bearer(user), Ok(Query(query))).await;
     let status = response.status();
     (status, body_of(response).await)
 }
@@ -411,6 +411,21 @@ async fn user_fills_plan_uses_user_index() {
         .try_get::<Value, _>(0)
         .unwrap();
     assert!(plan.to_string().contains("idx_fills_user_created"), "{plan}");
+}
+
+/// A query string serde refuses (a repeated key) is a JSON 400 on every
+/// list, not axum's plain-text one. Needs no database.
+#[tokio::test]
+async fn refused_query_string_is_a_json_400() {
+    let lazy = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
+    let state = AppState { db: Arc::new(lazy), revocations: None };
+    let uri: axum::http::Uri = "/x?symbol=A&symbol=B".parse().unwrap();
+    let fills = handle_fills(State(state.clone()), bearer(1), Query::try_from_uri(&uri)).await;
+    let orders = handle_orders(State(state), bearer(1), Query::try_from_uri(&uri)).await;
+    for response in [fills, orders] {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(body_of(response).await["error"].is_string());
+    }
 }
 
 fn params(page: Option<&str>, page_size: Option<&str>, limit: Option<&str>) -> PageParams {

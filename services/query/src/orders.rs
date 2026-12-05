@@ -1,4 +1,5 @@
 use super::*;
+use axum::extract::rejection::QueryRejection;
 use lightning_domain::user::models::DbOrder;
 use lightning_storage::pg::fills::{FillFilter, count_user_fills, list_user_fills};
 
@@ -21,11 +22,15 @@ pub(super) struct OrderQuery {
 pub(super) async fn handle_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<OrderQuery>,
+    q: Result<Query<OrderQuery>, QueryRejection>,
 ) -> Response {
     let user_id = match auth_user(&s, &headers).await {
         Ok(id) => id,
         Err(e) => return e,
+    };
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(rejection) => return bad_request(rejection.body_text()),
     };
     let paging = match Paging::parse(&q.paging) {
         Ok(p) => p,
@@ -96,11 +101,15 @@ pub(super) struct FillQuery {
 pub(super) async fn handle_fills(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<FillQuery>,
+    q: Result<Query<FillQuery>, QueryRejection>,
 ) -> Response {
     let user_id = match auth_user(&s, &headers).await {
         Ok(id) => id,
         Err(e) => return e,
+    };
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(rejection) => return bad_request(rejection.body_text()),
     };
     let paging = match Paging::parse(&q.paging) {
         Ok(p) => p,

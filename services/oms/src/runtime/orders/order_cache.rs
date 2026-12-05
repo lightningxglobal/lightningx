@@ -106,7 +106,6 @@ pub(crate) fn remove_runtime_order(cache: &DashMap<u64, OrderRuntimeMeta>, order
 pub(crate) async fn preload_open_orders(
     pool: &sqlx::PgPool,
     oms_shard: Option<(u16, u16)>,
-    oms_mode: bool,
     open_order_meta: &DashMap<u64, OrderRuntimeMeta>,
 ) -> anyhow::Result<()> {
     let owns_user = move |uid| oms_shard.is_none_or(|(shard, count)| {
@@ -122,7 +121,9 @@ pub(crate) async fn preload_open_orders(
     .await
     .unwrap_or_default();
     let mut executions = HashMap::<i64, Vec<(i64, i64)>>::new();
-    if let Some((shard, count)) = oms_shard {
+    // A single desk owns every user: shard 0 of 1.
+    {
+        let (shard, count) = oms_shard.unwrap_or((0, 1));
         let fills: Vec<(i64, i64, i64)> = sqlx::query_as(
             "WITH active AS (
                  SELECT id FROM orders
@@ -151,17 +152,13 @@ pub(crate) async fn preload_open_orders(
         let n = sb.len().min(16);
         sym_bytes[..n].copy_from_slice(&sb[..n]);
         let side_byte: u8 = if side == "buy" { 0 } else { 1 };
-        let remaining_margin_atoms = if oms_mode {
-            restored_order_margin(
-                &symbol,
-                freeze_price.unwrap_or(0.0),
-                quantity,
-                filled,
-                executions.remove(&id).unwrap_or_default(),
-            ).map_err(|error| anyhow::anyhow!("restore order {id}: {error}"))?
-        } else {
-            0
-        };
+        let remaining_margin_atoms = restored_order_margin(
+            &symbol,
+            freeze_price.unwrap_or(0.0),
+            quantity,
+            filled,
+            executions.remove(&id).unwrap_or_default(),
+        ).map_err(|error| anyhow::anyhow!("restore order {id}: {error}"))?;
         open_order_meta.insert(
             id as u64,
             OrderRuntimeMeta {

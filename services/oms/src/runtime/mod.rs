@@ -591,6 +591,172 @@ mod tests {
         assert_eq!(m.filled, 2.0);
         assert_eq!(m.remaining_margin_atoms, 0);
     }
+
+    // ── Open orders restored at boot (PostgreSQL) ────────────────────────
+    /// A shard count no other test uses, so other tests' open orders stay
+    /// out of the preload.
+    const BOOT_SHARDS: u16 = 65_519;
+
+    async fn try_pg() -> Option<sqlx::PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+        let pg = lightning_infra::db::create_pool_sized(&url, 4).await.ok()?;
+        lightning_infra::db::run_migrations(&pg).await.ok()?;
+        Some(pg)
+    }
+
+    fn boot_shard(user: i64) -> Option<(u16, u16)> {
+        Some(((user % i64::from(BOOT_SHARDS)) as u16, BOOT_SHARDS))
+    }
+
+    /// Unique per call across parallel tests (macOS clocks tick in µs).
+    fn nanos() -> u128 {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            + u128::from(CALLS.fetch_add(1, Ordering::Relaxed))
+    }
+
+    async fn boot_user(pg: &sqlx::PgPool) -> i64 {
+        sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
+            .bind(format!("oms_preload_{}@lightning.test", nanos()))
+            .fetch_one(pg)
+            .await
+            .unwrap()
+    }
+
+    /// Order ids far above the live sequence, distinct per call.
+    fn boot_order_id() -> i64 {
+        9_000_000_000_000_000 + (nanos() % 1_000_000_000_000_000) as i64
+    }
+
+    /// A BTC_USDT buy at 50,000 as the entry path persists it.
+    async fn insert_order(pg: &sqlx::PgPool, id: i64, user: i64, status: &str, qty_atoms: i64, filled_atoms: i64) {
+        sqlx::query(
+            "INSERT INTO orders (id, user_id, symbol, side, order_type, status, price_atoms,
+                                 quantity_atoms, filled_atoms, freeze_price_atoms)
+             VALUES ($1, $2, 'BTC_USDT', 'buy', 'limit', $3, $4, $5, $6, $4)",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(status)
+        .bind(50_000 * ONE_USDT)
+        .bind(qty_atoms)
+        .bind(filled_atoms)
+        .execute(pg)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_buy_trade(pg: &sqlx::PgPool, order: i64, price_atoms: i64, qty_atoms: i64) {
+        sqlx::query(
+            "INSERT INTO trades (symbol, buy_order_id, price_atoms, quantity_atoms)
+             VALUES ('BTC_USDT', $1, $2, $3)",
+        )
+        .bind(order)
+        .bind(price_atoms)
+        .bind(qty_atoms)
+        .execute(pg)
+        .await
+        .unwrap();
+    }
+
+    async fn cleanup_boot_user(pg: &sqlx::PgPool, user: i64) {
+        for sql in [
+            "DELETE FROM trades WHERE buy_order_id IN (SELECT id FROM orders WHERE user_id = $1)",
+            "DELETE FROM orders WHERE user_id = $1",
+            "DELETE FROM risk_accounts WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(user).execute(pg).await;
+        }
+    }
+
+    /// Single desk: a restored open order carries its reserved margin, so
+    /// the engine's cancel after the restart releases it.
+    #[tokio::test]
+    async fn desk_preload_restores_open_order_margin_and_cancel_releases_it() {
+        use lightning_transport::order_update_kind::CANCELLED;
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let order = boot_order_id();
+        insert_order(&pg, order, user, "PENDING", ONE_USDT / 100, 0).await;
+
+        let cache = Arc::new(DashMap::new());
+        preload_open_orders(&pg, boot_shard(user), &cache).await.unwrap();
+        assert_eq!(runtime_meta(&cache, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+
+        // The hydrated account holds that order's margin. The user is
+        // connected: a desk handles only its own users' order updates.
+        let state = margin_state(user, 1_000);
+        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+        let _session = crate::risk::account_push::tests::connect(&state.user_tx, user, 64);
+        let (events, rx) = crossbeam_channel::unbounded();
+        {
+            let s = state.clone();
+            let cache = cache.clone();
+            // run_return_recv never returns; the thread ends with the test binary.
+            std::thread::spawn(move || run_return_recv(
+                false, "test-return".into(), s.persist_pub.clone().unwrap(),
+                s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
+                cache, HashMap::new(), None, None, s.desk_id as u64,
+                Some(rx), None, None, s.pending_meta.clone(), s.pending_orders.clone(),
+                Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
+                0, None,
+            ));
+        }
+        // The engine cancels the restored order.
+        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
+            kind: CANCELLED, reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            order_id: order as u64, client_order_id: order as u64, participant_id: user as u64,
+            fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.01, timestamp: 0,
+        })).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while order_margin(&state, user) != 0 {
+            assert!(std::time::Instant::now() < deadline, "cancel released nothing");
+            std::thread::yield_now();
+        }
+        cleanup_boot_user(&pg, user).await;
+    }
+
+    /// A partly filled open order comes back with the margin its unfilled
+    /// part still held before the restart: what the fill path left.
+    #[tokio::test]
+    async fn desk_preload_restores_the_unfilled_part_of_a_partial_fill() {
+        let Some(pg) = try_pg().await else {
+            println!("skip: no PostgreSQL");
+            return;
+        };
+        let user = boot_user(&pg).await;
+        let order = boot_order_id();
+        // 0.02 at 50,000; 0.01 filled at 49,000.
+        insert_order(&pg, order, user, "TRADING", 2 * ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_buy_trade(&pg, order, 49_000 * ONE_USDT, ONE_USDT / 100).await;
+
+        let restored = Arc::new(DashMap::new());
+        preload_open_orders(&pg, boot_shard(user), &restored).await.unwrap();
+
+        // The same order before the restart, through the runtime fill path.
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
+        let fill_margin = lightning_domain::risk::calc::calc_initial_margin_atoms(
+            lightning_domain::risk::calc::calc_notional_atoms(
+                (49_000.0 / rules.price_tick).round() as i64,
+                rules.quantity_to_lots(0.01).unwrap(),
+                rules.notional_scale,
+            ),
+            rules.default_leverage,
+        );
+        let live = DashMap::new();
+        remember_runtime_order(&live, 1, user, 50_000.0, 0.02, 0, sym("BTC_USDT"), 2 * BUY_MARGIN);
+        runtime_consume_fill_margin(&live, 1, 0.01, fill_margin);
+        let expected = runtime_meta(&live, 1).unwrap().remaining_margin_atoms;
+
+        assert_eq!(expected, 51 * ONE_USDT);
+        assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, expected);
+        cleanup_boot_user(&pg, user).await;
+    }
 }
 
 pub fn run(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<()> {
@@ -678,7 +844,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         std::sync::Arc::new(DashMap::new());
     let forwarded_engine_to_public: std::sync::Arc<DashMap<u64, u64>> =
         std::sync::Arc::new(DashMap::new());
-    preload_open_orders(&pool, oms_shard, oms_mode, &open_order_meta).await?;
+    preload_open_orders(&pool, oms_shard, &open_order_meta).await?;
     tracing::info!(
         "Order runtime cache preloaded ({} open orders)",
         open_order_meta.len()

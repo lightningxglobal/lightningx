@@ -315,6 +315,28 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
     }
     // No over-liquidation: the victim is flat, not flipped.
     assert_eq!(victim_qty(&pg, victim_uid).await, None);
+
+    // D7: every liquidation order has a row, marked source = liquidation
+    // (4), with the protective price cap it was sent with.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (rows, capped): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COUNT(price_atoms) FROM orders WHERE user_id = $1 AND source = 4",
+        )
+        .bind(victim_uid)
+        .fetch_one(&pg)
+        .await
+        .expect("liquidation rows");
+        if rows > 0 && rows == capped {
+            eprintln!("chaos-liq: {rows} liquidation order row(s), all with a price cap");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "liquidation order rows: {rows}, with price_atoms: {capped}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     eprintln!("CHAOS-LIQ PASS: 50% tranche → kill -9 → hydrate → final tranche, flat, no double-close");
 
     // Test hygiene: drop this run's accounts so account_reconcile's

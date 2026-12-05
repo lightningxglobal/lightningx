@@ -182,6 +182,10 @@ name = "oms_mark_prices"
 path = "tests/oms/oms_mark_prices.rs"
 
 [[test]]
+name = "order_lifecycle_rows"
+path = "tests/oms/order_lifecycle_rows.rs"
+
+[[test]]
 name = "counter_forward_routing"
 path = "tests/oms/counter_forward_routing.rs"
 

@@ -1456,6 +1456,7 @@ mod tests {
         let restored = DashMap::new();
         preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), false, &restored).await.unwrap();
         assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+        assert!(runtime_meta(&restored, trigger as u64).is_none(), "a trigger row is never a live order");
         cleanup_boot_user(&pg, user).await;
     }
 

@@ -231,7 +231,10 @@ pub(crate) async fn handle_list_triggers(State(s): State<AppState>, headers: Hea
         .into_iter()
         .filter_map(|(id, symbol, side, ot, trig, direction, price, qty, status, reason)| {
             // Ticks and lots as before (Task 7 moves this list to decimal strings).
-            let rules = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol)?;
+            let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol) else {
+                lightning_domain::symbol_rules::log_skipped_unlisted_symbol("trigger list", &symbol);
+                return None;
+            };
             Some(json!({
                 "id": id, "symbol": symbol,
                 "side": name(side, |c| Side::from_code(c).map(Side::name)),

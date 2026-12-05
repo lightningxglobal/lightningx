@@ -877,7 +877,9 @@ mod pg_tests {
     }
 
     /// A recovered child in a symbol this build does not list is closed
-    /// rejected / invalid_symbol, and reserves nothing.
+    /// rejected / invalid_symbol, and reserves nothing. In production the
+    /// boot refuses before recovery runs (preload_open_orders bails on a
+    /// live order in an unlisted symbol); this covers the injection path.
     #[tokio::test]
     async fn recovered_child_in_an_unlisted_symbol_is_rejected() {
         let Some(pg) = try_pg().await else {

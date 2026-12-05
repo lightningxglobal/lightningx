@@ -58,7 +58,9 @@ pub(crate) fn run_return_recv(
     // Each entry carries the order id and its cumulative fill, looked
     // up via OrderRuntimeMeta when CANCELED arrives; flushing it only
     // publishes the terminal status — no PG SELECT/UPDATE.
-    let mut taker_executions: HashMap<u64, smallvec::SmallVec<[(u64, f64, f64); 4]>> =
+    // (maker order id, price, qty, trade id); the trade id is None from
+    // engines that predate it.
+    let mut taker_executions: HashMap<u64, smallvec::SmallVec<[(u64, f64, f64, Option<u64>); 4]>> =
         HashMap::new();
     let mut cancel_batch: [CancelReleaseEntry; 64] =
         [CancelReleaseEntry { id: 0, filled: 0.0, reason: OrderReason::UserCanceled }; 64];
@@ -200,8 +202,8 @@ pub(crate) fn run_return_recv(
                     .is_some_and(|meta| meta.user_id == participant_id as i64)
                 {
                     let fills = taker_executions.entry(order_id).or_default();
-                    if !fills.iter().any(|(maker, _, _)| *maker == client_order_id) {
-                        fills.push((client_order_id, fill_price, fill_qty));
+                    if !fills.iter().any(|(maker, _, _, _)| *maker == client_order_id) {
+                        fills.push((client_order_id, fill_price, fill_qty, msg.taker_trade_id()));
                     }
                 }
                 continue;
@@ -679,15 +681,16 @@ pub(crate) fn run_return_recv(
                         .unwrap_or("BTC_USDT");
                     // Listed: an order's symbol (entry rejects unlisted symbols; the boot preload refuses stored ones).
                     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
-                    let fallback = [(0, fill_price, fill_qty)];
+                    let fallback = [(0, fill_price, fill_qty, None)];
                     let fills = taker_fills.as_deref().filter(|fills| {
-                        fills.iter().map(|(_, _, qty)| rules.quantity_to_lots(*qty).unwrap_or(0)).sum::<i64>()
+                        fills.iter().map(|(_, _, qty, _)| rules.quantity_to_lots(*qty).unwrap_or(0)).sum::<i64>()
                             == rules.quantity_to_lots(fill_qty).unwrap_or(0)
                     }).unwrap_or(&fallback);
                     if fills.first().is_some_and(|fill| fill.0 == 0) {
                         tracing::warn!(order_id, "taker execution details unavailable");
                     }
-                    for &(maker_order_id, fill_price, fill_qty) in fills {
+                    // Task 11 persists the trade id (`_trade_id`).
+                    for &(maker_order_id, fill_price, fill_qty, _trade_id) in fills {
                         let fp_ticks = (fill_price / rules.price_tick).round() as i64;
                         let fq_lots = rules.quantity_to_lots(fill_qty).unwrap_or(0);
                         if fq_lots <= 0 { continue; }

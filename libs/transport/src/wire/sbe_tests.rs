@@ -404,6 +404,67 @@ mod wire_compat_golden {
         }
     }
 
+    /// Captured from 4a14f3f (before the taker trade id): `encode_order_update`
+    /// of every constructor with sequence 7, order 0x11, client order /
+    /// maker 0x22 / 0x55, participant 0x33, ts 0x44.
+    const OLD_ORDER_UPDATE_FRAMES: [&str; 6] = [
+        "48000f0001000000010000000000000007000000000000001100000000000000220000000000000033000000000000000000000000000000000000000000000000000000000000004400000000000000",
+        "48000f0001000000020000000000000007000000000000001100000000000000220000000000000033000000000000000000000000205940000000000000004000000000000000004400000000000000",
+        "48000f0001000000030000000000000007000000000000001100000000000000220000000000000033000000000000000000000000205940000000000000004000000000000008404400000000000000",
+        "48000f0001000000040000000000000007000000000000001100000000000000220000000000000033000000000000000000000000000000000000000000084000000000000000004400000000000000",
+        "48000f000100000005071c000000000007000000000000000000000000000000220000000000000033000000000000000000000000000000000000000000000000000000000000004400000000000000",
+        "48000f0001000000060000000000000007000000000000001100000000000000550000000000000033000000000000000000000000205940000000000000004000000000000000004400000000000000",
+    ];
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn encode(msg: &crate::OrderUpdateMsg) -> String {
+        let mut buf = [0u8; 80];
+        assert_eq!(encode_order_update(msg, &mut buf), Ok(80));
+        hex(&buf)
+    }
+
+    #[test]
+    fn order_update_frames_of_every_other_kind_match_the_old_bytes() {
+        use crate::OrderUpdateMsg as M;
+        let frames = [
+            M::accepted(0x11, 0x22, 0x33, 0x44),
+            M::filled(0x11, 0x22, 0x33, 100.5, 2.0, 0x44),
+            M::partial_fill(0x11, 0x22, 0x33, 100.5, 2.0, 3.0, 0x44),
+            M::cancelled(0x11, 0x22, 0x33, 3.0, 0x44),
+            M::rejected(0x22, 0x33, lightning_model::OrderReason::PriceOutOfBand, 0x44),
+        ];
+        for (msg, old) in frames.iter().zip(OLD_ORDER_UPDATE_FRAMES) {
+            assert_eq!(encode(&msg.with_sequence(7)), old, "kind {}", { msg.kind });
+            let back = decode_order_update(&unhex(old)).expect("old frame decodes");
+            assert_eq!(back.taker_trade_id(), None, "only kind 6 carries a trade id");
+        }
+    }
+
+    #[test]
+    fn old_taker_execution_frame_has_no_trade_id() {
+        let old = decode_order_update(&unhex(OLD_ORDER_UPDATE_FRAMES[5])).expect("old frame decodes");
+        assert_eq!(old.kind(), Some(lightning_model::OrderUpdateKind::TakerExecution));
+        assert_eq!(old.taker_trade_id(), None);
+        let (taker, maker, price, qty) = (old.order_id, old.client_order_id, old.fill_price, old.fill_qty);
+        assert_eq!((taker, maker, price, qty), (0x11, 0x55, 100.5, 2.0));
+    }
+
+    #[test]
+    fn new_taker_execution_frame_differs_from_the_old_only_in_the_trade_id_slot() {
+        let msg = crate::OrderUpdateMsg::taker_execution(0x11, 0x55, 0x33, 100.5, 2.0, 0x44, 0x0102_0304)
+            .with_sequence(7);
+        let new = unhex(&encode(&msg));
+        let mut old = unhex(OLD_ORDER_UPDATE_FRAMES[5]);
+        // Header 8 + body 56..64 = frame bytes 64..72.
+        assert_eq!(old[64..72], [0; 8], "old engines write 0.0 there");
+        old[64..72].copy_from_slice(&0x0102_0304u64.to_le_bytes());
+        assert_eq!(new, old);
+        assert_eq!(decode_order_update(&new).unwrap().taker_trade_id(), Some(0x0102_0304));
+    }
+
     #[test]
     fn unknown_wire_codes_do_not_decode() {
         assert_eq!(side_from_wire(2), None);

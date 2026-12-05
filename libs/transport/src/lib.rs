@@ -111,6 +111,12 @@ pub struct OrderUpdateMsg {
     pub participant_id: u64,
     pub fill_price: f64,
     pub fill_qty: f64,
+    /// Remaining quantity, except on `TAKER_EXECUTION` (kind 6): there these
+    /// 8 bytes (body 56..64) hold the fill's trade id as a little-endian
+    /// u64 — write it with `taker_execution`, read it with `taker_trade_id`,
+    /// never through this field. Engines before the trade id wrote 0.0 (all
+    /// zero bytes) on kind 6 and no OMS reads the field for kind 6, so
+    /// engine and OMS upgrade independently.
     pub remaining_qty: f64,
     pub timestamp: u64,
 }
@@ -178,11 +184,29 @@ impl OrderUpdateMsg {
     }
 
     /// Individual taker execution on the private response stream. The order
-    /// fields identify the taker request and its maker, as in TradeNotification.
-    pub fn taker_execution(taker: u64, maker: u64, participant: u64, price: f64, qty: f64, ts: u64) -> Self {
+    /// fields identify the taker request and its maker, as in TradeNotification;
+    /// `trade_id` is the fill's engine trade id (in the `remaining_qty` slot).
+    pub fn taker_execution(
+        taker: u64,
+        maker: u64,
+        participant: u64,
+        price: f64,
+        qty: f64,
+        ts: u64,
+        trade_id: u64,
+    ) -> Self {
         let mut msg = Self::filled(taker, maker, participant, price, qty, ts);
         msg.kind = OrderUpdateKind::TakerExecution.code();
+        msg.remaining_qty = f64::from_bits(trade_id);
         msg
+    }
+
+    /// The trade id of a `TAKER_EXECUTION`; `None` for every other kind and
+    /// for 0, which engines that predate the trade id send.
+    #[inline]
+    pub fn taker_trade_id(&self) -> Option<u64> {
+        let id = { self.remaining_qty }.to_bits();
+        (self.kind == OrderUpdateKind::TakerExecution.code() && id != 0).then_some(id)
     }
 
     pub fn accepted(order_id: u64, client_order_id: u64, participant_id: u64, ts: u64) -> Self {
@@ -603,7 +627,7 @@ mod tests {
             (ioc.kind, 3),
             (OrderUpdateMsg::cancelled(1, 2, 3, 1.0, 4).kind, 4),
             (OrderUpdateMsg::rejected(1, 2, OrderReason::InvalidQuantity, 4).kind, 5),
-            (OrderUpdateMsg::taker_execution(1, 2, 3, 1.0, 1.0, 4).kind, 6),
+            (OrderUpdateMsg::taker_execution(1, 2, 3, 1.0, 1.0, 4, 5).kind, 6),
         ];
         for (got, want) in kinds {
             assert_eq!(got, want);
@@ -613,6 +637,24 @@ mod tests {
         assert_eq!(bad.kind(), None);
         bad.kind = 7;
         assert_eq!(bad.kind(), None);
+    }
+
+    #[test]
+    fn taker_execution_carries_trade_id_in_72_bytes() {
+        assert_eq!(std::mem::size_of::<OrderUpdateMsg>(), 72);
+        let msg = OrderUpdateMsg::taker_execution(10, 20, 30, 100.5, 2.0, 40, u64::MAX >> 1);
+        assert_eq!(msg.taker_trade_id(), Some(u64::MAX >> 1));
+        let (taker, maker, price, qty) = (msg.order_id, msg.client_order_id, msg.fill_price, msg.fill_qty);
+        assert_eq!((taker, maker, price, qty), (10, 20, 100.5, 2.0));
+        let mut buf = [0u8; 80];
+        assert_eq!(wire::sbe::encode_order_update(&msg, &mut buf), Ok(80));
+        let back = wire::sbe::decode_order_update(&buf).unwrap();
+        assert_eq!(back.taker_trade_id(), Some(u64::MAX >> 1));
+        // 0 reads as "no trade id", as from an engine that predates it.
+        assert_eq!(OrderUpdateMsg::taker_execution(10, 20, 30, 1.0, 1.0, 40, 0).taker_trade_id(), None);
+        // Other kinds never carry one, whatever their remaining quantity.
+        let partial = OrderUpdateMsg::partial_fill(10, 20, 30, 1.0, 1.0, 3.0, 40);
+        assert_eq!(partial.taker_trade_id(), None);
     }
 
     #[test]

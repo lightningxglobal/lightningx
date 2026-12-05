@@ -1187,7 +1187,7 @@ mod tests {
         // As the engine sends a crossing order: its execution against the
         // maker, then its terminal update, both under the OMS order id.
         events.send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
-            order_id, MAKER_ORDER, TAKER as u64, FILL_PRICE, FILL_QTY, 0,
+            order_id, MAKER_ORDER, TAKER as u64, FILL_PRICE, FILL_QTY, 0, 1,
         ))).unwrap();
         events.send(OmsReturnEvent::Trade(SettleTradeEntry {
             sequence: 1, taker_id: order_id as i64, maker_id: MAKER_ORDER as i64,

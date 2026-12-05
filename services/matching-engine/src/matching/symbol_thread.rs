@@ -755,7 +755,7 @@ pub(crate) fn spawn_symbol_thread(
                                             &mut ou_pubs, &mut ou_seqs, response_stream_id,
                                             &OrderUpdateMsg::taker_execution(
                                                 req.client_order_id, maker_order_id, req.participant_id,
-                                                fill_price, fill_qty, ts,
+                                                fill_price, fill_qty, ts, trade_id,
                                             ), live, leader_epoch.unwrap_or(0),
                                     &mut captured,
                                         );

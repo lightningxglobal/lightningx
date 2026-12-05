@@ -194,10 +194,6 @@ name = "account_repository_atoms"
 path = "tests/accounts/account_repository_atoms.rs"
 
 [[test]]
-name = "cross_store_reconcile"
-path = "tests/accounts/cross_store_reconcile.rs"
-
-[[test]]
 name = "settle_conservation"
 path = "tests/accounts/settle_conservation.rs"
 

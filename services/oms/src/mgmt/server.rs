@@ -106,7 +106,7 @@ async fn drain_results(db: PgPool, results: Arc<ArrayQueue<MgmtResult>>, waiters
 
 pub(super) struct Ctx {
     transfers: Arc<TransferService>,
-    engine: Arc<RiskEngine>,
+    pub(super) engine: Arc<RiskEngine>,
     db: PgPool,
     pub(super) dispatch: Arc<Dispatch>,
     shard: u16,
@@ -376,7 +376,7 @@ mod tests {
         let dispatch = Arc::new(Dispatch { commands: queues.commands, config, waiters: waiters.clone() });
         tokio::spawn(drain_results(pg.clone(), queues.results, waiters));
         let shards = OmsShardMap::new(2).unwrap();
-        let marks = Marks::new(vec!["BTC_USDT".into()], Duration::from_secs(30), 1000);
+        let marks = Marks::new(vec!["BTC_USDT".into()], Duration::from_secs(30), 1000, 3000);
         let ctx = Arc::new(Ctx { transfers, engine: engine.clone(), db: pg.clone(), dispatch, shard, shards, marks });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -451,7 +451,7 @@ mod tests {
             waiters: Waiters::default(),
         });
         let db = PgPool::connect_lazy("postgres://user:password@localhost:5432/mydb").unwrap();
-        let marks = Marks::new(vec!["BTC_USDT".into()], stale, 1000);
+        let marks = Marks::new(vec!["BTC_USDT".into()], stale, 1000, 3000);
         let shards = OmsShardMap::new(1).unwrap();
         let ctx = Arc::new(Ctx { transfers, engine: engine.clone(), db, dispatch, shard: 0, shards, marks });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -563,7 +563,8 @@ mod tests {
         assert_eq!(listed["marks_fresh"], true);
 
         // Queue full: dropped with a warning, reported, nothing recorded.
-        let filler = MgmtCommand::MarkPrice { symbol: BTC, price_ticks: 4_500_000, notional_scale: 1_000_000 };
+        let filler =
+            MgmtCommand::MarkPrice { symbol: BTC, price_ticks: 4_500_000, notional_scale: 1_000_000, dispute_epoch: 0 };
         while queues.commands[0].push(filler).is_ok() {}
         let full = marks("idx", 4, &[("BTC_USDT", PRICE)]);
         assert_eq!(post_marks(&base, Some(TOKEN), full.clone()).await, (StatusCode::OK, ignored("BTC_USDT", "queue_full")));
@@ -618,5 +619,96 @@ mod tests {
         assert_eq!(account().await["mark_available"], true);
         assert_eq!(engine.transfer_out(7, 1, |_| {}), Ok(()));
         println!("MARK_STALE_OK");
+    }
+
+    /// Opens 0.1 BTC long at 45 000.00 for user 7.
+    fn hold_btc(engine: &RiskEngine) {
+        engine.transfer_in(7, 10_000_000_000, |_| {}).unwrap();
+        engine.check_and_reserve_margin(7, 1_000_000_000).unwrap();
+        engine.on_fill(7, BTC, 0, 4_500_000, 100_000, 1_000_000_000, 1_000_000, 10, 50, 0);
+    }
+
+    fn ignored(symbol: &str, reason: &str) -> Value {
+        json!({"accepted": 0, "ignored": [{"symbol": symbol, "reason": reason}]})
+    }
+
+    /// With no fresh posted value, a first mark is checked against the
+    /// engine's anchor (mark, else a holder's entry) within
+    /// MARK_FIRST_JUMP_BPS. A refused mark never becomes the reference,
+    /// so the correction that follows it is accepted. No anchor: accepted.
+    #[tokio::test]
+    async fn a_bad_first_mark_is_refused_against_the_anchor() {
+        let (base, engine, queues, _) = mark_server(Duration::from_secs(30)).await;
+        hold_btc(&engine);
+        let bad = marks("idx", 1, &[("BTC_USDT", PRICE * 2)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), bad).await.1, ignored("BTC_USDT", "out_of_band"));
+        assert_eq!(get_json(&base, "/mgmt/v1/mark-prices").await["marks"], json!([]));
+        assert_eq!(drain(&engine, &queues), 0);
+        // +25% from the anchor: within 30%, and not measured against the refused value.
+        let fixed = marks("idx", 2, &[("BTC_USDT", PRICE * 5 / 4)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), fixed).await.1["accepted"], 1);
+        drain(&engine, &queues);
+        assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000 * 5 / 4));
+        assert!(engine.account_view(7).unwrap().mark_available);
+
+        let (base, engine, queues, _) = mark_server(Duration::from_secs(30)).await;
+        let anywhere = marks("idx", 1, &[("BTC_USDT", PRICE * 2)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), anywhere).await.1["accepted"], 1, "nothing to compare with");
+        assert_eq!(drain(&engine, &queues), 1);
+        println!("MARK_ANCHOR_OK");
+    }
+
+    /// A move beyond MARK_MAX_JUMP_BPS is refused and disputes the symbol
+    /// at once (no transfers out at the old price); the third consecutive
+    /// post that agrees with the first refused one is accepted, and its
+    /// application ends the dispute.
+    #[tokio::test]
+    async fn a_large_move_blocks_transfers_then_is_followed_after_three_posts() {
+        let (base, engine, queues, _) = mark_server(Duration::from_secs(30)).await;
+        hold_btc(&engine);
+        assert_eq!(post_marks(&base, Some(TOKEN), marks("idx", 1, &[("BTC_USDT", PRICE)])).await.1["accepted"], 1);
+        drain(&engine, &queues);
+        assert!(engine.account_view(7).unwrap().mark_available);
+
+        let crash = PRICE * 8 / 10; // -20%
+        let first = marks("idx", 2, &[("BTC_USDT", crash)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), first).await.1, ignored("BTC_USDT", "out_of_band"));
+        assert!(!engine.account_view(7).unwrap().mark_available, "disputed at once");
+        assert_eq!(
+            engine.transfer_out(7, 1, |_| {}),
+            Err(lightning_model::TransferRejectReason::NoMarkPrice),
+        );
+        let second = marks("idx", 3, &[("BTC_USDT", crash - 100_000_000_000)]); // agrees within 10%
+        assert_eq!(post_marks(&base, Some(TOKEN), second).await.1, ignored("BTC_USDT", "out_of_band"));
+        let third = marks("idx", 4, &[("BTC_USDT", crash)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), third).await.1["accepted"], 1);
+        assert!(!engine.account_view(7).unwrap().mark_available, "until the worker applies it");
+        drain(&engine, &queues);
+        assert_eq!(engine.mark_price_ticks(&BTC), Some(4_500_000 * 8 / 10));
+        assert!(engine.account_view(7).unwrap().mark_available);
+
+        // A run that does not agree with itself starts over.
+        for (seq, price) in [(5, PRICE), (6, PRICE * 6 / 10), (7, PRICE)] {
+            let post = marks("idx", seq, &[("BTC_USDT", price)]);
+            assert_eq!(post_marks(&base, Some(TOKEN), post).await.1, ignored("BTC_USDT", "out_of_band"), "{seq}");
+        }
+        println!("MARK_FOLLOW_OK");
+    }
+
+    /// A seq beyond 2^53, or more than 10^12 above the source's last one,
+    /// is refused so one bad post cannot lock a (source, symbol) pair.
+    #[tokio::test]
+    async fn a_runaway_seq_is_refused() {
+        let (base, _engine, _queues, _) = mark_server(Duration::from_secs(30)).await;
+        let huge = marks("idx", u64::MAX, &[("BTC_USDT", PRICE)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), huge).await.1, ignored("BTC_USDT", "bad_seq"));
+        let over = marks("idx", (1 << 53) + 1, &[("BTC_USDT", PRICE)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), over).await.1, ignored("BTC_USDT", "bad_seq"));
+        assert_eq!(post_marks(&base, Some(TOKEN), marks("idx", 7, &[("BTC_USDT", PRICE)])).await.1["accepted"], 1);
+        let leap = marks("idx", 7 + 1_000_000_000_001, &[("BTC_USDT", PRICE)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), leap).await.1, ignored("BTC_USDT", "bad_seq"));
+        let step = marks("idx", 7 + 1_000_000_000_000, &[("BTC_USDT", PRICE)]);
+        assert_eq!(post_marks(&base, Some(TOKEN), step).await.1["accepted"], 1);
+        println!("MARK_SEQ_OK");
     }
 }

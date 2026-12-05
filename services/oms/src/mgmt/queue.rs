@@ -20,9 +20,10 @@ const RESULTS: usize = 4096;
 /// the OMS or a symbol). A new kind is a new variant here, one arm in the
 /// match in [`drain_one_mgmt`] and one HTTP route, and must keep to this
 /// contract: fixed size with no heap data (symbols are `[u8; 16]`);
-/// applied only on the worker, inside that match; bounded, cheap work per
-/// command (the worker takes one per loop); an answer, if one is needed,
-/// goes to the result queue as a [`MgmtResult`] carrying a correlation id.
+/// applied only on the worker, inside that match; bounded work per command,
+/// stated at its variant (the worker takes one per loop, between orders);
+/// an answer, if one is needed, goes to the result queue as a
+/// [`MgmtResult`] carrying a correlation id.
 #[derive(Clone, Copy)]
 pub enum MgmtCommand {
     Transfer {
@@ -33,8 +34,14 @@ pub enum MgmtCommand {
         direction: u8,
     },
     /// A posted mark price, already validated by the management side.
-    /// Fire and forget: no result.
-    MarkPrice { symbol: [u8; 16], price_ticks: i64, notional_scale: i64 },
+    /// Fire and forget: no result. NOT cheap: O(holders of the symbol) —
+    /// one heap `Vec` of their ids, then per holder a `get_mut` on the
+    /// position and one on the account (shard write locks). With tens of
+    /// thousands of holders that is milliseconds of worker 0's time per
+    /// mark, during which its orders wait; size the posting rate and the
+    /// number of symbols against it. Ends the symbol's dispute if
+    /// `dispute_epoch` is still current.
+    MarkPrice { symbol: [u8; 16], price_ticks: i64, notional_scale: i64, dispute_epoch: u64 },
 }
 
 /// A worker's answer to a command; the variant is the kind, the id
@@ -98,8 +105,9 @@ pub(crate) fn drain_one_mgmt(
         }
         // Revalues the symbol's holders (O(holders)); the 10 ms risk tick
         // picks up any liquidation.
-        MgmtCommand::MarkPrice { symbol, price_ticks, notional_scale } => {
+        MgmtCommand::MarkPrice { symbol, price_ticks, notional_scale, dispute_epoch } => {
             engine.set_mark_price(symbol, price_ticks, notional_scale);
+            engine.clear_mark_dispute(symbol, dispute_epoch);
         }
     }
     true
@@ -194,7 +202,7 @@ mod tests {
         engine.on_fill(7, symbol, 0, 1000, 1, 100, SCALE, 10, 50, 0);
         let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let queues = MgmtQueues::new(1);
-        let mark = MgmtCommand::MarkPrice { symbol, price_ticks: 1250, notional_scale: SCALE };
+        let mark = MgmtCommand::MarkPrice { symbol, price_ticks: 1250, notional_scale: SCALE, dispute_epoch: 0 };
         queues.commands[0].push(mark).ok().unwrap();
         assert!(drain_one_mgmt(&queues.commands[0], &queues.results, &transfers, &engine, &Discard));
         assert_eq!(engine.mark_price_ticks(&symbol), Some(1250));

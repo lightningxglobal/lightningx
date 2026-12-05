@@ -1517,6 +1517,7 @@ dependencies = [
  "lightning-infra",
  "lightning-transport",
  "redis",
+ "reqwest",
  "serde_json",
  "sqlx",
  "tokio",

@@ -1,6 +1,7 @@
 //! Public trading gateway runtime.
 
 mod aeron_io;
+mod mgmt_client;
 mod rest;
 mod revocation;
 mod state;
@@ -45,6 +46,10 @@ const REPLY_BATCH_BYTES: usize = 64 * 1024;
 
 pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Result<()> {
     let shards = OmsShardMap::new(shard_count)?;
+    let mgmt = mgmt_client::MgmtClient::from_env(shard_count)?.map(Arc::new);
+    if mgmt.is_none() {
+        tracing::warn!(target: LOG_TARGET, "GATEWAY_OMS_MGMT_TARGETS unset; transfer routes answer 503");
+    }
     let api_keys = std::env::var("GATEWAY_AUTH_DATABASE_URL")
         .ok()
         .or_else(lightning_infra::db::database_url_from_env)
@@ -102,7 +107,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
         .merge(
             Router::new()
                 .route("/api/*path", axum::routing::any(rest::forward))
-                .with_state(rest::RestRouter::new(gateway, shard_count)),
+                .with_state(rest::RestRouter::new(gateway, shard_count, mgmt)),
         );
     tracing::info!(target: LOG_TARGET, %addr, gateway_id = id, "gateway listening");
     let router = router.layer(

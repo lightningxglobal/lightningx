@@ -17,21 +17,37 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<i
                 .sub
         }
         "auth_key" => {
-            let db = gateway.api_keys.as_ref()?;
-            let key = message["api_key"].as_str()?;
-            match (message["timestamp"].as_str(), message["signature"].as_str()) {
-                (Some(timestamp), Some(signature)) => {
-                    user_service::verify_api_key_signed(db, key, timestamp, signature)
-                        .await
-                        .ok()?
-                }
-                (None, None) => user_service::verify_api_key(db, key).await.ok()?,
-                _ => return None,
-            }
+            api_key_user(
+                gateway,
+                message["api_key"].as_str()?,
+                message["timestamp"].as_str(),
+                message["signature"].as_str(),
+            )
+            .await?
         }
         _ => return None,
     };
     (user > 0 && !user_service::is_revoked(user)).then_some(user)
+}
+
+/// The user an API key belongs to: signed when both timestamp and signature
+/// are given, bare (legacy keys only) when neither is.
+pub(super) async fn api_key_user(
+    gateway: &Gateway,
+    key: &str,
+    timestamp: Option<&str>,
+    signature: Option<&str>,
+) -> Option<i64> {
+    let db = gateway.api_keys.as_ref()?;
+    match (timestamp, signature) {
+        (Some(timestamp), Some(signature)) => {
+            user_service::verify_api_key_signed(db, key, timestamp, signature)
+                .await
+                .ok()
+        }
+        (None, None) => user_service::verify_api_key(db, key).await.ok(),
+        _ => None,
+    }
 }
 
 pub(super) async fn finish_websocket(control: &mpsc::Sender<WsControl>, message: &str) -> Result<()> {

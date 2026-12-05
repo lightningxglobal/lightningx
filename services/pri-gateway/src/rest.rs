@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tokio::sync::oneshot;
 
+use super::mgmt_client::{self, MgmtClient};
 use super::{Command, Gateway, RestPending};
 use lightning_transport::gateway_link::oms_link::{FrameKind, RequestRoute};
 use lightning_transport::gateway_link::oms_rpc::{Principal, packet_into_response, request_into_packet};
@@ -18,6 +19,7 @@ const MAX_BODY: usize = 1 << 20;
 pub(super) struct RestRouter {
     gateway: Arc<Gateway>,
     shard_count: u16,
+    mgmt: Option<Arc<MgmtClient>>,
 }
 
 struct PendingRequest<'a> {
@@ -32,10 +34,11 @@ impl Drop for PendingRequest<'_> {
 }
 
 impl RestRouter {
-    pub fn new(gateway: Arc<Gateway>, shard_count: u16) -> Self {
+    pub fn new(gateway: Arc<Gateway>, shard_count: u16, mgmt: Option<Arc<MgmtClient>>) -> Self {
         Self {
             gateway,
             shard_count,
+            mgmt,
         }
     }
 
@@ -111,6 +114,10 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 async fn forward_request(router: RestRouter, request: Request) -> Result<Response, StatusCode> {
     let path = request.uri().path().to_owned();
+    // Transfers go to the management port over HTTP, never over Aeron.
+    if matches!(path.as_str(), "/api/transfers" | "/api/trading-account") {
+        return Ok(mgmt_client::forward(&router.gateway, router.mgmt.as_deref(), request).await);
+    }
     let origin = request
         .uri()
         .path_and_query()
@@ -248,6 +255,21 @@ fn require_service_token(token: Option<&str>, var: &str) -> Result<(), StatusCod
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
+}
+
+/// The customer behind a bearer token or, when no Authorization header is
+/// sent, behind `X-API-KEY` (signed with `X-API-TIMESTAMP` +
+/// `X-API-SIGNATURE` when both are sent), as the OMS REST API does.
+pub(super) async fn customer(gateway: &Gateway, headers: &HeaderMap) -> Result<i64, StatusCode> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return authenticated_user(bearer(headers)).map(|claims| claims.sub);
+    }
+    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let key = header("X-API-KEY").ok_or(StatusCode::UNAUTHORIZED)?;
+    super::api_key_user(gateway, key, header("X-API-TIMESTAMP"), header("X-API-SIGNATURE"))
+        .await
+        .filter(|&user| user > 0 && !user_service::is_revoked(user))
+        .ok_or(StatusCode::UNAUTHORIZED)
 }
 
 fn authenticated_user(token: Option<&str>) -> Result<user_service::Claims, StatusCode> {

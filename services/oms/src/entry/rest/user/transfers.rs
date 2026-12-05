@@ -97,8 +97,10 @@ pub(crate) async fn handle_list_transfers(
             let out: Vec<Value> = rows.iter().map(transfer_json).collect();
             (StatusCode::OK, Json(json!({"transfers": out}))).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "transfer list failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "internal error"}))).into_response()
+        }
     }
 }
 

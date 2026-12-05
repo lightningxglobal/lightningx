@@ -196,7 +196,10 @@ async fn list_transfers(State(ctx): State<Arc<Ctx>>, Query(q): Query<UserQuery>)
             let out: Vec<Value> = rows.iter().map(transfer_json).collect();
             Json(json!({"transfers": out})).into_response()
         }
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => {
+            tracing::error!(target: LOG_TARGET, error = %e, "transfer list failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
     }
 }
 

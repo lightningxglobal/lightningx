@@ -90,8 +90,10 @@ pub(crate) async fn record_refusal(
     Ok(false)
 }
 
+/// Database detail goes to the log, not to the customer.
 fn internal(e: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    tracing::error!(error = %e, "transfer failed");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
 }
 
 pub struct TransferReply {

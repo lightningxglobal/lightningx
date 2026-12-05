@@ -103,13 +103,23 @@ pub(super) async fn forward(
             let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
                 return error(StatusCode::BAD_REQUEST, "body must be JSON");
             };
+            // Customers send `amount` as a decimal string only; the
+            // management port keeps taking atoms.
+            let amount_atoms = body["amount"]
+                .as_str()
+                .and_then(|s| lightning_domain::money::AmountAtoms::from_decimal_str(s).ok())
+                .map(|a| a.atoms())
+                .filter(|&atoms| atoms > 0);
+            let Some(amount_atoms) = amount_atoms else {
+                return error(StatusCode::BAD_REQUEST, "invalid_amount");
+            };
             client
                 .http
                 .post(format!("{base}/mgmt/v1/transfers"))
                 .json(&json!({
                     "user_id": user,
                     "direction": body["direction"],
-                    "amount_atoms": body["amount_atoms"],
+                    "amount_atoms": amount_atoms,
                     "client_transfer_id": body["client_transfer_id"],
                 }))
         }
@@ -301,7 +311,7 @@ mod tests {
         let forged = json!({
             "user_id": 6,
             "direction": "to_trading",
-            "amount_atoms": 100,
+            "amount": "0.000001",
             "client_transfer_id": "t-1",
         });
         let response = forward(
@@ -355,6 +365,27 @@ mod tests {
             })
         );
         assert_eq!(seen[1].0, "/mgmt/v1/transfers?user_id=5&limit=10");
+    }
+
+    /// Transfer amounts are decimal strings only: a JSON number (or a
+    /// missing, zero or malformed amount) is a 400 that never reaches OMS.
+    #[tokio::test]
+    async fn transfer_rejects_json_numbers() {
+        let (addr, seen) = fake_mgmt(0, StatusCode::OK).await;
+        let client = MgmtClient::new(&addr, TOKEN.into(), 1).unwrap();
+        let gateway = gateway(1);
+        for amount in [json!(100), json!(1.5), json!("0"), json!("1x"), Value::Null] {
+            let body = json!({"direction": "to_trading", "amount": amount, "client_transfer_id": "t-1"});
+            let response = forward(
+                &gateway,
+                Some(&client),
+                request(Method::POST, "/api/transfers", Some(5), Some(body)),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{amount}");
+            assert_eq!(body_json(response).await, json!({"error": "invalid_amount"}));
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached OMS");
     }
 
     #[tokio::test]

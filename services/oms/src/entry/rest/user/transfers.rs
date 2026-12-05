@@ -2,11 +2,22 @@ use super::*;
 use lightning_model::{TransferDirection, TransferRejectReason, TransferStatus};
 use lightning_storage::pg::transfer_repository::{TransferRepository, TransferRow};
 
+/// POST /api/transfers body. `amount` is a decimal string of USDT.
 #[derive(Deserialize)]
 pub(crate) struct TransferRequest {
     direction: String,
-    amount_atoms: i64,
+    #[serde(default)]
+    amount: Option<Value>,
     client_transfer_id: String,
+}
+
+/// A transfer amount in atoms: a positive decimal string only (a JSON
+/// number is refused like any malformed amount).
+pub(crate) fn transfer_amount_atoms(amount: Option<&Value>) -> Option<i64> {
+    match crate::entry::order_input::Amount::from_json(amount) {
+        crate::entry::order_input::Amount::Value(atoms) if atoms.atoms() > 0 => Some(atoms.atoms()),
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -42,15 +53,15 @@ pub(crate) async fn handle_create_transfer(
         "to_funding" => TransferDirection::ToFunding,
         _ => return bad_request("direction must be to_trading or to_funding"),
     };
-    if req.amount_atoms <= 0 {
-        return bad_request("amount_atoms must be positive");
-    }
+    let Some(amount_atoms) = transfer_amount_atoms(req.amount.as_ref()) else {
+        return bad_request("invalid_amount");
+    };
     if req.client_transfer_id.is_empty() || req.client_transfer_id.len() > 64 {
         return bad_request("client_transfer_id must be 1 to 64 bytes");
     }
     match s
         .transfers
-        .submit(&s, user_id, direction, req.amount_atoms, &req.client_transfer_id)
+        .submit(&s, user_id, direction, amount_atoms, &req.client_transfer_id)
         .await
     {
         Ok(reply) => (
@@ -71,7 +82,7 @@ pub(crate) fn transfer_json(row: &TransferRow) -> Value {
     json!({
         "transfer_id": row.id,
         "direction": name(row.direction, |c| TransferDirection::from_code(c).map(TransferDirection::name)),
-        "amount_atoms": row.amount_atoms,
+        "amount": lightning_domain::money::AmountAtoms::from_atoms(row.amount_atoms).to_decimal_string(),
         "status": name(row.status, |c| TransferStatus::from_code(c).map(TransferStatus::name)),
         "reject_reason": row.reject_reason
             .and_then(|code| name(code, |c| TransferRejectReason::from_code(c).map(TransferRejectReason::name))),
@@ -146,6 +157,52 @@ pub(crate) fn trading_account_json(engine: &lightning_domain::risk::RiskEngine, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+
+    #[test]
+    fn transfer_amounts_are_positive_decimal_strings() {
+        assert_eq!(transfer_amount_atoms(Some(&json!("1.5"))), Some(150_000_000));
+        for bad in [json!(1.5), json!(100), json!("0"), json!("-1"), json!("1x"), Value::Null] {
+            assert_eq!(transfer_amount_atoms(Some(&bad)), None, "{bad}");
+        }
+        assert_eq!(transfer_amount_atoms(None), None);
+    }
+
+    /// A JSON number amount is a 400 before anything is submitted.
+    #[tokio::test]
+    async fn transfer_rejects_json_numbers() {
+        let state = crate::entry::rest::test_state(7);
+        let claims = lightning_domain::user::user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+        let req: TransferRequest = serde_json::from_value(json!({
+            "direction": "to_trading", "amount": 100, "client_transfer_id": "t-1",
+        }))
+        .unwrap();
+        let response = with_principal(Principal::User(claims), async move {
+            handle_create_transfer(State(state), HeaderMap::new(), Json(req)).await.into_response()
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "invalid_amount"}));
+    }
+
+    #[test]
+    fn transfer_json_amount_is_a_decimal_string() {
+        let row = TransferRow {
+            id: 1,
+            user_id: 7,
+            trading_account_no: 1,
+            asset: "USDT".into(),
+            direction: 1,
+            amount_atoms: 150_000_000,
+            status: 1,
+            reject_reason: None,
+            client_transfer_id: "t-1".into(),
+            created_at: chrono::Utc::now(),
+            finished_at: None,
+        };
+        assert_eq!(transfer_json(&row)["amount"], json!("1.5"));
+    }
 
     /// With a position in a never-marked symbol the query promises no
     /// transfer out, as the transfer would refuse it (`no_mark_price`).

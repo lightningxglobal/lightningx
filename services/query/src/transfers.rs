@@ -9,7 +9,7 @@ fn transfer_json(row: &TransferRow) -> Value {
         "trading_account_no": row.trading_account_no,
         "asset": row.asset,
         "direction": name(row.direction, |c| TransferDirection::from_code(c).map(TransferDirection::name)),
-        "amount_atoms": row.amount_atoms,
+        "amount": lightning_domain::money::AmountAtoms::from_atoms(row.amount_atoms).to_decimal_string(),
         "status": name(row.status, |c| TransferStatus::from_code(c).map(TransferStatus::name)),
         "reject_reason": row.reject_reason
             .and_then(|code| name(code, |c| TransferRejectReason::from_code(c).map(TransferRejectReason::name))),
@@ -48,5 +48,30 @@ pub(super) async fn handle_transfers(
             (StatusCode::OK, Json(page_body(items, paging, counted))).into_response()
         }
         Err(e) => db_error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_amount_is_a_decimal_string() {
+        let row = TransferRow {
+            id: 1,
+            user_id: 7,
+            trading_account_no: 1,
+            asset: "USDT".into(),
+            direction: 1,
+            amount_atoms: 150_000_000,
+            status: 2,
+            reject_reason: None,
+            client_transfer_id: "t-1".into(),
+            created_at: chrono::Utc::now(),
+            finished_at: None,
+        };
+        let json = transfer_json(&row);
+        assert_eq!(json["amount"], json!("1.5"));
+        assert!(json.get("amount_atoms").is_none());
     }
 }

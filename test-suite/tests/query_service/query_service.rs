@@ -79,6 +79,8 @@ const SEED: &[&str] = &[
  (990450404,990450002,0,'USDT',1,700000000,2,NULL,'qs-t4','2026-01-06T00:00:06Z','2026-01-06T00:00:07Z') ON CONFLICT DO NOTHING"#,
 ];
 
+const POSITIONS_CLEANUP: &str = "DELETE FROM positions WHERE user_id BETWEEN 990450001 AND 990450003";
+
 fn token(user_id: i64) -> &'static str {
     let t = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
@@ -206,6 +208,7 @@ async fn query_service_serves_a_users_own_data() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
+    sqlx::query(POSITIONS_CLEANUP).execute(&pg).await.expect("positions cleanup");
     for sql in SEED {
         sqlx::query(sql).execute(&pg).await.expect(sql);
     }
@@ -311,6 +314,9 @@ async fn query_service_serves_a_users_own_data() {
     let (_, body) = q("/api/positions".into(), b).await;
     assert_eq!(body["total"], 1);
     assert_eq!(body["items"][0]["side"], "short");
+    // Other tests in this database settle every stored position and panic
+    // on a symbol the build does not list: remove the fixture positions.
+    sqlx::query(POSITIONS_CLEANUP).execute(&pg).await.expect("positions cleanup");
 
     // Transfers: newest first, codes decoded, a rejected one with reason.
     let (status, body) = q("/api/transfers".into(), a).await;

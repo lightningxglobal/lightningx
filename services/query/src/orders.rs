@@ -1,5 +1,6 @@
 use super::*;
 use lightning_domain::user::models::DbOrder;
+use lightning_storage::pg::fills::{FillFilter, count_user_fills, list_user_fills};
 
 #[derive(Deserialize)]
 pub(super) struct OrderQuery {
@@ -81,29 +82,21 @@ pub(super) async fn handle_orders(
 }
 
 #[derive(Deserialize)]
-pub(super) struct TradeQuery {
+pub(super) struct FillQuery {
     pub(super) symbol: Option<String>,
+    /// Only the fills of one order; another user's order gives an empty page.
+    pub(super) order_id: Option<String>,
     #[serde(flatten)]
     pub(super) paging: PageParams,
 }
 
-/// The caller's trades, one row per trade. DISTINCT ON (t.symbol,
-/// t.trade_id) collapses self-trades (same user on both sides) to a single
-/// row; ORDER BY ..., o.id picks deterministically. `id` is the trade id.
-const USER_TRADES: &str = "SELECT DISTINCT ON (t.symbol, t.trade_id)
-         t.trade_id AS id, t.symbol, t.price, t.quantity, t.created_at,
-         CASE WHEN o.id = t.buy_order_id THEN 'buy' ELSE 'sell' END AS side
-     FROM trades t
-     JOIN orders o ON o.id = t.buy_order_id OR o.id = t.sell_order_id
-     WHERE o.user_id = $1
-       AND ($2::text IS NULL OR t.symbol = $2)
-     ORDER BY t.symbol, t.trade_id, o.id";
-
-/// GET /api/trades — newest first (created_at, then id).
-pub(super) async fn handle_trades(
+/// GET /api/fills and GET /api/trades — the caller's fills, one per side of
+/// a trade (a self-trade lists both), newest first, each in the customer
+/// shape of `fill_json`. `symbol=` and `order_id=` filter.
+pub(super) async fn handle_fills(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<TradeQuery>,
+    Query(q): Query<FillQuery>,
 ) -> Response {
     let user_id = match auth_user(&s, &headers).await {
         Ok(id) => id,
@@ -113,46 +106,30 @@ pub(super) async fn handle_trades(
         Ok(p) => p,
         Err(e) => return e,
     };
+    let order_id = match q.order_id.as_deref().map(str::parse::<i64>) {
+        None => None,
+        Some(Ok(id)) if id > 0 => Some(id),
+        Some(_) => return bad_request("order_id must be a positive integer"),
+    };
+    let filter = FillFilter {
+        user_id,
+        symbol: q.symbol,
+        order_id,
+        limit: paging.read_limit(),
+        offset: paging.offset(),
+    };
 
     let read = async {
         let mut tx = snapshot(&s.db).await?;
-        let counted = sqlx::query_scalar::<_, i64>(&capped_count_sql(&format!(
-            "SELECT 1 FROM ({USER_TRADES}) sub"
-        )))
-        .bind(user_id)
-        .bind(&q.symbol)
-        .fetch_one(&mut *tx)
-        .await?;
-        let rows = sqlx::query(&format!(
-            "SELECT * FROM ({USER_TRADES}) sub ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"
-        ))
-        .bind(user_id)
-        .bind(&q.symbol)
-        .bind(paging.read_limit())
-        .bind(paging.offset())
-        .fetch_all(&mut *tx)
-        .await?;
+        let counted = count_user_fills(&mut *tx, &filter, COUNT_CAP + 1).await?;
+        let rows = list_user_fills(&mut *tx, &filter).await?;
         Ok::<_, sqlx::Error>((counted, rows))
     };
-
     match read.await {
         Ok((counted, rows)) => {
-            use sqlx::Row;
             let items = rows
                 .iter()
-                .map(|r| {
-                    let price = r.get::<f64, _>("price");
-                    let quantity = r.get::<f64, _>("quantity");
-                    json!({
-                        "id": r.get::<i64, _>("id"),
-                        "symbol": r.get::<String, _>("symbol"),
-                        "price": price,
-                        "quantity": quantity,
-                        "value": price * quantity,
-                        "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
-                        "side": r.get::<String, _>("side"),
-                    })
-                })
+                .map(|(fill, coid)| lightning_storage::api_json::fill_json(fill, coid.as_deref()))
                 .collect();
             (StatusCode::OK, Json(page_body(items, paging, counted))).into_response()
         }

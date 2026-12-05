@@ -26,3 +26,4 @@ path = "src/main.rs"
 
 [dev-dependencies]
 lightning-transport.workspace = true
+tower-service.workspace = true

@@ -49,7 +49,8 @@ fn router(state: AppState) -> Router {
         .route("/api/accounts", get(handle_funding_account))
         .route("/api/trading-account", get(handle_trading_account))
         .route("/api/positions", get(handle_positions))
-        .route("/api/trades", get(handle_trades))
+        .route("/api/fills", get(handle_fills))
+        .route("/api/trades", get(handle_fills))
         .route("/api/transfers", get(handle_transfers))
         .route(
             "/health",

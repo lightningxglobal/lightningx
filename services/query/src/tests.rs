@@ -1,7 +1,7 @@
 //! Order history over PostgreSQL, with the rows written by pg-writer's
 //! batch from persist frames. Order rows are permanent: pg-writer closes
 //! them (canceled / filled / rejected) instead of deleting them, so
-//! history and the trades join see closed orders. Skips without
+//! history and the fills list see closed orders. Skips without
 //! PostgreSQL at DATABASE_URL.
 use super::*;
 use lightning_infra::db;
@@ -95,19 +95,55 @@ async fn orders(pg: &PgPool, user: i64, status: Option<&str>, order_id: Option<&
     (status, body_of(response).await)
 }
 
-/// `uri` is `trades`, or a `status=` value for GET /api/orders ("" for none).
-async fn get(pg: &PgPool, user: i64, uri: &str) -> Value {
-    let (status, body) = if uri == "trades" {
-        let state = State(AppState { db: Arc::new(pg.clone()), revocations: None });
-        let paging = PageParams::default();
-        let response = handle_trades(state, bearer(user), Query(TradeQuery { symbol: None, paging })).await;
-        let status = response.status();
-        (status, body_of(response).await)
-    } else {
-        orders(pg, user, (!uri.is_empty()).then_some(uri), None).await
+/// GET /api/fills with `symbol=` and `order_id=`; the status and body.
+async fn fills(pg: &PgPool, user: i64, symbol: Option<&str>, order_id: Option<&str>) -> (StatusCode, Value) {
+    let state = State(AppState { db: Arc::new(pg.clone()), revocations: None });
+    let query = FillQuery {
+        symbol: symbol.map(str::to_string),
+        order_id: order_id.map(str::to_string),
+        paging: PageParams::default(),
     };
+    let response = handle_fills(state, bearer(user), Query(query)).await;
+    let status = response.status();
+    (status, body_of(response).await)
+}
+
+/// A `status=` value for GET /api/orders ("" for none).
+async fn get(pg: &PgPool, user: i64, status_filter: &str) -> Value {
+    let (status, body) = orders(pg, user, (!status_filter.is_empty()).then_some(status_filter), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
+}
+
+/// One `fills` row. `liquidity` and `side` are model codes; `at_ms` is the
+/// fill time.
+#[allow(clippy::too_many_arguments)]
+async fn fill(
+    pg: &PgPool,
+    symbol: &str,
+    trade_id: i64,
+    liquidity: i16,
+    order_id: i64,
+    user: i64,
+    side: i16,
+    at_ms: i64,
+) {
+    sqlx::query(
+        "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side, price_atoms,
+                            quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 5000000000000, 1000000, -2500, 150000000,
+                 to_timestamp($7::double precision / 1000))",
+    )
+    .bind(symbol)
+    .bind(trade_id)
+    .bind(liquidity)
+    .bind(order_id)
+    .bind(user)
+    .bind(side)
+    .bind(at_ms)
+    .execute(pg)
+    .await
+    .unwrap();
 }
 
 /// (order_id, status name, reason name) of every item, sorted by id.
@@ -130,6 +166,7 @@ fn ids_and_statuses(rows: &Value) -> Vec<(i64, String, Option<String>)> {
 
 async fn cleanup(pg: &PgPool, users: &[i64]) {
     for sql in [
+        "DELETE FROM fills WHERE user_id = ANY($1)",
         "DELETE FROM trades WHERE buy_order_id IN (SELECT id FROM orders WHERE user_id = ANY($1))",
         "DELETE FROM orders WHERE user_id = ANY($1)",
         "DELETE FROM users WHERE id = ANY($1)",
@@ -139,7 +176,7 @@ async fn cleanup(pg: &PgPool, users: &[i64]) {
 }
 
 #[tokio::test]
-async fn history_shows_closed_orders_and_trades_keep_their_order() {
+async fn history_shows_closed_orders_and_fills_keep_their_order() {
     let Some(pg) = try_pg().await else {
         println!("skip: no PostgreSQL");
         return;
@@ -163,16 +200,9 @@ async fn history_shows_closed_orders_and_trades_keep_their_order() {
         ],
     )
     .await;
-    sqlx::query(
-        "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
-                             price_atoms, quantity_atoms)
-         VALUES ('BTC_USDT', $1, $1, $2, 1, 5000000000000, 1000000)",
-    )
-    .bind(taker)
-    .bind(maker_order)
-    .execute(&pg)
-    .await
-    .unwrap();
+    // The filled taker bought from the maker: trade `taker`, two fills.
+    fill(&pg, "BTC_USDT", taker, 2, taker, trader, 1, 1_700_000_000_000).await;
+    fill(&pg, "BTC_USDT", taker, 1, maker_order, maker, 2, 1_700_000_000_000).await;
 
     let row = |id, status: &str, reason: Option<&str>| (id, status.to_string(), reason.map(str::to_string));
     let (user_canceled, rejected_reason) = ("user_canceled", "insufficient_margin");
@@ -194,15 +224,193 @@ async fn history_shows_closed_orders_and_trades_keep_their_order() {
     );
     assert_eq!(ids_and_statuses(&get(&pg, trader, "").await).len(), 4, "no filter: every order");
 
-    // The filled taker's order row is there, so its trade is the trader's.
-    let trades = get(&pg, trader, "trades").await;
-    let trades = trades["items"].as_array().unwrap();
-    assert_eq!(trades.len(), 1);
-    assert_eq!(trades[0]["side"], "buy");
-    let maker_trades = get(&pg, maker, "trades").await;
-    assert_eq!(maker_trades["items"][0]["side"], "sell");
+    // The filled taker's order row is there, so its fill is the trader's.
+    let (_, trader_fills) = fills(&pg, trader, None, None).await;
+    let trader_fills = trader_fills["items"].as_array().unwrap();
+    assert_eq!(trader_fills.len(), 1);
+    assert_eq!(trader_fills[0]["side"], "buy");
+    assert_eq!(trader_fills[0]["liquidity"], "taker");
+    let (_, maker_fills) = fills(&pg, maker, None, None).await;
+    assert_eq!(maker_fills["items"][0]["side"], "sell");
+    assert_eq!(maker_fills["items"][0]["liquidity"], "maker");
 
     cleanup(&pg, &[trader, maker]).await;
+}
+
+/// Fills newest first, in the customer shape, with the order's client id.
+#[tokio::test]
+async fn fills_newest_first_with_decimal_strings() {
+    let Some(pg) = try_pg().await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let trader = user(&pg, "fills").await;
+    let base = 973_000_000_000 + trader * 10;
+    let order = base;
+    write(&pg, &[upsert(order, trader, 1, 4, 0, 1_000_000)]).await;
+    sqlx::query("UPDATE orders SET client_order_id = 'coid-1' WHERE id = $1")
+        .bind(order)
+        .execute(&pg)
+        .await
+        .unwrap();
+    fill(&pg, "BTC_USDT", base + 1, 2, order, trader, 1, 1_700_000_000_000).await;
+    fill(&pg, "BTC_USDT", base + 2, 2, order, trader, 1, 1_700_000_002_000).await;
+    fill(&pg, "BTC_USDT", base + 3, 2, order, trader, 1, 1_700_000_001_000).await;
+
+    let (status, body) = fills(&pg, trader, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().unwrap();
+    let ids: Vec<&str> = items.iter().map(|i| i["trade_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [base + 2, base + 3, base + 1].map(|t| t.to_string()), "newest first");
+    assert_eq!(
+        items[0],
+        json!({
+            "trade_id": (base + 2).to_string(),
+            "symbol": "BTC_USDT",
+            "order_id": order.to_string(),
+            "client_order_id": "coid-1",
+            "side": "buy",
+            "liquidity": "taker",
+            "price": "50000",
+            "quantity": "0.01",
+            "fee": "-0.000025",
+            "fee_asset": "USDT",
+            "realized_pnl": "1.5",
+            "time": 1_700_000_002_000i64,
+        })
+    );
+    for key in ["items", "page", "page_size", "total", "total_capped", "total_pages", "source", "lag_note"] {
+        assert!(body.get(key).is_some(), "the page envelope keeps {key}");
+    }
+    assert_eq!(body["total"], 3);
+
+    cleanup(&pg, &[trader]).await;
+}
+
+/// A trade between two orders of one user lists both fills.
+#[tokio::test]
+async fn self_trade_returns_both_fills() {
+    let Some(pg) = try_pg().await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let trader = user(&pg, "self").await;
+    let base = 974_000_000_000 + trader * 10;
+    let (buy, sell, trade) = (base, base + 1, base + 2);
+    write(&pg, &[upsert(buy, trader, 1, 4, 0, 1_000_000), upsert(sell, trader, 2, 4, 0, 1_000_000)]).await;
+    fill(&pg, "BTC_USDT", trade, 1, sell, trader, 2, 1_700_000_000_000).await;
+    fill(&pg, "BTC_USDT", trade, 2, buy, trader, 1, 1_700_000_000_000).await;
+
+    let (_, body) = fills(&pg, trader, None, None).await;
+    let mut got: Vec<(String, String, String)> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["trade_id"].as_str().unwrap().to_string(),
+                i["liquidity"].as_str().unwrap().to_string(),
+                i["side"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    got.sort();
+    let trade = trade.to_string();
+    assert_eq!(
+        got,
+        [(trade.clone(), "maker".into(), "sell".into()), (trade, "taker".into(), "buy".into())]
+    );
+
+    cleanup(&pg, &[trader]).await;
+}
+
+#[tokio::test]
+async fn fills_filter_by_symbol_and_order_id() {
+    let Some(pg) = try_pg().await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let (trader, other) = (user(&pg, "filter").await, user(&pg, "filter_other").await);
+    let base = 975_000_000_000 + trader * 10;
+    let (a, b) = (base, base + 1);
+    fill(&pg, "BTC_USDT", base + 2, 2, a, trader, 1, 1_700_000_000_000).await;
+    fill(&pg, "ETH_USDT", base + 3, 2, b, trader, 1, 1_700_000_001_000).await;
+    fill(&pg, "BTC_USDT", base + 4, 2, b, other, 1, 1_700_000_002_000).await;
+
+    let trade_ids = |body: &Value| -> Vec<String> {
+        body["items"].as_array().unwrap().iter().map(|i| i["trade_id"].as_str().unwrap().to_string()).collect()
+    };
+    let (_, all) = fills(&pg, trader, None, None).await;
+    assert_eq!(trade_ids(&all), [base + 3, base + 2].map(|t| t.to_string()), "only the caller's");
+    let (_, by_symbol) = fills(&pg, trader, Some("BTC_USDT"), None).await;
+    assert_eq!(trade_ids(&by_symbol), [(base + 2).to_string()]);
+    let (_, by_order) = fills(&pg, trader, None, Some(&b.to_string())).await;
+    assert_eq!(trade_ids(&by_order), [(base + 3).to_string()]);
+    let (_, both) = fills(&pg, trader, Some("BTC_USDT"), Some(&b.to_string())).await;
+    assert!(trade_ids(&both).is_empty());
+    let (_, foreign) = fills(&pg, trader, None, Some(&(base + 99).to_string())).await;
+    assert!(trade_ids(&foreign).is_empty());
+    for bad in ["x", "0", "-1", ""] {
+        let (status, body) = fills(&pg, trader, None, Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+        assert!(body["error"].is_string());
+    }
+
+    cleanup(&pg, &[trader, other]).await;
+}
+
+/// Both paths are served by the fills handler.
+#[tokio::test]
+async fn trades_route_serves_fills() {
+    use tower_service::Service;
+    let Some(pg) = try_pg().await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let trader = user(&pg, "route").await;
+    let base = 976_000_000_000 + trader * 10;
+    fill(&pg, "BTC_USDT", base, 1, base, trader, 2, 1_700_000_000_000).await;
+
+    let mut app = router(AppState { db: Arc::new(pg.clone()), revocations: None });
+    let mut get = async |uri: &str| {
+        let mut request = axum::http::Request::builder().uri(uri).body(axum::body::Body::empty()).unwrap();
+        *request.headers_mut() = bearer(trader);
+        let response = app.call(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_of(response).await
+    };
+    let (fills_body, trades_body) = (get("/api/fills").await, get("/api/trades").await);
+    assert_eq!(fills_body["items"], trades_body["items"]);
+    assert_eq!(fills_body["items"][0]["trade_id"], base.to_string());
+    assert_eq!(fills_body["items"][0]["liquidity"], "maker");
+
+    cleanup(&pg, &[trader]).await;
+}
+
+/// The list reads the (user_id, created_at, ...) index, not the table; the
+/// planner is steered off a sequential scan so a small test table cannot
+/// hide a missing index.
+#[tokio::test]
+async fn user_fills_plan_uses_user_index() {
+    use sqlx::Row;
+    let Some(pg) = try_pg().await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let mut tx = pg.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off").execute(&mut *tx).await.unwrap();
+    let plan = sqlx::query(&format!("EXPLAIN (FORMAT JSON) {}", lightning_storage::pg::fills::LIST_SQL))
+        .bind(1_i64)
+        .bind(None::<String>)
+        .bind(None::<i64>)
+        .bind(20_i64)
+        .bind(0_i64)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        .try_get::<Value, _>(0)
+        .unwrap();
+    assert!(plan.to_string().contains("idx_fills_user_created"), "{plan}");
 }
 
 fn params(page: Option<&str>, page_size: Option<&str>, limit: Option<&str>) -> PageParams {

@@ -121,12 +121,15 @@ async fn start(control_port: u16, desk_port: u16) -> Option<(sqlx::PgPool, Stack
         eprintln!("skip: no PG");
         return None;
     };
+    // The two tests of this binary run in parallel and share the database:
+    // take the drill lock before anything touches it (concurrent first-time
+    // migrations race on creating `_schema_migrations`).
+    let drill = DrillGuard::acquire();
     db::run_migrations(&pg).await.expect("migrations");
     let Ok(driver) = start_archiving_driver(&jar, control_port) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return None;
     };
-    let drill = DrillGuard::acquire();
     // Shared database: open orders other tests left behind would be
     // preloaded by the desk, and a persisted funding schedule could settle
     // funding (against other tests' positions) in the middle of this test.

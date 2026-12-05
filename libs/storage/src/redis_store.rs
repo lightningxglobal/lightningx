@@ -235,6 +235,19 @@ async fn apply_order_upsert(
             return Ok(());
         }
     };
+    // Redis holds open orders only. A closed insert (the first frame of
+    // an order that filled or closed on arrival) drops whatever is there.
+    if !matches!(status, 0 | 1) {
+        let mut pipe = redis::pipe();
+        pipe.del(key_order(id)).ignore();
+        pipe.srem(KEY_ACTIVE_ORDERS, id).ignore();
+        pipe.srem(key_user_orders(user_id), id).ignore();
+        if !coid_str.is_empty() {
+            pipe.hdel(key_user_coid(user_id), coid_str).ignore();
+        }
+        pipe.query_async::<()>(conn).await?;
+        return Ok(());
+    }
     let mut pipe = redis::pipe();
     pipe.hset_multiple(
         key_order(id),
@@ -267,7 +280,12 @@ async fn apply_order_delete(
     conn: &mut redis::aio::MultiplexedConnection,
     p: &OrderDeletePayload,
 ) -> anyhow::Result<()> {
-    let id: i64 = p.id;
+    drop_order(conn, p.id).await
+}
+
+/// Remove a closed order from Redis: its HASH, the open-order sets and the
+/// client-order-id index. Its PG row stays (order rows are permanent).
+async fn drop_order(conn: &mut redis::aio::MultiplexedConnection, id: i64) -> anyhow::Result<()> {
     // Read user_id + client_order_id so we can clean per-user indices too.
     let pre: (Option<String>, Option<String>) = redis::pipe()
         .hget(key_order(id), "user_id")
@@ -312,6 +330,11 @@ async fn apply_order_fill_update(
     let exists: bool = conn.exists(key_order(id)).await.unwrap_or(false);
     if !exists {
         return Ok(());
+    }
+    // Redis holds open orders only: a fill or cancel that closes the
+    // order drops it.
+    if status >= 2 {
+        return drop_order(conn, id).await;
     }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -491,7 +514,7 @@ pub async fn hydrate_from_pg(
 }
 
 /// Stats for `reconcile_orphans` — non-destructive sweep that drops Redis
-/// state for orders/accounts that no longer exist in PG. Used at startup
+/// state for orders that are no longer open in PG. Used at startup
 /// (and optionally periodically) to converge L1 back to PG after a
 /// publish-path bug or process restart left stragglers behind.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -503,9 +526,13 @@ pub struct ReconcileStats {
     pub user_sets_scanned: u64,
 }
 
+/// Which of the given order ids are open in PG.
+const OPEN_ORDER_IDS_SQL: &str =
+    "SELECT id FROM orders WHERE id = ANY($1::bigint[]) AND status IN ('PENDING','TRADING')";
+
 /// Reconcile Redis L1 with PG: drop any `order:{id}` HASH and SREM the id
-/// from `active_orders` / `user_orders:{uid}` when the row no longer
-/// exists in PG. Also drops `acct:{uid}:{asset}` HASHes whose `accounts`
+/// from `active_orders` / `user_orders:{uid}` when PG has no open row for
+/// it (missing, or closed: order rows are never deleted). Also drops `acct:{uid}:{asset}` HASHes whose `accounts`
 /// row was removed in PG (extremely rare — accounts are append-only in
 /// practice). Idempotent and safe to call against a live system.
 ///
@@ -528,11 +555,10 @@ pub async fn reconcile_orphans(
     stats.redis_orders_scanned = order_ids.len() as u64;
 
     if !order_ids.is_empty() {
-        // Ask PG which ids still exist (any status, not only PENDING/TRADING —
-        // a row in COMPLETED briefly before BatchDeleteOrder runs should not
-        // be reaped here either).
+        // Ask PG which ids are still open. Closed rows stay in PG forever,
+        // so "the row exists" no longer means "the order is live".
         let existing: Vec<(i64,)> =
-            sqlx::query_as("SELECT id FROM orders WHERE id = ANY($1::bigint[])")
+            sqlx::query_as(OPEN_ORDER_IDS_SQL)
                 .bind(&order_ids)
                 .fetch_all(pg)
                 .await?;
@@ -583,7 +609,7 @@ pub async fn reconcile_orphans(
             continue;
         }
         let existing: Vec<(i64,)> =
-            sqlx::query_as("SELECT id FROM orders WHERE id = ANY($1::bigint[])")
+            sqlx::query_as(OPEN_ORDER_IDS_SQL)
                 .bind(&ids)
                 .fetch_all(pg)
                 .await?;

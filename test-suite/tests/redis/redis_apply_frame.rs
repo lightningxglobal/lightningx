@@ -109,6 +109,61 @@ async fn upsert_then_fill_then_delete_via_frames() {
     );
 }
 
+/// Redis holds open orders only: a fill or cancel that closes the order
+/// drops it, and an insert frame that is already closed (a taker filled on
+/// arrival) never adds it. The closed row lives on in PG.
+#[serial_test::serial]
+#[tokio::test]
+async fn closed_orders_leave_the_open_sets() {
+    let Some(mut conn) = try_redis().await else {
+        eprintln!("skip: no Redis");
+        return;
+    };
+    let (cancelled, taker): (i64, i64) = (990_000_000_000_011, 990_000_000_000_012);
+    let user_id: i64 = 4243;
+    for id in [cancelled, taker] {
+        let _: i64 = conn.del(key_order(id)).await.unwrap_or(0);
+        let _: i64 = conn.srem(KEY_ACTIVE_ORDERS, id).await.unwrap_or(0);
+        let _: i64 = conn.srem(key_user_orders(user_id), id).await.unwrap_or(0);
+    }
+    let row = |id: i64, status: u8, filled: f64| {
+        PersistFrame::order_upsert(OrderUpsertPayload {
+            id,
+            user_id,
+            symbol: pack_str("BTC_USDT"),
+            side: 0,
+            status,
+            _pad: [0; 6],
+            order_type: pack_str("limit"),
+            price: 73000.5,
+            qty: 0.05,
+            filled,
+            freeze_price: 73000.5,
+            client_order_id: pack_str(""),
+            created_at_ms: 1_700_000_000_000,
+        })
+    };
+
+    apply_frame(&mut conn, &row(cancelled, 0, 0.0)).await.expect("upsert");
+    let cancel = PersistFrame::order_fill_update(OrderFillUpdatePayload {
+        id: cancelled,
+        filled: 0.01,
+        status: 3, // CANCELED
+        _pad: [0; 7],
+    });
+    apply_frame(&mut conn, &cancel).await.expect("cancel");
+    apply_frame(&mut conn, &row(taker, 2, 0.05)).await.expect("filled taker");
+
+    for id in [cancelled, taker] {
+        assert!(!conn.exists::<_, bool>(key_order(id)).await.unwrap(), "{id}: no HASH");
+        assert!(!conn.sismember::<_, _, bool>(KEY_ACTIVE_ORDERS, id).await.unwrap(), "{id}: not active");
+        assert!(
+            !conn.sismember::<_, _, bool>(key_user_orders(user_id), id).await.unwrap(),
+            "{id}: not in user_orders"
+        );
+    }
+}
+
 #[serial_test::serial]
 #[tokio::test]
 async fn account_set_is_refused_and_changes_nothing() {

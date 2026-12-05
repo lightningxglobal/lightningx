@@ -94,8 +94,16 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     // ── Crash boundary: frames → PG (what the desk publishes on fills) ─
     let mut batch = PgWriteBatch::new();
     let mut seq = 0u64;
+    // The OMS publishes the fund as the delta since the last frame (the
+    // writer refuses absolute fund frames); the fund started at 0 here.
+    let fund_delta = lightning_transport::wire::persist_event::PersistFrame::insurance_fund_delta(
+        a.insurance_fund(),
+    );
     for user in [long_user, short_user] {
-        for mut frame in margin_state_frames(&a, user, &SYM) {
+        let frames = margin_state_frames(&a, user, &SYM)
+            .into_iter()
+            .filter(|frame| frame.as_insurance_fund_set().is_none());
+        for mut frame in frames.chain((user == short_user).then_some(fund_delta)) {
             seq += 1;
             frame.publisher_id = PUBLISHER;
             frame.seq = seq;

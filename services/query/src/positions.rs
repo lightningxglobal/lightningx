@@ -5,10 +5,29 @@ use lightning_domain::symbol_rules::SymbolRules;
 const MARK_BASED_FIELDS: &str = "mark_price, unrealized_pnl and liquidation_price need a live \
     mark price and are not stored; read them from the OMS GET /api/positions";
 
-/// Rules of a listed symbol; `None` for a symbol the build does not know
-/// (`SymbolRules::for_symbol` panics on those).
+/// Rules of a listed symbol; `None` for a symbol the build does not know,
+/// with at most one warning per symbol per minute.
 fn rules(symbol: &str) -> Option<SymbolRules> {
-    std::panic::catch_unwind(|| SymbolRules::for_symbol(symbol)).ok()
+    let rules = SymbolRules::try_for_symbol(symbol);
+    if rules.is_none() && should_warn(symbol, std::time::Instant::now()) {
+        tracing::warn!("position in unknown symbol {symbol:?}: price fields left null");
+    }
+    rules
+}
+
+/// True at most once per symbol per minute.
+pub(super) fn should_warn(symbol: &str, now: std::time::Instant) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LAST: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    let mut last = LAST.get_or_init(Default::default).lock().unwrap();
+    match last.get(symbol) {
+        Some(at) if now.saturating_duration_since(*at) < std::time::Duration::from_secs(60) => false,
+        _ => {
+            last.insert(symbol.to_string(), now);
+            true
+        }
+    }
 }
 
 #[derive(sqlx::FromRow)]

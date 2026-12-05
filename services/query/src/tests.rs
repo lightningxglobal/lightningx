@@ -194,3 +194,12 @@ fn page_body_counts_pages() {
     assert_eq!(body["source"], "postgres");
     assert_eq!(page_body(vec![], p, 0)["total_pages"], 0);
 }
+
+#[test]
+fn unknown_symbol_warns_once_a_minute() {
+    let t0 = std::time::Instant::now();
+    assert!(should_warn("TEST_WARN_X", t0));
+    assert!(!should_warn("TEST_WARN_X", t0 + std::time::Duration::from_secs(59)));
+    assert!(should_warn("TEST_WARN_Y", t0), "per symbol");
+    assert!(should_warn("TEST_WARN_X", t0 + std::time::Duration::from_secs(60)));
+}

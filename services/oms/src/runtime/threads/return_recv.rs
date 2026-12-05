@@ -271,9 +271,9 @@ pub(crate) fn run_return_recv(
                 .and_then(|meta| meta.first_reply_slot.take());
             if let Some(meta_ref) = ws_meta.as_ref() {
                 if kind != order_update_kind::REJECTED {
-                    // Pending_meta has the authoritative freeze_price
-                    // (best_opposing for markets, limit price for buys,
-                    // 0 for sells). Overwrite the preliminary value
+                    // Pending_meta has the authoritative freeze_price:
+                    // the price the order's margin was reserved at (see
+                    // the entry paths). Overwrite the preliminary value
                     // stored at NewOrder/BatchNewOrder time so cancel
                     // releases use the right amount. side/symbol/qty
                     // unchanged.

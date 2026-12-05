@@ -308,7 +308,12 @@ The OMS publishes one `fills` row per side of every trade (persist kind 18: the 
 realized PnL, keyed by `(symbol, trade_id, liquidity)`) and the `trades` row (kind 17, keyed by
 `(symbol, trade_id)`), both under the engine's trade id. The maker's owner (OMS shard or desk)
 publishes the maker fill and the trade row; the taker's owner publishes the taker fill and the
-same trade row (pg-writer keeps one). Fees are computed from rates in millionths (configured
+same trade row. So every trade row is published twice (by two shards when maker and taker
+live on different ones), which doubles the kind-17 volume; pg-writer stores the first and
+drops the other (same key and content, only the publisher's timestamp differs, not counted as
+a collision). When the engine's taker execution details are missing (no maker order id on
+that fill) the taker's path publishes no trade row, and the row then comes from the maker's
+owner only. Fees are computed from rates in millionths (configured
 bps × 100); the fills' fees are exactly what the insurance fund received. The retired kinds 4
 (trade insert) and 12 (trade side PnL) are no longer produced; writers count them as unknown.
 

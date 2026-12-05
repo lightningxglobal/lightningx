@@ -167,6 +167,11 @@ impl DeskOrderUpdateSubscriber {
         self.client.do_work();
     }
 
+    /// The Aeron client this subscriber's `do_work` drives.
+    pub fn client(&self) -> &Arc<AeronClient> {
+        &self.client
+    }
+
     pub fn poll(&mut self) -> Option<crate::OrderUpdateMsg> {
         if let Ok(message) = self.rx.pop() {
             return Some(message);
@@ -258,6 +263,11 @@ impl DeskTradeSubscriber {
 
     pub fn do_work(&mut self) {
         self.client.do_work();
+    }
+
+    /// The Aeron client this subscriber's `do_work` drives.
+    pub fn client(&self) -> &Arc<AeronClient> {
+        &self.client
     }
 
     pub fn poll(&mut self) -> Option<TradeNotification> {
@@ -418,6 +428,11 @@ impl DeskDepthSubscriber {
 
     pub fn do_work(&mut self) {
         self.client.do_work();
+    }
+
+    /// The Aeron client this subscriber's `do_work` drives.
+    pub fn client(&self) -> &Arc<AeronClient> {
+        &self.client
     }
 
     pub fn poll(&mut self) -> Option<DeskDepthMsg> {

@@ -120,6 +120,11 @@ impl CounterForwardSubscriber {
         self.client.do_work();
     }
 
+    /// The Aeron client this subscriber's `do_work` drives.
+    pub fn client(&self) -> &Arc<AeronClient> {
+        &self.client
+    }
+
     pub fn poll(&mut self) -> Option<CounterForwardMsg> {
         if let Ok(message) = self.rx.pop() {
             return Some(message);

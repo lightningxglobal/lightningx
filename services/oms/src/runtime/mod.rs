@@ -892,6 +892,45 @@ mod tests {
         events
     }
 
+    /// The user's way out of an interrupted trigger child left pending by
+    /// boot recovery: the boot preload restored its runtime meta and
+    /// margin; the customer cancel reaches an engine that never got the
+    /// child, which answers CANCELED qty 0 (unknown id). Split mode (owned
+    /// through the runtime meta): the reserved margin is released exactly
+    /// once, even if the reply came twice, and the row is closed canceled.
+    #[tokio::test]
+    async fn cancel_of_a_recovered_pending_child_releases_its_margin_once() {
+        let user = 7;
+        let state = margin_state(user, 1_000);
+        let child = 9_001_u64;
+        let cache = Arc::new(DashMap::new());
+        // As preload_open_orders restores a pending GTC child.
+        remember_runtime_order(&cache, child, user, 50_000.0, 0.01, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
+        // The child's margin plus another live order's, as rebuilt at boot.
+        state.risk_engine.check_and_reserve_margin(user, 2 * BUY_MARGIN).unwrap();
+        let events = spawn_return(&state, cache.clone());
+        let unknown_id_cancel = || OmsReturnEvent::Order(OrderUpdateMsg::cancelled(child, 0, user as u64, 0.0, 1));
+        events.send(unknown_id_cancel()).unwrap();
+        events.send(unknown_id_cancel()).unwrap();
+
+        let canceled = |frames: &[PersistFrame]| frames.iter().filter(|f| f.as_order_fill_v2().is_some_and(|u| {
+            let (id, status, reason) = (u.id, u.status, u.reason);
+            id == child as i64 && status == OrderStatus::Canceled.code() && reason == OrderReason::UserCanceled.code()
+        })).count();
+        let mut frames = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while canceled(&frames) == 0 || !cache.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the cancel was not processed");
+            frames.extend(drain_frames(&state));
+            std::thread::yield_now();
+        }
+        // Let the duplicate through too.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        frames.extend(drain_frames(&state));
+        assert_eq!(order_margin(&state, user), BUY_MARGIN, "the child's margin is released once; the other order's stays");
+        assert!(canceled(&frames) >= 1, "the row is closed canceled");
+    }
+
     /// A liquidation sell of `qty` as the risk tick registers it. The
     /// margin is what the tick used to put there although it reserved
     /// nothing: the release sites must not trust it.

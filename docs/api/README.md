@@ -24,8 +24,11 @@ curl -s localhost:4003/api/orders -H "Authorization: Bearer $TOKEN" \
 # 只减仓（不会加仓/翻仓）
 curl -s localhost:4003/api/orders -H "Authorization: Bearer $TOKEN" \
   -d '{"symbol":"BTC_USDT","side":"sell","order_type":"market","quantity":0.01,"reduce_only":true}'
-# 撤单
-curl -s -X DELETE localhost:4003/api/orders/12345 -H "Authorization: Bearer $TOKEN"
+# 查单（返回数组；数量、价格为十进制字符串，order_id 为字符串）
+curl -s "localhost:4003/api/orders?order_id=12345" -H "Authorization: Bearer $TOKEN"
+curl -s "localhost:4003/api/orders?symbol=BTC_USDT&status=open" -H "Authorization: Bearer $TOKEN"
+# 撤单（触发单同样用它撤）；不带 order_id 则撤掉全部挂单
+curl -s -X DELETE "localhost:4003/api/orders?order_id=12345" -H "Authorization: Bearer $TOKEN"
 ```
 
 ## 止损 / 止盈（触发单）
@@ -37,6 +40,7 @@ curl -s localhost:4003/api/trigger-orders -H "Authorization: Bearer $TOKEN" \
 ```
 触发判定基于**标记价**（外部指数钳制后的价，非本所盘口），防操纵。
 不带 `trigger_when` 时默认按该方向的止损语义（buy=rising, sell=falling）。
+查询未触发的触发单：`GET /api/orders?status=untriggered`。
 
 ## 查询
 - `GET /api/positions` — 实时持仓（内存，含未实现盈亏）

@@ -65,9 +65,22 @@ paths:
       responses: { "200": { description: ok } } }
   /api/orders:
     get:
-      summary: Open orders
+      summary: The caller's orders, newest first (a JSON array of orders)
+      description: >-
+        Filters combine. status is open (pending, open, partially_filled),
+        history (filled, canceled, rejected) or one status name such as
+        untriggered; anything else is a 400. Items: order_id, client_order_id,
+        symbol, side, type, time_in_force, reduce_only, source, price,
+        quantity, filled_quantity, trigger_price, trigger_direction,
+        parent_order_id, status, reason, created_at, updated_at (Unix ms);
+        amounts are decimal strings and ids are strings.
       security: [{ bearerAuth: [] }]
-      responses: { "200": { description: list } }
+      parameters:
+        - { name: order_id, in: query, required: false, schema: {type: integer, minimum: 1} }
+        - { name: symbol, in: query, required: false, schema: {type: string} }
+        - { name: status, in: query, required: false, schema: {type: string} }
+        - { name: limit, in: query, required: false, schema: {type: integer, default: 50, maximum: 500} }
+      responses: { "200": { description: list }, "400": { description: bad order_id or status } }
     post:
       summary: Place an order
       security: [{ bearerAuth: [] }]
@@ -75,29 +88,25 @@ paths:
         { $ref: "#/components/schemas/PlaceOrder" } } } }
       responses: { "200": { description: accepted }, "503": { description: trading halted } }
     delete:
-      summary: Cancel all open orders
+      summary: Cancel one order (order_id) or all open orders (no order_id)
+      description: >-
+        With order_id, cancels that order (an untriggered trigger order or a
+        live order). Without it, cancels all open orders, optionally only in
+        symbol. An order_id that is not a positive integer, or any other
+        parameter, is a 400 and cancels nothing.
       security: [{ bearerAuth: [] }]
-      responses: { "200": { description: cancelled } }
-  /api/orders/{order_id}:
-    get: { summary: One order, security: [{ bearerAuth: [] }],
-      parameters: [{ name: order_id, in: path, required: true, schema: {type: integer} }],
-      responses: { "200": { description: order } } }
-    delete: { summary: Cancel one order, security: [{ bearerAuth: [] }],
-      parameters: [{ name: order_id, in: path, required: true, schema: {type: integer} }],
-      responses: { "200": { description: cancelled } } }
+      parameters:
+        - { name: order_id, in: query, required: false, schema: {type: integer, minimum: 1} }
+        - { name: symbol, in: query, required: false, schema: {type: string} }
+      responses: { "200": { description: cancelled }, "202": { description: cancel submitted },
+        "400": { description: malformed order_id }, "404": { description: not found or already closed } }
   /api/trigger-orders:
-    get: { summary: List trigger orders, security: [{ bearerAuth: [] }],
-      responses: { "200": { description: list } } }
     post:
-      summary: Place a stop / take-profit trigger
+      summary: Place a stop / take-profit trigger (list with GET /api/orders?status=untriggered)
       security: [{ bearerAuth: [] }]
       requestBody: { required: true, content: { application/json: { schema:
         { $ref: "#/components/schemas/TriggerOrder" } } } }
-      responses: { "200": { description: "{ id, status: pending }" } }
-  /api/trigger-orders/{id}:
-    delete: { summary: Cancel a pending trigger, security: [{ bearerAuth: [] }],
-      parameters: [{ name: id, in: path, required: true, schema: {type: integer} }],
-      responses: { "200": { description: cancelled }, "404": { description: gone/fired } } }
+      responses: { "200": { description: "{ id, status: untriggered }" } }
   /api/positions:
     get: { summary: Open positions (live, from memory), security: [{ bearerAuth: [] }],
       responses: { "200": { description: positions } } }

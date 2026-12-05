@@ -13,7 +13,7 @@ pub(crate) fn db_batch_settle_trade(
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
     user_locks: Option<&[crate::gateway_link::UserLock]>,
 ) {
-    // PR5d: in-memory settlement, no PG. Spin thread already
+    // PR5d: in-memory settlement, no PG.
     // S1.6: MAKER margin updates run over ALL maker-resolvable
     // entries, NOT the both-sides filter below. The engine emits
     // OrderUpdates only to the TAKER (makers learn of fills solely
@@ -144,14 +144,12 @@ pub(crate) fn db_batch_settle_trade(
     }
     let entries = &entries[..count];
 
-    // T3 — TradeInsert per fill BEFORE the uid-resolution gate: a
-    // trade history row needs only the two ORDER ids (always
-    // present), not the participant uids. The recv-public trade
-    // consumer often can't resolve uids (the taker's runtime meta
-    // lives in the recv-PRIVATE thread's cache), which left
-    // `resolved` empty and returned here — silently dropping every
-    // trade row while positions still landed via the maker loop
-    // above. Emit here, unconditionally on order ids.
+    // T3 — one TradeInsert per fill, keyed on the two ORDER ids
+    // (always present), never on the participant uids: the
+    // recv-public trade consumer often can't resolve uids (the
+    // taker's runtime meta lives in the recv-PRIVATE thread's
+    // cache), and gating on them once dropped every trade row while
+    // positions still landed via the maker loop above.
     {
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

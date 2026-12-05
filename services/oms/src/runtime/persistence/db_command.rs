@@ -32,7 +32,7 @@ pub(crate) struct SettleTradeEntry {
     pub(crate) sequence: u64,
     pub(crate) taker_id: i64,
     pub(crate) maker_id: i64,
-    pub(crate) taker_uid: i64, // 0 → DB worker resolves via SELECT
+    pub(crate) taker_uid: i64, // 0 → unknown on this thread (maker settles anyway)
     pub(crate) maker_uid: i64,
     pub(crate) price: f64,
     pub(crate) qty: f64,
@@ -84,9 +84,8 @@ pub(crate) enum DbCmd {
         do_freeze: bool,
         client_order_id: [u8; 32], // null-padded, max 31 chars
     },
-    /// Engine-confirmed ACCEPTEDs (batched). Single multi-row INSERT +
-    /// grouped UPDATE accounts per (user_id, asset). ~11× faster locally
-    /// than per-id sequential INSERT + freeze (examples/bench_upsert_order).
+    /// Engine-confirmed ACCEPTEDs (batched). Publishes one OrderUpsert
+    /// per order and the users' trading accounts; no PG, no wallet.
     BatchUpsertOrder {
         entries: [OrderInsertEntry; 64],
         count: u8,
@@ -99,10 +98,9 @@ pub(crate) enum DbCmd {
         entries: [CancelReleaseEntry; 64],
         count: u8,
     },
-    /// Batched settlement for N fills emitted in the same engine burst.
-    /// One txn: multi-row INSERT trades + UPDATE orders FROM (VALUES) +
-    /// grouped UPDATE accounts. ~5× faster locally at N=5; ~10× at N=20
-    /// (examples/bench_settle_trade).
+    /// Batched settlement for N fills emitted in the same engine burst:
+    /// maker margin and positions in the trading accounts, plus one
+    /// TradeInsert per fill for pg-writer. No PG, no wallet.
     BatchSettleTrade {
         entries: [SettleTradeEntry; 64],
         count: u8,

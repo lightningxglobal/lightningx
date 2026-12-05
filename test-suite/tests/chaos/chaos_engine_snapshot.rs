@@ -147,15 +147,18 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
             client.do_work();
             order_pub.publish_new_order(&pre).ok()
         });
-        let mut last_pre_trade_id = 0u64;
+        let mut pre_ids: Vec<u64> = Vec::new();
         let until = Instant::now() + Duration::from_secs(2);
         while Instant::now() < until {
             client.do_work();
             trades.do_work();
             while let Some(t) = trades.poll() {
-                last_pre_trade_id = last_pre_trade_id.max({ t.sequence });
+                let (seq, taker, maker) = (t.sequence, t.taker_order_id, t.maker_order_id);
+                eprintln!("pre-crash trade id={seq} taker={taker} maker={maker}");
+                pre_ids.push(seq);
             }
         }
+        let last_pre_trade_id = pre_ids.iter().copied().max().unwrap_or(0);
         assert!(last_pre_trade_id > 0, "the pre-crash cross must trade");
 
         // Let at least one snapshot fire (interval 2s).
@@ -165,6 +168,30 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         std::thread::sleep(Duration::from_millis(300));
         engine = spawn_engine(&aeron_dir, &control).expect("respawn");
 
+        // Readiness: the reborn engine publishes into new publications, and
+        // whatever it publishes before this test's subscriptions connect is
+        // lost. Probe with a non-crossing IOC (zero fill, no trade id
+        // consumed) until its update arrives, so the cross below is sent
+        // exactly once and every trade it produces is observed.
+        let mut probe_id = 9_100_000u64;
+        wait_for("reborn engine answers a non-crossing probe", Duration::from_secs(60), || {
+            let probe = req(probe_id, Side::Buy, 100, 1, resp_stream, TimeInForce::IOC);
+            client.do_work();
+            let sent = order_pub.publish_new_order(&probe).is_ok();
+            eprintln!("probe {probe_id} published={sent}");
+            probe_id += 1;
+            let until = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < until {
+                client.do_work();
+                updates.do_work();
+                if updates.poll().is_some() {
+                    return Some(());
+                }
+            }
+            None
+        });
+        std::thread::sleep(Duration::from_millis(300));
+
         // After restart the reborn engine restored its book from the
         // snapshot (no genesis replay). PROVE the restored liquidity is
         // real: a crossing BUY at 110 must FILL against the restored SELL
@@ -172,44 +199,56 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         // would leave the buy resting (zero fill).
         let cross_id = 9_000_000u64;
         let buy = req(cross_id, Side::Buy, 110, 5, resp_stream, TimeInForce::IOC); // IOC buy, crosses
-        let filled = wait_for("crossing buy fills against restored book", Duration::from_secs(60), || {
+        wait_for("publish post-restart cross", Duration::from_secs(5), || {
             client.do_work();
-            let _ = order_pub.publish_new_order(&buy);
-            let until = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < until {
-                client.do_work();
-                updates.do_work();
-                while let Some(m) = updates.poll() {
-                    let kind = m.kind();
-                    let coid: u64 = m.client_order_id;
-                    if coid == cross_id
-                        && (kind == Some(OrderUpdateKind::Filled)
-                            || kind == Some(OrderUpdateKind::PartialFill))
-                    {
-                        let q: f64 = m.fill_qty;
-                        return Some(q);
-                    }
+            order_pub.publish_new_order(&buy).ok()
+        });
+        eprintln!("cross {cross_id} published once");
+        let mut post_ids: Vec<(u64, u64)> = Vec::new(); // (trade id, taker)
+        let mut drain_trades = |post_ids: &mut Vec<(u64, u64)>| {
+            trades.do_work();
+            while let Some(t) = trades.poll() {
+                let (seq, taker, maker) = (t.sequence, t.taker_order_id, t.maker_order_id);
+                eprintln!("post-restart trade id={seq} taker={taker} maker={maker}");
+                post_ids.push((seq, taker));
+            }
+        };
+        let filled = wait_for("crossing buy fills against restored book", Duration::from_secs(10), || {
+            client.do_work();
+            updates.do_work();
+            drain_trades(&mut post_ids);
+            while let Some(m) = updates.poll() {
+                let kind = m.kind();
+                let coid: u64 = m.client_order_id;
+                if coid == cross_id
+                    && (kind == Some(OrderUpdateKind::Filled)
+                        || kind == Some(OrderUpdateKind::PartialFill))
+                {
+                    let q: f64 = m.fill_qty;
+                    return Some(q);
                 }
             }
             None
         });
         assert!(filled > 0.0, "crossing buy must fill against snapshot-restored liquidity ({filled})");
-        // The cross's trades follow its order update on the trade stream.
-        let first_post_trade_id = wait_for("post-restart trade", Duration::from_secs(10), || {
+        // The cross's trades go out before its order update; drain the rest.
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
             client.do_work();
-            trades.do_work();
-            while let Some(t) = trades.poll() {
-                if { t.taker_order_id } == cross_id {
-                    return Some({ t.sequence });
-                }
-            }
-            None
-        });
-        assert_eq!(
-            first_post_trade_id,
-            last_pre_trade_id + 1,
-            "trade ids continue across snapshot restore"
+            drain_trades(&mut post_ids);
+        }
+        // No reuse: every post-restart id is above every pre-crash id.
+        assert!(
+            post_ids.iter().all(|&(id, _)| id > last_pre_trade_id),
+            "post-restart ids {post_ids:?} reuse a pre-crash id (max {last_pre_trade_id})"
         );
+        // No gap: the one cross's trades continue right after the last
+        // pre-crash id, consecutively.
+        let cross_ids: Vec<u64> =
+            post_ids.iter().filter(|&&(_, taker)| taker == cross_id).map(|&(id, _)| id).collect();
+        assert!(!cross_ids.is_empty(), "the cross's trades must be observed");
+        let expected: Vec<u64> = (1..=cross_ids.len() as u64).map(|i| last_pre_trade_id + i).collect();
+        assert_eq!(cross_ids, expected, "trade ids continue across snapshot restore");
         drop(engine);
         filled
     })

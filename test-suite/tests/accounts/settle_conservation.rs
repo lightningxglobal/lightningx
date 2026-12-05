@@ -14,7 +14,7 @@
 //! failure reproduces exactly.
 
 use lightning_storage::pg::account_repository::AccountRepository;
-use lightning_storage::pg::reconcile::check_account_invariants;
+use lightning_storage::pg::reconcile::hanging_frozen_for_users;
 use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
 use sqlx::{PgPool, Row};
@@ -188,11 +188,8 @@ async fn random_settle_sequence_conserves_funds_exactly() {
     .await
     .expect("negatives");
     assert_eq!(negatives, 0, "no negative balances");
-    let report = check_account_invariants(&pg).await.expect("reconcile sweep");
-    assert!(
-        !report.hanging_frozen.iter().any(|r| users.contains(&r.user_id)),
-        "frozen funds left without an in-flight withdrawal"
-    );
+    let hanging = hanging_frozen_for_users(&pg, &users).await.expect("check 1 per user");
+    assert!(hanging.is_empty(), "frozen funds left without an in-flight withdrawal: {hanging:?}");
 
     cleanup(&pg, &users).await;
     println!("settle_conservation: done");

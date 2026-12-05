@@ -243,16 +243,33 @@ pub async fn check_position_invariants(pool: &PgPool) -> Result<PositionReport> 
     Ok(report)
 }
 
-pub async fn check_account_invariants(pool: &PgPool) -> Result<ReconcileReport> {
-    let mut report = ReconcileReport::default();
-
-    // -- Check 1: wallet frozen = in-flight withdrawals -------------------
-    let hanging_filter = "frozen_atoms <> COALESCE((
+/// Check 1's condition over `accounts`: the wallet's frozen amount differs
+/// from the user's in-flight withdrawals (amount + fee) of that asset.
+const HANGING_FROZEN_FILTER: &str = "frozen_atoms <> COALESCE((
                SELECT SUM(w.amount_atoms + w.fee_atoms) FROM withdrawals w
                 WHERE w.user_id = accounts.user_id
                   AND w.asset = accounts.asset
                   AND w.status IN ('pending', 'approved', 'broadcast')
            ), 0)";
+
+/// Check 1 for the given users only, uncapped: every wallet row of theirs
+/// whose frozen amount is not explained by in-flight withdrawals.
+pub async fn hanging_frozen_for_users(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<HangingFrozenRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT user_id, asset, frozen_atoms FROM accounts
+          WHERE user_id = ANY($1) AND {HANGING_FROZEN_FILTER}
+          ORDER BY user_id, asset"
+    ))
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn check_account_invariants(pool: &PgPool) -> Result<ReconcileReport> {
+    let mut report = ReconcileReport::default();
+
+    // -- Check 1: wallet frozen = in-flight withdrawals -------------------
+    let hanging_filter = HANGING_FROZEN_FILTER;
     report.hanging_frozen_total = sqlx::query_scalar::<_, i64>(&format!(
         "SELECT COUNT(*) FROM accounts WHERE {hanging_filter}"
     ))

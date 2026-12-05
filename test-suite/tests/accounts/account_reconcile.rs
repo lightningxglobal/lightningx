@@ -6,7 +6,7 @@
 use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
 use lightning_storage::pg::account_repository::AccountRepository;
-use lightning_storage::pg::reconcile::check_account_invariants;
+use lightning_storage::pg::reconcile::{check_account_invariants, hanging_frozen_for_users};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -138,18 +138,17 @@ async fn wallet_frozen_must_match_in_flight_withdrawals() {
     let report = check_account_invariants(&pg)
         .await
         .expect("reconcile sweep");
+    assert!(report.hanging_frozen_total >= 2, "the sweep counts the violations");
 
-    let flagged = |user: i64| {
-        report
-            .hanging_frozen
-            .iter()
-            .any(|r| r.user_id == user && r.asset == "USDT" && r.frozen_atoms == 500_000_000)
-    };
-    assert!(flagged(leaker), "frozen funds without a withdrawal must be reported");
-    assert!(flagged(trader), "an open order does not explain wallet frozen funds");
-    assert!(
-        !report.hanging_frozen.iter().any(|r| r.user_id == withdrawing),
-        "frozen funds backed by a pending withdrawal must not be reported"
+    // The sweep's row list is capped; check these users directly.
+    let flagged = hanging_frozen_for_users(&pg, &users).await.expect("check 1 per user");
+    let flagged_users: Vec<(i64, &str, i64)> =
+        flagged.iter().map(|r| (r.user_id, r.asset.as_str(), r.frozen_atoms)).collect();
+    assert_eq!(
+        flagged_users,
+        vec![(leaker, "USDT", 500_000_000), (trader, "USDT", 500_000_000)],
+        "only frozen funds without a withdrawal are reported, open order or not; \
+         a pending withdrawal explains its freeze"
     );
 
     cleanup(&pg, &users).await;

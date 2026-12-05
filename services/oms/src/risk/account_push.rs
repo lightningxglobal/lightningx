@@ -29,7 +29,7 @@ fn push(user_tx: &UserTxRegistry, user_id: i64, view: impl FnOnce() -> Option<Ac
     let Some(v) = view() else {
         return;
     };
-    let _ = tx.try_send((frame(v), 0));
+    tx.try_send_droppable((frame(v), 0));
 }
 
 /// The frame [`push_stored`] sends, for a socket on another desk.
@@ -86,6 +86,30 @@ pub(crate) mod tests {
         push_stored(&user_tx, &engine, 7);
         push_marked(&user_tx, &engine, 7); // channel full: dropped
         assert_eq!(pushed(&mut rx), vec![as_pushed(engine.account_view(7).unwrap())]);
+    }
+
+    /// Split mode, inside settlement's reply backpressure: a full reply
+    /// queue drops the push instead of holding it for a spin.
+    #[test]
+    fn full_reply_queue_drops_the_push_under_backpressure() {
+        use crossbeam_queue::ArrayQueue;
+        use lightning_transport::gateway_link::ws_reply::{
+            with_reply_backpressure, QueuedReply, ReplyTarget, WsReplySender,
+        };
+        let engine = RiskEngine::new();
+        engine.transfer_in(7, 1_000, |_| {}).unwrap();
+        let queue = std::sync::Arc::new(ArrayQueue::<QueuedReply>::new(1));
+        let user_tx = UserTxRegistry::new();
+        let sender = WsReplySender::Oms { target: ReplyTarget::User(7), queue: queue.clone() };
+        sender.try_send((vec![1], 0)).unwrap();
+        user_tx.register_sender(7, sender);
+
+        with_reply_backpressure(|| {
+            push_stored(&user_tx, &engine, 7);
+            push_marked(&user_tx, &engine, 7);
+            assert_eq!(queue.pop().unwrap().payload, vec![1]);
+        });
+        assert!(queue.pop().is_none(), "an account push was held and flushed");
     }
 
     /// What a forwarded fill sends to the ingress desk is the frame a local

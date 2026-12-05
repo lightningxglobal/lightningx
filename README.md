@@ -433,6 +433,15 @@ either mode: it is logged as an error (the log names the order), counted
 (`ORDERS_RESTORED_WITH_FULL_MARGIN`) and restored with its full initial margin, which is never
 below what it still holds (over-reserving only delays a transfer out until the order ends).
 
+Boot loads order state as stored and never rewrites it on a guess. A trigger's child order that
+is still pending with no engine answer (the OMS stopped between firing it and the engine's
+reply) is never re-sent (it may already have executed) and never closed: it stays pending with
+the margin the boot restored for it, its fills settle normally if it rests in the engine, and
+otherwise the user cancels it (the engine answers the unknown id with a zero-quantity cancel,
+which releases the margin and closes the row). Known gap: a single desk processes that
+zero-quantity reply only while the user has a WebSocket session on the desk; otherwise the
+child stays pending with its margin. The OMS counts and logs these children at boot.
+
 A position or open order in a symbol this build does not list also refuses the boot, in
 both modes; the log names the user, the order and the symbol. List the symbol or close the
 row before restarting.

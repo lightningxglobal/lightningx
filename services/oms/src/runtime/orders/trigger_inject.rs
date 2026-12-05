@@ -225,13 +225,14 @@ pub(crate) async fn inject_trigger_order(
 
 /// The triggers of `book` due at `mark`, if the persist queue admits new
 /// orders (D12). Otherwise none fire: they stay in the book, get no id and
-/// reserve nothing, and fire on a later tick.
+/// reserve nothing, and fire on a later tick. The queue is checked only
+/// when something is due, so an idle book adds no refusals.
 pub(crate) fn due_if_admitted(
     book: &mut crate::risk::trigger::TriggerBook,
     mark: i64,
     persist: Option<&crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>,
 ) -> Vec<crate::risk::trigger::PendingTrigger> {
-    if !persist_admits(persist) {
+    if !book.has_due(mark) || !persist_admits(persist) {
         return Vec::new();
     }
     book.due(mark)
@@ -254,6 +255,7 @@ mod due_tests {
         for _ in 0..queue.capacity() - admission_headroom(queue.capacity()) {
             assert!(queue.push(PersistFrame::zero()).is_ok());
         }
+        assert!(due_if_admitted(&mut book, 90, Some(&queue)).is_empty(), "nothing due");
         assert!(due_if_admitted(&mut book, 150, Some(&queue)).is_empty());
         assert_eq!(book.len(), 1, "the due trigger stays in the book");
 

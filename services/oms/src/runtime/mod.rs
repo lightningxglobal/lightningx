@@ -3302,34 +3302,45 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             // Firing loop: 50ms mark polling per symbol book.
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // The book that starts the sweep moves one place per tick, so
+            // one symbol cannot take the persist headroom (D12) every tick.
+            let mut first_book: usize = 0;
             loop {
                 tick.tick().await;
-                for entry in books.iter() {
-                    let symbol = entry.key().clone();
-                    let sym16 = lightning_transport::wire::persist_event::pack_str(&symbol);
-                    let Some(mark) = engine_t.mark_price_ticks(&sym16) else {
-                        continue;
-                    };
-                    let fired = {
-                        let mut book = entry.value().lock();
-                        if book.is_empty() {
+                first_book = first_book.wrapping_add(1);
+                let start = first_book % books.len().max(1);
+                // Pass 0 visits books start.., pass 1 books ..start.
+                for pass in 0..2 {
+                    for (i, entry) in books.iter().enumerate() {
+                        if (pass == 0) != (i >= start) {
                             continue;
                         }
-                        // D12: checked per symbol per tick, before any
-                        // trigger leaves the book.
-                        due_if_admitted(&mut book, mark, persist_t.as_deref())
-                    };
-                    for t in fired {
-                        let oid = next_id_t
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            as i64;
-                        inject_trigger_order(
-                            &pool_t, &engine_t, &cmd_tx_t, &pending_meta_t, &runtime_meta_t,
-                            resp_stream_t, t.id, oid, t.user_id, &symbol, t.side,
-                            t.is_market, t.price_ticks, t.qty_lots,
-                            /*already_marked=*/ false,
-                        )
-                        .await;
+                        let symbol = entry.key().clone();
+                        let sym16 = lightning_transport::wire::persist_event::pack_str(&symbol);
+                        let Some(mark) = engine_t.mark_price_ticks(&sym16) else {
+                            continue;
+                        };
+                        let fired = {
+                            let mut book = entry.value().lock();
+                            if book.is_empty() {
+                                continue;
+                            }
+                            // D12: checked per symbol per tick, before any
+                            // trigger leaves the book.
+                            due_if_admitted(&mut book, mark, persist_t.as_deref())
+                        };
+                        for t in fired {
+                            let oid = next_id_t
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                as i64;
+                            inject_trigger_order(
+                                &pool_t, &engine_t, &cmd_tx_t, &pending_meta_t, &runtime_meta_t,
+                                resp_stream_t, t.id, oid, t.user_id, &symbol, t.side,
+                                t.is_market, t.price_ticks, t.qty_lots,
+                                /*already_marked=*/ false,
+                            )
+                            .await;
+                        }
                     }
                 }
             }

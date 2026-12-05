@@ -104,6 +104,13 @@ impl TriggerBook {
         self.len() == 0
     }
 
+    /// Whether a trigger is due at `mark` (what [`Self::due`] would pop),
+    /// without popping it.
+    pub fn has_due(&self, mark_ticks: i64) -> bool {
+        self.rising.range(..=(mark_ticks, i64::MAX)).next().is_some()
+            || self.falling.range((mark_ticks, i64::MIN)..).next().is_some()
+    }
+
     /// Pop every trigger due at `mark`. Crossing-boundary lookup is
     /// O(log n); extraction is O(k log n) for the k fired orders.
     /// Equality fires (mark == trigger is a touch).
@@ -224,6 +231,20 @@ mod tests {
         assert_eq!(fired[0].id, 1);
         let fired = book.due(5_300_000);
         assert_eq!(fired.len(), 1, "cross fires the rest");
+    }
+
+    #[test]
+    fn has_due_peeks_exactly_what_due_would_pop() {
+        let mut book = TriggerBook::default();
+        book.insert(TriggerWhen::Rising, t(1, 5_100_000));
+        book.insert(TriggerWhen::Falling, t(2, 4_900_000));
+        for mark in [4_900_001, 5_099_999] {
+            assert!(!book.has_due(mark), "nothing due at {mark}");
+        }
+        for mark in [4_900_000, 5_100_000] {
+            assert!(book.has_due(mark), "touch due at {mark}");
+            assert_eq!(book.len(), 2, "peek pops nothing");
+        }
     }
 
     #[test]

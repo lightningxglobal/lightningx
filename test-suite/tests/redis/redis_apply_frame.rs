@@ -110,8 +110,9 @@ async fn upsert_then_fill_then_delete_via_frames() {
 }
 
 /// Redis holds open orders only: a fill or cancel that closes the order
-/// drops it, and an insert frame that is already closed (a taker filled on
-/// arrival) never adds it. The closed row lives on in PG.
+/// drops it and its client order id entry, and an insert frame that is
+/// already closed (a taker filled on arrival) adds neither. The closed row
+/// lives on in PG.
 #[serial_test::serial]
 #[tokio::test]
 async fn closed_orders_leave_the_open_sets() {
@@ -162,10 +163,10 @@ async fn closed_orders_leave_the_open_sets() {
             !conn.sismember::<_, _, bool>(key_user_orders(user_id), id).await.unwrap(),
             "{id}: not in user_orders"
         );
-        // The client order id stays taken (PG keeps the row and its unique
-        // index forever): a retry must find it.
+        // The client order id entry lives only while the order is open
+        // (Redis memory stays bounded); REST finds closed ones in PG.
         let owner: Option<i64> = conn.hget(key_user_coid(user_id), format!("k-{id}")).await.unwrap();
-        assert_eq!(owner, Some(id), "{id}: client order id kept");
+        assert_eq!(owner, None, "{id}: client order id entry dropped with the order");
     }
 }
 

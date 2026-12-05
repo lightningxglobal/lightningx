@@ -172,7 +172,12 @@ async fn hydrate_loads_active_orders_and_accounts() {
         assert!(!user_orders_ids.contains(tid));
     }
 
-    // Closed rows keep their client order id taken in Redis too.
+    // Client order ids are loaded for open orders only; closed ones are
+    // found in PG by the REST path (Redis memory stays bounded).
+    for id in &active_ids {
+        let owner: Option<i64> = conn.hget(key_user_coid(user_id), format!("rht-{id}")).await.unwrap();
+        assert_eq!(owner, Some(*id), "open order {id} has its client id");
+    }
     let closed: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, client_order_id FROM orders
           WHERE user_id = $1 AND status NOT IN ('PENDING','TRADING')",
@@ -184,7 +189,7 @@ async fn hydrate_loads_active_orders_and_accounts() {
     assert_eq!(closed.len(), 4);
     for (id, coid) in &closed {
         let owner: Option<i64> = conn.hget(key_user_coid(user_id), coid).await.unwrap();
-        assert_eq!(owner, Some(*id), "closed order {id} keeps client id {coid}");
+        assert_eq!(owner, None, "closed order {id} has no client id entry");
         assert!(!user_orders_ids.contains(id), "closed order {id} is not open");
     }
 

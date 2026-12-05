@@ -92,7 +92,9 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
     // The engine of this run also starts its response sequences again, and
     // pg-writer keeps the first row per (response_stream_id, sequence): a
     // row an earlier run left on stream 200 (shard 0, both modes) would
-    // make this run's event with the same sequence vanish.
+    // make this run's event with the same sequence vanish. Test-DB-only
+    // action, under the drill lock; tests that write matching events
+    // themselves use streams no service uses (9998, 9999).
     sqlx::query("DELETE FROM matching_events WHERE response_stream_id = 200")
         .execute(&pg)
         .await

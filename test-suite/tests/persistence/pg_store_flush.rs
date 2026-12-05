@@ -942,7 +942,9 @@ async fn matching_event_lands_idempotently() {
         return;
     };
 
-    let response_stream_id = 200;
+    // No service uses stream 9999 (engines answer on 200 + shard): a live
+    // engine run can neither collide with this row nor clear it.
+    let response_stream_id = 9999;
     let sequence: i64 = 42;
     sqlx::query(
         "DELETE FROM matching_events WHERE response_stream_id=$1 AND sequence=$2",
@@ -989,6 +991,12 @@ async fn matching_event_lands_idempotently() {
     assert_eq!(row.3, 7_000_000);
     assert_eq!(row.4, "BTC_USDT");
 
+    sqlx::query("DELETE FROM matching_events WHERE response_stream_id=$1 AND sequence=$2")
+        .bind(response_stream_id)
+        .bind(sequence)
+        .execute(&pg)
+        .await
+        .expect("remove the test's matching event");
     cleanup(&pg, user_id).await;
 }
 
@@ -999,7 +1007,8 @@ async fn failed_flush_rolls_back_matching_event() {
         return;
     };
 
-    let response_stream_id = 201;
+    // Off the real streams (200 + shard), like matching_event_lands_idempotently.
+    let response_stream_id = 9998;
     let sequence: i64 = 43;
     sqlx::query(
         "DELETE FROM matching_events WHERE response_stream_id=$1 AND sequence=$2",

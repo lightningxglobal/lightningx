@@ -223,7 +223,7 @@ async fn body_of(response: Response) -> Value {
 async fn statement_timeout_is_503_and_errors_are_generic() {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
-    let Ok(pg) = connect(&url, 50).await else {
+    let Ok(pg) = connect(&url, 50, 1000).await else {
         println!("skip: no PostgreSQL");
         return;
     };
@@ -234,7 +234,7 @@ async fn statement_timeout_is_503_and_errors_are_generic() {
     let response = db_error(slow);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = body_of(response).await;
-    assert!(!body["error"].as_str().unwrap().contains("statement"), "{body}");
+    assert_eq!(body, json!({"error": "query timed out"}));
 
     let broken = sqlx::query("SELECT no_such_column FROM orders").execute(&pg).await.unwrap_err();
     let response = db_error(broken);
@@ -249,4 +249,36 @@ fn unknown_symbol_warns_once_a_minute() {
     assert!(!should_warn("TEST_WARN_X", t0 + std::time::Duration::from_secs(59)));
     assert!(should_warn("TEST_WARN_Y", t0), "per symbol");
     assert!(should_warn("TEST_WARN_X", t0 + std::time::Duration::from_secs(60)));
+}
+
+/// A pool with no free connection gives up after the acquire timeout,
+/// and that is a 503; so is an unreachable database (I/O error).
+#[tokio::test]
+async fn pool_exhaustion_and_io_errors_are_503() {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
+    let Ok(pg) = pool_options(2000, 100).max_connections(1).connect(&url).await else {
+        println!("skip: no PostgreSQL");
+        return;
+    };
+    let read_only: String = sqlx::query_scalar("SHOW default_transaction_read_only")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+    assert_eq!(read_only, "on");
+    let write = sqlx::query("CREATE TEMP TABLE query_pool_probe (x int)").execute(&pg).await;
+    assert!(write.is_err(), "the pool is read-only");
+
+    let held = pg.acquire().await.unwrap();
+    let started = std::time::Instant::now();
+    let starved = pg.acquire().await.unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(matches!(starved, sqlx::Error::PoolTimedOut), "{starved:?}");
+    let response = db_error(starved);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_of(response).await, json!({"error": "database unavailable"}));
+    drop(held);
+
+    let io = sqlx::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"));
+    assert_eq!(db_error(io).status(), StatusCode::SERVICE_UNAVAILABLE);
 }

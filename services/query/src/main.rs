@@ -60,22 +60,48 @@ fn router(state: AppState) -> Router {
 
 const DEFAULT_STATEMENT_TIMEOUT_MS: u64 = 2000;
 
-/// The service's own pool: every connection cuts a statement off after
-/// `timeout_ms` (answered as 503), so one heavy customer query cannot
-/// hold a connection for long.
-async fn connect(database_url: &str, timeout_ms: u64) -> Result<PgPool, sqlx::Error> {
+const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 1000;
+
+/// The service's own pool: every connection is read-only and cuts a
+/// statement off after `statement_timeout_ms`; a request waits at most
+/// `acquire_timeout_ms` for a free connection. Both limits answer 503.
+fn pool_options(statement_timeout_ms: u64, acquire_timeout_ms: u64) -> sqlx::postgres::PgPoolOptions {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(20)
+        .acquire_timeout(std::time::Duration::from_millis(acquire_timeout_ms))
         .after_connect(move |conn, _meta| {
             Box::pin(async move {
-                sqlx::query(&format!("SET statement_timeout = {timeout_ms}"))
+                sqlx::query(&format!("SET statement_timeout = {statement_timeout_ms}"))
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("SET default_transaction_read_only = on")
                     .execute(&mut *conn)
                     .await?;
                 Ok(())
             })
         })
+}
+
+async fn connect(
+    database_url: &str,
+    statement_timeout_ms: u64,
+    acquire_timeout_ms: u64,
+) -> Result<PgPool, sqlx::Error> {
+    pool_options(statement_timeout_ms, acquire_timeout_ms)
         .connect(database_url)
         .await
+}
+
+/// A positive integer of milliseconds from `var`, or `default` when unset.
+fn millis_env(var: &str, default: u64) -> anyhow::Result<u64> {
+    match std::env::var(var) {
+        Ok(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| anyhow::anyhow!("{var} must be a positive integer")),
+        Err(_) => Ok(default),
+    }
 }
 
 #[tokio::main]
@@ -91,15 +117,9 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("QUERY_PORT").unwrap_or_else(|_| "4050".to_string());
 
-    let timeout_ms = match std::env::var("QUERY_STATEMENT_TIMEOUT_MS") {
-        Ok(v) => v
-            .parse::<u64>()
-            .ok()
-            .filter(|ms| *ms > 0)
-            .ok_or_else(|| anyhow::anyhow!("QUERY_STATEMENT_TIMEOUT_MS must be a positive integer"))?,
-        Err(_) => DEFAULT_STATEMENT_TIMEOUT_MS,
-    };
-    let pool = connect(&database_url, timeout_ms).await?;
+    let statement_timeout_ms = millis_env("QUERY_STATEMENT_TIMEOUT_MS", DEFAULT_STATEMENT_TIMEOUT_MS)?;
+    let acquire_timeout_ms = millis_env("QUERY_ACQUIRE_TIMEOUT_MS", DEFAULT_ACQUIRE_TIMEOUT_MS)?;
+    let pool = connect(&database_url, statement_timeout_ms, acquire_timeout_ms).await?;
     let state = AppState {
         db: Arc::new(pool),
         revocations: revocation::Revocations::from_env().await?.map(Arc::new),

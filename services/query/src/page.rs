@@ -98,15 +98,19 @@ pub(super) fn bad_request(message: impl Into<String>) -> Response {
 }
 
 /// A database failure: the detail is logged, the customer sees a generic
-/// message. A statement cut off by `statement_timeout` (SQLSTATE 57014) is
-/// 503, anything else 500.
+/// message. 503 for a statement cut off by `statement_timeout` (SQLSTATE
+/// 57014), no free pool connection within the acquire timeout, or an
+/// unreachable / reset database; 500 for anything else.
 pub(super) fn db_error(e: sqlx::Error) -> Response {
     let timed_out = e
         .as_database_error()
         .is_some_and(|d| d.code().as_deref() == Some("57014"));
     if timed_out {
         tracing::warn!("query timed out: {e}");
-        error(StatusCode::SERVICE_UNAVAILABLE, "query timed out, try again later")
+        error(StatusCode::SERVICE_UNAVAILABLE, "query timed out")
+    } else if matches!(e, sqlx::Error::PoolTimedOut | sqlx::Error::Io(_)) {
+        tracing::warn!("database unavailable: {e}");
+        error(StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
     } else {
         tracing::error!("database error: {e}");
         error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")

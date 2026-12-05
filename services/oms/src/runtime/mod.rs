@@ -678,81 +678,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         std::sync::Arc::new(DashMap::new());
     let forwarded_engine_to_public: std::sync::Arc<DashMap<u64, u64>> =
         std::sync::Arc::new(DashMap::new());
-    {
-        // Preload all open orders into the runtime meta cache so cancel/fill
-        // paths can resolve user_id + freeze_price + qty + side without a PG
-        // hit. Surviving restart-time orders may briefly have stale `filled`
-        // until the next event for them lands.
-        let rows: Vec<(i64, i64, String, String, Option<f64>, f64, f64)> = sqlx::query_as(
-            "SELECT id, user_id, symbol, side,
-                    COALESCE(freeze_price, COALESCE(price, 0.0)) AS freeze_price,
-                    quantity, filled
-             FROM orders WHERE status IN ('PENDING','TRADING')",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
-        let mut executions = HashMap::<i64, Vec<(i64, i64)>>::new();
-        if let Some((shard, count)) = oms_shard {
-            let fills: Vec<(i64, i64, i64)> = sqlx::query_as(
-                "WITH active AS (
-                     SELECT id FROM orders
-                     WHERE status IN ('PENDING', 'TRADING') AND mod(user_id, $1::bigint) = $2
-                 )
-                 SELECT a.id, t.price_atoms, t.quantity_atoms FROM active a
-                 JOIN trades t ON t.buy_order_id = a.id
-                 UNION ALL
-                 SELECT a.id, t.price_atoms, t.quantity_atoms FROM active a
-                 JOIN trades t ON t.sell_order_id = a.id",
-            )
-            .bind(i64::from(count))
-            .bind(i64::from(shard))
-            .fetch_all(&pool)
-            .await?;
-            for (order, price, size) in fills {
-                executions.entry(order).or_default().push((price, size));
-            }
-        }
-        for (id, user_id, symbol, side, freeze_price, quantity, filled) in rows {
-            if !owns_user(user_id) {
-                continue;
-            }
-            let mut sym_bytes = [0u8; 16];
-            let sb = symbol.as_bytes();
-            let n = sb.len().min(16);
-            sym_bytes[..n].copy_from_slice(&sb[..n]);
-            let side_byte: u8 = if side == "buy" { 0 } else { 1 };
-            let remaining_margin_atoms = if oms_mode {
-                restored_order_margin(
-                    &symbol,
-                    freeze_price.unwrap_or(0.0),
-                    quantity,
-                    filled,
-                    executions.remove(&id).unwrap_or_default(),
-                ).map_err(|error| anyhow::anyhow!("restore order {id}: {error}"))?
-            } else {
-                0
-            };
-            open_order_meta.insert(
-                id as u64,
-                OrderRuntimeMeta {
-                    user_id,
-                    freeze_price: freeze_price.unwrap_or(0.0),
-                    quantity,
-                    filled,
-                    last_maker_trade_seq: None,
-                    side: side_byte,
-                    symbol: sym_bytes,
-                    liq_price_ticks: 0,
-                    remaining_margin_atoms,
-                },
-            );
-        }
-        tracing::info!(
-            "Order runtime cache preloaded ({} open orders)",
-            open_order_meta.len()
-        );
-    }
+    preload_open_orders(&pool, oms_shard, oms_mode, &open_order_meta).await?;
+    tracing::info!(
+        "Order runtime cache preloaded ({} open orders)",
+        open_order_meta.len()
+    );
 
     // ── Aeron setup ───────────────────────────────────────────────────────────
     let client = Arc::new(

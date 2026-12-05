@@ -195,7 +195,7 @@ async fn transfers_over_the_management_port() {
     let anonymous = http.get(url("/mgmt/v1/health")).send().await.expect("health").status();
     assert_eq!(anonymous, reqwest::StatusCode::UNAUTHORIZED);
     let health: Value = http.get(url("/mgmt/v1/health")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
-    assert_eq!(health, json!({"status": "ok", "service": "oms", "shard": 0}));
+    assert_eq!(health, json!({"status": "ok", "service": "oms", "shard": 0, "marks_fresh": false}));
     let no_token = http
         .post(url("/mgmt/v1/transfers"))
         .json(&json!({"user_id": user, "direction": "to_trading", "amount_atoms": 1, "client_transfer_id": "x"}))

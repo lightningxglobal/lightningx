@@ -94,7 +94,12 @@ pub struct OrderUpdateMsg {
     /// Engine reject wire code (see `reject_reason_to_wire`); 0 when the
     /// update is not a reject.
     pub reject_reason: u8,
-    pub _pad1: [u8; 6],
+    /// Exact `OrderReason` code of a reject (former padding byte 2). Engines
+    /// and OMSes before it existed write 0 here and never read it, so the
+    /// frame stays readable both ways; readers fall back to `reject_reason`
+    /// when it is 0 or a code they do not know.
+    pub exact_reason: u8,
+    pub _pad1: [u8; 5],
     pub sequence: u64,
     pub order_id: u64,
     pub client_order_id: u64,
@@ -136,12 +141,13 @@ pub fn reject_reason_to_wire(reason: OrderReason) -> u8 {
     }
 }
 
-/// OMS side: the model reason of an engine reject wire code; `None` for 0 or
-/// a code no engine sends.
+/// OMS side: the model reason of a coarse engine reject wire code; `None` for
+/// 0 or a code no engine sends. `INVALID_ORDER` covers many causes, so it
+/// reads as the neutral `SystemBusy` rather than guessing one.
 pub fn reject_reason_from_wire(code: u8) -> Option<OrderReason> {
     use reject_wire::*;
     Some(match code {
-        INVALID_ORDER => OrderReason::InvalidQuantity,
+        INVALID_ORDER => OrderReason::SystemBusy,
         NOT_FILLED => OrderReason::IocRemainder,
         SYMBOL_MISMATCH => OrderReason::EngineSymbolMismatch,
         PRICE_OUT_OF_BAND => OrderReason::PriceOutOfBand,
@@ -159,6 +165,13 @@ impl OrderUpdateMsg {
         OrderUpdateKind::from_code(self.kind)
     }
 
+    /// The reason of a reject: the exact byte when it holds a known
+    /// `OrderReason`, else the coarse `reject_reason` code (frames from
+    /// engines that predate the exact byte carry 0 there).
+    pub fn reject_order_reason(&self) -> Option<OrderReason> {
+        OrderReason::from_code(self.exact_reason).or_else(|| reject_reason_from_wire(self.reject_reason))
+    }
+
     /// Individual taker execution on the private response stream. The order
     /// fields identify the taker request and its maker, as in TradeNotification.
     pub fn taker_execution(taker: u64, maker: u64, participant: u64, price: f64, qty: f64, ts: u64) -> Self {
@@ -171,7 +184,8 @@ impl OrderUpdateMsg {
         Self {
             kind: OrderUpdateKind::Accepted.code(),
             reject_reason: 0,
-            _pad1: [0; 6],
+            exact_reason: 0,
+            _pad1: [0; 5],
             sequence: 0,
             order_id,
             client_order_id,
@@ -194,7 +208,8 @@ impl OrderUpdateMsg {
         Self {
             kind: OrderUpdateKind::Filled.code(),
             reject_reason: 0,
-            _pad1: [0; 6],
+            exact_reason: 0,
+            _pad1: [0; 5],
             sequence: 0,
             order_id,
             client_order_id,
@@ -218,7 +233,8 @@ impl OrderUpdateMsg {
         Self {
             kind: OrderUpdateKind::PartialFill.code(),
             reject_reason: 0,
-            _pad1: [0; 6],
+            exact_reason: 0,
+            _pad1: [0; 5],
             sequence: 0,
             order_id,
             client_order_id,
@@ -240,7 +256,8 @@ impl OrderUpdateMsg {
         Self {
             kind: OrderUpdateKind::Canceled.code(),
             reject_reason: 0,
-            _pad1: [0; 6],
+            exact_reason: 0,
+            _pad1: [0; 5],
             sequence: 0,
             order_id,
             client_order_id,
@@ -256,7 +273,8 @@ impl OrderUpdateMsg {
         Self {
             kind: OrderUpdateKind::Rejected.code(),
             reject_reason: reject_reason_to_wire(reason),
-            _pad1: [0; 6],
+            exact_reason: reason.code(),
+            _pad1: [0; 5],
             sequence: 0,
             order_id: 0,
             client_order_id,
@@ -506,6 +524,66 @@ mod tests {
         }
         assert_eq!(reject_reason_from_wire(0), None);
         assert_eq!(reject_reason_from_wire(6), None, "retired STP code");
+    }
+
+    #[test]
+    fn rejects_carry_the_exact_reason_in_the_old_padding_byte() {
+        for reason in [
+            OrderReason::EngineSymbolMismatch,
+            OrderReason::InvalidQuantity,
+            OrderReason::InvalidPrice,
+            OrderReason::InvalidSide,
+            OrderReason::InvalidOrderType,
+            OrderReason::SystemBusy,
+            OrderReason::IocRemainder,
+            OrderReason::FokNotFilled,
+            OrderReason::PostOnlyWouldTake,
+            OrderReason::CircuitBreaker,
+            OrderReason::InvalidSymbol, // OMS-local rejects (order_send submit_local)
+        ] {
+            let msg = OrderUpdateMsg::rejected(1, 2, reason, 3);
+            let mut buf = [0u8; 80];
+            let n = crate::wire::sbe::encode_order_update(&msg, &mut buf).unwrap();
+            assert_eq!(n, 80);
+            // 8-byte SBE header, then kind, reject_reason, exact byte.
+            assert_eq!(buf[10], reason.code(), "{reason:?}");
+            assert_eq!(buf[9], reject_reason_to_wire(reason), "{reason:?}");
+            let back = crate::wire::sbe::decode_order_update(&buf[..n]).unwrap();
+            assert_eq!(back.reject_order_reason(), Some(reason));
+        }
+        // Non-reject updates leave it 0.
+        let exact = OrderUpdateMsg::partial_fill(1, 2, 3, 1.0, 1.0, 0.0, 4).exact_reason;
+        assert_eq!(exact, 0);
+    }
+
+    /// Frames written by ad66658 engines: exact byte 0, coarse code only.
+    #[test]
+    fn old_reject_frames_fall_back_to_the_coarse_code() {
+        const AD66658_REJ7: &str = "48000f0001000000050700000000000000000000000000000000000000000000e9030000000000002a000000000000000000000000000000000000000000000000000000000000000500000000000000";
+        const AD66658_REJ2: &str = "48000f0001000000050200000000000000000000000000000000000000000000e9030000000000002a000000000000000000000000000000000000000000000000000000000000000500000000000000";
+        let unhex = |h: &str| -> Vec<u8> {
+            (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+        };
+        let rej7 = crate::wire::sbe::decode_order_update(&unhex(AD66658_REJ7)).unwrap();
+        let (coid, pid) = (rej7.client_order_id, rej7.participant_id);
+        assert_eq!((coid, pid), (1001, 42));
+        assert_eq!(rej7.kind(), Some(OrderUpdateKind::Rejected));
+        assert_eq!(rej7.reject_order_reason(), Some(OrderReason::PriceOutOfBand));
+        let rej2 = crate::wire::sbe::decode_order_update(&unhex(AD66658_REJ2)).unwrap();
+        assert_eq!(rej2.reject_order_reason(), Some(OrderReason::SystemBusy), "neutral, not a guess");
+
+        // A new frame differs from the old one only in the exact byte.
+        let mut buf = [0u8; 80];
+        let msg = OrderUpdateMsg::rejected(1001, 42, OrderReason::PriceOutOfBand, 5);
+        crate::wire::sbe::encode_order_update(&msg, &mut buf).unwrap();
+        let mut old = buf.to_vec();
+        old[10] = 0;
+        assert_eq!(old, unhex(AD66658_REJ7));
+
+        // An exact code this build does not know falls back to the coarse one.
+        let mut unknown = msg;
+        unknown.exact_reason = 200;
+        assert_eq!(unknown.reject_order_reason(), Some(OrderReason::PriceOutOfBand));
     }
 
     #[test]

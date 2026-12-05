@@ -541,7 +541,7 @@ mod tests {
         }
         let engine_order_id = 1_001;
         let update = |kind| OrderUpdateMsg {
-            kind, reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            kind, reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
             order_id: engine_order_id, client_order_id: order_id, participant_id: uid as u64,
             fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.01, timestamp: 0,
         };
@@ -605,7 +605,7 @@ mod tests {
 
     fn liq_update(kind: u8, order_id: u64, user: i64, fill_qty: f64, remaining_qty: f64) -> OmsReturnEvent {
         OmsReturnEvent::Order(OrderUpdateMsg {
-            kind, reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            kind, reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
             order_id, client_order_id: order_id, participant_id: user as u64,
             fill_price: LIQ_PRICE, fill_qty, remaining_qty, timestamp: 0,
         })
@@ -800,7 +800,7 @@ mod tests {
             }
             let engine_order_id = 600;
             let update = |kind, fill_qty, remaining_qty| OrderUpdateMsg {
-                kind, reject_reason: 0, _pad1: [0; 6], sequence: 0,
+                kind, reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
                 order_id: engine_order_id, client_order_id: order_id, participant_id: TAKER as u64,
                 fill_price: FILL_PRICE, fill_qty, remaining_qty, timestamp: 0,
             };
@@ -860,7 +860,7 @@ mod tests {
             symbol: sym("BTC_USDT"),
         })).unwrap();
         events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
             order_id, client_order_id: order_id, participant_id: TAKER as u64,
             fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
         })).unwrap();
@@ -978,7 +978,7 @@ mod tests {
         let before = state.risk_engine.stored_account_view(user).unwrap();
         let events = spawn_return(&state, cache.clone());
         events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
             order_id, client_order_id: order_id, participant_id: user as u64,
             fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
         })).unwrap();
@@ -1021,7 +1021,7 @@ mod tests {
         let before = state.risk_engine.stored_account_view(user).unwrap();
         let events = spawn_return(&state, cache.clone());
         events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
             order_id, client_order_id: order_id, participant_id: user as u64,
             fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
         })).unwrap();
@@ -1224,7 +1224,7 @@ mod tests {
         }
         // The engine cancels the restored order.
         events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Canceled.code(), reject_reason: 0, _pad1: [0; 6], sequence: 0,
+            kind: OrderUpdateKind::Canceled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
             order_id: order as u64, client_order_id: order as u64, participant_id: user as u64,
             fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.01, timestamp: 0,
         })).unwrap();

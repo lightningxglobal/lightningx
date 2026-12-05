@@ -234,7 +234,7 @@ pub(crate) fn run_return_recv(
             }
             if kind == OrderUpdateKind::Rejected {
                 // Counts reasonless rejects; Tasks 5/8 store and report the reason.
-                let reason = engine_reject_reason(msg.reject_reason);
+                let reason = engine_reject_reason(&msg);
                 tracing::debug!("engine rejected order {client_order_id}: {}", reason.name());
             }
             // if let Some(ref t) = spin_tracer { t.record(MS_AERON_UPDATE_RECV, client_order_id); }

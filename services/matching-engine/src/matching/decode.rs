@@ -100,7 +100,14 @@ mod tests {
     /// a04960b engine published for it (old OMSes read the same byte).
     #[test]
     fn reject_paths_publish_the_old_engine_codes() {
-        let code = |reason| { let m = OrderUpdateMsg::rejected(1, 2, reason, 3); m.reject_reason };
+        // Every path publishes the old coarse code plus the exact reason.
+        let code = |reason: OrderReason| {
+            let m = OrderUpdateMsg::rejected(1, 2, reason, 3);
+            let (coarse, exact) = (m.reject_reason, m.exact_reason);
+            assert_eq!(exact, reason.code(), "{reason:?}");
+            assert_eq!(m.reject_order_reason(), Some(reason));
+            coarse
+        };
         assert_eq!(code(OrderReason::EngineSymbolMismatch), 4);
         assert_eq!(code(decode_new_order(&request(2, 0)).unwrap_err()), 2);
         assert_eq!(code(decode_new_order(&request(0, 4)).unwrap_err()), 2);

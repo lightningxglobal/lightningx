@@ -12,7 +12,8 @@ mod sbe_encoding_tests {
         let msg = OrderUpdateMsg {
             kind: 1, // ACCEPTED
             reject_reason: 0,
-            _pad1: [0; 6],
+            exact_reason: 0,
+            _pad1: [0; 5],
             sequence: 77,
             order_id: 12345,
             client_order_id: 67890,
@@ -284,7 +285,8 @@ mod sbe_encoding_tests {
         let original = OrderUpdateMsg {
             kind: 2, // FILLED
             reject_reason: 0,
-            _pad1: [0; 6],
+            exact_reason: 0,
+            _pad1: [0; 5],
             sequence: 123,
             order_id: 999,
             client_order_id: 888,

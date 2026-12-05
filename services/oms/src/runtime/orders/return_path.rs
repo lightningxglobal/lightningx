@@ -103,11 +103,11 @@ pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, 
     filled < total.saturating_sub(cancelled)
 }
 
-/// The model reason of an engine REJECTED update's wire code. A reject
-/// without a known code (0, the retired 6, a corrupt frame) reads as
-/// `engine_unavailable` and is counted.
-pub(crate) fn engine_reject_reason(code: u8) -> OrderReason {
-    match lightning_transport::reject_reason_from_wire(code) {
+/// The model reason of an engine REJECTED update: the exact byte when set,
+/// else the coarse wire code (older engines). A reject with neither (0, the
+/// retired 6, a corrupt frame) reads as `engine_unavailable` and is counted.
+pub(crate) fn engine_reject_reason(msg: &lightning_transport::OrderUpdateMsg) -> OrderReason {
+    match msg.reject_order_reason() {
         Some(reason) => reason,
         None => {
             static WITHOUT_REASON: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
@@ -152,20 +152,32 @@ mod engine_reject_reason_tests {
 
     #[test]
     fn engine_reject_reason_maps_codes() {
+        use lightning_transport::OrderUpdateMsg;
+        let coarse = |code: u8| {
+            // A frame from an engine that predates the exact byte.
+            let mut msg = OrderUpdateMsg::rejected(1, 2, OrderReason::SystemBusy, 3);
+            msg.reject_reason = code;
+            msg.exact_reason = 0;
+            engine_reject_reason(&msg)
+        };
         let unknown = lightning_infra::metrics::counter("engine_reject_without_reason");
         let before = unknown.get();
         // Old engine wire codes (unchanged on the wire).
-        assert_eq!(engine_reject_reason(2), OrderReason::InvalidQuantity);
-        assert_eq!(engine_reject_reason(3), OrderReason::IocRemainder);
-        assert_eq!(engine_reject_reason(4), OrderReason::EngineSymbolMismatch);
-        assert_eq!(engine_reject_reason(7), OrderReason::PriceOutOfBand);
-        assert_eq!(engine_reject_reason(8), OrderReason::AboveMaxOrderQty);
-        assert_eq!(engine_reject_reason(9), OrderReason::TooManyOpenOrders);
-        assert_eq!(engine_reject_reason(10), OrderReason::CircuitBreaker);
+        assert_eq!(coarse(2), OrderReason::SystemBusy, "neutral, not invalid_quantity");
+        assert_eq!(coarse(3), OrderReason::IocRemainder);
+        assert_eq!(coarse(4), OrderReason::EngineSymbolMismatch);
+        assert_eq!(coarse(7), OrderReason::PriceOutOfBand);
+        assert_eq!(coarse(8), OrderReason::AboveMaxOrderQty);
+        assert_eq!(coarse(9), OrderReason::TooManyOpenOrders);
+        assert_eq!(coarse(10), OrderReason::CircuitBreaker);
+        // New engines: the exact byte wins over the shared coarse code.
+        for reason in [OrderReason::InvalidQuantity, OrderReason::InvalidSide, OrderReason::FokNotFilled] {
+            assert_eq!(engine_reject_reason(&OrderUpdateMsg::rejected(1, 2, reason, 3)), reason);
+        }
         assert_eq!(unknown.get(), before, "known codes are not counted");
-        assert_eq!(engine_reject_reason(0), OrderReason::EngineUnavailable);
-        assert_eq!(engine_reject_reason(6), OrderReason::EngineUnavailable);
-        assert_eq!(engine_reject_reason(200), OrderReason::EngineUnavailable);
+        assert_eq!(coarse(0), OrderReason::EngineUnavailable);
+        assert_eq!(coarse(6), OrderReason::EngineUnavailable);
+        assert_eq!(coarse(200), OrderReason::EngineUnavailable);
         assert!(unknown.get() >= before + 3, "reasonless rejects are counted");
     }
 }

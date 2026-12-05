@@ -135,12 +135,12 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
             }
         }
         eprintln!("flashcrash: order path warmed up");
-        // Wait for one outcome (kind, reject_reason, order_id) of a given coid.
+        // Wait for one outcome (kind, (coarse reject code, exact reason), order_id) of a given coid.
         let mut outcome = |order_pub: &mut DeskOrderPublisher,
                            updates: &mut DeskOrderUpdateSubscriber,
                            client: &Arc<AeronClient>,
                            req: &NewOrderRequest|
-         -> (Option<OrderUpdateKind>, u8, u64) {
+         -> (Option<OrderUpdateKind>, (u8, Option<OrderReason>), u64) {
             wait_for("publish", Duration::from_secs(10), || {
                 client.do_work();
                 order_pub.publish_new_order(req).ok()
@@ -155,7 +155,7 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
                         let kind = msg.kind();
                         let reason: u8 = msg.reject_reason;
                         let oid: u64 = msg.order_id;
-                        return Some((kind, reason, oid));
+                        return Some((kind, (reason, msg.reject_order_reason()), oid));
                     }
                 }
                 None
@@ -164,12 +164,18 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
 
         // ── 0. Bytes outside the wire code set are rejected, not defaulted ─
         // Old-scheme reject code 2 (invalid order), as an old OMS expects.
-        for (side, tif) in [(2u8, 0u8), (255, 0), (0, 4), (1, 255)] {
+        for (side, tif, exact) in [
+            (2u8, 0u8, OrderReason::InvalidSide),
+            (255, 0, OrderReason::InvalidSide),
+            (0, 4, OrderReason::InvalidOrderType),
+            (1, 255, OrderReason::InvalidOrderType),
+        ] {
             let bad = NewOrderRequest { side, time_in_force: tif, ..order(next_id, Side::Buy, 10_000, 10, resp_stream) };
             next_id += 1;
-            let (k, reason, _) = outcome(&mut order_pub, &mut updates, &client, &bad);
+            let (k, (reason, got), _) = outcome(&mut order_pub, &mut updates, &client, &bad);
             assert_eq!(k, Some(OrderUpdateKind::Rejected), "side {side} tif {tif} rejected");
             assert_eq!(reason, 2, "side {side} tif {tif}: old invalid-order code");
+            assert_eq!(got, Some(exact), "side {side} tif {tif}: exact reason byte");
         }
         eprintln!("flashcrash: invalid side / tif bytes rejected with code 2");
 
@@ -200,10 +206,11 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
         // ── 3. Halt: new orders rejected with reason 10 ──────────────────
         let probe = order(next_id, Side::Buy, 9_400, 10, resp_stream);
         next_id += 1;
-        let (k, reason, _) = outcome(&mut order_pub, &mut updates, &client, &probe);
+        let (k, (reason, exact), _) = outcome(&mut order_pub, &mut updates, &client, &probe);
         assert_eq!(k, Some(OrderUpdateKind::Rejected), "halt rejects new orders");
         assert_eq!(reason, REASON_CIRCUIT_BREAKER, "reject_reason 10");
         assert_eq!(lightning_transport::reject_reason_from_wire(reason), Some(OrderReason::CircuitBreaker));
+        assert_eq!(exact, Some(OrderReason::CircuitBreaker), "exact reason byte");
         eprintln!("flashcrash: new order rejected (reason 10) — cancel-only confirmed");
 
         // ── 4. Cancels still pass during the halt ────────────────────────

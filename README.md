@@ -328,6 +328,27 @@ bps × 100); the fills' fees are exactly what the insurance fund received. The r
   re-keys `trades`). An OMS older than this change publishes only kinds 4/12, which the new
   writers skip, so no trades or fills rows are written; rolling back past 042 needs a wipe.
 
+#### Customer fills and trade ids (phase 2 of the data-model change)
+
+Customer-visible changes of this task: `GET /api/trades` is now the fills shape (the old
+`id` / `value` / float `price` / `side` fields are gone; the OMS `GET /api/trades` array and the
+query service paged list carry the same items) and `GET /api/fills` serves the same data;
+`pri-gateway` forwards `/api/fills`. The public and private `TRADE` frame (`msg_type` 20) grows from
+41 to 49 bytes (`trade_id` appended); a decoder that reads the first 41 bytes keeps working.
+
+- The OMS single-desk feed and the `market-data-gateway` take the id from
+  `TradeNotification.sequence`; no process-to-process wire byte changes in this task, so no
+  two processes have to be upgraded together for it. The `TradeNotification` the gateway reads
+  carries the id only if the engine is at the version of "Engine trade ids" above; an older
+  engine gives 0.
+- The OMS `GET /api/fills` and the query service read the `fills` table (migration 042), so they
+  show rows only once the OMS writes them (see "Fills and trade rows").
+- Deploy as one wipe deploy with phase 1 (D9): wipe PostgreSQL, Redis, the Aeron archive, the
+  matcher journal and execution logs; then start aeronmd, `pg-writer` + `redis-writer`, the
+  matching engine (wait until ready), the OMS (`desk-server` or the `oms` shards), the gateways
+  (`pri-gateway`, `market-data-gateway`) and the market maker. Customer clients that decode
+  `TRADE` or read `/api/trades` must be updated; there are no compatibility shims.
+
 #### Accounts and wipe
 
 - Before deploying it, wipe PostgreSQL, Redis, the Aeron archive and the matcher journal.
@@ -605,13 +626,15 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 
 | `msg_type` | Name | Key fields |
 |---|---|---|
-| 20 | `TRADE` | `price: f64`, `qty: f64`, `side: u8`, `ts: u64`, `symbol: [u8;8]` |
+| 20 | `TRADE` | `[price: f64][qty: f64][side: u8][_pad: 7][ts: u64][symbol: u8×8][trade_id: u64]` (49 B; `trade_id` appended, the symbol stays at bytes 33..41) |
 | 21 | `DEPTH` | `symbol: [u8;8]`, N bid/ask levels (`price: f64`, `qty: f64`) |
 | 22 | `TICKER` | `symbol: [u8;8]`, `open/high/low/close/vol: f64`, `ts: u64` |
 | 23 | `KLINE` | interval, OHLCV, `ts: u64` |
 | 24 | `AGG_TRADE` | interval aggregate trade bucket |
 
-`TRADE` `side` is the taker's `Side` code (`1=Buy`, `2=Sell`).
+`TRADE` `side` is the taker's `Side` code (`1=Buy`, `2=Sell`). `trade_id` is the engine's per-symbol
+trade id, the same id that `fills` rows, `ORDER_UPDATE.trade_id` and `GET /api/fills` carry; 0 means
+no single trade (the legacy standalone paths send one summed frame per order).
 
 `ORDER_UPDATE` `status` is the order status code: `1=pending 2=open 3=partially_filled
 4=filled 5=canceled 6=rejected 7=untriggered`. `reason` is `0` (none) or an order reason
@@ -621,7 +644,8 @@ code: `1–9` end an order canceled (e.g. `1=user_canceled`, `3=ioc_remainder`,
 `30=duplicate_client_order_id`, `31=insufficient_margin`, `35=reduce_only_would_increase`,
 `39=system_busy`); the full table is `OrderReason` in `libs/model`. An IOC that partly
 fills ends `canceled` / `ioc_remainder`. `filled_qty` is cumulative, `ts_ms` Unix
-milliseconds, `trade_id` 0 for now. Once an order has an id, every refusal reaches the
+milliseconds, `trade_id` the engine's id of the trade that the update's fill belongs to (the last one
+it covers; 0 when the update has no fill or the engine sent no id). Once an order has an id, every refusal reaches the
 customer as an `ORDER_UPDATE` (status `rejected` or `canceled` with its reason), never as
 `ORDER_REJECTED`.
 
@@ -644,7 +668,8 @@ customer as an `ORDER_UPDATE` (status `rejected` or `canceled` with its reason),
 | GET | `/api/orders` | JWT | The caller's orders; filters `order_id`, `symbol`, `status` (`open`, `history` or a status name, e.g. `untriggered` for pending trigger orders), `limit` |
 | POST | `/api/orders` | JWT | Place order. Body `symbol`, `side`, `order_type`, `price` / `quantity` (decimal strings), `client_order_id`, `reduce_only`. `200` with the order (as `GET /api/orders` shows it) once it has an id, whatever its status; refused before an id: `400` `{"error": reason, "reason": reason}` (`429` for `rate_limited`, `503` for `system_busy` / `engine_unavailable`) |
 | DELETE | `/api/orders` | JWT | `?order_id=N` cancels one order (trigger orders too); without `order_id` cancels all open orders (optional `symbol`) |
-| GET | `/api/trades` | JWT | User trades |
+| GET | `/api/fills` | JWT | The caller's fills, one per side of a trade, newest first; filters `symbol`, `order_id`, `limit` (default 50, at most 500). A JSON array of `{trade_id, symbol, order_id, client_order_id, side, liquidity, price, quantity, fee, fee_asset, realized_pnl, time}`: names for enums, decimal strings for price / quantity / fee / realized PnL (`fee` negative = rebate), `trade_id` / `order_id` as strings, `time` in Unix milliseconds. A self-trade lists both fills |
+| GET | `/api/trades` | JWT | Same handler and answer as `/api/fills` |
 | GET | `/api/positions` | JWT | Current perpetual-swap positions |
 | GET | `/api/funding` | — | Funding state for a symbol |
 | POST | `/api/trigger-orders` | JWT | Create a trigger order (list: `GET /api/orders?status=untriggered`; cancel: `DELETE /api/orders?order_id=`) |
@@ -680,7 +705,7 @@ liquidation price, transferable) are not stored and come only from the OMS.
 | `GET /api/trading-account` | Last stored snapshot of the trading account, which is margined in USDT only (`"margin_asset": "USDT"`): decimal strings named as in the OMS answer: `equity`, `cash`, `used_margin` (position margin; per position in `/api/positions`), `order_margin`, `available` (cash − used − order margin, as the OMS restores it), plus `status`. `equity` includes unrealised PnL as of the last snapshot, `available` does not (`snapshot_note` says so). A user with no stored row gets zeros, status `normal` and `"snapshot": false`: a default, not a stored fact |
 | `GET /api/positions` | Perpetual positions, one per symbol, by symbol: `side`, `qty_lots`, `entry_price_ticks`, `leverage`, plus `quantity`, `entry_price`, `used_margin` as decimal strings (`quantity`/`entry_price` are null for a symbol this build does not list) |
 | `GET /api/orders?status=&symbol=&id=` | Orders. `status=open` (PENDING, TRADING), `status=history` (COMPLETED, CANCELED, REJECTED), or one exact status. One order is `id=<order_id>`: the same list answer with 0 or 1 items; another user's id gives an empty page, like an id that does not exist |
-| `GET /api/trades?symbol=` | The caller's trades with the caller's `side` |
+| `GET /api/fills?symbol=&order_id=` | The caller's fills, one per side of a trade (a self-trade lists both), in the `fill_json` shape described under `GET /api/fills` above, with the usual paging envelope. `GET /api/trades` is the same handler |
 | `GET /api/transfers` | Funding ↔ trading transfers: `direction` (`to_trading`/`to_funding`), `amount` (decimal string), `status` (`pending`/`done`/`rejected`), `reject_reason` (null unless rejected), `client_transfer_id`, `created_at`, `finished_at` |
 
 - **Addressing**: fixed paths only, every selector is a query parameter; there are no path
@@ -703,12 +728,11 @@ liquidation price, transferable) are not stored and come only from the OMS.
   `QUERY_ACQUIRE_TIMEOUT_MS` (default 1000) for a free connection, or an unreachable
   database, is 503 `database unavailable`; other database errors answer a generic 500
   `internal error`.
-- **Trades cost**: `/api/trades` reads every trade of the user (through a join on `orders`)
-  before taking one page, so its cost grows with the user's trade count: about 0.5 s at
-  300,000 trades (measured). A very active account (roughly 1.2 million trades or more) gets
-  a lasting 503 `query timed out` from it. The fix, storing `buy_user_id` / `sell_user_id`
-  on `trades` with their own indexes, is planned and not done.
-- **Order**: orders and trades newest first by `created_at` then `id`; transfers by `id`
+- **Fills cost**: `/api/fills` reads the caller's rows of `fills` through `idx_fills_user_created`
+  (`user_id, created_at DESC, symbol, trade_id DESC`), joined to `orders` by order id only for the
+  page's `client_order_id`, so a page costs the same however many fills the user has; deep offsets
+  are cut at 10,000 rows like every list.
+- **Order**: orders newest first by `created_at` then `id`; fills newest first by `created_at`, `symbol`, `trade_id` descending (`liquidity` last, for the two fills of a self-trade); transfers by `id`
   descending; positions by symbol; funding rows by asset. Paging is by offset, so rows written
   while a client pages can shift rows between pages.
 

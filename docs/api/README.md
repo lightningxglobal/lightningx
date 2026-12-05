@@ -73,7 +73,8 @@ curl -s localhost:4003/api/transfers -H "Authorization: Bearer $TOKEN" \
 `direction` 为 `to_trading` / `to_funding`；`amount` 只收正的十进制字符串。
 查询：`GET /api/transfers?limit=`（`amount` 为十进制字符串）。
 - `GET /api/funding?symbol=BTC_USDT` — 当前/下次资金费、溢价估计
-- `GET /api/trades` `GET /api/tickers` `GET /api/klines`
+- `GET /api/fills?symbol=&order_id=&limit=`（`/api/trades` 同一接口）：每笔成交的每一侧一行，新的在前；价格、数量、手续费、已实现盈亏为十进制字符串，`trade_id` / `order_id` 为字符串，`time` 为毫秒
+- `GET /api/tickers` `GET /api/klines`
 
 ## WebSocket (`/ws`)
 JSON 帧，`type` 字段路由。客户端 → 服务端：

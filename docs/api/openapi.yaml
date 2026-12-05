@@ -162,9 +162,18 @@ paths:
   /api/balances:
     get: { summary: Alias of /api/accounts, security: [{ bearerAuth: [] }],
       responses: { "200": { description: balances } } }
+  /api/fills:
+    get:
+      summary: "The caller's fills, one per side of a trade, newest first (/api/trades is the same)"
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: symbol, in: query, required: false, schema: {type: string} }
+        - { name: order_id, in: query, required: false, schema: {type: string} }
+        - { name: limit, in: query, required: false, schema: {type: integer} }
+      responses: { "200": { description: "[{trade_id, symbol, order_id, client_order_id, side, liquidity, price, quantity, fee, fee_asset, realized_pnl, time}]; amounts are decimal strings, ids strings, time Unix ms" } }
   /api/trades:
-    get: { summary: Recent trades, security: [{ bearerAuth: [] }],
-      responses: { "200": { description: trades } } }
+    get: { summary: Alias of /api/fills, security: [{ bearerAuth: [] }],
+      responses: { "200": { description: fills } } }
   /api/tickers:
     get: { summary: Tickers (public), responses: { "200": { description: tickers } } }
   /api/klines:

@@ -93,6 +93,7 @@ pub(crate) fn spawn_symbol_thread(
                 lightning_infra::metrics::counter("engine_circuit_breaker_trips_total");
             let m_halted_inputs =
                 lightning_infra::metrics::counter("engine_halted_symbol_inputs_total");
+            let mut halted_refused: u64 = 0;
             // order_id → participant_id: populated on ACCEPTED, used on CANCEL to route
             // the update back to the correct user even when cancel doesn't carry uid.
             let mut uid_map = uid_map;
@@ -478,9 +479,11 @@ pub(crate) fn spawn_symbol_thread(
                         if live {
                             m_halted_inputs.inc();
                         }
-                        let refused = m_halted_inputs.get();
-                        if refused == 1 || refused % 10_000 == 0 {
-                            tracing::warn!("[{}] halted (crossed book at boot): input refused (total {})", symbol, refused);
+                        // This symbol's own count (the metric is shared by
+                        // all symbols and frozen on a standby).
+                        halted_refused += 1;
+                        if halted_refused == 1 || halted_refused % 10_000 == 0 {
+                            tracing::warn!("[{}] halted (crossed book at boot): input refused (total {})", symbol, halted_refused);
                         }
                         if let Some((stream_id, reply)) = halted_reply(&msg, timestamp) {
                             publish_order_update(

@@ -34,6 +34,7 @@ use std::sync::{Arc, OnceLock};
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 
+mod hot_maps;
 mod live_market;
 mod os;
 mod orders;
@@ -2366,15 +2367,19 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         }
     }
 
+    // Pre-sized so they do not rehash on the order threads (see hot_maps).
+    let open_order_capacity = hot_maps::open_order_capacity();
+    // Only a single desk forwards orders between counter shards.
+    let forwarded_capacity = if oms_mode { 0 } else { open_order_capacity };
     // Filled by the boot hydrate, from the same snapshot as the accounts.
     let open_order_meta: std::sync::Arc<DashMap<u64, OrderRuntimeMeta>> =
-        std::sync::Arc::new(DashMap::new());
+        std::sync::Arc::new(DashMap::with_capacity(open_order_capacity));
     let forwarded_order_origin: std::sync::Arc<DashMap<u64, u16>> =
-        std::sync::Arc::new(DashMap::new());
+        std::sync::Arc::new(DashMap::with_capacity(forwarded_capacity));
     let forwarded_public_to_engine: std::sync::Arc<DashMap<u64, u64>> =
-        std::sync::Arc::new(DashMap::new());
+        std::sync::Arc::new(DashMap::with_capacity(forwarded_capacity));
     let forwarded_engine_to_public: std::sync::Arc<DashMap<u64, u64>> =
-        std::sync::Arc::new(DashMap::new());
+        std::sync::Arc::new(DashMap::with_capacity(forwarded_capacity));
     // ── Aeron setup ───────────────────────────────────────────────────────────
     let client = Arc::new(
         AeronClient::new(&aeron_dir())
@@ -3141,8 +3146,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         aeron_cmd_tx: Some(aeron_cmd_tx),
         counter_forward_tx: (!oms_mode).then_some(counter_forward_tx),
         liq_cmd_tx: Some(liq_cmd_tx),
-        pending_meta: Arc::new(DashMap::new()),
-        pending_orders: Arc::new(DashMap::new()),
+        // Orders between entry and the engine's answer: sized like the
+        // command ring that feeds order-send (see hot_maps).
+        pending_meta: Arc::new(DashMap::with_capacity(aeron_cmd_cap)),
+        pending_orders: Arc::new(DashMap::with_capacity(aeron_cmd_cap)),
         last_depth: Arc::new(DashMap::new()),
         last_ticker: Arc::new(DashMap::new()),
         last_trade_price: Arc::new(DashMap::new()),
@@ -3162,6 +3169,14 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         transfers,
         admission_inboxes: Default::default(),
     };
+    hot_maps::watch_growth("open_order_meta", open_order_meta.clone());
+    hot_maps::watch_growth("pending_meta", state.pending_meta.clone());
+    hot_maps::watch_growth("pending_orders", state.pending_orders.clone());
+    if !oms_mode {
+        hot_maps::watch_growth("forwarded_order_origin", forwarded_order_origin.clone());
+        hot_maps::watch_growth("forwarded_public_to_engine", forwarded_public_to_engine.clone());
+        hot_maps::watch_growth("forwarded_engine_to_public", forwarded_engine_to_public.clone());
+    }
 
     // DB worker thread removed. PR5 took every PG SQL call out of
     // process_db_cmd; what's left (publish_frame + DashMap updates +

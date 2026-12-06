@@ -340,17 +340,21 @@ hears of every change.
 
 - Open and partially filled rows that rest (limit GTC or post-only, on the symbol's grid) are
   seeded.
-- Open and partially filled rows of the engine's symbols that can never rest here (market,
-  IOC, FOK, no price, unknown side code, price or quantity off the grid) are closed with the
-  engine's normal CANCELED update, reason `admin_canceled` (carried in the update's
-  `exact_reason` byte). The OMS releases their margin, pg-writer closes the rows and the
-  customer gets an ORDER_UPDATE. The engine starts before the OMS, so it holds these updates
-  until each response stream's publication is connected, and publishes each on every response
-  stream (an OMS shard ignores users it does not own). One log line per order names the reason.
-- Pending rows (status 1) are neither seeded nor closed nor sent again: they stay pending and
-  the OMS keeps their margin until the user cancels them (the engine answers a cancel for an
-  id it does not hold with CANCELED quantity 0). Logged per order and counted in
-  `engine_boot_pending_orders_total`.
+- Live rows of the engine's symbols that can never rest here (market, IOC, FOK or no price,
+  whatever their status, pending included; and open or partially filled rows with an unknown
+  side code or a price or quantity off the grid) are closed with the engine's normal CANCELED
+  update, reason `admin_canceled` (carried in the update's `exact_reason` byte). The OMS
+  releases their margin, pg-writer closes the rows and the customer gets an ORDER_UPDATE. The
+  engine publishes each once, on every response stream (an OMS shard ignores users it does not
+  own), when its symbol thread starts; an OMS that is not subscribed yet misses it. Delivery to
+  an OMS that starts later depends on the planned Redpanda copy of the engine's output. One log
+  line per order names the reason.
+- Pending rows (status 1) that could rest (limit GTC or post-only with a price) are neither
+  seeded nor closed nor sent again: they stay pending and the OMS keeps their margin until the
+  user cancels them (the engine answers a cancel for an id it does not hold with CANCELED
+  quantity 0). Logged per order and counted in `engine_boot_pending_orders_total`. This is
+  interim: in the DR phase, once engine/OMS reconciliation can prove whether the engine
+  received them, they are to be put back on the book.
 - Rows of unlisted symbols are logged per order and left alone (no engine serves them; the OMS
   refuses to boot on them).
 - A book that is crossed after the seed halts its symbol: no order is changed, a new order is

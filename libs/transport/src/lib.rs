@@ -358,9 +358,6 @@ pub trait OrderSubscriber: Send {
 
 pub trait OrderUpdatePublisher: Send {
     fn publish(&mut self, msg: &OrderUpdateMsg) -> Result<(), TransportError>;
-    /// Whether a subscriber is connected: a frame published without one is
-    /// dropped.
-    fn is_connected(&self) -> bool;
     fn do_work(&mut self);
 }
 
@@ -421,10 +418,6 @@ impl MockOrderUpdatePublisher {
 impl OrderUpdatePublisher for MockOrderUpdatePublisher {
     fn publish(&mut self, msg: &OrderUpdateMsg) -> Result<(), TransportError> {
         self.tx.send(*msg).map_err(|_| TransportError::Closed)
-    }
-
-    fn is_connected(&self) -> bool {
-        true
     }
 
     fn do_work(&mut self) {

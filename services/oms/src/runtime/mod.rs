@@ -1016,11 +1016,17 @@ mod tests {
     /// once; the others leave their state alone. The user is offline.
     #[tokio::test]
     async fn engine_boot_close_is_applied_once_by_the_owner_desk() {
-        use lightning_domain::counter_shard::{counter_shard_count, owner_shard_for_user_id};
+        use lightning_domain::counter_shard::is_user_owned_by_desk;
         let user = 7;
         let order = 9_201_u64;
-        let owner = owner_shard_for_user_id(user);
-        let other = (owner + 1) % counter_shard_count().max(2);
+        // Desk ids picked by the production ownership rule, whatever shard
+        // count the environment sets; with a single shard every desk owns
+        // every user and there is nothing to dedupe.
+        let owner = (0..64_u16).find(|&desk| is_user_owned_by_desk(user, desk)).expect("some desk owns the user");
+        let Some(other) = (0..64_u16).find(|&desk| !is_user_owned_by_desk(user, desk)) else {
+            eprintln!("skip: one shard, every desk owns every user");
+            return;
+        };
         let mut desks = Vec::new();
         for desk_id in [owner, other] {
             let state = margin_state(user, 1_000);

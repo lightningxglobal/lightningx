@@ -27,6 +27,10 @@ pub fn jar_path() -> Option<String> {
 
 pub struct DriverGuard {
     child: Child,
+    /// Kills the driver if this test process dies without dropping the
+    /// guard (a signal such as SIGBUS, or a SIGKILL): a leftover driver
+    /// keeps the archive control port and breaks the next run.
+    reaper: Option<Child>,
     pub dir: std::path::PathBuf,
     pub aeron_dir: String,
     pub control_channel: String,
@@ -36,6 +40,10 @@ impl Drop for DriverGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reaper) = &mut self.reaper {
+            let _ = reaper.kill();
+            let _ = reaper.wait();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -86,9 +94,25 @@ pub fn start_archiving_driver_with(jar: &str, control_port: u16, props: &[&str])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    // Polls this process; once it is gone, SIGKILLs the driver (only if
+    // that pid is still an ArchivingMediaDriver, against pid reuse).
+    let reaper = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "while kill -0 {test} 2>/dev/null; do sleep 1; done; \
+             grep -q ArchivingMediaDriver /proc/{driver}/cmdline 2>/dev/null && kill -9 {driver}",
+            test = std::process::id(),
+            driver = child.id(),
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
 
     Ok(DriverGuard {
         child,
+        reaper,
         dir: base,
         aeron_dir,
         control_channel,

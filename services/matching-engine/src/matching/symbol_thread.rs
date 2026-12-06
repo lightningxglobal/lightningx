@@ -64,10 +64,12 @@ pub(crate) fn spawn_symbol_thread(
                 })
                 .collect();
             let mut ou_seqs = vec![0_u64; ou_pubs.len()];
-            // Published once, on the first live loop. No wait for the OMS:
-            // an OMS that starts later is to read what it missed from the
-            // engine's future Redpanda copy of its output.
-            let mut boot_closes = boot_closes;
+            // (close index, stream index) still to publish: built here at
+            // boot, only shrunk in place afterwards.
+            let mut boot_pending: Vec<(u32, u16)> = (0..boot_closes.len())
+                .flat_map(|close| (0..ou_pubs.len()).map(move |stream| (close as u32, stream as u16)))
+                .collect();
+            let boot_deadline = Instant::now() + BOOT_CLOSE_RETRY;
             let mut trade_pub =
                 AeronTradePublisher::new(client.clone(), &trade_channel(), TRADE_STREAM)
                     .unwrap_or_else(|e| panic!("[{}] trade_pub: {}", symbol, e));
@@ -382,34 +384,27 @@ pub(crate) fn spawn_symbol_thread(
                 let live = replay_sub.is_none()
                     && journal_pending.is_empty()
                     && leader_epoch.is_some();
-                if live && !boot_closes.is_empty() {
-                    let ts = now_ns();
-                    // Every response stream: the engine cannot know which
-                    // OMS shard owns the user, and a shard drops updates
-                    // for users it does not own.
-                    for close in &boot_closes {
-                        for stream in 0..ou_pubs.len() {
-                            let stream_id = order_update_stream_for_desk(stream as u16);
-                            if let Err(error) = try_publish_order_update(
-                                &mut ou_pubs,
-                                &mut ou_seqs,
-                                stream_id,
-                                &boot_close_update(close, ts),
-                                live,
-                                leader_epoch.unwrap_or(0),
-                                &mut captured,
-                            ) {
-                                // Not retried: an OMS not subscribed yet is to
-                                // catch up from the future Redpanda copy.
-                                tracing::warn!(
-                                    "[{}] boot close of order {} not published on stream {}: {:?}",
-                                    symbol, { close.order_id }, stream_id, error
-                                );
-                            }
+                // Boot closes: every response stream (the engine cannot
+                // know which OMS shard owns the user; a shard drops updates
+                // for users it does not own). A refused publish is retried
+                // on later loops until BOOT_CLOSE_RETRY after the thread
+                // started, without blocking input.
+                if !boot_pending.is_empty() {
+                    if Instant::now() >= boot_deadline {
+                        tracing::warn!(
+                            "[{}] {} boot close publish(es) undelivered after {:?} (no OMS subscribed on that stream, or not leader); a later OMS is to catch up from the future Redpanda copy",
+                            symbol, boot_pending.len(), BOOT_CLOSE_RETRY
+                        );
+                        boot_pending.clear();
+                    } else if live {
+                        let (epoch, ts) = (leader_epoch.unwrap_or(0), now_ns());
+                        boot_pending.retain(|&(close, stream)| {
+                            !publish_boot_close(&mut ou_pubs, &mut ou_seqs, stream as usize, &boot_closes[close as usize], epoch, ts)
+                        });
+                        if boot_pending.is_empty() {
+                            tracing::info!("[{}] {} stored order close(s) published on every stream", symbol, boot_closes.len());
                         }
                     }
-                    tracing::info!("[{}] {} stored order(s) closed canceled", symbol, boot_closes.len());
-                    boot_closes.clear();
                 }
 
                 // Only the subscriber needs do_work() — it processes the incoming IPC ring.

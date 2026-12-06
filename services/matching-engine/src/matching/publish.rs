@@ -9,25 +9,11 @@ pub(crate) fn publish_order_update(
     epoch: i64,
     capture: &mut Option<Vec<ExecutionEvent>>,
 ) {
-    let _ = try_publish_order_update(publishers, sequences, stream_id, msg, live, epoch, capture);
-}
-
-/// [`publish_order_update`], returning the error when Aeron refused the
-/// frame.
-pub(crate) fn try_publish_order_update(
-    publishers: &mut [AeronOrderUpdatePublisher],
-    sequences: &mut [u64],
-    stream_id: i32,
-    msg: &OrderUpdateMsg,
-    live: bool,
-    epoch: i64,
-    capture: &mut Option<Vec<ExecutionEvent>>,
-) -> Result<(), lightning_transport::TransportError> {
     // Journal-replay / standby mode: state is being rebuilt or shadowed,
     // nothing leaves the process — and the per-stream sequence must not
     // advance for messages that were never sent.
     if !live && capture.is_none() {
-        return Ok(());
+        return;
     }
     let idx = response_stream_index(stream_id, publishers.len());
     let mut sequenced = *msg;
@@ -39,9 +25,8 @@ pub(crate) fn try_publish_order_update(
     }
     if let Some(events) = capture {
         events.push(ExecutionEvent::OrderUpdate(stream_id, sequenced));
-        Ok(())
     } else {
-        publishers[idx].publish(&sequenced)
+        let _ = publishers[idx].publish(&sequenced);
     }
 }
 
@@ -54,10 +39,71 @@ pub(crate) fn boot_close_update(close: &crate::boot::BootClose, ts: u64) -> Orde
         .with_cancel_reason(OrderReason::AdminCanceled)
 }
 
+/// How long after its thread starts a symbol thread keeps retrying the
+/// boot closes Aeron refused (typically: the publication to a running OMS
+/// is not linked yet on the first loop, e.g. UDP setup). An OMS that starts
+/// later is to catch up from the engine's future Redpanda copy instead.
+pub(crate) const BOOT_CLOSE_RETRY: Duration = Duration::from_secs(5);
+
+/// Publishes the boot close `close` on response stream index `idx`. The
+/// stream's sequence advances only when Aeron takes the frame, so a refused
+/// attempt (retried on a later loop) leaves no sequence gap. Returns whether
+/// it was published. No allocation.
+pub(crate) fn publish_boot_close<P: OrderUpdatePublisher>(
+    publishers: &mut [P],
+    sequences: &mut [u64],
+    idx: usize,
+    close: &crate::boot::BootClose,
+    epoch: i64,
+    ts: u64,
+) -> bool {
+    let msg = boot_close_update(close, ts)
+        .with_sequence(lightning_infra::leader::stamp_epoch(epoch, sequences[idx] + 1));
+    let published = publishers[idx].publish(&msg).is_ok();
+    if published {
+        sequences[idx] += 1;
+    }
+    published
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::boot::BootClose;
+    use lightning_transport::TransportError;
+
+    struct FakePublisher {
+        connected: bool,
+        sent: Vec<OrderUpdateMsg>,
+    }
+
+    impl OrderUpdatePublisher for FakePublisher {
+        fn publish(&mut self, msg: &OrderUpdateMsg) -> Result<(), TransportError> {
+            if !self.connected {
+                return Err(TransportError::Disconnected);
+            }
+            self.sent.push(*msg);
+            Ok(())
+        }
+        fn do_work(&mut self) {}
+    }
+
+    /// A refused boot close spends no sequence number; once the stream
+    /// takes it, it goes out with the next sequence.
+    #[test]
+    fn a_refused_boot_close_leaves_no_sequence_gap() {
+        let close = BootClose { order_id: 11, user_id: 7, remaining_qty: 0.5 };
+        let mut pubs = [FakePublisher { connected: false, sent: Vec::new() }];
+        let mut seqs = [3_u64];
+        assert!(!publish_boot_close(&mut pubs, &mut seqs, 0, &close, 0, 5));
+        assert!(!publish_boot_close(&mut pubs, &mut seqs, 0, &close, 0, 5));
+        assert_eq!(seqs, [3]);
+        pubs[0].connected = true;
+        assert!(publish_boot_close(&mut pubs, &mut seqs, 0, &close, 0, 5));
+        assert_eq!(seqs, [4]);
+        let sent: Vec<_> = pubs[0].sent.iter().map(|m| (m.order_id, m.sequence, m.engine_cancel_reason())).collect();
+        assert_eq!(sent, vec![(11, 4, Some(OrderReason::AdminCanceled))]);
+    }
 
     #[test]
     fn boot_close_is_an_admin_canceled_cancel_of_the_remaining_quantity() {

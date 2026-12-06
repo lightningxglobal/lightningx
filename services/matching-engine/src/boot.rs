@@ -29,7 +29,8 @@ pub(crate) enum Restore {
     /// This engine's symbol, but it can never rest here: closed with a
     /// CANCELED update, for the logged reason.
     Close(&'static str),
-    /// Pending (status 1): the engine may never have received it. Not
+    /// Pending (status 1) and restable: the engine may never have received
+    /// it. Interim until the DR phase (see `classify`). Not
     /// seeded, not closed, not re-sent: it stays pending and the OMS keeps
     /// its margin until the user cancels it.
     Pending,
@@ -51,12 +52,20 @@ pub(crate) fn classify(order: &DbOrder, serves: bool) -> Restore {
     if !serves {
         return Restore::Elsewhere;
     }
-    if order.status == i16::from(OrderStatus::Pending.code()) {
-        return Restore::Pending;
-    }
+    // Ruling 2 covers every live row that can never rest, pending ones
+    // included: an order in flight at a crash that can never rest will
+    // never be put on the book, so it is closed whatever its status.
     let Some(price_atoms) = resting_price_atoms(order) else {
         return Restore::Close("never rests: market, IOC, FOK or no price");
     };
+    // Ruling 5 covers only restable pending rows (limit GTC / post-only
+    // with a price).
+    // Interim (owner ruling 2026-12-06): pending rows stay off the book
+    // until DR reconciliation can prove whether the engine received them;
+    // revisit in the DR phase.
+    if order.status == i16::from(OrderStatus::Pending.code()) {
+        return Restore::Pending;
+    }
     let remaining_atoms = order.quantity_atoms - order.filled_atoms;
     if remaining_atoms <= 0 {
         return Restore::NothingLeft;
@@ -209,9 +218,12 @@ mod tests {
         assert!(matches!(classify(&gtc(1, 2), true), Restore::Seed(o) if o.id == 1 && o.side == Side::Buy));
         assert!(matches!(classify(&gtc(1, 3), true), Restore::Seed(_)), "partially filled");
         assert!(matches!(classify(&row(1, "BTC_USDT", 2, 1, 4, 2, Some(PRICE)), true), Restore::Seed(_)), "post-only");
-        // Ruling 5: pending rows are never seeded nor closed, whatever they are.
+        // Ruling 5: a restable pending row is neither seeded nor closed.
         assert!(matches!(classify(&gtc(1, 1), true), Restore::Pending));
-        assert!(matches!(classify(&row(1, "BTC_USDT", 1, 2, 2, 1, None), true), Restore::Pending), "pending market");
+        assert!(matches!(classify(&row(1, "BTC_USDT", 1, 1, 4, 1, Some(PRICE)), true), Restore::Pending), "post-only");
+        // Ruling 2: a pending row that can never rest is closed.
+        assert!(close(&row(1, "BTC_USDT", 1, 2, 2, 1, None)).contains("market"), "pending market");
+        assert!(close(&row(1, "BTC_USDT", 1, 1, 2, 1, Some(PRICE))).contains("IOC"), "pending IOC");
         // Ruling 2: open rows that can never rest.
         assert!(close(&row(1, "BTC_USDT", 2, 2, 2, 1, None)).contains("market"));
         assert!(close(&row(1, "BTC_USDT", 3, 1, 2, 1, Some(PRICE))).contains("IOC"));

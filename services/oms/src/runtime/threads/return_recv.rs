@@ -191,6 +191,16 @@ pub(crate) fn run_return_recv(
                 tracing::warn!("order update with unknown kind {} dropped", { msg.kind });
                 continue;
             };
+            // The engine publishes a boot close on every response stream.
+            // OMS shards get only their own users from the dispatcher; a
+            // single desk preloads every user's orders, so only the desk
+            // that owns the user applies it (one release, one push).
+            if !oms_mode
+                && msg.engine_cancel_reason().is_some()
+                && !lightning_domain::counter_shard::is_user_owned_by_desk(participant_id as i64, desk_id as u16)
+            {
+                continue;
+            }
             // Single desk: settle under the user's lock, which transfers
             // take too (OMS workers already hold it for the whole event).
             let _desk_guard = desk_user_locks.as_deref()

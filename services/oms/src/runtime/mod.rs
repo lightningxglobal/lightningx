@@ -1010,6 +1010,59 @@ mod tests {
         assert!(!cache.contains_key(&engine_order_id));
     }
 
+    /// Several single desks, each preloading every user's open orders,
+    /// all receive the engine's boot close (it goes on every stream): only
+    /// the desk that owns the user releases the margin and closes the row,
+    /// once; the others leave their state alone. The user is offline.
+    #[tokio::test]
+    async fn engine_boot_close_is_applied_once_by_the_owner_desk() {
+        use lightning_domain::counter_shard::{counter_shard_count, owner_shard_for_user_id};
+        let user = 7;
+        let order = 9_201_u64;
+        let owner = owner_shard_for_user_id(user);
+        let other = (owner + 1) % counter_shard_count().max(2);
+        let mut desks = Vec::new();
+        for desk_id in [owner, other] {
+            let state = margin_state(user, 1_000);
+            state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+            let cache = Arc::new(DashMap::new());
+            // As the desk boot preload restores it (every desk, every user).
+            remember_runtime_order(&cache, order, user, 50_000.0, 0.01, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
+            let (events, rx) = crossbeam_channel::unbounded();
+            {
+                let (s, cache) = (state.clone(), cache.clone());
+                // run_return_recv never returns; the thread ends with the test binary.
+                std::thread::spawn(move || run_return_recv(
+                    false, "test-return".into(), s.persist_pub.clone().unwrap(),
+                    s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
+                    cache, HashMap::new(), None, None, u64::from(desk_id),
+                    Some(rx), None, None, s.pending_meta.clone(), s.pending_orders.clone(),
+                    Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
+                    0, None,
+                ));
+            }
+            let close = OrderUpdateMsg::cancelled(order, 0, user as u64, 0.01, 1).with_cancel_reason(OrderReason::AdminCanceled);
+            events.send(OmsReturnEvent::Order(close)).unwrap();
+            desks.push((state, cache, events));
+        }
+
+        let (owner_state, owner_cache, _) = &desks[0];
+        let frames = std::cell::RefCell::new(Vec::new());
+        wait_for("the owner desk closes the row", || {
+            frames.borrow_mut().extend(drain_frames(owner_state));
+            closed_with(&frames.borrow(), order, OrderReason::AdminCanceled) == 1
+        });
+        assert_eq!(order_margin(owner_state, user), 0, "the owner desk releases the margin");
+        assert!(owner_cache.is_empty());
+
+        // The other desk drops it: wait for its thread to have seen it.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (other_state, other_cache, _) = &desks[1];
+        assert!(drain_frames(other_state).is_empty(), "no frame from a desk that does not own the user");
+        assert_eq!(order_margin(other_state, user), BUY_MARGIN, "nothing released twice");
+        assert!(other_cache.contains_key(&order));
+    }
+
     /// A liquidation sell of `qty` as the risk tick registers it. The
     /// margin is what the tick used to put there although it reserved
     /// nothing: the release sites must not trust it.

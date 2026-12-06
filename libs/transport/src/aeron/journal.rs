@@ -41,7 +41,7 @@ pub const JOURNAL_RESTART_JUMP: u64 = 1 << 40;
 
 /// Replayed engine-input (orders) traffic lands on
 /// `orders_stream + ORDERS_REPLAY_STREAM_OFFSET` — far above the live
-/// per-symbol order streams (base 10 + index) and the persist streams.
+/// per-symbol order streams (base 10000 + index) and the persist streams.
 pub const ORDERS_REPLAY_STREAM_OFFSET: i32 = 1000;
 
 /// Env var holding the archive control-request channel. Unset = disabled.

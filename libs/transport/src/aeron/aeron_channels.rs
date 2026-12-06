@@ -69,13 +69,20 @@ fn channel(port: u16) -> String {
 // ── Per-channel accessors ──────────────────────────────────────────────────
 
 /// Desk → Engine: NewOrder / CancelOrder (SBE)
-/// Per-symbol streams start at ORDERS_STREAM_BASE (10, 11, 12 …).
+/// Per-symbol streams start at ORDERS_STREAM_BASE (10000, 10001, 10002 …).
 /// Stream 1 is kept as a legacy fallback for unknown symbols.
 pub fn orders_channel() -> String {
     channel(20121)
 }
 pub const ORDERS_STREAM: i32 = 1; // legacy / unknown-symbol fallback
-pub const ORDERS_STREAM_BASE: i32 = 10; // per-symbol streams: base + sorted_index
+/// Per-symbol order streams: base + sorted index. They start at 10000 to
+/// stay clear of the Aeron Archive's default stream ids (control and local
+/// control 10, control response 20, recording events 30): with the old base
+/// 10, an ArchivingMediaDriver's local control endpoint (`aeron:ipc`, stream
+/// 10) subscribed to the first symbol's orders, logged each as a bad control
+/// request and held back that order stream whenever the Archive thread
+/// stalled, so order publishing timed out.
+pub const ORDERS_STREAM_BASE: i32 = 10_000;
 
 /// Deterministic stream ID for a given symbol.
 /// Both desk_server (publisher) and exchange_engine (subscriber) call this function
@@ -180,6 +187,37 @@ pub fn counter_forward_resp_stream_for_desk(desk_id: u16) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No stream of ours sits on an Aeron Archive default stream id, as
+    /// read from the aeron-all 1.52.0 jar (AeronArchive.Configuration):
+    /// control request 10 and local control 10 (`aeron:ipc?term-length=64k`),
+    /// control response 20, recording events 30. The one exception is
+    /// PERSIST_STREAM (30): it is on its own `aeron:ipc` channel while
+    /// recording events are on `aeron:udp?control-mode=dynamic|control=localhost:8030`
+    /// and disabled in every driver we start, so the two never meet.
+    #[test]
+    fn no_stream_of_ours_sits_on_an_archive_default() {
+        const ARCHIVE_DEFAULTS: [i32; 3] = [10, 20, 30];
+        let fixed = [
+            ORDERS_STREAM, ORDER_UPDATE_STREAM, TRADE_STREAM, DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM,
+            METRICS_STREAM, OMS_FUNDING_STREAM, crate::aeron::journal::PERSIST_REPLAY_STREAM,
+        ];
+        for id in fixed {
+            assert!(!ARCHIVE_DEFAULTS.contains(&id), "stream {id}");
+        }
+        assert_eq!(PERSIST_STREAM, 30, "the documented exception above");
+        let ranges = [
+            ORDERS_STREAM_BASE..ORDERS_STREAM_BASE + 1000,
+            ORDERS_STREAM_BASE + crate::aeron::journal::ORDERS_REPLAY_STREAM_OFFSET
+                ..ORDERS_STREAM_BASE + crate::aeron::journal::ORDERS_REPLAY_STREAM_OFFSET + 1000,
+            ORDER_UPDATE_STREAM_BASE..ORDER_UPDATE_STREAM_BASE + 100,
+            COUNTER_FORWARD_CMD_STREAM_BASE..COUNTER_FORWARD_CMD_STREAM_BASE + 100,
+            COUNTER_FORWARD_RESP_STREAM_BASE..COUNTER_FORWARD_RESP_STREAM_BASE + 100,
+        ];
+        for range in ranges {
+            assert!(ARCHIVE_DEFAULTS.iter().all(|id| !range.contains(id)), "{range:?}");
+        }
+    }
 
     /// Env-var driven: run serially within this test (no other test in the
     /// workspace mutates AERON_TRANSPORT / AERON_UDP_INTERFACE).

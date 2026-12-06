@@ -39,7 +39,7 @@ use lightning_infra::db;
 use lightning_model::{OrderReason, OrderStatus, OrderUpdateKind};
 use lightning_transport::aeron::aeron_channels::{
     DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, depth_channel, order_update_channel,
-    order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
+    ORDERS_STREAM_BASE, order_update_stream_for_desk, orders_channel,
 };
 use lightning_transport::aeron::aeron_transport::{
     DeskDepthSubscriber, DeskOrderPublisher, DeskOrderUpdateSubscriber,
@@ -95,7 +95,11 @@ async fn status_reason(pg: &PgPool, id: i64) -> (i16, Option<i16>) {
 fn probe_halted_symbol(aeron_dir: &str, user: u64, bid: u64) {
     let client = wait_for("aeron client", Duration::from_secs(20), || AeronClient::new(aeron_dir).ok().map(Arc::new));
     let stream = order_update_stream_for_desk(2);
-    let mut orders = DeskOrderPublisher::new(client.clone(), &orders_channel(), orders_stream_for_symbol(SYMBOL))
+    // The engine runs with SYMBOLS=SOL_USDT alone, so it reads SOL_USDT's
+    // orders on the first per-symbol stream. orders_stream_for_symbol here
+    // would not match: this process has no SYMBOLS and falls back to the
+    // built-in table (SOL_USDT = base + 2).
+    let mut orders = DeskOrderPublisher::new(client.clone(), &orders_channel(), ORDERS_STREAM_BASE)
         .expect("order publisher");
     let mut updates =
         DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), stream).expect("update subscriber");

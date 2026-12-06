@@ -2,8 +2,11 @@
 //! no order row itself (engine + pg-writer + one `oms` shard):
 //!
 //!   * an open IOC limit, an open market order and a pending IOC (none can
-//!     ever rest) are closed canceled / admin_canceled through the engine's
-//!     CANCELED update; the OMS and pg-writer close the rows;
+//!     ever rest), and an open GTC priced off the tick grid, are closed
+//!     canceled / admin_canceled through the engine's CANCELED update; the
+//!     OMS and pg-writer close the rows. The off-grid GTC holds order margin
+//!     in the OMS: the user's stored order margin drops when the OMS
+//!     releases it, which no direct PG write by the engine could cause;
 //!   * a pending GTC row is neither seeded nor closed: it stays pending;
 //!   * two open GTC rows that cross halt the symbol: both rows stay open,
 //!     the engine logs the halt and counts it. Sent straight to the engine
@@ -157,6 +160,14 @@ fn probe_halted_symbol(aeron_dir: &str, user: u64, bid: u64) {
     assert_eq!(depth_seen, 0, "a halted symbol published depth");
 }
 
+async fn order_margin(pg: &PgPool, user: i64) -> i64 {
+    sqlx::query_scalar("SELECT order_margin_atoms FROM risk_accounts WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(pg)
+        .await
+        .expect("risk account row")
+}
+
 async fn metrics(http: &reqwest::Client, url: &str) -> Option<String> {
     http.get(url).send().await.ok()?.text().await.ok()
 }
@@ -194,10 +205,27 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         .fetch_one(&pg)
         .await
         .expect("user");
+    // An account the OMS hydrates, with room for every restored order's
+    // margin. The OMS boot rebuilds order_margin_atoms from the restored
+    // orders and stores it.
+    sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 0, 0)")
+        .bind(user)
+        .execute(&pg)
+        .await
+        .expect("wallet");
+    sqlx::query(
+        "INSERT INTO risk_accounts (user_id, equity_atoms, used_margin_atoms, order_margin_atoms, cash_atoms)
+         VALUES ($1, $2, 0, 0, $2)",
+    )
+    .bind(user)
+    .bind(100_000_000_000_000_i64)
+    .execute(&pg)
+    .await
+    .expect("risk account");
     let base: i64 = 950_000_000_000 + user * 10;
     // (side, order_type, time_in_force, status, price): open IOC, open
     // market, pending GTC, a GTC bid at 151 crossing a GTC ask at 150, and
-    // a pending IOC.
+    // a pending IOC, and a GTC bid priced off the tick grid.
     let rows = [
         (1, 1, 2, 2, Some(PRICE)),
         (1, 2, 2, 2, None),
@@ -205,6 +233,7 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         (1, 1, 1, 2, Some(PRICE + 1_000_000_000)),
         (2, 1, 1, 2, Some(PRICE)),
         (1, 1, 2, 1, Some(PRICE)),
+        (1, 1, 1, 2, Some(PRICE + 1)),
     ];
     for (i, (side, order_type, tif, status, price)) in rows.iter().enumerate() {
         sqlx::query(
@@ -225,7 +254,8 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         .await
         .expect("order row");
     }
-    let (ioc, market, pending, bid, ask, pending_ioc) = (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+    let (ioc, market, pending, bid, ask, pending_ioc, off_grid) =
+        (base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6);
     let open = (i16::from(OrderStatus::Open.code()), None);
     let pending_row = (i16::from(OrderStatus::Pending.code()), None);
     let admin_canceled =
@@ -252,6 +282,17 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         assert!(std::time::Instant::now() < deadline, "the OMS never came up");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // The OMS boot stores the order margin of the restored orders,
+    // off-grid GTC included.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let boot_margin = loop {
+        let margin = order_margin(&pg, user).await;
+        if margin > 0 {
+            break margin;
+        }
+        assert!(std::time::Instant::now() < deadline, "the OMS boot never stored the restored order margin");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
 
     // Then the engine: PG seed (no archive), default stream count.
     let _engine = spawn(
@@ -274,12 +315,28 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
     assert!(text.contains("engine_boot_pending_orders_total 1"), "{text}");
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        let closed =
-            [status_reason(&pg, ioc).await, status_reason(&pg, market).await, status_reason(&pg, pending_ioc).await];
-        if closed == [admin_canceled; 3] {
+        let closed = [
+            status_reason(&pg, ioc).await,
+            status_reason(&pg, market).await,
+            status_reason(&pg, pending_ioc).await,
+            status_reason(&pg, off_grid).await,
+        ];
+        if closed == [admin_canceled; 4] {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "boot closes never landed: {closed:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // The close went through the OMS: it released the off-grid order's
+    // margin and stored the account (the other restored orders keep theirs).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let margin = order_margin(&pg, user).await;
+        if margin < boot_margin {
+            assert!(margin > 0, "the seeded orders keep their margin: {margin}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the OMS never released the closed order's margin ({margin})");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let probe_dir = aeron_dir.clone();

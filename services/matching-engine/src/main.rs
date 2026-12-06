@@ -230,7 +230,7 @@ mod tests {
             [("BTC_USDT".to_string(), MatchingEngine::new(PoolConfig::default()).unwrap())].into();
         let mut uid_maps = HashMap::new();
         let mine: Vec<DbOrder> = loaded.unwrap().into_iter().filter(|o| o.user_id == user).collect();
-        let outcome = boot::seed_books(&mine, &mut engines, &mut uid_maps, order_update_stream_for_desk(0));
+        let outcome = boot::seed_books(&mine, &mut engines, &mut uid_maps);
         let after = stored().await;
         for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
             let _ = sqlx::query(sql).bind(user).execute(&pool).await;
@@ -571,7 +571,7 @@ async fn main() -> anyhow::Result<()> {
     // Rows are loaded as they are: the boot writes no order row. A row
     // that cannot rest is closed through the symbol thread's normal
     // CANCELED update (boot::seed_books).
-    let seeded = boot::seed_books(&rows, &mut engines, &mut uid_maps, order_update_stream_for_desk(0));
+    let seeded = boot::seed_books(&rows, &mut engines, &mut uid_maps);
     let mut boot_closes = seeded.closes;
     tracing::info!(
         "Restored {} active orders; {} to close canceled, {} left pending, {} in unlisted symbols",

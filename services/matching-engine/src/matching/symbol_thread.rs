@@ -917,7 +917,7 @@ pub(crate) fn spawn_symbol_thread(
                                         open_count_dec(&mut open_counts, pid);
                                     }
                                     let (participant_id, response_stream_id) =
-                                        removed.unwrap_or((req.participant_id, request_stream_id));
+                                        cancel_reply_route(removed, req.participant_id, request_stream_id);
                                     publish_order_update(
                                         &mut ou_pubs,
                                         &mut ou_seqs,

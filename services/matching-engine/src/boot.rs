@@ -12,6 +12,12 @@ use lightning_matching_core::order::{Order, Side, TimeInForce};
 use lightning_model::OrderStatus;
 use std::collections::HashMap;
 
+/// The response stream recorded for an order seeded from PG: none is
+/// stored, so a cancel of it is answered on the cancel request's own stream
+/// (the requesting OMS shard), see `matching::cancel_reply_route`. Real
+/// streams start at ORDER_UPDATE_STREAM_BASE.
+pub(crate) const NO_STREAM: i32 = 0;
+
 /// A stored order the boot closes with a CANCELED update (admin_canceled).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BootClose {
@@ -93,13 +99,12 @@ pub(crate) struct SeedOutcome {
 }
 
 /// Seeds `engines` with the stored live `rows` (status 1, 2, 3), recording
-/// each seeded order's owner in `uid_maps`, and logs every row it does not
+/// each seeded order's owner in `uid_maps` (stream [`NO_STREAM`]), and logs every row it does not
 /// seed (one line per order).
 pub(crate) fn seed_books(
     rows: &[DbOrder],
     engines: &mut HashMap<String, MatchingEngine>,
     uid_maps: &mut HashMap<String, HashMap<u64, (u64, i32)>>,
-    restored_stream: i32,
 ) -> SeedOutcome {
     let m_pending = lightning_infra::metrics::counter("engine_boot_pending_orders_total");
     let mut outcome = SeedOutcome::default();
@@ -109,7 +114,7 @@ pub(crate) fn seed_books(
             Restore::Seed(order) => {
                 let engine = engines.get_mut(symbol).expect("classify seeds only served symbols");
                 if engine.add_to_book(order).is_ok() {
-                    uid_maps.entry(row.symbol.clone()).or_default().insert(order.id, (user_id as u64, restored_stream));
+                    uid_maps.entry(row.symbol.clone()).or_default().insert(order.id, (user_id as u64, NO_STREAM));
                     outcome.restored += 1;
                 }
             }
@@ -260,7 +265,7 @@ mod tests {
         let mut engines: HashMap<String, MatchingEngine> =
             [("BTC_USDT".to_string(), MatchingEngine::new(PoolConfig::default()).unwrap())].into();
         let mut uid_maps = HashMap::new();
-        let outcome = seed_books(&rows, &mut engines, &mut uid_maps, 42);
+        let outcome = seed_books(&rows, &mut engines, &mut uid_maps);
         let close = |order_id| BootClose { order_id, user_id: 7, remaining_qty: 0.01 };
         assert_eq!(
             outcome,
@@ -273,7 +278,7 @@ mod tests {
         );
         assert!(engines["BTC_USDT"].contains_order(1));
         assert!(!engines["BTC_USDT"].contains_order(2), "pending is not seeded");
-        assert_eq!(uid_maps["BTC_USDT"], HashMap::from([(1, (7, 42))]));
+        assert_eq!(uid_maps["BTC_USDT"], HashMap::from([(1, (7, NO_STREAM))]));
     }
 
     /// Ruling 3: a crossed book is reported with its best prices and the

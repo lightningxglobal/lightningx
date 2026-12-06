@@ -37,6 +37,9 @@ pub(crate) fn spawn_symbol_thread(
     // Journal mode: the highest trade id stored in PG for this symbol
     // (read by main before the thread starts: no DB here).
     stored_last_trade_id: Option<u64>,
+    // PG-seeded boot: stored orders of this symbol to close with a
+    // CANCELED update once the OMS has subscribed (crate::boot).
+    boot_closes: Vec<crate::boot::BootClose>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name(format!("match-{}", symbol))
@@ -59,6 +62,14 @@ pub(crate) fn spawn_symbol_thread(
                 })
                 .collect();
             let mut ou_seqs = vec![0_u64; ou_pubs.len()];
+            let mut boot_owed = boot_closes_per_stream(&boot_closes, ou_pubs.len());
+            let mut boot_owed_count: usize = boot_owed.iter().map(Vec::len).sum();
+            if !boot_closes.is_empty() {
+                tracing::info!(
+                    "[{}] {} stored order(s) to close canceled, published once the OMS subscribes",
+                    symbol, boot_closes.len()
+                );
+            }
             let mut trade_pub =
                 AeronTradePublisher::new(client.clone(), &trade_channel(), TRADE_STREAM)
                     .unwrap_or_else(|e| panic!("[{}] trade_pub: {}", symbol, e));
@@ -371,6 +382,14 @@ pub(crate) fn spawn_symbol_thread(
                 let live = replay_sub.is_none()
                     && journal_pending.is_empty()
                     && leader_epoch.is_some();
+                if boot_owed_count > 0 && live {
+                    boot_owed_count = publish_boot_closes(
+                        &mut ou_pubs, &mut ou_seqs, &mut boot_owed, leader_epoch.unwrap_or(0), now_ns(),
+                    );
+                    if boot_owed_count == 0 {
+                        tracing::info!("[{}] stored order closes published", symbol);
+                    }
+                }
 
                 // Only the subscriber needs do_work() — it processes the incoming IPC ring.
                 // IPC publishers write directly to mapped memory; no do_work() needed.

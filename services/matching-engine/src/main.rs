@@ -565,7 +565,11 @@ async fn main() -> anyhow::Result<()> {
     let rows = if journal_mode || execution_dir.is_some() {
         Vec::new()
     } else {
-        load_live_orders(&pool).await.unwrap_or_default()
+        // Still boots on a failed read (owner ruling), but never silently.
+        load_live_orders(&pool).await.unwrap_or_else(|error| {
+            tracing::error!("loading the stored live orders failed: {error}; the books start EMPTY");
+            Vec::new()
+        })
     };
 
     // Rows are loaded as they are: the boot writes no order row. A row

@@ -261,6 +261,24 @@ details; deploy the release as one wipe deploy in this order:
 7. Start the market maker and the other customer clients, updated for the customer formats
    below.
 
+#### Order stream ids start at 10000 (all Aeron-connected processes together)
+
+The per-symbol order streams (OMS → matching engine) moved from `10 + index` to `10000 + index`
+(`ORDERS_STREAM_BASE`), and the engine journal's replay streams with them (`11000 + index`).
+With the old ids, an ArchivingMediaDriver's Archive local control endpoint (`aeron:ipc`, its
+default stream 10) subscribed to the first symbol's orders, logged a driver error for every order
+and held that order stream back whenever the Archive thread stalled, so order intake timed out.
+The Archive keeps its stock defaults; no other stream id changed.
+
+- **Upgrade together, no mixed versions:** the matching engine, the OMS (`desk-server` or every
+  `oms` shard) and `journal-replicate`. An old OMS publishes on streams no new engine reads, and
+  the other way round, so orders silently go nowhere.
+- **Journal mode:** the engine looks up its journal recordings by order stream id, so recordings
+  made on the old ids are not replayed. Wipe the Aeron archive and the matcher journal (or start
+  from an empty book) when deploying this change.
+- **Rollback point:** rolling the engine or the OMS back past this change needs the same
+  together-switch and another archive/journal wipe.
+
 #### Customer order protocol (order entry reasons and client order ids)
 
 This version changes only customer-facing formats on top of the formats listed below. Nothing

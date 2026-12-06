@@ -39,6 +39,19 @@ pub(crate) fn boot_close_update(close: &crate::boot::BootClose, ts: u64) -> Orde
         .with_cancel_reason(OrderReason::AdminCanceled)
 }
 
+/// A halted symbol's answer to an input (crossed book at boot): a new
+/// order is rejected `instrument_not_trading` on the request's response
+/// stream; a cancel gets no answer. Neither touches the book.
+pub(crate) fn halted_reply(msg: &InboundMsg, ts: u64) -> Option<(i32, OrderUpdateMsg)> {
+    match msg {
+        InboundMsg::NewOrder(req) => Some((
+            req.response_stream_id,
+            OrderUpdateMsg::rejected(req.client_order_id, req.participant_id, OrderReason::InstrumentNotTrading, ts),
+        )),
+        InboundMsg::CancelOrder(_) => None,
+    }
+}
+
 /// How long after its thread starts a symbol thread keeps retrying the
 /// boot closes Aeron refused (typically: the publication to a running OMS
 /// is not linked yet on the first loop, e.g. UDP setup). An OMS that starts
@@ -86,6 +99,33 @@ mod tests {
             Ok(())
         }
         fn do_work(&mut self) {}
+    }
+
+    #[test]
+    fn a_halted_symbol_rejects_a_new_order_on_its_stream_and_ignores_a_cancel() {
+        let order = lightning_transport::wire::sbe::NewOrderRequest {
+            client_order_id: 31,
+            participant_id: 7,
+            price_ticks: 100,
+            quantity_lots: 1,
+            side: 1,
+            time_in_force: 1,
+            response_stream_id: 202,
+            reduce_only: 0,
+            _pad: [0; 9],
+            symbol: *b"SOL_USDT\0\0\0\0\0\0\0\0",
+        };
+        let (stream, msg) = halted_reply(&InboundMsg::NewOrder(order), 9).expect("a new order is answered");
+        let rejected = Some(lightning_model::OrderUpdateKind::Rejected);
+        let got = (stream, msg.kind(), msg.exact_reason, msg.client_order_id, msg.participant_id, msg.timestamp);
+        assert_eq!(got, (202, rejected, OrderReason::InstrumentNotTrading.code(), 31, 7, 9));
+        let cancel = lightning_transport::wire::sbe::CancelOrderRequest {
+            order_id: 5,
+            participant_id: 7,
+            response_stream_id: 202,
+            _pad: [0; 4],
+        };
+        assert!(halted_reply(&InboundMsg::CancelOrder(cancel), 9).is_none());
     }
 
     /// A refused boot close spends no sequence number; once the stream

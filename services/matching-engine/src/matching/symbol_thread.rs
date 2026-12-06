@@ -482,17 +482,12 @@ pub(crate) fn spawn_symbol_thread(
                         if refused == 1 || refused % 10_000 == 0 {
                             tracing::warn!("[{}] halted (crossed book at boot): input refused (total {})", symbol, refused);
                         }
-                        if let InboundMsg::NewOrder(req) = &msg {
+                        if let Some((stream_id, reply)) = halted_reply(&msg, timestamp) {
                             publish_order_update(
                                 &mut ou_pubs,
                                 &mut ou_seqs,
-                                req.response_stream_id,
-                                &OrderUpdateMsg::rejected(
-                                    req.client_order_id,
-                                    req.participant_id,
-                                    OrderReason::InstrumentNotTrading,
-                                    timestamp,
-                                ),
+                                stream_id,
+                                &reply,
                                 live,
                                 leader_epoch.unwrap_or(0),
                                 &mut captured,

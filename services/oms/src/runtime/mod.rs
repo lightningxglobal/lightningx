@@ -2281,6 +2281,8 @@ fn apply_desk_funding(
 pub fn run(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
+    // Before any thread starts (see os::pin_malloc_thresholds).
+    pin_malloc_thresholds();
     raise_nofile_limit();
     // A 40K run usually starts 4 desk-server processes on one host. Defaulting
     // each process to 8 Tokio workers creates 32 scheduler threads before the

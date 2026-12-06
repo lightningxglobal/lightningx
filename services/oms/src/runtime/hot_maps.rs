@@ -13,14 +13,15 @@ use dashmap::DashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-/// Open orders one OMS process holds in its runtime meta map
-/// (`OMS_OPEN_ORDER_CAP`, default 2^20, the per-worker admission window).
-pub(super) fn open_order_capacity() -> usize {
-    std::env::var("OMS_OPEN_ORDER_CAP")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1 << 20)
-}
+/// Boot capacity of every hot map: owner decision of 2026-12-06, a total
+/// that is practically never reached. DashMap splits it evenly across its
+/// shards (4 x CPUs, a power of two) and hashbrown rounds each shard up to
+/// a power-of-two bucket count at 7/8 load, so every shard can hold at
+/// least 1.5 x its share for any shard count from 2 to 1024 (e.g. 128
+/// shards: 9,375 each -> 16,384 buckets -> 14,336 usable). Uniformly
+/// spread keys therefore resize no shard up to this total; tested in
+/// `capacity_holds_uniform_keys_without_a_resize`.
+pub(super) const HOT_MAP_CAPACITY: usize = 1_200_000;
 
 /// The capacity a map had at boot; `grew` reports a growth past it once.
 pub(super) struct GrowthWatch {
@@ -67,30 +68,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::OrderRuntimeMeta;
 
-    /// Inserting `capacity` order ids into a map built with that capacity
-    /// grows no shard, for the default shard count of this host and for
-    /// the shard counts of other hosts (4 x CPUs, rounded to a power of 2;
-    /// 128 on the perf host).
+    /// Inserting `HOT_MAP_CAPACITY` order ids grows no shard, for this
+    /// host's default shard count and for those of other hosts (128 on the
+    /// perf host). Bucket counts do not depend on the value type.
     #[test]
-    fn presized_maps_do_not_grow_up_to_capacity() {
-        let capacity = 1 << 16;
-        let default: DashMap<u64, OrderRuntimeMeta> = DashMap::with_capacity(capacity);
-        let mut maps = vec![default];
-        for shards in [4, 16, 64, 128, 256] {
-            maps.push(DashMap::with_capacity_and_shard_amount(capacity, shards));
+    fn capacity_holds_uniform_keys_without_a_resize() {
+        let mut maps: Vec<DashMap<u64, u64>> = vec![DashMap::with_capacity(HOT_MAP_CAPACITY)];
+        for shards in [4, 16, 64, 128, 256, 1024] {
+            maps.push(DashMap::with_capacity_and_shard_amount(HOT_MAP_CAPACITY, shards));
         }
-        let probe = sample_meta();
         for map in &maps {
             let before = map.capacity();
-            assert!(before >= capacity);
+            assert!(before >= HOT_MAP_CAPACITY * 3 / 2, "every shard keeps 1.5x headroom");
             // OMS order ids are sequential within a desk's id range.
             let base = 3_000_000_000u64;
-            for id in base..base + capacity as u64 {
-                map.insert(id, probe);
+            for id in base..base + HOT_MAP_CAPACITY as u64 {
+                map.insert(id, id);
             }
-            assert_eq!(map.capacity(), before, "no shard rehashed below capacity");
+            assert_eq!(map.capacity(), before, "no shard resized below capacity");
         }
     }
 
@@ -106,20 +102,4 @@ mod tests {
         assert!(!watch.grew(map.capacity()), "and counted once");
     }
 
-    fn sample_meta() -> OrderRuntimeMeta {
-        OrderRuntimeMeta {
-            user_id: 7,
-            freeze_price: 100.0,
-            quantity: 1.0,
-            filled: 0.0,
-            last_maker_trade_seq: None,
-            side: lightning_model::Side::Buy,
-            symbol: [0; 16],
-            liq_price_ticks: 0,
-            remaining_margin_atoms: 0,
-            cancel_reason: None,
-            time_in_force: lightning_model::TimeInForce::GTC,
-            client_order_id: None,
-        }
-    }
 }

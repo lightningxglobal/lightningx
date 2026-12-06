@@ -2368,12 +2368,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     }
 
     // Pre-sized so they do not rehash on the order threads (see hot_maps).
-    let open_order_capacity = hot_maps::open_order_capacity();
     // Only a single desk forwards orders between counter shards.
-    let forwarded_capacity = if oms_mode { 0 } else { open_order_capacity };
+    let forwarded_capacity = if oms_mode { 0 } else { hot_maps::HOT_MAP_CAPACITY };
     // Filled by the boot hydrate, from the same snapshot as the accounts.
     let open_order_meta: std::sync::Arc<DashMap<u64, OrderRuntimeMeta>> =
-        std::sync::Arc::new(DashMap::with_capacity(open_order_capacity));
+        std::sync::Arc::new(DashMap::with_capacity(hot_maps::HOT_MAP_CAPACITY));
     let forwarded_order_origin: std::sync::Arc<DashMap<u64, u16>> =
         std::sync::Arc::new(DashMap::with_capacity(forwarded_capacity));
     let forwarded_public_to_engine: std::sync::Arc<DashMap<u64, u64>> =
@@ -3146,10 +3145,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         aeron_cmd_tx: Some(aeron_cmd_tx),
         counter_forward_tx: (!oms_mode).then_some(counter_forward_tx),
         liq_cmd_tx: Some(liq_cmd_tx),
-        // Orders between entry and the engine's answer: sized like the
-        // command ring that feeds order-send (see hot_maps).
-        pending_meta: Arc::new(DashMap::with_capacity(aeron_cmd_cap)),
-        pending_orders: Arc::new(DashMap::with_capacity(aeron_cmd_cap)),
+        // Pre-sized so they do not rehash on the order threads (see hot_maps).
+        pending_meta: Arc::new(DashMap::with_capacity(hot_maps::HOT_MAP_CAPACITY)),
+        pending_orders: Arc::new(DashMap::with_capacity(hot_maps::HOT_MAP_CAPACITY)),
         last_depth: Arc::new(DashMap::new()),
         last_ticker: Arc::new(DashMap::new()),
         last_trade_price: Arc::new(DashMap::new()),

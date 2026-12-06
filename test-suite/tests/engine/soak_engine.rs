@@ -51,7 +51,16 @@ fn log_file() -> Stdio {
 /// engine surface later as a publish or ack timeout.
 fn assert_engine_alive(engine: &mut ProcGuard, during: &str) {
     if let Some(status) = engine.exit_status() {
-        panic!("engine exited during {during}: {status} (log: $TMPDIR/soak-engine-{}.log)", std::process::id());
+        use std::os::unix::process::ExitStatusExt;
+        // SIGBUS here has been a page of an mmapped Aeron file that could
+        // not be backed: the driver and archive dirs live under $TMPDIR, and
+        // a full tmpfs or a tmpfs user quota (/tmp on 88) faults on first touch.
+        let hint = if status.signal() == Some(7) {
+            "; SIGBUS: likely $TMPDIR is full or over its tmpfs user quota (the Aeron and archive files are mmapped there); point TMPDIR at a disk with a few GB free"
+        } else {
+            ""
+        };
+        panic!("engine exited during {during}: {status}{hint} (log: $TMPDIR/soak-engine-{}.log)", std::process::id());
     }
 }
 

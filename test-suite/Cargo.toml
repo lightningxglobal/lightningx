@@ -154,6 +154,10 @@ name = "engine_journal_replay"
 path = "tests/engine/engine_journal_replay.rs"
 
 [[test]]
+name = "engine_boot_as_is"
+path = "tests/engine/engine_boot_as_is.rs"
+
+[[test]]
 name = "leader_lease"
 path = "tests/engine/leader_lease.rs"
 

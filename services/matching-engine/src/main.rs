@@ -581,65 +581,25 @@ async fn main() -> anyhow::Result<()> {
         seeded.unlisted,
     );
 
-    // Detect crossed books after restoration: can happen if the engine crashed between
-    // desk-server writing an order to DB and the engine receiving it via Aeron.
-    // If bid >= ask for any symbol, cancel all orders for that symbol and rebuild fresh.
-    {
-        let mut crossed_fixed = 0usize;
-        for (sym, eng) in engines.iter_mut() {
-            let bids = eng.get_top_levels(1, true);
-            let asks = eng.get_top_levels(1, false);
-            let crossed = matches!((bids.first(), asks.first()),
-                (Some(&(bid, _)), Some(&(ask, _))) if bid >= ask);
-            if !crossed {
-                continue;
-            }
-
-            // Listed: engines are built only for SYMBOLS, checked above.
-            let rules = SymbolRules::for_symbol(sym);
-            let best_bid = bids
-                .first()
-                .map(|&(p, _)| rules.ticks_to_price(p))
-                .unwrap_or(0.0);
-            let best_ask = asks
-                .first()
-                .map(|&(p, _)| rules.ticks_to_price(p))
-                .unwrap_or(f64::MAX);
-            tracing::warn!(
-                "Crossed book for {} (bid={} >= ask={}) — cancelling all open orders and rebuilding",
-                sym,
-                best_bid,
-                best_ask
-            );
-
-            let open_orders: Vec<i64> = sqlx::query_scalar(
-                "SELECT id FROM orders WHERE symbol=$1 AND status IN (1, 2, 3)",
-            )
-            .bind(sym.as_str())
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default();
-
-            for id in &open_orders {
-                let _ = sqlx::query(
-                    "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
-                     WHERE id = $1 AND status IN (1, 2, 3)",
-                )
-                .bind(id)
-                .execute(&pool)
-                .await;
-            }
-
-            *eng = MatchingEngine::new(PoolConfig::default()).expect("engine");
-            uid_maps.remove(sym.as_str());
-            crossed_fixed += open_orders.len();
-        }
-        if crossed_fixed > 0 {
-            tracing::warn!(
-                "Fixed crossed book(s): cancelled {} orders total",
-                crossed_fixed
-            );
-        }
+    // A crossed book after the seed (an order the engine never matched,
+    // e.g. written to PG before a crash) halts its symbol: no order is
+    // changed, the symbol thread refuses every input, and the operator
+    // fixes the data and restarts. Other symbols run normally.
+    let mut halted: Vec<String> = Vec::new();
+    for (symbol, engine) in &engines {
+        let Some(crossed) = boot::crossed_book(engine) else { continue };
+        // Listed: engines are built only for SYMBOLS, checked above.
+        let rules = SymbolRules::for_symbol(symbol);
+        lightning_infra::metrics::counter("engine_crossed_book_halts_total").inc();
+        tracing::error!(
+            symbol = symbol.as_str(),
+            best_bid = rules.ticks_to_price(crossed.best_bid_ticks),
+            best_ask = rules.ticks_to_price(crossed.best_ask_ticks),
+            crossing_order_ids = ?crossed.order_ids,
+            "CROSSED BOOK after the PG seed: {symbol} HALTED (refuses all orders and cancels); \
+             fix the stored orders and restart"
+        );
+        halted.push(symbol.clone());
     }
 
     // Journal mode: the stored trade ids, for a symbol thread that finds
@@ -799,6 +759,7 @@ async fn main() -> anyhow::Result<()> {
             execution_dir.as_ref().map(|dir| symbol_execution_path(dir, symbol)).transpose()?,
             journal_trade_seeds.remove(symbol),
             boot_closes.remove(symbol).unwrap_or_default(),
+            halted.contains(symbol),
         );
         handles.push((symbol.clone(), handle));
     }

@@ -1,6 +1,7 @@
 //! PG-seeded boot: the stored live orders as they are. Nothing here writes
 //! PG; an order that cannot rest is closed through the engine's normal
-//! CANCELED update (see `matching::publish_boot_closes`).
+//! CANCELED update (see `matching::publish_boot_closes`), and a crossed
+//! book halts its symbol instead of changing any order.
 
 use crate::resting_price_atoms;
 use lightning_domain::money::AmountAtoms;
@@ -126,6 +127,37 @@ pub(crate) fn seed_books(
     outcome
 }
 
+/// A book whose best bid is at or above its best ask after the seed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CrossedBook {
+    pub(crate) best_bid_ticks: i64,
+    pub(crate) best_ask_ticks: i64,
+    /// The resting orders on the wrong side of the other side's best price,
+    /// ascending.
+    pub(crate) order_ids: Vec<u64>,
+}
+
+/// `Some` when `engine`'s seeded book is crossed.
+pub(crate) fn crossed_book(engine: &MatchingEngine) -> Option<CrossedBook> {
+    let best_bid_ticks = engine.best_price_ticks(true)?;
+    let best_ask_ticks = engine.best_price_ticks(false)?;
+    if best_bid_ticks < best_ask_ticks {
+        return None;
+    }
+    let mut order_ids: Vec<u64> = engine
+        .snapshot_resting()
+        .orders
+        .iter()
+        .filter(|o| match o.side {
+            Side::Buy => o.price_ticks >= best_ask_ticks,
+            Side::Sell => o.price_ticks <= best_bid_ticks,
+        })
+        .map(|o| o.id)
+        .collect();
+    order_ids.sort_unstable();
+    Some(CrossedBook { best_bid_ticks, best_ask_ticks, order_ids })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +259,31 @@ mod tests {
         assert!(engines["BTC_USDT"].contains_order(1));
         assert!(!engines["BTC_USDT"].contains_order(2), "pending is not seeded");
         assert_eq!(uid_maps["BTC_USDT"], HashMap::from([(1, (7, 42))]));
+    }
+
+    /// Ruling 3: a crossed book is reported with its best prices and the
+    /// orders on the wrong side, and left as it is; a sound book is not.
+    #[test]
+    fn crossed_book_names_the_crossing_orders() {
+        let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
+        for order in [
+            Order::new(1, Side::Buy, 90, 1, TimeInForce::GTC, 0),
+            Order::new(2, Side::Sell, 110, 1, TimeInForce::GTC, 0),
+        ] {
+            engine.add_to_book(order).unwrap();
+        }
+        assert_eq!(crossed_book(&engine), None);
+        for order in [
+            Order::new(3, Side::Buy, 105, 1, TimeInForce::GTC, 0),
+            Order::new(4, Side::Sell, 100, 1, TimeInForce::GTC, 0),
+            Order::new(5, Side::Buy, 100, 1, TimeInForce::GTC, 0),
+        ] {
+            engine.add_to_book(order).unwrap();
+        }
+        assert_eq!(
+            crossed_book(&engine),
+            Some(CrossedBook { best_bid_ticks: 105, best_ask_ticks: 100, order_ids: vec![3, 4, 5] })
+        );
+        assert!((1..=5).all(|id| engine.contains_order(id)), "no order is changed");
     }
 }

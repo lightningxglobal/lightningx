@@ -102,7 +102,10 @@ pub struct OrderUpdateMsg {
     /// Exact `OrderReason` code of a reject (former padding byte 2). Engines
     /// and OMSes before it existed write 0 here and never read it, so the
     /// frame stays readable both ways; readers fall back to `reject_reason`
-    /// when it is 0 or a code they do not know.
+    /// when it is 0 or a code they do not know. On a `CANCELED` update it
+    /// holds the engine's own cancel reason (see `with_cancel_reason`), 0
+    /// when the engine is answering a cancel request; an OMS that predates
+    /// it ignores the byte there and records the cancel as the user's.
     pub exact_reason: u8,
     pub _pad1: [u8; 5],
     pub sequence: u64,
@@ -315,6 +318,26 @@ impl OrderUpdateMsg {
         }
     }
 
+    /// A `CANCELED` update the engine sends on its own, not in answer to a
+    /// cancel request: `reason` (a canceled-range reason) is carried in
+    /// `exact_reason`.
+    pub fn with_cancel_reason(mut self, reason: OrderReason) -> Self {
+        debug_assert_eq!(reason.status(), lightning_model::OrderStatus::Canceled);
+        self.exact_reason = reason.code();
+        self
+    }
+
+    /// The engine's own reason of a `CANCELED` update (`with_cancel_reason`);
+    /// `None` for every other kind, for 0 (an answer to a cancel request)
+    /// and for a code that is not a canceled-range reason.
+    pub fn engine_cancel_reason(&self) -> Option<OrderReason> {
+        if self.kind() != Some(OrderUpdateKind::Canceled) {
+            return None;
+        }
+        OrderReason::from_code(self.exact_reason)
+            .filter(|reason| reason.status() == lightning_model::OrderStatus::Canceled)
+    }
+
     pub fn with_sequence(mut self, sequence: u64) -> Self {
         self.sequence = sequence;
         self
@@ -335,6 +358,9 @@ pub trait OrderSubscriber: Send {
 
 pub trait OrderUpdatePublisher: Send {
     fn publish(&mut self, msg: &OrderUpdateMsg) -> Result<(), TransportError>;
+    /// Whether a subscriber is connected: a frame published without one is
+    /// dropped.
+    fn is_connected(&self) -> bool;
     fn do_work(&mut self);
 }
 
@@ -395,6 +421,10 @@ impl MockOrderUpdatePublisher {
 impl OrderUpdatePublisher for MockOrderUpdatePublisher {
     fn publish(&mut self, msg: &OrderUpdateMsg) -> Result<(), TransportError> {
         self.tx.send(*msg).map_err(|_| TransportError::Closed)
+    }
+
+    fn is_connected(&self) -> bool {
+        true
     }
 
     fn do_work(&mut self) {
@@ -512,6 +542,23 @@ pub fn mock_transport_with_parts() -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine's own cancel carries its reason in the exact byte; an
+    /// answer to a cancel request (0), a non-cancel kind and a
+    /// rejected-range code read as no engine reason.
+    #[test]
+    fn engine_cancel_reason_is_read_only_from_canceled_updates() {
+        let answer = OrderUpdateMsg::cancelled(5, 0, 9, 0.0, 1);
+        assert_eq!(answer.engine_cancel_reason(), None);
+        let own = answer.with_cancel_reason(OrderReason::AdminCanceled);
+        assert_eq!(own.engine_cancel_reason(), Some(OrderReason::AdminCanceled));
+        assert_eq!((own.kind(), own.reject_reason), (Some(OrderUpdateKind::Canceled), 0));
+        let mut rejected_range = answer;
+        rejected_range.exact_reason = OrderReason::SystemBusy.code();
+        assert_eq!(rejected_range.engine_cancel_reason(), None);
+        let reject = OrderUpdateMsg::rejected(5, 9, OrderReason::IocRemainder, 1);
+        assert_eq!(reject.engine_cancel_reason(), None);
+    }
 
     #[test]
     fn rejected_update_carries_the_old_engine_code() {

@@ -214,6 +214,10 @@ impl OrderUpdatePublisher for AeronOrderUpdatePublisher {
         self.client.do_work();
     }
 
+    fn is_connected(&self) -> bool {
+        self.publisher.is_connected()
+    }
+
     fn publish(&mut self, msg: &OrderUpdateMsg) -> Result<(), TransportError> {
         use tracing::info;
         let result = publish_with_retry_claim(&mut self.publisher, 80, |buf| {

@@ -6,10 +6,12 @@
 //!     CANCELED update; the OMS and pg-writer close the rows;
 //!   * a pending GTC row is neither seeded nor closed: it stays pending;
 //!   * two open GTC rows that cross halt the symbol: both rows stay open,
-//!     the engine logs the halt and counts it.
+//!     the engine logs the halt and counts it. Sent straight to the engine
+//!     afterwards, a new order is rejected instrument_not_trading on its
+//!     own response stream, a cancel of a crossing order gets no answer
+//!     (the row stays open), and no depth is published.
 //!
-//! The OMS starts first: the engine publishes its closes once, with no wait
-//! for a subscriber (an OMS that starts later is to catch up from the
+//! The OMS starts first (an OMS that starts later is to catch up from the
 //! engine's future Redpanda copy). The engine runs with the default
 //! response stream count (4) and the OMS with one shard: the engine
 //! publishes each close on every stream, and the one OMS shard owns every
@@ -25,11 +27,21 @@ mod service_bin;
 mod common;
 
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use aeron_wrapper::AeronClient;
 use common::*;
 use lightning_infra::db;
-use lightning_model::{OrderReason, OrderStatus};
+use lightning_model::{OrderReason, OrderStatus, OrderUpdateKind};
+use lightning_transport::aeron::aeron_channels::{
+    DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, depth_channel, order_update_channel,
+    order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
+};
+use lightning_transport::aeron::aeron_transport::{
+    DeskDepthSubscriber, DeskOrderPublisher, DeskOrderUpdateSubscriber,
+};
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 use sqlx::PgPool;
 
 const SYMBOL: &str = "SOL_USDT";
@@ -71,6 +83,78 @@ async fn status_reason(pg: &PgPool, id: i64) -> (i16, Option<i16>) {
         .fetch_one(pg)
         .await
         .expect("order row")
+}
+
+/// Sends a new order and a cancel of the crossing bid straight to the
+/// halted engine, answered on response stream 202 (no OMS listens there).
+/// The order must come back rejected instrument_not_trading on 202; the
+/// cancel must get no answer and no depth may be published.
+fn probe_halted_symbol(aeron_dir: &str, user: u64, bid: u64) {
+    let client = wait_for("aeron client", Duration::from_secs(20), || AeronClient::new(aeron_dir).ok().map(Arc::new));
+    let stream = order_update_stream_for_desk(2);
+    let mut orders = DeskOrderPublisher::new(client.clone(), &orders_channel(), orders_stream_for_symbol(SYMBOL))
+        .expect("order publisher");
+    let mut updates =
+        DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), stream).expect("update subscriber");
+    let mut depth =
+        DeskDepthSubscriber::new(client.clone(), &depth_channel(), DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM)
+            .expect("depth subscriber");
+    let mut depth_seen = 0;
+    let order = NewOrderRequest {
+        client_order_id: 77_000_001,
+        participant_id: user,
+        price_ticks: 15_000,
+        quantity_lots: 1,
+        side: 1,
+        time_in_force: 1,
+        response_stream_id: stream,
+        reduce_only: 0,
+        _pad: [0; 9],
+        symbol: *b"SOL_USDT\0\0\0\0\0\0\0\0",
+    };
+    // Resent until the reject arrives: the first sends may precede the
+    // publication or subscription linking. Every send is refused alike.
+    let reject = wait_for("instrument_not_trading reject on stream 202", Duration::from_secs(20), || {
+        client.do_work();
+        let _ = orders.publish_new_order(&order);
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            client.do_work();
+            updates.do_work();
+            depth.do_work();
+            while depth.poll().is_some() {
+                depth_seen += 1;
+            }
+            while let Some(msg) = updates.poll() {
+                if msg.client_order_id == order.client_order_id && msg.kind() == Some(OrderUpdateKind::Rejected) {
+                    return Some(msg);
+                }
+            }
+        }
+        None
+    });
+    assert_eq!({ reject.exact_reason }, OrderReason::InstrumentNotTrading.code());
+    assert_eq!({ reject.participant_id }, user);
+
+    let cancel = CancelOrderRequest { order_id: bid, participant_id: user, response_stream_id: stream, _pad: [0; 4] };
+    wait_for("cancel published", Duration::from_secs(5), || orders.publish_cancel(&cancel).ok());
+    let mut answered = Vec::new();
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        client.do_work();
+        updates.do_work();
+        depth.do_work();
+        while depth.poll().is_some() {
+            depth_seen += 1;
+        }
+        while let Some(msg) = updates.poll() {
+            if msg.order_id == bid {
+                answered.push(msg.kind());
+            }
+        }
+    }
+    assert!(answered.is_empty(), "a halted symbol answered the cancel: {answered:?}");
+    assert_eq!(depth_seen, 0, "a halted symbol published depth");
 }
 
 async fn metrics(http: &reqwest::Client, url: &str) -> Option<String> {
@@ -198,6 +282,10 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         assert!(std::time::Instant::now() < deadline, "boot closes never landed: {closed:?}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    let probe_dir = aeron_dir.clone();
+    tokio::task::spawn_blocking(move || probe_halted_symbol(&probe_dir, user as u64, bid as u64))
+        .await
+        .expect("halted-symbol probe");
     // Give any stray write time to land, then the untouched rows.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let untouched = [status_reason(&pg, pending).await, status_reason(&pg, bid).await, status_reason(&pg, ask).await];

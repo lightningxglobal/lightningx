@@ -527,36 +527,6 @@ async fn main() -> anyhow::Result<()> {
     let pool = db::create_pool(&database_url).await?;
     tracing::info!("DB connected");
 
-    // Cancel stale bot orders from previous session.
-    if execution_dir.is_none() {
-        // The engine never touches wallets: order margin lives in the
-        // trading account, and the wallet's frozen amount is withdrawal
-        // holds only.
-        let bot_stale: Vec<i64> = sqlx::query_scalar(
-            "SELECT o.id
-             FROM orders o
-             JOIN users u ON u.id = o.user_id
-             WHERE o.status IN (1, 2, 3)
-               AND u.email IN ('robot@lightningx.exchange', 'demo@lightning.exchange')",
-        )
-        .fetch_all(&pool).await.unwrap_or_default();
-
-        // Cancel all stale bot orders in one bulk UPDATE.
-        if !bot_stale.is_empty() {
-            let _ = sqlx::query(
-                "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
-                 WHERE id = ANY($1) AND status IN (1, 2, 3)",
-            )
-            .bind(&bot_stale)
-            .execute(&pool)
-            .await;
-            tracing::warn!(
-                "Canceled {} stale bot orders from previous session",
-                bot_stale.len()
-            );
-        }
-    }
-
     // Restore active limit orders from DB into per-symbol engines.
     let mut engines: HashMap<String, MatchingEngine> = symbols
         .iter()

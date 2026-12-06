@@ -389,15 +389,23 @@ pub(crate) fn spawn_symbol_thread(
                     // for users it does not own.
                     for close in &boot_closes {
                         for stream in 0..ou_pubs.len() {
-                            publish_order_update(
+                            let stream_id = order_update_stream_for_desk(stream as u16);
+                            if let Err(error) = try_publish_order_update(
                                 &mut ou_pubs,
                                 &mut ou_seqs,
-                                order_update_stream_for_desk(stream as u16),
+                                stream_id,
                                 &boot_close_update(close, ts),
                                 live,
                                 leader_epoch.unwrap_or(0),
                                 &mut captured,
-                            );
+                            ) {
+                                // Not retried: an OMS not subscribed yet is to
+                                // catch up from the future Redpanda copy.
+                                tracing::warn!(
+                                    "[{}] boot close of order {} not published on stream {}: {:?}",
+                                    symbol, { close.order_id }, stream_id, error
+                                );
+                            }
                         }
                     }
                     tracing::info!("[{}] {} stored order(s) closed canceled", symbol, boot_closes.len());

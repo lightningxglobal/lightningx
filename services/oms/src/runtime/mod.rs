@@ -960,7 +960,8 @@ mod tests {
         let mut ws = crate::risk::account_push::tests::connect(&state.user_tx, user, 64);
         let events = spawn_return(&state, cache.clone());
         for id in [gtc, ioc] {
-            let close = OrderUpdateMsg::cancelled(id, 0, user as u64, 0.0, 1).with_cancel_reason(OrderReason::AdminCanceled);
+            // As the engine sends it: the stored remaining quantity.
+            let close = OrderUpdateMsg::cancelled(id, 0, user as u64, 0.01, 1).with_cancel_reason(OrderReason::AdminCanceled);
             events.send(OmsReturnEvent::Order(close)).unwrap();
         }
 
@@ -997,7 +998,7 @@ mod tests {
         let engine_order_id = 1_002;
         events.send(OmsReturnEvent::Order(OrderUpdateMsg::accepted(engine_order_id, order_id, uid as u64, 0))).unwrap();
         wait_for("the order is accepted", || cache.contains_key(&engine_order_id));
-        let close = OrderUpdateMsg::cancelled(engine_order_id, 0, uid as u64, 0.0, 1).with_cancel_reason(OrderReason::AdminCanceled);
+        let close = OrderUpdateMsg::cancelled(engine_order_id, 0, uid as u64, 0.01, 1).with_cancel_reason(OrderReason::AdminCanceled);
         events.send(OmsReturnEvent::Order(close)).unwrap();
 
         let frames = std::cell::RefCell::new(Vec::new());

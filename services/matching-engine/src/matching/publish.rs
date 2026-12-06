@@ -42,9 +42,10 @@ pub(crate) fn boot_closes_per_stream(closes: &[crate::boot::BootClose], streams:
 /// the engine boots before the OMS, and a frame published without a
 /// subscriber is lost. A close leaves `owed` only once published, so one
 /// refused by back-pressure is retried on the next call. Each is a
-/// CANCELED update with reason admin_canceled and quantity 0 (nothing to
-/// wait for: the order never rested here). Returns how many are still
-/// owed. No allocation.
+/// CANCELED update with reason admin_canceled for the order's stored
+/// remaining quantity: all of it, so the OMS waits for no fill (and a
+/// single desk owns the update even with the user offline). Returns how
+/// many are still owed. No allocation.
 pub(crate) fn publish_boot_closes<P: OrderUpdatePublisher>(
     publishers: &mut [P],
     sequences: &mut [u64],
@@ -57,7 +58,7 @@ pub(crate) fn publish_boot_closes<P: OrderUpdatePublisher>(
         if !closes.is_empty() && publisher.is_connected() {
             let mut sent = 0;
             for close in closes.iter() {
-                let msg = OrderUpdateMsg::cancelled(close.order_id, 0, close.user_id, 0.0, ts)
+                let msg = OrderUpdateMsg::cancelled(close.order_id, 0, close.user_id, close.remaining_qty, ts)
                     .with_cancel_reason(OrderReason::AdminCanceled)
                     .with_sequence(lightning_infra::leader::stamp_epoch(epoch, *sequence + 1));
                 if publisher.publish(&msg).is_err() {
@@ -107,7 +108,10 @@ mod tests {
     /// back-pressure is retried, never dropped.
     #[test]
     fn boot_closes_wait_for_the_oms_and_are_never_dropped() {
-        let closes = [BootClose { order_id: 11, user_id: 7 }, BootClose { order_id: 12, user_id: 8 }];
+        let closes = [
+            BootClose { order_id: 11, user_id: 7, remaining_qty: 0.5 },
+            BootClose { order_id: 12, user_id: 8, remaining_qty: 0.25 },
+        ];
         let mut owed = boot_closes_per_stream(&closes, 2);
         let mut pubs = [FakePublisher::default(), FakePublisher::default()];
         let mut seqs = [0_u64; 2];
@@ -129,7 +133,7 @@ mod tests {
             }).collect();
             let canceled = Some(lightning_model::OrderUpdateKind::Canceled);
             let admin = Some(OrderReason::AdminCanceled);
-            assert_eq!(got, vec![(canceled, admin, 11, 7, 0.0, 1), (canceled, admin, 12, 8, 0.0, 2)]);
+            assert_eq!(got, vec![(canceled, admin, 11, 7, 0.5, 1), (canceled, admin, 12, 8, 0.25, 2)]);
         }
         assert_eq!(seqs, [2, 2]);
         assert!(boot_closes_per_stream(&[], 2).is_empty(), "nothing owed, nothing to check");

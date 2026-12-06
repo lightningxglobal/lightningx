@@ -238,7 +238,7 @@ mod tests {
 
         assert_eq!(after, before, "the boot writes no order row");
         assert_eq!((outcome.restored, outcome.pending, outcome.unlisted), (1, 1, 0));
-        let close = |i: i64| boot::BootClose { order_id: (base + i) as u64, user_id: user as u64 };
+        let close = |i: i64| boot::BootClose { order_id: (base + i) as u64, user_id: user as u64, remaining_qty: 0.01 };
         assert_eq!(outcome.closes, HashMap::from([("BTC_USDT".to_string(), vec![close(2), close(3), close(4)])]));
         assert!(engines["BTC_USDT"].contains_order(base as u64), "the open GTC order rests");
         assert!(!engines["BTC_USDT"].contains_order(base as u64 + 1), "the pending one does not");

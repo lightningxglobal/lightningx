@@ -13,10 +13,12 @@ use lightning_model::OrderStatus;
 use std::collections::HashMap;
 
 /// A stored order the boot closes with a CANCELED update (admin_canceled).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BootClose {
     pub(crate) order_id: u64,
     pub(crate) user_id: u64,
+    /// The stored quantity not yet filled: the update's canceled quantity.
+    pub(crate) remaining_qty: f64,
 }
 
 /// What the PG-seeded boot does with one stored live order.
@@ -107,6 +109,7 @@ pub(crate) fn seed_books(
                 outcome.closes.entry(row.symbol.clone()).or_default().push(BootClose {
                     order_id: order_id as u64,
                     user_id: user_id as u64,
+                    remaining_qty: AmountAtoms::from_atoms((row.quantity_atoms - row.filled_atoms).max(0)).to_f64(),
                 });
             }
             Restore::Pending => {
@@ -246,7 +249,7 @@ mod tests {
             [("BTC_USDT".to_string(), MatchingEngine::new(PoolConfig::default()).unwrap())].into();
         let mut uid_maps = HashMap::new();
         let outcome = seed_books(&rows, &mut engines, &mut uid_maps, 42);
-        let close = |order_id| BootClose { order_id, user_id: 7 };
+        let close = |order_id| BootClose { order_id, user_id: 7, remaining_qty: 0.01 };
         assert_eq!(
             outcome,
             SeedOutcome {

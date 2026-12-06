@@ -392,10 +392,16 @@ pub(crate) fn spawn_symbol_thread(
                 // started, without blocking input.
                 if !boot_pending.is_empty() {
                     if Instant::now() >= boot_deadline {
-                        tracing::warn!(
-                            "[{}] {} boot close publish(es) undelivered after {:?} (no OMS subscribed on that stream, or not leader); a later OMS is to catch up from the future Redpanda copy",
-                            symbol, boot_pending.len(), BOOT_CLOSE_RETRY
-                        );
+                        // One line per stream with its count (runs once).
+                        for stream in 0..ou_pubs.len() {
+                            let left = boot_pending.iter().filter(|&&(_, s)| usize::from(s) == stream).count();
+                            if left > 0 {
+                                tracing::warn!(
+                                    "[{}] {} of {} boot close(s) not published on stream {} after {:?} (no OMS subscribed there, or not leader); a later OMS is to catch up from the future Redpanda copy",
+                                    symbol, left, boot_closes.len(), order_update_stream_for_desk(stream as u16), BOOT_CLOSE_RETRY
+                                );
+                            }
+                        }
                         boot_pending.clear();
                     } else if live {
                         let (epoch, ts) = (leader_epoch.unwrap_or(0), now_ns());

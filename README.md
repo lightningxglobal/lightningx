@@ -345,10 +345,14 @@ hears of every change.
   side code or a price or quantity off the grid) are closed with the engine's normal CANCELED
   update, reason `admin_canceled` (carried in the update's `exact_reason` byte). The OMS
   releases their margin, pg-writer closes the rows and the customer gets an ORDER_UPDATE. The
-  engine publishes each once, on every response stream (an OMS shard ignores users it does not
-  own), when its symbol thread starts; an OMS that is not subscribed yet misses it. Delivery to
-  an OMS that starts later depends on the planned Redpanda copy of the engine's output. One log
-  line per order names the reason.
+  engine publishes each on every response stream (an OMS shard ignores users it does not own)
+  when its symbol thread starts, and retries a publish Aeron refuses (a running OMS whose
+  publication is not linked yet) for up to 5 s; what is still unpublished then is logged once
+  at WARN with its count. Delivery to an OMS that starts later depends on the planned Redpanda
+  copy of the engine's output. One log line per order names the reason. PostgreSQL may lag a
+  running OMS, so a close can name an order the OMS already closed: the OMS releases nothing
+  for it, but the customer gets a second ORDER_UPDATE (`admin_canceled`). A change of a
+  symbol's tick or lot size closes, at the next such boot, every stored order off the new grid.
 - Pending rows (status 1) that could rest (limit GTC or post-only with a price) are neither
   seeded nor closed nor sent again: they stay pending and the OMS keeps their margin until the
   user cancels them (the engine answers a cancel for an id it does not hold with CANCELED
@@ -364,7 +368,11 @@ hears of every change.
   `engine_halted_symbol_inputs_total`). The operator fixes the rows and restarts the engine.
 - Upgrade: engine and OMS upgrade independently. An OMS older than this change ignores
   `exact_reason` on CANCELED and closes those rows `user_canceled`; an engine older than it
-  writes the rows itself again, as before.
+  writes the rows itself again, as before. Required order for the desk-server multi-desk
+  deployment (several desks, each preloading every user's orders): upgrade the desks before the
+  engine. An old desk applies every boot close it receives, not only its own users', so each
+  desk would release the margin and push the update again; a new desk applies only its own.
+  Split OMS mode filters by owning shard already and has no required order.
 
 #### Fills and trade rows
 

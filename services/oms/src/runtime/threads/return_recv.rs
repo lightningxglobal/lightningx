@@ -323,8 +323,11 @@ pub(crate) fn run_return_recv(
                 (None, Some(known)) => known.time_in_force,
                 (None, None) => TimeInForce::GTC,
             };
+            // The engine's own cancel (a boot close) names its reason;
+            // otherwise the reason this OMS noted when it sent the cancel.
             let requested_cancel = if kind == OrderUpdateKind::Canceled {
-                runtime_meta(&order_meta_cache, order_id).and_then(|m| m.cancel_reason)
+                msg.engine_cancel_reason()
+                    .or_else(|| runtime_meta(&order_meta_cache, order_id).and_then(|m| m.cancel_reason))
             } else {
                 None
             };
@@ -529,7 +532,10 @@ pub(crate) fn run_return_recv(
                     ) {
                         publish_frame(&persist_pub, &frame);
                     }
-                    let entry = cancel_release_entry(&order_meta_cache, order_id);
+                    let entry = CancelReleaseEntry {
+                        reason: reason.unwrap_or(OrderReason::UserCanceled),
+                        ..cancel_release_entry(&order_meta_cache, order_id)
+                    };
                     if cancel_count >= 64 {
                         publish_accepted_first(
                             &accepted_batch, &mut accepted_count,

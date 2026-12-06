@@ -203,7 +203,9 @@ pub(crate) async fn preload_open_orders(
         };
         // An order in flight at the crash that can never rest (a market
         // order, with or without a price cap, or an IOC / FOK limit) holds
-        // no margin after the restart: the engine boot cancels it.
+        // no margin after the restart: a PG-seeded engine boot closes an
+        // open one with a CANCELED update, and a pending one stays pending
+        // until the user cancels it.
         use lightning_model::{OrderType, TimeInForce as ModelTif};
         let market = order_type == i16::from(OrderType::Market.code());
         let immediate = [ModelTif::IOC, ModelTif::FOK]

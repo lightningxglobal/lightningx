@@ -332,6 +332,36 @@ sees "no trade id".
   not above the maker order's last seen trade id (`settle_trades.rs`, `last_maker_trade_seq`).
   Journal and execution-log boots do not have this gap.
 
+#### PostgreSQL-seeded engine boot
+
+A boot that seeds the books from PostgreSQL (no journal, no execution log) loads the stored
+live orders as they are and writes no order row: pg-writer stays the only writer, and the OMS
+hears of every change.
+
+- Open and partially filled rows that rest (limit GTC or post-only, on the symbol's grid) are
+  seeded.
+- Open and partially filled rows of the engine's symbols that can never rest here (market,
+  IOC, FOK, no price, unknown side code, price or quantity off the grid) are closed with the
+  engine's normal CANCELED update, reason `admin_canceled` (carried in the update's
+  `exact_reason` byte). The OMS releases their margin, pg-writer closes the rows and the
+  customer gets an ORDER_UPDATE. The engine starts before the OMS, so it holds these updates
+  until each response stream's publication is connected, and publishes each on every response
+  stream (an OMS shard ignores users it does not own). One log line per order names the reason.
+- Pending rows (status 1) are neither seeded nor closed nor sent again: they stay pending and
+  the OMS keeps their margin until the user cancels them (the engine answers a cancel for an
+  id it does not hold with CANCELED quantity 0). Logged per order and counted in
+  `engine_boot_pending_orders_total`.
+- Rows of unlisted symbols are logged per order and left alone (no engine serves them; the OMS
+  refuses to boot on them).
+- A book that is crossed after the seed halts its symbol: no order is changed, a new order is
+  rejected `instrument_not_trading`, a cancel is ignored, and no depth is published. The boot
+  logs an ERROR with the symbol, best bid, best ask and crossing order ids and counts it in
+  `engine_crossed_book_halts_total` (alert on > 0; refused inputs in
+  `engine_halted_symbol_inputs_total`). The operator fixes the rows and restarts the engine.
+- Upgrade: engine and OMS upgrade independently. An OMS older than this change ignores
+  `exact_reason` on CANCELED and closes those rows `user_canceled`; an engine older than it
+  writes the rows itself again, as before.
+
 #### Fills and trade rows
 
 The OMS publishes one `fills` row per side of every trade (persist kind 18: the side's fee and

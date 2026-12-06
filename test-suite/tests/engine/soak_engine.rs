@@ -37,6 +37,24 @@ use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 const CONTROL_PORT: u16 = 19060;
 const SYMBOL: &str = "BTC_USDT";
 
+/// The engine's output, appended to `$TMPDIR/soak-engine-<test pid>.log`.
+fn log_file() -> Stdio {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join(format!("soak-engine-{}.log", std::process::id())))
+        .map(Stdio::from)
+        .unwrap_or(Stdio::null())
+}
+
+/// Fails at once, with how the engine ended, instead of letting a dead
+/// engine surface later as a publish or ack timeout.
+fn assert_engine_alive(engine: &mut ProcGuard, during: &str) {
+    if let Some(status) = engine.exit_status() {
+        panic!("engine exited during {during}: {status} (log: $TMPDIR/soak-engine-{}.log)", std::process::id());
+    }
+}
+
 fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     let mut cmd = Command::new(service_bin::path("exchange-engine"));
     cmd.env("DATABASE_URL", pg_url())
@@ -46,8 +64,8 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
         .env("SNAPSHOT_INTERVAL_SECS", "10") // snapshots fire throughout
         .env("ENGINE_IDLE_SPINS", "10000")
         .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(log_file())
+        .stderr(log_file());
     ProcGuard::spawn("engine", &mut cmd)
 }
 
@@ -112,6 +130,7 @@ async fn engine_does_not_degrade_under_sustained_load() {
             let deadline = Instant::now() + Duration::from_secs(30);
             let mut warm = false;
             while !warm {
+                assert_engine_alive(&mut engine, "warm-up");
                 assert!(Instant::now() < deadline, "engine never acked");
                 client.do_work();
                 let _ = order_pub.publish_new_order(&order(next_id, Side::Buy, 100, 10, resp_stream, TimeInForce::IOC));
@@ -145,6 +164,7 @@ async fn engine_does_not_degrade_under_sustained_load() {
             let side = if placed % 2 == 0 { Side::Buy } else { Side::Sell };
             let price = if side == Side::Buy { 100 + (placed as i64 % 100) } else { 100_000 + (placed as i64 % 100) };
             wait_for("publish", Duration::from_secs(5), || {
+                assert_engine_alive(&mut engine, "the soak");
                 client.do_work();
                 order_pub.publish_new_order(&order(id, side, price, 5, resp_stream, TimeInForce::GTC)).ok()
             });

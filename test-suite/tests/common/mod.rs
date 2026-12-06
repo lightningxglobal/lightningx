@@ -124,6 +124,11 @@ impl ProcGuard {
         self.child.as_ref().map(|c| c.id())
     }
 
+    /// How the child ended, if it has (e.g. `signal: 7 (SIGBUS)`).
+    pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
+    }
+
     pub fn is_running(&mut self) -> bool {
         match &mut self.child {
             Some(c) => matches!(c.try_wait(), Ok(None)),

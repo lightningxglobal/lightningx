@@ -58,6 +58,12 @@ pub(crate) fn classify(order: &DbOrder, serves: bool) -> Restore {
     if !serves {
         return Restore::Elsewhere;
     }
+    // First: a row with nothing left gets no close (a CANCELED of quantity
+    // 0 would release nothing and, in desk mode, reach no desk).
+    let remaining_atoms = order.quantity_atoms - order.filled_atoms;
+    if remaining_atoms <= 0 {
+        return Restore::NothingLeft;
+    }
     // Ruling 2 covers every live row that can never rest, pending ones
     // included: an order in flight at a crash that can never rest will
     // never be put on the book, so it is closed whatever its status.
@@ -71,10 +77,6 @@ pub(crate) fn classify(order: &DbOrder, serves: bool) -> Restore {
     // revisit in the DR phase.
     if order.status == i16::from(OrderStatus::Pending.code()) {
         return Restore::Pending;
-    }
-    let remaining_atoms = order.quantity_atoms - order.filled_atoms;
-    if remaining_atoms <= 0 {
-        return Restore::NothingLeft;
     }
     let Some(side) = u8::try_from(order.side).ok().and_then(Side::from_code) else {
         return Restore::Close("unknown side code");
@@ -113,9 +115,15 @@ pub(crate) fn seed_books(
         match classify(row, engines.contains_key(symbol)) {
             Restore::Seed(order) => {
                 let engine = engines.get_mut(symbol).expect("classify seeds only served symbols");
-                if engine.add_to_book(order).is_ok() {
-                    uid_maps.entry(row.symbol.clone()).or_default().insert(order.id, (user_id as u64, NO_STREAM));
-                    outcome.restored += 1;
+                match engine.add_to_book(order) {
+                    Ok(_) => {
+                        uid_maps.entry(row.symbol.clone()).or_default().insert(order.id, (user_id as u64, NO_STREAM));
+                        outcome.restored += 1;
+                    }
+                    Err(error) => tracing::warn!(
+                        order_id, user_id, symbol,
+                        "stored order not seeded: the book refused it ({error:?}); left as is"
+                    ),
                 }
             }
             Restore::Close(why) => {
@@ -138,7 +146,10 @@ pub(crate) fn seed_books(
                 outcome.unlisted += 1;
                 tracing::warn!(order_id, user_id, symbol, "stored order skipped: symbol not listed, no engine serves it");
             }
-            Restore::Elsewhere | Restore::NothingLeft => {}
+            Restore::NothingLeft => {
+                tracing::warn!(order_id, user_id, symbol, "stored live order has nothing left to fill: not seeded, left as is");
+            }
+            Restore::Elsewhere => {}
         }
     }
     outcome
@@ -247,6 +258,9 @@ mod tests {
         let mut done = gtc(1, 3);
         done.filled_atoms = QTY;
         assert!(matches!(classify(&done, true), Restore::NothingLeft));
+        let mut done_ioc = row(1, "BTC_USDT", 3, 1, 2, 1, Some(PRICE));
+        done_ioc.filled_atoms = QTY;
+        assert!(matches!(classify(&done_ioc, true), Restore::NothingLeft), "no close of quantity 0");
     }
 
     /// Seeding rests the restable rows with their owner recorded, counts

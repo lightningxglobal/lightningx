@@ -12,7 +12,8 @@
 #     before use);
 #   - its own scratch dir (TMPDIR and LT_SCRATCH) under $LT_RUNS/<run>;
 #   - its own process group, SIGKILLed when it finishes.
-# Heavy drills share LT_DRILL_SLOTS slots (flock files in $LT_LOCK_DIR,
+# Heavy drills share LT_DRILL_SLOTS slots (default 2: with 3, idle-spinning
+# drill services pushed 88's load past its 32 cores) (flock files in $LT_LOCK_DIR,
 # shared with every run by this user).
 #
 # LT_ONLY=<regex> runs only the executables whose name (e.g. chaos_gate2-test)
@@ -29,8 +30,22 @@ RUN=lt_$(date +%Y%m%d%H%M%S)_$$
 LT_RUNS=${LT_RUNS:-$HOME/lt-runs}
 OUT=$LT_RUNS/$RUN
 mkdir -p "$OUT/logs" "$OUT/scratch" "$OUT/redis-slots" "$LT_RUNS/locks"
-export LT_LOCK_DIR=${LT_LOCK_DIR:-$LT_RUNS/locks} LT_DRILL_SLOTS=${LT_DRILL_SLOTS:-3} LT_PREBUILT=1
+export LT_LOCK_DIR=${LT_LOCK_DIR:-$LT_RUNS/locks} LT_DRILL_SLOTS=${LT_DRILL_SLOTS:-2} LT_PREBUILT=1
 cd "$(dirname "$0")/.."
+# An sccache server inherits the TMPDIR of the cargo that spawned it and
+# keeps it: if that dir is later removed, every compile fails. Builds here
+# never pass TMPDIR (env -u), and an existing server must use no TMPDIR or
+# the dedicated one.
+for pid in $(pgrep -u "$(id -u)" -x sccache); do
+  [ -r "/proc/$pid/environ" ] || continue
+  tmp=$(tr '\0' '\n' <"/proc/$pid/environ" | sed -n 's/^TMPDIR=//p')
+  if [ -n "$tmp" ] && { [ "$tmp" != "$HOME/.cache/sccache-tmp" ] || [ ! -d "$tmp" ]; }; then
+    echo "sccache server $pid has TMPDIR=$tmp (want unset or $HOME/.cache/sccache-tmp, existing)."
+    echo "With no cargo running: sccache --stop-server; mkdir -p ~/.cache/sccache-tmp;"
+    echo "  env TMPDIR=\$HOME/.cache/sccache-tmp sccache --start-server"
+    exit 1
+  fi
+done
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 
 # 1. Our own PostgreSQL (tmpfs, no fsync) and Redis, removed on exit.
@@ -54,8 +69,8 @@ echo "run $RUN  jobs $J  drill slots $LT_DRILL_SLOTS  pg :$PG_PORT  redis :$REDI
 
 # 2. Build once: every service binary, then every test executable.
 t0=$SECONDS
-cargo build --locked --bins >"$OUT/build.log" 2>&1 || { echo "build failed: $OUT/build.log"; exit 1; }
-cargo test --locked --tests --no-run --message-format=json 2>>"$OUT/build.log" |
+env -u TMPDIR cargo build --locked --bins >"$OUT/build.log" 2>&1 || { echo "build failed: $OUT/build.log"; exit 1; }
+env -u TMPDIR cargo test --locked --tests --no-run --message-format=json 2>>"$OUT/build.log" |
   jq -r 'select(.reason=="compiler-artifact" and .executable!=null and .profile.test)
          | "\(.target.name)-\(.target.kind[0])\t\(.executable)\t\(.manifest_path|sub("/[^/]*$";""))"' |
   sort -u >"$OUT/all-executables.tsv"

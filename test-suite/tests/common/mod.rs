@@ -423,6 +423,29 @@ pub struct DrillGuard {
     _slots: Vec<std::fs::File>,
 }
 
+/// Drills in one test process share its database, and each boots its own
+/// OMS, which numbers orders from the largest id in PG: two at once hand
+/// out the same ids. So within a process drills still run one at a time;
+/// the slots only let different processes (each with its own database
+/// under the parallel runner) overlap.
+static IN_PROCESS_BUSY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static IN_PROCESS_FREE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn in_process_lock() {
+    let mut busy = IN_PROCESS_BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    while *busy {
+        busy = IN_PROCESS_FREE.wait(busy).unwrap_or_else(|e| e.into_inner());
+    }
+    *busy = true;
+}
+
+impl Drop for DrillGuard {
+    fn drop(&mut self) {
+        *IN_PROCESS_BUSY.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        IN_PROCESS_FREE.notify_one();
+    }
+}
+
 impl DrillGuard {
     fn slot_files() -> Vec<std::fs::File> {
         let dir = std::env::var_os("LT_LOCK_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -442,6 +465,7 @@ impl DrillGuard {
     /// One slot: any free one.
     pub fn acquire() -> Self {
         let deadline = Instant::now() + Duration::from_secs(1800);
+        in_process_lock();
         let files = Self::slot_files();
         loop {
             for file in files.iter() {
@@ -458,6 +482,7 @@ impl DrillGuard {
     /// to themselves. Slots are taken in order and held, so no deadlock
     /// with `acquire`, which never waits while holding a slot.
     pub fn exclusive() -> Self {
+        in_process_lock();
         let files = Self::slot_files();
         for file in files.iter() {
             file.lock().expect("lock drill slot");

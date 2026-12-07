@@ -58,6 +58,9 @@ const PRICE: i64 = 100;
 const MAKER_LOTS: i64 = 1_000_000_000;
 const MAKER_ID: u64 = 1_000_000_000;
 const SWEEP_ID: u64 = 1_000_000_001;
+/// A 1-lot bid resting far below PRICE: the engine publishes depth only
+/// when the book has both sides.
+const BID_ID: u64 = 1_000_000_003;
 const PROBE_BASE: u64 = 2_000_000_000;
 const PARTICIPANT: u64 = 9;
 const WARM_SECS: u64 = 5;
@@ -333,6 +336,12 @@ async fn burst_keeps_the_engine_input_non_empty() {
                 order_pub
                     .publish_new_order(&order(MAKER_ID, Side::Sell, MAKER_LOTS, resp, TimeInForce::GTC))
                     .ok()
+            });
+            wait_for("publish bid", Duration::from_secs(5), || {
+                client.do_work();
+                let mut bid = order(BID_ID, Side::Buy, 1, resp, TimeInForce::GTC);
+                bid.price_ticks = PRICE / 2;
+                order_pub.publish_new_order(&bid).ok()
             });
             let next_cid = std::cell::Cell::new(1u64);
             let mut buy = |order_pub: &mut DeskOrderPublisher, p: u8| -> bool {

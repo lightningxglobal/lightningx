@@ -363,7 +363,7 @@ async fn force_mark(http: &reqwest::Client, base: &str, price: f64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn realized_loss_is_not_withdrawable() {
-    let Some((pg, stack, _drill, _driver, _procs, _desk)) = start(19080, 14081).await else {
+    let Some((pg, stack, _drill, _driver, _procs, _desk)) = start(free_port(), free_port()).await else {
         return;
     };
     let base = stack.base();
@@ -476,7 +476,7 @@ async fn realized_loss_is_not_withdrawable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unrealized_profit_is_not_transferable_after_restart() {
-    let Some((pg, stack, _drill, _driver, _procs, mut desk)) = start(19090, 14082).await else {
+    let Some((pg, stack, _drill, _driver, _procs, mut desk)) = start(free_port(), free_port()).await else {
         return;
     };
     let base = stack.base();

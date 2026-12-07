@@ -19,8 +19,8 @@ use lightning_domain::money::AmountAtoms;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-const CONTROL_PORT: u16 = 19071;
-const MGMT_PORT: u16 = 14171;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
+static MGMT_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const TOKEN: &str = "oms-mark-prices-token-0123456789abcdef0123456789";
 const STALE_MS: u64 = 3_000;
@@ -145,7 +145,7 @@ async fn posted_marks_gate_transfers_out() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };

@@ -25,8 +25,8 @@ use lightning_infra::db;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const CONTROL_PORT: u16 = 19010;
-const DESK_PORT: u16 = 14078;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
+static DESK_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const JWT: &str = "chaos-trigger-fire-secret-0123456789abcdef0123456789abcdef00";
 
@@ -209,7 +209,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };

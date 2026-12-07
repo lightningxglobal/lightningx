@@ -28,7 +28,7 @@ use lightning_transport::aeron::journal::{JournalReplayer, PERSIST_REPLAY_STREAM
 use lightning_transport::wire::persist_event::{PersistFrame, TradeInsertV2Payload, pack_str};
 use sqlx::PgPool;
 
-const CONTROL_PORT: u16 = 18920;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const PUBLISHER_ID: u16 = 61_234;
 const TOTAL: u64 = 100;
 const APPLIED_BEFORE_CRASH: u64 = 60;

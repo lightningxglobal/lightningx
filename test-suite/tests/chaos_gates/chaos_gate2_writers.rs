@@ -38,7 +38,7 @@ use lightning_transport::wire::persist_event::{
     TradeInsertV2Payload, pack_str,
 };
 
-const CONTROL_PORT: u16 = 18980;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const PUBLISHER_ID: u16 = 62_002;
 const ORDER_ID_BASE: i64 = 970_000_000;
 const TOTAL_FRAMES: u64 = 2_400;
@@ -214,7 +214,7 @@ async fn both_writers_killed_pg_redis_journal_agree() {
         eprintln!("skip: no Redis");
         return;
     };
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };

@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 
-const CONTROL_PORT: u16 = 18999;
-const DESK_PORT: u16 = 14077;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
+static DESK_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 // 0.01 BTC at quantity_step 1e-6 = 10_000 lots.
 const QTY: f64 = 0.01;
@@ -184,7 +184,7 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };

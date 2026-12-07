@@ -20,8 +20,8 @@ use lightning_infra::db;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const CONTROL_PORT: u16 = 19020;
-const DESK_PORT: u16 = 14079;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
+static DESK_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const JWT: &str = "chaos-liquidation-secret-0123456789abcdef0123456789abcdef0000";
 
@@ -161,7 +161,7 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };

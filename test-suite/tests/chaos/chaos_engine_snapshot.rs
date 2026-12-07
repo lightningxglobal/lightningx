@@ -31,7 +31,7 @@ use lightning_transport::aeron::aeron_transport::{
 };
 use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 
-const CONTROL_PORT: u16 = 19050;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 
 fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
@@ -74,7 +74,7 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };

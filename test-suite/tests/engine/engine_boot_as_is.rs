@@ -178,9 +178,9 @@ async fn metrics(http: &reqwest::Client, url: &str) -> Option<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
-    const CONTROL_PORT: u16 = 19113;
-    const MGMT_PORT: u16 = 14113;
-    const METRICS_PORT: u16 = 14114;
+    let control_port = free_port();
+    let mgmt_port = free_port();
+    let metrics_port = free_port();
     let Some(jar) = jar_path() else {
         eprintln!("skip: aeron-all jar not found");
         return;
@@ -191,7 +191,7 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
     };
     let _guard = DrillGuard::acquire();
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let Ok(driver) = start_archiving_driver(&jar, control_port) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
@@ -275,14 +275,14 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
             one_shard,
             ("OMS_SHARD_ID", "0".into()),
             ("OMS_GATEWAY_IDS", "7".into()),
-            ("MGMT_ADDR", format!("127.0.0.1:{MGMT_PORT}")),
+            ("MGMT_ADDR", format!("127.0.0.1:{mgmt_port}")),
             ("OMS_MGMT_TOKEN", MGMT_TOKEN.into()),
         ],
     );
 
     let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while metrics(&http, &format!("http://127.0.0.1:{MGMT_PORT}/mgmt/v1/health")).await.is_none() {
+    while metrics(&http, &format!("http://127.0.0.1:{mgmt_port}/mgmt/v1/health")).await.is_none() {
         assert!(std::time::Instant::now() < deadline, "the OMS never came up");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -303,9 +303,9 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         "exchange-engine",
         &aeron_dir,
         "",
-        &[("ENGINE_METRICS_ADDR", format!("127.0.0.1:{METRICS_PORT}"))],
+        &[("ENGINE_METRICS_ADDR", format!("127.0.0.1:{metrics_port}"))],
     );
-    let metrics_url = format!("http://127.0.0.1:{METRICS_PORT}/metrics");
+    let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let text = loop {
         if let Some(text) = metrics(&http, &metrics_url).await

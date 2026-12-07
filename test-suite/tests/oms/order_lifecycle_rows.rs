@@ -347,9 +347,9 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_desk_rows() {
-    const CONTROL_PORT: u16 = 19110;
-    const DESK_PORT: u16 = 14110;
-    let Some((pg, driver, _guard)) = prerequisites(CONTROL_PORT).await else {
+    let control_port = free_port();
+    let desk_port = free_port();
+    let Some((pg, driver, _guard)) = prerequisites(control_port).await else {
         return;
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
@@ -362,12 +362,12 @@ async fn single_desk_rows() {
         &control,
         &[
             ("DESK_ID", "0".into()),
-            ("DESK_PORT", DESK_PORT.to_string()),
+            ("DESK_PORT", desk_port.to_string()),
             ("REDIS_URL", redis),
             ("DESK_PUBLIC_MARKET_DATA", "1".into()),
         ],
     );
-    let rest = format!("http://127.0.0.1:{DESK_PORT}");
+    let rest = format!("http://127.0.0.1:{desk_port}");
     let http = http_client();
     wait_ok(&http, &format!("{rest}/api/tickers"), None).await;
 
@@ -386,16 +386,16 @@ async fn single_desk_rows() {
     }
     assert_eq!(users.len(), 2, "need two shard-0 users");
 
-    scenario(&pg, &rest, DESK_PORT, &users[0], &users[1]).await;
+    scenario(&pg, &rest, desk_port, &users[0], &users[1]).await;
     println!("ORDER-LIFECYCLE-ROWS-TEST-RAN single_desk_rows");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_rows() {
-    const CONTROL_PORT: u16 = 19111;
-    const GATEWAY_PORT: u16 = 14111;
-    const MGMT_PORT: u16 = 14112;
-    let Some((pg, driver, _guard)) = prerequisites(CONTROL_PORT).await else {
+    let control_port = free_port();
+    let gateway_port = free_port();
+    let mgmt_port = free_port();
+    let Some((pg, driver, _guard)) = prerequisites(control_port).await else {
         return;
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
@@ -411,12 +411,12 @@ async fn split_rows() {
             one_shard.clone(),
             ("OMS_SHARD_ID", "0".into()),
             ("OMS_GATEWAY_IDS", "7".into()),
-            ("MGMT_ADDR", format!("127.0.0.1:{MGMT_PORT}")),
+            ("MGMT_ADDR", format!("127.0.0.1:{mgmt_port}")),
             ("OMS_MGMT_TOKEN", MGMT_TOKEN.into()),
         ],
     );
     let http = http_client();
-    let mgmt = format!("http://127.0.0.1:{MGMT_PORT}");
+    let mgmt = format!("http://127.0.0.1:{mgmt_port}");
     wait_ok(&http, &format!("{mgmt}/mgmt/v1/health"), Some(MGMT_TOKEN)).await;
     let _gateway = spawn(
         "gateway",
@@ -425,10 +425,10 @@ async fn split_rows() {
         &[
             one_shard,
             ("GATEWAY_ID", "7".into()),
-            ("GATEWAY_ADDR", format!("127.0.0.1:{GATEWAY_PORT}")),
+            ("GATEWAY_ADDR", format!("127.0.0.1:{gateway_port}")),
         ],
     );
-    let rest = format!("http://127.0.0.1:{GATEWAY_PORT}");
+    let rest = format!("http://127.0.0.1:{gateway_port}");
     wait_ok(&http, &format!("{rest}/health"), None).await;
 
     // Users created after the OMS booted, funded through the management port.
@@ -466,6 +466,6 @@ async fn split_rows() {
         users.push(user);
     }
 
-    scenario(&pg, &rest, GATEWAY_PORT, &users[0], &users[1]).await;
+    scenario(&pg, &rest, gateway_port, &users[0], &users[1]).await;
     println!("ORDER-LIFECYCLE-ROWS-TEST-RAN split_rows");
 }

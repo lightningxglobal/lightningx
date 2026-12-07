@@ -38,7 +38,7 @@ use lightning_transport::aeron::aeron_transport::{
 };
 use lightning_model::OrderUpdateKind;
 
-const CONTROL_PORT: u16 = 18970;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const OPS: u64 = 600;
 
@@ -91,7 +91,7 @@ async fn engine_killed_repeatedly_reconverges_to_reference_book() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };

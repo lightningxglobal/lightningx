@@ -15,7 +15,7 @@ use lightning_infra::db;
 use serde_json::Value;
 
 const SYMBOL: &str = "KLT_USDT";
-const PORT: u16 = 14902;
+static PORT: common::LazyPort = common::LazyPort::new();
 
 async fn klines(http: &reqwest::Client, query: &str) -> Vec<Value> {
     let r = http

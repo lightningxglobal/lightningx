@@ -19,8 +19,8 @@ use lightning_domain::money::AmountAtoms;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-const CONTROL_PORT: u16 = 19070;
-const MGMT_PORT: u16 = 14170;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
+static MGMT_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const TOKEN: &str = "oms-mgmt-transfer-token-0123456789abcdef0123456789";
 
@@ -168,7 +168,7 @@ async fn transfers_over_the_management_port() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };

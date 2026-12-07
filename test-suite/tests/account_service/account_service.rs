@@ -129,10 +129,11 @@ async fn account_service_endpoints() {
     };
     db::run_migrations(&pg).await.expect("migrations");
     delete_users(&pg).await;
-    let _service = spawn_service(14930, "").await;
+    let port = free_port();
+    let _service = spawn_service(port, "").await;
     let api = Api {
         http: reqwest::Client::new(),
-        port: 14930,
+        port,
     };
 
     // register_login_refresh
@@ -271,10 +272,11 @@ async fn revoked_user_is_rejected() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let _service = spawn_service(14931, &redis_url).await;
+    let port = free_port();
+    let _service = spawn_service(port, &redis_url).await;
     let api = Api {
         http: reqwest::Client::new(),
-        port: 14931,
+        port,
     };
     let email = format!("acct_rev_{}@lightning.test", Uuid::new_v4().simple());
     let (status, body) = api.register(&email).await;

@@ -199,6 +199,15 @@ async fn burst_keeps_the_engine_input_non_empty() {
 
     let resp = order_update_stream_for_desk(0);
     let client = wait_for("media driver", Duration::from_secs(20), || AeronClient::new(&aeron_dir).ok().map(Arc::new));
+    // One Aeron client. Its conductor (do_work) must only ever run on one
+    // thread at a time (two threads at once segfaulted on 88), and a second
+    // client slowed the engine to seconds per batch: the publication and
+    // subscriptions are made here, then only the consumer thread runs
+    // do_work and the publisher thread only offers.
+    let mut order_pub = DeskOrderPublisher::new(client.clone(), &orders_channel(), orders_stream).expect("publisher");
+    let mut updates = DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), resp).expect("updates");
+    let mut depth = DeskDepthSubscriber::new(client.clone(), &depth_channel(), DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM)
+        .expect("depth");
     let mut engine = ProcGuard::spawn("engine", &mut cmd).expect("engine");
 
     // Shared between the publishing thread and the consuming thread.
@@ -214,10 +223,8 @@ async fn burst_keeps_the_engine_input_non_empty() {
 
     // Consumer: order updates and depth, per phase.
     let consumer = {
-        // Its own Aeron client: two threads must not run one client's
-        // conductor (do_work) at once (segfaulted on 88).
-        let aeron_dir = aeron_dir.clone();
-        let (send_us, phase, fills, probe_seen, sweep_filled, stop, b_end) = (
+        let (client, send_us, phase, fills, probe_seen, sweep_filled, stop, b_end) = (
+            client.clone(),
             send_us.clone(),
             phase.clone(),
             fills.clone(),
@@ -227,12 +234,6 @@ async fn burst_keeps_the_engine_input_non_empty() {
             b_end.clone(),
         );
         std::thread::spawn(move || {
-            let client = Arc::new(AeronClient::new(&aeron_dir).expect("consumer client"));
-            let mut updates =
-                DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), resp).expect("updates");
-            let mut depth =
-                DeskDepthSubscriber::new(client.clone(), &depth_channel(), DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM)
-                    .expect("depth");
             let mut lat: [Vec<u64>; 5] = Default::default();
             let mut fills_by_phase = [0u64; 5];
             let mut depth_gap_us = [0u64; 5];
@@ -306,8 +307,7 @@ async fn burst_keeps_the_engine_input_non_empty() {
     // Publisher (this thread, blocking).
     let boot_log = log_path.clone();
     let publish = tokio::task::spawn_blocking({
-        let (client, send_us, phase, fills, probe_seen, sweep_filled, b_end) = (
-            client.clone(),
+        let (send_us, phase, fills, probe_seen, sweep_filled, b_end) = (
             send_us.clone(),
             phase.clone(),
             fills.clone(),
@@ -316,7 +316,6 @@ async fn burst_keeps_the_engine_input_non_empty() {
             b_end.clone(),
         );
         move || {
-            let mut order_pub = DeskOrderPublisher::new(client.clone(), &orders_channel(), orders_stream).expect("publisher");
             // Live: a cancel of an unknown id is echoed as CANCELED.
             let mut probe = PROBE_BASE;
             wait_for("engine live", Duration::from_secs(60), || {
@@ -324,7 +323,6 @@ async fn burst_keeps_the_engine_input_non_empty() {
                     panic!("engine exited during boot: {status} (log {})", boot_log.display());
                 }
                 probe += 1;
-                client.do_work();
                 let _ = order_pub.publish_cancel(&CancelOrderRequest {
                     order_id: probe,
                     participant_id: PARTICIPANT,
@@ -335,13 +333,11 @@ async fn burst_keeps_the_engine_input_non_empty() {
                 (probe_seen.load(Ordering::Relaxed) >= PROBE_BASE).then_some(())
             });
             wait_for("publish maker", Duration::from_secs(5), || {
-                client.do_work();
                 order_pub
                     .publish_new_order(&order(MAKER_ID, Side::Sell, MAKER_LOTS, resp, TimeInForce::GTC))
                     .ok()
             });
             wait_for("publish bid", Duration::from_secs(5), || {
-                client.do_work();
                 let mut bid = order(BID_ID, Side::Buy, 1, resp, TimeInForce::GTC);
                 bid.price_ticks = PRICE / 2;
                 order_pub.publish_new_order(&bid).ok()
@@ -362,13 +358,11 @@ async fn burst_keeps_the_engine_input_non_empty() {
                 let start = Instant::now();
                 let mut sent = 0u64;
                 while start.elapsed() < Duration::from_secs(secs) {
-                    client.do_work();
                     let due = start.elapsed().as_micros() as u64 * STEADY_RATE / 1_000_000;
                     while sent < due {
                         if buy(order_pub, p) {
                             sent += 1;
                         } else {
-                            client.do_work();
                         }
                     }
                 }
@@ -379,7 +373,6 @@ async fn burst_keeps_the_engine_input_non_empty() {
             let b_start_us = now_us();
             let b = Instant::now();
             while b.elapsed() < Duration::from_secs(burst_secs) {
-                client.do_work();
                 for _ in 0..64 {
                     buy(&mut order_pub, 2);
                 }
@@ -393,18 +386,15 @@ async fn burst_keeps_the_engine_input_non_empty() {
             let buys = next_cid.get() - 1;
             phase.store(4, Ordering::Relaxed);
             wait_for("all buys filled", Duration::from_secs(300), || {
-                client.do_work();
                 std::thread::sleep(Duration::from_millis(1));
                 (fills.load(Ordering::Relaxed) >= buys).then_some(())
             });
             wait_for("publish sweep", Duration::from_secs(30), || {
-                client.do_work();
                 order_pub
                     .publish_new_order(&order(SWEEP_ID, Side::Buy, MAKER_LOTS, resp, TimeInForce::IOC))
                     .ok()
             });
             let swept = wait_for("sweep result", Duration::from_secs(30), || {
-                client.do_work();
                 std::thread::sleep(Duration::from_millis(5));
                 let s = sweep_filled.load(Ordering::Relaxed);
                 (s != u64::MAX).then_some(s)

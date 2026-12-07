@@ -214,8 +214,10 @@ async fn burst_keeps_the_engine_input_non_empty() {
 
     // Consumer: order updates and depth, per phase.
     let consumer = {
-        let (client, send_us, phase, fills, probe_seen, sweep_filled, stop, b_end) = (
-            client.clone(),
+        // Its own Aeron client: two threads must not run one client's
+        // conductor (do_work) at once (segfaulted on 88).
+        let aeron_dir = aeron_dir.clone();
+        let (send_us, phase, fills, probe_seen, sweep_filled, stop, b_end) = (
             send_us.clone(),
             phase.clone(),
             fills.clone(),
@@ -225,6 +227,7 @@ async fn burst_keeps_the_engine_input_non_empty() {
             b_end.clone(),
         );
         std::thread::spawn(move || {
+            let client = Arc::new(AeronClient::new(&aeron_dir).expect("consumer client"));
             let mut updates =
                 DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), resp).expect("updates");
             let mut depth =

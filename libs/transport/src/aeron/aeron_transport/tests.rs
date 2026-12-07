@@ -259,6 +259,7 @@ fn order_inbound_callback_pushes_to_ring() {
     let mut callback = OrderInboundCallback {
         tx,
         dropped: dropped.clone(),
+        marks: Arc::default(),
     };
 
     let req = NewOrderRequest {
@@ -297,6 +298,7 @@ fn order_inbound_callback_counts_full_ring() {
     let mut callback = OrderInboundCallback {
         tx,
         dropped: dropped.clone(),
+        marks: Arc::default(),
     };
 
     let req = CancelOrderRequest {
@@ -368,4 +370,58 @@ fn trade_callback_pushes_to_ring() {
     assert_eq!(sequence, 1);
     assert_eq!(maker_order_id, 3);
     assert_eq!(dropped.load(Ordering::Relaxed), 0);
+}
+
+/// A cancel frame for `order_id`, as the desk publishes it.
+fn cancel_frame(order_id: u64) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    let req = CancelOrderRequest { order_id, participant_id: 1, response_stream_id: 0, _pad: [0; 4] };
+    let _ = crate::wire::sbe::encode_cancel_order(&req, &mut buf);
+    buf
+}
+
+fn order_callback() -> (OrderInboundCallback, Consumer<InboundMsg>, Arc<FrameMarks>) {
+    let (tx, rx) = RingBuffer::<InboundMsg>::new(16);
+    let marks = Arc::new(FrameMarks::default());
+    let callback = OrderInboundCallback { tx, dropped: Arc::new(AtomicU64::new(0)), marks: marks.clone() };
+    (callback, rx, marks)
+}
+
+fn cancel_ids(rx: &mut Consumer<InboundMsg>) -> Vec<u64> {
+    let mut ids = Vec::new();
+    while let Ok(msg) = rx.pop() {
+        if let InboundMsg::CancelOrder(c) = msg {
+            ids.push(c.order_id);
+        }
+    }
+    ids
+}
+
+/// The order callback records the session and end position of the last
+/// frame it handed to the engine: what a snapshot taken once the engine
+/// has drained the ring holds.
+#[test]
+fn order_callback_marks_the_last_frame_it_delivered() {
+    let (mut callback, mut rx, marks) = order_callback();
+    assert_eq!(marks.delivered_through(), None, "nothing delivered yet");
+    callback.on_frame(&cancel_frame(1), 7, 64);
+    callback.on_frame(&cancel_frame(2), 7, 128);
+    assert_eq!(marks.delivered_through(), Some((7, 128)));
+    assert_eq!(cancel_ids(&mut rx), [1, 2]);
+}
+
+/// After a restart from a snapshot at (session 7, position 128), live
+/// frames of session 7 ending at or before 128 are already in the
+/// restored book and are dropped; later frames and other sessions pass.
+#[test]
+fn order_callback_drops_frames_a_snapshot_already_holds() {
+    let (mut callback, mut rx, marks) = order_callback();
+    marks.skip_through(7, 128);
+    callback.on_frame(&cancel_frame(1), 7, 64);
+    callback.on_frame(&cancel_frame(2), 7, 128);
+    assert_eq!(marks.delivered_through(), None, "dropped frames are not deliveries");
+    callback.on_frame(&cancel_frame(3), 8, 96);
+    callback.on_frame(&cancel_frame(4), 7, 192);
+    assert_eq!(cancel_ids(&mut rx), [3, 4]);
+    assert_eq!(marks.delivered_through(), Some((7, 192)));
 }

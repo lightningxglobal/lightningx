@@ -24,7 +24,7 @@ use aeron_wrapper::{AeronClient, Error as AeronError, NoopLifecycle, PollCallbac
 use parking_lot::Mutex;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 mod engine_side;
 mod forward;

@@ -113,6 +113,16 @@ async fn engine_does_not_degrade_under_sustained_load() {
         return;
     };
     lightning_infra::db::run_migrations(&pg).await.expect("migrations");
+    let last_snapshot_seq = |pg: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(snapshot_seq) FROM engine_snapshots WHERE symbol = $1")
+            .bind(SYMBOL)
+            .fetch_one(&pg)
+            .await
+            .expect("snapshot seq")
+            .unwrap_or(0)
+    };
+    let seq_before = last_snapshot_seq(pg.clone()).await;
+    let runtime = tokio::runtime::Handle::current();
     let soak_secs: u64 = std::env::var("SOAK_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -242,6 +252,15 @@ async fn engine_does_not_degrade_under_sustained_load() {
             while updates.poll().is_some() {}
             std::thread::sleep(Duration::from_millis(5));
         }
+
+        // The engine must have taken its periodic snapshots under the
+        // sustained flow (SNAPSHOT_INTERVAL_SECS=10); without them the
+        // restart replays the whole journal and is not snapshot-bounded.
+        let seq_after = runtime.block_on(last_snapshot_seq(pg.clone()));
+        assert!(
+            seq_after > seq_before,
+            "the engine saved no snapshot during the {soak_secs}s soak (snapshot seq stayed {seq_before})"
+        );
 
         eprintln!("soak: {placed} orders over {soak_secs}s — measuring restart replay…");
         engine.kill9();

@@ -402,6 +402,10 @@ fn cancel_ids(rx: &mut Consumer<InboundMsg>) -> Vec<u64> {
 /// has drained the ring holds.
 #[test]
 fn order_callback_marks_the_last_frame_it_delivered() {
+    assert!(
+        <OrderInboundCallback as PollCallback>::FRAME_POSITION,
+        "the subscription must hand the order callback each frame's position"
+    );
     let (mut callback, mut rx, marks) = order_callback();
     assert_eq!(marks.delivered_through(), None, "nothing delivered yet");
     callback.on_frame(&cancel_frame(1), 7, 64);

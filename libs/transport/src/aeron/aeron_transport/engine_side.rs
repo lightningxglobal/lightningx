@@ -71,6 +71,8 @@ impl FrameMarks {
 }
 
 impl PollCallback for OrderInboundCallback {
+    const FRAME_POSITION: bool = true;
+
     fn on_frame(&mut self, data: &[u8], session_id: i32, position: i64) {
         if self.marks.already_applied(session_id, position) {
             return;
@@ -209,6 +211,11 @@ impl AeronOrderSubscriber {
     /// frame — a snapshot must not be tagged then.
     pub fn applied_through(&self) -> Option<(i32, i64)> {
         if self.rx.is_empty() { self.marks.delivered_through() } else { None }
+    }
+
+    /// Delivered frames still waiting in the inbound ring.
+    pub fn has_pending(&self) -> bool {
+        !self.rx.is_empty()
     }
 
     /// Drop this subscription's frames of `session` ending at or before

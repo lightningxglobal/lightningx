@@ -25,6 +25,32 @@ pub fn jar_path() -> Option<String> {
     .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// A localhost port that is free for both TCP and UDP right now, and that
+/// this process has not handed out before. The OS may give it to someone
+/// else before the child binds it; that race is accepted.
+pub fn free_port() -> u16 {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static GIVEN: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free TCP port");
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_err() {
+            continue;
+        }
+        if GIVEN.lock().unwrap().get_or_insert_with(HashSet::new).insert(port) {
+            return port;
+        }
+    }
+}
+
+/// Root for test scratch files: `$LT_SCRATCH` when set (on 88 a directory
+/// on the root disk, because /tmp has a per-user quota), else the system
+/// temp dir.
+pub fn scratch_root() -> std::path::PathBuf {
+    std::env::var_os("LT_SCRATCH").map(Into::into).unwrap_or_else(std::env::temp_dir)
+}
+
 pub struct DriverGuard {
     child: Child,
     /// Kills the driver if this test process dies without dropping the
@@ -58,7 +84,7 @@ pub fn start_archiving_driver(jar: &str, control_port: u16) -> std::io::Result<D
 /// driver (e.g. a small IPC term so a stalled subscriber back-pressures
 /// publishers quickly).
 pub fn start_archiving_driver_with(jar: &str, control_port: u16, props: &[&str]) -> std::io::Result<DriverGuard> {
-    let base = std::env::temp_dir().join(format!(
+    let base = scratch_root().join(format!(
         "chaos-{}-{}-{}",
         control_port,
         std::process::id(),

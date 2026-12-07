@@ -12,8 +12,9 @@
 //! Flow: one resting maker sell of MAKER_LOTS at PRICE, then a nonstop
 //! stream of 1-lot IOC buys at PRICE. Each buy takes exactly one lot from
 //! the maker, so after the last restart the maker must hold exactly
-//! MAKER_LOTS − (buys published). The engine is SIGKILLed mid-stream
-//! several times, each time after a snapshot; the stream keeps going
+//! MAKER_LOTS − (buys published). The engine is SIGKILLed several times,
+//! each time after snapshots (anywhere in the stream, right after a
+//! snapshot row is written, and right before the next); the stream keeps going
 //! while it is down and while it boots. A final IOC sweep measures what
 //! is left of the maker: more means buys were skipped, less means buys
 //! ran twice.
@@ -50,6 +51,18 @@ const MAKER_ID: u64 = 1_000_000_000;
 const SWEEP_ID: u64 = 1_000_000_001;
 const UNIT_ID: u64 = 1_000_000_002;
 const RESTARTS: usize = 3;
+
+/// Where each restart's SIGKILL lands relative to the snapshot's PG
+/// write (one snapshot per second): anywhere in the stream, as soon as a
+/// new row is visible, and ~20 ms before the next row is due. The last
+/// two are as close as a test can aim from outside the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillAt {
+    MidStream,
+    JustAfterRow,
+    JustBeforeRow,
+}
+const KILL_POINTS: [KillAt; RESTARTS] = [KillAt::MidStream, KillAt::JustAfterRow, KillAt::JustBeforeRow];
 
 /// The engine's output, appended to `$TMPDIR/snappos-engine-<test pid>.log`.
 fn log_file() -> Stdio {
@@ -233,7 +246,45 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
                 break;
             }
 
-            // Kill mid-stream, keep streaming while it is down and booting.
+            // Where the kill lands relative to the snapshot's PG write,
+            // streaming all the while. The snapshot interval is 1 s.
+            let kill_at = KILL_POINTS[round];
+            match kill_at {
+                KillAt::MidStream => {}
+                KillAt::JustAfterRow | KillAt::JustBeforeRow => {
+                    // Poll the snapshot seq every ~2 ms until a new row
+                    // lands; "after" kills at once, "before" kills just
+                    // before the next row is due.
+                    let seq = runtime.block_on(last_seq(flow_pg.clone()));
+                    let mut last_poll = Instant::now();
+                    loop {
+                        client.do_work();
+                        for _ in 0..16 {
+                            buy(&mut order_pub, &mut buys);
+                        }
+                        updates.do_work();
+                        while updates.poll().is_some() {}
+                        if last_poll.elapsed() >= Duration::from_millis(2) {
+                            last_poll = Instant::now();
+                            if runtime.block_on(last_seq(flow_pg.clone())) > seq {
+                                break;
+                            }
+                        }
+                    }
+                    if kill_at == KillAt::JustBeforeRow {
+                        let row = Instant::now();
+                        while row.elapsed() < Duration::from_millis(980) {
+                            client.do_work();
+                            buy(&mut order_pub, &mut buys);
+                            updates.do_work();
+                            while updates.poll().is_some() {}
+                        }
+                    }
+                }
+            }
+            eprintln!("round {round}: kill {kill_at:?}");
+
+            // Kill, keep streaming while it is down and booting.
             engine.kill9();
             let down = Instant::now();
             while down.elapsed() < Duration::from_millis(300) {

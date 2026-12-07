@@ -14,6 +14,16 @@ fn base_url() -> String {
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string())
 }
 
+/// Not a test: tools/test-parallel.sh runs it to migrate the template
+/// database that every test executable's database is copied from.
+#[tokio::test]
+#[ignore]
+async fn migrate_database_url_only() {
+    let pg = PgPoolOptions::new().max_connections(1).connect(&base_url()).await.expect("connect");
+    lightning_infra::db::run_migrations(&pg).await.expect("migrate");
+    pg.close().await;
+}
+
 /// (table, column, type, nullable, default) for every column of the
 /// public schema, sorted.
 async fn schema(pg: &PgPool) -> Vec<(String, String, String, String, Option<String>)> {

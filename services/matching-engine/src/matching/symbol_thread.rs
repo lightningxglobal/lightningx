@@ -994,25 +994,27 @@ pub(crate) fn spawn_symbol_thread(
                 // frame has left the inbound ring (a capped batch can leave
                 // some): `applied_through` is None until then, and the
                 // next iteration retries.
-                let applied = if live
+                let due = live
                     && snapshot_interval_secs > 0
-                    && Instant::now().duration_since(last_snapshot).as_secs() >= snapshot_interval_secs
-                {
-                    subscriber.applied_through()
+                    && Instant::now().duration_since(last_snapshot).as_secs() >= snapshot_interval_secs;
+                let step = if due {
+                    snapshot_step(true, subscriber.applied_through(), subscriber.live_images())
                 } else {
-                    None
+                    SnapshotStep::Wait
                 };
-                if let Some((session, pos)) = applied {
+                if let SnapshotStep::SkipPublishers(publishers) = step {
                     last_snapshot = Instant::now();
-                    if subscriber.live_images() > 1 {
-                        // One (recording, position) tag cannot describe the
-                        // input of several concurrent publishers, and the
-                        // journal replays recordings one after another.
-                        tracing::warn!(
-                            "[{}] snapshot skipped: {} publishers on the order stream (journal mode supports one)",
-                            symbol, subscriber.live_images()
-                        );
-                    } else if let (Some(rt), true) = (snapshot_rt.as_ref(), journal_replayer.is_some()) {
+                    // One (recording, position) tag cannot describe the
+                    // input of several concurrent publishers, and the
+                    // journal replays recordings one after another.
+                    tracing::warn!(
+                        "[{}] snapshot skipped: {} publishers on the order stream (journal mode supports one)",
+                        symbol, publishers
+                    );
+                }
+                if let SnapshotStep::Take { session, position: pos } = step {
+                    last_snapshot = Instant::now();
+                    if let (Some(rt), true) = (snapshot_rt.as_ref(), journal_replayer.is_some()) {
                         // The session's recording, from the archive's
                         // counter in the shared counters file. Not an archive
                         // request: those block while the archive is busy

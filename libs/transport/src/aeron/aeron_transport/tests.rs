@@ -429,3 +429,17 @@ fn order_callback_drops_frames_a_snapshot_already_holds() {
     assert_eq!(cancel_ids(&mut rx), [3, 4]);
     assert_eq!(marks.delivered_through(), Some((7, 192)));
 }
+
+/// The applied position is reported only once the ring is drained: a
+/// frame still in the ring is delivered but not yet applied.
+#[test]
+fn applied_position_waits_for_an_empty_ring() {
+    let (mut callback, mut rx, marks) = order_callback();
+    callback.on_frame(&cancel_frame(1), 7, 64);
+    callback.on_frame(&cancel_frame(2), 7, 128);
+    assert_eq!(applied_through(!rx.is_empty(), &marks), None, "two frames waiting");
+    let _ = rx.pop();
+    assert_eq!(applied_through(!rx.is_empty(), &marks), None, "one frame waiting");
+    let _ = rx.pop();
+    assert_eq!(applied_through(!rx.is_empty(), &marks), Some((7, 128)));
+}

@@ -70,6 +70,12 @@ impl FrameMarks {
     }
 }
 
+/// The last delivered frame is the last applied one only once no
+/// delivered frame waits in the ring (`pending`).
+pub(super) fn applied_through(pending: bool, marks: &FrameMarks) -> Option<(i32, i64)> {
+    if pending { None } else { marks.delivered_through() }
+}
+
 impl PollCallback for OrderInboundCallback {
     const FRAME_POSITION: bool = true;
 
@@ -210,7 +216,7 @@ impl AeronOrderSubscriber {
     /// from the ring. `None` while frames wait in the ring or before any
     /// frame — a snapshot must not be tagged then.
     pub fn applied_through(&self) -> Option<(i32, i64)> {
-        if self.rx.is_empty() { self.marks.delivered_through() } else { None }
+        applied_through(self.has_pending(), &self.marks)
     }
 
     /// Delivered frames still waiting in the inbound ring.

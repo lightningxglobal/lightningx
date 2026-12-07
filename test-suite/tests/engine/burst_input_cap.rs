@@ -246,6 +246,7 @@ async fn burst_keeps_the_engine_input_non_empty() {
             let mut drain_ms: Option<u64> = None;
             let mut unit: Option<f64> = None;
             let mut sweep_qty = 0.0f64;
+            let mut c_worst: (u64, i64) = (0, 0);
             while !stop.load(Ordering::Relaxed) {
                 client.do_work();
                 updates.do_work();
@@ -292,7 +293,13 @@ async fn burst_keeps_the_engine_input_non_empty() {
                         if sent != 0 {
                             // Phase of the send: stored in the low 3 bits.
                             let sp = (sent & 7) as usize;
-                            lat[sp].push(now_us().saturating_sub(sent >> 3));
+                            let l = now_us().saturating_sub(sent >> 3);
+                            lat[sp].push(l);
+                            // The slowest phase-C order, and when it was sent
+                            // relative to the end of the burst.
+                            if sp == 3 && l > c_worst.0 {
+                                c_worst = (l, (sent >> 3) as i64 - b_end.1.load(Ordering::Relaxed) as i64);
+                            }
                         }
                     }
                 }
@@ -306,7 +313,7 @@ async fn burst_keeps_the_engine_input_non_empty() {
                 }
             }
             let pcts: Vec<[u64; 4]> = lat.iter_mut().map(|v| pct(v)).collect();
-            (pcts, fills_by_phase, depth_gap_us, depth_msgs, drain_ms)
+            (pcts, fills_by_phase, depth_gap_us, depth_msgs, drain_ms, c_worst)
         })
     };
 
@@ -410,7 +417,7 @@ async fn burst_keeps_the_engine_input_non_empty() {
     });
     let (buys, buys_at_b_end, swept, b_start_us, b_end_us) = publish.await.expect("publisher");
     stop.store(true, Ordering::Relaxed);
-    let (pcts, fills_by_phase, depth_gap_us, depth_msgs, drain_ms) = consumer.join().expect("consumer");
+    let (pcts, fills_by_phase, depth_gap_us, depth_msgs, drain_ms, c_worst) = consumer.join().expect("consumer");
 
     // Snapshots saved during B, and the longest gap between them, from the
     // engine's "snapshot saved" log lines: the engine keeps only the last
@@ -449,6 +456,7 @@ async fn burst_keeps_the_engine_input_non_empty() {
             "snapshots_in_burst": in_b.len(),
             "snapshot_max_gap_in_burst_ms": snap_gap_ms,
             "drain_ms_after_burst": drain_ms,
+            "c_worst_us_and_sent_us_after_burst": [c_worst.0, c_worst.1],
             "engine_log": log_path.display().to_string(),
         })
     );

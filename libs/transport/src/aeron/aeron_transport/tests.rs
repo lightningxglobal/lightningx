@@ -443,3 +443,40 @@ fn applied_position_waits_for_an_empty_ring() {
     let _ = rx.pop();
     assert_eq!(applied_through(!rx.is_empty(), &marks), Some((7, 128)));
 }
+
+/// A restart from snapshot S with the live image of the same session
+/// joining at J, for J before, at and after S: the snapshot, the replay
+/// range and the live frames left after `skip_through` together apply
+/// every frame exactly once. J < S is the path where nothing is replayed
+/// and the live frames in (J, S] must be dropped.
+#[test]
+fn restart_applies_each_frame_once_wherever_the_live_join_lands() {
+    use crate::aeron::journal::replay_range;
+    const FRAME: i64 = 32; // frame k (1-based) ends at k * FRAME
+    const N: u64 = 12; // frames recorded in the session
+    const SNAP: u64 = 6; // frames 1..=SNAP are in the snapshot
+    let snap_pos = SNAP as i64 * FRAME;
+    for join_frame in [2u64, 5, 6, 7, 10] {
+        let join = join_frame as i64 * FRAME;
+        let mut applied: Vec<u64> = (1..=SNAP).collect();
+        // Replay: frames ending in (position, position + length].
+        if let Some((position, length)) =
+            replay_range(snap_pos, N as i64 * FRAME, Some(join)).expect("range")
+        {
+            applied.extend((1..=N).filter(|k| {
+                let end = *k as i64 * FRAME;
+                end > position && end <= position + length
+            }));
+        }
+        // Live: the image delivers every frame after the join.
+        let (mut callback, mut rx, marks) = order_callback();
+        marks.skip_through(7, snap_pos);
+        for k in join_frame + 1..=N {
+            callback.on_frame(&cancel_frame(k), 7, k as i64 * FRAME);
+        }
+        applied.extend(cancel_ids(&mut rx));
+        applied.sort_unstable();
+        assert_eq!(applied, (1..=N).collect::<Vec<_>>(), "live join at frame {join_frame}");
+        assert_eq!(marks.delivered_through(), Some((7, N as i64 * FRAME)));
+    }
+}

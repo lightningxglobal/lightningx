@@ -363,7 +363,7 @@ const RECORDER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(5)
 
 /// Why a replay range cannot be formed without losing or repeating input.
 #[derive(Debug, PartialEq, Eq)]
-enum RangeError {
+pub(crate) enum RangeError {
     /// The recording has not yet reached the live join: [max, upper) would
     /// be in neither the replay nor the live stream (the caller polls).
     RecorderBehind { max: i64, upper: i64 },
@@ -388,7 +388,7 @@ impl std::fmt::Display for RangeError {
 /// delivers all of it), and a snapshot position at or past the live join
 /// (the frames in [join, start) are already applied: the caller must drop
 /// them from the live stream, see `replay_from`).
-fn replay_range(start: i64, max: i64, upper: Option<i64>) -> Result<Option<(i64, i64)>, RangeError> {
+pub(crate) fn replay_range(start: i64, max: i64, upper: Option<i64>) -> Result<Option<(i64, i64)>, RangeError> {
     if let Some(upper) = upper {
         if upper <= start {
             return Ok(None);

@@ -151,14 +151,15 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
         // Probe: a cancel of an unknown id is echoed as CANCELED once the
         // engine is live. Each probe has its own id.
         let mut probe_id: u64 = 2_000_000_000;
-        let mut send_probe = |order_pub: &mut DeskOrderPublisher, id: u64| {
+        // Whether the probe went out (the publication may be at its limit).
+        let send_probe = |order_pub: &mut DeskOrderPublisher, id: u64| {
             let cancel = CancelOrderRequest {
                 order_id: id,
                 participant_id: 9,
                 response_stream_id: resp,
                 _pad: [0; 4],
             };
-            let _ = order_pub.publish_cancel(&cancel);
+            order_pub.publish_cancel(&cancel).is_ok()
         };
         let is_probe_echo = |m: &OrderUpdateMsg, probe: u64| {
             let oid: u64 = m.order_id;
@@ -169,7 +170,7 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
             assert_alive(&mut engine, "boot");
             probe_id += 1;
             client.do_work();
-            send_probe(&mut order_pub, probe_id);
+            let _ = send_probe(&mut order_pub, probe_id);
             let until = Instant::now() + Duration::from_millis(300);
             while Instant::now() < until {
                 client.do_work();
@@ -244,16 +245,24 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
             engine = spawn_engine(&aeron_dir, &control).expect("respawn");
             let boot = Instant::now();
             let mut last_probe = Instant::now() - Duration::from_secs(1);
+            // A probe that has not gone out yet holds the buys back: the
+            // buy stream keeps the publication at its limit, so a probe
+            // tried only now and then would rarely get through.
+            let mut probe_pending = false;
             'live: loop {
                 assert!(boot.elapsed() < Duration::from_secs(120), "round {round}: engine not live after restart");
                 if last_probe.elapsed() >= Duration::from_millis(200) {
                     last_probe = Instant::now();
                     assert_alive(&mut engine, "the restart");
                     probe_id += 1;
-                    send_probe(&mut order_pub, probe_id);
+                    probe_pending = true;
                 }
                 client.do_work();
-                buy(&mut order_pub, &mut buys);
+                if probe_pending {
+                    probe_pending = !send_probe(&mut order_pub, probe_id);
+                } else {
+                    buy(&mut order_pub, &mut buys);
+                }
                 updates.do_work();
                 while let Some(m) = updates.poll() {
                     if is_probe_echo(&m, probe_id) {

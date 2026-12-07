@@ -1012,12 +1012,16 @@ pub(crate) fn spawn_symbol_thread(
                             "[{}] snapshot skipped: {} publishers on the order stream (journal mode supports one)",
                             symbol, subscriber.live_images()
                         );
-                    } else if let (Some(rt), Some(replayer)) =
-                        (snapshot_rt.as_ref(), journal_replayer.as_mut())
-                    {
-                        if let Ok(recs) = replayer.recordings("aeron", orders_stream) {
-                            if let Some(rec) = recs.iter().rev().find(|rec| rec.session_id == session) {
-                                let rec_id = rec.recording_id;
+                    } else if let (Some(rt), true) = (snapshot_rt.as_ref(), journal_replayer.is_some()) {
+                        // The session's recording, from the archive's
+                        // counter in the shared counters file. Not an archive
+                        // request: those block while the archive is busy
+                        // writing, without keeping this thread's Aeron
+                        // client alive, and the driver then drops the client
+                        // with the order subscription.
+                        match aeron_wrapper::RecordingPositionCounter::find_by_session(&client, session) {
+                            Ok(Some(counter)) => {
+                                let rec_id = counter.recording_id();
                                 let snap = engine.snapshot_resting();
                                 let n = snap.orders.len();
                                 if let Err(e) = rt.block_on(
@@ -1033,6 +1037,11 @@ pub(crate) fn spawn_symbol_thread(
                                     );
                                 }
                             }
+                            Ok(None) => tracing::warn!(
+                                "[{}] snapshot skipped: no active recording of order session {}",
+                                symbol, session
+                            ),
+                            Err(e) => tracing::warn!("[{}] snapshot skipped: {e}", symbol),
                         }
                     }
                 }

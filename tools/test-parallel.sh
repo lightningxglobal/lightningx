@@ -15,6 +15,9 @@
 # Heavy drills share LT_DRILL_SLOTS slots (flock files in $LT_LOCK_DIR,
 # shared with every run by this user).
 #
+# LT_ONLY=<regex> runs only the executables whose name (e.g. chaos_gate2-test)
+# matches. Durations are remembered only for full runs.
+#
 # Tests print "skip: ..." when infrastructure is missing and still pass.
 # The run counts those lines; with LT_REQUIRE_INFRA=1 any skip fails it.
 set -uo pipefail
@@ -55,13 +58,14 @@ cargo build --locked --bins >"$OUT/build.log" 2>&1 || { echo "build failed: $OUT
 cargo test --locked --tests --no-run --message-format=json 2>>"$OUT/build.log" |
   jq -r 'select(.reason=="compiler-artifact" and .executable!=null and .profile.test)
          | "\(.target.name)-\(.target.kind[0])\t\(.executable)\t\(.manifest_path|sub("/[^/]*$";""))"' |
-  sort -u >"$OUT/executables.tsv"
+  sort -u >"$OUT/all-executables.tsv"
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "test build failed: $OUT/build.log"; exit 1; }
+grep -E "^(${LT_ONLY:-.*})"$'\t' "$OUT/all-executables.tsv" >"$OUT/executables.tsv"
 echo "built in $((SECONDS - t0)) s: $(wc -l <"$OUT/executables.tsv") executables"
 
 # 3. Template database with every migration.
 psql_admin "CREATE DATABASE tpl" || exit 1
-mig=$(awk -F'\t' '$1=="migrations-test"{print $2}' "$OUT/executables.tsv")
+mig=$(awk -F'\t' '$1=="migrations-test"{print $2}' "$OUT/all-executables.tsv")
 DATABASE_URL=$SERVER/tpl "$mig" --ignored --exact migrate_database_url_only >"$OUT/template.log" 2>&1 ||
   { echo "template migration failed: $OUT/template.log"; exit 1; }
 
@@ -108,7 +112,7 @@ t1=$SECONDS
 tr '\t\n' '\0\0' <"$OUT/queue.tsv" | xargs -0 -n 3 -P "$J" bash -c 'job "$@"' _
 
 # 6. Summary; remember durations for the next run's ordering.
-cut -f1,2 "$OUT/results.tsv" >"$LT_RUNS/durations.txt"
+[ -z "${LT_ONLY:-}" ] && cut -f1,2 "$OUT/results.tsv" >"$LT_RUNS/durations.txt"
 sum() { grep -ho "test result: [A-Za-z]*\. .*" "$OUT"/logs/*.log | grep -o "[0-9]* $1" | awk '{s+=$1} END{print s+0}'; }
 grep -iE '^\s*skip(:| )' "$OUT"/logs/*.log | sed "s|$OUT/logs/||" | sort | uniq -c | sort -rn >"$OUT/skipped.txt"
 skipped=$(awk '{s+=$1} END{print s+0}' "$OUT/skipped.txt")

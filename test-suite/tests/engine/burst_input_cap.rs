@@ -233,6 +233,8 @@ async fn burst_keeps_the_engine_input_non_empty() {
             let mut depth_msgs = [0u64; 5];
             let mut last_depth: Option<u64> = None;
             let mut drain_ms: Option<u64> = None;
+            let mut unit: Option<f64> = None;
+            let mut sweep_qty = 0.0f64;
             while !stop.load(Ordering::Relaxed) {
                 client.do_work();
                 updates.do_work();
@@ -245,14 +247,21 @@ async fn burst_keeps_the_engine_input_non_empty() {
                         probe_seen.fetch_max(oid, Ordering::Relaxed);
                         continue;
                     }
-                    if cid == SWEEP_ID && kind == Some(OrderUpdateKind::Canceled) {
-                        // IOC remainder canceled: filled = original − remaining.
-                        let remaining: f64 = m.remaining_qty;
-                        sweep_filled.store(MAKER_LOTS as u64 - remaining as u64, Ordering::Relaxed);
+                    // Executions carry the taker's client id in order_id and
+                    // the quantity in engine units: one lot is what a 1-lot
+                    // buy executes. The sweep ends with its first other update.
+                    if kind == Some(OrderUpdateKind::TakerExecution) {
+                        let qty: f64 = m.fill_qty;
+                        if oid == SWEEP_ID {
+                            sweep_qty += qty;
+                        } else if unit.is_none() {
+                            unit = Some(qty);
+                        }
                         continue;
                     }
-                    if cid == SWEEP_ID && kind == Some(OrderUpdateKind::Filled) {
-                        sweep_filled.store(MAKER_LOTS as u64, Ordering::Relaxed);
+                    if cid == SWEEP_ID {
+                        let lots = (sweep_qty / unit.expect("a buy executed before the sweep")).round();
+                        sweep_filled.store(lots as u64, Ordering::Relaxed);
                         continue;
                     }
                     if cid >= MAKER_ID || kind != Some(OrderUpdateKind::Filled) {

@@ -189,8 +189,8 @@ pub struct JournalReplay {
 /// committed checkpoint are dropped) may replay to max-recorded and let the
 /// floor drop the overlap. A consumer without one — the matching engine —
 /// must replay exactly up to the join position (`replay_bounded_to` /
-/// `replay_from` with `upper`), which fails rather than leave a gap or an
-/// overlap.
+/// `replay_from` with `upper`), which fails rather than leave a gap, and
+/// drop live frames a snapshot already holds.
 pub struct JournalReplayer {
     archive: AeronArchive,
     client: Arc<AeronClient>,
@@ -212,7 +212,6 @@ impl JournalReplayer {
         recording_id: i64,
         start: i64,
         upper: Option<i64>,
-        from: ReplayFrom,
     ) -> Result<Option<(i64, i64)>, String> {
         let deadline = std::time::Instant::now() + RECORDER_CATCH_UP;
         loop {
@@ -223,7 +222,7 @@ impl JournalReplayer {
                 .archive
                 .max_recorded_position(recording_id)
                 .map_err(|e| format!("max recorded position: {e}"))?;
-            match replay_range(start, max, upper, from) {
+            match replay_range(start, max, upper) {
                 Err(RangeError::RecorderBehind { .. }) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -271,7 +270,10 @@ impl JournalReplayer {
     ///
     /// `upper` is the live join position of a still-active recording, as in
     /// [`Self::replay_bounded_to`]: frames from it on arrive live, so the
-    /// replay stops there or they would be applied twice.
+    /// replay stops there or they would be applied twice. When `upper` is
+    /// at or before `from_position` nothing is replayed, and the live
+    /// frames of that session ending at or before `from_position` are
+    /// already applied: the caller must drop them.
     pub fn replay_from(
         &mut self,
         recording: &RecordingSummary,
@@ -287,7 +289,7 @@ impl JournalReplayer {
                 from_position, recording.start_position
             ));
         }
-        let Some((start, length)) = self.bounded_range(recording.recording_id, from_position, upper, ReplayFrom::Snapshot)? else {
+        let Some((start, length)) = self.bounded_range(recording.recording_id, from_position, upper)? else {
             return Ok(None);
         };
         let replay_session_id = self
@@ -309,14 +311,6 @@ impl JournalReplayer {
         }))
     }
 
-    /// Current max recorded position of `recording_id` (T4: read in
-    /// lockstep with the engine's single-threaded consumption at snapshot
-    /// time, so it exactly tags the frames consumed).
-    pub fn recorded_position(&mut self, recording_id: i64) -> Result<i64, String> {
-        self.archive
-            .max_recorded_position(recording_id)
-            .map_err(|e| format!("max recorded position: {e}"))
-    }
 
     /// Like [`Self::replay_bounded`], but with an explicit upper bound.
     ///
@@ -333,7 +327,7 @@ impl JournalReplayer {
         replay_stream_id: i32,
     ) -> Result<Option<JournalReplay>, String> {
         let Some((start, length)) =
-            self.bounded_range(recording.recording_id, recording.start_position, upper, ReplayFrom::RecordingStart)?
+            self.bounded_range(recording.recording_id, recording.start_position, upper)?
         else {
             return Ok(None);
         };
@@ -373,9 +367,6 @@ enum RangeError {
     /// The recording has not yet reached the live join: [max, upper) would
     /// be in neither the replay nor the live stream (the caller polls).
     RecorderBehind { max: i64, upper: i64 },
-    /// The live join lies before a snapshot's position: [upper, start) is
-    /// already applied and would run again live.
-    JoinBeforeStart { start: i64, upper: i64 },
 }
 
 impl std::fmt::Display for RangeError {
@@ -385,21 +376,8 @@ impl std::fmt::Display for RangeError {
                 f,
                 "recording reached only {max}, live join is {upper}: frames in between would be lost"
             ),
-            Self::JoinBeforeStart { start, upper } => write!(
-                f,
-                "live join {upper} is before replay start {start}: frames in between would run twice"
-            ),
         }
     }
-}
-
-/// Where a replay starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplayFrom {
-    /// A snapshot's position: everything before it is already applied.
-    Snapshot,
-    /// The recording's own start: nothing of it is applied yet.
-    RecordingStart,
 }
 
 /// The range `(position, length)` to replay from `start`: up to the max
@@ -407,19 +385,13 @@ enum ReplayFrom {
 /// a still-active recording), so replay and live input meet with no gap and
 /// no overlap. `Ok(None)` when nothing is left to replay — including a
 /// recording that started at or after the live join (the live image
-/// delivers all of it).
-fn replay_range(
-    start: i64,
-    max: i64,
-    upper: Option<i64>,
-    from: ReplayFrom,
-) -> Result<Option<(i64, i64)>, RangeError> {
+/// delivers all of it), and a snapshot position at or past the live join
+/// (the frames in [join, start) are already applied: the caller must drop
+/// them from the live stream, see `replay_from`).
+fn replay_range(start: i64, max: i64, upper: Option<i64>) -> Result<Option<(i64, i64)>, RangeError> {
     if let Some(upper) = upper {
-        if upper <= start && from == ReplayFrom::RecordingStart {
+        if upper <= start {
             return Ok(None);
-        }
-        if upper < start {
-            return Err(RangeError::JoinBeforeStart { start, upper });
         }
         if max < upper {
             return Err(RangeError::RecorderBehind { max, upper });
@@ -469,40 +441,42 @@ mod tests {
     #[test]
     fn snapshot_tail_replay_stops_at_the_live_join() {
         // (start, max recorded, live join) → (position, length)
-        assert_eq!(replay_range(100, 500, Some(300), ReplayFrom::Snapshot), Ok(Some((100, 200))));
-        assert_eq!(replay_range(100, 500, None, ReplayFrom::Snapshot), Ok(Some((100, 400))), "publication gone: replay to max");
-        assert_eq!(replay_range(300, 500, Some(300), ReplayFrom::Snapshot), Ok(None), "everything past the snapshot is live");
-        assert_eq!(replay_range(500, 500, None, ReplayFrom::Snapshot), Ok(None));
-        assert_eq!(replay_range(100, 500, Some(300), ReplayFrom::RecordingStart), Ok(Some((100, 200))));
+        assert_eq!(replay_range(100, 500, Some(300)), Ok(Some((100, 200))));
+        assert_eq!(replay_range(100, 500, None), Ok(Some((100, 400))), "publication gone: replay to max");
+        assert_eq!(replay_range(300, 500, Some(300)), Ok(None), "everything past the snapshot is live");
+        assert_eq!(replay_range(500, 500, None), Ok(None));
+        assert_eq!(replay_range(100, 500, Some(300)), Ok(Some((100, 200))));
     }
 
-    /// The two boundaries replay_range used to clamp silently.
+    /// Recorder behind the live join: [max, join) would be in neither the
+    /// replay nor the live stream. The caller polls.
     #[test]
-    fn replay_range_refuses_a_lagging_recorder_and_a_join_before_the_start() {
-        // Recorder behind the live join: [max, join) would be skipped —
-        // in neither the replay nor the live stream. The caller polls.
-        for from in [ReplayFrom::Snapshot, ReplayFrom::RecordingStart] {
-            assert_eq!(
-                replay_range(100, 250, Some(300), from),
-                Err(RangeError::RecorderBehind { max: 250, upper: 300 })
-            );
-        }
-        // Join before a snapshot's position: [join, start) is already in the
-        // restored state and would run again live.
+    fn replay_range_refuses_a_lagging_recorder() {
         assert_eq!(
-            replay_range(300, 500, Some(200), ReplayFrom::Snapshot),
-            Err(RangeError::JoinBeforeStart { start: 300, upper: 200 })
+            replay_range(100, 250, Some(300)),
+            Err(RangeError::RecorderBehind { max: 250, upper: 300 })
         );
+    }
+
+    /// Live join before a snapshot's position: nothing to replay. The live
+    /// frames in [join, start) are already in the restored state; the
+    /// engine drops them (frames ending at or before the snapshot position
+    /// of its session) instead of refusing to boot.
+    #[test]
+    fn snapshot_past_the_live_join_needs_no_replay() {
+        assert_eq!(replay_range(300, 500, Some(200)), Ok(None));
+        // Even while its recorder is still behind.
+        assert_eq!(replay_range(300, 250, Some(200)), Ok(None));
     }
 
     /// A full replay of an active recording that started at or after the
     /// live join: the live image delivers all of it, nothing to replay.
     #[test]
     fn recording_started_after_the_live_join_needs_no_replay() {
-        assert_eq!(replay_range(300, 500, Some(200), ReplayFrom::RecordingStart), Ok(None));
-        assert_eq!(replay_range(300, 500, Some(300), ReplayFrom::RecordingStart), Ok(None));
+        assert_eq!(replay_range(300, 500, Some(200)), Ok(None));
+        assert_eq!(replay_range(300, 500, Some(300)), Ok(None));
         // Even while its recorder is still behind.
-        assert_eq!(replay_range(300, 250, Some(200), ReplayFrom::RecordingStart), Ok(None));
+        assert_eq!(replay_range(300, 250, Some(200)), Ok(None));
     }
 
     /// C1: replay_from must return an error when from_position < recording

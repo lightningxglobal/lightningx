@@ -82,6 +82,13 @@ async fn journaled_order_throughput_and_latency() {
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
     let _drill_guard = common::DrillGuard::acquire();
+    // The journal-mode engine reads the stored trades at boot (to continue
+    // trade ids) and exits on a database without the schema.
+    let Ok(pg) = lightning_infra::db::create_pool_sized(&pg_url(), 2).await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    lightning_infra::db::run_migrations(&pg).await.expect("migrations");
 
     let total: u64 = std::env::var("LOAD_ORDERS")
         .ok()

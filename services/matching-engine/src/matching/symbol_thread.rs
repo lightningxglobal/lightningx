@@ -37,6 +37,11 @@ pub(crate) fn spawn_symbol_thread(
     // Journal mode: the highest trade id stored in PG for this symbol
     // (read by main before the thread starts: no DB here).
     stored_last_trade_id: Option<u64>,
+    // PG-seeded boot: stored orders of this symbol to close with a
+    // CANCELED update (crate::boot).
+    boot_closes: Vec<crate::boot::BootClose>,
+    // PG-seeded boot found this symbol's book crossed: refuse every input.
+    halted: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name(format!("match-{}", symbol))
@@ -59,6 +64,12 @@ pub(crate) fn spawn_symbol_thread(
                 })
                 .collect();
             let mut ou_seqs = vec![0_u64; ou_pubs.len()];
+            // (close index, stream index) still to publish: built here at
+            // boot, only shrunk in place afterwards.
+            let mut boot_pending: Vec<(u32, u16)> = (0..boot_closes.len())
+                .flat_map(|close| (0..ou_pubs.len()).map(move |stream| (close as u32, stream as u16)))
+                .collect();
+            let boot_deadline = Instant::now() + BOOT_CLOSE_RETRY;
             let mut trade_pub =
                 AeronTradePublisher::new(client.clone(), &trade_channel(), TRADE_STREAM)
                     .unwrap_or_else(|e| panic!("[{}] trade_pub: {}", symbol, e));
@@ -80,6 +91,9 @@ pub(crate) fn spawn_symbol_thread(
             let m_trades = lightning_infra::metrics::counter("engine_trades_total");
             let m_cb_trips =
                 lightning_infra::metrics::counter("engine_circuit_breaker_trips_total");
+            let m_halted_inputs =
+                lightning_infra::metrics::counter("engine_halted_symbol_inputs_total");
+            let mut halted_refused: u64 = 0;
             // order_id → participant_id: populated on ACCEPTED, used on CANCEL to route
             // the update back to the correct user even when cancel doesn't carry uid.
             let mut uid_map = uid_map;
@@ -371,6 +385,34 @@ pub(crate) fn spawn_symbol_thread(
                 let live = replay_sub.is_none()
                     && journal_pending.is_empty()
                     && leader_epoch.is_some();
+                // Boot closes: every response stream (the engine cannot
+                // know which OMS shard owns the user; a shard drops updates
+                // for users it does not own). A refused publish is retried
+                // on later loops until BOOT_CLOSE_RETRY after the thread
+                // started, without blocking input.
+                if !boot_pending.is_empty() {
+                    if Instant::now() >= boot_deadline {
+                        // One line per stream with its count (runs once).
+                        for stream in 0..ou_pubs.len() {
+                            let left = boot_pending.iter().filter(|&&(_, s)| usize::from(s) == stream).count();
+                            if left > 0 {
+                                tracing::warn!(
+                                    "[{}] {} of {} boot close(s) not published on stream {} after {:?} (no OMS subscribed there, or not leader); a later OMS is to catch up from the future Redpanda copy",
+                                    symbol, left, boot_closes.len(), order_update_stream_for_desk(stream as u16), BOOT_CLOSE_RETRY
+                                );
+                            }
+                        }
+                        boot_pending.clear();
+                    } else if live {
+                        let (epoch, ts) = (leader_epoch.unwrap_or(0), now_ns());
+                        boot_pending.retain(|&(close, stream)| {
+                            !publish_boot_close(&mut ou_pubs, &mut ou_seqs, stream as usize, &boot_closes[close as usize], epoch, ts)
+                        });
+                        if boot_pending.is_empty() {
+                            tracing::info!("[{}] {} stored order close(s) published on every stream", symbol, boot_closes.len());
+                        }
+                    }
+                }
 
                 // Only the subscriber needs do_work() — it processes the incoming IPC ring.
                 // IPC publishers write directly to mapped memory; no do_work() needed.
@@ -435,7 +477,34 @@ pub(crate) fn spawn_symbol_thread(
                     if batch_count & 0xff == 0 {
                         client.do_work();
                     }
-                    'command: { match msg {
+                    'command: {
+                    if halted {
+                        // Crossed book at boot: no input touches the book.
+                        // A new order is refused like one for a halted
+                        // instrument; a cancel is ignored.
+                        if live {
+                            m_halted_inputs.inc();
+                        }
+                        // This symbol's own count (the metric is shared by
+                        // all symbols and frozen on a standby).
+                        halted_refused += 1;
+                        if halted_refused == 1 || halted_refused % 10_000 == 0 {
+                            tracing::warn!("[{}] halted (crossed book at boot): input refused (total {})", symbol, halted_refused);
+                        }
+                        if let Some((stream_id, reply)) = halted_reply(&msg, timestamp) {
+                            publish_order_update(
+                                &mut ou_pubs,
+                                &mut ou_seqs,
+                                stream_id,
+                                &reply,
+                                live,
+                                leader_epoch.unwrap_or(0),
+                                &mut captured,
+                            );
+                        }
+                        break 'command;
+                    }
+                    match msg {
                         InboundMsg::NewOrder(req) => {
                             if live {
                                 m_orders.inc();
@@ -847,7 +916,7 @@ pub(crate) fn spawn_symbol_thread(
                                         open_count_dec(&mut open_counts, pid);
                                     }
                                     let (participant_id, response_stream_id) =
-                                        removed.unwrap_or((req.participant_id, request_stream_id));
+                                        cancel_reply_route(removed, req.participant_id, request_stream_id);
                                     publish_order_update(
                                         &mut ou_pubs,
                                         &mut ou_seqs,
@@ -1002,7 +1071,8 @@ pub(crate) fn spawn_symbol_thread(
                 // Depth snapshot every 10ms (suppressed while replaying).
                 let now = Instant::now();
                 let mut did_work = batch_count > 0;
-                if live && now.duration_since(last_depth) >= depth_interval {
+                // A halted (crossed) book is not published as market data.
+                if live && !halted && now.duration_since(last_depth) >= depth_interval {
                     last_depth = now;
                     depth_seq += 1;
                     let mut snap = DepthSnapshotEvent::new(now_ns(), depth_seq);

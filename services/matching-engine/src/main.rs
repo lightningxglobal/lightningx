@@ -2,6 +2,7 @@ use aeron_wrapper::AeronClient;
 use lightning_matching_core::recovery::execution_log::ExecutionLog;
 use std::path::{Path, PathBuf};
 
+mod boot;
 mod execution_journal;
 mod matching;
 mod process;
@@ -11,13 +12,12 @@ use process::*;
 
 use execution_journal::Event as ExecutionEvent;
 use lightning_domain::user::models::DbOrder;
-use lightning_domain::money::AmountAtoms;
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
 use lightning_model::{OrderReason, OrderStatus};
 use lightning_matching_core::market_data::DepthSnapshotEvent;
-use lightning_matching_core::order::{Order, Side, TimeInForce};
+use lightning_matching_core::order::{Order, Side};
 use lightning_transport::{
     InboundMsg, MarketDataPublisher, OrderSubscriber, OrderUpdateMsg, OrderUpdatePublisher,
     TradePublisher, side_to_wire,
@@ -49,23 +49,11 @@ fn resting_price_atoms(order: &DbOrder) -> Option<i64> {
     order.price_atoms.filter(|_| limit && rests)
 }
 
-/// Close every live order of `symbols` (this engine's) that
-/// `resting_price_atoms` does not seed: it was in flight at the crash and
-/// can never rest. Canceled by the operator (admin_canceled), like the
-/// crossed-book cleanup. Only for a boot that seeds the books from PG:
-/// with a journal or an execution log nothing was seeded, and a standby
-/// booting next to a live primary must not close the primary's in-flight
-/// orders.
-async fn cancel_unrestable_orders(pool: &sqlx::PgPool, symbols: &[String]) -> sqlx::Result<u64> {
-    let done = sqlx::query(
-        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
-          WHERE status IN (1, 2, 3) AND symbol = ANY($1)
-            AND (order_type = 2 OR time_in_force IN (2, 3) OR price_atoms IS NULL)",
-    )
-    .bind(symbols)
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected())
+/// Every stored live order (pending, open, partially filled), as stored.
+async fn load_live_orders(pool: &sqlx::PgPool) -> sqlx::Result<Vec<DbOrder>> {
+    sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE status IN (1, 2, 3) ORDER BY id ASC")
+        .fetch_all(pool)
+        .await
 }
 
 /// PG-seeded boot: each engine continues its symbol's trade ids after the
@@ -139,6 +127,7 @@ fn stored_last_trade_id(symbol: &str, max: i64) -> anyhow::Result<u64> {
 mod tests {
     use super::*;
     use lightning_matching_core::engine::PoolConfig;
+    use lightning_matching_core::order::TimeInForce;
 
     fn stored(order_type: i16, time_in_force: i16, price_atoms: Option<i64>) -> DbOrder {
         let now = sqlx::types::chrono::Utc::now();
@@ -178,12 +167,14 @@ mod tests {
         assert_eq!(resting_price_atoms(&stored(2, 2, None)), None, "market");
     }
 
-    /// Boot closes every live row of this engine's symbols that can never
-    /// rest (market, IOC, FOK) with admin_canceled, and leaves resting and
-    /// closed rows, and every other symbol's rows, alone. The test's
-    /// symbols are its own, so other tests' rows in the shared DB are safe.
+    /// A PG-seeded boot loads the stored rows as they are and writes none:
+    /// it seeds an open GTC order, leaves a pending one pending, plans a
+    /// canceled update for this engine's rows that cannot rest (market,
+    /// IOC, a price off the tick grid), and ignores closed rows and another
+    /// engine's symbol. Only the test user's rows are used, so other tests'
+    /// rows in the shared DB are safe.
     #[tokio::test]
-    async fn boot_cancels_live_orders_that_cannot_rest() {
+    async fn pg_seed_loads_rows_as_is_and_plans_closes() {
         let url = std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
         let Ok(pool) = db::create_pool_sized(&url, 2).await else {
@@ -197,20 +188,21 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let (mine, other) = (format!("EB{user}"), format!("EX{user}"));
-        // (symbol, order_type, time_in_force, status): market, limit IOC,
-        // limit FOK, limit GTC, limit post-only, a filled market, and a
-        // pending market in a symbol another engine serves.
+        // (symbol, order_type, time_in_force, status, price_atoms): open GTC,
+        // pending GTC, open market, partially filled IOC, open GTC off the
+        // tick grid, filled GTC, and an open market another engine serves.
         let rows = [
-            (&mine, 2, 2, 1), (&mine, 1, 2, 2), (&mine, 1, 3, 1), (&mine, 1, 1, 3),
-            (&mine, 1, 4, 2), (&mine, 2, 2, 4), (&other, 2, 2, 1),
+            ("BTC_USDT", 1, 1, 2, 5_000_000_000_000_i64), ("BTC_USDT", 1, 1, 1, 5_000_000_000_000),
+            ("BTC_USDT", 2, 2, 2, 5_000_000_000_000), ("BTC_USDT", 1, 2, 3, 5_000_000_000_000),
+            ("BTC_USDT", 1, 1, 2, 5_000_000_000_001), ("BTC_USDT", 1, 1, 4, 5_000_000_000_000),
+            ("ETH_USDT", 2, 2, 2, 300_000_000_000),
         ];
         let base = 940_000_000_000 + user * 10;
-        for (i, (symbol, order_type, tif, status)) in rows.iter().enumerate() {
+        for (i, (symbol, order_type, tif, status, price)) in rows.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
                                      price_atoms, quantity_atoms, filled_atoms)
-                 VALUES ($1, $2, $6, 1, $3, $4, 1, $5, 5000000000000, 1000000,
+                 VALUES ($1, $2, $6, 1, $3, $4, 1, $5, $7, 1000000,
                          CASE WHEN $5 = 4 THEN 1000000 ELSE 0 END)",
             )
             .bind(base + i as i64)
@@ -218,27 +210,38 @@ mod tests {
             .bind(*order_type as i16)
             .bind(*tif as i16)
             .bind(*status as i16)
-            .bind(symbol.as_str())
+            .bind(*symbol)
+            .bind(*price)
             .execute(&pool)
             .await
             .unwrap();
         }
-
-        let cancelled = cancel_unrestable_orders(&pool, std::slice::from_ref(&mine)).await;
-        let after: Vec<(i16, Option<i16>)> =
-            sqlx::query_as("SELECT status, reason FROM orders WHERE user_id = $1 ORDER BY id")
+        let stored = || async {
+            sqlx::query_as::<_, (i16, Option<i16>)>("SELECT status, reason FROM orders WHERE user_id = $1 ORDER BY id")
                 .bind(user)
                 .fetch_all(&pool)
                 .await
-                .unwrap();
+                .unwrap()
+        };
+        let before = stored().await;
+
+        let loaded = load_live_orders(&pool).await;
+        let mut engines: HashMap<String, MatchingEngine> =
+            [("BTC_USDT".to_string(), MatchingEngine::new(PoolConfig::default()).unwrap())].into();
+        let mut uid_maps = HashMap::new();
+        let mine: Vec<DbOrder> = loaded.unwrap().into_iter().filter(|o| o.user_id == user).collect();
+        let outcome = boot::seed_books(&mine, &mut engines, &mut uid_maps);
+        let after = stored().await;
         for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
             let _ = sqlx::query(sql).bind(user).execute(&pool).await;
         }
-        assert_eq!(cancelled.unwrap(), 3);
-        assert_eq!(
-            after,
-            vec![(5, Some(2)), (5, Some(2)), (5, Some(2)), (3, None), (2, None), (4, None), (1, None)]
-        );
+
+        assert_eq!(after, before, "the boot writes no order row");
+        assert_eq!((outcome.restored, outcome.pending, outcome.unlisted), (1, 1, 0));
+        let close = |i: i64| boot::BootClose { order_id: (base + i) as u64, user_id: user as u64, remaining_qty: 0.01 };
+        assert_eq!(outcome.closes, HashMap::from([("BTC_USDT".to_string(), vec![close(2), close(3), close(4)])]));
+        assert!(engines["BTC_USDT"].contains_order(base as u64), "the open GTC order rests");
+        assert!(!engines["BTC_USDT"].contains_order(base as u64 + 1), "the pending one does not");
     }
 
     /// A journal-mode thread seeds its trade ids from PG only when nothing
@@ -527,36 +530,6 @@ async fn main() -> anyhow::Result<()> {
     let pool = db::create_pool(&database_url).await?;
     tracing::info!("DB connected");
 
-    // Cancel stale bot orders from previous session.
-    if execution_dir.is_none() {
-        // The engine never touches wallets: order margin lives in the
-        // trading account, and the wallet's frozen amount is withdrawal
-        // holds only.
-        let bot_stale: Vec<i64> = sqlx::query_scalar(
-            "SELECT o.id
-             FROM orders o
-             JOIN users u ON u.id = o.user_id
-             WHERE o.status IN (1, 2, 3)
-               AND u.email IN ('robot@lightningx.exchange', 'demo@lightning.exchange')",
-        )
-        .fetch_all(&pool).await.unwrap_or_default();
-
-        // Cancel all stale bot orders in one bulk UPDATE.
-        if !bot_stale.is_empty() {
-            let _ = sqlx::query(
-                "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
-                 WHERE id = ANY($1) AND status IN (1, 2, 3)",
-            )
-            .bind(&bot_stale)
-            .execute(&pool)
-            .await;
-            tracing::warn!(
-                "Canceled {} stale bot orders from previous session",
-                bot_stale.len()
-            );
-        }
-    }
-
     // Restore active limit orders from DB into per-symbol engines.
     let mut engines: HashMap<String, MatchingEngine> = symbols
         .iter()
@@ -592,133 +565,45 @@ async fn main() -> anyhow::Result<()> {
     let rows = if journal_mode || execution_dir.is_some() {
         Vec::new()
     } else {
-        sqlx::query_as::<_, DbOrder>(
-            "SELECT * FROM orders WHERE status IN (1, 2, 3) ORDER BY id ASC",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default()
+        // Still boots on a failed read (owner ruling), but never silently.
+        load_live_orders(&pool).await.unwrap_or_else(|error| {
+            tracing::error!("loading the stored live orders failed: {error}; the books start EMPTY");
+            Vec::new()
+        })
     };
 
-    let mut restored = 0usize;
-    let mut skipped = 0usize;
-    for db_order in &rows {
-        let Some(price_atoms) = resting_price_atoms(db_order) else {
-            skipped += 1;
-            continue;
-        };
-        let remaining_atoms = db_order.quantity_atoms - db_order.filled_atoms;
-        if remaining_atoms <= 0 {
-            continue;
-        }
-        let Some(side) = u8::try_from(db_order.side).ok().and_then(Side::from_code) else {
-            skipped += 1;
-            continue;
-        };
-        // A stored order in an unlisted symbol has no book here: skip it
-        // (an unconfigured symbol's orders are skipped the same way below).
-        let Some(rules) = SymbolRules::try_for_symbol(&db_order.symbol) else {
-            lightning_domain::symbol_rules::log_skipped_unlisted_symbol("engine order restore", &db_order.symbol);
-            skipped += 1;
-            continue;
-        };
-        let price_ticks = match rules.price_atoms_to_ticks(AmountAtoms::from_atoms(price_atoms)) {
-            Ok(v) => v,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
-        };
-        let quantity_lots = match rules.quantity_atoms_to_lots(AmountAtoms::from_atoms(remaining_atoms)) {
-            Ok(v) => v,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
-        };
-        let order = Order::new(
-            db_order.id as u64,
-            side,
-            price_ticks,
-            quantity_lots,
-            TimeInForce::GTC,
-            0,
-        );
-        if let Some(eng) = engines.get_mut(&db_order.symbol) {
-            if eng.add_to_book(order).is_ok() {
-                uid_maps.entry(db_order.symbol.clone()).or_default().insert(
-                    db_order.id as u64,
-                    (db_order.user_id as u64, order_update_stream_for_desk(0)),
-                );
-                restored += 1;
-            }
-        }
-    }
+    // Rows are loaded as they are: the boot writes no order row. A row
+    // that cannot rest is closed through the symbol thread's normal
+    // CANCELED update (boot::seed_books).
+    let seeded = boot::seed_books(&rows, &mut engines, &mut uid_maps);
+    let mut boot_closes = seeded.closes;
     tracing::info!(
-        "Restored {} active orders ({} non-restable skipped)",
-        restored,
-        skipped
+        "Restored {} active orders; {} to close canceled, {} left pending, {} in unlisted symbols",
+        seeded.restored,
+        boot_closes.values().map(Vec::len).sum::<usize>(),
+        seeded.pending,
+        seeded.unlisted,
     );
 
-    // Detect crossed books after restoration: can happen if the engine crashed between
-    // desk-server writing an order to DB and the engine receiving it via Aeron.
-    // If bid >= ask for any symbol, cancel all orders for that symbol and rebuild fresh.
-    {
-        let mut crossed_fixed = 0usize;
-        for (sym, eng) in engines.iter_mut() {
-            let bids = eng.get_top_levels(1, true);
-            let asks = eng.get_top_levels(1, false);
-            let crossed = matches!((bids.first(), asks.first()),
-                (Some(&(bid, _)), Some(&(ask, _))) if bid >= ask);
-            if !crossed {
-                continue;
-            }
-
-            // Listed: engines are built only for SYMBOLS, checked above.
-            let rules = SymbolRules::for_symbol(sym);
-            let best_bid = bids
-                .first()
-                .map(|&(p, _)| rules.ticks_to_price(p))
-                .unwrap_or(0.0);
-            let best_ask = asks
-                .first()
-                .map(|&(p, _)| rules.ticks_to_price(p))
-                .unwrap_or(f64::MAX);
-            tracing::warn!(
-                "Crossed book for {} (bid={} >= ask={}) — cancelling all open orders and rebuilding",
-                sym,
-                best_bid,
-                best_ask
-            );
-
-            let open_orders: Vec<i64> = sqlx::query_scalar(
-                "SELECT id FROM orders WHERE symbol=$1 AND status IN (1, 2, 3)",
-            )
-            .bind(sym.as_str())
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default();
-
-            for id in &open_orders {
-                let _ = sqlx::query(
-                    "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
-                     WHERE id = $1 AND status IN (1, 2, 3)",
-                )
-                .bind(id)
-                .execute(&pool)
-                .await;
-            }
-
-            *eng = MatchingEngine::new(PoolConfig::default()).expect("engine");
-            uid_maps.remove(sym.as_str());
-            crossed_fixed += open_orders.len();
-        }
-        if crossed_fixed > 0 {
-            tracing::warn!(
-                "Fixed crossed book(s): cancelled {} orders total",
-                crossed_fixed
-            );
-        }
+    // A crossed book after the seed (an order the engine never matched,
+    // e.g. written to PG before a crash) halts its symbol: no order is
+    // changed, the symbol thread refuses every input, and the operator
+    // fixes the data and restarts. Other symbols run normally.
+    let mut halted: Vec<String> = Vec::new();
+    for (symbol, engine) in &engines {
+        let Some(crossed) = boot::crossed_book(engine) else { continue };
+        // Listed: engines are built only for SYMBOLS, checked above.
+        let rules = SymbolRules::for_symbol(symbol);
+        lightning_infra::metrics::counter("engine_crossed_book_halts_total").inc();
+        tracing::error!(
+            symbol = symbol.as_str(),
+            best_bid = rules.ticks_to_price(crossed.best_bid_ticks),
+            best_ask = rules.ticks_to_price(crossed.best_ask_ticks),
+            crossing_order_ids = ?crossed.order_ids,
+            "CROSSED BOOK after the PG seed: {symbol} HALTED (refuses all orders and cancels); \
+             fix the stored orders and restart"
+        );
+        halted.push(symbol.clone());
     }
 
     // Journal mode: the stored trade ids, for a symbol thread that finds
@@ -729,17 +614,9 @@ async fn main() -> anyhow::Result<()> {
         HashMap::new()
     };
 
-    // PG-seeded boot only: cancel this engine's stale market / IOC / FOK
-    // orders from the crash, which the seed skipped.
+    // PG-seeded boot only: no snapshot or log carries the trade sequence
+    // here: continue each symbol's trade ids after the highest stored one.
     if !(journal_mode || execution_dir.is_some()) {
-        match cancel_unrestable_orders(&pool, &symbols).await {
-            Ok(0) => {}
-            Ok(cleaned) => tracing::warn!("Cleaned up {} stale market / IOC / FOK orders", cleaned),
-            Err(e) => tracing::error!("stale order cleanup failed: {e}"),
-        }
-        // No snapshot or log carries the trade sequence here: continue each
-        // symbol's trade ids after the highest stored one (after the
-        // crossed-book rebuild above, which replaces engines).
         seed_trade_sequences(&pool, &mut engines).await?;
     }
 
@@ -885,6 +762,8 @@ async fn main() -> anyhow::Result<()> {
             snap_bound,
             execution_dir.as_ref().map(|dir| symbol_execution_path(dir, symbol)).transpose()?,
             journal_trade_seeds.remove(symbol),
+            boot_closes.remove(symbol).unwrap_or_default(),
+            halted.contains(symbol),
         );
         handles.push((symbol.clone(), handle));
     }

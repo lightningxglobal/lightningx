@@ -191,6 +191,16 @@ pub(crate) fn run_return_recv(
                 tracing::warn!("order update with unknown kind {} dropped", { msg.kind });
                 continue;
             };
+            // The engine publishes a boot close on every response stream.
+            // OMS shards get only their own users from the dispatcher; a
+            // single desk preloads every user's orders, so only the desk
+            // that owns the user applies it (one release, one push).
+            if !oms_mode
+                && msg.engine_cancel_reason().is_some()
+                && !lightning_domain::counter_shard::is_user_owned_by_desk(participant_id as i64, desk_id as u16)
+            {
+                continue;
+            }
             // Single desk: settle under the user's lock, which transfers
             // take too (OMS workers already hold it for the whole event).
             let _desk_guard = desk_user_locks.as_deref()
@@ -323,8 +333,11 @@ pub(crate) fn run_return_recv(
                 (None, Some(known)) => known.time_in_force,
                 (None, None) => TimeInForce::GTC,
             };
+            // The engine's own cancel (a boot close) names its reason;
+            // otherwise the reason this OMS noted when it sent the cancel.
             let requested_cancel = if kind == OrderUpdateKind::Canceled {
-                runtime_meta(&order_meta_cache, order_id).and_then(|m| m.cancel_reason)
+                msg.engine_cancel_reason()
+                    .or_else(|| runtime_meta(&order_meta_cache, order_id).and_then(|m| m.cancel_reason))
             } else {
                 None
             };
@@ -529,7 +542,10 @@ pub(crate) fn run_return_recv(
                     ) {
                         publish_frame(&persist_pub, &frame);
                     }
-                    let entry = cancel_release_entry(&order_meta_cache, order_id);
+                    let entry = CancelReleaseEntry {
+                        reason: reason.unwrap_or(OrderReason::UserCanceled),
+                        ..cancel_release_entry(&order_meta_cache, order_id)
+                    };
                     if cancel_count >= 64 {
                         publish_accepted_first(
                             &accepted_batch, &mut accepted_count,

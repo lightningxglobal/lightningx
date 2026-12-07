@@ -332,6 +332,48 @@ sees "no trade id".
   not above the maker order's last seen trade id (`settle_trades.rs`, `last_maker_trade_seq`).
   Journal and execution-log boots do not have this gap.
 
+#### PostgreSQL-seeded engine boot
+
+A boot that seeds the books from PostgreSQL (no journal, no execution log) loads the stored
+live orders as they are and writes no order row: pg-writer stays the only writer, and the OMS
+hears of every change.
+
+- Open and partially filled rows that rest (limit GTC or post-only, on the symbol's grid) are
+  seeded.
+- Live rows of the engine's symbols that can never rest here (market, IOC, FOK or no price,
+  whatever their status, pending included; and open or partially filled rows with an unknown
+  side code or a price or quantity off the grid) are closed with the engine's normal CANCELED
+  update, reason `admin_canceled` (carried in the update's `exact_reason` byte). The OMS
+  releases their margin, pg-writer closes the rows and the customer gets an ORDER_UPDATE. The
+  engine publishes each on every response stream (an OMS shard ignores users it does not own)
+  when its symbol thread starts, and retries a publish Aeron refuses (a running OMS whose
+  publication is not linked yet) for up to 5 s; what is still unpublished then is logged once
+  at WARN with its count. Delivery to an OMS that starts later depends on the planned Redpanda
+  copy of the engine's output. One log line per order names the reason. PostgreSQL may lag a
+  running OMS, so a close can name an order the OMS already closed: the OMS releases nothing
+  for it, but the customer gets a second ORDER_UPDATE (`admin_canceled`). A change of a
+  symbol's tick or lot size closes, at the next such boot, every stored order off the new grid.
+- Pending rows (status 1) that could rest (limit GTC or post-only with a price) are neither
+  seeded nor closed nor sent again: they stay pending and the OMS keeps their margin until the
+  user cancels them (the engine answers a cancel for an id it does not hold with CANCELED
+  quantity 0). Logged per order and counted in `engine_boot_pending_orders_total`. This is
+  interim: in the DR phase, once engine/OMS reconciliation can prove whether the engine
+  received them, they are to be put back on the book.
+- Rows of unlisted symbols are logged per order and left alone (no engine serves them; the OMS
+  refuses to boot on them).
+- A book that is crossed after the seed halts its symbol: no order is changed, a new order is
+  rejected `instrument_not_trading`, a cancel is ignored, and no depth is published. The boot
+  logs an ERROR with the symbol, best bid, best ask and crossing order ids and counts it in
+  `engine_crossed_book_halts_total` (alert on > 0; refused inputs in
+  `engine_halted_symbol_inputs_total`). The operator fixes the rows and restarts the engine.
+- Upgrade: engine and OMS upgrade independently. An OMS older than this change ignores
+  `exact_reason` on CANCELED and closes those rows `user_canceled`; an engine older than it
+  writes the rows itself again, as before. Required order for the desk-server multi-desk
+  deployment (several desks, each preloading every user's orders): upgrade the desks before the
+  engine. An old desk applies every boot close it receives, not only its own users', so each
+  desk would release the margin and push the update again; a new desk applies only its own.
+  Split OMS mode filters by owning shard already and has no required order.
+
 #### Fills and trade rows
 
 The OMS publishes one `fills` row per side of every trade (persist kind 18: the side's fee and

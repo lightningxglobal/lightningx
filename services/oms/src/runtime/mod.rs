@@ -931,6 +931,144 @@ mod tests {
         assert!(canceled(&frames) >= 1, "the row is closed canceled");
     }
 
+    /// Rows of `frames` that close `order_id` canceled with `reason`.
+    fn closed_with(frames: &[PersistFrame], order_id: u64, reason: OrderReason) -> usize {
+        frames.iter().filter(|f| f.as_order_fill_v2().is_some_and(|u| {
+            let (id, status, code) = (u.id, u.status, u.reason);
+            id == order_id as i64 && status == OrderStatus::Canceled.code() && code == reason.code()
+        })).count()
+    }
+
+    /// The engine's boot close of orders the OMS restored from PG at its
+    /// own boot (no placement metadata, owned through the runtime meta): a
+    /// resting GTC order whose margin was restored, and an IOC the preload
+    /// restored with no margin. Each row closes canceled / admin_canceled,
+    /// the GTC margin is released, the IOC releases nothing, and the
+    /// customer gets an ORDER_UPDATE with that reason.
+    #[tokio::test]
+    async fn engine_boot_close_of_restored_orders_closes_them_admin_canceled() {
+        use lightning_transport::wire::ws_sbe;
+        let user = 7;
+        let state = margin_state(user, 1_000);
+        let (gtc, ioc) = (9_101_u64, 9_102_u64);
+        let cache = Arc::new(DashMap::new());
+        // As preload_open_orders restores them (an IOC holds no margin).
+        remember_runtime_order(&cache, gtc, user, 50_000.0, 0.01, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
+        remember_runtime_order(&cache, ioc, user, 50_000.0, 0.01, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::IOC, None);
+        // The GTC order's margin plus another live order's, as rebuilt at boot.
+        state.risk_engine.check_and_reserve_margin(user, 2 * BUY_MARGIN).unwrap();
+        let mut ws = crate::risk::account_push::tests::connect(&state.user_tx, user, 64);
+        let events = spawn_return(&state, cache.clone());
+        for id in [gtc, ioc] {
+            // As the engine sends it: the stored remaining quantity.
+            let close = OrderUpdateMsg::cancelled(id, 0, user as u64, 0.01, 1).with_cancel_reason(OrderReason::AdminCanceled);
+            events.send(OmsReturnEvent::Order(close)).unwrap();
+        }
+
+        let frames = std::cell::RefCell::new(Vec::new());
+        wait_for("both rows are closed", || {
+            frames.borrow_mut().extend(drain_frames(&state));
+            let frames = frames.borrow();
+            closed_with(&frames, gtc, OrderReason::AdminCanceled) == 1
+                && closed_with(&frames, ioc, OrderReason::AdminCanceled) == 1
+        });
+        assert!(cache.is_empty(), "both orders are forgotten");
+        assert_eq!(order_margin(&state, user), BUY_MARGIN, "the GTC margin is released; the other order's stays");
+        let updates: Vec<(u64, OrderStatus, Option<OrderReason>)> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter_map(|(frame, _)| ws_sbe::decode_order_update(&frame))
+            .map(|u| (u.order_id, u.status, u.reason))
+            .collect();
+        let admin = Some(OrderReason::AdminCanceled);
+        assert_eq!(updates, vec![(gtc, OrderStatus::Canceled, admin), (ioc, OrderStatus::Canceled, admin)]);
+    }
+
+    /// The engine's boot close of an order this OMS placed and holds in
+    /// memory (accepted in this lifetime, then the engine restarted): its
+    /// margin is released and its row closes canceled / admin_canceled.
+    #[tokio::test]
+    async fn engine_boot_close_of_an_order_held_in_memory_closes_it_admin_canceled() {
+        let uid = 7;
+        let state = margin_state(uid, 1_000);
+        let locks = crate::gateway_link::new_user_locks();
+        oms_command(&state, &locks, uid, BUY).await;
+        let order_id = *state.pending_meta.iter().next().unwrap().key();
+        assert_eq!(order_margin(&state, uid), BUY_MARGIN);
+        let cache = Arc::new(DashMap::new());
+        let events = spawn_return(&state, cache.clone());
+        let engine_order_id = 1_002;
+        events.send(OmsReturnEvent::Order(OrderUpdateMsg::accepted(engine_order_id, order_id, uid as u64, 0))).unwrap();
+        wait_for("the order is accepted", || cache.contains_key(&engine_order_id));
+        let close = OrderUpdateMsg::cancelled(engine_order_id, 0, uid as u64, 0.01, 1).with_cancel_reason(OrderReason::AdminCanceled);
+        events.send(OmsReturnEvent::Order(close)).unwrap();
+
+        let frames = std::cell::RefCell::new(Vec::new());
+        wait_for("the row is closed", || {
+            frames.borrow_mut().extend(drain_frames(&state));
+            closed_with(&frames.borrow(), engine_order_id, OrderReason::AdminCanceled) == 1
+        });
+        assert_eq!(order_margin(&state, uid), 0);
+        assert!(!cache.contains_key(&engine_order_id));
+    }
+
+    /// Several single desks, each preloading every user's open orders,
+    /// all receive the engine's boot close (it goes on every stream): only
+    /// the desk that owns the user releases the margin and closes the row,
+    /// once; the others leave their state alone. The user is offline.
+    #[tokio::test]
+    async fn engine_boot_close_is_applied_once_by_the_owner_desk() {
+        use lightning_domain::counter_shard::is_user_owned_by_desk;
+        let user = 7;
+        let order = 9_201_u64;
+        // Desk ids picked by the production ownership rule, whatever shard
+        // count the environment sets; with a single shard every desk owns
+        // every user and there is nothing to dedupe.
+        let owner = (0..64_u16).find(|&desk| is_user_owned_by_desk(user, desk)).expect("some desk owns the user");
+        let Some(other) = (0..64_u16).find(|&desk| !is_user_owned_by_desk(user, desk)) else {
+            eprintln!("skip: one shard, every desk owns every user");
+            return;
+        };
+        let mut desks = Vec::new();
+        for desk_id in [owner, other] {
+            let state = margin_state(user, 1_000);
+            state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+            let cache = Arc::new(DashMap::new());
+            // As the desk boot preload restores it (every desk, every user).
+            remember_runtime_order(&cache, order, user, 50_000.0, 0.01, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
+            let (events, rx) = crossbeam_channel::unbounded();
+            {
+                let (s, cache) = (state.clone(), cache.clone());
+                // run_return_recv never returns; the thread ends with the test binary.
+                std::thread::spawn(move || run_return_recv(
+                    false, "test-return".into(), s.persist_pub.clone().unwrap(),
+                    s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
+                    cache, HashMap::new(), None, None, u64::from(desk_id),
+                    Some(rx), None, None, s.pending_meta.clone(), s.pending_orders.clone(),
+                    Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
+                    0, None,
+                ));
+            }
+            let close = OrderUpdateMsg::cancelled(order, 0, user as u64, 0.01, 1).with_cancel_reason(OrderReason::AdminCanceled);
+            events.send(OmsReturnEvent::Order(close)).unwrap();
+            desks.push((state, cache, events));
+        }
+
+        let (owner_state, owner_cache, _) = &desks[0];
+        let frames = std::cell::RefCell::new(Vec::new());
+        wait_for("the owner desk closes the row", || {
+            frames.borrow_mut().extend(drain_frames(owner_state));
+            closed_with(&frames.borrow(), order, OrderReason::AdminCanceled) == 1
+        });
+        assert_eq!(order_margin(owner_state, user), 0, "the owner desk releases the margin");
+        assert!(owner_cache.is_empty());
+
+        // The other desk drops it: wait for its thread to have seen it.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (other_state, other_cache, _) = &desks[1];
+        assert!(drain_frames(other_state).is_empty(), "no frame from a desk that does not own the user");
+        assert_eq!(order_margin(other_state, user), BUY_MARGIN, "nothing released twice");
+        assert!(other_cache.contains_key(&order));
+    }
+
     /// A liquidation sell of `qty` as the risk tick registers it. The
     /// margin is what the tick used to put there although it reserved
     /// nothing: the release sites must not trust it.

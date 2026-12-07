@@ -67,8 +67,9 @@ DATABASE_URL=$SERVER/tpl "$mig" --ignored --exact migrate_database_url_only >"$O
 
 # 4. Longest first, by the durations of earlier runs (unknown = first).
 touch "$LT_RUNS/durations.txt"
-awk -F'\t' 'NR==FNR{d[$1]=$2; next} {print (($1 in d)?d[$1]:99999) "\t" $0}' \
+awk -F'\t' 'FILENAME==ARGV[1]{d[$1]=$2; next} {print (($1 in d)?d[$1]:99999) "\t" $0}' \
   "$LT_RUNS/durations.txt" "$OUT/executables.tsv" | sort -t$'\t' -k1,1nr | cut -f2- >"$OUT/queue.tsv"
+[ -s "$OUT/queue.tsv" ] || { echo "empty queue"; exit 1; }
 
 job() {
   local name=$1 exe=$2 dir=$3 db=t$(printf %s "$1" | cksum | cut -d" " -f1) start=$SECONDS rc rdb

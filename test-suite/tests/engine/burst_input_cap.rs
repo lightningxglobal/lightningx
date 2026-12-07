@@ -24,7 +24,11 @@
 //! - `BURST_JOURNAL=1`: ArchivingMediaDriver, journal mode, snapshot every
 //!   1 s (needs an engine with order streams off the archive's stream 10);
 //!   otherwise a plain MediaDriver and the PG seed;
-//! - `BURST_ENGINE_CPUS`: `taskset -c` list for the engine;
+//! - `BURST_AERON_DIR`: use an already running media driver (the perf
+//!   harness's C `aeronmd`) instead of starting a Java one (not with
+//!   `BURST_JOURNAL`);
+//! - `BURST_ENGINE_CPUS`: `taskset -c` list for the engine. The engine
+//!   inherits this process's environment (e.g. `ENGINE_MATCH_CORES`);
 //! - `BURST_LABEL`: printed in the result line.
 //!
 //! Run: `cargo test --release --test burst_input_cap -- --ignored --nocapture`.
@@ -161,6 +165,8 @@ async fn burst_keeps_the_engine_input_non_empty() {
     let (aeron_dir, control, _archive, _plain) = if journal {
         let d = start_archiving_driver(&jar, CONTROL_PORT).expect("archiving driver");
         (d.aeron_dir.clone(), Some(d.control_channel.clone()), Some(d), None)
+    } else if let Ok(dir) = std::env::var("BURST_AERON_DIR") {
+        (dir, None, None, None)
     } else {
         let d = start_plain_driver(&jar).expect("media driver");
         (d.aeron_dir.clone(), None, None, Some(d))

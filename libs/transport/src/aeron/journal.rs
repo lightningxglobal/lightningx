@@ -172,6 +172,18 @@ pub struct JournalReplay {
     pub bounded_to: i64,
 }
 
+impl JournalReplay {
+    /// `channel` narrowed to this replay's image. The archive keeps a
+    /// replay running until it reaps a dead client, so a restarted consumer
+    /// on the same replay stream can see a killed predecessor's replay as
+    /// a second image; reading only its own session keeps frames in order.
+    /// The image session id is the low 32 bits of the replay session id.
+    pub fn session_channel(&self, channel: &str) -> String {
+        let sep = if channel.contains('?') { '|' } else { '?' };
+        format!("{channel}{sep}session-id={}", self.replay_session_id as i32)
+    }
+}
+
 /// Journal consumer: lists and replays every recording of a stream (the
 /// persist stream for pg-writer / redis-writer, the orders stream for the
 /// matching engine). A publisher restart creates a new session → a new
@@ -403,6 +415,13 @@ pub(crate) fn replay_range(start: i64, max: i64, upper: Option<i64>) -> Result<O
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replay_channel_reads_only_its_own_session() {
+        let replay = super::JournalReplay { recording_id: 0, replay_session_id: (7_i64 << 32) | 0x1234, bounded_to: 0 };
+        assert_eq!(replay.session_channel("aeron:ipc"), "aeron:ipc?session-id=4660");
+        assert_eq!(replay.session_channel("aeron:ipc?term-length=64k"), "aeron:ipc?term-length=64k|session-id=4660");
+    }
+
     use super::*;
 
     #[test]

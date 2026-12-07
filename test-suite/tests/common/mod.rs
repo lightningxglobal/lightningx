@@ -44,6 +44,26 @@ pub fn free_port() -> u16 {
     }
 }
 
+/// A `free_port()` taken on first use and fixed for the process, for a
+/// `static` that replaces a `const` port in a file with one test.
+/// Displays as the number, so `format!("{CONTROL_PORT}")` still works.
+pub struct LazyPort(std::sync::OnceLock<u16>);
+
+impl LazyPort {
+    pub const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+    pub fn get(&self) -> u16 {
+        *self.0.get_or_init(free_port)
+    }
+}
+
+impl std::fmt::Display for LazyPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
 /// Root for test scratch files: `$LT_SCRATCH` when set (on 88 a directory
 /// on the root disk, because /tmp has a per-user quota), else the system
 /// temp dir.

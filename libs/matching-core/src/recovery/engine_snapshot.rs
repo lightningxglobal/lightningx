@@ -86,8 +86,16 @@ pub fn deserialize(buf: &[u8]) -> Option<EngineSnapshot> {
     })
 }
 
-/// Persist a snapshot for `symbol` at journal `position`, then prune all
-/// but the latest few rows. Returns the new snapshot_seq.
+/// `engine_snapshots.position_kind` of a row whose journal position is the
+/// end of the last order frame the engine applied: the only kind a restart
+/// may resume from. Rows of kind 0 (the column default) were tagged with
+/// the archive's recorded position, which can run ahead of or behind what
+/// the engine applied; they are never loaded.
+const APPLIED_FRAME_END: i16 = 1;
+
+/// Persist a snapshot for `symbol` at journal `position` (the end of the
+/// last order frame the engine applied), then prune all but the latest few
+/// rows. Returns the new snapshot_seq.
 pub async fn save(
     pool: &sqlx::PgPool,
     symbol: &str,
@@ -102,8 +110,8 @@ pub async fn save(
     let seq: i64 = sqlx::query_scalar(
         "INSERT INTO engine_snapshots
             (symbol, snapshot_seq, journal_recording_id, journal_position,
-             order_count, payload)
-         SELECT $1, COALESCE(MAX(snapshot_seq), 0) + 1, $2, $3, $4, $5
+             order_count, payload, position_kind)
+         SELECT $1, COALESCE(MAX(snapshot_seq), 0) + 1, $2, $3, $4, $5, $6
            FROM engine_snapshots WHERE symbol = $1
          RETURNING snapshot_seq",
     )
@@ -112,6 +120,7 @@ pub async fn save(
     .bind(journal_position)
     .bind(snap.orders.len() as i32)
     .bind(&payload)
+    .bind(APPLIED_FRAME_END)
     .fetch_one(pool)
     .await?;
     sqlx::query(
@@ -124,8 +133,8 @@ pub async fn save(
     Ok(seq)
 }
 
-/// Load the latest snapshot for `symbol`: (snapshot, journal_position).
-/// (snapshot, journal_recording_id, journal_position) of the latest.
+/// Load the latest snapshot for `symbol` tagged with an applied-frame
+/// position: (snapshot, journal_recording_id, journal_position).
 pub async fn load_latest(
     pool: &sqlx::PgPool,
     symbol: &str,
@@ -133,9 +142,11 @@ pub async fn load_latest(
     let row: Option<(Vec<u8>, i64, i64)> = sqlx::query_as(
         "SELECT payload, journal_recording_id, journal_position
            FROM engine_snapshots
-          WHERE symbol = $1 ORDER BY snapshot_seq DESC LIMIT 1",
+          WHERE symbol = $1 AND position_kind = $2
+          ORDER BY snapshot_seq DESC LIMIT 1",
     )
     .bind(symbol)
+    .bind(APPLIED_FRAME_END)
     .fetch_optional(pool)
     .await?;
     Ok(row.and_then(|(payload, rec, pos)| deserialize(&payload).map(|s| (s, rec, pos))))

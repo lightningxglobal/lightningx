@@ -389,50 +389,60 @@ impl Lcg {
     }
 }
 
-/// Cross-process serialization for the heavy full-topology drills: each
-/// spawns a JVM driver + engine + pg-writer + desk and needs real
-/// wall-clock timing, so running 5-6 of them concurrently (cargo runs
-/// test BINARIES in parallel) starves them and causes spurious timeouts.
-/// This flock-style guard (O_EXCL lockfile + stale-steal) lets only one
-/// heavy drill run at a time; drop releases it. Acquire AFTER the
-/// infra-availability skip checks so skipped drills don't serialize.
+/// Cross-process limit on the heavy full-topology drills: each spawns a
+/// JVM driver, engine, pg-writer and desk and needs real wall-clock
+/// timing, so too many at once starve each other into spurious timeouts.
+///
+/// `LT_DRILL_SLOTS` drills (default 1) may run at once, across every test
+/// process of this user, including another agent's run. A slot is an
+/// flock on `lightning-drill-slot-<i>.lock` in `$LT_LOCK_DIR` (default
+/// the temp dir); the kernel releases it when the process dies, so there
+/// is no stale lock. Acquire AFTER the infra-availability skip checks so
+/// skipped drills don't wait.
 pub struct DrillGuard {
-    path: std::path::PathBuf,
+    _slots: Vec<std::fs::File>,
 }
 
 impl DrillGuard {
+    fn slot_files() -> Vec<std::fs::File> {
+        let dir = std::env::var_os("LT_LOCK_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let n = std::env::var("LT_DRILL_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).max(1);
+        (0..n)
+            .map(|i| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(dir.join(format!("lightning-drill-slot-{i}.lock")))
+                    .expect("open drill slot lock")
+            })
+            .collect()
+    }
+
+    /// One slot: any free one.
     pub fn acquire() -> Self {
-        let path = std::env::temp_dir().join("lightning-heavy-drill.lock");
-        let deadline = Instant::now() + Duration::from_secs(600);
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        let files = Self::slot_files();
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Self { path },
-                Err(_) => {
-                    // Steal a stale lock (a panicked drill that never
-                    // released): older than 5 min can't be a live drill.
-                    if let Ok(meta) = std::fs::metadata(&path) {
-                        if let Ok(modified) = meta.modified() {
-                            if modified.elapsed().map(|e| e > Duration::from_secs(300)).unwrap_or(false) {
-                                let _ = std::fs::remove_file(&path);
-                                continue;
-                            }
-                        }
-                    }
-                    assert!(Instant::now() < deadline, "timed out waiting for the heavy-drill lock");
-                    std::thread::sleep(Duration::from_millis(200));
+            for file in files.iter() {
+                if file.try_lock().is_ok() {
+                    return Self { _slots: vec![file.try_clone().expect("clone slot file")] };
                 }
             }
+            assert!(Instant::now() < deadline, "timed out waiting for a drill slot");
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
-}
 
-impl Drop for DrillGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+    /// Every slot: for the soak and throughput tests that need the machine
+    /// to themselves. Slots are taken in order and held, so no deadlock
+    /// with `acquire`, which never waits while holding a slot.
+    pub fn exclusive() -> Self {
+        let files = Self::slot_files();
+        for file in files.iter() {
+            file.lock().expect("lock drill slot");
+        }
+        Self { _slots: files }
     }
 }
 

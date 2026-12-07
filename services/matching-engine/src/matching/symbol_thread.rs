@@ -22,6 +22,10 @@ pub(crate) fn empty_journal_trade_seed(
 /// Each thread creates its own AeronClient connection — this avoids the 3rd
 /// publication registration hanging when all symbols share one client.
 #[allow(clippy::too_many_arguments)]
+/// Most inputs one symbol-thread loop iteration takes before it does its
+/// periodic work (snapshot, depth, stats) and polls again.
+const MAX_INPUT_BATCH: u32 = 4096;
+
 pub(crate) fn spawn_symbol_thread(
     core_index: usize,
     symbol: String,
@@ -382,6 +386,13 @@ pub(crate) fn spawn_symbol_thread(
                 let batch_start = Instant::now();
                 let mut batch_count: u32 = 0;
                 loop {
+                    // Bounded batch: under input that never pauses the
+                    // drain would never end, and the periodic work below
+                    // (snapshots, depth, stats, boot-close retries) would
+                    // never run.
+                    if batch_count >= MAX_INPUT_BATCH {
+                        break;
+                    }
                     let recovered = if replay_next <= replay_end {
                         Some(execution_log.as_mut().unwrap().read(replay_next).unwrap_or_else(|error| {
                             panic!("[{symbol}] read execution {replay_next}: {error}")

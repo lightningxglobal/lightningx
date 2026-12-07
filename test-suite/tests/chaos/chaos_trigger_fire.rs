@@ -231,7 +231,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     let _pgw = spawn_pg_writer(&aeron_dir, &control).expect("pg-writer");
     let mut desk = spawn_desk(&aeron_dir, &control).expect("desk");
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(DRILL_HTTP_TIMEOUT)
         .build()
         .unwrap();
     wait_rest_up(&http).await;

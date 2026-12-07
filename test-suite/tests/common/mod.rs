@@ -64,6 +64,12 @@ impl std::fmt::Display for LazyPort {
     }
 }
 
+/// HTTP client timeout for drills against a freshly started desk. They
+/// check correctness, not latency; under a parallel run the first
+/// register/login (bcrypt cost 12, about 0.6 s in a debug build) took
+/// longer than 5 s when the machine was overloaded.
+pub const DRILL_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Root for test scratch files: `$LT_SCRATCH` when set (on 88 a directory
 /// on the root disk, because /tmp has a per-user quota), else the system
 /// temp dir.

@@ -211,7 +211,7 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
     let mut desk = spawn_desk(&aeron_dir, &control).expect("desk");
 
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(DRILL_HTTP_TIMEOUT)
         .build()
         .unwrap();
     wait_rest_up(&http).await;

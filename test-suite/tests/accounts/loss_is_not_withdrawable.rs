@@ -155,7 +155,7 @@ async fn start(control_port: u16, desk_port: u16) -> Option<(sqlx::PgPool, Stack
 }
 
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap()
+    reqwest::Client::builder().no_proxy().timeout(DRILL_HTTP_TIMEOUT).build().unwrap()
 }
 
 async fn register_login(http: &reqwest::Client, base: &str, email: &str) -> String {

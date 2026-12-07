@@ -105,7 +105,7 @@ vm.swappiness=1
 
 | 用途 | 频道 | 端口/流 |
 |---|---|---|
-| orders(desk→引擎,**被录制**) | `aeron:udp?endpoint=224.10.9.8:20121\|interface=<本机IP>/24` | 流 10+(按 SYMBOLS 排序索引) |
+| orders(desk→引擎,**被录制**) | `aeron:udp?endpoint=224.10.9.8:20121\|interface=<本机IP>/24` | 流 10000+(按 SYMBOLS 排序索引;避开 Aeron Archive 默认流号 10/20/30) |
 | order_update(引擎→desk) | 同组 `:20122` | 流 200+DESK_ID |
 | trade | 同组 `:20123` | 流 3 |
 | depth | 同组 `:20124` | 流 4/5/6 |

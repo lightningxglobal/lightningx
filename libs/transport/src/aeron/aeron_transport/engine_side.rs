@@ -14,9 +14,80 @@ pub(super) const ORDER_INBOUND_RING: usize = 1 << 22; // 4_194_304
 pub(super) struct OrderInboundCallback {
     pub(super) tx: Producer<InboundMsg>,
     pub(super) dropped: Arc<AtomicU64>,
+    pub(super) marks: Arc<FrameMarks>,
+}
+
+/// How far the order stream has been delivered to the engine, and which
+/// already-applied frames to drop. Shared by the subscription callback and
+/// [`AeronOrderSubscriber`]; both run on the symbol thread, so the atomics
+/// are only there to share the values, never contended.
+///
+/// Positions are Aeron stream positions at the END of a frame: the same
+/// coordinates as the archive's recording of the stream, which a snapshot
+/// is tagged with and a restart replays from.
+#[derive(Debug)]
+pub struct FrameMarks {
+    session: AtomicI32,
+    /// End position of the last delivered frame; `NO_POSITION` until one.
+    position: AtomicI64,
+    skip_session: AtomicI32,
+    /// Frames of `skip_session` ending at or before this are dropped;
+    /// `NO_POSITION` drops nothing.
+    skip_through: AtomicI64,
+}
+
+const NO_POSITION: i64 = i64::MIN;
+
+impl Default for FrameMarks {
+    fn default() -> Self {
+        Self {
+            session: AtomicI32::new(0),
+            position: AtomicI64::new(NO_POSITION),
+            skip_session: AtomicI32::new(0),
+            skip_through: AtomicI64::new(NO_POSITION),
+        }
+    }
+}
+
+impl FrameMarks {
+    /// (session, end position) of the last frame handed to the engine.
+    pub fn delivered_through(&self) -> Option<(i32, i64)> {
+        let position = self.position.load(Ordering::Relaxed);
+        (position != NO_POSITION).then(|| (self.session.load(Ordering::Relaxed), position))
+    }
+
+    /// Drop the frames of `session` that end at or before `position`: a
+    /// restored snapshot already holds them.
+    pub fn skip_through(&self, session: i32, position: i64) {
+        self.skip_session.store(session, Ordering::Relaxed);
+        self.skip_through.store(position, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn already_applied(&self, session: i32, position: i64) -> bool {
+        position <= self.skip_through.load(Ordering::Relaxed)
+            && session == self.skip_session.load(Ordering::Relaxed)
+    }
+}
+
+/// The last delivered frame is the last applied one only once no
+/// delivered frame waits in the ring (`pending`).
+pub(super) fn applied_through(pending: bool, marks: &FrameMarks) -> Option<(i32, i64)> {
+    if pending { None } else { marks.delivered_through() }
 }
 
 impl PollCallback for OrderInboundCallback {
+    const FRAME_POSITION: bool = true;
+
+    fn on_frame(&mut self, data: &[u8], session_id: i32, position: i64) {
+        if self.marks.already_applied(session_id, position) {
+            return;
+        }
+        self.on_data(data);
+        self.marks.session.store(session_id, Ordering::Relaxed);
+        self.marks.position.store(position, Ordering::Relaxed);
+    }
+
     fn on_data(&mut self, data: &[u8]) {
         // 解析SBE消息：首8字节是header，后续是消息体
         if data.len() < 8 {
@@ -71,6 +142,7 @@ pub struct AeronOrderSubscriber {
     pub(super) image_live: Arc<std::sync::atomic::AtomicI64>,
     pub(super) image_ever: Arc<AtomicU64>,
     pub(super) image_joins: Arc<Mutex<Vec<(i32, i64)>>>,
+    pub(super) marks: Arc<FrameMarks>,
 }
 
 impl AeronOrderSubscriber {
@@ -95,6 +167,7 @@ impl AeronOrderSubscriber {
     ) -> Result<Self, String> {
         let (tx, rx) = RingBuffer::<InboundMsg>::new(ORDER_INBOUND_RING);
         let dropped = Arc::new(AtomicU64::new(0));
+        let marks = Arc::new(FrameMarks::default());
         let live = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let ever = Arc::new(AtomicU64::new(0));
         let joins: Arc<Mutex<Vec<(i32, i64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -107,6 +180,7 @@ impl AeronOrderSubscriber {
                 OrderInboundCallback {
                     tx,
                     dropped: dropped.clone(),
+                    marks: marks.clone(),
                 },
                 ImageTracker {
                     live: live.clone(),
@@ -133,7 +207,32 @@ impl AeronOrderSubscriber {
             image_live: live,
             image_ever: ever,
             image_joins: joins,
+            marks,
         })
+    }
+
+    /// (session, end position) of the last frame the engine has applied:
+    /// the last one delivered, once every delivered frame has been taken
+    /// from the ring. `None` while frames wait in the ring or before any
+    /// frame — a snapshot must not be tagged then.
+    pub fn applied_through(&self) -> Option<(i32, i64)> {
+        applied_through(self.has_pending(), &self.marks)
+    }
+
+    /// Delivered frames still waiting in the inbound ring.
+    pub fn has_pending(&self) -> bool {
+        !self.rx.is_empty()
+    }
+
+    /// Drop this subscription's frames of `session` ending at or before
+    /// `position` (already in a restored snapshot). Set before polling.
+    pub fn skip_through(&self, session: i32, position: i64) {
+        self.marks.skip_through(session, position);
+    }
+
+    /// Images currently live on this subscription (one per publisher).
+    pub fn live_images(&self) -> i64 {
+        self.image_live.load(Ordering::Relaxed)
     }
 
     /// Bounded-replay completion (see PersistSubscriber::replay_image_closed).

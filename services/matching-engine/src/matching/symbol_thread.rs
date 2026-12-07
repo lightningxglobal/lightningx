@@ -22,6 +22,10 @@ pub(crate) fn empty_journal_trade_seed(
 /// Each thread creates its own AeronClient connection — this avoids the 3rd
 /// publication registration hanging when all symbols share one client.
 #[allow(clippy::too_many_arguments)]
+/// Most inputs one symbol-thread loop iteration takes before it does its
+/// periodic work (snapshot, depth, stats) and polls again.
+const MAX_INPUT_BATCH: u32 = 4096;
+
 pub(crate) fn spawn_symbol_thread(
     core_index: usize,
     symbol: String,
@@ -323,6 +327,11 @@ pub(crate) fn spawn_symbol_thread(
                         if let Some((snap_rec, snap_pos)) = snap_bound
                             && rec.recording_id == snap_rec
                         {
+                            // The snapshot holds every frame of this session
+                            // up to snap_pos. When the live join is before
+                            // it, the live image re-delivers [join, snap_pos):
+                            // drop those, nothing is replayed.
+                            subscriber.skip_through(rec.session_id, snap_pos);
                             match replayer.replay_from(
                                 &rec, snap_pos, upper, &orders_channel(), journal_replay_stream,
                             ) {
@@ -424,6 +433,21 @@ pub(crate) fn spawn_symbol_thread(
                 let batch_start = Instant::now();
                 let mut batch_count: u32 = 0;
                 loop {
+                    // Bounded batch: under input that never pauses the
+                    // drain would never end, and the periodic work below
+                    // (snapshots, depth, stats, boot-close retries) would
+                    // never run. The batch ends only once the inbound ring
+                    // is empty (at most one poll's fragments later), so
+                    // every frame delivered so far is applied and a
+                    // snapshot after the batch can be tagged.
+                    if batch_count >= MAX_INPUT_BATCH
+                        && !match replay_sub.as_ref() {
+                            Some(rs) => rs.has_pending(),
+                            None => subscriber.has_pending(),
+                        }
+                    {
+                        break;
+                    }
                     let recovered = if replay_next <= replay_end {
                         Some(execution_log.as_mut().unwrap().read(replay_next).unwrap_or_else(|error| {
                             panic!("[{symbol}] read execution {replay_next}: {error}")
@@ -1032,38 +1056,63 @@ pub(crate) fn spawn_symbol_thread(
                     stats_last = Instant::now();
                 }
 
-                // T4: periodic snapshot (live only). Read the current
-                // recording's exact position IN this single-threaded loop
-                // so it tags precisely the frames consumed, then persist
-                // the resting book. On restart the replay resumes here.
-                if live
+                // T4: periodic snapshot (live only), tagged with the end
+                // position of the last order frame the engine APPLIED, in
+                // the recording of that frame's session. On restart the
+                // replay resumes there. Taken only once every delivered
+                // frame has left the inbound ring (a capped batch can leave
+                // some): `applied_through` is None until then, and the
+                // next iteration retries.
+                let due = live
                     && snapshot_interval_secs > 0
-                    && Instant::now().duration_since(last_snapshot).as_secs() >= snapshot_interval_secs
-                {
+                    && Instant::now().duration_since(last_snapshot).as_secs() >= snapshot_interval_secs;
+                let step = if due {
+                    snapshot_step(true, subscriber.applied_through(), subscriber.live_images())
+                } else {
+                    SnapshotStep::Wait
+                };
+                if let SnapshotStep::SkipPublishers(publishers) = step {
                     last_snapshot = Instant::now();
-                    if let (Some(rt), Some(replayer)) =
-                        (snapshot_rt.as_ref(), journal_replayer.as_mut())
-                    {
-                        if let Ok(recs) = replayer.recordings("aeron", orders_stream) {
-                            if let Some(rec) = recs.last() {
-                                let rec_id = rec.recording_id;
-                                if let Ok(pos) = replayer.recorded_position(rec_id) {
-                                    let snap = engine.snapshot_resting();
-                                    let n = snap.orders.len();
-                                    if let Err(e) = rt.block_on(
-                                        lightning_matching_core::recovery::engine_snapshot::save(
-                                            &snapshot_pool_thread, &symbol, &snap, rec_id, pos,
-                                        ),
-                                    ) {
-                                        tracing::warn!("[{}] snapshot save failed: {e}", symbol);
-                                    } else {
-                                        tracing::info!(
-                                            "[{}] snapshot saved: {} orders @ recording {} pos {}",
-                                            symbol, n, rec_id, pos
-                                        );
-                                    }
+                    // One (recording, position) tag cannot describe the
+                    // input of several concurrent publishers, and the
+                    // journal replays recordings one after another.
+                    tracing::warn!(
+                        "[{}] snapshot skipped: {} publishers on the order stream (journal mode supports one)",
+                        symbol, publishers
+                    );
+                }
+                if let SnapshotStep::Take { session, position: pos } = step {
+                    last_snapshot = Instant::now();
+                    if let (Some(rt), true) = (snapshot_rt.as_ref(), journal_replayer.is_some()) {
+                        // The session's recording, from the archive's
+                        // counter in the shared counters file. Not an archive
+                        // request: those block while the archive is busy
+                        // writing, without keeping this thread's Aeron
+                        // client alive, and the driver then drops the client
+                        // with the order subscription.
+                        match aeron_wrapper::RecordingPositionCounter::find_by_session(&client, session) {
+                            Ok(Some(counter)) => {
+                                let rec_id = counter.recording_id();
+                                let snap = engine.snapshot_resting();
+                                let n = snap.orders.len();
+                                if let Err(e) = rt.block_on(
+                                    lightning_matching_core::recovery::engine_snapshot::save(
+                                        &snapshot_pool_thread, &symbol, &snap, rec_id, pos,
+                                    ),
+                                ) {
+                                    tracing::warn!("[{}] snapshot save failed: {e}", symbol);
+                                } else {
+                                    tracing::info!(
+                                        "[{}] snapshot saved: {} orders @ recording {} pos {}",
+                                        symbol, n, rec_id, pos
+                                    );
                                 }
                             }
+                            Ok(None) => tracing::warn!(
+                                "[{}] snapshot skipped: no active recording of order session {}",
+                                symbol, session
+                            ),
+                            Err(e) => tracing::warn!("[{}] snapshot skipped: {e}", symbol),
                         }
                     }
                 }

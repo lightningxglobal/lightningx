@@ -37,6 +37,33 @@ use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 const CONTROL_PORT: u16 = 19060;
 const SYMBOL: &str = "BTC_USDT";
 
+/// The engine's output, appended to `$TMPDIR/soak-engine-<test pid>.log`.
+fn log_file() -> Stdio {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join(format!("soak-engine-{}.log", std::process::id())))
+        .map(Stdio::from)
+        .unwrap_or(Stdio::null())
+}
+
+/// Fails at once, with how the engine ended, instead of letting a dead
+/// engine surface later as a publish or ack timeout.
+fn assert_engine_alive(engine: &mut ProcGuard, during: &str) {
+    if let Some(status) = engine.exit_status() {
+        use std::os::unix::process::ExitStatusExt;
+        // SIGBUS here has been a page of an mmapped Aeron file that could
+        // not be backed: the driver and archive dirs live under $TMPDIR, and
+        // a full tmpfs or a tmpfs user quota (/tmp on 88) faults on first touch.
+        let hint = if status.signal() == Some(7) {
+            "; SIGBUS: likely $TMPDIR is full or over its tmpfs user quota (the Aeron and archive files are mmapped there); point TMPDIR at a disk with a few GB free"
+        } else {
+            ""
+        };
+        panic!("engine exited during {during}: {status}{hint} (log: $TMPDIR/soak-engine-{}.log)", std::process::id());
+    }
+}
+
 fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     let mut cmd = Command::new(service_bin::path("exchange-engine"));
     cmd.env("DATABASE_URL", pg_url())
@@ -46,8 +73,8 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
         .env("SNAPSHOT_INTERVAL_SECS", "10") // snapshots fire throughout
         .env("ENGINE_IDLE_SPINS", "10000")
         .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(log_file())
+        .stderr(log_file());
     ProcGuard::spawn("engine", &mut cmd)
 }
 
@@ -79,6 +106,23 @@ async fn engine_does_not_degrade_under_sustained_load() {
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
     let _drill_guard = common::DrillGuard::acquire();
+    // The journal-mode engine reads the stored trades at boot (to continue
+    // trade ids) and exits on a database without the schema.
+    let Ok(pg) = lightning_infra::db::create_pool_sized(&pg_url(), 2).await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    lightning_infra::db::run_migrations(&pg).await.expect("migrations");
+    let last_snapshot_seq = |pg: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(snapshot_seq) FROM engine_snapshots WHERE symbol = $1")
+            .bind(SYMBOL)
+            .fetch_one(&pg)
+            .await
+            .expect("snapshot seq")
+            .unwrap_or(0)
+    };
+    let seq_before = last_snapshot_seq(pg.clone()).await;
+    let runtime = tokio::runtime::Handle::current();
     let soak_secs: u64 = std::env::var("SOAK_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -105,6 +149,7 @@ async fn engine_does_not_degrade_under_sustained_load() {
             let deadline = Instant::now() + Duration::from_secs(30);
             let mut warm = false;
             while !warm {
+                assert_engine_alive(&mut engine, "warm-up");
                 assert!(Instant::now() < deadline, "engine never acked");
                 client.do_work();
                 let _ = order_pub.publish_new_order(&order(next_id, Side::Buy, 100, 10, resp_stream, TimeInForce::IOC));
@@ -138,6 +183,7 @@ async fn engine_does_not_degrade_under_sustained_load() {
             let side = if placed % 2 == 0 { Side::Buy } else { Side::Sell };
             let price = if side == Side::Buy { 100 + (placed as i64 % 100) } else { 100_000 + (placed as i64 % 100) };
             wait_for("publish", Duration::from_secs(5), || {
+                assert_engine_alive(&mut engine, "the soak");
                 client.do_work();
                 order_pub.publish_new_order(&order(id, side, price, 5, resp_stream, TimeInForce::GTC)).ok()
             });
@@ -206,6 +252,15 @@ async fn engine_does_not_degrade_under_sustained_load() {
             while updates.poll().is_some() {}
             std::thread::sleep(Duration::from_millis(5));
         }
+
+        // The engine must have taken its periodic snapshots under the
+        // sustained flow (SNAPSHOT_INTERVAL_SECS=10); without them the
+        // restart replays the whole journal and is not snapshot-bounded.
+        let seq_after = runtime.block_on(last_snapshot_seq(pg.clone()));
+        assert!(
+            seq_after > seq_before,
+            "the engine saved no snapshot during the {soak_secs}s soak (snapshot seq stayed {seq_before})"
+        );
 
         eprintln!("soak: {placed} orders over {soak_secs}s — measuring restart replay…");
         engine.kill9();

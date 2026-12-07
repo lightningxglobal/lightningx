@@ -261,6 +261,47 @@ details; deploy the release as one wipe deploy in this order:
 7. Start the market maker and the other customer clients, updated for the customer formats
    below.
 
+#### Engine snapshots are tagged with the last applied order (matching engine only)
+
+In journal mode the engine's periodic snapshot (`engine_snapshots`) is now tagged with the end
+position of the last order frame the engine applied, instead of the archive's recorded position,
+which under sustained input runs ahead of or behind the engine (the restart then refused to boot,
+or would have skipped or repeated orders). The engine also takes up to 4096 inputs per loop
+iteration before its periodic work, so snapshots happen under nonstop input at all.
+
+- **Build:** needs `../aeron-wrapper` with `PollCallback::on_frame` (wrapper commits 24d27e3, 59f1201 and 55949ac,
+  branch `feat/frame-position`); land it in the wrapper checkout before building this version.
+- **Upgrade:** only the matching engine. No wire, journal or archive format changes; migration 044
+  (`engine_snapshots.position_kind`) runs at engine boot.
+- **Old snapshot rows** (kind 0) are never loaded: the first boot after the upgrade replays the
+  whole journal once, then snapshots resume.
+- **Rollback:** safe. An older engine ignores `position_kind` and reads the new rows, whose
+  positions are correct; the rows it writes are kind 0, which a newer engine ignores again.
+- **Journal mode supports one order publisher per symbol (limit, for DR work):** the archive
+  records each publisher session as its own recording and a boot replays recordings one after
+  another, so concurrent publishers on one symbol's order stream (several OMS shards) lose their
+  relative order, and one (recording, position) snapshot tag cannot describe them. With more than
+  one publisher on the stream the engine skips snapshots with a WARN. Sequential publishers (an
+  OMS restart starting a new session) are fine.
+
+#### Order stream ids start at 10000 (all Aeron-connected processes together)
+
+The per-symbol order streams (OMS → matching engine) moved from `10 + index` to `10000 + index`
+(`ORDERS_STREAM_BASE`), and the engine journal's replay streams with them (`11000 + index`).
+With the old ids, an ArchivingMediaDriver's Archive local control endpoint (`aeron:ipc`, its
+default stream 10) subscribed to the first symbol's orders, logged a driver error for every order
+and held that order stream back whenever the Archive thread stalled, so order intake timed out.
+The Archive keeps its stock defaults; no other stream id changed.
+
+- **Upgrade together, no mixed versions:** the matching engine, the OMS (`desk-server` or every
+  `oms` shard) and `journal-replicate`. An old OMS publishes on streams no new engine reads, and
+  the other way round, so orders silently go nowhere.
+- **Journal mode:** the engine looks up its journal recordings by order stream id, so recordings
+  made on the old ids are not replayed. Wipe the Aeron archive and the matcher journal (or start
+  from an empty book) when deploying this change.
+- **Rollback point:** rolling the engine or the OMS back past this change needs the same
+  together-switch and another archive/journal wipe.
+
 #### Customer order protocol (order entry reasons and client order ids)
 
 This version changes only customer-facing formats on top of the formats listed below. Nothing

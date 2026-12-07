@@ -17,8 +17,12 @@ pub fn path(name: &'static str) -> PathBuf {
         .expect("read Cargo profile directory name");
     let profile = if profile == "debug" { "dev" } else { profile };
 
+    // LT_PREBUILT=1: the runner already built every binary, so skip the
+    // per-test cargo call (parallel test processes would queue on the
+    // target-dir lock).
+    let prebuilt = std::env::var_os("LT_PREBUILT").is_some_and(|v| v == "1");
     let mut built = BUILT.get_or_init(Mutex::default).lock().unwrap();
-    if !built.contains(name) {
+    if !prebuilt && !built.contains(name) {
         // Cargo only exposes CARGO_BIN_EXE_* for binaries in the test's own package.
         let target = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .parent()

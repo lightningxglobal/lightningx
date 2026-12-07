@@ -52,7 +52,7 @@ use lightning_transport::aeron::aeron_transport::{DeskDepthSubscriber, DeskOrder
 use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 use lightning_transport::{side_to_wire, tif_to_wire};
 
-const CONTROL_PORT: u16 = 19081;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const PRICE: i64 = 100;
 const MAKER_LOTS: i64 = 1_000_000_000;
@@ -159,14 +159,14 @@ async fn burst_keeps_the_engine_input_non_empty() {
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| orders_stream_for_symbol(SYMBOL));
     let engine_cpus = std::env::var("BURST_ENGINE_CPUS").ok();
-    let _drill_guard = DrillGuard::acquire();
+    let _drill_guard = DrillGuard::exclusive();
     for table in ["engine_snapshots", "orders", "matching_events"] {
         let _ = sqlx::query(&format!("DELETE FROM {table}")).execute(&pg).await;
     }
 
     // Driver: archiving in journal mode, plain otherwise.
     let (aeron_dir, control, _archive, _plain) = if journal {
-        let d = start_archiving_driver(&jar, CONTROL_PORT).expect("archiving driver");
+        let d = start_archiving_driver(&jar, CONTROL_PORT.get()).expect("archiving driver");
         (d.aeron_dir.clone(), Some(d.control_channel.clone()), Some(d), None)
     } else if let Ok(dir) = std::env::var("BURST_AERON_DIR") {
         (dir, None, None, None)

@@ -277,6 +277,12 @@ iteration before its periodic work, so snapshots happen under nonstop input at a
   whole journal once, then snapshots resume.
 - **Rollback:** safe. An older engine ignores `position_kind` and reads the new rows, whose
   positions are correct; the rows it writes are kind 0, which a newer engine ignores again.
+- **Journal mode supports one order publisher per symbol (limit, for DR work):** the archive
+  records each publisher session as its own recording and a boot replays recordings one after
+  another, so concurrent publishers on one symbol's order stream (several OMS shards) lose their
+  relative order, and one (recording, position) snapshot tag cannot describe them. With more than
+  one publisher on the stream the engine skips snapshots with a WARN. Sequential publishers (an
+  OMS restart starting a new session) are fine.
 
 #### Order stream ids start at 10000 (all Aeron-connected processes together)
 

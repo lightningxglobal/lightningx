@@ -206,8 +206,12 @@ async fn burst_keeps_the_engine_input_non_empty() {
     // do_work and the publisher thread only offers.
     let mut order_pub = DeskOrderPublisher::new(client.clone(), &orders_channel(), orders_stream).expect("publisher");
     let mut updates = DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), resp).expect("updates");
-    let mut depth = DeskDepthSubscriber::new(client.clone(), &depth_channel(), DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM)
-        .expect("depth");
+    // BURST_DEPTH=0: no depth subscriber (the engine's depth publication
+    // then has no subscriber and never back-pressures).
+    let mut depth = (std::env::var("BURST_DEPTH").as_deref() != Ok("0")).then(|| {
+        DeskDepthSubscriber::new(client.clone(), &depth_channel(), DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM)
+            .expect("depth")
+    });
     let mut engine = ProcGuard::spawn("engine", &mut cmd).expect("engine");
 
     // Shared between the publishing thread and the consuming thread.
@@ -246,7 +250,10 @@ async fn burst_keeps_the_engine_input_non_empty() {
                 client.do_work();
                 updates.do_work();
                 let p = phase.load(Ordering::Relaxed) as usize;
-                while let Some(m) = updates.poll() {
+                // Bounded per pass, so depth is polled during the burst too
+                // (an unpolled depth subscription back-pressures the engine).
+                for _ in 0..4096 {
+                    let Some(m) = updates.poll() else { break };
                     let cid: u64 = m.client_order_id;
                     let oid: u64 = m.order_id;
                     let kind = m.kind();
@@ -289,8 +296,7 @@ async fn burst_keeps_the_engine_input_non_empty() {
                         }
                     }
                 }
-                depth.do_work();
-                while depth.poll().is_some() {
+                while depth.as_mut().is_some_and(|d| d.poll().is_some()) {
                     let t = now_us();
                     if let Some(prev) = last_depth {
                         depth_gap_us[p] = depth_gap_us[p].max(t - prev);

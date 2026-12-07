@@ -261,6 +261,23 @@ details; deploy the release as one wipe deploy in this order:
 7. Start the market maker and the other customer clients, updated for the customer formats
    below.
 
+#### Engine snapshots are tagged with the last applied order (matching engine only)
+
+In journal mode the engine's periodic snapshot (`engine_snapshots`) is now tagged with the end
+position of the last order frame the engine applied, instead of the archive's recorded position,
+which under sustained input runs ahead of or behind the engine (the restart then refused to boot,
+or would have skipped or repeated orders). The engine also takes up to 4096 inputs per loop
+iteration before its periodic work, so snapshots happen under nonstop input at all.
+
+- **Build:** needs `../aeron-wrapper` with `PollCallback::on_frame` (wrapper commit 24d27e3,
+  branch `feat/frame-position`); land it in the wrapper checkout before building this version.
+- **Upgrade:** only the matching engine. No wire, journal or archive format changes; migration 044
+  (`engine_snapshots.position_kind`) runs at engine boot.
+- **Old snapshot rows** (kind 0) are never loaded: the first boot after the upgrade replays the
+  whole journal once, then snapshots resume.
+- **Rollback:** safe. An older engine ignores `position_kind` and reads the new rows, whose
+  positions are correct; the rows it writes are kind 0, which a newer engine ignores again.
+
 #### Order stream ids start at 10000 (all Aeron-connected processes together)
 
 The per-symbol order streams (OMS → matching engine) moved from `10 + index` to `10000 + index`

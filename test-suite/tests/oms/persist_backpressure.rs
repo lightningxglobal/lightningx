@@ -26,8 +26,6 @@ use common::*;
 use lightning_infra::db;
 use serde_json::json;
 
-const CONTROL_PORT: u16 = 19120;
-const DESK_PORT: u16 = 14120;
 const SYMBOL: &str = "BTC_USDT";
 const JWT: &str = "persist-backpressure-secret-0123456789abcdef0123456789abcd";
 const STALL: Duration = Duration::from_secs(12);
@@ -93,8 +91,9 @@ async fn writers_stopped_then_restarted_lose_no_row() {
     };
     let _guard = DrillGuard::acquire();
     db::run_migrations(&pg).await.expect("migrations");
+    let (control_port, desk_port) = (free_port(), free_port());
     let Ok(driver) =
-        start_archiving_driver_with(&jar, CONTROL_PORT, &["-Daeron.ipc.term.buffer.length=65536"])
+        start_archiving_driver_with(&jar, control_port, &["-Daeron.ipc.term.buffer.length=65536"])
     else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
@@ -119,11 +118,11 @@ async fn writers_stopped_then_restarted_lose_no_row() {
         &control,
         &[
             ("DESK_ID", "0".into()),
-            ("DESK_PORT", DESK_PORT.to_string()),
+            ("DESK_PORT", desk_port.to_string()),
             ("PERSIST_QUEUE_CAP", "256".into()),
         ],
     );
-    let rest = format!("http://127.0.0.1:{DESK_PORT}");
+    let rest = format!("http://127.0.0.1:{desk_port}");
     let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     while !http.get(format!("{rest}/api/tickers")).send().await.is_ok_and(|r| r.status().is_success()) {

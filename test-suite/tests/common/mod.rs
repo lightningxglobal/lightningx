@@ -25,6 +25,58 @@ pub fn jar_path() -> Option<String> {
     .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// A localhost port that is free for both TCP and UDP right now, and that
+/// this process has not handed out before. The OS may give it to someone
+/// else before the child binds it; that race is accepted.
+pub fn free_port() -> u16 {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static GIVEN: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free TCP port");
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_err() {
+            continue;
+        }
+        if GIVEN.lock().unwrap().get_or_insert_with(HashSet::new).insert(port) {
+            return port;
+        }
+    }
+}
+
+/// A `free_port()` taken on first use and fixed for the process, for a
+/// `static` that replaces a `const` port in a file with one test.
+/// Displays as the number, so `format!("{CONTROL_PORT}")` still works.
+pub struct LazyPort(std::sync::OnceLock<u16>);
+
+impl LazyPort {
+    pub const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+    pub fn get(&self) -> u16 {
+        *self.0.get_or_init(free_port)
+    }
+}
+
+impl std::fmt::Display for LazyPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// HTTP client timeout for drills against a freshly started desk. They
+/// check correctness, not latency; under a parallel run the first
+/// register/login (bcrypt cost 12, about 0.6 s in a debug build) took
+/// longer than 5 s when the machine was overloaded.
+pub const DRILL_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Root for test scratch files: `$LT_SCRATCH` when set (on 88 a directory
+/// on the root disk, because /tmp has a per-user quota), else the system
+/// temp dir.
+pub fn scratch_root() -> std::path::PathBuf {
+    std::env::var_os("LT_SCRATCH").map(Into::into).unwrap_or_else(std::env::temp_dir)
+}
+
 pub struct DriverGuard {
     child: Child,
     /// Kills the driver if this test process dies without dropping the
@@ -58,7 +110,7 @@ pub fn start_archiving_driver(jar: &str, control_port: u16) -> std::io::Result<D
 /// driver (e.g. a small IPC term so a stalled subscriber back-pressures
 /// publishers quickly).
 pub fn start_archiving_driver_with(jar: &str, control_port: u16, props: &[&str]) -> std::io::Result<DriverGuard> {
-    let base = std::env::temp_dir().join(format!(
+    let base = scratch_root().join(format!(
         "chaos-{}-{}-{}",
         control_port,
         std::process::id(),
@@ -363,50 +415,85 @@ impl Lcg {
     }
 }
 
-/// Cross-process serialization for the heavy full-topology drills: each
-/// spawns a JVM driver + engine + pg-writer + desk and needs real
-/// wall-clock timing, so running 5-6 of them concurrently (cargo runs
-/// test BINARIES in parallel) starves them and causes spurious timeouts.
-/// This flock-style guard (O_EXCL lockfile + stale-steal) lets only one
-/// heavy drill run at a time; drop releases it. Acquire AFTER the
-/// infra-availability skip checks so skipped drills don't serialize.
+/// Cross-process limit on the heavy full-topology drills: each spawns a
+/// JVM driver, engine, pg-writer and desk and needs real wall-clock
+/// timing, so too many at once starve each other into spurious timeouts.
+///
+/// `LT_DRILL_SLOTS` drills (default 1) may run at once, across every test
+/// process of this user, including another agent's run. A slot is an
+/// flock on `lightning-drill-slot-<i>.lock` in `$LT_LOCK_DIR` (default
+/// the temp dir); the kernel releases it when the process dies, so there
+/// is no stale lock. Acquire AFTER the infra-availability skip checks so
+/// skipped drills don't wait.
 pub struct DrillGuard {
-    path: std::path::PathBuf,
+    _slots: Vec<std::fs::File>,
 }
 
-impl DrillGuard {
-    pub fn acquire() -> Self {
-        let path = std::env::temp_dir().join("lightning-heavy-drill.lock");
-        let deadline = Instant::now() + Duration::from_secs(600);
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Self { path },
-                Err(_) => {
-                    // Steal a stale lock (a panicked drill that never
-                    // released): older than 5 min can't be a live drill.
-                    if let Ok(meta) = std::fs::metadata(&path) {
-                        if let Ok(modified) = meta.modified() {
-                            if modified.elapsed().map(|e| e > Duration::from_secs(300)).unwrap_or(false) {
-                                let _ = std::fs::remove_file(&path);
-                                continue;
-                            }
-                        }
-                    }
-                    assert!(Instant::now() < deadline, "timed out waiting for the heavy-drill lock");
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-        }
+/// Drills in one test process share its database, and each boots its own
+/// OMS, which numbers orders from the largest id in PG: two at once hand
+/// out the same ids. So within a process drills still run one at a time;
+/// the slots only let different processes (each with its own database
+/// under the parallel runner) overlap.
+static IN_PROCESS_BUSY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static IN_PROCESS_FREE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn in_process_lock() {
+    let mut busy = IN_PROCESS_BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    while *busy {
+        busy = IN_PROCESS_FREE.wait(busy).unwrap_or_else(|e| e.into_inner());
     }
+    *busy = true;
 }
 
 impl Drop for DrillGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        *IN_PROCESS_BUSY.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        IN_PROCESS_FREE.notify_one();
+    }
+}
+
+impl DrillGuard {
+    fn slot_files() -> Vec<std::fs::File> {
+        let dir = std::env::var_os("LT_LOCK_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let n = std::env::var("LT_DRILL_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).max(1);
+        (0..n)
+            .map(|i| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(dir.join(format!("lightning-drill-slot-{i}.lock")))
+                    .expect("open drill slot lock")
+            })
+            .collect()
+    }
+
+    /// One slot: any free one.
+    pub fn acquire() -> Self {
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        in_process_lock();
+        let files = Self::slot_files();
+        loop {
+            for file in files.iter() {
+                if file.try_lock().is_ok() {
+                    return Self { _slots: vec![file.try_clone().expect("clone slot file")] };
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for a drill slot");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Every slot: for the soak and throughput tests that need the machine
+    /// to themselves. Slots are taken in order and held, so no deadlock
+    /// with `acquire`, which never waits while holding a slot.
+    pub fn exclusive() -> Self {
+        in_process_lock();
+        let files = Self::slot_files();
+        for file in files.iter() {
+            file.lock().expect("lock drill slot");
+        }
+        Self { _slots: files }
     }
 }
 

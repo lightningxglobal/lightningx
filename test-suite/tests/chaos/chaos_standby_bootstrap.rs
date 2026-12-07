@@ -34,8 +34,8 @@ use lightning_transport::aeron::aeron_transport::{
 };
 use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 
-const SRC_CONTROL_PORT: u16 = 18995;
-const DST_CONTROL_PORT: u16 = 18997;
+static SRC_CONTROL_PORT: common::LazyPort = common::LazyPort::new();
+static DST_CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 
 fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
@@ -77,17 +77,17 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(m1) = start_archiving_driver(&jar, SRC_CONTROL_PORT) else {
+    let _drill_guard = common::DrillGuard::acquire();
+    let Ok(m1) = start_archiving_driver(&jar, SRC_CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start M1 driver");
         return;
     };
-    let Ok(m2) = start_archiving_driver(&jar, DST_CONTROL_PORT) else {
+    let Ok(m2) = start_archiving_driver(&jar, DST_CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start M2 driver");
         return;
     };
     let (m1_dir, m1_ctl) = (m1.aeron_dir.clone(), m1.control_channel.clone());
     let (m2_dir, m2_ctl) = (m2.aeron_dir.clone(), m2.control_channel.clone());
-    let _drill_guard = common::DrillGuard::acquire();
 
     tokio::task::spawn_blocking(move || {
         let resp_stream = order_update_stream_for_desk(0);

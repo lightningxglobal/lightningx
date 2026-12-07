@@ -25,8 +25,8 @@ use lightning_infra::db;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const CONTROL_PORT: u16 = 19010;
-const DESK_PORT: u16 = 14078;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
+static DESK_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const JWT: &str = "chaos-trigger-fire-secret-0123456789abcdef0123456789abcdef00";
 
@@ -42,7 +42,7 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(format!("/tmp/chaos-trig-engine-{}.log", std::process::id()))
+                .open(scratch_root().join(format!("chaos-trig-engine-{}.log", std::process::id())))
                 .map(Stdio::from)
                 .unwrap_or(Stdio::null()),
         )
@@ -62,7 +62,7 @@ fn spawn_pg_writer(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard>
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(format!("/tmp/chaos-trig-pgw-{}.log", std::process::id()))
+                .open(scratch_root().join(format!("chaos-trig-pgw-{}.log", std::process::id())))
                 .map(Stdio::from)
                 .unwrap_or(Stdio::null()),
         )
@@ -70,7 +70,7 @@ fn spawn_pg_writer(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard>
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(format!("/tmp/chaos-trig-pgw-{}.log", std::process::id()))
+                .open(scratch_root().join(format!("chaos-trig-pgw-{}.log", std::process::id())))
                 .map(Stdio::from)
                 .unwrap_or(Stdio::null()),
         );
@@ -96,7 +96,7 @@ fn spawn_desk(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(format!("/tmp/chaos-trig-desk-{}.log", std::process::id()))
+                .open(scratch_root().join(format!("chaos-trig-desk-{}.log", std::process::id())))
                 .map(Stdio::from)
                 .unwrap_or(Stdio::null()),
         )
@@ -209,13 +209,13 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let _drill_guard = common::DrillGuard::acquire();
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
     // Clean residue on our symbol.
     // Close (never delete) leftover triggers on our symbol, so they do not fire here.
     for sql in [
@@ -231,7 +231,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     let _pgw = spawn_pg_writer(&aeron_dir, &control).expect("pg-writer");
     let mut desk = spawn_desk(&aeron_dir, &control).expect("desk");
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(DRILL_HTTP_TIMEOUT)
         .build()
         .unwrap();
     wait_rest_up(&http).await;

@@ -32,7 +32,7 @@ use lightning_transport::aeron::aeron_transport::{
 };
 use lightning_model::{OrderReason, OrderUpdateKind, Side, TimeInForce};
 
-const CONTROL_PORT: u16 = 18960;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const CB_BPS: &str = "500"; // 5% intra-window move trips
 const CB_COOLDOWN_MS: u64 = 3_000;
@@ -80,13 +80,13 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let _drill_guard = common::DrillGuard::acquire();
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
 
     tokio::task::spawn_blocking(move || {
         let client = wait_for("media driver", Duration::from_secs(20), || {

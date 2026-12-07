@@ -39,7 +39,7 @@ use lightning_transport::aeron::aeron_channels::{
 use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
 use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 
-const CONTROL_PORT: u16 = 18950;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const RTO_LIMIT: Duration = Duration::from_secs(180);
 const LEASE_TTL_SECS: &str = "3";
@@ -89,13 +89,13 @@ async fn standby_takes_over_within_rto_and_preserves_state() {
     let _ = sqlx::query("DELETE FROM leader_lease WHERE role = 'engine'")
         .execute(&pg)
         .await;
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let _drill_guard = common::DrillGuard::acquire();
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
 
     // Everything below runs on a blocking thread: Aeron polling + archive
     // contract + process control are synchronous.

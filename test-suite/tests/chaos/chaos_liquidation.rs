@@ -20,8 +20,8 @@ use lightning_infra::db;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const CONTROL_PORT: u16 = 19020;
-const DESK_PORT: u16 = 14079;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
+static DESK_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const JWT: &str = "chaos-liquidation-secret-0123456789abcdef0123456789abcdef0000";
 
@@ -161,13 +161,13 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let _drill_guard = common::DrillGuard::acquire();
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
     for sql in [
         "DELETE FROM positions WHERE symbol = $1",
         // Close (never delete) leftover triggers on the symbol.
@@ -181,7 +181,7 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
     let _pgw = spawn_pg_writer(&aeron_dir, &control).expect("pg-writer");
     let mut desk = spawn_desk(&aeron_dir, &control).expect("desk");
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(DRILL_HTTP_TIMEOUT)
         .build()
         .unwrap();
     wait_rest_up(&http).await;

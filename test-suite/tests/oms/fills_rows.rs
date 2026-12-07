@@ -432,9 +432,8 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, public: bool, a: &(i64,
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_desk_fills() {
-    const CONTROL_PORT: u16 = 19120;
-    const DESK_PORT: u16 = 14120;
-    let Some((pg, driver, _guard)) = prerequisites(CONTROL_PORT).await else {
+    let (control_port, desk_port) = (free_port(), free_port());
+    let Some((pg, driver, _guard)) = prerequisites(control_port).await else {
         return;
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
@@ -447,12 +446,12 @@ async fn single_desk_fills() {
         &control,
         &[
             ("DESK_ID", "0".into()),
-            ("DESK_PORT", DESK_PORT.to_string()),
+            ("DESK_PORT", desk_port.to_string()),
             ("REDIS_URL", redis),
             ("DESK_PUBLIC_MARKET_DATA", "1".into()),
         ],
     );
-    let rest = format!("http://127.0.0.1:{DESK_PORT}");
+    let rest = format!("http://127.0.0.1:{desk_port}");
     let http = http_client();
     wait_ok(&http, &format!("{rest}/api/tickers"), None).await;
 
@@ -471,16 +470,15 @@ async fn single_desk_fills() {
     }
     assert_eq!(users.len(), 2, "need two shard-0 users");
 
-    scenario(&pg, &rest, DESK_PORT, true, &users[0], &users[1]).await;
+    scenario(&pg, &rest, desk_port, true, &users[0], &users[1]).await;
     println!("FILLS-ROWS-TEST-RAN single_desk_fills");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_fills() {
-    const CONTROL_PORT: u16 = 19121;
-    const GATEWAY_PORT: u16 = 14121;
-    const MGMT_PORTS: [u16; 2] = [14122, 14123];
-    let Some((pg, driver, _guard)) = prerequisites(CONTROL_PORT).await else {
+    let (control_port, gateway_port) = (free_port(), free_port());
+    let mgmt_ports = [free_port(), free_port()];
+    let Some((pg, driver, _guard)) = prerequisites(control_port).await else {
         return;
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
@@ -490,7 +488,7 @@ async fn split_fills() {
     let _pg_writer = spawn("pg-writer", &aeron_dir, &control, &[two_shards.clone()]);
     let http = http_client();
     let mut shards = Vec::new();
-    for (shard, port) in MGMT_PORTS.iter().enumerate() {
+    for (shard, port) in mgmt_ports.iter().enumerate() {
         shards.push(spawn(
             "oms",
             &aeron_dir,
@@ -512,10 +510,10 @@ async fn split_fills() {
         &[
             two_shards,
             ("GATEWAY_ID", "7".into()),
-            ("GATEWAY_ADDR", format!("127.0.0.1:{GATEWAY_PORT}")),
+            ("GATEWAY_ADDR", format!("127.0.0.1:{gateway_port}")),
         ],
     );
-    let rest = format!("http://127.0.0.1:{GATEWAY_PORT}");
+    let rest = format!("http://127.0.0.1:{gateway_port}");
     wait_ok(&http, &format!("{rest}/health"), None).await;
 
     // A on shard 0 (the maker), B on shard 1 (the taker); created after the
@@ -526,7 +524,7 @@ async fn split_fills() {
         let user = seeded_user(&pg, &format!("fills_rows_split_{run}_{i}@lightning.test")).await;
         let slot = if user.0 % 2 == 0 { &mut a } else { &mut b };
         if slot.is_none() {
-            let mgmt = format!("http://127.0.0.1:{}", MGMT_PORTS[(user.0 % 2) as usize]);
+            let mgmt = format!("http://127.0.0.1:{}", mgmt_ports[(user.0 % 2) as usize]);
             mgmt_fund(&http, &pg, &mgmt, user.0).await;
             *slot = Some(user);
         }
@@ -536,6 +534,6 @@ async fn split_fills() {
     }
     let (a, b) = (a.expect("a shard-0 user"), b.expect("a shard-1 user"));
 
-    scenario(&pg, &rest, GATEWAY_PORT, false, &a, &b).await;
+    scenario(&pg, &rest, gateway_port, false, &a, &b).await;
     println!("FILLS-ROWS-TEST-RAN split_fills");
 }

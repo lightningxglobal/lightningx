@@ -86,6 +86,7 @@ async fn seed_account(
         ("frozen_atoms", AmountAtoms::from_f64_round(frozen).unwrap().atoms().to_string()),
     ];
     let _: () = conn.hset_multiple(key_account(user_id, asset), &fields).await.unwrap();
+    let _: () = conn.sadd(key_user_assets(user_id), asset).await.unwrap();
 }
 
 #[serial_test::serial]

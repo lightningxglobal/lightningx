@@ -535,7 +535,10 @@ fn unknown_symbol_warns_once_a_minute() {
 async fn pool_exhaustion_and_io_errors_are_503() {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
-    let Ok(pg) = pool_options(2000, 100).max_connections(1).connect(&url).await else {
+    // The acquire timeout also bounds the first connect: at 100 ms a loaded
+    // machine (parallel test run) reported "no PostgreSQL". 1 s still makes
+    // the starved acquire below fail well inside its 2 s bound.
+    let Ok(pg) = pool_options(2000, 1000).max_connections(1).connect(&url).await else {
         println!("skip: no PostgreSQL");
         return;
     };

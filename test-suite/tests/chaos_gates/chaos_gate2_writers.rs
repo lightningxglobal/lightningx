@@ -38,7 +38,7 @@ use lightning_transport::wire::persist_event::{
     TradeInsertV2Payload, pack_str,
 };
 
-const CONTROL_PORT: u16 = 18980;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const PUBLISHER_ID: u16 = 62_002;
 const ORDER_ID_BASE: i64 = 970_000_000;
 const TOTAL_FRAMES: u64 = 2_400;
@@ -214,7 +214,8 @@ async fn both_writers_killed_pg_redis_journal_agree() {
         eprintln!("skip: no Redis");
         return;
     };
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let _drill_guard = common::DrillGuard::acquire();
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
@@ -237,7 +238,6 @@ async fn both_writers_killed_pg_redis_journal_agree() {
         .unwrap_or(8);
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
 
     // Frame kind per seq (mutually exclusive priority: position > risk >
     // account > trade) and expected last-write values per user.

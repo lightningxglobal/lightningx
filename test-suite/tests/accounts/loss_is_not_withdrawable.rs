@@ -155,7 +155,7 @@ async fn start(control_port: u16, desk_port: u16) -> Option<(sqlx::PgPool, Stack
 }
 
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap()
+    reqwest::Client::builder().no_proxy().timeout(DRILL_HTTP_TIMEOUT).build().unwrap()
 }
 
 async fn register_login(http: &reqwest::Client, base: &str, email: &str) -> String {
@@ -363,7 +363,7 @@ async fn force_mark(http: &reqwest::Client, base: &str, price: f64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn realized_loss_is_not_withdrawable() {
-    let Some((pg, stack, _drill, _driver, _procs, _desk)) = start(19080, 14081).await else {
+    let Some((pg, stack, _drill, _driver, _procs, _desk)) = start(free_port(), free_port()).await else {
         return;
     };
     let base = stack.base();
@@ -476,7 +476,7 @@ async fn realized_loss_is_not_withdrawable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unrealized_profit_is_not_transferable_after_restart() {
-    let Some((pg, stack, _drill, _driver, _procs, mut desk)) = start(19090, 14082).await else {
+    let Some((pg, stack, _drill, _driver, _procs, mut desk)) = start(free_port(), free_port()).await else {
         return;
     };
     let base = stack.base();

@@ -74,7 +74,13 @@ pub struct UserTxRegistry {
     slots: Box<[arc_swap::ArcSwapOption<lightning_transport::gateway_link::ws_reply::WsReplySender>]>,
 }
 
+#[cfg(not(test))]
 pub(super) const USER_TX_CAPACITY: usize = 1 << 20; // 1 048 576
+/// Unit tests build a registry per test; a million cells cost about a
+/// second each to build and drop in a debug build, and many seconds when
+/// tests run in parallel. Test user ids stay far below this.
+#[cfg(test)]
+pub(super) const USER_TX_CAPACITY: usize = 1 << 16;
 
 impl UserTxRegistry {
     pub fn new() -> Self {

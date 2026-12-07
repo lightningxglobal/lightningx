@@ -30,7 +30,7 @@ use lightning_transport::aeron::aeron_channels::{
 };
 use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
 
-const CONTROL_PORT: u16 = 19030;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 
 fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
@@ -75,13 +75,13 @@ async fn journaled_order_throughput_and_latency() {
         eprintln!("skip: aeron-all jar not found");
         return;
     };
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let _drill_guard = common::DrillGuard::exclusive();
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
     // The journal-mode engine reads the stored trades at boot (to continue
     // trade ids) and exits on a database without the schema.
     let Ok(pg) = lightning_infra::db::create_pool_sized(&pg_url(), 2).await else {

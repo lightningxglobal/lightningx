@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 
-const CONTROL_PORT: u16 = 18999;
-const DESK_PORT: u16 = 14077;
+static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
+static DESK_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 // 0.01 BTC at quantity_step 1e-6 = 10_000 lots.
 const QTY: f64 = 0.01;
@@ -58,7 +58,7 @@ fn spawn_pg_writer(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard>
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(format!("/tmp/chaos-pgw-{}.log", std::process::id()))
+                .open(scratch_root().join(format!("chaos-pgw-{}.log", std::process::id())))
                 .map(Stdio::from)
                 .unwrap_or(Stdio::null()),
         )
@@ -90,7 +90,7 @@ fn spawn_desk(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(format!("/tmp/chaos-desk-{}.log", std::process::id()))
+                .open(scratch_root().join(format!("chaos-desk-{}.log", std::process::id())))
                 .map(Stdio::from)
                 .unwrap_or(Stdio::null()),
         )
@@ -184,13 +184,13 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT) else {
+    let _drill_guard = common::DrillGuard::acquire();
+    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
 
     // Residue from earlier runs of THIS suite (positions/funding rows on
     // our symbol) would distort funding totals and the orphan guard —
@@ -211,7 +211,7 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
     let mut desk = spawn_desk(&aeron_dir, &control).expect("desk");
 
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(DRILL_HTTP_TIMEOUT)
         .build()
         .unwrap();
     wait_rest_up(&http).await;

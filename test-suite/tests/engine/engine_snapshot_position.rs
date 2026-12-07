@@ -51,6 +51,10 @@ const MAKER_ID: u64 = 1_000_000_000;
 const SWEEP_ID: u64 = 1_000_000_001;
 const UNIT_ID: u64 = 1_000_000_002;
 const RESTARTS: usize = 3;
+/// How long a single publish may wait. After a SIGKILL the dead engine's
+/// subscription holds the publication limit until the driver times its
+/// client out (10 s), so this must be longer than that.
+const PUBLISH_WAIT: Duration = Duration::from_secs(30);
 
 /// Where each restart's SIGKILL lands relative to the snapshot's PG
 /// write (one snapshot per second): anywhere in the stream, as soon as a
@@ -326,7 +330,7 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
 
         // One more 1-lot buy with a known id: its execution gives the
         // quantity of one lot as the engine reports it.
-        wait_for("publish unit buy", Duration::from_secs(5), || {
+        wait_for("publish unit buy", PUBLISH_WAIT, || {
             client.do_work();
             order_pub
                 .publish_new_order(&order(UNIT_ID, Side::Buy, 1, resp, TimeInForce::IOC))
@@ -346,7 +350,7 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
         });
 
         // Sweep what is left of the maker; sum the sweep's executions.
-        wait_for("publish sweep", Duration::from_secs(5), || {
+        wait_for("publish sweep", PUBLISH_WAIT, || {
             client.do_work();
             order_pub
                 .publish_new_order(&order(SWEEP_ID, Side::Buy, MAKER_LOTS, resp, TimeInForce::IOC))

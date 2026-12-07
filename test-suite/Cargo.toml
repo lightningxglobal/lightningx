@@ -154,6 +154,10 @@ name = "engine_snapshot_position"
 path = "tests/engine/engine_snapshot_position.rs"
 
 [[test]]
+name = "burst_input_cap"
+path = "tests/engine/burst_input_cap.rs"
+
+[[test]]
 name = "engine_journal_replay"
 path = "tests/engine/engine_journal_replay.rs"
 

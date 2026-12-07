@@ -3146,8 +3146,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         counter_forward_tx: (!oms_mode).then_some(counter_forward_tx),
         liq_cmd_tx: Some(liq_cmd_tx),
         // Pre-sized so they do not rehash on the order threads (see hot_maps).
-        pending_meta: Arc::new(DashMap::with_capacity(hot_maps::HOT_MAP_CAPACITY)),
-        pending_orders: Arc::new(DashMap::with_capacity(hot_maps::HOT_MAP_CAPACITY)),
+        pending_meta: Arc::new(DashMap::with_capacity(hot_maps::PENDING_MAP_CAPACITY)),
+        pending_orders: Arc::new(DashMap::with_capacity(hot_maps::PENDING_MAP_CAPACITY)),
         last_depth: Arc::new(DashMap::new()),
         last_ticker: Arc::new(DashMap::new()),
         last_trade_price: Arc::new(DashMap::new()),

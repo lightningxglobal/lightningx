@@ -23,6 +23,19 @@ use std::sync::Arc;
 /// `capacity_holds_uniform_keys_without_a_resize`.
 pub(super) const HOT_MAP_CAPACITY: usize = 1_200_000;
 
+/// Boot capacity of `pending_meta` and `pending_orders`, which hold only
+/// orders between entry and the engine's answer: owner decision of
+/// 2026-12-07, at least 500k usable (the largest in-flight count seen on
+/// 88 was 88,778). At 1.2M these two maps cost ~354 MiB RSS and low-load
+/// p50, as order-id churn touches every page
+/// (docs/perf/2026-12-07-oms-presize-remeasure.md). A requested capacity
+/// is a guaranteed minimum; hashbrown rounds 500k x 8/7 up to 2^20
+/// buckets in total, so 917,504 slots are usable (1.83x) for any shard
+/// count from 2 to 1024. Any value from 458,753 up to 917,504 gives the
+/// same 2^20-bucket table; 500k is the one that guarantees the owner's
+/// floor without depending on that rounding.
+pub(super) const PENDING_MAP_CAPACITY: usize = 500_000;
+
 /// The capacity a map had at boot; `grew` reports a growth past it once.
 pub(super) struct GrowthWatch {
     last: usize,
@@ -69,24 +82,36 @@ where
 mod tests {
     use super::*;
 
-    /// Inserting `HOT_MAP_CAPACITY` order ids grows no shard, for this
-    /// host's default shard count and for those of other hosts (128 on the
-    /// perf host). Bucket counts do not depend on the value type.
+    /// Inserting `capacity` order ids grows no shard, for each boot
+    /// capacity, for this host's default shard count and for those of
+    /// other hosts (128 on the perf host). Bucket counts do not depend on
+    /// the value type.
     #[test]
     fn capacity_holds_uniform_keys_without_a_resize() {
-        let mut maps: Vec<DashMap<u64, u64>> = vec![DashMap::with_capacity(HOT_MAP_CAPACITY)];
-        for shards in [4, 16, 64, 128, 256, 1024] {
-            maps.push(DashMap::with_capacity_and_shard_amount(HOT_MAP_CAPACITY, shards));
-        }
-        for map in &maps {
-            let before = map.capacity();
-            assert!(before >= HOT_MAP_CAPACITY * 3 / 2, "every shard keeps 1.5x headroom");
-            // OMS order ids are sequential within a desk's id range.
-            let base = 3_000_000_000u64;
-            for id in base..base + HOT_MAP_CAPACITY as u64 {
-                map.insert(id, id);
+        for (capacity, headroom_pct) in [(HOT_MAP_CAPACITY, 150), (PENDING_MAP_CAPACITY, 180)] {
+            let mut maps: Vec<DashMap<u64, u64>> = vec![DashMap::with_capacity(capacity)];
+            for shards in [4, 16, 64, 128, 256, 1024] {
+                maps.push(DashMap::with_capacity_and_shard_amount(capacity, shards));
             }
-            assert_eq!(map.capacity(), before, "no shard resized below capacity");
+            for map in &maps {
+                let before = map.capacity();
+                assert!(before >= capacity * headroom_pct / 100, "every shard keeps its headroom");
+                // OMS order ids are sequential within a desk's id range.
+                let base = 3_000_000_000u64;
+                for id in base..base + capacity as u64 {
+                    map.insert(id, id);
+                }
+                assert_eq!(map.capacity(), before, "no shard resized below capacity");
+            }
+        }
+    }
+
+    /// The owner's floor: at least 500k usable slots in the pending maps.
+    #[test]
+    fn pending_maps_have_at_least_500k_usable_slots() {
+        for shards in [2, 4, 16, 64, 128, 256, 1024] {
+            let map: DashMap<u64, u64> = DashMap::with_capacity_and_shard_amount(PENDING_MAP_CAPACITY, shards);
+            assert_eq!(map.capacity(), 917_504, "{shards} shards");
         }
     }
 

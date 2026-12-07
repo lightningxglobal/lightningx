@@ -191,7 +191,7 @@ async fn main() -> anyhow::Result<()> {
                         continue;
                     };
                     let mut replay_sub =
-                        PersistSubscriber::new(aeron.clone(), PERSIST_CHANNEL, PERSIST_REPLAY_STREAM)
+                        PersistSubscriber::new(aeron.clone(), &replay.session_channel(PERSIST_CHANNEL), PERSIST_REPLAY_STREAM)
                             .map_err(|e| anyhow::anyhow!("{e}"))
                             .expect("create replay subscriber");
                     // Bounded replay: the archive closes the replay image at

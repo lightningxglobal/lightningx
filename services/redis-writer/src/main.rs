@@ -159,7 +159,7 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             };
             let mut replay_sub =
-                PersistSubscriber::new(aeron.clone(), PERSIST_CHANNEL, replay_stream)
+                PersistSubscriber::new(aeron.clone(), &replay.session_channel(PERSIST_CHANNEL), replay_stream)
                     .map_err(anyhow::Error::msg)
                     .context("create replay subscriber")?;
             let mut replayed = 0u64;

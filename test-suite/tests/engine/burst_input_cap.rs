@@ -412,15 +412,20 @@ async fn burst_keeps_the_engine_input_non_empty() {
     stop.store(true, Ordering::Relaxed);
     let (pcts, fills_by_phase, depth_gap_us, depth_msgs, drain_ms) = consumer.join().expect("consumer");
 
-    // Snapshot rows written during B, and the longest gap between them.
-    let snaps: Vec<i64> = sqlx::query_scalar(
-        "SELECT (EXTRACT(EPOCH FROM created_at) * 1000000)::BIGINT FROM engine_snapshots
-         WHERE symbol = $1 ORDER BY created_at",
-    )
-    .bind(SYMBOL)
-    .fetch_all(&pg)
-    .await
-    .unwrap_or_default();
+    // Snapshots saved during B, and the longest gap between them, from the
+    // engine's "snapshot saved" log lines: the engine keeps only the last
+    // three rows in PG, so the table cannot tell.
+    let snaps: Vec<i64> = std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("snapshot saved"))
+        .filter_map(|l| {
+            // "2026-12-07T05:39:40.136656Z" (27 bytes, after colour codes).
+            let end = l.find("Z\x1b").or_else(|| l.find("Z "))?;
+            let ts = l.get(end.checked_sub(26)?..=end)?;
+            chrono::DateTime::parse_from_rfc3339(ts).ok().map(|t| t.timestamp_micros())
+        })
+        .collect();
     let in_b: Vec<i64> = snaps.into_iter().filter(|t| *t >= b_start_us as i64 && *t <= b_end_us as i64).collect();
     let snap_gap_ms = {
         let mut edges = vec![b_start_us as i64];

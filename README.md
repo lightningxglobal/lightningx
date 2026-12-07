@@ -269,7 +269,7 @@ which under sustained input runs ahead of or behind the engine (the restart then
 or would have skipped or repeated orders). The engine also takes up to 4096 inputs per loop
 iteration before its periodic work, so snapshots happen under nonstop input at all.
 
-- **Build:** needs `../aeron-wrapper` with `PollCallback::on_frame` (wrapper commits 24d27e3 and 59f1201,
+- **Build:** needs `../aeron-wrapper` with `PollCallback::on_frame` (wrapper commits 24d27e3, 59f1201 and 55949ac,
   branch `feat/frame-position`); land it in the wrapper checkout before building this version.
 - **Upgrade:** only the matching engine. No wire, journal or archive format changes; migration 044
   (`engine_snapshots.position_kind`) runs at engine boot.

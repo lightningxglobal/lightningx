@@ -246,10 +246,13 @@ mod tests {
         .await
         .unwrap();
         let pg_state = |uid: i64| AppState { db: Arc::new(pg.clone()), ..crate::entry::rest::test_state(uid) };
+        // "Another user" must be one no test creates: user + 1 is the next
+        // serial id, which a test running concurrently can own, orders and all.
+        let other = user + 1_000_000_000;
 
         let listed = body_json(call_as(user, pg_state(user), "GET", "/api/orders?status=untriggered").await).await;
         let foreign_read =
-            body_json(call_as(user + 1, pg_state(user + 1), "GET", &format!("/api/orders?order_id={trigger}")).await).await;
+            body_json(call_as(other, pg_state(other), "GET", &format!("/api/orders?order_id={trigger}")).await).await;
 
         let trigger_state = pg_state(user);
         let trigger_cancel = call_as(user, trigger_state.clone(), "DELETE", &format!("/api/orders?order_id={trigger}")).await;
@@ -268,7 +271,7 @@ mod tests {
         // answered), so it is submitted again; the other user has nothing.
         let all = call_as(user, pg_state(user), "DELETE", "/api/orders").await;
         let all = (all.status(), body_json(all).await);
-        let none = call_as(user + 1, pg_state(user + 1), "DELETE", "/api/orders?symbol=BTC_USDT").await;
+        let none = call_as(other, pg_state(other), "DELETE", "/api/orders?symbol=BTC_USDT").await;
         let none = (none.status(), body_json(none).await);
 
         // A new trigger answers with its id as a string.
@@ -291,8 +294,8 @@ mod tests {
             None => None,
         };
 
-        let foreign_state = pg_state(user + 1);
-        let foreign = call_as(user + 1, foreign_state.clone(), "DELETE", &format!("/api/orders?order_id={live}")).await;
+        let foreign_state = pg_state(other);
+        let foreign = call_as(other, foreign_state.clone(), "DELETE", &format!("/api/orders?order_id={live}")).await;
         let foreign_status = foreign.status();
 
         for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {

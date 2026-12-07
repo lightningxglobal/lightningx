@@ -58,7 +58,7 @@ fn spawn_pg_writer(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard>
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(format!("/tmp/chaos-pgw-{}.log", std::process::id()))
+                .open(scratch_root().join(format!("chaos-pgw-{}.log", std::process::id())))
                 .map(Stdio::from)
                 .unwrap_or(Stdio::null()),
         )
@@ -90,7 +90,7 @@ fn spawn_desk(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(format!("/tmp/chaos-desk-{}.log", std::process::id()))
+                .open(scratch_root().join(format!("chaos-desk-{}.log", std::process::id())))
                 .map(Stdio::from)
                 .unwrap_or(Stdio::null()),
         )

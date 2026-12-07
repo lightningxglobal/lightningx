@@ -74,13 +74,13 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
+    let _drill_guard = common::DrillGuard::acquire();
     let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
     let _ = sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
         .bind(SYMBOL)
         .execute(&pg)

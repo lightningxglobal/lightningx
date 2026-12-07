@@ -126,13 +126,13 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
         return;
     };
     lightning_infra::db::run_migrations(&pg).await.expect("migrations");
+    let _drill_guard = DrillGuard::acquire();
     let Ok(driver) = start_archiving_driver(&jar, free_port()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = DrillGuard::acquire();
     sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
         .bind(SYMBOL)
         .execute(&pg)

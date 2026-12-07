@@ -145,12 +145,12 @@ async fn posted_marks_gate_transfers_out() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
+    let _drill_guard = DrillGuard::acquire();
     let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
-    let _drill_guard = DrillGuard::acquire();
     // See oms_mgmt_transfer: leftover open orders would stop the boot.
     // Only this test's symbol (its stack's single SYMBOLS value): other
     // symbols' open orders belong to other tests.

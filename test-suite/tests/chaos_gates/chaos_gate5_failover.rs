@@ -89,13 +89,13 @@ async fn standby_takes_over_within_rto_and_preserves_state() {
     let _ = sqlx::query("DELETE FROM leader_lease WHERE role = 'engine'")
         .execute(&pg)
         .await;
+    let _drill_guard = common::DrillGuard::acquire();
     let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
 
     // Everything below runs on a blocking thread: Aeron polling + archive
     // contract + process control are synchronous.

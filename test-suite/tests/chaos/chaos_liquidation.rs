@@ -161,13 +161,13 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
+    let _drill_guard = common::DrillGuard::acquire();
     let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
     for sql in [
         "DELETE FROM positions WHERE symbol = $1",
         // Close (never delete) leftover triggers on the symbol.

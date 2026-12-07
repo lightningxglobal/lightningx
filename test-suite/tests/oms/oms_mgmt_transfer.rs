@@ -168,12 +168,12 @@ async fn transfers_over_the_management_port() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
+    let _drill_guard = DrillGuard::acquire();
     let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
-    let _drill_guard = DrillGuard::acquire();
     // Shared database: this run's engine starts order ids at 1 again, and
     // the OMS boot matches open orders to trades by bare order id, so an
     // open order another test left behind would meet that test's trades

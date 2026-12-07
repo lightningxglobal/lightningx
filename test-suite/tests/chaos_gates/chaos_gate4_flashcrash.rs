@@ -80,13 +80,13 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
+    let _drill_guard = common::DrillGuard::acquire();
     let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _drill_guard = common::DrillGuard::acquire();
 
     tokio::task::spawn_blocking(move || {
         let client = wait_for("media driver", Duration::from_secs(20), || {

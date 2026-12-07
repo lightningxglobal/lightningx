@@ -394,8 +394,16 @@ pub(crate) fn spawn_symbol_thread(
                     // Bounded batch: under input that never pauses the
                     // drain would never end, and the periodic work below
                     // (snapshots, depth, stats, boot-close retries) would
-                    // never run.
-                    if batch_count >= MAX_INPUT_BATCH {
+                    // never run. The batch ends only once the inbound ring
+                    // is empty (at most one poll's fragments later), so
+                    // every frame delivered so far is applied and a
+                    // snapshot after the batch can be tagged.
+                    if batch_count >= MAX_INPUT_BATCH
+                        && !match replay_sub.as_ref() {
+                            Some(rs) => rs.has_pending(),
+                            None => subscriber.has_pending(),
+                        }
+                    {
                         break;
                     }
                     let recovered = if replay_next <= replay_end {

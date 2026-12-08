@@ -197,7 +197,14 @@ impl InputWal {
         file.write_all(&identity)?;
         file.sync_all()?;
         File::open(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
-        let (queue, reader) = RingBuffer::new(capacity);
+        // Fault in the queue before taking customer orders. The allocator reserves
+        // address space, but the first producer write otherwise faults each page.
+        let (mut queue, mut reader) = RingBuffer::new(capacity);
+        for _ in 0..capacity {
+            queue.push(Frame { len: 0, bytes: [0; MAX_FRAME] }).ok().unwrap();
+        }
+        std::hint::black_box(&mut reader);
+        for _ in 0..capacity { std::hint::black_box(reader.pop().unwrap()); }
         let durable = Arc::new(AtomicU64::new(first - 1));
         let progress = durable.clone();
         let stalled = Arc::new(AtomicBool::new(false));

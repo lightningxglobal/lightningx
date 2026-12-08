@@ -38,6 +38,8 @@ mod tests {
         assert_eq!(loaded.routes[&94], (18, 202));
         assert_eq!(loaded.book.orders[0].remaining_lots(), 5);
         assert_eq!(loaded.halted_until, 200);
+        std::fs::write(&path, &bytes[..20]).unwrap();
+        assert_eq!(latest(&dir, &identity).unwrap().unwrap().sequence, 19);
         bytes[12] ^= 1;
         // The last row stores filled_lots 24 bytes from its start.
         let row = bytes.len() - 4 - usize::from(ROW_BLOCK);

@@ -126,6 +126,8 @@ class ManagementTest(unittest.TestCase):
             self.addCleanup(pair.guard.close)
             self.interrupted(pair, "hold")
             pair.call("ingress", "BTC", "hold", epoch=1)
+            with self.assertRaisesRegex(ValueError, "resume pending"):
+                pair.do(dict(self.request, id="opposite", slot="a"))
             self.assertEqual(pair.cancel("handoff")["phase"], "cancelled")
             self.assertEqual(pair.active, {"BTC": ("a", 1), "ETH": ("a", 1)})
             self.assertTrue(all(owner == "a" for owner in pair.owner.values()))

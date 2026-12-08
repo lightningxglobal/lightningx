@@ -60,6 +60,25 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_cannot_cross_a_missing_record_even_if_the_next_crc_is_valid() {
+        let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(&header("BTC_USDT", 7, 1).unwrap()).unwrap();
+        let mut reader = WalReader::open(&path, "BTC_USDT", 7, 1).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let command = InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: 12, participant_id: 3, response_stream_id: 200, _pad: [0; 4],
+        });
+        for seq in [1, 3] {
+            let record = Frame::new(seq, 10, &command);
+            file.write_all(&[record.len]).unwrap();
+            file.write_all(record.body()).unwrap();
+            file.write_all(&crc32c::crc32c(record.body()).to_le_bytes()).unwrap();
+        }
+        assert_eq!(reader.advance_to(3).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn checkpoint_waits_for_a_delayed_wal_append() {
         let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
         let mut log = InputWal::create(&path, "BTC_USDT", 1, 1, 4, 0).unwrap();

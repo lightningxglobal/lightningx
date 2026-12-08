@@ -26,6 +26,14 @@ pub struct EngineSnapshot {
     pub trade_sequence: u64,
 }
 
+/// Complete resting state for local DR, including historical fills.
+#[derive(Debug, Clone)]
+pub struct FifoSnapshot {
+    pub orders: Vec<Order>,
+    pub next_order_id: u64,
+    pub trade_sequence: u64,
+}
+
 pub struct MatchingEngine {
     buy_book: OrderBookWrapper,
     sell_book: OrderBookWrapper,
@@ -162,20 +170,51 @@ impl MatchingEngine {
     /// any matching. The returned orders carry their original id and
     /// timestamp so price-time priority is preserved on restore.
     pub fn snapshot_resting(&self) -> EngineSnapshot {
+        let mut snapshot = self.snapshot_fifo();
+        for order in &mut snapshot.orders {
+            order.quantity_lots = order.remaining_lots();
+            order.filled_lots = 0;
+        }
+        EngineSnapshot { orders: snapshot.orders, next_order_id: snapshot.next_order_id, trade_sequence: snapshot.trade_sequence }
+    }
+
+    /// Export original quantities and cumulative fills in price-level FIFO order.
+    pub fn snapshot_fifo(&self) -> FifoSnapshot {
         let mut orders = Vec::with_capacity(self.orders.len());
         for book in [&self.buy_book, &self.sell_book] {
             book.visit_resting_ids(|id| {
-                let mut order = self.get_order(id).expect("resting order in index");
-                order.quantity_lots = order.remaining_lots();
-                order.filled_lots = 0;
-                orders.push(order);
+                orders.push(self.get_order(id).expect("resting order in index"));
             });
         }
-        EngineSnapshot {
+        FifoSnapshot {
             orders,
             next_order_id: self.next_order_id,
             trade_sequence: self.trade_sequence,
         }
+    }
+
+    /// Construct a silent book and expose it only after all rows have been restored.
+    pub fn from_fifo(config: PoolConfig, snap: &FifoSnapshot) -> Result<Self, String> {
+        let mut book = Self::new(config).map_err(|e| e.to_string())?;
+        for order in &snap.orders {
+            if order.price_ticks <= 0 || order.is_market
+                || order.filled_lots < 0 || order.filled_lots >= order.quantity_lots
+                || !matches!(order.time_in_force, TimeInForce::GTC | TimeInForce::PostOnly)
+            {
+                return Err(format!("invalid resting order {}", order.id));
+            }
+            let crosses = match order.side {
+                Side::Buy => book.best_price_ticks(false).is_some_and(|ask| order.price_ticks >= ask),
+                Side::Sell => book.best_price_ticks(true).is_some_and(|bid| order.price_ticks <= bid),
+            };
+            if crosses {
+                return Err(format!("crossed snapshot at order {}", order.id));
+            }
+            book.add_to_book(*order).map_err(|e| e.to_string())?;
+        }
+        book.next_order_id = snap.next_order_id;
+        book.trade_sequence = snap.trade_sequence;
+        Ok(book)
     }
 
     /// Rebuild a fresh engine from a snapshot. Orders are inserted in the

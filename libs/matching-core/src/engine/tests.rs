@@ -2021,3 +2021,15 @@ fn snapshot_recovers_fifo_when_ids_run_backwards_at_the_same_time() {
     assert!(!restored.contains_order(91));
     assert_eq!(restored.get_order(12).unwrap().remaining_lots(), 7);
 }
+
+#[test]
+fn dr_restore_preserves_original_and_filled_quantity() {
+    let mut old = MatchingEngine::new(PoolConfig::default()).unwrap();
+    old.place_order(Order::new(0, Side::Sell, 100, 9, TimeInForce::GTC, 8)).unwrap();
+    old.place_order(Order::new(9, Side::Buy, 100, 4, TimeInForce::IOC, 11)).unwrap();
+    let fresh = MatchingEngine::from_fifo(PoolConfig::default(), &old.snapshot_fifo()).unwrap();
+    let maker = fresh.get_order(0).unwrap();
+    assert_eq!((maker.quantity_lots, maker.filled_lots), (9, 4));
+    assert_eq!(fresh.get_top_levels(1, false), vec![(100, 5)]);
+    assert_eq!(fresh.last_trade_id(), old.last_trade_id());
+}

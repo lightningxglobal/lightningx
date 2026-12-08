@@ -104,7 +104,7 @@ async fn stored_last_trade_ids(
 /// divergence, …) or returned — and describe it. Polls `is_finished`, so the
 /// symbol threads themselves are untouched.
 async fn watch_symbol_threads(
-    mut handles: Vec<(String, std::thread::JoinHandle<()>)>,
+    handles: &mut Vec<(String, std::thread::JoinHandle<()>)>,
     poll: Duration,
 ) -> String {
     loop {
@@ -407,13 +407,13 @@ mod tests {
             let _ = stop_rx.recv();
         });
         let dead = std::thread::spawn(|| panic!("boot failed"));
-        let handles = vec![
+        let mut handles = vec![
             ("AAA_USDT".to_string(), alive),
             ("BBB_USDT".to_string(), dead),
         ];
         let report = tokio::time::timeout(
             Duration::from_secs(5),
-            watch_symbol_threads(handles, Duration::from_millis(10)),
+            watch_symbol_threads(&mut handles, Duration::from_millis(10)),
         )
         .await
         .expect("watchdog fires");
@@ -425,7 +425,7 @@ mod tests {
 
         let returned = std::thread::spawn(|| {});
         let report = watch_symbol_threads(
-            vec![("CCC_USDT".to_string(), returned)],
+            &mut vec![("CCC_USDT".to_string(), returned)],
             Duration::from_millis(10),
         )
         .await;
@@ -602,6 +602,14 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
 
+    if std::env::args().nth(1).as_deref() == Some("verify-input-wal") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        anyhow::ensure!(args.len() == 4, "usage: verify-input-wal PATH SYMBOL HISTORY FIRST");
+        let last = matching::wal::replay(Path::new(&args[0]), &args[1], args[2].parse()?,
+            args[3].parse()?, |_, _, _| Ok(()))?;
+        println!("last_sequence={last}");
+        return Ok(());
+    }
     let journal_mode = lightning_transport::aeron::journal::archive_config_from_env().is_some();
     let execution_dir = std::env::var_os("MATCHER_EXECUTION_DIR").map(PathBuf::from);
     let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");
@@ -842,6 +850,7 @@ async fn main() -> anyhow::Result<()> {
 
     // ----- Spawn one independent matching thread per symbol ------------------
     // Each thread creates its own AeronClient so publications don't contend.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles = Vec::new();
     for (idx, symbol) in symbols.iter().enumerate() {
         let mut engine = engines.remove(symbol).expect("engine missing");
@@ -880,6 +889,7 @@ async fn main() -> anyhow::Result<()> {
         };
         let handle = spawn_symbol_thread(
             idx,
+            stop.clone(),
             symbol.clone(),
             engine,
             tracer.clone(),
@@ -912,9 +922,17 @@ async fn main() -> anyhow::Result<()> {
         signal = tokio::signal::ctrl_c() => {
             signal?;
             tracing::info!("Shutting down exchange engine...");
+            if std::env::var_os("MATCHER_WAL_DIR").is_some() {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                let mut failed = Vec::new();
+                for (symbol, worker) in handles {
+                    if worker.join().is_err() { failed.push(symbol); }
+                }
+                anyhow::ensure!(failed.is_empty(), "failed to drain input WAL for {failed:?}");
+            }
             Ok(())
         }
-        dead = watch_symbol_threads(handles, Duration::from_millis(100)) => {
+        dead = watch_symbol_threads(&mut handles, Duration::from_millis(100)) => {
             tracing::error!("{dead} — exiting");
             if leader_election {
                 let release = lightning_infra::leader::release(&lease_pool_keep, "engine", &lease_holder);

@@ -28,6 +28,7 @@ const MAX_INPUT_BATCH: u32 = 4096;
 
 pub(crate) fn spawn_symbol_thread(
     core_index: usize,
+    stop: Arc<std::sync::atomic::AtomicBool>,
     symbol: String,
     engine: MatchingEngine,
     tracer: Option<lightning_transport::tracer::ExchangeTracer>,
@@ -50,11 +51,21 @@ pub(crate) fn spawn_symbol_thread(
     std::thread::Builder::new()
         .name(format!("match-{}", symbol))
         .spawn(move || {
+            let role = std::env::var("MATCHER_EXPERIMENT_ROLE").ok();
+            // Spawn before pinning the matching thread. Disk writes must use a housekeeping CPU.
+            let mut input_wal = std::env::var_os("MATCHER_WAL_DIR").map(|dir| {
+                assert_eq!(role.as_deref(), Some("primary"), "input WAL requires a sequenced primary");
+                let history = std::env::var("MATCHER_WAL_HISTORY").expect("WAL history id")
+                    .parse().expect("numeric WAL history id");
+                let path = std::path::PathBuf::from(dir).join(format!("{orders_stream}.wal",
+                    orders_stream = orders_stream_for_symbol(&symbol)));
+                wal::InputWal::create(&path, &symbol, history, 1, 65_536)
+                    .unwrap_or_else(|err| panic!("[{symbol}] create input WAL at {}: {err}", path.display()))
+            });
             pin_current_thread_to_core("ENGINE_MATCH_CORES", core_index, "matching");
             let snapshot_pool_thread = pool; // T4: PG handle for periodic save
             let client = Arc::new(AeronClient::new(&aeron_dir()).expect("AeronClient"));
             let orders_stream = orders_stream_for_symbol(&symbol);
-            let role = std::env::var("MATCHER_EXPERIMENT_ROLE").ok();
             let standby = role.as_deref() == Some("standby");
             let mut subscriber = (!standby).then(|| AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
                 .unwrap_or_else(|e| panic!("[{symbol}] subscriber: {e}")));
@@ -280,6 +291,12 @@ pub(crate) fn spawn_symbol_thread(
             let mut replay_sub: Option<AeronOrderSubscriber> = None;
 
             loop {
+                if input_wal.is_some() && stop.load(std::sync::atomic::Ordering::Acquire)
+                    && !subscriber.as_ref().is_some_and(|sub| sub.has_pending()) {
+                    let last = input_wal.take().unwrap().finish().expect("drain and sync input WAL");
+                    assert_eq!(last, seq, "WAL shutdown endpoint");
+                    return;
+                }
                 // Journal replay phase: start the next pending recording.
                 if replay_sub.is_none() {
                     if let Some(rec) = journal_pending.pop_front() {
@@ -455,6 +472,11 @@ pub(crate) fn spawn_symbol_thread(
                     {
                         break;
                     }
+                    if let Some(wal) = &input_wal {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed)
+                            && !subscriber.as_ref().is_some_and(|sub| sub.has_pending()) { break; }
+                        if !wal.has_capacity().expect("input WAL writer failed") { break; }
+                    }
                     let recovered = if replay_next <= replay_end {
                         Some(execution_log.as_mut().unwrap().read(replay_next).unwrap_or_else(|error| {
                             panic!("[{symbol}] read execution {replay_next}: {error}")
@@ -482,6 +504,9 @@ pub(crate) fn spawn_symbol_thread(
                     let timestamp = recovered_time.unwrap_or_else(now_ns);
                     if let Some(p) = &replica_pub {
                         seq += 1;
+                        if let Some(wal) = &mut input_wal {
+                            wal.append(seq, timestamp, &msg).expect("reserved input WAL slot");
+                        }
                         if !replica::send(p, seq, timestamp, &msg) {
                             failed += 1;
                             if failed == 1 { tracing::error!("[{symbol}] first replica publication failure at {seq}"); }

@@ -38,17 +38,22 @@ pub(super) fn is_next(last: u64, received: u64) -> bool {
 
 // One application-level claim. The wrapper handles transient Aeron ADMIN_ACTION.
 pub(super) fn send(p: &ExclusivePublisher, seq: u64, ts: u64, msg: &InboundMsg) -> bool {
-    let bytes = match msg { InboundMsg::NewOrder(_) => 72, InboundMsg::CancelOrder(_) => 32 };
-    p.claim_and_write(16 + bytes, |frame| {
-        write_stamp(frame, seq, ts);
-        match msg {
-            InboundMsg::NewOrder(req) => sbe::encode_new_order(req, &mut frame[16..]).unwrap(),
-            InboundMsg::CancelOrder(req) => sbe::encode_cancel_order(req, &mut frame[16..]).unwrap(),
-        };
-    }).is_ok()
+    p.claim_and_write(frame_len(msg), |frame| encode(frame, seq, ts, msg)).is_ok()
 }
 
-fn decode(frame: &[u8]) -> Option<(u64, u64, InboundMsg)> {
+pub(super) fn frame_len(msg: &InboundMsg) -> usize {
+    match msg { InboundMsg::NewOrder(_) => 88, InboundMsg::CancelOrder(_) => 48 }
+}
+
+pub(super) fn encode(frame: &mut [u8], seq: u64, ts: u64, msg: &InboundMsg) {
+    write_stamp(frame, seq, ts);
+    match msg {
+        InboundMsg::NewOrder(req) => sbe::encode_new_order(req, &mut frame[16..]).unwrap(),
+        InboundMsg::CancelOrder(req) => sbe::encode_cancel_order(req, &mut frame[16..]).unwrap(),
+    };
+}
+
+pub(super) fn decode(frame: &[u8]) -> Option<(u64, u64, InboundMsg)> {
     let (seq, ts) = read_stamp(frame)?;
     let body = &frame[16..];
     let msg = match (sbe::decode_header(body)?.template_id, body.len()) {

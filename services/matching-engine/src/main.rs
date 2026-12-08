@@ -605,6 +605,12 @@ async fn main() -> anyhow::Result<()> {
     let journal_mode = lightning_transport::aeron::journal::archive_config_from_env().is_some();
     let execution_dir = std::env::var_os("MATCHER_EXECUTION_DIR").map(PathBuf::from);
     let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");
+    let replica_role = std::env::var("MATCHER_EXPERIMENT_ROLE").ok();
+    if let Some(role) = replica_role.as_deref() {
+        anyhow::ensure!(matches!(role, "primary" | "standby") && orders_channel() == "aeron:ipc"
+            && !journal_mode && !leader_election && execution_dir.is_none(),
+            "experimental primary/standby requires plain IPC without election or journals");
+    }
     if separate_ipc_order_sessions_enabled(&orders_channel()) && (journal_mode || leader_election) {
         anyhow::bail!(
             "Separate IPC order sessions require a single engine without Archive or leader election"

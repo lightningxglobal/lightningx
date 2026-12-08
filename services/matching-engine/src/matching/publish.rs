@@ -12,10 +12,10 @@ pub(crate) fn publish_order_update(
     // Journal-replay / standby mode: state is being rebuilt or shadowed,
     // nothing leaves the process — and the per-stream sequence must not
     // advance for messages that were never sent.
-    if !live && capture.is_none() {
+    if !live && capture.is_none() && !publishers.is_empty() {
         return;
     }
-    let idx = response_stream_index(stream_id, publishers.len());
+    let idx = response_stream_index(stream_id, sequences.len());
     let mut sequenced = *msg;
     if let Some(seq) = sequences.get_mut(idx) {
         *seq += 1;
@@ -25,7 +25,7 @@ pub(crate) fn publish_order_update(
     }
     if let Some(events) = capture {
         events.push(ExecutionEvent::OrderUpdate(stream_id, sequenced));
-    } else {
+    } else if live {
         let _ = publishers[idx].publish(&sequenced);
     }
 }

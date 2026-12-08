@@ -54,11 +54,18 @@ pub(crate) fn spawn_symbol_thread(
             let snapshot_pool_thread = pool; // T4: PG handle for periodic save
             let client = Arc::new(AeronClient::new(&aeron_dir()).expect("AeronClient"));
             let orders_stream = orders_stream_for_symbol(&symbol);
-            let mut subscriber =
-                AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
-                    .unwrap_or_else(|e| panic!("[{}] subscriber: {}", symbol, e));
+            let role = std::env::var("MATCHER_EXPERIMENT_ROLE").ok();
+            let standby = role.as_deref() == Some("standby");
+            let mut subscriber = (!standby).then(|| AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
+                .unwrap_or_else(|e| panic!("[{symbol}] subscriber: {e}")));
+            let mut replica_rx = standby.then(|| replica::receiver(&client, -orders_stream));
+            let replica_pub = (role.as_deref() == Some("primary")).then(|| client
+                .add_exclusive_publication("aeron:ipc", -orders_stream).expect("replica IPC publication"));
+            let mut seq = 0u64;
+            let mut failed = 0u64;
+            let mut proof_at = std::env::var("MATCHER_EXPERIMENT_PROOF_AT").ok().map(|n| n.parse::<u64>().expect("proof position"));
             let response_count = response_stream_count();
-            let mut ou_pubs: Vec<AeronOrderUpdatePublisher> = (0..response_count)
+            let mut ou_pubs: Vec<AeronOrderUpdatePublisher> = (0..if standby { 0 } else { response_count })
                 .map(|desk_id| {
                     let stream = order_update_stream_for_desk(desk_id);
                     AeronOrderUpdatePublisher::new(client.clone(), &order_update_channel(), stream)
@@ -67,24 +74,24 @@ pub(crate) fn spawn_symbol_thread(
                         })
                 })
                 .collect();
-            let mut ou_seqs = vec![0_u64; ou_pubs.len()];
+            let mut ou_seqs = vec![0_u64; usize::from(response_count)];
             // (close index, stream index) still to publish: built here at
             // boot, only shrunk in place afterwards.
             let mut boot_pending: Vec<(u32, u16)> = (0..boot_closes.len())
                 .flat_map(|close| (0..ou_pubs.len()).map(move |stream| (close as u32, stream as u16)))
                 .collect();
             let boot_deadline = Instant::now() + BOOT_CLOSE_RETRY;
-            let mut trade_pub =
+            let mut trade_pub = (!standby).then(||
                 AeronTradePublisher::new(client.clone(), &trade_channel(), TRADE_STREAM)
-                    .unwrap_or_else(|e| panic!("[{}] trade_pub: {}", symbol, e));
-            let mut md_pub = AeronMarketDataPublisher::new(
+                    .unwrap_or_else(|e| panic!("[{}] trade_pub: {}", symbol, e)));
+            let mut md_pub = (!standby).then(|| AeronMarketDataPublisher::new(
                 client.clone(),
                 &depth_channel(),
                 DEPTH_STREAM,
                 DEPTH50_STREAM,
                 LEVEL2_STREAM,
             )
-            .unwrap_or_else(|e| panic!("[{}] md_pub: {}", symbol, e));
+            .unwrap_or_else(|e| panic!("[{}] md_pub: {}", symbol, e)));
 
             let mut engine = engine;
             // Listed: one of SYMBOLS, which main checks before spawning.
@@ -305,7 +312,7 @@ pub(crate) fn spawn_symbol_thread(
                             let mut join = None;
                             while join.is_none() && std::time::Instant::now() < deadline {
                                 client.do_work();
-                                join = subscriber
+                                join = subscriber.as_ref().unwrap()
                                     .image_joins()
                                     .into_iter()
                                     .find(|(s, _)| *s == rec.session_id)
@@ -331,7 +338,7 @@ pub(crate) fn spawn_symbol_thread(
                             // up to snap_pos. When the live join is before
                             // it, the live image re-delivers [join, snap_pos):
                             // drop those, nothing is replayed.
-                            subscriber.skip_through(rec.session_id, snap_pos);
+                            subscriber.as_ref().unwrap().skip_through(rec.session_id, snap_pos);
                             match replayer.replay_from(
                                 &rec, snap_pos, upper, &orders_channel(), journal_replay_stream,
                             ) {
@@ -391,7 +398,7 @@ pub(crate) fn spawn_symbol_thread(
                     None => Some(0),
                     Some(h) => h.current_epoch(),
                 };
-                let live = replay_sub.is_none()
+                let live = !standby && replay_sub.is_none()
                     && journal_pending.is_empty()
                     && leader_epoch.is_some();
                 // Boot closes: every response stream (the engine cannot
@@ -427,7 +434,7 @@ pub(crate) fn spawn_symbol_thread(
                 // IPC publishers write directly to mapped memory; no do_work() needed.
                 match replay_sub.as_mut() {
                     Some(rs) => rs.do_work(),
-                    None => subscriber.do_work(),
+                    None => { client.do_work(); }
                 }
 
                 let batch_start = Instant::now();
@@ -443,7 +450,7 @@ pub(crate) fn spawn_symbol_thread(
                     if batch_count >= MAX_INPUT_BATCH
                         && !match replay_sub.as_ref() {
                             Some(rs) => rs.has_pending(),
-                            None => subscriber.has_pending(),
+                            None => subscriber.as_ref().is_some_and(|sub| sub.has_pending()),
                         }
                     {
                         break;
@@ -459,15 +466,27 @@ pub(crate) fn spawn_symbol_thread(
                         let (timestamp, msg) = execution_journal::decode_command(record)
                             .unwrap_or_else(|| panic!("[{symbol}] invalid recorded input {replay_next}"));
                         (msg, Some(timestamp))
+                    } else if let Some(rx) = &mut replica_rx {
+                        let Some((next, ts, msg)) = rx() else { break };
+                        assert!(replica::is_next(seq, next), "[{symbol}] replica gap: after {seq} received {next}");
+                        seq = next;
+                        (msg, Some(ts))
                     } else {
                         let msg = match replay_sub.as_mut() {
                             Some(rs) => rs.poll(),
-                            None => subscriber.poll(),
+                            None => subscriber.as_mut().unwrap().poll(),
                         };
                         let Some(msg) = msg else { break };
                         (msg, None)
                     };
                     let timestamp = recovered_time.unwrap_or_else(now_ns);
+                    if let Some(p) = &replica_pub {
+                        seq += 1;
+                        if !replica::send(p, seq, timestamp, &msg) {
+                            failed += 1;
+                            if failed == 1 { tracing::error!("[{symbol}] first replica publication failure at {seq}"); }
+                        }
+                    }
                     let live = live && recovered.is_none();
                     let encoded = if let Some(log) = execution_log.as_mut() {
                         let Some((id, command)) = execution_journal::encode_command(&msg, timestamp) else {
@@ -889,7 +908,7 @@ pub(crate) fn spawn_symbol_thread(
                                         if let Some(events) = &mut captured {
                                             events.push(ExecutionEvent::Trade(trade));
                                         } else if live {
-                                            let _ = trade_pub.publish(&trade);
+                                            let _ = trade_pub.as_mut().unwrap().publish(&trade);
                                         }
                                         // GC routing metadata for makers this fill fully
                                         // consumed (the engine has already evicted them).
@@ -1001,7 +1020,7 @@ pub(crate) fn spawn_symbol_thread(
                             execution_log.as_mut().unwrap().commit(id, &command, &buffer)
                                 .unwrap_or_else(|error| panic!("[{symbol}] execution commit: {error}"));
                             for output in events.iter() {
-                                output.publish(&mut ou_pubs, &mut trade_pub)
+                                output.publish(&mut ou_pubs, trade_pub.as_mut().unwrap())
                                     .unwrap_or_else(|error| panic!("[{symbol}] committed execution publication: {error:?}"));
                             }
                         }
@@ -1010,6 +1029,21 @@ pub(crate) fn spawn_symbol_thread(
 
                 }
 
+                if proof_at == Some(seq) && batch_count == 0 {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut digest = DefaultHasher::new();
+                    let book = engine.snapshot_resting();
+                    lightning_matching_core::recovery::engine_snapshot::serialize(&book).hash(&mut digest);
+                    for order in &book.orders { uid_map.get(&order.id).hash(&mut digest); }
+                    let mut counts: Vec<_> = open_counts.iter().collect();
+                    counts.sort_unstable_by_key(|(owner, _)| *owner);
+                    counts.hash(&mut digest);
+                    (last_trade_ticks, halted, breaker.window_start_ns, breaker.window_open_ticks,
+                        breaker.halted_until_ns, &ou_seqs).hash(&mut digest);
+                    tracing::info!("replica-proof symbol={symbol} seq={seq} failed={failed} trades={} book={} digest={:016x}",
+                        book.trade_sequence, book.orders.len(), digest.finish());
+                    proof_at = None;
+                }
                 // Journal replay end detection: the bounded replay closes
                 // its image at the configured length — image-close plus a
                 // drained ring is the exact completion signal.
@@ -1067,7 +1101,7 @@ pub(crate) fn spawn_symbol_thread(
                     && snapshot_interval_secs > 0
                     && Instant::now().duration_since(last_snapshot).as_secs() >= snapshot_interval_secs;
                 let step = if due {
-                    snapshot_step(true, subscriber.applied_through(), subscriber.live_images())
+                    snapshot_step(true, subscriber.as_ref().unwrap().applied_through(), subscriber.as_ref().unwrap().live_images())
                 } else {
                     SnapshotStep::Wait
                 };
@@ -1139,7 +1173,7 @@ pub(crate) fn spawn_symbol_thread(
                     snap.num_bids = num_bids as u8;
                     snap.num_asks = num_asks as u8;
                     if num_bids > 0 && num_asks > 0 {
-                        let _ = md_pub.publish_depth(&snap);
+                        let _ = md_pub.as_mut().unwrap().publish_depth(&snap);
                         did_work = true;
                     }
                 }

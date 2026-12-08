@@ -3,6 +3,7 @@ use super::*;
 mod decode;
 mod guards;
 mod publish;
+mod replica;
 mod snapshot_gate;
 mod streams;
 mod symbol_thread;

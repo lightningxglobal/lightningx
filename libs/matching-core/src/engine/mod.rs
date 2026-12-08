@@ -162,24 +162,15 @@ impl MatchingEngine {
     /// any matching. The returned orders carry their original id and
     /// timestamp so price-time priority is preserved on restore.
     pub fn snapshot_resting(&self) -> EngineSnapshot {
-        let mut orders: Vec<Order> = self
-            .orders
-            .values()
-            .filter_map(|location| self.pools.orders.get(location.order_pool_idx).copied())
-            .map(|mut o| {
-                // Persist the LIVE remaining as the quantity; filled is
-                // folded in so a restored order is a fresh resting order
-                // of size = remaining.
-                let remaining = o.remaining_lots();
-                o.quantity_lots = remaining;
-                o.filled_lots = 0;
-                o
-            })
-            .filter(|o| o.quantity_lots > 0)
-            .collect();
-        // Canonical order: timestamp then id — FIFO within a price level
-        // is reproduced when these are re-inserted in this order.
-        orders.sort_unstable_by_key(|o| (o.timestamp, o.id));
+        let mut orders = Vec::with_capacity(self.orders.len());
+        for book in [&self.buy_book, &self.sell_book] {
+            book.visit_resting_ids(|id| {
+                let mut order = self.get_order(id).expect("resting order in index");
+                order.quantity_lots = order.remaining_lots();
+                order.filled_lots = 0;
+                orders.push(order);
+            });
+        }
         EngineSnapshot {
             orders,
             next_order_id: self.next_order_id,
@@ -188,7 +179,7 @@ impl MatchingEngine {
     }
 
     /// Rebuild a fresh engine from a snapshot. Orders are inserted in the
-    /// snapshot's canonical (timestamp, id) order via the normal resting
+    /// snapshot's price-level FIFO order via the normal resting
     /// path; because the set is non-crossing by construction, no trades
     /// occur. Returns the count restored.
     pub fn restore_resting(&mut self, snap: &EngineSnapshot) -> usize {

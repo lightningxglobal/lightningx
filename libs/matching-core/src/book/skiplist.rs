@@ -431,6 +431,21 @@ impl SkipList {
         self.best_price = None;
     }
 
+    /// Visit levels in price priority and orders in their actual matching order.
+    pub(crate) fn visit_resting_ids(&self, mut visit: impl FnMut(u64)) {
+        let mut level = self.node(self.head).forward[0];
+        while level != NONE {
+            let price = self.node(level);
+            let mut next = price.orders.front();
+            while let Some(index) = next {
+                let entry = self.list_pool.get(index).expect("live price queue entry");
+                visit(entry.order_id);
+                next = entry.next;
+            }
+            level = price.forward[0];
+        }
+    }
+
     /// 获取前N个价格档位（用于生成快照）
     pub fn get_top_levels(&self, limit: usize) -> Vec<(PriceTicks, QuantityLots)> {
         let mut result = Vec::new();

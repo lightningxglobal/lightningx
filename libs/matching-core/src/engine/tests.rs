@@ -2007,3 +2007,17 @@ mod trade_ids {
         assert_eq!(ids(&rs[2]), vec![3]);
     }
 }
+
+#[test]
+fn snapshot_recovers_fifo_when_ids_run_backwards_at_the_same_time() {
+    let mut old = MatchingEngine::new(PoolConfig::default()).unwrap();
+    for id in [91, 12] {
+        old.place_order(Order::new(id, Side::Sell, 105, 7, TimeInForce::GTC, 100)).unwrap();
+    }
+    old.place_order(Order::new(92, Side::Buy, 105, 2, TimeInForce::IOC, 101)).unwrap();
+    let mut restored = MatchingEngine::new(PoolConfig::default()).unwrap();
+    assert_eq!(restored.restore_resting(&old.snapshot_resting()), 2);
+    restored.place_order(Order::new(93, Side::Buy, 105, 5, TimeInForce::IOC, 102)).unwrap();
+    assert!(!restored.contains_order(91));
+    assert_eq!(restored.get_order(12).unwrap().remaining_lots(), 7);
+}

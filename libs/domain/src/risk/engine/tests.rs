@@ -56,7 +56,10 @@ fn reserve_margin_succeeds_when_sufficient() {
 fn reserve_margin_fails_when_insufficient() {
     let (engine, user_id) = make_engine_with_account(5_000 * A);
     let result = engine.check_and_reserve_margin(user_id, 10_000 * A);
-    assert_eq!(result, Err(lightning_model::OrderReason::InsufficientMargin));
+    assert_eq!(
+        result,
+        Err(lightning_model::OrderReason::InsufficientMargin)
+    );
     let state = engine.accounts.get(&user_id).unwrap();
     use std::sync::atomic::Ordering::Relaxed;
     assert_eq!(state.available_margin.load(Relaxed), 5_000 * A);
@@ -66,7 +69,9 @@ fn reserve_margin_fails_when_insufficient() {
 #[test]
 fn release_restores_available_margin() {
     let (engine, user_id) = make_engine_with_account(100_000 * A);
-    engine.check_and_reserve_margin(user_id, 10_000 * A).unwrap();
+    engine
+        .check_and_reserve_margin(user_id, 10_000 * A)
+        .unwrap();
     engine.release_order_margin(user_id, 10_000 * A);
     let state = engine.accounts.get(&user_id).unwrap();
     use std::sync::atomic::Ordering::Relaxed;
@@ -79,7 +84,9 @@ fn release_never_exceeds_remaining_order_margin() {
     let engine = RiskEngine::new();
     let user_id = 1;
     engine.initialize_account(user_id, 100_000 * A);
-    engine.check_and_reserve_margin(user_id, 10_000 * A).unwrap();
+    engine
+        .check_and_reserve_margin(user_id, 10_000 * A)
+        .unwrap();
 
     assert_eq!(engine.release_order_margin(user_id, 20_000 * A), 10_000 * A);
     assert_eq!(engine.release_order_margin(user_id, 20_000 * A), 0);
@@ -112,10 +119,12 @@ fn concurrent_reserve_one_must_fail() {
             let e = engine.clone();
             let s = success.clone();
             let f = failure.clone();
-            std::thread::spawn(move || match e.check_and_reserve_margin(user_id, 10_000 * A) {
-                Ok(_) => s.fetch_add(1, Ordering::Relaxed),
-                Err(_) => f.fetch_add(1, Ordering::Relaxed),
-            })
+            std::thread::spawn(
+                move || match e.check_and_reserve_margin(user_id, 10_000 * A) {
+                    Ok(_) => s.fetch_add(1, Ordering::Relaxed),
+                    Err(_) => f.fetch_add(1, Ordering::Relaxed),
+                },
+            )
         })
         .collect();
     for h in handles {
@@ -137,8 +146,15 @@ fn liquidation_pending_account_rejected() {
     if let Some(mut entry) = engine.accounts.get_mut(&user_id) {
         entry.status = RiskStatus::LiquidationPending;
     }
-    assert_eq!(engine.check_and_reserve_margin(user_id, 1_000 * A), Err(lightning_model::OrderReason::AccountRestricted));
-    assert_eq!(engine.check_and_reserve_margin(12_345, 1), Err(lightning_model::OrderReason::InsufficientMargin), "no account");
+    assert_eq!(
+        engine.check_and_reserve_margin(user_id, 1_000 * A),
+        Err(lightning_model::OrderReason::AccountRestricted)
+    );
+    assert_eq!(
+        engine.check_and_reserve_margin(12_345, 1),
+        Err(lightning_model::OrderReason::InsufficientMargin),
+        "no account"
+    );
 }
 
 // ── on_fill tests ──────────────────────────────────────────────────────────
@@ -164,24 +180,69 @@ fn open_interest_tracks_position_lifecycle() {
     assert_eq!(engine.symbol_open_interest_lots(&sym), 0);
 
     // Open long 100k lots → OI 100k.
-    engine.on_fill(uid, sym, Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        uid,
+        sym,
+        Side::Buy,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     assert_eq!(engine.symbol_open_interest_lots(&sym), QTY_LOTS);
 
     // Add 50k → OI 150k.
-    engine.check_and_reserve_margin(uid, MARGIN_ATOMS / 2).unwrap();
-    engine.on_fill(uid, sym, Side::Buy, PRICE_TICKS, QTY_LOTS / 2, MARGIN_ATOMS / 2,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
-    assert_eq!(engine.symbol_open_interest_lots(&sym), QTY_LOTS + QTY_LOTS / 2);
+    engine
+        .check_and_reserve_margin(uid, MARGIN_ATOMS / 2)
+        .unwrap();
+    engine.on_fill(
+        uid,
+        sym,
+        Side::Buy,
+        PRICE_TICKS,
+        QTY_LOTS / 2,
+        MARGIN_ATOMS / 2,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+    assert_eq!(
+        engine.symbol_open_interest_lots(&sym),
+        QTY_LOTS + QTY_LOTS / 2
+    );
 
     // Close 50k (sell) → OI back to 100k.
-    engine.on_fill(uid, sym, Side::Sell, PRICE_TICKS, QTY_LOTS / 2, 0,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        uid,
+        sym,
+        Side::Sell,
+        PRICE_TICKS,
+        QTY_LOTS / 2,
+        0,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     assert_eq!(engine.symbol_open_interest_lots(&sym), QTY_LOTS);
 
     // Close fully → OI 0.
-    engine.on_fill(uid, sym, Side::Sell, PRICE_TICKS, QTY_LOTS, 0,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        uid,
+        sym,
+        Side::Sell,
+        PRICE_TICKS,
+        QTY_LOTS,
+        0,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     assert_eq!(engine.symbol_open_interest_lots(&sym), 0);
 }
 
@@ -191,22 +252,54 @@ fn position_and_oi_limits_enforced_o1() {
     let sym = btc_sym();
 
     // Disabled limits always pass.
-    assert!(engine.check_position_limit(uid, &sym, i64::MAX / 2, 0).is_ok());
+    assert!(
+        engine
+            .check_position_limit(uid, &sym, i64::MAX / 2, 0)
+            .is_ok()
+    );
     assert!(engine.check_symbol_oi_limit(&sym, i64::MAX / 2, 0).is_ok());
 
     // No position yet: order up to the cap passes, beyond fails.
     assert!(engine.check_position_limit(uid, &sym, 100, 100).is_ok());
-    assert_eq!(engine.check_position_limit(uid, &sym, 101, 100), Err(lightning_model::OrderReason::PositionLimit));
+    assert_eq!(
+        engine.check_position_limit(uid, &sym, 101, 100),
+        Err(lightning_model::OrderReason::PositionLimit)
+    );
 
     // Open 100k lots, cap 150k: 50k more ok, 50k+1 rejected.
-    engine.on_fill(uid, sym, Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
-    assert!(engine.check_position_limit(uid, &sym, QTY_LOTS / 2, QTY_LOTS + QTY_LOTS / 2).is_ok());
-    assert!(engine.check_position_limit(uid, &sym, QTY_LOTS / 2 + 1, QTY_LOTS + QTY_LOTS / 2).is_err());
+    engine.on_fill(
+        uid,
+        sym,
+        Side::Buy,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
+    assert!(
+        engine
+            .check_position_limit(uid, &sym, QTY_LOTS / 2, QTY_LOTS + QTY_LOTS / 2)
+            .is_ok()
+    );
+    assert!(
+        engine
+            .check_position_limit(uid, &sym, QTY_LOTS / 2 + 1, QTY_LOTS + QTY_LOTS / 2)
+            .is_err()
+    );
 
     // Market-wide OI cap counts everyone's positions.
-    assert!(engine.check_symbol_oi_limit(&sym, QTY_LOTS, 2 * QTY_LOTS).is_ok());
-    assert_eq!(engine.check_symbol_oi_limit(&sym, QTY_LOTS + 1, 2 * QTY_LOTS), Err(lightning_model::OrderReason::OpenInterestLimit));
+    assert!(
+        engine
+            .check_symbol_oi_limit(&sym, QTY_LOTS, 2 * QTY_LOTS)
+            .is_ok()
+    );
+    assert_eq!(
+        engine.check_symbol_oi_limit(&sym, QTY_LOTS + 1, 2 * QTY_LOTS),
+        Err(lightning_model::OrderReason::OpenInterestLimit)
+    );
 
     // Saturating add: no overflow panic at extreme values.
     assert!(engine.check_position_limit(uid, &sym, i64::MAX, 1).is_err());
@@ -596,14 +689,34 @@ fn adl_clears_bankrupt_position_and_conserves() {
     // Bankrupt-to-be long, thin.
     engine.initialize_account(1, 60_000 * A);
     engine.check_and_reserve_margin(1, MARGIN_ATOMS).unwrap();
-    engine.on_fill(1, btc_sym(), Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        1,
+        btc_sym(),
+        Side::Buy,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     // Two shorts: A high-profit/high-score, B low.
     for (uid, qty, margin) in [(2, 80_000, 40_000 * A), (3, 40_000, 200_000 * A)] {
         engine.initialize_account(uid, 1_000_000 * A);
         engine.check_and_reserve_margin(uid, margin).unwrap();
-        engine.on_fill(uid, btc_sym(), Side::Sell, PRICE_TICKS, qty, margin,
-            NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+        engine.on_fill(
+            uid,
+            btc_sym(),
+            Side::Sell,
+            PRICE_TICKS,
+            qty,
+            margin,
+            NOTIONAL_SCALE,
+            LEVERAGE,
+            MAINT_BPS,
+            0,
+        );
     }
     // Inject an extra loss (think: funding payments) so settling at
     // the bankruptcy price still leaves a deficit — bankruptcy-price
@@ -631,14 +744,20 @@ fn adl_clears_bankrupt_position_and_conserves() {
         RiskStatus::Bankruptcy,
         "deep insolvency goes straight to Bankruptcy (no liq event) — the hole ADL fills"
     );
-    assert!(engine.positions.get(&(1, btc_sym())).is_some(), "position hangs pre-ADL");
+    assert!(
+        engine.positions.get(&(1, btc_sym())).is_some(),
+        "position hangs pre-ADL"
+    );
 
     let events = engine.run_adl(btc_sym(), NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, |_| ());
     assert!(!events.is_empty(), "ADL must fire");
     // Highest score (user 2: bigger uPnL per margin) deleverages first.
     assert_eq!(events[0].counterparty_user_id, 2);
     // Bankrupt position fully cleared, account settled to zero equity.
-    assert!(engine.positions.get(&(1, btc_sym())).is_none(), "hung position cleared");
+    assert!(
+        engine.positions.get(&(1, btc_sym())).is_none(),
+        "hung position cleared"
+    );
     let b = engine.accounts.get(&1).unwrap();
     assert_eq!(b.equity, 0, "deficit socialized, account zeroed");
     assert_eq!(b.status, RiskStatus::Normal, "flat & settled");
@@ -681,19 +800,38 @@ fn adl_clears_bankrupt_position_and_conserves() {
 fn reduce_only_gate() {
     let (engine, uid) = setup_with_reserved(10_000_000 * A);
     // No position: reduce-only is rejected.
-    assert_eq!(engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 10), Err(lightning_model::OrderReason::ReduceOnlyWouldIncrease));
+    assert_eq!(
+        engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 10),
+        Err(lightning_model::OrderReason::ReduceOnlyWouldIncrease)
+    );
     // Open a LONG 100k.
-    engine.on_fill(uid, btc_sym(), Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        Side::Buy,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     // A SELL reduces the long → allowed, capped to position size.
-    assert_eq!(engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 30_000), Ok(30_000));
+    assert_eq!(
+        engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 30_000),
+        Ok(30_000)
+    );
     assert_eq!(
         engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 999_999),
         Ok(QTY_LOTS),
         "over-size reduce-only caps to the position"
     );
     // A BUY would INCREASE the long → rejected.
-    assert_eq!(engine.check_reduce_only(uid, &btc_sym(), Side::Buy, 10), Err(lightning_model::OrderReason::ReduceOnlyWouldIncrease));
+    assert_eq!(
+        engine.check_reduce_only(uid, &btc_sym(), Side::Buy, 10),
+        Err(lightning_model::OrderReason::ReduceOnlyWouldIncrease)
+    );
 }
 
 #[test]
@@ -702,14 +840,35 @@ fn leverage_tier_gate_counts_existing_exposure() {
     let (engine, uid) = setup_with_reserved(10_000_000 * A);
     // No position yet: a small order at 10x passes.
     let small = 500 * 100_000_000; // $500 notional
-    assert!(engine.check_leverage_tier(uid, &btc_sym(), small, NOTIONAL_SCALE, &tiers, 10).is_ok());
+    assert!(
+        engine
+            .check_leverage_tier(uid, &btc_sym(), small, NOTIONAL_SCALE, &tiers, 10)
+            .is_ok()
+    );
     // A $6000 order at 10x exceeds the 5_000-USDT/10x tier → only 5x.
     let big = 6_000 * 100_000_000;
-    assert_eq!(engine.check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 10), Err(lightning_model::OrderReason::PositionLimit));
-    assert!(engine.check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 5).is_ok());
+    assert_eq!(
+        engine.check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 10),
+        Err(lightning_model::OrderReason::PositionLimit)
+    );
+    assert!(
+        engine
+            .check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 5)
+            .is_ok()
+    );
     // Existing exposure counts: open $5,000, then even $1 more at 10x trips.
-    engine.on_fill(uid, btc_sym(), Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        Side::Buy,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     assert!(
         engine
             .check_leverage_tier(uid, &btc_sym(), 100_000_000, NOTIONAL_SCALE, &tiers, 10)
@@ -717,7 +876,11 @@ fn leverage_tier_gate_counts_existing_exposure() {
         "tier must include current position notional"
     );
     // Disabled tiers always pass.
-    assert!(engine.check_leverage_tier(uid, &btc_sym(), i64::MAX / 2, NOTIONAL_SCALE, &[], 125).is_ok());
+    assert!(
+        engine
+            .check_leverage_tier(uid, &btc_sym(), i64::MAX / 2, NOTIONAL_SCALE, &[], 125)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -1327,7 +1490,11 @@ fn end_to_end_open_hold_liquidate() {
     //       = -497_500 × 100 = -49_750 cents  (-$497.50)
     // ×1e6 → atoms (S2), mirroring the engine's settlement math.
     let realized_pnl: i64 = (liq_price_ticks - ENTRY_TICKS) * QTY_LOTS / SCALE * 1_000_000;
-    assert_eq!(realized_pnl, -49_750 * 1_000_000, "pre-computed realized PnL");
+    assert_eq!(
+        realized_pnl,
+        -49_750 * 1_000_000,
+        "pre-computed realized PnL"
+    );
 
     // Insurance fund = (actual_fill - liq_price) × qty / scale (sell side, sign=+1)
     //   = (4_600_000 - 4_502_500) × 100_000 / 1_000_000
@@ -1420,8 +1587,18 @@ fn hydrate_guard_prevents_false_liquidation() {
     engine.initialize_account(uid, 52_600 * A);
     engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
     // Open a short position (entry == mark → unrealized_pnl == 0 at open).
-    engine.on_fill(uid, btc_sym(), Side::Sell, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        Side::Sell,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
 
     // Manually corrupt equity to simulate a stale (negative) value as would
     // happen right after hydration from a DB snapshot, before update_mark_price.
@@ -1452,8 +1629,18 @@ fn test_liq_fill_conservation() {
     use std::sync::atomic::Ordering::Relaxed;
     let (engine, uid) = setup_with_reserved(500_000 * A);
     // Open long at $50,000.
-    engine.on_fill(uid, btc_sym(), Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        Side::Buy,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
 
     if let Some(mut acct) = engine.accounts.get_mut(&uid) {
         acct.status = RiskStatus::Liquidating;
@@ -1471,8 +1658,18 @@ fn test_liq_fill_conservation() {
     // Liquidation fill: fill_margin_atoms = 0 (no reservation), liq_price_ticks set.
     let liq_ticks = 4_900_000i64;
     let fill_ticks = 4_980_000i64;
-    engine.on_fill(uid, btc_sym(), Side::Sell, fill_ticks, QTY_LOTS, 0,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, liq_ticks);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        Side::Sell,
+        fill_ticks,
+        QTY_LOTS,
+        0,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        liq_ticks,
+    );
 
     let acct = engine.accounts.get(&uid).unwrap();
     let eq_after = acct.available_margin.load(Relaxed)
@@ -1499,8 +1696,18 @@ fn flip_margin_conservation() {
 
     // Reserve and open a long 100k lots at $50,000.
     engine.check_and_reserve_margin(uid, MARGIN_ATOMS).unwrap();
-    engine.on_fill(uid, btc_sym(), Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        Side::Buy,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
 
     // Reserve margin for a sell 150k lots (closes 100k long and opens 50k short).
     // Use an odd qty (150_001) to provoke integer dust in flip_margin computation.
@@ -1515,8 +1722,18 @@ fn flip_margin_conservation() {
     drop(acct_before);
 
     // Flip: sell 150_001 lots → close 100k long, open 50_001 short.
-    engine.on_fill(uid, btc_sym(), Side::Sell, PRICE_TICKS, flip_qty, flip_margin,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        uid,
+        btc_sym(),
+        Side::Sell,
+        PRICE_TICKS,
+        flip_qty,
+        flip_margin,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
 
     let acct_after = engine.accounts.get(&uid).unwrap();
     let eq_after = acct_after.available_margin.load(Relaxed)
@@ -1540,7 +1757,18 @@ fn restart_with_mark(mark_ticks: i64) -> Arc<RiskEngine> {
     let sym = btc_sym();
     let (a, uid) = make_engine_with_account(1000 * A);
     a.check_and_reserve_margin(uid, 100 * A).unwrap();
-    a.on_fill(uid, sym, Side::Buy, 1_000_000, 1_000, 100 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    a.on_fill(
+        uid,
+        sym,
+        Side::Buy,
+        1_000_000,
+        1_000,
+        100 * A,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     a.force_mark_price_for_test(sym, mark_ticks);
     a.update_mark_price(sym, mark_ticks, NOTIONAL_SCALE);
     let snap = a.account_snapshot(uid).unwrap();
@@ -1611,7 +1839,10 @@ fn account_snapshot_bumps_version_and_restore_keeps_it() {
 #[test]
 fn rebuild_order_margin_moves_available_by_the_difference() {
     let engine = RiskEngine::new();
-    engine.accounts.insert(7, restore_account(7, 1000, 100, 300, Some(1000), 4, RiskStatus::Normal));
+    engine.accounts.insert(
+        7,
+        restore_account(7, 1000, 100, 300, Some(1000), 4, RiskStatus::Normal),
+    );
     assert!(engine.rebuild_order_margin(7, 120));
     let view = engine.stored_account_view(7).unwrap();
     assert_eq!((view.order_margin, view.available), (120, 780));
@@ -1652,13 +1883,19 @@ fn snapshot_version_orders_concurrent_order_margin() {
     };
     reserver.join().unwrap();
     done.store(true, Ordering::Relaxed);
-    let mut all: Vec<(u64, i64)> = snappers.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    let mut all: Vec<(u64, i64)> = snappers
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
     all.sort_unstable();
     for w in all.windows(2) {
         assert!(
             w[1].1 >= w[0].1,
             "version {} shows order_margin {} older than version {}'s {}",
-            w[1].0, w[1].1, w[0].0, w[0].1
+            w[1].0,
+            w[1].1,
+            w[0].0,
+            w[0].1
         );
     }
 }
@@ -1668,7 +1905,12 @@ fn snapshot_version_orders_concurrent_order_margin() {
 fn margin_parts(engine: &RiskEngine, user_id: i64) -> (i64, i64, i64, i64) {
     use std::sync::atomic::Ordering::Relaxed;
     let a = engine.accounts.get(&user_id).unwrap();
-    (a.available_margin.load(Relaxed), a.order_margin.load(Relaxed), a.used_margin, a.equity)
+    (
+        a.available_margin.load(Relaxed),
+        a.order_margin.load(Relaxed),
+        a.used_margin,
+        a.equity,
+    )
 }
 
 /// An opening fill that needs more margin than was reserved takes the
@@ -1678,7 +1920,18 @@ fn opening_fill_above_the_reservation_conserves_equity() {
     let (engine, user) = make_engine_with_account(100_000 * A);
     let (reserved, fill_margin) = (4_750 * A, 5_000 * A);
     engine.check_and_reserve_margin(user, reserved).unwrap();
-    engine.on_fill(user, btc_sym(), Side::Sell, 50_000, 1_000_000, fill_margin, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        user,
+        btc_sym(),
+        Side::Sell,
+        50_000,
+        1_000_000,
+        fill_margin,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
 
     let (available, order_margin, used, equity) = margin_parts(&engine, user);
     assert_eq!(equity, 100_000 * A);
@@ -1692,13 +1945,38 @@ fn opening_fill_above_the_reservation_conserves_equity() {
 fn closing_fill_above_the_reservation_conserves_equity() {
     let (engine, user) = make_engine_with_account(100_000 * A);
     engine.check_and_reserve_margin(user, 5_000 * A).unwrap();
-    engine.on_fill(user, btc_sym(), Side::Buy, 50_000, 1_000_000, 5_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        user,
+        btc_sym(),
+        Side::Buy,
+        50_000,
+        1_000_000,
+        5_000 * A,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     let (reserved, fill_margin) = (4_750 * A, 5_000 * A);
     engine.check_and_reserve_margin(user, reserved).unwrap();
     // Closed at the entry price: no realised PnL.
-    engine.on_fill(user, btc_sym(), Side::Sell, 50_000, 1_000_000, fill_margin, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        user,
+        btc_sym(),
+        Side::Sell,
+        50_000,
+        1_000_000,
+        fill_margin,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
 
-    assert_eq!(margin_parts(&engine, user), (100_000 * A, 0, 0, 100_000 * A));
+    assert_eq!(
+        margin_parts(&engine, user),
+        (100_000 * A, 0, 0, 100_000 * A)
+    );
 }
 
 /// A fill takes order margin from its own order only: another order's
@@ -1710,12 +1988,24 @@ fn fill_above_its_reservation_leaves_other_orders_reserved() {
     engine.check_and_reserve_margin(user, other).unwrap();
     engine.check_and_reserve_margin(user, reserved).unwrap();
     engine.on_fill_reserved(
-        user, btc_sym(), Side::Sell, 50_000, 1_000_000, fill_margin, reserved,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0,
+        user,
+        btc_sym(),
+        Side::Sell,
+        50_000,
+        1_000_000,
+        fill_margin,
+        reserved,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
     );
 
     let (available, order_margin, used, equity) = margin_parts(&engine, user);
-    assert_eq!((order_margin, used, equity), (other, fill_margin, 100_000 * A));
+    assert_eq!(
+        (order_margin, used, equity),
+        (other, fill_margin, 100_000 * A)
+    );
     assert_eq!(available, 100_000 * A - other - fill_margin);
 }
 
@@ -1727,12 +2017,24 @@ fn terminal_fill_below_the_reservation_releases_the_rest_once() {
     let (reserved, fill_margin) = (5_000 * A, 4_750 * A);
     engine.check_and_reserve_margin(user, reserved).unwrap();
     engine.on_fill_reserved(
-        user, btc_sym(), Side::Buy, 47_500, 1_000_000, fill_margin, fill_margin,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0,
+        user,
+        btc_sym(),
+        Side::Buy,
+        47_500,
+        1_000_000,
+        fill_margin,
+        fill_margin,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
     );
     assert_eq!(margin_parts(&engine, user).1, reserved - fill_margin);
 
-    assert_eq!(engine.release_order_margin(user, reserved - fill_margin), reserved - fill_margin);
+    assert_eq!(
+        engine.release_order_margin(user, reserved - fill_margin),
+        reserved - fill_margin
+    );
     assert_eq!(engine.release_order_margin(user, reserved - fill_margin), 0);
     let (available, order_margin, used, equity) = margin_parts(&engine, user);
     assert_eq!((order_margin, used, equity), (0, fill_margin, 100_000 * A));
@@ -1744,11 +2046,36 @@ fn terminal_fill_below_the_reservation_releases_the_rest_once() {
 fn liquidation_fill_leaves_order_margin_alone() {
     let (engine, user) = make_engine_with_account(100_000 * A);
     engine.check_and_reserve_margin(user, 5_000 * A).unwrap();
-    engine.on_fill(user, btc_sym(), Side::Buy, 50_000, 1_000_000, 5_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        user,
+        btc_sym(),
+        Side::Buy,
+        50_000,
+        1_000_000,
+        5_000 * A,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     engine.check_and_reserve_margin(user, 3_000 * A).unwrap();
-    engine.on_fill(user, btc_sym(), Side::Sell, 50_000, 1_000_000, 0, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 50_000);
+    engine.on_fill(
+        user,
+        btc_sym(),
+        Side::Sell,
+        50_000,
+        1_000_000,
+        0,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        50_000,
+    );
 
-    assert_eq!(margin_parts(&engine, user), (97_000 * A, 3_000 * A, 0, 100_000 * A));
+    assert_eq!(
+        margin_parts(&engine, user),
+        (97_000 * A, 3_000 * A, 0, 100_000 * A)
+    );
 }
 
 /// A close+flip at the entry price books no PnL, so equity stays put even
@@ -1757,12 +2084,34 @@ fn liquidation_fill_leaves_order_margin_alone() {
 fn flip_with_uneven_margin_split_creates_no_equity() {
     let (engine, user) = make_engine_with_account(100_000 * A);
     engine.check_and_reserve_margin(user, 2_000 * A).unwrap();
-    engine.on_fill(user, btc_sym(), Side::Buy, 50_000, 2, 2_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        user,
+        btc_sym(),
+        Side::Buy,
+        50_000,
+        2,
+        2_000 * A,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     // Sell 3 against a long of 2: the new short of 1 keeps 7·A/3 of the
     // fill's margin (rounded down); the rest goes back to available.
     let fill_margin = 7 * A + 1;
     engine.check_and_reserve_margin(user, fill_margin).unwrap();
-    engine.on_fill(user, btc_sym(), Side::Sell, 50_000, 3, fill_margin, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        user,
+        btc_sym(),
+        Side::Sell,
+        50_000,
+        3,
+        fill_margin,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
 
     let (available, order_margin, used, equity) = margin_parts(&engine, user);
     assert_eq!(equity, 100_000 * A);
@@ -1777,8 +2126,18 @@ fn liquidated_once() -> (Arc<RiskEngine>, i64) {
     let engine = RiskEngine::new();
     engine.initialize_account(1, 60_000 * A);
     engine.check_and_reserve_margin(1, MARGIN_ATOMS).unwrap();
-    engine.on_fill(1, btc_sym(), Side::Buy, PRICE_TICKS, QTY_LOTS, MARGIN_ATOMS,
-        NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+    engine.on_fill(
+        1,
+        btc_sym(),
+        Side::Buy,
+        PRICE_TICKS,
+        QTY_LOTS,
+        MARGIN_ATOMS,
+        NOTIONAL_SCALE,
+        LEVERAGE,
+        MAINT_BPS,
+        0,
+    );
     for _ in 0..200 {
         // −$590 on 0.1 BTC: equity $10, under the $25 maintenance, above 0.
         engine.update_mark_price(btc_sym(), 4_410_000, NOTIONAL_SCALE);
@@ -1795,14 +2154,24 @@ fn liquidated_once() -> (Arc<RiskEngine>, i64) {
 #[test]
 fn rearmed_liquidation_is_emitted_again() {
     let (engine, uid) = liquidated_once();
-    assert!(engine.run_risk_tick().is_empty(), "emitted only on entering LiquidationPending");
+    assert!(
+        engine.run_risk_tick().is_empty(),
+        "emitted only on entering LiquidationPending"
+    );
     engine.set_account_status(uid, RiskStatus::Liquidating);
     assert!(engine.run_risk_tick().is_empty(), "an order is in flight");
 
     assert!(engine.rearm_liquidation(uid));
-    assert_ne!(engine.accounts.get(&uid).unwrap().status, RiskStatus::Normal, "transfers stay refused");
+    assert_ne!(
+        engine.accounts.get(&uid).unwrap().status,
+        RiskStatus::Normal,
+        "transfers stay refused"
+    );
     assert_eq!(engine.run_risk_tick().len(), 1);
-    assert!(!engine.rearm_liquidation(uid), "only a Liquidating account is re-armed");
+    assert!(
+        !engine.rearm_liquidation(uid),
+        "only a Liquidating account is re-armed"
+    );
 }
 
 /// No liquidation order survives a restart (they are IOC): a restored

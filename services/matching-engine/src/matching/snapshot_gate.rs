@@ -17,7 +17,11 @@ pub(crate) enum SnapshotStep {
 /// `due`: the interval has passed. `applied`: (session, end position) of
 /// the last applied frame, `None` while frames wait in the ring.
 /// `live_images`: publishers currently on the order stream.
-pub(crate) fn snapshot_step(due: bool, applied: Option<(i32, i64)>, live_images: i64) -> SnapshotStep {
+pub(crate) fn snapshot_step(
+    due: bool,
+    applied: Option<(i32, i64)>,
+    live_images: i64,
+) -> SnapshotStep {
     match applied {
         Some(_) if !due => SnapshotStep::Wait,
         None => SnapshotStep::Wait,
@@ -38,20 +42,29 @@ mod tests {
         assert_eq!(snapshot_step(true, None, 1), SnapshotStep::Wait);
         assert_eq!(
             snapshot_step(true, Some((7, 4_096)), 1),
-            SnapshotStep::Take { session: 7, position: 4_096 }
+            SnapshotStep::Take {
+                session: 7,
+                position: 4_096
+            }
         );
     }
 
     #[test]
     fn nothing_before_the_interval_is_due() {
-        assert_eq!(snapshot_step(false, Some((7, 4_096)), 1), SnapshotStep::Wait);
+        assert_eq!(
+            snapshot_step(false, Some((7, 4_096)), 1),
+            SnapshotStep::Wait
+        );
     }
 
     /// Two concurrent publishers: one (recording, position) tag cannot
     /// describe their input, so the interval is skipped (with a warning).
     #[test]
     fn a_second_concurrent_publisher_skips_the_snapshot() {
-        assert_eq!(snapshot_step(true, Some((7, 4_096)), 2), SnapshotStep::SkipPublishers(2));
+        assert_eq!(
+            snapshot_step(true, Some((7, 4_096)), 2),
+            SnapshotStep::SkipPublishers(2)
+        );
         // Still waits for the ring first; skipping is decided on a tag.
         assert_eq!(snapshot_step(true, None, 2), SnapshotStep::Wait);
     }

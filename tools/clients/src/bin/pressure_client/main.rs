@@ -55,16 +55,16 @@ use tracing::{info, warn};
 // ── Configuration via env ────────────────────────────────────────────────────
 
 mod config;
-mod metrics;
-mod ws;
-mod users;
 mod driver;
+mod metrics;
+mod users;
+mod ws;
 
 use config::*;
-use metrics::*;
-use ws::*;
-use users::*;
 use driver::*;
+use metrics::*;
+use users::*;
+use ws::*;
 
 // ── Main ─────────────────────────────────────────────────────────────────────
 

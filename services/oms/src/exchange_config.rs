@@ -32,7 +32,10 @@ impl ExchangeConfig {
     /// liquidations are never gated by this — you must be able to
     /// de-risk a halted market).
     pub fn is_halted(&self, symbol: &str) -> bool {
-        self.by_symbol.get(symbol).map(|c| c.trading_halted).unwrap_or(false)
+        self.by_symbol
+            .get(symbol)
+            .map(|c| c.trading_halted)
+            .unwrap_or(false)
     }
 
     /// Effective (maker, taker) fee rates in millionths (design D6): the
@@ -72,7 +75,10 @@ impl ExchangeConfig {
 
     /// Snapshot for the admin GET endpoint.
     pub fn all(&self) -> Vec<(String, SymbolControl)> {
-        self.by_symbol.iter().map(|e| (e.key().clone(), *e.value())).collect()
+        self.by_symbol
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect()
     }
 
     /// Load every row from PG (called at desk startup).
@@ -122,7 +128,10 @@ mod tests {
         assert!(cfg.is_halted("BTC_USDT"));
         let (m2, t2) = cfg.fee_rates_e6("BTC_USDT");
         assert_eq!(m2, m, "maker falls through to default");
-        assert_eq!(t2, 2_000, "taker uses the override: 20 bps = 2,000 millionths");
+        assert_eq!(
+            t2, 2_000,
+            "taker uses the override: 20 bps = 2,000 millionths"
+        );
 
         // Resume.
         cfg.set("BTC_USDT", SymbolControl::default());

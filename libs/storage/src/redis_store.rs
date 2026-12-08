@@ -139,8 +139,14 @@ pub fn order_hash_fields(
     p: &lightning_transport::wire::persist_event::OrderUpsertV2Payload,
     updated_at_ms: i64,
 ) -> [(&'static str, String); 17] {
-    let (user_id, price, qty, filled, parent, created) =
-        (p.user_id, p.price_atoms, p.quantity_atoms, p.filled_atoms, p.parent_order_id, p.created_at_ms);
+    let (user_id, price, qty, filled, parent, created) = (
+        p.user_id,
+        p.price_atoms,
+        p.quantity_atoms,
+        p.filled_atoms,
+        p.parent_order_id,
+        p.created_at_ms,
+    );
     let account_no = p.trading_account_no;
     [
         ("user_id", user_id.to_string()),
@@ -157,7 +163,10 @@ pub fn order_hash_fields(
         ("parent_order_id", parent.to_string()),
         ("status", p.status.to_string()),
         ("reason", p.reason.to_string()),
-        ("client_order_id", payload_client_order_id(p).unwrap_or_default().to_owned()),
+        (
+            "client_order_id",
+            payload_client_order_id(p).unwrap_or_default().to_owned(),
+        ),
         ("created_at_ms", created.to_string()),
         ("updated_at_ms", updated_at_ms.to_string()),
     ]
@@ -167,9 +176,13 @@ pub fn order_hash_fields(
 fn payload_client_order_id(
     p: &lightning_transport::wire::persist_event::OrderUpsertV2Payload,
 ) -> Option<&str> {
-    let bytes = p.client_order_id.get(..usize::from(p.client_order_id_len))?;
+    let bytes = p
+        .client_order_id
+        .get(..usize::from(p.client_order_id_len))?;
     let text = std::str::from_utf8(bytes).ok()?;
-    lightning_model::ClientOrderId::parse(text).ok().map(|_| text)
+    lightning_model::ClientOrderId::parse(text)
+        .ok()
+        .map(|_| text)
 }
 
 /// Decode `HASH order:{id}` (see [`order_hash_fields`]) back into the frame
@@ -179,7 +192,10 @@ pub fn order_payload_from_hash(
     id: i64,
     h: &std::collections::HashMap<String, String>,
 ) -> Option<lightning_transport::wire::persist_event::OrderUpsertV2Payload> {
-    fn field<T: std::str::FromStr>(h: &std::collections::HashMap<String, String>, name: &str) -> Option<T> {
+    fn field<T: std::str::FromStr>(
+        h: &std::collections::HashMap<String, String>,
+        name: &str,
+    ) -> Option<T> {
         h.get(name)?.parse().ok()
     }
     let coid = h.get("client_order_id")?;
@@ -195,27 +211,29 @@ pub fn order_payload_from_hash(
     if symbol.is_empty() || symbol.len() > 16 {
         return None;
     }
-    Some(lightning_transport::wire::persist_event::OrderUpsertV2Payload {
-        id,
-        user_id: field(h, "user_id")?,
-        symbol: lightning_transport::wire::persist_event::pack_str(symbol),
-        trading_account_no: field(h, "trading_account_no")?,
-        side: field(h, "side")?,
-        order_type: field(h, "order_type")?,
-        time_in_force: field(h, "time_in_force")?,
-        flags: field(h, "flags")?,
-        source: field(h, "source")?,
-        status: field(h, "status")?,
-        reason: field(h, "reason")?,
-        client_order_id_len,
-        _pad: [0; 6],
-        price_atoms: field(h, "price_atoms")?,
-        quantity_atoms: field(h, "quantity_atoms")?,
-        filled_atoms: field(h, "filled_atoms")?,
-        parent_order_id: field(h, "parent_order_id")?,
-        client_order_id,
-        created_at_ms: field(h, "created_at_ms")?,
-    })
+    Some(
+        lightning_transport::wire::persist_event::OrderUpsertV2Payload {
+            id,
+            user_id: field(h, "user_id")?,
+            symbol: lightning_transport::wire::persist_event::pack_str(symbol),
+            trading_account_no: field(h, "trading_account_no")?,
+            side: field(h, "side")?,
+            order_type: field(h, "order_type")?,
+            time_in_force: field(h, "time_in_force")?,
+            flags: field(h, "flags")?,
+            source: field(h, "source")?,
+            status: field(h, "status")?,
+            reason: field(h, "reason")?,
+            client_order_id_len,
+            _pad: [0; 6],
+            price_atoms: field(h, "price_atoms")?,
+            quantity_atoms: field(h, "quantity_atoms")?,
+            filled_atoms: field(h, "filled_atoms")?,
+            parent_order_id: field(h, "parent_order_id")?,
+            client_order_id,
+            created_at_ms: field(h, "created_at_ms")?,
+        },
+    )
 }
 
 /// True if Redis already has a non-empty `active_orders` set, meaning a
@@ -228,13 +246,14 @@ pub async fn is_hydrated(conn: &mut redis::aio::MultiplexedConnection) -> anyhow
 
 // ── Frame application (used by redis-writer subscriber loop) ────────────────
 
+use lightning_domain::money::AmountAtoms;
 use lightning_model::OrderStatus;
 use lightning_transport::wire::persist_event::{
     OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame, PersistKind, unpack_str,
 };
-use lightning_domain::money::AmountAtoms;
 
-static REFUSED_ACCOUNT_SET_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REFUSED_ACCOUNT_SET_FRAMES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// `AccountSet` frames [`apply_frame`] has refused in this process.
 pub fn refused_account_set_frames() -> u64 {
@@ -271,7 +290,9 @@ pub async fn apply_frame(
             // process or archive would replace a live balance. Returning Ok
             // still advances the redis-writer cursor past it.
             REFUSED_ACCOUNT_SET_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::error!("AccountSet frame refused: wallet balances are no longer mirrored from the persist stream");
+            tracing::error!(
+                "AccountSet frame refused: wallet balances are no longer mirrored from the persist stream"
+            );
         }
         Some(PersistKind::TradeInsertV2 | PersistKind::FillInsert) => {
             // trades aren't held in Redis (append-only history); skip.
@@ -311,7 +332,10 @@ async fn apply_order_upsert_v2(
 ) -> anyhow::Result<()> {
     let (id, user_id, created_at_ms) = (p.id, p.user_id, p.created_at_ms);
     let Some(status) = OrderStatus::from_code(p.status) else {
-        tracing::warn!("apply_order_upsert_v2: unknown status code {} for id {id} — dropping", p.status);
+        tracing::warn!(
+            "apply_order_upsert_v2: unknown status code {} for id {id} — dropping",
+            p.status
+        );
         return Ok(());
     };
     let coid = payload_client_order_id(p);
@@ -409,7 +433,8 @@ async fn apply_order_fill(
     let exists: bool = conn.exists(key_order(id)).await.unwrap_or(false);
     if !exists {
         if !status.is_live() {
-            conn.set_ex::<_, _, ()>(key_order_closed(id), 1, CLOSED_ORDER_TTL_SECS).await?;
+            conn.set_ex::<_, _, ()>(key_order_closed(id), 1, CLOSED_ORDER_TTL_SECS)
+                .await?;
         }
         return Ok(());
     }
@@ -457,10 +482,11 @@ pub async fn hydrate_from_pg(
 
     let t_pg_orders = std::time::Instant::now();
     // 1) Live orders.
-    let rows: Vec<lightning_domain::user::models::DbOrder> =
-        sqlx::query_as(&format!("SELECT * FROM orders WHERE status IN {LIVE_STATUS_SQL}"))
-            .fetch_all(pg)
-            .await?;
+    let rows: Vec<lightning_domain::user::models::DbOrder> = sqlx::query_as(&format!(
+        "SELECT * FROM orders WHERE status IN {LIVE_STATUS_SQL}"
+    ))
+    .fetch_all(pg)
+    .await?;
     let dt_pg_orders = t_pg_orders.elapsed();
 
     let t_redis_orders = std::time::Instant::now();
@@ -469,12 +495,18 @@ pub async fn hydrate_from_pg(
         let mut hydrated = 0;
         for row in &rows {
             let Some(payload) = order_payload_from_row(row) else {
-                tracing::warn!(order_id = row.id, "hydrate: order row does not fit the order frame; skipped");
+                tracing::warn!(
+                    order_id = row.id,
+                    "hydrate: order row does not fit the order frame; skipped"
+                );
                 continue;
             };
             let coid = payload_client_order_id(&payload);
-            pipe.hset_multiple(key_order(row.id), &order_hash_fields(&payload, row.updated_at.timestamp_millis()))
-                .ignore();
+            pipe.hset_multiple(
+                key_order(row.id),
+                &order_hash_fields(&payload, row.updated_at.timestamp_millis()),
+            )
+            .ignore();
             pipe.sadd(KEY_ACTIVE_ORDERS, row.id).ignore();
             pipe.sadd(key_user_orders(row.user_id), row.id).ignore();
             if let Some(c) = coid {
@@ -577,11 +609,10 @@ pub async fn reconcile_orphans(
     if !order_ids.is_empty() {
         // Ask PG which ids are still open. Closed rows stay in PG forever,
         // so "the row exists" no longer means "the order is live".
-        let existing: Vec<(i64,)> =
-            sqlx::query_as(OPEN_ORDER_IDS_SQL)
-                .bind(&order_ids)
-                .fetch_all(pg)
-                .await?;
+        let existing: Vec<(i64,)> = sqlx::query_as(OPEN_ORDER_IDS_SQL)
+            .bind(&order_ids)
+            .fetch_all(pg)
+            .await?;
         let existing_set: std::collections::HashSet<i64> =
             existing.into_iter().map(|(id,)| id).collect();
 
@@ -628,11 +659,10 @@ pub async fn reconcile_orphans(
         if ids.is_empty() {
             continue;
         }
-        let existing: Vec<(i64,)> =
-            sqlx::query_as(OPEN_ORDER_IDS_SQL)
-                .bind(&ids)
-                .fetch_all(pg)
-                .await?;
+        let existing: Vec<(i64,)> = sqlx::query_as(OPEN_ORDER_IDS_SQL)
+            .bind(&ids)
+            .fetch_all(pg)
+            .await?;
         let existing_set: std::collections::HashSet<i64> =
             existing.into_iter().map(|(id,)| id).collect();
         let orphans: Vec<i64> = ids
@@ -743,8 +773,8 @@ pub async fn purge_all(conn: &mut redis::aio::MultiplexedConnection) -> anyhow::
 
 // ── Reader path (used by REST handlers to skip PG entirely) ─────────────────
 
-use lightning_domain::user::models::DbOrder;
 use chrono::{DateTime, TimeZone, Utc};
+use lightning_domain::user::models::DbOrder;
 use std::collections::HashMap;
 
 /// Decode a HGETALL result back into the DbOrder shape the REST layer returns.
@@ -866,7 +896,10 @@ pub async fn list_user_open_orders(
         let Some(o) = decode_hash(id, &h) else {
             continue;
         };
-        let live = u8::try_from(o.status).ok().and_then(OrderStatus::from_code).is_some_and(OrderStatus::is_live);
+        let live = u8::try_from(o.status)
+            .ok()
+            .and_then(OrderStatus::from_code)
+            .is_some_and(OrderStatus::is_live);
         if !live {
             continue;
         }
@@ -930,7 +963,10 @@ mod tests {
     }
 
     fn hash(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     fn full_hash() -> HashMap<String, String> {
@@ -958,9 +994,18 @@ mod tests {
     #[test]
     fn decode_hash_roundtrip() {
         let o = decode_hash(7, &full_hash()).expect("decode");
-        assert_eq!((o.id, o.user_id, o.trading_account_no, o.symbol.as_str()), (7, 42, 1, "BTC_USDT"));
-        assert_eq!((o.side, o.order_type, o.time_in_force, o.flags, o.source), (2, 1, 4, 1, 2));
-        assert_eq!((o.price_atoms, o.quantity_atoms, o.filled_atoms), (Some(7_300_050_000_000), 5_000_000, 1_000_000));
+        assert_eq!(
+            (o.id, o.user_id, o.trading_account_no, o.symbol.as_str()),
+            (7, 42, 1, "BTC_USDT")
+        );
+        assert_eq!(
+            (o.side, o.order_type, o.time_in_force, o.flags, o.source),
+            (2, 1, 4, 1, 2)
+        );
+        assert_eq!(
+            (o.price_atoms, o.quantity_atoms, o.filled_atoms),
+            (Some(7_300_050_000_000), 5_000_000, 1_000_000)
+        );
         assert_eq!((o.status, o.reason, o.parent_order_id), (3, None, None));
         assert_eq!(o.client_order_id.as_deref(), Some("abc"));
         assert_eq!(o.created_at.timestamp_millis(), 1700000000000);
@@ -971,8 +1016,10 @@ mod tests {
     #[test]
     fn order_hash_fields_roundtrip() {
         let p = order_payload_from_hash(7, &full_hash()).expect("payload");
-        let written: HashMap<String, String> =
-            order_hash_fields(&p, 1_700_000_001_000).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let written: HashMap<String, String> = order_hash_fields(&p, 1_700_000_001_000)
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
         assert_eq!(written, full_hash());
     }
 

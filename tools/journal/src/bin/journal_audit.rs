@@ -21,7 +21,7 @@ use lightning_storage::pg::pg_store::load_checkpoints;
 use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
 use lightning_transport::aeron::aeron_transport::PersistSubscriber;
 use lightning_transport::aeron::journal::{
-    JournalReplayer, JOURNAL_RESTART_JUMP, archive_config_from_env,
+    JOURNAL_RESTART_JUMP, JournalReplayer, archive_config_from_env,
 };
 
 /// Private replay stream for audits — never collides with live (31) or

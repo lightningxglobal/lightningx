@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::calc;
-use super::types::{AccountRiskState, AccountSnapshot, PositionRiskState, PositionSide, RiskStatus};
+use super::types::{
+    AccountRiskState, AccountSnapshot, PositionRiskState, PositionSide, RiskStatus,
+};
 
 pub struct RiskEngine {
     pub accounts: DashMap<i64, AccountRiskState>,
@@ -341,8 +343,8 @@ mod limits;
 mod liquidation;
 mod margin;
 mod restore;
-mod transfer;
 #[cfg(test)]
 mod tests;
+mod transfer;
 #[cfg(test)]
 mod transfer_tests;

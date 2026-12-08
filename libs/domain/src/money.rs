@@ -253,7 +253,9 @@ mod tests {
     /// Strict form only: `-?digits(.digits)?`, nothing around it.
     #[test]
     fn rejects_loose_decimal_forms() {
-        for raw in [" 1", "1 ", "\t1", "+1", ".5", "1.", "-.5", "-1.", "-", "1e3", "0x10", "1_000"] {
+        for raw in [
+            " 1", "1 ", "\t1", "+1", ".5", "1.", "-.5", "-1.", "-", "1e3", "0x10", "1_000",
+        ] {
             assert!(AmountAtoms::from_decimal_str(raw).is_err(), "raw={raw}");
         }
     }
@@ -281,11 +283,7 @@ mod tests {
             big_price.atoms()
         );
 
-        assert!(
-            AmountAtoms::from_atoms(-1)
-                .checked_mul_scaled(one)
-                .is_err()
-        );
+        assert!(AmountAtoms::from_atoms(-1).checked_mul_scaled(one).is_err());
         assert!(
             AmountAtoms::from_atoms(i64::MAX)
                 .checked_mul_scaled(AmountAtoms::from_atoms(i64::MAX))

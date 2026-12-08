@@ -27,10 +27,7 @@ const MIN_JWT_SECRET_LEN: usize = 32;
 /// - secret unset, env=production → hard error (refuse to sign with the
 ///   public dev constant).
 /// - secret unset otherwise     → dev fallback (local runs, tests, CI).
-fn resolve_jwt_secret(
-    env_secret: Option<String>,
-    env_profile: Option<String>,
-) -> Result<Vec<u8>> {
+fn resolve_jwt_secret(env_secret: Option<String>, env_profile: Option<String>) -> Result<Vec<u8>> {
     let is_production = env_profile.as_deref() == Some("production");
     match env_secret {
         Some(s) if s.len() >= MIN_JWT_SECRET_LEN => Ok(s.into_bytes()),
@@ -203,8 +200,8 @@ pub fn refresh_token(claims: &Claims) -> Result<String> {
 }
 
 fn make_token(user_id: i64, email: &str) -> Result<String> {
-    let exp = (chrono::Utc::now() + chrono::Duration::seconds(access_ttl_secs())).timestamp()
-        as usize;
+    let exp =
+        (chrono::Utc::now() + chrono::Duration::seconds(access_ttl_secs())).timestamp() as usize;
     let claims = Claims {
         sub: user_id,
         email: email.to_owned(),
@@ -271,9 +268,7 @@ pub async fn unrevoke_user(
 }
 
 /// Replace the in-memory set from Redis (startup + periodic refresh).
-pub async fn refresh_revocations(
-    conn: &mut redis::aio::MultiplexedConnection,
-) -> Result<usize> {
+pub async fn refresh_revocations(conn: &mut redis::aio::MultiplexedConnection) -> Result<usize> {
     use redis::AsyncCommands;
     let ids: Vec<i64> = conn.smembers(REDIS_REVOKED_KEY).await?;
     let count = ids.len();

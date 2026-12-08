@@ -21,15 +21,16 @@ pub(crate) async fn batch_cancel_by_ids(
     // when the engine's CANCELLED event arrives back through the Aeron spin thread.
     if state.engines.is_none() {
         if let Some(aeron_cmd_tx) = &state.aeron_cmd_tx {
-            let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> = order_ids
-                .iter()
-                .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
-                    order_id: id as u64,
-                    participant_id: user_id as u64,
-                    response_stream_id: state.response_stream_id,
-                    _pad: [0; 4],
-                })
-                .collect();
+            let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> =
+                order_ids
+                    .iter()
+                    .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
+                        order_id: id as u64,
+                        participant_id: user_id as u64,
+                        response_stream_id: state.response_stream_id,
+                        _pad: [0; 4],
+                    })
+                    .collect();
             return if aeron_cmd_tx
                 .push(lightning_transport::AeronCmd::BatchCancel(reqs))
                 .is_ok()
@@ -106,10 +107,7 @@ pub(crate) async fn batch_cancel_by_ids(
             let _ = repo.release_frozen(user_id, base_asset, remaining).await;
         }
 
-        let _ = personal_tx.try_send((
-            canceled_update(order.id as u64, order.filled),
-            0,
-        ));
+        let _ = personal_tx.try_send((canceled_update(order.id as u64, order.filled), 0));
     }
 
     count
@@ -162,7 +160,9 @@ pub(crate) async fn bulk_cancel(
 
     if state.engines.is_none() {
         if let Some(aeron_cmd_tx) = &state.aeron_cmd_tx {
-            let mut reqs = smallvec::SmallVec::<[lightning_transport::wire::sbe::CancelOrderRequest; 64]>::new();
+            let mut reqs = smallvec::SmallVec::<
+                [lightning_transport::wire::sbe::CancelOrderRequest; 64],
+            >::new();
             for order in &rows {
                 reqs.push(lightning_transport::wire::sbe::CancelOrderRequest {
                     order_id: order.id as u64,
@@ -223,10 +223,7 @@ pub(crate) async fn bulk_cancel(
         }
 
         // Push order_update to the caller's personal channel.
-        let _ = personal_tx.try_send((
-            canceled_update(order.id as u64, order.filled),
-            0,
-        ));
+        let _ = personal_tx.try_send((canceled_update(order.id as u64, order.filled), 0));
     }
 
     count
@@ -314,15 +311,14 @@ pub(super) async fn ws_cancel_order(
                 let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
                     order_id: order_id as u64,
                     participant_id: user_id as u64,
-                    response_stream_id: lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(
-                        owner_desk_id,
-                    ),
+                    response_stream_id:
+                        lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(
+                            owner_desk_id,
+                        ),
                     _pad: [0; 4],
                 };
-                let msg = CounterForwardMsg::Cancel(CounterForwardCancel::new(
-                    state.desk_id,
-                    cancel_req,
-                ));
+                let msg =
+                    CounterForwardMsg::Cancel(CounterForwardCancel::new(state.desk_id, cancel_req));
                 if counter_forward_tx.push(msg).is_err() {
                     return Some(ws_sbe::encode_error("system busy"));
                 }
@@ -446,8 +442,7 @@ pub(super) async fn ws_cancel_order(
                             acc.balance_atoms - acc.frozen_atoms,
                         )
                         .to_f64(),
-                        lightning_domain::money::AmountAtoms::from_atoms(acc.frozen_atoms)
-                            .to_f64(),
+                        lightning_domain::money::AmountAtoms::from_atoms(acc.frozen_atoms).to_f64(),
                     ),
                     0,
                 ));

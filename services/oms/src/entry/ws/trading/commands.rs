@@ -28,12 +28,26 @@ pub(crate) async fn handle_oms_order(
         return Some(ws_sbe::encode_error("order not found"));
     }
     match message {
-        Some(message @ (ClientMsg::PlaceOrder { .. } | ClientMsg::CancelOrder { .. }
-            | ClientMsg::PlaceOrders { .. } | ClientMsg::BatchCancel { .. }
-            | ClientMsg::CancelAll | ClientMsg::CancelSymbol { .. } | ClientMsg::Ping)) => {
+        Some(
+            message @ (ClientMsg::PlaceOrder { .. }
+            | ClientMsg::CancelOrder { .. }
+            | ClientMsg::PlaceOrders { .. }
+            | ClientMsg::BatchCancel { .. }
+            | ClientMsg::CancelAll
+            | ClientMsg::CancelSymbol { .. }
+            | ClientMsg::Ping),
+        ) => {
             let mut session = WsSession::new();
             session.user_id = Some(user_id);
-            handle_client_message(message, &mut session, state, personal_tx, Some(user_lock), admissions).await
+            handle_client_message(
+                message,
+                &mut session,
+                state,
+                personal_tx,
+                Some(user_lock),
+                admissions,
+            )
+            .await
         }
         _ => Some(ws_sbe::encode_error("unsupported OMS command")),
     }
@@ -62,7 +76,9 @@ pub(crate) async fn handle_client_message(
                     crate::entry::rest::load_account_if_absent(state, claims.sub);
                 }
                 session.user_id = Some(claims.sub);
-                state.user_tx.register_sender(claims.sub, personal_tx.clone());
+                state
+                    .user_tx
+                    .register_sender(claims.sub, personal_tx.clone());
                 Some(ws_sbe::encode_auth_ok(claims.sub))
             }
             Err(e) => Some(ws_sbe::encode_auth_error(&e.to_string())),
@@ -83,8 +99,10 @@ pub(crate) async fn handle_client_message(
             };
             match verified {
                 Ok(user_id) => {
-                    if lightning_domain::counter_shard::is_user_owned_by_desk(user_id, state.desk_id)
-                    {
+                    if lightning_domain::counter_shard::is_user_owned_by_desk(
+                        user_id,
+                        state.desk_id,
+                    ) {
                         crate::entry::rest::load_account_if_absent(state, user_id);
                     }
                     session.user_id = Some(user_id);
@@ -151,13 +169,9 @@ pub(crate) async fn handle_client_message(
             ws_cancel_symbol(symbol, session, state, personal_tx).await
         }
 
-        ClientMsg::CancelAll => {
-            ws_cancel_all(session, state, personal_tx).await
-        }
+        ClientMsg::CancelAll => ws_cancel_all(session, state, personal_tx).await,
 
-        ClientMsg::CancelOrder { order_id } => {
-            ws_cancel_order(order_id, session, state).await
-        }
+        ClientMsg::CancelOrder { order_id } => ws_cancel_order(order_id, session, state).await,
 
         ClientMsg::PlaceOrders { batch_id, orders } => {
             ws_place_orders(batch_id, orders, session, state, user_lock, admissions).await

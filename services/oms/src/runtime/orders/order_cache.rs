@@ -66,7 +66,9 @@ pub(crate) fn remember_runtime_order(
     };
     cache
         .entry(order_id)
-        .and_modify(|meta| *meta = fresh(meta.cancel_reason, client_order_id.or(meta.client_order_id)))
+        .and_modify(|meta| {
+            *meta = fresh(meta.cancel_reason, client_order_id.or(meta.client_order_id))
+        })
         .or_insert_with(|| fresh(None, client_order_id));
 }
 
@@ -76,7 +78,11 @@ pub(crate) fn remember_runtime_order(
 /// a cancel yet: liquidation and admin flows place orders, they do not
 /// cancel resting ones.)
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn note_cancel_reason(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64, reason: OrderReason) {
+pub(crate) fn note_cancel_reason(
+    cache: &DashMap<u64, OrderRuntimeMeta>,
+    order_id: u64,
+    reason: OrderReason,
+) {
     if let Some(mut meta) = cache.get_mut(&order_id) {
         meta.cancel_reason = Some(reason);
     }
@@ -95,13 +101,20 @@ pub(crate) fn runtime_user_id(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: 
 }
 
 /// Lookup full meta (used by cancel/fill release paths in PR5b/d).
-pub(crate) fn runtime_meta(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64) -> Option<OrderRuntimeMeta> {
+pub(crate) fn runtime_meta(
+    cache: &DashMap<u64, OrderRuntimeMeta>,
+    order_id: u64,
+) -> Option<OrderRuntimeMeta> {
     cache.get(&order_id).map(|r| *r)
 }
 
 /// Update the filled accumulator after a partial-fill event so subsequent
 /// cancel-release uses the right remaining quantity.
-pub(crate) fn runtime_bump_filled(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64, filled_qty: f64) {
+pub(crate) fn runtime_bump_filled(
+    cache: &DashMap<u64, OrderRuntimeMeta>,
+    order_id: u64,
+    filled_qty: f64,
+) {
     if let Some(mut meta) = cache.get_mut(&order_id) {
         meta.filled = filled_qty;
     }
@@ -120,7 +133,11 @@ pub(crate) fn runtime_consume_fill_margin(
     Some(consumed)
 }
 
-pub(crate) fn remove_runtime_order(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64, client_id: u64) {
+pub(crate) fn remove_runtime_order(
+    cache: &DashMap<u64, OrderRuntimeMeta>,
+    order_id: u64,
+    client_id: u64,
+) {
     cache.remove(&order_id);
     if order_id != client_id {
         cache.remove(&client_id);
@@ -141,14 +158,25 @@ pub(crate) async fn preload_open_orders(
     oms_shard: Option<(u16, u16)>,
     open_order_meta: &DashMap<u64, OrderRuntimeMeta>,
 ) -> anyhow::Result<()> {
-    let owns_user = move |uid| oms_shard.is_none_or(|(shard, count)| {
-        uid > 0 && uid % i64::from(count) == i64::from(shard)
-    });
+    let owns_user = move |uid| {
+        oms_shard.is_none_or(|(shard, count)| uid > 0 && uid % i64::from(count) == i64::from(shard))
+    };
     // The margin price of a restored order is its stored price: a limit
     // order's limit, a capped market order's cap (migration 040 dropped
     // the separate freeze price).
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(i64, i64, String, i16, i16, i16, Option<f64>, f64, f64, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(
+        i64,
+        i64,
+        String,
+        i16,
+        i16,
+        i16,
+        Option<f64>,
+        f64,
+        f64,
+        Option<String>,
+    )> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, time_in_force,
                 price_atoms::float8 / 1e8::float8 AS freeze_price,
                 quantity_atoms::float8 / 1e8::float8 AS quantity,
@@ -181,7 +209,19 @@ pub(crate) async fn preload_open_orders(
             executions.entry(order).or_default().push((price, size));
         }
     }
-    for (id, user_id, symbol, side, order_type, time_in_force, freeze_price, quantity, filled, coid) in rows {
+    for (
+        id,
+        user_id,
+        symbol,
+        side,
+        order_type,
+        time_in_force,
+        freeze_price,
+        quantity,
+        filled,
+        coid,
+    ) in rows
+    {
         if !owns_user(user_id) {
             continue;
         }
@@ -221,7 +261,14 @@ pub(crate) async fn preload_open_orders(
                 filled,
                 executions.remove(&id).unwrap_or_default(),
             );
-            margin_or_full(id, user_id, &symbol, freeze_price.unwrap_or(0.0), quantity, restored)
+            margin_or_full(
+                id,
+                user_id,
+                &symbol,
+                freeze_price.unwrap_or(0.0),
+                quantity,
+                restored,
+            )
         };
         open_order_meta.insert(
             id as u64,
@@ -241,7 +288,9 @@ pub(crate) async fn preload_open_orders(
                     .and_then(TimeInForce::from_code)
                     .unwrap_or(TimeInForce::GTC),
                 // pg-writer stores only valid ids.
-                client_order_id: coid.as_deref().and_then(|c| lightning_model::ClientOrderId::parse(c).ok()),
+                client_order_id: coid
+                    .as_deref()
+                    .and_then(|c| lightning_model::ClientOrderId::parse(c).ok()),
             },
         );
     }
@@ -271,7 +320,9 @@ fn margin_or_full(
         Ok(margin) => margin,
         Err(error) => {
             let margin = full_order_margin(symbol, freeze_price, quantity);
-            let count = ORDERS_RESTORED_WITH_FULL_MARGIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let count = ORDERS_RESTORED_WITH_FULL_MARGIN
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
             tracing::error!(
                 order_id, user_id, %error, restored_margin_atoms = margin, count,
                 "open order restored with its full initial margin"
@@ -299,8 +350,11 @@ fn full_order_margin(symbol: &str, freeze_price: f64, quantity: f64) -> i64 {
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let ticks = (freeze_price / rules.price_tick).round() as i64;
     let lots = (quantity / rules.quantity_step).round() as i64;
-    calc_initial_margin_atoms(calc_notional_atoms(ticks, lots, rules.notional_scale), rules.default_leverage)
-        .max(0)
+    calc_initial_margin_atoms(
+        calc_notional_atoms(ticks, lots, rules.notional_scale),
+        rules.default_leverage,
+    )
+    .max(0)
 }
 
 pub(crate) fn restored_order_margin(
@@ -316,24 +370,34 @@ pub(crate) fn restored_order_margin(
     let rules = SymbolRules::for_symbol(symbol);
     let price = rules.price_to_ticks(freeze_price)?;
     let total = rules.quantity_to_lots(quantity)?;
-    let persisted_filled = if filled == 0.0 { 0 } else { rules.quantity_to_lots(filled)? };
-    let margin_for = |ticks, lots| calc_initial_margin_atoms(
-        calc_notional_atoms(ticks, lots, rules.notional_scale), rules.default_leverage,
-    );
+    let persisted_filled = if filled == 0.0 {
+        0
+    } else {
+        rules.quantity_to_lots(filled)?
+    };
+    let margin_for = |ticks, lots| {
+        calc_initial_margin_atoms(
+            calc_notional_atoms(ticks, lots, rules.notional_scale),
+            rules.default_leverage,
+        )
+    };
     // Only the executed size matters: what is left rests at the stored
     // price, and every later fill of a resting order is a maker fill at
     // that price. (A sell that took liquidity above its limit would
     // otherwise come back with less than its residual needs.)
     let mut executed_lots = 0_i64;
     for (trade_price, trade_size) in trades {
-        if trade_price <= 0 || trade_size <= 0
+        if trade_price <= 0
+            || trade_size <= 0
             || trade_price % rules.price_tick_atoms != 0
             || trade_size % rules.quantity_step_atoms != 0
         {
             return Err("persisted trade does not match symbol tick and lot sizes".into());
         }
         let lots = trade_size / rules.quantity_step_atoms;
-        executed_lots = executed_lots.checked_add(lots).ok_or("execution quantity overflow")?;
+        executed_lots = executed_lots
+            .checked_add(lots)
+            .ok_or("execution quantity overflow")?;
     }
     if persisted_filled != executed_lots {
         return Err(format!(
@@ -352,7 +416,11 @@ mod restore_tests {
     fn margin(price: f64, quantity: f64) -> i64 {
         let rules = SymbolRules::for_symbol("BTC_USDT");
         calc_initial_margin_atoms(
-            calc_notional_atoms(rules.price_to_ticks(price).unwrap(), rules.quantity_to_lots(quantity).unwrap(), rules.notional_scale),
+            calc_notional_atoms(
+                rules.price_to_ticks(price).unwrap(),
+                rules.quantity_to_lots(quantity).unwrap(),
+                rules.notional_scale,
+            ),
             rules.default_leverage,
         )
     }
@@ -369,7 +437,14 @@ mod restore_tests {
     /// its other 0.01 at 10,000: that residual is what it still needs.
     #[test]
     fn sell_filled_above_its_limit_restores_the_residual_at_the_limit() {
-        let restored = restored_order_margin("BTC_USDT", 10_000.0, 0.02, 0.01, vec![trade(100_000.0, 0.01)]).unwrap();
+        let restored = restored_order_margin(
+            "BTC_USDT",
+            10_000.0,
+            0.02,
+            0.01,
+            vec![trade(100_000.0, 0.01)],
+        )
+        .unwrap();
         assert_eq!(restored, margin(10_000.0, 0.01));
         assert!(restored > 0);
     }
@@ -377,7 +452,14 @@ mod restore_tests {
     /// A resting buy filled as maker at its limit: the residual at the limit.
     #[test]
     fn buy_maker_fill_at_the_limit_restores_the_residual() {
-        let restored = restored_order_margin("BTC_USDT", 50_000.0, 0.03, 0.01, vec![trade(50_000.0, 0.01)]).unwrap();
+        let restored = restored_order_margin(
+            "BTC_USDT",
+            50_000.0,
+            0.03,
+            0.01,
+            vec![trade(50_000.0, 0.01)],
+        )
+        .unwrap();
         assert_eq!(restored, margin(50_000.0, 0.02));
         let untouched = restored_order_margin("BTC_USDT", 50_000.0, 0.03, 0.0, vec![]).unwrap();
         assert_eq!(untouched, margin(50_000.0, 0.03));
@@ -386,8 +468,14 @@ mod restore_tests {
     #[test]
     fn fully_executed_order_restores_nothing() {
         for (side_price, trade_price) in [(10_000.0, 100_000.0), (50_000.0, 49_000.0)] {
-            let restored =
-                restored_order_margin("BTC_USDT", side_price, 0.02, 0.02, vec![trade(trade_price, 0.02)]).unwrap();
+            let restored = restored_order_margin(
+                "BTC_USDT",
+                side_price,
+                0.02,
+                0.02,
+                vec![trade(trade_price, 0.02)],
+            )
+            .unwrap();
             assert_eq!(restored, 0, "limit {side_price}, filled at {trade_price}");
         }
     }
@@ -397,13 +485,23 @@ mod restore_tests {
     /// with its full initial margin and counted, never refused.
     #[test]
     fn disagreeing_fills_fall_back_to_the_full_margin_and_are_counted() {
-        use super::{margin_or_full, ORDERS_RESTORED_WITH_FULL_MARGIN};
+        use super::{ORDERS_RESTORED_WITH_FULL_MARGIN, margin_or_full};
         use std::sync::atomic::Ordering;
         let disagree = restored_order_margin("BTC_USDT", 50_000.0, 0.02, 0.01, vec![]);
         assert!(disagree.is_err());
         let before = ORDERS_RESTORED_WITH_FULL_MARGIN.load(Ordering::Relaxed);
-        assert_eq!(margin_or_full(1, 2, "BTC_USDT", 50_000.0, 0.02, disagree), margin(50_000.0, 0.02));
-        assert!(ORDERS_RESTORED_WITH_FULL_MARGIN.load(Ordering::Relaxed) > before, "counted");
-        assert_eq!(margin_or_full(1, 2, "BTC_USDT", 50_000.0, 0.02, Ok(7)), 7, "a derived margin is kept");
+        assert_eq!(
+            margin_or_full(1, 2, "BTC_USDT", 50_000.0, 0.02, disagree),
+            margin(50_000.0, 0.02)
+        );
+        assert!(
+            ORDERS_RESTORED_WITH_FULL_MARGIN.load(Ordering::Relaxed) > before,
+            "counted"
+        );
+        assert_eq!(
+            margin_or_full(1, 2, "BTC_USDT", 50_000.0, 0.02, Ok(7)),
+            7,
+            "a derived margin is kept"
+        );
     }
 }

@@ -46,10 +46,16 @@ impl PgWriteLanes {
                 .await?;
         let mut stored: HashMap<u16, HashMap<usize, u64>> = HashMap::new();
         for (id, seq) in rows {
-            stored.entry(id as u16).or_default().insert((id >> 16) as usize, seq.max(0) as u64);
+            stored
+                .entry(id as u16)
+                .or_default()
+                .insert((id >> 16) as usize, seq.max(0) as u64);
         }
         let mut batches: Vec<PgWriteBatch> = (0..lanes)
-            .map(|lane| PgWriteBatch { lane: lane as u16, ..PgWriteBatch::default() })
+            .map(|lane| PgWriteBatch {
+                lane: lane as u16,
+                ..PgWriteBatch::default()
+            })
             .collect();
         let mut dispatched = HashMap::new();
         for (publisher_id, by_lane) in stored {
@@ -147,7 +153,9 @@ impl PgWriteLanes {
     }
 
     pub fn skip_counts(&self) -> SkipCounts {
-        self.lanes.iter().fold(SkipCounts::default(), |sum, lane| sum + lane.skip_counts())
+        self.lanes
+            .iter()
+            .fold(SkipCounts::default(), |sum, lane| sum + lane.skip_counts())
     }
 
     /// Flush every lane at once. Every frame routed so far is in some

@@ -40,10 +40,15 @@ pub(super) async fn handle_transfers(
     };
     let read = async {
         let mut tx = snapshot(&s.db).await?;
-        let counted = TransferRepository::count_for_user_on(&mut *tx, user_id, COUNT_CAP + 1).await?;
-        let rows =
-            TransferRepository::page_for_user_on(&mut *tx, user_id, paging.read_limit(), paging.offset())
-                .await?;
+        let counted =
+            TransferRepository::count_for_user_on(&mut *tx, user_id, COUNT_CAP + 1).await?;
+        let rows = TransferRepository::page_for_user_on(
+            &mut *tx,
+            user_id,
+            paging.read_limit(),
+            paging.offset(),
+        )
+        .await?;
         Ok::<_, sqlx::Error>((counted, rows))
     };
     match read.await {

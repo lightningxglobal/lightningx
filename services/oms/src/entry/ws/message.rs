@@ -133,7 +133,9 @@ impl ClientMsg {
                 let symbol = ws_sbe::sym8_to_str(&sym).to_owned();
                 // Model codes; anything else (0 included) is left for the
                 // handler to reject as invalid_side / invalid_order_type.
-                let side = lightning_model::Side::from_code(side_byte).map_or("", |s| s.name()).to_owned();
+                let side = lightning_model::Side::from_code(side_byte)
+                    .map_or("", |s| s.name())
+                    .to_owned();
                 let order_type = match lightning_model::TimeInForce::from_code(tif_byte) {
                     None => "",
                     Some(_) if price_ticks == 0 => "market",
@@ -144,16 +146,21 @@ impl ClientMsg {
                 // Ticks / lots to exact atoms on the symbol's grid. An
                 // unlisted symbol has no grid; the handler rejects the
                 // symbol before it reads price or qty.
-                let (price, qty) = match lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol) {
-                    Some(rules) => (
-                        match price_ticks {
-                            0 => Amount::Absent,
-                            ticks => rules.ticks_to_price_atoms(ticks).map_or(Amount::Invalid, Amount::Value),
-                        },
-                        rules.lots_to_quantity_atoms(quantity_lots).map_or(Amount::Invalid, Amount::Value),
-                    ),
-                    None => (Amount::Absent, Amount::Absent),
-                };
+                let (price, qty) =
+                    match lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol) {
+                        Some(rules) => (
+                            match price_ticks {
+                                0 => Amount::Absent,
+                                ticks => rules
+                                    .ticks_to_price_atoms(ticks)
+                                    .map_or(Amount::Invalid, Amount::Value),
+                            },
+                            rules
+                                .lots_to_quantity_atoms(quantity_lots)
+                                .map_or(Amount::Invalid, Amount::Value),
+                        ),
+                        None => (Amount::Absent, Amount::Absent),
+                    };
                 Some(ClientMsg::PlaceOrder(PlaceOrderInput {
                     client_order_id: (coid != 0).then(|| coid.to_string()),
                     symbol,
@@ -207,7 +214,10 @@ pub(super) fn json_amount_field(text: &str, key: &str) -> Amount {
         return Amount::Absent;
     };
     // `null` is absent, as in the full parser.
-    let value = text[key_pos + key.len() + 2..].trim_start().strip_prefix(':').map(str::trim_start);
+    let value = text[key_pos + key.len() + 2..]
+        .trim_start()
+        .strip_prefix(':')
+        .map(str::trim_start);
     if value.is_some_and(|v| v.starts_with("null")) {
         return Amount::Absent;
     }

@@ -92,7 +92,7 @@ pub struct DepthSnapshotEvent {
     pub num_bids: u8,   // 实际bid档位数 (≤20)
     pub num_asks: u8,   // 实际ask档位数 (≤20)
     pub symbol: [u8; 16],
-    pub(crate) _pad1: [u8; 46],            // 填充至64字节对齐
+    pub(crate) _pad1: [u8; 46], // 填充至64字节对齐
     pub bids: [(f64, f64); 20], // (price, quantity)，从高到低排序
     pub asks: [(f64, f64); 20], // (price, quantity)，从低到高排序
 }
@@ -159,9 +159,9 @@ impl Default for Depth50SnapshotEvent {
 pub struct Level2SnapshotEvent {
     pub timestamp: u64,
     pub sequence: u64,
-    pub num_bids: u16, // 实际bid档位数 (≤400)
-    pub num_asks: u16, // 实际ask档位数 (≤400)
-    pub(crate) _pad1: [u8; 60],   // 填充至64字节对齐
+    pub num_bids: u16,          // 实际bid档位数 (≤400)
+    pub num_asks: u16,          // 实际ask档位数 (≤400)
+    pub(crate) _pad1: [u8; 60], // 填充至64字节对齐
     pub bids: [(f64, f64); 400],
     pub asks: [(f64, f64); 400],
 }

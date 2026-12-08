@@ -166,7 +166,12 @@ mod tests {
     fn live_from_is_the_bucket_after_start() {
         let c = KlineCache::new(10_000);
         assert_eq!(
-            [c.live_from(0), c.live_from(1), c.live_from(2), c.live_from(3)],
+            [
+                c.live_from(0),
+                c.live_from(1),
+                c.live_from(2),
+                c.live_from(3)
+            ],
             [10_020, 10_200, 10_800, 10_800]
         );
     }
@@ -205,7 +210,11 @@ mod tests {
         c.apply_history(
             "BTC_USDT",
             0,
-            &[bar(9_900, 1.0, 1.0), bar(9_960, 2.0, 1.0), bar(10_020, 99.0, 99.0)],
+            &[
+                bar(9_900, 1.0, 1.0),
+                bar(9_960, 2.0, 1.0),
+                bar(10_020, 99.0, 99.0),
+            ],
         );
         let got = c.recent("BTC_USDT", 0, 10).unwrap();
         assert_eq!(times(&got), vec![9_900, 9_960, 10_020]);
@@ -239,7 +248,10 @@ mod tests {
         let c = KlineCache::new(10_000);
         let hist: Vec<Bar> = (0..5).map(|i| bar(9_000 + i * 60, i as f64, 1.0)).collect();
         c.apply_history("BTC_USDT", 0, &hist);
-        assert_eq!(times(&c.recent("BTC_USDT", 0, 2).unwrap()), vec![9_180, 9_240]);
+        assert_eq!(
+            times(&c.recent("BTC_USDT", 0, 2).unwrap()),
+            vec![9_180, 9_240]
+        );
     }
 
     #[test]
@@ -262,7 +274,10 @@ mod tests {
         c.ingest("BTC_USDT", 10_100, 10.0, 1.0);
         c.ingest("BTC_USDT", 10_030, 99.0, 9.0);
         c.apply_history("BTC_USDT", 0, &[]);
-        assert_eq!(c.recent("BTC_USDT", 0, 10).unwrap(), vec![bar(10_080, 10.0, 1.0)]);
+        assert_eq!(
+            c.recent("BTC_USDT", 0, 10).unwrap(),
+            vec![bar(10_080, 10.0, 1.0)]
+        );
     }
 
     #[test]

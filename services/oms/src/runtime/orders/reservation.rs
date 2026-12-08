@@ -18,7 +18,10 @@ pub(crate) fn release_rejected_reservation(
     if meta.liq_price_ticks != 0 {
         risk_engine.rearm_liquidation(meta.user_id);
     }
-    publish_frame(persist, &order_upsert_frame(order_id, meta, reason.status(), Some(reason), 0.0));
+    publish_frame(
+        persist,
+        &order_upsert_frame(order_id, meta, reason.status(), Some(reason), 0.0),
+    );
 }
 
 /// A liquidation-ring order (a liquidation or a fired trigger) that never

@@ -13,10 +13,10 @@
 //! Deterministic: a fixed-seed LCG generates prices/quantities/fees, so a
 //! failure reproduces exactly.
 
+use lightning_domain::money::AmountAtoms;
+use lightning_infra::db;
 use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_storage::pg::reconcile::hanging_frozen_for_users;
-use lightning_infra::db;
-use lightning_domain::money::AmountAtoms;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -29,7 +29,10 @@ impl Lcg {
     fn next(&mut self) -> u64 {
         // Numerical Recipes LCG constants; quality is irrelevant here,
         // determinism is the point.
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0 >> 16
     }
     fn range(&mut self, lo: i64, hi: i64) -> i64 {
@@ -163,7 +166,10 @@ async fn random_settle_sequence_conserves_funds_exactly() {
         settled += 1;
     }
 
-    assert!(settled > TRADES / 2, "test should settle most trades, got {settled}");
+    assert!(
+        settled > TRADES / 2,
+        "test should settle most trades, got {settled}"
+    );
 
     let (quote_after, quote_frozen) = sum_balances(&pg, &users, "USDT").await;
     let (base_after, base_frozen) = sum_balances(&pg, &users, "BASE").await;
@@ -188,8 +194,13 @@ async fn random_settle_sequence_conserves_funds_exactly() {
     .await
     .expect("negatives");
     assert_eq!(negatives, 0, "no negative balances");
-    let hanging = hanging_frozen_for_users(&pg, &users).await.expect("check 1 per user");
-    assert!(hanging.is_empty(), "frozen funds left without an in-flight withdrawal: {hanging:?}");
+    let hanging = hanging_frozen_for_users(&pg, &users)
+        .await
+        .expect("check 1 per user");
+    assert!(
+        hanging.is_empty(),
+        "frozen funds left without an in-flight withdrawal: {hanging:?}"
+    );
 
     cleanup(&pg, &users).await;
     println!("settle_conservation: done");
@@ -212,14 +223,18 @@ mod pending_transfers {
     use lightning_model::{TransferDirection, TransferRejectReason};
     use lightning_storage::pg::pg_store::PgWriteBatch;
     use lightning_storage::pg::transfer_repository::{Begin, TransferRepository, TransferRow};
-    use lightning_transport::wire::persist_event::{PersistFrame, RiskAccountSetPayload, TransferAppliedPayload};
+    use lightning_transport::wire::persist_event::{
+        PersistFrame, RiskAccountSetPayload, TransferAppliedPayload,
+    };
 
     const PAID_IN: i64 = 1_000;
 
     fn created(begin: Begin) -> TransferRow {
         match begin {
             Begin::Created(row) => row,
-            Begin::Existing(row) | Begin::Conflict(row) => panic!("transfer {} already existed", row.id),
+            Begin::Existing(row) | Begin::Conflict(row) => {
+                panic!("transfer {} already existed", row.id)
+            }
         }
     }
 
@@ -238,7 +253,12 @@ mod pending_transfers {
         }
     }
 
-    fn applied(row: &TransferRow, direction: TransferDirection, cash_after: i64, version: u64) -> PersistFrame {
+    fn applied(
+        row: &TransferRow,
+        direction: TransferDirection,
+        cash_after: i64,
+        version: u64,
+    ) -> PersistFrame {
         PersistFrame::transfer_applied(TransferAppliedPayload {
             transfer_id: row.id,
             user_id: row.user_id,
@@ -296,18 +316,38 @@ mod pending_transfers {
             let pg = pg.clone();
             async move {
                 let (held, fund) = on_record(&pg, &users).await;
-                assert_eq!(held + (fund - fund_before), 2 * PAID_IN, "not conserved after {step}");
+                assert_eq!(
+                    held + (fund - fund_before),
+                    2 * PAID_IN,
+                    "not conserved after {step}"
+                );
             }
         };
         conserved("seeding").await;
 
         let repo = TransferRepository::new(&pg);
-        let a_in = created(repo.begin_to_trading(a, 600, "cons-a-in").await.expect("begin a in"));
+        let a_in = created(
+            repo.begin_to_trading(a, 600, "cons-a-in")
+                .await
+                .expect("begin a in"),
+        );
         conserved("a transfer in left the wallet (Pending)").await;
-        let b_refused = created(repo.begin_to_trading(b, 500, "cons-b-refused").await.expect("begin b in"));
-        assert!(repo.reject(b_refused.id, TransferRejectReason::AccountRestricted).await.expect("reject"));
+        let b_refused = created(
+            repo.begin_to_trading(b, 500, "cons-b-refused")
+                .await
+                .expect("begin b in"),
+        );
+        assert!(
+            repo.reject(b_refused.id, TransferRejectReason::AccountRestricted)
+                .await
+                .expect("reject")
+        );
         conserved("a refused transfer in was refunded").await;
-        let b_in = created(repo.begin_to_trading(b, 500, "cons-b-in").await.expect("begin b in again"));
+        let b_in = created(
+            repo.begin_to_trading(b, 500, "cons-b-in")
+                .await
+                .expect("begin b in again"),
+        );
         write(&pg, &[applied(&a_in, TransferDirection::ToTrading, 600, 1)]).await;
         conserved("one transfer in applied, one Pending").await;
         write(&pg, &[applied(&b_in, TransferDirection::ToTrading, 500, 1)]).await;
@@ -326,18 +366,27 @@ mod pending_transfers {
         .await;
         conserved("a fill with fees").await;
 
-        let a_out = created(repo.begin_to_funding(a, 543, "cons-a-out").await.expect("begin a out"));
+        let a_out = created(
+            repo.begin_to_funding(a, 543, "cons-a-out")
+                .await
+                .expect("begin a out"),
+        );
         conserved("a transfer out is Pending (nothing moved in PG yet)").await;
         write(&pg, &[applied(&a_out, TransferDirection::ToFunding, 0, 3)]).await;
         conserved("the transfer out credited the wallet").await;
         assert_eq!(sum_balances(&pg, &[a], "USDT").await.0, 400 + 543);
 
-        for sql in ["DELETE FROM transfers WHERE user_id = ANY($1)", "DELETE FROM risk_accounts WHERE user_id = ANY($1)"] {
+        for sql in [
+            "DELETE FROM transfers WHERE user_id = ANY($1)",
+            "DELETE FROM risk_accounts WHERE user_id = ANY($1)",
+        ] {
             let _ = sqlx::query(sql).bind(&users[..]).execute(&pg).await;
         }
-        let _ = sqlx::query("UPDATE insurance_fund SET balance_atoms = balance_atoms - 10 WHERE id = 1")
-            .execute(&pg)
-            .await;
+        let _ = sqlx::query(
+            "UPDATE insurance_fund SET balance_atoms = balance_atoms - 10 WHERE id = 1",
+        )
+        .execute(&pg)
+        .await;
         cleanup(&pg, &users).await;
         println!("transfer_conservation: done");
     }

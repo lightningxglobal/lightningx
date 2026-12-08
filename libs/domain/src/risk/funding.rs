@@ -48,7 +48,10 @@ pub struct FundingConfig {
 impl FundingConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let get = |k: &str, d: i64| -> i64 {
-            std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
         };
         let clamp_e9 = get("FUNDING_CLAMP_E9", 7_500_000);
         let interest_e9 = get("FUNDING_INTEREST_E9", 100_000);
@@ -217,7 +220,10 @@ pub fn apply_in_memory(engine: &crate::risk::RiskEngine, s: &FundingSettlement) 
 pub fn apply_delta_in_memory(engine: &crate::risk::RiskEngine, delta: &FundingDelta) {
     if let Some(mut account) = engine.accounts.get_mut(&delta.user_id) {
         account.equity += delta.equity_delta_atoms;
-        account.available_margin.fetch_add(delta.equity_delta_atoms, std::sync::atomic::Ordering::Relaxed);
+        account.available_margin.fetch_add(
+            delta.equity_delta_atoms,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 
@@ -319,9 +325,15 @@ mod tests {
         // 0.1 BTC at $50k = 5_000 USDT value = 5e11 atoms.
         // rate 0.01% (100_000 e9) → payment = 5e11 × 1e5 / 1e9 = 50_000_000
         // atoms = 0.5 USDT.
-        assert_eq!(compute_payment(100_000, 5_000_000, SCALE, 100_000), 50_000_000);
+        assert_eq!(
+            compute_payment(100_000, 5_000_000, SCALE, 100_000),
+            50_000_000
+        );
         // Negative rate mirrors.
-        assert_eq!(compute_payment(100_000, 5_000_000, SCALE, -100_000), -50_000_000);
+        assert_eq!(
+            compute_payment(100_000, 5_000_000, SCALE, -100_000),
+            -50_000_000
+        );
     }
 
     #[test]
@@ -336,7 +348,11 @@ mod tests {
         ];
         let s = compute_settlement(positions.into_iter(), 5_000_001, SCALE, 100_000);
         let sum: i64 = s.deltas.iter().map(|d| d.equity_delta_atoms).sum();
-        assert_eq!(sum + s.residue_atoms, 0, "conservation is exact by construction");
+        assert_eq!(
+            sum + s.residue_atoms,
+            0,
+            "conservation is exact by construction"
+        );
         assert!(s.long_paid_atoms > 0 && s.short_received_atoms > 0);
         // The dust position pays/receives 0 and is omitted.
         assert!(s.deltas.iter().all(|d| d.equity_delta_atoms != 0));
@@ -358,7 +374,11 @@ mod tests {
         // Restart with a persisted FUTURE anchor: must NOT settle early
         // (the last settlement already advanced the state).
         let mut s = FundingScheduler::new(Some(2_000_000_000), 1_999_999_999, &cfg);
-        assert_eq!(s.due(1_999_999_999), None, "no double settlement after restart");
+        assert_eq!(
+            s.due(1_999_999_999),
+            None,
+            "no double settlement after restart"
+        );
 
         // Restart after long downtime: catch up one period per call,
         // every boundary accounted for.

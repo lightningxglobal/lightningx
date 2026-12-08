@@ -352,7 +352,10 @@ async fn both_writers_killed_pg_redis_journal_agree() {
         if count == trade_total as i64 {
             break;
         }
-        assert!(count <= trade_total as i64, "double-apply: {count} > {trade_total}");
+        assert!(
+            count <= trade_total as i64,
+            "double-apply: {count} > {trade_total}"
+        );
         assert!(
             Instant::now() < deadline,
             "PG did not converge (stuck at {count}/{trade_total})"
@@ -387,7 +390,10 @@ async fn both_writers_killed_pg_redis_journal_agree() {
         .fetch_optional(&pg)
         .await
         .expect("pg account");
-        assert_eq!(got, None, "pg-writer applied an AccountSet frame for user {user}");
+        assert_eq!(
+            got, None,
+            "pg-writer applied an AccountSet frame for user {user}"
+        );
     }
 
     // ── ... and none in Redis, once redis-writer has consumed every frame ──
@@ -413,20 +419,25 @@ async fn both_writers_killed_pg_redis_journal_agree() {
             .query_async(&mut redis_conn)
             .await
             .expect("redis exists");
-        assert!(!exists, "redis-writer applied an AccountSet frame for user {user}");
+        assert!(
+            !exists,
+            "redis-writer applied an AccountSet frame for user {user}"
+        );
     }
-    eprintln!("chaos3w: AccountSet frames refused by both writers for all {} users", users.len());
+    eprintln!(
+        "chaos3w: AccountSet frames refused by both writers for all {} users",
+        users.len()
+    );
 
     // ── S1.7: swap-margin tables converged to the last-written values ───
     for (&user, &expect_qty) in &last_pos {
-        let got: Option<i64> = sqlx::query_scalar(
-            "SELECT qty_lots FROM positions WHERE user_id = $1 AND symbol = $2",
-        )
-        .bind(user)
-        .bind(POS_SYMBOL)
-        .fetch_optional(&pg)
-        .await
-        .expect("pg position");
+        let got: Option<i64> =
+            sqlx::query_scalar("SELECT qty_lots FROM positions WHERE user_id = $1 AND symbol = $2")
+                .bind(user)
+                .bind(POS_SYMBOL)
+                .fetch_optional(&pg)
+                .await
+                .expect("pg position");
         assert_eq!(got, Some(expect_qty), "position qty for user {user}");
     }
     for (&user, &expect_equity) in &last_risk {

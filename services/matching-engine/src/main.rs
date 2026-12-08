@@ -11,28 +11,28 @@ use matching::*;
 use process::*;
 
 use execution_journal::Event as ExecutionEvent;
-use lightning_domain::user::models::DbOrder;
 use lightning_domain::symbol_rules::SymbolRules;
+use lightning_domain::user::models::DbOrder;
 use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
-use lightning_model::{OrderReason, OrderStatus};
 use lightning_matching_core::market_data::DepthSnapshotEvent;
 use lightning_matching_core::order::{Order, Side};
-use lightning_transport::{
-    InboundMsg, MarketDataPublisher, OrderSubscriber, OrderUpdateMsg, OrderUpdatePublisher,
-    TradePublisher, side_to_wire,
-};
+use lightning_model::{OrderReason, OrderStatus};
 use lightning_transport::aeron::aeron_channels::{
-    DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, METRICS_CHANNEL, METRICS_STREAM,
+    DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM, METRICS_CHANNEL, METRICS_STREAM,
     ORDER_UPDATE_STREAM_BASE, TRADE_STREAM, aeron_dir, depth_channel, order_update_channel,
     order_update_stream_for_desk, orders_channel, orders_stream_for_symbol, trade_channel,
 };
 use lightning_transport::aeron::aeron_transport::{
-    AeronMarketDataPublisher, AeronOrderSubscriber, AeronOrderUpdatePublisher,
-    AeronTradePublisher, separate_ipc_order_sessions_enabled,
+    AeronMarketDataPublisher, AeronOrderSubscriber, AeronOrderUpdatePublisher, AeronTradePublisher,
+    separate_ipc_order_sessions_enabled,
 };
-use lightning_transport::wire::sbe::TradeNotification;
 use lightning_transport::tracer::{ENGINE_INSTANCE_ID, spawn_tracer};
+use lightning_transport::wire::sbe::TradeNotification;
+use lightning_transport::{
+    InboundMsg, MarketDataPublisher, OrderSubscriber, OrderUpdateMsg, OrderUpdatePublisher,
+    TradePublisher, side_to_wire,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -81,7 +81,10 @@ async fn seed_trade_sequences(
 }
 
 /// Per symbol, the highest `trade_id` stored in `trades` or `fills`.
-async fn stored_last_trade_ids(pool: &sqlx::PgPool, symbols: &[String]) -> anyhow::Result<HashMap<String, u64>> {
+async fn stored_last_trade_ids(
+    pool: &sqlx::PgPool,
+    symbols: &[String],
+) -> anyhow::Result<HashMap<String, u64>> {
     let mut stored = HashMap::with_capacity(symbols.len());
     for symbol in symbols {
         let last: i64 = sqlx::query_scalar(
@@ -120,7 +123,8 @@ async fn watch_symbol_threads(
 /// has CHECK (> 0), so a negative max means the table is not what this
 /// engine expects: refuse rather than restart ids at 1.
 fn stored_last_trade_id(symbol: &str, max: i64) -> anyhow::Result<u64> {
-    u64::try_from(max).map_err(|_| anyhow::anyhow!("[{symbol}] negative MAX(trade_id) {max} in trades"))
+    u64::try_from(max)
+        .map_err(|_| anyhow::anyhow!("[{symbol}] negative MAX(trade_id) {max} in trades"))
 }
 
 #[cfg(test)]
@@ -159,11 +163,23 @@ mod tests {
     #[test]
     fn only_resting_orders_are_seeded() {
         let price = Some(5_000_000_000_000);
-        assert_eq!(resting_price_atoms(&stored(1, 1, price)), price, "limit gtc");
-        assert_eq!(resting_price_atoms(&stored(1, 4, price)), price, "limit post_only");
+        assert_eq!(
+            resting_price_atoms(&stored(1, 1, price)),
+            price,
+            "limit gtc"
+        );
+        assert_eq!(
+            resting_price_atoms(&stored(1, 4, price)),
+            price,
+            "limit post_only"
+        );
         assert_eq!(resting_price_atoms(&stored(1, 2, price)), None, "limit ioc");
         assert_eq!(resting_price_atoms(&stored(1, 3, price)), None, "limit fok");
-        assert_eq!(resting_price_atoms(&stored(2, 2, price)), None, "capped market");
+        assert_eq!(
+            resting_price_atoms(&stored(2, 2, price)),
+            None,
+            "capped market"
+        );
         assert_eq!(resting_price_atoms(&stored(2, 2, None)), None, "market");
     }
 
@@ -182,19 +198,27 @@ mod tests {
             return;
         };
         db::run_migrations(&pool).await.unwrap();
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let user: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-            .bind(format!("engine_boot_{nanos}@lightning.test"))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("engine_boot_{nanos}@lightning.test"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         // (symbol, order_type, time_in_force, status, price_atoms): open GTC,
         // pending GTC, open market, partially filled IOC, open GTC off the
         // tick grid, filled GTC, and an open market another engine serves.
         let rows = [
-            ("BTC_USDT", 1, 1, 2, 5_000_000_000_000_i64), ("BTC_USDT", 1, 1, 1, 5_000_000_000_000),
-            ("BTC_USDT", 2, 2, 2, 5_000_000_000_000), ("BTC_USDT", 1, 2, 3, 5_000_000_000_000),
-            ("BTC_USDT", 1, 1, 2, 5_000_000_000_001), ("BTC_USDT", 1, 1, 4, 5_000_000_000_000),
+            ("BTC_USDT", 1, 1, 2, 5_000_000_000_000_i64),
+            ("BTC_USDT", 1, 1, 1, 5_000_000_000_000),
+            ("BTC_USDT", 2, 2, 2, 5_000_000_000_000),
+            ("BTC_USDT", 1, 2, 3, 5_000_000_000_000),
+            ("BTC_USDT", 1, 1, 2, 5_000_000_000_001),
+            ("BTC_USDT", 1, 1, 4, 5_000_000_000_000),
             ("ETH_USDT", 2, 2, 2, 300_000_000_000),
         ];
         let base = 940_000_000_000 + user * 10;
@@ -217,31 +241,59 @@ mod tests {
             .unwrap();
         }
         let stored = || async {
-            sqlx::query_as::<_, (i16, Option<i16>)>("SELECT status, reason FROM orders WHERE user_id = $1 ORDER BY id")
-                .bind(user)
-                .fetch_all(&pool)
-                .await
-                .unwrap()
+            sqlx::query_as::<_, (i16, Option<i16>)>(
+                "SELECT status, reason FROM orders WHERE user_id = $1 ORDER BY id",
+            )
+            .bind(user)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
         };
         let before = stored().await;
 
         let loaded = load_live_orders(&pool).await;
-        let mut engines: HashMap<String, MatchingEngine> =
-            [("BTC_USDT".to_string(), MatchingEngine::new(PoolConfig::default()).unwrap())].into();
+        let mut engines: HashMap<String, MatchingEngine> = [(
+            "BTC_USDT".to_string(),
+            MatchingEngine::new(PoolConfig::default()).unwrap(),
+        )]
+        .into();
         let mut uid_maps = HashMap::new();
-        let mine: Vec<DbOrder> = loaded.unwrap().into_iter().filter(|o| o.user_id == user).collect();
+        let mine: Vec<DbOrder> = loaded
+            .unwrap()
+            .into_iter()
+            .filter(|o| o.user_id == user)
+            .collect();
         let outcome = boot::seed_books(&mine, &mut engines, &mut uid_maps);
         let after = stored().await;
-        for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
+        for sql in [
+            "DELETE FROM orders WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
             let _ = sqlx::query(sql).bind(user).execute(&pool).await;
         }
 
         assert_eq!(after, before, "the boot writes no order row");
-        assert_eq!((outcome.restored, outcome.pending, outcome.unlisted), (1, 1, 0));
-        let close = |i: i64| boot::BootClose { order_id: (base + i) as u64, user_id: user as u64, remaining_qty: 0.01 };
-        assert_eq!(outcome.closes, HashMap::from([("BTC_USDT".to_string(), vec![close(2), close(3), close(4)])]));
-        assert!(engines["BTC_USDT"].contains_order(base as u64), "the open GTC order rests");
-        assert!(!engines["BTC_USDT"].contains_order(base as u64 + 1), "the pending one does not");
+        assert_eq!(
+            (outcome.restored, outcome.pending, outcome.unlisted),
+            (1, 1, 0)
+        );
+        let close = |i: i64| boot::BootClose {
+            order_id: (base + i) as u64,
+            user_id: user as u64,
+            remaining_qty: 0.01,
+        };
+        assert_eq!(
+            outcome.closes,
+            HashMap::from([("BTC_USDT".to_string(), vec![close(2), close(3), close(4)])])
+        );
+        assert!(
+            engines["BTC_USDT"].contains_order(base as u64),
+            "the open GTC order rests"
+        );
+        assert!(
+            !engines["BTC_USDT"].contains_order(base as u64 + 1),
+            "the pending one does not"
+        );
     }
 
     /// A journal-mode thread seeds its trade ids from PG only when nothing
@@ -249,12 +301,28 @@ mod tests {
     #[test]
     fn empty_journal_seeds_trade_ids_from_the_stored_max() {
         use crate::matching::empty_journal_trade_seed as seed;
-        assert_eq!(seed(false, 0, 0, Some(41)), Some(41), "empty journal: continue after PG");
+        assert_eq!(
+            seed(false, 0, 0, Some(41)),
+            Some(41),
+            "empty journal: continue after PG"
+        );
         assert_eq!(seed(false, 0, 0, Some(0)), None, "nothing stored");
         assert_eq!(seed(false, 0, 0, None), None, "not journal mode");
-        assert_eq!(seed(true, 0, 0, Some(41)), None, "the snapshot carries the sequence");
-        assert_eq!(seed(false, 2, 0, Some(41)), None, "the replay restores the sequence");
-        assert_eq!(seed(false, 0, 7, Some(41)), None, "the execution log restores the sequence");
+        assert_eq!(
+            seed(true, 0, 0, Some(41)),
+            None,
+            "the snapshot carries the sequence"
+        );
+        assert_eq!(
+            seed(false, 2, 0, Some(41)),
+            None,
+            "the replay restores the sequence"
+        );
+        assert_eq!(
+            seed(false, 0, 7, Some(41)),
+            None,
+            "the execution log restores the sequence"
+        );
     }
 
     /// A PG-seeded engine continues after its own symbol's highest stored
@@ -269,8 +337,16 @@ mod tests {
             return;
         };
         db::run_migrations(&pool).await.unwrap();
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
-        let (mine, other, empty) = (format!("TS{nanos}"), format!("TO{nanos}"), format!("TE{nanos}"));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_000;
+        let (mine, other, empty) = (
+            format!("TS{nanos}"),
+            format!("TO{nanos}"),
+            format!("TE{nanos}"),
+        );
         for (symbol, trade_id) in [(&mine, 5_i64), (&mine, 9), (&other, 100)] {
             sqlx::query(
                 "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
@@ -295,7 +371,12 @@ mod tests {
         .unwrap();
         let mut engines: HashMap<String, MatchingEngine> = [&mine, &empty]
             .into_iter()
-            .map(|s| (s.clone(), MatchingEngine::new(PoolConfig::default()).unwrap()))
+            .map(|s| {
+                (
+                    s.clone(),
+                    MatchingEngine::new(PoolConfig::default()).unwrap(),
+                )
+            })
             .collect();
         let seeded = seed_trade_sequences(&pool, &mut engines).await;
         for table in ["trades", "fills"] {
@@ -308,8 +389,12 @@ mod tests {
         assert_eq!(engines[&mine].last_trade_id(), 12);
         assert_eq!(engines[&empty].last_trade_id(), 0);
         let engine = engines.get_mut(&mine).unwrap();
-        engine.place_order(Order::new(1, Side::Sell, 100, 1, TimeInForce::GTC, 1)).unwrap();
-        let fill = engine.place_order(Order::new(2, Side::Buy, 100, 1, TimeInForce::IOC, 2)).unwrap();
+        engine
+            .place_order(Order::new(1, Side::Sell, 100, 1, TimeInForce::GTC, 1))
+            .unwrap();
+        let fill = engine
+            .place_order(Order::new(2, Side::Buy, 100, 1, TimeInForce::IOC, 2))
+            .unwrap();
         assert_eq!((fill.fills.len(), fill.first_trade_id), (1, 13));
     }
 
@@ -322,26 +407,41 @@ mod tests {
             let _ = stop_rx.recv();
         });
         let dead = std::thread::spawn(|| panic!("boot failed"));
-        let handles = vec![("AAA_USDT".to_string(), alive), ("BBB_USDT".to_string(), dead)];
+        let handles = vec![
+            ("AAA_USDT".to_string(), alive),
+            ("BBB_USDT".to_string(), dead),
+        ];
         let report = tokio::time::timeout(
             Duration::from_secs(5),
             watch_symbol_threads(handles, Duration::from_millis(10)),
         )
         .await
         .expect("watchdog fires");
-        assert!(report.contains("BBB_USDT") && report.contains("panicked"), "{report}");
+        assert!(
+            report.contains("BBB_USDT") && report.contains("panicked"),
+            "{report}"
+        );
         let _ = stop_tx.send(());
 
         let returned = std::thread::spawn(|| {});
-        let report = watch_symbol_threads(vec![("CCC_USDT".to_string(), returned)], Duration::from_millis(10)).await;
-        assert!(report.contains("CCC_USDT") && report.contains("returned"), "{report}");
+        let report = watch_symbol_threads(
+            vec![("CCC_USDT".to_string(), returned)],
+            Duration::from_millis(10),
+        )
+        .await;
+        assert!(
+            report.contains("CCC_USDT") && report.contains("returned"),
+            "{report}"
+        );
     }
 
     #[test]
     fn negative_stored_trade_id_max_fails_the_boot() {
         assert_eq!(stored_last_trade_id("BTC_USDT", 0).unwrap(), 0);
         assert_eq!(stored_last_trade_id("BTC_USDT", 41).unwrap(), 41);
-        let err = stored_last_trade_id("BTC_USDT", -1).unwrap_err().to_string();
+        let err = stored_last_trade_id("BTC_USDT", -1)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("BTC_USDT") && err.contains("-1"), "{err}");
     }
 
@@ -370,7 +470,13 @@ mod tests {
 
         // Empty book + no last trade → no reference, no protection (cold start).
         assert_eq!(band_reference_ticks(&engine, 0), None);
-        assert!(!outside_price_band(&engine, Side::Buy, 1_000_000, 10_000, 0));
+        assert!(!outside_price_band(
+            &engine,
+            Side::Buy,
+            1_000_000,
+            10_000,
+            0
+        ));
 
         // Empty book + last trade at 100 → band anchors on the last trade.
         assert_eq!(band_reference_ticks(&engine, 100), Some(100));
@@ -506,8 +612,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Some(dir) = &execution_dir {
-        anyhow::ensure!(!journal_mode && !leader_election,
-            "local execution logging requires a single matcher without Archive");
+        anyhow::ensure!(
+            !journal_mode && !leader_election,
+            "local execution logging requires a single matcher without Archive"
+        );
         std::fs::create_dir_all(dir)?;
     }
 
@@ -522,7 +630,9 @@ async fn main() -> anyhow::Result<()> {
         .collect();
     // Each symbol thread and the restore below take SymbolRules::for_symbol
     // on these: refuse to start without rules.
-    if let Some(symbol) = lightning_domain::symbol_rules::first_unlisted(symbols.iter().map(String::as_str)) {
+    if let Some(symbol) =
+        lightning_domain::symbol_rules::first_unlisted(symbols.iter().map(String::as_str))
+    {
         anyhow::bail!("SYMBOLS lists {symbol:?}, which has no symbol rules");
     }
 
@@ -551,14 +661,17 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("journal mode: skipping PG order-book seed (replay rebuilds state)");
     }
     if let Some(dir) = &execution_dir {
-        let active_symbols: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT symbol FROM orders WHERE status IN (1, 2, 3)",
-        ).fetch_all(&pool).await?;
+        let active_symbols: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT symbol FROM orders WHERE status IN (1, 2, 3)")
+                .fetch_all(&pool)
+                .await?;
         for symbol in active_symbols {
             if symbols.contains(&symbol) {
                 let log = ExecutionLog::open(symbol_execution_path(dir, &symbol)?)?;
-                anyhow::ensure!(log.last_sequence() > 0,
-                    "cannot start durable matching for {symbol}: active PG orders have no execution journal");
+                anyhow::ensure!(
+                    log.last_sequence() > 0,
+                    "cannot start durable matching for {symbol}: active PG orders have no execution journal"
+                );
             }
         }
     }
@@ -567,7 +680,9 @@ async fn main() -> anyhow::Result<()> {
     } else {
         // Still boots on a failed read (owner ruling), but never silently.
         load_live_orders(&pool).await.unwrap_or_else(|error| {
-            tracing::error!("loading the stored live orders failed: {error}; the books start EMPTY");
+            tracing::error!(
+                "loading the stored live orders failed: {error}; the books start EMPTY"
+            );
             Vec::new()
         })
     };
@@ -591,7 +706,9 @@ async fn main() -> anyhow::Result<()> {
     // fixes the data and restarts. Other symbols run normally.
     let mut halted: Vec<String> = Vec::new();
     for (symbol, engine) in &engines {
-        let Some(crossed) = boot::crossed_book(engine) else { continue };
+        let Some(crossed) = boot::crossed_book(engine) else {
+            continue;
+        };
         // Listed: engines are built only for SYMBOLS, checked above.
         let rules = SymbolRules::for_symbol(symbol);
         lightning_infra::metrics::counter("engine_crossed_book_halts_total").inc();
@@ -683,13 +800,8 @@ async fn main() -> anyhow::Result<()> {
                 tokio::time::interval(std::time::Duration::from_secs_f64((ttl / 3.0).max(0.5)));
             loop {
                 tick.tick().await;
-                match lightning_infra::leader::try_acquire(
-                    &lease_pool,
-                    "engine",
-                    &holder,
-                    ttl,
-                )
-                .await
+                match lightning_infra::leader::try_acquire(&lease_pool, "engine", &holder, ttl)
+                    .await
                 {
                     Ok(Some(l)) => {
                         if !was_leader {
@@ -733,12 +845,21 @@ async fn main() -> anyhow::Result<()> {
         // than genesis. Only in journal mode (a snapshot without bounded
         // replay would be re-applied from genesis and double-count).
         let snap_bound = if journal_mode {
-            match lightning_matching_core::recovery::engine_snapshot::load_latest(&snapshot_pool, symbol).await {
+            match lightning_matching_core::recovery::engine_snapshot::load_latest(
+                &snapshot_pool,
+                symbol,
+            )
+            .await
+            {
                 Ok(Some((snap, rec_id, pos))) => {
                     let n = engine.restore_resting(&snap);
                     tracing::info!(
                         "[{}] snapshot restored: {} resting orders, trade_sequence {}, journal recording {} pos {}",
-                        symbol, n, snap.trade_sequence, rec_id, pos
+                        symbol,
+                        n,
+                        snap.trade_sequence,
+                        rec_id,
+                        pos
                     );
                     Some((rec_id, pos))
                 }
@@ -760,7 +881,10 @@ async fn main() -> anyhow::Result<()> {
             leadership.clone(),
             snapshot_pool.clone(),
             snap_bound,
-            execution_dir.as_ref().map(|dir| symbol_execution_path(dir, symbol)).transpose()?,
+            execution_dir
+                .as_ref()
+                .map(|dir| symbol_execution_path(dir, symbol))
+                .transpose()?,
             journal_trade_seeds.remove(symbol),
             boot_closes.remove(symbol).unwrap_or_default(),
             halted.contains(symbol),

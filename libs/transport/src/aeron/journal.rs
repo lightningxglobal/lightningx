@@ -80,22 +80,18 @@ impl JournalRecorder {
         // restart the archive still records this channel/stream (each new
         // publication session becomes a new recording). "recording exists"
         // therefore means the goal is already achieved — not an error.
-        let subscription_id = match archive.start_recording(
-            channel,
-            stream_id,
-            SourceLocation::Local,
-            false,
-        ) {
-            Ok(id) => id,
-            Err(e) if e.to_string().contains("recording exists") => {
-                tracing::info!(
-                    "journal: recording subscription for {channel} stream {stream_id} \
+        let subscription_id =
+            match archive.start_recording(channel, stream_id, SourceLocation::Local, false) {
+                Ok(id) => id,
+                Err(e) if e.to_string().contains("recording exists") => {
+                    tracing::info!(
+                        "journal: recording subscription for {channel} stream {stream_id} \
                      already active (previous lifetime) — reusing"
-                );
-                -1
-            }
-            Err(e) => return Err(format!("start_recording: {e}")),
-        };
+                    );
+                    -1
+                }
+                Err(e) => return Err(format!("start_recording: {e}")),
+            };
         tracing::info!(
             "journal: recording {channel} stream {stream_id} (subscription {subscription_id})"
         );
@@ -138,7 +134,9 @@ impl JournalRecorder {
                     segments += n;
                     tracing::info!(
                         "journal: purged recording {} ({} segment(s), stopped at {})",
-                        rec.recording_id, n, stopped_at
+                        rec.recording_id,
+                        n,
+                        stopped_at
                     );
                 }
                 Err(e) => {
@@ -213,7 +211,10 @@ impl JournalReplayer {
     pub fn connect(client: &Arc<AeronClient>, config: &ArchiveConfig) -> Result<Self, String> {
         let archive =
             AeronArchive::connect(client, config).map_err(|e| format!("archive connect: {e}"))?;
-        Ok(Self { archive, client: client.clone() })
+        Ok(Self {
+            archive,
+            client: client.clone(),
+        })
     }
 
     /// `replay_range` against the recording's max recorded position,
@@ -301,7 +302,9 @@ impl JournalReplayer {
                 from_position, recording.start_position
             ));
         }
-        let Some((start, length)) = self.bounded_range(recording.recording_id, from_position, upper)? else {
+        let Some((start, length)) =
+            self.bounded_range(recording.recording_id, from_position, upper)?
+        else {
             return Ok(None);
         };
         let replay_session_id = self
@@ -322,7 +325,6 @@ impl JournalReplayer {
             bounded_to: start + length,
         }))
     }
-
 
     /// Like [`Self::replay_bounded`], but with an explicit upper bound.
     ///
@@ -400,7 +402,11 @@ impl std::fmt::Display for RangeError {
 /// delivers all of it), and a snapshot position at or past the live join
 /// (the frames in [join, start) are already applied: the caller must drop
 /// them from the live stream, see `replay_from`).
-pub(crate) fn replay_range(start: i64, max: i64, upper: Option<i64>) -> Result<Option<(i64, i64)>, RangeError> {
+pub(crate) fn replay_range(
+    start: i64,
+    max: i64,
+    upper: Option<i64>,
+) -> Result<Option<(i64, i64)>, RangeError> {
     if let Some(upper) = upper {
         if upper <= start {
             return Ok(None);
@@ -417,9 +423,19 @@ pub(crate) fn replay_range(start: i64, max: i64, upper: Option<i64>) -> Result<O
 mod tests {
     #[test]
     fn replay_channel_reads_only_its_own_session() {
-        let replay = super::JournalReplay { recording_id: 0, replay_session_id: (7_i64 << 32) | 0x1234, bounded_to: 0 };
-        assert_eq!(replay.session_channel("aeron:ipc"), "aeron:ipc?session-id=4660");
-        assert_eq!(replay.session_channel("aeron:ipc?term-length=64k"), "aeron:ipc?term-length=64k|session-id=4660");
+        let replay = super::JournalReplay {
+            recording_id: 0,
+            replay_session_id: (7_i64 << 32) | 0x1234,
+            bounded_to: 0,
+        };
+        assert_eq!(
+            replay.session_channel("aeron:ipc"),
+            "aeron:ipc?session-id=4660"
+        );
+        assert_eq!(
+            replay.session_channel("aeron:ipc?term-length=64k"),
+            "aeron:ipc?term-length=64k|session-id=4660"
+        );
     }
 
     use super::*;
@@ -461,8 +477,16 @@ mod tests {
     fn snapshot_tail_replay_stops_at_the_live_join() {
         // (start, max recorded, live join) → (position, length)
         assert_eq!(replay_range(100, 500, Some(300)), Ok(Some((100, 200))));
-        assert_eq!(replay_range(100, 500, None), Ok(Some((100, 400))), "publication gone: replay to max");
-        assert_eq!(replay_range(300, 500, Some(300)), Ok(None), "everything past the snapshot is live");
+        assert_eq!(
+            replay_range(100, 500, None),
+            Ok(Some((100, 400))),
+            "publication gone: replay to max"
+        );
+        assert_eq!(
+            replay_range(300, 500, Some(300)),
+            Ok(None),
+            "everything past the snapshot is live"
+        );
         assert_eq!(replay_range(500, 500, None), Ok(None));
         assert_eq!(replay_range(100, 500, Some(300)), Ok(Some((100, 200))));
     }
@@ -473,7 +497,10 @@ mod tests {
     fn replay_range_refuses_a_lagging_recorder() {
         assert_eq!(
             replay_range(100, 250, Some(300)),
-            Err(RangeError::RecorderBehind { max: 250, upper: 300 })
+            Err(RangeError::RecorderBehind {
+                max: 250,
+                upper: 300
+            })
         );
     }
 
@@ -520,7 +547,10 @@ mod tests {
         let result = check_replay_from(50, 100);
         assert!(result.is_err());
         let msg = result.unwrap_err();
-        assert!(msg.contains("replay gap"), "expected 'replay gap' in: {msg}");
+        assert!(
+            msg.contains("replay gap"),
+            "expected 'replay gap' in: {msg}"
+        );
         assert!(check_replay_from(100, 100).is_ok());
         assert!(check_replay_from(200, 100).is_ok());
     }

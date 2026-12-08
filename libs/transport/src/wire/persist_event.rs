@@ -474,7 +474,10 @@ impl PersistFrame {
         let mut f = Self::zero();
         f.kind = PersistKind::OrderUpsertV2 as u8;
         let bytes = unsafe {
-            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<OrderUpsertV2Payload>())
+            std::slice::from_raw_parts(
+                &p as *const _ as *const u8,
+                size_of::<OrderUpsertV2Payload>(),
+            )
         };
         f.payload[..bytes.len()].copy_from_slice(bytes);
         f
@@ -512,7 +515,10 @@ impl PersistFrame {
         let mut f = Self::zero();
         f.kind = PersistKind::TradeInsertV2 as u8;
         let bytes = unsafe {
-            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<TradeInsertV2Payload>())
+            std::slice::from_raw_parts(
+                &p as *const _ as *const u8,
+                size_of::<TradeInsertV2Payload>(),
+            )
         };
         f.payload[..bytes.len()].copy_from_slice(bytes);
         f
@@ -685,7 +691,12 @@ mod tests {
         let p = back.as_position_upsert().expect("payload casts");
         // packed struct: copy fields out before asserting (alignment).
         let (uid, side, lev, qty, entry, margin) = (
-            p.user_id, p.side, p.leverage, p.qty_lots, p.entry_price_ticks, p.used_margin_atoms,
+            p.user_id,
+            p.side,
+            p.leverage,
+            p.qty_lots,
+            p.entry_price_ticks,
+            p.used_margin_atoms,
         );
         assert_eq!(
             (uid, side, lev, qty, entry, margin),
@@ -775,8 +786,13 @@ mod tests {
         assert_eq!(back.kind(), Some(PersistKind::TransferApplied));
         assert_eq!(PersistKind::from_u8(14), Some(PersistKind::TransferApplied));
         let p = back.as_transfer_applied().expect("transfer applied");
-        let (id, uid, amount, dir, no) =
-            (p.transfer_id, p.user_id, p.amount_atoms, p.direction, p.trading_account_no);
+        let (id, uid, amount, dir, no) = (
+            p.transfer_id,
+            p.user_id,
+            p.amount_atoms,
+            p.direction,
+            p.trading_account_no,
+        );
         assert_eq!((id, uid, amount, dir, no), (77, 9, 500, 2, 3));
         let a = p.account;
         let (auid, cash, ver, ano) = (a.user_id, a.cash_atoms, a.version, a.trading_account_no);
@@ -829,14 +845,24 @@ mod tests {
         upsert[24] = 1;
         upsert[25] = 20;
         upsert[32..40].copy_from_slice(&7i64.to_le_bytes());
-        let p = old_frame(PersistKind::PositionUpsert, &upsert).as_position_upsert().unwrap();
-        let (uid, side, lev, qty, no) = (p.user_id, p.side, p.leverage, p.qty_lots, p.trading_account_no);
+        let p = old_frame(PersistKind::PositionUpsert, &upsert)
+            .as_position_upsert()
+            .unwrap();
+        let (uid, side, lev, qty, no) = (
+            p.user_id,
+            p.side,
+            p.leverage,
+            p.qty_lots,
+            p.trading_account_no,
+        );
         assert_eq!((uid, side, lev, qty, no), (42, 1, 20, 7, 0));
 
         let mut delete = [0u8; 24];
         delete[..8].copy_from_slice(&42i64.to_le_bytes());
         delete[8..16].copy_from_slice(b"ETH_USDT");
-        let p = old_frame(PersistKind::PositionDelete, &delete).as_position_delete().unwrap();
+        let p = old_frame(PersistKind::PositionDelete, &delete)
+            .as_position_delete()
+            .unwrap();
         let (uid, no) = (p.user_id, p.trading_account_no);
         assert_eq!((uid, unpack_str(&p.symbol), no), (42, "ETH_USDT", 0));
     }
@@ -849,7 +875,13 @@ mod tests {
 
     #[test]
     fn frame_seq_header_roundtrips() {
-        let mut f = PersistFrame::order_fill_v2(OrderFillV2Payload { id: 9, filled_atoms: 0, status: 6, reason: 39, _pad: [0; 6] });
+        let mut f = PersistFrame::order_fill_v2(OrderFillV2Payload {
+            id: 9,
+            filled_atoms: 0,
+            status: 6,
+            reason: 39,
+            _pad: [0; 6],
+        });
         f.publisher_id = 3;
         f.seq = 0xDEAD_BEEF_CAFE;
         let back = PersistFrame::from_bytes(f.as_bytes()).expect("parse");
@@ -911,7 +943,10 @@ mod tests {
         let q = back.as_matching_event().expect("matching event");
         assert_eq!({ q.sequence }, 9);
         assert_eq!({ q.response_stream_id }, 200);
-        assert_eq!(q.event_kind, lightning_model::MatchingEventKind::Accepted.code());
+        assert_eq!(
+            q.event_kind,
+            lightning_model::MatchingEventKind::Accepted.code()
+        );
         assert_eq!({ q.order_id }, 1001);
         assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
         assert_eq!({ q.price_ticks }, 7_000_000);
@@ -944,7 +979,9 @@ mod tests {
                 offset_of!(OrderUpsertV2Payload, client_order_id),
                 offset_of!(OrderUpsertV2Payload, created_at_ms),
             ],
-            [0, 8, 16, 32, 34, 35, 36, 37, 38, 39, 40, 41, 48, 56, 64, 72, 80, 112],
+            [
+                0, 8, 16, 32, 34, 35, 36, 37, 38, 39, 40, 41, 48, 56, 64, 72, 80, 112
+            ],
         );
         assert_eq!(
             [
@@ -959,9 +996,17 @@ mod tests {
 
     #[test]
     fn lossless_kinds() {
-        for (code, lossless) in
-            [(14, true), (15, true), (16, true), (17, true), (18, true), (3, false), (6, false), (9, false), (13, false)]
-        {
+        for (code, lossless) in [
+            (14, true),
+            (15, true),
+            (16, true),
+            (17, true),
+            (18, true),
+            (3, false),
+            (6, false),
+            (9, false),
+            (13, false),
+        ] {
             let kind = PersistKind::from_u8(code).expect("known kind");
             assert_eq!(kind.is_lossless(), lossless, "kind {code}");
         }
@@ -999,9 +1044,23 @@ mod tests {
         let back = PersistFrame::from_bytes(f.as_bytes()).expect("parse");
         assert_eq!(back.kind(), Some(PersistKind::OrderUpsertV2));
         let q = back.as_order_upsert_v2().expect("upsert v2");
-        let ids = (q.id, q.user_id, q.trading_account_no, q.parent_order_id, q.created_at_ms);
+        let ids = (
+            q.id,
+            q.user_id,
+            q.trading_account_no,
+            q.parent_order_id,
+            q.created_at_ms,
+        );
         assert_eq!(ids, (42, 7, 3, 41, 1_700_000_000_000));
-        let codes = (q.side, q.order_type, q.time_in_force, q.flags, q.source, q.status, q.reason);
+        let codes = (
+            q.side,
+            q.order_type,
+            q.time_in_force,
+            q.flags,
+            q.source,
+            q.status,
+            q.reason,
+        );
         assert_eq!(codes, (2, 1, 4, 1, 2, 3, 0));
         let amounts = (q.price_atoms, q.quantity_atoms, q.filled_atoms);
         assert_eq!(amounts, (7_300_050_000_000, 12_300_000, 4_500_000));
@@ -1010,8 +1069,15 @@ mod tests {
         assert_eq!(&q.client_order_id[..8], b"mm-abc-7");
         assert!(back.as_order_fill_v2().is_none());
 
-        let fill = OrderFillV2Payload { id: 42, filled_atoms: 12_300_000, status: 5, reason: 3, _pad: [0; 6] };
-        let back = PersistFrame::from_bytes(PersistFrame::order_fill_v2(fill).as_bytes()).expect("parse");
+        let fill = OrderFillV2Payload {
+            id: 42,
+            filled_atoms: 12_300_000,
+            status: 5,
+            reason: 3,
+            _pad: [0; 6],
+        };
+        let back =
+            PersistFrame::from_bytes(PersistFrame::order_fill_v2(fill).as_bytes()).expect("parse");
         assert_eq!(back.kind(), Some(PersistKind::OrderFillV2));
         let q = back.as_order_fill_v2().expect("fill v2");
         let got = (q.id, q.filled_atoms, q.status, q.reason);
@@ -1082,8 +1148,27 @@ mod tests {
         let back = PersistFrame::from_bytes(f.as_bytes()).expect("parse");
         assert_eq!(back.kind(), Some(PersistKind::TradeInsertV2));
         let q = back.as_trade_insert_v2().expect("trade v2");
-        let got = (q.trade_id, q.buy_order_id, q.sell_order_id, q.price_atoms, q.quantity_atoms, q.taker_side, q.ts_ms);
-        assert_eq!(got, (9_000_000_001, 11, 12, 7_000_000_000_000, 1_000_000, 2, 1_700_000_000_123));
+        let got = (
+            q.trade_id,
+            q.buy_order_id,
+            q.sell_order_id,
+            q.price_atoms,
+            q.quantity_atoms,
+            q.taker_side,
+            q.ts_ms,
+        );
+        assert_eq!(
+            got,
+            (
+                9_000_000_001,
+                11,
+                12,
+                7_000_000_000_000,
+                1_000_000,
+                2,
+                1_700_000_000_123
+            )
+        );
         assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
         assert!(back.as_fill_insert().is_none());
 
@@ -1102,13 +1187,30 @@ mod tests {
             realized_pnl_atoms: -42,
             ts_ms: 1_700_000_000_456,
         };
-        let back = PersistFrame::from_bytes(PersistFrame::fill_insert(fill).as_bytes()).expect("parse");
+        let back =
+            PersistFrame::from_bytes(PersistFrame::fill_insert(fill).as_bytes()).expect("parse");
         assert_eq!(back.kind(), Some(PersistKind::FillInsert));
         let q = back.as_fill_insert().expect("fill");
-        let ids = (q.trade_id, q.order_id, q.user_id, q.trading_account_no, q.side, q.liquidity);
+        let ids = (
+            q.trade_id,
+            q.order_id,
+            q.user_id,
+            q.trading_account_no,
+            q.side,
+            q.liquidity,
+        );
         assert_eq!(ids, (3, 11, 7, 2, 1, 2));
-        let amounts = (q.price_atoms, q.quantity_atoms, q.fee_atoms, q.realized_pnl_atoms, q.ts_ms);
-        assert_eq!(amounts, (350_000_000_000, 20_000_000, -1_750, -42, 1_700_000_000_456));
+        let amounts = (
+            q.price_atoms,
+            q.quantity_atoms,
+            q.fee_atoms,
+            q.realized_pnl_atoms,
+            q.ts_ms,
+        );
+        assert_eq!(
+            amounts,
+            (350_000_000_000, 20_000_000, -1_750, -42, 1_700_000_000_456)
+        );
         assert_eq!(unpack_str(&q.symbol), "ETH_USDT");
         assert!(back.as_trade_insert_v2().is_none());
     }

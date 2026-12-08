@@ -8,7 +8,10 @@ pub(crate) fn best_opposing_from_depth(state: &AppState, symbol: &str, side: &st
 
 pub(crate) const MARKET_RISK_DEPTH_LEVELS: usize = 256;
 
-pub(crate) fn market_price_band_from_levels(levels: &[(i64, i64)], requested_lots: i64) -> Option<(i64, i64)> {
+pub(crate) fn market_price_band_from_levels(
+    levels: &[(i64, i64)],
+    requested_lots: i64,
+) -> Option<(i64, i64)> {
     if requested_lots <= 0 {
         return None;
     }

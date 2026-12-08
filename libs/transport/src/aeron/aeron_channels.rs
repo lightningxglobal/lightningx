@@ -199,8 +199,15 @@ mod tests {
     fn no_stream_of_ours_sits_on_an_archive_default() {
         const ARCHIVE_DEFAULTS: [i32; 3] = [10, 20, 30];
         let fixed = [
-            ORDERS_STREAM, ORDER_UPDATE_STREAM, TRADE_STREAM, DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM,
-            METRICS_STREAM, OMS_FUNDING_STREAM, crate::aeron::journal::PERSIST_REPLAY_STREAM,
+            ORDERS_STREAM,
+            ORDER_UPDATE_STREAM,
+            TRADE_STREAM,
+            DEPTH_STREAM,
+            DEPTH50_STREAM,
+            LEVEL2_STREAM,
+            METRICS_STREAM,
+            OMS_FUNDING_STREAM,
+            crate::aeron::journal::PERSIST_REPLAY_STREAM,
         ];
         for id in fixed {
             assert!(!ARCHIVE_DEFAULTS.contains(&id), "stream {id}");
@@ -215,7 +222,10 @@ mod tests {
             COUNTER_FORWARD_RESP_STREAM_BASE..COUNTER_FORWARD_RESP_STREAM_BASE + 100,
         ];
         for range in ranges {
-            assert!(ARCHIVE_DEFAULTS.iter().all(|id| !range.contains(id)), "{range:?}");
+            assert!(
+                ARCHIVE_DEFAULTS.iter().all(|id| !range.contains(id)),
+                "{range:?}"
+            );
         }
     }
 

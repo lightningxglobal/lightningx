@@ -46,7 +46,12 @@ pub(crate) fn halted_reply(msg: &InboundMsg, ts: u64) -> Option<(i32, OrderUpdat
     match msg {
         InboundMsg::NewOrder(req) => Some((
             req.response_stream_id,
-            OrderUpdateMsg::rejected(req.client_order_id, req.participant_id, OrderReason::InstrumentNotTrading, ts),
+            OrderUpdateMsg::rejected(
+                req.client_order_id,
+                req.participant_id,
+                OrderReason::InstrumentNotTrading,
+                ts,
+            ),
         )),
         InboundMsg::CancelOrder(_) => None,
     }
@@ -70,8 +75,10 @@ pub(crate) fn publish_boot_close<P: OrderUpdatePublisher>(
     epoch: i64,
     ts: u64,
 ) -> bool {
-    let msg = boot_close_update(close, ts)
-        .with_sequence(lightning_infra::leader::stamp_epoch(epoch, sequences[idx] + 1));
+    let msg = boot_close_update(close, ts).with_sequence(lightning_infra::leader::stamp_epoch(
+        epoch,
+        sequences[idx] + 1,
+    ));
     let published = publishers[idx].publish(&msg).is_ok();
     if published {
         sequences[idx] += 1;
@@ -115,10 +122,28 @@ mod tests {
             _pad: [0; 9],
             symbol: *b"SOL_USDT\0\0\0\0\0\0\0\0",
         };
-        let (stream, msg) = halted_reply(&InboundMsg::NewOrder(order), 9).expect("a new order is answered");
+        let (stream, msg) =
+            halted_reply(&InboundMsg::NewOrder(order), 9).expect("a new order is answered");
         let rejected = Some(lightning_model::OrderUpdateKind::Rejected);
-        let got = (stream, msg.kind(), msg.exact_reason, msg.client_order_id, msg.participant_id, msg.timestamp);
-        assert_eq!(got, (202, rejected, OrderReason::InstrumentNotTrading.code(), 31, 7, 9));
+        let got = (
+            stream,
+            msg.kind(),
+            msg.exact_reason,
+            msg.client_order_id,
+            msg.participant_id,
+            msg.timestamp,
+        );
+        assert_eq!(
+            got,
+            (
+                202,
+                rejected,
+                OrderReason::InstrumentNotTrading.code(),
+                31,
+                7,
+                9
+            )
+        );
         let cancel = lightning_transport::wire::sbe::CancelOrderRequest {
             order_id: 5,
             participant_id: 7,
@@ -132,8 +157,15 @@ mod tests {
     /// takes it, it goes out with the next sequence.
     #[test]
     fn a_refused_boot_close_leaves_no_sequence_gap() {
-        let close = BootClose { order_id: 11, user_id: 7, remaining_qty: 0.5 };
-        let mut pubs = [FakePublisher { connected: false, sent: Vec::new() }];
+        let close = BootClose {
+            order_id: 11,
+            user_id: 7,
+            remaining_qty: 0.5,
+        };
+        let mut pubs = [FakePublisher {
+            connected: false,
+            sent: Vec::new(),
+        }];
         let mut seqs = [3_u64];
         assert!(!publish_boot_close(&mut pubs, &mut seqs, 0, &close, 0, 5));
         assert!(!publish_boot_close(&mut pubs, &mut seqs, 0, &close, 0, 5));
@@ -141,15 +173,36 @@ mod tests {
         pubs[0].connected = true;
         assert!(publish_boot_close(&mut pubs, &mut seqs, 0, &close, 0, 5));
         assert_eq!(seqs, [4]);
-        let sent: Vec<_> = pubs[0].sent.iter().map(|m| (m.order_id, m.sequence, m.engine_cancel_reason())).collect();
+        let sent: Vec<_> = pubs[0]
+            .sent
+            .iter()
+            .map(|m| (m.order_id, m.sequence, m.engine_cancel_reason()))
+            .collect();
         assert_eq!(sent, vec![(11, 4, Some(OrderReason::AdminCanceled))]);
     }
 
     #[test]
     fn boot_close_is_an_admin_canceled_cancel_of_the_remaining_quantity() {
-        let msg = boot_close_update(&BootClose { order_id: 11, user_id: 7, remaining_qty: 0.5 }, 5);
-        let got = (msg.kind(), msg.engine_cancel_reason(), msg.order_id, msg.participant_id, msg.fill_qty, msg.timestamp);
+        let msg = boot_close_update(
+            &BootClose {
+                order_id: 11,
+                user_id: 7,
+                remaining_qty: 0.5,
+            },
+            5,
+        );
+        let got = (
+            msg.kind(),
+            msg.engine_cancel_reason(),
+            msg.order_id,
+            msg.participant_id,
+            msg.fill_qty,
+            msg.timestamp,
+        );
         let canceled = Some(lightning_model::OrderUpdateKind::Canceled);
-        assert_eq!(got, (canceled, Some(OrderReason::AdminCanceled), 11, 7, 0.5, 5));
+        assert_eq!(
+            got,
+            (canceled, Some(OrderReason::AdminCanceled), 11, 7, 0.5, 5)
+        );
     }
 }

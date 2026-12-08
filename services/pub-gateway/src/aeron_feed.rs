@@ -39,10 +39,16 @@ pub(super) fn spawn_aeron_public_loop(
                         std::str::from_utf8(&trade.symbol[..sym_end]).unwrap_or("BTC_USDT");
                     let ts = unix_now_micros();
 
-                    if let Some(side) = side.filter(|_| state.market_fanout.subscriber_count() != 0) {
-                        state
-                            .market_fanout
-                            .send_owned(ws_sbe::encode_trade(price, qty, side, ts, symbol, trade.sequence));
+                    if let Some(side) = side.filter(|_| state.market_fanout.subscriber_count() != 0)
+                    {
+                        state.market_fanout.send_owned(ws_sbe::encode_trade(
+                            price,
+                            qty,
+                            side,
+                            ts,
+                            symbol,
+                            trade.sequence,
+                        ));
                     }
                     state
                         .klines
@@ -67,7 +73,9 @@ pub(super) fn spawn_aeron_public_loop(
                         state.klines.live_from(0),
                         &bars_1m,
                     ) {
-                        state.last_ticker.insert(symbol, Arc::from(ticker.as_slice()));
+                        state
+                            .last_ticker
+                            .insert(symbol, Arc::from(ticker.as_slice()));
                         if state.market_fanout.subscriber_count() != 0 {
                             state.market_fanout.send_owned(ticker);
                         }

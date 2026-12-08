@@ -111,7 +111,8 @@ const SEED: &[&str] = &[
  (990450404,990450002,0,'USDT',1,700000000,2,NULL,'qs-t4','2026-01-06T00:00:06Z','2026-01-06T00:00:07Z') ON CONFLICT DO NOTHING"#,
 ];
 
-const POSITIONS_CLEANUP: &str = "DELETE FROM positions WHERE user_id BETWEEN 990450001 AND 990450003";
+const POSITIONS_CLEANUP: &str =
+    "DELETE FROM positions WHERE user_id BETWEEN 990450001 AND 990450003";
 
 fn token(user_id: i64) -> &'static str {
     let t = jsonwebtoken::encode(
@@ -141,7 +142,12 @@ enum Redis<'a> {
     Url(&'a str),
 }
 
-async fn spawn(bin: &'static str, port_var: &str, ready_path: &str, redis: Redis<'_>) -> (ProcGuard, u16) {
+async fn spawn(
+    bin: &'static str,
+    port_var: &str,
+    ready_path: &str,
+    redis: Redis<'_>,
+) -> (ProcGuard, u16) {
     let port = free_port();
     let mut cmd = Command::new(service_bin::path(bin));
     cmd.env("DATABASE_URL", pg_url())
@@ -181,7 +187,12 @@ async fn spawn(bin: &'static str, port_var: &str, ready_path: &str, redis: Redis
     }
 }
 
-async fn get(http: &reqwest::Client, port: u16, path: &str, token: Option<&str>) -> (StatusCode, Value) {
+async fn get(
+    http: &reqwest::Client,
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
     let mut req = http.get(format!("http://127.0.0.1:{port}{path}"));
     if let Some(t) = token {
         req = req.bearer_auth(t);
@@ -206,7 +217,13 @@ fn order_ids(body: &Value) -> Vec<i64> {
         .as_array()
         .expect("items array")
         .iter()
-        .map(|r| r["order_id"].as_str().expect("order_id string").parse().unwrap())
+        .map(|r| {
+            r["order_id"]
+                .as_str()
+                .expect("order_id string")
+                .parse()
+                .unwrap()
+        })
         .collect()
 }
 
@@ -230,12 +247,16 @@ fn assert_fresh(body: &Value) {
 }
 
 async fn redis_connection() -> Option<redis::aio::MultiplexedConnection> {
-    let url = std::env::var("QUERY_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+    let url =
+        std::env::var("QUERY_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
     let client = redis::Client::open(url).ok()?;
-    tokio::time::timeout(Duration::from_secs(2), client.get_multiplexed_async_connection())
-        .await
-        .ok()?
-        .ok()
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.get_multiplexed_async_connection(),
+    )
+    .await
+    .ok()?
+    .ok()
 }
 
 #[tokio::test]
@@ -248,7 +269,10 @@ async fn query_service_serves_a_users_own_data() {
     // drill lock so none runs between this seed and the assertions.
     let _drill = DrillGuard::acquire();
     db::run_migrations(&pg).await.expect("migrations");
-    sqlx::query(POSITIONS_CLEANUP).execute(&pg).await.expect("positions cleanup");
+    sqlx::query(POSITIONS_CLEANUP)
+        .execute(&pg)
+        .await
+        .expect("positions cleanup");
     for sql in SEED {
         sqlx::query(sql).execute(&pg).await.expect(sql);
     }
@@ -278,15 +302,35 @@ async fn query_service_serves_a_users_own_data() {
             .iter()
             .map(|r| {
                 assert_eq!(r["user_id"], USER_A);
-                assert!(r.as_object().unwrap().keys().all(|k| !k.ends_with("_atoms")), "{r}");
-                let text = |k: &str| r[k].as_str().unwrap_or_else(|| panic!("{k}: {r}")).to_string();
-                (text("asset"), text("balance"), text("frozen"), text("available"))
+                assert!(
+                    r.as_object()
+                        .unwrap()
+                        .keys()
+                        .all(|k| !k.ends_with("_atoms")),
+                    "{r}"
+                );
+                let text = |k: &str| {
+                    r[k].as_str()
+                        .unwrap_or_else(|| panic!("{k}: {r}"))
+                        .to_string()
+                };
+                (
+                    text("asset"),
+                    text("balance"),
+                    text("frozen"),
+                    text("available"),
+                )
             })
             .collect();
-        let row = |a: &str, b: &str, f: &str, v: &str| (a.to_string(), b.to_string(), f.to_string(), v.to_string());
+        let row = |a: &str, b: &str, f: &str, v: &str| {
+            (a.to_string(), b.to_string(), f.to_string(), v.to_string())
+        };
         assert_eq!(
             rows,
-            [row("BTC", "1.5", "0", "1.5"), row("USDT", "12345", "345", "12000")],
+            [
+                row("BTC", "1.5", "0", "1.5"),
+                row("USDT", "12345", "345", "12000")
+            ],
             "{path}"
         );
     }
@@ -308,9 +352,20 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(body["used_margin"], "16.8");
     assert_eq!(body["order_margin"], "3.2");
     assert_eq!(body["available"], "80");
-    assert!(body.as_object().unwrap().keys().all(|k| !k.ends_with("_atoms")), "{body}");
+    assert!(
+        body.as_object()
+            .unwrap()
+            .keys()
+            .all(|k| !k.ends_with("_atoms")),
+        "{body}"
+    );
     assert_eq!(body["status"], "margin_call");
-    assert!(body["snapshot_note"].as_str().unwrap().contains("unrealised PnL"));
+    assert!(
+        body["snapshot_note"]
+            .as_str()
+            .unwrap()
+            .contains("unrealised PnL")
+    );
     // No row: zeros and 'normal' as a default, flagged as no snapshot.
     let (status, body) = q("/api/trading-account".into(), b).await;
     assert_eq!(status, StatusCode::OK);
@@ -353,7 +408,10 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(body["items"][0]["side"], "short");
     // Other tests in this database hydrate every stored position, which
     // refuses a symbol the build does not list: remove the fixture positions.
-    sqlx::query(POSITIONS_CLEANUP).execute(&pg).await.expect("positions cleanup");
+    sqlx::query(POSITIONS_CLEANUP)
+        .execute(&pg)
+        .await
+        .expect("positions cleanup");
 
     // Transfers: newest first, codes decoded, a rejected one with reason.
     let (status, body) = q("/api/transfers".into(), a).await;
@@ -395,7 +453,10 @@ async fn query_service_serves_a_users_own_data() {
 
     // Orders: newest first, status aliases, symbol filter, page size.
     let (_, body) = q("/api/orders".into(), a).await;
-    assert_eq!(order_ids(&body), [990450105, 990450104, 990450103, 990450102, 990450101]);
+    assert_eq!(
+        order_ids(&body),
+        [990450105, 990450104, 990450103, 990450102, 990450101]
+    );
     assert_page(&body, 1, 20, 5, 1);
     let (_, body) = q("/api/orders?status=open".into(), a).await;
     assert_eq!(order_ids(&body), [990450102, 990450101]);
@@ -405,9 +466,16 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(body["total"], 3);
     let (_, body) = q("/api/orders?status=canceled".into(), a).await;
     assert_eq!(order_ids(&body), [990450104]);
-    assert_eq!((&body["items"][0]["status"], &body["items"][0]["reason"]), (&json!("canceled"), &json!("user_canceled")));
+    assert_eq!(
+        (&body["items"][0]["status"], &body["items"][0]["reason"]),
+        (&json!("canceled"), &json!("user_canceled"))
+    );
     let (status, body) = q("/api/orders?status=CANCELED".into(), a).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown status name is refused");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an unknown status name is refused"
+    );
     assert!(body["error"].is_string());
     let (_, body) = q("/api/orders?symbol=ETH_USDT".into(), a).await;
     assert_eq!(order_ids(&body), [990450105, 990450104]);
@@ -415,7 +483,11 @@ async fn query_service_serves_a_users_own_data() {
     let (_, body) = q("/api/orders?limit=2".into(), a).await;
     assert_eq!(order_ids(&body), [990450105, 990450104]);
     assert_page(&body, 1, 2, 5, 3);
-    let (_, body) = q("/api/orders?symbol=ETH_USDT&status=history&page_size=1".into(), a).await;
+    let (_, body) = q(
+        "/api/orders?symbol=ETH_USDT&status=history&page_size=1".into(),
+        a,
+    )
+    .await;
     assert_eq!(order_ids(&body), [990450105]);
     assert_page(&body, 1, 1, 2, 2);
 
@@ -438,7 +510,11 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(order_ids(&body), Vec::<i64>::new());
     let (_, body) = q("/api/orders?page_size=200".into(), c).await;
     assert_eq!(order_ids(&body), all);
-    let open: Vec<i64> = all.iter().copied().filter(|id| (id - 990451000) % 3 != 0).collect();
+    let open: Vec<i64> = all
+        .iter()
+        .copied()
+        .filter(|id| (id - 990451000) % 3 != 0)
+        .collect();
     let (_, p1) = q("/api/orders?status=open&page_size=25".into(), c).await;
     let (_, p2) = q("/api/orders?status=open&page_size=25&page=2".into(), c).await;
     assert_page(&p1, 1, 25, 30, 2);
@@ -456,7 +532,14 @@ async fn query_service_serves_a_users_own_data() {
         "page=abc",
         "page_size=5&limit=5",
     ] {
-        for list in ["/api/orders", "/api/fills", "/api/trades", "/api/transfers", "/api/positions", "/api/funding-account"] {
+        for list in [
+            "/api/orders",
+            "/api/fills",
+            "/api/trades",
+            "/api/transfers",
+            "/api/positions",
+            "/api/funding-account",
+        ] {
             let (status, body) = q(format!("{list}?{bad}"), a).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{list}?{bad}");
             assert!(body["error"].is_string(), "{list}?{bad}: {body}");
@@ -475,8 +558,14 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(order["price"], "60000");
     assert_eq!(order["quantity"], "0.1");
     assert_eq!(order["filled_quantity"], "0");
-    assert_eq!((&order["side"], &order["status"], &order["reason"]), (&json!("buy"), &json!("pending"), &Value::Null));
-    assert_eq!((&order["type"], &order["time_in_force"], &order["source"]), (&json!("limit"), &json!("gtc"), &json!("api_rest")));
+    assert_eq!(
+        (&order["side"], &order["status"], &order["reason"]),
+        (&json!("buy"), &json!("pending"), &Value::Null)
+    );
+    assert_eq!(
+        (&order["type"], &order["time_in_force"], &order["source"]),
+        (&json!("limit"), &json!("gtc"), &json!("api_rest"))
+    );
     assert!(order.get("user_id").is_none(), "no user_id: {order}");
     let (status, foreign) = q("/api/orders?order_id=990450201".into(), a).await;
     assert_eq!(status, StatusCode::OK);
@@ -508,7 +597,11 @@ async fn query_service_serves_a_users_own_data() {
             .iter()
             .map(|r| {
                 (
-                    r["trade_id"].as_str().expect("trade_id string").parse().unwrap(),
+                    r["trade_id"]
+                        .as_str()
+                        .expect("trade_id string")
+                        .parse()
+                        .unwrap(),
                     r["liquidity"].as_str().unwrap().to_string(),
                 )
             })
@@ -527,21 +620,51 @@ async fn query_service_serves_a_users_own_data() {
     assert_eq!(trades["items"], body["items"]);
     let f = &body["items"][3];
     assert_eq!(
-        (&f["symbol"], &f["order_id"], &f["side"], &f["price"], &f["quantity"]),
-        (&json!("BTC_USDT"), &json!("990450103"), &json!("buy"), &json!("60500"), &json!("0.3"))
+        (
+            &f["symbol"],
+            &f["order_id"],
+            &f["side"],
+            &f["price"],
+            &f["quantity"]
+        ),
+        (
+            &json!("BTC_USDT"),
+            &json!("990450103"),
+            &json!("buy"),
+            &json!("60500"),
+            &json!("0.3")
+        )
     );
-    assert_eq!((&f["fee"], &f["fee_asset"], &f["realized_pnl"]), (&json!("9.075"), &json!("USDT"), &json!("0")));
+    assert_eq!(
+        (&f["fee"], &f["fee_asset"], &f["realized_pnl"]),
+        (&json!("9.075"), &json!("USDT"), &json!("0"))
+    );
     assert_eq!(f["time"], 1_767_398_460_000i64);
-    assert!(f["client_order_id"].is_null() && f.get("user_id").is_none(), "{f}");
+    assert!(
+        f["client_order_id"].is_null() && f.get("user_id").is_none(),
+        "{f}"
+    );
     let (_, body) = q("/api/fills?symbol=BTC_USDT&limit=1".into(), a).await;
     assert_eq!(trade_ids(&body), [(990450303, "maker".to_string())]);
     assert_page(&body, 1, 1, 4, 4);
     let (_, body) = q("/api/fills?page_size=3&page=2".into(), a).await;
     assert_eq!(trade_ids(&body), [(990450301, "taker".to_string())]);
     let (_, body) = q("/api/fills?order_id=990450102".into(), a).await;
-    assert_eq!(trade_ids(&body), [(990450303, "maker".to_string()), (990450302, "taker".to_string())]);
+    assert_eq!(
+        trade_ids(&body),
+        [
+            (990450303, "maker".to_string()),
+            (990450302, "taker".to_string())
+        ]
+    );
     let (_, body) = q("/api/fills".into(), b).await;
-    assert_eq!(trade_ids(&body), [(990450302, "maker".to_string()), (990450301, "maker".to_string())]);
+    assert_eq!(
+        trade_ids(&body),
+        [
+            (990450302, "maker".to_string()),
+            (990450301, "maker".to_string())
+        ]
+    );
     assert_eq!(body["items"][0]["side"], "buy");
     assert_eq!(body["items"][1]["realized_pnl"], "1.5");
     assert_eq!(body["items"][1]["fee"], "-3.63");
@@ -571,34 +694,67 @@ async fn query_service_serves_a_users_own_data() {
         let (status, _) = get(&http, port, path, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} without a token");
         let (status, _) = get(&http, port, path, Some("bad.token.x")).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with a malformed token");
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{path} with a malformed token"
+        );
         let (status, _) = get(&http, port, path, Some(&dev_default)).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with a foreign token");
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{path} with a foreign token"
+        );
     }
 
     // Revocation, against a real Redis.
     match redis_connection().await {
         None => println!("skip: no Redis at QUERY_TEST_REDIS_URL, revocation not tested"),
         Some(mut redis) => {
-            let url = std::env::var("QUERY_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
-            let (_checked, checked_port) = spawn("query-service", "QUERY_PORT", "/health", Redis::Url(&url)).await;
+            let url = std::env::var("QUERY_TEST_REDIS_URL")
+                .unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+            let (_checked, checked_port) =
+                spawn("query-service", "QUERY_PORT", "/health", Redis::Url(&url)).await;
             let r = token(USER_R);
             let key = lightning_domain::user::user_service::REDIS_REVOKED_KEY;
-            let _: () = redis::cmd("SREM").arg(key).arg(USER_R).query_async(&mut redis).await.unwrap();
+            let _: () = redis::cmd("SREM")
+                .arg(key)
+                .arg(USER_R)
+                .query_async(&mut redis)
+                .await
+                .unwrap();
             for path in private {
                 let (status, _) = get(&http, checked_port, path, Some(r)).await;
-                assert_ne!(status, StatusCode::UNAUTHORIZED, "{path} before the revocation");
+                assert_ne!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{path} before the revocation"
+                );
             }
-            let _: () = redis::cmd("SADD").arg(key).arg(USER_R).query_async(&mut redis).await.unwrap();
+            let _: () = redis::cmd("SADD")
+                .arg(key)
+                .arg(USER_R)
+                .query_async(&mut redis)
+                .await
+                .unwrap();
             for path in private {
                 let (status, body) = get(&http, checked_port, path, Some(r)).await;
-                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} after the revocation");
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{path} after the revocation"
+                );
                 assert_eq!(body["error"], "token revoked");
             }
             // Others are unaffected.
             let (status, _) = get(&http, checked_port, "/api/orders", Some(a)).await;
             assert_eq!(status, StatusCode::OK);
-            let _: () = redis::cmd("SREM").arg(key).arg(USER_R).query_async(&mut redis).await.unwrap();
+            let _: () = redis::cmd("SREM")
+                .arg(key)
+                .arg(USER_R)
+                .query_async(&mut redis)
+                .await
+                .unwrap();
             let (status, _) = get(&http, checked_port, "/api/orders", Some(r)).await;
             assert_eq!(status, StatusCode::OK, "revocation lifted");
             println!("QUERY-SERVICE-REVOCATION-RAN");
@@ -607,7 +763,8 @@ async fn query_service_serves_a_users_own_data() {
 
     // A Redis that cannot be reached: 503, not a pass.
     let dead = format!("redis://127.0.0.1:{}", free_port());
-    let (_dead, dead_port) = spawn("query-service", "QUERY_PORT", "/health", Redis::Url(&dead)).await;
+    let (_dead, dead_port) =
+        spawn("query-service", "QUERY_PORT", "/health", Redis::Url(&dead)).await;
     let (status, _) = get(&http, dead_port, "/api/orders", Some(a)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (status, _) = get(&http, dead_port, "/api/orders", None).await;
@@ -623,14 +780,20 @@ async fn query_service_serves_a_users_own_data() {
     if default_up {
         println!("skip: something listens on 127.0.0.1:6379, unset-REDIS_URL case not tested");
     } else {
-        let (_unset, unset_port) = spawn("query-service", "QUERY_PORT", "/health", Redis::Unset).await;
+        let (_unset, unset_port) =
+            spawn("query-service", "QUERY_PORT", "/health", Redis::Unset).await;
         let (status, _) = get(&http, unset_port, "/api/orders", Some(a)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "unset REDIS_URL fails closed");
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unset REDIS_URL fails closed"
+        );
         println!("QUERY-SERVICE-REDIS-DEFAULT-RAN");
     }
 
     // The private paths are gone from lightning-data.
-    let (_data, data_port) = spawn("lightning-data", "DATA_PORT", "/api/symbols", Redis::Unset).await;
+    let (_data, data_port) =
+        spawn("lightning-data", "DATA_PORT", "/api/symbols", Redis::Unset).await;
     for path in [
         "/api/accounts",
         "/api/orders",

@@ -1,16 +1,16 @@
+use crate::book::orderbook::OrderBook;
+use crate::book::orderbook_impl::OrderBookWrapper;
+use crate::book::pools::Pools;
+use crate::book::skiplist::{SkipList, SortOrder};
 use crate::error::{MatchingEngineError, OrderResult};
 use crate::event::MatchingEvent;
 use crate::market_data::{
     Depth50SnapshotEvent, DepthSnapshotEvent, Level2SnapshotEvent, MarketDataConfig, TradeEvent,
 };
 use crate::order::{Order, PriceTicks, QuantityLots, Side, TimeInForce};
-use crate::book::orderbook::OrderBook;
-use crate::book::orderbook_impl::OrderBookWrapper;
-use crate::book::pools::Pools;
-use crate::book::skiplist::{SkipList, SortOrder};
 use crate::time_provider;
-use lightning_model::{OrderReason, OrderStatus};
 use crate::trade::Trade;
+use lightning_model::{OrderReason, OrderStatus};
 use rtrb::Producer;
 use smallvec::SmallVec;
 use std::collections::HashMap;

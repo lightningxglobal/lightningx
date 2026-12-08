@@ -21,8 +21,14 @@ pub(super) fn is_user_owned_by_this_desk(state: &AppState, user_id: i64) -> bool
 }
 
 /// An order refused before it got an id: ORDER_REJECTED with its reason.
-pub(super) fn order_rejected(reason: OrderReason, client_order_id: Option<ClientOrderId>) -> Option<Vec<u8>> {
-    Some(ws_sbe::encode_order_rejected(reason, client_order_id.as_ref()))
+pub(super) fn order_rejected(
+    reason: OrderReason,
+    client_order_id: Option<ClientOrderId>,
+) -> Option<Vec<u8>> {
+    Some(ws_sbe::encode_order_rejected(
+        reason,
+        client_order_id.as_ref(),
+    ))
 }
 
 /// The ORDER_UPDATE timestamp: Unix milliseconds now.
@@ -78,7 +84,9 @@ pub async fn ws_handler(State(state): State<AppState>, mut req: Request) -> Resp
                     socket.set_auto_pong(false);
                     let (read, write) = socket.split(tio::split);
                     let registration =
-                        state.write_pool.register(write, queue_cap, state.tracer.clone());
+                        state
+                            .write_pool
+                            .register(write, queue_cap, state.tracer.clone());
                     (read, registration)
                 } else {
                     let (read, write) = tio::split(socket.into_inner());
@@ -256,6 +264,9 @@ pub async fn read_conn_loop(
 // ─── Per-message handler ──────────────────────────────────────────────────────
 
 // Wait only on this connection's writer when its reply queue is full.
-pub(super) async fn enqueue_inline_reply(tx: &mpsc::Sender<(Vec<u8>, u64)>, reply: Vec<u8>) -> bool {
+pub(super) async fn enqueue_inline_reply(
+    tx: &mpsc::Sender<(Vec<u8>, u64)>,
+    reply: Vec<u8>,
+) -> bool {
     tx.send((reply, 0)).await.is_ok()
 }

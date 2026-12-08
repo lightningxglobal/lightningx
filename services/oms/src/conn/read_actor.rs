@@ -9,12 +9,12 @@
 ///   Before: 100K market broadcasts → 100K FuturesUnordered wakeups
 ///   After:  100K market broadcasts → 8 actor wakeups + 8 × (100K/8) sequential try_send
 use crate::conn::write_actor::WsCtrl;
-use lightning_transport::wire::ws_sbe;
 use dashmap::DashMap;
 use fastwebsockets::WebSocketRead;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
+use lightning_transport::wire::ws_sbe;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};

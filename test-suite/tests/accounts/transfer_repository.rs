@@ -50,13 +50,15 @@ async fn wallet(pg: &PgPool, user: i64) -> i64 {
 }
 
 async fn audit_count(pg: &PgPool, user: i64, kind: &str, ref_id: i64) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM fund_audit WHERE user_id = $1 AND kind = $2 AND ref_id = $3")
-        .bind(user)
-        .bind(kind)
-        .bind(ref_id)
-        .fetch_one(pg)
-        .await
-        .expect("audit count")
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fund_audit WHERE user_id = $1 AND kind = $2 AND ref_id = $3",
+    )
+    .bind(user)
+    .bind(kind)
+    .bind(ref_id)
+    .fetch_one(pg)
+    .await
+    .expect("audit count")
 }
 
 async fn cleanup(pg: &PgPool, user: i64) {
@@ -89,7 +91,11 @@ async fn transfer_rows_move_wallet_money_at_most_once() {
     let rejected = TransferStatus::Rejected.code() as i16;
 
     // To trading: the wallet is debited with the Pending row.
-    let row = created(repo.begin_to_trading(user, 600 * ONE, "in-1").await.expect("begin in-1"));
+    let row = created(
+        repo.begin_to_trading(user, 600 * ONE, "in-1")
+            .await
+            .expect("begin in-1"),
+    );
     assert_eq!(row.status, pending);
     assert_eq!(row.direction, TransferDirection::ToTrading.code() as i16);
     assert_eq!(row.amount_atoms, 600 * ONE);
@@ -99,15 +105,26 @@ async fn transfer_rows_move_wallet_money_at_most_once() {
     assert_eq!(audit_count(&pg, user, "transfer_out_w", row.id).await, 1);
 
     // Not enough in the wallet: the row is Rejected and nothing moves.
-    let short = created(repo.begin_to_trading(user, 500 * ONE, "in-2").await.expect("begin in-2"));
+    let short = created(
+        repo.begin_to_trading(user, 500 * ONE, "in-2")
+            .await
+            .expect("begin in-2"),
+    );
     assert_eq!(short.status, rejected);
-    assert_eq!(short.reject_reason, Some(TransferRejectReason::InsufficientFunding.code() as i16));
+    assert_eq!(
+        short.reject_reason,
+        Some(TransferRejectReason::InsufficientFunding.code() as i16)
+    );
     assert!(short.finished_at.is_some());
     assert_eq!(wallet(&pg, user).await, 400 * ONE);
     assert_eq!(audit_count(&pg, user, "transfer_out_w", short.id).await, 0);
 
     // Same client id again: Existing, no second debit; different amount is a Conflict.
-    match repo.begin_to_trading(user, 600 * ONE, "in-1").await.expect("repeat in-1") {
+    match repo
+        .begin_to_trading(user, 600 * ONE, "in-1")
+        .await
+        .expect("repeat in-1")
+    {
         Begin::Existing(existing) => assert_eq!(existing.id, row.id),
         other => panic!("repeat must return Existing, got {other:?}"),
     }
@@ -126,21 +143,42 @@ async fn transfer_rows_move_wallet_money_at_most_once() {
     assert_eq!(wallet(&pg, user).await, 400 * ONE);
 
     // Reject twice: refunded once.
-    assert!(repo.reject(row.id, TransferRejectReason::AccountRestricted).await.expect("reject 1"));
+    assert!(
+        repo.reject(row.id, TransferRejectReason::AccountRestricted)
+            .await
+            .expect("reject 1")
+    );
     assert_eq!(wallet(&pg, user).await, 1000 * ONE);
-    assert!(!repo.reject(row.id, TransferRejectReason::AccountRestricted).await.expect("reject 2"));
+    assert!(
+        !repo
+            .reject(row.id, TransferRejectReason::AccountRestricted)
+            .await
+            .expect("reject 2")
+    );
     assert_eq!(wallet(&pg, user).await, 1000 * ONE);
     assert_eq!(audit_count(&pg, user, "transfer_refund", row.id).await, 1);
     let after = repo.get(row.id).await.expect("get").expect("row exists");
     assert_eq!(after.status, rejected);
-    assert_eq!(after.reject_reason, Some(TransferRejectReason::AccountRestricted.code() as i16));
+    assert_eq!(
+        after.reject_reason,
+        Some(TransferRejectReason::AccountRestricted.code() as i16)
+    );
 
     // A rejected row cannot be rejected into a refund either.
-    assert!(!repo.reject(short.id, TransferRejectReason::AccountRestricted).await.expect("reject short"));
+    assert!(
+        !repo
+            .reject(short.id, TransferRejectReason::AccountRestricted)
+            .await
+            .expect("reject short")
+    );
     assert_eq!(wallet(&pg, user).await, 1000 * ONE);
 
     // To funding: Pending row, wallet untouched; repeat returns Existing.
-    let out = created(repo.begin_to_funding(user, 50 * ONE, "out-1").await.expect("begin out-1"));
+    let out = created(
+        repo.begin_to_funding(user, 50 * ONE, "out-1")
+            .await
+            .expect("begin out-1"),
+    );
     assert_eq!(out.status, pending);
     assert_eq!(out.direction, TransferDirection::ToFunding.code() as i16);
     assert_eq!(wallet(&pg, user).await, 1000 * ONE);
@@ -149,7 +187,11 @@ async fn transfer_rows_move_wallet_money_at_most_once() {
         Begin::Existing(existing) if existing.id == out.id
     ));
     // Rejecting a to-funding transfer never touches the wallet.
-    assert!(repo.reject(out.id, TransferRejectReason::InsufficientTransferable).await.expect("reject out"));
+    assert!(
+        repo.reject(out.id, TransferRejectReason::InsufficientTransferable)
+            .await
+            .expect("reject out")
+    );
     assert_eq!(wallet(&pg, user).await, 1000 * ONE);
     assert_eq!(audit_count(&pg, user, "transfer_refund", out.id).await, 0);
 
@@ -173,11 +215,19 @@ async fn wallet_available_excludes_frozen() {
     // 1000 in the wallet, 300 frozen by a withdrawal in flight: 700 available.
     let user = make_user(&pg, 1000 * ONE, 300 * ONE).await;
 
-    let over = created(repo.begin_to_trading(user, 701 * ONE, "f-1").await.expect("begin f-1"));
+    let over = created(
+        repo.begin_to_trading(user, 701 * ONE, "f-1")
+            .await
+            .expect("begin f-1"),
+    );
     assert_eq!(over.status, TransferStatus::Rejected.code() as i16);
     assert_eq!(wallet(&pg, user).await, 1000 * ONE);
 
-    let exact = created(repo.begin_to_trading(user, 700 * ONE, "f-2").await.expect("begin f-2"));
+    let exact = created(
+        repo.begin_to_trading(user, 700 * ONE, "f-2")
+            .await
+            .expect("begin f-2"),
+    );
     assert_eq!(exact.status, TransferStatus::Pending.code() as i16);
     assert_eq!(wallet(&pg, user).await, 300 * ONE);
 
@@ -195,10 +245,26 @@ async fn pending_for_shard_returns_only_old_pending_rows_of_the_shard() {
     let shard_count = 4u32;
     let shard = (user % i64::from(shard_count)) as u32;
 
-    let old = created(repo.begin_to_funding(user, ONE, "p-old").await.expect("old"));
-    let fresh = created(repo.begin_to_funding(user, ONE, "p-new").await.expect("new"));
-    let done = created(repo.begin_to_funding(user, ONE, "p-done").await.expect("done"));
-    assert!(repo.reject(done.id, TransferRejectReason::AccountRestricted).await.expect("reject"));
+    let old = created(
+        repo.begin_to_funding(user, ONE, "p-old")
+            .await
+            .expect("old"),
+    );
+    let fresh = created(
+        repo.begin_to_funding(user, ONE, "p-new")
+            .await
+            .expect("new"),
+    );
+    let done = created(
+        repo.begin_to_funding(user, ONE, "p-done")
+            .await
+            .expect("done"),
+    );
+    assert!(
+        repo.reject(done.id, TransferRejectReason::AccountRestricted)
+            .await
+            .expect("reject")
+    );
     sqlx::query("UPDATE transfers SET created_at = NOW() - INTERVAL '1 hour' WHERE id = ANY($1)")
         .bind(vec![old.id, done.id])
         .execute(&pg)
@@ -206,12 +272,33 @@ async fn pending_for_shard_returns_only_old_pending_rows_of_the_shard() {
         .expect("age rows");
 
     let mine = |rows: Vec<lightning_storage::pg::transfer_repository::TransferRow>| -> Vec<i64> {
-        rows.into_iter().filter(|r| r.user_id == user).map(|r| r.id).collect()
+        rows.into_iter()
+            .filter(|r| r.user_id == user)
+            .map(|r| r.id)
+            .collect()
     };
-    assert_eq!(mine(repo.pending_for_shard(shard, shard_count, 60).await.expect("own shard")), vec![old.id]);
+    assert_eq!(
+        mine(
+            repo.pending_for_shard(shard, shard_count, 60)
+                .await
+                .expect("own shard")
+        ),
+        vec![old.id]
+    );
     let other = (shard + 1) % shard_count;
-    assert!(mine(repo.pending_for_shard(other, shard_count, 60).await.expect("other shard")).is_empty());
-    let all = mine(repo.pending_for_shard(shard, shard_count, 0).await.expect("no age"));
+    assert!(
+        mine(
+            repo.pending_for_shard(other, shard_count, 60)
+                .await
+                .expect("other shard")
+        )
+        .is_empty()
+    );
+    let all = mine(
+        repo.pending_for_shard(shard, shard_count, 0)
+            .await
+            .expect("no age"),
+    );
     assert_eq!(all, vec![old.id, fresh.id]);
 
     cleanup(&pg, user).await;

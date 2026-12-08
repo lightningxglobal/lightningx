@@ -26,15 +26,16 @@ impl OrderUpdateFence {
             // Fencing: high 16 bits carry the leader epoch.
             // Output from an epoch BELOW the highest seen is
             // a zombie ex-leader — drop the message entirely.
-            let (epoch, seq) =
-                lightning_infra::leader::split_epoch(sequence);
+            let (epoch, seq) = lightning_infra::leader::split_epoch(sequence);
             if epoch < self.last_order_update_epoch {
                 self.fenced_drop_count += 1;
                 self.m_fenced.inc();
                 if self.fenced_drop_count == 1 || self.fenced_drop_count % 1024 == 0 {
                     tracing::warn!(
                         "FENCED: dropped order_update from stale epoch {} (current {}), total {}",
-                        epoch, self.last_order_update_epoch, self.fenced_drop_count
+                        epoch,
+                        self.last_order_update_epoch,
+                        self.fenced_drop_count
                     );
                 }
                 return false;
@@ -42,7 +43,8 @@ impl OrderUpdateFence {
             if epoch > self.last_order_update_epoch {
                 tracing::info!(
                     "leader epoch {} → {} (failover); sequence tracking reset",
-                    self.last_order_update_epoch, epoch
+                    self.last_order_update_epoch,
+                    epoch
                 );
                 self.last_order_update_epoch = epoch;
                 self.last_order_update_seq = 0;
@@ -51,9 +53,7 @@ impl OrderUpdateFence {
             if seq != expected {
                 self.order_update_gap_count += 1;
                 self.m_gaps.inc();
-                if self.order_update_gap_count == 1
-                    || self.order_update_gap_count % 1024 == 0
-                {
+                if self.order_update_gap_count == 1 || self.order_update_gap_count % 1024 == 0 {
                     tracing::warn!(
                         "order_update sequence gap desk={} expected={} got={} gaps={}",
                         desk_id,
@@ -83,12 +83,17 @@ impl OmsReturnEvent {
     }
 }
 
-pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, msg: &OrderUpdateMsg) -> bool {
+pub(crate) fn oms_cancel_waits_for_fill(
+    cache: &DashMap<u64, OrderRuntimeMeta>,
+    msg: &OrderUpdateMsg,
+) -> bool {
     let order_id = msg.order_id;
     if msg.kind() != Some(OrderUpdateKind::Canceled) || msg.fill_qty <= 0.0 {
         return false;
     }
-    let Some(meta) = runtime_meta(cache, order_id) else { return false };
+    let Some(meta) = runtime_meta(cache, order_id) else {
+        return false;
+    };
     if meta.user_id != msg.participant_id as i64 {
         return false;
     }
@@ -97,9 +102,15 @@ pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, 
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let (Ok(total), Ok(filled), Ok(cancelled)) = (
         rules.quantity_to_lots(meta.quantity),
-        if meta.filled > 0.0 { rules.quantity_to_lots(meta.filled) } else { Ok(0) },
+        if meta.filled > 0.0 {
+            rules.quantity_to_lots(meta.filled)
+        } else {
+            Ok(0)
+        },
         rules.quantity_to_lots(msg.fill_qty),
-    ) else { return false };
+    ) else {
+        return false;
+    };
     filled < total.saturating_sub(cancelled)
 }
 
@@ -109,7 +120,10 @@ pub(crate) fn oms_cancel_waits_for_fill(cache: &DashMap<u64, OrderRuntimeMeta>, 
 /// `post_only_would_take`, else `ioc_remainder`). A reject with neither (0,
 /// the retired 6, a corrupt frame) reads as `engine_unavailable` and is
 /// counted.
-pub(crate) fn engine_reject_reason(msg: &lightning_transport::OrderUpdateMsg, time_in_force: TimeInForce) -> OrderReason {
+pub(crate) fn engine_reject_reason(
+    msg: &lightning_transport::OrderUpdateMsg,
+    time_in_force: TimeInForce,
+) -> OrderReason {
     if let Some(exact) = OrderReason::from_code(msg.exact_reason) {
         return exact;
     }
@@ -121,7 +135,8 @@ pub(crate) fn engine_reject_reason(msg: &lightning_transport::OrderUpdateMsg, ti
         },
         Some(reason) => reason,
         None => {
-            static WITHOUT_REASON: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
+            static WITHOUT_REASON: OnceLock<Arc<lightning_infra::metrics::Counter>> =
+                OnceLock::new();
             WITHOUT_REASON
                 .get_or_init(|| lightning_infra::metrics::counter("engine_reject_without_reason"))
                 .inc();
@@ -134,7 +149,8 @@ pub(crate) fn engine_reject_reason(msg: &lightning_transport::OrderUpdateMsg, ti
 /// dropped (settling it on a guessed side would corrupt positions); counted.
 pub(crate) fn count_unknown_side_trade(sequence: u64, side_byte: u8) {
     static DROPPED: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
-    let counter = DROPPED.get_or_init(|| lightning_infra::metrics::counter("trade_unknown_side_dropped"));
+    let counter =
+        DROPPED.get_or_init(|| lightning_infra::metrics::counter("trade_unknown_side_dropped"));
     counter.inc();
     let n = counter.get();
     if n == 1 || n % 10_000 == 0 {
@@ -174,7 +190,11 @@ mod engine_reject_reason_tests {
         let unknown = lightning_infra::metrics::counter("engine_reject_without_reason");
         let before = unknown.get();
         // Old engine wire codes (unchanged on the wire).
-        assert_eq!(coarse(2), OrderReason::SystemBusy, "neutral, not invalid_quantity");
+        assert_eq!(
+            coarse(2),
+            OrderReason::SystemBusy,
+            "neutral, not invalid_quantity"
+        );
         assert_eq!(coarse(3), OrderReason::IocRemainder);
         assert_eq!(coarse(4), OrderReason::EngineSymbolMismatch);
         assert_eq!(coarse(7), OrderReason::PriceOutOfBand);
@@ -182,13 +202,23 @@ mod engine_reject_reason_tests {
         assert_eq!(coarse(9), OrderReason::TooManyOpenOrders);
         assert_eq!(coarse(10), OrderReason::CircuitBreaker);
         // New engines: the exact byte wins over the shared coarse code.
-        for reason in [OrderReason::InvalidQuantity, OrderReason::InvalidSide, OrderReason::FokNotFilled] {
-            assert_eq!(engine_reject_reason(&OrderUpdateMsg::rejected(1, 2, reason, 3), TimeInForce::IOC), reason);
+        for reason in [
+            OrderReason::InvalidQuantity,
+            OrderReason::InvalidSide,
+            OrderReason::FokNotFilled,
+        ] {
+            assert_eq!(
+                engine_reject_reason(&OrderUpdateMsg::rejected(1, 2, reason, 3), TimeInForce::IOC),
+                reason
+            );
         }
         assert_eq!(unknown.get(), before, "known codes are not counted");
         assert_eq!(coarse(0), OrderReason::EngineUnavailable);
         assert_eq!(coarse(6), OrderReason::EngineUnavailable);
         assert_eq!(coarse(200), OrderReason::EngineUnavailable);
-        assert!(unknown.get() >= before + 3, "reasonless rejects are counted");
+        assert!(
+            unknown.get() >= before + 3,
+            "reasonless rejects are counted"
+        );
     }
 }

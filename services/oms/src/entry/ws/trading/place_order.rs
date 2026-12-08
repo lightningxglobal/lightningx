@@ -25,10 +25,11 @@ pub(super) async fn ws_place_order(
     }
     let is_local_owner = is_user_owned_by_this_desk(state, user_id);
 
-    let order = match crate::entry::order_input::check_order(&input, lightning_model::OrderSource::ApiWs) {
-        Ok(order) => order,
-        Err((reason, coid)) => return order_rejected(reason, coid),
-    };
+    let order =
+        match crate::entry::order_input::check_order(&input, lightning_model::OrderSource::ApiWs) {
+            Ok(order) => order,
+            Err((reason, coid)) => return order_rejected(reason, coid),
+        };
     let client_order_id = order.client_order_id;
     let reject = |reason| order_rejected(reason, client_order_id);
     // Client order id dedupe (split worker only; single-desk WS has
@@ -41,7 +42,11 @@ pub(super) async fn ws_place_order(
             Seen::New => {}
             Seen::Same(order_id) => {
                 let coid_number = coid.as_str().parse().unwrap_or(0);
-                return Some(ws_sbe::encode_order_submitted(order_id, coid_number, unix_now()));
+                return Some(ws_sbe::encode_order_submitted(
+                    order_id,
+                    coid_number,
+                    unix_now(),
+                ));
             }
             Seen::Different => return reject(OrderReason::DuplicateClientOrderId),
         }
@@ -122,8 +127,8 @@ pub(super) async fn ws_place_order(
     // Order ID assigned atomically; DB INSERT + fund freeze happen
     // in the Aeron event loop after the engine confirms ACCEPTED.
     if let Some(aeron_cmd_tx) = &state.aeron_cmd_tx {
-        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use lightning_transport::tracer::MS_WS_ORDER_RECV;
+        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use lightning_transport::{AeronCmd, OrderMeta};
 
         // PERF DIAG (off by default): sample ~1/256 PlaceOrders per-section timing.
@@ -192,9 +197,10 @@ pub(super) async fn ws_place_order(
                 quantity_lots: fixed_shape.quantity_lots,
                 side: lightning_transport::side_to_wire(engine_side),
                 time_in_force: lightning_transport::tif_to_wire(tif),
-                response_stream_id: lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(
-                    owner_desk_id,
-                ),
+                response_stream_id:
+                    lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(
+                        owner_desk_id,
+                    ),
                 reduce_only: 0,
                 _pad: [0; 9],
                 symbol: sym_bytes,
@@ -307,7 +313,11 @@ pub(super) async fn ws_place_order(
         // The id of the order once it reached the engine queue.
         let admitted = std::cell::Cell::new(None);
         let admit = || {
-            let _guard = user_lock.map(|lock| lock.state.lock().unwrap_or_else(|poison| poison.into_inner()));
+            let _guard = user_lock.map(|lock| {
+                lock.state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+            });
             if let Err(reason) = state
                 .risk_engine
                 .check_and_reserve_margin(user_id, initial_margin_atoms)
@@ -408,12 +418,8 @@ pub(super) async fn ws_place_order(
             } else {
                 None
             };
-            if let (
-                Some(start),
-                Some(pre_freeze),
-                Some(post_freeze),
-                Some(post_aeron),
-            ) = (t0, t_pre_freeze, t_post_freeze, t_post_aeron)
+            if let (Some(start), Some(pre_freeze), Some(post_freeze), Some(post_aeron)) =
+                (t0, t_pre_freeze, t_post_freeze, t_post_aeron)
             {
                 let t_done = std::time::Instant::now();
                 use std::sync::atomic::{AtomicU64, Ordering};
@@ -434,7 +440,10 @@ pub(super) async fn ws_place_order(
             reply
         };
         let reply = if let Some(lock) = user_lock {
-            let _output = lock.replies.lock().unwrap_or_else(|poison| poison.into_inner());
+            let _output = lock
+                .replies
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             lightning_transport::gateway_link::ws_reply::with_reply_backpressure(admit)
         } else {
             admit()
@@ -488,8 +497,16 @@ pub(super) async fn ws_place_order(
     .bind(i16::from(terms.order_type.code()))
     .bind(i16::from(tif.code()))
     .bind(i16::from(lightning_model::OrderSource::ApiWs.code()))
-    .bind(price.and_then(|x| lightning_domain::money::AmountAtoms::from_f64_round(x).ok()).map(|a| a.atoms()))
-    .bind(lightning_domain::money::AmountAtoms::from_f64_round(qty).map(|a| a.atoms()).unwrap_or(0))
+    .bind(
+        price
+            .and_then(|x| lightning_domain::money::AmountAtoms::from_f64_round(x).ok())
+            .map(|a| a.atoms()),
+    )
+    .bind(
+        lightning_domain::money::AmountAtoms::from_f64_round(qty)
+            .map(|a| a.atoms())
+            .unwrap_or(0),
+    )
     .fetch_one(state.db.as_ref())
     .await;
 
@@ -508,7 +525,15 @@ pub(super) async fn ws_place_order(
         now_ns,
     ) {
         Ok(order) => order,
-        Err(reason) => return Some(update(db_order_id, OrderStatus::Rejected, Some(reason), 0.0, 0.0)),
+        Err(reason) => {
+            return Some(update(
+                db_order_id,
+                OrderStatus::Rejected,
+                Some(reason),
+                0.0,
+                0.0,
+            ));
+        }
     };
     let engine_order = Order::new(
         fixed_order.id,
@@ -547,7 +572,13 @@ pub(super) async fn ws_place_order(
                 .execute(state.db.as_ref())
                 .await;
                 tracing::warn!("standalone freeze failed: {e}");
-                return Some(update(db_order_id, OrderStatus::Rejected, Some(OrderReason::SystemBusy), 0.0, 0.0));
+                return Some(update(
+                    db_order_id,
+                    OrderStatus::Rejected,
+                    Some(OrderReason::SystemBusy),
+                    0.0,
+                    0.0,
+                ));
             }
             Ok(snapshot) if snapshot.balance_atoms > 0 || snapshot.frozen_atoms >= 0 => {
                 // Push WS balance_update from RETURNING values.
@@ -590,7 +621,13 @@ pub(super) async fn ws_place_order(
                     let _ = repo.release_frozen(user_id, base_asset, qty).await;
                 }
                 tracing::warn!("standalone engine refused the order: {e}");
-                return Some(update(db_order_id, OrderStatus::Rejected, Some(OrderReason::SystemBusy), 0.0, 0.0));
+                return Some(update(
+                    db_order_id,
+                    OrderStatus::Rejected,
+                    Some(OrderReason::SystemBusy),
+                    0.0,
+                    0.0,
+                ));
             }
         }
     };
@@ -753,15 +790,18 @@ pub(super) async fn ws_place_order(
                  updated_at = NOW() WHERE id = $2
                  RETURNING status, filled_atoms::float8 / 100000000.0",
             )
-            .bind(lightning_domain::money::AmountAtoms::from_f64_round(fq).map(|a| a.atoms()).unwrap_or(0))
+            .bind(
+                lightning_domain::money::AmountAtoms::from_f64_round(fq)
+                    .map(|a| a.atoms())
+                    .unwrap_or(0),
+            )
             .bind(maker_order_id as i64)
             .fetch_optional(state.db.as_ref())
             .await
             .unwrap_or(None);
 
             // Notify maker of their order state change.
-            if let (Some(maker_id), Some((new_status, new_filled))) = (maker_uid, maker_row)
-            {
+            if let (Some(maker_id), Some((new_status, new_filled))) = (maker_uid, maker_row) {
                 let maker_status = if new_status == i16::from(OrderStatus::Filled.code()) {
                     OrderStatus::Filled
                 } else {
@@ -820,7 +860,16 @@ pub(super) async fn ws_place_order(
         // The engine's own status and reason: an IOC partial is already
         // terminal (canceled, ioc_remainder).
         if let Some(tx) = state.user_tx.get(user_id) {
-            let _ = tx.try_send((update(db_order_id, result.status, result.reason, total_filled, fill_price), 0));
+            let _ = tx.try_send((
+                update(
+                    db_order_id,
+                    result.status,
+                    result.reason,
+                    total_filled,
+                    fill_price,
+                ),
+                0,
+            ));
         }
 
         // Send balance_update so frontend can refresh balances.
@@ -851,20 +900,12 @@ pub(super) async fn ws_place_order(
         }
 
         // Position update for the base asset whose holdings just changed.
-        if let Some(pos) = crate::positions::position_for_user_asset(
-            state.db.as_ref(),
-            user_id,
-            base_asset,
-        )
-        .await
+        if let Some(pos) =
+            crate::positions::position_for_user_asset(state.db.as_ref(), user_id, base_asset).await
         {
             if let Some(tx) = state.user_tx.get(user_id) {
                 let _ = tx.try_send((
-                    ws_sbe::encode_position_update(
-                        base_asset,
-                        pos.quantity,
-                        pos.entry_price,
-                    ),
+                    ws_sbe::encode_position_update(base_asset, pos.quantity, pos.entry_price),
                     0,
                 ));
             }
@@ -894,7 +935,10 @@ pub(super) async fn ws_place_order(
 
         // Notify user the order is CANCELED so frontend can drop it from openOrders.
         if let Some(tx) = state.user_tx.get(user_id) {
-            let _ = tx.try_send((update(db_order_id, result.status, result.reason, 0.0, 0.0), 0));
+            let _ = tx.try_send((
+                update(db_order_id, result.status, result.reason, 0.0, 0.0),
+                0,
+            ));
         }
 
         // Refresh frontend balance for the released asset (frozen → available).

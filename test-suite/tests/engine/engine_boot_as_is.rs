@@ -38,8 +38,8 @@ use common::*;
 use lightning_infra::db;
 use lightning_model::{OrderReason, OrderStatus, OrderUpdateKind};
 use lightning_transport::aeron::aeron_channels::{
-    DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, depth_channel, order_update_channel,
-    ORDERS_STREAM_BASE, order_update_stream_for_desk, orders_channel,
+    DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM, ORDERS_STREAM_BASE, depth_channel,
+    order_update_channel, order_update_stream_for_desk, orders_channel,
 };
 use lightning_transport::aeron::aeron_transport::{
     DeskDepthSubscriber, DeskOrderPublisher, DeskOrderUpdateSubscriber,
@@ -62,7 +62,12 @@ fn log_file(name: &str) -> Stdio {
         .unwrap_or(Stdio::null())
 }
 
-fn spawn(name: &'static str, aeron_dir: &str, control: &str, extra: &[(&str, String)]) -> ProcGuard {
+fn spawn(
+    name: &'static str,
+    aeron_dir: &str,
+    control: &str,
+    extra: &[(&str, String)],
+) -> ProcGuard {
     let mut cmd = Command::new(service_bin::path(name));
     cmd.env("DATABASE_URL", pg_url())
         .env("AERON_DIR", aeron_dir)
@@ -93,7 +98,9 @@ async fn status_reason(pg: &PgPool, id: i64) -> (i16, Option<i16>) {
 /// The order must come back rejected instrument_not_trading on 202; the
 /// cancel must get no answer and no depth may be published.
 fn probe_halted_symbol(aeron_dir: &str, user: u64, bid: u64) {
-    let client = wait_for("aeron client", Duration::from_secs(20), || AeronClient::new(aeron_dir).ok().map(Arc::new));
+    let client = wait_for("aeron client", Duration::from_secs(20), || {
+        AeronClient::new(aeron_dir).ok().map(Arc::new)
+    });
     let stream = order_update_stream_for_desk(2);
     // The engine runs with SYMBOLS=SOL_USDT alone, so it reads SOL_USDT's
     // orders on the first per-symbol stream. orders_stream_for_symbol here
@@ -102,10 +109,16 @@ fn probe_halted_symbol(aeron_dir: &str, user: u64, bid: u64) {
     let mut orders = DeskOrderPublisher::new(client.clone(), &orders_channel(), ORDERS_STREAM_BASE)
         .expect("order publisher");
     let mut updates =
-        DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), stream).expect("update subscriber");
-    let mut depth =
-        DeskDepthSubscriber::new(client.clone(), &depth_channel(), DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM)
-            .expect("depth subscriber");
+        DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), stream)
+            .expect("update subscriber");
+    let mut depth = DeskDepthSubscriber::new(
+        client.clone(),
+        &depth_channel(),
+        DEPTH_STREAM,
+        DEPTH50_STREAM,
+        LEVEL2_STREAM,
+    )
+    .expect("depth subscriber");
     let mut depth_seen = 0;
     let order = NewOrderRequest {
         client_order_id: 77_000_001,
@@ -121,30 +134,46 @@ fn probe_halted_symbol(aeron_dir: &str, user: u64, bid: u64) {
     };
     // Resent until the reject arrives: the first sends may precede the
     // publication or subscription linking. Every send is refused alike.
-    let reject = wait_for("instrument_not_trading reject on stream 202", Duration::from_secs(20), || {
-        client.do_work();
-        let _ = orders.publish_new_order(&order);
-        let until = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < until {
+    let reject = wait_for(
+        "instrument_not_trading reject on stream 202",
+        Duration::from_secs(20),
+        || {
             client.do_work();
-            updates.do_work();
-            depth.do_work();
-            while depth.poll().is_some() {
-                depth_seen += 1;
-            }
-            while let Some(msg) = updates.poll() {
-                if msg.client_order_id == order.client_order_id && msg.kind() == Some(OrderUpdateKind::Rejected) {
-                    return Some(msg);
+            let _ = orders.publish_new_order(&order);
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                client.do_work();
+                updates.do_work();
+                depth.do_work();
+                while depth.poll().is_some() {
+                    depth_seen += 1;
+                }
+                while let Some(msg) = updates.poll() {
+                    if msg.client_order_id == order.client_order_id
+                        && msg.kind() == Some(OrderUpdateKind::Rejected)
+                    {
+                        return Some(msg);
+                    }
                 }
             }
-        }
-        None
-    });
-    assert_eq!({ reject.exact_reason }, OrderReason::InstrumentNotTrading.code());
+            None
+        },
+    );
+    assert_eq!(
+        { reject.exact_reason },
+        OrderReason::InstrumentNotTrading.code()
+    );
     assert_eq!({ reject.participant_id }, user);
 
-    let cancel = CancelOrderRequest { order_id: bid, participant_id: user, response_stream_id: stream, _pad: [0; 4] };
-    wait_for("cancel published", Duration::from_secs(5), || orders.publish_cancel(&cancel).ok());
+    let cancel = CancelOrderRequest {
+        order_id: bid,
+        participant_id: user,
+        response_stream_id: stream,
+        _pad: [0; 4],
+    };
+    wait_for("cancel published", Duration::from_secs(5), || {
+        orders.publish_cancel(&cancel).ok()
+    });
     let mut answered = Vec::new();
     let until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < until {
@@ -160,7 +189,10 @@ fn probe_halted_symbol(aeron_dir: &str, user: u64, bid: u64) {
             }
         }
     }
-    assert!(answered.is_empty(), "a halted symbol answered the cancel: {answered:?}");
+    assert!(
+        answered.is_empty(),
+        "a halted symbol answered the cancel: {answered:?}"
+    );
     assert_eq!(depth_seen, 0, "a halted symbol published depth");
 }
 
@@ -201,14 +233,23 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
     // under the drill lock; orders are never deleted.
     let close_leftovers = "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
                             WHERE status IN (1, 2, 3) AND symbol = $1";
-    sqlx::query(close_leftovers).bind(SYMBOL).execute(&pg).await.expect("close leftover open orders");
-
-    let email = format!("engine_boot_{}@lightning.test", uuid::Uuid::new_v4().simple());
-    let user: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-        .bind(email)
-        .fetch_one(&pg)
+    sqlx::query(close_leftovers)
+        .bind(SYMBOL)
+        .execute(&pg)
         .await
-        .expect("user");
+        .expect("close leftover open orders");
+
+    let email = format!(
+        "engine_boot_{}@lightning.test",
+        uuid::Uuid::new_v4().simple()
+    );
+    let user: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+    )
+    .bind(email)
+    .fetch_one(&pg)
+    .await
+    .expect("user");
     // An account the OMS hydrates, with room for every restored order's
     // margin. The OMS boot rebuilds order_margin_atoms from the restored
     // orders and stores it.
@@ -258,12 +299,21 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         .await
         .expect("order row");
     }
-    let (ioc, market, pending, bid, ask, pending_ioc, off_grid) =
-        (base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6);
+    let (ioc, market, pending, bid, ask, pending_ioc, off_grid) = (
+        base,
+        base + 1,
+        base + 2,
+        base + 3,
+        base + 4,
+        base + 5,
+        base + 6,
+    );
     let open = (i16::from(OrderStatus::Open.code()), None);
     let pending_row = (i16::from(OrderStatus::Pending.code()), None);
-    let admin_canceled =
-        (i16::from(OrderStatus::Canceled.code()), Some(i16::from(OrderReason::AdminCanceled.code())));
+    let admin_canceled = (
+        i16::from(OrderStatus::Canceled.code()),
+        Some(i16::from(OrderReason::AdminCanceled.code())),
+    );
 
     let one_shard = ("OMS_SHARD_COUNT", "1".to_string());
     let _pg_writer = spawn("pg-writer", &aeron_dir, &control, &[one_shard.clone()]);
@@ -280,10 +330,23 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         ],
     );
 
-    let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while metrics(&http, &format!("http://127.0.0.1:{mgmt_port}/mgmt/v1/health")).await.is_none() {
-        assert!(std::time::Instant::now() < deadline, "the OMS never came up");
+    while metrics(
+        &http,
+        &format!("http://127.0.0.1:{mgmt_port}/mgmt/v1/health"),
+    )
+    .await
+    .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the OMS never came up"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     // The OMS boot stores the order margin of the restored orders,
@@ -294,7 +357,10 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         if margin > 0 {
             break margin;
         }
-        assert!(std::time::Instant::now() < deadline, "the OMS boot never stored the restored order margin");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the OMS boot never stored the restored order margin"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
 
@@ -313,10 +379,16 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         {
             break text;
         }
-        assert!(std::time::Instant::now() < deadline, "the engine never reported the crossed book");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the engine never reported the crossed book"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
-    assert!(text.contains("engine_boot_pending_orders_total 1"), "{text}");
+    assert!(
+        text.contains("engine_boot_pending_orders_total 1"),
+        "{text}"
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         let closed = [
@@ -328,7 +400,10 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         if closed == [admin_canceled; 4] {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "boot closes never landed: {closed:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "boot closes never landed: {closed:?}"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     // The close went through the OMS: it released the off-grid order's
@@ -340,7 +415,10 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
             assert!(margin > 0, "the seeded orders keep their margin: {margin}");
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "the OMS never released the closed order's margin ({margin})");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the OMS never released the closed order's margin ({margin})"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let probe_dir = aeron_dir.clone();
@@ -349,8 +427,20 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
         .expect("halted-symbol probe");
     // Give any stray write time to land, then the untouched rows.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let untouched = [status_reason(&pg, pending).await, status_reason(&pg, bid).await, status_reason(&pg, ask).await];
-    sqlx::query(close_leftovers).bind(SYMBOL).execute(&pg).await.expect("close this run's open orders");
-    assert_eq!(untouched, [pending_row, open, open], "pending stays pending; the crossed book is left as is");
+    let untouched = [
+        status_reason(&pg, pending).await,
+        status_reason(&pg, bid).await,
+        status_reason(&pg, ask).await,
+    ];
+    sqlx::query(close_leftovers)
+        .bind(SYMBOL)
+        .execute(&pg)
+        .await
+        .expect("close this run's open orders");
+    assert_eq!(
+        untouched,
+        [pending_row, open, open],
+        "pending stays pending; the crossed book is left as is"
+    );
     println!("ENGINE-BOOT-AS-IS-TEST-RAN");
 }

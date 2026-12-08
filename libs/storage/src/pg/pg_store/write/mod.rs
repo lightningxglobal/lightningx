@@ -1,9 +1,9 @@
 use super::*;
 
-mod rows;
 mod batch;
 mod flush;
+mod rows;
 
-pub use rows::*;
 pub use batch::*;
 pub(crate) use flush::*;
+pub use rows::*;

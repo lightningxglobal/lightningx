@@ -71,8 +71,13 @@ mod tests {
             #[allow(dead_code)]
             a: String,
         }
-        let (mut parts, _) = Request::builder().uri("/x?a=1&a=2").body(()).unwrap().into_parts();
-        let Err((status, Json(body))) = QueryParams::<Q>::from_request_parts(&mut parts, &()).await else {
+        let (mut parts, _) = Request::builder()
+            .uri("/x?a=1&a=2")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let Err((status, Json(body))) = QueryParams::<Q>::from_request_parts(&mut parts, &()).await
+        else {
             panic!("a repeated key must be refused");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);

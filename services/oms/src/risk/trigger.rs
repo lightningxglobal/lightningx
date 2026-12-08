@@ -63,7 +63,12 @@ impl TriggerBook {
     }
 
     /// Remove by id (user cancel). O(log n) given the trigger price.
-    pub fn remove(&mut self, direction: TriggerDirection, trigger_price_ticks: i64, id: i64) -> bool {
+    pub fn remove(
+        &mut self,
+        direction: TriggerDirection,
+        trigger_price_ticks: i64,
+        id: i64,
+    ) -> bool {
         let key = (trigger_price_ticks, id);
         match direction {
             TriggerDirection::Rising => self.rising.remove(&key).is_some(),
@@ -82,8 +87,15 @@ impl TriggerBook {
     /// Whether a trigger is due at `mark` (what [`Self::due`] would pop),
     /// without popping it.
     pub fn has_due(&self, mark_ticks: i64) -> bool {
-        self.rising.range(..=(mark_ticks, i64::MAX)).next().is_some()
-            || self.falling.range((mark_ticks, i64::MIN)..).next().is_some()
+        self.rising
+            .range(..=(mark_ticks, i64::MAX))
+            .next()
+            .is_some()
+            || self
+                .falling
+                .range((mark_ticks, i64::MIN)..)
+                .next()
+                .is_some()
     }
 
     /// Pop every trigger due at `mark`. Crossing-boundary lookup is
@@ -94,15 +106,22 @@ impl TriggerBook {
         let mut fired = Vec::new();
         // Rising: all triggers with price <= mark.
         loop {
-            let Some((&key, _)) = self.rising.range(..=(mark_ticks, i64::MAX)).next_back()
-            else {
+            let Some((&key, _)) = self.rising.range(..=(mark_ticks, i64::MAX)).next_back() else {
                 break;
             };
             // next_back gives the HIGHEST due key; popping from the front
             // would also work — order among simultaneously-due triggers
             // is by (price, id), deterministic either way.
-            fired.push((TriggerDirection::Rising, self.rising.remove(&key).expect("present")));
-            if self.rising.range(..=(mark_ticks, i64::MAX)).next().is_none() {
+            fired.push((
+                TriggerDirection::Rising,
+                self.rising.remove(&key).expect("present"),
+            ));
+            if self
+                .rising
+                .range(..=(mark_ticks, i64::MAX))
+                .next()
+                .is_none()
+            {
                 break;
             }
         }
@@ -111,7 +130,10 @@ impl TriggerBook {
             let Some((&key, _)) = self.falling.range((mark_ticks, i64::MIN)..).next() else {
                 break;
             };
-            fired.push((TriggerDirection::Falling, self.falling.remove(&key).expect("present")));
+            fired.push((
+                TriggerDirection::Falling,
+                self.falling.remove(&key).expect("present"),
+            ));
         }
         fired
     }
@@ -126,7 +148,8 @@ pub fn firing_margin_atoms(
     notional_scale: i64,
     leverage: u8,
 ) -> i64 {
-    let notional = lightning_domain::risk::calc::calc_notional_atoms(price_ticks, qty_lots, notional_scale);
+    let notional =
+        lightning_domain::risk::calc::calc_notional_atoms(price_ticks, qty_lots, notional_scale);
     lightning_domain::risk::calc::calc_initial_margin_atoms(notional, leverage)
 }
 
@@ -206,7 +229,10 @@ mod tests {
         let mut book = TriggerBook::default();
         book.insert(TriggerDirection::Falling, t(1, 4_900_000));
         assert!(book.remove(TriggerDirection::Falling, 4_900_000, 1));
-        assert!(!book.remove(TriggerDirection::Falling, 4_900_000, 1), "second cancel is a no-op");
+        assert!(
+            !book.remove(TriggerDirection::Falling, 4_900_000, 1),
+            "second cancel is a no-op"
+        );
         assert!(book.due(0).is_empty(), "cancelled trigger never fires");
     }
 
@@ -236,8 +262,16 @@ mod tests {
 
     #[test]
     fn default_stop_loss_direction_matches_stop_semantics() {
-        assert_eq!(default_stop_loss_direction(Side::Buy), TriggerDirection::Rising, "buy-stop");
-        assert_eq!(default_stop_loss_direction(Side::Sell), TriggerDirection::Falling, "sell-stop");
+        assert_eq!(
+            default_stop_loss_direction(Side::Buy),
+            TriggerDirection::Rising,
+            "buy-stop"
+        );
+        assert_eq!(
+            default_stop_loss_direction(Side::Sell),
+            TriggerDirection::Falling,
+            "sell-stop"
+        );
     }
 
     /// D5 — keep-last dedup out-of-order delivery.
@@ -260,8 +294,14 @@ mod tests {
             status: &'static str,
         }
         let pushed_in_order = vec![
-            TriggerState { seq: 2, status: "triggered" },
-            TriggerState { seq: 1, status: "pending" }, // stale, arrived late
+            TriggerState {
+                seq: 2,
+                status: "triggered",
+            },
+            TriggerState {
+                seq: 1,
+                status: "pending",
+            }, // stale, arrived late
         ];
         // The dedup keeps the LAST occurrence (index 1 = seq=1 "pending").
         // This demonstrates the known gap: seq=2 should win but seq=1 does.
@@ -271,11 +311,10 @@ mod tests {
             "keep-last-by-push-order picks seq=1 (stale) when out-of-order: this is the known gap"
         );
         // The desired behaviour (seq=2 wins) requires a max-seq comparison, not push order.
-        let max_seq_status = pushed_in_order
-            .iter()
-            .max_by_key(|r| r.seq)
-            .unwrap()
-            .status;
-        assert_eq!(max_seq_status, "triggered", "seq-aware dedup would pick seq=2 (triggered)");
+        let max_seq_status = pushed_in_order.iter().max_by_key(|r| r.seq).unwrap().status;
+        assert_eq!(
+            max_seq_status, "triggered",
+            "seq-aware dedup would pick seq=2 (triggered)"
+        );
     }
 }

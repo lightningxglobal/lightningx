@@ -9,13 +9,15 @@ use fastwebsockets::{Frame, OpCode, upgrade};
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use lightning_oms::entry::rest::MarketFanout;
 use lightning_oms::conn::write_actor::{WriteActorPool, WsCtrl};
+use lightning_oms::entry::rest::MarketFanout;
 use lightning_transport::aeron::aeron_channels::{
-    DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, TRADE_STREAM, aeron_dir, depth_channel,
+    DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM, TRADE_STREAM, aeron_dir, depth_channel,
     trade_channel,
 };
-use lightning_transport::aeron::aeron_transport::{DeskDepthMsg, DeskDepthSubscriber, DeskTradeSubscriber};
+use lightning_transport::aeron::aeron_transport::{
+    DeskDepthMsg, DeskDepthSubscriber, DeskTradeSubscriber,
+};
 use lightning_transport::wire::ws_sbe;
 use serde::Deserialize;
 use serde_json::json;

@@ -22,7 +22,9 @@ pub(super) fn should_warn(symbol: &str, now: std::time::Instant) -> bool {
     static LAST: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
     let mut last = LAST.get_or_init(Default::default).lock().unwrap();
     match last.get(symbol) {
-        Some(at) if now.saturating_duration_since(*at) < std::time::Duration::from_secs(60) => false,
+        Some(at) if now.saturating_duration_since(*at) < std::time::Duration::from_secs(60) => {
+            false
+        }
         _ => {
             last.insert(symbol.to_string(), now);
             true

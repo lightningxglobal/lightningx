@@ -149,9 +149,6 @@ async fn same_user_sessions_are_independent() -> anyhow::Result<()> {
         .write_frame(Frame::binary(cancel.to_vec().into()))
         .await?;
     assert_eq!(state_update(&mut same, OrderStatus::Canceled).await?, id);
-    assert_eq!(
-        state_update(&mut remote, OrderStatus::Canceled).await?,
-        id
-    );
+    assert_eq!(state_update(&mut remote, OrderStatus::Canceled).await?, id);
     Ok(())
 }

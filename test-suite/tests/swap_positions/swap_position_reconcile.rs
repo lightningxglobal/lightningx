@@ -102,16 +102,16 @@ async fn detects_net_exposure_and_margin_drift_then_clean() {
         report.net_violations
     );
     assert!(
-        report
-            .margin_mismatches
-            .iter()
-            .any(|m| m.user_id == long_u
-                && m.account_used_margin_atoms == 9_999
-                && m.positions_margin_sum_atoms == 5_000_000),
+        report.margin_mismatches.iter().any(|m| m.user_id == long_u
+            && m.account_used_margin_atoms == 9_999
+            && m.positions_margin_sum_atoms == 5_000_000),
         "margin drift for long user must be reported"
     );
     assert!(
-        !report.margin_mismatches.iter().any(|m| m.user_id == short_u),
+        !report
+            .margin_mismatches
+            .iter()
+            .any(|m| m.user_id == short_u),
         "consistent account must not be flagged"
     );
 

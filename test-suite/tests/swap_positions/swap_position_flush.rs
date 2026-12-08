@@ -81,10 +81,11 @@ async fn margin_frames_flush_exactly_once() {
         .await;
     let user = make_user(&pg).await;
 
-    let fund_before: i64 = sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id = 1")
-        .fetch_one(&pg)
-        .await
-        .expect("fund");
+    let fund_before: i64 =
+        sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id = 1")
+            .fetch_one(&pg)
+            .await
+            .expect("fund");
     let mut batch = PgWriteBatch::new();
 
     // ── Batch 1: two upserts for the SAME key (keep-last must win),
@@ -129,31 +130,38 @@ async fn margin_frames_flush_exactly_once() {
         (12, 50_500, 2_500_000, "long"),
         "the LAST upsert in the batch must be the stored state"
     );
-    let (equity, status): (i64, String) = sqlx::query_as(
-        "SELECT equity_atoms, status FROM risk_accounts WHERE user_id = $1",
-    )
-    .bind(user)
-    .fetch_one(&pg)
-    .await
-    .expect("risk account row");
+    let (equity, status): (i64, String) =
+        sqlx::query_as("SELECT equity_atoms, status FROM risk_accounts WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(&pg)
+            .await
+            .expect("risk account row");
     assert_eq!((equity, status.as_str()), (-42_000_000, "bankruptcy"));
     let fund: i64 = sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id = 1")
         .fetch_one(&pg)
         .await
         .expect("fund");
-    assert_eq!(fund, fund_before, "an absolute fund frame must change nothing");
+    assert_eq!(
+        fund, fund_before,
+        "an absolute fund frame must change nothing"
+    );
 
     // ── Replay of batch 1 (same seqs) must be FULLY deduplicated. ──────
     let mut replay = PgWriteBatch::new();
     replay.set_applied_floors(load_checkpoints(&pg).await.expect("floors"));
-    assert!(!replay.push(&seq(pos_frame(user, 99, 99_999, 9), 1)), "dup rejected");
-    assert!(!replay.push(&seq(pos_frame(user, 99, 99_999, 9), 2)), "dup rejected");
-    let (qty_after,): (i64,) =
-        sqlx::query_as("SELECT qty_lots FROM positions WHERE user_id = $1")
-            .bind(user)
-            .fetch_one(&pg)
-            .await
-            .expect("row still intact");
+    assert!(
+        !replay.push(&seq(pos_frame(user, 99, 99_999, 9), 1)),
+        "dup rejected"
+    );
+    assert!(
+        !replay.push(&seq(pos_frame(user, 99, 99_999, 9), 2)),
+        "dup rejected"
+    );
+    let (qty_after,): (i64,) = sqlx::query_as("SELECT qty_lots FROM positions WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&pg)
+        .await
+        .expect("row still intact");
     assert_eq!(qty_after, 12, "replayed frames must not change state");
 
     // ── Batch 2: close the position → row DELETEd; fund moved by a

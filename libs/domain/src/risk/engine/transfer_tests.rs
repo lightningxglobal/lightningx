@@ -26,12 +26,21 @@ fn open_long(engine: &RiskEngine, symbol: [u8; 16], price: i64, margin: i64) {
 }
 
 fn available(engine: &RiskEngine) -> i64 {
-    engine.accounts.get(&UID).unwrap().available_margin.load(Relaxed)
+    engine
+        .accounts
+        .get(&UID)
+        .unwrap()
+        .available_margin
+        .load(Relaxed)
 }
 
 fn state(engine: &RiskEngine) -> (i64, i64, u64) {
     let a = engine.accounts.get(&UID).unwrap();
-    (a.equity, a.available_margin.load(Relaxed), a.version.load(Relaxed))
+    (
+        a.equity,
+        a.available_margin.load(Relaxed),
+        a.version.load(Relaxed),
+    )
 }
 
 #[test]
@@ -48,7 +57,18 @@ fn transferable_excludes_order_and_position_margin() {
     let engine = engine_with(1000);
     engine.check_and_reserve_margin(UID, 200).unwrap();
     // Half of the reserved order fills: 100 becomes position margin, 100 stays reserved.
-    engine.on_fill(UID, sym(b"BTC_USDT"), Side::Buy, 1000, 1, 100, SCALE, 10, 50, 0);
+    engine.on_fill(
+        UID,
+        sym(b"BTC_USDT"),
+        Side::Buy,
+        1000,
+        1,
+        100,
+        SCALE,
+        10,
+        50,
+        0,
+    );
     engine.update_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
     let view = engine.account_view(UID).unwrap();
     assert_eq!(view.order_margin, 100);
@@ -104,9 +124,18 @@ fn transfer_out_rejects_more_than_transferable() {
 #[test]
 fn transfer_rejects_invalid_amount_and_unknown_account() {
     let engine = engine_with(1000);
-    assert_eq!(engine.transfer_in(UID, 0, |_| {}), Err(TransferRejectReason::InvalidAmount));
-    assert_eq!(engine.transfer_out(UID, -1, |_| {}), Err(TransferRejectReason::InvalidAmount));
-    assert_eq!(engine.transfer_out(99, 1, |_| {}), Err(TransferRejectReason::UnknownAccount));
+    assert_eq!(
+        engine.transfer_in(UID, 0, |_| {}),
+        Err(TransferRejectReason::InvalidAmount)
+    );
+    assert_eq!(
+        engine.transfer_out(UID, -1, |_| {}),
+        Err(TransferRejectReason::InvalidAmount)
+    );
+    assert_eq!(
+        engine.transfer_out(99, 1, |_| {}),
+        Err(TransferRejectReason::UnknownAccount)
+    );
     assert!(engine.accounts.get(&99).is_none());
 }
 
@@ -115,7 +144,10 @@ fn transfer_out_rejects_without_mark_price() {
     let engine = engine_with(1000);
     // on_fill seeds mark_prices with the fill price; that is not a mark update.
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
-    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+    assert_eq!(
+        engine.transfer_out(UID, 1, |_| {}),
+        Err(TransferRejectReason::NoMarkPrice)
+    );
 }
 
 #[test]
@@ -124,7 +156,10 @@ fn transfer_out_needs_a_mark_for_every_held_symbol() {
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
     open_long(&engine, sym(b"ETH_USDT"), 1000, 100);
     engine.update_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
-    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+    assert_eq!(
+        engine.transfer_out(UID, 1, |_| {}),
+        Err(TransferRejectReason::NoMarkPrice)
+    );
     engine.update_mark_price(sym(b"ETH_USDT"), 1000, SCALE);
     assert_eq!(engine.transfer_out(UID, 1, |_| {}), Ok(()));
 }
@@ -167,7 +202,10 @@ fn transfer_out_and_reserve_cannot_both_take_the_last_margin() {
     mover.join().unwrap();
     reserver.join().unwrap();
     let view = engine.account_view(UID).unwrap();
-    assert_eq!((view.equity, view.available, view.order_margin), (1000, 1000, 0));
+    assert_eq!(
+        (view.equity, view.available, view.order_margin),
+        (1000, 1000, 0)
+    );
 }
 
 #[test]
@@ -193,7 +231,9 @@ fn transfer_bumps_version() {
     let v0 = state(&engine).2;
 
     let mut emitted = None;
-    engine.transfer_out(UID, 400, |s| emitted = Some(s)).unwrap();
+    engine
+        .transfer_out(UID, 400, |s| emitted = Some(s))
+        .unwrap();
     let s = emitted.take().unwrap();
     assert_eq!(s.version, v0 + 1);
     assert_eq!((s.user_id, s.equity, s.cash), (UID, 600, 600));
@@ -217,7 +257,14 @@ fn fill_off_mark_does_not_hide_a_floating_loss() {
     engine.update_mark_price(sym(b"BTC_USDT"), 500, SCALE); // first mark: exactly 500
     // Adding a lot at 1000 revalues the stored position at the fill price.
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
-    assert_eq!(engine.positions.get(&(UID, sym(b"BTC_USDT"))).unwrap().unrealized_pnl, 0);
+    assert_eq!(
+        engine
+            .positions
+            .get(&(UID, sym(b"BTC_USDT")))
+            .unwrap()
+            .unrealized_pnl,
+        0
+    );
     let view = engine.account_view(UID).unwrap();
     assert_eq!(view.unrealized_pnl, -1000); // 2 lots × (500 − 1000)
     assert_eq!(view.equity, 9000);
@@ -277,12 +324,18 @@ fn stored_transferable_is_indicative_and_the_transfer_rechecks() {
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
     let stored = engine.stored_account_view(UID).unwrap();
     let marked = engine.account_view(UID).unwrap();
-    assert!(stored.transferable > marked.transferable, "{stored:?} vs {marked:?}");
+    assert!(
+        stored.transferable > marked.transferable,
+        "{stored:?} vs {marked:?}"
+    );
     assert_eq!(
         engine.transfer_out(UID, stored.transferable, |_| {}),
         Err(TransferRejectReason::InsufficientTransferable),
     );
-    assert_eq!(engine.transfer_out(UID, marked.transferable, |_| {}), Ok(()));
+    assert_eq!(
+        engine.transfer_out(UID, marked.transferable, |_| {}),
+        Ok(())
+    );
 }
 
 /// What a query reports must match what a transfer would do: while a held
@@ -292,20 +345,48 @@ fn stored_transferable_is_indicative_and_the_transfer_rechecks() {
 fn nothing_is_transferable_while_a_held_symbol_is_unmarked() {
     let engine = engine_with(1000);
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
-    for view in [engine.account_view(UID).unwrap(), engine.stored_account_view(UID).unwrap()] {
-        assert_eq!((view.transferable, view.mark_available), (0, false), "{view:?}");
+    for view in [
+        engine.account_view(UID).unwrap(),
+        engine.stored_account_view(UID).unwrap(),
+    ] {
+        assert_eq!(
+            (view.transferable, view.mark_available),
+            (0, false),
+            "{view:?}"
+        );
         assert_eq!(view.available, 900);
     }
-    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+    assert_eq!(
+        engine.transfer_out(UID, 1, |_| {}),
+        Err(TransferRejectReason::NoMarkPrice)
+    );
 
     engine.update_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
-    for view in [engine.account_view(UID).unwrap(), engine.stored_account_view(UID).unwrap()] {
-        assert_eq!((view.transferable, view.mark_available), (900, true), "{view:?}");
+    for view in [
+        engine.account_view(UID).unwrap(),
+        engine.stored_account_view(UID).unwrap(),
+    ] {
+        assert_eq!(
+            (view.transferable, view.mark_available),
+            (900, true),
+            "{view:?}"
+        );
     }
     // Another user's unmarked symbol does not matter.
     engine.transfer_in(2, 1000, |_| {}).unwrap();
     engine.check_and_reserve_margin(2, 100).unwrap();
-    engine.on_fill(2, sym(b"ETH_USDT"), Side::Buy, 1000, 1, 100, SCALE, 10, 50, 0);
+    engine.on_fill(
+        2,
+        sym(b"ETH_USDT"),
+        Side::Buy,
+        1000,
+        1,
+        100,
+        SCALE,
+        10,
+        50,
+        0,
+    );
     assert!(engine.account_view(UID).unwrap().mark_available);
     assert!(!engine.stored_account_view(2).unwrap().mark_available);
 }
@@ -341,10 +422,20 @@ fn a_stale_posted_mark_counts_as_no_mark() {
     // least 1 ms old is stale.
     engine.set_mark_stale_after_ms(0);
     std::thread::sleep(std::time::Duration::from_millis(2));
-    for view in [engine.account_view(UID).unwrap(), engine.stored_account_view(UID).unwrap()] {
-        assert_eq!((view.transferable, view.mark_available), (0, false), "{view:?}");
+    for view in [
+        engine.account_view(UID).unwrap(),
+        engine.stored_account_view(UID).unwrap(),
+    ] {
+        assert_eq!(
+            (view.transferable, view.mark_available),
+            (0, false),
+            "{view:?}"
+        );
     }
-    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+    assert_eq!(
+        engine.transfer_out(UID, 1, |_| {}),
+        Err(TransferRejectReason::NoMarkPrice)
+    );
     // The last mark is still the one liquidation uses.
     assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1000));
 
@@ -364,12 +455,25 @@ fn a_disputed_mark_counts_as_no_mark_until_a_later_accepted_one() {
     let before = engine.mark_dispute_epoch(&btc);
     engine.set_mark_price(btc, 1000, SCALE);
     let epoch = engine.dispute_mark(btc);
-    for view in [engine.account_view(UID).unwrap(), engine.stored_account_view(UID).unwrap()] {
-        assert_eq!((view.transferable, view.mark_available), (0, false), "{view:?}");
+    for view in [
+        engine.account_view(UID).unwrap(),
+        engine.stored_account_view(UID).unwrap(),
+    ] {
+        assert_eq!(
+            (view.transferable, view.mark_available),
+            (0, false),
+            "{view:?}"
+        );
     }
-    assert_eq!(engine.transfer_out(UID, 1, |_| {}), Err(TransferRejectReason::NoMarkPrice));
+    assert_eq!(
+        engine.transfer_out(UID, 1, |_| {}),
+        Err(TransferRejectReason::NoMarkPrice)
+    );
     engine.clear_mark_dispute(btc, before);
-    assert!(!engine.account_view(UID).unwrap().mark_available, "accepted before the dispute");
+    assert!(
+        !engine.account_view(UID).unwrap().mark_available,
+        "accepted before the dispute"
+    );
     engine.clear_mark_dispute(btc, epoch);
     assert!(engine.account_view(UID).unwrap().mark_available);
     assert_eq!(engine.transfer_out(UID, 900, |_| {}), Ok(()));
@@ -402,12 +506,21 @@ fn a_bankrupt_account_solvent_at_the_current_mark_is_reprieved() {
     engine.on_fill(UID, btc, Side::Buy, 1000, 10, 100, SCALE, 10, 50, 0);
     engine.set_mark_price(btc, 800, SCALE); // -2000: equity below zero
     let _ = engine.run_risk_tick();
-    assert_eq!(engine.accounts.get(&UID).unwrap().status, RiskStatus::Bankruptcy);
+    assert_eq!(
+        engine.accounts.get(&UID).unwrap().status,
+        RiskStatus::Bankruptcy
+    );
     assert_eq!(engine.reprieve_solvent_bankrupts(btc), 0, "still insolvent");
-    assert_eq!(engine.accounts.get(&UID).unwrap().status, RiskStatus::Bankruptcy);
+    assert_eq!(
+        engine.accounts.get(&UID).unwrap().status,
+        RiskStatus::Bankruptcy
+    );
 
     engine.set_mark_price(btc, 1000, SCALE);
     assert_eq!(engine.reprieve_solvent_bankrupts(btc), 1);
-    assert_eq!(engine.accounts.get(&UID).unwrap().status, RiskStatus::MarginCall);
+    assert_eq!(
+        engine.accounts.get(&UID).unwrap().status,
+        RiskStatus::MarginCall
+    );
     assert!(engine.run_adl(btc, SCALE, 10, 50, |_| ()).is_empty());
 }

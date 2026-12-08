@@ -4,7 +4,8 @@ use super::*;
 
 #[test]
 fn test_parse_depth_snapshot_valid() {
-    let json = r#"{"b":[["50000.5","0.1"],["50000.0","0.2"]],"a":[["50001.5","0.1"],["50002.0","0.3"]]}"#;
+    let json =
+        r#"{"b":[["50000.5","0.1"],["50000.0","0.2"]],"a":[["50001.5","0.1"],["50002.0","0.3"]]}"#;
     let levels = parse_depth_snapshot(json).expect("should parse");
     assert_eq!(levels.len(), 2);
     assert!((levels[0].bid_price - 50000.5).abs() < 1e-9);

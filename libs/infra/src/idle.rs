@@ -17,9 +17,15 @@ impl BackoffIdleCfg {
     pub fn from_env() -> Self {
         let parsed: Vec<u64> = std::env::var("BACKOFF_IDLE")
             .ok()
-            .map(|value| value.split(',').filter_map(|part| part.trim().parse().ok()).collect())
+            .map(|value| {
+                value
+                    .split(',')
+                    .filter_map(|part| part.trim().parse().ok())
+                    .collect()
+            })
             .unwrap_or_default();
-        let [spins, yields, min_us, max_us] = <[u64; 4]>::try_from(parsed).unwrap_or([32, 128, 10, 100]);
+        let [spins, yields, min_us, max_us] =
+            <[u64; 4]>::try_from(parsed).unwrap_or([32, 128, 10, 100]);
         Self {
             spins: spins as u32,
             yields: yields as u32,
@@ -40,7 +46,11 @@ pub struct BackoffIdle {
 
 impl BackoffIdle {
     pub fn new(cfg: BackoffIdleCfg) -> Self {
-        Self { cur_park: cfg.min_park, i: 0, cfg }
+        Self {
+            cur_park: cfg.min_park,
+            i: 0,
+            cfg,
+        }
     }
 
     /// Call when a poll found no work.
@@ -154,7 +164,10 @@ mod tests {
         for _ in 0..5 {
             idle.idle();
         }
-        assert_eq!(idle.cur_park, cfg.min_park, "no park during spin and yield phases");
+        assert_eq!(
+            idle.cur_park, cfg.min_park,
+            "no park during spin and yield phases"
+        );
         for _ in 0..4 {
             idle.idle();
         }

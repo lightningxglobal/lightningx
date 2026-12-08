@@ -180,20 +180,29 @@ mod tests {
     fn test_stamp_epoch_u16_overflow_panics() {
         // In debug builds, epoch=65536 exceeds the u16 range and must panic.
         let result = std::panic::catch_unwind(|| stamp_epoch(65536, 0));
-        assert!(result.is_err(), "epoch 65536 must trigger debug_assert panic");
+        assert!(
+            result.is_err(),
+            "epoch 65536 must trigger debug_assert panic"
+        );
     }
 
     #[test]
     fn lease_guard_expires_after_ttl() {
         let guard = LeaseGuard::new(0.01);
         std::thread::sleep(std::time::Duration::from_millis(20));
-        assert!(!guard.is_lease_valid(), "lease must be invalid after TTL elapsed");
+        assert!(
+            !guard.is_lease_valid(),
+            "lease must be invalid after TTL elapsed"
+        );
     }
 
     #[test]
     fn lease_guard_valid_before_ttl() {
         let guard = LeaseGuard::new(10.0);
-        assert!(guard.is_lease_valid(), "lease must be valid immediately after creation");
+        assert!(
+            guard.is_lease_valid(),
+            "lease must be valid immediately after creation"
+        );
     }
 
     #[test]

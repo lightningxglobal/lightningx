@@ -11,9 +11,10 @@ use super::*;
 /// back to the last trade price so an empty/one-sided book (open, liquidity
 /// drought — exactly when protection matters most) is still covered.
 pub(crate) fn band_reference_ticks(engine: &MatchingEngine, last_trade_ticks: i64) -> Option<i128> {
-    if let (Some(best_bid), Some(best_ask)) =
-        (engine.best_price_ticks(true), engine.best_price_ticks(false))
-    {
+    if let (Some(best_bid), Some(best_ask)) = (
+        engine.best_price_ticks(true),
+        engine.best_price_ticks(false),
+    ) {
         if best_bid > 0 && best_ask > 0 && best_bid <= best_ask {
             return Some((best_bid as i128 + best_ask as i128) / 2);
         }
@@ -82,7 +83,8 @@ impl CircuitBreaker {
         if self.threshold_bps == 0 || price_ticks <= 0 {
             return false;
         }
-        if self.window_open_ticks <= 0 || now_ns.saturating_sub(self.window_start_ns) > self.window_ns
+        if self.window_open_ticks <= 0
+            || now_ns.saturating_sub(self.window_start_ns) > self.window_ns
         {
             self.window_start_ns = now_ns;
             self.window_open_ticks = price_ticks;

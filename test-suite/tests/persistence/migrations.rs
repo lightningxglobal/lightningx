@@ -19,8 +19,14 @@ fn base_url() -> String {
 #[tokio::test]
 #[ignore]
 async fn migrate_database_url_only() {
-    let pg = PgPoolOptions::new().max_connections(1).connect(&base_url()).await.expect("connect");
-    lightning_infra::db::run_migrations(&pg).await.expect("migrate");
+    let pg = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&base_url())
+        .await
+        .expect("connect");
+    lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect("migrate");
     pg.close().await;
 }
 
@@ -55,9 +61,16 @@ impl Drop for DropDatabase {
         let name = self.0.clone();
         // Own thread and runtime: drop may run inside the test's runtime.
         let _ = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             rt.block_on(async {
-                if let Ok(admin) = PgPoolOptions::new().max_connections(1).connect(&base_url()).await {
+                if let Ok(admin) = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&base_url())
+                    .await
+                {
                     let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
                         .execute(&admin)
                         .await;
@@ -70,33 +83,60 @@ impl Drop for DropDatabase {
 
 #[tokio::test]
 async fn fresh_and_migrated_databases_end_with_the_same_schema() {
-    let Ok(admin) = PgPoolOptions::new().max_connections(1).connect(&base_url()).await else {
+    let Ok(admin) = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&base_url())
+        .await
+    else {
         eprintln!("skip: no PG");
         return;
     };
     // The shared database: migrated before, as a deployment at 038 is.
-    lightning_infra::db::run_migrations(&admin).await.expect("migrate shared db");
+    lightning_infra::db::run_migrations(&admin)
+        .await
+        .expect("migrate shared db");
 
     let name = format!("migrations_test_{}", std::process::id());
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name}")).execute(&admin).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
     let _drop_database = DropDatabase(name.clone());
     let fresh_url = match base_url().rsplit_once('/') {
         Some((server, _)) => format!("{server}/{name}"),
         None => panic!("DATABASE_URL has no database name"),
     };
-    let fresh = PgPoolOptions::new().max_connections(1).connect(&fresh_url).await.unwrap();
+    let fresh = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&fresh_url)
+        .await
+        .unwrap();
 
-    lightning_infra::db::run_migrations(&fresh).await.expect("migrate empty db");
+    lightning_infra::db::run_migrations(&fresh)
+        .await
+        .expect("migrate empty db");
     // The single pooled connection ran every migration: no session
     // setting a migration made may outlive it.
-    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout").fetch_one(&fresh).await.unwrap();
+    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&fresh)
+        .await
+        .unwrap();
     assert_eq!(lock_timeout, "0", "a migration left lock_timeout set");
     let first = schema(&fresh).await;
-    lightning_infra::db::run_migrations(&fresh).await.expect("migrate again");
+    lightning_infra::db::run_migrations(&fresh)
+        .await
+        .expect("migrate again");
     assert_eq!(schema(&fresh).await, first, "second run changed the schema");
 
-    assert_eq!(schema(&admin).await, first, "migrated and fresh schemas differ");
+    assert_eq!(
+        schema(&admin).await,
+        first,
+        "migrated and fresh schemas differ"
+    );
     assert_eq!(migration_names(&admin).await, migration_names(&fresh).await);
 
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../migrations");
@@ -108,32 +148,54 @@ async fn fresh_and_migrated_databases_end_with_the_same_schema() {
         })
         .collect();
     files.sort();
-    assert_eq!(migration_names(&fresh).await, files, "every file applied, nothing else");
+    assert_eq!(
+        migration_names(&fresh).await,
+        files,
+        "every file applied, nothing else"
+    );
     fresh.close().await;
 }
 
 /// A scratch database `migrations_test_<pid>_<tag>` with every migration
 /// applied; dropped when the guard drops.
 async fn fresh_migrated_db(tag: &str) -> Option<(PgPool, DropDatabase)> {
-    let admin = PgPoolOptions::new().max_connections(1).connect(&base_url()).await.ok()?;
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&base_url())
+        .await
+        .ok()?;
     let name = format!("migrations_test_{}_{tag}", std::process::id());
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name}")).execute(&admin).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
     let guard = DropDatabase(name.clone());
     let url = match base_url().rsplit_once('/') {
         Some((server, _)) => format!("{server}/{name}"),
         None => panic!("DATABASE_URL has no database name"),
     };
-    let pg = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
-    lightning_infra::db::run_migrations(&pg).await.expect("migrate empty db");
+    let pg = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect("migrate empty db");
     Some((pg, guard))
 }
 
 async fn insert_user(pg: &PgPool) -> i64 {
-    sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ('m040@lightning.test', 'x') RETURNING id")
-        .fetch_one(pg)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash) VALUES ('m040@lightning.test', 'x') RETURNING id",
+    )
+    .fetch_one(pg)
+    .await
+    .unwrap()
 }
 
 /// A limit GTC buy from the REST API with the given status and reason.
@@ -167,13 +229,25 @@ async fn migration_040_refuses_existing_orders() {
         .await
         .unwrap();
 
-    let error = lightning_infra::db::run_migrations(&pg).await.expect_err("040 must refuse").to_string();
+    let error = lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect_err("040 must refuse")
+        .to_string();
     assert!(error.contains("wipe"), "{error}");
 
-    let kept: Vec<(i64, i16)> = sqlx::query_as("SELECT id, status FROM orders").fetch_all(&pg).await.unwrap();
+    let kept: Vec<(i64, i16)> = sqlx::query_as("SELECT id, status FROM orders")
+        .fetch_all(&pg)
+        .await
+        .unwrap();
     assert_eq!(kept, vec![(1, 2)]);
-    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout").fetch_one(&pg).await.unwrap();
-    assert_eq!(lock_timeout, "0", "the refused migration left lock_timeout set");
+    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+    assert_eq!(
+        lock_timeout, "0",
+        "the refused migration left lock_timeout set"
+    );
     pg.close().await;
 }
 
@@ -185,13 +259,18 @@ async fn migration_041_drops_trigger_orders_and_refuses_existing_rows() {
         eprintln!("skip: no PG");
         return;
     };
-    let table: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('trigger_orders')::text").fetch_one(&pg).await.unwrap();
+    let table: Option<String> = sqlx::query_scalar("SELECT to_regclass('trigger_orders')::text")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
     assert_eq!(table, None, "041 dropped trigger_orders");
 
     // A database that was not wiped: 026's table with a row, 041 not applied.
     let user = insert_user(&pg).await;
-    sqlx::raw_sql(include_str!("../../../migrations/026_trigger_orders.sql")).execute(&pg).await.unwrap();
+    sqlx::raw_sql(include_str!("../../../migrations/026_trigger_orders.sql"))
+        .execute(&pg)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO trigger_orders (id, user_id, symbol, side, order_type, trigger_price_ticks,
                                      trigger_when, qty_lots)
@@ -206,18 +285,37 @@ async fn migration_041_drops_trigger_orders_and_refuses_existing_rows() {
         .await
         .unwrap();
 
-    let error = lightning_infra::db::run_migrations(&pg).await.expect_err("041 must refuse").to_string();
+    let error = lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect_err("041 must refuse")
+        .to_string();
     assert!(error.contains("wipe"), "{error}");
-    let kept: Vec<i64> = sqlx::query_scalar("SELECT id FROM trigger_orders").fetch_all(&pg).await.unwrap();
+    let kept: Vec<i64> = sqlx::query_scalar("SELECT id FROM trigger_orders")
+        .fetch_all(&pg)
+        .await
+        .unwrap();
     assert_eq!(kept, vec![1]);
-    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout").fetch_one(&pg).await.unwrap();
-    assert_eq!(lock_timeout, "0", "the refused migration left lock_timeout set");
+    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+    assert_eq!(
+        lock_timeout, "0",
+        "the refused migration left lock_timeout set"
+    );
 
     // Emptied (the wipe), it runs and drops the table.
-    sqlx::query("DELETE FROM trigger_orders").execute(&pg).await.unwrap();
-    lightning_infra::db::run_migrations(&pg).await.expect("041 on an empty table");
-    let table: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('trigger_orders')::text").fetch_one(&pg).await.unwrap();
+    sqlx::query("DELETE FROM trigger_orders")
+        .execute(&pg)
+        .await
+        .unwrap();
+    lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect("041 on an empty table");
+    let table: Option<String> = sqlx::query_scalar("SELECT to_regclass('trigger_orders')::text")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
     assert_eq!(table, None);
     pg.close().await;
 }
@@ -249,15 +347,26 @@ async fn migration_042_refuses_existing_trades() {
         .await
         .unwrap();
 
-    let error = lightning_infra::db::run_migrations(&pg).await.expect_err("042 must refuse").to_string();
+    let error = lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect_err("042 must refuse")
+        .to_string();
     assert!(error.contains("wipe the database before 042"), "{error}");
 
-    let kept: Vec<(String, i64)> =
-        sqlx::query_as("SELECT symbol, trade_id FROM trades").fetch_all(&pg).await.unwrap();
+    let kept: Vec<(String, i64)> = sqlx::query_as("SELECT symbol, trade_id FROM trades")
+        .fetch_all(&pg)
+        .await
+        .unwrap();
     assert_eq!(kept, vec![("BTC_USDT".to_string(), 7)]);
-    let fills: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('fills')::text").fetch_one(&pg).await.unwrap();
-    assert_eq!(fills.as_deref(), Some("fills"), "the refused migration dropped nothing");
+    let fills: Option<String> = sqlx::query_scalar("SELECT to_regclass('fills')::text")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+    assert_eq!(
+        fills.as_deref(),
+        Some("fills"),
+        "the refused migration dropped nothing"
+    );
     let applied: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM _schema_migrations WHERE version = '042_trade_ids_fills'",
     )
@@ -265,8 +374,14 @@ async fn migration_042_refuses_existing_trades() {
     .await
     .unwrap();
     assert_eq!(applied, 0, "a refused migration is not recorded");
-    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout").fetch_one(&pg).await.unwrap();
-    assert_eq!(lock_timeout, "0", "the refused migration left lock_timeout set");
+    let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+    assert_eq!(
+        lock_timeout, "0",
+        "the refused migration left lock_timeout set"
+    );
     pg.close().await;
 }
 
@@ -305,21 +420,34 @@ async fn fills_readable_names() {
             .fetch_one(&pg)
             .await
             .unwrap();
-            assert_eq!(names, (side.name().to_string(), liquidity.name().to_string()));
+            assert_eq!(
+                names,
+                (side.name().to_string(), liquidity.name().to_string())
+            );
         }
         insert_trade(&pg, 100 + i64::from(side.code()), i16::from(side.code())).await;
-        let name: String = sqlx::query_scalar("SELECT taker_side_name FROM trades_readable WHERE trade_id = $1")
-            .bind(100 + i64::from(side.code()))
-            .fetch_one(&pg)
-            .await
-            .unwrap();
+        let name: String =
+            sqlx::query_scalar("SELECT taker_side_name FROM trades_readable WHERE trade_id = $1")
+                .bind(100 + i64::from(side.code()))
+                .fetch_one(&pg)
+                .await
+                .unwrap();
         assert_eq!(name, side.name());
     }
     let rows: Vec<lightning_domain::user::models::DbFill> =
-        sqlx::query_as("SELECT * FROM fills ORDER BY trade_id").fetch_all(&pg).await.unwrap();
+        sqlx::query_as("SELECT * FROM fills ORDER BY trade_id")
+            .fetch_all(&pg)
+            .await
+            .unwrap();
     assert_eq!(rows.len(), 4);
     let first = &rows[0];
-    let got = (first.trade_id, first.liquidity, first.side, first.fee_atoms, first.trading_account_no);
+    let got = (
+        first.trade_id,
+        first.liquidity,
+        first.side,
+        first.fee_atoms,
+        first.trading_account_no,
+    );
     assert_eq!(got, (1, 1, 1, -5, 0));
     // The same (symbol, trade_id, liquidity) cannot be stored twice.
     let duplicate = sqlx::query(
@@ -329,7 +457,10 @@ async fn fills_readable_names() {
     )
     .execute(&pg)
     .await;
-    assert!(duplicate.is_err(), "primary key (symbol, trade_id, liquidity)");
+    assert!(
+        duplicate.is_err(),
+        "primary key (symbol, trade_id, liquidity)"
+    );
     pg.close().await;
 }
 
@@ -337,7 +468,7 @@ async fn fills_readable_names() {
 /// `lightning_model` does.
 #[tokio::test]
 async fn readable_view_names_match_model() {
-    use lightning_model::{OrderReason, OrderStatus, OrderType, Side, TimeInForce, OrderSource};
+    use lightning_model::{OrderReason, OrderSource, OrderStatus, OrderType, Side, TimeInForce};
     let Some((pg, _drop)) = fresh_migrated_db("readable").await else {
         eprintln!("skip: no PG");
         return;
@@ -350,21 +481,30 @@ async fn readable_view_names_match_model() {
     for status in &statuses {
         id += 1;
         insert_order(&pg, id, user, i16::from(status.code()), None).await;
-        let name: String = sqlx::query_scalar("SELECT status_name FROM orders_readable WHERE id = $1")
-            .bind(id)
-            .fetch_one(&pg)
-            .await
-            .unwrap();
+        let name: String =
+            sqlx::query_scalar("SELECT status_name FROM orders_readable WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pg)
+                .await
+                .unwrap();
         assert_eq!(name, status.name(), "status {}", status.code());
     }
     for reason in &reasons {
         id += 1;
-        insert_order(&pg, id, user, i16::from(reason.status().code()), Some(i16::from(reason.code()))).await;
-        let name: String = sqlx::query_scalar("SELECT reason_name FROM orders_readable WHERE id = $1")
-            .bind(id)
-            .fetch_one(&pg)
-            .await
-            .unwrap();
+        insert_order(
+            &pg,
+            id,
+            user,
+            i16::from(reason.status().code()),
+            Some(i16::from(reason.code())),
+        )
+        .await;
+        let name: String =
+            sqlx::query_scalar("SELECT reason_name FROM orders_readable WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pg)
+                .await
+                .unwrap();
         assert_eq!(name, reason.name(), "reason {}", reason.code());
     }
     // The other names of the fixed row: buy, limit, gtc, api_rest.
@@ -387,10 +527,34 @@ async fn readable_view_names_match_model() {
     );
     // Every other code of the small enums, through the view as well.
     for (column, codes) in [
-        ("side", (1..=u8::MAX).filter_map(Side::from_code).map(|v| (v.code(), v.name())).collect::<Vec<_>>()),
-        ("order_type", (1..=u8::MAX).filter_map(OrderType::from_code).map(|v| (v.code(), v.name())).collect()),
-        ("time_in_force", (1..=u8::MAX).filter_map(TimeInForce::from_code).map(|v| (v.code(), v.name())).collect()),
-        ("source", (1..=u8::MAX).filter_map(OrderSource::from_code).map(|v| (v.code(), v.name())).collect()),
+        (
+            "side",
+            (1..=u8::MAX)
+                .filter_map(Side::from_code)
+                .map(|v| (v.code(), v.name()))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "order_type",
+            (1..=u8::MAX)
+                .filter_map(OrderType::from_code)
+                .map(|v| (v.code(), v.name()))
+                .collect(),
+        ),
+        (
+            "time_in_force",
+            (1..=u8::MAX)
+                .filter_map(TimeInForce::from_code)
+                .map(|v| (v.code(), v.name()))
+                .collect(),
+        ),
+        (
+            "source",
+            (1..=u8::MAX)
+                .filter_map(OrderSource::from_code)
+                .map(|v| (v.code(), v.name()))
+                .collect(),
+        ),
         (
             "trigger_direction",
             (1..=u8::MAX)
@@ -405,10 +569,12 @@ async fn readable_view_names_match_model() {
                 .execute(&pg)
                 .await
                 .unwrap();
-            let name: String = sqlx::query_scalar(&format!("SELECT {column}_name FROM orders_readable WHERE id = 1"))
-                .fetch_one(&pg)
-                .await
-                .unwrap();
+            let name: String = sqlx::query_scalar(&format!(
+                "SELECT {column}_name FROM orders_readable WHERE id = 1"
+            ))
+            .fetch_one(&pg)
+            .await
+            .unwrap();
             assert_eq!(name, expected, "{column} {code}");
         }
     }
@@ -420,14 +586,24 @@ async fn readable_view_names_match_model() {
 /// `run_migrations`, all succeed, and every migration is applied once.
 #[tokio::test]
 async fn concurrent_starters_migrate_an_empty_database() {
-    let Ok(admin) = PgPoolOptions::new().max_connections(1).connect(&base_url()).await else {
+    let Ok(admin) = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&base_url())
+        .await
+    else {
         eprintln!("skip: no PG");
         return;
     };
     for round in 0..5 {
         let name = format!("migrations_race_{}_{round}", std::process::id());
-        sqlx::query(&format!("DROP DATABASE IF EXISTS {name}")).execute(&admin).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+        sqlx::query(&format!("DROP DATABASE IF EXISTS {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
         let _drop_database = DropDatabase(name.clone());
         let url = match base_url().rsplit_once('/') {
             Some((server, _)) => format!("{server}/{name}"),
@@ -435,7 +611,13 @@ async fn concurrent_starters_migrate_an_empty_database() {
         };
         let mut starters = Vec::new();
         for _ in 0..4 {
-            starters.push(PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap());
+            starters.push(
+                PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&url)
+                    .await
+                    .unwrap(),
+            );
         }
         use lightning_infra::db::run_migrations;
         let results = tokio::join!(
@@ -444,20 +626,26 @@ async fn concurrent_starters_migrate_an_empty_database() {
             run_migrations(&starters[2]),
             run_migrations(&starters[3]),
         );
-        for (i, result) in [results.0, results.1, results.2, results.3].iter().enumerate() {
+        for (i, result) in [results.0, results.1, results.2, results.3]
+            .iter()
+            .enumerate()
+        {
             assert!(result.is_ok(), "round {round}, starter {i}: {result:?}");
         }
         let names = migration_names(&starters[0]).await;
         let mut unique = names.clone();
         unique.dedup();
         assert_eq!(names, unique);
-        assert_eq!(names.len(), migration_names(&admin).await.len(), "round {round}: every migration applied");
+        assert_eq!(
+            names.len(),
+            migration_names(&admin).await.len(),
+            "round {round}: every migration applied"
+        );
         for pool in starters {
             pool.close().await;
         }
     }
 }
-
 
 /// A starter cancelled while waiting for the migration lock closes its
 /// connection rather than returning it to the pool; a starter that released
@@ -469,7 +657,9 @@ async fn a_cancelled_starter_does_not_return_its_connection_to_the_pool() {
         eprintln!("skip: no PG");
         return;
     };
-    let mut holder = sqlx::PgConnection::connect_with(&pg.connect_options()).await.unwrap();
+    let mut holder = sqlx::PgConnection::connect_with(&pg.connect_options())
+        .await
+        .unwrap();
     let key: i64 = 0x6c69_6768_746e_6d67;
     let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(key)
@@ -484,10 +674,20 @@ async fn a_cancelled_starter_does_not_return_its_connection_to_the_pool() {
     )
     .await;
     assert!(waited.is_err(), "the starter waits while the lock is held");
-    assert_eq!(pg.size(), 0, "the cancelled starter's connection was closed");
+    assert_eq!(
+        pg.size(),
+        0,
+        "the cancelled starter's connection was closed"
+    );
 
-    sqlx::query("SELECT pg_advisory_unlock($1)").bind(key).execute(&mut holder).await.unwrap();
-    lightning_infra::db::run_migrations(&pg).await.expect("migrate once the lock is free");
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect("migrate once the lock is free");
     assert_eq!(pg.size(), 1, "the connection went back to the pool");
     let still_held: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_locks

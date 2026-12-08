@@ -45,7 +45,12 @@ pub(super) fn db_batch_cancel_confirmed(
     for entry in &entries[..count as usize] {
         publish_frame(
             persist_pub,
-            &order_fill_frame(entry.id as u64, entry.filled, OrderStatus::Canceled, Some(entry.reason)),
+            &order_fill_frame(
+                entry.id as u64,
+                entry.filled,
+                OrderStatus::Canceled,
+                Some(entry.reason),
+            ),
         );
     }
 }

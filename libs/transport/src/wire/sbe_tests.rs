@@ -1,10 +1,10 @@
 #[cfg(test)]
 mod sbe_encoding_tests {
+    use crate::OrderUpdateMsg;
     use crate::wire::sbe::{
         self, CancelOrderRequest, NewOrderRequest, TEMPLATE_ORDER_UPDATE,
         TEMPLATE_TRADE_NOTIFICATION, TradeNotification,
     };
-    use crate::OrderUpdateMsg;
 
     // Test OrderUpdateMsg SBE encoding (with header)
     #[test]
@@ -340,14 +340,46 @@ mod wire_compat_golden {
     /// Captured from a04960b: `encode_new_order` of the request below with the
     /// side / TIF bytes its OMS builders wrote (buy 0, sell 1; GTC 0 .. PostOnly 3).
     const OLD_NEW_ORDER_FRAMES: [(Side, TimeInForce, &str); 8] = [
-        (Side::Buy, TimeInForce::GTC, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000000e9030000000000000000000000004254435f555344540000000000000000"),
-        (Side::Buy, TimeInForce::IOC, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000001e9030000000000000000000000004254435f555344540000000000000000"),
-        (Side::Buy, TimeInForce::FOK, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000002e9030000000000000000000000004254435f555344540000000000000000"),
-        (Side::Buy, TimeInForce::PostOnly, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000003e9030000000000000000000000004254435f555344540000000000000000"),
-        (Side::Sell, TimeInForce::GTC, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000100e9030000000000000000000000004254435f555344540000000000000000"),
-        (Side::Sell, TimeInForce::IOC, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000101e9030000000000000000000000004254435f555344540000000000000000"),
-        (Side::Sell, TimeInForce::FOK, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000102e9030000000000000000000000004254435f555344540000000000000000"),
-        (Side::Sell, TimeInForce::PostOnly, "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000103e9030000000000000000000000004254435f555344540000000000000000"),
+        (
+            Side::Buy,
+            TimeInForce::GTC,
+            "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000000e9030000000000000000000000004254435f555344540000000000000000",
+        ),
+        (
+            Side::Buy,
+            TimeInForce::IOC,
+            "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000001e9030000000000000000000000004254435f555344540000000000000000",
+        ),
+        (
+            Side::Buy,
+            TimeInForce::FOK,
+            "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000002e9030000000000000000000000004254435f555344540000000000000000",
+        ),
+        (
+            Side::Buy,
+            TimeInForce::PostOnly,
+            "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000003e9030000000000000000000000004254435f555344540000000000000000",
+        ),
+        (
+            Side::Sell,
+            TimeInForce::GTC,
+            "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000100e9030000000000000000000000004254435f555344540000000000000000",
+        ),
+        (
+            Side::Sell,
+            TimeInForce::IOC,
+            "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000101e9030000000000000000000000004254435f555344540000000000000000",
+        ),
+        (
+            Side::Sell,
+            TimeInForce::FOK,
+            "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000102e9030000000000000000000000004254435f555344540000000000000000",
+        ),
+        (
+            Side::Sell,
+            TimeInForce::PostOnly,
+            "400001000100000008070605040302012a00000000000000404b4c00000000007b000000000000000103e9030000000000000000000000004254435f555344540000000000000000",
+        ),
     ];
 
     /// Captured from a04960b: `encode_trade_notification`, taker side 0 / 1.
@@ -381,7 +413,8 @@ mod wire_compat_golden {
     #[test]
     fn old_new_order_frames_decode_to_the_same_side_and_tif() {
         for (side, tif, old) in OLD_NEW_ORDER_FRAMES {
-            let bytes: Vec<u8> = (0..old.len()).step_by(2)
+            let bytes: Vec<u8> = (0..old.len())
+                .step_by(2)
                 .map(|i| u8::from_str_radix(&old[i..i + 2], 16).unwrap())
                 .collect();
             let req = decode_new_order(&bytes).expect("old frame decodes");
@@ -394,8 +427,13 @@ mod wire_compat_golden {
     fn trade_notification_side_byte_is_the_old_value() {
         for (side, old) in [(Side::Buy, OLD_TRADE_BUY), (Side::Sell, OLD_TRADE_SELL)] {
             let t = TradeNotification {
-                sequence: 9, taker_order_id: 10, maker_order_id: 11, price: 100.5,
-                quantity: 2.0, side: side_to_wire(side), _pad: [0; 7],
+                sequence: 9,
+                taker_order_id: 10,
+                maker_order_id: 11,
+                price: 100.5,
+                quantity: 2.0,
+                side: side_to_wire(side),
+                _pad: [0; 7],
                 symbol: *b"BTC_USDT\0\0\0\0\0\0\0\0",
             };
             let mut buf = [0u8; 72];
@@ -417,7 +455,10 @@ mod wire_compat_golden {
     ];
 
     fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     fn encode(msg: &crate::OrderUpdateMsg) -> String {
@@ -434,35 +475,57 @@ mod wire_compat_golden {
             M::filled(0x11, 0x22, 0x33, 100.5, 2.0, 0x44),
             M::partial_fill(0x11, 0x22, 0x33, 100.5, 2.0, 3.0, 0x44),
             M::cancelled(0x11, 0x22, 0x33, 3.0, 0x44),
-            M::rejected(0x22, 0x33, lightning_model::OrderReason::PriceOutOfBand, 0x44),
+            M::rejected(
+                0x22,
+                0x33,
+                lightning_model::OrderReason::PriceOutOfBand,
+                0x44,
+            ),
         ];
         for (msg, old) in frames.iter().zip(OLD_ORDER_UPDATE_FRAMES) {
             assert_eq!(encode(&msg.with_sequence(7)), old, "kind {}", { msg.kind });
             let back = decode_order_update(&unhex(old)).expect("old frame decodes");
-            assert_eq!(back.taker_trade_id(), None, "only kind 6 carries a trade id");
+            assert_eq!(
+                back.taker_trade_id(),
+                None,
+                "only kind 6 carries a trade id"
+            );
         }
     }
 
     #[test]
     fn old_taker_execution_frame_has_no_trade_id() {
-        let old = decode_order_update(&unhex(OLD_ORDER_UPDATE_FRAMES[5])).expect("old frame decodes");
-        assert_eq!(old.kind(), Some(lightning_model::OrderUpdateKind::TakerExecution));
+        let old =
+            decode_order_update(&unhex(OLD_ORDER_UPDATE_FRAMES[5])).expect("old frame decodes");
+        assert_eq!(
+            old.kind(),
+            Some(lightning_model::OrderUpdateKind::TakerExecution)
+        );
         assert_eq!(old.taker_trade_id(), None);
-        let (taker, maker, price, qty) = (old.order_id, old.client_order_id, old.fill_price, old.fill_qty);
+        let (taker, maker, price, qty) = (
+            old.order_id,
+            old.client_order_id,
+            old.fill_price,
+            old.fill_qty,
+        );
         assert_eq!((taker, maker, price, qty), (0x11, 0x55, 100.5, 2.0));
     }
 
     #[test]
     fn new_taker_execution_frame_differs_from_the_old_only_in_the_trade_id_slot() {
-        let msg = crate::OrderUpdateMsg::taker_execution(0x11, 0x55, 0x33, 100.5, 2.0, 0x44, 0x0102_0304)
-            .with_sequence(7);
+        let msg =
+            crate::OrderUpdateMsg::taker_execution(0x11, 0x55, 0x33, 100.5, 2.0, 0x44, 0x0102_0304)
+                .with_sequence(7);
         let new = unhex(&encode(&msg));
         let mut old = unhex(OLD_ORDER_UPDATE_FRAMES[5]);
         // Header 8 + body 56..64 = frame bytes 64..72.
         assert_eq!(old[64..72], [0; 8], "old engines write 0.0 there");
         old[64..72].copy_from_slice(&0x0102_0304u64.to_le_bytes());
         assert_eq!(new, old);
-        assert_eq!(decode_order_update(&new).unwrap().taker_trade_id(), Some(0x0102_0304));
+        assert_eq!(
+            decode_order_update(&new).unwrap().taker_trade_id(),
+            Some(0x0102_0304)
+        );
     }
 
     #[test]

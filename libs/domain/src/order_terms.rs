@@ -28,16 +28,35 @@ pub fn order_terms_from_request(
         "market" => (OrderType::Market, TimeInForce::IOC),
         _ => return Err(OrderReason::InvalidOrderType),
     };
-    let flags = OrderFlags(if reduce_only { OrderFlags::REDUCE_ONLY } else { 0 });
-    Ok(OrderTerms { order_type, time_in_force, flags, source })
+    let flags = OrderFlags(if reduce_only {
+        OrderFlags::REDUCE_ONLY
+    } else {
+        0
+    });
+    Ok(OrderTerms {
+        order_type,
+        time_in_force,
+        flags,
+        source,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn terms(order_type: OrderType, time_in_force: TimeInForce, flags: u8, source: OrderSource) -> OrderTerms {
-        OrderTerms { order_type, time_in_force, flags: OrderFlags(flags), source }
+    fn terms(
+        order_type: OrderType,
+        time_in_force: TimeInForce,
+        flags: u8,
+        source: OrderSource,
+    ) -> OrderTerms {
+        OrderTerms {
+            order_type,
+            time_in_force,
+            flags: OrderFlags(flags),
+            source,
+        }
     }
 
     #[test]
@@ -54,7 +73,11 @@ mod tests {
             ("market", Market, IOC),
         ];
         for (name, order_type, tif) in cases {
-            assert_eq!(order_terms_from_request(name, None, false, ApiRest), Ok(terms(order_type, tif, 0, ApiRest)), "{name}");
+            assert_eq!(
+                order_terms_from_request(name, None, false, ApiRest),
+                Ok(terms(order_type, tif, 0, ApiRest)),
+                "{name}"
+            );
         }
         assert_eq!(
             order_terms_from_request("market", None, true, ApiWs),
@@ -65,13 +88,23 @@ mod tests {
     #[test]
     fn ws_time_in_force_overrides_a_plain_limit_only() {
         use OrderSource::ApiWs;
-        let tif = |order_type, tif| order_terms_from_request(order_type, Some(tif), false, ApiWs).map(|t| t.time_in_force);
+        let tif = |order_type, tif| {
+            order_terms_from_request(order_type, Some(tif), false, ApiWs).map(|t| t.time_in_force)
+        };
         assert_eq!(tif("limit", "ioc"), Ok(TimeInForce::IOC));
         assert_eq!(tif("limit", "FOK"), Ok(TimeInForce::FOK));
         assert_eq!(tif("gtc", "post_only"), Ok(TimeInForce::PostOnly));
         assert_eq!(tif("limit", "gtc"), Ok(TimeInForce::GTC));
-        assert_eq!(tif("limit", "bogus"), Ok(TimeInForce::GTC), "as before: an unknown value is ignored");
-        assert_eq!(tif("market", "gtc"), Ok(TimeInForce::IOC), "market is always IOC");
+        assert_eq!(
+            tif("limit", "bogus"),
+            Ok(TimeInForce::GTC),
+            "as before: an unknown value is ignored"
+        );
+        assert_eq!(
+            tif("market", "gtc"),
+            Ok(TimeInForce::IOC),
+            "market is always IOC"
+        );
         assert_eq!(tif("fok", "ioc"), Ok(TimeInForce::FOK));
     }
 

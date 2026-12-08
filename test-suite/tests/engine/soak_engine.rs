@@ -27,12 +27,12 @@ use std::time::{Duration, Instant};
 
 use aeron_wrapper::AeronClient;
 use common::*;
-use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
 use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
-use lightning_model::{OrderUpdateKind, Side, TimeInForce};
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 
 static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
@@ -60,7 +60,10 @@ fn assert_engine_alive(engine: &mut ProcGuard, during: &str) {
         } else {
             ""
         };
-        panic!("engine exited during {during}: {status}{hint} (log: $TMPDIR/soak-engine-{}.log)", std::process::id());
+        panic!(
+            "engine exited during {during}: {status}{hint} (log: $TMPDIR/soak-engine-{}.log)",
+            std::process::id()
+        );
     }
 }
 
@@ -78,7 +81,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine", &mut cmd)
 }
 
-fn order(id: u64, side: Side, price: i64, qty: i64, stream: i32, tif: TimeInForce) -> NewOrderRequest {
+fn order(
+    id: u64,
+    side: Side,
+    price: i64,
+    qty: i64,
+    stream: i32,
+    tif: TimeInForce,
+) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 7,
@@ -112,14 +122,18 @@ async fn engine_does_not_degrade_under_sustained_load() {
         eprintln!("skip: no PG");
         return;
     };
-    lightning_infra::db::run_migrations(&pg).await.expect("migrations");
+    lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect("migrations");
     let last_snapshot_seq = |pg: sqlx::PgPool| async move {
-        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(snapshot_seq) FROM engine_snapshots WHERE symbol = $1")
-            .bind(SYMBOL)
-            .fetch_one(&pg)
-            .await
-            .expect("snapshot seq")
-            .unwrap_or(0)
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MAX(snapshot_seq) FROM engine_snapshots WHERE symbol = $1",
+        )
+        .bind(SYMBOL)
+        .fetch_one(&pg)
+        .await
+        .expect("snapshot seq")
+        .unwrap_or(0)
     };
     let seq_before = last_snapshot_seq(pg.clone()).await;
     let runtime = tokio::runtime::Handle::current();
@@ -356,7 +370,9 @@ async fn engine_does_not_degrade_under_sustained_load() {
          RSS growth        : {:+.1}%\n\
          restart replay    : {} ms (snapshot-bounded)\n\
          ─────────────────────────────────────────────────────────",
-        e / 1024, l / 1024, peak / 1024,
+        e / 1024,
+        l / 1024,
+        peak / 1024,
         (l as f64 - e as f64) / e as f64 * 100.0,
         replay_ms,
     );
@@ -364,7 +380,8 @@ async fn engine_does_not_degrade_under_sustained_load() {
     assert!(
         l <= e + e / 2,
         "engine RSS grew >50% under a BOUNDED book ({} → {} MiB) — leak suspected",
-        e / 1024, l / 1024
+        e / 1024,
+        l / 1024
     );
     // Replay after a snapshot must be quick regardless of total orders;
     // generous ceiling for CI machines.

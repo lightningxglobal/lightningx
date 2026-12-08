@@ -7,13 +7,13 @@
 //! is unreachable.
 
 use lightning_model::{
-    Liquidity, MatchingEventKind, OrderFlags, OrderReason, OrderSource, OrderType, Side, TimeInForce,
+    Liquidity, MatchingEventKind, OrderFlags, OrderReason, OrderSource, OrderType, Side,
+    TimeInForce,
 };
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
-    AccountSetPayload, FillInsertPayload, MatchingEventPayload,
-    OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame,
-    RiskAccountSetPayload, TradeInsertV2Payload, pack_str,
+    AccountSetPayload, FillInsertPayload, MatchingEventPayload, OrderFillV2Payload,
+    OrderUpsertV2Payload, PersistFrame, RiskAccountSetPayload, TradeInsertV2Payload, pack_str,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -119,7 +119,13 @@ fn with_client_order_id(mut p: OrderUpsertV2Payload, coid: &str) -> OrderUpsertV
 }
 
 fn fill(id: i64, filled_atoms: i64, status: u8, reason: u8) -> PersistFrame {
-    PersistFrame::order_fill_v2(OrderFillV2Payload { id, filled_atoms, status, reason, _pad: [0; 6] })
+    PersistFrame::order_fill_v2(OrderFillV2Payload {
+        id,
+        filled_atoms,
+        status,
+        reason,
+        _pad: [0; 6],
+    })
 }
 
 /// (status, reason, filled_atoms) of the row.
@@ -150,7 +156,11 @@ async fn upsert_v2_inserts_full_row() {
         eprintln!("skip: cannot make_user");
         return;
     };
-    let (id, parent, market) = (order_id(user_id, 1), order_id(user_id, 2), order_id(user_id, 3));
+    let (id, parent, market) = (
+        order_id(user_id, 1),
+        order_id(user_id, 2),
+        order_id(user_id, 3),
+    );
     let mut p = with_client_order_id(upsert_payload(id, user_id, PARTIALLY_FILLED), "mm-7.a:b_c");
     p.trading_account_no = 3;
     p.side = Side::Sell.code();
@@ -179,8 +189,19 @@ async fn upsert_v2_inserts_full_row() {
     .fetch_one(&pg)
     .await
     .expect("row codes");
-    assert_eq!(codes, (user_id, 3, "BTC_USDT".into(), 2, 1, 4, 1, 3, 3, None, None));
-    let rest: (Option<i64>, i64, i64, Option<i64>, Option<i64>, Option<String>, i64) = sqlx::query_as(
+    assert_eq!(
+        codes,
+        (user_id, 3, "BTC_USDT".into(), 2, 1, 4, 1, 3, 3, None, None)
+    );
+    let rest: (
+        Option<i64>,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        i64,
+    ) = sqlx::query_as(
         "SELECT price_atoms, quantity_atoms, filled_atoms, trigger_price_atoms, parent_order_id,
                 client_order_id, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint
            FROM orders WHERE id = $1",
@@ -191,7 +212,15 @@ async fn upsert_v2_inserts_full_row() {
     .expect("row amounts");
     assert_eq!(
         rest,
-        (Some(7_000_000_000_000), QTY, 4_000_000, None, Some(parent), Some("mm-7.a:b_c".into()), 1_700_000_000_000)
+        (
+            Some(7_000_000_000_000),
+            QTY,
+            4_000_000,
+            None,
+            Some(parent),
+            Some("mm-7.a:b_c".into()),
+            1_700_000_000_000
+        )
     );
     let market_row: (i16, i16, i16, Option<i64>, i16, Option<i16>, Option<i64>, Option<String>) = sqlx::query_as(
         "SELECT order_type, time_in_force, source, price_atoms, status, reason, parent_order_id, client_order_id
@@ -201,7 +230,11 @@ async fn upsert_v2_inserts_full_row() {
     .fetch_one(&pg)
     .await
     .expect("market row");
-    assert_eq!(market_row, (2, 2, 4, None, 5, Some(3), None, None), "0 price / parent / id stored as NULL");
+    assert_eq!(
+        market_row,
+        (2, 2, 4, None, 5, Some(3), None, None),
+        "0 price / parent / id stored as NULL"
+    );
 
     cleanup(&pg, user_id).await;
 }
@@ -222,20 +255,29 @@ async fn fill_before_insert_is_parked_with_reason() {
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&fill(id, 0, CANCELED, OrderReason::UserCanceled.code())));
     batch.flush(&pg).await.expect("flush early cancel");
-    assert_eq!(order_state(&pg, id).await, None, "nothing to insert from a fill frame");
-    let parked: (i16, Option<i16>, i64) =
-        sqlx::query_as("SELECT status, reason, filled_atoms FROM order_parked_updates WHERE id = $1")
-            .bind(id)
-            .fetch_one(&pg)
-            .await
-            .expect("parked row");
+    assert_eq!(
+        order_state(&pg, id).await,
+        None,
+        "nothing to insert from a fill frame"
+    );
+    let parked: (i16, Option<i16>, i64) = sqlx::query_as(
+        "SELECT status, reason, filled_atoms FROM order_parked_updates WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pg)
+    .await
+    .expect("parked row");
     assert_eq!(parked, (5, Some(1), 0));
 
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&upsert(id, user_id, OPEN)));
     batch.flush(&pg).await.expect("flush late insert");
     assert_eq!(order_state(&pg, id).await, Some((5, Some(1), 0)));
-    assert_eq!(parked_count(&pg, &[id]).await, 0, "an applied parked update is consumed");
+    assert_eq!(
+        parked_count(&pg, &[id]).await,
+        0,
+        "an applied parked update is consumed"
+    );
 
     cleanup(&pg, user_id).await;
 }
@@ -258,15 +300,24 @@ async fn overfill_is_clamped_and_counted() {
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&upsert(id, user_id, OPEN)));
     assert!(batch.push(&fill(parked, QTY + 7, FILLED, 0)));
-    batch.flush(&pg).await.expect("flush insert and early overfill");
+    batch
+        .flush(&pg)
+        .await
+        .expect("flush insert and early overfill");
     assert!(batch.push(&fill(id, QTY + 5, FILLED, 0)));
-    batch.flush(&pg).await.expect("an overfill must not fail the flush");
+    batch
+        .flush(&pg)
+        .await
+        .expect("an overfill must not fail the flush");
     assert!(batch.is_empty(), "nothing left to retry");
     assert_eq!(order_state(&pg, id).await, Some((4, None, QTY)));
     assert_eq!(batch.fill_clamps, 1);
 
     assert!(batch.push(&upsert(parked, user_id, OPEN)));
-    batch.flush(&pg).await.expect("an overfill applied from parking must not fail the flush");
+    batch
+        .flush(&pg)
+        .await
+        .expect("an overfill applied from parking must not fail the flush");
     assert_eq!(order_state(&pg, parked).await, Some((4, None, QTY)));
     assert_eq!(batch.fill_clamps, 2);
 
@@ -455,8 +506,18 @@ async fn invalid_client_order_id_is_stored_null() {
     };
     let (id, good) = (order_id(user_id, 1), order_id(user_id, 2));
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&PersistFrame::order_upsert_v2(with_client_order_id(upsert_payload(id, user_id, OPEN), "a b"))));
-    assert!(batch.push(&PersistFrame::order_upsert_v2(with_client_order_id(upsert_payload(good, user_id, OPEN), "a-b"))));
+    assert!(
+        batch.push(&PersistFrame::order_upsert_v2(with_client_order_id(
+            upsert_payload(id, user_id, OPEN),
+            "a b"
+        )))
+    );
+    assert!(
+        batch.push(&PersistFrame::order_upsert_v2(with_client_order_id(
+            upsert_payload(good, user_id, OPEN),
+            "a-b"
+        )))
+    );
     assert_eq!(batch.skip_counts().upsert_bad_client_order_id, 1);
     // A length byte beyond the field is refused the same way.
     let mut long = with_client_order_id(upsert_payload(order_id(user_id, 3), user_id, OPEN), "x");
@@ -471,7 +532,14 @@ async fn invalid_client_order_id_is_stored_null() {
             .fetch_all(&pg)
             .await
             .unwrap();
-    assert_eq!(coids, vec![(id, None), (good, Some("a-b".into())), (order_id(user_id, 3), None)]);
+    assert_eq!(
+        coids,
+        vec![
+            (id, None),
+            (good, Some("a-b".into())),
+            (order_id(user_id, 3), None)
+        ]
+    );
 
     cleanup(&pg, user_id).await;
 }
@@ -564,7 +632,12 @@ async fn upsert_then_fill_then_reject_round_trips_through_pg() {
 
     // A rejection closes the row and keeps it, with the fill it had.
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&fill(id_a, 0, REJECTED, OrderReason::EngineUnavailable.code())));
+    assert!(batch.push(&fill(
+        id_a,
+        0,
+        REJECTED,
+        OrderReason::EngineUnavailable.code()
+    )));
     assert_eq!(batch.flush(&pg).await.expect("flush reject"), 1);
     assert_eq!(order_state(&pg, id_a).await, Some((6, Some(41), 4_000_000)));
     assert_eq!(order_state(&pg, id_b).await, Some((1, None, 0)));
@@ -611,7 +684,10 @@ async fn duplicate_client_order_id_does_not_wedge_the_lane() {
         .execute(&pg)
         .await;
     let with_coid = |id: i64, coid: &str, seq: u64| {
-        let mut f = PersistFrame::order_upsert_v2(with_client_order_id(upsert_payload(id, user_id, PENDING), coid));
+        let mut f = PersistFrame::order_upsert_v2(with_client_order_id(
+            upsert_payload(id, user_id, PENDING),
+            coid,
+        ));
         f.publisher_id = PUBLISHER;
         f.seq = seq;
         f
@@ -631,16 +707,18 @@ async fn duplicate_client_order_id_does_not_wedge_the_lane() {
     assert!(batch.push(&with_coid(second, "K", 2)));
     assert!(batch.push(&with_coid(third, "K2", 3)));
     assert!(batch.push(&with_coid(fourth, "K2", 4)));
-    batch.flush(&pg).await.expect("a duplicate client id must not fail the flush");
+    batch
+        .flush(&pg)
+        .await
+        .expect("a duplicate client id must not fail the flush");
     assert_eq!(batch.coid_conflicts, 2);
 
-    let coids: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, client_order_id FROM orders WHERE user_id = $1 ORDER BY id",
-    )
-    .bind(user_id)
-    .fetch_all(&pg)
-    .await
-    .unwrap();
+    let coids: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, client_order_id FROM orders WHERE user_id = $1 ORDER BY id")
+            .bind(user_id)
+            .fetch_all(&pg)
+            .await
+            .unwrap();
     assert_eq!(
         coids,
         vec![
@@ -702,7 +780,10 @@ async fn account_set_is_refused_and_changes_nothing() {
     assert_eq!(batch.skip_counts().refused_absolute, 1);
     // The flush still moves the checkpoint past the refused frame.
     batch.flush(&pg).await.expect("flush");
-    assert!(!batch.push(&frame), "the refused frame is behind the checkpoint");
+    assert!(
+        !batch.push(&frame),
+        "the refused frame is behind the checkpoint"
+    );
     assert_eq!(batch.skip_counts().refused_absolute, 1);
 
     let row: (i64, i64) = sqlx::query_as(
@@ -758,7 +839,14 @@ fn trade_v2(symbol: &str, trade_id: u64, buy: i64, sell: i64) -> PersistFrame {
 
 /// One side of trade `trade_id`: 0.01 at 70,000, fee 35_000 atoms
 /// (taker) or a -7_000 rebate (maker).
-fn fill_frame(symbol: &str, trade_id: u64, order_id: i64, user_id: i64, side: Side, liquidity: Liquidity) -> PersistFrame {
+fn fill_frame(
+    symbol: &str,
+    trade_id: u64,
+    order_id: i64,
+    user_id: i64,
+    side: Side,
+    liquidity: Liquidity,
+) -> PersistFrame {
     PersistFrame::fill_insert(FillInsertPayload {
         symbol: pack_str(symbol),
         trade_id,
@@ -770,7 +858,11 @@ fn fill_frame(symbol: &str, trade_id: u64, order_id: i64, user_id: i64, side: Si
         _pad: [0; 4],
         price_atoms: 7_000_000_000_000,
         quantity_atoms: 1_000_000,
-        fee_atoms: if liquidity == Liquidity::Taker { 35_000 } else { -7_000 },
+        fee_atoms: if liquidity == Liquidity::Taker {
+            35_000
+        } else {
+            -7_000
+        },
         realized_pnl_atoms: if side == Side::Sell { -1_234 } else { 0 },
         ts_ms: 1_700_000_001_000,
     })
@@ -790,7 +882,10 @@ async fn clear_symbol(pg: &PgPool, symbol: &str) {
 /// (liquidity, order_id, user_id, trading_account_no, side, price, qty,
 /// fee, realized PnL) of every fill of `symbol`, by trade id then liquidity.
 #[allow(clippy::type_complexity)]
-async fn fill_rows(pg: &PgPool, symbol: &str) -> Vec<(i64, i16, i64, i64, i16, i16, i64, i64, i64, i64)> {
+async fn fill_rows(
+    pg: &PgPool,
+    symbol: &str,
+) -> Vec<(i64, i16, i64, i64, i16, i16, i64, i64, i64, i64)> {
     sqlx::query_as(
         "SELECT trade_id, liquidity, order_id, user_id, trading_account_no, side,
                 price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms
@@ -824,7 +919,18 @@ async fn fill_insert_rows_and_idempotent_replay() {
     assert_eq!(batch.flush(&pg).await.expect("flush fills"), 2);
     let expected = vec![
         (5, 1, 101, 7, 2, 1, 7_000_000_000_000, 1_000_000, -7_000, 0),
-        (5, 2, 102, 8, 2, 2, 7_000_000_000_000, 1_000_000, 35_000, -1_234),
+        (
+            5,
+            2,
+            102,
+            8,
+            2,
+            2,
+            7_000_000_000_000,
+            1_000_000,
+            35_000,
+            -1_234,
+        ),
     ];
     assert_eq!(fill_rows(&pg, SYMBOL).await, expected);
     let created: Vec<i64> = sqlx::query_scalar(
@@ -840,7 +946,11 @@ async fn fill_insert_rows_and_idempotent_replay() {
     for f in &frames {
         assert!(batch.push(f));
     }
-    assert_eq!(batch.flush(&pg).await.expect("replay"), 0, "a replay writes nothing");
+    assert_eq!(
+        batch.flush(&pg).await.expect("replay"),
+        0,
+        "a replay writes nothing"
+    );
     assert_eq!(fill_rows(&pg, SYMBOL).await, expected);
     assert_eq!(batch.trade_id_collisions, 0);
     clear_symbol(&pg, SYMBOL).await;
@@ -904,7 +1014,10 @@ async fn trade_v2_insert_and_collision_is_counted() {
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&trade_v2(SYMBOL, 1, 11, 12)));
     assert_eq!(batch.flush(&pg).await.expect("flush trade"), 1);
-    assert_eq!(stored(1).await, vec![(11, 12, 2, 7_000_000_000_000, 1_000_000, 70_000.0, 0.01)]);
+    assert_eq!(
+        stored(1).await,
+        vec![(11, 12, 2, 7_000_000_000_000, 1_000_000, 70_000.0, 0.01)]
+    );
     let created: i64 = sqlx::query_scalar(
         "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::bigint FROM trades WHERE symbol = $1",
     )
@@ -916,7 +1029,13 @@ async fn trade_v2_insert_and_collision_is_counted() {
 
     // Same key, other orders: the first row stays, the frame is counted.
     assert!(batch.push(&trade_v2(SYMBOL, 1, 21, 22)));
-    assert_eq!(batch.flush(&pg).await.expect("a collision must not fail the flush"), 0);
+    assert_eq!(
+        batch
+            .flush(&pg)
+            .await
+            .expect("a collision must not fail the flush"),
+        0
+    );
     assert_eq!(batch.trade_id_collisions, 1);
     assert_eq!(stored(1).await.len(), 1);
     assert_eq!((stored(1).await[0].0, stored(1).await[0].1), (11, 12));
@@ -981,13 +1100,19 @@ fn invalid_trade_frames_are_skipped() {
         |p| p.symbol = [0; 16],
     ];
     for mutate in mutate_fill {
-        let mut p = fill_frame("BTC_USDT", 1, 1, 7, Side::Buy, Liquidity::Maker).as_fill_insert().unwrap();
+        let mut p = fill_frame("BTC_USDT", 1, 1, 7, Side::Buy, Liquidity::Maker)
+            .as_fill_insert()
+            .unwrap();
         mutate(&mut p);
         assert!(!batch.push(&PersistFrame::fill_insert(p)));
     }
     let counts = batch.skip_counts();
     assert_eq!(
-        (counts.trade_bad_code, counts.amount_atoms_invalid, counts.trade_empty_symbol),
+        (
+            counts.trade_bad_code,
+            counts.amount_atoms_invalid,
+            counts.trade_empty_symbol
+        ),
         (6, 2, 1)
     );
     assert_eq!(batch.skipped(), 9);
@@ -1009,14 +1134,12 @@ async fn matching_event_lands_idempotently() {
     // engine run can neither collide with this row nor clear it.
     let response_stream_id = 9999;
     let sequence: i64 = 42;
-    sqlx::query(
-        "DELETE FROM matching_events WHERE response_stream_id=$1 AND sequence=$2",
-    )
-    .bind(response_stream_id)
-    .bind(sequence)
-    .execute(&pg)
-    .await
-    .ok();
+    sqlx::query("DELETE FROM matching_events WHERE response_stream_id=$1 AND sequence=$2")
+        .bind(response_stream_id)
+        .bind(sequence)
+        .execute(&pg)
+        .await
+        .ok();
 
     let f = PersistFrame::matching_event(MatchingEventPayload {
         sequence: sequence as u64,
@@ -1073,31 +1196,31 @@ async fn failed_flush_rolls_back_matching_event() {
     // Off the real streams (200 + shard), like matching_event_lands_idempotently.
     let response_stream_id = 9998;
     let sequence: i64 = 43;
-    sqlx::query(
-        "DELETE FROM matching_events WHERE response_stream_id=$1 AND sequence=$2",
-    )
-    .bind(response_stream_id)
-    .bind(sequence)
-    .execute(&pg)
-    .await
-    .ok();
+    sqlx::query("DELETE FROM matching_events WHERE response_stream_id=$1 AND sequence=$2")
+        .bind(response_stream_id)
+        .bind(sequence)
+        .execute(&pg)
+        .await
+        .ok();
 
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&PersistFrame::matching_event(MatchingEventPayload {
-        sequence: sequence as u64,
-        response_stream_id,
-        event_kind: MatchingEventKind::Accepted.code(),
-        _pad: [0; 3],
-        order_id: 980_000_300_002,
-        client_order_id: 980_000_300_000,
-        participant_id: -1,
-        counterparty_order_id: 0,
-        symbol: pack_str("BTC_USDT"),
-        price_ticks: 7_000_000,
-        quantity_lots: 12_345,
-        remaining_lots: 12_345,
-        ts_ns: 1_700_000_001_000_000_000,
-    })));
+    assert!(
+        batch.push(&PersistFrame::matching_event(MatchingEventPayload {
+            sequence: sequence as u64,
+            response_stream_id,
+            event_kind: MatchingEventKind::Accepted.code(),
+            _pad: [0; 3],
+            order_id: 980_000_300_002,
+            client_order_id: 980_000_300_000,
+            participant_id: -1,
+            counterparty_order_id: 0,
+            symbol: pack_str("BTC_USDT"),
+            price_ticks: 7_000_000,
+            quantity_lots: 12_345,
+            remaining_lots: 12_345,
+            ts_ns: 1_700_000_001_000_000_000,
+        }))
+    );
     assert!(batch.push(&risk_snapshot(-1, 100, 1)));
 
     let err = batch.flush(&pg).await.expect_err("flush must fail on FK");
@@ -1140,11 +1263,12 @@ async fn repeated_funding_boundary_is_applied_once() {
         assert!(batch.push(&frame));
         batch.flush(&pg).await.unwrap();
     }
-    let settlements: i64 = sqlx::query_scalar("SELECT count(*) FROM funding_history WHERE symbol=$1")
-        .bind(symbol)
-        .fetch_one(&pg)
-        .await
-        .unwrap();
+    let settlements: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM funding_history WHERE symbol=$1")
+            .bind(symbol)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
     assert_eq!(settlements, 1);
 }
 
@@ -1188,7 +1312,11 @@ async fn stale_risk_snapshot_is_ignored() {
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&risk_snapshot(user_id, 999, 4)));
     batch.flush(&pg).await.expect("flush v4");
-    assert_eq!(risk_row(&pg, user_id).await, (100, Some(100), 5), "older version must not overwrite");
+    assert_eq!(
+        risk_row(&pg, user_id).await,
+        (100, Some(100), 5),
+        "older version must not overwrite"
+    );
 
     // Same batch, newest first: the batch must keep the newer frame too.
     let mut batch = PgWriteBatch::new();
@@ -1214,8 +1342,21 @@ async fn stale_risk_snapshot_is_ignored() {
 
 // ── TransferApplied: the wallet is credited at most once per transfer ──────
 
-fn transfer_applied(transfer_id: i64, user_id: i64, amount_atoms: i64, direction: u8, version: u64) -> PersistFrame {
-    transfer_applied_with(transfer_id, user_id, amount_atoms, direction, 1_000, version)
+fn transfer_applied(
+    transfer_id: i64,
+    user_id: i64,
+    amount_atoms: i64,
+    direction: u8,
+    version: u64,
+) -> PersistFrame {
+    transfer_applied_with(
+        transfer_id,
+        user_id,
+        amount_atoms,
+        direction,
+        1_000,
+        version,
+    )
 }
 
 /// A `TransferApplied` frame whose account snapshot has `equity_atoms` at
@@ -1229,7 +1370,9 @@ fn transfer_applied_with(
     version: u64,
 ) -> PersistFrame {
     use lightning_transport::wire::persist_event::TransferAppliedPayload;
-    let account = risk_snapshot(user_id, equity_atoms, version).as_risk_account_set().expect("risk account");
+    let account = risk_snapshot(user_id, equity_atoms, version)
+        .as_risk_account_set()
+        .expect("risk account");
     PersistFrame::transfer_applied(TransferAppliedPayload {
         transfer_id,
         user_id,
@@ -1267,16 +1410,21 @@ async fn wallet_atoms(pg: &PgPool, user_id: i64) -> Option<i64> {
 }
 
 async fn transfer_in_audits(pg: &PgPool, user_id: i64, id: i64) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM fund_audit WHERE user_id=$1 AND kind='transfer_in_w' AND ref_id=$2")
-        .bind(user_id)
-        .bind(id)
-        .fetch_one(pg)
-        .await
-        .expect("audit count")
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fund_audit WHERE user_id=$1 AND kind='transfer_in_w' AND ref_id=$2",
+    )
+    .bind(user_id)
+    .bind(id)
+    .fetch_one(pg)
+    .await
+    .expect("audit count")
 }
 
 async fn cleanup_transfers(pg: &PgPool, user_id: i64) {
-    for sql in ["DELETE FROM transfers WHERE user_id=$1", "DELETE FROM risk_accounts WHERE user_id=$1"] {
+    for sql in [
+        "DELETE FROM transfers WHERE user_id=$1",
+        "DELETE FROM risk_accounts WHERE user_id=$1",
+    ] {
         let _ = sqlx::query(sql).bind(user_id).execute(pg).await;
     }
     cleanup(pg, user_id).await;
@@ -1295,7 +1443,11 @@ async fn transfer_applied_to_funding_credits_wallet_once() {
         return;
     };
     let repo = TransferRepository::new(&pg);
-    let Begin::Created(row) = repo.begin_to_funding(user_id, 400, "tf-1").await.expect("begin") else {
+    let Begin::Created(row) = repo
+        .begin_to_funding(user_id, 400, "tf-1")
+        .await
+        .expect("begin")
+    else {
         panic!("expected a new row");
     };
     let to_funding = TransferDirection::ToFunding.code();
@@ -1303,28 +1455,59 @@ async fn transfer_applied_to_funding_credits_wallet_once() {
     assert_eq!(wallet_atoms(&pg, user_id).await, None);
 
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 400, to_funding, 5), 1)));
+    assert!(batch.push(&with_seq(
+        transfer_applied(row.id, user_id, 400, to_funding, 5),
+        1
+    )));
     batch.flush(&pg).await.expect("flush first delivery");
     assert_eq!(wallet_atoms(&pg, user_id).await, Some(400));
-    assert_eq!(transfer_status(&pg, row.id).await, (TransferStatus::Done.code() as i16, true));
-    assert_eq!(risk_row(&pg, user_id).await, (1_000, Some(1_000), 5), "embedded account applied");
+    assert_eq!(
+        transfer_status(&pg, row.id).await,
+        (TransferStatus::Done.code() as i16, true)
+    );
+    assert_eq!(
+        risk_row(&pg, user_id).await,
+        (1_000, Some(1_000), 5),
+        "embedded account applied"
+    );
 
     // Replay after a restart: same transfer, a new sequence number.
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 400, to_funding, 5), 2)));
+    assert!(batch.push(&with_seq(
+        transfer_applied(row.id, user_id, 400, to_funding, 5),
+        2
+    )));
     batch.flush(&pg).await.expect("flush replay");
     // Two copies inside one batch.
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 400, to_funding, 5), 3)));
-    assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 400, to_funding, 5), 4)));
+    assert!(batch.push(&with_seq(
+        transfer_applied(row.id, user_id, 400, to_funding, 5),
+        3
+    )));
+    assert!(batch.push(&with_seq(
+        transfer_applied(row.id, user_id, 400, to_funding, 5),
+        4
+    )));
     batch.flush(&pg).await.expect("flush double");
-    assert_eq!(wallet_atoms(&pg, user_id).await, Some(400), "credited exactly once");
+    assert_eq!(
+        wallet_atoms(&pg, user_id).await,
+        Some(400),
+        "credited exactly once"
+    );
     assert_eq!(transfer_in_audits(&pg, user_id, row.id).await, 1);
 
     // A reject arriving after the frame changes nothing.
-    assert!(!repo.reject(row.id, TransferRejectReason::AccountRestricted).await.expect("late reject"));
+    assert!(
+        !repo
+            .reject(row.id, TransferRejectReason::AccountRestricted)
+            .await
+            .expect("late reject")
+    );
     assert_eq!(wallet_atoms(&pg, user_id).await, Some(400));
-    assert_eq!(transfer_status(&pg, row.id).await.0, TransferStatus::Done.code() as i16);
+    assert_eq!(
+        transfer_status(&pg, row.id).await.0,
+        TransferStatus::Done.code() as i16
+    );
 
     cleanup_transfers(&pg, user_id).await;
     println!("DONE transfer_applied_to_funding_credits_wallet_once");
@@ -1348,7 +1531,11 @@ async fn transfer_applied_to_trading_marks_done_without_touching_wallet() {
         .await
         .expect("fund wallet");
     let repo = TransferRepository::new(&pg);
-    let Begin::Created(row) = repo.begin_to_trading(user_id, 600, "tt-1").await.expect("begin") else {
+    let Begin::Created(row) = repo
+        .begin_to_trading(user_id, 600, "tt-1")
+        .await
+        .expect("begin")
+    else {
         panic!("expected a new row");
     };
     assert_eq!(wallet_atoms(&pg, user_id).await, Some(400));
@@ -1356,11 +1543,21 @@ async fn transfer_applied_to_trading_marks_done_without_touching_wallet() {
     let to_trading = TransferDirection::ToTrading.code();
     for seq in [1, 2] {
         let mut batch = PgWriteBatch::new();
-        assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 600, to_trading, 2), seq)));
+        assert!(batch.push(&with_seq(
+            transfer_applied(row.id, user_id, 600, to_trading, 2),
+            seq
+        )));
         batch.flush(&pg).await.expect("flush");
     }
-    assert_eq!(transfer_status(&pg, row.id).await, (TransferStatus::Done.code() as i16, true));
-    assert_eq!(wallet_atoms(&pg, user_id).await, Some(400), "wallet was debited at begin only");
+    assert_eq!(
+        transfer_status(&pg, row.id).await,
+        (TransferStatus::Done.code() as i16, true)
+    );
+    assert_eq!(
+        wallet_atoms(&pg, user_id).await,
+        Some(400),
+        "wallet was debited at begin only"
+    );
     assert_eq!(transfer_in_audits(&pg, user_id, row.id).await, 0);
     assert_eq!(risk_row(&pg, user_id).await, (1_000, Some(1_000), 2));
 
@@ -1386,7 +1583,11 @@ async fn transfer_applied_for_rejected_row_does_nothing() {
         .await
         .expect("fund wallet");
     let repo = TransferRepository::new(&pg);
-    let Begin::Created(row) = repo.begin_to_funding(user_id, 300, "tr-1").await.expect("begin") else {
+    let Begin::Created(row) = repo
+        .begin_to_funding(user_id, 300, "tr-1")
+        .await
+        .expect("begin")
+    else {
         panic!("expected a new row");
     };
     let mut batch = PgWriteBatch::new();
@@ -1395,17 +1596,31 @@ async fn transfer_applied_for_rejected_row_does_nothing() {
     // The reject lands first; the frame (and its replay) must not credit,
     // and its newer account snapshot (the OMS that sent it no longer has
     // that state) must not be written either.
-    assert!(repo.reject(row.id, TransferRejectReason::InsufficientTransferable).await.expect("reject"));
+    assert!(
+        repo.reject(row.id, TransferRejectReason::InsufficientTransferable)
+            .await
+            .expect("reject")
+    );
     let to_funding = TransferDirection::ToFunding.code();
     for seq in [1, 2] {
         let mut batch = PgWriteBatch::new();
-        assert!(batch.push(&with_seq(transfer_applied(row.id, user_id, 300, to_funding, 4), seq)));
+        assert!(batch.push(&with_seq(
+            transfer_applied(row.id, user_id, 300, to_funding, 4),
+            seq
+        )));
         batch.flush(&pg).await.expect("flush");
     }
-    assert_eq!(transfer_status(&pg, row.id).await.0, TransferStatus::Rejected.code() as i16);
+    assert_eq!(
+        transfer_status(&pg, row.id).await.0,
+        TransferStatus::Rejected.code() as i16
+    );
     assert_eq!(wallet_atoms(&pg, user_id).await, Some(1000));
     assert_eq!(transfer_in_audits(&pg, user_id, row.id).await, 0);
-    assert_eq!(risk_row(&pg, user_id).await, (500, Some(500), 3), "account unchanged");
+    assert_eq!(
+        risk_row(&pg, user_id).await,
+        (500, Some(500), 3),
+        "account unchanged"
+    );
 
     cleanup_transfers(&pg, user_id).await;
     println!("DONE transfer_applied_for_rejected_row_does_nothing");
@@ -1426,24 +1641,46 @@ async fn transfer_snapshot_is_written_only_by_the_frame_that_moves_the_row() {
     let repo = TransferRepository::new(&pg);
     let to_funding = TransferDirection::ToFunding.code();
     let begin = |client: &'static str| repo.begin_to_funding(user_id, 100, client);
-    let Begin::Created(first) = begin("tm-1").await.expect("begin") else { panic!("new row") };
+    let Begin::Created(first) = begin("tm-1").await.expect("begin") else {
+        panic!("new row")
+    };
 
     // Two copies in one batch: the first moves the row and writes its
     // snapshot; the second (even with a newer version) writes nothing.
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&with_seq(transfer_applied_with(first.id, user_id, 100, to_funding, 900, 5), 1)));
-    assert!(batch.push(&with_seq(transfer_applied_with(first.id, user_id, 100, to_funding, 600, 6), 2)));
+    assert!(batch.push(&with_seq(
+        transfer_applied_with(first.id, user_id, 100, to_funding, 900, 5),
+        1
+    )));
+    assert!(batch.push(&with_seq(
+        transfer_applied_with(first.id, user_id, 100, to_funding, 600, 6),
+        2
+    )));
     batch.flush(&pg).await.expect("flush two copies");
-    assert_eq!(transfer_status(&pg, first.id).await.0, TransferStatus::Done.code() as i16);
+    assert_eq!(
+        transfer_status(&pg, first.id).await.0,
+        TransferStatus::Done.code() as i16
+    );
     assert_eq!(risk_row(&pg, user_id).await, (900, Some(900), 5));
     assert_eq!(wallet_atoms(&pg, user_id).await, Some(100));
 
     // Replay of a Done row in a later batch: nothing changes.
     let mut batch = PgWriteBatch::new();
-    assert!(batch.push(&with_seq(transfer_applied_with(first.id, user_id, 100, to_funding, 111, 8), 3)));
+    assert!(batch.push(&with_seq(
+        transfer_applied_with(first.id, user_id, 100, to_funding, 111, 8),
+        3
+    )));
     batch.flush(&pg).await.expect("flush replay");
-    assert_eq!(risk_row(&pg, user_id).await, (900, Some(900), 5), "replay writes no snapshot");
-    assert_eq!(wallet_atoms(&pg, user_id).await, Some(100), "replay credits nothing");
+    assert_eq!(
+        risk_row(&pg, user_id).await,
+        (900, Some(900), 5),
+        "replay writes no snapshot"
+    );
+    assert_eq!(
+        wallet_atoms(&pg, user_id).await,
+        Some(100),
+        "replay credits nothing"
+    );
 
     // A moving transfer and plain snapshots of the same user in one batch:
     // the highest version wins, whichever kind and order.
@@ -1452,20 +1689,38 @@ async fn transfer_snapshot_is_written_only_by_the_frame_that_moves_the_row() {
         ("tm-3", ((666, 12), (555, 11)), false, (666, 12)),
         ("tm-4", ((777, 14), (888, 13)), true, (777, 14)),
     ] {
-        let Begin::Created(row) = begin(client).await.expect("begin") else { panic!("new row") };
+        let Begin::Created(row) = begin(client).await.expect("begin") else {
+            panic!("new row")
+        };
         let plain = risk_snapshot(user_id, plain.0, plain.1);
-        let moving = transfer_applied_with(row.id, user_id, 100, to_funding, transfer.0, transfer.1);
-        let frames = if plain_first { [plain, moving] } else { [moving, plain] };
+        let moving =
+            transfer_applied_with(row.id, user_id, 100, to_funding, transfer.0, transfer.1);
+        let frames = if plain_first {
+            [plain, moving]
+        } else {
+            [moving, plain]
+        };
         let mut batch = PgWriteBatch::new();
         for frame in &frames {
             assert!(batch.push(frame));
         }
         batch.flush(&pg).await.expect("flush mixed batch");
-        assert_eq!(transfer_status(&pg, row.id).await.0, TransferStatus::Done.code() as i16);
+        assert_eq!(
+            transfer_status(&pg, row.id).await.0,
+            TransferStatus::Done.code() as i16
+        );
         let (equity, version) = expected;
-        assert_eq!(risk_row(&pg, user_id).await, (equity, Some(equity), version), "{client}");
+        assert_eq!(
+            risk_row(&pg, user_id).await,
+            (equity, Some(equity), version),
+            "{client}"
+        );
     }
-    assert_eq!(wallet_atoms(&pg, user_id).await, Some(400), "each transfer credited once");
+    assert_eq!(
+        wallet_atoms(&pg, user_id).await,
+        Some(400),
+        "each transfer credited once"
+    );
 
     cleanup_transfers(&pg, user_id).await;
     println!("DONE transfer_snapshot_is_written_only_by_the_frame_that_moves_the_row");

@@ -23,14 +23,12 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::AeronClient;
 use common::*;
 use lightning_infra::db;
-use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+use lightning_model::{OrderReason, OrderUpdateKind, Side, TimeInForce};
 use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
-use lightning_transport::aeron::aeron_transport::{
-    DeskOrderPublisher, DeskOrderUpdateSubscriber,
-};
-use lightning_model::{OrderReason, OrderUpdateKind, Side, TimeInForce};
+use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 
 static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
@@ -170,10 +168,18 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
             (0, 4, OrderReason::InvalidOrderType),
             (1, 255, OrderReason::InvalidOrderType),
         ] {
-            let bad = NewOrderRequest { side, time_in_force: tif, ..order(next_id, Side::Buy, 10_000, 10, resp_stream) };
+            let bad = NewOrderRequest {
+                side,
+                time_in_force: tif,
+                ..order(next_id, Side::Buy, 10_000, 10, resp_stream)
+            };
             next_id += 1;
             let (k, (reason, got), _) = outcome(&mut order_pub, &mut updates, &client, &bad);
-            assert_eq!(k, Some(OrderUpdateKind::Rejected), "side {side} tif {tif} rejected");
+            assert_eq!(
+                k,
+                Some(OrderUpdateKind::Rejected),
+                "side {side} tif {tif} rejected"
+            );
             assert_eq!(reason, 2, "side {side} tif {tif}: old invalid-order code");
             assert_eq!(got, Some(exact), "side {side} tif {tif}: exact reason byte");
         }
@@ -199,7 +205,11 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
         let t2 = order(next_id, Side::Buy, 9_400, 10, resp_stream); // buy lifts it
         next_id += 1;
         let (k, _, _) = outcome(&mut order_pub, &mut updates, &client, &t2);
-        assert_eq!(k, Some(OrderUpdateKind::Filled), "crash print at 9400 (-6%)");
+        assert_eq!(
+            k,
+            Some(OrderUpdateKind::Filled),
+            "crash print at 9400 (-6%)"
+        );
         let t_trip = Instant::now();
         eprintln!("flashcrash: -6% print — breaker must now be tripped");
 
@@ -207,10 +217,21 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
         let probe = order(next_id, Side::Buy, 9_400, 10, resp_stream);
         next_id += 1;
         let (k, (reason, exact), _) = outcome(&mut order_pub, &mut updates, &client, &probe);
-        assert_eq!(k, Some(OrderUpdateKind::Rejected), "halt rejects new orders");
+        assert_eq!(
+            k,
+            Some(OrderUpdateKind::Rejected),
+            "halt rejects new orders"
+        );
         assert_eq!(reason, REASON_CIRCUIT_BREAKER, "reject_reason 10");
-        assert_eq!(lightning_transport::reject_reason_from_wire(reason), Some(OrderReason::CircuitBreaker));
-        assert_eq!(exact, Some(OrderReason::CircuitBreaker), "exact reason byte");
+        assert_eq!(
+            lightning_transport::reject_reason_from_wire(reason),
+            Some(OrderReason::CircuitBreaker)
+        );
+        assert_eq!(
+            exact,
+            Some(OrderReason::CircuitBreaker),
+            "exact reason byte"
+        );
         eprintln!("flashcrash: new order rejected (reason 10) — cancel-only confirmed");
 
         // ── 4. Cancels still pass during the halt ────────────────────────
@@ -229,18 +250,22 @@ async fn flash_crash_trips_breaker_cancel_only_then_recovers() {
             client.do_work();
             order_pub.publish_cancel(&cancel).ok()
         });
-        wait_for("cancel path open during halt", Duration::from_secs(10), || {
-            client.do_work();
-            updates.do_work();
-            while let Some(msg) = updates.poll() {
-                let kind = msg.kind();
-                let oid: u64 = msg.order_id;
-                if kind == Some(OrderUpdateKind::Canceled) && oid == 999_999_999 {
-                    return Some(());
+        wait_for(
+            "cancel path open during halt",
+            Duration::from_secs(10),
+            || {
+                client.do_work();
+                updates.do_work();
+                while let Some(msg) = updates.poll() {
+                    let kind = msg.kind();
+                    let oid: u64 = msg.order_id;
+                    if kind == Some(OrderUpdateKind::Canceled) && oid == 999_999_999 {
+                        return Some(());
+                    }
                 }
-            }
-            None
-        });
+                None
+            },
+        );
         eprintln!("flashcrash: cancel path open during halt");
 
         // ── 5. Recovery after cooldown ───────────────────────────────────

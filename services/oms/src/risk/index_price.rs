@@ -76,7 +76,10 @@ pub struct IndexAggregator {
 impl IndexAggregator {
     pub fn new(sources: Vec<Arc<SharedSource>>) -> Self {
         let get = |k: &str, d: i64| -> i64 {
-            std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
         };
         Self {
             sources,
@@ -195,8 +198,12 @@ pub fn spawn_http_pollers(symbols: Vec<String>) -> Vec<Arc<SharedSource>> {
                         .replace("{BASEQUOTE}", &format!("{base}{quote}"))
                         .replace("{BASE_QUOTE}", sym)
                         .replace("{BASE-QUOTE}", &format!("{base}-{quote}"));
-                    let Ok(resp) = http.get(&url).send().await else { continue };
-                    let Ok(body) = resp.json::<serde_json::Value>().await else { continue };
+                    let Ok(resp) = http.get(&url).send().await else {
+                        continue;
+                    };
+                    let Ok(body) = resp.json::<serde_json::Value>().await else {
+                        continue;
+                    };
                     let Some(price) = body
                         .pointer(&path)
                         .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
@@ -205,12 +212,18 @@ pub fn spawn_http_pollers(symbols: Vec<String>) -> Vec<Arc<SharedSource>> {
                     };
                     // Listed: SYMBOLS, checked at OMS boot.
                     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
-                    let Ok(ticks) = rules.price_to_ticks(price) else { continue };
+                    let Ok(ticks) = rules.price_to_ticks(price) else {
+                        continue;
+                    };
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
-                    source.store(lightning_transport::wire::persist_event::pack_str(sym), ticks, now_ms);
+                    source.store(
+                        lightning_transport::wire::persist_event::pack_str(sym),
+                        ticks,
+                        now_ms,
+                    );
                 }
             }
         });
@@ -279,6 +292,10 @@ mod tests {
         // ±50 bps band: [4_975_000, 5_025_000].
         assert_eq!(clamped_mark(6_000_000, index, 50), 5_025_000, "pump capped");
         assert_eq!(clamped_mark(4_000_000, index, 50), 4_975_000, "dump capped");
-        assert_eq!(clamped_mark(5_010_000, index, 50), 5_010_000, "honest mid passes");
+        assert_eq!(
+            clamped_mark(5_010_000, index, 50),
+            5_010_000,
+            "honest mid passes"
+        );
     }
 }

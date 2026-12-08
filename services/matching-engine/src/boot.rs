@@ -84,10 +84,18 @@ pub(crate) fn classify(order: &DbOrder, serves: bool) -> Restore {
     let Ok(price_ticks) = rules.price_atoms_to_ticks(AmountAtoms::from_atoms(price_atoms)) else {
         return Restore::Close("price off the tick grid");
     };
-    let Ok(quantity_lots) = rules.quantity_atoms_to_lots(AmountAtoms::from_atoms(remaining_atoms)) else {
+    let Ok(quantity_lots) = rules.quantity_atoms_to_lots(AmountAtoms::from_atoms(remaining_atoms))
+    else {
         return Restore::Close("quantity off the lot grid");
     };
-    Restore::Seed(Order::new(order.id as u64, side, price_ticks, quantity_lots, TimeInForce::GTC, 0))
+    Restore::Seed(Order::new(
+        order.id as u64,
+        side,
+        price_ticks,
+        quantity_lots,
+        TimeInForce::GTC,
+        0,
+    ))
 }
 
 /// What seeding the books found besides the seeded orders.
@@ -114,40 +122,71 @@ pub(crate) fn seed_books(
         let (order_id, user_id, symbol) = (row.id, row.user_id, row.symbol.as_str());
         match classify(row, engines.contains_key(symbol)) {
             Restore::Seed(order) => {
-                let engine = engines.get_mut(symbol).expect("classify seeds only served symbols");
+                let engine = engines
+                    .get_mut(symbol)
+                    .expect("classify seeds only served symbols");
                 match engine.add_to_book(order) {
                     Ok(_) => {
-                        uid_maps.entry(row.symbol.clone()).or_default().insert(order.id, (user_id as u64, NO_STREAM));
+                        uid_maps
+                            .entry(row.symbol.clone())
+                            .or_default()
+                            .insert(order.id, (user_id as u64, NO_STREAM));
                         outcome.restored += 1;
                     }
                     Err(error) => tracing::warn!(
-                        order_id, user_id, symbol,
+                        order_id,
+                        user_id,
+                        symbol,
                         "stored order not seeded: the book refused it ({error:?}); left as is"
                     ),
                 }
             }
             Restore::Close(why) => {
-                tracing::warn!(order_id, user_id, symbol, "boot closes stored order canceled (admin_canceled): {why}");
-                outcome.closes.entry(row.symbol.clone()).or_default().push(BootClose {
-                    order_id: order_id as u64,
-                    user_id: user_id as u64,
-                    remaining_qty: AmountAtoms::from_atoms((row.quantity_atoms - row.filled_atoms).max(0)).to_f64(),
-                });
+                tracing::warn!(
+                    order_id,
+                    user_id,
+                    symbol,
+                    "boot closes stored order canceled (admin_canceled): {why}"
+                );
+                outcome
+                    .closes
+                    .entry(row.symbol.clone())
+                    .or_default()
+                    .push(BootClose {
+                        order_id: order_id as u64,
+                        user_id: user_id as u64,
+                        remaining_qty: AmountAtoms::from_atoms(
+                            (row.quantity_atoms - row.filled_atoms).max(0),
+                        )
+                        .to_f64(),
+                    });
             }
             Restore::Pending => {
                 m_pending.inc();
                 outcome.pending += 1;
                 tracing::warn!(
-                    order_id, user_id, symbol,
+                    order_id,
+                    user_id,
+                    symbol,
                     "stored order left pending: not seeded, not closed; the user cancels it"
                 );
             }
             Restore::Unlisted => {
                 outcome.unlisted += 1;
-                tracing::warn!(order_id, user_id, symbol, "stored order skipped: symbol not listed, no engine serves it");
+                tracing::warn!(
+                    order_id,
+                    user_id,
+                    symbol,
+                    "stored order skipped: symbol not listed, no engine serves it"
+                );
             }
             Restore::NothingLeft => {
-                tracing::warn!(order_id, user_id, symbol, "stored live order has nothing left to fill: not seeded, left as is");
+                tracing::warn!(
+                    order_id,
+                    user_id,
+                    symbol,
+                    "stored live order has nothing left to fill: not seeded, left as is"
+                );
             }
             Restore::Elsewhere => {}
         }
@@ -183,7 +222,11 @@ pub(crate) fn crossed_book(engine: &MatchingEngine) -> Option<CrossedBook> {
         .map(|o| o.id)
         .collect();
     order_ids.sort_unstable();
-    Some(CrossedBook { best_bid_ticks, best_ask_ticks, order_ids })
+    Some(CrossedBook {
+        best_bid_ticks,
+        best_ask_ticks,
+        order_ids,
+    })
 }
 
 #[cfg(test)]
@@ -194,7 +237,15 @@ mod tests {
     const PRICE: i64 = 5_000_000_000_000; // 50,000 BTC_USDT
     const QTY: i64 = 1_000_000; // 0.01
 
-    fn row(id: i64, symbol: &str, status: i16, order_type: i16, time_in_force: i16, side: i16, price: Option<i64>) -> DbOrder {
+    fn row(
+        id: i64,
+        symbol: &str,
+        status: i16,
+        order_type: i16,
+        time_in_force: i16,
+        side: i16,
+        price: Option<i64>,
+    ) -> DbOrder {
         let now = sqlx::types::chrono::Utc::now();
         DbOrder {
             id,
@@ -231,36 +282,74 @@ mod tests {
             Restore::Close(why) => why,
             other => panic!("{other:?}"),
         };
-        assert!(matches!(classify(&gtc(1, 2), true), Restore::Seed(o) if o.id == 1 && o.side == Side::Buy));
-        assert!(matches!(classify(&gtc(1, 3), true), Restore::Seed(_)), "partially filled");
-        assert!(matches!(classify(&row(1, "BTC_USDT", 2, 1, 4, 2, Some(PRICE)), true), Restore::Seed(_)), "post-only");
+        assert!(
+            matches!(classify(&gtc(1, 2), true), Restore::Seed(o) if o.id == 1 && o.side == Side::Buy)
+        );
+        assert!(
+            matches!(classify(&gtc(1, 3), true), Restore::Seed(_)),
+            "partially filled"
+        );
+        assert!(
+            matches!(
+                classify(&row(1, "BTC_USDT", 2, 1, 4, 2, Some(PRICE)), true),
+                Restore::Seed(_)
+            ),
+            "post-only"
+        );
         // Ruling 5: a restable pending row is neither seeded nor closed.
         assert!(matches!(classify(&gtc(1, 1), true), Restore::Pending));
-        assert!(matches!(classify(&row(1, "BTC_USDT", 1, 1, 4, 1, Some(PRICE)), true), Restore::Pending), "post-only");
+        assert!(
+            matches!(
+                classify(&row(1, "BTC_USDT", 1, 1, 4, 1, Some(PRICE)), true),
+                Restore::Pending
+            ),
+            "post-only"
+        );
         // Ruling 2: a pending row that can never rest is closed.
-        assert!(close(&row(1, "BTC_USDT", 1, 2, 2, 1, None)).contains("market"), "pending market");
-        assert!(close(&row(1, "BTC_USDT", 1, 1, 2, 1, Some(PRICE))).contains("IOC"), "pending IOC");
+        assert!(
+            close(&row(1, "BTC_USDT", 1, 2, 2, 1, None)).contains("market"),
+            "pending market"
+        );
+        assert!(
+            close(&row(1, "BTC_USDT", 1, 1, 2, 1, Some(PRICE))).contains("IOC"),
+            "pending IOC"
+        );
         // Ruling 2: open rows that can never rest.
         assert!(close(&row(1, "BTC_USDT", 2, 2, 2, 1, None)).contains("market"));
         assert!(close(&row(1, "BTC_USDT", 3, 1, 2, 1, Some(PRICE))).contains("IOC"));
         assert!(close(&row(1, "BTC_USDT", 2, 1, 3, 1, Some(PRICE))).contains("FOK"));
         assert!(close(&row(1, "BTC_USDT", 2, 1, 1, 1, None)).contains("no price"));
         // Ruling 4: limit rows the seed cannot place.
-        assert_eq!(close(&row(1, "BTC_USDT", 2, 1, 1, 9, Some(PRICE))), "unknown side code");
-        assert_eq!(close(&row(1, "BTC_USDT", 2, 1, 1, 1, Some(PRICE + 1))), "price off the tick grid");
+        assert_eq!(
+            close(&row(1, "BTC_USDT", 2, 1, 1, 9, Some(PRICE))),
+            "unknown side code"
+        );
+        assert_eq!(
+            close(&row(1, "BTC_USDT", 2, 1, 1, 1, Some(PRICE + 1))),
+            "price off the tick grid"
+        );
         let mut odd_lot = gtc(1, 2);
         odd_lot.quantity_atoms = QTY + 1;
         assert_eq!(close(&odd_lot), "quantity off the lot grid");
-        assert!(matches!(classify(&row(1, "ZZZ_USDT", 2, 1, 1, 1, Some(PRICE)), false), Restore::Unlisted));
+        assert!(matches!(
+            classify(&row(1, "ZZZ_USDT", 2, 1, 1, 1, Some(PRICE)), false),
+            Restore::Unlisted
+        ));
         // Not this engine's, or nothing left.
         assert!(matches!(classify(&gtc(1, 2), false), Restore::Elsewhere));
-        assert!(matches!(classify(&row(1, "BTC_USDT", 2, 2, 2, 1, None), false), Restore::Elsewhere));
+        assert!(matches!(
+            classify(&row(1, "BTC_USDT", 2, 2, 2, 1, None), false),
+            Restore::Elsewhere
+        ));
         let mut done = gtc(1, 3);
         done.filled_atoms = QTY;
         assert!(matches!(classify(&done, true), Restore::NothingLeft));
         let mut done_ioc = row(1, "BTC_USDT", 3, 1, 2, 1, Some(PRICE));
         done_ioc.filled_atoms = QTY;
-        assert!(matches!(classify(&done_ioc, true), Restore::NothingLeft), "no close of quantity 0");
+        assert!(
+            matches!(classify(&done_ioc, true), Restore::NothingLeft),
+            "no close of quantity 0"
+        );
     }
 
     /// Seeding rests the restable rows with their owner recorded, counts
@@ -276,11 +365,18 @@ mod tests {
             row(5, "ZZZ_USDT", 2, 1, 1, 1, Some(PRICE)),
             row(6, "ETH_USDT", 2, 2, 2, 1, None),
         ];
-        let mut engines: HashMap<String, MatchingEngine> =
-            [("BTC_USDT".to_string(), MatchingEngine::new(PoolConfig::default()).unwrap())].into();
+        let mut engines: HashMap<String, MatchingEngine> = [(
+            "BTC_USDT".to_string(),
+            MatchingEngine::new(PoolConfig::default()).unwrap(),
+        )]
+        .into();
         let mut uid_maps = HashMap::new();
         let outcome = seed_books(&rows, &mut engines, &mut uid_maps);
-        let close = |order_id| BootClose { order_id, user_id: 7, remaining_qty: 0.01 };
+        let close = |order_id| BootClose {
+            order_id,
+            user_id: 7,
+            remaining_qty: 0.01,
+        };
         assert_eq!(
             outcome,
             SeedOutcome {
@@ -291,7 +387,10 @@ mod tests {
             }
         );
         assert!(engines["BTC_USDT"].contains_order(1));
-        assert!(!engines["BTC_USDT"].contains_order(2), "pending is not seeded");
+        assert!(
+            !engines["BTC_USDT"].contains_order(2),
+            "pending is not seeded"
+        );
         assert_eq!(uid_maps["BTC_USDT"], HashMap::from([(1, (7, NO_STREAM))]));
     }
 
@@ -316,8 +415,15 @@ mod tests {
         }
         assert_eq!(
             crossed_book(&engine),
-            Some(CrossedBook { best_bid_ticks: 105, best_ask_ticks: 100, order_ids: vec![3, 4, 5] })
+            Some(CrossedBook {
+                best_bid_ticks: 105,
+                best_ask_ticks: 100,
+                order_ids: vec![3, 4, 5]
+            })
         );
-        assert!((1..=5).all(|id| engine.contains_order(id)), "no order is changed");
+        assert!(
+            (1..=5).all(|id| engine.contains_order(id)),
+            "no order is changed"
+        );
     }
 }

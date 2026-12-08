@@ -5,15 +5,15 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use lightning_domain::money::AmountAtoms;
+use lightning_domain::risk::RiskEngine;
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_transport::wire::persist_event::pack_str;
-use lightning_domain::risk::RiskEngine;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,11 +46,17 @@ const MAX_SEQ_STEP: u64 = 1_000_000_000_000;
 
 /// `MARK_STALE_MS`: a posted mark older than this is not fresh.
 pub(crate) fn mark_stale_ms() -> u64 {
-    env_or("MARK_STALE_MS", lightning_domain::risk::engine::DEFAULT_MARK_STALE_MS)
+    env_or(
+        "MARK_STALE_MS",
+        lightning_domain::risk::engine::DEFAULT_MARK_STALE_MS,
+    )
 }
 
 fn env_or(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 #[derive(Clone, Copy)]
@@ -132,12 +138,14 @@ impl Marks {
     /// wall clock against slow HTTP round trips.
     #[cfg(test)]
     pub(crate) fn set_stale_after(&self, stale_after: Duration) {
-        self.stale_after_ms.store(stale_after.as_millis() as u64, Ordering::Relaxed);
+        self.stale_after_ms
+            .store(stale_after.as_millis() as u64, Ordering::Relaxed);
     }
 
     #[cfg(test)]
     pub(crate) fn set_confirm_min(&self, span: Duration) {
-        self.confirm_min_ms.store(span.as_millis() as u64, Ordering::Relaxed);
+        self.confirm_min_ms
+            .store(span.as_millis() as u64, Ordering::Relaxed);
     }
 
     pub(crate) fn from_env() -> Self {
@@ -151,7 +159,14 @@ impl Marks {
         let first_jump = env_or("MARK_FIRST_JUMP_BPS", 1000) as i64;
         let confirm_min = Duration::from_millis(env_or("MARK_CONFIRM_MIN_MS", 10_000));
         let confirm_max = env_or("MARK_CONFIRM_MAX_BPS", 5000) as i64;
-        Self::new(symbols, Duration::from_millis(mark_stale_ms()), jump, first_jump, confirm_min, confirm_max)
+        Self::new(
+            symbols,
+            Duration::from_millis(mark_stale_ms()),
+            jump,
+            first_jump,
+            confirm_min,
+            confirm_max,
+        )
     }
 
     /// Every configured symbol has a posted mark younger than the stale
@@ -159,7 +174,9 @@ impl Marks {
     pub(crate) fn all_fresh(&self) -> bool {
         let book = self.book.lock();
         self.symbols.iter().all(|symbol| {
-            book.last.get(&pack_str::<16>(symbol)).is_some_and(|m| m.at.elapsed() <= self.stale_after())
+            book.last
+                .get(&pack_str::<16>(symbol))
+                .is_some_and(|m| m.at.elapsed() <= self.stale_after())
         })
     }
 }
@@ -179,7 +196,8 @@ struct MarkEntry {
 
 /// Whether `price` lies within `bps` of `reference` (same unit).
 fn within(price: i64, reference: i64, bps: i64) -> bool {
-    (i128::from(price) - i128::from(reference)).abs() * 10_000 <= i128::from(bps) * i128::from(reference)
+    (i128::from(price) - i128::from(reference)).abs() * 10_000
+        <= i128::from(bps) * i128::from(reference)
 }
 
 /// The mark's ticks and notional scale if it may be applied, otherwise
@@ -215,7 +233,11 @@ fn check(
             return Err("bad_seq");
         }
     }
-    if book.run_seqs.get(&key).is_some_and(|counted| seq <= *counted) {
+    if book
+        .run_seqs
+        .get(&key)
+        .is_some_and(|counted| seq <= *counted)
+    {
         return Err("stale_seq");
     }
     if book.released.contains(&symbol) {
@@ -224,7 +246,9 @@ fn check(
     // The reference, in ticks: the last fresh posted value; else the
     // engine's anchor with the first-mark band; with neither, accepted.
     let (reference, band) = match book.last.get(&symbol) {
-        Some(previous) if previous.at.elapsed() <= marks.stale_after() => (previous.ticks, marks.max_jump_bps),
+        Some(previous) if previous.at.elapsed() <= marks.stale_after() => {
+            (previous.ticks, marks.max_jump_bps)
+        }
         _ => match engine.mark_anchor_ticks(&symbol) {
             Some(anchor) => (anchor, marks.first_jump_bps),
             None => return Ok((ticks, rules.notional_scale)),
@@ -238,9 +262,16 @@ fn check(
             if run.first_at.elapsed() <= marks.stale_after()
                 && within(entry.price_atoms, run.first_price, marks.max_jump_bps) =>
         {
-            Run { count: run.count.saturating_add(1), ..*run }
+            Run {
+                count: run.count.saturating_add(1),
+                ..*run
+            }
         }
-        _ => Run { first_price: entry.price_atoms, first_at: Instant::now(), count: 1 },
+        _ => Run {
+            first_price: entry.price_atoms,
+            first_at: Instant::now(),
+            count: 1,
+        },
     };
     book.runs.insert(symbol, run);
     book.run_seqs.insert(key, seq);
@@ -280,26 +311,35 @@ pub(super) async fn post_marks(State(ctx): State<Arc<Ctx>>, body: Bytes) -> Resp
         }
         seen.push(&entry.symbol);
         let symbol = pack_str::<16>(&entry.symbol);
-        let (ticks, notional_scale) = match check(marks, &mut book, &ctx.engine, &body.source, body.seq, entry) {
-            Ok(applied) => applied,
-            Err(reason) => {
-                if reason == "out_of_band" {
-                    // No transfers out at the old price while the poster
-                    // disagrees with it; the mark itself is left alone.
-                    ctx.engine.dispute_mark(symbol);
+        let (ticks, notional_scale) =
+            match check(marks, &mut book, &ctx.engine, &body.source, body.seq, entry) {
+                Ok(applied) => applied,
+                Err(reason) => {
+                    if reason == "out_of_band" {
+                        // No transfers out at the old price while the poster
+                        // disagrees with it; the mark itself is left alone.
+                        ctx.engine.dispute_mark(symbol);
+                    }
+                    ignored.push(json!({"symbol": entry.symbol, "reason": reason}));
+                    continue;
                 }
-                ignored.push(json!({"symbol": entry.symbol, "reason": reason}));
-                continue;
-            }
-        };
+            };
         // Applying this mark ends the dispute unless a newer one is raised
         // before the worker gets to it.
         let dispute_epoch = ctx.engine.mark_dispute_epoch(&symbol);
-        let command = MgmtCommand::MarkPrice { symbol, price_ticks: ticks, notional_scale, dispute_epoch };
+        let command = MgmtCommand::MarkPrice {
+            symbol,
+            price_ticks: ticks,
+            notional_scale,
+            dispute_epoch,
+        };
         if !ctx.dispatch.enqueue(MARK_WORKER, command) {
             // Dropped; the poster's next post carries a newer mark.
             let now = Instant::now();
-            if book.last_drop_warning.is_none_or(|at| now.duration_since(at) >= DROP_WARN_EVERY) {
+            if book
+                .last_drop_warning
+                .is_none_or(|at| now.duration_since(at) >= DROP_WARN_EVERY)
+            {
                 book.last_drop_warning = Some(now);
                 tracing::warn!(target: LOG_TARGET, symbol = %entry.symbol, "mark dropped: management queue full");
             }
@@ -332,11 +372,18 @@ pub(super) async fn post_marks(State(ctx): State<Arc<Ctx>>, body: Bytes) -> Resp
 /// checked the price, lets the next valid post of the symbol through with
 /// no band (as a first mark with no anchor). The only way past a move
 /// larger than `MARK_CONFIRM_MAX_BPS` short of restarting the OMS.
-pub(super) async fn release_reference(State(ctx): State<Arc<Ctx>>, Path(symbol): Path<String>) -> Response {
+pub(super) async fn release_reference(
+    State(ctx): State<Arc<Ctx>>,
+    Path(symbol): Path<String>,
+) -> Response {
     if !ctx.marks.symbols.contains(&symbol) {
         return error(StatusCode::NOT_FOUND, "unknown symbol");
     }
-    ctx.marks.book.lock().released.insert(pack_str::<16>(&symbol));
+    ctx.marks
+        .book
+        .lock()
+        .released
+        .insert(pack_str::<16>(&symbol));
     tracing::warn!(target: LOG_TARGET, %symbol, "mark reference released by the operator");
     Json(json!({"released": symbol})).into_response()
 }

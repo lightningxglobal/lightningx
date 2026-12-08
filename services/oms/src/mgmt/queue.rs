@@ -41,7 +41,12 @@ pub enum MgmtCommand {
     /// mark, during which its orders wait; size the posting rate and the
     /// number of symbols against it. Ends the symbol's dispute if
     /// `dispute_epoch` is still current.
-    MarkPrice { symbol: [u8; 16], price_ticks: i64, notional_scale: i64, dispute_epoch: u64 },
+    MarkPrice {
+        symbol: [u8; 16],
+        price_ticks: i64,
+        notional_scale: i64,
+        dispute_epoch: u64,
+    },
 }
 
 /// A worker's answer to a command; the variant is the kind, the id
@@ -88,7 +93,12 @@ pub(crate) fn drain_one_mgmt(
         return false;
     };
     match command {
-        MgmtCommand::Transfer { transfer_id, user_id, amount, direction } => {
+        MgmtCommand::Transfer {
+            transfer_id,
+            user_id,
+            amount,
+            direction,
+        } => {
             let outcome = match TransferDirection::from_code(direction) {
                 Some(direction) => {
                     transfers.apply_locked(engine, sink, transfer_id, user_id, direction, amount)
@@ -101,11 +111,22 @@ pub(crate) fn drain_one_mgmt(
                 Outcome::Applied => 0,
                 Outcome::Rejected(reason) => reason.code(),
             };
-            push_result(results, MgmtResult::Transfer { transfer_id, outcome });
+            push_result(
+                results,
+                MgmtResult::Transfer {
+                    transfer_id,
+                    outcome,
+                },
+            );
         }
         // Revalues the symbol's holders (O(holders)); the 10 ms risk tick
         // picks up any liquidation.
-        MgmtCommand::MarkPrice { symbol, price_ticks, notional_scale, dispute_epoch } => {
+        MgmtCommand::MarkPrice {
+            symbol,
+            price_ticks,
+            notional_scale,
+            dispute_epoch,
+        } => {
             engine.set_mark_price(symbol, price_ticks, notional_scale);
             engine.clear_mark_dispute(symbol, dispute_epoch);
         }
@@ -132,12 +153,20 @@ mod tests {
     }
 
     fn command(transfer_id: i64, direction: TransferDirection, amount: i64) -> MgmtCommand {
-        MgmtCommand::Transfer { transfer_id, user_id: 7, amount, direction: direction.code() }
+        MgmtCommand::Transfer {
+            transfer_id,
+            user_id: 7,
+            amount,
+            direction: direction.code(),
+        }
     }
 
     fn transfer_result(result: MgmtResult) -> (i64, u8) {
         match result {
-            MgmtResult::Transfer { transfer_id, outcome } => (transfer_id, outcome),
+            MgmtResult::Transfer {
+                transfer_id,
+                outcome,
+            } => (transfer_id, outcome),
         }
     }
 
@@ -146,7 +175,8 @@ mod tests {
     #[test]
     fn one_management_command_per_loop() {
         let engine = RiskEngine::new();
-        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let transfers =
+            TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let queues = MgmtQueues::new(1);
         let (commands, results) = (&queues.commands[0], &queues.results);
         for c in [
@@ -165,9 +195,14 @@ mod tests {
             let packet = orders.pop();
             let did_mgmt = drain_one_mgmt(commands, results, &transfers, &engine, &Discard);
             assert!(packet.is_some() && did_mgmt, "round {round}");
-            assert_eq!((orders.len(), commands.len(), results.len()), (2 - round, 2 - round, round + 1));
+            assert_eq!(
+                (orders.len(), commands.len(), results.len()),
+                (2 - round, 2 - round, round + 1)
+            );
         }
-        assert!(!drain_one_mgmt(commands, results, &transfers, &engine, &Discard));
+        assert!(!drain_one_mgmt(
+            commands, results, &transfers, &engine, &Discard
+        ));
 
         let outcomes: Vec<_> = std::iter::from_fn(|| results.pop())
             .map(transfer_result)
@@ -180,13 +215,28 @@ mod tests {
     #[test]
     fn unknown_direction_still_answers() {
         let engine = RiskEngine::new();
-        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let transfers =
+            TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let queues = MgmtQueues::new(1);
-        let bad = MgmtCommand::Transfer { transfer_id: 4, user_id: 7, amount: 1, direction: 99 };
+        let bad = MgmtCommand::Transfer {
+            transfer_id: 4,
+            user_id: 7,
+            amount: 1,
+            direction: 99,
+        };
         queues.commands[0].push(bad).ok().unwrap();
-        assert!(drain_one_mgmt(&queues.commands[0], &queues.results, &transfers, &engine, &Discard));
+        assert!(drain_one_mgmt(
+            &queues.commands[0],
+            &queues.results,
+            &transfers,
+            &engine,
+            &Discard
+        ));
         let result = queues.results.pop().expect("a result for the waiter");
-        assert_eq!(transfer_result(result), (4, TransferRejectReason::InvalidAmount.code()));
+        assert_eq!(
+            transfer_result(result),
+            (4, TransferRejectReason::InvalidAmount.code())
+        );
         assert!(engine.account_view(7).is_none(), "nothing applied");
     }
 
@@ -199,12 +249,35 @@ mod tests {
         let engine = RiskEngine::new();
         engine.transfer_in(7, 1000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 100).unwrap();
-        engine.on_fill(7, symbol, lightning_model::Side::Buy, 1000, 1, 100, SCALE, 10, 50, 0);
-        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        engine.on_fill(
+            7,
+            symbol,
+            lightning_model::Side::Buy,
+            1000,
+            1,
+            100,
+            SCALE,
+            10,
+            50,
+            0,
+        );
+        let transfers =
+            TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let queues = MgmtQueues::new(1);
-        let mark = MgmtCommand::MarkPrice { symbol, price_ticks: 1250, notional_scale: SCALE, dispute_epoch: 0 };
+        let mark = MgmtCommand::MarkPrice {
+            symbol,
+            price_ticks: 1250,
+            notional_scale: SCALE,
+            dispute_epoch: 0,
+        };
         queues.commands[0].push(mark).ok().unwrap();
-        assert!(drain_one_mgmt(&queues.commands[0], &queues.results, &transfers, &engine, &Discard));
+        assert!(drain_one_mgmt(
+            &queues.commands[0],
+            &queues.results,
+            &transfers,
+            &engine,
+            &Discard
+        ));
         assert_eq!(engine.mark_price_ticks(&symbol), Some(1250));
         let view = engine.account_view(7).unwrap();
         assert_eq!((view.unrealized_pnl, view.mark_available), (250, true));

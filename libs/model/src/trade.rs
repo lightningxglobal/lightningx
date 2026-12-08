@@ -19,7 +19,10 @@ mod tests {
 
     #[test]
     fn liquidity_codes_are_stable() {
-        for (v, c, n) in [(Liquidity::Maker, 1, "maker"), (Liquidity::Taker, 2, "taker")] {
+        for (v, c, n) in [
+            (Liquidity::Maker, 1, "maker"),
+            (Liquidity::Taker, 2, "taker"),
+        ] {
             assert_eq!(v.code(), c);
             assert_eq!(Liquidity::from_code(c), Some(v));
             assert_eq!(v.name(), n);

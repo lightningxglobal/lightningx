@@ -55,11 +55,18 @@ pub async fn list_user_fills(
         .bind(f.offset)
         .fetch_all(conn)
         .await?;
-    Ok(rows.into_iter().map(|r| (r.fill, r.client_order_id)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.fill, r.client_order_id))
+        .collect())
 }
 
 /// How many fills match, reading at most `max` rows (paging totals).
-pub async fn count_user_fills(conn: &mut PgConnection, f: &FillFilter, max: i64) -> sqlx::Result<i64> {
+pub async fn count_user_fills(
+    conn: &mut PgConnection,
+    f: &FillFilter,
+    max: i64,
+) -> sqlx::Result<i64> {
     sqlx::query_scalar(concat!(
         "SELECT COUNT(*) FROM (SELECT 1 FROM fills f WHERE ",
         fill_filter!(),

@@ -8,9 +8,9 @@
 //!   * when sources drop below quorum, the mark FREEZES (no update at
 //!     all) rather than falling back to the manipulable mid.
 
-use lightning_oms::risk::index_price::{IndexAggregator, SharedSource, clamped_mark};
 use lightning_domain::risk::RiskEngine;
 use lightning_model::Side;
+use lightning_oms::risk::index_price::{IndexAggregator, SharedSource, clamped_mark};
 
 const SYM: [u8; 16] = *b"MANIP_TS\0\0\0\0\0\0\0\0";
 const SCALE: i64 = 1_000_000;
@@ -24,8 +24,21 @@ fn engine_with_thin_long() -> std::sync::Arc<RiskEngine> {
     // leaves it comfortably above the $25 maintenance margin.
     let engine = RiskEngine::new();
     engine.initialize_account(7, 60_000 * A);
-    engine.check_and_reserve_margin(7, 50_000 * A).expect("reserve");
-    engine.on_fill(7, SYM, Side::Buy, INDEX, 100_000, 50_000 * A, SCALE, 10, 50, 0);
+    engine
+        .check_and_reserve_margin(7, 50_000 * A)
+        .expect("reserve");
+    engine.on_fill(
+        7,
+        SYM,
+        Side::Buy,
+        INDEX,
+        100_000,
+        50_000 * A,
+        SCALE,
+        10,
+        50,
+        0,
+    );
     engine
 }
 
@@ -69,7 +82,10 @@ fn book_sweep_does_not_liquidate_when_index_holds() {
     // off the LIVE index, which sits a tick above INDEX due to the
     // honest inter-source spread).
     let mark_up = clamped_mark(6_000_000, index, CLAMP_BPS);
-    assert_eq!(mark_up, (index as i128 * (10_000 + CLAMP_BPS) as i128 / 10_000) as i64);
+    assert_eq!(
+        mark_up,
+        (index as i128 * (10_000 + CLAMP_BPS) as i128 / 10_000) as i64
+    );
 }
 
 #[test]
@@ -81,7 +97,10 @@ fn real_index_crash_still_liquidates() {
     let crashed = 4_400_000;
     let agg = three_sources_at(crashed, 1_000);
     let index = agg.index_at(&SYM, 1_000).expect("index live");
-    assert!(index >= crashed && index <= crashed + 2, "index tracks the real market");
+    assert!(
+        index >= crashed && index <= crashed + 2,
+        "index tracks the real market"
+    );
     // The first mark update takes the price as is; mark the pre-crash
     // index first so the crash is a move, not the opening mark.
     engine.update_mark_price(SYM, INDEX, SCALE);
@@ -114,5 +133,8 @@ fn quorum_loss_freezes_mark_instead_of_trusting_mid() {
     // verify the manipulated mid alone cannot move the engine's mark.
     let mark_after = engine.mark_price_ticks(&SYM).expect("mark still present");
     assert_eq!(mark_before, mark_after, "frozen mark holds its last value");
-    assert!(engine.run_risk_tick().is_empty(), "no liquidations on a frozen mark");
+    assert!(
+        engine.run_risk_tick().is_empty(),
+        "no liquidations on a frozen mark"
+    );
 }

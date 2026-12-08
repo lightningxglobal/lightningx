@@ -18,10 +18,23 @@ impl RiskEngine {
         maintenance_rate_bps: i64,
         liq_price_ticks: i64,
     ) -> i64 {
-        let consumed = if liq_price_ticks != 0 { 0 } else { fill_margin_atoms };
+        let consumed = if liq_price_ticks != 0 {
+            0
+        } else {
+            fill_margin_atoms
+        };
         self.on_fill_reserved(
-            user_id, symbol, order_side, fill_price_ticks, fill_qty_lots, fill_margin_atoms,
-            consumed, notional_scale, leverage, maintenance_rate_bps, liq_price_ticks,
+            user_id,
+            symbol,
+            order_side,
+            fill_price_ticks,
+            fill_qty_lots,
+            fill_margin_atoms,
+            consumed,
+            notional_scale,
+            leverage,
+            maintenance_rate_bps,
+            liq_price_ticks,
         )
     }
 
@@ -189,8 +202,7 @@ impl RiskEngine {
                 // caught by the S6.2 ADL conservation test. The deficit
                 // flows to socialization (run_adl) → insurance fund.
                 acct.available_margin.store(
-                    old_av + consumed + released_used_margin + realized_pnl_cents
-                        - flip_margin,
+                    old_av + consumed + released_used_margin + realized_pnl_cents - flip_margin,
                     Relaxed,
                 );
                 // After forced liquidation close, let run_risk_tick re-evaluate status.

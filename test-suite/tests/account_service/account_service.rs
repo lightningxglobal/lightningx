@@ -49,7 +49,10 @@ async fn spawn_service(port: u16, redis_url: &str) -> ProcGuard {
                 return guard;
             }
         }
-        assert!(std::time::Instant::now() < deadline, "account-service never came up");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "account-service never came up"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -102,7 +105,8 @@ impl Api {
     }
 
     async fn profile(&self, token: &str) -> (StatusCode, Value) {
-        self.call(Method::GET, "/api/user/profile", Some(token), None).await
+        self.call(Method::GET, "/api/user/profile", Some(token), None)
+            .await
     }
 }
 
@@ -142,21 +146,34 @@ async fn account_service_endpoints() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let token = body["token"].as_str().expect("token").to_string();
     assert_eq!(body["user"]["email"], email);
-    assert!(body["user"].get("password_hash").is_none(), "hash must not be exposed");
+    assert!(
+        body["user"].get("password_hash").is_none(),
+        "hash must not be exposed"
+    );
     // Default shard count on both sides (the service's shard env is cleared).
     assert_eq!(
         body["counter_shard_id"],
-        lightning_domain::counter_shard::owner_shard_for_user_id(body["user"]["id"].as_i64().unwrap())
+        lightning_domain::counter_shard::owner_shard_for_user_id(
+            body["user"]["id"].as_i64().unwrap()
+        )
     );
-    let wallet: Vec<(String, i64, i64)> =
-        sqlx::query_as("SELECT asset, balance_atoms, frozen_atoms FROM accounts WHERE user_id = $1 ORDER BY asset")
-            .bind(body["user"]["id"].as_i64().unwrap())
-            .fetch_all(&pg)
-            .await
-            .unwrap();
+    let wallet: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT asset, balance_atoms, frozen_atoms FROM accounts WHERE user_id = $1 ORDER BY asset",
+    )
+    .bind(body["user"]["id"].as_i64().unwrap())
+    .fetch_all(&pg)
+    .await
+    .unwrap();
     // No spot trading: registration funds only the USDT wallet (10,000).
-    assert_eq!(wallet, vec![("USDT".to_string(), 1_000_000_000_000, 0)], "register seeds one USDT wallet row");
-    assert!(wallet.iter().all(|(asset, _, _)| asset != "BTC"), "register must not seed a BTC row");
+    assert_eq!(
+        wallet,
+        vec![("USDT".to_string(), 1_000_000_000_000, 0)],
+        "register seeds one USDT wallet row"
+    );
+    assert!(
+        wallet.iter().all(|(asset, _, _)| asset != "BTC"),
+        "register must not seed a BTC row"
+    );
 
     let (status, body) = api.login(&email, PASSWORD).await;
     assert_eq!(status, StatusCode::OK);
@@ -170,7 +187,9 @@ async fn account_service_endpoints() {
     assert_eq!(status, StatusCode::OK);
     let refreshed = body["token"].as_str().expect("refreshed token").to_string();
     assert_eq!(api.profile(&refreshed).await.0, StatusCode::OK);
-    let (status, _) = api.call(Method::POST, "/api/auth/refresh", None, None).await;
+    let (status, _) = api
+        .call(Method::POST, "/api/auth/refresh", None, None)
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // duplicate_email_is_conflict
@@ -199,7 +218,12 @@ async fn account_service_endpoints() {
 
     // kyc_flow
     let kyc = |name: &'static str| {
-        api.call(Method::POST, "/api/kyc", Some(&token), Some(json!({"full_name": name})))
+        api.call(
+            Method::POST,
+            "/api/kyc",
+            Some(&token),
+            Some(json!({"full_name": name})),
+        )
     };
     let (status, body) = kyc("   ").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -230,12 +254,23 @@ async fn account_service_endpoints() {
     let (status, body) = change(PASSWORD, "second_pw_123456").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["message"], "Password updated");
-    assert_eq!(api.login(&email, PASSWORD).await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(api.login(&email, "second_pw_123456").await.0, StatusCode::OK);
+    assert_eq!(
+        api.login(&email, PASSWORD).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        api.login(&email, "second_pw_123456").await.0,
+        StatusCode::OK
+    );
 
     // The admin endpoints stay on the OMS.
     let (status, _) = api
-        .call(Method::POST, "/api/admin/revoke", None, Some(json!({"user_id": 1})))
+        .call(
+            Method::POST,
+            "/api/admin/revoke",
+            None,
+            Some(json!({"user_id": 1})),
+        )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
@@ -294,7 +329,10 @@ async fn revoked_user_is_rejected() {
                 if status == want {
                     return body;
                 }
-                assert!(std::time::Instant::now() < deadline, "profile never became {want}");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "profile never became {want}"
+                );
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
@@ -310,7 +348,11 @@ async fn revoked_user_is_rejected() {
     let (status, _) = api
         .call(Method::POST, "/api/auth/refresh", Some(&token), None)
         .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "a revoked token cannot be refreshed");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a revoked token cannot be refreshed"
+    );
 
     let _: () = redis::cmd("SREM")
         .arg("auth:revoked")
@@ -324,6 +366,10 @@ async fn revoked_user_is_rejected() {
         "DELETE FROM accounts WHERE user_id = $1",
         "DELETE FROM users WHERE id = $1",
     ] {
-        sqlx::query(sql).bind(user_id).execute(&pg).await.expect(sql);
+        sqlx::query(sql)
+            .bind(user_id)
+            .execute(&pg)
+            .await
+            .expect(sql);
     }
 }

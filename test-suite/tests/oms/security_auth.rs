@@ -1,10 +1,10 @@
 //! Integration tests for P6 auth hardening: HMAC-signed API keys (legacy
 //! bare keys gated by absence of a secret) and the append-only audit log.
 
-use lightning_infra::db;
 use lightning_domain::user::user_service::{
     audit, compute_api_signature, verify_api_key, verify_api_key_signed,
 };
+use lightning_infra::db;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -125,16 +125,20 @@ async fn audit_log_is_append_only() {
     };
 
     let probe = format!("test_probe_{}", Uuid::new_v4());
-    audit(&pg, Some(1), "login_ok", Some("127.0.0.1"), serde_json::json!({"probe": probe}))
-        .await;
-
-    let id: i64 = sqlx::query_scalar(
-        "SELECT id FROM audit_log WHERE detail->>'probe' = $1",
+    audit(
+        &pg,
+        Some(1),
+        "login_ok",
+        Some("127.0.0.1"),
+        serde_json::json!({"probe": probe}),
     )
-    .bind(&probe)
-    .fetch_one(&pg)
-    .await
-    .expect("audit row written");
+    .await;
+
+    let id: i64 = sqlx::query_scalar("SELECT id FROM audit_log WHERE detail->>'probe' = $1")
+        .bind(&probe)
+        .fetch_one(&pg)
+        .await
+        .expect("audit row written");
 
     // UPDATE and DELETE must both raise — the table can only grow.
     let upd = sqlx::query("UPDATE audit_log SET action = 'tampered' WHERE id = $1")
@@ -154,8 +158,7 @@ async fn revocation_persists_and_refreshes_via_redis() {
     use lightning_domain::user::user_service::{
         is_revoked, refresh_revocations, revoke_user, unrevoke_user,
     };
-    let url =
-        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
+    let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
     let Ok(client) = redis::Client::open(url) else {
         eprintln!("skip: no Redis");
         return;

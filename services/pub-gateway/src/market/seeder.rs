@@ -12,7 +12,9 @@ async fn seed_series(
     symbol: &str,
     idx: usize,
 ) -> anyhow::Result<()> {
-    let bars = fb.klines(symbol, KLINE_INTERVALS[idx].0, KLINE_CAPACITY).await?;
+    let bars = fb
+        .klines(symbol, KLINE_INTERVALS[idx].0, KLINE_CAPACITY)
+        .await?;
     cache.apply_history(symbol, idx, &bars);
     if idx == 0 {
         let _ = tx.send((symbol.to_string(), bars));
@@ -107,7 +109,10 @@ mod tests {
     fn mock_with_btc() -> Mock {
         let m = Mock::default();
         *m.symbols.lock().unwrap() = vec!["BTC_USDT".into()];
-        m.klines.lock().unwrap().insert("1m".into(), vec![bar(60), bar(120)]);
+        m.klines
+            .lock()
+            .unwrap()
+            .insert("1m".into(), vec![bar(60), bar(120)]);
         m
     }
 
@@ -127,7 +132,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         assert_eq!(seed_once(&fb, &cache, &tx).await.unwrap(), vec!["BTC_USDT"]);
 
-        assert_eq!(cache.recent("BTC_USDT", 0, 10).unwrap(), vec![bar(60), bar(120)]);
+        assert_eq!(
+            cache.recent("BTC_USDT", 0, 10).unwrap(),
+            vec![bar(60), bar(120)]
+        );
         for idx in 1..4 {
             assert_eq!(cache.recent("BTC_USDT", idx, 10).unwrap(), vec![]);
         }
@@ -174,7 +182,10 @@ mod tests {
     async fn seeder_picks_up_the_bar_open_at_start_after_the_first_live_bar() {
         // Receiving starts at 10_000: the 1m bar open at start is 9_960.
         let m = mock_with_btc();
-        m.klines.lock().unwrap().insert("1m".into(), vec![bar(9_900)]);
+        m.klines
+            .lock()
+            .unwrap()
+            .insert("1m".into(), vec![bar(9_900)]);
         let fb = Arc::new(Fallback::new(&serve(m.clone()).await));
         let cache = Arc::new(KlineCache::new(10_000));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -186,10 +197,18 @@ mod tests {
         assert_eq!(m.kline_queries.lock().unwrap().len(), 4);
 
         // kline-service persists 9_960 when the trade that opens 10_020 arrives.
-        m.klines.lock().unwrap().insert("1m".into(), vec![bar(9_900), bar(9_960)]);
+        m.klines
+            .lock()
+            .unwrap()
+            .insert("1m".into(), vec![bar(9_900), bar(9_960)]);
         cache.ingest("BTC_USDT", 10_025, 2.0, 1.0);
         eventually("start bar loaded", || {
-            cache.recent("BTC_USDT", 0, 10).unwrap().iter().map(|b| b.time).collect::<Vec<_>>()
+            cache
+                .recent("BTC_USDT", 0, 10)
+                .unwrap()
+                .iter()
+                .map(|b| b.time)
+                .collect::<Vec<_>>()
                 == vec![9_900, 9_960, 10_020]
         })
         .await;

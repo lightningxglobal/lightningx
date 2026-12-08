@@ -58,14 +58,19 @@ impl PlaceOrderInput {
     /// The client order id alone, for a rejection that comes before the
     /// rest is read. `Err` for an invalid one.
     pub(crate) fn client_order_id(&self) -> Result<Option<ClientOrderId>, OrderReason> {
-        self.client_order_id.as_deref().map(ClientOrderId::parse).transpose()
+        self.client_order_id
+            .as_deref()
+            .map(ClientOrderId::parse)
+            .transpose()
     }
 
     /// One order of a WS `place_orders` batch (same fields as `place_order`).
     pub(crate) fn from_json(v: &Value) -> PlaceOrderInput {
         let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
         PlaceOrderInput {
-            client_order_id: v.get("client_order_id").map(|c| c.as_str().unwrap_or("").to_owned()),
+            client_order_id: v
+                .get("client_order_id")
+                .map(|c| c.as_str().unwrap_or("").to_owned()),
             symbol: text("symbol").unwrap_or_default(),
             side: text("side").unwrap_or_default(),
             order_type: text("order_type").unwrap_or_else(|| "limit".to_owned()),
@@ -111,14 +116,29 @@ pub(crate) fn check_order(
         source,
     )
     .map_err(reject)?;
-    let price = input.price.optional().map_err(|()| reject(OrderReason::InvalidPrice))?;
+    let price = input
+        .price
+        .optional()
+        .map_err(|()| reject(OrderReason::InvalidPrice))?;
     let Amount::Value(qty) = input.qty else {
         return Err(reject(OrderReason::InvalidQuantity));
     };
-    let shape = lightning_domain::symbol_rules::normalize_order_shape(&input.symbol, &input.order_type, price, qty)
-        .map_err(reject)?;
+    let shape = lightning_domain::symbol_rules::normalize_order_shape(
+        &input.symbol,
+        &input.order_type,
+        price,
+        qty,
+    )
+    .map_err(reject)?;
     let price = shape.price_ticks.and(price);
-    Ok(CheckedOrder { client_order_id, side, terms, shape, price, qty })
+    Ok(CheckedOrder {
+        client_order_id,
+        side,
+        terms,
+        shape,
+        price,
+        qty,
+    })
 }
 
 #[cfg(test)]
@@ -134,7 +154,10 @@ mod tests {
     fn amounts_are_decimal_strings_only() {
         assert_eq!(Amount::from_json(None), Amount::Absent);
         assert_eq!(Amount::from_json(Some(&json!(null))), Amount::Absent);
-        assert_eq!(Amount::from_json(Some(&json!("1.5"))), Amount::Value(AmountAtoms::from_atoms(150_000_000)));
+        assert_eq!(
+            Amount::from_json(Some(&json!("1.5"))),
+            Amount::Value(AmountAtoms::from_atoms(150_000_000))
+        );
         assert_eq!(Amount::from_json(Some(&json!(1.5))), Amount::Invalid);
         assert_eq!(Amount::from_json(Some(&json!("1.5x"))), Amount::Invalid);
         assert_eq!(Amount::from_json(Some(&json!(["1"]))), Amount::Invalid);
@@ -153,18 +176,51 @@ mod tests {
             v[key] = value;
             check_order(&input(v), OrderSource::ApiWs).unwrap_err()
         };
-        assert_eq!(with("client_order_id", json!("a b")), (OrderReason::InvalidClientOrderId, None));
-        assert_eq!(with("client_order_id", json!(7)), (OrderReason::InvalidClientOrderId, None));
-        assert_eq!(with("symbol", json!("ZZZ_USDT")), (OrderReason::InvalidSymbol, coid));
-        assert_eq!(with("side", json!("long")), (OrderReason::InvalidSide, coid));
-        assert_eq!(with("order_type", json!("stop")), (OrderReason::InvalidOrderType, coid));
-        assert_eq!(with("price", json!(50000)), (OrderReason::InvalidPrice, coid));
-        assert_eq!(with("price", json!("50000.001")), (OrderReason::InvalidPrice, coid));
-        assert_eq!(with("qty", json!(0.01)), (OrderReason::InvalidQuantity, coid));
-        assert_eq!(with("qty", json!("0")), (OrderReason::InvalidQuantity, coid));
-        assert_eq!(with("qty", json!("0.00001")), (OrderReason::BelowMinNotional, coid));
+        assert_eq!(
+            with("client_order_id", json!("a b")),
+            (OrderReason::InvalidClientOrderId, None)
+        );
+        assert_eq!(
+            with("client_order_id", json!(7)),
+            (OrderReason::InvalidClientOrderId, None)
+        );
+        assert_eq!(
+            with("symbol", json!("ZZZ_USDT")),
+            (OrderReason::InvalidSymbol, coid)
+        );
+        assert_eq!(
+            with("side", json!("long")),
+            (OrderReason::InvalidSide, coid)
+        );
+        assert_eq!(
+            with("order_type", json!("stop")),
+            (OrderReason::InvalidOrderType, coid)
+        );
+        assert_eq!(
+            with("price", json!(50000)),
+            (OrderReason::InvalidPrice, coid)
+        );
+        assert_eq!(
+            with("price", json!("50000.001")),
+            (OrderReason::InvalidPrice, coid)
+        );
+        assert_eq!(
+            with("qty", json!(0.01)),
+            (OrderReason::InvalidQuantity, coid)
+        );
+        assert_eq!(
+            with("qty", json!("0")),
+            (OrderReason::InvalidQuantity, coid)
+        );
+        assert_eq!(
+            with("qty", json!("0.00001")),
+            (OrderReason::BelowMinNotional, coid)
+        );
         let mut no_qty = ok.clone();
         no_qty.as_object_mut().unwrap().remove("qty");
-        assert_eq!(check_order(&input(no_qty), OrderSource::ApiWs).unwrap_err(), (OrderReason::InvalidQuantity, coid));
+        assert_eq!(
+            check_order(&input(no_qty), OrderSource::ApiWs).unwrap_err(),
+            (OrderReason::InvalidQuantity, coid)
+        );
     }
 }

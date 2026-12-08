@@ -4,26 +4,41 @@ pub(crate) fn run_order_send(
     thread_name_send: String,
     oms_mode: bool,
     order_meta_cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
-    pending_orders: Arc<DashMap<u64, tokio::sync::oneshot::Sender<lightning_transport::OrderUpdateMsg>>>,
+    pending_orders: Arc<
+        DashMap<u64, tokio::sync::oneshot::Sender<lightning_transport::OrderUpdateMsg>>,
+    >,
     pending_meta: Arc<DashMap<u64, lightning_transport::OrderMeta>>,
     risk_engine_send: Arc<lightning_domain::risk::RiskEngine>,
     user_tx: Arc<crate::entry::rest::UserTxRegistry>,
-    persist_local_rejection: Arc<crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>,
+    persist_local_rejection: Arc<
+        crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>,
+    >,
     mut counter_forward_cmd_sub: Option<CounterForwardSubscriber>,
     order_client: Arc<aeron_wrapper::AeronClient>,
     queue_metrics: bool,
     aeron_cmd_rx: Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>,
     liq_cmd_rx: Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>,
-    mut order_pubs: std::collections::HashMap<String, lightning_transport::aeron::aeron_transport::DeskOrderPublisher>,
+    mut order_pubs: std::collections::HashMap<
+        String,
+        lightning_transport::aeron::aeron_transport::DeskOrderPublisher,
+    >,
     counter_forward_drain_budget: usize,
     desk_id: u64,
-    mut counter_forward_resp_pubs: std::collections::HashMap<u16, lightning_transport::aeron::aeron_transport::CounterForwardPublisher>,
+    mut counter_forward_resp_pubs: std::collections::HashMap<
+        u16,
+        lightning_transport::aeron::aeron_transport::CounterForwardPublisher,
+    >,
     exchange_config_send: Arc<crate::exchange_config::ExchangeConfig>,
     risk_tiers_send: Arc<Vec<(i64, u8)>>,
     forward_origin_send: Arc<DashMap<u64, u16>>,
     public_to_engine_send: Arc<DashMap<u64, u64>>,
-    counter_forward_rx: Arc<crossbeam_queue::ArrayQueue<lightning_transport::aeron::counter_forward::CounterForwardMsg>>,
-    mut counter_forward_cmd_pubs: std::collections::HashMap<u16, lightning_transport::aeron::aeron_transport::CounterForwardPublisher>,
+    counter_forward_rx: Arc<
+        crossbeam_queue::ArrayQueue<lightning_transport::aeron::counter_forward::CounterForwardMsg>,
+    >,
+    mut counter_forward_cmd_pubs: std::collections::HashMap<
+        u16,
+        lightning_transport::aeron::aeron_transport::CounterForwardPublisher,
+    >,
 ) {
     pin_current_thread_to_core("DESK_SEND_CORE", &thread_name_send);
     // The conductors this thread drives stay driven while it spins on a
@@ -34,84 +49,100 @@ pub(crate) fn run_order_send(
     if oms_mode {
         drive_conductor_while_spinning(&order_client);
     }
-    let mut idle = lightning_infra::idle::Idle::from_env(if oms_mode { "OMS_AERON_SPIN" } else { "DESK_SPIN" });
+    let mut idle = lightning_infra::idle::Idle::from_env(if oms_mode {
+        "OMS_AERON_SPIN"
+    } else {
+        "DESK_SPIN"
+    });
     let mut metric_last = std::time::Instant::now();
     let mut metric_drained: u64 = 0;
     let mut metric_max_len: usize = 0;
     let counter_forward_publish_failures = AtomicU64::new(0);
     let local_publish_failures = AtomicU64::new(0);
     let local_replies_lost = AtomicU64::new(0);
-    let submit_local = |req: &lightning_transport::wire::sbe::NewOrderRequest,
-                        publishers: &mut HashMap<String, DeskOrderPublisher>| {
-        let coid = req.client_order_id;
-        let uid = req.participant_id;
-        let sym = unpack_str16(&req.symbol).unwrap_or("");
-        // Listed: built by an entry path after normalize_order_shape.
-        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
-        // An entry path builds `req.side` from a `Side`; an unknown code never
-        // reaches the engine.
-        let reject_reason = match (lightning_transport::side_from_wire(req.side), publishers.get_mut(sym)) {
-            (None, _) => OrderReason::InvalidSide,
-            (Some(side), Some(publisher)) => {
-                let freeze = match side {
-                    Side::Buy => rules.ticks_to_price(req.price_ticks),
-                    Side::Sell => 0.0,
-                };
-                remember_runtime_order(
-                    &order_meta_cache, coid, uid as i64, freeze,
-                    rules.lots_to_quantity(req.quantity_lots), side, req.symbol, 0,
-                    lightning_transport::wire::sbe::tif_from_wire(req.time_in_force)
-                        .unwrap_or(lightning_model::TimeInForce::GTC),
-                    // Recorded from the placement meta on ACCEPTED.
-                    None,
-                );
-                match publish_matching_command(oms_mode, publisher, |publisher| {
-                    publisher.publish_new_order(req)
-                }) {
-                    Ok(()) => return,
-                    Err(error) => {
-                        let n = local_publish_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                        if n == 1 || n % 10_000 == 0 {
-                            tracing::warn!(coid, sym, ?error, n, "local order publish failed");
+    let submit_local =
+        |req: &lightning_transport::wire::sbe::NewOrderRequest,
+         publishers: &mut HashMap<String, DeskOrderPublisher>| {
+            let coid = req.client_order_id;
+            let uid = req.participant_id;
+            let sym = unpack_str16(&req.symbol).unwrap_or("");
+            // Listed: built by an entry path after normalize_order_shape.
+            let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
+            // An entry path builds `req.side` from a `Side`; an unknown code never
+            // reaches the engine.
+            let reject_reason = match (
+                lightning_transport::side_from_wire(req.side),
+                publishers.get_mut(sym),
+            ) {
+                (None, _) => OrderReason::InvalidSide,
+                (Some(side), Some(publisher)) => {
+                    let freeze = match side {
+                        Side::Buy => rules.ticks_to_price(req.price_ticks),
+                        Side::Sell => 0.0,
+                    };
+                    remember_runtime_order(
+                        &order_meta_cache,
+                        coid,
+                        uid as i64,
+                        freeze,
+                        rules.lots_to_quantity(req.quantity_lots),
+                        side,
+                        req.symbol,
+                        0,
+                        lightning_transport::wire::sbe::tif_from_wire(req.time_in_force)
+                            .unwrap_or(lightning_model::TimeInForce::GTC),
+                        // Recorded from the placement meta on ACCEPTED.
+                        None,
+                    );
+                    match publish_matching_command(oms_mode, publisher, |publisher| {
+                        publisher.publish_new_order(req)
+                    }) {
+                        Ok(()) => return,
+                        Err(error) => {
+                            let n = local_publish_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n % 10_000 == 0 {
+                                tracing::warn!(coid, sym, ?error, n, "local order publish failed");
+                            }
+                            OrderReason::SystemBusy
                         }
-                        OrderReason::SystemBusy
+                    }
+                }
+                (Some(_), None) => OrderReason::InvalidSymbol,
+            };
+            let rest_waiter = pending_orders.remove(&coid);
+            let mut first_reply_slot = None;
+            let mut client_order_id = None;
+            if let Some((_, mut meta)) = pending_meta.remove(&coid) {
+                first_reply_slot = meta.first_reply_slot.take();
+                client_order_id = meta.client_order_id;
+                release_rejected_reservation(
+                    coid,
+                    &meta,
+                    &risk_engine_send,
+                    &persist_local_rejection,
+                    reject_reason,
+                );
+            }
+            remove_runtime_order(&order_meta_cache, coid, coid);
+            if let Some((_, waiter)) = rest_waiter {
+                let rejected =
+                    lightning_transport::OrderUpdateMsg::rejected(coid, uid, reject_reason, 0);
+                let _ = waiter.send(rejected);
+            }
+            // The order has an id (`coid` is the OMS order id) and its row is
+            // closed: the customer gets its final ORDER_UPDATE.
+            let rejection = || closed_order_frame(coid, client_order_id, reject_reason);
+            if let Some(slot) = first_reply_slot {
+                slot.send((rejection(), coid));
+            } else if let Some(tx) = user_tx.get(uid as i64) {
+                if tx.try_send((rejection(), coid)).is_err() {
+                    let n = local_replies_lost.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n % 10_000 == 0 {
+                        tracing::warn!(coid, n, "failed to queue local order rejection");
                     }
                 }
             }
-            (Some(_), None) => OrderReason::InvalidSymbol,
         };
-        let rest_waiter = pending_orders.remove(&coid);
-        let mut first_reply_slot = None;
-        let mut client_order_id = None;
-        if let Some((_, mut meta)) = pending_meta.remove(&coid) {
-            first_reply_slot = meta.first_reply_slot.take();
-            client_order_id = meta.client_order_id;
-            release_rejected_reservation(
-                coid, &meta, &risk_engine_send, &persist_local_rejection, reject_reason,
-            );
-        }
-        remove_runtime_order(&order_meta_cache, coid, coid);
-        if let Some((_, waiter)) = rest_waiter {
-            let rejected =
-                lightning_transport::OrderUpdateMsg::rejected(coid, uid, reject_reason, 0);
-            let _ = waiter.send(rejected);
-        }
-        // The order has an id (`coid` is the OMS order id) and its row is
-        // closed: the customer gets its final ORDER_UPDATE.
-        let rejection = || {
-            closed_order_frame(coid, client_order_id, reject_reason)
-        };
-        if let Some(slot) = first_reply_slot {
-            slot.send((rejection(), coid));
-        } else if let Some(tx) = user_tx.get(uid as i64) {
-            if tx.try_send((rejection(), coid)).is_err() {
-                let n = local_replies_lost.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n % 10_000 == 0 {
-                    tracing::warn!(coid, n, "failed to queue local order rejection");
-                }
-            }
-        }
-    };
     loop {
         let mut did_work = false;
         if let Some(sub) = &mut counter_forward_cmd_sub {
@@ -135,10 +166,17 @@ pub(crate) fn run_order_send(
                     let symbol: [u8; 16] = req.symbol;
                     // The liquidation tick task builds `req.side` from a `Side`.
                     let Some(side) = lightning_transport::side_from_wire(req.side) else {
-                        tracing::error!("liq-ring: order {order_id} with unknown side code {} dropped", { req.side });
+                        tracing::error!(
+                            "liq-ring: order {order_id} with unknown side code {} dropped",
+                            { req.side }
+                        );
                         refuse_unpublished_order(
-                            order_id, &pending_meta, &order_meta_cache,
-                            &risk_engine_send, &persist_local_rejection, OrderReason::InvalidSide,
+                            order_id,
+                            &pending_meta,
+                            &order_meta_cache,
+                            &risk_engine_send,
+                            &persist_local_rejection,
+                            OrderReason::InvalidSide,
                         );
                         continue;
                     };
@@ -191,8 +229,12 @@ pub(crate) fn run_order_send(
                     };
                     if let Some(reason) = refused {
                         refuse_unpublished_order(
-                            order_id, &pending_meta, &order_meta_cache,
-                            &risk_engine_send, &persist_local_rejection, reason,
+                            order_id,
+                            &pending_meta,
+                            &order_meta_cache,
+                            &risk_engine_send,
+                            &persist_local_rejection,
+                            reason,
                         );
                     }
                 }
@@ -227,10 +269,14 @@ pub(crate) fn run_order_send(
                     // its final ORDER_UPDATE.
                     let forwarded_coid = meta.client_order_id();
                     let mut reject = |reason: OrderReason| {
-                        let mut buf = [0u8; lightning_transport::wire::ws_sbe::ORDER_UPDATE_MAX_LEN];
+                        let mut buf =
+                            [0u8; lightning_transport::wire::ws_sbe::ORDER_UPDATE_MAX_LEN];
                         let n = encode_closed_order(order_id, forwarded_coid, reason, &mut buf);
-                        if let Some(frame) = CounterForwardWsFrame::new(user_id, order_id, &buf[..n]) {
-                            if let Some(pub_) = counter_forward_resp_pubs.get_mut(&ingress_desk_id) {
+                        if let Some(frame) =
+                            CounterForwardWsFrame::new(user_id, order_id, &buf[..n])
+                        {
+                            if let Some(pub_) = counter_forward_resp_pubs.get_mut(&ingress_desk_id)
+                            {
                                 if pub_.publish_ws_frame(&frame).is_err() {
                                     log_counter_forward_publish_failure(
                                         &counter_forward_publish_failures,
@@ -260,14 +306,19 @@ pub(crate) fn run_order_send(
                     let refuse_row = |reason: OrderReason| {
                         publish_frame(
                             &persist_local_rejection,
-                            &order_upsert_frame(order_id, &row_meta, reason.status(), Some(reason), 0.0),
+                            &order_upsert_frame(
+                                order_id,
+                                &row_meta,
+                                reason.status(),
+                                Some(reason),
+                                0.0,
+                            ),
                         );
                     };
                     // Position / OI caps mirror the direct WS path (O(1)).
                     // Listed: the ingress desk ran normalize_order_shape
                     // before forwarding.
-                    let fwd_rules =
-                        lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
+                    let fwd_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     if let Err(reason) = risk_engine_send.check_position_limit(
                         user_id,
                         &symbol,
@@ -301,7 +352,10 @@ pub(crate) fn run_order_send(
                     // position size otherwise.
                     if req.reduce_only != 0 {
                         match risk_engine_send.check_reduce_only(
-                            user_id, &symbol, side, req.quantity_lots,
+                            user_id,
+                            &symbol,
+                            side,
+                            req.quantity_lots,
                         ) {
                             Ok(_capped) => {}
                             Err(reason) => {
@@ -311,14 +365,13 @@ pub(crate) fn run_order_send(
                             }
                         }
                     }
-                    let order_notional =
-                        lightning_domain::risk::calc::calc_notional_atoms(
-                            fwd_rules
-                                .price_to_ticks(meta.freeze_price)
-                                .unwrap_or(req.price_ticks),
-                            req.quantity_lots,
-                            fwd_rules.notional_scale,
-                        );
+                    let order_notional = lightning_domain::risk::calc::calc_notional_atoms(
+                        fwd_rules
+                            .price_to_ticks(meta.freeze_price)
+                            .unwrap_or(req.price_ticks),
+                        req.quantity_lots,
+                        fwd_rules.notional_scale,
+                    );
                     if let Err(reason) = risk_engine_send.check_leverage_tier(
                         user_id,
                         &symbol,
@@ -331,7 +384,9 @@ pub(crate) fn run_order_send(
                         reject(reason);
                         continue;
                     }
-                    if let Err(reason) = risk_engine_send.check_and_reserve_margin(user_id, initial_margin_atoms) {
+                    if let Err(reason) =
+                        risk_engine_send.check_and_reserve_margin(user_id, initial_margin_atoms)
+                    {
                         refuse_row(reason);
                         reject(reason);
                         continue;
@@ -350,7 +405,10 @@ pub(crate) fn run_order_send(
                     );
                     pending_meta.insert(order_id, row_meta);
                     forward_origin_send.insert(order_id, ingress_desk_id);
-                    let refused = match order_pubs.get_mut(sym).map(|pub_| pub_.publish_new_order(&req)) {
+                    let refused = match order_pubs
+                        .get_mut(sym)
+                        .map(|pub_| pub_.publish_new_order(&req))
+                    {
                         Some(Ok(())) => None,
                         Some(Err(_)) => {
                             log_counter_forward_publish_failure(
@@ -364,8 +422,12 @@ pub(crate) fn run_order_send(
                     if let Some(reason) = refused {
                         forward_origin_send.remove(&order_id);
                         refuse_unpublished_order(
-                            order_id, &pending_meta, &order_meta_cache,
-                            &risk_engine_send, &persist_local_rejection, reason,
+                            order_id,
+                            &pending_meta,
+                            &order_meta_cache,
+                            &risk_engine_send,
+                            &persist_local_rejection,
+                            reason,
                         );
                         reject(reason);
                     }
@@ -373,18 +435,17 @@ pub(crate) fn run_order_send(
                 CounterForwardMsg::Cancel(fwd) => {
                     let mut req = fwd.req;
                     let public_order_id = req.order_id;
-                    if let Some(engine_order_id) =
-                        public_to_engine_send.get(&public_order_id).map(|e| *e.value())
+                    if let Some(engine_order_id) = public_to_engine_send
+                        .get(&public_order_id)
+                        .map(|e| *e.value())
                     {
                         req.order_id = engine_order_id;
                     }
                     let symbol_bytes =
                         runtime_meta(&order_meta_cache, req.order_id).map(|m| m.symbol);
                     let routed = if let Some(sym_bytes) = symbol_bytes {
-                        let sym_end =
-                            sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
-                        let sym =
-                            std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
+                        let sym_end = sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+                        let sym = std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
                         if let Some(pub_) = order_pubs.get_mut(sym) {
                             let _ = pub_.publish_cancel(&req);
                             true
@@ -431,7 +492,9 @@ pub(crate) fn run_order_send(
                             // for it): it ends rejected / system_busy.
                             if let Some(tx) = user_tx.get(user_id) {
                                 let frame = closed_order_frame(
-                                    order_id, fwd.meta.client_order_id(), OrderReason::SystemBusy,
+                                    order_id,
+                                    fwd.meta.client_order_id(),
+                                    OrderReason::SystemBusy,
                                 );
                                 let _ = tx.try_send((frame, order_id));
                             }
@@ -479,12 +542,12 @@ pub(crate) fn run_order_send(
                     let symbol_bytes =
                         runtime_meta(&order_meta_cache, req.order_id).map(|m| m.symbol);
                     let routed = if let Some(sym_bytes) = symbol_bytes {
-                        let sym_end =
-                            sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
-                        let sym =
-                            std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
+                        let sym_end = sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+                        let sym = std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
                         if let Some(pub_) = order_pubs.get_mut(sym) {
-                            let _ = publish_matching_command(oms_mode, pub_, |publisher| publisher.publish_cancel(&req));
+                            let _ = publish_matching_command(oms_mode, pub_, |publisher| {
+                                publisher.publish_cancel(&req)
+                            });
                             true
                         } else {
                             false
@@ -494,22 +557,23 @@ pub(crate) fn run_order_send(
                     };
                     if !routed {
                         for pub_ in order_pubs.values_mut() {
-                            let _ = publish_matching_command(oms_mode, pub_, |publisher| publisher.publish_cancel(&req));
+                            let _ = publish_matching_command(oms_mode, pub_, |publisher| {
+                                publisher.publish_cancel(&req)
+                            });
                         }
                     }
                 }
                 AeronCmd::BatchCancel(reqs) => {
                     for req in &reqs {
                         let symbol_bytes =
-                            runtime_meta(&order_meta_cache, req.order_id)
-                                .map(|m| m.symbol);
+                            runtime_meta(&order_meta_cache, req.order_id).map(|m| m.symbol);
                         let routed = if let Some(sym_bytes) = symbol_bytes {
-                            let sym_end =
-                                sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
-                            let sym = std::str::from_utf8(&sym_bytes[..sym_end])
-                                .unwrap_or("");
+                            let sym_end = sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+                            let sym = std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
                             if let Some(pub_) = order_pubs.get_mut(sym) {
-                                let _ = publish_matching_command(oms_mode, pub_, |publisher| publisher.publish_cancel(req));
+                                let _ = publish_matching_command(oms_mode, pub_, |publisher| {
+                                    publisher.publish_cancel(req)
+                                });
                                 true
                             } else {
                                 false
@@ -519,7 +583,9 @@ pub(crate) fn run_order_send(
                         };
                         if !routed {
                             for pub_ in order_pubs.values_mut() {
-                                let _ = publish_matching_command(oms_mode, pub_, |publisher| publisher.publish_cancel(req));
+                                let _ = publish_matching_command(oms_mode, pub_, |publisher| {
+                                    publisher.publish_cancel(req)
+                                });
                             }
                         }
                     }
@@ -549,13 +615,20 @@ pub(crate) fn run_order_send(
 
 /// A forwarded order refused before it could be described as a row.
 fn count_forward_refusal_without_row(order_id: u64, reason: &str) {
-    static COUNTER: std::sync::OnceLock<Arc<lightning_infra::metrics::Counter>> = std::sync::OnceLock::new();
-    let counter = COUNTER
-        .get_or_init(|| lightning_infra::metrics::counter("oms_forward_refusals_without_row_total"));
+    static COUNTER: std::sync::OnceLock<Arc<lightning_infra::metrics::Counter>> =
+        std::sync::OnceLock::new();
+    let counter = COUNTER.get_or_init(|| {
+        lightning_infra::metrics::counter("oms_forward_refusals_without_row_total")
+    });
     counter.inc();
     let n = counter.get();
     if n == 1 || n % 10_000 == 0 {
-        tracing::warn!(order_id, reason, n, "forwarded order refused without a row (version mismatch?)");
+        tracing::warn!(
+            order_id,
+            reason,
+            n,
+            "forwarded order refused without a row (version mismatch?)"
+        );
     }
 }
 

@@ -24,15 +24,15 @@ use tracing::{info, warn};
 
 // ── WS connection helpers ─────────────────────────────────────────────────────
 
-mod ws;
 mod config;
 mod messages;
 mod quoting;
+mod ws;
 
-use ws::*;
 use config::*;
 use messages::*;
 use quoting::*;
+use ws::*;
 
 // ── Per-symbol quoting loop (dual-WS: Binance depth + Exchange) ───────────────
 
@@ -174,7 +174,9 @@ async fn transfer_to_trading() -> anyhow::Result<()> {
     };
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let client_transfer_id = format!("mm-{}", started.as_secs());
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
     let retryable = |e: &reqwest::Error| e.is_connect() || e.is_timeout();
     let mut backoff = Duration::from_secs(1);
     let (status, text) = loop {
@@ -218,7 +220,9 @@ async fn transfer_to_trading() -> anyhow::Result<()> {
             info!("transfer {client_transfer_id}: {amount_atoms} atoms to the trading account");
         }
         Some("rejected") if body["reject_reason"] == "insufficient_funding" => {
-            warn!("transfer {client_transfer_id} rejected: wallet has too little; trading with what the account holds");
+            warn!(
+                "transfer {client_transfer_id} rejected: wallet has too little; trading with what the account holds"
+            );
         }
         _ => anyhow::bail!("transfer {client_transfer_id} failed: {status} {body}"),
     }

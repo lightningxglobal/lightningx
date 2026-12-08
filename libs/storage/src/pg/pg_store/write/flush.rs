@@ -16,7 +16,11 @@ fn advance_order_state(old: &str, new: &str, clamp_to_quantity: bool) -> String 
          OR ({new}.status = 1 AND {old}.status IN (2, 3))"
     );
     let filled = format!("GREATEST({old}.filled_atoms, {new}.filled_atoms)");
-    let filled = if clamp_to_quantity { format!("LEAST({old}.quantity_atoms, {filled})") } else { filled };
+    let filled = if clamp_to_quantity {
+        format!("LEAST({old}.quantity_atoms, {filled})")
+    } else {
+        filled
+    };
     format!(
         "filled_atoms = {filled},
          status = CASE WHEN {keep} THEN {old}.status ELSE {new}.status END,
@@ -172,8 +176,15 @@ pub(crate) async fn flush_upserts(
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
-    let clamped = parked.iter().filter(|r| sqlx::Row::get::<bool, _>(*r, 0)).count() as u64;
-    Ok((res.rows_affected() as usize + parked.len(), coid_conflicts, clamped))
+    let clamped = parked
+        .iter()
+        .filter(|r| sqlx::Row::get::<bool, _>(*r, 0))
+        .count() as u64;
+    Ok((
+        res.rows_affected() as usize + parked.len(),
+        coid_conflicts,
+        clamped,
+    ))
 }
 
 /// Drop the client order id of every row whose (user_id, client_order_id)
@@ -208,7 +219,12 @@ async fn clear_taken_client_ids(
     for ((id, user_id), coid) in ids.iter().zip(user_ids).zip(coids.iter_mut()) {
         let Some(c) = coid.as_deref() else { continue };
         if taken.contains(id) || !seen.insert((*user_id, c.to_owned())) {
-            tracing::debug!(order_id = id, user_id, client_order_id = c, "client order id already taken; stored without it");
+            tracing::debug!(
+                order_id = id,
+                user_id,
+                client_order_id = c,
+                "client order id already taken; stored without it"
+            );
             *coid = None;
             dropped += 1;
         }
@@ -222,7 +238,10 @@ async fn clear_taken_client_ids(
 /// `order_parked_updates`, reason included, and applied when the insert
 /// lands. Order rows are never deleted. Returns the rows written and how
 /// many fills were clamped to their order's quantity.
-pub(crate) async fn flush_order_fills(conn: &mut PgConnection, rows: &[FillRow]) -> anyhow::Result<(usize, u64)> {
+pub(crate) async fn flush_order_fills(
+    conn: &mut PgConnection,
+    rows: &[FillRow],
+) -> anyhow::Result<(usize, u64)> {
     // UPDATE FROM (UNNEST...) silently joins one VALUES row to the same
     // target row twice when duplicates exist; result is "one of the values
     // wins, undefined which." Keep one row per id: the most advanced.
@@ -258,7 +277,10 @@ pub(crate) async fn flush_order_fills(conn: &mut PgConnection, rows: &[FillRow])
     .bind(&reasons)
     .fetch_all(&mut *conn)
     .await?;
-    let clamped = updated.iter().filter(|r| sqlx::Row::get::<bool, _>(*r, 0)).count() as u64;
+    let clamped = updated
+        .iter()
+        .filter(|r| sqlx::Row::get::<bool, _>(*r, 0))
+        .count() as u64;
     let updated = updated.len();
     // Every id moved a row: nothing can need parking.
     if updated == ids.len() {
@@ -304,8 +326,8 @@ pub(crate) async fn apply_funding_settlement(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     f: &lightning_transport::wire::persist_event::FundingSettledPayload,
 ) -> anyhow::Result<usize> {
-    use lightning_domain::risk::funding::compute_settlement;
     use lightning_domain::risk::PositionSide;
+    use lightning_domain::risk::funding::compute_settlement;
     let symbol = lightning_transport::wire::persist_event::unpack_str(&f.symbol).to_string();
 
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('funding:' || $1, 0))")
@@ -324,12 +346,11 @@ pub(crate) async fn apply_funding_settlement(
         return Ok(0);
     }
 
-    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
-        "SELECT user_id, side, qty_lots FROM positions WHERE symbol = $1",
-    )
-    .bind(&symbol)
-    .fetch_all(&mut **tx)
-    .await?;
+    let rows: Vec<(i64, String, i64)> =
+        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE symbol = $1")
+            .bind(&symbol)
+            .fetch_all(&mut **tx)
+            .await?;
     let positions = rows.iter().filter_map(|(uid, side, qty)| {
         let side = match side.as_str() {
             "long" => PositionSide::Long,
@@ -345,7 +366,11 @@ pub(crate) async fn apply_funding_settlement(
     let mut residue = settlement.residue_atoms;
     if !settlement.deltas.is_empty() {
         let users: Vec<i64> = settlement.deltas.iter().map(|d| d.user_id).collect();
-        let deltas: Vec<i64> = settlement.deltas.iter().map(|d| d.equity_delta_atoms).collect();
+        let deltas: Vec<i64> = settlement
+            .deltas
+            .iter()
+            .map(|d| d.equity_delta_atoms)
+            .collect();
         // RETURNING tells us exactly which accounts exist. A position
         // without a risk_accounts row is corrupt data; ABORTING here
         // would wedge the whole persist pipeline behind one bad row (a
@@ -369,8 +394,7 @@ pub(crate) async fn apply_funding_settlement(
         .fetch_all(&mut **tx)
         .await?;
         if applied.len() != settlement.deltas.len() {
-            let applied_set: std::collections::HashSet<i64> =
-                applied.iter().copied().collect();
+            let applied_set: std::collections::HashSet<i64> = applied.iter().copied().collect();
             for d in &settlement.deltas {
                 if !applied_set.contains(&d.user_id) {
                     // Two ways to get here: (a) transient ordering — the
@@ -448,7 +472,10 @@ pub(crate) async fn apply_funding_settlement(
 /// PG's ON CONFLICT DO UPDATE refuses a batch touching the same row twice,
 /// and the last op IS the final state (absolute-state frames). Surviving
 /// upserts and deletes target disjoint keys by construction.
-pub(crate) async fn flush_positions(conn: &mut PgConnection, ops: &[PositionOp]) -> anyhow::Result<usize> {
+pub(crate) async fn flush_positions(
+    conn: &mut PgConnection,
+    ops: &[PositionOp],
+) -> anyhow::Result<usize> {
     use std::collections::HashMap;
     let mut keep: HashMap<(i64, &str), usize> = HashMap::with_capacity(ops.len());
     for (i, op) in ops.iter().enumerate() {
@@ -579,10 +606,11 @@ pub(crate) async fn apply_transfers(
         .fetch_optional(&mut **tx)
         .await?;
         let Some((user_id, asset, direction, amount)) = moved else {
-            let status: Option<i16> = sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1")
-                .bind(r.transfer_id)
-                .fetch_optional(&mut **tx)
-                .await?;
+            let status: Option<i16> =
+                sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1")
+                    .bind(r.transfer_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
             // Done is a normal replay. Rejected or missing means the OMS
             // applied a transfer PG had already settled otherwise.
             if status != Some(done) {
@@ -717,7 +745,10 @@ pub(crate) async fn flush_risk_accounts(
     Ok(res.rows_affected() as usize)
 }
 
-pub(crate) async fn flush_accounts(conn: &mut PgConnection, rows: &[AccountRow]) -> anyhow::Result<usize> {
+pub(crate) async fn flush_accounts(
+    conn: &mut PgConnection,
+    rows: &[AccountRow],
+) -> anyhow::Result<usize> {
     // Dedup by (user_id, asset) keeping the last value — same ON CONFLICT
     // constraint as orders.
     let keep_idx = dedup_account_indices_keep_last(rows);
@@ -772,7 +803,10 @@ pub(crate) async fn flush_accounts(conn: &mut PgConnection, rows: &[AccountRow])
 /// its row. Returns (rows inserted, collisions): frames whose key holds a
 /// trade with other orders, price or quantity, in PG or earlier in this
 /// batch. An identical frame (a replay) is not a collision.
-pub(crate) async fn flush_trades(conn: &mut PgConnection, rows: &[TradeRow]) -> anyhow::Result<(usize, u64)> {
+pub(crate) async fn flush_trades(
+    conn: &mut PgConnection,
+    rows: &[TradeRow],
+) -> anyhow::Result<(usize, u64)> {
     use std::collections::HashMap;
     let mut first: HashMap<(&str, i64), &TradeRow> = HashMap::with_capacity(rows.len());
     let mut collisions = 0u64;
@@ -845,13 +879,25 @@ pub(crate) async fn flush_trades(conn: &mut PgConnection, rows: &[TradeRow]) -> 
 
 /// The columns a trade id collision is judged on.
 fn same_trade(a: &TradeRow, b: &TradeRow) -> bool {
-    (a.buy_order_id, a.sell_order_id, a.price_atoms, a.quantity_atoms)
-        == (b.buy_order_id, b.sell_order_id, b.price_atoms, b.quantity_atoms)
+    (
+        a.buy_order_id,
+        a.sell_order_id,
+        a.price_atoms,
+        a.quantity_atoms,
+    ) == (
+        b.buy_order_id,
+        b.sell_order_id,
+        b.price_atoms,
+        b.quantity_atoms,
+    )
 }
 
 /// Insert one row per side of a trade; a (symbol, trade_id, liquidity)
 /// already stored keeps its row (a replay writes nothing).
-pub(crate) async fn flush_trade_fills(conn: &mut PgConnection, rows: &[TradeFillRow]) -> anyhow::Result<usize> {
+pub(crate) async fn flush_trade_fills(
+    conn: &mut PgConnection,
+    rows: &[TradeFillRow],
+) -> anyhow::Result<usize> {
     let mut syms = Vec::with_capacity(rows.len());
     let mut ids = Vec::with_capacity(rows.len());
     let mut liquidity = Vec::with_capacity(rows.len());

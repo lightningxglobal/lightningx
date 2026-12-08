@@ -29,12 +29,17 @@ pub(crate) struct CancelReleaseEntry {
 
 /// The cancel entry of `order_id`: its fill so far and the reason the OMS
 /// recorded when it sent the cancel itself (else the user's).
-pub(crate) fn cancel_release_entry(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64) -> CancelReleaseEntry {
+pub(crate) fn cancel_release_entry(
+    cache: &DashMap<u64, OrderRuntimeMeta>,
+    order_id: u64,
+) -> CancelReleaseEntry {
     let meta = runtime_meta(cache, order_id);
     CancelReleaseEntry {
         id: order_id as i64,
         filled: meta.map_or(0.0, |m| m.filled),
-        reason: meta.and_then(|m| m.cancel_reason).unwrap_or(OrderReason::UserCanceled),
+        reason: meta
+            .and_then(|m| m.cancel_reason)
+            .unwrap_or(OrderReason::UserCanceled),
     }
 }
 
@@ -105,9 +110,15 @@ pub(crate) fn process_db_cmd(
             db_batch_upsert_order(entries, count, persist_pub, risk_engine)
         }
 
-        DbCmd::UpdateStatus { id, filled, status, reason } => {
-            publish_frame(persist_pub, &order_fill_frame(id as u64, filled, status, reason))
-        }
+        DbCmd::UpdateStatus {
+            id,
+            filled,
+            status,
+            reason,
+        } => publish_frame(
+            persist_pub,
+            &order_fill_frame(id as u64, filled, status, reason),
+        ),
 
         DbCmd::BatchCancelConfirmed { entries, count } => {
             db_batch_cancel_confirmed(entries, count, persist_pub)
@@ -115,21 +126,22 @@ pub(crate) fn process_db_cmd(
 
         DbCmd::BatchRejectOrder { entries, count } => {
             for e in &entries[..usize::from(count)] {
-                publish_frame(persist_pub, &order_fill_frame(e.id as u64, 0.0, e.reason.status(), Some(e.reason)));
+                publish_frame(
+                    persist_pub,
+                    &order_fill_frame(e.id as u64, 0.0, e.reason.status(), Some(e.reason)),
+                );
             }
         }
 
-        DbCmd::BatchSettleTrade { entries, count } => {
-            db_batch_settle_trade(
-                entries,
-                count,
-                user_tx,
-                persist_pub,
-                risk_engine,
-                exchange_config_pdc,
-                runtime_meta_cache,
-                None,
-            )
-        }
+        DbCmd::BatchSettleTrade { entries, count } => db_batch_settle_trade(
+            entries,
+            count,
+            user_tx,
+            persist_pub,
+            risk_engine,
+            exchange_config_pdc,
+            runtime_meta_cache,
+            None,
+        ),
     }
 }

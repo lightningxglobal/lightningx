@@ -37,11 +37,23 @@ fn push_decodes_upsert_into_row() {
     assert!(b.push(&upsert_frame(42)));
     assert_eq!(b.upserts.len(), 1);
     let row = &b.upserts[0];
-    assert_eq!((row.id, row.user_id, row.symbol.as_str()), (42, 7, "BTC_USDT"));
-    assert_eq!((row.side, row.order_type, row.time_in_force, row.source), (1, 1, 1, 2));
+    assert_eq!(
+        (row.id, row.user_id, row.symbol.as_str()),
+        (42, 7, "BTC_USDT")
+    );
+    assert_eq!(
+        (row.side, row.order_type, row.time_in_force, row.source),
+        (1, 1, 1, 2)
+    );
     assert_eq!((row.status, row.reason), (1, None));
-    assert_eq!((row.price_atoms, row.quantity_atoms, row.filled_atoms), (Some(7_000_000_000_000), 10_000_000, 0));
-    assert_eq!((row.parent_order_id, row.client_order_id.as_deref()), (None, None));
+    assert_eq!(
+        (row.price_atoms, row.quantity_atoms, row.filled_atoms),
+        (Some(7_000_000_000_000), 10_000_000, 0)
+    );
+    assert_eq!(
+        (row.parent_order_id, row.client_order_id.as_deref()),
+        (None, None)
+    );
 }
 
 #[test]
@@ -149,14 +161,22 @@ fn fill_frame_carries_status_and_reason() {
     assert!(b.push(&f));
     assert_eq!(b.fills.len(), 1);
     let row = &b.fills[0];
-    assert_eq!((row.id, row.status, row.reason, row.filled_atoms), (17, 6, Some(28), 3));
+    assert_eq!(
+        (row.id, row.status, row.reason, row.filled_atoms),
+        (17, 6, Some(28), 3)
+    );
     assert_eq!(b.skip_counts().terminal_without_reason, 0);
 }
 
 #[test]
 fn dedup_keeps_the_most_advanced_order_state() {
     fn fill(id: i64, status: i16, filled_atoms: i64) -> FillRow {
-        FillRow { id, filled_atoms, status, reason: None }
+        FillRow {
+            id,
+            filled_atoms,
+            status,
+            reason: None,
+        }
     }
     let rows = vec![
         fill(1, 4, 10),
@@ -169,8 +189,10 @@ fn dedup_keeps_the_most_advanced_order_state() {
         fill(4, 1, 0), // late pending after open
     ];
     let kept = dedup_most_advanced_indices(&rows, |r| (r.id, r.status, r.filled_atoms));
-    let picked: Vec<(i64, i16, i64)> =
-        kept.iter().map(|&i| (rows[i].id, rows[i].status, rows[i].filled_atoms)).collect();
+    let picked: Vec<(i64, i16, i64)> = kept
+        .iter()
+        .map(|&i| (rows[i].id, rows[i].status, rows[i].filled_atoms))
+        .collect();
     assert_eq!(picked, vec![(1, 4, 10), (2, 3, 6), (3, 5, 2), (4, 2, 0)]);
 }
 
@@ -229,7 +251,13 @@ fn fill_with_unknown_status_skipped() {
     // OrderStatus codes are 1..=7; 0 and 99 are not statuses.
     let mut b = PgWriteBatch::new();
     for status in [0, 99] {
-        let f = PersistFrame::order_fill_v2(OrderFillV2Payload { id: 5, filled_atoms: 1, status, reason: 0, _pad: [0; 6] });
+        let f = PersistFrame::order_fill_v2(OrderFillV2Payload {
+            id: 5,
+            filled_atoms: 1,
+            status,
+            reason: 0,
+            _pad: [0; 6],
+        });
         assert!(!b.push(&f));
     }
     assert_eq!((b.skipped(), b.skip_counts().fill_bad_status), (2, 2));
@@ -237,7 +265,13 @@ fn fill_with_unknown_status_skipped() {
 
 #[test]
 fn order_frames_route_by_order_id() {
-    let fill = PersistFrame::order_fill_v2(OrderFillV2Payload { id: 7, filled_atoms: 0, status: 2, reason: 0, _pad: [0; 6] });
+    let fill = PersistFrame::order_fill_v2(OrderFillV2Payload {
+        id: 7,
+        filled_atoms: 0,
+        status: 2,
+        reason: 0,
+        _pad: [0; 6],
+    });
     assert_eq!(lane_of(&upsert_frame(7), 4), 3);
     assert_eq!(lane_of(&fill, 4), 3);
     assert_eq!(lane_of(&upsert_frame(8), 4), 0);
@@ -316,7 +350,13 @@ fn transfer_applied_keeps_its_snapshot_with_the_transfer() {
     assert_eq!(b.transfers[0].transfer_id, 11);
     // The snapshot rides with the transfer: written only if the row moves.
     assert!(b.risk_accounts.is_empty());
-    assert_eq!((b.transfers[0].account.user_id, b.transfers[0].account.version), (7, 3));
+    assert_eq!(
+        (
+            b.transfers[0].account.user_id,
+            b.transfers[0].account.version
+        ),
+        (7, 3)
+    );
     assert_eq!(b.len(), 1);
     // Unknown direction code: the frame is malformed and skipped whole.
     assert!(!b.push(&transfer_applied_frame(12, 7, 9)));

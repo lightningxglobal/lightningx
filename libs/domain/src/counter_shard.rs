@@ -5,18 +5,23 @@ pub const COUNTER_SHARD_COUNT: u16 = 4;
 #[inline]
 pub fn counter_shard_count() -> u16 {
     static COUNT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *COUNT.get_or_init(|| match std::env::var("OMS_SHARD_COUNT").or_else(|error| match error {
-        std::env::VarError::NotPresent => std::env::var("COUNTER_SHARD_COUNT"),
-        error => Err(error),
-    }) {
-        Ok(value) => {
-            let count = value.parse::<u16>().expect("numeric COUNTER_SHARD_COUNT");
-            // Keep private update, forward command, and forward response stream ranges disjoint.
-            assert!((1..=100).contains(&count), "COUNTER_SHARD_COUNT must be 1–100");
-            count
+    *COUNT.get_or_init(|| {
+        match std::env::var("OMS_SHARD_COUNT").or_else(|error| match error {
+            std::env::VarError::NotPresent => std::env::var("COUNTER_SHARD_COUNT"),
+            error => Err(error),
+        }) {
+            Ok(value) => {
+                let count = value.parse::<u16>().expect("numeric COUNTER_SHARD_COUNT");
+                // Keep private update, forward command, and forward response stream ranges disjoint.
+                assert!(
+                    (1..=100).contains(&count),
+                    "COUNTER_SHARD_COUNT must be 1–100"
+                );
+                count
+            }
+            Err(std::env::VarError::NotPresent) => COUNTER_SHARD_COUNT,
+            Err(error) => panic!("invalid COUNTER_SHARD_COUNT: {error}"),
         }
-        Err(std::env::VarError::NotPresent) => COUNTER_SHARD_COUNT,
-        Err(error) => panic!("invalid COUNTER_SHARD_COUNT: {error}"),
     })
 }
 

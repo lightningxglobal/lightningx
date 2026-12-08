@@ -22,10 +22,7 @@ pub fn current_principal() -> Option<Principal> {
     PRINCIPAL.try_with(Clone::clone).ok()
 }
 
-pub async fn with_principal<T>(
-    principal: Principal,
-    operation: impl Future<Output = T>,
-) -> T {
+pub async fn with_principal<T>(principal: Principal, operation: impl Future<Output = T>) -> T {
     PRINCIPAL.scope(principal, operation).await
 }
 

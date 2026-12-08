@@ -7,12 +7,11 @@
 //! Run:   cargo test --test redis_hydrate -- --nocapture
 //! Skip:  it auto-skips when DATABASE_URL/REDIS_URL can't connect.
 
+use lightning_infra::db;
 use lightning_storage::redis_store::{
     KEY_ACTIVE_ORDERS, hydrate_from_pg, is_hydrated, key_account, key_order, key_user_coid,
-    key_user_orders,
-    purge_all,
+    key_user_orders, purge_all,
 };
-use lightning_infra::db;
 use redis::AsyncCommands;
 
 async fn try_connect() -> Option<(sqlx::PgPool, redis::aio::MultiplexedConnection)> {
@@ -160,15 +159,35 @@ async fn hydrate_loads_active_orders_and_accounts() {
         assert_eq!(fields.get("user_id"), Some(&user_id.to_string()));
         let i = (id - active_ids[0]) as usize;
         let field = |k: &str| fields.get(k).cloned().unwrap_or_default();
-        assert_eq!(field("status"), (1 + i % 3).to_string(), "seeded live status code");
+        assert_eq!(
+            field("status"),
+            (1 + i % 3).to_string(),
+            "seeded live status code"
+        );
         assert_eq!(field("reason"), "0");
         assert_eq!(field("side"), if i % 2 == 0 { "1" } else { "2" });
         assert_eq!(
-            (field("order_type"), field("time_in_force"), field("source"), field("flags")),
-            ("1".to_string(), "1".to_string(), "2".to_string(), "0".to_string())
+            (
+                field("order_type"),
+                field("time_in_force"),
+                field("source"),
+                field("flags")
+            ),
+            (
+                "1".to_string(),
+                "1".to_string(),
+                "2".to_string(),
+                "0".to_string()
+            )
         );
-        assert_eq!(field("price_atoms"), ((70000 + i as i64) * 100_000_000).to_string());
-        assert_eq!((field("quantity_atoms"), field("filled_atoms")), ("1000000".to_string(), "0".to_string()));
+        assert_eq!(
+            field("price_atoms"),
+            ((70000 + i as i64) * 100_000_000).to_string()
+        );
+        assert_eq!(
+            (field("quantity_atoms"), field("filled_atoms")),
+            ("1000000".to_string(), "0".to_string())
+        );
     }
 
     // Terminal-state rows we seeded must NOT be in active_orders.
@@ -182,7 +201,10 @@ async fn hydrate_loads_active_orders_and_accounts() {
     // Client order ids are loaded for open orders only; closed ones are
     // found in PG by the REST path (Redis memory stays bounded).
     for id in &active_ids {
-        let owner: Option<i64> = conn.hget(key_user_coid(user_id), format!("rht-{id}")).await.unwrap();
+        let owner: Option<i64> = conn
+            .hget(key_user_coid(user_id), format!("rht-{id}"))
+            .await
+            .unwrap();
         assert_eq!(owner, Some(*id), "open order {id} has its client id");
     }
     let closed: Vec<(i64, String)> = sqlx::query_as(
@@ -197,7 +219,10 @@ async fn hydrate_loads_active_orders_and_accounts() {
     for (id, coid) in &closed {
         let owner: Option<i64> = conn.hget(key_user_coid(user_id), coid).await.unwrap();
         assert_eq!(owner, None, "closed order {id} has no client id entry");
-        assert!(!user_orders_ids.contains(id), "closed order {id} is not open");
+        assert!(
+            !user_orders_ids.contains(id),
+            "closed order {id} is not open"
+        );
     }
 
     // Account hashes.

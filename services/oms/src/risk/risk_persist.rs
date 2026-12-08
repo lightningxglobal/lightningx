@@ -84,7 +84,10 @@ pub fn margin_state_frames(
 /// Publishing the absolute value instead let several threads' frames
 /// reach the queue in the opposite order to their reads, and pg-writer
 /// kept the older, smaller fund.
-pub(crate) fn fund_frame_for_publish(engine: &RiskEngine, frame: PersistFrame) -> Option<PersistFrame> {
+pub(crate) fn fund_frame_for_publish(
+    engine: &RiskEngine,
+    frame: PersistFrame,
+) -> Option<PersistFrame> {
     if frame.as_insurance_fund_set().is_some() {
         let delta = engine.insurance_fund_atoms.swap(0, Ordering::AcqRel);
         if delta == 0 {
@@ -173,10 +176,14 @@ pub async fn wait_for_writer_quiesce(
     timeout: std::time::Duration,
 ) -> bool {
     let deadline = std::time::Instant::now() + timeout;
-    let mut prev = lightning_storage::pg::pg_store::load_checkpoints(pool).await.ok();
+    let mut prev = lightning_storage::pg::pg_store::load_checkpoints(pool)
+        .await
+        .ok();
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(interval).await;
-        let cur = lightning_storage::pg::pg_store::load_checkpoints(pool).await.ok();
+        let cur = lightning_storage::pg::pg_store::load_checkpoints(pool)
+            .await
+            .ok();
         if cur.is_some() && cur == prev {
             return true;
         }
@@ -230,7 +237,10 @@ pub(crate) async fn hydrate_with_pending_transfers(
     shard: Option<(u16, u16)>,
     owner: (u16, u16),
     open_orders: &dashmap::DashMap<u64, crate::runtime::OrderRuntimeMeta>,
-) -> anyhow::Result<(HydrateStats, Vec<lightning_storage::pg::transfer_repository::TransferRow>)> {
+) -> anyhow::Result<(
+    HydrateStats,
+    Vec<lightning_storage::pg::transfer_repository::TransferRow>,
+)> {
     use lightning_storage::pg::transfer_repository::TransferRepository;
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -238,8 +248,13 @@ pub(crate) async fn hydrate_with_pending_transfers(
         .await?;
     let stats = hydrate_on(engine, &mut tx, shard).await?;
     crate::runtime::preload_open_orders(&mut tx, shard, open_orders).await?;
-    let pending =
-        TransferRepository::pending_for_shard_on(&mut *tx, u32::from(owner.0), u32::from(owner.1), 0).await?;
+    let pending = TransferRepository::pending_for_shard_on(
+        &mut *tx,
+        u32::from(owner.0),
+        u32::from(owner.1),
+        0,
+    )
+    .await?;
     tx.commit().await?;
     Ok((stats, pending))
 }
@@ -249,7 +264,8 @@ async fn hydrate_on(
     conn: &mut sqlx::PgConnection,
     shard: Option<(u16, u16)>,
 ) -> anyhow::Result<HydrateStats> {
-    let owns_user = |uid| shard.is_none_or(|(id, count)| uid > 0 && uid % i64::from(count) == i64::from(id));
+    let owns_user =
+        |uid| shard.is_none_or(|(id, count)| uid > 0 && uid % i64::from(count) == i64::from(id));
     use lightning_domain::risk::calc;
     use lightning_domain::risk::engine::restore_account;
     use lightning_domain::risk::{PositionRiskState, PositionSide, RiskStatus};
@@ -324,7 +340,8 @@ async fn hydrate_on(
         // An open position this build cannot price refuses the boot:
         // skipping it would drop its exposure from margin, liquidation and
         // funding while the account's used margin still counts it.
-        let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol_s) else {
+        let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol_s)
+        else {
             anyhow::bail!(
                 "positions user {user_id}: symbol {symbol_s:?} is not listed; \
                  list it or close the position before starting the OMS"
@@ -405,7 +422,18 @@ mod tests {
             .check_and_reserve_margin(7, 10_000)
             .expect("reserve margin");
         // Open a long: 10 lots @ 50_000 ticks, margin 10_000 atoms.
-        engine.on_fill(7, SYM, lightning_model::Side::Buy, 50_000, 10, 10_000, 1_000_000, 10, 50, 0);
+        engine.on_fill(
+            7,
+            SYM,
+            lightning_model::Side::Buy,
+            50_000,
+            10,
+            10_000,
+            1_000_000,
+            10,
+            50,
+            0,
+        );
         engine
     }
 
@@ -520,7 +548,9 @@ mod tests {
         for largest_first in [true, false] {
             // Boot as async_main does; a shard no user is in.
             let engine = RiskEngine::new();
-            hydrate_from_pg_for_shard(&engine, &pg, Some((65_000, 65_001))).await.unwrap();
+            hydrate_from_pg_for_shard(&engine, &pg, Some((65_000, 65_001)))
+                .await
+                .unwrap();
             let before = stored_fund(&pg).await;
             for uid in 1..=THREADS {
                 engine.initialize_account(uid, 1_000_000);
@@ -549,7 +579,9 @@ mod tests {
                         loop {
                             let done = producing.load(Ordering::Acquire) == 0;
                             match queue.pop() {
-                                Some(frame) => published.extend(fund_frame_for_publish(&engine, frame)),
+                                Some(frame) => {
+                                    published.extend(fund_frame_for_publish(&engine, frame))
+                                }
                                 None if done => break published,
                                 None => std::thread::yield_now(),
                             }

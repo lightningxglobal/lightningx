@@ -86,7 +86,10 @@ async fn data_klines_reads_the_klines_table() {
                 break;
             }
         }
-        assert!(std::time::Instant::now() < deadline, "lightning-data never came up");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lightning-data never came up"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
@@ -105,12 +108,27 @@ async fn data_klines_reads_the_klines_table() {
     assert_eq!(times(&bars), vec![600]);
 
     // (d) unsupported interval
-    assert!(klines(&http, &format!("symbol={SYMBOL}&interval=4h")).await.is_empty());
+    assert!(
+        klines(&http, &format!("symbol={SYMBOL}&interval=4h"))
+            .await
+            .is_empty()
+    );
 
     // (e) limit is clamped
-    assert_eq!(times(&klines(&http, &format!("symbol={SYMBOL}&limit=0")).await), vec![840]);
-    assert_eq!(times(&klines(&http, &format!("symbol={SYMBOL}&limit=-5")).await), vec![840]);
-    assert_eq!(klines(&http, &format!("symbol={SYMBOL}&limit=999999")).await.len(), 5);
+    assert_eq!(
+        times(&klines(&http, &format!("symbol={SYMBOL}&limit=0")).await),
+        vec![840]
+    );
+    assert_eq!(
+        times(&klines(&http, &format!("symbol={SYMBOL}&limit=-5")).await),
+        vec![840]
+    );
+    assert_eq!(
+        klines(&http, &format!("symbol={SYMBOL}&limit=999999"))
+            .await
+            .len(),
+        5
+    );
 
     // (f) unknown symbol
     assert!(klines(&http, "symbol=NOPE_USDT").await.is_empty());

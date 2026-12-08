@@ -88,7 +88,10 @@ impl WsReplySender {
             Self::Tokio(tx) => tx.try_send(message).is_ok(),
             Self::Oms { target, queue } => {
                 let held = OVERFLOW.with(|overflow| {
-                    overflow.borrow().as_ref().is_some_and(|pending| !pending.is_empty())
+                    overflow
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|pending| !pending.is_empty())
                 });
                 !held
                     && queue
@@ -167,7 +170,10 @@ mod tests {
     #[test]
     fn full_queue_holds_an_ordinary_frame_but_drops_a_droppable_one() {
         let queue: ReplyQueue = Arc::new(ArrayQueue::new(1));
-        let sender = WsReplySender::Oms { target: ReplyTarget::User(7), queue: queue.clone() };
+        let sender = WsReplySender::Oms {
+            target: ReplyTarget::User(7),
+            queue: queue.clone(),
+        };
         assert!(sender.try_send((vec![1], 0)).is_ok());
         with_reply_backpressure(|| {
             assert!(!sender.try_send_droppable((vec![9], 0)));

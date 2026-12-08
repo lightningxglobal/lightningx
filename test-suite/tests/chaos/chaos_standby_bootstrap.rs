@@ -25,14 +25,12 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::AeronClient;
 use common::*;
 use lightning_infra::db;
-use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
-use lightning_transport::aeron::aeron_transport::{
-    DeskOrderPublisher, DeskOrderUpdateSubscriber,
-};
-use lightning_model::{OrderUpdateKind, Side, TimeInForce};
+use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 
 static SRC_CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 static DST_CONTROL_PORT: common::LazyPort = common::LazyPort::new();
@@ -51,7 +49,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine", &mut cmd)
 }
 
-fn req(id: u64, side: Side, price: i64, qty: i64, stream: i32, tif: TimeInForce) -> NewOrderRequest {
+fn req(
+    id: u64,
+    side: Side,
+    price: i64,
+    qty: i64,
+    stream: i32,
+    tif: TimeInForce,
+) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 11,
@@ -134,8 +139,19 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
             // Real flow: 60 resting GTC orders both sides.
             for i in 0..60u64 {
                 let side = if i % 2 == 0 { Side::Buy } else { Side::Sell };
-                let price = if side == Side::Buy { 90 + (i % 8) as i64 } else { 103 + (i % 8) as i64 };
-                let r = req(next_id, side, price, 5 + (i % 9) as i64, resp_stream, TimeInForce::GTC);
+                let price = if side == Side::Buy {
+                    90 + (i % 8) as i64
+                } else {
+                    103 + (i % 8) as i64
+                };
+                let r = req(
+                    next_id,
+                    side,
+                    price,
+                    5 + (i % 9) as i64,
+                    resp_stream,
+                    TimeInForce::GTC,
+                );
                 wait_for("publish", Duration::from_secs(5), || {
                     client.do_work();
                     order_pub.publish_new_order(&r).ok()
@@ -145,7 +161,14 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
             }
             // One specifically tracked deep resting sell.
             let tracked = next_id;
-            let r = req(tracked, Side::Sell, 9_999, 42, resp_stream, TimeInForce::GTC);
+            let r = req(
+                tracked,
+                Side::Sell,
+                9_999,
+                42,
+                resp_stream,
+                TimeInForce::GTC,
+            );
             wait_for("publish tracked", Duration::from_secs(5), || {
                 client.do_work();
                 order_pub.publish_new_order(&r).ok()
@@ -197,29 +220,33 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
 
         // Wait until M2's engine finished replaying and is live (bogus-id
         // cancel echo probe).
-        wait_for("M2 engine live after bootstrap replay", Duration::from_secs(60), || {
-            let probe = CancelOrderRequest {
-                order_id: 777_777_777,
-                participant_id: 11,
-                response_stream_id: resp_stream,
-                _pad: [0; 4],
-            };
-            client2.do_work();
-            let _ = order_pub2.publish_cancel(&probe);
-            let until = Instant::now() + Duration::from_millis(400);
-            while Instant::now() < until {
+        wait_for(
+            "M2 engine live after bootstrap replay",
+            Duration::from_secs(60),
+            || {
+                let probe = CancelOrderRequest {
+                    order_id: 777_777_777,
+                    participant_id: 11,
+                    response_stream_id: resp_stream,
+                    _pad: [0; 4],
+                };
                 client2.do_work();
-                updates2.do_work();
-                while let Some(msg) = updates2.poll() {
-                    let kind = msg.kind();
-                    let oid: u64 = msg.order_id;
-                    if kind == Some(OrderUpdateKind::Canceled) && oid == 777_777_777 {
-                        return Some(());
+                let _ = order_pub2.publish_cancel(&probe);
+                let until = Instant::now() + Duration::from_millis(400);
+                while Instant::now() < until {
+                    client2.do_work();
+                    updates2.do_work();
+                    while let Some(msg) = updates2.poll() {
+                        let kind = msg.kind();
+                        let oid: u64 = msg.order_id;
+                        if kind == Some(OrderUpdateKind::Canceled) && oid == 777_777_777 {
+                            return Some(());
+                        }
                     }
                 }
-            }
-            None
-        });
+                None
+            },
+        );
 
         // ── The proof: cancel the order that rested on M1 before the kill.
         let cancel = CancelOrderRequest {
@@ -232,19 +259,23 @@ async fn fresh_machine_bootstraps_book_from_peer_archive() {
             client2.do_work();
             order_pub2.publish_cancel(&cancel).ok()
         });
-        let qty = wait_for("M1-era order cancelled on M2", Duration::from_secs(10), || {
-            client2.do_work();
-            updates2.do_work();
-            while let Some(msg) = updates2.poll() {
-                let kind = msg.kind();
-                let oid: u64 = msg.order_id;
-                if kind == Some(OrderUpdateKind::Canceled) && oid == resting_oid {
-                    let q: f64 = msg.fill_qty;
-                    return Some(q);
+        let qty = wait_for(
+            "M1-era order cancelled on M2",
+            Duration::from_secs(10),
+            || {
+                client2.do_work();
+                updates2.do_work();
+                while let Some(msg) = updates2.poll() {
+                    let kind = msg.kind();
+                    let oid: u64 = msg.order_id;
+                    if kind == Some(OrderUpdateKind::Canceled) && oid == resting_oid {
+                        let q: f64 = msg.fill_qty;
+                        return Some(q);
+                    }
                 }
-            }
-            None
-        });
+                None
+            },
+        );
         assert!(
             (qty - 42.0 * 1e-6).abs() < 1e-12,
             "tracked order must rest on M2 with its full M1 quantity (got {qty})"

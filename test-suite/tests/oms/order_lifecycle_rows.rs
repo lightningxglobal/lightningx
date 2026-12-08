@@ -43,7 +43,12 @@ fn log_file(name: &str) -> Stdio {
         .unwrap_or(Stdio::null())
 }
 
-fn spawn(name: &'static str, aeron_dir: &str, control: &str, extra: &[(&str, String)]) -> ProcGuard {
+fn spawn(
+    name: &'static str,
+    aeron_dir: &str,
+    control: &str,
+    extra: &[(&str, String)],
+) -> ProcGuard {
     let mut cmd = Command::new(service_bin::path(name));
     cmd.env("DATABASE_URL", pg_url())
         .env("AERON_DIR", aeron_dir)
@@ -106,7 +111,11 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
 }
 
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap()
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
 }
 
 async fn wait_ok(http: &reqwest::Client, url: &str, bearer: Option<&str>) {
@@ -128,11 +137,13 @@ async fn wait_ok(http: &reqwest::Client, url: &str, bearer: Option<&str>) {
 
 /// A user with a USDT wallet of `WALLET_ATOMS` and a JWT for them.
 async fn seeded_user(pg: &PgPool, email: &str) -> (i64, String) {
-    let id: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-        .bind(email)
-        .fetch_one(pg)
-        .await
-        .expect("user");
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+    )
+    .bind(email)
+    .fetch_one(pg)
+    .await
+    .expect("user");
     sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', $2, 0)")
         .bind(id)
         .bind(WALLET_ATOMS)
@@ -162,7 +173,8 @@ struct Row {
     created_at_ms: i64,
 }
 
-const ROW_SQL: &str = "SELECT id, status, reason, source, price_atoms, quantity_atoms, filled_atoms,
+const ROW_SQL: &str =
+    "SELECT id, status, reason, source, price_atoms, quantity_atoms, filled_atoms,
         (EXTRACT(EPOCH FROM created_at) * 1000)::bigint
     FROM orders";
 
@@ -193,14 +205,14 @@ async fn fetch_row(pg: &PgPool, key: &Key<'_>) -> Option<Row> {
             .fetch_optional(pg)
             .await
             .expect("row by id"),
-        Key::ClientOrderId(user, coid) => {
-            sqlx::query_as(&format!("{ROW_SQL} WHERE user_id = $1 AND client_order_id = $2"))
-                .bind(user)
-                .bind(coid)
-                .fetch_optional(pg)
-                .await
-                .expect("row by client order id")
-        }
+        Key::ClientOrderId(user, coid) => sqlx::query_as(&format!(
+            "{ROW_SQL} WHERE user_id = $1 AND client_order_id = $2"
+        ))
+        .bind(user)
+        .bind(coid)
+        .fetch_optional(pg)
+        .await
+        .expect("row by client order id"),
     };
     row.map(row_of)
 }
@@ -218,7 +230,10 @@ async fn expect_row(
     reason: Option<OrderReason>,
     source: OrderSource,
 ) -> Row {
-    let want = (i16::from(status.code()), reason.map(|r| i16::from(r.code())));
+    let want = (
+        i16::from(status.code()),
+        reason.map(|r| i16::from(r.code())),
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let row = loop {
         let row = fetch_row(pg, &key).await;
@@ -234,7 +249,10 @@ async fn expect_row(
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(row.source, i16::from(source.code()), "{what}: source");
-    assert!(row.price_atoms.is_some_and(|p| p > 0), "{what}: price {row:?}");
+    assert!(
+        row.price_atoms.is_some_and(|p| p > 0),
+        "{what}: price {row:?}"
+    );
 
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let engine_ns = loop {
@@ -250,7 +268,11 @@ async fn expect_row(
         if let Some(ns) = first {
             break ns;
         }
-        assert!(std::time::Instant::now() < deadline, "{what}: no engine event for order {}", row.id);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: no engine event for order {}",
+            row.id
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert!(
@@ -263,7 +285,13 @@ async fn expect_row(
     row
 }
 
-async fn rest_place(http: &reqwest::Client, rest: &str, token: &str, side: &str, price: f64) -> i64 {
+async fn rest_place(
+    http: &reqwest::Client,
+    rest: &str,
+    token: &str,
+    side: &str,
+    price: f64,
+) -> i64 {
     let response = http
         .post(format!("{rest}/api/orders"))
         .bearer_auth(token)
@@ -275,8 +303,14 @@ async fn rest_place(http: &reqwest::Client, rest: &str, token: &str, side: &str,
         .expect("place");
     let status = response.status();
     let body: Value = response.json().await.expect("place json");
-    assert!(status.is_success(), "REST {side} @ {price}: {status} {body}");
-    body["order_id"].as_str().and_then(|id| id.parse().ok()).unwrap_or_else(|| panic!("no order id in {body}"))
+    assert!(
+        status.is_success(),
+        "REST {side} @ {price}: {status} {body}"
+    );
+    body["order_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .unwrap_or_else(|| panic!("no order id in {body}"))
 }
 
 async fn ws_place(socket: &mut WsSocket, client_order_id: &str, time_in_force: &str, price: f64) {
@@ -286,7 +320,9 @@ async fn ws_place(socket: &mut WsSocket, client_order_id: &str, time_in_force: &
         "price": price.to_string(), "qty": "0.01",
     });
     socket
-        .write_frame(fastwebsockets::Frame::text(message.to_string().into_bytes().into()))
+        .write_frame(fastwebsockets::Frame::text(
+            message.to_string().into_bytes().into(),
+        ))
         .await
         .expect("ws place");
 }
@@ -294,14 +330,29 @@ async fn ws_place(socket: &mut WsSocket, client_order_id: &str, time_in_force: &
 /// The scenario of the module docs. `maker` and `taker` are funded
 /// `(user_id, token)` pairs; `rest` is the REST base URL, `ws_port` the
 /// WebSocket port.
-async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), taker: &(i64, String)) {
+async fn scenario(
+    pg: &PgPool,
+    rest: &str,
+    ws_port: u16,
+    maker: &(i64, String),
+    taker: &(i64, String),
+) {
     let http = http_client();
     let run = &uuid::Uuid::new_v4().simple().to_string()[..12];
     let since_ns = chrono::Utc::now().timestamp_nanos_opt().expect("ns clock");
 
     // 1. REST GTC rests, then a REST cancel.
     let resting = rest_place(&http, rest, &maker.1, "buy", 40_000.0).await;
-    expect_row(pg, since_ns, "REST GTC", Key::Id(resting), OrderStatus::Open, None, OrderSource::ApiRest).await;
+    expect_row(
+        pg,
+        since_ns,
+        "REST GTC",
+        Key::Id(resting),
+        OrderStatus::Open,
+        None,
+        OrderSource::ApiRest,
+    )
+    .await;
     let cancel = http
         .delete(format!("{rest}/api/orders?order_id={resting}"))
         .bearer_auth(&maker.1)
@@ -310,8 +361,13 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), 
         .expect("cancel");
     assert!(cancel.status().is_success(), "cancel: {}", cancel.status());
     expect_row(
-        pg, since_ns, "REST cancel", Key::Id(resting),
-        OrderStatus::Canceled, Some(OrderReason::UserCanceled), OrderSource::ApiRest,
+        pg,
+        since_ns,
+        "REST cancel",
+        Key::Id(resting),
+        OrderStatus::Canceled,
+        Some(OrderReason::UserCanceled),
+        OrderSource::ApiRest,
     )
     .await;
 
@@ -320,17 +376,40 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), 
     let ioc = format!("ioc-{run}");
     ws_place(&mut socket, &ioc, "ioc", 50_000.0).await;
     expect_row(
-        pg, since_ns, "WS IOC", Key::ClientOrderId(taker.0, &ioc),
-        OrderStatus::Canceled, Some(OrderReason::IocRemainder), OrderSource::ApiWs,
+        pg,
+        since_ns,
+        "WS IOC",
+        Key::ClientOrderId(taker.0, &ioc),
+        OrderStatus::Canceled,
+        Some(OrderReason::IocRemainder),
+        OrderSource::ApiWs,
     )
     .await;
 
     // 3. REST cross: the maker's sell rests, the taker's buy takes it.
     let sell = rest_place(&http, rest, &maker.1, "sell", 50_000.0).await;
-    expect_row(pg, since_ns, "REST maker", Key::Id(sell), OrderStatus::Open, None, OrderSource::ApiRest).await;
+    expect_row(
+        pg,
+        since_ns,
+        "REST maker",
+        Key::Id(sell),
+        OrderStatus::Open,
+        None,
+        OrderSource::ApiRest,
+    )
+    .await;
     let buy = rest_place(&http, rest, &taker.1, "buy", 50_000.0).await;
     for (what, id) in [("REST taker", buy), ("REST maker filled", sell)] {
-        let row = expect_row(pg, since_ns, what, Key::Id(id), OrderStatus::Filled, None, OrderSource::ApiRest).await;
+        let row = expect_row(
+            pg,
+            since_ns,
+            what,
+            Key::Id(id),
+            OrderStatus::Filled,
+            None,
+            OrderSource::ApiRest,
+        )
+        .await;
         assert_eq!(row.filled_atoms, row.quantity_atoms, "{what}: fully filled");
     }
 
@@ -338,8 +417,13 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, maker: &(i64, String), 
     let band = format!("band-{run}");
     ws_place(&mut socket, &band, "gtc", 60_000.0).await;
     let rejected = expect_row(
-        pg, since_ns, "WS out of band", Key::ClientOrderId(taker.0, &band),
-        OrderStatus::Rejected, Some(OrderReason::PriceOutOfBand), OrderSource::ApiWs,
+        pg,
+        since_ns,
+        "WS out of band",
+        Key::ClientOrderId(taker.0, &band),
+        OrderStatus::Rejected,
+        Some(OrderReason::PriceOutOfBand),
+        OrderSource::ApiWs,
     )
     .await;
     assert_eq!(rejected.filled_atoms, 0);
@@ -401,7 +485,12 @@ async fn split_rows() {
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
     // One OMS shard owns every user.
     let one_shard = ("OMS_SHARD_COUNT", "1".to_string());
-    let _engine = spawn("exchange-engine", &aeron_dir, &control, &[one_shard.clone()]);
+    let _engine = spawn(
+        "exchange-engine",
+        &aeron_dir,
+        &control,
+        &[one_shard.clone()],
+    );
     let _pg_writer = spawn("pg-writer", &aeron_dir, &control, &[one_shard.clone()]);
     let _oms = spawn(
         "oms",
@@ -449,7 +538,9 @@ async fn split_rows() {
             .json()
             .await
             .expect("transfer json");
-        let transfer = reply["transfer_id"].as_i64().unwrap_or_else(|| panic!("transfer: {reply}"));
+        let transfer = reply["transfer_id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("transfer: {reply}"));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let status: i16 = sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1")
@@ -460,7 +551,10 @@ async fn split_rows() {
             if status == i16::from(lightning_model::TransferStatus::Done.code()) {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "transfer {transfer} never turned Done");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "transfer {transfer} never turned Done"
+            );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         users.push(user);

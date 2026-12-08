@@ -1,3 +1,7 @@
+use fastwebsockets::{Frame, OpCode, Payload, WebSocketWrite};
+use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
 /// Write actor pool: N tasks each driving M connections via FuturesUnordered.
 ///
 /// Instead of one handler task per connection doing both reads and writes
@@ -8,10 +12,6 @@
 /// wakes 8 write actors instead of 20K handler tasks — 2500× fewer scheduler
 /// round-trips for the write path.
 use lightning_transport::tracer::{ExchangeTracer, MS_WS_RESPONSE_SENT};
-use fastwebsockets::{Frame, OpCode, Payload, WebSocketWrite};
-use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};

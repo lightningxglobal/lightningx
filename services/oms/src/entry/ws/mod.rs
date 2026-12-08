@@ -1,24 +1,24 @@
-use lightning_storage::pg::account_repository::AccountRepository;
-use crate::entry::rest::AppState;
-use lightning_domain::counter_shard::owner_shard_for_user_id;
-use lightning_domain::money::AccountBalance;
 use crate::conn::read_actor::{ConnMarketInfo, ReadConn};
-use lightning_matching_core::engine::MatchingEngine;
-use lightning_model::OrderStatus;
-use lightning_matching_core::order::{Order, Side};
 use crate::entry::order_input::{Amount, PlaceOrderInput};
-use lightning_model::{ClientOrderId, OrderReason};
-use lightning_transport::aeron::counter_forward::{
-    CounterForwardCancel, CounterForwardMsg, CounterForwardNewOrder, CounterForwardOrderMeta,
-};
-use lightning_transport::gateway_link::ws_reply::WsReplySender;
-use lightning_domain::user::user_service;
-use lightning_transport::wire::ws_sbe;
+use crate::entry::rest::AppState;
 use axum::extract::{Request, State};
 use axum::response::Response;
 use dashmap::DashMap as ActorConnMap;
 use dashmap::DashMap;
-use fastwebsockets::{upgrade, Frame, OpCode};
+use fastwebsockets::{Frame, OpCode, upgrade};
+use lightning_domain::counter_shard::owner_shard_for_user_id;
+use lightning_domain::money::AccountBalance;
+use lightning_domain::user::user_service;
+use lightning_matching_core::engine::MatchingEngine;
+use lightning_matching_core::order::{Order, Side};
+use lightning_model::OrderStatus;
+use lightning_model::{ClientOrderId, OrderReason};
+use lightning_storage::pg::account_repository::AccountRepository;
+use lightning_transport::aeron::counter_forward::{
+    CounterForwardCancel, CounterForwardMsg, CounterForwardNewOrder, CounterForwardOrderMeta,
+};
+use lightning_transport::gateway_link::ws_reply::WsReplySender;
+use lightning_transport::wire::ws_sbe;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -29,20 +29,20 @@ use tokio::io as tio;
 use tokio::sync::mpsc;
 
 mod config;
+mod depth;
 mod message;
 mod session;
-mod depth;
 mod trading;
 
 use config::*;
+pub use depth::*;
 use message::*;
 pub use session::*;
-pub use depth::*;
 pub use trading::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{build_depth_json, market_price_band_from_levels, ClientMsg};
+    use super::{ClientMsg, build_depth_json, market_price_band_from_levels};
     use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
     use lightning_matching_core::order::{Order, Side, TimeInForce};
     use serde_json::Value;
@@ -82,7 +82,10 @@ mod tests {
                 assert_eq!(input.symbol, "BTC_USDT");
                 assert_eq!(input.side, "buy");
                 assert_eq!(input.order_type, "limit");
-                assert_eq!(input.price, Amount::Value(AmountAtoms::from_atoms(500_000_000_000)));
+                assert_eq!(
+                    input.price,
+                    Amount::Value(AmountAtoms::from_atoms(500_000_000_000))
+                );
                 assert_eq!(input.qty, Amount::Value(AmountAtoms::from_atoms(100_000)));
             }
             _ => panic!("expected place_order"),
@@ -98,13 +101,20 @@ mod tests {
             r#"{"type":"place_order","client_order_id":"a","symbol":"BTC_USDT","side":"buy","price":5000.0,"qty":"1"}"#,
             r#"{"type":"place_order","client_order_id":7,"symbol":"BTC_USDT","side":"buy","price":5000,"qty":"1"}"#,
         ] {
-            let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(text) else { panic!("not a place order") };
+            let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(text) else {
+                panic!("not a place order")
+            };
             assert_eq!(input.price, Amount::Invalid, "{text}");
         }
         let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(
             r#"{"type":"place_order","client_order_id":7,"symbol":"BTC_USDT","side":"buy","price":"1","qty":1}"#,
-        ) else { panic!("not a place order") };
-        assert_eq!((input.qty, input.client_order_id.as_deref()), (Amount::Invalid, Some("")));
+        ) else {
+            panic!("not a place order")
+        };
+        assert_eq!(
+            (input.qty, input.client_order_id.as_deref()),
+            (Amount::Invalid, Some(""))
+        );
     }
 
     /// `"price": null` is an absent price on the fast path, as in the full
@@ -113,7 +123,9 @@ mod tests {
     fn ws_json_null_price_is_absent() {
         use crate::entry::order_input::{Amount, PlaceOrderInput};
         let text = r#"{"type":"place_order","client_order_id":"a","symbol":"BTC_USDT","side":"buy","order_type":"market","price": null,"qty":"1"}"#;
-        let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(text) else { panic!("not a place order") };
+        let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(text) else {
+            panic!("not a place order")
+        };
         assert_eq!(input.price, Amount::Absent);
         let full = PlaceOrderInput::from_json(&serde_json::from_str(text).unwrap());
         assert_eq!(full.price, input.price);
@@ -184,7 +196,9 @@ mod tests {
     /// order handler then rejects the symbol.
     #[test]
     fn binary_order_for_an_unlisted_symbol_parses() {
-        let bytes = lightning_transport::wire::ws_sbe::encode_client_place_order(9, "ZZZ_USDT", 1, 1, 100, 5);
+        let bytes = lightning_transport::wire::ws_sbe::encode_client_place_order(
+            9, "ZZZ_USDT", 1, 1, 100, 5,
+        );
         match ClientMsg::parse_binary(&bytes) {
             Some(ClientMsg::PlaceOrder(input)) => assert_eq!(input.symbol, "ZZZ_USDT"),
             _ => panic!("not a place order"),
@@ -202,10 +216,20 @@ mod tests {
             _ => panic!("not a place order"),
         };
         let input = parse(&encode_client_place_order(42, "BTC_USDT", 2, 3, 100, 5));
-        assert_eq!((input.side.as_str(), input.order_type.as_str()), ("sell", "fok"));
+        assert_eq!(
+            (input.side.as_str(), input.order_type.as_str()),
+            ("sell", "fok")
+        );
         assert_eq!(input.client_order_id.as_deref(), Some("42"));
         let input = parse(&encode_client_place_order(0, "BTC_USDT", 1, 1, 100, 5));
-        assert_eq!((input.side.as_str(), input.order_type.as_str(), input.client_order_id), ("buy", "limit", None));
+        assert_eq!(
+            (
+                input.side.as_str(),
+                input.order_type.as_str(),
+                input.client_order_id
+            ),
+            ("buy", "limit", None)
+        );
         let input = parse(&encode_client_place_order(1, "BTC_USDT", 0, 0, 100, 5));
         assert_eq!((input.side.as_str(), input.order_type.as_str()), ("", ""));
         let market = parse(&encode_client_place_order(1, "BTC_USDT", 1, 2, 0, 5));

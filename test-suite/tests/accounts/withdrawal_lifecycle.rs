@@ -10,8 +10,8 @@
 //!     6. conservation: balance == initial − Σ(confirmed debits), and
 //!        frozen returns to 0 after every request resolves.
 
-use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_infra::db;
+use lightning_storage::pg::account_repository::AccountRepository;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -48,12 +48,14 @@ async fn make_funded_user(pg: &PgPool) -> i64 {
 }
 
 async fn balance(pg: &PgPool, user: i64) -> (i64, i64) {
-    sqlx::query_as("SELECT balance_atoms, frozen_atoms FROM accounts WHERE user_id = $1 AND asset = $2")
-        .bind(user)
-        .bind(USDT)
-        .fetch_one(pg)
-        .await
-        .expect("balance")
+    sqlx::query_as(
+        "SELECT balance_atoms, frozen_atoms FROM accounts WHERE user_id = $1 AND asset = $2",
+    )
+    .bind(user)
+    .bind(USDT)
+    .fetch_one(pg)
+    .await
+    .expect("balance")
 }
 
 async fn cleanup(pg: &PgPool, user: i64) {
@@ -88,24 +90,45 @@ async fn confirm_path_debits_exactly_once() {
     assert_eq!(f, amount + FEE);
 
     // approve → broadcast (no balance change).
-    assert!(repo.set_withdrawal_status(id, "pending", "approved", None).await.unwrap());
-    assert!(repo.set_withdrawal_status(id, "approved", "broadcast", Some("0xsent")).await.unwrap());
+    assert!(
+        repo.set_withdrawal_status(id, "pending", "approved", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.set_withdrawal_status(id, "approved", "broadcast", Some("0xsent"))
+            .await
+            .unwrap()
+    );
     let (b, f) = balance(&pg, user).await;
-    assert_eq!((b, f), (INITIAL, amount + FEE), "approve/broadcast don't move funds");
+    assert_eq!(
+        (b, f),
+        (INITIAL, amount + FEE),
+        "approve/broadcast don't move funds"
+    );
 
     // confirm → debit.
-    assert!(repo.confirm_withdrawal(id, "0xsent").await.unwrap(), "first confirm debits");
+    assert!(
+        repo.confirm_withdrawal(id, "0xsent").await.unwrap(),
+        "first confirm debits"
+    );
     let (b, f) = balance(&pg, user).await;
     assert_eq!(b, INITIAL - amount - FEE, "balance debited by amount+fee");
     assert_eq!(f, 0, "frozen released");
 
     // re-confirm → idempotent no-op.
-    assert!(!repo.confirm_withdrawal(id, "0xsent").await.unwrap(), "re-confirm is a no-op");
+    assert!(
+        !repo.confirm_withdrawal(id, "0xsent").await.unwrap(),
+        "re-confirm is a no-op"
+    );
     let (b2, f2) = balance(&pg, user).await;
     assert_eq!((b2, f2), (b, f), "no double debit");
 
     // fail after confirm → rejected (terminal).
-    assert!(repo.fail_withdrawal(id, "late").await.is_err(), "cannot fail a confirmed withdrawal");
+    assert!(
+        repo.fail_withdrawal(id, "late").await.is_err(),
+        "cannot fail a confirmed withdrawal"
+    );
 
     cleanup(&pg, user).await;
 }
@@ -124,18 +147,29 @@ async fn fail_path_releases_exactly_once() {
         .request_withdrawal(user, USDT, "TRON", "Taddr", amount, FEE)
         .await
         .expect("request");
-    repo.set_withdrawal_status(id, "pending", "approved", None).await.unwrap();
+    repo.set_withdrawal_status(id, "pending", "approved", None)
+        .await
+        .unwrap();
 
     // fail → release the freeze, funds spendable again.
-    assert!(repo.fail_withdrawal(id, "chain rejected").await.unwrap(), "first fail releases");
+    assert!(
+        repo.fail_withdrawal(id, "chain rejected").await.unwrap(),
+        "first fail releases"
+    );
     let (b, f) = balance(&pg, user).await;
     assert_eq!(b, INITIAL, "balance never debited");
     assert_eq!(f, 0, "freeze released in full");
 
     // re-fail → idempotent.
-    assert!(!repo.fail_withdrawal(id, "again").await.unwrap(), "re-fail is a no-op");
+    assert!(
+        !repo.fail_withdrawal(id, "again").await.unwrap(),
+        "re-fail is a no-op"
+    );
     // confirm after fail → rejected.
-    assert!(repo.confirm_withdrawal(id, "0x").await.is_err(), "cannot confirm a failed withdrawal");
+    assert!(
+        repo.confirm_withdrawal(id, "0x").await.is_err(),
+        "cannot confirm a failed withdrawal"
+    );
     let (b2, f2) = balance(&pg, user).await;
     assert_eq!((b2, f2), (INITIAL, 0), "no spurious movement");
 
@@ -180,12 +214,18 @@ async fn conservation_across_mixed_outcomes() {
 
     // Two confirmed, one failed.
     let mut debited = 0i64;
-    for (amt, confirm) in [(100_000_000_000, true), (200_000_000_000, false), (150_000_000_000, true)] {
+    for (amt, confirm) in [
+        (100_000_000_000, true),
+        (200_000_000_000, false),
+        (150_000_000_000, true),
+    ] {
         let (id, _) = repo
             .request_withdrawal(user, USDT, "TRON", "Taddr", amt, FEE)
             .await
             .expect("request");
-        repo.set_withdrawal_status(id, "pending", "approved", None).await.unwrap();
+        repo.set_withdrawal_status(id, "pending", "approved", None)
+            .await
+            .unwrap();
         if confirm {
             repo.confirm_withdrawal(id, "0x").await.unwrap();
             debited += amt + FEE;
@@ -194,7 +234,11 @@ async fn conservation_across_mixed_outcomes() {
         }
     }
     let (b, f) = balance(&pg, user).await;
-    assert_eq!(b, INITIAL - debited, "balance == initial − Σ confirmed debits");
+    assert_eq!(
+        b,
+        INITIAL - debited,
+        "balance == initial − Σ confirmed debits"
+    );
     assert_eq!(f, 0, "no funds left frozen after all resolve");
 
     // Audit conservation: net of (freeze − release − debit) on frozen
@@ -211,7 +255,11 @@ async fn conservation_across_mixed_outcomes() {
     .fetch_one(&pg)
     .await
     .expect("audit sums");
-    assert_eq!(frz, rel + deb, "every freeze is matched by a release or a debit");
+    assert_eq!(
+        frz,
+        rel + deb,
+        "every freeze is matched by a release or a debit"
+    );
 
     cleanup(&pg, user).await;
 }

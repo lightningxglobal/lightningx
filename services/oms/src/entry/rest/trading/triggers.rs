@@ -34,7 +34,11 @@ pub(crate) async fn handle_place_trigger(
     }
     use lightning_model::OrderReason;
     let invalid = |reason: OrderReason| {
-        (StatusCode::BAD_REQUEST, Json(json!({"error": reason.name(), "reason": reason.name()}))).into_response()
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": reason.name(), "reason": reason.name()})),
+        )
+            .into_response()
     };
     let side = match req.side.as_str() {
         "buy" => Side::Buy,
@@ -50,7 +54,8 @@ pub(crate) async fn handle_place_trigger(
             return invalid(OrderReason::InvalidOrderType);
         }
     };
-    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol) else {
+    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol)
+    else {
         return invalid(OrderReason::InvalidSymbol);
     };
     use crate::entry::order_input::Amount;
@@ -99,7 +104,9 @@ pub(crate) async fn handle_place_trigger(
     } else {
         (lightning_model::OrderType::Limit, TimeInForce::GTC)
     };
-    let id = s.next_order_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
+    let id = s
+        .next_order_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
     if let Err(e) = sqlx::query(
         "INSERT INTO orders
             (id, user_id, symbol, side, order_type, time_in_force, source, price_atoms,
@@ -122,7 +129,11 @@ pub(crate) async fn handle_place_trigger(
     {
         tracing::warn!("trigger order insert failed: {e}");
         let busy = OrderReason::SystemBusy;
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": busy.name(), "reason": busy.name()}))).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": busy.name(), "reason": busy.name()})),
+        )
+            .into_response();
     }
     // Memory AFTER durable insert: a crash in between just re-hydrates it.
     s.trigger_books
@@ -141,16 +152,28 @@ pub(crate) async fn handle_place_trigger(
                 qty_lots,
             },
         );
-    (StatusCode::OK, Json(json!({"order_id": id.to_string(), "status": "untriggered"}))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({"order_id": id.to_string(), "status": "untriggered"})),
+    )
+        .into_response()
 }
 
 /// Cancel one untriggered trigger order (`DELETE /api/orders?order_id=`
 /// dispatches here for a row in status `untriggered`); 404 when it is not
 /// the caller's or has fired meanwhile.
-pub(crate) async fn cancel_trigger_order(s: &AppState, user_id: i64, id: i64) -> axum::response::Response {
+pub(crate) async fn cancel_trigger_order(
+    s: &AppState,
+    user_id: i64,
+    id: i64,
+) -> axum::response::Response {
     // The trigger's book entry (its fields never change after insert).
     let db_error = |e: sqlx::Error| {
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()
     };
     let row: Option<(String, i16, i64)> = match sqlx::query_as(
         "SELECT symbol, trigger_direction, trigger_price_atoms
@@ -179,10 +202,15 @@ pub(crate) async fn cancel_trigger_order(s: &AppState, user_id: i64, id: i64) ->
         )
             .into_response();
     };
-    let direction = u8::try_from(direction).ok().and_then(lightning_model::TriggerDirection::from_code);
+    let direction = u8::try_from(direction)
+        .ok()
+        .and_then(lightning_model::TriggerDirection::from_code);
     let rules = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol);
-    if let (Some(book), Some(direction), Some(rules)) = (s.trigger_books.get(&symbol), direction, rules) {
-        book.lock().remove(direction, trigger_atoms / rules.price_tick_atoms, id);
+    if let (Some(book), Some(direction), Some(rules)) =
+        (s.trigger_books.get(&symbol), direction, rules)
+    {
+        book.lock()
+            .remove(direction, trigger_atoms / rules.price_tick_atoms, id);
     }
     (
         StatusCode::OK,
@@ -194,13 +222,17 @@ pub(crate) async fn cancel_trigger_order(s: &AppState, user_id: i64, id: i64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
 
     /// A trigger on a well-formed but unlisted symbol is a 400, not a panic.
     #[tokio::test]
     async fn trigger_for_an_unlisted_symbol_is_rejected() {
         let state = crate::entry::rest::test_state(7);
-        let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+        let claims = user_service::Claims {
+            sub: 7,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         let req = PlaceTriggerRequest {
             symbol: "ZZZ_USDT".into(),
             side: "sell".into(),
@@ -211,13 +243,17 @@ mod tests {
             trigger_when: None,
         };
         let response = tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_trigger(State(state), HeaderMap::new(), JsonBody(req)).await.into_response()
+            handle_place_trigger(State(state), HeaderMap::new(), JsonBody(req))
+                .await
+                .into_response()
         }))
         .await
         .expect("handler must not panic");
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"error": "invalid_symbol", "reason": "invalid_symbol"}),
@@ -229,32 +265,64 @@ mod tests {
     async fn trigger_rejects_json_numbers() {
         let state = crate::entry::rest::test_state(7);
         for (body, reason) in [
-            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
-                    "trigger_price": 100, "quantity": "1"}), "invalid_price"),
-            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
-                    "trigger_price": "100", "price": 99, "quantity": "1"}), "invalid_price"),
-            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
-                    "trigger_price": "100", "quantity": 1}), "invalid_quantity"),
-            (json!({"symbol": "BTC_USDT", "side": "long", "order_type": "market",
-                    "trigger_price": "100", "quantity": "1"}), "invalid_side"),
-            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "stop",
-                    "trigger_price": "100", "quantity": "1"}), "invalid_order_type"),
-            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
-                    "trigger_price": "100", "quantity": "1"}), "invalid_price"),
-            (json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
-                    "trigger_price": "100", "quantity": "1", "trigger_when": "sideways"}), "invalid_order_type"),
+            (
+                json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
+                    "trigger_price": 100, "quantity": "1"}),
+                "invalid_price",
+            ),
+            (
+                json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
+                    "trigger_price": "100", "price": 99, "quantity": "1"}),
+                "invalid_price",
+            ),
+            (
+                json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
+                    "trigger_price": "100", "quantity": 1}),
+                "invalid_quantity",
+            ),
+            (
+                json!({"symbol": "BTC_USDT", "side": "long", "order_type": "market",
+                    "trigger_price": "100", "quantity": "1"}),
+                "invalid_side",
+            ),
+            (
+                json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "stop",
+                    "trigger_price": "100", "quantity": "1"}),
+                "invalid_order_type",
+            ),
+            (
+                json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
+                    "trigger_price": "100", "quantity": "1"}),
+                "invalid_price",
+            ),
+            (
+                json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
+                    "trigger_price": "100", "quantity": "1", "trigger_when": "sideways"}),
+                "invalid_order_type",
+            ),
         ] {
-            let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+            let claims = user_service::Claims {
+                sub: 7,
+                email: String::new(),
+                exp: usize::MAX,
+            };
             let req: PlaceTriggerRequest = serde_json::from_value(body).unwrap();
             let s = state.clone();
             let response = tokio::spawn(with_principal(Principal::User(claims), async move {
-                handle_place_trigger(State(s), HeaderMap::new(), JsonBody(req)).await.into_response()
+                handle_place_trigger(State(s), HeaderMap::new(), JsonBody(req))
+                    .await
+                    .into_response()
             }))
             .await
             .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": reason, "reason": reason}));
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"error": reason, "reason": reason})
+            );
         }
     }
 }

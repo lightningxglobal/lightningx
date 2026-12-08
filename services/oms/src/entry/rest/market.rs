@@ -17,7 +17,9 @@ pub(super) async fn handle_tickers(State(s): State<AppState>) -> impl IntoRespon
         let mut tickers: Vec<Value> = Vec::with_capacity(s.last_ticker.len());
         for entry in s.last_ticker.iter() {
             // Each cached value is SBE TICKER_MSG bytes. Decode on demand for REST.
-            let Some(json) = lightning_transport::wire::ws_sbe::decode_ticker_for_rest(entry.value()) else {
+            let Some(json) =
+                lightning_transport::wire::ws_sbe::decode_ticker_for_rest(entry.value())
+            else {
                 continue;
             };
             tickers.push(json);

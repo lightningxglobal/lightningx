@@ -64,7 +64,11 @@ pub(crate) mod tests {
     pub(crate) type Pushed = (i64, i64, i64, i64, i64, i64, u8);
 
     /// Registers a personal channel for `user_id` and returns its receiver.
-    pub(crate) fn connect(user_tx: &UserTxRegistry, user_id: i64, capacity: usize) -> mpsc::Receiver<(Vec<u8>, u64)> {
+    pub(crate) fn connect(
+        user_tx: &UserTxRegistry,
+        user_id: i64,
+        capacity: usize,
+    ) -> mpsc::Receiver<(Vec<u8>, u64)> {
         let (tx, rx) = mpsc::channel(capacity);
         user_tx.register(user_id, tx);
         rx
@@ -79,7 +83,15 @@ pub(crate) mod tests {
 
     pub(crate) fn as_pushed(v: AccountView) -> Pushed {
         let status = v.status.to_u8();
-        (v.equity, v.available, v.used_margin, v.order_margin, v.unrealized_pnl, v.transferable, status)
+        (
+            v.equity,
+            v.available,
+            v.used_margin,
+            v.order_margin,
+            v.unrealized_pnl,
+            v.transferable,
+            status,
+        )
     }
 
     #[test]
@@ -92,7 +104,10 @@ pub(crate) mod tests {
         let mut rx = connect(&user_tx, 7, 1);
         push_stored(&user_tx, &engine, 7);
         push_marked(&user_tx, &engine, 7); // channel full: dropped
-        assert_eq!(pushed(&mut rx), vec![as_pushed(engine.account_view(7).unwrap())]);
+        assert_eq!(
+            pushed(&mut rx),
+            vec![as_pushed(engine.account_view(7).unwrap())]
+        );
     }
 
     /// Split mode, inside settlement's reply backpressure: a full reply
@@ -101,13 +116,16 @@ pub(crate) mod tests {
     fn full_reply_queue_drops_the_push_under_backpressure() {
         use crossbeam_queue::ArrayQueue;
         use lightning_transport::gateway_link::ws_reply::{
-            with_reply_backpressure, QueuedReply, ReplyTarget, WsReplySender,
+            QueuedReply, ReplyTarget, WsReplySender, with_reply_backpressure,
         };
         let engine = RiskEngine::new();
         engine.transfer_in(7, 1_000, |_| {}).unwrap();
         let queue = std::sync::Arc::new(ArrayQueue::<QueuedReply>::new(1));
         let user_tx = UserTxRegistry::new();
-        let sender = WsReplySender::Oms { target: ReplyTarget::User(7), queue: queue.clone() };
+        let sender = WsReplySender::Oms {
+            target: ReplyTarget::User(7),
+            queue: queue.clone(),
+        };
         sender.try_send((vec![1], 0)).unwrap();
         user_tx.register_sender(7, sender);
 
@@ -116,7 +134,10 @@ pub(crate) mod tests {
             push_marked(&user_tx, &engine, 7);
             assert_eq!(queue.pop().unwrap().payload, vec![1]);
         });
-        assert!(queue.pop().is_none(), "an account push was held and flushed");
+        assert!(
+            queue.pop().is_none(),
+            "an account push was held and flushed"
+        );
     }
 
     /// What a forwarded fill sends to the ingress desk is the frame a local

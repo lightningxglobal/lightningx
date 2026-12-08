@@ -41,7 +41,7 @@ use lightning_transport::aeron::aeron_channels::{
 };
 use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
 use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
-use lightning_transport::{side_to_wire, tif_to_wire, OrderUpdateMsg};
+use lightning_transport::{OrderUpdateMsg, side_to_wire, tif_to_wire};
 
 const SYMBOL: &str = "BTC_USDT";
 const PRICE: i64 = 100;
@@ -65,7 +65,11 @@ enum KillAt {
     JustAfterRow,
     JustBeforeRow,
 }
-const KILL_POINTS: [KillAt; RESTARTS] = [KillAt::MidStream, KillAt::JustAfterRow, KillAt::JustBeforeRow];
+const KILL_POINTS: [KillAt; RESTARTS] = [
+    KillAt::MidStream,
+    KillAt::JustAfterRow,
+    KillAt::JustBeforeRow,
+];
 
 /// The engine's output, appended to `$TMPDIR/snappos-engine-<test pid>.log`.
 fn log_file() -> Stdio {
@@ -125,7 +129,9 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
         eprintln!("skip: no PG");
         return;
     };
-    lightning_infra::db::run_migrations(&pg).await.expect("migrations");
+    lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect("migrations");
     let _drill_guard = DrillGuard::acquire();
     let Ok(driver) = start_archiving_driver(&jar, free_port()) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
@@ -156,9 +162,12 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
             AeronClient::new(&aeron_dir).ok().map(Arc::new)
         });
         let resp = order_update_stream_for_desk(0);
-        let mut order_pub =
-            DeskOrderPublisher::new(client.clone(), &orders_channel(), orders_stream_for_symbol(SYMBOL))
-                .expect("publisher");
+        let mut order_pub = DeskOrderPublisher::new(
+            client.clone(),
+            &orders_channel(),
+            orders_stream_for_symbol(SYMBOL),
+        )
+        .expect("publisher");
         let mut updates =
             DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), resp)
                 .expect("subscriber");
@@ -202,7 +211,13 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
         wait_for("publish maker", Duration::from_secs(5), || {
             client.do_work();
             order_pub
-                .publish_new_order(&order(MAKER_ID, Side::Sell, MAKER_LOTS, resp, TimeInForce::GTC))
+                .publish_new_order(&order(
+                    MAKER_ID,
+                    Side::Sell,
+                    MAKER_LOTS,
+                    resp,
+                    TimeInForce::GTC,
+                ))
                 .ok()
         });
 
@@ -304,7 +319,10 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
             // tried only now and then would rarely get through.
             let mut probe_pending = false;
             'live: loop {
-                assert!(boot.elapsed() < Duration::from_secs(120), "round {round}: engine not live after restart");
+                assert!(
+                    boot.elapsed() < Duration::from_secs(120),
+                    "round {round}: engine not live after restart"
+                );
                 if last_probe.elapsed() >= Duration::from_millis(200) {
                     last_probe = Instant::now();
                     assert_alive(&mut engine, "the restart");
@@ -324,7 +342,10 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
                     }
                 }
             }
-            eprintln!("round {round}: live again {} ms after the restart", boot.elapsed().as_millis());
+            eprintln!(
+                "round {round}: live again {} ms after the restart",
+                boot.elapsed().as_millis()
+            );
         }
 
         // One more 1-lot buy with a known id: its execution gives the
@@ -352,7 +373,13 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
         wait_for("publish sweep", PUBLISH_WAIT, || {
             client.do_work();
             order_pub
-                .publish_new_order(&order(SWEEP_ID, Side::Buy, MAKER_LOTS, resp, TimeInForce::IOC))
+                .publish_new_order(&order(
+                    SWEEP_ID,
+                    Side::Buy,
+                    MAKER_LOTS,
+                    resp,
+                    TimeInForce::IOC,
+                ))
                 .ok()
         });
         let mut swept_qty = 0.0f64;
@@ -383,7 +410,11 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
         expected,
         "maker remainder after {RESTARTS} restarts: {} lots {} (published {buys} 1-lot buys)",
         (swept - expected).abs(),
-        if swept > expected { "too many: buys were skipped" } else { "too few: buys ran twice" },
+        if swept > expected {
+            "too many: buys were skipped"
+        } else {
+            "too few: buys ran twice"
+        },
     );
     sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
         .bind(SYMBOL)
@@ -398,7 +429,9 @@ async fn a_snapshot_tagged_with_the_archive_position_is_never_loaded() {
         eprintln!("skip: no PG");
         return;
     };
-    lightning_infra::db::run_migrations(&pg).await.expect("migrations");
+    lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect("migrations");
     const SYM: &str = "SNAPPOS_KIND_TEST";
     sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
         .bind(SYM)
@@ -412,7 +445,10 @@ async fn a_snapshot_tagged_with_the_archive_position_is_never_loaded() {
     };
     use lightning_matching_core::recovery::engine_snapshot::{load_latest, save};
     save(&pg, SYM, &snap, 4, 1_000).await.expect("save");
-    let (_, rec, pos) = load_latest(&pg, SYM).await.expect("load").expect("the applied-position row loads");
+    let (_, rec, pos) = load_latest(&pg, SYM)
+        .await
+        .expect("load")
+        .expect("the applied-position row loads");
     assert_eq!((rec, pos), (4, 1_000));
 
     // A newer row as an engine before position_kind writes it: the column
@@ -427,8 +463,15 @@ async fn a_snapshot_tagged_with_the_archive_position_is_never_loaded() {
     .execute(&pg)
     .await
     .expect("insert an old-style row");
-    let (_, rec, pos) = load_latest(&pg, SYM).await.expect("load").expect("the older applied-position row");
-    assert_eq!((rec, pos), (4, 1_000), "the archive-position row must be skipped");
+    let (_, rec, pos) = load_latest(&pg, SYM)
+        .await
+        .expect("load")
+        .expect("the older applied-position row");
+    assert_eq!(
+        (rec, pos),
+        (4, 1_000),
+        "the archive-position row must be skipped"
+    );
 
     sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
         .bind(SYM)

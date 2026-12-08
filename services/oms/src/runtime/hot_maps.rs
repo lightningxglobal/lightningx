@@ -72,7 +72,12 @@ where
             let capacity = map.capacity();
             if watch.grew(capacity) {
                 grows.inc();
-                tracing::warn!(map = name, capacity, len = map.len(), "hot map grew past its boot capacity");
+                tracing::warn!(
+                    map = name,
+                    capacity,
+                    len = map.len(),
+                    "hot map grew past its boot capacity"
+                );
             }
         }
     });
@@ -95,7 +100,10 @@ mod tests {
             }
             for map in &maps {
                 let before = map.capacity();
-                assert!(before >= capacity * headroom_pct / 100, "every shard keeps its headroom");
+                assert!(
+                    before >= capacity * headroom_pct / 100,
+                    "every shard keeps its headroom"
+                );
                 // OMS order ids are sequential within a desk's id range.
                 let base = 3_000_000_000u64;
                 for id in base..base + capacity as u64 {
@@ -110,7 +118,8 @@ mod tests {
     #[test]
     fn pending_maps_have_at_least_500k_usable_slots() {
         for shards in [2, 4, 16, 64, 128, 256, 1024] {
-            let map: DashMap<u64, u64> = DashMap::with_capacity_and_shard_amount(PENDING_MAP_CAPACITY, shards);
+            let map: DashMap<u64, u64> =
+                DashMap::with_capacity_and_shard_amount(PENDING_MAP_CAPACITY, shards);
             assert_eq!(map.capacity(), 917_504, "{shards} shards");
         }
     }
@@ -126,5 +135,4 @@ mod tests {
         assert!(watch.grew(map.capacity()), "growth past capacity is seen");
         assert!(!watch.grew(map.capacity()), "and counted once");
     }
-
 }

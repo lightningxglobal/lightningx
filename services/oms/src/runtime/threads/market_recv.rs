@@ -4,11 +4,15 @@ pub(crate) fn run_market_recv(
     thread_name_recv_pub: String,
     mut trade_sub: Option<DeskTradeSubscriber>,
     mut depth_sub: Option<DeskDepthSubscriber>,
-    public_trade_rx: Option<crossbeam_channel::Receiver<lightning_transport::wire::sbe::TradeNotification>>,
+    public_trade_rx: Option<
+        crossbeam_channel::Receiver<lightning_transport::wire::sbe::TradeNotification>,
+    >,
     order_meta_cache_pub: Arc<DashMap<u64, OrderRuntimeMeta>>,
     desk_id: u64,
     oms_mode: bool,
-    persist_pub_pub: Arc<crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>,
+    persist_pub_pub: Arc<
+        crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>,
+    >,
     public_market_data_enabled: bool,
     market_fanout: Arc<crate::entry::rest::MarketFanout>,
     last_trade_price: Arc<DashMap<String, f64>>,
@@ -26,17 +30,27 @@ pub(crate) fn run_market_recv(
 ) {
     // The conductors this thread drives stay driven while it spins on a
     // full persist queue.
-    for client in [trade_sub.as_ref().map(|sub| sub.client()), depth_sub.as_ref().map(|sub| sub.client())]
-        .into_iter()
-        .flatten()
+    for client in [
+        trade_sub.as_ref().map(|sub| sub.client()),
+        depth_sub.as_ref().map(|sub| sub.client()),
+    ]
+    .into_iter()
+    .flatten()
     {
         drive_conductor_while_spinning(client);
     }
     pin_current_thread_to_core("DESK_RECV_PUBLIC_CORE", &thread_name_recv_pub);
     let mut live_market_data = LiveMarketData::default();
     let mut settle_batch: [SettleTradeEntry; 64] = [SettleTradeEntry {
-        sequence: 0, taker_id: 0, maker_id: 0, taker_uid: 0, maker_uid: 0,
-        price: 0.0, qty: 0.0, side: Side::Buy, symbol: [0; 16],
+        sequence: 0,
+        taker_id: 0,
+        maker_id: 0,
+        taker_uid: 0,
+        maker_uid: 0,
+        price: 0.0,
+        qty: 0.0,
+        side: Side::Buy,
+        symbol: [0; 16],
     }; 64];
     let mut settle_count: usize = 0;
     let mut idle_us: u64 = 0;
@@ -63,14 +77,13 @@ pub(crate) fn run_market_recv(
             };
             let taker_id = trade.taker_order_id as i64;
             let maker_id = trade.maker_order_id as i64;
-            let taker_uid =
-                runtime_user_id(&order_meta_cache_pub, taker_id as u64);
-            let maker_uid =
-                runtime_user_id(&order_meta_cache_pub, maker_id as u64);
+            let taker_uid = runtime_user_id(&order_meta_cache_pub, taker_id as u64);
+            let maker_uid = runtime_user_id(&order_meta_cache_pub, maker_id as u64);
             // All desks see this stream; only the maker's desk applies its fill.
             let owns_maker = maker_uid > 0
                 && lightning_domain::counter_shard::is_user_owned_by_desk(
-                    maker_uid, desk_id as u16,
+                    maker_uid,
+                    desk_id as u16,
                 );
             tracing::info!(
                 "trade consumed: taker_id={taker_id} maker_id={maker_id}                              taker_uid={taker_uid} maker_uid={maker_uid} qty={qty}"
@@ -78,8 +91,7 @@ pub(crate) fn run_market_recv(
             let mut sym = [0u8; 16];
             sym.copy_from_slice(&trade.symbol[..16]);
             let sym_end = sym.iter().position(|&b| b == 0).unwrap_or(16);
-            let symbol_str =
-                std::str::from_utf8(&sym[..sym_end]).unwrap_or("BTC_USDT");
+            let symbol_str = std::str::from_utf8(&sym[..sym_end]).unwrap_or("BTC_USDT");
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_micros() as u64)
@@ -88,20 +100,31 @@ pub(crate) fn run_market_recv(
                 publish_matching_trade_event(
                     &persist_pub_pub,
                     &SettleTradeEntry {
-                        sequence: trade.sequence, taker_id, maker_id, taker_uid, maker_uid,
-                        price, qty, side, symbol: sym,
+                        sequence: trade.sequence,
+                        taker_id,
+                        maker_id,
+                        taker_uid,
+                        maker_uid,
+                        price,
+                        qty,
+                        side,
+                        symbol: sym,
                     },
                 );
             }
             if public_market_data_enabled {
                 market_fanout.send_owned(lightning_transport::wire::ws_sbe::encode_trade(
                     // Customer TRADE_MSG uses the model side code (1 = buy, 2 = sell).
-                    price, qty, side.code(), ts, symbol_str, trade.sequence,
+                    price,
+                    qty,
+                    side.code(),
+                    ts,
+                    symbol_str,
+                    trade.sequence,
                 ));
                 last_trade_price.insert(symbol_str.to_string(), price);
                 {
-                    let sbe_msgs =
-                        live_market_data.ingest(symbol_str, ts, price, qty);
+                    let sbe_msgs = live_market_data.ingest(symbol_str, ts, price, qty);
                     // Store ticker SBE for REST; REST decodes on demand.
                     last_ticker.insert(symbol_str.to_string(), Arc::from(sbe_msgs[0].as_slice()));
                     if market_fanout.subscriber_count() != 0 {
@@ -128,8 +151,15 @@ pub(crate) fn run_market_recv(
                 settle_count = 0;
             }
             settle_batch[settle_count] = SettleTradeEntry {
-                sequence: trade.sequence, taker_id, maker_id, taker_uid, maker_uid,
-                price, qty, side, symbol: sym,
+                sequence: trade.sequence,
+                taker_id,
+                maker_id,
+                taker_uid,
+                maker_uid,
+                price,
+                qty,
+                side,
+                symbol: sym,
             };
             settle_count += 1;
         }
@@ -160,23 +190,37 @@ pub(crate) fn run_market_recv(
                     asks_raw[..na].copy_from_slice(&evt.asks[..na]);
                     let end = evt.symbol.iter().position(|&b| b == 0).unwrap_or(16);
                     let symbol = std::str::from_utf8(&evt.symbol[..end])
-                        .unwrap_or("BTC_USDT").to_string();
+                        .unwrap_or("BTC_USDT")
+                        .to_string();
                     let symbol = if symbol.is_empty() {
                         "BTC_USDT".to_string()
-                    } else { symbol };
-                    if nb == 0 || na == 0 { continue; }
+                    } else {
+                        symbol
+                    };
+                    if nb == 0 || na == 0 {
+                        continue;
+                    }
 
                     // Update EWMA mark price from mid = (best_bid + best_ask) / 2.
                     {
                         let sym_key = evt.symbol;
-                        let best_bid = bids_raw[..nb].iter().map(|(p, _)| *p).fold(f64::NEG_INFINITY, f64::max);
-                        let best_ask = asks_raw[..na].iter().map(|(p, _)| *p).fold(f64::INFINITY, f64::min);
+                        let best_bid = bids_raw[..nb]
+                            .iter()
+                            .map(|(p, _)| *p)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let best_ask = asks_raw[..na]
+                            .iter()
+                            .map(|(p, _)| *p)
+                            .fold(f64::INFINITY, f64::min);
                         if best_bid > 0.0 && best_ask < f64::INFINITY {
                             let sym_str_end = sym_key.iter().position(|&b| b == 0).unwrap_or(16);
-                            let sym_str = std::str::from_utf8(&sym_key[..sym_str_end]).unwrap_or("");
+                            let sym_str =
+                                std::str::from_utf8(&sym_key[..sym_str_end]).unwrap_or("");
                             // Listed: sent by an engine, which runs only SYMBOLS entries (checked at its boot).
-                            let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
-                            let mid_ticks = ((best_bid + best_ask) / 2.0 / rules.price_tick).round() as i64;
+                            let rules =
+                                lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
+                            let mid_ticks =
+                                ((best_bid + best_ask) / 2.0 / rules.price_tick).round() as i64;
                             // S4.2: the mark is the mid CLAMPED into
                             // index × (1 ± MARK_CLAMP_BPS). With the
                             // index frozen (sources below quorum) the
@@ -189,20 +233,31 @@ pub(crate) fn run_market_recv(
                             }) {
                                 Some(Some(index_ticks)) => {
                                     let mark = crate::risk::index_price::clamped_mark(
-                                        mid_ticks, index_ticks, mark_clamp_bps,
+                                        mid_ticks,
+                                        index_ticks,
+                                        mark_clamp_bps,
                                     );
-                                    risk_engine_pub.update_mark_price(sym_key, mark, rules.notional_scale);
+                                    risk_engine_pub.update_mark_price(
+                                        sym_key,
+                                        mark,
+                                        rules.notional_scale,
+                                    );
                                     // B5: record that the mark was updated now.
                                     last_mark_update_pub.insert(sym_key, std::time::Instant::now());
                                 }
                                 Some(None) => {
-                                    mark_frozen_pub.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    mark_frozen_pub
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 // No aggregator configured (INDEX_SOURCES
                                 // empty): raw mid, pre-S4 behavior — for
                                 // dev/test setups without external feeds.
                                 None => {
-                                    risk_engine_pub.update_mark_price(sym_key, mid_ticks, rules.notional_scale);
+                                    risk_engine_pub.update_mark_price(
+                                        sym_key,
+                                        mid_ticks,
+                                        rules.notional_scale,
+                                    );
                                     // B5: record that the mark was updated now.
                                     last_mark_update_pub.insert(sym_key, std::time::Instant::now());
                                 }
@@ -214,16 +269,23 @@ pub(crate) fn run_market_recv(
                     let last_depth2 = last_depth.clone();
                     rt_pub.spawn(async move {
                         let bids: Vec<(f64, f64)> = bids_raw[..nb]
-                            .iter().filter(|(_, q)| *q > 0.0)
-                            .map(|&(p, q)| (p, q)).collect();
+                            .iter()
+                            .filter(|(_, q)| *q > 0.0)
+                            .map(|&(p, q)| (p, q))
+                            .collect();
                         let asks: Vec<(f64, f64)> = asks_raw[..na]
-                            .iter().filter(|(_, q)| *q > 0.0)
-                            .map(|&(p, q)| (p, q)).collect();
+                            .iter()
+                            .filter(|(_, q)| *q > 0.0)
+                            .map(|&(p, q)| (p, q))
+                            .collect();
                         let ts = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_micros() as u64).unwrap_or(0);
+                            .map(|d| d.as_micros() as u64)
+                            .unwrap_or(0);
                         // Store as SBE — REST decodes on demand, WS gets bytes directly.
-                        let sbe = lightning_transport::wire::ws_sbe::encode_depth(ts, &symbol, &bids, &asks);
+                        let sbe = lightning_transport::wire::ws_sbe::encode_depth(
+                            ts, &symbol, &bids, &asks,
+                        );
                         last_depth2.insert(symbol.clone(), Arc::from(sbe.as_slice()));
                         mf2.send_owned(sbe);
                     });

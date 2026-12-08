@@ -8,8 +8,8 @@
 //!   4. distinct transfers accumulate;
 //!   5. credited balance == Σ(fund_audit deposit rows) — conservation.
 
-use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_infra::db;
+use lightning_storage::pg::account_repository::AccountRepository;
 use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -54,8 +54,14 @@ async fn deposit_credit_is_exactly_once_and_conserves() {
     // ── First credit: 1,000 USDT (1e11 atoms) ──────────────────────────
     let (credited, bal) = repo
         .credit_chain_deposit(
-            "TRON", "0xabc", 0, user, "USDT", 100_000_000_000,
-            Some("Tfrom"), Some("Tto"),
+            "TRON",
+            "0xabc",
+            0,
+            user,
+            "USDT",
+            100_000_000_000,
+            Some("Tfrom"),
+            Some("Tto"),
         )
         .await
         .expect("credit");
@@ -65,7 +71,14 @@ async fn deposit_credit_is_exactly_once_and_conserves() {
     // ── Replay the SAME transfer: idempotent no-op ─────────────────────
     let (credited2, bal2) = repo
         .credit_chain_deposit(
-            "TRON", "0xabc", 0, user, "USDT", 100_000_000_000, None, None,
+            "TRON",
+            "0xabc",
+            0,
+            user,
+            "USDT",
+            100_000_000_000,
+            None,
+            None,
         )
         .await
         .expect("replay");
@@ -99,7 +112,10 @@ async fn deposit_credit_is_exactly_once_and_conserves() {
             credited_count += 1;
         }
     }
-    assert_eq!(credited_count, 1, "concurrent duplicates credit EXACTLY once");
+    assert_eq!(
+        credited_count, 1,
+        "concurrent duplicates credit EXACTLY once"
+    );
     let _ = Arc::new(()); // keep import tidy
 
     // ── Conservation: balance == Σ(fund_audit deposit rows) ────────────

@@ -32,7 +32,9 @@ impl Paging {
     /// 1..=200 (default 20). Out-of-range values are refused, not clamped.
     pub(super) fn parse(p: &PageParams) -> Result<Self, Response> {
         let size = match (&p.page_size, &p.limit) {
-            (Some(_), Some(_)) => return Err(bad_request("give page_size or its alias limit, not both")),
+            (Some(_), Some(_)) => {
+                return Err(bad_request("give page_size or its alias limit, not both"));
+            }
             (Some(v), None) | (None, Some(v)) => v,
             (None, None) => return Self::with(p, DEFAULT_PAGE_SIZE),
         };
@@ -74,7 +76,10 @@ impl Paging {
 /// `SELECT COUNT(*)` over `inner` (a query whose rows are counted), reading
 /// at most `COUNT_CAP + 1` of them.
 pub(super) fn capped_count_sql(inner: &str) -> String {
-    format!("SELECT COUNT(*) FROM ({inner} LIMIT {}) capped", COUNT_CAP + 1)
+    format!(
+        "SELECT COUNT(*) FROM ({inner} LIMIT {}) capped",
+        COUNT_CAP + 1
+    )
 }
 
 /// A read-only REPEATABLE READ transaction, so a list's count and its page

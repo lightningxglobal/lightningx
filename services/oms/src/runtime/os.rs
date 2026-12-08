@@ -88,7 +88,9 @@ pub(super) fn pin_malloc_thresholds() -> bool {
     let mmap_ok = unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, MMAP_THRESHOLD) } == 1;
     let trim_ok = unsafe { libc::mallopt(libc::M_TRIM_THRESHOLD, TRIM_THRESHOLD) } == 1;
     if mmap_ok && trim_ok {
-        tracing::info!("malloc thresholds pinned: mmap {MMAP_THRESHOLD} B, trim {TRIM_THRESHOLD} B");
+        tracing::info!(
+            "malloc thresholds pinned: mmap {MMAP_THRESHOLD} B, trim {TRIM_THRESHOLD} B"
+        );
     } else {
         tracing::warn!(mmap_ok, trim_ok, "mallopt failed to pin malloc thresholds");
     }
@@ -150,8 +152,12 @@ mod tests {
     #[test]
     fn operator_tunables_that_set_a_threshold_are_respected() {
         assert!(!tunables_set_malloc_thresholds(None));
-        assert!(!tunables_set_malloc_thresholds(Some("glibc.malloc.arena_max=2")));
-        assert!(tunables_set_malloc_thresholds(Some("glibc.malloc.mmap_threshold=33554432")));
+        assert!(!tunables_set_malloc_thresholds(Some(
+            "glibc.malloc.arena_max=2"
+        )));
+        assert!(tunables_set_malloc_thresholds(Some(
+            "glibc.malloc.mmap_threshold=33554432"
+        )));
         assert!(tunables_set_malloc_thresholds(Some(
             "glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=67108864"
         )));
@@ -165,7 +171,10 @@ mod tests {
         if std::env::var("GLIBC_TUNABLES").is_ok() {
             return;
         }
-        assert!(pin_malloc_thresholds(), "mallopt must be called and succeed");
+        assert!(
+            pin_malloc_thresholds(),
+            "mallopt must be called and succeed"
+        );
         // SAFETY: plain allocator calls; the block is freed before return.
         unsafe {
             let before = libc::mallinfo2().hblks;

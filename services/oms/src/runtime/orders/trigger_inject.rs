@@ -1,5 +1,7 @@
 use super::*;
-use lightning_model::{OrderFlags, OrderReason, OrderSource, OrderTerms, OrderType, TriggerDirection};
+use lightning_model::{
+    OrderFlags, OrderReason, OrderSource, OrderTerms, OrderType, TriggerDirection,
+};
 
 // A trigger (stop / take-profit) is an `orders` row with status
 // `untriggered` (7) until it fires, is canceled, or is refused (design D8).
@@ -108,7 +110,11 @@ pub(crate) async fn refuse_trigger(
 /// User cancel: `canceled` / `user_canceled` if the row is still
 /// untriggered and the user's. `false` when it already fired or ended, or
 /// is not the user's.
-pub(crate) async fn cancel_trigger(pool: &sqlx::PgPool, user_id: i64, trigger_id: i64) -> sqlx::Result<bool> {
+pub(crate) async fn cancel_trigger(
+    pool: &sqlx::PgPool,
+    user_id: i64,
+    trigger_id: i64,
+) -> sqlx::Result<bool> {
     let done = sqlx::query(
         "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
           WHERE id = $1 AND user_id = $2 AND status = 7",
@@ -124,7 +130,10 @@ pub(crate) async fn cancel_trigger(pool: &sqlx::PgPool, user_id: i64, trigger_id
 /// Close a trigger whose firing was refused (nothing was sent).
 async fn close_unsent(pool: &sqlx::PgPool, trigger_id: i64, reason: OrderReason) {
     if let Err(e) = refuse_trigger(pool, trigger_id, reason).await {
-        tracing::error!("trigger {trigger_id}: closing it as {} failed: {e}", reason.name());
+        tracing::error!(
+            "trigger {trigger_id}: closing it as {} failed: {e}",
+            reason.name()
+        );
     }
 }
 
@@ -137,10 +146,26 @@ async fn close_unsent(pool: &sqlx::PgPool, trigger_id: i64, reason: OrderReason)
 pub(crate) async fn load_untriggered(
     pool: &sqlx::PgPool,
     oms_shard: Option<(u16, u16)>,
-) -> sqlx::Result<Vec<(String, TriggerDirection, crate::risk::trigger::PendingTrigger)>> {
+) -> sqlx::Result<
+    Vec<(
+        String,
+        TriggerDirection,
+        crate::risk::trigger::PendingTrigger,
+    )>,
+> {
     // Same ownership formula as preload_open_orders: shard 0 of 1 owns all.
     let (shard, count) = oms_shard.unwrap_or((0, 1));
-    let rows: Vec<(i64, i64, String, i16, i16, Option<i64>, i64, Option<i64>, Option<i16>)> = sqlx::query_as(
+    let rows: Vec<(
+        i64,
+        i64,
+        String,
+        i16,
+        i16,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<i16>,
+    )> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, price_atoms, quantity_atoms,
                 trigger_price_atoms, trigger_direction
            FROM orders WHERE status = 7 AND mod(user_id, $1::bigint) = $2",
@@ -151,14 +176,19 @@ pub(crate) async fn load_untriggered(
     .await?;
     let mut out = Vec::with_capacity(rows.len());
     for (id, user_id, symbol, side, order_type, price, qty, trigger, direction) in rows {
-        let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol) else {
+        let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol)
+        else {
             lightning_domain::symbol_rules::log_skipped_unlisted_symbol("trigger hydrate", &symbol);
             continue;
         };
         let side = u8::try_from(side).ok().and_then(Side::from_code);
-        let direction = direction.and_then(|d| u8::try_from(d).ok()).and_then(TriggerDirection::from_code);
+        let direction = direction
+            .and_then(|d| u8::try_from(d).ok())
+            .and_then(TriggerDirection::from_code);
         let (Some(side), Some(direction), Some(trigger)) = (side, direction, trigger) else {
-            tracing::error!("untriggered order {id}: no side, trigger direction or trigger price — skipped");
+            tracing::error!(
+                "untriggered order {id}: no side, trigger direction or trigger price — skipped"
+            );
             continue;
         };
         out.push((
@@ -197,7 +227,9 @@ pub(crate) struct InterruptedChild {
 /// restored. If it rests in the engine its fills settle normally; if the
 /// engine never got it, it stays pending until the user cancels it.
 /// Recovery only counts them ([`INTERRUPTED_TRIGGER_CHILDREN`]) and logs.
-pub(crate) async fn interrupted_children(pool: &sqlx::PgPool) -> sqlx::Result<Vec<InterruptedChild>> {
+pub(crate) async fn interrupted_children(
+    pool: &sqlx::PgPool,
+) -> sqlx::Result<Vec<InterruptedChild>> {
     let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
         "SELECT c.parent_order_id, c.id, c.user_id
            FROM orders c
@@ -211,7 +243,11 @@ pub(crate) async fn interrupted_children(pool: &sqlx::PgPool) -> sqlx::Result<Ve
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(trigger_id, order_id, user_id)| InterruptedChild { trigger_id, order_id, user_id })
+        .map(|(trigger_id, order_id, user_id)| InterruptedChild {
+            trigger_id,
+            order_id,
+            user_id,
+        })
         .collect())
 }
 
@@ -223,12 +259,19 @@ pub(crate) static INTERRUPTED_TRIGGER_CHILDREN: std::sync::atomic::AtomicU64 =
 /// users `owns_user` accepts ([`INTERRUPTED_TRIGGER_CHILDREN`]) and logs
 /// them. Touches neither PG nor margin and sends nothing: see
 /// [`interrupted_children`]. Returns how many it counted.
-pub(crate) async fn note_interrupted_children(pool: &sqlx::PgPool, owns_user: impl Fn(i64) -> bool) -> usize {
+pub(crate) async fn note_interrupted_children(
+    pool: &sqlx::PgPool,
+    owns_user: impl Fn(i64) -> bool,
+) -> usize {
     let found = interrupted_children(pool).await.unwrap_or_else(|e| {
         tracing::error!("trigger recovery query failed: {e}");
         Vec::new()
     });
-    let mine: Vec<i64> = found.iter().filter(|c| owns_user(c.user_id)).map(|c| c.order_id).collect();
+    let mine: Vec<i64> = found
+        .iter()
+        .filter(|c| owns_user(c.user_id))
+        .map(|c| c.order_id)
+        .collect();
     INTERRUPTED_TRIGGER_CHILDREN.fetch_add(mine.len() as u64, std::sync::atomic::Ordering::Relaxed);
     if !mine.is_empty() {
         tracing::warn!(
@@ -251,9 +294,7 @@ pub(crate) async fn note_interrupted_children(pool: &sqlx::PgPool, owns_user: im
 pub(crate) async fn inject_trigger_order(
     pool: &std::sync::Arc<sqlx::PgPool>,
     engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
-    cmd_tx: &Option<
-        std::sync::Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>,
-    >,
+    cmd_tx: &Option<std::sync::Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>>,
     pending_meta: &std::sync::Arc<DashMap<u64, lightning_transport::OrderMeta>>,
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
     response_stream_id: i32,
@@ -305,10 +346,12 @@ pub(crate) async fn inject_trigger_order(
     // account (at zero) when this user has never been seen by the margin
     // engine in this process lifetime (e.g. registered while a previous
     // desk incarnation was running).
-    let margin =
-        crate::risk::trigger::firing_margin_atoms(
-            exec_ticks, qty_lots, rules.notional_scale, rules.default_leverage,
-        );
+    let margin = crate::risk::trigger::firing_margin_atoms(
+        exec_ticks,
+        qty_lots,
+        rules.notional_scale,
+        rules.default_leverage,
+    );
     engine.ensure_account(user_id);
     if engine.check_and_reserve_margin(user_id, margin).is_err() {
         tracing::warn!(
@@ -431,7 +474,9 @@ pub(crate) async fn inject_trigger_order(
 pub(crate) fn due_if_admitted(
     book: &mut crate::risk::trigger::TriggerBook,
     mark: i64,
-    persist: Option<&crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>,
+    persist: Option<
+        &crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>,
+    >,
 ) -> Vec<(TriggerDirection, crate::risk::trigger::PendingTrigger)> {
     if !book.has_due(mark) || !persist_admits(persist) {
         return Vec::new();
@@ -448,15 +493,26 @@ mod due_tests {
     #[test]
     fn due_triggers_wait_in_the_book_while_the_persist_queue_is_near_full() {
         let mut book = TriggerBook::default();
-        book.insert(TriggerDirection::Rising, PendingTrigger {
-            id: 1, user_id: 7, side: Side::Buy, is_market: true,
-            trigger_price_ticks: 100, price_ticks: None, qty_lots: 1,
-        });
+        book.insert(
+            TriggerDirection::Rising,
+            PendingTrigger {
+                id: 1,
+                user_id: 7,
+                side: Side::Buy,
+                is_market: true,
+                trigger_price_ticks: 100,
+                price_ticks: None,
+                qty_lots: 1,
+            },
+        );
         let queue = crossbeam_queue::ArrayQueue::new(64);
         for _ in 0..queue.capacity() - admission_headroom(queue.capacity()) {
             assert!(queue.push(PersistFrame::zero()).is_ok());
         }
-        assert!(due_if_admitted(&mut book, 90, Some(&queue)).is_empty(), "nothing due");
+        assert!(
+            due_if_admitted(&mut book, 90, Some(&queue)).is_empty(),
+            "nothing due"
+        );
         assert!(due_if_admitted(&mut book, 150, Some(&queue)).is_empty());
         assert_eq!(book.len(), 1, "the due trigger stays in the book");
 
@@ -488,7 +544,10 @@ mod pg_tests {
 
     fn nanos() -> u128 {
         static CALLS: AtomicU64 = AtomicU64::new(0);
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
             + u128::from(CALLS.fetch_add(1, Ordering::Relaxed))
     }
 
@@ -506,7 +565,10 @@ mod pg_tests {
     }
 
     async fn cleanup(pg: &sqlx::PgPool, user: i64) {
-        for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
+        for sql in [
+            "DELETE FROM orders WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
             let _ = sqlx::query(sql).bind(user).execute(pg).await;
         }
     }
@@ -518,7 +580,11 @@ mod pg_tests {
     /// An untriggered BTC_USDT trigger as the REST entry stores it: a buy of
     /// 0.01, limit 50,000 (or market without a price), rising at 51,000.
     async fn insert_trigger(pg: &sqlx::PgPool, id: i64, user: i64, symbol: &str, market: bool) {
-        let (order_type, tif, price) = if market { (2i16, 2i16, None) } else { (1, 1, Some(50_000 * ONE_USDT)) };
+        let (order_type, tif, price) = if market {
+            (2i16, 2i16, None)
+        } else {
+            (1, 1, Some(50_000 * ONE_USDT))
+        };
         sqlx::query(
             "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
                                  price_atoms, quantity_atoms, trigger_price_atoms, trigger_direction, status)
@@ -555,7 +621,11 @@ mod pg_tests {
     }
 
     async fn status_reason(pg: &sqlx::PgPool, id: i64) -> Option<(i16, Option<i16>)> {
-        sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1").bind(id).fetch_optional(pg).await.unwrap()
+        sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pg)
+            .await
+            .unwrap()
     }
 
     /// Two firings of one trigger race: exactly one wins; the trigger ends
@@ -589,9 +659,16 @@ mod pg_tests {
         cleanup(&pg, user).await;
 
         assert!(first ^ second, "exactly one firing wins: {first} {second}");
-        assert_eq!(parent, Some((5, Some(9))), "trigger ends canceled / triggered");
+        assert_eq!(
+            parent,
+            Some((5, Some(9))),
+            "trigger ends canceled / triggered"
+        );
         let winner = if first { a } else { b };
-        assert_eq!(children, vec![(winner, 1, 3, Some(trigger), 1, Some(50_000 * ONE_USDT))]);
+        assert_eq!(
+            children,
+            vec![(winner, 1, 3, Some(trigger), 1, Some(50_000 * ONE_USDT))]
+        );
     }
 
     /// A user cancel that lands first wins: the firing writes nothing.
@@ -607,7 +684,9 @@ mod pg_tests {
 
         let other_user_cancel = cancel_trigger(&pg, user + 1, trigger).await.unwrap();
         let cancelled = cancel_trigger(&pg, user, trigger).await.unwrap();
-        let fired = fire_trigger_row(&pg, trigger, &child(order, user)).await.unwrap();
+        let fired = fire_trigger_row(&pg, trigger, &child(order, user))
+            .await
+            .unwrap();
         let cancel_again = cancel_trigger(&pg, user, trigger).await.unwrap();
         let parent = status_reason(&pg, trigger).await;
         let child_row = status_reason(&pg, order).await;
@@ -657,8 +736,19 @@ mod pg_tests {
         let rules = btc();
         let pending = Arc::new(DashMap::new());
         let back_to_book = inject_trigger_order(
-            &Arc::new(pg.clone()), &engine, &None, &pending, &DashMap::new(), 0, trigger, taken, user,
-            "BTC_USDT", Side::Buy, false, Some(rules.price_to_ticks(50_000.0).unwrap()),
+            &Arc::new(pg.clone()),
+            &engine,
+            &None,
+            &pending,
+            &DashMap::new(),
+            0,
+            trigger,
+            taken,
+            user,
+            "BTC_USDT",
+            Side::Buy,
+            false,
+            Some(rules.price_to_ticks(50_000.0).unwrap()),
             rules.quantity_to_lots(0.01).unwrap(),
         )
         .await;
@@ -675,10 +765,18 @@ mod pg_tests {
         let error = fired.expect_err("a taken child id is an error").to_string();
         assert!(error.contains("already has a row"), "{error}");
         assert!(counted >= 2, "both collisions counted: {counted}");
-        assert_eq!(after_fire, Some((7, None)), "rolled back: still untriggered");
+        assert_eq!(
+            after_fire,
+            Some((7, None)),
+            "rolled back: still untriggered"
+        );
         assert!(back_to_book, "the caller puts the trigger back");
         assert_eq!(after_inject, Some((7, None)));
-        assert_eq!(engine.account_view(user).unwrap().order_margin, 0, "reservation released");
+        assert_eq!(
+            engine.account_view(user).unwrap().order_margin,
+            0,
+            "reservation released"
+        );
         assert!(pending.is_empty(), "nothing sent");
         assert_eq!(holder, (2, 2, None), "the existing row is untouched");
     }
@@ -698,15 +796,28 @@ mod pg_tests {
         engine.initialize_account(user, 1_000 * ONE_USDT);
         let rules = btc();
         inject_trigger_order(
-            &Arc::new(pg.clone()), &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(), 0,
-            trigger, order, user, "BTC_USDT", Side::Buy, true, None,
+            &Arc::new(pg.clone()),
+            &engine,
+            &None,
+            &Arc::new(DashMap::new()),
+            &DashMap::new(),
+            0,
+            trigger,
+            order,
+            user,
+            "BTC_USDT",
+            Side::Buy,
+            true,
+            None,
             rules.quantity_to_lots(0.01).unwrap(),
         )
         .await;
         let parent = status_reason(&pg, trigger).await;
         let child_row = status_reason(&pg, order).await;
         // A later refusal or cancel of the closed row changes nothing.
-        refuse_trigger(&pg, trigger, OrderReason::InsufficientMargin).await.unwrap();
+        refuse_trigger(&pg, trigger, OrderReason::InsufficientMargin)
+            .await
+            .unwrap();
         let cancelled = cancel_trigger(&pg, user, trigger).await.unwrap();
         let after = status_reason(&pg, trigger).await;
         cleanup(&pg, user).await;
@@ -758,24 +869,40 @@ mod pg_tests {
             .into_iter()
             .filter(|(_, _, t)| t.user_id == user)
             .map(|(symbol, direction, t)| {
-                assert_eq!((symbol.as_str(), direction), ("BTC_USDT", TriggerDirection::Rising));
-                assert_eq!(t.trigger_price_ticks, btc().price_to_ticks(51_000.0).unwrap());
+                assert_eq!(
+                    (symbol.as_str(), direction),
+                    ("BTC_USDT", TriggerDirection::Rising)
+                );
+                assert_eq!(
+                    t.trigger_price_ticks,
+                    btc().price_to_ticks(51_000.0).unwrap()
+                );
                 assert_eq!(t.price_ticks, Some(btc().price_to_ticks(50_000.0).unwrap()));
                 assert_eq!(t.qty_lots, btc().quantity_to_lots(0.01).unwrap());
                 t.id
             })
             .collect();
-        let _ = sqlx::query("DELETE FROM matching_events WHERE response_stream_id = -7 AND order_id = $1")
-            .bind(seen_c)
-            .execute(&pg)
-            .await;
+        let _ = sqlx::query(
+            "DELETE FROM matching_events WHERE response_stream_id = -7 AND order_id = $1",
+        )
+        .bind(seen_c)
+        .execute(&pg)
+        .await;
         cleanup(&pg, user).await;
 
         assert_eq!(
             found,
-            vec![InterruptedChild { trigger_id: lost_t, order_id: lost_c, user_id: user }]
+            vec![InterruptedChild {
+                trigger_id: lost_t,
+                order_id: lost_c,
+                user_id: user
+            }]
         );
-        assert_eq!(hydrated, vec![armed], "only the untriggered row is hydrated");
+        assert_eq!(
+            hydrated,
+            vec![armed],
+            "only the untriggered row is hydrated"
+        );
     }
 
     /// Split mode: a shard hydrates only the untriggered rows of the users
@@ -792,8 +919,16 @@ mod pg_tests {
         const SHARDS: u16 = 65_519;
         let owner = Some(((user % i64::from(SHARDS)) as u16, SHARDS));
         let other = Some((((user + 1) % i64::from(SHARDS)) as u16, SHARDS));
-        let ids = |rows: Vec<(String, TriggerDirection, crate::risk::trigger::PendingTrigger)>| -> Vec<i64> {
-            rows.into_iter().filter(|(_, _, t)| t.user_id == user).map(|(_, _, t)| t.id).collect()
+        let ids = |rows: Vec<(
+            String,
+            TriggerDirection,
+            crate::risk::trigger::PendingTrigger,
+        )>|
+         -> Vec<i64> {
+            rows.into_iter()
+                .filter(|(_, _, t)| t.user_id == user)
+                .map(|(_, _, t)| t.id)
+                .collect()
         };
         let by_owner = ids(load_untriggered(&pg, owner).await.unwrap());
         let by_other = load_untriggered(&pg, other).await.unwrap();
@@ -802,10 +937,15 @@ mod pg_tests {
 
         assert_eq!(by_owner, vec![trigger], "the owner hydrates the row");
         assert!(
-            by_other.iter().all(|(_, _, t)| t.user_id % i64::from(SHARDS) == (user + 1) % i64::from(SHARDS)),
+            by_other
+                .iter()
+                .all(|(_, _, t)| t.user_id % i64::from(SHARDS) == (user + 1) % i64::from(SHARDS)),
             "a non-owner shard hydrates only its own users' rows"
         );
-        assert!(by_other.iter().all(|(_, _, t)| t.id != trigger), "nor this one");
+        assert!(
+            by_other.iter().all(|(_, _, t)| t.id != trigger),
+            "nor this one"
+        );
         assert_eq!(single_desk, vec![trigger], "a single desk owns every user");
     }
 
@@ -822,15 +962,24 @@ mod pg_tests {
         let user = user(&pg).await;
         let (trigger, order) = (test_id(), test_id());
         insert_trigger(&pg, trigger, user, "BTC_USDT", false).await;
-        assert!(fire_trigger_row(&pg, trigger, &child(order, user)).await.unwrap());
+        assert!(
+            fire_trigger_row(&pg, trigger, &child(order, user))
+                .await
+                .unwrap()
+        );
         let engine = Arc::new(lightning_domain::risk::RiskEngine::new());
         engine.initialize_account(user, 1_000 * ONE_USDT);
         // The boot: preload the open orders, rebuild the order margin.
         let restored = DashMap::new();
         // This user's shard only: other tests' rows share the database.
         let shard = Some(((user % 65_519) as u16, 65_519));
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), shard, &restored).await.unwrap();
-        let preloaded = order_margin_by_user(&restored).get(&user).copied().unwrap_or(0);
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), shard, &restored)
+            .await
+            .unwrap();
+        let preloaded = order_margin_by_user(&restored)
+            .get(&user)
+            .copied()
+            .unwrap_or(0);
         engine.check_and_reserve_margin(user, preloaded).unwrap();
 
         let found: Vec<InterruptedChild> = interrupted_children(&pg)
@@ -839,7 +988,14 @@ mod pg_tests {
             .into_iter()
             .filter(|c| c.user_id == user)
             .collect();
-        assert_eq!(found, vec![InterruptedChild { trigger_id: trigger, order_id: order, user_id: user }]);
+        assert_eq!(
+            found,
+            vec![InterruptedChild {
+                trigger_id: trigger,
+                order_id: order,
+                user_id: user
+            }]
+        );
         let before = INTERRUPTED_TRIGGER_CHILDREN.load(Ordering::Relaxed);
         let counted = note_interrupted_children(&pg, |uid| uid == user).await;
         let parent = status_reason(&pg, trigger).await;
@@ -847,11 +1003,29 @@ mod pg_tests {
         cleanup(&pg, user).await;
 
         assert_eq!(counted, 1);
-        assert!(INTERRUPTED_TRIGGER_CHILDREN.load(Ordering::Relaxed) > before, "counted");
-        assert_eq!(preloaded, BUY_MARGIN, "the preload restored the child's margin");
-        assert_eq!(parent, Some((5, Some(9))), "the fired trigger stays canceled / triggered");
-        assert_eq!(child_row, Some((1, None)), "the child row is unchanged: pending");
-        assert_eq!(engine.account_view(user).unwrap().order_margin, BUY_MARGIN, "its margin stays reserved");
+        assert!(
+            INTERRUPTED_TRIGGER_CHILDREN.load(Ordering::Relaxed) > before,
+            "counted"
+        );
+        assert_eq!(
+            preloaded, BUY_MARGIN,
+            "the preload restored the child's margin"
+        );
+        assert_eq!(
+            parent,
+            Some((5, Some(9))),
+            "the fired trigger stays canceled / triggered"
+        );
+        assert_eq!(
+            child_row,
+            Some((1, None)),
+            "the child row is unchanged: pending"
+        );
+        assert_eq!(
+            engine.account_view(user).unwrap().order_margin,
+            BUY_MARGIN,
+            "its margin stays reserved"
+        );
         let meta = restored.get(&(order as u64)).expect("runtime meta kept");
         assert_eq!(meta.remaining_margin_atoms, BUY_MARGIN);
         // Recovery takes no order queue: it cannot publish a NewOrder.

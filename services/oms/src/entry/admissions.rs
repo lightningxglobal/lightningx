@@ -34,7 +34,10 @@ impl OrderContent {
             symbol: lightning_transport::pack_str16(symbol),
             side: order.side,
             terms: order.terms,
-            price_atoms: order.price.filter(|_| order.terms.order_type == OrderType::Limit).map(|p| p.atoms()),
+            price_atoms: order
+                .price
+                .filter(|_| order.terms.order_type == OrderType::Limit)
+                .map(|p| p.atoms()),
             quantity_atoms: order.qty.atoms(),
         }
     }
@@ -51,14 +54,22 @@ impl OrderContent {
             symbol: lightning_transport::pack_str16(&row.symbol),
             side: Side::from_code(code(row.side)?)?,
             terms,
-            price_atoms: row.price_atoms.filter(|_| terms.order_type == OrderType::Limit),
+            price_atoms: row
+                .price_atoms
+                .filter(|_| terms.order_type == OrderType::Limit),
             quantity_atoms: row.quantity_atoms,
         })
     }
 
     /// Same order, ignoring where it came from (REST, WS).
     pub(crate) fn same_order(&self, other: &Self) -> bool {
-        let strip = |c: &Self| Self { terms: OrderTerms { source: lightning_model::OrderSource::ApiWs, ..c.terms }, ..*c };
+        let strip = |c: &Self| Self {
+            terms: OrderTerms {
+                source: lightning_model::OrderSource::ApiWs,
+                ..c.terms
+            },
+            ..*c
+        };
         strip(self) == strip(other)
     }
 }
@@ -127,7 +138,9 @@ impl FixedMap {
     }
 
     fn get(&self, key: &Key) -> Option<&(OrderContent, u64)> {
-        self.find(key).ok().and_then(|i| self.slots[i].as_ref().map(|(_, v)| v))
+        self.find(key)
+            .ok()
+            .and_then(|i| self.slots[i].as_ref().map(|(_, v)| v))
     }
 
     fn insert(&mut self, key: Key, value: (OrderContent, u64)) {
@@ -149,7 +162,11 @@ impl FixedMap {
                 return;
             };
             let home = self.home(k);
-            let stays = if hole <= j { hole < home && home <= j } else { hole < home || home <= j };
+            let stays = if hole <= j {
+                hole < home && home <= j
+            } else {
+                hole < home || home <= j
+            };
             if !stays {
                 self.slots[hole] = self.slots[j].take();
                 hole = j;
@@ -174,7 +191,11 @@ pub(crate) struct Admissions {
 
 impl Admissions {
     pub(crate) fn new(capacity: usize) -> Self {
-        Self { by_key: FixedMap::new(capacity), history: VecDeque::with_capacity(capacity), capacity }
+        Self {
+            by_key: FixedMap::new(capacity),
+            history: VecDeque::with_capacity(capacity),
+            capacity,
+        }
     }
 
     fn is_full(&self) -> bool {
@@ -189,7 +210,13 @@ impl Admissions {
         }
     }
 
-    pub(crate) fn admit(&mut self, user_id: i64, coid: ClientOrderId, content: OrderContent, order_id: u64) {
+    pub(crate) fn admit(
+        &mut self,
+        user_id: i64,
+        coid: ClientOrderId,
+        content: OrderContent,
+        order_id: u64,
+    ) {
         let key = (user_id, coid);
         if self.by_key.get(&key).is_some() {
             self.by_key.insert(key, (content, order_id)); // already in the history
@@ -214,7 +241,13 @@ impl Admissions {
 
     /// Boot preload: records an order older than every one recorded so
     /// far (rows arrive newest first). Past capacity the order is left out.
-    fn admit_older(&mut self, user_id: i64, coid: ClientOrderId, content: OrderContent, order_id: u64) {
+    fn admit_older(
+        &mut self,
+        user_id: i64,
+        coid: ClientOrderId,
+        content: OrderContent,
+        order_id: u64,
+    ) {
         let key = (user_id, coid);
         if self.is_full() || self.by_key.get(&key).is_some() {
             return;
@@ -269,7 +302,11 @@ impl AdmissionInboxes {
         worker_of: impl Fn(i64) -> usize + Send + Sync + 'static,
     ) -> Box<[Arc<WorkerInbox>]> {
         let inboxes: Box<[Arc<WorkerInbox>]> = (0..workers)
-            .map(|_| Arc::new(WorkerInbox { notes: ArrayQueue::new(capacity) }))
+            .map(|_| {
+                Arc::new(WorkerInbox {
+                    notes: ArrayQueue::new(capacity),
+                })
+            })
             .collect();
         let installed = self.workers.get_or_init(|| (inboxes, Box::new(worker_of)));
         installed.0.clone()
@@ -277,18 +314,37 @@ impl AdmissionInboxes {
 
     /// Tells the owning worker that REST admitted this order. A note that
     /// does not fit is dropped and counted ([`ADMISSION_NOTES_DROPPED`]).
-    pub(crate) fn note(&self, user_id: i64, coid: ClientOrderId, content: OrderContent, order_id: u64) {
+    pub(crate) fn note(
+        &self,
+        user_id: i64,
+        coid: ClientOrderId,
+        content: OrderContent,
+        order_id: u64,
+    ) {
         let Some((inboxes, worker_of)) = self.workers.get() else {
             return;
         };
         let Some(inbox) = inboxes.get(worker_of(user_id)) else {
             return;
         };
-        if inbox.notes.push(AdmissionNote { user_id, coid, content, order_id }).is_err() {
+        if inbox
+            .notes
+            .push(AdmissionNote {
+                user_id,
+                coid,
+                content,
+                order_id,
+            })
+            .is_err()
+        {
             let dropped = ADMISSION_NOTES_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
             // Rate-limited: the first drop, then one line per 10,000.
             if dropped == 1 || dropped % 10_000 == 0 {
-                tracing::warn!(user_id, dropped, "client order id note dropped: worker inbox full");
+                tracing::warn!(
+                    user_id,
+                    dropped,
+                    "client order id note dropped: worker inbox full"
+                );
             }
         }
     }
@@ -337,7 +393,10 @@ pub(crate) async fn preload(
         if map.is_full() {
             continue; // older rows of this worker fall outside its window
         }
-        let (Ok(coid), Some(content)) = (ClientOrderId::parse(&row.client_order_id), OrderContent::of_columns(&row.content)) else {
+        let (Ok(coid), Some(content)) = (
+            ClientOrderId::parse(&row.client_order_id),
+            OrderContent::of_columns(&row.content),
+        ) else {
             continue;
         };
         map.admit_older(row.user_id, coid, content, row.id as u64);
@@ -351,12 +410,16 @@ pub(crate) async fn preload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::order_input::{check_order, PlaceOrderInput};
+    use crate::entry::order_input::{PlaceOrderInput, check_order};
 
     fn checked(qty: &str) -> CheckedOrder {
         let v = serde_json::json!({"client_order_id": "k", "symbol": "BTC_USDT", "side": "buy",
                                    "order_type": "limit", "price": "50000", "qty": qty});
-        check_order(&PlaceOrderInput::from_json(&v), lightning_model::OrderSource::ApiWs).unwrap()
+        check_order(
+            &PlaceOrderInput::from_json(&v),
+            lightning_model::OrderSource::ApiWs,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -367,7 +430,10 @@ mod tests {
         assert_eq!(admissions.seen(7, coid, &one), Seen::New);
         admissions.admit(7, coid, one, 42);
         assert_eq!(admissions.seen(7, coid, &one), Seen::Same(42));
-        assert_eq!(admissions.seen(7, coid, &OrderContent::of("BTC_USDT", &checked("0.02"))), Seen::Different);
+        assert_eq!(
+            admissions.seen(7, coid, &OrderContent::of("BTC_USDT", &checked("0.02"))),
+            Seen::Different
+        );
         assert_eq!(admissions.seen(8, coid, &one), Seen::New, "per user");
         // Capacity 2: the third admission evicts the first, which is then
         // a new id (the map is the whole dedupe window).
@@ -385,7 +451,8 @@ mod tests {
     fn churn_never_grows_the_map_and_keeps_the_window() {
         let capacity = 1 << 12;
         let mut admissions = Admissions::new(capacity);
-        let (map_slots, queue_slots) = (admissions.by_key.slots.len(), admissions.history.capacity());
+        let (map_slots, queue_slots) =
+            (admissions.by_key.slots.len(), admissions.history.capacity());
         let one = OrderContent::of("BTC_USDT", &checked("0.01"));
         let coid = |n: u64| ClientOrderId::parse(&n.to_string()).unwrap();
         let total = 100 * capacity as u64;
@@ -393,14 +460,38 @@ mod tests {
             admissions.admit((n % 97) as i64, coid(n), one, n);
         }
         assert_eq!(admissions.by_key.slots.len(), map_slots);
-        assert_eq!(std::mem::size_of::<Option<(Key, (OrderContent, u64))>>(), 104, "the documented slot size");
-        assert_eq!(admissions.history.capacity(), queue_slots, "the queue never grew");
-        assert_eq!(admissions.by_key.slots.iter().filter(|s| s.is_some()).count(), capacity);
+        assert_eq!(
+            std::mem::size_of::<Option<(Key, (OrderContent, u64))>>(),
+            104,
+            "the documented slot size"
+        );
+        assert_eq!(
+            admissions.history.capacity(),
+            queue_slots,
+            "the queue never grew"
+        );
+        assert_eq!(
+            admissions
+                .by_key
+                .slots
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            capacity
+        );
         for n in total - capacity as u64..total {
-            assert_eq!(admissions.seen((n % 97) as i64, coid(n), &one), Seen::Same(n), "id {n} in the window");
+            assert_eq!(
+                admissions.seen((n % 97) as i64, coid(n), &one),
+                Seen::Same(n),
+                "id {n} in the window"
+            );
         }
         for n in total - 2 * capacity as u64..total - capacity as u64 {
-            assert_eq!(admissions.seen((n % 97) as i64, coid(n), &one), Seen::New, "id {n} evicted");
+            assert_eq!(
+                admissions.seen((n % 97) as i64, coid(n), &one),
+                Seen::New,
+                "id {n} evicted"
+            );
         }
     }
 
@@ -416,12 +507,19 @@ mod tests {
         inboxes.note(7, coid, one, 42);
         let dropped = ADMISSION_NOTES_DROPPED.load(Ordering::Relaxed);
         inboxes.note(9, coid, one, 43); // inbox 1 full
-        assert!(ADMISSION_NOTES_DROPPED.load(Ordering::Relaxed) > dropped, "the lost note is counted");
+        assert!(
+            ADMISSION_NOTES_DROPPED.load(Ordering::Relaxed) > dropped,
+            "the lost note is counted"
+        );
         let mut worker = Admissions::new(8);
         assert!(queues[0].is_empty());
         worker.absorb(&queues[1]);
         assert_eq!(worker.seen(7, coid, &one), Seen::Same(42));
-        assert_eq!(worker.seen(9, coid, &one), Seen::New, "the dropped note never reached the map");
+        assert_eq!(
+            worker.seen(9, coid, &one),
+            Seen::New,
+            "the dropped note never reached the map"
+        );
     }
 
     async fn try_pg() -> Option<sqlx::PgPool> {
@@ -441,12 +539,17 @@ mod tests {
             println!("skip: no PostgreSQL");
             return;
         };
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let user: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-            .bind(format!("preload_coid_{nanos}@lightning.test"))
-            .fetch_one(&pg)
-            .await
-            .unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("preload_coid_{nanos}@lightning.test"))
+        .fetch_one(&pg)
+        .await
+        .unwrap();
         // Two stored orders: "k" (0.01 at 50000) older, "k2" newer.
         for (offset, coid) in [(0, "k"), (1, "k2")] {
             sqlx::query(
@@ -465,23 +568,47 @@ mod tests {
         let maps = preload(&pg, None, 2, 2, only).await.unwrap();
         assert_eq!(maps.len(), 2);
         let (k, map) = (ClientOrderId::parse("k").unwrap(), &maps[1]);
-        assert_eq!(map.seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same((970_000_000_000 + 2 * user) as u64));
-        assert_eq!(map.seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.02"))), Seen::Different);
-        assert_eq!(maps[0].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New, "another worker's user");
+        assert_eq!(
+            map.seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))),
+            Seen::Same((970_000_000_000 + 2 * user) as u64)
+        );
+        assert_eq!(
+            map.seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.02"))),
+            Seen::Different
+        );
+        assert_eq!(
+            maps[0].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))),
+            Seen::New,
+            "another worker's user"
+        );
 
         // Capacity 1: the newest is kept, the older one is left out.
         let maps = preload(&pg, None, 2, 1, only).await.unwrap();
-        assert_eq!(maps[1].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New);
+        assert_eq!(
+            maps[1].seen(user, k, &OrderContent::of("BTC_USDT", &checked("0.01"))),
+            Seen::New
+        );
         let k2 = ClientOrderId::parse("k2").unwrap();
-        assert!(matches!(maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same(_)));
+        assert!(matches!(
+            maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))),
+            Seen::Same(_)
+        ));
 
         // The shard filter is in SQL: another shard's preload sees none.
         let count = 4u16;
         let other = u16::try_from((user + 1).rem_euclid(i64::from(count))).unwrap();
-        let maps = preload(&pg, Some((count, other)), 2, 2, |_| Some(1)).await.unwrap();
-        assert_eq!(maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::New);
+        let maps = preload(&pg, Some((count, other)), 2, 2, |_| Some(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))),
+            Seen::New
+        );
         let mine = u16::try_from(user.rem_euclid(i64::from(count))).unwrap();
         let maps = preload(&pg, Some((count, mine)), 2, 2, only).await.unwrap();
-        assert!(matches!(maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))), Seen::Same(_)));
+        assert!(matches!(
+            maps[1].seen(user, k2, &OrderContent::of("BTC_USDT", &checked("0.01"))),
+            Seen::Same(_)
+        ));
     }
 }

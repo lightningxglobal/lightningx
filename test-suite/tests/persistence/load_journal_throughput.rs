@@ -24,11 +24,11 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::AeronClient;
 use common::*;
 use lightning_model::{Side, TimeInForce};
-use lightning_transport::wire::sbe::NewOrderRequest;
 use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
 use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
+use lightning_transport::wire::sbe::NewOrderRequest;
 
 static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
@@ -88,7 +88,9 @@ async fn journaled_order_throughput_and_latency() {
         eprintln!("skip: no PG");
         return;
     };
-    lightning_infra::db::run_migrations(&pg).await.expect("migrations");
+    lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect("migrations");
 
     let total: u64 = std::env::var("LOAD_ORDERS")
         .ok()
@@ -146,7 +148,11 @@ async fn journaled_order_throughput_and_latency() {
                 let id = base_id + sent;
                 // Alternate sides at distinct deep prices → all rest.
                 let side = if sent % 2 == 0 { Side::Buy } else { Side::Sell };
-                let price = if side == Side::Buy { 100 + (sent as i64 % 50) } else { 100_000 + (sent as i64 % 50) };
+                let price = if side == Side::Buy {
+                    100 + (sent as i64 % 50)
+                } else {
+                    100_000 + (sent as i64 % 50)
+                };
                 let r = order(id, side, price, resp_stream);
                 client.do_work();
                 if order_pub.publish_new_order(&r).is_ok() {

@@ -16,7 +16,10 @@ pub(crate) fn balance_json(asset: &str, amount: AccountBalance) -> Value {
     })
 }
 
-pub(crate) async fn handle_accounts(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_accounts(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -32,7 +35,12 @@ pub(crate) async fn handle_accounts(State(s): State<AppState>, headers: HeaderMa
         Ok(accounts) => {
             let out: Vec<Value> = accounts
                 .iter()
-                .map(|a| balance_json(&a.asset, AccountBalance::from_atoms(a.balance_atoms, a.frozen_atoms)))
+                .map(|a| {
+                    balance_json(
+                        &a.asset,
+                        AccountBalance::from_atoms(a.balance_atoms, a.frozen_atoms),
+                    )
+                })
                 .collect();
             (StatusCode::OK, Json(json!(out))).into_response()
         }
@@ -68,7 +76,10 @@ pub(crate) async fn handle_funding(
     (StatusCode::OK, Json(json!({ "funding": rows }))).into_response()
 }
 
-pub(crate) async fn handle_positions(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_positions(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -88,7 +99,12 @@ pub(crate) async fn handle_positions(State(s): State<AppState>, headers: HeaderM
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
         // Decimal strings (D2), as the query service answers; null only on
         // an atoms overflow.
-        let price = |ticks| rules.ticks_to_price_atoms(ticks).ok().map(AmountAtoms::to_decimal_string);
+        let price = |ticks| {
+            rules
+                .ticks_to_price_atoms(ticks)
+                .ok()
+                .map(AmountAtoms::to_decimal_string)
+        };
         views.push(json!({
             "symbol": symbol,
             "side": position.side.as_db_str(),
@@ -107,7 +123,7 @@ pub(crate) async fn handle_positions(State(s): State<AppState>, headers: HeaderM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
 
     /// Only the trading account's perp positions are listed.
     #[tokio::test]
@@ -120,16 +136,32 @@ mod tests {
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         state.risk_engine.initialize_account(uid, 100_000_000_000);
         state.risk_engine.on_fill(
-            uid, pack_str16("BTC_USDT"), Side::Buy, (50_000.0 / rules.price_tick) as i64,
-            rules.quantity_to_lots(0.01).unwrap(), 5_000_000_000, rules.notional_scale,
-            rules.default_leverage, rules.maintenance_rate_bps, 0,
+            uid,
+            pack_str16("BTC_USDT"),
+            Side::Buy,
+            (50_000.0 / rules.price_tick) as i64,
+            rules.quantity_to_lots(0.01).unwrap(),
+            5_000_000_000,
+            rules.notional_scale,
+            rules.default_leverage,
+            rules.maintenance_rate_bps,
+            0,
         );
 
-        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
+        let claims = user_service::Claims {
+            sub: uid,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         let response = with_principal(Principal::User(claims), async {
-            handle_positions(State(state), HeaderMap::new()).await.into_response()
-        }).await;
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            handle_positions(State(state), HeaderMap::new())
+                .await
+                .into_response()
+        })
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -138,7 +170,12 @@ mod tests {
         // Amounts are decimal strings (D2), as in the query service.
         assert_eq!(rows[0]["quantity"], "0.01");
         assert_eq!(rows[0]["entry_price"], "50000");
-        for key in ["mark_price", "liquidation_price", "unrealized_pnl", "used_margin"] {
+        for key in [
+            "mark_price",
+            "liquidation_price",
+            "unrealized_pnl",
+            "used_margin",
+        ] {
             assert!(rows[0][key].is_string(), "{key}: {:?}", rows[0][key]);
         }
     }

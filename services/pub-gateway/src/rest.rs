@@ -55,7 +55,11 @@ pub(super) async fn handle_klines(
     let Query(q) = match q {
         Ok(q) => q,
         Err(rejection) => {
-            return (rejection.status(), Json(json!({"error": rejection.body_text()}))).into_response();
+            return (
+                rejection.status(),
+                Json(json!({"error": rejection.body_text()})),
+            )
+                .into_response();
         }
     };
     let interval = q.interval.as_deref().unwrap_or("1m");
@@ -77,8 +81,8 @@ pub(super) async fn handle_klines(
 
 #[cfg(test)]
 mod tests {
-    use crate::market::mock::*;
     use super::*;
+    use crate::market::mock::*;
 
     const LIVE_START: i64 = 600_000;
 
@@ -111,7 +115,9 @@ mod tests {
 
     async fn body(r: Response) -> (u16, serde_json::Value) {
         let status = r.status().as_u16();
-        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
@@ -131,7 +137,8 @@ mod tests {
 
     fn put_ticker(s: &AppState, symbol: &str, last: f64) {
         let frame = ws_sbe::encode_ticker(symbol, last, 0.0, last, last, 1.0);
-        s.last_ticker.insert(symbol.to_string(), Arc::from(frame.as_slice()));
+        s.last_ticker
+            .insert(symbol.to_string(), Arc::from(frame.as_slice()));
     }
 
     #[tokio::test]
@@ -190,7 +197,10 @@ mod tests {
         *m.tickers.lock().unwrap() = json!([{"symbol": "BTC_USDT", "last": 9.0}]);
         let s = state(Some(Fallback::new(&serve(m).await)));
         let (status, v) = body(handle_tickers(State(s)).await).await;
-        assert_eq!((status, v), (200, json!([{"symbol": "BTC_USDT", "last": 9.0}])));
+        assert_eq!(
+            (status, v),
+            (200, json!([{"symbol": "BTC_USDT", "last": 9.0}]))
+        );
     }
 
     #[tokio::test]

@@ -85,7 +85,10 @@ async fn wait_rest_up(http: &reqwest::Client) {
                 return;
             }
         }
-        assert!(std::time::Instant::now() < deadline, "desk REST never came up");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "desk REST never came up"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -130,18 +133,20 @@ async fn force_mark(http: &reqwest::Client, price: f64) {
         .send()
         .await
         .expect("force mark");
-    assert!(r.status().is_success(), "debug mark rejected: {}", r.status());
+    assert!(
+        r.status().is_success(),
+        "debug mark rejected: {}",
+        r.status()
+    );
 }
 
 async fn victim_qty(pg: &sqlx::PgPool, uid: i64) -> Option<i64> {
-    sqlx::query_scalar(
-        "SELECT qty_lots FROM positions WHERE user_id = $1 AND symbol = $2",
-    )
-    .bind(uid)
-    .bind(SYMBOL)
-    .fetch_optional(pg)
-    .await
-    .expect("qty")
+    sqlx::query_scalar("SELECT qty_lots FROM positions WHERE user_id = $1 AND symbol = $2")
+        .bind(uid)
+        .bind(SYMBOL)
+        .fetch_optional(pg)
+        .await
+        .expect("qty")
 }
 
 // NOTE: this full-topology drill is timing-sensitive — the mark EWMA
@@ -338,7 +343,9 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    eprintln!("CHAOS-LIQ PASS: 50% tranche → kill -9 → hydrate → final tranche, flat, no double-close");
+    eprintln!(
+        "CHAOS-LIQ PASS: 50% tranche → kill -9 → hydrate → final tranche, flat, no double-close"
+    );
 
     // Test hygiene: drop this run's accounts so account_reconcile's
     // top-100 hanging-frozen check isn't crowded out by drill residue.

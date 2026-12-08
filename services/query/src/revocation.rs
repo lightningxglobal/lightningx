@@ -39,7 +39,8 @@ impl Revocations {
         if let Some(c) = self.connection.lock().unwrap().as_ref() {
             return Ok(c.clone());
         }
-        let c = tokio::time::timeout(TIMEOUT, self.client.get_multiplexed_async_connection()).await??;
+        let c =
+            tokio::time::timeout(TIMEOUT, self.client.get_multiplexed_async_connection()).await??;
         *self.connection.lock().unwrap() = Some(c.clone());
         Ok(c)
     }

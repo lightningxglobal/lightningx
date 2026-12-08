@@ -32,12 +32,12 @@ use aeron_wrapper::AeronClient;
 use common::*;
 use lightning_infra::db;
 use lightning_infra::leader::split_epoch;
-use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 use lightning_transport::aeron::aeron_channels::{
     order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
 use lightning_transport::aeron::aeron_transport::{DeskOrderPublisher, DeskOrderUpdateSubscriber};
-use lightning_model::{OrderUpdateKind, Side, TimeInForce};
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 
 static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
@@ -248,20 +248,24 @@ async fn standby_takes_over_within_rto_and_preserves_state() {
             client.do_work();
             order_pub.publish_cancel(&cancel).ok()
         });
-        wait_for("pre-failover order cancelled by new leader", Duration::from_secs(10), || {
-            client.do_work();
-            updates.do_work();
-            while let Some(msg) = updates.poll() {
-                let kind = msg.kind();
-                let oid: u64 = msg.order_id;
-                let (epoch, _) = split_epoch(msg.sequence);
-                if kind == Some(OrderUpdateKind::Canceled) && oid == resting_oid {
-                    assert_eq!(epoch, new_epoch, "cancel served under the new epoch");
-                    return Some(());
+        wait_for(
+            "pre-failover order cancelled by new leader",
+            Duration::from_secs(10),
+            || {
+                client.do_work();
+                updates.do_work();
+                while let Some(msg) = updates.poll() {
+                    let kind = msg.kind();
+                    let oid: u64 = msg.order_id;
+                    let (epoch, _) = split_epoch(msg.sequence);
+                    if kind == Some(OrderUpdateKind::Canceled) && oid == resting_oid {
+                        assert_eq!(epoch, new_epoch, "cancel served under the new epoch");
+                        return Some(());
+                    }
                 }
-            }
-            None
-        });
+                None
+            },
+        );
 
         rto
     })

@@ -1,3 +1,4 @@
+use anyhow::{Result, anyhow};
 /// Persistent account operations backed by PostgreSQL.
 /// Mirrors the in-memory AccountManager semantics with DB atomicity.
 ///
@@ -8,7 +9,6 @@
 /// (migration 018): atoms are the only representation of money.
 use lightning_domain::money::{AccountBalance, AmountAtoms};
 use lightning_domain::user::models::DbAccount;
-use anyhow::{Result, anyhow};
 use sqlx::PgPool;
 
 pub struct AccountRepository<'a> {
@@ -148,7 +148,9 @@ impl<'a> AccountRepository<'a> {
         fee_atoms: i64,
     ) -> Result<(i64, AccountBalance)> {
         if amount_atoms <= 0 || fee_atoms < 0 {
-            return Err(anyhow!("withdrawal amount must be positive, fee non-negative"));
+            return Err(anyhow!(
+                "withdrawal amount must be positive, fee non-negative"
+            ));
         }
         let total = amount_atoms
             .checked_add(fee_atoms)
@@ -237,9 +239,13 @@ impl<'a> AccountRepository<'a> {
         }
         if status != "approved" && status != "broadcast" {
             tx.rollback().await.ok();
-            return Err(anyhow!("withdrawal {id} not in a confirmable state ({status})"));
+            return Err(anyhow!(
+                "withdrawal {id} not in a confirmable state ({status})"
+            ));
         }
-        let total = amount.checked_add(fee).ok_or_else(|| anyhow::anyhow!("withdrawal total overflow: amount={} fee={}", amount, fee))?;
+        let total = amount.checked_add(fee).ok_or_else(|| {
+            anyhow::anyhow!("withdrawal total overflow: amount={} fee={}", amount, fee)
+        })?;
         // Debit: the frozen funds actually leave the exchange.
         sqlx::query(
             "UPDATE accounts SET
@@ -289,7 +295,9 @@ impl<'a> AccountRepository<'a> {
             tx.rollback().await.ok();
             return Err(anyhow!("withdrawal {id} already confirmed — cannot fail"));
         }
-        let total = amount.checked_add(fee).ok_or_else(|| anyhow::anyhow!("withdrawal total overflow: amount={} fee={}", amount, fee))?;
+        let total = amount.checked_add(fee).ok_or_else(|| {
+            anyhow::anyhow!("withdrawal total overflow: amount={} fee={}", amount, fee)
+        })?;
         sqlx::query(
             "UPDATE accounts SET frozen_atoms = frozen_atoms - $1, updated_at = NOW()
               WHERE user_id = $2 AND asset = $3",
@@ -568,12 +576,33 @@ impl<'a> AccountRepository<'a> {
         // Fund audit: all four legs, same transaction. No trade to refer
         // to (the legacy standalone engine assigns no trade ids).
         let trade_ref = 0;
-        fund_audit(&mut tx, buyer_id, quote_asset, "settle_debit", buyer_debit.atoms(), trade_ref)
-            .await?;
-        fund_audit(&mut tx, buyer_id, base_asset, "settle_credit", quantity.atoms(), trade_ref)
-            .await?;
-        fund_audit(&mut tx, seller_id, base_asset, "settle_debit", quantity.atoms(), trade_ref)
-            .await?;
+        fund_audit(
+            &mut tx,
+            buyer_id,
+            quote_asset,
+            "settle_debit",
+            buyer_debit.atoms(),
+            trade_ref,
+        )
+        .await?;
+        fund_audit(
+            &mut tx,
+            buyer_id,
+            base_asset,
+            "settle_credit",
+            quantity.atoms(),
+            trade_ref,
+        )
+        .await?;
+        fund_audit(
+            &mut tx,
+            seller_id,
+            base_asset,
+            "settle_debit",
+            quantity.atoms(),
+            trade_ref,
+        )
+        .await?;
         fund_audit(
             &mut tx,
             seller_id,
@@ -600,11 +629,7 @@ impl<'a> AccountRepository<'a> {
         )
         .fetch_one(self.pool)
         .await?;
-        Ok((
-            row.0.unwrap_or(0),
-            row.1.unwrap_or(0),
-            row.2.unwrap_or(0),
-        ))
+        Ok((row.0.unwrap_or(0), row.1.unwrap_or(0), row.2.unwrap_or(0)))
     }
 }
 

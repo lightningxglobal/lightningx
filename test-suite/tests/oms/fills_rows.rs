@@ -35,8 +35,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::*;
-use lightning_infra::db;
 use fastwebsockets::Frame;
+use lightning_infra::db;
 use lightning_model::{Liquidity, Side};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -60,7 +60,12 @@ fn log_file(name: &str) -> Stdio {
         .unwrap_or(Stdio::null())
 }
 
-fn spawn(name: &'static str, aeron_dir: &str, control: &str, extra: &[(&str, String)]) -> ProcGuard {
+fn spawn(
+    name: &'static str,
+    aeron_dir: &str,
+    control: &str,
+    extra: &[(&str, String)],
+) -> ProcGuard {
     let mut cmd = Command::new(service_bin::path(name));
     cmd.env("DATABASE_URL", pg_url())
         .env("AERON_DIR", aeron_dir)
@@ -114,14 +119,25 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
     // whatever PostgreSQL holds (a deploy wipes both together, D9). Clear
     // the symbol's trades and fills so this run's ids are free: test-DB-only
     // action, under the drill lock.
-    for sql in ["DELETE FROM fills WHERE symbol = $1", "DELETE FROM trades WHERE symbol = $1"] {
-        sqlx::query(sql).bind(SYMBOL).execute(&pg).await.expect("clear the symbol's trades");
+    for sql in [
+        "DELETE FROM fills WHERE symbol = $1",
+        "DELETE FROM trades WHERE symbol = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(SYMBOL)
+            .execute(&pg)
+            .await
+            .expect("clear the symbol's trades");
     }
     Some((pg, driver, guard))
 }
 
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap()
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
 }
 
 async fn wait_ok(http: &reqwest::Client, url: &str, bearer: Option<&str>) {
@@ -143,11 +159,13 @@ async fn wait_ok(http: &reqwest::Client, url: &str, bearer: Option<&str>) {
 
 /// A user with a USDT wallet of `WALLET_ATOMS` and a JWT for them.
 async fn seeded_user(pg: &PgPool, email: &str) -> (i64, String) {
-    let id: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-        .bind(email)
-        .fetch_one(pg)
-        .await
-        .expect("user");
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+    )
+    .bind(email)
+    .fetch_one(pg)
+    .await
+    .expect("user");
     sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', $2, 0)")
         .bind(id)
         .bind(WALLET_ATOMS)
@@ -179,7 +197,9 @@ async fn mgmt_fund(http: &reqwest::Client, pg: &PgPool, mgmt: &str, user: i64) {
         .json()
         .await
         .expect("transfer json");
-    let transfer = reply["transfer_id"].as_i64().unwrap_or_else(|| panic!("transfer: {reply}"));
+    let transfer = reply["transfer_id"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("transfer: {reply}"));
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let status: i16 = sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1")
@@ -190,12 +210,21 @@ async fn mgmt_fund(http: &reqwest::Client, pg: &PgPool, mgmt: &str, user: i64) {
         if status == i16::from(lightning_model::TransferStatus::Done.code()) {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "transfer {transfer} never turned Done");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "transfer {transfer} never turned Done"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
-async fn rest_place(http: &reqwest::Client, rest: &str, token: &str, side: &str, price: &str) -> i64 {
+async fn rest_place(
+    http: &reqwest::Client,
+    rest: &str,
+    token: &str,
+    side: &str,
+    price: &str,
+) -> i64 {
     let response = http
         .post(format!("{rest}/api/orders"))
         .bearer_auth(token)
@@ -207,8 +236,14 @@ async fn rest_place(http: &reqwest::Client, rest: &str, token: &str, side: &str,
         .expect("place");
     let status = response.status();
     let body: Value = response.json().await.expect("place json");
-    assert!(status.is_success(), "REST {side} @ {price}: {status} {body}");
-    body["order_id"].as_str().and_then(|id| id.parse().ok()).unwrap_or_else(|| panic!("no order id in {body}"))
+    assert!(
+        status.is_success(),
+        "REST {side} @ {price}: {status} {body}"
+    );
+    body["order_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .unwrap_or_else(|| panic!("no order id in {body}"))
 }
 
 /// Waits until order `id` has `status` (an `OrderStatus` code).
@@ -223,7 +258,10 @@ async fn wait_status(pg: &PgPool, id: i64, status: lightning_model::OrderStatus)
         if stored == Some(i16::from(status.code())) {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "order {id}: want {status:?}, status is {stored:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "order {id}: want {status:?}, status is {stored:?}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -271,7 +309,10 @@ async fn fills_of(pg: &PgPool, trade_id: i64) -> [Fill; 2] {
             eprintln!("fills-rows: trade {trade_id}: {fills:?}");
             return fills;
         }
-        assert!(std::time::Instant::now() < deadline, "trade {trade_id}: fills {rows:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "trade {trade_id}: fills {rows:?}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -292,7 +333,10 @@ async fn trade_row(pg: &PgPool, trade_id: i64) -> (i64, i64, i16, i64, i64) {
         if let Some(row) = row {
             return row;
         }
-        assert!(std::time::Instant::now() < deadline, "no trades row ({SYMBOL}, {trade_id})");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no trades row ({SYMBOL}, {trade_id})"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -326,7 +370,9 @@ async fn expect_fund(pg: &PgPool, fund_before: i64, fees: i64, what: &str) {
 /// carries a trade id (and, with `public`, a TRADE_MSG of `SYMBOL`) has
 /// arrived; the trade ids of the two, `0` when not asked for.
 async fn ws_trade_ids(socket: &mut WsSocket, maker_order: i64, public: bool) -> (u64, u64) {
-    use lightning_transport::wire::ws_sbe::{ORDER_UPDATE, TRADE_MSG, decode_order_update, sym8_to_str};
+    use lightning_transport::wire::ws_sbe::{
+        ORDER_UPDATE, TRADE_MSG, decode_order_update, sym8_to_str,
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let (mut update_id, mut trade_msg_id) = (0, 0);
     while update_id == 0 || (public && trade_msg_id == 0) {
@@ -360,7 +406,14 @@ async fn ws_trade_ids(socket: &mut WsSocket, maker_order: i64, public: bool) -> 
 /// The scenario of the module docs: A (maker) and B are funded
 /// `(user_id, token)` pairs, `rest` the REST base URL, `ws_port` the port
 /// of the WS endpoint (`public`: it also serves public market data).
-async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, public: bool, a: &(i64, String), b: &(i64, String)) {
+async fn scenario(
+    pg: &PgPool,
+    rest: &str,
+    ws_port: u16,
+    public: bool,
+    a: &(i64, String),
+    b: &(i64, String),
+) {
     let http = http_client();
     let fund_before = insurance_fund(pg).await;
     let maker = i16::from(Liquidity::Maker.code());
@@ -370,8 +423,12 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, public: bool, a: &(i64,
     // 1. A rests a sell, B takes it: both open a position.
     let mut socket = ws_connect(ws_port, &a.1).await;
     if public {
-        let subscribe = json!({"type": "subscribe", "channels": [format!("trades.{SYMBOL}")]}).to_string();
-        socket.write_frame(Frame::text(subscribe.into_bytes().into())).await.expect("ws subscribe");
+        let subscribe =
+            json!({"type": "subscribe", "channels": [format!("trades.{SYMBOL}")]}).to_string();
+        socket
+            .write_frame(Frame::text(subscribe.into_bytes().into()))
+            .await
+            .expect("ws subscribe");
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     let a_sell = rest_place(&http, rest, &a.1, "sell", "150").await;
@@ -379,18 +436,42 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, public: bool, a: &(i64,
     let b_buy = rest_place(&http, rest, &b.1, "buy", "150").await;
     let first = 1;
     let [m, t] = fills_of(pg, first).await;
-    assert_eq!((m.liquidity, m.order_id, m.user_id, m.side), (maker, a_sell, a.0, sell), "{m:?}");
-    assert_eq!((t.liquidity, t.order_id, t.user_id, t.side), (taker, b_buy, b.0, buy), "{t:?}");
+    assert_eq!(
+        (m.liquidity, m.order_id, m.user_id, m.side),
+        (maker, a_sell, a.0, sell),
+        "{m:?}"
+    );
+    assert_eq!(
+        (t.liquidity, t.order_id, t.user_id, t.side),
+        (taker, b_buy, b.0, buy),
+        "{t:?}"
+    );
     for fill in [m, t] {
-        assert_eq!((fill.price_atoms, fill.quantity_atoms), (150 * ONE_USDT, QTY_ATOMS), "{fill:?}");
-        assert_eq!(fill.realized_pnl_atoms, 0, "an opening fill realizes nothing: {fill:?}");
+        assert_eq!(
+            (fill.price_atoms, fill.quantity_atoms),
+            (150 * ONE_USDT, QTY_ATOMS),
+            "{fill:?}"
+        );
+        assert_eq!(
+            fill.realized_pnl_atoms, 0,
+            "an opening fill realizes nothing: {fill:?}"
+        );
     }
     assert!(t.fee_atoms > 0, "the taker pays a fee: {t:?}");
-    assert_eq!(trade_row(pg, first).await, (b_buy, a_sell, buy, 150 * ONE_USDT, QTY_ATOMS));
+    assert_eq!(
+        trade_row(pg, first).await,
+        (b_buy, a_sell, buy, 150 * ONE_USDT, QTY_ATOMS)
+    );
     let (update_id, trade_msg_id) = ws_trade_ids(&mut socket, a_sell, public).await;
-    assert_eq!(update_id, first as u64, "the maker's ORDER_UPDATE carries the fills row's trade id");
+    assert_eq!(
+        update_id, first as u64,
+        "the maker's ORDER_UPDATE carries the fills row's trade id"
+    );
     if public {
-        assert_eq!(trade_msg_id, first as u64, "TRADE_MSG carries the fills row's trade id");
+        assert_eq!(
+            trade_msg_id, first as u64,
+            "TRADE_MSG carries the fills row's trade id"
+        );
     }
     let mut fees = m.fee_atoms + t.fee_atoms;
     expect_fund(pg, fund_before, fees, "trade 1").await;
@@ -401,12 +482,31 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, public: bool, a: &(i64,
     let b_sell = rest_place(&http, rest, &b.1, "sell", "153").await;
     let second = 2;
     let [m, t] = fills_of(pg, second).await;
-    assert_eq!((m.liquidity, m.order_id, m.user_id, m.side), (maker, a_buy, a.0, buy), "{m:?}");
-    assert_eq!((t.liquidity, t.order_id, t.user_id, t.side), (taker, b_sell, b.0, sell), "{t:?}");
+    assert_eq!(
+        (m.liquidity, m.order_id, m.user_id, m.side),
+        (maker, a_buy, a.0, buy),
+        "{m:?}"
+    );
+    assert_eq!(
+        (t.liquidity, t.order_id, t.user_id, t.side),
+        (taker, b_sell, b.0, sell),
+        "{t:?}"
+    );
     // 1 × (153 − 150) = 3 USDT.
-    assert_eq!(t.realized_pnl_atoms, 3 * ONE_USDT, "B closes its long: {t:?}");
-    assert_eq!(m.realized_pnl_atoms, -3 * ONE_USDT, "A closes its short: {m:?}");
-    assert_eq!(trade_row(pg, second).await, (a_buy, b_sell, sell, 153 * ONE_USDT, QTY_ATOMS));
+    assert_eq!(
+        t.realized_pnl_atoms,
+        3 * ONE_USDT,
+        "B closes its long: {t:?}"
+    );
+    assert_eq!(
+        m.realized_pnl_atoms,
+        -3 * ONE_USDT,
+        "A closes its short: {m:?}"
+    );
+    assert_eq!(
+        trade_row(pg, second).await,
+        (a_buy, b_sell, sell, 153 * ONE_USDT, QTY_ATOMS)
+    );
     fees += m.fee_atoms + t.fee_atoms;
     expect_fund(pg, fund_before, fees, "trade 2").await;
 
@@ -416,9 +516,20 @@ async fn scenario(pg: &PgPool, rest: &str, ws_port: u16, public: bool, a: &(i64,
     let a_take = rest_place(&http, rest, &a.1, "buy", "153").await;
     let third = 3;
     let [m, t] = fills_of(pg, third).await;
-    assert_eq!((m.liquidity, m.order_id, m.user_id, m.side), (maker, a_rest, a.0, sell), "{m:?}");
-    assert_eq!((t.liquidity, t.order_id, t.user_id, t.side), (taker, a_take, a.0, buy), "{t:?}");
-    assert_eq!(trade_row(pg, third).await, (a_take, a_rest, buy, 153 * ONE_USDT, QTY_ATOMS));
+    assert_eq!(
+        (m.liquidity, m.order_id, m.user_id, m.side),
+        (maker, a_rest, a.0, sell),
+        "{m:?}"
+    );
+    assert_eq!(
+        (t.liquidity, t.order_id, t.user_id, t.side),
+        (taker, a_take, a.0, buy),
+        "{t:?}"
+    );
+    assert_eq!(
+        trade_row(pg, third).await,
+        (a_take, a_rest, buy, 153 * ONE_USDT, QTY_ATOMS)
+    );
     fees += m.fee_atoms + t.fee_atoms;
     expect_fund(pg, fund_before, fees, "trade 3").await;
 
@@ -484,7 +595,12 @@ async fn split_fills() {
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
     // Two OMS shards: even user ids on shard 0, odd ones on shard 1.
     let two_shards = ("OMS_SHARD_COUNT", "2".to_string());
-    let _engine = spawn("exchange-engine", &aeron_dir, &control, &[two_shards.clone()]);
+    let _engine = spawn(
+        "exchange-engine",
+        &aeron_dir,
+        &control,
+        &[two_shards.clone()],
+    );
     let _pg_writer = spawn("pg-writer", &aeron_dir, &control, &[two_shards.clone()]);
     let http = http_client();
     let mut shards = Vec::new();
@@ -501,7 +617,12 @@ async fn split_fills() {
                 ("OMS_MGMT_TOKEN", MGMT_TOKEN.into()),
             ],
         ));
-        wait_ok(&http, &format!("http://127.0.0.1:{port}/mgmt/v1/health"), Some(MGMT_TOKEN)).await;
+        wait_ok(
+            &http,
+            &format!("http://127.0.0.1:{port}/mgmt/v1/health"),
+            Some(MGMT_TOKEN),
+        )
+        .await;
     }
     let _gateway = spawn(
         "gateway",

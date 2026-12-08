@@ -14,8 +14,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::*;
-use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
+use lightning_infra::db;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -31,7 +31,12 @@ const ENTRY_TICKS: i64 = 4_500_000;
 const QTY_LOTS: i64 = 10_000;
 const MARGIN: i64 = 45 * ONE_USDT;
 
-fn spawn(name: &'static str, aeron_dir: &str, control: &str, extra: &[(&str, String)]) -> ProcGuard {
+fn spawn(
+    name: &'static str,
+    aeron_dir: &str,
+    control: &str,
+    extra: &[(&str, String)],
+) -> ProcGuard {
     let mut cmd = Command::new(service_bin::path(name));
     cmd.env("DATABASE_URL", pg_url())
         .env("AERON_DIR", aeron_dir)
@@ -54,39 +59,77 @@ fn url(path: &str) -> String {
 }
 
 async fn get(http: &reqwest::Client, path: &str) -> Value {
-    http.get(url(path)).bearer_auth(TOKEN).send().await.expect(path).json().await.expect(path)
+    http.get(url(path))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .expect(path)
+        .json()
+        .await
+        .expect(path)
 }
 
 /// The `transferable` decimal string of a trading-account view, in atoms.
 fn transferable(account: &Value) -> i64 {
-    let text = account["transferable"].as_str().unwrap_or_else(|| panic!("transferable: {account}"));
-    AmountAtoms::from_decimal_str(text).expect("transferable decimal").atoms()
+    let text = account["transferable"]
+        .as_str()
+        .unwrap_or_else(|| panic!("transferable: {account}"));
+    AmountAtoms::from_decimal_str(text)
+        .expect("transferable decimal")
+        .atoms()
 }
 
 async fn wait_mgmt_up(http: &reqwest::Client) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok(r) = http.get(url("/mgmt/v1/health")).bearer_auth(TOKEN).send().await
+        if let Ok(r) = http
+            .get(url("/mgmt/v1/health"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
             && r.status().is_success()
         {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "OMS management port never came up");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "OMS management port never came up"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
 async fn transfer_out(http: &reqwest::Client, user: i64, amount: i64, client: &str) -> Value {
     let body = json!({"user_id": user, "direction": "to_funding", "amount_atoms": amount, "client_transfer_id": client});
-    let response = http.post(url("/mgmt/v1/transfers")).bearer_auth(TOKEN).json(&body).send().await.expect("post");
-    assert!(response.status().is_success(), "transfer {client}: {}", response.status());
+    let response = http
+        .post(url("/mgmt/v1/transfers"))
+        .bearer_auth(TOKEN)
+        .json(&body)
+        .send()
+        .await
+        .expect("post");
+    assert!(
+        response.status().is_success(),
+        "transfer {client}: {}",
+        response.status()
+    );
     response.json().await.expect("transfer json")
 }
 
 async fn post_mark(http: &reqwest::Client, seq: u64, price_atoms: i64) -> Value {
     let body = json!({"source": "e2e", "seq": seq, "marks": [{"symbol": SYMBOL, "price_atoms": price_atoms}]});
-    let response = http.post(url("/mgmt/v1/mark-prices")).bearer_auth(TOKEN).json(&body).send().await.expect("post");
-    assert!(response.status().is_success(), "mark: {}", response.status());
+    let response = http
+        .post(url("/mgmt/v1/mark-prices"))
+        .bearer_auth(TOKEN)
+        .json(&body)
+        .send()
+        .await
+        .expect("post");
+    assert!(
+        response.status().is_success(),
+        "mark: {}",
+        response.status()
+    );
     response.json().await.expect("mark json")
 }
 
@@ -94,11 +137,13 @@ async fn post_mark(http: &reqwest::Client, seq: u64, price_atoms: i64) -> Value 
 /// one BTC long, all seeded before the OMS boots and hydrates them.
 async fn seeded_user(pg: &PgPool, run: &str) -> i64 {
     for i in 0..8 {
-        let id: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-            .bind(format!("oms_marks_{run}_{i}@lightning.test"))
-            .fetch_one(pg)
-            .await
-            .expect("user");
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("oms_marks_{run}_{i}@lightning.test"))
+        .fetch_one(pg)
+        .await
+        .expect("user");
         if id % 2 != 0 {
             continue;
         }
@@ -162,7 +207,12 @@ async fn posted_marks_gate_transfers_out() {
     let run = uuid::Uuid::new_v4().simple().to_string();
     let user = seeded_user(&pg, &run).await;
 
-    let _engine = spawn("exchange-engine", &aeron_dir, &control, &[("ENGINE_IDLE_SPINS", "1000".into())]);
+    let _engine = spawn(
+        "exchange-engine",
+        &aeron_dir,
+        &control,
+        &[("ENGINE_IDLE_SPINS", "1000".into())],
+    );
     let _pg_writer = spawn("pg-writer", &aeron_dir, &control, &[]);
     let _oms = spawn(
         "oms",
@@ -176,17 +226,27 @@ async fn posted_marks_gate_transfers_out() {
             ("MARK_STALE_MS", STALE_MS.to_string()),
         ],
     );
-    let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
     wait_mgmt_up(&http).await;
 
     // No mark after boot.
     assert_eq!(get(&http, "/mgmt/v1/health").await["marks_fresh"], false);
     let refused = transfer_out(&http, user, ONE_USDT, "out-unmarked").await;
-    assert_eq!((&refused["status"], &refused["reject_reason"]), (&json!("rejected"), &json!("no_mark_price")));
+    assert_eq!(
+        (&refused["status"], &refused["reject_reason"]),
+        (&json!("rejected"), &json!("no_mark_price"))
+    );
 
     // A mark 1% up: applied on the worker shortly after the answer.
     let price_atoms = ENTRY_TICKS * 101 / 100 * 1_000_000;
-    assert_eq!(post_mark(&http, 1, price_atoms).await, json!({"accepted": 1, "ignored": []}));
+    assert_eq!(
+        post_mark(&http, 1, price_atoms).await,
+        json!({"accepted": 1, "ignored": []})
+    );
     let path = format!("/mgmt/v1/trading-account?user_id={user}");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let account = loop {
@@ -194,12 +254,18 @@ async fn posted_marks_gate_transfers_out() {
         if account["mark_available"] == true {
             break account;
         }
-        assert!(std::time::Instant::now() < deadline, "mark never applied: {account}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mark never applied: {account}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_eq!(get(&http, "/mgmt/v1/health").await["marks_fresh"], true);
     let marks = get(&http, "/mgmt/v1/mark-prices").await;
-    assert_eq!((&marks["marks"][0]["source"], &marks["marks"][0]["fresh"]), (&json!("e2e"), &json!(true)));
+    assert_eq!(
+        (&marks["marks"][0]["source"], &marks["marks"][0]["fresh"]),
+        (&json!("e2e"), &json!(true))
+    );
     // Profit is not transferable: only free cash is.
     assert_eq!(transferable(&account), CASH - MARGIN, "{account}");
     let too_much = transfer_out(&http, user, CASH - MARGIN + 1, "out-too-much").await;
@@ -211,9 +277,15 @@ async fn posted_marks_gate_transfers_out() {
     tokio::time::sleep(Duration::from_millis(STALE_MS + 500)).await;
     assert_eq!(get(&http, "/mgmt/v1/health").await["marks_fresh"], false);
     let account = get(&http, &path).await;
-    assert_eq!((&account["mark_available"], transferable(&account)), (&json!(false), 0));
+    assert_eq!(
+        (&account["mark_available"], transferable(&account)),
+        (&json!(false), 0)
+    );
     let stale = transfer_out(&http, user, ONE_USDT, "out-stale").await;
-    assert_eq!((&stale["status"], &stale["reject_reason"]), (&json!("rejected"), &json!("no_mark_price")));
+    assert_eq!(
+        (&stale["status"], &stale["reject_reason"]),
+        (&json!("rejected"), &json!("no_mark_price"))
+    );
 
     for sql in [
         "DELETE FROM transfers WHERE user_id = $1",

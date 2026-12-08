@@ -175,7 +175,9 @@ async fn transfer_to_trading(http: &Client, base: &str, token: &str) -> anyhow::
             info!("transfer {client_transfer_id} to the trading account accepted");
         }
         Some("rejected") if body["reject_reason"] == "insufficient_funding" => {
-            warn!("transfer {client_transfer_id} rejected: wallet has too little; trading with what the account holds");
+            warn!(
+                "transfer {client_transfer_id} rejected: wallet has too little; trading with what the account holds"
+            );
         }
         _ => anyhow::bail!("transfer {client_transfer_id} failed: {status} {body}"),
     }
@@ -206,7 +208,10 @@ async fn place_market(http: &Client, base: &str, token: &str, symbol: &str, side
     match res {
         Ok(r) if r.status().is_success() => {
             if let Ok(p) = r.json::<PlaceOrderResponse>().await {
-                info!("[{symbol}] market {side} {qty:.4} → id={:?} status={:?}", p.order_id, p.status);
+                info!(
+                    "[{symbol}] market {side} {qty:.4} → id={:?} status={:?}",
+                    p.order_id, p.status
+                );
             }
         }
         Ok(r) => warn!("[{symbol}] market {side} → {}", r.status()),

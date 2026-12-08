@@ -76,8 +76,11 @@ async fn transfer_to_trading(
     token: &str,
 ) -> anyhow::Result<()> {
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let client_transfer_id =
-        format!("pressure-{user_id}-{}-{}", std::process::id(), started.as_secs());
+    let client_transfer_id = format!(
+        "pressure-{user_id}-{}-{}",
+        std::process::id(),
+        started.as_secs()
+    );
     let resp = http
         .post(format!("{base_url}/api/transfers"))
         .bearer_auth(token)
@@ -109,7 +112,10 @@ async fn transfer_to_trading(
 /// using the desk-server's hardcoded JWT_SECRET — bypasses HTTP login
 /// entirely. Drops setup for 400K users from ~10 min (bcrypt-bound) to
 /// ~10 s (local HMAC-SHA256 signing).
-pub(super) fn setup_users_from_csv(cfg: &Config, path: &str) -> anyhow::Result<Arc<Vec<UserToken>>> {
+pub(super) fn setup_users_from_csv(
+    cfg: &Config,
+    path: &str,
+) -> anyhow::Result<Arc<Vec<UserToken>>> {
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde::Serialize;
     #[derive(Serialize)]
@@ -223,7 +229,12 @@ pub(super) async fn setup_users(cfg: &Config) -> anyhow::Result<Arc<Vec<UserToke
             .filter_map(|u| async move { u })
             .collect()
             .await;
-        info!("setup: funded {} / {} CSV users in {:?}", funded.len(), loaded.len(), started.elapsed());
+        info!(
+            "setup: funded {} / {} CSV users in {:?}",
+            funded.len(),
+            loaded.len(),
+            started.elapsed()
+        );
         return Ok(Arc::new(funded));
     }
 

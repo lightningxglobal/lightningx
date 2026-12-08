@@ -8,7 +8,8 @@ pub struct PgWriteBatch {
     /// margin-relevant content: the caller flushes the running batch
     /// BEFORE pushing a FundingSettled frame so the settlement sees
     /// exactly the positions as of its sequence point (S3.3 ordering).
-    pub(crate) pending_funding: Option<lightning_transport::wire::persist_event::FundingSettledPayload>,
+    pub(crate) pending_funding:
+        Option<lightning_transport::wire::persist_event::FundingSettledPayload>,
     pub(crate) upserts: Vec<UpsertRow>,
     /// Status / reason / fill changes (`OrderFillV2` frames).
     pub(crate) fills: Vec<FillRow>,
@@ -250,7 +251,11 @@ fn warn_coid_conflicts(total: u64) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let last = LAST.load(Ordering::Relaxed);
-    if now >= last + 10 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+    if now >= last + 10
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
         tracing::warn!(
             total,
             "orders stored without their client order id: another order already holds it"
@@ -310,7 +315,11 @@ where
     use std::collections::HashMap;
     let rank = |i: usize| {
         let (_, status, filled_atoms) = key(&rows[i]);
-        (is_terminal_code(status), filled_atoms, status != i16::from(OrderStatus::Pending.code()))
+        (
+            is_terminal_code(status),
+            filled_atoms,
+            status != i16::from(OrderStatus::Pending.code()),
+        )
     };
     let mut keep: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
     for (i, r) in rows.iter().enumerate() {

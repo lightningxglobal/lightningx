@@ -3,8 +3,8 @@
 //! removed together with the float8 account columns — migration 018.) Requires a local PG (skips gracefully if
 //! absent, same pattern as account_repository_atoms).
 
-use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
+use lightning_infra::db;
 use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_storage::pg::reconcile::{check_account_invariants, hanging_frozen_for_users};
 use sqlx::{PgPool, Row};
@@ -72,10 +72,12 @@ async fn seed_open_order(pg: &PgPool, user_id: i64) -> i64 {
 
 async fn cleanup(pg: &PgPool, user_ids: &[i64]) {
     for table in ["withdrawals", "fund_audit"] {
-        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE user_id = ANY($1::bigint[])"))
-            .bind(user_ids)
-            .execute(pg)
-            .await;
+        let _ = sqlx::query(&format!(
+            "DELETE FROM {table} WHERE user_id = ANY($1::bigint[])"
+        ))
+        .bind(user_ids)
+        .execute(pg)
+        .await;
     }
     let _ = sqlx::query("DELETE FROM orders WHERE user_id = ANY($1::bigint[])")
         .bind(user_ids)
@@ -127,7 +129,14 @@ async fn wallet_frozen_must_match_in_flight_withdrawals() {
     // withdrawing: frozen by a pending withdrawal, no orders → clean.
     seed_account_atoms(&pg, withdrawing, "USDT", 1_000_000_000, 0).await;
     AccountRepository::new(&pg)
-        .request_withdrawal(withdrawing, "USDT", "test", "addr", 400_000_000, 100_000_000)
+        .request_withdrawal(
+            withdrawing,
+            "USDT",
+            "test",
+            "addr",
+            400_000_000,
+            100_000_000,
+        )
         .await
         .expect("request withdrawal");
     // leaker: frozen funds, no withdrawal → must be flagged.
@@ -139,12 +148,19 @@ async fn wallet_frozen_must_match_in_flight_withdrawals() {
     let report = check_account_invariants(&pg)
         .await
         .expect("reconcile sweep");
-    assert!(report.hanging_frozen_total >= 2, "the sweep counts the violations");
+    assert!(
+        report.hanging_frozen_total >= 2,
+        "the sweep counts the violations"
+    );
 
     // The sweep's row list is capped; check these users directly.
-    let flagged = hanging_frozen_for_users(&pg, &users).await.expect("check 1 per user");
-    let flagged_users: Vec<(i64, &str, i64)> =
-        flagged.iter().map(|r| (r.user_id, r.asset.as_str(), r.frozen_atoms)).collect();
+    let flagged = hanging_frozen_for_users(&pg, &users)
+        .await
+        .expect("check 1 per user");
+    let flagged_users: Vec<(i64, &str, i64)> = flagged
+        .iter()
+        .map(|r| (r.user_id, r.asset.as_str(), r.frozen_atoms))
+        .collect();
     assert_eq!(
         flagged_users,
         vec![(leaker, "USDT", 500_000_000), (trader, "USDT", 500_000_000)],

@@ -113,7 +113,7 @@ impl MatchingEngine {
                     status: OrderStatus::Canceled,
                     reason: Some(OrderReason::PostOnlyWouldTake),
                     fills: SmallVec::new(),
-            first_trade_id: 0,
+                    first_trade_id: 0,
                 });
             }
         }
@@ -166,7 +166,7 @@ impl MatchingEngine {
                 status: OrderStatus::Canceled,
                 reason: Some(OrderReason::FokNotFilled),
                 fills: SmallVec::new(),
-            first_trade_id: 0,
+                first_trade_id: 0,
             });
         }
 

@@ -3,7 +3,10 @@ use lightning_domain::user::profile_service;
 
 // ─── User profile ─────────────────────────────────────────────────────────────
 
-pub(crate) async fn handle_get_profile(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_get_profile(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),

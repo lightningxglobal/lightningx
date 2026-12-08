@@ -19,7 +19,9 @@ use lightning_transport::wire::persist_event::PersistFrame;
 use sqlx::PgPool;
 
 use super::{Executor, Outcome, TransferService};
-use crate::risk::risk_persist::{HydrateStats, hydrate_with_pending_transfers, rebuild_order_margins};
+use crate::risk::risk_persist::{
+    HydrateStats, hydrate_with_pending_transfers, rebuild_order_margins,
+};
 use crate::runtime::{OrderRuntimeMeta, order_margin_by_user};
 
 const PENDING_FOR_SECS: i64 = 5;
@@ -95,7 +97,10 @@ async fn redeliver(
         // frame landed after the snapshot) or the refusal cannot be stored,
         // fail the boot. The next boot's snapshot has the row settled.
         if let Err((status, error)) = transfers.execute(&repo, &exec, row).await {
-            anyhow::bail!("boot re-delivery of transfer {} failed ({status}): {error}", row.id);
+            anyhow::bail!(
+                "boot re-delivery of transfer {} failed ({status}): {error}",
+                row.id
+            );
         }
         if matches!(transfers.outcome(row.id), Some(Outcome::Rejected(_)))
             && repo.get(row.id).await?.map(|row| row.status)
@@ -110,7 +115,10 @@ async fn redeliver(
         }
     }
     if !pending.is_empty() {
-        tracing::info!(rows = pending.len(), "re-delivered Pending transfers from the hydrate snapshot");
+        tracing::info!(
+            rows = pending.len(),
+            "re-delivered Pending transfers from the hydrate snapshot"
+        );
     }
     Ok(())
 }
@@ -137,7 +145,10 @@ pub(crate) async fn run(
                     }
                 }
                 if !rows.is_empty() {
-                    tracing::info!(rows = rows.len(), "transfer sweep re-delivered Pending rows");
+                    tracing::info!(
+                        rows = rows.len(),
+                        "transfer sweep re-delivered Pending rows"
+                    );
                 }
             }
             Err(error) => tracing::warn!(%error, "transfer sweep: reading Pending rows failed"),
@@ -165,13 +176,24 @@ mod tests {
 
     /// A user with 1 000 in the wallet, a trading account of `cash` at
     /// `version`, and a 200 to_funding transfer in `status`.
-    async fn setup(pg: &PgPool, tag: &str, cash: i64, version: i64, status: TransferStatus) -> (i64, i64) {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let user: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-            .bind(format!("oms_boot_{tag}_{nanos}@lightning.test"))
-            .fetch_one(pg)
-            .await
-            .unwrap();
+    async fn setup(
+        pg: &PgPool,
+        tag: &str,
+        cash: i64,
+        version: i64,
+        status: TransferStatus,
+    ) -> (i64, i64) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("oms_boot_{tag}_{nanos}@lightning.test"))
+        .fetch_one(pg)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 1000, 0)")
             .bind(user)
             .execute(pg)
@@ -187,7 +209,11 @@ mod tests {
         .execute(pg)
         .await
         .unwrap();
-        let Begin::Created(row) = TransferRepository::new(pg).begin_to_funding(user, 200, "boot-1").await.unwrap() else {
+        let Begin::Created(row) = TransferRepository::new(pg)
+            .begin_to_funding(user, 200, "boot-1")
+            .await
+            .unwrap()
+        else {
             panic!("expected a new transfer row");
         };
         sqlx::query("UPDATE transfers SET status = $2 WHERE id = $1")
@@ -199,12 +225,26 @@ mod tests {
         (user, row.id)
     }
 
-    async fn boot(pg: &PgPool, user: i64) -> (std::sync::Arc<RiskEngine>, ArrayQueue<PersistFrame>) {
+    async fn boot(
+        pg: &PgPool,
+        user: i64,
+    ) -> (std::sync::Arc<RiskEngine>, ArrayQueue<PersistFrame>) {
         let engine = RiskEngine::new();
         let queue = ArrayQueue::new(16);
-        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let transfers =
+            TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let shard = Some(((user % i64::from(SHARDS)) as u16, SHARDS));
-        hydrate_and_redeliver(&engine, pg, shard, shard.unwrap(), &transfers, &queue, &DashMap::new()).await.unwrap();
+        hydrate_and_redeliver(
+            &engine,
+            pg,
+            shard,
+            shard.unwrap(),
+            &transfers,
+            &queue,
+            &DashMap::new(),
+        )
+        .await
+        .unwrap();
         (engine, queue)
     }
 
@@ -240,20 +280,33 @@ mod tests {
         let frames: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
         assert_eq!(frames.len(), 1, "one TransferApplied frame");
         let ours = frames[0].as_transfer_applied().unwrap();
-        let (tid, cash, version) = (ours.transfer_id, ours.account.cash_atoms, ours.account.version);
+        let (tid, cash, version) = (
+            ours.transfer_id,
+            ours.account.cash_atoms,
+            ours.account.version,
+        );
         assert_eq!((tid, cash, version), (id, 300, 4));
-        assert_eq!(engine.account_view(user).unwrap().equity, 300, "applied once in memory");
+        assert_eq!(
+            engine.account_view(user).unwrap().equity,
+            300,
+            "applied once in memory"
+        );
 
         // The dead process's frame for the same transfer lands late (same
         // content: it applied the transfer to the same account), then ours.
-        let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
         flush(&pg, frames[0], seq).await;
         flush(&pg, frames[0], seq + 1).await;
-        let wallet: i64 = sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
-            .bind(user)
-            .fetch_one(&pg)
-            .await
-            .unwrap();
+        let wallet: i64 = sqlx::query_scalar(
+            "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'",
+        )
+        .bind(user)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
         assert_eq!(wallet, 1_200, "wallet credited exactly once");
         let row = TransferRepository::new(&pg).get(id).await.unwrap().unwrap();
         assert_eq!(row.status, i16::from(TransferStatus::Done.code()));
@@ -263,7 +316,11 @@ mod tests {
                 .fetch_one(&pg)
                 .await
                 .unwrap();
-        assert_eq!(stored, (Some(engine.account_view(user).unwrap().equity), 4), "risk_accounts equals memory");
+        assert_eq!(
+            stored,
+            (Some(engine.account_view(user).unwrap().equity), 4),
+            "risk_accounts equals memory"
+        );
         cleanup(&pg, user).await;
 
         // Boot refuses what the dead process accepted (here: transferable
@@ -281,11 +338,13 @@ mod tests {
         dead.account.equity_atoms = -100;
         dead.account.cash_atoms = -100;
         flush(&pg, PersistFrame::transfer_applied(dead), seq + 2).await;
-        let wallet: i64 = sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
-            .bind(user)
-            .fetch_one(&pg)
-            .await
-            .unwrap();
+        let wallet: i64 = sqlx::query_scalar(
+            "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'",
+        )
+        .bind(user)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
         assert_eq!(wallet, 1_000, "wallet unchanged");
         let stored: (Option<i64>, i64) =
             sqlx::query_as("SELECT cash_atoms, version FROM risk_accounts WHERE user_id = $1")
@@ -294,7 +353,11 @@ mod tests {
                 .await
                 .unwrap();
         let memory = engine.account_view(user).unwrap().equity;
-        assert_eq!((memory, stored), (100, (Some(100), 3)), "PG account equals memory, not debited");
+        assert_eq!(
+            (memory, stored),
+            (100, (Some(100), 3)),
+            "PG account equals memory, not debited"
+        );
         let row = TransferRepository::new(&pg).get(id).await.unwrap().unwrap();
         assert_eq!(row.status, i16::from(TransferStatus::Rejected.code()));
         cleanup(&pg, user).await;
@@ -305,28 +368,42 @@ mod tests {
         let (user, id) = setup(&pg, "late", 100, 3, TransferStatus::Pending).await;
         let shard = Some(((user % i64::from(SHARDS)) as u16, SHARDS));
         let (engine, queue) = (RiskEngine::new(), ArrayQueue::new(16));
-        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let transfers =
+            TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let (_, pending) =
-            hydrate_with_pending_transfers(&engine, &pg, shard, shard.unwrap(), &DashMap::new()).await.unwrap();
-        assert_eq!(pending.iter().map(|row| row.id).collect::<Vec<_>>(), vec![id]);
+            hydrate_with_pending_transfers(&engine, &pg, shard, shard.unwrap(), &DashMap::new())
+                .await
+                .unwrap();
+        assert_eq!(
+            pending.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![id]
+        );
         dead.transfer_id = id;
         dead.user_id = user;
         dead.account.user_id = user;
         flush(&pg, PersistFrame::transfer_applied(dead), seq + 3).await;
         let booted = redeliver(&engine, &pg, &transfers, &queue, &pending).await;
-        assert!(booted.is_err(), "boot went on with an account that misses a paid-out transfer");
+        assert!(
+            booted.is_err(),
+            "boot went on with an account that misses a paid-out transfer"
+        );
         let row = TransferRepository::new(&pg).get(id).await.unwrap().unwrap();
         assert_eq!(row.status, i16::from(TransferStatus::Done.code()));
         // The next boot's snapshot holds the Done row and the debited
         // account: 1 200 in the wallet, −100 in trading, 1 100 as before.
         let (engine, queue) = boot(&pg, user).await;
         assert!(queue.is_empty(), "a Done row is not re-delivered");
-        let wallet: i64 = sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
-            .bind(user)
-            .fetch_one(&pg)
-            .await
-            .unwrap();
-        assert_eq!((wallet, engine.account_view(user).unwrap().equity), (1_200, -100));
+        let wallet: i64 = sqlx::query_scalar(
+            "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'",
+        )
+        .bind(user)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        assert_eq!(
+            (wallet, engine.account_view(user).unwrap().equity),
+            (1_200, -100)
+        );
         cleanup(&pg, user).await;
 
         // Mirror: Done row, post-transfer account. Nothing re-delivered.
@@ -353,36 +430,64 @@ mod tests {
         let (user, id) = setup(&pg, "running", 100, 3, TransferStatus::Pending).await;
         let repo = TransferRepository::new(&pg);
         let stale = repo.get(id).await.unwrap().unwrap();
-        let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
         let debited = AccountSnapshot {
-            user_id: user, equity: -100, used_margin: 0, order_margin: 0, cash: -100, version: 4,
+            user_id: user,
+            equity: -100,
+            used_margin: 0,
+            order_margin: 0,
+            cash: -100,
+            version: 4,
             status: RiskStatus::Normal,
         };
         let dead = PersistFrame::transfer_applied(TransferAppliedPayload {
-            transfer_id: id, user_id: user, amount_atoms: 200,
+            transfer_id: id,
+            user_id: user,
+            amount_atoms: 200,
             direction: lightning_model::TransferDirection::ToFunding.code(),
-            _pad: 0, trading_account_no: 0, _pad2: [0; 4],
+            _pad: 0,
+            trading_account_no: 0,
+            _pad2: [0; 4],
             account: crate::risk::risk_persist::risk_account_payload(debited),
         });
         flush(&pg, dead, seq).await;
 
         let (engine, queue) = (RiskEngine::new(), ArrayQueue::new(16));
         engine.ensure_account(user);
-        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
-        let exec = Executor::Direct { engine: &engine, queue: &queue };
+        let transfers =
+            TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let exec = Executor::Direct {
+            engine: &engine,
+            queue: &queue,
+        };
         assert!(transfers.execute(&repo, &exec, &stale).await.unwrap());
         assert!(matches!(transfers.outcome(id), Some(Outcome::Rejected(_))));
 
         let row = repo.get(id).await.unwrap().unwrap();
-        assert_eq!((row.status, row.reject_reason), (i16::from(TransferStatus::Done.code()), None));
-        let wallet: i64 = sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
-            .bind(user)
-            .fetch_one(&pg)
-            .await
-            .unwrap();
-        assert_eq!(wallet, 1_200, "credited once by the frame, nothing refunded");
+        assert_eq!(
+            (row.status, row.reject_reason),
+            (i16::from(TransferStatus::Done.code()), None)
+        );
+        let wallet: i64 = sqlx::query_scalar(
+            "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'",
+        )
+        .bind(user)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        assert_eq!(
+            wallet, 1_200,
+            "credited once by the frame, nothing refunded"
+        );
         let reason = lightning_model::TransferRejectReason::InsufficientTransferable;
-        assert!(!crate::transfer::record_refusal(&repo, id, reason).await.unwrap());
+        assert!(
+            !crate::transfer::record_refusal(&repo, id, reason)
+                .await
+                .unwrap()
+        );
         cleanup(&pg, user).await;
         println!("REFUSAL_OF_DONE_ROW_PG_OK");
     }

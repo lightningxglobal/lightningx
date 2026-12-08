@@ -9,9 +9,11 @@ use tokio::sync::oneshot;
 
 use super::mgmt_client::{self, MgmtClient};
 use super::{Command, Gateway, RestPending};
-use lightning_transport::gateway_link::oms_link::{FrameKind, RequestRoute};
-use lightning_transport::gateway_link::oms_rpc::{Principal, packet_into_response, request_into_packet};
 use lightning_domain::user::user_service;
+use lightning_transport::gateway_link::oms_link::{FrameKind, RequestRoute};
+use lightning_transport::gateway_link::oms_rpc::{
+    Principal, packet_into_response, request_into_packet,
+};
 
 const MAX_BODY: usize = 1 << 20;
 
@@ -258,10 +260,15 @@ pub(super) async fn customer(gateway: &Gateway, headers: &HeaderMap) -> Result<i
     }
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
     let key = header("X-API-KEY").ok_or(StatusCode::UNAUTHORIZED)?;
-    super::api_key_user(gateway, key, header("X-API-TIMESTAMP"), header("X-API-SIGNATURE"))
-        .await
-        .filter(|&user| user > 0 && !user_service::is_revoked(user))
-        .ok_or(StatusCode::UNAUTHORIZED)
+    super::api_key_user(
+        gateway,
+        key,
+        header("X-API-TIMESTAMP"),
+        header("X-API-SIGNATURE"),
+    )
+    .await
+    .filter(|&user| user > 0 && !user_service::is_revoked(user))
+    .ok_or(StatusCode::UNAUTHORIZED)
 }
 
 fn authenticated_user(token: Option<&str>) -> Result<user_service::Claims, StatusCode> {
@@ -326,7 +333,10 @@ mod tests {
         ] {
             let result = forward_request(router.clone(), request(method, uri)).await;
             assert_eq!(result.err(), Some(StatusCode::NOT_FOUND), "{method} {uri}");
-            assert!(router.gateway.commands.is_empty(), "{method} {uri} reached an OMS");
+            assert!(
+                router.gateway.commands.is_empty(),
+                "{method} {uri} reached an OMS"
+            );
         }
     }
 

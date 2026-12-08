@@ -83,22 +83,46 @@ impl RiskEngine {
                 let take = qty_left.min(cand_qty);
                 // Counterparty: forced close at the bankruptcy price
                 // (normal PnL against their own cost basis).
-                let close_side_cand = if b_side == PositionSide::Long { Side::Buy } else { Side::Sell };
+                let close_side_cand = if b_side == PositionSide::Long {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                };
                 {
                     let _guard = lock_user(cand_uid);
                     self.on_fill(
-                        cand_uid, symbol, close_side_cand, bkrpt_price, take, 0,
-                        notional_scale, leverage, maintenance_rate_bps, 0,
+                        cand_uid,
+                        symbol,
+                        close_side_cand,
+                        bkrpt_price,
+                        take,
+                        0,
+                        notional_scale,
+                        leverage,
+                        maintenance_rate_bps,
+                        0,
                     );
                 }
                 // Bankrupt: settled at the same price (liq path, zero
                 // spread → no fund movement on this leg).
-                let close_side_b = if b_side == PositionSide::Long { Side::Sell } else { Side::Buy };
+                let close_side_b = if b_side == PositionSide::Long {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
                 {
                     let _guard = lock_user(bankrupt_uid);
                     self.on_fill(
-                        bankrupt_uid, symbol, close_side_b, bkrpt_price, take, 0,
-                        notional_scale, leverage, maintenance_rate_bps, bkrpt_price,
+                        bankrupt_uid,
+                        symbol,
+                        close_side_b,
+                        bkrpt_price,
+                        take,
+                        0,
+                        notional_scale,
+                        leverage,
+                        maintenance_rate_bps,
+                        bkrpt_price,
                     );
                 }
                 events.push(AdlEvent {
@@ -141,7 +165,8 @@ impl RiskEngine {
             Some(set) => set.iter().copied().collect(),
             None => return 0,
         };
-        let solvent = |acct: &AccountRiskState| acct.status == RiskStatus::Bankruptcy && acct.equity > 0;
+        let solvent =
+            |acct: &AccountRiskState| acct.status == RiskStatus::Bankruptcy && acct.equity > 0;
         let mut reprieved = 0;
         for uid in holders {
             if !self.accounts.get(&uid).is_some_and(|acct| solvent(&acct)) {
@@ -227,7 +252,9 @@ impl RiskEngine {
             let holders = self.symbol_position_index.get(symbol)?;
             holders.iter().next().copied()?
         };
-        self.positions.get(&(holder, *symbol)).map(|p| p.entry_price_ticks)
+        self.positions
+            .get(&(holder, *symbol))
+            .map(|p| p.entry_price_ticks)
     }
 
     /// Marks the symbol disputed and returns the new dispute epoch.
@@ -266,7 +293,13 @@ impl RiskEngine {
     }
 
     /// Records the mark and revalues every holder of the symbol.
-    fn apply_mark(&self, symbol: [u8; 16], mark_ticks: i64, notional_scale: i64, source: MarkSource) {
+    fn apply_mark(
+        &self,
+        symbol: [u8; 16],
+        mark_ticks: i64,
+        notional_scale: i64,
+        source: MarkSource,
+    ) {
         self.mark_prices.insert(symbol, mark_ticks);
 
         // Update unrealized PnL for every user with a position in this symbol.
@@ -307,8 +340,14 @@ impl RiskEngine {
         }
         // Registered after every position carries this mark, with no
         // other lock held.
-        self.mark_updated_symbols
-            .insert(symbol, MarkState { notional_scale, at: std::time::Instant::now(), source });
+        self.mark_updated_symbols.insert(
+            symbol,
+            MarkState {
+                notional_scale,
+                at: std::time::Instant::now(),
+                source,
+            },
+        );
     }
 
     /// Called every ~10ms from a dedicated timer task.  Scans open-position users,

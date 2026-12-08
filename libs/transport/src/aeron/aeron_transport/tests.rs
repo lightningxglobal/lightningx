@@ -64,8 +64,14 @@ fn desk_updates_drain_buffered_messages_before_polling_again() {
     let mut publisher = AeronOrderUpdatePublisher::new(client.clone(), channel, stream).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut publish = |id| {
-        while publisher.publish(&OrderUpdateMsg::accepted(id, id, 1, 0)).is_err() {
-            assert!(std::time::Instant::now() < deadline, "order update publish timed out");
+        while publisher
+            .publish(&OrderUpdateMsg::accepted(id, id, 1, 0))
+            .is_err()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "order update publish timed out"
+            );
             client.do_work();
         }
     };
@@ -73,7 +79,10 @@ fn desk_updates_drain_buffered_messages_before_polling_again() {
     publish(1);
     publish(2);
     while subscriber.rx.slots() < 2 {
-        assert!(std::time::Instant::now() < deadline, "initial order updates did not arrive");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "initial order updates did not arrive"
+        );
         client.do_work();
         subscriber.subscriber.lock().poll();
     }
@@ -82,7 +91,11 @@ fn desk_updates_drain_buffered_messages_before_polling_again() {
     let first = subscriber.poll().expect("buffered update");
     let order_id = first.order_id;
     assert_eq!(order_id, 1);
-    assert_eq!(subscriber.rx.slots(), 1, "new Aeron traffic was polled before the buffer drained");
+    assert_eq!(
+        subscriber.rx.slots(),
+        1,
+        "new Aeron traffic was polled before the buffer drained"
+    );
     let second = subscriber.poll().expect("second buffered update");
     let order_id = second.order_id;
     assert_eq!(order_id, 2);
@@ -94,7 +107,10 @@ fn desk_updates_drain_buffered_messages_before_polling_again() {
             assert_eq!(order_id, 3);
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "third update did not arrive");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "third update did not arrive"
+        );
         client.do_work();
     }
 }
@@ -125,7 +141,10 @@ fn live_order_poll_limits_backlog_without_reordering() {
             symbol: crate::pack_str16("BTC_USDT"),
         };
         while publisher.publish_new_order(&request).is_err() {
-            assert!(std::time::Instant::now() < deadline, "order publication timed out");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "order publication timed out"
+            );
             client.do_work();
         }
     }
@@ -136,14 +155,20 @@ fn live_order_poll_limits_backlog_without_reordering() {
                 Some(InboundMsg::NewOrder(request)) => break request,
                 Some(other) => panic!("unexpected command: {other:?}"),
                 None => {
-                    assert!(std::time::Instant::now() < deadline, "order {expected} missing");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "order {expected} missing"
+                    );
                     client.do_work();
                 }
             }
         };
         let order_id = request.client_order_id;
         assert_eq!(order_id, expected);
-        assert!(subscriber.rx.slots() < 256, "polled past the live batch limit");
+        assert!(
+            subscriber.rx.slots() < 256,
+            "polled past the live batch limit"
+        );
     }
     assert_eq!(subscriber.dropped_messages(), 0);
     assert!(subscriber.poll().is_none());
@@ -375,7 +400,12 @@ fn trade_callback_pushes_to_ring() {
 /// A cancel frame for `order_id`, as the desk publishes it.
 fn cancel_frame(order_id: u64) -> [u8; 32] {
     let mut buf = [0u8; 32];
-    let req = CancelOrderRequest { order_id, participant_id: 1, response_stream_id: 0, _pad: [0; 4] };
+    let req = CancelOrderRequest {
+        order_id,
+        participant_id: 1,
+        response_stream_id: 0,
+        _pad: [0; 4],
+    };
     let _ = crate::wire::sbe::encode_cancel_order(&req, &mut buf);
     buf
 }
@@ -383,7 +413,11 @@ fn cancel_frame(order_id: u64) -> [u8; 32] {
 fn order_callback() -> (OrderInboundCallback, Consumer<InboundMsg>, Arc<FrameMarks>) {
     let (tx, rx) = RingBuffer::<InboundMsg>::new(16);
     let marks = Arc::new(FrameMarks::default());
-    let callback = OrderInboundCallback { tx, dropped: Arc::new(AtomicU64::new(0)), marks: marks.clone() };
+    let callback = OrderInboundCallback {
+        tx,
+        dropped: Arc::new(AtomicU64::new(0)),
+        marks: marks.clone(),
+    };
     (callback, rx, marks)
 }
 
@@ -423,7 +457,11 @@ fn order_callback_drops_frames_a_snapshot_already_holds() {
     marks.skip_through(7, 128);
     callback.on_frame(&cancel_frame(1), 7, 64);
     callback.on_frame(&cancel_frame(2), 7, 128);
-    assert_eq!(marks.delivered_through(), None, "dropped frames are not deliveries");
+    assert_eq!(
+        marks.delivered_through(),
+        None,
+        "dropped frames are not deliveries"
+    );
     callback.on_frame(&cancel_frame(3), 8, 96);
     callback.on_frame(&cancel_frame(4), 7, 192);
     assert_eq!(cancel_ids(&mut rx), [3, 4]);
@@ -437,9 +475,17 @@ fn applied_position_waits_for_an_empty_ring() {
     let (mut callback, mut rx, marks) = order_callback();
     callback.on_frame(&cancel_frame(1), 7, 64);
     callback.on_frame(&cancel_frame(2), 7, 128);
-    assert_eq!(applied_through(!rx.is_empty(), &marks), None, "two frames waiting");
+    assert_eq!(
+        applied_through(!rx.is_empty(), &marks),
+        None,
+        "two frames waiting"
+    );
     let _ = rx.pop();
-    assert_eq!(applied_through(!rx.is_empty(), &marks), None, "one frame waiting");
+    assert_eq!(
+        applied_through(!rx.is_empty(), &marks),
+        None,
+        "one frame waiting"
+    );
     let _ = rx.pop();
     assert_eq!(applied_through(!rx.is_empty(), &marks), Some((7, 128)));
 }
@@ -476,7 +522,11 @@ fn restart_applies_each_frame_once_wherever_the_live_join_lands() {
         }
         applied.extend(cancel_ids(&mut rx));
         applied.sort_unstable();
-        assert_eq!(applied, (1..=N).collect::<Vec<_>>(), "live join at frame {join_frame}");
+        assert_eq!(
+            applied,
+            (1..=N).collect::<Vec<_>>(),
+            "live join at frame {join_frame}"
+        );
         assert_eq!(marks.delivered_through(), Some((7, N as i64 * FRAME)));
     }
 }

@@ -34,9 +34,7 @@ pub async fn backfill_from_redis(
 
     let mut stats = BackfillStats::default();
 
-    let redis_ids: Vec<i64> = conn
-        .smembers(crate::redis_store::KEY_ACTIVE_ORDERS)
-        .await?;
+    let redis_ids: Vec<i64> = conn.smembers(crate::redis_store::KEY_ACTIVE_ORDERS).await?;
     stats.redis_orders_scanned = redis_ids.len() as u64;
     if redis_ids.is_empty() {
         return Ok(stats);

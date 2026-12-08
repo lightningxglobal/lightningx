@@ -60,8 +60,7 @@ pub(crate) async fn handle_login(
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
-            user_service::audit(&s.db, None, "login_failed", None, json!({"email": email}))
-                .await;
+            user_service::audit(&s.db, None, "login_failed", None, json!({"email": email})).await;
             (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"error": e.to_string()})),
@@ -111,15 +110,17 @@ pub(crate) fn deposit_service_authorized(headers: &HeaderMap) -> bool {
 
 /// Re-issue an access token from a still-valid one (sliding expiry).
 /// Production pairs this with a short EXCHANGE_JWT_ACCESS_TTL_SECS.
-pub(crate) async fn handle_refresh(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_refresh(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let claims = match auth_claims(&headers) {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
     match user_service::refresh_token(&claims) {
         Ok(token) => {
-            user_service::audit(&s.db, Some(claims.sub), "token_refresh", None, json!({}))
-                .await;
+            user_service::audit(&s.db, Some(claims.sub), "token_refresh", None, json!({})).await;
             (StatusCode::OK, Json(json!({"token": token}))).into_response()
         }
         Err(e) => (
@@ -132,12 +133,17 @@ pub(crate) async fn handle_refresh(State(s): State<AppState>, headers: HeaderMap
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-pub(crate) fn auth_claims(headers: &HeaderMap) -> Result<user_service::Claims, (StatusCode, Json<Value>)> {
+pub(crate) fn auth_claims(
+    headers: &HeaderMap,
+) -> Result<user_service::Claims, (StatusCode, Json<Value>)> {
     use lightning_transport::gateway_link::oms_rpc::{Principal, current_principal};
     if let Some(principal) = current_principal() {
         return match principal {
             Principal::User(claims) => Ok(claims),
-            _ => Err((StatusCode::UNAUTHORIZED, Json(json!({"error": "Missing user identity"})))),
+            _ => Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "Missing user identity"})),
+            )),
         };
     }
     let token = headers
@@ -181,9 +187,8 @@ pub(crate) async fn auth_user_or_api_key(
     if current_principal().is_some() || headers.contains_key("Authorization") {
         return auth_user(headers).map_err(IntoResponse::into_response);
     }
-    let unauthorized = |error: String| {
-        (StatusCode::UNAUTHORIZED, Json(json!({"error": error}))).into_response()
-    };
+    let unauthorized =
+        |error: String| (StatusCode::UNAUTHORIZED, Json(json!({"error": error}))).into_response();
     let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
     let key = header("X-API-KEY").ok_or_else(|| unauthorized("Missing token".into()))?;
     let verified = match (header("X-API-TIMESTAMP"), header("X-API-SIGNATURE")) {

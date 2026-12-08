@@ -9,11 +9,11 @@
 //! normally maintains (symbol_position_index, symbol_oi_lots) and the
 //! insurance fund, including a NEGATIVE fund balance.
 
-use lightning_infra::db;
-use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_domain::risk::{PositionSide, RiskEngine, RiskStatus};
+use lightning_infra::db;
 use lightning_model::Side;
 use lightning_oms::risk::risk_persist::{hydrate_from_pg, margin_state_frames, risk_account_frame};
+use lightning_storage::pg::pg_store::PgWriteBatch;
 use sqlx::PgPool;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
@@ -84,10 +84,34 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     let a = RiskEngine::new();
     a.initialize_account(long_user, 60_000 * A); // $600 — thin on purpose
     a.initialize_account(short_user, 200_000 * A);
-    a.check_and_reserve_margin(long_user, 50_000 * A).expect("reserve long");
-    a.on_fill(long_user, SYM, Side::Buy, 5_000_000, 100_000, 50_000 * A, 1_000_000, 10, 50, 0);
-    a.check_and_reserve_margin(short_user, 75_000 * A).expect("reserve short");
-    a.on_fill(short_user, SYM, Side::Sell, 5_000_000, 150_000, 75_000 * A, 1_000_000, 10, 50, 0);
+    a.check_and_reserve_margin(long_user, 50_000 * A)
+        .expect("reserve long");
+    a.on_fill(
+        long_user,
+        SYM,
+        Side::Buy,
+        5_000_000,
+        100_000,
+        50_000 * A,
+        1_000_000,
+        10,
+        50,
+        0,
+    );
+    a.check_and_reserve_margin(short_user, 75_000 * A)
+        .expect("reserve short");
+    a.on_fill(
+        short_user,
+        SYM,
+        Side::Sell,
+        5_000_000,
+        150_000,
+        75_000 * A,
+        1_000_000,
+        10,
+        50,
+        0,
+    );
     // Socialised-loss debt: fund can be negative through the round-trip.
     a.insurance_fund_atoms.store(-12_345, Ordering::Relaxed);
 
@@ -128,8 +152,14 @@ async fn crashed_engine_state_roundtrips_through_pg() {
         assert_eq!(pa.entry_price_ticks, pb.entry_price_ticks, "entry");
         assert_eq!(pa.leverage, pb.leverage, "leverage");
         assert_eq!(pa.initial_margin, pb.initial_margin, "margin");
-        assert_eq!(pa.cost_atoms, pb.cost_atoms, "cost basis (PnL-bearing, S2.4)");
-        assert_eq!(pa.maintenance_margin, pb.maintenance_margin, "maint recomputed equal");
+        assert_eq!(
+            pa.cost_atoms, pb.cost_atoms,
+            "cost basis (PnL-bearing, S2.4)"
+        );
+        assert_eq!(
+            pa.maintenance_margin, pb.maintenance_margin,
+            "maint recomputed equal"
+        );
         assert_eq!(
             pa.liquidation_price_ticks, pb.liquidation_price_ticks,
             "liq price recomputed equal"
@@ -225,13 +255,24 @@ async fn hydrated_engine_snapshots_still_reach_pg() {
     // Restart: hydrate B, change it, persist one snapshot.
     let b = RiskEngine::new();
     hydrate_from_pg(&b, &pg).await.expect("hydrate");
-    assert_eq!(b.accounts.get(&user).unwrap().version.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        b.accounts
+            .get(&user)
+            .unwrap()
+            .version
+            .load(Ordering::Relaxed),
+        3
+    );
     // The transfer stamps version 4, the frame below version 5.
     b.transfer_in(user, 500, |_| {}).unwrap();
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&risk_account_frame(&b, user).unwrap()));
     batch.flush(&pg).await.expect("flush B");
-    assert_eq!(risk_row(&pg, user).await, (1_500, Some(1_500), 5), "post-restart snapshot applied");
+    assert_eq!(
+        risk_row(&pg, user).await,
+        (1_500, Some(1_500), 5),
+        "post-restart snapshot applied"
+    );
 
     // Not cleanup(): it resets the insurance fund, which the round-trip
     // test in this binary may be asserting on concurrently.

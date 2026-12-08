@@ -209,9 +209,7 @@ async fn killed_writers_lose_nothing_and_double_nothing() {
         "checkpoint floor must equal the last published seq"
     );
 
-    eprintln!(
-        "GATE 2 PASS: {kills} SIGKILLs, {TOTAL_FRAMES} frames — zero lost, zero doubled"
-    );
+    eprintln!("GATE 2 PASS: {kills} SIGKILLs, {TOTAL_FRAMES} frames — zero lost, zero doubled");
     drop(writer);
     cleanup(&pg).await;
 }

@@ -50,9 +50,7 @@ async fn main() -> anyhow::Result<()> {
     let pool = db::create_pool(&database_url).await?;
     tracing::info!("Database connected");
 
-    let state = AppState {
-        db: Arc::new(pool),
-    };
+    let state = AppState { db: Arc::new(pool) };
 
     let cors = CorsLayer::new()
         .allow_origin(Any)

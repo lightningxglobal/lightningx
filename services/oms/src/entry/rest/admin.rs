@@ -145,7 +145,8 @@ pub(super) async fn handle_admin_force_close(
         )
             .into_response();
     };
-    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol) else {
+    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol)
+    else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "Unknown symbol"})),
@@ -354,7 +355,8 @@ pub(super) async fn handle_debug_mark_price(
             .into_response();
     }
 
-    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol) else {
+    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol)
+    else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "Unknown symbol"})),
@@ -389,10 +391,11 @@ pub(super) async fn handle_debug_mark_price(
         .and_then(|v| v.parse().ok())
         .unwrap_or(10_000);
     for mut evt in events {
-        evt.qty_lots = lightning_domain::risk::calc::liquidation_tranche_lots(evt.qty_lots, tranche_bps);
+        evt.qty_lots =
+            lightning_domain::risk::calc::liquidation_tranche_lots(evt.qty_lots, tranche_bps);
         use lightning_domain::risk::PositionSide;
-        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use lightning_transport::AeronCmd;
+        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use std::sync::atomic::Ordering;
 
         if evt.liq_price_ticks == 0 {
@@ -416,7 +419,11 @@ pub(super) async fn handle_debug_mark_price(
         // the boot hydrate refuses stored ones).
         let liq_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
 
-        let liq_side = if evt.side == PositionSide::Long { Side::Sell } else { Side::Buy };
+        let liq_side = if evt.side == PositionSide::Long {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
         let order_id = s.next_order_id.fetch_add(1, Ordering::Relaxed);
 
         let sbe_req = SbeNewOrder {

@@ -54,7 +54,9 @@ pub(crate) fn apply_in_memory(
 }
 
 fn reply_from_row(row: &TransferRow) -> TransferReply {
-    let status = u8::try_from(row.status).ok().and_then(TransferStatus::from_code);
+    let status = u8::try_from(row.status)
+        .ok()
+        .and_then(TransferStatus::from_code);
     let reason = row
         .reject_reason
         .and_then(|code| u8::try_from(code).ok())
@@ -106,7 +108,10 @@ pub struct TransferReply {
 /// Where the in-memory step of a Pending row runs.
 pub(crate) enum Executor<'a> {
     /// Single desk: on the calling thread, under the user's state lock.
-    Direct { engine: &'a RiskEngine, queue: &'a ArrayQueue<PersistFrame> },
+    Direct {
+        engine: &'a RiskEngine,
+        queue: &'a ArrayQueue<PersistFrame>,
+    },
     /// Split mode: on the owning order worker, through its management
     /// queue. The results task refunds a refusal before it answers.
     Queue(&'a Dispatch),
@@ -122,7 +127,11 @@ impl TransferService {
     /// `locks` must be the table the fill/cancel settlement paths lock;
     /// `user_tx` the registry of the customers' WebSocket channels.
     pub fn new(locks: Arc<[UserLock]>, user_tx: Arc<UserTxRegistry>) -> Self {
-        Self { dedup: Dedup::default(), locks, user_tx }
+        Self {
+            dedup: Dedup::default(),
+            locks,
+            user_tx,
+        }
     }
 
     /// What this process's engine did with transfer `id`, if it ran it.
@@ -155,7 +164,15 @@ impl TransferService {
             // Every call for this user holds the lock, so no other call can
             // record this id between the check and the apply.
             let first = self.dedup.get(row_id).is_none();
-            let outcome = apply_in_memory(engine, &self.dedup, &staged, row_id, user, direction, amount);
+            let outcome = apply_in_memory(
+                engine,
+                &self.dedup,
+                &staged,
+                row_id,
+                user,
+                direction,
+                amount,
+            );
             if first && outcome == Outcome::Applied {
                 crate::risk::account_push::push_marked(&self.user_tx, engine, user);
             }
@@ -175,9 +192,15 @@ impl TransferService {
         client_id: &str,
     ) -> Result<TransferReply, (StatusCode, String)> {
         let Some(queue) = state.persist_pub.as_ref() else {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "transfers need the persist stream".into()));
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transfers need the persist stream".into(),
+            ));
         };
-        let exec = Executor::Direct { engine: &state.risk_engine, queue };
+        let exec = Executor::Direct {
+            engine: &state.risk_engine,
+            queue,
+        };
         self.submit_with(&state.db, &exec, user, direction, amount, client_id)
             .await
     }
@@ -194,29 +217,47 @@ impl TransferService {
         let direction = u8::try_from(row.direction)
             .ok()
             .and_then(TransferDirection::from_code)
-            .ok_or_else(|| internal(format!("transfer {} has direction {}", row.id, row.direction)))?;
+            .ok_or_else(|| {
+                internal(format!(
+                    "transfer {} has direction {}",
+                    row.id, row.direction
+                ))
+            })?;
         match exec {
             Executor::Direct { engine, queue } => {
                 // A tokio task: stage, then publish without spinning.
                 let staged = crate::runtime::StagedPersistFrames::default();
-                let outcome = self.apply_locked(engine, &staged, row.id, row.user_id, direction, row.amount_atoms);
+                let outcome = self.apply_locked(
+                    engine,
+                    &staged,
+                    row.id,
+                    row.user_id,
+                    direction,
+                    row.amount_atoms,
+                );
                 crate::runtime::publish_owed(Some(queue), staged).await;
                 // Any error leaves the row Pending; a retry converges on
                 // the recorded outcome.
                 // The caller answers from the row, so a refusal PostgreSQL
                 // settled as Done is reported as Done.
                 if let Outcome::Rejected(reason) = outcome {
-                    record_refusal(repo, row.id, reason).await.map_err(internal)?;
+                    record_refusal(repo, row.id, reason)
+                        .await
+                        .map_err(internal)?;
                 }
                 Ok(true)
             }
             Executor::Queue(dispatch) => {
-                match dispatch.transfer(row.id, row.user_id, row.amount_atoms, direction.code()).await {
+                match dispatch
+                    .transfer(row.id, row.user_id, row.amount_atoms, direction.code())
+                    .await
+                {
                     Delivery::Answered => Ok(true),
                     Delivery::TimedOut => Ok(false),
-                    Delivery::QueueFull => {
-                        Err((StatusCode::SERVICE_UNAVAILABLE, "OMS management queue full".into()))
-                    }
+                    Delivery::QueueFull => Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "OMS management queue full".into(),
+                    )),
                 }
             }
         }
@@ -244,7 +285,9 @@ impl TransferService {
             Ok(Begin::Conflict(_)) => {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    format!("client_transfer_id {client_id:?} already used with different parameters"),
+                    format!(
+                        "client_transfer_id {client_id:?} already used with different parameters"
+                    ),
                 ));
             }
             Err(e) => return Err(internal(e)),
@@ -317,17 +360,29 @@ mod tests {
         // The worker applied the transfer and now waits for queue room.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while engine.account_view(5).is_none_or(|a| a.equity != 700) {
-            assert!(std::time::Instant::now() < deadline, "transfer never applied");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "transfer never applied"
+            );
             std::thread::yield_now();
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!worker.is_finished(), "its frame is still owed");
         let lock = user_state_lock(&locks, 5);
-        assert!(lock.state.try_lock().is_ok(), "the user's lock is free while it waits");
+        assert!(
+            lock.state.try_lock().is_ok(),
+            "the user's lock is free while it waits"
+        );
 
         assert!(queue.pop().is_some());
         assert_eq!(worker.join().unwrap(), Outcome::Applied);
-        assert_eq!(queue.pop().and_then(|f| f.as_transfer_applied()).map(|p| p.transfer_id), Some(41));
+        assert_eq!(
+            queue
+                .pop()
+                .and_then(|f| f.as_transfer_applied())
+                .map(|p| p.transfer_id),
+            Some(41)
+        );
     }
 
     #[test]
@@ -335,15 +390,35 @@ mod tests {
         let engine = RiskEngine::new();
         let (dedup, frames) = (Dedup::default(), Frames::default());
 
-        let first = apply_in_memory(&engine, &dedup, &frames, 1, 7, TransferDirection::ToTrading, 500);
-        let again = apply_in_memory(&engine, &dedup, &frames, 1, 7, TransferDirection::ToTrading, 500);
+        let first = apply_in_memory(
+            &engine,
+            &dedup,
+            &frames,
+            1,
+            7,
+            TransferDirection::ToTrading,
+            500,
+        );
+        let again = apply_in_memory(
+            &engine,
+            &dedup,
+            &frames,
+            1,
+            7,
+            TransferDirection::ToTrading,
+            500,
+        );
 
         assert_eq!((first, again), (Outcome::Applied, Outcome::Applied));
         assert_eq!(equity(&engine, 7), 500);
         assert_eq!(frames.transfer_ids(), vec![1]);
         let p = frames.0.borrow()[0].as_transfer_applied().unwrap();
-        let (user, amount, dir, cash) = (p.user_id, p.amount_atoms, p.direction, p.account.cash_atoms);
-        assert_eq!((user, amount, dir, cash), (7, 500, TransferDirection::ToTrading.code(), 500));
+        let (user, amount, dir, cash) =
+            (p.user_id, p.amount_atoms, p.direction, p.account.cash_atoms);
+        assert_eq!(
+            (user, amount, dir, cash),
+            (7, 500, TransferDirection::ToTrading.code(), 500)
+        );
     }
 
     #[test]
@@ -353,9 +428,27 @@ mod tests {
         let (dedup, frames) = (Dedup::default(), Frames::default());
         let refused = Outcome::Rejected(TransferRejectReason::InsufficientTransferable);
 
-        let out = |id| apply_in_memory(&engine, &dedup, &frames, id, 7, TransferDirection::ToFunding, 300);
+        let out = |id| {
+            apply_in_memory(
+                &engine,
+                &dedup,
+                &frames,
+                id,
+                7,
+                TransferDirection::ToFunding,
+                300,
+            )
+        };
         assert_eq!(out(1), refused);
-        let deposit = apply_in_memory(&engine, &dedup, &frames, 2, 7, TransferDirection::ToTrading, 1_000);
+        let deposit = apply_in_memory(
+            &engine,
+            &dedup,
+            &frames,
+            2,
+            7,
+            TransferDirection::ToTrading,
+            1_000,
+        );
         assert_eq!(deposit, Outcome::Applied);
         // Now affordable, but transfer 1 was refused and its wallet refund
         // may already be done: running it now would create money.
@@ -379,8 +472,12 @@ mod tests {
         service.apply_locked(&engine, &frames, 1, 7, TransferDirection::ToTrading, 1_000);
         let after_in = as_pushed(engine.account_view(7).unwrap());
         service.apply_locked(&engine, &frames, 1, 7, TransferDirection::ToTrading, 1_000);
-        let refused = service.apply_locked(&engine, &frames, 2, 7, TransferDirection::ToFunding, 5_000);
-        assert_eq!(refused, Outcome::Rejected(TransferRejectReason::InsufficientTransferable));
+        let refused =
+            service.apply_locked(&engine, &frames, 2, 7, TransferDirection::ToFunding, 5_000);
+        assert_eq!(
+            refused,
+            Outcome::Rejected(TransferRejectReason::InsufficientTransferable)
+        );
         service.apply_locked(&engine, &frames, 3, 7, TransferDirection::ToFunding, 400);
         let after_out = as_pushed(engine.account_view(7).unwrap());
 
@@ -396,7 +493,14 @@ mod tests {
         let engine = RiskEngine::new();
         let locks = crate::gateway_link::new_user_locks();
         let service = TransferService::new(locks.clone(), Default::default());
-        let deposit = service.apply_locked(&engine, &Frames::default(), 1, 7, TransferDirection::ToTrading, 1_000);
+        let deposit = service.apply_locked(
+            &engine,
+            &Frames::default(),
+            1,
+            7,
+            TransferDirection::ToTrading,
+            1_000,
+        );
         assert_eq!(deposit, Outcome::Applied);
 
         // Settlement: the losing position is already gone, the 600 loss
@@ -406,16 +510,29 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| {
                 let frames = Frames::default();
-                let outcome = service.apply_locked(&engine, &frames, 2, 7, TransferDirection::ToFunding, 1_000);
+                let outcome = service.apply_locked(
+                    &engine,
+                    &frames,
+                    2,
+                    7,
+                    TransferDirection::ToFunding,
+                    1_000,
+                );
                 tx.send(outcome).unwrap();
             });
             std::thread::sleep(std::time::Duration::from_millis(100));
-            assert!(rx.try_recv().is_err(), "transfer ran inside the settlement window");
+            assert!(
+                rx.try_recv().is_err(),
+                "transfer ran inside the settlement window"
+            );
 
             engine.charge_fee(7, 600); // the realised loss lands
             drop(settling);
             let outcome = rx.recv().unwrap();
-            assert_eq!(outcome, Outcome::Rejected(TransferRejectReason::InsufficientTransferable));
+            assert_eq!(
+                outcome,
+                Outcome::Rejected(TransferRejectReason::InsufficientTransferable)
+            );
         });
         assert_eq!(equity(&engine, 7), 400);
     }
@@ -427,14 +544,37 @@ mod tests {
     fn transfer_waits_for_an_adl_leg_of_the_same_user() {
         const A: i64 = 1_000_000;
         const SCALE: i64 = 1_000_000;
-        let (sym, price, qty, margin) = (*b"BTC_USDT\0\0\0\0\0\0\0\0", 5_000_000, 100_000, 50_000 * A);
+        let (sym, price, qty, margin) =
+            (*b"BTC_USDT\0\0\0\0\0\0\0\0", 5_000_000, 100_000, 50_000 * A);
         let engine = RiskEngine::new();
         engine.initialize_account(1, 60_000 * A);
         engine.check_and_reserve_margin(1, margin).unwrap();
-        engine.on_fill(1, sym, lightning_model::Side::Buy, price, qty, margin, SCALE, 10, 50, 0);
+        engine.on_fill(
+            1,
+            sym,
+            lightning_model::Side::Buy,
+            price,
+            qty,
+            margin,
+            SCALE,
+            10,
+            50,
+            0,
+        );
         engine.initialize_account(2, 1_000_000 * A);
         engine.check_and_reserve_margin(2, margin).unwrap();
-        engine.on_fill(2, sym, lightning_model::Side::Sell, price, qty, margin, SCALE, 10, 50, 0);
+        engine.on_fill(
+            2,
+            sym,
+            lightning_model::Side::Sell,
+            price,
+            qty,
+            margin,
+            SCALE,
+            10,
+            50,
+            0,
+        );
         for _ in 0..400 {
             engine.update_mark_price(sym, 4_000_000, SCALE);
         }
@@ -449,8 +589,13 @@ mod tests {
             let transfer = s.spawn(move || {
                 leg_running.recv().unwrap();
                 let frames = Frames::default();
-                let outcome = service.apply_locked(engine, &frames, 9, 2, TransferDirection::ToFunding, 1);
-                let used = frames.0.borrow()[0].as_transfer_applied().unwrap().account.used_margin_atoms;
+                let outcome =
+                    service.apply_locked(engine, &frames, 9, 2, TransferDirection::ToFunding, 1);
+                let used = frames.0.borrow()[0]
+                    .as_transfer_applied()
+                    .unwrap()
+                    .account
+                    .used_margin_atoms;
                 (outcome, used)
             });
             let events = engine.run_adl(sym, SCALE, 10, 50, |uid| {
@@ -478,11 +623,13 @@ mod tests {
     }
 
     async fn wallet(pg: &PgPool, user: i64) -> i64 {
-        sqlx::query_scalar("SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'")
-            .bind(user)
-            .fetch_one(pg)
-            .await
-            .unwrap()
+        sqlx::query_scalar(
+            "SELECT balance_atoms FROM accounts WHERE user_id = $1 AND asset = 'USDT'",
+        )
+        .bind(user)
+        .fetch_one(pg)
+        .await
+        .unwrap()
     }
 
     /// Full flow against PostgreSQL (no pg-writer running, so applied rows
@@ -511,36 +658,64 @@ mod tests {
             .unwrap();
         let engine = RiskEngine::new();
         let queue = ArrayQueue::new(16);
-        let service = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
-        let exec = Executor::Direct { engine: &engine, queue: &queue };
+        let service =
+            TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let exec = Executor::Direct {
+            engine: &engine,
+            queue: &queue,
+        };
         let submit = |direction, amount, client_id: &'static str| {
             service.submit_with(&pg, &exec, user, direction, amount, client_id)
         };
 
         // In: wallet debited once, trading account credited once.
-        let first = submit(TransferDirection::ToTrading, 600, "in-1").await.unwrap();
-        let again = submit(TransferDirection::ToTrading, 600, "in-1").await.unwrap();
+        let first = submit(TransferDirection::ToTrading, 600, "in-1")
+            .await
+            .unwrap();
+        let again = submit(TransferDirection::ToTrading, 600, "in-1")
+            .await
+            .unwrap();
         assert_eq!((first.status, again.status), ("pending", "pending"));
         assert_eq!(first.transfer_id, again.transfer_id);
         assert_eq!((wallet(&pg, user).await, equity(&engine, user)), (400, 600));
         assert_eq!(queue.len(), 1);
 
         // Wallet short: refused by PG, the engine never runs.
-        let short = submit(TransferDirection::ToTrading, 500, "in-2").await.unwrap();
-        assert_eq!((short.status, short.reject_reason), ("rejected", Some("insufficient_funding")));
+        let short = submit(TransferDirection::ToTrading, 500, "in-2")
+            .await
+            .unwrap();
+        assert_eq!(
+            (short.status, short.reject_reason),
+            ("rejected", Some("insufficient_funding"))
+        );
         assert_eq!(equity(&engine, user), 600);
 
         // Out beyond the transferable amount: refused by the engine, stays
         // refused after money arrives.
-        let out = submit(TransferDirection::ToFunding, 900, "out-1").await.unwrap();
-        assert_eq!((out.status, out.reject_reason), ("rejected", Some("insufficient_transferable")));
-        submit(TransferDirection::ToTrading, 400, "in-3").await.unwrap();
-        let out_again = submit(TransferDirection::ToFunding, 900, "out-1").await.unwrap();
-        assert_eq!((out_again.transfer_id, out_again.status), (out.transfer_id, "rejected"));
+        let out = submit(TransferDirection::ToFunding, 900, "out-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.status, out.reject_reason),
+            ("rejected", Some("insufficient_transferable"))
+        );
+        submit(TransferDirection::ToTrading, 400, "in-3")
+            .await
+            .unwrap();
+        let out_again = submit(TransferDirection::ToFunding, 900, "out-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            (out_again.transfer_id, out_again.status),
+            (out.transfer_id, "rejected")
+        );
         assert_eq!((wallet(&pg, user).await, equity(&engine, user)), (0, 1_000));
 
         // Same client id, different amount: a parameter error.
-        let (code, _) = submit(TransferDirection::ToTrading, 1, "in-1").await.err().unwrap();
+        let (code, _) = submit(TransferDirection::ToTrading, 1, "in-1")
+            .await
+            .err()
+            .unwrap();
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
         for sql in [

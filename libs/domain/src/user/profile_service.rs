@@ -38,9 +38,7 @@ impl KycError {
     pub fn status_and_message(&self) -> (u16, String) {
         match self {
             Self::NameRequired => (400, "full_name required".to_string()),
-            Self::AlreadySubmitted => {
-                (400, "KYC already submitted or user not found".to_string())
-            }
+            Self::AlreadySubmitted => (400, "KYC already submitted or user not found".to_string()),
             Self::Db(e) => (500, e.to_string()),
         }
     }
@@ -79,7 +77,10 @@ impl PasswordError {
     /// HTTP status and error text of the REST contract.
     pub fn status_and_message(&self) -> (u16, String) {
         match self {
-            Self::TooShort => (400, "new_password must be at least 8 characters".to_string()),
+            Self::TooShort => (
+                400,
+                "new_password must be at least 8 characters".to_string(),
+            ),
             Self::UserNotFound => (404, "User not found".to_string()),
             Self::WrongCurrent => (401, "Current password is incorrect".to_string()),
             Self::Hash(e) => (500, e.clone()),
@@ -132,7 +133,10 @@ mod tests {
     #[test]
     fn error_mapping_matches_the_rest_contract() {
         let m = |s: u16, t: &str| (s, t.to_string());
-        assert_eq!(KycError::NameRequired.status_and_message(), m(400, "full_name required"));
+        assert_eq!(
+            KycError::NameRequired.status_and_message(),
+            m(400, "full_name required")
+        );
         assert_eq!(
             KycError::AlreadySubmitted.status_and_message(),
             m(400, "KYC already submitted or user not found")
@@ -141,14 +145,30 @@ mod tests {
             PasswordError::TooShort.status_and_message(),
             m(400, "new_password must be at least 8 characters")
         );
-        assert_eq!(PasswordError::UserNotFound.status_and_message(), m(404, "User not found"));
+        assert_eq!(
+            PasswordError::UserNotFound.status_and_message(),
+            m(404, "User not found")
+        );
         assert_eq!(
             PasswordError::WrongCurrent.status_and_message(),
             m(401, "Current password is incorrect")
         );
-        assert_eq!(PasswordError::Hash("boom".into()).status_and_message(), m(500, "boom"));
-        assert_eq!(KycError::Db(sqlx::Error::RowNotFound).status_and_message().0, 500);
-        assert_eq!(PasswordError::Db(sqlx::Error::RowNotFound).status_and_message().0, 500);
+        assert_eq!(
+            PasswordError::Hash("boom".into()).status_and_message(),
+            m(500, "boom")
+        );
+        assert_eq!(
+            KycError::Db(sqlx::Error::RowNotFound)
+                .status_and_message()
+                .0,
+            500
+        );
+        assert_eq!(
+            PasswordError::Db(sqlx::Error::RowNotFound)
+                .status_and_message()
+                .0,
+            500
+        );
     }
 
     #[tokio::test]

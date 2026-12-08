@@ -50,7 +50,10 @@ pub(super) async fn api_key_user(
     }
 }
 
-pub(super) async fn finish_websocket(control: &mpsc::Sender<WsControl>, message: &str) -> Result<()> {
+pub(super) async fn finish_websocket(
+    control: &mpsc::Sender<WsControl>,
+    message: &str,
+) -> Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         control
             .send(WsControl::Final(ws_sbe::encode_auth_error(message)))
@@ -140,15 +143,25 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                         }
                         OpCode::Text if user.is_none() => {
                             let Some(uid) = authenticate_ws(&gateway, &frame.payload).await else {
-                                tx.send(ws_sbe::encode_auth_error("invalid credentials")).await?;
+                                tx.send(ws_sbe::encode_auth_error("invalid credentials"))
+                                    .await?;
                                 continue;
                             };
-                            let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
-                            gateway.connections.insert(connection, Connection {
-                                user_id: uid,
-                                outgoing: tx.clone(),
-                                _lifetime: lifetime.take().unwrap(),
-                            });
+                            let route = RequestRoute::new(
+                                gateway.id,
+                                gateway.epoch,
+                                connection,
+                                request,
+                                uid,
+                            )?;
+                            gateway.connections.insert(
+                                connection,
+                                Connection {
+                                    user_id: uid,
+                                    outgoing: tx.clone(),
+                                    _lifetime: lifetime.take().unwrap(),
+                                },
+                            );
                             user = Some(uid);
                             if !gateway.submit(FrameKind::SessionOpen, route, Vec::new()) {
                                 return finish_websocket(&control, "OMS queue full").await;
@@ -160,7 +173,13 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                     return finish_websocket(&control, "token revoked").await;
                                 }
                                 request += 1;
-                                let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
+                                let route = RequestRoute::new(
+                                    gateway.id,
+                                    gateway.epoch,
+                                    connection,
+                                    request,
+                                    uid,
+                                )?;
                                 if frame.payload.len() < MAX_PAYLOAD {
                                     let mut payload = Vec::with_capacity(frame.payload.len() + 1);
                                     payload.push(u8::from(frame.opcode == OpCode::Text));
@@ -169,9 +188,13 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                         continue;
                                     }
                                 }
-                                tx.send(ws_sbe::encode_error("OMS command queue full or frame too large")).await?;
+                                tx.send(ws_sbe::encode_error(
+                                    "OMS command queue full or frame too large",
+                                ))
+                                .await?;
                             } else {
-                                tx.send(ws_sbe::encode_auth_error("authentication required")).await?;
+                                tx.send(ws_sbe::encode_auth_error("authentication required"))
+                                    .await?;
                             }
                         }
                         _ => {}
@@ -187,7 +210,8 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
             };
             write_replies.abort();
             result
-        }.await;
+        }
+        .await;
         if let Some(uid) = user {
             gateway.connections.remove(&connection);
             if let Ok(route) =

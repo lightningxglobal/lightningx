@@ -52,7 +52,11 @@ impl Fallback {
         let r = self
             .client
             .get(format!("{}/api/klines", self.base_url))
-            .query(&[("symbol", symbol), ("interval", interval), ("limit", &limit)])
+            .query(&[
+                ("symbol", symbol),
+                ("interval", interval),
+                ("limit", &limit),
+            ])
             .send()
             .await?
             .error_for_status()?;
@@ -94,7 +98,11 @@ pub(crate) mod mock {
     }
 
     fn err(body: &str) -> Response {
-        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, body.to_string()).into_response()
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            body.to_string(),
+        )
+            .into_response()
     }
 
     async fn symbols(State(m): State<Mock>) -> Response {
@@ -120,7 +128,13 @@ pub(crate) mod mock {
             .unwrap_or("1m")
             .to_string();
         m.kline_queries.lock().unwrap().push(q);
-        let bars = m.klines.lock().unwrap().get(&interval).cloned().unwrap_or_default();
+        let bars = m
+            .klines
+            .lock()
+            .unwrap()
+            .get(&interval)
+            .cloned()
+            .unwrap_or_default();
         Json(bars).into_response()
     }
 
@@ -201,6 +215,9 @@ mod tests {
     fn fallback_url_rules() {
         assert_eq!(fallback_url(None).as_deref(), Some("http://127.0.0.1:4002"));
         assert_eq!(fallback_url(Some("")), None);
-        assert_eq!(fallback_url(Some("http://d:9/")).as_deref(), Some("http://d:9"));
+        assert_eq!(
+            fallback_url(Some("http://d:9/")).as_deref(),
+            Some("http://d:9")
+        );
     }
 }

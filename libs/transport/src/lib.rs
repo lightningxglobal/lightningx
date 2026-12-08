@@ -7,9 +7,11 @@ pub mod wire;
 ///
 /// 用于屏蔽实际Aeron实现，通过trait定义来实现解耦和测试隔离
 pub use self::wire::sbe::{CancelOrderRequest, NewOrderRequest, TradeNotification};
-use lightning_model::{OrderReason, OrderUpdateKind, Side};
 pub use self::wire::sbe::{side_from_wire, side_to_wire, tif_from_wire, tif_to_wire};
-use lightning_matching_core::market_data::{Depth50SnapshotEvent, DepthSnapshotEvent, Level2SnapshotEvent};
+use lightning_matching_core::market_data::{
+    Depth50SnapshotEvent, DepthSnapshotEvent, Level2SnapshotEvent,
+};
+use lightning_model::{OrderReason, OrderUpdateKind, Side};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 // ============================================================================
@@ -183,7 +185,8 @@ impl OrderUpdateMsg {
     /// `OrderReason`, else the coarse `reject_reason` code (frames from
     /// engines that predate the exact byte carry 0 there).
     pub fn reject_order_reason(&self) -> Option<OrderReason> {
-        OrderReason::from_code(self.exact_reason).or_else(|| reject_reason_from_wire(self.reject_reason))
+        OrderReason::from_code(self.exact_reason)
+            .or_else(|| reject_reason_from_wire(self.reject_reason))
     }
 
     /// Individual taker execution on the private response stream. The order
@@ -301,7 +304,12 @@ impl OrderUpdateMsg {
         }
     }
 
-    pub fn rejected(client_order_id: u64, participant_id: u64, reason: OrderReason, ts: u64) -> Self {
+    pub fn rejected(
+        client_order_id: u64,
+        participant_id: u64,
+        reason: OrderReason,
+        ts: u64,
+    ) -> Self {
         Self {
             kind: OrderUpdateKind::Rejected.code(),
             reject_reason: reject_reason_to_wire(reason),
@@ -545,7 +553,10 @@ mod tests {
         assert_eq!(answer.engine_cancel_reason(), None);
         let own = answer.with_cancel_reason(OrderReason::AdminCanceled);
         assert_eq!(own.engine_cancel_reason(), Some(OrderReason::AdminCanceled));
-        assert_eq!((own.kind(), own.reject_reason), (Some(OrderUpdateKind::Canceled), 0));
+        assert_eq!(
+            (own.kind(), own.reject_reason),
+            (Some(OrderUpdateKind::Canceled), 0)
+        );
         let mut rejected_range = answer;
         rejected_range.exact_reason = OrderReason::SystemBusy.code();
         assert_eq!(rejected_range.engine_cancel_reason(), None);
@@ -577,8 +588,8 @@ mod tests {
             (OrderReason::InvalidPrice, 2),         // place_order errors
             (OrderReason::InvalidOrderType, 2),
             (OrderReason::SystemBusy, 2),
-            (OrderReason::InvalidSide, 2),          // new: unknown side byte
-            (OrderReason::IocRemainder, 3),         // zero-fill IOC / market
+            (OrderReason::InvalidSide, 2),  // new: unknown side byte
+            (OrderReason::IocRemainder, 3), // zero-fill IOC / market
             (OrderReason::FokNotFilled, 3),
             (OrderReason::PostOnlyWouldTake, 3),
         ];
@@ -631,15 +642,25 @@ mod tests {
         const AD66658_REJ7: &str = "48000f0001000000050700000000000000000000000000000000000000000000e9030000000000002a000000000000000000000000000000000000000000000000000000000000000500000000000000";
         const AD66658_REJ2: &str = "48000f0001000000050200000000000000000000000000000000000000000000e9030000000000002a000000000000000000000000000000000000000000000000000000000000000500000000000000";
         let unhex = |h: &str| -> Vec<u8> {
-            (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+            (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                .collect()
         };
         let rej7 = crate::wire::sbe::decode_order_update(&unhex(AD66658_REJ7)).unwrap();
         let (coid, pid) = (rej7.client_order_id, rej7.participant_id);
         assert_eq!((coid, pid), (1001, 42));
         assert_eq!(rej7.kind(), Some(OrderUpdateKind::Rejected));
-        assert_eq!(rej7.reject_order_reason(), Some(OrderReason::PriceOutOfBand));
+        assert_eq!(
+            rej7.reject_order_reason(),
+            Some(OrderReason::PriceOutOfBand)
+        );
         let rej2 = crate::wire::sbe::decode_order_update(&unhex(AD66658_REJ2)).unwrap();
-        assert_eq!(rej2.reject_order_reason(), Some(OrderReason::SystemBusy), "neutral, not a guess");
+        assert_eq!(
+            rej2.reject_order_reason(),
+            Some(OrderReason::SystemBusy),
+            "neutral, not a guess"
+        );
 
         // A new frame differs from the old one only in the exact byte.
         let mut buf = [0u8; 80];
@@ -652,7 +673,10 @@ mod tests {
         // An exact code this build does not know falls back to the coarse one.
         let mut unknown = msg;
         unknown.exact_reason = 200;
-        assert_eq!(unknown.reject_order_reason(), Some(OrderReason::PriceOutOfBand));
+        assert_eq!(
+            unknown.reject_order_reason(),
+            Some(OrderReason::PriceOutOfBand)
+        );
     }
 
     #[test]
@@ -666,8 +690,14 @@ mod tests {
             (OrderUpdateMsg::filled(1, 2, 3, 1.0, 1.0, 4).kind, 2),
             (ioc.kind, 3),
             (OrderUpdateMsg::cancelled(1, 2, 3, 1.0, 4).kind, 4),
-            (OrderUpdateMsg::rejected(1, 2, OrderReason::InvalidQuantity, 4).kind, 5),
-            (OrderUpdateMsg::taker_execution(1, 2, 3, 1.0, 1.0, 4, 5).kind, 6),
+            (
+                OrderUpdateMsg::rejected(1, 2, OrderReason::InvalidQuantity, 4).kind,
+                5,
+            ),
+            (
+                OrderUpdateMsg::taker_execution(1, 2, 3, 1.0, 1.0, 4, 5).kind,
+                6,
+            ),
         ];
         for (got, want) in kinds {
             assert_eq!(got, want);
@@ -684,14 +714,22 @@ mod tests {
         assert_eq!(std::mem::size_of::<OrderUpdateMsg>(), 72);
         let msg = OrderUpdateMsg::taker_execution(10, 20, 30, 100.5, 2.0, 40, u64::MAX >> 1);
         assert_eq!(msg.taker_trade_id(), Some(u64::MAX >> 1));
-        let (taker, maker, price, qty) = (msg.order_id, msg.client_order_id, msg.fill_price, msg.fill_qty);
+        let (taker, maker, price, qty) = (
+            msg.order_id,
+            msg.client_order_id,
+            msg.fill_price,
+            msg.fill_qty,
+        );
         assert_eq!((taker, maker, price, qty), (10, 20, 100.5, 2.0));
         let mut buf = [0u8; 80];
         assert_eq!(wire::sbe::encode_order_update(&msg, &mut buf), Ok(80));
         let back = wire::sbe::decode_order_update(&buf).unwrap();
         assert_eq!(back.taker_trade_id(), Some(u64::MAX >> 1));
         // 0 reads as "no trade id", as from an engine that predates it.
-        assert_eq!(OrderUpdateMsg::taker_execution(10, 20, 30, 1.0, 1.0, 40, 0).taker_trade_id(), None);
+        assert_eq!(
+            OrderUpdateMsg::taker_execution(10, 20, 30, 1.0, 1.0, 40, 0).taker_trade_id(),
+            None
+        );
         // Other kinds never carry one, whatever their remaining quantity.
         let partial = OrderUpdateMsg::partial_fill(10, 20, 30, 1.0, 1.0, 3.0, 40);
         assert_eq!(partial.taker_trade_id(), None);

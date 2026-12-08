@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) fn run_sender(gateway: &Gateway, shard_count: u16, ready: oneshot::Sender<()>) -> Result<()> {
+pub(super) fn run_sender(
+    gateway: &Gateway,
+    shard_count: u16,
+    ready: oneshot::Sender<()>,
+) -> Result<()> {
     let client = AeronClient::new(&aeron_dir())?;
     let publications = (0..shard_count)
         .map(|shard| OmsPublication::new(&client, oms_command_stream(shard)))

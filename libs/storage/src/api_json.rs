@@ -5,13 +5,18 @@
 use lightning_domain::money::AmountAtoms;
 use lightning_domain::user::models::{DbFill, DbOrder};
 use lightning_model::{
-    Liquidity, OrderFlags, OrderReason, OrderSource, OrderStatus, OrderType, Side, TimeInForce, TriggerDirection,
+    Liquidity, OrderFlags, OrderReason, OrderSource, OrderStatus, OrderType, Side, TimeInForce,
+    TriggerDirection,
 };
 use serde_json::{Value, json};
 use smallvec::SmallVec;
 
 /// The name of a stored enum code; None for a code the model does not know.
-fn name<T>(code: i16, from_code: fn(u8) -> Option<T>, name: fn(T) -> &'static str) -> Option<&'static str> {
+fn name<T>(
+    code: i16,
+    from_code: fn(u8) -> Option<T>,
+    name: fn(T) -> &'static str,
+) -> Option<&'static str> {
     u8::try_from(code).ok().and_then(from_code).map(name)
 }
 
@@ -69,7 +74,9 @@ pub fn parse_status_filter(s: &str) -> Option<SmallVec<[i16; 3]>> {
     match s {
         "open" => Some(SmallVec::from_buf([1, 2, 3])),
         "history" => Some(SmallVec::from_buf([4, 5, 6])),
-        name => OrderStatus::from_name(name).map(|st| SmallVec::from_slice(&[i16::from(st.code())])),
+        name => {
+            OrderStatus::from_name(name).map(|st| SmallVec::from_slice(&[i16::from(st.code())]))
+        }
     }
 }
 
@@ -181,7 +188,13 @@ mod tests {
         o.status = 5;
         o.reason = Some(9);
         let v = order_json(&o);
-        for key in ["price", "trigger_price", "trigger_direction", "parent_order_id", "client_order_id"] {
+        for key in [
+            "price",
+            "trigger_price",
+            "trigger_direction",
+            "parent_order_id",
+            "client_order_id",
+        ] {
             assert!(v[key].is_null(), "{key} must be null");
         }
         assert_eq!(v["reduce_only"], false);
@@ -192,11 +205,20 @@ mod tests {
     #[test]
     fn status_filter_aliases_names_and_refusals() {
         assert_eq!(parse_status_filter("open").unwrap().as_slice(), &[1, 2, 3]);
-        assert_eq!(parse_status_filter("history").unwrap().as_slice(), &[4, 5, 6]);
+        assert_eq!(
+            parse_status_filter("history").unwrap().as_slice(),
+            &[4, 5, 6]
+        );
         assert_eq!(parse_status_filter("untriggered").unwrap().as_slice(), &[7]);
-        assert_eq!(parse_status_filter("partially_filled").unwrap().as_slice(), &[3]);
+        assert_eq!(
+            parse_status_filter("partially_filled").unwrap().as_slice(),
+            &[3]
+        );
         for bad in ["", "CANCELED", "cancelled", "3", "open "] {
-            assert!(parse_status_filter(bad).is_none(), "{bad:?} must be refused");
+            assert!(
+                parse_status_filter(bad).is_none(),
+                "{bad:?} must be refused"
+            );
         }
     }
 }

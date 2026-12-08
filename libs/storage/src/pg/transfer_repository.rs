@@ -141,7 +141,15 @@ impl<'a> TransferRepository<'a> {
         .await?
         .rows_affected();
         let row = if debited == 1 {
-            fund_audit(&mut tx, user, TRANSFER_ASSET, "transfer_out_w", amount, row.id).await?;
+            fund_audit(
+                &mut tx,
+                user,
+                TRANSFER_ASSET,
+                "transfer_out_w",
+                amount,
+                row.id,
+            )
+            .await?;
             row
         } else {
             sqlx::query_as(&format!(
@@ -214,10 +222,12 @@ impl<'a> TransferRepository<'a> {
     }
 
     pub async fn get(&self, id: i64) -> Result<Option<TransferRow>> {
-        Ok(sqlx::query_as(&format!("SELECT {COLUMNS} FROM transfers WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(self.pool)
-            .await?)
+        Ok(
+            sqlx::query_as(&format!("SELECT {COLUMNS} FROM transfers WHERE id = $1"))
+                .bind(id)
+                .fetch_optional(self.pool)
+                .await?,
+        )
     }
 
     /// The user's transfers, newest first.

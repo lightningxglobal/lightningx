@@ -113,7 +113,10 @@ async fn restarted_consumer_resumes_from_committed_floor() {
     // and accept the next one.
     let mut batch2 = PgWriteBatch::new();
     batch2.set_applied_floors(load_checkpoints(&pg).await.expect("load"));
-    assert!(!batch2.push(&trade_frame(pub_id, 7, oids[1])), "replayed dup");
+    assert!(
+        !batch2.push(&trade_frame(pub_id, 7, oids[1])),
+        "replayed dup"
+    );
     assert!(batch2.push(&trade_frame(pub_id, 8, oids[1])));
     batch2.flush(&pg).await.expect("flush 2");
 
@@ -144,7 +147,10 @@ async fn gap_and_publisher_restart_are_distinguished() {
     // Clock-seeded restart: jump of ~hours-of-nanoseconds → restart, not loss.
     let restart_seq = 14 + (1u64 << 50);
     assert!(batch.push(&trade_frame(pub_id, restart_seq, oids[2])));
-    assert_eq!(batch.seq_gap_frames, 3, "restart must not inflate gap count");
+    assert_eq!(
+        batch.seq_gap_frames, 3,
+        "restart must not inflate gap count"
+    );
     assert_eq!(batch.publisher_restarts, 1);
 
     // Unsequenced frames (seq=0, legacy/test producers) always pass.

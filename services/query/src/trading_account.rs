@@ -18,7 +18,10 @@ struct RiskAccountRow {
 /// equity − used − order margin for rows without cash). A user without a
 /// row gets zeros and status `normal`, like the OMS endpoint, with
 /// `"snapshot": false` saying it is a default and not a stored row.
-pub(super) async fn handle_trading_account(State(s): State<AppState>, headers: HeaderMap) -> Response {
+pub(super) async fn handle_trading_account(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
     let user_id = match auth_user(&s, &headers).await {
         Ok(id) => id,
         Err(e) => return e,
@@ -30,11 +33,16 @@ pub(super) async fn handle_trading_account(State(s): State<AppState>, headers: H
     .bind(user_id)
     .fetch_optional(s.db.as_ref())
     .await;
-    let decimal = |atoms| lightning_domain::money::AmountAtoms::from_atoms(atoms).to_decimal_string();
+    let decimal =
+        |atoms| lightning_domain::money::AmountAtoms::from_atoms(atoms).to_decimal_string();
     let body = match row {
         Ok(Some(r)) => {
-            let (_, available) =
-                hydrate_values(r.cash_atoms, r.equity_atoms, r.used_margin_atoms, r.order_margin_atoms);
+            let (_, available) = hydrate_values(
+                r.cash_atoms,
+                r.equity_atoms,
+                r.used_margin_atoms,
+                r.order_margin_atoms,
+            );
             json!({
                 "margin_asset": MARGIN_ASSET,
                 "snapshot": true,

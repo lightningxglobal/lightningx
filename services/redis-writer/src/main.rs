@@ -149,7 +149,9 @@ async fn main() -> anyhow::Result<()> {
         info!("journal: {} recording(s) to replay", recordings.len());
         // Pre-load floors so replayed duplicates are skipped on apply.
         let pre_floors: std::collections::HashMap<u16, u64> =
-            redis_store::load_persist_floors(&mut conn).await.unwrap_or_default();
+            redis_store::load_persist_floors(&mut conn)
+                .await
+                .unwrap_or_default();
         let mut catchup_floors = pre_floors.clone();
         for rec in &recordings {
             let Some(replay) = replayer
@@ -158,10 +160,13 @@ async fn main() -> anyhow::Result<()> {
             else {
                 continue;
             };
-            let mut replay_sub =
-                PersistSubscriber::new(aeron.clone(), &replay.session_channel(PERSIST_CHANNEL), replay_stream)
-                    .map_err(anyhow::Error::msg)
-                    .context("create replay subscriber")?;
+            let mut replay_sub = PersistSubscriber::new(
+                aeron.clone(),
+                &replay.session_channel(PERSIST_CHANNEL),
+                replay_stream,
+            )
+            .map_err(anyhow::Error::msg)
+            .context("create replay subscriber")?;
             let mut replayed = 0u64;
             loop {
                 aeron.do_work();
@@ -171,8 +176,7 @@ async fn main() -> anyhow::Result<()> {
                     got = true;
                     let publisher_id: u16 = frame.publisher_id;
                     let seq: u64 = frame.seq;
-                    if seq != 0 && seq <= catchup_floors.get(&publisher_id).copied().unwrap_or(0)
-                    {
+                    if seq != 0 && seq <= catchup_floors.get(&publisher_id).copied().unwrap_or(0) {
                         continue; // already applied in a previous life
                     }
                     if redis_store::apply_frame(&mut conn, &frame).await.is_ok() {
@@ -206,7 +210,9 @@ async fn main() -> anyhow::Result<()> {
     // (apply, then advance) is sufficient here — unlike PG where the
     // checkpoint commits transactionally with the data.
     let mut floors: std::collections::HashMap<u16, u64> =
-        redis_store::load_persist_floors(&mut conn).await.unwrap_or_default();
+        redis_store::load_persist_floors(&mut conn)
+            .await
+            .unwrap_or_default();
     if !floors.is_empty() {
         info!("persist checkpoints loaded: {:?}", floors);
     }

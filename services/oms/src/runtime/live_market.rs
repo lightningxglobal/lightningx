@@ -138,7 +138,13 @@ pub(super) struct LiveMarketData {
 
 impl LiveMarketData {
     /// Returns [ticker_sbe, kline_sbe, agg1s_sbe, agg5s_sbe]. All SBE — REST decodes on demand.
-    pub(super) fn ingest(&mut self, symbol: &str, ts_micros: u64, price: f64, qty: f64) -> [Vec<u8>; 4] {
+    pub(super) fn ingest(
+        &mut self,
+        symbol: &str,
+        ts_micros: u64,
+        price: f64,
+        qty: f64,
+    ) -> [Vec<u8>; 4] {
         use lightning_transport::wire::ws_sbe;
         let ts_secs = (ts_micros / 1_000_000) as i64;
         let state = self.by_symbol.entry(symbol.to_string()).or_default();

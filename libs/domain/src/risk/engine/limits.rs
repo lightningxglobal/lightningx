@@ -78,7 +78,7 @@ impl RiskEngine {
             .get(&(user_id, *symbol))
             .ok_or(OrderReason::ReduceOnlyWouldIncrease)?;
         let reduces = match pos.side {
-            PositionSide::Long => order_side == Side::Sell,  // sell reduces a long
+            PositionSide::Long => order_side == Side::Sell, // sell reduces a long
             PositionSide::Short => order_side == Side::Buy, // buy reduces a short
         };
         if !reduces {
@@ -102,9 +102,7 @@ impl RiskEngine {
         let current = self
             .positions
             .get(&(user_id, *symbol))
-            .map(|p| {
-                calc::calc_notional_atoms(p.mark_price_ticks, p.qty_lots, notional_scale)
-            })
+            .map(|p| calc::calc_notional_atoms(p.mark_price_ticks, p.qty_lots, notional_scale))
             .unwrap_or(0);
         let total = current.saturating_add(add_notional_atoms.max(0));
         if calc::max_leverage_for_notional(total, tiers) < used_leverage {

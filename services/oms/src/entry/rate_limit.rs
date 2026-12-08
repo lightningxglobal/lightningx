@@ -385,8 +385,14 @@ mod tests {
     #[test]
     fn shared_limiter_splits_place_and_cancel_buckets() {
         let limiter = SharedRateLimiter::new(
-            Some(RateLimitPolicy { requests_per_second: 10, burst_capacity: 3 }),
-            Some(RateLimitPolicy { requests_per_second: 10, burst_capacity: 100 }),
+            Some(RateLimitPolicy {
+                requests_per_second: 10,
+                burst_capacity: 3,
+            }),
+            Some(RateLimitPolicy {
+                requests_per_second: 10,
+                burst_capacity: 100,
+            }),
         );
         // Exhaust the place bucket…
         for _ in 0..3 {
@@ -414,21 +420,28 @@ mod tests {
     #[test]
     fn shared_limiter_snapshot_restore_roundtrip_clamps() {
         let limiter = SharedRateLimiter::new(
-            Some(RateLimitPolicy { requests_per_second: 10, burst_capacity: 10 }),
+            Some(RateLimitPolicy {
+                requests_per_second: 10,
+                burst_capacity: 10,
+            }),
             None,
         );
         for _ in 0..4 {
             limiter.try_consume(7, OpClass::Place).unwrap();
         }
         let snap = limiter.snapshot();
-        assert!(snap.iter().any(|&(uid, op, tokens, _)| uid == 7
-            && op == 0
-            && (tokens - 6.0).abs() < 1.0));
+        assert!(
+            snap.iter()
+                .any(|&(uid, op, tokens, _)| uid == 7 && op == 0 && (tokens - 6.0).abs() < 1.0)
+        );
 
         // Restore into a fresh limiter: remaining budget carries over —
         // a restart must NOT mint a fresh full bucket.
         let restored = SharedRateLimiter::new(
-            Some(RateLimitPolicy { requests_per_second: 10, burst_capacity: 10 }),
+            Some(RateLimitPolicy {
+                requests_per_second: 10,
+                burst_capacity: 10,
+            }),
             None,
         );
         restored.restore(&snap);
@@ -437,11 +450,17 @@ mod tests {
             ok += 1;
             assert!(ok < 100, "must exhaust");
         }
-        assert!(ok <= 7, "restored bucket must reflect prior consumption, got {ok}");
+        assert!(
+            ok <= 7,
+            "restored bucket must reflect prior consumption, got {ok}"
+        );
 
         // Tokens beyond capacity (policy shrank between runs) are clamped.
         let shrunk = SharedRateLimiter::new(
-            Some(RateLimitPolicy { requests_per_second: 1, burst_capacity: 2 }),
+            Some(RateLimitPolicy {
+                requests_per_second: 1,
+                burst_capacity: 2,
+            }),
             None,
         );
         shrunk.restore(&[(9, 0, 999.0, snap[0].3)]);

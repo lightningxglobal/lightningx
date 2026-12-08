@@ -8,13 +8,11 @@
 //!
 //! Deterministic: seeded LCG, a failure reproduces exactly.
 
-use lightning_transport::{side_to_wire, tif_to_wire};
 use lightning_model::{Side, TimeInForce};
+use lightning_transport::wire::persist_event::{AccountSetPayload, PersistFrame, pack_str};
 use lightning_transport::wire::sbe;
-use lightning_transport::wire::persist_event::{
-    AccountSetPayload, PersistFrame, pack_str,
-};
 use lightning_transport::wire::ws_sbe;
+use lightning_transport::{side_to_wire, tif_to_wire};
 
 struct Lcg(u64);
 impl Lcg {
@@ -126,7 +124,8 @@ fn rejected_reason_with_invalid_utf8_does_not_panic() {
     // decode_order_rejected reads a client order id from attacker-controlled
     // bytes; invalid UTF-8 must be handled, not unwrapped.
     let coid = lightning_model::ClientOrderId::parse("reason").unwrap();
-    let valid = ws_sbe::encode_order_rejected(lightning_model::OrderReason::SystemBusy, Some(&coid));
+    let valid =
+        ws_sbe::encode_order_rejected(lightning_model::OrderReason::SystemBusy, Some(&coid));
     let mut corrupted = valid.clone();
     // Stomp the tail (where the reason text lives) with invalid UTF-8.
     let len = corrupted.len();

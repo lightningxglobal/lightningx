@@ -51,7 +51,9 @@ pub(super) async fn ws_connect_plain(
     Ok(ws)
 }
 
-pub(super) async fn ws_connect_tls(url: &str) -> anyhow::Result<WebSocket<TokioIo<hyper::upgrade::Upgraded>>> {
+pub(super) async fn ws_connect_tls(
+    url: &str,
+) -> anyhow::Result<WebSocket<TokioIo<hyper::upgrade::Upgraded>>> {
     use std::sync::Arc;
     use tokio_rustls::rustls;
     let _ = rustls::crypto::ring::default_provider().install_default();

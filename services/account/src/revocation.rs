@@ -25,10 +25,11 @@ pub(super) async fn start() {
         user_service::refresh_revocations(&mut connection).await?;
         Ok::<_, anyhow::Error>(connection)
     };
-    let connection = tokio::time::timeout(std::time::Duration::from_secs(1), refresh(redis.clone()))
-        .await
-        .ok()
-        .and_then(Result::ok);
+    let connection =
+        tokio::time::timeout(std::time::Duration::from_secs(1), refresh(redis.clone()))
+            .await
+            .ok()
+            .and_then(Result::ok);
     if connection.is_none() {
         tracing::warn!("revocation list not loaded at startup; retrying every {period}s");
     }

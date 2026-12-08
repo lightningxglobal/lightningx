@@ -1,6 +1,6 @@
-use lightning_storage::pg::account_repository::AccountRepository;
-use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
+use lightning_infra::db;
+use lightning_storage::pg::account_repository::AccountRepository;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -231,25 +231,43 @@ async fn settle_audits_every_leg() {
     repo.freeze_atoms(buyer, "USDT", AmountAtoms::from_decimal_str("50").unwrap())
         .await
         .expect("freeze buyer");
-    repo.freeze_atoms(seller, "BTC", qty).await.expect("freeze seller");
-
-    repo.settle_trade_atoms(buyer, seller, "BTC", "USDT", price, qty, AmountAtoms::ZERO, AmountAtoms::ZERO)
+    repo.freeze_atoms(seller, "BTC", qty)
         .await
-        .expect("settle");
+        .expect("freeze seller");
+
+    repo.settle_trade_atoms(
+        buyer,
+        seller,
+        "BTC",
+        "USDT",
+        price,
+        qty,
+        AmountAtoms::ZERO,
+        AmountAtoms::ZERO,
+    )
+    .await
+    .expect("settle");
 
     let buyer_base = account_amounts(&pg, buyer, "BTC").await;
-    assert_eq!(buyer_base.2, qty.atoms(), "the buyer received the base asset");
+    assert_eq!(
+        buyer_base.2,
+        qty.atoms(),
+        "the buyer received the base asset"
+    );
     let seller_quote = account_amounts(&pg, seller, "USDT").await;
-    assert_eq!(seller_quote.2, price.checked_mul_scaled(qty).unwrap().atoms(), "the seller received the cost");
+    assert_eq!(
+        seller_quote.2,
+        price.checked_mul_scaled(qty).unwrap().atoms(),
+        "the seller received the cost"
+    );
 
     // Fund audit: freeze ×2 + settle legs ×4, append-only.
-    let audit_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fund_audit WHERE user_id = ANY($1::bigint[])",
-    )
-    .bind(vec![buyer, seller])
-    .fetch_one(&pg)
-    .await
-    .expect("audit count");
+    let audit_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM fund_audit WHERE user_id = ANY($1::bigint[])")
+            .bind(vec![buyer, seller])
+            .fetch_one(&pg)
+            .await
+            .expect("audit count");
     assert_eq!(audit_rows, 6, "2 freezes + 4 settle legs audited");
     let mutate = sqlx::query("DELETE FROM fund_audit WHERE user_id = $1")
         .bind(buyer)
@@ -281,9 +299,13 @@ async fn freeze_atoms_rejects_negative_and_over_available() {
         "negative freeze must be rejected"
     );
     assert!(
-        repo.freeze_atoms(user, "USDT", AmountAtoms::from_decimal_str("10.00000001").unwrap())
-            .await
-            .is_err(),
+        repo.freeze_atoms(
+            user,
+            "USDT",
+            AmountAtoms::from_decimal_str("10.00000001").unwrap()
+        )
+        .await
+        .is_err(),
         "freeze over available must be rejected"
     );
     // Exactly available must succeed.

@@ -34,10 +34,7 @@ use lightning_transport::aeron::journal::{JournalReplayer, archive_config_from_e
 
 fn streams_from_env() -> Vec<i32> {
     if let Ok(v) = std::env::var("REPLICATE_STREAMS") {
-        let parsed: Vec<i32> = v
-            .split(',')
-            .filter_map(|s| s.trim().parse().ok())
-            .collect();
+        let parsed: Vec<i32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
         if !parsed.is_empty() {
             return parsed;
         }
@@ -87,7 +84,9 @@ fn main() {
     let mut failed = 0u32;
 
     for stream in streams_from_env() {
-        let src_recs = src.recordings("aeron", stream).expect("list peer recordings");
+        let src_recs = src
+            .recordings("aeron", stream)
+            .expect("list peer recordings");
         tracing::info!("stream {stream}: {} recording(s) at peer", src_recs.len());
         for rec in src_recs {
             total += 1;

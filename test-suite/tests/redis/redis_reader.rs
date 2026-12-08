@@ -5,14 +5,14 @@
 //! Requires Redis at REDIS_URL (defaults to redis://127.0.0.1:6379/0).
 //! Skips gracefully when Redis is unreachable.
 
+use lightning_domain::money::AmountAtoms;
 use lightning_storage::redis_store::{
-    KEY_ACTIVE_ORDERS, apply_frame, get_order, key_account, key_order, key_order_closed, key_user_assets,
-    key_user_coid, key_user_orders, list_user_accounts, list_user_open_orders,
+    KEY_ACTIVE_ORDERS, apply_frame, get_order, key_account, key_order, key_order_closed,
+    key_user_assets, key_user_coid, key_user_orders, list_user_accounts, list_user_open_orders,
 };
 use lightning_transport::wire::persist_event::{
     OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame, pack_str,
 };
-use lightning_domain::money::AmountAtoms;
 use redis::AsyncCommands;
 
 async fn try_redis() -> Option<redis::aio::MultiplexedConnection> {
@@ -43,14 +43,20 @@ async fn purge_user(conn: &mut redis::aio::MultiplexedConnection, user_id: i64, 
     let _: () = pipe.query_async(conn).await.unwrap_or(());
 }
 
-fn upsert_payload(id: i64, user_id: i64, symbol: &str, price: f64, qty: f64) -> OrderUpsertV2Payload {
+fn upsert_payload(
+    id: i64,
+    user_id: i64,
+    symbol: &str,
+    price: f64,
+    qty: f64,
+) -> OrderUpsertV2Payload {
     OrderUpsertV2Payload {
         id,
         user_id,
         symbol: pack_str(symbol),
         trading_account_no: 0,
-        side: 1, // buy
-        order_type: 1, // limit
+        side: 1,          // buy
+        order_type: 1,    // limit
         time_in_force: 1, // gtc
         flags: 0,
         source: 2, // api_ws
@@ -82,10 +88,25 @@ async fn seed_account(
     let fields = [
         ("balance", balance.to_string()),
         ("frozen", frozen.to_string()),
-        ("balance_atoms", AmountAtoms::from_f64_round(balance).unwrap().atoms().to_string()),
-        ("frozen_atoms", AmountAtoms::from_f64_round(frozen).unwrap().atoms().to_string()),
+        (
+            "balance_atoms",
+            AmountAtoms::from_f64_round(balance)
+                .unwrap()
+                .atoms()
+                .to_string(),
+        ),
+        (
+            "frozen_atoms",
+            AmountAtoms::from_f64_round(frozen)
+                .unwrap()
+                .atoms()
+                .to_string(),
+        ),
     ];
-    let _: () = conn.hset_multiple(key_account(user_id, asset), &fields).await.unwrap();
+    let _: () = conn
+        .hset_multiple(key_account(user_id, asset), &fields)
+        .await
+        .unwrap();
     let _: () = conn.sadd(key_user_assets(user_id), asset).await.unwrap();
 }
 
@@ -227,9 +248,16 @@ async fn fill_update_bumps_updated_at_ms() {
     .await
     .unwrap();
     let after = get_order(&mut conn, id, user_id).await.unwrap().unwrap();
-    assert_eq!((after.status, after.reason), (3, None), "fill update status 3 → partially_filled");
+    assert_eq!(
+        (after.status, after.reason),
+        (3, None),
+        "fill update status 3 → partially_filled"
+    );
     assert_eq!(after.filled_atoms, 3_000_000);
-    assert_eq!((after.price_atoms, after.quantity_atoms), (Some(7_000_000_000_000), 10_000_000));
+    assert_eq!(
+        (after.price_atoms, after.quantity_atoms),
+        (Some(7_000_000_000_000), 10_000_000)
+    );
     assert!(
         after.updated_at.timestamp_millis() > created_ms,
         "updated_at_ms must advance on fill: before={created_ms} after={}",
@@ -238,11 +266,20 @@ async fn fill_update_bumps_updated_at_ms() {
 
     apply_frame(
         &mut conn,
-        &PersistFrame::order_fill_v2(OrderFillV2Payload { id, filled_atoms: 3_000_000, status: 5, reason: 1, _pad: [0; 6] }),
+        &PersistFrame::order_fill_v2(OrderFillV2Payload {
+            id,
+            filled_atoms: 3_000_000,
+            status: 5,
+            reason: 1,
+            _pad: [0; 6],
+        }),
     )
     .await
     .unwrap();
-    assert!(get_order(&mut conn, id, user_id).await.unwrap().is_none(), "a canceled order leaves Redis");
+    assert!(
+        get_order(&mut conn, id, user_id).await.unwrap().is_none(),
+        "a canceled order leaves Redis"
+    );
     purge_user(&mut conn, user_id, &[id]).await;
 }
 

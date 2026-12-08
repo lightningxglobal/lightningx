@@ -1,6 +1,6 @@
 use crate::book::list_pool::{ListNodePool, PooledList};
-use crate::order::{PriceTicks, QuantityLots};
 use crate::book::orderbook::{OrderBook, PriceLevel as OrderBookPriceLevel};
+use crate::order::{PriceTicks, QuantityLots};
 
 const MAX_LEVEL: usize = 12;
 type NodeIndex = u32;

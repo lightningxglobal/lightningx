@@ -56,8 +56,9 @@ pub(super) async fn handle_orders(
            AND ($3::bigint IS NULL OR id = $3){status_clause}"
     );
     let count_sql = capped_count_sql(&format!("SELECT 1 FROM orders {filter}"));
-    let page_sql =
-        format!("SELECT * FROM orders {filter} ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5");
+    let page_sql = format!(
+        "SELECT * FROM orders {filter} ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5"
+    );
 
     let read = async {
         let mut tx = snapshot(&s.db).await?;
@@ -79,7 +80,10 @@ pub(super) async fn handle_orders(
     };
     match read.await {
         Ok((counted, rows)) => {
-            let items = rows.iter().map(lightning_storage::api_json::order_json).collect();
+            let items = rows
+                .iter()
+                .map(lightning_storage::api_json::order_json)
+                .collect();
             (StatusCode::OK, Json(page_body(items, paging, counted))).into_response()
         }
         Err(e) => db_error(e),

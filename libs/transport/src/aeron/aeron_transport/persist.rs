@@ -19,13 +19,21 @@ impl PersistPublisher {
         exclusive: bool,
     ) -> Result<Self, String> {
         let publisher = if exclusive {
-            client.add_exclusive_publication(channel, stream_id)
+            client
+                .add_exclusive_publication(channel, stream_id)
                 .map(DeskOrderPublication::Separate)
         } else {
-            client.add_publication(channel, stream_id)
+            client
+                .add_publication(channel, stream_id)
                 .map(DeskOrderPublication::Shared)
-        }.map_err(|e| format!("Failed to add persist publication: {e:?}"))?;
-        tracing::info!(stream_id, exclusive, frame_size = PERSIST_FRAME_SIZE, "persist publication ready");
+        }
+        .map_err(|e| format!("Failed to add persist publication: {e:?}"))?;
+        tracing::info!(
+            stream_id,
+            exclusive,
+            frame_size = PERSIST_FRAME_SIZE,
+            "persist publication ready"
+        );
         Ok(Self { client, publisher })
     }
 
@@ -37,8 +45,12 @@ impl PersistPublisher {
         let bytes = frame.as_bytes();
         let write = |buf: &mut [u8]| buf.copy_from_slice(bytes);
         match &mut self.publisher {
-            DeskOrderPublication::Shared(publisher) => publish_with_retry_claim(publisher, bytes.len(), write),
-            DeskOrderPublication::Separate(publisher) => publish_with_retry_claim(publisher, bytes.len(), write),
+            DeskOrderPublication::Shared(publisher) => {
+                publish_with_retry_claim(publisher, bytes.len(), write)
+            }
+            DeskOrderPublication::Separate(publisher) => {
+                publish_with_retry_claim(publisher, bytes.len(), write)
+            }
         }
     }
 }
@@ -60,7 +72,8 @@ impl PollCallback for PersistCallback {
 }
 
 pub struct PersistSubscriber {
-    pub(super) subscriber: Arc<Mutex<Box<aeron_wrapper::Subscriber<PersistCallback, ImageTracker>>>>,
+    pub(super) subscriber:
+        Arc<Mutex<Box<aeron_wrapper::Subscriber<PersistCallback, ImageTracker>>>>,
     pub(super) rx: Consumer<PersistFrame>,
     pub(super) dropped: Arc<AtomicU64>,
     pub(super) last_reported_dropped: u64,
@@ -89,17 +102,13 @@ impl aeron_wrapper::LifecycleCallbacks for ImageTracker {
         self.live.fetch_add(1, Ordering::Relaxed);
         self.ever.fetch_add(1, Ordering::Relaxed);
         unsafe {
-            let mut c: aeron_wrapper::bindings::aeron::aeron_image_constants_t =
-                std::mem::zeroed();
+            let mut c: aeron_wrapper::bindings::aeron::aeron_image_constants_t = std::mem::zeroed();
             if aeron_wrapper::bindings::aeron::aeron_image_constants(image, &mut c) == 0 {
                 self.joins.lock().push((c.session_id, c.join_position));
             }
         }
     }
-    fn on_image_unavailable(
-        &mut self,
-        _image: *mut aeron_wrapper::bindings::aeron::aeron_image_t,
-    ) {
+    fn on_image_unavailable(&mut self, _image: *mut aeron_wrapper::bindings::aeron::aeron_image_t) {
         self.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -149,8 +158,7 @@ impl PersistSubscriber {
     /// again (a bounded archive replay closes its image at the configured
     /// length). Event-driven — no quiet-period heuristic.
     pub fn replay_image_closed(&self) -> bool {
-        self.image_ever.load(Ordering::Relaxed) > 0
-            && self.image_live.load(Ordering::Relaxed) <= 0
+        self.image_ever.load(Ordering::Relaxed) > 0 && self.image_live.load(Ordering::Relaxed) <= 0
     }
 
     pub fn do_work(&self) {

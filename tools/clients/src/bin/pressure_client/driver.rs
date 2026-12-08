@@ -162,7 +162,10 @@ pub(super) async fn driver(
                     break;
                 }
                 ws_sbe::ORDER_UPDATE => {
-                    if let Some(ws_sbe::WsOrderUpdate { order_id, status, .. }) = ws_sbe::decode_order_update(buf) {
+                    if let Some(ws_sbe::WsOrderUpdate {
+                        order_id, status, ..
+                    }) = ws_sbe::decode_order_update(buf)
+                    {
                         // Match by order_id if we already know it, else accept any.
                         let mine = order_id_match.map(|exp| order_id == exp).unwrap_or(true);
                         if !mine {
@@ -286,8 +289,9 @@ pub(super) async fn driver(
                         continue;
                     }
                     ws_sbe::ORDER_UPDATE => {
-                        if let Some(ws_sbe::WsOrderUpdate { order_id, status, .. }) =
-                            ws_sbe::decode_order_update(buf)
+                        if let Some(ws_sbe::WsOrderUpdate {
+                            order_id, status, ..
+                        }) = ws_sbe::decode_order_update(buf)
                         {
                             if order_id == id as u64 && status == OrderStatus::Canceled {
                                 cancel_ok = true;

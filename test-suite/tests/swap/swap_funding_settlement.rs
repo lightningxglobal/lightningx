@@ -6,11 +6,11 @@
 //!   * replaying the frame is fully deduplicated (exactly-once);
 //!   * a negative rate mirrors the direction (shorts pay longs).
 
-use lightning_infra::db;
 use lightning_domain::risk::funding::compute_settlement;
-use lightning_storage::pg::pg_store::{PgWriteBatch, load_checkpoints};
 use lightning_domain::risk::{PositionSide, RiskEngine};
+use lightning_infra::db;
 use lightning_oms::risk::risk_persist::hydrate_from_pg;
+use lightning_storage::pg::pg_store::{PgWriteBatch, load_checkpoints};
 use lightning_transport::wire::persist_event::{FundingSettledPayload, PersistFrame, pack_str};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -90,8 +90,14 @@ async fn cleanup(pg: &PgPool, users: &[i64]) {
         .bind(UNLISTED)
         .execute(pg)
         .await;
-    let _ = sqlx::query("DELETE FROM funding_history WHERE symbol = $1").bind(SYM).execute(pg).await;
-    let _ = sqlx::query("DELETE FROM funding_state WHERE symbol = $1").bind(SYM).execute(pg).await;
+    let _ = sqlx::query("DELETE FROM funding_history WHERE symbol = $1")
+        .bind(SYM)
+        .execute(pg)
+        .await;
+    let _ = sqlx::query("DELETE FROM funding_state WHERE symbol = $1")
+        .bind(SYM)
+        .execute(pg)
+        .await;
     let _ = sqlx::query("DELETE FROM persist_checkpoints WHERE publisher_id = $1")
         .bind(PUBLISHER as i32)
         .execute(pg)
@@ -120,9 +126,16 @@ impl Drop for UnlistedRowsGuard {
             .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
         // Own thread and runtime: drop may run inside the test's runtime.
         let _ = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             rt.block_on(async {
-                if let Ok(pg) = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await {
+                if let Ok(pg) = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&url)
+                    .await
+                {
                     let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ($1, $2)")
                         .bind(SYM)
                         .bind(UNLISTED)
@@ -160,8 +173,12 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     cleanup(&pg, &[]).await;
     let _unlisted_rows = UnlistedRowsGuard;
     // Uneven partition of equal OI so truncation residue is non-trivial.
-    let (l1, l2, s1, s2) =
-        (make_user(&pg).await, make_user(&pg).await, make_user(&pg).await, make_user(&pg).await);
+    let (l1, l2, s1, s2) = (
+        make_user(&pg).await,
+        make_user(&pg).await,
+        make_user(&pg).await,
+        make_user(&pg).await,
+    );
     seed(&pg, l1, "long", 33_333).await;
     seed(&pg, l2, "long", 66_667).await;
     seed(&pg, s1, "short", 99_999).await;
@@ -208,7 +225,10 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
             .find(|d| d.user_id == u)
             .map(|d| d.equity_delta_atoms)
             .unwrap_or(0);
-        assert_eq!(got, want, "user {u} delta must match the shared math exactly");
+        assert_eq!(
+            got, want,
+            "user {u} delta must match the shared math exactly"
+        );
         sum_deltas += got;
     }
     let fund_now = fund(&pg).await;
@@ -217,7 +237,10 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         0,
         "Σ(account deltas) + fund residue must be EXACTLY zero"
     );
-    assert_eq!(fund_now, expected.residue_atoms, "residue lands in the fund");
+    assert_eq!(
+        fund_now, expected.residue_atoms,
+        "residue lands in the fund"
+    );
     // Longs paid, shorts received (positive rate).
     assert!(equity(&pg, l1).await < before[0] && equity(&pg, s1).await > before[2]);
 
@@ -249,7 +272,10 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     // ── Replay: same seq must be fully deduplicated ─────────────────────
     let mut replay = PgWriteBatch::new();
     replay.set_applied_floors(load_checkpoints(&pg).await.expect("floors"));
-    assert!(!replay.push(&frame(1, RATE, 1_700_000_000_000)), "dup rejected");
+    assert!(
+        !replay.push(&frame(1, RATE, 1_700_000_000_000)),
+        "dup rejected"
+    );
     let fund_after_replay = fund(&pg).await;
     assert_eq!(fund_after_replay, fund_now, "replay must not settle twice");
 
@@ -272,7 +298,11 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     batch3.set_applied_floors(load_checkpoints(&pg).await.expect("floors"));
     assert!(batch3.push(&frame(3, RATE, 1_700_000_200_000)));
     batch3.flush(&pg).await.expect("third flush");
-    assert_ne!(equity(&pg, l1).await, before[0], "funding moved the long's equity");
+    assert_ne!(
+        equity(&pg, l1).await,
+        before[0],
+        "funding moved the long's equity"
+    );
     // Each settlement moved cash with equity and left the version alone
     // (funding is a relative delta, not ordered against snapshots).
     for &u in &users {
@@ -287,7 +317,11 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         assert_eq!(version, 3, "user {u}: funding does not touch the version");
     }
     // The unlisted symbol's row was never touched.
-    assert_eq!(equity(&pg, stray).await, stray_before, "unlisted position settled nothing");
+    assert_eq!(
+        equity(&pg, stray).await,
+        stray_before,
+        "unlisted position settled nothing"
+    );
     let stray_qty: i64 = sqlx::query_scalar("SELECT qty_lots FROM positions WHERE user_id = $1")
         .bind(stray)
         .fetch_one(&pg)
@@ -296,7 +330,10 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     assert_eq!(stray_qty, 5);
     // A boot that finds an open position it cannot price refuses, naming
     // it, instead of panicking or dropping the position.
-    let error = hydrate_from_pg(&RiskEngine::new(), &pg).await.expect_err("unlisted position").to_string();
+    let error = hydrate_from_pg(&RiskEngine::new(), &pg)
+        .await
+        .expect_err("unlisted position")
+        .to_string();
     assert!(error.contains(UNLISTED) || error.contains(SYM), "{error}");
     // Neither FUND_TST nor ZZZ_FUND has SymbolRules; the accounts are what
     // this restart check is about.
@@ -310,9 +347,13 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     for &u in &users {
         let pg_equity = equity(&pg, u).await;
         let acct = engine.accounts.get(&u).expect("hydrated account");
-        assert_eq!(acct.equity, pg_equity, "user {u}: funding survives the restart");
         assert_eq!(
-            acct.available_margin.load(std::sync::atomic::Ordering::Relaxed),
+            acct.equity, pg_equity,
+            "user {u}: funding survives the restart"
+        );
+        assert_eq!(
+            acct.available_margin
+                .load(std::sync::atomic::Ordering::Relaxed),
             pg_equity - 1000,
             "user {u}: available = cash - used - order"
         );

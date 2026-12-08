@@ -242,8 +242,7 @@ async fn frames_lost_by_down_consumer_are_recovered_from_journal() {
     let client_purge = client.clone();
     let config_purge = config.clone();
     let replayed_frames = tokio::task::spawn_blocking(move || {
-        let mut replayer =
-            JournalReplayer::connect(&client, &config).expect("replayer connect");
+        let mut replayer = JournalReplayer::connect(&client, &config).expect("replayer connect");
         let recordings = replayer
             .recordings("ipc", PERSIST_STREAM)
             .expect("list recordings");
@@ -339,7 +338,10 @@ async fn frames_lost_by_down_consumer_are_recovered_from_journal() {
             if purged > 0 {
                 return (purged, segments);
             }
-            assert!(Instant::now() < deadline, "old recording never became purgeable");
+            assert!(
+                Instant::now() < deadline,
+                "old recording never became purgeable"
+            );
             std::thread::sleep(Duration::from_millis(200));
         }
     })

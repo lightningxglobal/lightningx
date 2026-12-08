@@ -1,8 +1,13 @@
 use super::*;
 
 pub(crate) fn symbol_execution_path(dir: &Path, symbol: &str) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(!symbol.is_empty() && symbol.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_'),
-        "invalid symbol for local execution journal");
+    anyhow::ensure!(
+        !symbol.is_empty()
+            && symbol
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_'),
+        "invalid symbol for local execution journal"
+    );
     Ok(dir.join(format!("{symbol}.log")))
 }
 
@@ -39,7 +44,11 @@ pub(crate) fn response_stream_count() -> u16 {
 /// stream recorded: the requesting OMS shard owns the user), or the
 /// request's participant and stream for an order this engine does not
 /// track.
-pub(crate) fn cancel_reply_route(recorded: Option<(u64, i32)>, request_participant: u64, request_stream: i32) -> (u64, i32) {
+pub(crate) fn cancel_reply_route(
+    recorded: Option<(u64, i32)>,
+    request_participant: u64,
+    request_stream: i32,
+) -> (u64, i32) {
     match recorded {
         Some((owner, crate::boot::NO_STREAM)) => (owner, request_stream),
         Some(route) => route,
@@ -66,11 +75,23 @@ mod tests {
     /// a live order keeps the stream it was placed from.
     #[test]
     fn cancel_of_a_restored_order_answers_the_requesting_shard() {
-        let shard = |n: u16| lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(n);
+        let shard =
+            |n: u16| lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(n);
         for n in 0..4 {
-            assert_eq!(cancel_reply_route(Some((5, crate::boot::NO_STREAM)), 5, shard(n)), (5, shard(n)));
+            assert_eq!(
+                cancel_reply_route(Some((5, crate::boot::NO_STREAM)), 5, shard(n)),
+                (5, shard(n))
+            );
         }
-        assert_eq!(cancel_reply_route(Some((6, shard(2))), 6, shard(1)), (6, shard(2)), "live order");
-        assert_eq!(cancel_reply_route(None, 9, shard(3)), (9, shard(3)), "unknown order");
+        assert_eq!(
+            cancel_reply_route(Some((6, shard(2))), 6, shard(1)),
+            (6, shard(2)),
+            "live order"
+        );
+        assert_eq!(
+            cancel_reply_route(None, 9, shard(3)),
+            (9, shard(3)),
+            "unknown order"
+        );
     }
 }

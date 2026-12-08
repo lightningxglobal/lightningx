@@ -24,15 +24,19 @@ pub(crate) fn order_outcome(
     Some(match kind {
         OrderUpdateKind::Accepted => (OrderStatus::Open, None),
         OrderUpdateKind::PartialFill => match OrderReason::from_code(reject_reason) {
-            Some(reason) if reason.status() == OrderStatus::Canceled => (OrderStatus::Canceled, Some(reason)),
+            Some(reason) if reason.status() == OrderStatus::Canceled => {
+                (OrderStatus::Canceled, Some(reason))
+            }
             _ => (OrderStatus::PartiallyFilled, None),
         },
         OrderUpdateKind::Filled => (OrderStatus::Filled, None),
-        OrderUpdateKind::Canceled => {
-            (OrderStatus::Canceled, Some(requested_cancel.unwrap_or(OrderReason::UserCanceled)))
-        }
+        OrderUpdateKind::Canceled => (
+            OrderStatus::Canceled,
+            Some(requested_cancel.unwrap_or(OrderReason::UserCanceled)),
+        ),
         OrderUpdateKind::Rejected => {
-            let reason = OrderReason::from_code(reject_reason).unwrap_or(OrderReason::EngineUnavailable);
+            let reason =
+                OrderReason::from_code(reject_reason).unwrap_or(OrderReason::EngineUnavailable);
             (reason.status(), Some(reason))
         }
         OrderUpdateKind::TakerExecution => return None,
@@ -46,7 +50,9 @@ pub(crate) fn order_outcome(
 pub(crate) fn update_reason_code(msg: &OrderUpdateMsg, time_in_force: TimeInForce) -> u8 {
     match msg.kind() {
         Some(OrderUpdateKind::Rejected) => engine_reject_reason(msg, time_in_force).code(),
-        Some(OrderUpdateKind::PartialFill) if { msg.remaining_qty } <= 0.0 => OrderReason::IocRemainder.code(),
+        Some(OrderUpdateKind::PartialFill) if { msg.remaining_qty } <= 0.0 => {
+            OrderReason::IocRemainder.code()
+        }
         _ => 0,
     }
 }
@@ -57,11 +63,17 @@ pub(crate) fn update_outcome(
     time_in_force: TimeInForce,
     requested_cancel: Option<OrderReason>,
 ) -> Option<(OrderStatus, Option<OrderReason>)> {
-    order_outcome(msg.kind()?, update_reason_code(msg, time_in_force), requested_cancel)
+    order_outcome(
+        msg.kind()?,
+        update_reason_code(msg, time_in_force),
+        requested_cancel,
+    )
 }
 
 fn atoms(value: f64) -> i64 {
-    AmountAtoms::from_f64_round(value).map(|a| a.atoms()).unwrap_or(0)
+    AmountAtoms::from_f64_round(value)
+        .map(|a| a.atoms())
+        .unwrap_or(0)
 }
 
 /// The whole order row: the first frame of every order that got an id.
@@ -73,7 +85,10 @@ pub(crate) fn order_upsert_frame(
     filled_qty: f64,
 ) -> PersistFrame {
     // Entry validated the id (at most 32 bytes): copied whole, never cut.
-    let coid = meta.client_order_id.as_ref().map_or(&[][..], |c| c.as_bytes());
+    let coid = meta
+        .client_order_id
+        .as_ref()
+        .map_or(&[][..], |c| c.as_bytes());
     let mut client_order_id = [0u8; 32];
     client_order_id[..coid.len()].copy_from_slice(coid);
     let client_order_id_len = coid.len() as u8;
@@ -136,7 +151,9 @@ pub(crate) fn liquidation_order_meta(
 ) -> OrderMeta {
     // Listed: a liquidation closes a position, and positions exist only in
     // listed symbols (see for_symbol).
-    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(unpack_str16(&symbol).unwrap_or(""));
+    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(
+        unpack_str16(&symbol).unwrap_or(""),
+    );
     OrderMeta {
         user_id,
         symbol,
@@ -198,22 +215,45 @@ mod tests {
         use OrderStatus as S;
         use OrderUpdateKind as K;
         assert_eq!(order_outcome(K::Accepted, 0, None), Some((S::Open, None)));
-        assert_eq!(order_outcome(K::PartialFill, 0, None), Some((S::PartiallyFilled, None)));
-        assert_eq!(order_outcome(K::PartialFill, 3, None), Some((S::Canceled, Some(R::IocRemainder))));
+        assert_eq!(
+            order_outcome(K::PartialFill, 0, None),
+            Some((S::PartiallyFilled, None))
+        );
+        assert_eq!(
+            order_outcome(K::PartialFill, 3, None),
+            Some((S::Canceled, Some(R::IocRemainder)))
+        );
         assert_eq!(order_outcome(K::Filled, 0, None), Some((S::Filled, None)));
-        assert_eq!(order_outcome(K::Canceled, 0, None), Some((S::Canceled, Some(R::UserCanceled))));
+        assert_eq!(
+            order_outcome(K::Canceled, 0, None),
+            Some((S::Canceled, Some(R::UserCanceled)))
+        );
         assert_eq!(
             order_outcome(K::Canceled, 0, Some(R::LiquidationCanceled)),
             Some((S::Canceled, Some(R::LiquidationCanceled))),
         );
-        for reason in [R::PriceOutOfBand, R::SystemBusy, R::CircuitBreaker, R::TooManyOpenOrders] {
-            assert_eq!(order_outcome(K::Rejected, reason.code(), None), Some((S::Rejected, Some(reason))));
+        for reason in [
+            R::PriceOutOfBand,
+            R::SystemBusy,
+            R::CircuitBreaker,
+            R::TooManyOpenOrders,
+        ] {
+            assert_eq!(
+                order_outcome(K::Rejected, reason.code(), None),
+                Some((S::Rejected, Some(reason)))
+            );
         }
         // D5: a zero-fill IOC / FOK / PostOnly is canceled with its reason.
         for reason in [R::IocRemainder, R::FokNotFilled, R::PostOnlyWouldTake] {
-            assert_eq!(order_outcome(K::Rejected, reason.code(), None), Some((S::Canceled, Some(reason))));
+            assert_eq!(
+                order_outcome(K::Rejected, reason.code(), None),
+                Some((S::Canceled, Some(reason)))
+            );
         }
-        assert_eq!(order_outcome(K::Rejected, 0, None), Some((S::Rejected, Some(R::EngineUnavailable))));
+        assert_eq!(
+            order_outcome(K::Rejected, 0, None),
+            Some((S::Rejected, Some(R::EngineUnavailable)))
+        );
         assert_eq!(order_outcome(K::TakerExecution, 0, None), None);
     }
 
@@ -227,7 +267,10 @@ mod tests {
             Some((OrderStatus::Canceled, Some(OrderReason::IocRemainder))),
         );
         let resting = OrderUpdateMsg::partial_fill(9, 9, 7, 100.0, 0.01, 0.01, 1);
-        assert_eq!(update_outcome(&resting, TimeInForce::GTC, None), Some((OrderStatus::PartiallyFilled, None)));
+        assert_eq!(
+            update_outcome(&resting, TimeInForce::GTC, None),
+            Some((OrderStatus::PartiallyFilled, None))
+        );
     }
 
     /// Only the coarse "not filled" code arrived: the order's own
@@ -242,11 +285,18 @@ mod tests {
             (TimeInForce::IOC, OrderReason::IocRemainder),
             (TimeInForce::GTC, OrderReason::IocRemainder),
         ] {
-            assert_eq!(update_outcome(&msg, tif, None), Some((OrderStatus::Canceled, Some(reason))), "{tif:?}");
+            assert_eq!(
+                update_outcome(&msg, tif, None),
+                Some((OrderStatus::Canceled, Some(reason))),
+                "{tif:?}"
+            );
         }
         // The exact byte wins.
         let exact = OrderUpdateMsg::rejected(9, 7, OrderReason::FokNotFilled, 1);
-        assert_eq!(update_reason_code(&exact, TimeInForce::IOC), OrderReason::FokNotFilled.code());
+        assert_eq!(
+            update_reason_code(&exact, TimeInForce::IOC),
+            OrderReason::FokNotFilled.code()
+        );
     }
 
     /// D7: an order the engine rejected on the WS path still gets its row.
@@ -263,15 +313,42 @@ mod tests {
         let queue = crossbeam_queue::ArrayQueue::new(4);
         staged.flush(&queue);
         assert_eq!(queue.len(), 1, "exactly one frame");
-        let row = queue.pop().unwrap().as_order_upsert_v2().expect("an upsert row");
-        let got = (row.id, row.status, row.reason, row.source, row.user_id, row.filled_atoms);
+        let row = queue
+            .pop()
+            .unwrap()
+            .as_order_upsert_v2()
+            .expect("an upsert row");
+        let got = (
+            row.id,
+            row.status,
+            row.reason,
+            row.source,
+            row.user_id,
+            row.filled_atoms,
+        );
         assert_eq!(got, (7, 6, 28, 2, 7, 0));
-        let (order_type, tif, side, price, qty, created) =
-            (row.order_type, row.time_in_force, row.side, row.price_atoms, row.quantity_atoms, row.created_at_ms);
+        let (order_type, tif, side, price, qty, created) = (
+            row.order_type,
+            row.time_in_force,
+            row.side,
+            row.price_atoms,
+            row.quantity_atoms,
+            row.created_at_ms,
+        );
         assert_eq!((order_type, tif, side), (1, 1, 1));
-        assert_eq!((price, qty, created), (5_000_000_000_000, 2_000_000, 1_700_000_000_123));
-        assert_eq!(&row.client_order_id[..usize::from(row.client_order_id_len)], b"c-1");
-        assert_eq!(risk.account_view(7).unwrap().order_margin, 0, "reservation released");
+        assert_eq!(
+            (price, qty, created),
+            (5_000_000_000_000, 2_000_000, 1_700_000_000_123)
+        );
+        assert_eq!(
+            &row.client_order_id[..usize::from(row.client_order_id_len)],
+            b"c-1"
+        );
+        assert_eq!(
+            risk.account_view(7).unwrap().order_margin,
+            0,
+            "reservation released"
+        );
     }
 
     /// REST publishes its row before the engine answers: `pending`, created
@@ -279,25 +356,46 @@ mod tests {
     #[test]
     fn rest_provisional_frame_is_pending() {
         let meta = OrderMeta {
-            terms: OrderTerms { source: OrderSource::ApiRest, ..ws_meta(7, 0).terms },
+            terms: OrderTerms {
+                source: OrderSource::ApiRest,
+                ..ws_meta(7, 0).terms
+            },
             ..ws_meta(7, 0)
         };
-        let row = order_upsert_frame(11, &meta, OrderStatus::Pending, None, 0.0).as_order_upsert_v2().unwrap();
-        let got = (row.id, row.status, row.reason, row.source, row.created_at_ms);
+        let row = order_upsert_frame(11, &meta, OrderStatus::Pending, None, 0.0)
+            .as_order_upsert_v2()
+            .unwrap();
+        let got = (
+            row.id,
+            row.status,
+            row.reason,
+            row.source,
+            row.created_at_ms,
+        );
         assert_eq!(got, (11, 1, 0, 1, meta.created_at_ms));
     }
 
     #[test]
     fn liquidation_row_records_cap_price() {
         let meta = liquidation_order_meta(7, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.5);
-        let row = order_upsert_frame(31, &meta, OrderStatus::Open, None, 0.0).as_order_upsert_v2().unwrap();
-        let (order_type, tif, source, price, side) =
-            (row.order_type, row.time_in_force, row.source, row.price_atoms, row.side);
+        let row = order_upsert_frame(31, &meta, OrderStatus::Open, None, 0.0)
+            .as_order_upsert_v2()
+            .unwrap();
+        let (order_type, tif, source, price, side) = (
+            row.order_type,
+            row.time_in_force,
+            row.source,
+            row.price_atoms,
+            row.side,
+        );
         assert_eq!((order_type, tif, source, side), (2, 2, 4, 2));
         assert!(price > 0, "the cap sent to the engine is stored");
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         assert_eq!(price, 4_900_000 * rules.price_tick_atoms);
-        assert_eq!((meta.initial_margin_atoms, meta.liq_price_ticks), (0, 4_900_000));
+        assert_eq!(
+            (meta.initial_margin_atoms, meta.liq_price_ticks),
+            (0, 4_900_000)
+        );
     }
 
     /// Remembering an order records its client order id in the same
@@ -306,22 +404,73 @@ mod tests {
     fn remember_records_and_keeps_the_client_order_id() {
         let cache = DashMap::new();
         let coid = lightning_model::ClientOrderId::parse("k-1").ok();
-        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, coid);
+        remember_runtime_order(
+            &cache,
+            5,
+            7,
+            100.0,
+            1.0,
+            Side::Buy,
+            sym("BTC_USDT"),
+            0,
+            TimeInForce::GTC,
+            coid,
+        );
         note_cancel_reason(&cache, 5, OrderReason::LiquidationCanceled);
-        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 9, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            7,
+            100.0,
+            1.0,
+            Side::Buy,
+            sym("BTC_USDT"),
+            9,
+            TimeInForce::GTC,
+            None,
+        );
         let meta = runtime_meta(&cache, 5).unwrap();
-        assert_eq!((meta.client_order_id, meta.cancel_reason, meta.remaining_margin_atoms), (coid, Some(OrderReason::LiquidationCanceled), 9));
+        assert_eq!(
+            (
+                meta.client_order_id,
+                meta.cancel_reason,
+                meta.remaining_margin_atoms
+            ),
+            (coid, Some(OrderReason::LiquidationCanceled), 9)
+        );
     }
 
     /// A cancel the OMS sent for its own reason closes the order with it.
     #[test]
     fn cancel_uses_requested_reason() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            7,
+            100.0,
+            1.0,
+            Side::Buy,
+            sym("BTC_USDT"),
+            0,
+            TimeInForce::GTC,
+            None,
+        );
         runtime_bump_filled(&cache, 5, 0.25);
         note_cancel_reason(&cache, 5, OrderReason::LiquidationCanceled);
         // The engine's ACCEPTED re-records the order: the reason survives.
-        remember_runtime_order(&cache, 5, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            7,
+            100.0,
+            1.0,
+            Side::Buy,
+            sym("BTC_USDT"),
+            0,
+            TimeInForce::GTC,
+            None,
+        );
         runtime_bump_filled(&cache, 5, 0.25);
 
         let staged = StagedPersistFrames::default();
@@ -336,15 +485,33 @@ mod tests {
         );
         let queue = crossbeam_queue::ArrayQueue::new(4);
         staged.flush(&queue);
-        let fill = queue.pop().unwrap().as_order_fill_v2().expect("a fill frame");
+        let fill = queue
+            .pop()
+            .unwrap()
+            .as_order_fill_v2()
+            .expect("a fill frame");
         let got = (fill.id, fill.status, fill.reason, fill.filled_atoms);
         assert_eq!(got, (5, 5, 6, 25_000_000));
         assert!(queue.pop().is_none());
 
         // Without a recorded reason, a cancel is the user's.
         let plain = DashMap::new();
-        remember_runtime_order(&plain, 6, 7, 100.0, 1.0, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, None);
-        assert_eq!(cancel_release_entry(&plain, 6).reason, OrderReason::UserCanceled);
+        remember_runtime_order(
+            &plain,
+            6,
+            7,
+            100.0,
+            1.0,
+            Side::Buy,
+            sym("BTC_USDT"),
+            0,
+            TimeInForce::GTC,
+            None,
+        );
+        assert_eq!(
+            cancel_release_entry(&plain, 6).reason,
+            OrderReason::UserCanceled
+        );
     }
 
     /// A 32-byte client order id fills the row's field whole; a system
@@ -352,13 +519,21 @@ mod tests {
     #[test]
     fn client_order_id_is_copied_whole() {
         let full = lightning_model::ClientOrderId::parse(&"y".repeat(32)).unwrap();
-        let meta = OrderMeta { client_order_id: Some(full), parent_order_id: Some(77), ..ws_meta(7, 0) };
-        let row = order_upsert_frame(1, &meta, OrderStatus::Pending, None, 0.0).as_order_upsert_v2().unwrap();
+        let meta = OrderMeta {
+            client_order_id: Some(full),
+            parent_order_id: Some(77),
+            ..ws_meta(7, 0)
+        };
+        let row = order_upsert_frame(1, &meta, OrderStatus::Pending, None, 0.0)
+            .as_order_upsert_v2()
+            .unwrap();
         assert_eq!((row.client_order_id_len, row.parent_order_id), (32, 77));
         assert_eq!(&row.client_order_id[..], "y".repeat(32).as_bytes());
         let liq = liquidation_order_meta(7, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.5);
         assert!(liq.client_order_id.is_none());
-        let row = order_upsert_frame(31, &liq, OrderStatus::Open, None, 0.0).as_order_upsert_v2().unwrap();
+        let row = order_upsert_frame(31, &liq, OrderStatus::Open, None, 0.0)
+            .as_order_upsert_v2()
+            .unwrap();
         assert_eq!(row.client_order_id_len, 0);
     }
 }

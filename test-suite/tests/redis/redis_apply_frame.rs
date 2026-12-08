@@ -50,7 +50,13 @@ fn upsert_v2(id: i64, user_id: i64, status: u8, filled_atoms: i64, coid: &str) -
 }
 
 fn fill_v2(id: i64, filled_atoms: i64, status: u8, reason: u8) -> PersistFrame {
-    PersistFrame::order_fill_v2(OrderFillV2Payload { id, filled_atoms, status, reason, _pad: [0; 6] })
+    PersistFrame::order_fill_v2(OrderFillV2Payload {
+        id,
+        filled_atoms,
+        status,
+        reason,
+        _pad: [0; 6],
+    })
 }
 
 async fn clear(conn: &mut redis::aio::MultiplexedConnection, user_id: i64, ids: &[i64]) {
@@ -67,7 +73,11 @@ async fn is_held(conn: &mut redis::aio::MultiplexedConnection, user_id: i64, id:
     let hash: bool = conn.exists(key_order(id)).await.unwrap();
     let active: bool = conn.sismember(KEY_ACTIVE_ORDERS, id).await.unwrap();
     let user: bool = conn.sismember(key_user_orders(user_id), id).await.unwrap();
-    assert_eq!((hash, active), (user, user), "{id}: hash and both sets agree");
+    assert_eq!(
+        (hash, active),
+        (user, user),
+        "{id}: hash and both sets agree"
+    );
     hash
 }
 
@@ -83,42 +93,99 @@ async fn upsert_then_fill_then_cancel_via_frames() {
     clear(&mut conn, user_id, &[id]).await;
 
     // 1) The full row lands as a HASH of codes and atoms.
-    apply_frame(&mut conn, &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, "rht-upsert-frame"))
-        .await
-        .expect("upsert");
+    apply_frame(
+        &mut conn,
+        &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, "rht-upsert-frame"),
+    )
+    .await
+    .expect("upsert");
     let fields: HashMap<String, String> = conn.hgetall(key_order(id)).await.unwrap();
     let get = |f: &HashMap<String, String>, k: &str| f.get(k).cloned().unwrap_or_default();
     assert_eq!(
         [
-            "user_id", "trading_account_no", "symbol", "side", "order_type", "time_in_force",
-            "flags", "source", "price_atoms", "quantity_atoms", "filled_atoms",
-            "parent_order_id", "status", "reason", "client_order_id", "created_at_ms",
+            "user_id",
+            "trading_account_no",
+            "symbol",
+            "side",
+            "order_type",
+            "time_in_force",
+            "flags",
+            "source",
+            "price_atoms",
+            "quantity_atoms",
+            "filled_atoms",
+            "parent_order_id",
+            "status",
+            "reason",
+            "client_order_id",
+            "created_at_ms",
         ]
         .map(|k| get(&fields, k)),
         [
-            "4242", "2", "BTC_USDT", "1", "1", "1", "0", "2", "7300050000000", "5000000", "0", "0",
-            "2", "0", "rht-upsert-frame", "1700000000000",
+            "4242",
+            "2",
+            "BTC_USDT",
+            "1",
+            "1",
+            "1",
+            "0",
+            "2",
+            "7300050000000",
+            "5000000",
+            "0",
+            "0",
+            "2",
+            "0",
+            "rht-upsert-frame",
+            "1700000000000",
         ]
         .map(String::from),
     );
     assert!(is_held(&mut conn, user_id, id).await);
-    let owner: Option<i64> = conn.hget(key_user_coid(user_id), "rht-upsert-frame").await.unwrap();
+    let owner: Option<i64> = conn
+        .hget(key_user_coid(user_id), "rht-upsert-frame")
+        .await
+        .unwrap();
     assert_eq!(owner, Some(id));
 
     // 2) A fill changes filled, status and reason only.
-    apply_frame(&mut conn, &fill_v2(id, 3_000_000, OrderStatus::PartiallyFilled.code(), 0)).await.expect("fill");
+    apply_frame(
+        &mut conn,
+        &fill_v2(id, 3_000_000, OrderStatus::PartiallyFilled.code(), 0),
+    )
+    .await
+    .expect("fill");
     let fields: HashMap<String, String> = conn.hgetall(key_order(id)).await.unwrap();
     assert_eq!(
-        ["status", "reason", "filled_atoms", "price_atoms", "quantity_atoms", "side"].map(|k| get(&fields, k)),
+        [
+            "status",
+            "reason",
+            "filled_atoms",
+            "price_atoms",
+            "quantity_atoms",
+            "side"
+        ]
+        .map(|k| get(&fields, k)),
         ["3", "0", "3000000", "7300050000000", "5000000", "1"].map(String::from),
     );
 
     // 3) A cancel closes it: HASH, sets and client order id entry go.
-    apply_frame(&mut conn, &fill_v2(id, 3_000_000, OrderStatus::Canceled.code(), OrderReason::UserCanceled.code()))
-        .await
-        .expect("cancel");
+    apply_frame(
+        &mut conn,
+        &fill_v2(
+            id,
+            3_000_000,
+            OrderStatus::Canceled.code(),
+            OrderReason::UserCanceled.code(),
+        ),
+    )
+    .await
+    .expect("cancel");
     assert!(!is_held(&mut conn, user_id, id).await);
-    let owner: Option<i64> = conn.hget(key_user_coid(user_id), "rht-upsert-frame").await.unwrap();
+    let owner: Option<i64> = conn
+        .hget(key_user_coid(user_id), "rht-upsert-frame")
+        .await
+        .unwrap();
     assert_eq!(owner, None);
 }
 
@@ -141,12 +208,25 @@ async fn upsert_v2_live_kept_terminal_dropped() {
 
     for (&id, status) in ids.iter().zip(&statuses) {
         let coid = format!("k-{id}");
-        let filled = if *status == OrderStatus::Filled { 5_000_000 } else { 0 };
-        apply_frame(&mut conn, &upsert_v2(id, user_id, status.code(), filled, &coid)).await.expect("upsert");
+        let filled = if *status == OrderStatus::Filled {
+            5_000_000
+        } else {
+            0
+        };
+        apply_frame(
+            &mut conn,
+            &upsert_v2(id, user_id, status.code(), filled, &coid),
+        )
+        .await
+        .expect("upsert");
         let held = is_held(&mut conn, user_id, id).await;
         assert_eq!(held, status.is_live(), "{status:?}");
         let owner: Option<i64> = conn.hget(key_user_coid(user_id), &coid).await.unwrap();
-        assert_eq!(owner.is_some(), status.is_live(), "{status:?}: client order id entry");
+        assert_eq!(
+            owner.is_some(),
+            status.is_live(),
+            "{status:?}: client order id entry"
+        );
         if held {
             let stored: String = conn.hget(key_order(id), "status").await.unwrap();
             assert_eq!(stored, status.code().to_string());
@@ -154,11 +234,27 @@ async fn upsert_v2_live_kept_terminal_dropped() {
     }
 
     // A live order closed by any terminal upsert or fill is dropped.
-    for (n, terminal) in [OrderStatus::Filled, OrderStatus::Canceled, OrderStatus::Rejected].into_iter().enumerate() {
+    for (n, terminal) in [
+        OrderStatus::Filled,
+        OrderStatus::Canceled,
+        OrderStatus::Rejected,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let id = ids[n];
-        apply_frame(&mut conn, &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, "")).await.expect("open");
+        apply_frame(
+            &mut conn,
+            &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, ""),
+        )
+        .await
+        .expect("open");
         assert!(is_held(&mut conn, user_id, id).await);
-        let filled = if terminal == OrderStatus::Filled { 5_000_000 } else { 0 };
+        let filled = if terminal == OrderStatus::Filled {
+            5_000_000
+        } else {
+            0
+        };
         let frame = if n % 2 == 0 {
             fill_v2(id, filled, terminal.code(), 0)
         } else {
@@ -191,14 +287,31 @@ async fn retired_order_kinds_are_ignored() {
     let user_id: i64 = 4244;
     clear(&mut conn, user_id, &[id]).await;
     let unknown = lightning_storage::redis_store::unknown_kind_frames();
-    apply_frame(&mut conn, &retired_frame(1, id)).await.expect("old upsert is skipped, not an error");
+    apply_frame(&mut conn, &retired_frame(1, id))
+        .await
+        .expect("old upsert is skipped, not an error");
     assert!(!is_held(&mut conn, user_id, id).await);
 
-    apply_frame(&mut conn, &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, "")).await.expect("upsert");
-    apply_frame(&mut conn, &retired_frame(5, id)).await.expect("old fill");
-    apply_frame(&mut conn, &retired_frame(2, id)).await.expect("old delete");
-    assert!(is_held(&mut conn, user_id, id).await, "old frames neither close nor change it");
-    assert_eq!(lightning_storage::redis_store::unknown_kind_frames() - unknown, 3);
+    apply_frame(
+        &mut conn,
+        &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, ""),
+    )
+    .await
+    .expect("upsert");
+    apply_frame(&mut conn, &retired_frame(5, id))
+        .await
+        .expect("old fill");
+    apply_frame(&mut conn, &retired_frame(2, id))
+        .await
+        .expect("old delete");
+    assert!(
+        is_held(&mut conn, user_id, id).await,
+        "old frames neither close nor change it"
+    );
+    assert_eq!(
+        lightning_storage::redis_store::unknown_kind_frames() - unknown,
+        3
+    );
     let status: String = conn.hget(key_order(id), "status").await.unwrap();
     assert_eq!(status, "2");
     clear(&mut conn, user_id, &[id]).await;
@@ -242,7 +355,12 @@ async fn fill_update_on_missing_id_is_noop() {
     let id: i64 = 990_000_000_000_777;
     let _: i64 = conn.del(key_order(id)).await.unwrap_or(0);
 
-    apply_frame(&mut conn, &fill_v2(id, 1_000_000, OrderStatus::PartiallyFilled.code(), 0)).await.unwrap();
+    apply_frame(
+        &mut conn,
+        &fill_v2(id, 1_000_000, OrderStatus::PartiallyFilled.code(), 0),
+    )
+    .await
+    .unwrap();
     // Must NOT create a partial hash from the fill update — we lack
     // the schema fields, so applying to a non-existent id is a no-op.
     let exists: bool = conn.exists(key_order(id)).await.unwrap();
@@ -263,16 +381,37 @@ async fn late_live_upsert_does_not_resurrect_a_closed_order() {
     let (overtaken, open) = (990_000_000_004_001_i64, 990_000_000_004_003_i64);
     clear(&mut conn, user_id, &[overtaken, open]).await;
 
-    apply_frame(&mut conn, &fill_v2(overtaken, 0, OrderStatus::Canceled.code(), OrderReason::UserCanceled.code()))
-        .await
-        .unwrap();
-    apply_frame(&mut conn, &upsert_v2(overtaken, user_id, OrderStatus::Open.code(), 0, "late-1")).await.unwrap();
-    assert!(!is_held(&mut conn, user_id, overtaken).await, "a canceled order stays closed");
+    apply_frame(
+        &mut conn,
+        &fill_v2(
+            overtaken,
+            0,
+            OrderStatus::Canceled.code(),
+            OrderReason::UserCanceled.code(),
+        ),
+    )
+    .await
+    .unwrap();
+    apply_frame(
+        &mut conn,
+        &upsert_v2(overtaken, user_id, OrderStatus::Open.code(), 0, "late-1"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !is_held(&mut conn, user_id, overtaken).await,
+        "a canceled order stays closed"
+    );
     let coid: Option<i64> = conn.hget(key_user_coid(user_id), "late-1").await.unwrap();
     assert_eq!(coid, None, "no client order id entry for a closed order");
 
     // An order never closed is still stored.
-    apply_frame(&mut conn, &upsert_v2(open, user_id, OrderStatus::Open.code(), 0, "")).await.unwrap();
+    apply_frame(
+        &mut conn,
+        &upsert_v2(open, user_id, OrderStatus::Open.code(), 0, ""),
+    )
+    .await
+    .unwrap();
     assert!(is_held(&mut conn, user_id, open).await);
 
     clear(&mut conn, user_id, &[overtaken, open]).await;
@@ -289,20 +428,50 @@ async fn normal_close_writes_no_marker() {
         return;
     };
     let user_id: i64 = 993_005;
-    let (filled, cancelled, closed_on_arrival) =
-        (990_000_000_005_001_i64, 990_000_000_005_002_i64, 990_000_000_005_003_i64);
+    let (filled, cancelled, closed_on_arrival) = (
+        990_000_000_005_001_i64,
+        990_000_000_005_002_i64,
+        990_000_000_005_003_i64,
+    );
     clear(&mut conn, user_id, &[filled, cancelled, closed_on_arrival]).await;
 
     for id in [filled, cancelled] {
-        apply_frame(&mut conn, &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, "")).await.unwrap();
+        apply_frame(
+            &mut conn,
+            &upsert_v2(id, user_id, OrderStatus::Open.code(), 0, ""),
+        )
+        .await
+        .unwrap();
     }
-    apply_frame(&mut conn, &fill_v2(filled, 5_000_000, OrderStatus::Filled.code(), 0)).await.unwrap();
-    apply_frame(&mut conn, &fill_v2(cancelled, 0, OrderStatus::Canceled.code(), OrderReason::UserCanceled.code()))
-        .await
-        .unwrap();
-    apply_frame(&mut conn, &upsert_v2(closed_on_arrival, user_id, OrderStatus::Filled.code(), 5_000_000, ""))
-        .await
-        .unwrap();
+    apply_frame(
+        &mut conn,
+        &fill_v2(filled, 5_000_000, OrderStatus::Filled.code(), 0),
+    )
+    .await
+    .unwrap();
+    apply_frame(
+        &mut conn,
+        &fill_v2(
+            cancelled,
+            0,
+            OrderStatus::Canceled.code(),
+            OrderReason::UserCanceled.code(),
+        ),
+    )
+    .await
+    .unwrap();
+    apply_frame(
+        &mut conn,
+        &upsert_v2(
+            closed_on_arrival,
+            user_id,
+            OrderStatus::Filled.code(),
+            5_000_000,
+            "",
+        ),
+    )
+    .await
+    .unwrap();
     for id in [filled, cancelled, closed_on_arrival] {
         assert!(!is_held(&mut conn, user_id, id).await, "{id} closed");
         let marker: bool = conn.exists(key_order_closed(id)).await.unwrap();
@@ -311,7 +480,6 @@ async fn normal_close_writes_no_marker() {
 
     clear(&mut conn, user_id, &[filled, cancelled, closed_on_arrival]).await;
 }
-
 
 /// The live upsert runs as a server-side script loaded once; after a
 /// script cache flush (a Redis restart, SCRIPT FLUSH) it is reloaded and
@@ -327,20 +495,49 @@ async fn live_upsert_survives_a_script_cache_flush() {
     let (open, overtaken) = (990_000_000_006_001_i64, 990_000_000_006_002_i64);
     clear(&mut conn, user_id, &[open, overtaken]).await;
 
-    let _: () = redis::cmd("SCRIPT").arg("FLUSH").query_async(&mut conn).await.unwrap();
-    apply_frame(&mut conn, &upsert_v2(open, user_id, OrderStatus::Open.code(), 0, "flush-1")).await.unwrap();
+    let _: () = redis::cmd("SCRIPT")
+        .arg("FLUSH")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    apply_frame(
+        &mut conn,
+        &upsert_v2(open, user_id, OrderStatus::Open.code(), 0, "flush-1"),
+    )
+    .await
+    .unwrap();
     assert!(is_held(&mut conn, user_id, open).await);
     let fields: HashMap<String, String> = conn.hgetall(key_order(open)).await.unwrap();
     assert_eq!(fields.get("status").map(String::as_str), Some("2"));
-    assert_eq!(fields.get("client_order_id").map(String::as_str), Some("flush-1"));
+    assert_eq!(
+        fields.get("client_order_id").map(String::as_str),
+        Some("flush-1")
+    );
     let coid: Option<i64> = conn.hget(key_user_coid(user_id), "flush-1").await.unwrap();
     assert_eq!(coid, Some(open));
 
-    let _: () = redis::cmd("SCRIPT").arg("FLUSH").query_async(&mut conn).await.unwrap();
-    apply_frame(&mut conn, &fill_v2(overtaken, 0, OrderStatus::Canceled.code(), OrderReason::UserCanceled.code()))
+    let _: () = redis::cmd("SCRIPT")
+        .arg("FLUSH")
+        .query_async(&mut conn)
         .await
         .unwrap();
-    apply_frame(&mut conn, &upsert_v2(overtaken, user_id, OrderStatus::Open.code(), 0, "")).await.unwrap();
+    apply_frame(
+        &mut conn,
+        &fill_v2(
+            overtaken,
+            0,
+            OrderStatus::Canceled.code(),
+            OrderReason::UserCanceled.code(),
+        ),
+    )
+    .await
+    .unwrap();
+    apply_frame(
+        &mut conn,
+        &upsert_v2(overtaken, user_id, OrderStatus::Open.code(), 0, ""),
+    )
+    .await
+    .unwrap();
     assert!(!is_held(&mut conn, user_id, overtaken).await);
 
     clear(&mut conn, user_id, &[open, overtaken]).await;

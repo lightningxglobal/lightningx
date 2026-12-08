@@ -28,15 +28,15 @@ use common::*;
 use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+use lightning_model::OrderUpdateKind;
 use lightning_transport::aeron::aeron_channels::{
-    DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, depth_channel, order_update_channel,
+    DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM, depth_channel, order_update_channel,
     order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
 use lightning_transport::aeron::aeron_transport::{
     DeskDepthMsg, DeskDepthSubscriber, DeskOrderPublisher, DeskOrderUpdateSubscriber,
 };
-use lightning_model::OrderUpdateKind;
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 
 static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
@@ -55,7 +55,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine", &mut cmd)
 }
 
-fn req_tif(id: u64, side: Side, price_ticks: i64, qty: i64, stream: i32, tif: TimeInForce) -> NewOrderRequest {
+fn req_tif(
+    id: u64,
+    side: Side,
+    price_ticks: i64,
+    qty: i64,
+    stream: i32,
+    tif: TimeInForce,
+) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 5,
@@ -164,7 +171,11 @@ async fn engine_killed_repeatedly_reconverges_to_reference_book() {
         let kill_every = OPS / (kills as u64 + 1);
         let mut killed = 0u32;
         for i in 0..OPS {
-            let side = if rng.next() % 2 == 0 { Side::Buy } else { Side::Sell };
+            let side = if rng.next() % 2 == 0 {
+                Side::Buy
+            } else {
+                Side::Sell
+            };
             // Buys low (90..100), sells high (101..110): most orders REST,
             // giving the final book real shape; crosses still happen at
             // the boundary regions via market drift.
@@ -199,29 +210,33 @@ async fn engine_killed_repeatedly_reconverges_to_reference_book() {
         // ── Final convergence: wait until replay finished and live ───────
         // The engine answers cancels only when live; probe with a cancel
         // of a known-bogus id until the CANCELLED(0) echo arrives.
-        wait_for("engine live after final restart", Duration::from_secs(60), || {
-            let cancel = CancelOrderRequest {
-                order_id: 888_888_888,
-                participant_id: 5,
-                response_stream_id: resp_stream,
-                _pad: [0; 4],
-            };
-            client.do_work();
-            let _ = order_pub.publish_cancel(&cancel);
-            let until = Instant::now() + Duration::from_millis(400);
-            while Instant::now() < until {
+        wait_for(
+            "engine live after final restart",
+            Duration::from_secs(60),
+            || {
+                let cancel = CancelOrderRequest {
+                    order_id: 888_888_888,
+                    participant_id: 5,
+                    response_stream_id: resp_stream,
+                    _pad: [0; 4],
+                };
                 client.do_work();
-                updates.do_work();
-                while let Some(msg) = updates.poll() {
-                    let kind = msg.kind();
-                    let oid: u64 = msg.order_id;
-                    if kind == Some(OrderUpdateKind::Canceled) && oid == 888_888_888 {
-                        return Some(());
+                let _ = order_pub.publish_cancel(&cancel);
+                let until = Instant::now() + Duration::from_millis(400);
+                while Instant::now() < until {
+                    client.do_work();
+                    updates.do_work();
+                    while let Some(msg) = updates.poll() {
+                        let kind = msg.kind();
+                        let oid: u64 = msg.order_id;
+                        if kind == Some(OrderUpdateKind::Canceled) && oid == 888_888_888 {
+                            return Some(());
+                        }
                     }
                 }
-            }
-            None
-        });
+                None
+            },
+        );
         eprintln!("engine-chaos: engine live after {kills} kills");
 
         // ── Proof 1: cancel orders that survived MULTIPLE crashes ────────
@@ -260,7 +275,10 @@ async fn engine_killed_repeatedly_reconverges_to_reference_book() {
             let _ = reference.cancel_order(oid);
             proven += 1;
         }
-        assert!(proven >= 3, "need several surviving resting orders, got {proven}");
+        assert!(
+            proven >= 3,
+            "need several surviving resting orders, got {proven}"
+        );
         eprintln!("engine-chaos: {proven} pre-crash resting orders cancelled successfully");
 
         // ── Proof 2: top-20 depth equals the reference book ──────────────

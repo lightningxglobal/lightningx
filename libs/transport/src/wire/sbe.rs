@@ -3,7 +3,6 @@
 /// 消息格式: [8字节SBE Header] + [定长消息体]
 /// SBE Header: block_length(u16) | template_id(u16) | schema_id(u16) | version(u16)
 /// Schema ID = 1 (交易所标准), Version = 0
-
 use lightning_model::{Side, TimeInForce};
 
 pub const SCHEMA_ID: u16 = 1;
@@ -326,23 +325,15 @@ pub fn encode_trade_notification(msg: &TradeNotification, buf: &mut [u8]) -> Res
     Ok(72)
 }
 
-pub fn encode_order_update(
-    msg: &crate::OrderUpdateMsg,
-    buf: &mut [u8],
-) -> Result<usize, ()> {
-    let size =
-        std::mem::size_of::<SbeHeader>() + std::mem::size_of::<crate::OrderUpdateMsg>();
+pub fn encode_order_update(msg: &crate::OrderUpdateMsg, buf: &mut [u8]) -> Result<usize, ()> {
+    let size = std::mem::size_of::<SbeHeader>() + std::mem::size_of::<crate::OrderUpdateMsg>();
     if buf.len() < size {
         return Err(());
     }
 
     buf[0..8].copy_from_slice(&encode_header(TEMPLATE_ORDER_UPDATE, 72));
-    let msg_bytes = unsafe {
-        std::slice::from_raw_parts(
-            msg as *const crate::OrderUpdateMsg as *const u8,
-            72,
-        )
-    };
+    let msg_bytes =
+        unsafe { std::slice::from_raw_parts(msg as *const crate::OrderUpdateMsg as *const u8, 72) };
     buf[8..80].copy_from_slice(msg_bytes);
 
     Ok(80)
@@ -387,9 +378,7 @@ pub fn decode_order_update(buf: &[u8]) -> Option<crate::OrderUpdateMsg> {
         return None;
     }
     unsafe {
-        let msg = std::ptr::read_unaligned(
-            (buf.as_ptr().add(8)) as *const crate::OrderUpdateMsg,
-        );
+        let msg = std::ptr::read_unaligned((buf.as_ptr().add(8)) as *const crate::OrderUpdateMsg);
         Some(msg)
     }
 }

@@ -66,7 +66,10 @@ const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 1000;
 /// The service's own pool: every connection is read-only and cuts a
 /// statement off after `statement_timeout_ms`; a request waits at most
 /// `acquire_timeout_ms` for a free connection. Both limits answer 503.
-fn pool_options(statement_timeout_ms: u64, acquire_timeout_ms: u64) -> sqlx::postgres::PgPoolOptions {
+fn pool_options(
+    statement_timeout_ms: u64,
+    acquire_timeout_ms: u64,
+) -> sqlx::postgres::PgPoolOptions {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(20)
         .acquire_timeout(std::time::Duration::from_millis(acquire_timeout_ms))
@@ -118,7 +121,8 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("QUERY_PORT").unwrap_or_else(|_| "4050".to_string());
 
-    let statement_timeout_ms = millis_env("QUERY_STATEMENT_TIMEOUT_MS", DEFAULT_STATEMENT_TIMEOUT_MS)?;
+    let statement_timeout_ms =
+        millis_env("QUERY_STATEMENT_TIMEOUT_MS", DEFAULT_STATEMENT_TIMEOUT_MS)?;
     let acquire_timeout_ms = millis_env("QUERY_ACQUIRE_TIMEOUT_MS", DEFAULT_ACQUIRE_TIMEOUT_MS)?;
     let pool = connect(&database_url, statement_timeout_ms, acquire_timeout_ms).await?;
     let state = AppState {

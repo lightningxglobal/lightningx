@@ -169,10 +169,22 @@ async fn send(
     origin: Instant,
 ) -> anyhow::Result<(usize, Writer)> {
     let mut written = 0;
-    let side = if crossing() && lane % 2 == 1 { Side::Sell } else { Side::Buy }.code();
+    let side = if crossing() && lane % 2 == 1 {
+        Side::Sell
+    } else {
+        Side::Buy
+    }
+    .code();
     while let Some(due_ns) = due.recv().await {
         let coid = (lane as u64) << 48 | (written as u64 + 1);
-        let order = wire::encode_client_place_order(coid, "BTC_USDT", side, TimeInForce::GTC.code(), 10_000, 100_000);
+        let order = wire::encode_client_place_order(
+            coid,
+            "BTC_USDT",
+            side,
+            TimeInForce::GTC.code(),
+            10_000,
+            100_000,
+        );
         let frame = Frame::binary(Payload::Owned(order.to_vec()));
         slots[written].due_ns.store(due_ns, Ordering::Relaxed);
         slots[written]

@@ -4,25 +4,25 @@ use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
 
-use lightning_transport::gateway_link::oms_rpc::{
-    Principal, packet_into_request, response_into_packet, status_packet, with_principal,
-};
 use aeron_wrapper::AeronClient;
 use anyhow::{Context, Result, ensure};
 use axum::http::StatusCode;
 use dashmap::DashMap;
+use lightning_transport::gateway_link::oms_rpc::{
+    Principal, packet_into_request, response_into_packet, status_packet, with_principal,
+};
 use tokio::sync::{mpsc, oneshot};
 use tower_service::Service;
 
-use lightning_transport::aeron::aeron_channels::{OMS_FUNDING_STREAM, aeron_dir};
 use crate::entry::rest::AppState;
 use lightning_infra::idle::Idle;
+use lightning_transport::aeron::aeron_channels::{OMS_FUNDING_STREAM, aeron_dir};
 use lightning_transport::gateway_link::oms_aeron::{FRAGMENT_LIMIT, OmsPublication, subscribe};
 use lightning_transport::gateway_link::oms_link::{
     Frame, FrameKind, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
 };
-use lightning_transport::wire::persist_event::{FundingSettledPayload, PersistFrame};
 use lightning_transport::gateway_link::ws_reply::{QueuedReply, ReplyTarget, WsReplySender};
+use lightning_transport::wire::persist_event::{FundingSettledPayload, PersistFrame};
 
 const LOG_TARGET: &str = "lightning_exchange::oms";
 
@@ -71,7 +71,13 @@ impl Config {
 
     #[cfg(test)]
     pub(crate) fn for_tests(shard: u16, shard_count: u16, workers: usize) -> Self {
-        Self { shard, shard_count, gateways: vec![0], workers, user_locks: new_user_locks() }
+        Self {
+            shard,
+            shard_count,
+            gateways: vec![0],
+            workers,
+            user_locks: new_user_locks(),
+        }
     }
 
     pub fn worker_count(&self) -> usize {
@@ -184,10 +190,12 @@ pub async fn start(
     .into_iter();
     // REST runs outside the workers: it posts the orders it admits with a
     // client order id to the owning worker's inbox.
-    let inboxes = state.admission_inboxes.install(config.workers, COMMANDS_PER_WORKER, {
-        let config = config.clone();
-        move |user| config.worker_index(user)
-    });
+    let inboxes = state
+        .admission_inboxes
+        .install(config.workers, COMMANDS_PER_WORKER, {
+            let config = config.clone();
+            move |user| config.worker_index(user)
+        });
     let mut commands = Vec::with_capacity(config.workers);
     for index in 0..config.workers {
         let worker_admissions = admissions.next().expect("one map per worker");
@@ -434,7 +442,8 @@ fn run_reply_sender(
                     ReplyTarget::User(user) => Some(user),
                     ReplyTarget::Session(route)
                         if reply.kind == FrameKind::PrivateEvent
-                            && reply.payload.first() == Some(&lightning_transport::wire::ws_sbe::ORDER_UPDATE) =>
+                            && reply.payload.first()
+                                == Some(&lightning_transport::wire::ws_sbe::ORDER_UPDATE) =>
                     {
                         Some(route.user_id())
                     }
@@ -534,7 +543,11 @@ async fn apply_funding(
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             apply_delta_in_memory(&state.risk_engine, delta);
-            crate::risk::account_push::push_stored(&state.user_tx, &state.risk_engine, delta.user_id);
+            crate::risk::account_push::push_stored(
+                &state.user_tx,
+                &state.risk_engine,
+                delta.user_id,
+            );
         }
         applied.insert(symbol, boundary);
         state.funding_view.insert(
@@ -650,7 +663,9 @@ async fn run_worker(
                         )
                         .await
                     }
-                    None => Some(lightning_transport::wire::ws_sbe::encode_error("OMS session unavailable")),
+                    None => Some(lightning_transport::wire::ws_sbe::encode_error(
+                        "OMS session unavailable",
+                    )),
                 };
                 if let Some(payload) = payload {
                     enqueue_reply(
@@ -694,24 +709,43 @@ mod tests {
     async fn funding_settlement_pushes_the_trading_account() {
         use crate::risk::account_push::tests::{as_pushed, connect, pushed};
         const SCALE: i64 = 1_000_000;
-        let (uid, symbol) = (7, lightning_transport::wire::persist_event::pack_str("BTC_USDT"));
+        let (uid, symbol) = (
+            7,
+            lightning_transport::wire::persist_event::pack_str("BTC_USDT"),
+        );
         let state = crate::entry::rest::test_state(uid);
         let engine = &state.risk_engine;
         engine.initialize_account(uid, 1_000_000_000_000);
-        engine.check_and_reserve_margin(uid, 50_000_000_000).unwrap();
-        engine.on_fill(uid, symbol, lightning_model::Side::Buy, 5_000_000, 100_000, 50_000_000_000, SCALE, 10, 50, 0);
+        engine
+            .check_and_reserve_margin(uid, 50_000_000_000)
+            .unwrap();
+        engine.on_fill(
+            uid,
+            symbol,
+            lightning_model::Side::Buy,
+            5_000_000,
+            100_000,
+            50_000_000_000,
+            SCALE,
+            10,
+            50,
+            0,
+        );
         let before = engine.stored_account_view(uid).unwrap();
         let mut rx = connect(&state.user_tx, uid, 8);
 
         let (decisions, decisions_rx) = mpsc::channel(1);
-        decisions.send(FundingSettledPayload {
-            symbol,
-            rate_e9: 1_000_000,
-            mark_price_ticks: 5_000_000,
-            notional_scale: SCALE,
-            settled_at_ms: 1,
-            next_settlement_at_ms: 2,
-        }).await.unwrap();
+        decisions
+            .send(FundingSettledPayload {
+                symbol,
+                rate_e9: 1_000_000,
+                mark_price_ticks: 5_000_000,
+                notional_scale: SCALE,
+                settled_at_ms: 1,
+                next_settlement_at_ms: 2,
+            })
+            .await
+            .unwrap();
         drop(decisions);
         apply_funding(state.clone(), decisions_rx, new_user_locks()).await;
 

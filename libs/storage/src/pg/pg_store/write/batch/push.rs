@@ -143,7 +143,11 @@ impl PgWriteBatch {
                 match decoded {
                     Some((transfer_id, account)) => {
                         let at = self.risk_accounts.len();
-                        self.transfers.push(TransferAppliedRow { transfer_id, account, at });
+                        self.transfers.push(TransferAppliedRow {
+                            transfer_id,
+                            account,
+                            at,
+                        });
                         true
                     }
                     None => {
@@ -194,7 +198,9 @@ impl PgWriteBatch {
     fn refuse_absolute(&mut self, kind: &'static str) -> bool {
         self.skipped += 1;
         self.skip_counts.refused_absolute += 1;
-        tracing::error!("{kind} frame refused: nothing publishes it any more and applying it would overwrite live balances");
+        tracing::error!(
+            "{kind} frame refused: nothing publishes it any more and applying it would overwrite live balances"
+        );
         false
     }
 
@@ -202,7 +208,8 @@ impl PgWriteBatch {
     /// from a frame (the Redis backfill), so they get the same checks.
     pub fn push_order_upsert_v2(&mut self, p: &OrderUpsertV2Payload) -> bool {
         let (id, user_id, created_at_ms) = (p.id, p.user_id, p.created_at_ms);
-        let (price_atoms, quantity_atoms, filled_atoms) = (p.price_atoms, p.quantity_atoms, p.filled_atoms);
+        let (price_atoms, quantity_atoms, filled_atoms) =
+            (p.price_atoms, p.quantity_atoms, p.filled_atoms);
         let valid_codes = OrderStatus::from_code(p.status).is_some()
             && Side::from_code(p.side).is_some()
             && OrderType::from_code(p.order_type).is_some()
@@ -281,7 +288,12 @@ impl PgWriteBatch {
             return false;
         }
         let reason = self.reason_of(p.status, p.reason);
-        self.fills.push(FillRow { id, filled_atoms, status: i16::from(p.status), reason });
+        self.fills.push(FillRow {
+            id,
+            filled_atoms,
+            status: i16::from(p.status),
+            reason,
+        });
         true
     }
 
@@ -291,7 +303,10 @@ impl PgWriteBatch {
     /// publisher may know it.
     fn reason_of(&mut self, status: u8, reason: u8) -> Option<i16> {
         if reason == 0 {
-            if matches!(OrderStatus::from_code(status), Some(OrderStatus::Canceled | OrderStatus::Rejected)) {
+            if matches!(
+                OrderStatus::from_code(status),
+                Some(OrderStatus::Canceled | OrderStatus::Rejected)
+            ) {
                 self.skip_counts.terminal_without_reason += 1;
             }
             return None;
@@ -302,7 +317,12 @@ impl PgWriteBatch {
     /// The symbol, trade id and time shared by trade and fill frames,
     /// checked the way the tables' CHECKs would (a refused row would fail
     /// every retry of the flush). None: skipped and counted.
-    fn trade_key(&mut self, symbol: &[u8; 16], trade_id: u64, ts_ms: i64) -> Option<(String, i64, DateTime<Utc>)> {
+    fn trade_key(
+        &mut self,
+        symbol: &[u8; 16],
+        trade_id: u64,
+        ts_ms: i64,
+    ) -> Option<(String, i64, DateTime<Utc>)> {
         let symbol = unpack_str(symbol).to_owned();
         if symbol.is_empty() {
             self.skipped += 1;
@@ -324,7 +344,8 @@ impl PgWriteBatch {
 
     pub(crate) fn push_trade(&mut self, p: &TradeInsertV2Payload) -> bool {
         let (price_atoms, quantity_atoms) = (p.price_atoms, p.quantity_atoms);
-        let Some((symbol, trade_id, created_at)) = self.trade_key(&p.symbol, p.trade_id, p.ts_ms) else {
+        let Some((symbol, trade_id, created_at)) = self.trade_key(&p.symbol, p.trade_id, p.ts_ms)
+        else {
             return false;
         };
         if Side::from_code(p.taker_side).is_none() {
@@ -352,11 +373,13 @@ impl PgWriteBatch {
 
     pub(crate) fn push_trade_fill(&mut self, p: &FillInsertPayload) -> bool {
         let (price_atoms, quantity_atoms) = (p.price_atoms, p.quantity_atoms);
-        let Some((symbol, trade_id, created_at)) = self.trade_key(&p.symbol, p.trade_id, p.ts_ms) else {
+        let Some((symbol, trade_id, created_at)) = self.trade_key(&p.symbol, p.trade_id, p.ts_ms)
+        else {
             return false;
         };
         let trading_account_no = i16::try_from(p.trading_account_no).ok();
-        let valid_codes = Side::from_code(p.side).is_some() && Liquidity::from_code(p.liquidity).is_some();
+        let valid_codes =
+            Side::from_code(p.side).is_some() && Liquidity::from_code(p.liquidity).is_some();
         let Some(trading_account_no) = trading_account_no.filter(|_| valid_codes) else {
             self.skipped += 1;
             self.skip_counts.trade_bad_code += 1;

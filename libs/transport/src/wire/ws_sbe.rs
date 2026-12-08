@@ -95,7 +95,10 @@ pub fn encode_order_accepted(
 /// no row). `[reason:u8][coid_len:u8][coid × coid_len]` → 3 + coid_len B.
 /// `reason` is an `OrderReason` code; `coid_len` 0 = no client order id.
 #[inline]
-pub fn encode_order_rejected(reason: OrderReason, client_order_id: Option<&ClientOrderId>) -> Vec<u8> {
+pub fn encode_order_rejected(
+    reason: OrderReason,
+    client_order_id: Option<&ClientOrderId>,
+) -> Vec<u8> {
     let coid = client_order_id.map_or(&[][..], |c| c.as_bytes());
     let mut v = Vec::with_capacity(3 + coid.len());
     v.push(ORDER_REJECTED);
@@ -212,7 +215,14 @@ pub fn encode_trading_account_update(
 ) -> Vec<u8> {
     let mut v = Vec::with_capacity(50);
     v.push(TRADING_ACCOUNT_UPDATE);
-    for field in [equity, available, used_margin, order_margin, unrealized_pnl, transferable] {
+    for field in [
+        equity,
+        available,
+        used_margin,
+        order_margin,
+        unrealized_pnl,
+        transferable,
+    ] {
         v.extend_from_slice(&field.to_le_bytes());
     }
     v.push(status);
@@ -339,7 +349,14 @@ pub fn encode_order_depth_resp(
 /// side: taker Side code, 1=Buy, 2=Sell. `trade_id`: the engine's per-symbol
 /// trade id (0 = unknown, e.g. one frame summing several trades).
 #[inline]
-pub fn encode_trade(price: f64, qty: f64, side: u8, ts: u64, symbol: &str, trade_id: u64) -> Vec<u8> {
+pub fn encode_trade(
+    price: f64,
+    qty: f64,
+    side: u8,
+    ts: u64,
+    symbol: &str,
+    trade_id: u64,
+) -> Vec<u8> {
     let mut v = Vec::with_capacity(49);
     v.push(TRADE_MSG);
     v.extend_from_slice(&price.to_le_bytes());
@@ -507,7 +524,15 @@ pub fn decode_trading_account_update(buf: &[u8]) -> Option<(i64, i64, i64, i64, 
         return None;
     }
     let field = |at: usize| buf[at..at + 8].try_into().ok().map(i64::from_le_bytes);
-    Some((field(1)?, field(9)?, field(17)?, field(25)?, field(33)?, field(41)?, buf[49]))
+    Some((
+        field(1)?,
+        field(9)?,
+        field(17)?,
+        field(25)?,
+        field(33)?,
+        field(41)?,
+        buf[49],
+    ))
 }
 
 /// Decode ORDER_ACCEPTED = 3
@@ -801,16 +826,29 @@ mod tests {
 
     #[test]
     fn trade_msg_appends_trade_id() {
-        let buf = encode_trade(65_000.5, 0.25, 2, 1_700_000_000_000_000, "BTC_USDT", 0x0102_0304_0506_0708);
+        let buf = encode_trade(
+            65_000.5,
+            0.25,
+            2,
+            1_700_000_000_000_000,
+            "BTC_USDT",
+            0x0102_0304_0506_0708,
+        );
         assert_eq!(buf.len(), 49);
         assert_eq!(buf[0], TRADE_MSG);
         assert_eq!(f64::from_le_bytes(buf[1..9].try_into().unwrap()), 65_000.5);
         assert_eq!(f64::from_le_bytes(buf[9..17].try_into().unwrap()), 0.25);
         assert_eq!(buf[17], 2);
-        assert_eq!(u64::from_le_bytes(buf[25..33].try_into().unwrap()), 1_700_000_000_000_000);
+        assert_eq!(
+            u64::from_le_bytes(buf[25..33].try_into().unwrap()),
+            1_700_000_000_000_000
+        );
         assert_eq!(decode_symbol_from_trade(&buf), Some(&buf[33..41]));
         assert_eq!(sym8_to_str(&buf[33..41]), "BTC_USDT");
-        assert_eq!(u64::from_le_bytes(buf[41..49].try_into().unwrap()), 0x0102_0304_0506_0708);
+        assert_eq!(
+            u64::from_le_bytes(buf[41..49].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
     }
 
     #[test]
@@ -821,7 +859,10 @@ mod tests {
         let field = |at: usize| i64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
         assert_eq!([1, 9, 17, 25, 33, 41].map(field), [-1, 2, 3, 4, -5, 6]);
         assert_eq!(buf[49], 2);
-        assert_eq!(decode_trading_account_update(&buf), Some((-1, 2, 3, 4, -5, 6, 2)));
+        assert_eq!(
+            decode_trading_account_update(&buf),
+            Some((-1, 2, 3, 4, -5, 6, 2))
+        );
         assert_eq!(decode_trading_account_update(&buf[..49]), None);
         assert_eq!(decode_trading_account_update(&encode_pong()), None);
     }
@@ -858,13 +899,26 @@ mod tests {
     #[test]
     fn client_place_order_uses_model_codes() {
         use lightning_model::{Side, TimeInForce};
-        let buf = encode_client_place_order(7, "BTC_USDT", Side::Sell.code(), TimeInForce::PostOnly.code(), 1, 1);
+        let buf = encode_client_place_order(
+            7,
+            "BTC_USDT",
+            Side::Sell.code(),
+            TimeInForce::PostOnly.code(),
+            1,
+            1,
+        );
         assert_eq!((buf[17], buf[18]), (2, 4));
         let (_, _, side, tif, _, _) = decode_client_place_order(&buf).unwrap();
-        assert_eq!((Side::from_code(side), TimeInForce::from_code(tif)), (Some(Side::Sell), Some(TimeInForce::PostOnly)));
+        assert_eq!(
+            (Side::from_code(side), TimeInForce::from_code(tif)),
+            (Some(Side::Sell), Some(TimeInForce::PostOnly))
+        );
         let zero = encode_client_place_order(7, "BTC_USDT", 0, 0, 1, 1);
         let (_, _, side, tif, _, _) = decode_client_place_order(&zero).unwrap();
-        assert_eq!((Side::from_code(side), TimeInForce::from_code(tif)), (None, None));
+        assert_eq!(
+            (Side::from_code(side), TimeInForce::from_code(tif)),
+            (None, None)
+        );
     }
 
     #[test]
@@ -893,12 +947,20 @@ mod tests {
         assert_eq!(decode_order_update(&buf), Some(update));
 
         // No client order id, no reason: the fixed 49 bytes.
-        let plain = WsOrderUpdate { reason: None, client_order_id: None, status: OrderStatus::Open, ..update };
+        let plain = WsOrderUpdate {
+            reason: None,
+            client_order_id: None,
+            status: OrderStatus::Open,
+            ..update
+        };
         let buf = encode_order_update(&plain);
         assert_eq!((buf.len(), buf[9], buf[10], buf[11]), (49, 2, 0, 0));
         assert_eq!(decode_order_update(&buf), Some(plain));
         // Truncated id bytes and unknown codes do not decode.
-        assert_eq!(decode_order_update(&encode_order_update(&update)[..51]), None);
+        assert_eq!(
+            decode_order_update(&encode_order_update(&update)[..51]),
+            None
+        );
         let mut bad = encode_order_update(&plain);
         bad[9] = 0;
         assert_eq!(decode_order_update(&bad), None);
@@ -909,10 +971,16 @@ mod tests {
         let coid = ClientOrderId::parse("k-1").unwrap();
         let buf = encode_order_rejected(OrderReason::InvalidClientOrderId, Some(&coid));
         assert_eq!(buf, [ORDER_REJECTED, 29, 3, b'k', b'-', b'1']);
-        assert_eq!(decode_order_rejected(&buf), Some((OrderReason::InvalidClientOrderId, Some(coid))));
+        assert_eq!(
+            decode_order_rejected(&buf),
+            Some((OrderReason::InvalidClientOrderId, Some(coid)))
+        );
         let bare = encode_order_rejected(OrderReason::InsufficientMargin, None);
         assert_eq!(bare, [ORDER_REJECTED, 31, 0]);
-        assert_eq!(decode_order_rejected(&bare), Some((OrderReason::InsufficientMargin, None)));
+        assert_eq!(
+            decode_order_rejected(&bare),
+            Some((OrderReason::InsufficientMargin, None))
+        );
         assert_eq!(decode_order_rejected(&buf[..5]), None);
         assert_eq!(decode_order_rejected(&[ORDER_REJECTED, 0, 0]), None);
     }
@@ -923,7 +991,12 @@ mod tests {
             "b1",
             &[
                 (11, 11, OrderStatus::Pending, None),
-                (0, 0, OrderStatus::Rejected, Some(OrderReason::InsufficientMargin)),
+                (
+                    0,
+                    0,
+                    OrderStatus::Rejected,
+                    Some(OrderReason::InsufficientMargin),
+                ),
             ],
         );
         assert_eq!(buf.len(), 25 + 2 * 24, "entry size unchanged");

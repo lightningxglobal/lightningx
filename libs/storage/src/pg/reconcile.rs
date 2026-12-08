@@ -15,8 +15,8 @@
 //!    divergence means a code path updated one family but not the other.
 //!    (Accounts float8 columns were DROPPED pre-launch — migration 018.)
 
-use lightning_domain::money::AMOUNT_SCALE;
 use anyhow::Result;
+use lightning_domain::money::AMOUNT_SCALE;
 use sqlx::{PgPool, Row};
 
 /// Atom tolerance for the legacy-float comparison. f64 keeps ~15-16
@@ -153,7 +153,10 @@ const HANGING_FROZEN_FILTER: &str = "frozen_atoms <> COALESCE((
 
 /// Check 1 for the given users only, uncapped: every wallet row of theirs
 /// whose frozen amount is not explained by in-flight withdrawals.
-pub async fn hanging_frozen_for_users(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<HangingFrozenRow>> {
+pub async fn hanging_frozen_for_users(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<Vec<HangingFrozenRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT user_id, asset, frozen_atoms FROM accounts
           WHERE user_id = ANY($1) AND {HANGING_FROZEN_FILTER}
@@ -185,10 +188,11 @@ pub async fn check_account_invariants(pool: &PgPool) -> Result<ReconcileReport> 
     }
 
     // -- Check 3: orders over-fill (orders keep atoms only since 040) -------
-    report.orders_overfill_total =
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM orders WHERE filled_atoms > quantity_atoms")
-            .fetch_one(pool)
-            .await?;
+    report.orders_overfill_total = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM orders WHERE filled_atoms > quantity_atoms",
+    )
+    .fetch_one(pool)
+    .await?;
     if report.orders_overfill_total > 0 {
         report.orders_overfill_ids = sqlx::query_scalar(&format!(
             "SELECT id FROM orders WHERE filled_atoms > quantity_atoms ORDER BY id LIMIT {REPORT_ROW_LIMIT}"

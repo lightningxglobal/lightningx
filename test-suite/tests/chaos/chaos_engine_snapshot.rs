@@ -21,15 +21,15 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::AeronClient;
 use common::*;
 use lightning_infra::db;
-use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 use lightning_transport::aeron::aeron_channels::{
-    order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
-    trade_channel, TRADE_STREAM,
+    TRADE_STREAM, order_update_channel, order_update_stream_for_desk, orders_channel,
+    orders_stream_for_symbol, trade_channel,
 };
 use lightning_transport::aeron::aeron_transport::{
     DeskOrderPublisher, DeskOrderUpdateSubscriber, DeskTradeSubscriber,
 };
-use lightning_model::{OrderUpdateKind, Side, TimeInForce};
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 
 static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
@@ -48,7 +48,14 @@ fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     ProcGuard::spawn("engine", &mut cmd)
 }
 
-fn req(id: u64, side: Side, price: i64, qty: i64, stream: i32, tif: TimeInForce) -> NewOrderRequest {
+fn req(
+    id: u64,
+    side: Side,
+    price: i64,
+    qty: i64,
+    stream: i32,
+    tif: TimeInForce,
+) -> NewOrderRequest {
     NewOrderRequest {
         client_order_id: id,
         participant_id: 5,
@@ -384,7 +391,9 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         .await
         .expect("snapshot count");
     assert!(snaps >= 1, "at least one engine snapshot persisted");
-    eprintln!("CHAOS-SNAPSHOT PASS: restored book from snapshot ({snaps} rows), order {result} survived");
+    eprintln!(
+        "CHAOS-SNAPSHOT PASS: restored book from snapshot ({snaps} rows), order {result} survived"
+    );
     println!("CHAOS-ENGINE-SNAPSHOT-TEST-RAN");
     let _ = sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
         .bind(SYMBOL)

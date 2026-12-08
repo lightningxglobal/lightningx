@@ -34,8 +34,16 @@ fn t4_snapshot_restore_reproduces_book() {
     let restored = b.restore_resting(&snap);
 
     // Same aggregate book shape (price → qty per level, both sides).
-    assert_eq!(b.get_top_levels(10, true), before_bids, "bid levels identical");
-    assert_eq!(b.get_top_levels(10, false), before_asks, "ask levels identical");
+    assert_eq!(
+        b.get_top_levels(10, true),
+        before_bids,
+        "bid levels identical"
+    );
+    assert_eq!(
+        b.get_top_levels(10, false),
+        before_asks,
+        "ask levels identical"
+    );
     // Every resting order id is present in the restored engine.
     for o in &snap.orders {
         assert!(b.contains_order(o.id), "order {} restored", o.id);
@@ -49,7 +57,10 @@ fn t4_snapshot_restore_reproduces_book() {
     // lots at 50_000 fills the remaining front ask (6) + next (3).
     let cross = Order::new(9999, Side::Buy, 50_000, 9, TimeInForce::IOC, 100);
     let res = b.place_order(cross).unwrap();
-    assert_eq!(res.filled_lots, 9, "restored book matches with correct priority");
+    assert_eq!(
+        res.filled_lots, 9,
+        "restored book matches with correct priority"
+    );
 }
 
 #[test]
@@ -379,11 +390,17 @@ fn identical_order_sequences_produce_identical_results() {
     // Deterministic LCG-driven mixed workload.
     let mut x: u64 = 0x5EED_0123_4567_89AB;
     let mut next = move || {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         x >> 16
     };
     for i in 0..2_000u64 {
-        let side = if next() % 2 == 0 { Side::Buy } else { Side::Sell };
+        let side = if next() % 2 == 0 {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
         let price = 90 + (next() % 21) as i64; // 90..=110
         let qty = 1 + (next() % 50) as i64;
         let tif = match next() % 4 {
@@ -1685,7 +1702,9 @@ mod outcome_table {
             assert_eq!(r.reason, None, "{tif:?}");
             assert_eq!(r.filled_lots, 5, "{tif:?}");
         }
-        let r = engine.place_order(Order::new_market(13, Side::Buy, 5, 0)).unwrap();
+        let r = engine
+            .place_order(Order::new_market(13, Side::Buy, 5, 0))
+            .unwrap();
         assert_eq!(r.status, OrderStatus::Filled);
         assert_eq!(r.reason, None);
     }
@@ -1726,7 +1745,9 @@ mod outcome_table {
         engine
             .place_order(Order::new(1, Side::Sell, 100, 5, TimeInForce::GTC, 0))
             .unwrap();
-        let r = engine.place_order(Order::new_market(2, Side::Buy, 10, 0)).unwrap();
+        let r = engine
+            .place_order(Order::new_market(2, Side::Buy, 10, 0))
+            .unwrap();
         assert_eq!(r.status, OrderStatus::Canceled);
         assert_eq!(r.reason, Some(OrderReason::IocRemainder));
         assert!(r.filled_lots > 0);
@@ -1737,7 +1758,9 @@ mod outcome_table {
     #[test]
     fn market_without_liquidity_is_canceled_ioc_remainder() {
         let mut engine = MatchingEngine::new(PoolConfig::default()).unwrap();
-        let r = engine.place_order(Order::new_market(1, Side::Sell, 10, 0)).unwrap();
+        let r = engine
+            .place_order(Order::new_market(1, Side::Sell, 10, 0))
+            .unwrap();
         assert_eq!(r.status, OrderStatus::Canceled);
         assert_eq!(r.reason, Some(OrderReason::IocRemainder));
         assert_eq!(r.filled_lots, 0);
@@ -1758,8 +1781,16 @@ mod outcome_table {
         assert_eq!(r.reason, Some(OrderReason::FokNotFilled));
         assert_eq!(r.filled_lots, 0);
         assert!(r.fills.is_empty());
-        assert_eq!(engine.get_top_levels(5, true), bids_before, "book unchanged");
-        assert_eq!(engine.get_top_levels(5, false), asks_before, "book unchanged");
+        assert_eq!(
+            engine.get_top_levels(5, true),
+            bids_before,
+            "book unchanged"
+        );
+        assert_eq!(
+            engine.get_top_levels(5, false),
+            asks_before,
+            "book unchanged"
+        );
         assert!(engine.contains_order(1), "maker untouched");
         assert!(!engine.contains_order(10));
     }
@@ -1777,7 +1808,11 @@ mod outcome_table {
         assert_eq!(r.reason, Some(OrderReason::PostOnlyWouldTake));
         assert_eq!(r.filled_lots, 0);
         assert!(!engine.contains_order(10));
-        assert_eq!(engine.get_top_levels(5, false), vec![(100, 5)], "ask untouched");
+        assert_eq!(
+            engine.get_top_levels(5, false),
+            vec![(100, 5)],
+            "ask untouched"
+        );
     }
 
     #[test]
@@ -1814,7 +1849,9 @@ mod trade_ids {
             assert_eq!(r.first_trade_id, 0, "no fills → first_trade_id 0");
             return Vec::new();
         }
-        (0..r.fills.len() as u64).map(|i| r.first_trade_id + i).collect()
+        (0..r.fills.len() as u64)
+            .map(|i| r.first_trade_id + i)
+            .collect()
     }
 
     fn engine() -> MatchingEngine {
@@ -1825,15 +1862,29 @@ mod trade_ids {
     fn trade_ids_are_sequential_per_engine() {
         let mut e = engine();
         for id in 1..=3 {
-            let r = e.place_order(Order::new(id, Side::Sell, 100 + id as i64, 1, TimeInForce::GTC, id)).unwrap();
+            let r = e
+                .place_order(Order::new(
+                    id,
+                    Side::Sell,
+                    100 + id as i64,
+                    1,
+                    TimeInForce::GTC,
+                    id,
+                ))
+                .unwrap();
             assert_eq!(r.first_trade_id, 0, "resting order has no trade id");
         }
-        e.place_order(Order::new(4, Side::Sell, 110, 5, TimeInForce::GTC, 4)).unwrap();
-        let sweep = e.place_order(Order::new(5, Side::Buy, 103, 3, TimeInForce::IOC, 5)).unwrap();
+        e.place_order(Order::new(4, Side::Sell, 110, 5, TimeInForce::GTC, 4))
+            .unwrap();
+        let sweep = e
+            .place_order(Order::new(5, Side::Buy, 103, 3, TimeInForce::IOC, 5))
+            .unwrap();
         assert_eq!(sweep.fills.len(), 3);
         assert_eq!(sweep.first_trade_id, 1);
         assert_eq!(e.last_trade_id(), 3);
-        let next = e.place_order(Order::new(6, Side::Buy, 110, 2, TimeInForce::IOC, 6)).unwrap();
+        let next = e
+            .place_order(Order::new(6, Side::Buy, 110, 2, TimeInForce::IOC, 6))
+            .unwrap();
         assert_eq!(next.fills.len(), 1);
         assert_eq!(next.first_trade_id, 4);
         assert_eq!(e.last_trade_id(), 4);
@@ -1843,16 +1894,21 @@ mod trade_ids {
     fn trade_ids_continue_after_snapshot_restore() {
         let mut a = engine();
         for id in 1..=4 {
-            a.place_order(Order::new(id, Side::Sell, 100, 1, TimeInForce::GTC, id)).unwrap();
+            a.place_order(Order::new(id, Side::Sell, 100, 1, TimeInForce::GTC, id))
+                .unwrap();
         }
-        let r = a.place_order(Order::new(5, Side::Buy, 100, 3, TimeInForce::IOC, 5)).unwrap();
+        let r = a
+            .place_order(Order::new(5, Side::Buy, 100, 3, TimeInForce::IOC, 5))
+            .unwrap();
         assert_eq!(ids(&r), vec![1, 2, 3]);
 
         let snap = a.snapshot_resting();
         let mut b = engine();
         assert_eq!(b.restore_resting(&snap), 1);
         assert_eq!(b.last_trade_id(), 3);
-        let r = b.place_order(Order::new(6, Side::Buy, 100, 1, TimeInForce::IOC, 6)).unwrap();
+        let r = b
+            .place_order(Order::new(6, Side::Buy, 100, 1, TimeInForce::IOC, 6))
+            .unwrap();
         assert_eq!(ids(&r), vec![4]);
     }
 
@@ -1861,22 +1917,35 @@ mod trade_ids {
     fn commands(n: usize) -> Vec<Order> {
         let mut state: u64 = 0x2545_f491_4f6c_dd1d;
         let mut next = move || {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             state >> 33
         };
         (1..=n as u64)
             .map(|id| {
-                let side = if next() % 2 == 0 { Side::Buy } else { Side::Sell };
+                let side = if next() % 2 == 0 {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                };
                 let price = 95 + (next() % 11) as i64;
                 let qty = 1 + (next() % 5) as i64;
-                let tif = if next() % 4 == 0 { TimeInForce::IOC } else { TimeInForce::GTC };
+                let tif = if next() % 4 == 0 {
+                    TimeInForce::IOC
+                } else {
+                    TimeInForce::GTC
+                };
                 Order::new(id, side, price, qty, tif, id)
             })
             .collect()
     }
 
     fn apply(e: &mut MatchingEngine, orders: &[Order]) -> Vec<u64> {
-        orders.iter().flat_map(|o| ids(&e.place_order(*o).unwrap())).collect()
+        orders
+            .iter()
+            .flat_map(|o| ids(&e.place_order(*o).unwrap()))
+            .collect()
     }
 
     #[test]
@@ -1884,8 +1953,16 @@ mod trade_ids {
         let cmds = commands(200);
         let mut a = engine();
         let full = apply(&mut a, &cmds);
-        assert!(full.len() >= 20, "fixture must produce ≥ 20 trades, got {}", full.len());
-        assert_eq!(full, (1..=full.len() as u64).collect::<Vec<_>>(), "gap-free from 1");
+        assert!(
+            full.len() >= 20,
+            "fixture must produce ≥ 20 trades, got {}",
+            full.len()
+        );
+        assert_eq!(
+            full,
+            (1..=full.len() as u64).collect::<Vec<_>>(),
+            "gap-free from 1"
+        );
 
         let (head, tail) = cmds.split_at(cmds.len() / 2);
         let mut b = engine();
@@ -1903,8 +1980,11 @@ mod trade_ids {
         let mut e = engine();
         e.seed_trade_sequence(41);
         assert_eq!(e.last_trade_id(), 41);
-        e.place_order(Order::new(1, Side::Sell, 100, 1, TimeInForce::GTC, 1)).unwrap();
-        let r = e.place_order(Order::new(2, Side::Buy, 100, 1, TimeInForce::IOC, 2)).unwrap();
+        e.place_order(Order::new(1, Side::Sell, 100, 1, TimeInForce::GTC, 1))
+            .unwrap();
+        let r = e
+            .place_order(Order::new(2, Side::Buy, 100, 1, TimeInForce::IOC, 2))
+            .unwrap();
         assert_eq!(ids(&r), vec![42]);
         // The snapshot carries the seeded sequence.
         assert_eq!(e.snapshot_resting().trade_sequence, 42);
@@ -1914,7 +1994,8 @@ mod trade_ids {
     fn batch_placement_reports_trade_ids() {
         let mut e = engine();
         for id in 1..=3 {
-            e.place_order(Order::new(id, Side::Sell, 100, 1, TimeInForce::GTC, id)).unwrap();
+            e.place_order(Order::new(id, Side::Sell, 100, 1, TimeInForce::GTC, id))
+                .unwrap();
         }
         let mut batch: SmallVec<[Order; 40]> = SmallVec::new();
         batch.push(Order::new(10, Side::Buy, 100, 2, TimeInForce::IOC, 10));

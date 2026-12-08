@@ -43,9 +43,7 @@ impl Lcg {
 }
 
 fn margin_for(price_ticks: i64, qty_lots: i64) -> i64 {
-    let notional = lightning_domain::risk::calc::calc_notional_atoms(
-        price_ticks, qty_lots, SCALE,
-    );
+    let notional = lightning_domain::risk::calc::calc_notional_atoms(price_ticks, qty_lots, SCALE);
     lightning_domain::risk::calc::calc_initial_margin_atoms(notional, LEV)
 }
 
@@ -72,7 +70,18 @@ fn matched_trade(
                 .check_and_reserve_margin(user, m)
                 .expect("reserve — accounts funded amply for the test");
         }
-        engine.on_fill(user, SYM, side, price, qty, fill_margin, SCALE, LEV, MBPS, lp);
+        engine.on_fill(
+            user,
+            SYM,
+            side,
+            price,
+            qty,
+            fill_margin,
+            SCALE,
+            LEV,
+            MBPS,
+            lp,
+        );
         // S7: charge a taker fee on every non-liquidation fill (both
         // sides), credited to the fund. The conservation law must still
         // hold EXACTLY with fees folded into the fund term.
@@ -137,7 +146,10 @@ fn equity_plus_insurance_fund_is_conserved_exactly() {
         }
     }
     assert!(!events.is_empty(), "victim must get liquidated");
-    let ev = events.iter().find(|e| e.user_id == VICTIM).expect("victim event");
+    let ev = events
+        .iter()
+        .find(|e| e.user_id == VICTIM)
+        .expect("victim event");
     assert_eq!(ev.side, PositionSide::Long);
 
     // Forced close: the long's liquidation order SELLS with limit
@@ -145,7 +157,15 @@ fn equity_plus_insurance_fund_is_conserved_exactly() {
     // settled at liq_price (worse for them) and the improvement is the
     // exchange's spread → insurance fund.
     let fill = ev.liq_price_ticks + 20_000; // fills $200 above settlement
-    matched_trade(&engine, WHALE, VICTIM, fill, ev.qty_lots, VICTIM, ev.liq_price_ticks);
+    matched_trade(
+        &engine,
+        WHALE,
+        VICTIM,
+        fill,
+        ev.qty_lots,
+        VICTIM,
+        ev.liq_price_ticks,
+    );
     assert!(
         engine.insurance_fund() > 0,
         "liquidation spread must move money INTO the fund (got {})",
@@ -246,12 +266,15 @@ fn marathon_trades_fees_funding_liquidations_conserve_exactly() {
             // residue (uPnL still uses the whole-tick entry, not the exact
             // cost basis), which is cosmetic and vanishes when flat — the
             // exact invariant is asserted at the end.
-            let before: i64 = engine.accounts.iter().map(|a| a.equity).sum::<i64>()
-                + engine.insurance_fund();
+            let before: i64 =
+                engine.accounts.iter().map(|a| a.equity).sum::<i64>() + engine.insurance_fund();
             lightning_domain::risk::funding::apply_in_memory(&engine, &s);
-            let after: i64 = engine.accounts.iter().map(|a| a.equity).sum::<i64>()
-                + engine.insurance_fund();
-            assert_eq!(before, after, "funding settlement must be internally zero-sum @round {round}");
+            let after: i64 =
+                engine.accounts.iter().map(|a| a.equity).sum::<i64>() + engine.insurance_fund();
+            assert_eq!(
+                before, after,
+                "funding settlement must be internally zero-sum @round {round}"
+            );
         }
 
         // Occasionally shove the mark to provoke a liquidation.
@@ -268,7 +291,15 @@ fn marathon_trades_fees_funding_liquidations_conserve_exactly() {
                     } else {
                         (ev.user_id, WHALE)
                     };
-                    matched_trade(&engine, b, s, close, ev.qty_lots, ev.user_id, ev.liq_price_ticks);
+                    matched_trade(
+                        &engine,
+                        b,
+                        s,
+                        close,
+                        ev.qty_lots,
+                        ev.user_id,
+                        ev.liq_price_ticks,
+                    );
                 }
                 // ADL any bankrupt remainder.
                 let _ = engine.run_adl(SYM, SCALE, LEV, MBPS, |_| ());

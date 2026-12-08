@@ -26,13 +26,15 @@
 //! The retired kinds 4 (trade insert) and 12 (trade side PnL) are counted
 //! as unknown and skipped.
 
-use lightning_model::{ClientOrderId, Liquidity, OrderSource, OrderStatus, OrderType, Side, TimeInForce};
+use chrono::{DateTime, TimeZone, Utc};
+use lightning_model::{
+    ClientOrderId, Liquidity, OrderSource, OrderStatus, OrderType, Side, TimeInForce,
+};
 use lightning_transport::aeron::journal::JOURNAL_RESTART_JUMP;
 use lightning_transport::wire::persist_event::{
-    FillInsertPayload, MatchingEventPayload, OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame,
-    PersistKind, TradeInsertV2Payload, unpack_str,
+    FillInsertPayload, MatchingEventPayload, OrderFillV2Payload, OrderUpsertV2Payload,
+    PersistFrame, PersistKind, TradeInsertV2Payload, unpack_str,
 };
-use chrono::{DateTime, TimeZone, Utc};
 use sqlx::{PgConnection, PgPool};
 
 mod backfill;
@@ -40,9 +42,9 @@ mod checkpoints;
 mod lanes;
 mod write;
 
+pub use backfill::*;
 pub use checkpoints::*;
 pub use lanes::*;
-pub use backfill::*;
 pub use write::*;
 
 #[cfg(test)]

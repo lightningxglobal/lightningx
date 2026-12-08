@@ -26,12 +26,12 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::AeronClient;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
-use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 use lightning_transport::aeron::aeron_transport::{AeronOrderSubscriber, DeskOrderPublisher};
-use lightning_transport::{InboundMsg, OrderSubscriber, side_from_wire, tif_from_wire};
 use lightning_transport::aeron::journal::{
     JournalRecorder, JournalReplayer, ORDERS_REPLAY_STREAM_OFFSET,
 };
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+use lightning_transport::{InboundMsg, OrderSubscriber, side_from_wire, tif_from_wire};
 
 // Test-private control ports and stream ids, one pair per test.
 const BOOK_RUN: (u16, i32) = (18930, 977);
@@ -270,8 +270,13 @@ fn journal_round_trip((control_port, orders_stream): (u16, i32)) -> Option<Round
     // ── engine A: live consumption ───────────────────────────────────────
     let mut engine_a = MatchingEngine::new(PoolConfig::default()).unwrap();
     let mut trade_ids_a = Vec::new();
-    let live_applied =
-        drain(&client, &mut live_sub, &mut engine_a, Duration::from_secs(2), &mut trade_ids_a);
+    let live_applied = drain(
+        &client,
+        &mut live_sub,
+        &mut engine_a,
+        Duration::from_secs(2),
+        &mut trade_ids_a,
+    );
     assert_eq!(live_applied, OPS, "engine A must see the whole workload");
     // C4: capture the FULL engine state (not just top-100 levels) before "crash".
     let snap_a = engine_a.snapshot_resting();
@@ -321,13 +326,30 @@ fn journal_round_trip((control_port, orders_stream): (u16, i32)) -> Option<Round
             }
         }
     }
-    assert_eq!(replay_applied, OPS, "journal must re-deliver every input op");
-    Some(RoundTrip { snap_a, bids_a, asks_a, trade_ids_a, engine_b, trade_ids_b })
+    assert_eq!(
+        replay_applied, OPS,
+        "journal must re-deliver every input op"
+    );
+    Some(RoundTrip {
+        snap_a,
+        bids_a,
+        asks_a,
+        trade_ids_a,
+        engine_b,
+        trade_ids_b,
+    })
 }
 
 #[test]
 fn replayed_engine_rebuilds_identical_book() {
-    let Some(RoundTrip { snap_a, bids_a, asks_a, engine_b, .. }) = journal_round_trip(BOOK_RUN) else {
+    let Some(RoundTrip {
+        snap_a,
+        bids_a,
+        asks_a,
+        engine_b,
+        ..
+    }) = journal_round_trip(BOOK_RUN)
+    else {
         return;
     };
 
@@ -364,7 +386,12 @@ fn replayed_engine_rebuilds_identical_book() {
 /// ids themselves, not only the final counter.
 #[test]
 fn replayed_engine_reproduces_trade_ids() {
-    let Some(RoundTrip { trade_ids_a, engine_b, trade_ids_b, .. }) = journal_round_trip(TRADE_ID_RUN)
+    let Some(RoundTrip {
+        trade_ids_a,
+        engine_b,
+        trade_ids_b,
+        ..
+    }) = journal_round_trip(TRADE_ID_RUN)
     else {
         return;
     };
@@ -376,5 +403,8 @@ fn replayed_engine_reproduces_trade_ids() {
     );
     assert_eq!(trade_ids_b, trade_ids_a, "replay reproduces every trade id");
     assert_eq!(engine_b.last_trade_id(), trade_ids_a.len() as u64);
-    println!("ENGINE-JOURNAL-TRADE-IDS-TEST-RAN ({} trades)", trade_ids_a.len());
+    println!(
+        "ENGINE-JOURNAL-TRADE-IDS-TEST-RAN ({} trades)",
+        trade_ids_a.len()
+    );
 }

@@ -4,9 +4,9 @@
 #[cfg(test)]
 mod tests {
     use crate::engine::{MatchingEngine, PoolConfig};
-    use lightning_model::OrderStatus;
     use crate::error::MatchingEngineError;
     use crate::order::{Order, Side, TimeInForce};
+    use lightning_model::OrderStatus;
 
     #[test]
     fn test_zero_quantity_order() {

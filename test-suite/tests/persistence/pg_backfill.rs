@@ -5,9 +5,7 @@
 //! is unreachable.
 
 use lightning_storage::pg::pg_store::backfill_from_redis;
-use lightning_storage::redis_store::{
-    KEY_ACTIVE_ORDERS, apply_frame, key_order, key_user_orders,
-};
+use lightning_storage::redis_store::{KEY_ACTIVE_ORDERS, apply_frame, key_order, key_user_orders};
 use lightning_transport::wire::persist_event::{OrderUpsertV2Payload, PersistFrame, pack_str};
 use redis::AsyncCommands;
 use sqlx::{PgPool, Row};
@@ -95,7 +93,11 @@ async fn backfill_inserts_missing_rows_from_redis() {
             quantity_atoms: 5_000_000,
             filled_atoms: 1_000_000,
             parent_order_id: 0,
-            client_order_id: if id == id_missing { client_order_id } else { [0; 32] },
+            client_order_id: if id == id_missing {
+                client_order_id
+            } else {
+                [0; 32]
+            },
             created_at_ms: 1_700_000_000_000,
         });
         apply_frame(&mut conn, &f).await.unwrap();
@@ -148,7 +150,22 @@ async fn backfill_inserts_missing_rows_from_redis() {
     .fetch_one(&pg)
     .await
     .unwrap();
-    assert_eq!(row, ("BTC_USDT".to_string(), 1, 1, 4, 1, 2, Some(7_100_000_000_000), 5_000_000, 1_000_000, 3, None));
+    assert_eq!(
+        row,
+        (
+            "BTC_USDT".to_string(),
+            1,
+            1,
+            4,
+            1,
+            2,
+            Some(7_100_000_000_000),
+            5_000_000,
+            1_000_000,
+            3,
+            None
+        )
+    );
     let coid: (Option<String>, Option<i64>, i64) = sqlx::query_as(
         "SELECT client_order_id, parent_order_id, (extract(epoch from created_at) * 1000)::bigint
            FROM orders WHERE id=$1",

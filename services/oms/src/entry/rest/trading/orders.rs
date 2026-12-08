@@ -1,6 +1,6 @@
 use super::*;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
 use crate::entry::order_input::{Amount, CheckedOrder, PlaceOrderInput};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use lightning_model::OrderReason;
 
 // ─── PersistEvent helpers (REST → Aeron → redis-writer) ──────────────────────
@@ -12,7 +12,13 @@ use lightning_model::OrderReason;
 pub(crate) async fn publish_rest_order_row(state: &AppState, order_id: u64, meta: &OrderMeta) {
     use crate::runtime::PersistSink;
     let staged = crate::runtime::StagedPersistFrames::default();
-    staged.enqueue(crate::runtime::order_upsert_frame(order_id, meta, OrderStatus::Pending, None, 0.0));
+    staged.enqueue(crate::runtime::order_upsert_frame(
+        order_id,
+        meta,
+        OrderStatus::Pending,
+        None,
+        0.0,
+    ));
     crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
 }
 
@@ -36,7 +42,10 @@ fn bad_request(message: &str) -> axum::response::Response {
 }
 
 fn orders_body(rows: &[DbOrder]) -> axum::response::Response {
-    let items: Vec<Value> = rows.iter().map(lightning_storage::api_json::order_json).collect();
+    let items: Vec<Value> = rows
+        .iter()
+        .map(lightning_storage::api_json::order_json)
+        .collect();
     (StatusCode::OK, Json(Value::Array(items))).into_response()
 }
 
@@ -65,7 +74,11 @@ pub(crate) async fn handle_orders(
         Some(Some(id)) => Some(id),
         Some(None) => return bad_request("order_id must be a positive integer"),
     };
-    let statuses = match q.status.as_deref().map(lightning_storage::api_json::parse_status_filter) {
+    let statuses = match q
+        .status
+        .as_deref()
+        .map(lightning_storage::api_json::parse_status_filter)
+    {
         None => None,
         Some(Some(codes)) => Some(codes),
         Some(None) => return bad_request("status must be open, history or an order status name"),
@@ -85,7 +98,9 @@ pub(crate) async fn handle_orders(
             match lightning_storage::redis_store::get_order(&mut conn, id, user_id).await {
                 Ok(Some(order)) => {
                     let symbol_ok = q.symbol.as_deref().is_none_or(|sym| order.symbol == sym);
-                    let status_ok = statuses.as_ref().is_none_or(|codes| codes.contains(&order.status));
+                    let status_ok = statuses
+                        .as_ref()
+                        .is_none_or(|codes| codes.contains(&order.status));
                     if symbol_ok && status_ok {
                         return orders_body(std::slice::from_ref(&order));
                     }
@@ -224,7 +239,10 @@ impl PlaceOrderRequest {
     fn input(&self) -> PlaceOrderInput {
         PlaceOrderInput {
             // A client order id that is not a string is invalid, like "".
-            client_order_id: self.client_order_id.as_ref().map(|c| c.as_str().unwrap_or("").to_owned()),
+            client_order_id: self
+                .client_order_id
+                .as_ref()
+                .map(|c| c.as_str().unwrap_or("").to_owned()),
             symbol: self.symbol.clone(),
             side: self.side.clone(),
             order_type: self.order_type.clone(),
@@ -245,12 +263,20 @@ fn order_refused(reason: OrderReason) -> axum::response::Response {
         OrderReason::SystemBusy | OrderReason::EngineUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     };
-    (status, Json(json!({"error": reason.name(), "reason": reason.name()}))).into_response()
+    (
+        status,
+        Json(json!({"error": reason.name(), "reason": reason.name()})),
+    )
+        .into_response()
 }
 
 /// The order with an id, as the customer sees it.
 fn order_body(order: &DbOrder) -> axum::response::Response {
-    (StatusCode::OK, Json(lightning_storage::api_json::order_json(order))).into_response()
+    (
+        StatusCode::OK,
+        Json(lightning_storage::api_json::order_json(order)),
+    )
+        .into_response()
 }
 
 /// Whether a stored order has the content of a repeated request: same
@@ -278,7 +304,10 @@ async fn live_client_order(
 ) -> anyhow::Result<Option<DbOrder>> {
     use redis::AsyncCommands;
     let prior: Option<i64> = conn
-        .hget(lightning_storage::redis_store::key_user_coid(user_id), client_order_id)
+        .hget(
+            lightning_storage::redis_store::key_user_coid(user_id),
+            client_order_id,
+        )
         .await?;
     match prior {
         Some(id) => lightning_storage::redis_store::get_order(conn, id, user_id).await,
@@ -304,8 +333,7 @@ pub(crate) async fn handle_place_order(
         Ok(req) => req,
         Err(rejection) => return bad_request(&rejection.body_text()),
     };
-    if s
-        .rate_limiter
+    if s.rate_limiter
         .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
         .is_err()
     {
@@ -316,7 +344,10 @@ pub(crate) async fn handle_place_order(
     }
     s.risk_engine.ensure_account(user_id);
 
-    let order = match crate::entry::order_input::check_order(&req.input(), lightning_model::OrderSource::ApiRest) {
+    let order = match crate::entry::order_input::check_order(
+        &req.input(),
+        lightning_model::OrderSource::ApiRest,
+    ) {
         Ok(order) => order,
         Err((reason, _)) => return order_refused(reason),
     };
@@ -352,7 +383,9 @@ pub(crate) async fn handle_place_order(
             other => other,
         };
         match known {
-            Ok(Some(existing)) if same_content(&existing, &req.symbol, &order) => return order_body(&existing),
+            Ok(Some(existing)) if same_content(&existing, &req.symbol, &order) => {
+                return order_body(&existing);
+            }
             Ok(Some(_)) => return order_refused(OrderReason::DuplicateClientOrderId),
             Ok(None) => {}
             Err(e) => {
@@ -396,7 +429,9 @@ pub(crate) async fn handle_place_order(
                 } else {
                     s.last_depth
                         .get(&req.symbol)
-                        .and_then(|buf| lightning_transport::wire::ws_sbe::decode_best_price(&buf, false))
+                        .and_then(|buf| {
+                            lightning_transport::wire::ws_sbe::decode_best_price(&buf, false)
+                        })
                         .and_then(|p| rules.price_to_ticks(p).ok())
                 }
             } else {
@@ -430,8 +465,10 @@ pub(crate) async fn handle_place_order(
         fixed_shape.quantity_lots,
         rules.notional_scale,
     );
-    let initial_margin_atoms =
-        lightning_domain::risk::calc::calc_initial_margin_atoms(notional_atoms, rules.default_leverage);
+    let initial_margin_atoms = lightning_domain::risk::calc::calc_initial_margin_atoms(
+        notional_atoms,
+        rules.default_leverage,
+    );
     if initial_margin_atoms <= 0 {
         // A margin that rounds to nothing: the order is too small.
         return order_refused(OrderReason::BelowMinNotional);
@@ -453,12 +490,10 @@ pub(crate) async fn handle_place_order(
         return order_refused(reason);
     }
     if req.reduce_only {
-        if let Err(reason) = s.risk_engine.check_reduce_only(
-            user_id,
-            &sym16,
-            engine_side,
-            fixed_shape.quantity_lots,
-        ) {
+        if let Err(reason) =
+            s.risk_engine
+                .check_reduce_only(user_id, &sym16, engine_side, fixed_shape.quantity_lots)
+        {
             return order_refused(reason);
         }
     }
@@ -516,7 +551,11 @@ pub(crate) async fn handle_place_order(
     // publish_rest_order_row below), so GET /api/orders?order_id= can find it
     // immediately.
     let now_utc = received_at;
-    let to_atoms = |v: f64| AmountAtoms::from_f64_round(v).map(|a| a.atoms()).unwrap_or(0);
+    let to_atoms = |v: f64| {
+        AmountAtoms::from_f64_round(v)
+            .map(|a| a.atoms())
+            .unwrap_or(0)
+    };
     // The price sent to the engine: the limit, or a market order's
     // protective cap.
     let sent_price = rules.ticks_to_price(order_price_ticks);
@@ -668,7 +707,9 @@ pub(crate) async fn handle_place_order(
                 rules.default_leverage,
             );
             // Only what this order still had reserved leaves order margin.
-            let consumed = fill_margin.min(initial_margin_atoms - consumed_margin_atoms).max(0);
+            let consumed = fill_margin
+                .min(initial_margin_atoms - consumed_margin_atoms)
+                .max(0);
             consumed_margin_atoms += consumed;
             s.risk_engine.on_fill_reserved(
                 user_id,
@@ -722,7 +763,11 @@ pub(crate) async fn handle_place_order(
                  status = CASE WHEN filled_atoms + $1 >= quantity_atoms THEN 4 ELSE 3 END,
                  updated_at = NOW() WHERE id = $2",
             )
-            .bind(lightning_domain::money::AmountAtoms::from_f64_round(fq).map(|a| a.atoms()).unwrap_or(0))
+            .bind(
+                lightning_domain::money::AmountAtoms::from_f64_round(fq)
+                    .map(|a| a.atoms())
+                    .unwrap_or(0),
+            )
             .bind(maker_order_id as i64)
             .execute(s.db.as_ref())
             .await;
@@ -733,10 +778,9 @@ pub(crate) async fn handle_place_order(
         }
 
         // An IOC partial now ends `Canceled` with a fill (zero-fill returned above).
-        let terminal_ioc_partial = fixed_order.time_in_force == TimeInForce::IOC
-            && result.status == OrderStatus::Canceled;
-        if result.status == OrderStatus::Filled || terminal_ioc_partial
-        {
+        let terminal_ioc_partial =
+            fixed_order.time_in_force == TimeInForce::IOC && result.status == OrderStatus::Canceled;
+        if result.status == OrderStatus::Filled || terminal_ioc_partial {
             let remaining_margin = initial_margin_atoms.saturating_sub(consumed_margin_atoms);
             if remaining_margin > 0 {
                 s.risk_engine
@@ -798,15 +842,17 @@ pub(crate) async fn handle_place_order(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(0);
-            let _ = s.market_fanout.send_owned(lightning_transport::wire::ws_sbe::encode_trade(
-                avg_fill_price,
-                filled_qty,
-                engine_side.code(),
-                now_us,
-                &req.symbol,
-                // One frame sums the fills of this order: no single trade id.
-                0,
-            ));
+            let _ = s
+                .market_fanout
+                .send_owned(lightning_transport::wire::ws_sbe::encode_trade(
+                    avg_fill_price,
+                    filled_qty,
+                    engine_side.code(),
+                    now_us,
+                    &req.symbol,
+                    // One frame sums the fills of this order: no single trade id.
+                    0,
+                ));
         }
 
         crate::entry::ws::broadcast_depth_pub(&s, &req.symbol);
@@ -823,7 +869,12 @@ pub(crate) async fn handle_place_order(
                 ts_ms: crate::runtime::now_ms() as u64,
                 trade_id: 0,
             };
-            let _ = tx.send((lightning_transport::wire::ws_sbe::encode_order_update(&update), 0)).await;
+            let _ = tx
+                .send((
+                    lightning_transport::wire::ws_sbe::encode_order_update(&update),
+                    0,
+                ))
+                .await;
         }
 
         return match sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE id=$1")
@@ -900,8 +951,10 @@ pub(crate) async fn handle_place_order(
         };
 
         // An unknown kind reads as rejected by an unavailable engine.
-        let (status, reason) = crate::runtime::update_outcome(&update, tif, None)
-            .unwrap_or((OrderStatus::Rejected, Some(lightning_model::OrderReason::EngineUnavailable)));
+        let (status, reason) = crate::runtime::update_outcome(&update, tif, None).unwrap_or((
+            OrderStatus::Rejected,
+            Some(lightning_model::OrderReason::EngineUnavailable),
+        ));
 
         // Copy packed struct fields to locals before use (avoids misaligned ref).
         let fill_qty: f64 = update.fill_qty;
@@ -915,7 +968,9 @@ pub(crate) async fn handle_place_order(
         let mut response_order = db_order.clone();
         response_order.status = i16::from(status.code());
         response_order.reason = reason.map(|r| i16::from(r.code()));
-        response_order.filled_atoms = AmountAtoms::from_f64_round(fill_qty).map(|a| a.atoms()).unwrap_or(0);
+        response_order.filled_atoms = AmountAtoms::from_f64_round(fill_qty)
+            .map(|a| a.atoms())
+            .unwrap_or(0);
         response_order.updated_at = chrono::Utc::now();
 
         return order_body(&response_order);
@@ -1136,7 +1191,11 @@ async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::r
         let _ = tx.send((user_canceled_update(order_id as u64), 0)).await;
     }
 
-    (StatusCode::OK, Json(json!({"order_id": order_id.to_string(), "status": "canceled"}))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({"order_id": order_id.to_string(), "status": "canceled"})),
+    )
+        .into_response()
 }
 
 /// ORDER_UPDATE for an order the user canceled (standalone mode, which
@@ -1217,15 +1276,16 @@ async fn cancel_all_orders(
     // ── Aeron mode: batch-cancel in the engine; fund release via CancelConfirmed ─
     if s.engines.is_none() {
         if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
-            let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> = order_ids
-                .iter()
-                .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
-                    order_id: id as u64,
-                    participant_id: user_id as u64,
-                    response_stream_id: s.response_stream_id,
-                    _pad: [0; 4],
-                })
-                .collect();
+            let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> =
+                order_ids
+                    .iter()
+                    .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
+                        order_id: id as u64,
+                        participant_id: user_id as u64,
+                        response_stream_id: s.response_stream_id,
+                        _pad: [0; 4],
+                    })
+                    .collect();
             let count = reqs.len();
             if aeron_cmd_tx.push(AeronCmd::BatchCancel(reqs)).is_ok() {
                 return (
@@ -1297,7 +1357,7 @@ async fn cancel_all_orders(
 #[cfg(test)]
 mod client_order_id_tests {
     use super::*;
-    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
 
     const ONE_USDT: i64 = 100_000_000;
 
@@ -1313,20 +1373,36 @@ mod client_order_id_tests {
         }
     }
 
-    fn place_with_client_id(state: &AppState, uid: i64, client_order_id: &str) -> tokio::task::JoinHandle<axum::response::Response> {
+    fn place_with_client_id(
+        state: &AppState,
+        uid: i64,
+        client_order_id: &str,
+    ) -> tokio::task::JoinHandle<axum::response::Response> {
         place_request(state, uid, request(client_order_id))
     }
 
-    fn place_request(state: &AppState, uid: i64, req: PlaceOrderRequest) -> tokio::task::JoinHandle<axum::response::Response> {
+    fn place_request(
+        state: &AppState,
+        uid: i64,
+        req: PlaceOrderRequest,
+    ) -> tokio::task::JoinHandle<axum::response::Response> {
         let state = state.clone();
-        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
+        let claims = user_service::Claims {
+            sub: uid,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_order(State(state), HeaderMap::new(), Ok(Json(req))).await.into_response()
+            handle_place_order(State(state), HeaderMap::new(), Ok(Json(req)))
+                .await
+                .into_response()
         }))
     }
 
     async fn body(response: axum::response::Response) -> Value {
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         serde_json::from_slice(&bytes).unwrap()
     }
 
@@ -1354,12 +1430,17 @@ mod client_order_id_tests {
             println!("skip: no PostgreSQL or Redis");
             return;
         };
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let uid: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-            .bind(format!("rest_coid_{nanos}@lightning.test"))
-            .fetch_one(&pg)
-            .await
-            .unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let uid: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("rest_coid_{nanos}@lightning.test"))
+        .fetch_one(&pg)
+        .await
+        .unwrap();
         let order_id = 960_000_000_000 + uid;
         sqlx::query(
             "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
@@ -1381,20 +1462,35 @@ mod client_order_id_tests {
 
         let response = place_with_client_id(&state, uid, "K").await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(body(response).await["order_id"], json!(order_id.to_string()));
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "no second order");
+        assert_eq!(
+            body(response).await["order_id"],
+            json!(order_id.to_string())
+        );
+        assert!(
+            state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+            "no second order"
+        );
 
         // The same id with other content is a duplicate, not the order.
-        let other = PlaceOrderRequest { quantity: Some(json!("0.02")), ..request("K") };
+        let other = PlaceOrderRequest {
+            quantity: Some(json!("0.02")),
+            ..request("K")
+        };
         let response = place_request(&state, uid, other).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             body(response).await,
             json!({"error": "duplicate_client_order_id", "reason": "duplicate_client_order_id"}),
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "no second order");
+        assert!(
+            state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+            "no second order"
+        );
 
-        for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
+        for sql in [
+            "DELETE FROM orders WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
             let _ = sqlx::query(sql).bind(uid).execute(&pg).await;
         }
     }
@@ -1410,8 +1506,13 @@ mod client_order_id_tests {
         let uid = 961_001;
         // HGET on a string key fails with WRONGTYPE.
         let key = lightning_storage::redis_store::key_user_coid(uid);
-        let _: () = redis::AsyncCommands::set(&mut redis, &key, "not a hash").await.unwrap();
-        let state = AppState { redis: Some(redis.clone()), ..crate::entry::rest::test_state(uid) };
+        let _: () = redis::AsyncCommands::set(&mut redis, &key, "not a hash")
+            .await
+            .unwrap();
+        let state = AppState {
+            redis: Some(redis.clone()),
+            ..crate::entry::rest::test_state(uid)
+        };
         state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
 
         let response = place_with_client_id(&state, uid, "K").await.unwrap();
@@ -1429,13 +1530,21 @@ mod client_order_id_tests {
             println!("skip: no PostgreSQL");
             return;
         };
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let uid: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-            .bind(format!("rest_to_ws_{nanos}@lightning.test"))
-            .fetch_one(&pg)
-            .await
-            .unwrap();
-        let state = AppState { db: Arc::new(pg), ..crate::entry::rest::test_state(uid) };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let uid: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("rest_to_ws_{nanos}@lightning.test"))
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        let state = AppState {
+            db: Arc::new(pg),
+            ..crate::entry::rest::test_state(uid)
+        };
         state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
         let inboxes = state.admission_inboxes.install(2, 8, |_| 1);
 
@@ -1443,10 +1552,17 @@ mod client_order_id_tests {
         let order_id: u64 = placed["order_id"].as_str().unwrap().parse().unwrap();
         let mut worker = crate::entry::admissions::Admissions::new(8);
         worker.absorb(&inboxes[1]);
-        let order = crate::entry::order_input::check_order(&request("R").input(), lightning_model::OrderSource::ApiWs).unwrap();
+        let order = crate::entry::order_input::check_order(
+            &request("R").input(),
+            lightning_model::OrderSource::ApiWs,
+        )
+        .unwrap();
         let content = crate::entry::admissions::OrderContent::of("BTC_USDT", &order);
         let coid = lightning_model::ClientOrderId::parse("R").unwrap();
-        assert_eq!(worker.seen(uid, coid, &content), crate::entry::admissions::Seen::Same(order_id));
+        assert_eq!(
+            worker.seen(uid, coid, &content),
+            crate::entry::admissions::Seen::Same(order_id)
+        );
         assert!(inboxes[0].is_empty(), "only the owning worker is told");
     }
 
@@ -1458,7 +1574,10 @@ mod client_order_id_tests {
             .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy("postgres://unused@127.0.0.1:1/unused")
             .unwrap();
-        let state = AppState { db: Arc::new(unreachable), ..crate::entry::rest::test_state(uid) };
+        let state = AppState {
+            db: Arc::new(unreachable),
+            ..crate::entry::rest::test_state(uid)
+        };
         state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
 
         let response = place_with_client_id(&state, uid, "K").await.unwrap();
@@ -1470,7 +1589,7 @@ mod client_order_id_tests {
 #[cfg(test)]
 mod margin_tests {
     use super::*;
-    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
 
     const ONE_USDT: i64 = 100_000_000;
     /// 50,000 × 0.01 at 10× leverage.
@@ -1478,13 +1597,19 @@ mod margin_tests {
 
     fn margin_state(uid: i64, trading_usdt: i64) -> AppState {
         let state = crate::entry::rest::test_state(uid);
-        state.risk_engine.initialize_account(uid, trading_usdt * ONE_USDT);
+        state
+            .risk_engine
+            .initialize_account(uid, trading_usdt * ONE_USDT);
         state
     }
 
     fn place(state: &AppState, uid: i64) -> tokio::task::JoinHandle<axum::response::Response> {
         let state = state.clone();
-        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
+        let claims = user_service::Claims {
+            sub: uid,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         let req = PlaceOrderRequest {
             symbol: "BTC_USDT".into(),
             side: "buy".into(),
@@ -1495,7 +1620,9 @@ mod margin_tests {
             reduce_only: false,
         };
         tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_order(State(state), HeaderMap::new(), Ok(Json(req))).await.into_response()
+            handle_place_order(State(state), HeaderMap::new(), Ok(Json(req)))
+                .await
+                .into_response()
         }))
     }
 
@@ -1508,7 +1635,10 @@ mod margin_tests {
             if let Some(AeronCmd::NewOrder(req)) = queue.pop() {
                 break req;
             }
-            assert!(std::time::Instant::now() < deadline, "order never reached the engine queue");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "order never reached the engine queue"
+            );
             tokio::task::yield_now().await;
         };
         let order_id = req.client_order_id;
@@ -1525,11 +1655,22 @@ mod margin_tests {
 
         let response = response.await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!((&body["status"], &body["reason"]), (&json!("open"), &Value::Null));
-        assert_eq!((&body["price"], &body["quantity"]), (&json!("50000"), &json!("0.01")));
-        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, BUY_MARGIN);
+        assert_eq!(
+            (&body["status"], &body["reason"]),
+            (&json!("open"), &Value::Null)
+        );
+        assert_eq!(
+            (&body["price"], &body["quantity"]),
+            (&json!("50000"), &json!("0.01"))
+        );
+        assert_eq!(
+            state.risk_engine.account_snapshot(7).unwrap().order_margin,
+            BUY_MARGIN
+        );
         let persist = state.persist_pub.as_ref().unwrap();
         assert!(std::iter::from_fn(|| persist.pop()).all(|f| f.as_account_set().is_none()));
     }
@@ -1538,7 +1679,11 @@ mod margin_tests {
     #[tokio::test]
     async fn rest_order_for_an_unlisted_symbol_is_rejected() {
         let state = margin_state(7, 1_000);
-        let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+        let claims = user_service::Claims {
+            sub: 7,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         let req = PlaceOrderRequest {
             symbol: "ZZZ_USDT".into(),
             side: "buy".into(),
@@ -1550,19 +1695,26 @@ mod margin_tests {
         };
         let s = state.clone();
         let response = tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_order(State(s), HeaderMap::new(), Ok(Json(req))).await.into_response()
+            handle_place_order(State(s), HeaderMap::new(), Ok(Json(req)))
+                .await
+                .into_response()
         }))
         .await
         .expect("handler must not panic");
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"error": "invalid_symbol", "reason": "invalid_symbol"}),
         );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
-        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+        assert_eq!(
+            state.risk_engine.account_snapshot(7).unwrap().order_margin,
+            0
+        );
     }
 
     #[tokio::test]
@@ -1571,13 +1723,18 @@ mod margin_tests {
         let response = place(&state, 7).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"error": "insufficient_margin", "reason": "insufficient_margin"}),
         );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
-        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+        assert_eq!(
+            state.risk_engine.account_snapshot(7).unwrap().order_margin,
+            0
+        );
     }
 
     /// The order's row was already published (pg-writer and Redis get it)
@@ -1595,15 +1752,30 @@ mod margin_tests {
             response_stream_id: 0,
             _pad: [0; 4],
         };
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().push(AeronCmd::Cancel(full)).is_ok());
+        assert!(
+            state
+                .aeron_cmd_tx
+                .as_ref()
+                .unwrap()
+                .push(AeronCmd::Cancel(full))
+                .is_ok()
+        );
 
         let response = place(&state, 7).await.unwrap();
         // The order has an id: 200 with the order, closed rejected.
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!((&body["status"], &body["reason"]), (&json!("rejected"), &json!("system_busy")));
-        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+        assert_eq!(
+            (&body["status"], &body["reason"]),
+            (&json!("rejected"), &json!("system_busy"))
+        );
+        assert_eq!(
+            state.risk_engine.account_snapshot(7).unwrap().order_margin,
+            0
+        );
         let persist = state.persist_pub.as_ref().unwrap();
         let rows: Vec<_> = std::iter::from_fn(|| persist.pop())
             .filter_map(|f| f.as_order_upsert_v2())
@@ -1612,9 +1784,16 @@ mod margin_tests {
         assert_eq!(rows.len(), 2, "the pending row, then its close");
         let (pending, closed) = (rows[0], rows[1]);
         assert_eq!(pending.0, closed.0);
-        assert_eq!((pending.1, pending.2, pending.3), (1, 0, 1), "pending, no reason, api_rest");
+        assert_eq!(
+            (pending.1, pending.2, pending.3),
+            (1, 0, 1),
+            "pending, no reason, api_rest"
+        );
         assert_eq!((closed.1, closed.2), (6, 39), "rejected, system_busy");
-        assert_eq!(pending.4, closed.4, "created_at is the receive time, unchanged");
+        assert_eq!(
+            pending.4, closed.4,
+            "created_at is the receive time, unchanged"
+        );
         assert!(pending.4 > 0);
     }
 
@@ -1634,13 +1813,23 @@ mod margin_tests {
 
         let response = place(&state, 7).await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"error": "system_busy", "reason": "system_busy"}),
         );
-        assert_eq!(state.next_order_id.load(Ordering::Relaxed), next_id, "no id allocated");
-        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0, "nothing reserved");
+        assert_eq!(
+            state.next_order_id.load(Ordering::Relaxed),
+            next_id,
+            "no id allocated"
+        );
+        assert_eq!(
+            state.risk_engine.account_snapshot(7).unwrap().order_margin,
+            0,
+            "nothing reserved"
+        );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         assert_eq!(persist.len(), near_full, "no row published");
 
@@ -1651,30 +1840,49 @@ mod margin_tests {
         assert_eq!(response.await.unwrap().status(), StatusCode::OK);
     }
 
-    fn place_json(state: &AppState, uid: i64, body: Value) -> tokio::task::JoinHandle<axum::response::Response> {
+    fn place_json(
+        state: &AppState,
+        uid: i64,
+        body: Value,
+    ) -> tokio::task::JoinHandle<axum::response::Response> {
         let state = state.clone();
-        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
+        let claims = user_service::Claims {
+            sub: uid,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         let req: PlaceOrderRequest = serde_json::from_value(body).unwrap();
         tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_order(State(state), HeaderMap::new(), Ok(Json(req))).await.into_response()
+            handle_place_order(State(state), HeaderMap::new(), Ok(Json(req)))
+                .await
+                .into_response()
         }))
     }
 
     async fn json_body(response: axum::response::Response) -> (StatusCode, Value) {
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
     #[tokio::test]
     async fn rest_place_accepts_decimal_strings() {
         let state = margin_state(7, 1_000);
-        let response = place_json(&state, 7, json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit",
-                                                     "price": "60000", "quantity": "0.01"}));
+        let response = place_json(
+            &state,
+            7,
+            json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit",
+                                                     "price": "60000", "quantity": "0.01"}),
+        );
         accept_submitted(&state, 7).await;
         let (status, body) = json_body(response.await.unwrap()).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!((&body["price"], &body["quantity"], &body["status"]), (&json!("60000"), &json!("0.01"), &json!("open")));
+        assert_eq!(
+            (&body["price"], &body["quantity"], &body["status"]),
+            (&json!("60000"), &json!("0.01"), &json!("open"))
+        );
     }
 
     /// No visible depth to price a market order: price_out_of_band.
@@ -1684,7 +1892,10 @@ mod margin_tests {
         let body = json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "market", "quantity": "0.01"});
         let (status, got) = json_body(place_json(&state, 7, body).await.unwrap()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(got, json!({"error": "price_out_of_band", "reason": "price_out_of_band"}));
+        assert_eq!(
+            got,
+            json!({"error": "price_out_of_band", "reason": "price_out_of_band"})
+        );
     }
 
     #[tokio::test]
@@ -1692,17 +1903,33 @@ mod margin_tests {
         let state = margin_state(7, 1_000);
         let next_id = state.next_order_id.load(Ordering::Relaxed);
         for (body, reason) in [
-            (json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit", "price": 60000, "quantity": "0.01"}), "invalid_price"),
-            (json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit", "price": "60000", "quantity": 0.01}), "invalid_quantity"),
-            (json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "market", "quantity": 0.01}), "invalid_quantity"),
+            (
+                json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit", "price": 60000, "quantity": "0.01"}),
+                "invalid_price",
+            ),
+            (
+                json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit", "price": "60000", "quantity": 0.01}),
+                "invalid_quantity",
+            ),
+            (
+                json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "market", "quantity": 0.01}),
+                "invalid_quantity",
+            ),
         ] {
             let (status, got) = json_body(place_json(&state, 7, body).await.unwrap()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(got, json!({"error": reason, "reason": reason}));
         }
-        assert_eq!(state.next_order_id.load(Ordering::Relaxed), next_id, "no id allocated");
+        assert_eq!(
+            state.next_order_id.load(Ordering::Relaxed),
+            next_id,
+            "no id allocated"
+        );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
-        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+        assert_eq!(
+            state.risk_engine.account_snapshot(7).unwrap().order_margin,
+            0
+        );
     }
 
     /// Client order ids are validated whole (never truncated): an invalid
@@ -1711,14 +1938,24 @@ mod margin_tests {
     async fn rest_invalid_client_order_id_is_refused_before_an_id() {
         let state = margin_state(7, 1_000);
         let next_id = state.next_order_id.load(Ordering::Relaxed);
-        for coid in [json!("a".repeat(33)), json!("é"), json!(""), json!("a b"), json!(7)] {
+        for coid in [
+            json!("a".repeat(33)),
+            json!("é"),
+            json!(""),
+            json!("a b"),
+            json!(7),
+        ] {
             let body = json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit",
                               "price": "50000", "quantity": "0.01", "client_order_id": coid});
             let (status, got) = json_body(place_json(&state, 7, body).await.unwrap()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(got["reason"], json!("invalid_client_order_id"));
         }
-        assert_eq!(state.next_order_id.load(Ordering::Relaxed), next_id, "no id allocated");
+        assert_eq!(
+            state.next_order_id.load(Ordering::Relaxed),
+            next_id,
+            "no id allocated"
+        );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
     }
 
@@ -1726,18 +1963,27 @@ mod margin_tests {
     #[tokio::test]
     async fn rest_malformed_body_is_a_json_400() {
         let state = margin_state(7, 1_000);
-        let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+        let claims = user_service::Claims {
+            sub: 7,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         let rejection = {
             let request = axum::http::Request::builder()
                 .method("POST")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(r#"{"side":"buy"}"#))
                 .unwrap();
-            <Json<PlaceOrderRequest> as axum::extract::FromRequest<()>>::from_request(request, &()).await.err().expect("a rejection")
+            <Json<PlaceOrderRequest> as axum::extract::FromRequest<()>>::from_request(request, &())
+                .await
+                .err()
+                .expect("a rejection")
         };
         let s = state.clone();
         let response = tokio::spawn(with_principal(Principal::User(claims), async move {
-            handle_place_order(State(s), HeaderMap::new(), Err(rejection)).await.into_response()
+            handle_place_order(State(s), HeaderMap::new(), Err(rejection))
+                .await
+                .into_response()
         }))
         .await
         .unwrap();
@@ -1750,19 +1996,27 @@ mod margin_tests {
 #[cfg(test)]
 mod fills_tests {
     use super::*;
-    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
 
     async fn get(state: &AppState, uid: i64, query: &str) -> (StatusCode, Value) {
         let state = state.clone();
         let query = query.to_string();
-        let claims = user_service::Claims { sub: uid, email: String::new(), exp: usize::MAX };
+        let claims = user_service::Claims {
+            sub: uid,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         let response = with_principal(Principal::User(claims), async move {
             let q = Query::try_from_uri(&format!("/api/fills?{query}").parse().unwrap());
-            handle_fills(State(state), HeaderMap::new(), q).await.into_response()
+            handle_fills(State(state), HeaderMap::new(), q)
+                .await
+                .into_response()
         })
         .await;
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
@@ -1782,14 +2036,19 @@ mod fills_tests {
             println!("skip: no PostgreSQL");
             return;
         };
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let mut users = Vec::new();
         for tag in ["a", "b"] {
-            let uid: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-                .bind(format!("oms_fills_{tag}_{nanos}@lightning.test"))
-                .fetch_one(&pg)
-                .await
-                .unwrap();
+            let uid: i64 = sqlx::query_scalar(
+                "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+            )
+            .bind(format!("oms_fills_{tag}_{nanos}@lightning.test"))
+            .fetch_one(&pg)
+            .await
+            .unwrap();
             users.push(uid);
         }
         let (uid, other) = (users[0], users[1]);
@@ -1825,13 +2084,23 @@ mod fills_tests {
             .await
             .unwrap();
         }
-        let state = AppState { db: Arc::new(pg.clone()), ..crate::entry::rest::test_state(uid) };
+        let state = AppState {
+            db: Arc::new(pg.clone()),
+            ..crate::entry::rest::test_state(uid)
+        };
 
         let (status, body) = get(&state, uid, "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let items = body.as_array().unwrap();
-        assert_eq!(items.len(), 2, "both sides of the self-trade, none of the other user's: {body}");
-        assert_eq!(items[0]["liquidity"], "maker", "same trade: liquidity breaks the tie");
+        assert_eq!(
+            items.len(),
+            2,
+            "both sides of the self-trade, none of the other user's: {body}"
+        );
+        assert_eq!(
+            items[0]["liquidity"], "maker",
+            "same trade: liquidity breaks the tie"
+        );
         assert_eq!(
             items[1],
             json!({

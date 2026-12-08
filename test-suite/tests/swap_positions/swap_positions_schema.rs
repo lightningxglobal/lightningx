@@ -88,27 +88,39 @@ async fn migration_is_idempotent_and_constraints_hold() {
         .await
         .expect("valid long position");
     assert!(
-        insert_position(&pg, user, "sideways", 100, 50_000, 10, 0).await.is_err(),
+        insert_position(&pg, user, "sideways", 100, 50_000, 10, 0)
+            .await
+            .is_err(),
         "side outside long/short must be rejected"
     );
     assert!(
-        insert_position(&pg, user, "long", 0, 50_000, 10, 0).await.is_err(),
+        insert_position(&pg, user, "long", 0, 50_000, 10, 0)
+            .await
+            .is_err(),
         "zero quantity must be rejected (flat = row absent, not qty 0)"
     );
     assert!(
-        insert_position(&pg, user, "long", 100, 0, 10, 0).await.is_err(),
+        insert_position(&pg, user, "long", 100, 0, 10, 0)
+            .await
+            .is_err(),
         "zero entry price must be rejected"
     );
     assert!(
-        insert_position(&pg, user, "long", 100, 50_000, 0, 0).await.is_err(),
+        insert_position(&pg, user, "long", 100, 50_000, 0, 0)
+            .await
+            .is_err(),
         "leverage below 1 must be rejected"
     );
     assert!(
-        insert_position(&pg, user, "long", 100, 50_000, 126, 0).await.is_err(),
+        insert_position(&pg, user, "long", 100, 50_000, 126, 0)
+            .await
+            .is_err(),
         "leverage above 125 must be rejected"
     );
     assert!(
-        insert_position(&pg, user, "long", 100, 50_000, 10, -1).await.is_err(),
+        insert_position(&pg, user, "long", 100, 50_000, 10, -1)
+            .await
+            .is_err(),
         "negative used margin must be rejected"
     );
 

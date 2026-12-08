@@ -2,7 +2,10 @@ use super::*;
 
 /// Terminal statuses (filled, canceled, rejected) as stored codes.
 pub(crate) fn is_terminal_code(status: i16) -> bool {
-    u8::try_from(status).ok().and_then(OrderStatus::from_code).is_some_and(OrderStatus::is_terminal)
+    u8::try_from(status)
+        .ok()
+        .and_then(OrderStatus::from_code)
+        .is_some_and(OrderStatus::is_terminal)
 }
 
 pub(crate) fn from_unix_ms(ms: i64) -> Option<DateTime<Utc>> {
@@ -129,7 +132,8 @@ impl std::ops::Add for SkipCounts {
             unknown_kind: self.unknown_kind + other.unknown_kind,
             upsert_bad_code: self.upsert_bad_code + other.upsert_bad_code,
             terminal_without_reason: self.terminal_without_reason + other.terminal_without_reason,
-            upsert_bad_client_order_id: self.upsert_bad_client_order_id + other.upsert_bad_client_order_id,
+            upsert_bad_client_order_id: self.upsert_bad_client_order_id
+                + other.upsert_bad_client_order_id,
             upsert_bad_timestamp: self.upsert_bad_timestamp + other.upsert_bad_timestamp,
             upsert_empty_string: self.upsert_empty_string + other.upsert_empty_string,
             fill_bad_status: self.fill_bad_status + other.fill_bad_status,
@@ -189,7 +193,9 @@ pub(crate) enum PositionOp {
 impl PositionOp {
     pub(crate) fn key(&self) -> (i64, &str) {
         match self {
-            PositionOp::Upsert { user_id, symbol, .. }
+            PositionOp::Upsert {
+                user_id, symbol, ..
+            }
             | PositionOp::Delete { user_id, symbol } => (*user_id, symbol.as_str()),
         }
     }

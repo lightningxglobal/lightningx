@@ -44,7 +44,12 @@ fn redis_url() -> String {
     std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".into())
 }
 
-fn spawn(name: &'static str, aeron_dir: &str, control: &str, extra: &[(&str, String)]) -> ProcGuard {
+fn spawn(
+    name: &'static str,
+    aeron_dir: &str,
+    control: &str,
+    extra: &[(&str, String)],
+) -> ProcGuard {
     let mut cmd = Command::new(service_bin::path(name));
     cmd.env("DATABASE_URL", pg_url())
         .env("REDIS_URL", redis_url())
@@ -66,7 +71,10 @@ fn spawn(name: &'static str, aeron_dir: &str, control: &str, extra: &[(&str, Str
 
 fn signal(proc: &ProcGuard, sig: &str) {
     let pid = proc.pid().expect("process running").to_string();
-    let status = Command::new("kill").args([sig, &pid]).status().expect("kill");
+    let status = Command::new("kill")
+        .args([sig, &pid])
+        .status()
+        .expect("kill");
     assert!(status.success(), "kill {sig} {pid}");
 }
 
@@ -92,9 +100,11 @@ async fn writers_stopped_then_restarted_lose_no_row() {
     let _guard = DrillGuard::acquire();
     db::run_migrations(&pg).await.expect("migrations");
     let (control_port, desk_port) = (free_port(), free_port());
-    let Ok(driver) =
-        start_archiving_driver_with(&jar, control_port, &["-Daeron.ipc.term.buffer.length=65536"])
-    else {
+    let Ok(driver) = start_archiving_driver_with(
+        &jar,
+        control_port,
+        &["-Daeron.ipc.term.buffer.length=65536"],
+    ) else {
         eprintln!("skip: cannot start ArchivingMediaDriver");
         return;
     };
@@ -123,9 +133,18 @@ async fn writers_stopped_then_restarted_lose_no_row() {
         ],
     );
     let rest = format!("http://127.0.0.1:{desk_port}");
-    let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !http.get(format!("{rest}/api/tickers")).send().await.is_ok_and(|r| r.status().is_success()) {
+    while !http
+        .get(format!("{rest}/api/tickers"))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+    {
         assert!(Instant::now() < deadline, "desk REST never came up");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -135,11 +154,13 @@ async fn writers_stopped_then_restarted_lose_no_row() {
     let mut user = None;
     for i in 0..16 {
         let email = format!("persist_bp_{run}_{i}@lightning.test");
-        let id: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-            .bind(&email)
-            .fetch_one(&pg)
-            .await
-            .expect("user");
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(&email)
+        .fetch_one(&pg)
+        .await
+        .expect("user");
         if id % 4 != 0 {
             continue;
         }
@@ -188,7 +209,11 @@ async fn writers_stopped_then_restarted_lose_no_row() {
                     Ok(r) if r.status().is_success() => Answer::Placed,
                     Ok(r) if r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
                         let body = r.text().await.unwrap_or_default();
-                        if body.contains("system_busy") { Answer::SystemBusy } else { Answer::Other(503) }
+                        if body.contains("system_busy") {
+                            Answer::SystemBusy
+                        } else {
+                            Answer::Other(503)
+                        }
                     }
                     Ok(r) => Answer::Other(r.status().as_u16()),
                     Err(_) => Answer::NoAnswer,
@@ -210,7 +235,10 @@ async fn writers_stopped_then_restarted_lose_no_row() {
 
     // Nothing died while the writers were stopped.
     for (name, proc) in [("engine", &mut engine), ("desk", &mut desk)] {
-        assert!(proc.is_running(), "{name} exited while the writers were stopped");
+        assert!(
+            proc.is_running(),
+            "{name} exited while the writers were stopped"
+        );
     }
     assert!(
         tally.get(&Answer::SystemBusy).copied().unwrap_or(0) > 0,
@@ -252,7 +280,10 @@ async fn writers_stopped_then_restarted_lose_no_row() {
             busy.iter().all(|coid| !stored.contains(coid)),
             "an order refused as system busy has a row"
         );
-        let missing: Vec<&&str> = owed.iter().filter(|coid| !stored.contains(**coid)).collect();
+        let missing: Vec<&&str> = owed
+            .iter()
+            .filter(|coid| !stored.contains(**coid))
+            .collect();
         if missing.is_empty() {
             break;
         }
@@ -266,7 +297,14 @@ async fn writers_stopped_then_restarted_lose_no_row() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     for (name, proc) in [("engine", &mut engine), ("desk", &mut desk)] {
-        assert!(proc.is_running(), "{name} exited after the writers restarted");
+        assert!(
+            proc.is_running(),
+            "{name} exited after the writers restarted"
+        );
     }
-    println!("PERSIST-BACKPRESSURE-TEST-RAN owed={} busy={}", owed.len(), busy.len());
+    println!(
+        "PERSIST-BACKPRESSURE-TEST-RAN owed={} busy={}",
+        owed.len(),
+        busy.len()
+    );
 }

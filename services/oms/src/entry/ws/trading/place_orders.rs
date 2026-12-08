@@ -25,7 +25,14 @@ pub(super) async fn ws_place_orders(
     let refuse_all = |reason: OrderReason| {
         let results: Vec<_> = orders
             .iter()
-            .map(|o| (coid_number(&PlaceOrderInput::from_json(o)), 0, OrderStatus::Rejected, Some(reason)))
+            .map(|o| {
+                (
+                    coid_number(&PlaceOrderInput::from_json(o)),
+                    0,
+                    OrderStatus::Rejected,
+                    Some(reason),
+                )
+            })
             .collect();
         Some(ws_sbe::encode_orders_placed(&batch_id, &results))
     };
@@ -55,8 +62,8 @@ pub(super) async fn ws_place_orders(
         if !crate::runtime::persist_admits(state.persist_pub.as_deref()) {
             return refuse_all(OrderReason::SystemBusy);
         }
-        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use lightning_transport::OrderMeta;
+        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
 
         struct V {
             // Where this order's entry goes among the results.
@@ -70,13 +77,19 @@ pub(super) async fn ws_place_orders(
 
         // (client_order_id slot, order_id, status, reason), one per order
         // in request order, for encode_orders_placed.
-        let mut sbe_results: Vec<(u64, u64, OrderStatus, Option<OrderReason>)> = Vec::with_capacity(orders.len());
+        let mut sbe_results: Vec<(u64, u64, OrderStatus, Option<OrderReason>)> =
+            Vec::with_capacity(orders.len());
         let mut validated: Vec<V> = Vec::with_capacity(orders.len());
         // (entry index, id, content) of the orders to remember once admitted
         // (split worker dedupe only).
         let dedupe = admissions.is_some();
-        let mut to_admit: smallvec::SmallVec<[(usize, lightning_model::ClientOrderId, crate::entry::admissions::OrderContent); 8]> =
-            smallvec::SmallVec::new();
+        let mut to_admit: smallvec::SmallVec<
+            [(
+                usize,
+                lightning_model::ClientOrderId,
+                crate::entry::admissions::OrderContent,
+            ); 8],
+        > = smallvec::SmallVec::new();
 
         for order_val in orders.iter() {
             let input = PlaceOrderInput::from_json(order_val);
@@ -87,7 +100,10 @@ pub(super) async fn ws_place_orders(
                     continue;
                 }};
             }
-            let order = match crate::entry::order_input::check_order(&input, lightning_model::OrderSource::ApiWs) {
+            let order = match crate::entry::order_input::check_order(
+                &input,
+                lightning_model::OrderSource::ApiWs,
+            ) {
                 Ok(order) => order,
                 Err((reason, _)) => rej!(reason),
             };
@@ -122,36 +138,35 @@ pub(super) async fn ws_place_orders(
             let batch_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
             let batch_fixed_shape = order.shape;
 
-            let (batch_order_price_ticks, batch_price_ticks) =
-                match batch_fixed_shape.price_ticks {
-                    Some(limit_ticks) => {
-                        let best_bid = if engine_side == Side::Sell {
-                            best_opposing_from_depth(state, &symbol, &side)
-                                .and_then(|p| batch_rules.price_to_ticks(p).ok())
-                        } else {
-                            None
-                        };
-                        (limit_ticks, limit_ticks.max(best_bid.unwrap_or(0)))
-                    }
-                    None => {
-                        let Some((best_ticks, protection_ticks)) = market_price_band_ticks(
-                            state,
-                            None,
-                            &symbol,
-                            engine_side,
-                            batch_fixed_shape.quantity_lots,
-                            batch_rules,
-                        ) else {
-                            rej!(OrderReason::PriceOutOfBand);
-                        };
-                        let margin_ticks = if engine_side == Side::Buy {
-                            protection_ticks
-                        } else {
-                            best_ticks
-                        };
-                        (protection_ticks, margin_ticks)
-                    }
-                };
+            let (batch_order_price_ticks, batch_price_ticks) = match batch_fixed_shape.price_ticks {
+                Some(limit_ticks) => {
+                    let best_bid = if engine_side == Side::Sell {
+                        best_opposing_from_depth(state, &symbol, &side)
+                            .and_then(|p| batch_rules.price_to_ticks(p).ok())
+                    } else {
+                        None
+                    };
+                    (limit_ticks, limit_ticks.max(best_bid.unwrap_or(0)))
+                }
+                None => {
+                    let Some((best_ticks, protection_ticks)) = market_price_band_ticks(
+                        state,
+                        None,
+                        &symbol,
+                        engine_side,
+                        batch_fixed_shape.quantity_lots,
+                        batch_rules,
+                    ) else {
+                        rej!(OrderReason::PriceOutOfBand);
+                    };
+                    let margin_ticks = if engine_side == Side::Buy {
+                        protection_ticks
+                    } else {
+                        best_ticks
+                    };
+                    (protection_ticks, margin_ticks)
+                }
+            };
             let freeze_price_val = batch_rules.ticks_to_price(batch_price_ticks);
 
             let batch_notional_atoms = if batch_price_ticks > 0 {
@@ -211,7 +226,12 @@ pub(super) async fn ws_place_orders(
                 _pad: [0; 9],
                 symbol: sym_bytes,
             };
-            sbe_results.push((coid_slot, 0, OrderStatus::Rejected, Some(OrderReason::SystemBusy)));
+            sbe_results.push((
+                coid_slot,
+                0,
+                OrderStatus::Rejected,
+                Some(OrderReason::SystemBusy),
+            ));
             if let (Some(_), Some(coid)) = (admissions.as_deref(), order.client_order_id) {
                 to_admit.push((sbe_results.len() - 1, coid, content));
             }
@@ -229,21 +249,30 @@ pub(super) async fn ws_place_orders(
         // published after they are released (D12).
         let staged = crate::runtime::StagedPersistFrames::default();
         let admit_batch = || {
-            let _guard = user_lock.map(|lock| lock.state.lock().unwrap_or_else(|poison| poison.into_inner()));
+            let _guard = user_lock.map(|lock| {
+                lock.state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+            });
             // Phase 2 + 3: margin reservation + build aeron_batch (no DB on hot path).
-            let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> =
-                smallvec::SmallVec::new();
+            let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> = smallvec::SmallVec::new();
             // Entries of the orders given an id here (a repeat's entry names
             // an earlier order and is never rolled back).
             let mut fresh: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
             // Client order ids of the orders admitted so far in this batch:
             // a later order with one of them is a duplicate. An order
             // refused before admission leaves its id free.
-            let mut batch_coids: smallvec::SmallVec<[lightning_model::ClientOrderId; 8]> = smallvec::SmallVec::new();
+            let mut batch_coids: smallvec::SmallVec<[lightning_model::ClientOrderId; 8]> =
+                smallvec::SmallVec::new();
             for mut v in validated {
                 let coid = v.meta.client_order_id.filter(|_| dedupe);
                 if coid.is_some_and(|c| batch_coids.contains(&c)) {
-                    sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(OrderReason::DuplicateClientOrderId));
+                    sbe_results[v.index] = (
+                        v.coid_slot,
+                        0,
+                        OrderStatus::Rejected,
+                        Some(OrderReason::DuplicateClientOrderId),
+                    );
                     continue;
                 }
                 // Listed: only orders whose symbol passed try_for_symbol above.
@@ -258,20 +287,28 @@ pub(super) async fn ws_place_orders(
                         v.sbe_req.quantity_lots,
                         rules.max_position_lots,
                     )
-                    .and_then(|()| state.risk_engine.check_symbol_oi_limit(
-                        &v.meta.symbol,
-                        v.sbe_req.quantity_lots,
-                        rules.max_symbol_oi_lots,
-                    ))
-                    .and_then(|()| state.risk_engine.check_leverage_tier(
-                        user_id,
-                        &v.meta.symbol,
-                        v.notional_atoms,
-                        rules.notional_scale,
-                        state.risk_tiers.as_slice(),
-                        rules.default_leverage,
-                    ))
-                    .and_then(|()| state.risk_engine.check_and_reserve_margin(user_id, v.initial_margin_atoms));
+                    .and_then(|()| {
+                        state.risk_engine.check_symbol_oi_limit(
+                            &v.meta.symbol,
+                            v.sbe_req.quantity_lots,
+                            rules.max_symbol_oi_lots,
+                        )
+                    })
+                    .and_then(|()| {
+                        state.risk_engine.check_leverage_tier(
+                            user_id,
+                            &v.meta.symbol,
+                            v.notional_atoms,
+                            rules.notional_scale,
+                            state.risk_tiers.as_slice(),
+                            rules.default_leverage,
+                        )
+                    })
+                    .and_then(|()| {
+                        state
+                            .risk_engine
+                            .check_and_reserve_margin(user_id, v.initial_margin_atoms)
+                    });
                 if let Err(reason) = limits {
                     sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(reason));
                     continue;
@@ -310,7 +347,12 @@ pub(super) async fn ws_place_orders(
                         // Every admitted order was closed rejected / system_busy.
                         for &index in &fresh {
                             let entry = &mut sbe_results[index];
-                            *entry = (entry.0, entry.1, OrderStatus::Rejected, Some(OrderReason::SystemBusy));
+                            *entry = (
+                                entry.0,
+                                entry.1,
+                                OrderStatus::Rejected,
+                                Some(OrderReason::SystemBusy),
+                            );
                         }
                     }
                 }
@@ -319,7 +361,10 @@ pub(super) async fn ws_place_orders(
             Some(ws_sbe::encode_orders_placed(&batch_id, &sbe_results))
         };
         let reply = if let Some(lock) = user_lock {
-            let _output = lock.replies.lock().unwrap_or_else(|poison| poison.into_inner());
+            let _output = lock
+                .replies
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             lightning_transport::gateway_link::ws_reply::with_reply_backpressure(admit_batch)
         } else {
             admit_batch()
@@ -338,7 +383,8 @@ pub(super) async fn ws_place_orders(
     }
 
     // ── Standalone engine path ─────────────────────────────────────────────────────
-    let mut sa_results: Vec<(u64, u64, OrderStatus, Option<OrderReason>)> = Vec::with_capacity(orders.len());
+    let mut sa_results: Vec<(u64, u64, OrderStatus, Option<OrderReason>)> =
+        Vec::with_capacity(orders.len());
 
     for order_val in orders {
         let input = PlaceOrderInput::from_json(order_val);
@@ -349,7 +395,10 @@ pub(super) async fn ws_place_orders(
                 continue;
             }};
         }
-        let order = match crate::entry::order_input::check_order(&input, lightning_model::OrderSource::ApiWs) {
+        let order = match crate::entry::order_input::check_order(
+            &input,
+            lightning_model::OrderSource::ApiWs,
+        ) {
             Ok(order) => order,
             Err((reason, _)) => sa_rej!(reason),
         };
@@ -408,8 +457,16 @@ pub(super) async fn ws_place_orders(
         .bind(i16::from(order.terms.order_type.code()))
         .bind(i16::from(tif.code()))
         .bind(i16::from(lightning_model::OrderSource::ApiWs.code()))
-        .bind(price.and_then(|x| lightning_domain::money::AmountAtoms::from_f64_round(x).ok()).map(|a| a.atoms()))
-        .bind(lightning_domain::money::AmountAtoms::from_f64_round(qty).map(|a| a.atoms()).unwrap_or(0))
+        .bind(
+            price
+                .and_then(|x| lightning_domain::money::AmountAtoms::from_f64_round(x).ok())
+                .map(|a| a.atoms()),
+        )
+        .bind(
+            lightning_domain::money::AmountAtoms::from_f64_round(qty)
+                .map(|a| a.atoms())
+                .unwrap_or(0),
+        )
         .fetch_one(state.db.as_ref())
         .await;
 
@@ -429,7 +486,12 @@ pub(super) async fn ws_place_orders(
         ) {
             Ok(o) => o,
             Err(reason) => {
-                sa_results.push((coid_slot, db_order_id as u64, OrderStatus::Rejected, Some(reason)));
+                sa_results.push((
+                    coid_slot,
+                    db_order_id as u64,
+                    OrderStatus::Rejected,
+                    Some(reason),
+                ));
                 continue;
             }
         };
@@ -456,12 +518,12 @@ pub(super) async fn ws_place_orders(
         let repo = AccountRepository::new(state.db.as_ref());
         let freeze_result = if side == "buy" {
             let freeze_amount = freeze_price_val * qty;
-        if freeze_amount > 0.0 {
-            repo.freeze_for_buy(user_id, quote_asset, freeze_amount)
-                .await
-        } else {
-            Ok(AccountBalance::default())
-        }
+            if freeze_amount > 0.0 {
+                repo.freeze_for_buy(user_id, quote_asset, freeze_amount)
+                    .await
+            } else {
+                Ok(AccountBalance::default())
+            }
         } else {
             repo.freeze_for_sell(user_id, base_asset, qty).await
         };
@@ -479,7 +541,12 @@ pub(super) async fn ws_place_orders(
                 .bind(db_order_id)
                 .execute(state.db.as_ref())
                 .await;
-                sa_results.push((coid_slot, db_order_id as u64, OrderStatus::Rejected, Some(OrderReason::SystemBusy)));
+                sa_results.push((
+                    coid_slot,
+                    db_order_id as u64,
+                    OrderStatus::Rejected,
+                    Some(OrderReason::SystemBusy),
+                ));
                 continue;
             }
             Ok(snapshot) if snapshot.balance_atoms > 0 || snapshot.frozen_atoms >= 0 => {
@@ -519,7 +586,12 @@ pub(super) async fn ws_place_orders(
                 } else {
                     let _ = repo.release_frozen(user_id, base_asset, qty).await;
                 }
-                sa_results.push((coid_slot, db_order_id as u64, OrderStatus::Rejected, Some(OrderReason::SystemBusy)));
+                sa_results.push((
+                    coid_slot,
+                    db_order_id as u64,
+                    OrderStatus::Rejected,
+                    Some(OrderReason::SystemBusy),
+                ));
                 continue;
             }
         };
@@ -558,7 +630,11 @@ pub(super) async fn ws_place_orders(
 /// decimal number that fits (as binary clients use), else 0. Entries are in
 /// request order, which identifies them either way.
 fn coid_number(input: &PlaceOrderInput) -> u64 {
-    input.client_order_id.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0)
+    input
+        .client_order_id
+        .as_deref()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -570,10 +646,12 @@ mod tests {
 
     fn batch_of(n: usize) -> Vec<serde_json::Value> {
         (0..n)
-            .map(|i| serde_json::json!({
-                "client_order_id": format!("{}", 100 + i), "symbol": "BTC_USDT", "side": "buy",
-                "order_type": "limit", "price": "50000", "qty": "0.01",
-            }))
+            .map(|i| {
+                serde_json::json!({
+                    "client_order_id": format!("{}", 100 + i), "symbol": "BTC_USDT", "side": "buy",
+                    "order_type": "limit", "price": "50000", "qty": "0.01",
+                })
+            })
             .collect()
     }
 
@@ -584,7 +662,12 @@ mod tests {
         (0..count)
             .map(|i| {
                 let e = &frame[25 + 24 * i..25 + 24 * (i + 1)];
-                (u64::from_le_bytes(e[..8].try_into().unwrap()), u64::from_le_bytes(e[8..16].try_into().unwrap()), e[16], e[17])
+                (
+                    u64::from_le_bytes(e[..8].try_into().unwrap()),
+                    u64::from_le_bytes(e[8..16].try_into().unwrap()),
+                    e[16],
+                    e[17],
+                )
             })
             .collect()
     }
@@ -593,7 +676,9 @@ mod tests {
     async fn unauthenticated_batch_is_an_auth_error() {
         let state = crate::entry::rest::test_state(7);
         let mut session = WsSession::new();
-        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &state, None, None).await.unwrap();
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &state, None, None)
+            .await
+            .unwrap();
         assert_eq!(reply[0], ws_sbe::AUTH_ERROR);
     }
 
@@ -605,12 +690,17 @@ mod tests {
         session.user_id = Some(7);
         let limited = AppState {
             rate_limiter: Arc::new(crate::entry::rate_limit::SharedRateLimiter::new(
-                Some(crate::entry::rate_limit::RateLimitPolicy { requests_per_second: 1, burst_capacity: 1 }),
+                Some(crate::entry::rate_limit::RateLimitPolicy {
+                    requests_per_second: 1,
+                    burst_capacity: 1,
+                }),
                 None,
             )),
             ..crate::entry::rest::test_state(7)
         };
-        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &limited, None, None).await.unwrap();
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &limited, None, None)
+            .await
+            .unwrap();
         assert_eq!(entries(&reply), vec![(100, 0, 6, 38), (101, 0, 6, 38)]);
 
         let busy = crate::entry::rest::test_state(7);
@@ -620,9 +710,15 @@ mod tests {
             assert!(persist.push(PersistFrame::zero()).is_ok());
         }
         let next_id = busy.next_order_id.load(Ordering::Relaxed);
-        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &busy, None, None).await.unwrap();
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &busy, None, None)
+            .await
+            .unwrap();
         assert_eq!(entries(&reply), vec![(100, 0, 6, 39), (101, 0, 6, 39)]);
-        assert_eq!(busy.next_order_id.load(Ordering::Relaxed), next_id, "no id allocated");
+        assert_eq!(
+            busy.next_order_id.load(Ordering::Relaxed),
+            next_id,
+            "no id allocated"
+        );
     }
 
     /// D12: a batch whose rows are owed while the persist queue is full
@@ -638,14 +734,27 @@ mod tests {
             persist_pub: Some(Arc::new(crossbeam_queue::ArrayQueue::new(16))),
             ..crate::entry::rest::test_state(USER)
         };
-        state.risk_engine.initialize_account(USER, 1_000_000 * 100_000_000);
+        state
+            .risk_engine
+            .initialize_account(USER, 1_000_000 * 100_000_000);
         let busy = lightning_transport::wire::sbe::CancelOrderRequest {
-            order_id: 0, participant_id: 0, response_stream_id: 0, _pad: [0; 4],
+            order_id: 0,
+            participant_id: 0,
+            response_stream_id: 0,
+            _pad: [0; 4],
         };
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().push(lightning_transport::AeronCmd::Cancel(busy)).is_ok());
+        assert!(
+            state
+                .aeron_cmd_tx
+                .as_ref()
+                .unwrap()
+                .push(lightning_transport::AeronCmd::Cancel(busy))
+                .is_ok()
+        );
         // Just below the gate: admitted, but the rows overflow the queue.
         let persist = state.persist_pub.clone().unwrap();
-        let below_gate = persist.capacity() - crate::runtime::admission_headroom(persist.capacity()) - 1;
+        let below_gate =
+            persist.capacity() - crate::runtime::admission_headroom(persist.capacity()) - 1;
         for _ in 0..below_gate {
             assert!(persist.push(PersistFrame::zero()).is_ok());
         }
@@ -653,10 +762,12 @@ mod tests {
 
         let locks = crate::gateway_link::new_user_locks();
         let orders: Vec<serde_json::Value> = (0..ORDERS)
-            .map(|i| serde_json::json!({
-                "client_order_id": format!("b{i}"), "symbol": "BTC_USDT", "side": "buy",
-                "order_type": "limit", "price": "50000", "qty": "0.01",
-            }))
+            .map(|i| {
+                serde_json::json!({
+                    "client_order_id": format!("b{i}"), "symbol": "BTC_USDT", "side": "buy",
+                    "order_type": "limit", "price": "50000", "qty": "0.01",
+                })
+            })
             .collect();
         let batch = tokio::spawn({
             let (state, locks) = (state.clone(), locks.clone());
@@ -664,34 +775,66 @@ mod tests {
                 let mut session = WsSession::new();
                 session.user_id = Some(USER);
                 let lock = crate::gateway_link::user_state_lock(&locks, USER);
-                ws_place_orders("batch".into(), orders, &mut session, &state, Some(lock), None).await
+                ws_place_orders(
+                    "batch".into(),
+                    orders,
+                    &mut session,
+                    &state,
+                    Some(lock),
+                    None,
+                )
+                .await
             }
         });
 
         // The batch is waiting for queue room: the queue is full...
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !persist.is_full() {
-            assert!(std::time::Instant::now() < deadline, "the batch never filled the queue");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the batch never filled the queue"
+            );
             tokio::task::yield_now().await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(!batch.is_finished(), "rows are still owed");
         // ...and it holds neither of the user's locks.
         let lock = crate::gateway_link::user_state_lock(&locks, USER);
-        assert!(lock.state.try_lock().is_ok(), "state lock free while waiting");
-        assert!(lock.replies.try_lock().is_ok(), "reply lock free while waiting");
+        assert!(
+            lock.state.try_lock().is_ok(),
+            "state lock free while waiting"
+        );
+        assert!(
+            lock.replies.try_lock().is_ok(),
+            "reply lock free while waiting"
+        );
 
         // Draining lets every owed row through.
         let mut rows = Vec::new();
         while !batch.is_finished() || !persist.is_empty() {
             if let Some(frame) = persist.pop() {
-                rows.extend(frame.as_order_upsert_v2().map(|p| (p.status, p.reason, p.source)));
+                rows.extend(
+                    frame
+                        .as_order_upsert_v2()
+                        .map(|p| (p.status, p.reason, p.source)),
+                );
             } else {
                 tokio::task::yield_now().await;
             }
         }
         batch.await.unwrap();
-        assert_eq!(rows, vec![(6, 39, 2); ORDERS], "every order closed rejected / system_busy");
-        assert_eq!(state.risk_engine.account_snapshot(USER).unwrap().order_margin, 0);
+        assert_eq!(
+            rows,
+            vec![(6, 39, 2); ORDERS],
+            "every order closed rejected / system_busy"
+        );
+        assert_eq!(
+            state
+                .risk_engine
+                .account_snapshot(USER)
+                .unwrap()
+                .order_margin,
+            0
+        );
     }
 }

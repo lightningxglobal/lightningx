@@ -1,16 +1,17 @@
+use crate::entry::rest::{AppState, router};
+use crate::entry::ws::market_data_broadcaster;
 use aeron_wrapper::{AeronClient, Pub};
 use dashmap::DashMap;
 use lightning_infra::db;
-use crate::entry::rest::{AppState, router};
-use crate::entry::ws::market_data_broadcaster;
-use lightning_model::{MatchingEventKind, OrderReason, OrderStatus, OrderUpdateKind, Side, TimeInForce};
-use lightning_transport::{AeronCmd, OrderUpdateMsg};
+use lightning_model::{
+    MatchingEventKind, OrderReason, OrderStatus, OrderUpdateKind, Side, TimeInForce,
+};
 use lightning_transport::aeron::aeron_channels::{
-    DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM, METRICS_CHANNEL, METRICS_STREAM,
-    PERSIST_CHANNEL, PERSIST_STREAM, TRADE_STREAM, aeron_dir, counter_forward_channel,
+    DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM, METRICS_CHANNEL, METRICS_STREAM, PERSIST_CHANNEL,
+    PERSIST_STREAM, TRADE_STREAM, aeron_dir, counter_forward_channel,
     counter_forward_cmd_stream_for_desk, counter_forward_resp_stream_for_desk, depth_channel,
-    order_update_channel, order_update_stream_for_desk, orders_channel,
-    orders_stream_for_symbol, trade_channel,
+    order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
+    trade_channel,
 };
 use lightning_transport::aeron::aeron_transport::{
     CounterForwardPublisher, CounterForwardSubscriber, DeskDepthSubscriber, DeskOrderPublisher,
@@ -22,6 +23,7 @@ use lightning_transport::aeron::counter_forward::{
 use lightning_transport::wire::persist_event::{
     MatchingEventPayload, PersistFrame, PersistKind, pack_str,
 };
+use lightning_transport::{AeronCmd, OrderUpdateMsg};
 // MS_CMD_RING_POPPED, MS_AERON_ORDER_SEND, MS_AERON_UPDATE_RECV,
 // MS_USER_TX_SENT, MS_WS_UPDATE_SEND,  // uncomment to enable 6-gap breakdown
 use lightning_transport::tracer::{
@@ -36,24 +38,24 @@ use tower_http::cors::{Any, CorsLayer};
 
 mod hot_maps;
 mod live_market;
-mod os;
 mod orders;
+mod os;
 mod persistence;
 mod threads;
 
 use live_market::*;
-use os::*;
 use orders::*;
-use persistence::*;
-pub(crate) use persistence::{
-    PersistSink, SpinningQueue, StagedPersistFrames, liquidation_order_meta, now_ms, order_upsert_frame,
-    persist_admits, publish_owed, update_outcome,
+pub(crate) use orders::{
+    OrderRuntimeMeta, cancel_trigger, order_margin_by_user, order_meta_from_forward,
+    preload_open_orders, release_rejected_reservation,
 };
+use os::*;
 #[cfg(test)]
 pub(crate) use persistence::admission_headroom;
-pub(crate) use orders::{
-    OrderRuntimeMeta, cancel_trigger, order_margin_by_user, order_meta_from_forward, preload_open_orders,
-    release_rejected_reservation,
+use persistence::*;
+pub(crate) use persistence::{
+    PersistSink, SpinningQueue, StagedPersistFrames, liquidation_order_meta, now_ms,
+    order_upsert_frame, persist_admits, publish_owed, update_outcome,
 };
 use threads::*;
 
@@ -95,17 +97,28 @@ mod tests {
         engine.dispute_mark(btc);
         engine.set_mark_price(btc, 1000, 1_000_000);
         assert!(!adl_ready(&engine, &btc), "disputed");
-        assert_eq!(status(), RiskStatus::Bankruptcy, "nothing decided while gated");
+        assert_eq!(
+            status(),
+            RiskStatus::Bankruptcy,
+            "nothing decided while gated"
+        );
         engine.clear_mark_dispute(btc, engine.mark_dispute_epoch(&btc));
         assert!(adl_ready(&engine, &btc));
-        assert_eq!(status(), RiskStatus::MarginCall, "solvent at the fresh mark");
+        assert_eq!(
+            status(),
+            RiskStatus::MarginCall,
+            "solvent at the fresh mark"
+        );
     }
 
     #[test]
     fn adl_waits_for_a_fresh_posted_mark() {
         let engine = lightning_domain::risk::RiskEngine::new();
         let btc = sym("BTC_USDT");
-        assert!(adl_ready(&engine, &btc), "no mark: run_adl finds nothing to do anyway");
+        assert!(
+            adl_ready(&engine, &btc),
+            "no mark: run_adl finds nothing to do anyway"
+        );
         engine.update_mark_price(btc, 1000, 1_000_000);
         assert!(adl_ready(&engine, &btc));
         engine.set_mark_price(btc, 1000, 1_000_000);
@@ -119,12 +132,22 @@ mod tests {
     /// itself, and a stale posted mark keeps liquidating (deliberate).
     #[test]
     fn posted_marks_bypass_the_depth_gates() {
-        for (index_empty, depth_stale) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (index_empty, depth_stale) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             assert_eq!(liquidation_gate(true, index_empty, depth_stale), None);
         }
         assert_eq!(liquidation_gate(false, false, false), None);
-        assert!(liquidation_gate(false, true, false).unwrap().contains("INDEX_SOURCES"));
-        assert!(liquidation_gate(false, false, true).unwrap().contains("frozen"));
+        assert!(
+            liquidation_gate(false, true, false)
+                .unwrap()
+                .contains("INDEX_SOURCES")
+        );
+        assert!(
+            liquidation_gate(false, false, true)
+                .unwrap()
+                .contains("frozen")
+        );
     }
 
     fn sym(s: &str) -> [u8; 16] {
@@ -139,7 +162,15 @@ mod tests {
         let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
         let staged = StagedPersistFrames::default();
         for id in 1..=3 {
-            publish_frame(&staged, &order_fill_frame(id, 0.0, OrderStatus::Rejected, Some(OrderReason::SystemBusy)));
+            publish_frame(
+                &staged,
+                &order_fill_frame(
+                    id,
+                    0.0,
+                    OrderStatus::Rejected,
+                    Some(OrderReason::SystemBusy),
+                ),
+            );
         }
         assert!(queue.is_empty());
 
@@ -172,7 +203,11 @@ mod tests {
             user_id: uid,
             symbol: sym("BTC_USDT"),
             side: Side::Sell,
-            terms: test_terms(lightning_model::OrderType::Limit, TimeInForce::GTC, lightning_model::OrderSource::ApiRest),
+            terms: test_terms(
+                lightning_model::OrderType::Limit,
+                TimeInForce::GTC,
+                lightning_model::OrderSource::ApiRest,
+            ),
             created_at_ms: 1,
             parent_order_id: None,
             price: None,
@@ -188,7 +223,10 @@ mod tests {
         let closed = persist.pop().unwrap().as_order_upsert_v2().unwrap();
         let got = (closed.id, closed.status, closed.reason);
         assert_eq!(got, (42, 6, 39), "the row is closed, never deleted");
-        assert!(persist.pop().is_none(), "no wallet frame for a rejected order");
+        assert!(
+            persist.pop().is_none(),
+            "no wallet frame for a rejected order"
+        );
         assert!(risk.check_and_reserve_margin(uid, 91).is_err());
         assert_eq!(risk.check_and_reserve_margin(uid, 90), Ok(90));
     }
@@ -198,7 +236,12 @@ mod tests {
         time_in_force: TimeInForce,
         source: lightning_model::OrderSource,
     ) -> lightning_model::OrderTerms {
-        lightning_model::OrderTerms { order_type, time_in_force, flags: lightning_model::OrderFlags::default(), source }
+        lightning_model::OrderTerms {
+            order_type,
+            time_in_force,
+            flags: lightning_model::OrderFlags::default(),
+            source,
+        }
     }
 
     fn fired_trigger_meta(uid: i64, margin: i64) -> lightning_transport::OrderMeta {
@@ -206,7 +249,11 @@ mod tests {
             user_id: uid,
             symbol: sym("BTC_USDT"),
             side: Side::Sell,
-            terms: test_terms(lightning_model::OrderType::Market, TimeInForce::IOC, lightning_model::OrderSource::Trigger),
+            terms: test_terms(
+                lightning_model::OrderType::Market,
+                TimeInForce::IOC,
+                lightning_model::OrderSource::Trigger,
+            ),
             created_at_ms: 1,
             parent_order_id: Some(9),
             price: Some(47_500.0),
@@ -220,7 +267,9 @@ mod tests {
     }
 
     fn rejected_status_of(frame: &PersistFrame) -> Option<(i64, u8, u8, i64)> {
-        frame.as_order_upsert_v2().map(|u| (u.id, u.status, u.reason, u.parent_order_id))
+        frame
+            .as_order_upsert_v2()
+            .map(|u| (u.id, u.status, u.reason, u.parent_order_id))
     }
 
     /// A fired trigger's row is written TRADING before it is published.
@@ -233,7 +282,13 @@ mod tests {
         risk.check_and_reserve_margin(uid, 30).unwrap();
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(4));
 
-        release_rejected_reservation(42, &fired_trigger_meta(uid, 30), &risk, &persist, OrderReason::PriceOutOfBand);
+        release_rejected_reservation(
+            42,
+            &fired_trigger_meta(uid, 30),
+            &risk,
+            &persist,
+            OrderReason::PriceOutOfBand,
+        );
 
         let frame = persist.pop().expect("terminal status for the trigger row");
         assert_eq!(rejected_status_of(&frame), Some((42, 6, 28, 9)));
@@ -253,18 +308,52 @@ mod tests {
         let (pending, cache) = (DashMap::new(), DashMap::new());
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(4));
         pending.insert(42, fired_trigger_meta(uid, 30));
-        remember_runtime_order(&cache, 42, uid, 47_500.0, 0.01, Side::Sell, sym("BTC_USDT"), 30, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            42,
+            uid,
+            47_500.0,
+            0.01,
+            Side::Sell,
+            sym("BTC_USDT"),
+            30,
+            TimeInForce::GTC,
+            None,
+        );
 
-        refuse_unpublished_order(42, &pending, &cache, &risk, &persist, OrderReason::SystemBusy);
+        refuse_unpublished_order(
+            42,
+            &pending,
+            &cache,
+            &risk,
+            &persist,
+            OrderReason::SystemBusy,
+        );
 
-        assert_eq!(rejected_status_of(&persist.pop().unwrap()), Some((42, 6, 39, 9)));
+        assert_eq!(
+            rejected_status_of(&persist.pop().unwrap()),
+            Some((42, 6, 39, 9))
+        );
         assert_eq!(risk.account_view(uid).unwrap().order_margin, 0);
         assert!(pending.is_empty() && cache.is_empty());
 
         risk.set_account_status(uid, RiskStatus::Liquidating);
-        pending.insert(43, liquidation_order_meta(uid, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.01));
-        refuse_unpublished_order(43, &pending, &cache, &risk, &persist, OrderReason::SystemBusy);
-        assert_eq!(risk.account_view(uid).unwrap().status, RiskStatus::MarginCall);
+        pending.insert(
+            43,
+            liquidation_order_meta(uid, sym("BTC_USDT"), Side::Sell, 4_900_000, 0.01),
+        );
+        refuse_unpublished_order(
+            43,
+            &pending,
+            &cache,
+            &risk,
+            &persist,
+            OrderReason::SystemBusy,
+        );
+        assert_eq!(
+            risk.account_view(uid).unwrap().status,
+            RiskStatus::MarginCall
+        );
         // D7: the liquidation order got an id, so it has a row too.
         let row = persist.pop().unwrap().as_order_upsert_v2().unwrap();
         let got = (row.id, row.status, row.reason, row.source);
@@ -275,7 +364,18 @@ mod tests {
     #[test]
     fn oms_cancel_waits_for_maker_fill_before_releasing_remainder() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 10, 7, 100.0, 5.0, Side::Buy, sym("BTC_USDT"), 50, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            10,
+            7,
+            100.0,
+            5.0,
+            Side::Buy,
+            sym("BTC_USDT"),
+            50,
+            TimeInForce::GTC,
+            None,
+        );
         let cancel = OrderUpdateMsg::cancelled(10, 0, 7, 2.0, 1);
         assert!(oms_cancel_waits_for_fill(&cache, &cancel));
         runtime_bump_filled(&cache, 10, 3.0);
@@ -285,7 +385,18 @@ mod tests {
     #[test]
     fn runtime_meta_survives_until_terminal_remove() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 10, 7, 73000.0, 0.5, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            10,
+            7,
+            73000.0,
+            0.5,
+            Side::Buy,
+            sym("BTC_USDT"),
+            0,
+            TimeInForce::GTC,
+            None,
+        );
 
         assert_eq!(runtime_user_id(&cache, 10), 7);
         assert_eq!(runtime_user_id(&cache, 11), 0);
@@ -302,7 +413,18 @@ mod tests {
     #[test]
     fn runtime_meta_remaps_client_id_to_engine_order_id() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 10, 7, 100.0, 1.0, Side::Sell, sym("BTC_USDT"), 0, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            10,
+            7,
+            100.0,
+            1.0,
+            Side::Sell,
+            sym("BTC_USDT"),
+            0,
+            TimeInForce::GTC,
+            None,
+        );
 
         remap_runtime_order_id(&cache, 10, 99);
 
@@ -319,7 +441,18 @@ mod tests {
     #[test]
     fn runtime_bump_filled_updates_accumulator() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, sym("X_Y"), 0, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            1,
+            100.0,
+            2.0,
+            Side::Buy,
+            sym("X_Y"),
+            0,
+            TimeInForce::GTC,
+            None,
+        );
         assert_eq!(runtime_meta(&cache, 5).unwrap().filled, 0.0);
         runtime_bump_filled(&cache, 5, 0.5);
         assert_eq!(runtime_meta(&cache, 5).unwrap().filled, 0.5);
@@ -329,34 +462,79 @@ mod tests {
 
     #[test]
     fn maker_projects_cumulative_fills_without_taker_account() {
-        use lightning_domain::risk::RiskEngine;
         use crate::exchange_config::ExchangeConfig;
+        use lightning_domain::risk::RiskEngine;
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 5.0, Side::Buy, symbol, 5_000_000_000, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            1,
+            100.0,
+            5.0,
+            Side::Buy,
+            symbol,
+            5_000_000_000,
+            TimeInForce::GTC,
+            None,
+        );
         let users = Default::default();
         let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let risk = RiskEngine::new();
         risk.transfer_in(1, 100_000_000_000, |_| {}).unwrap();
         let config = ExchangeConfig::new();
         let first = SettleTradeEntry {
-            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
-            price: 100.0, qty: 2.0, side: Side::Sell, symbol,
+            sequence: 10,
+            maker_id: 5,
+            maker_uid: 1,
+            taker_id: 7,
+            taker_uid: 0,
+            price: 100.0,
+            qty: 2.0,
+            side: Side::Sell,
+            symbol,
         };
-        let second = SettleTradeEntry { sequence: 11, taker_id: 8, qty: 1.0, ..first };
+        let second = SettleTradeEntry {
+            sequence: 11,
+            taker_id: 8,
+            qty: 1.0,
+            ..first
+        };
         let mut entries = [first; 64];
         entries[1] = second;
-        entries[3] = SettleTradeEntry { sequence: 12, taker_id: 9, ..first };
+        entries[3] = SettleTradeEntry {
+            sequence: 12,
+            taker_id: 9,
+            ..first
+        };
         process_db_cmd(
             DbCmd::BatchSettleTrade { entries, count: 4 },
-            &users, &persist, &risk, &config, &cache,
+            &users,
+            &persist,
+            &risk,
+            &config,
+            &cache,
         );
         let fills: Vec<_> = std::iter::from_fn(|| persist.pop())
             .filter_map(|frame| frame.as_order_fill_v2())
-            .map(|payload| (payload.id, payload.filled_atoms, payload.status, payload.reason))
+            .map(|payload| {
+                (
+                    payload.id,
+                    payload.filled_atoms,
+                    payload.status,
+                    payload.reason,
+                )
+            })
             .collect();
-        assert_eq!(fills, vec![(5, 200_000_000, 3, 0), (5, 300_000_000, 3, 0), (5, 500_000_000, 4, 0)]);
+        assert_eq!(
+            fills,
+            vec![
+                (5, 200_000_000, 3, 0),
+                (5, 300_000_000, 3, 0),
+                (5, 500_000_000, 4, 0)
+            ]
+        );
         assert!(runtime_meta(&cache, 5).is_none());
     }
 
@@ -364,12 +542,23 @@ mod tests {
     /// the opposite of the trade's taker side byte.
     #[test]
     fn maker_settles_on_its_own_recorded_side() {
-        use lightning_domain::risk::{PositionSide, RiskEngine};
         use crate::exchange_config::ExchangeConfig;
+        use lightning_domain::risk::{PositionSide, RiskEngine};
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            1,
+            100.0,
+            2.0,
+            Side::Buy,
+            symbol,
+            5_000_000_000,
+            TimeInForce::GTC,
+            None,
+        );
         let users = Default::default();
         let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let risk = RiskEngine::new();
@@ -377,12 +566,26 @@ mod tests {
         let config = ExchangeConfig::new();
         // Inconsistent taker side (also buy): the maker must still go long.
         let fill = SettleTradeEntry {
-            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
-            price: 100.0, qty: 2.0, side: Side::Buy, symbol,
+            sequence: 10,
+            maker_id: 5,
+            maker_uid: 1,
+            taker_id: 7,
+            taker_uid: 0,
+            price: 100.0,
+            qty: 2.0,
+            side: Side::Buy,
+            symbol,
         };
         process_db_cmd(
-            DbCmd::BatchSettleTrade { entries: [fill; 64], count: 1 },
-            &users, &persist, &risk, &config, &cache,
+            DbCmd::BatchSettleTrade {
+                entries: [fill; 64],
+                count: 1,
+            },
+            &users,
+            &persist,
+            &risk,
+            &config,
+            &cache,
         );
         let side = risk.positions.get(&(1, symbol)).map(|p| p.side);
         assert_eq!(side, Some(PositionSide::Long));
@@ -392,33 +595,63 @@ mod tests {
     /// one transfers take (see transfer::service).
     #[test]
     fn desk_maker_settlement_waits_for_the_users_lock() {
-        use lightning_domain::risk::RiskEngine;
         use crate::exchange_config::ExchangeConfig;
+        use lightning_domain::risk::RiskEngine;
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            1,
+            100.0,
+            2.0,
+            Side::Buy,
+            symbol,
+            5_000_000_000,
+            TimeInForce::GTC,
+            None,
+        );
         let users = Default::default();
         let persist = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let risk = Arc::new(RiskEngine::new());
         risk.initialize_account(1, 100_000_000_000);
         let config = Arc::new(ExchangeConfig::new());
         let fill = SettleTradeEntry {
-            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
-            price: 100.0, qty: 2.0, side: Side::Sell, symbol,
+            sequence: 10,
+            maker_id: 5,
+            maker_uid: 1,
+            taker_id: 7,
+            taker_uid: 0,
+            price: 100.0,
+            qty: 2.0,
+            side: Side::Sell,
+            symbol,
         };
         let locks = crate::gateway_link::new_user_locks();
 
-        let held = crate::gateway_link::user_state_lock(&locks, 1).state.lock().unwrap();
+        let held = crate::gateway_link::user_state_lock(&locks, 1)
+            .state
+            .lock()
+            .unwrap();
         std::thread::scope(|s| {
             let settled = s.spawn(|| {
                 db_batch_settle_trade(
-                    [fill; 64], 1, &users, &persist,
-                    &risk, &config, &cache, Some(&locks),
+                    [fill; 64],
+                    1,
+                    &users,
+                    &persist,
+                    &risk,
+                    &config,
+                    &cache,
+                    Some(&locks),
                 );
             });
             std::thread::sleep(std::time::Duration::from_millis(100));
-            assert!(risk.positions.get(&(1, symbol)).is_none(), "settled while the lock was held");
+            assert!(
+                risk.positions.get(&(1, symbol)).is_none(),
+                "settled while the lock was held"
+            );
             drop(held);
             settled.join().unwrap();
         });
@@ -433,12 +666,18 @@ mod tests {
 
     fn margin_state(uid: i64, trading_usdt: i64) -> AppState {
         let state = crate::entry::rest::test_state(uid);
-        state.risk_engine.initialize_account(uid, trading_usdt * ONE_USDT);
+        state
+            .risk_engine
+            .initialize_account(uid, trading_usdt * ONE_USDT);
         state
     }
 
     fn order_margin(state: &AppState, uid: i64) -> i64 {
-        state.risk_engine.account_snapshot(uid).unwrap().order_margin
+        state
+            .risk_engine
+            .account_snapshot(uid)
+            .unwrap()
+            .order_margin
     }
 
     fn drain_frames(state: &AppState) -> Vec<PersistFrame> {
@@ -484,7 +723,19 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let reply = lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(tx);
         let lock = crate::gateway_link::user_state_lock(locks, uid);
-        (crate::entry::ws::handle_oms_order(uid, packet, state, &reply, |_| true, lock, admissions).await, rx)
+        (
+            crate::entry::ws::handle_oms_order(
+                uid,
+                packet,
+                state,
+                &reply,
+                |_| true,
+                lock,
+                admissions,
+            )
+            .await,
+            rx,
+        )
     }
 
     /// Client order ids are checked whole, never truncated: an invalid one
@@ -497,22 +748,40 @@ mod tests {
         use lightning_transport::wire::ws_sbe;
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
-        let next_id = state.next_order_id.load(std::sync::atomic::Ordering::Relaxed);
+        let next_id = state
+            .next_order_id
+            .load(std::sync::atomic::Ordering::Relaxed);
         for coid in ["a".repeat(33), "é".into(), String::new(), "a b".into()] {
             let order = BUY.replace(r#""c1""#, &serde_json::to_string(&coid).unwrap());
-            let reply = oms_command(&state, &locks, 7, &order).await.expect("a rejection");
+            let reply = oms_command(&state, &locks, 7, &order)
+                .await
+                .expect("a rejection");
             assert_eq!(reply[0], ws_sbe::ORDER_REJECTED, "{coid:?}");
             assert_eq!(reply[1], 29, "{coid:?}");
-            assert_eq!(ws_sbe::decode_order_rejected(&reply), Some((OrderReason::InvalidClientOrderId, None)));
+            assert_eq!(
+                ws_sbe::decode_order_rejected(&reply),
+                Some((OrderReason::InvalidClientOrderId, None))
+            );
         }
-        assert_eq!(state.next_order_id.load(std::sync::atomic::Ordering::Relaxed), next_id, "no id allocated");
+        assert_eq!(
+            state
+                .next_order_id
+                .load(std::sync::atomic::Ordering::Relaxed),
+            next_id,
+            "no id allocated"
+        );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         assert_eq!(order_margin(&state, 7), 0);
 
         // A 32-character id is whole, not cut: the order is admitted with it.
         let longest = "b".repeat(32);
         oms_command(&state, &locks, 7, &BUY.replace("c1", &longest)).await;
-        let meta = state.pending_meta.iter().next().map(|m| m.client_order_id).unwrap();
+        let meta = state
+            .pending_meta
+            .iter()
+            .next()
+            .map(|m| m.client_order_id)
+            .unwrap();
         assert_eq!(meta.map(|c| c.as_str().to_owned()), Some(longest));
     }
 
@@ -532,15 +801,29 @@ mod tests {
         // The worker records the admission even when the reply is left to
         // the engine's answer (the default: no inline ORDER_SUBMITTED).
         if let Some(first) = first {
-            assert_eq!(ws_sbe::decode_order_submitted(&first).map(|(id, ..)| id), Some(order_id));
+            assert_eq!(
+                ws_sbe::decode_order_submitted(&first).map(|(id, ..)| id),
+                Some(order_id)
+            );
         }
         let (repeat, _rx) = oms_packet(&state, &locks, 7, &json(BUY), Some(&mut admissions)).await;
-        assert_eq!(ws_sbe::decode_order_submitted(&repeat.expect("an answer")).map(|(id, ..)| id), Some(order_id));
+        assert_eq!(
+            ws_sbe::decode_order_submitted(&repeat.expect("an answer")).map(|(id, ..)| id),
+            Some(order_id)
+        );
         let other = BUY.replace(r#""0.01""#, r#""0.02""#);
-        let (duplicate, _rx) = oms_packet(&state, &locks, 7, &json(&other), Some(&mut admissions)).await;
+        let (duplicate, _rx) =
+            oms_packet(&state, &locks, 7, &json(&other), Some(&mut admissions)).await;
         let coid = lightning_model::ClientOrderId::parse("c1").ok();
-        assert_eq!(ws_sbe::decode_order_rejected(&duplicate.unwrap()), Some((OrderReason::DuplicateClientOrderId, coid)));
-        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1, "one order reached the engine");
+        assert_eq!(
+            ws_sbe::decode_order_rejected(&duplicate.unwrap()),
+            Some((OrderReason::DuplicateClientOrderId, coid))
+        );
+        assert_eq!(
+            state.aeron_cmd_tx.as_ref().unwrap().len(),
+            1,
+            "one order reached the engine"
+        );
         assert_eq!(order_margin(&state, 7), BUY_MARGIN);
         // Without the worker's admissions (single-desk WS) nothing dedupes.
         oms_command(&state, &locks, 7, BUY).await;
@@ -556,17 +839,38 @@ mod tests {
         let locks = crate::gateway_link::new_user_locks();
         let mut admissions = crate::entry::admissions::Admissions::new(16);
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
-        let (ticks, lots) = (rules.price_to_ticks(50_000.0).unwrap(), rules.quantity_to_lots(0.01).unwrap());
-        let binary = |lots| [&[0u8][..], &ws_sbe::encode_client_place_order(77, "BTC_USDT", 1, 1, ticks, lots)].concat();
+        let (ticks, lots) = (
+            rules.price_to_ticks(50_000.0).unwrap(),
+            rules.quantity_to_lots(0.01).unwrap(),
+        );
+        let binary = |lots| {
+            [
+                &[0u8][..],
+                &ws_sbe::encode_client_place_order(77, "BTC_USDT", 1, 1, ticks, lots),
+            ]
+            .concat()
+        };
 
         oms_packet(&state, &locks, 7, &binary(lots), Some(&mut admissions)).await;
         let order_id = *state.pending_meta.iter().next().unwrap().key();
-        let (repeat, _rx) = oms_packet(&state, &locks, 7, &binary(lots), Some(&mut admissions)).await;
-        assert_eq!(ws_sbe::decode_order_submitted(&repeat.expect("an answer")).map(|(id, ..)| id), Some(order_id));
-        let (duplicate, _rx) = oms_packet(&state, &locks, 7, &binary(2 * lots), Some(&mut admissions)).await;
+        let (repeat, _rx) =
+            oms_packet(&state, &locks, 7, &binary(lots), Some(&mut admissions)).await;
+        assert_eq!(
+            ws_sbe::decode_order_submitted(&repeat.expect("an answer")).map(|(id, ..)| id),
+            Some(order_id)
+        );
+        let (duplicate, _rx) =
+            oms_packet(&state, &locks, 7, &binary(2 * lots), Some(&mut admissions)).await;
         let coid = lightning_model::ClientOrderId::parse("77").ok();
-        assert_eq!(ws_sbe::decode_order_rejected(&duplicate.unwrap()), Some((OrderReason::DuplicateClientOrderId, coid)));
-        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1, "one order reached the engine");
+        assert_eq!(
+            ws_sbe::decode_order_rejected(&duplicate.unwrap()),
+            Some((OrderReason::DuplicateClientOrderId, coid))
+        );
+        assert_eq!(
+            state.aeron_cmd_tx.as_ref().unwrap().len(),
+            1,
+            "one order reached the engine"
+        );
     }
 
     /// Split worker dedupe (batch): a second order with an id already used
@@ -578,29 +882,88 @@ mod tests {
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
         let mut admissions = crate::entry::admissions::Admissions::new(16);
-        let order = |coid: &str, qty: &str| format!(
-            r#"{{"client_order_id":"{coid}","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
-        );
-        let batch = |orders: &[String]| [&[1u8][..], format!(r#"{{"type":"place_orders","batch_id":"b","orders":[{}]}}"#, orders.join(",")).as_bytes()].concat();
+        let order = |coid: &str, qty: &str| {
+            format!(
+                r#"{{"client_order_id":"{coid}","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
+            )
+        };
+        let batch = |orders: &[String]| {
+            [
+                &[1u8][..],
+                format!(
+                    r#"{{"type":"place_orders","batch_id":"b","orders":[{}]}}"#,
+                    orders.join(",")
+                )
+                .as_bytes(),
+            ]
+            .concat()
+        };
         // (order id, status, reason) of each entry.
         let entries = |frame: Vec<u8>| -> Vec<(u64, u8, u8)> {
-            frame[25..].chunks(24).map(|e| (u64::from_le_bytes(e[8..16].try_into().unwrap()), e[16], e[17])).collect()
+            frame[25..]
+                .chunks(24)
+                .map(|e| {
+                    (
+                        u64::from_le_bytes(e[8..16].try_into().unwrap()),
+                        e[16],
+                        e[17],
+                    )
+                })
+                .collect()
         };
 
-        let (first, _rx) = oms_packet(&state, &locks, 7, &batch(&[order("a", "0.01"), order("a", "0.01")]), Some(&mut admissions)).await;
+        let (first, _rx) = oms_packet(
+            &state,
+            &locks,
+            7,
+            &batch(&[order("a", "0.01"), order("a", "0.01")]),
+            Some(&mut admissions),
+        )
+        .await;
         let first = entries(first.unwrap());
         assert_eq!(first.len(), 2);
         assert_eq!((first[0].1, first[0].2), (OrderStatus::Pending.code(), 0));
-        assert_eq!((first[1].0, first[1].1, first[1].2), (0, OrderStatus::Rejected.code(), OrderReason::DuplicateClientOrderId.code()));
+        assert_eq!(
+            (first[1].0, first[1].1, first[1].2),
+            (
+                0,
+                OrderStatus::Rejected.code(),
+                OrderReason::DuplicateClientOrderId.code()
+            )
+        );
 
-        let (again, _rx) = oms_packet(&state, &locks, 7, &batch(&[order("a", "0.01"), order("a2", "0.01")]), Some(&mut admissions)).await;
+        let (again, _rx) = oms_packet(
+            &state,
+            &locks,
+            7,
+            &batch(&[order("a", "0.01"), order("a2", "0.01")]),
+            Some(&mut admissions),
+        )
+        .await;
         let again = entries(again.unwrap());
         assert_eq!(again[0], first[0], "the repeat names the original order");
         assert_eq!(again[1].1, OrderStatus::Pending.code());
         assert_ne!(again[1].0, first[0].0);
-        assert_eq!(state.next_order_id.load(std::sync::atomic::Ordering::Relaxed) - first[0].0, 2, "two ids allocated");
-        let (other, _rx) = oms_packet(&state, &locks, 7, &batch(&[order("a", "0.02")]), Some(&mut admissions)).await;
-        assert_eq!(entries(other.unwrap())[0].2, OrderReason::DuplicateClientOrderId.code());
+        assert_eq!(
+            state
+                .next_order_id
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - first[0].0,
+            2,
+            "two ids allocated"
+        );
+        let (other, _rx) = oms_packet(
+            &state,
+            &locks,
+            7,
+            &batch(&[order("a", "0.02")]),
+            Some(&mut admissions),
+        )
+        .await;
+        assert_eq!(
+            entries(other.unwrap())[0].2,
+            OrderReason::DuplicateClientOrderId.code()
+        );
     }
 
     /// Only an admitted order holds its client order id within a batch: an
@@ -611,14 +974,31 @@ mod tests {
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
         let mut admissions = crate::entry::admissions::Admissions::new(16);
-        let order = |qty: &str| format!(
-            r#"{{"client_order_id":"x","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
-        );
-        let packet = [&[1u8][..], format!(r#"{{"type":"place_orders","batch_id":"b","orders":[{},{}]}}"#, order("1"), order("0.01")).as_bytes()].concat();
+        let order = |qty: &str| {
+            format!(
+                r#"{{"client_order_id":"x","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
+            )
+        };
+        let packet = [
+            &[1u8][..],
+            format!(
+                r#"{{"type":"place_orders","batch_id":"b","orders":[{},{}]}}"#,
+                order("1"),
+                order("0.01")
+            )
+            .as_bytes(),
+        ]
+        .concat();
         let (reply, _rx) = oms_packet(&state, &locks, 7, &packet, Some(&mut admissions)).await;
         let reply = reply.unwrap();
         let entry = |i: usize| (reply[25 + 24 * i + 16], reply[25 + 24 * i + 17]);
-        assert_eq!(entry(0), (OrderStatus::Rejected.code(), OrderReason::InsufficientMargin.code()));
+        assert_eq!(
+            entry(0),
+            (
+                OrderStatus::Rejected.code(),
+                OrderReason::InsufficientMargin.code()
+            )
+        );
         assert_eq!(entry(1), (OrderStatus::Pending.code(), 0));
         assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1);
     }
@@ -629,14 +1009,28 @@ mod tests {
     async fn entry_rejections_carry_reasons() {
         use lightning_transport::wire::ws_sbe;
         let locks = crate::gateway_link::new_user_locks();
-        let reason_of = |reply: Option<Vec<u8>>| ws_sbe::decode_order_rejected(&reply.expect("a rejection")).map(|(r, _)| r.code());
+        let reason_of = |reply: Option<Vec<u8>>| {
+            ws_sbe::decode_order_rejected(&reply.expect("a rejection")).map(|(r, _)| r.code())
+        };
 
         let state = margin_state(7, 1_000);
         let unlisted = oms_command(&state, &locks, 7, &BUY.replace("BTC_USDT", "ZZZ_USDT")).await;
         assert_eq!(reason_of(unlisted), Some(20));
-        let off_tick = oms_command(&state, &locks, 7, &BUY.replace(r#""50000""#, r#""50000.001""#)).await;
+        let off_tick = oms_command(
+            &state,
+            &locks,
+            7,
+            &BUY.replace(r#""50000""#, r#""50000.001""#),
+        )
+        .await;
         assert_eq!(reason_of(off_tick), Some(24));
-        state.exchange_config.set("BTC_USDT", crate::exchange_config::SymbolControl { trading_halted: true, ..Default::default() });
+        state.exchange_config.set(
+            "BTC_USDT",
+            crate::exchange_config::SymbolControl {
+                trading_halted: true,
+                ..Default::default()
+            },
+        );
         let halted = oms_command(&state, &locks, 7, BUY).await;
         assert_eq!(reason_of(halted), Some(21));
 
@@ -646,26 +1040,42 @@ mod tests {
 
         // Reduce-only exists on REST: no position, so it would increase.
         let rest = margin_state(9, 1_000);
-        let claims = lightning_domain::user::user_service::Claims { sub: 9, email: String::new(), exp: usize::MAX };
-        let req: crate::entry::rest::PlaceOrderRequest = serde_json::from_value(serde_json::json!({
-            "symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
-            "price": "50000", "quantity": "0.01", "reduce_only": true,
-        })).unwrap();
+        let claims = lightning_domain::user::user_service::Claims {
+            sub: 9,
+            email: String::new(),
+            exp: usize::MAX,
+        };
+        let req: crate::entry::rest::PlaceOrderRequest =
+            serde_json::from_value(serde_json::json!({
+                "symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
+                "price": "50000", "quantity": "0.01", "reduce_only": true,
+            }))
+            .unwrap();
         let s = rest.clone();
         let response = tokio::spawn(lightning_transport::gateway_link::oms_rpc::with_principal(
             lightning_transport::gateway_link::oms_rpc::Principal::User(claims),
             async move {
                 axum::response::IntoResponse::into_response(
-                    crate::entry::rest::handle_place_order(axum::extract::State(s), axum::http::HeaderMap::new(), Ok(axum::Json(req))).await,
+                    crate::entry::rest::handle_place_order(
+                        axum::extract::State(s),
+                        axum::http::HeaderMap::new(),
+                        Ok(axum::Json(req)),
+                    )
+                    .await,
                 )
             },
         ))
         .await
         .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(OrderReason::from_name(body["reason"].as_str().unwrap()).map(|r| r.code()), Some(35));
+        assert_eq!(
+            OrderReason::from_name(body["reason"].as_str().unwrap()).map(|r| r.code()),
+            Some(35)
+        );
 
         for state in [&state, &poor, &rest] {
             assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
@@ -680,16 +1090,26 @@ mod tests {
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
         let market = r#"{"type":"place_order","client_order_id":"m1","symbol":"BTC_USDT","side":"buy","order_type":"market","qty":"0.01"}"#;
-        let reply = oms_command(&state, &locks, 7, market).await.expect("a rejection");
-        assert_eq!(ws_sbe::decode_order_rejected(&reply).map(|(r, _)| r), Some(OrderReason::PriceOutOfBand));
+        let reply = oms_command(&state, &locks, 7, market)
+            .await
+            .expect("a rejection");
+        assert_eq!(
+            ws_sbe::decode_order_rejected(&reply).map(|(r, _)| r),
+            Some(OrderReason::PriceOutOfBand)
+        );
         let batch = format!(
             r#"{{"type":"place_orders","batch_id":"b1","orders":[{}]}}"#,
             market.replace(r#""type":"place_order","#, ""),
         );
-        let reply = oms_command(&state, &locks, 7, &batch).await.expect("orders placed");
+        let reply = oms_command(&state, &locks, 7, &batch)
+            .await
+            .expect("orders placed");
         assert_eq!(reply[0], ws_sbe::ORDERS_PLACED);
         // First entry: [coid u64][order_id u64][status][reason] after the 24-byte header.
-        assert_eq!((reply[1 + 24 + 16], reply[1 + 24 + 17]), (OrderStatus::Rejected.code(), 28));
+        assert_eq!(
+            (reply[1 + 24 + 16], reply[1 + 24 + 17]),
+            (OrderStatus::Rejected.code(), 28)
+        );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
     }
 
@@ -700,15 +1120,35 @@ mod tests {
         use lightning_transport::wire::ws_sbe;
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
-        let next_id = state.next_order_id.load(std::sync::atomic::Ordering::Relaxed);
+        let next_id = state
+            .next_order_id
+            .load(std::sync::atomic::Ordering::Relaxed);
         for (order, reason) in [
-            (BUY.replace(r#""50000""#, "50000"), OrderReason::InvalidPrice),
-            (BUY.replace(r#""0.01""#, "0.01"), OrderReason::InvalidQuantity),
+            (
+                BUY.replace(r#""50000""#, "50000"),
+                OrderReason::InvalidPrice,
+            ),
+            (
+                BUY.replace(r#""0.01""#, "0.01"),
+                OrderReason::InvalidQuantity,
+            ),
         ] {
-            let reply = oms_command(&state, &locks, 7, &order).await.expect("a rejection");
-            assert_eq!(ws_sbe::decode_order_rejected(&reply), Some((reason, Some(c1()))), "{order}");
+            let reply = oms_command(&state, &locks, 7, &order)
+                .await
+                .expect("a rejection");
+            assert_eq!(
+                ws_sbe::decode_order_rejected(&reply),
+                Some((reason, Some(c1()))),
+                "{order}"
+            );
         }
-        assert_eq!(state.next_order_id.load(std::sync::atomic::Ordering::Relaxed), next_id, "no id allocated");
+        assert_eq!(
+            state
+                .next_order_id
+                .load(std::sync::atomic::Ordering::Relaxed),
+            next_id,
+            "no id allocated"
+        );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         assert_eq!(order_margin(&state, 7), 0);
 
@@ -732,13 +1172,22 @@ mod tests {
         let order_id = *state.pending_meta.iter().next().unwrap().key();
 
         let events = spawn_return(&state, Arc::new(DashMap::new()));
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Rejected.code(),
-            reject_reason: lightning_transport::reject_wire::NOT_FILLED, exact_reason: 0,
-            _pad1: [0; 5], sequence: 0, order_id: 0, client_order_id: order_id,
-            participant_id: uid as u64, fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.0,
-            timestamp: 1_700_000_000_123_000_000,
-        })).unwrap();
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+                kind: OrderUpdateKind::Rejected.code(),
+                reject_reason: lightning_transport::reject_wire::NOT_FILLED,
+                exact_reason: 0,
+                _pad1: [0; 5],
+                sequence: 0,
+                order_id: 0,
+                client_order_id: order_id,
+                participant_id: uid as u64,
+                fill_price: 0.0,
+                fill_qty: 0.0,
+                remaining_qty: 0.0,
+                timestamp: 1_700_000_000_123_000_000,
+            }))
+            .unwrap();
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (frame, tag) = loop {
@@ -751,10 +1200,15 @@ mod tests {
         assert_eq!(tag, order_id);
         let update = ws_sbe::decode_order_update(&frame).expect("an ORDER_UPDATE");
         assert_eq!(update.order_id, order_id);
-        assert_eq!((update.status, update.reason), (OrderStatus::Canceled, Some(OrderReason::IocRemainder)));
+        assert_eq!(
+            (update.status, update.reason),
+            (OrderStatus::Canceled, Some(OrderReason::IocRemainder))
+        );
         assert_eq!(update.client_order_id, Some(c1()));
         assert_eq!(update.ts_ms, 1_700_000_000_123, "Unix ms");
-        wait_for("the reservation is released", || order_margin(&state, uid) == 0);
+        wait_for("the reservation is released", || {
+            order_margin(&state, uid) == 0
+        });
     }
 
     #[tokio::test]
@@ -765,7 +1219,11 @@ mod tests {
 
         assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1);
         assert_eq!(order_margin(&state, 7), BUY_MARGIN);
-        assert!(drain_frames(&state).iter().all(|f| f.as_account_set().is_none()));
+        assert!(
+            drain_frames(&state)
+                .iter()
+                .all(|f| f.as_account_set().is_none())
+        );
     }
 
     #[tokio::test]
@@ -776,7 +1234,10 @@ mod tests {
 
         assert_eq!(
             reply,
-            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(OrderReason::InsufficientMargin, Some(&c1()))),
+            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(
+                OrderReason::InsufficientMargin,
+                Some(&c1())
+            )),
         );
         assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
         assert_eq!(order_margin(&state, 7), 0);
@@ -792,7 +1253,10 @@ mod tests {
         let reply = oms_command(&state, &locks, 7, &unlisted).await;
         assert_eq!(
             reply,
-            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(OrderReason::InvalidSymbol, Some(&c1()))),
+            Some(lightning_transport::wire::ws_sbe::encode_order_rejected(
+                OrderReason::InvalidSymbol,
+                Some(&c1())
+            )),
         );
 
         let batch = format!(
@@ -811,7 +1275,8 @@ mod tests {
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
         let order = |coid: &str| {
-            BUY.replace(r#""type":"place_order","#, "").replace("c1", coid)
+            BUY.replace(r#""type":"place_order","#, "")
+                .replace("c1", coid)
         };
         let batch = format!(
             r#"{{"type":"place_orders","batch_id":"b1","orders":[{},{}]}}"#,
@@ -822,7 +1287,11 @@ mod tests {
 
         assert_eq!(state.pending_meta.len(), 2);
         assert_eq!(order_margin(&state, 7), 2 * BUY_MARGIN);
-        assert!(drain_frames(&state).iter().all(|f| f.as_account_set().is_none()));
+        assert!(
+            drain_frames(&state)
+                .iter()
+                .all(|f| f.as_account_set().is_none())
+        );
     }
 
     #[tokio::test]
@@ -839,32 +1308,68 @@ mod tests {
             let s = state.clone();
             let locks = locks.clone();
             // run_return_recv never returns; the thread ends with the test binary.
-            std::thread::spawn(move || run_return_recv(
-                true, "test-return".into(), s.persist_pub.clone().unwrap(),
-                s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
-                Arc::new(DashMap::new()), HashMap::new(), None, None, s.desk_id as u64,
-                Some(rx), Some(locks), None, s.pending_meta.clone(), s.pending_orders.clone(),
-                Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
-                0, None,
-            ));
+            std::thread::spawn(move || {
+                run_return_recv(
+                    true,
+                    "test-return".into(),
+                    s.persist_pub.clone().unwrap(),
+                    s.user_tx.clone(),
+                    s.risk_engine.clone(),
+                    s.exchange_config.clone(),
+                    Arc::new(DashMap::new()),
+                    HashMap::new(),
+                    None,
+                    None,
+                    s.desk_id as u64,
+                    Some(rx),
+                    Some(locks),
+                    None,
+                    s.pending_meta.clone(),
+                    s.pending_orders.clone(),
+                    Arc::new(DashMap::new()),
+                    Arc::new(DashMap::new()),
+                    Arc::new(DashMap::new()),
+                    0,
+                    None,
+                )
+            });
         }
         let engine_order_id = 1_001;
         let update = |kind| OrderUpdateMsg {
-            kind, reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
-            order_id: engine_order_id, client_order_id: order_id, participant_id: uid as u64,
-            fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.01, timestamp: 0,
+            kind,
+            reject_reason: 0,
+            exact_reason: 0,
+            _pad1: [0; 5],
+            sequence: 0,
+            order_id: engine_order_id,
+            client_order_id: order_id,
+            participant_id: uid as u64,
+            fill_price: 0.0,
+            fill_qty: 0.0,
+            remaining_qty: 0.01,
+            timestamp: 0,
         };
-        events.send(OmsReturnEvent::Order(update(OrderUpdateKind::Accepted.code()))).unwrap();
-        events.send(OmsReturnEvent::Order(update(OrderUpdateKind::Canceled.code()))).unwrap();
+        events
+            .send(OmsReturnEvent::Order(update(
+                OrderUpdateKind::Accepted.code(),
+            )))
+            .unwrap();
+        events
+            .send(OmsReturnEvent::Order(update(
+                OrderUpdateKind::Canceled.code(),
+            )))
+            .unwrap();
 
         let mut frames = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !frames.iter().any(|f: &PersistFrame| f.as_order_fill_v2().is_some_and(|u| {
-            let (id, status, reason) = (u.id, u.status, u.reason);
-            id == engine_order_id as i64
-                && status == OrderStatus::Canceled.code()
-                && reason == OrderReason::UserCanceled.code()
-        })) {
+        while !frames.iter().any(|f: &PersistFrame| {
+            f.as_order_fill_v2().is_some_and(|u| {
+                let (id, status, reason) = (u.id, u.status, u.reason);
+                id == engine_order_id as i64
+                    && status == OrderStatus::Canceled.code()
+                    && reason == OrderReason::UserCanceled.code()
+            })
+        }) {
             assert!(std::time::Instant::now() < deadline, "no cancel frame");
             frames.extend(drain_frames(&state));
             std::thread::yield_now();
@@ -877,19 +1382,39 @@ mod tests {
     const LIQ_PRICE: f64 = 49_000.0;
 
     /// The return worker of the OMS binary, fed by the returned sender.
-    fn spawn_return(state: &AppState, cache: Arc<DashMap<u64, OrderRuntimeMeta>>) -> crossbeam_channel::Sender<OmsReturnEvent> {
+    fn spawn_return(
+        state: &AppState,
+        cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
+    ) -> crossbeam_channel::Sender<OmsReturnEvent> {
         let (events, rx) = crossbeam_channel::unbounded();
         let s = state.clone();
         let locks = crate::gateway_link::new_user_locks();
         // run_return_recv never returns; the thread ends with the test binary.
-        std::thread::spawn(move || run_return_recv(
-            true, "test-return".into(), s.persist_pub.clone().unwrap(),
-            s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
-            cache, HashMap::new(), None, None, s.desk_id as u64,
-            Some(rx), Some(locks), None, s.pending_meta.clone(), s.pending_orders.clone(),
-            Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
-            0, None,
-        ));
+        std::thread::spawn(move || {
+            run_return_recv(
+                true,
+                "test-return".into(),
+                s.persist_pub.clone().unwrap(),
+                s.user_tx.clone(),
+                s.risk_engine.clone(),
+                s.exchange_config.clone(),
+                cache,
+                HashMap::new(),
+                None,
+                None,
+                s.desk_id as u64,
+                Some(rx),
+                Some(locks),
+                None,
+                s.pending_meta.clone(),
+                s.pending_orders.clone(),
+                Arc::new(DashMap::new()),
+                Arc::new(DashMap::new()),
+                Arc::new(DashMap::new()),
+                0,
+                None,
+            )
+        });
         events
     }
 
@@ -906,38 +1431,76 @@ mod tests {
         let child = 9_001_u64;
         let cache = Arc::new(DashMap::new());
         // As preload_open_orders restores a pending GTC child.
-        remember_runtime_order(&cache, child, user, 50_000.0, 0.01, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            child,
+            user,
+            50_000.0,
+            0.01,
+            Side::Buy,
+            sym("BTC_USDT"),
+            BUY_MARGIN,
+            TimeInForce::GTC,
+            None,
+        );
         // The child's margin plus another live order's, as rebuilt at boot.
-        state.risk_engine.check_and_reserve_margin(user, 2 * BUY_MARGIN).unwrap();
+        state
+            .risk_engine
+            .check_and_reserve_margin(user, 2 * BUY_MARGIN)
+            .unwrap();
         let events = spawn_return(&state, cache.clone());
-        let unknown_id_cancel = || OmsReturnEvent::Order(OrderUpdateMsg::cancelled(child, 0, user as u64, 0.0, 1));
+        let unknown_id_cancel =
+            || OmsReturnEvent::Order(OrderUpdateMsg::cancelled(child, 0, user as u64, 0.0, 1));
         events.send(unknown_id_cancel()).unwrap();
         events.send(unknown_id_cancel()).unwrap();
 
-        let canceled = |frames: &[PersistFrame]| frames.iter().filter(|f| f.as_order_fill_v2().is_some_and(|u| {
-            let (id, status, reason) = (u.id, u.status, u.reason);
-            id == child as i64 && status == OrderStatus::Canceled.code() && reason == OrderReason::UserCanceled.code()
-        })).count();
+        let canceled = |frames: &[PersistFrame]| {
+            frames
+                .iter()
+                .filter(|f| {
+                    f.as_order_fill_v2().is_some_and(|u| {
+                        let (id, status, reason) = (u.id, u.status, u.reason);
+                        id == child as i64
+                            && status == OrderStatus::Canceled.code()
+                            && reason == OrderReason::UserCanceled.code()
+                    })
+                })
+                .count()
+        };
         let mut frames = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while canceled(&frames) == 0 || !cache.is_empty() {
-            assert!(std::time::Instant::now() < deadline, "the cancel was not processed");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cancel was not processed"
+            );
             frames.extend(drain_frames(&state));
             std::thread::yield_now();
         }
         // Let the duplicate through too.
         std::thread::sleep(std::time::Duration::from_millis(200));
         frames.extend(drain_frames(&state));
-        assert_eq!(order_margin(&state, user), BUY_MARGIN, "the child's margin is released once; the other order's stays");
+        assert_eq!(
+            order_margin(&state, user),
+            BUY_MARGIN,
+            "the child's margin is released once; the other order's stays"
+        );
         assert!(canceled(&frames) >= 1, "the row is closed canceled");
     }
 
     /// Rows of `frames` that close `order_id` canceled with `reason`.
     fn closed_with(frames: &[PersistFrame], order_id: u64, reason: OrderReason) -> usize {
-        frames.iter().filter(|f| f.as_order_fill_v2().is_some_and(|u| {
-            let (id, status, code) = (u.id, u.status, u.reason);
-            id == order_id as i64 && status == OrderStatus::Canceled.code() && code == reason.code()
-        })).count()
+        frames
+            .iter()
+            .filter(|f| {
+                f.as_order_fill_v2().is_some_and(|u| {
+                    let (id, status, code) = (u.id, u.status, u.reason);
+                    id == order_id as i64
+                        && status == OrderStatus::Canceled.code()
+                        && code == reason.code()
+                })
+            })
+            .count()
     }
 
     /// The engine's boot close of orders the OMS restored from PG at its
@@ -954,15 +1517,41 @@ mod tests {
         let (gtc, ioc) = (9_101_u64, 9_102_u64);
         let cache = Arc::new(DashMap::new());
         // As preload_open_orders restores them (an IOC holds no margin).
-        remember_runtime_order(&cache, gtc, user, 50_000.0, 0.01, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
-        remember_runtime_order(&cache, ioc, user, 50_000.0, 0.01, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::IOC, None);
+        remember_runtime_order(
+            &cache,
+            gtc,
+            user,
+            50_000.0,
+            0.01,
+            Side::Buy,
+            sym("BTC_USDT"),
+            BUY_MARGIN,
+            TimeInForce::GTC,
+            None,
+        );
+        remember_runtime_order(
+            &cache,
+            ioc,
+            user,
+            50_000.0,
+            0.01,
+            Side::Buy,
+            sym("BTC_USDT"),
+            0,
+            TimeInForce::IOC,
+            None,
+        );
         // The GTC order's margin plus another live order's, as rebuilt at boot.
-        state.risk_engine.check_and_reserve_margin(user, 2 * BUY_MARGIN).unwrap();
+        state
+            .risk_engine
+            .check_and_reserve_margin(user, 2 * BUY_MARGIN)
+            .unwrap();
         let mut ws = crate::risk::account_push::tests::connect(&state.user_tx, user, 64);
         let events = spawn_return(&state, cache.clone());
         for id in [gtc, ioc] {
             // As the engine sends it: the stored remaining quantity.
-            let close = OrderUpdateMsg::cancelled(id, 0, user as u64, 0.01, 1).with_cancel_reason(OrderReason::AdminCanceled);
+            let close = OrderUpdateMsg::cancelled(id, 0, user as u64, 0.01, 1)
+                .with_cancel_reason(OrderReason::AdminCanceled);
             events.send(OmsReturnEvent::Order(close)).unwrap();
         }
 
@@ -974,13 +1563,24 @@ mod tests {
                 && closed_with(&frames, ioc, OrderReason::AdminCanceled) == 1
         });
         assert!(cache.is_empty(), "both orders are forgotten");
-        assert_eq!(order_margin(&state, user), BUY_MARGIN, "the GTC margin is released; the other order's stays");
-        let updates: Vec<(u64, OrderStatus, Option<OrderReason>)> = std::iter::from_fn(|| ws.try_recv().ok())
-            .filter_map(|(frame, _)| ws_sbe::decode_order_update(&frame))
-            .map(|u| (u.order_id, u.status, u.reason))
-            .collect();
+        assert_eq!(
+            order_margin(&state, user),
+            BUY_MARGIN,
+            "the GTC margin is released; the other order's stays"
+        );
+        let updates: Vec<(u64, OrderStatus, Option<OrderReason>)> =
+            std::iter::from_fn(|| ws.try_recv().ok())
+                .filter_map(|(frame, _)| ws_sbe::decode_order_update(&frame))
+                .map(|u| (u.order_id, u.status, u.reason))
+                .collect();
         let admin = Some(OrderReason::AdminCanceled);
-        assert_eq!(updates, vec![(gtc, OrderStatus::Canceled, admin), (ioc, OrderStatus::Canceled, admin)]);
+        assert_eq!(
+            updates,
+            vec![
+                (gtc, OrderStatus::Canceled, admin),
+                (ioc, OrderStatus::Canceled, admin)
+            ]
+        );
     }
 
     /// The engine's boot close of an order this OMS placed and holds in
@@ -997,15 +1597,29 @@ mod tests {
         let cache = Arc::new(DashMap::new());
         let events = spawn_return(&state, cache.clone());
         let engine_order_id = 1_002;
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg::accepted(engine_order_id, order_id, uid as u64, 0))).unwrap();
-        wait_for("the order is accepted", || cache.contains_key(&engine_order_id));
-        let close = OrderUpdateMsg::cancelled(engine_order_id, 0, uid as u64, 0.01, 1).with_cancel_reason(OrderReason::AdminCanceled);
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg::accepted(
+                engine_order_id,
+                order_id,
+                uid as u64,
+                0,
+            )))
+            .unwrap();
+        wait_for("the order is accepted", || {
+            cache.contains_key(&engine_order_id)
+        });
+        let close = OrderUpdateMsg::cancelled(engine_order_id, 0, uid as u64, 0.01, 1)
+            .with_cancel_reason(OrderReason::AdminCanceled);
         events.send(OmsReturnEvent::Order(close)).unwrap();
 
         let frames = std::cell::RefCell::new(Vec::new());
         wait_for("the row is closed", || {
             frames.borrow_mut().extend(drain_frames(&state));
-            closed_with(&frames.borrow(), engine_order_id, OrderReason::AdminCanceled) == 1
+            closed_with(
+                &frames.borrow(),
+                engine_order_id,
+                OrderReason::AdminCanceled,
+            ) == 1
         });
         assert_eq!(order_margin(&state, uid), 0);
         assert!(!cache.contains_key(&engine_order_id));
@@ -1023,7 +1637,9 @@ mod tests {
         // Desk ids picked by the production ownership rule, whatever shard
         // count the environment sets; with a single shard every desk owns
         // every user and there is nothing to dedupe.
-        let owner = (0..64_u16).find(|&desk| is_user_owned_by_desk(user, desk)).expect("some desk owns the user");
+        let owner = (0..64_u16)
+            .find(|&desk| is_user_owned_by_desk(user, desk))
+            .expect("some desk owns the user");
         let Some(other) = (0..64_u16).find(|&desk| !is_user_owned_by_desk(user, desk)) else {
             eprintln!("skip: one shard, every desk owns every user");
             return;
@@ -1031,24 +1647,56 @@ mod tests {
         let mut desks = Vec::new();
         for desk_id in [owner, other] {
             let state = margin_state(user, 1_000);
-            state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+            state
+                .risk_engine
+                .check_and_reserve_margin(user, BUY_MARGIN)
+                .unwrap();
             let cache = Arc::new(DashMap::new());
             // As the desk boot preload restores it (every desk, every user).
-            remember_runtime_order(&cache, order, user, 50_000.0, 0.01, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
+            remember_runtime_order(
+                &cache,
+                order,
+                user,
+                50_000.0,
+                0.01,
+                Side::Buy,
+                sym("BTC_USDT"),
+                BUY_MARGIN,
+                TimeInForce::GTC,
+                None,
+            );
             let (events, rx) = crossbeam_channel::unbounded();
             {
                 let (s, cache) = (state.clone(), cache.clone());
                 // run_return_recv never returns; the thread ends with the test binary.
-                std::thread::spawn(move || run_return_recv(
-                    false, "test-return".into(), s.persist_pub.clone().unwrap(),
-                    s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
-                    cache, HashMap::new(), None, None, u64::from(desk_id),
-                    Some(rx), None, None, s.pending_meta.clone(), s.pending_orders.clone(),
-                    Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
-                    0, None,
-                ));
+                std::thread::spawn(move || {
+                    run_return_recv(
+                        false,
+                        "test-return".into(),
+                        s.persist_pub.clone().unwrap(),
+                        s.user_tx.clone(),
+                        s.risk_engine.clone(),
+                        s.exchange_config.clone(),
+                        cache,
+                        HashMap::new(),
+                        None,
+                        None,
+                        u64::from(desk_id),
+                        Some(rx),
+                        None,
+                        None,
+                        s.pending_meta.clone(),
+                        s.pending_orders.clone(),
+                        Arc::new(DashMap::new()),
+                        Arc::new(DashMap::new()),
+                        Arc::new(DashMap::new()),
+                        0,
+                        None,
+                    )
+                });
             }
-            let close = OrderUpdateMsg::cancelled(order, 0, user as u64, 0.01, 1).with_cancel_reason(OrderReason::AdminCanceled);
+            let close = OrderUpdateMsg::cancelled(order, 0, user as u64, 0.01, 1)
+                .with_cancel_reason(OrderReason::AdminCanceled);
             events.send(OmsReturnEvent::Order(close)).unwrap();
             desks.push((state, cache, events));
         }
@@ -1059,14 +1707,25 @@ mod tests {
             frames.borrow_mut().extend(drain_frames(owner_state));
             closed_with(&frames.borrow(), order, OrderReason::AdminCanceled) == 1
         });
-        assert_eq!(order_margin(owner_state, user), 0, "the owner desk releases the margin");
+        assert_eq!(
+            order_margin(owner_state, user),
+            0,
+            "the owner desk releases the margin"
+        );
         assert!(owner_cache.is_empty());
 
         // The other desk drops it: wait for its thread to have seen it.
         std::thread::sleep(std::time::Duration::from_millis(200));
         let (other_state, other_cache, _) = &desks[1];
-        assert!(drain_frames(other_state).is_empty(), "no frame from a desk that does not own the user");
-        assert_eq!(order_margin(other_state, user), BUY_MARGIN, "nothing released twice");
+        assert!(
+            drain_frames(other_state).is_empty(),
+            "no frame from a desk that does not own the user"
+        );
+        assert_eq!(
+            order_margin(other_state, user),
+            BUY_MARGIN,
+            "nothing released twice"
+        );
         assert!(other_cache.contains_key(&order));
     }
 
@@ -1075,17 +1734,41 @@ mod tests {
     /// nothing: the release sites must not trust it.
     fn register_liquidation(state: &AppState, order_id: u64, user: i64, qty: f64) {
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
-        state.pending_meta.insert(order_id, lightning_transport::OrderMeta {
-            initial_margin_atoms: BUY_MARGIN,
-            ..liquidation_order_meta(user, sym("BTC_USDT"), Side::Sell, rules.price_to_ticks(LIQ_PRICE).unwrap(), qty)
-        });
+        state.pending_meta.insert(
+            order_id,
+            lightning_transport::OrderMeta {
+                initial_margin_atoms: BUY_MARGIN,
+                ..liquidation_order_meta(
+                    user,
+                    sym("BTC_USDT"),
+                    Side::Sell,
+                    rules.price_to_ticks(LIQ_PRICE).unwrap(),
+                    qty,
+                )
+            },
+        );
     }
 
-    fn liq_update(kind: u8, order_id: u64, user: i64, fill_qty: f64, remaining_qty: f64) -> OmsReturnEvent {
+    fn liq_update(
+        kind: u8,
+        order_id: u64,
+        user: i64,
+        fill_qty: f64,
+        remaining_qty: f64,
+    ) -> OmsReturnEvent {
         OmsReturnEvent::Order(OrderUpdateMsg {
-            kind, reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
-            order_id, client_order_id: order_id, participant_id: user as u64,
-            fill_price: LIQ_PRICE, fill_qty, remaining_qty, timestamp: 0,
+            kind,
+            reject_reason: 0,
+            exact_reason: 0,
+            _pad1: [0; 5],
+            sequence: 0,
+            order_id,
+            client_order_id: order_id,
+            participant_id: user as u64,
+            fill_price: LIQ_PRICE,
+            fill_qty,
+            remaining_qty,
+            timestamp: 0,
         })
     }
 
@@ -1098,30 +1781,61 @@ mod tests {
         let user = 7;
         let state = margin_state(user, 1_000);
         let cache = Arc::new(DashMap::new());
-        remember_runtime_order(&cache, 77, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::FOK, None);
+        remember_runtime_order(
+            &cache,
+            77,
+            user,
+            FILL_PRICE,
+            FILL_QTY,
+            Side::Buy,
+            sym("BTC_USDT"),
+            0,
+            TimeInForce::FOK,
+            None,
+        );
         let events = spawn_return(&state, cache.clone());
-        let rejected = |id: u64| OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Rejected.code(),
-            reject_reason: lightning_transport::reject_wire::NOT_FILLED, exact_reason: 0,
-            _pad1: [0; 5], sequence: 0, order_id: 0, client_order_id: id,
-            participant_id: user as u64, fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.0, timestamp: 0,
-        });
+        let rejected = |id: u64| {
+            OmsReturnEvent::Order(OrderUpdateMsg {
+                kind: OrderUpdateKind::Rejected.code(),
+                reject_reason: lightning_transport::reject_wire::NOT_FILLED,
+                exact_reason: 0,
+                _pad1: [0; 5],
+                sequence: 0,
+                order_id: 0,
+                client_order_id: id,
+                participant_id: user as u64,
+                fill_price: 0.0,
+                fill_qty: 0.0,
+                remaining_qty: 0.0,
+                timestamp: 0,
+            })
+        };
         events.send(rejected(78)).unwrap(); // never known here
         events.send(rejected(77)).unwrap();
 
         let frames = std::cell::RefCell::new(Vec::new());
         wait_for("the known order's row is closed", || {
             frames.borrow_mut().extend(drain_frames(&state));
-            frames.borrow().iter().any(|f| f.as_order_fill_v2().is_some_and(|p| p.id == 77))
+            frames
+                .borrow()
+                .iter()
+                .any(|f| f.as_order_fill_v2().is_some_and(|p| p.id == 77))
         });
         let frames = frames.into_inner();
         let rows: Vec<(i64, u8, u8)> = frames
             .iter()
             .filter_map(|f| f.as_order_fill_v2().map(|p| (p.id, p.status, p.reason)))
-            .chain(frames.iter().filter_map(|f| f.as_order_upsert_v2().map(|p| (p.id, p.status, p.reason))))
+            .chain(
+                frames
+                    .iter()
+                    .filter_map(|f| f.as_order_upsert_v2().map(|p| (p.id, p.status, p.reason))),
+            )
             .collect();
         let fok_not_filled = OrderReason::FokNotFilled.code();
-        assert_eq!(rows, vec![(77, OrderStatus::Canceled.code(), fok_not_filled)]);
+        assert_eq!(
+            rows,
+            vec![(77, OrderStatus::Canceled.code(), fok_not_filled)]
+        );
     }
 
     fn wait_for(what: &str, done: impl Fn() -> bool) {
@@ -1140,15 +1854,39 @@ mod tests {
         let user = 7;
         let state = margin_state(user, 1_000);
         let cache = Arc::new(DashMap::new());
-        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
-        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+        remember_runtime_order(
+            &cache,
+            500,
+            user,
+            FILL_PRICE,
+            FILL_QTY,
+            Side::Buy,
+            sym("BTC_USDT"),
+            BUY_MARGIN,
+            TimeInForce::GTC,
+            None,
+        );
+        state
+            .risk_engine
+            .check_and_reserve_margin(user, BUY_MARGIN)
+            .unwrap();
         let before = state.risk_engine.account_view(user).unwrap();
         let events = spawn_return(&state, cache);
 
         for order_id in 900..903 {
-            state.risk_engine.set_account_status(user, RiskStatus::Liquidating);
+            state
+                .risk_engine
+                .set_account_status(user, RiskStatus::Liquidating);
             register_liquidation(&state, order_id, user, FILL_QTY);
-            events.send(liq_update(OrderUpdateKind::Canceled.code(), order_id, user, 0.0, FILL_QTY)).unwrap();
+            events
+                .send(liq_update(
+                    OrderUpdateKind::Canceled.code(),
+                    order_id,
+                    user,
+                    0.0,
+                    FILL_QTY,
+                ))
+                .unwrap();
             wait_for("cancel handled", || {
                 state.risk_engine.account_view(user).unwrap().status == RiskStatus::MarginCall
             });
@@ -1169,24 +1907,74 @@ mod tests {
         let state = margin_state(user, 1_000);
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         let lots = rules.quantity_to_lots(FILL_QTY).unwrap();
-        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+        state
+            .risk_engine
+            .check_and_reserve_margin(user, BUY_MARGIN)
+            .unwrap();
         state.risk_engine.on_fill(
-            user, sym("BTC_USDT"), Side::Buy, rules.price_to_ticks(FILL_PRICE).unwrap(), lots, BUY_MARGIN,
-            rules.notional_scale, rules.default_leverage, rules.maintenance_rate_bps, 0,
+            user,
+            sym("BTC_USDT"),
+            Side::Buy,
+            rules.price_to_ticks(FILL_PRICE).unwrap(),
+            lots,
+            BUY_MARGIN,
+            rules.notional_scale,
+            rules.default_leverage,
+            rules.maintenance_rate_bps,
+            0,
         );
         let cache = Arc::new(DashMap::new());
-        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
-        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
-        assert_eq!(state.risk_engine.account_view(user).unwrap().used_margin, BUY_MARGIN);
+        remember_runtime_order(
+            &cache,
+            500,
+            user,
+            FILL_PRICE,
+            FILL_QTY,
+            Side::Buy,
+            sym("BTC_USDT"),
+            BUY_MARGIN,
+            TimeInForce::GTC,
+            None,
+        );
+        state
+            .risk_engine
+            .check_and_reserve_margin(user, BUY_MARGIN)
+            .unwrap();
+        assert_eq!(
+            state.risk_engine.account_view(user).unwrap().used_margin,
+            BUY_MARGIN
+        );
         let events = spawn_return(&state, cache.clone());
 
         let order_id = 950;
-        state.risk_engine.set_account_status(user, lightning_domain::risk::RiskStatus::Liquidating);
+        state
+            .risk_engine
+            .set_account_status(user, lightning_domain::risk::RiskStatus::Liquidating);
         register_liquidation(&state, order_id, user, FILL_QTY);
-        events.send(liq_update(OrderUpdateKind::Accepted.code(), order_id, user, 0.0, FILL_QTY)).unwrap();
-        events.send(liq_update(OrderUpdateKind::Filled.code(), order_id, user, FILL_QTY, 0.0)).unwrap();
+        events
+            .send(liq_update(
+                OrderUpdateKind::Accepted.code(),
+                order_id,
+                user,
+                0.0,
+                FILL_QTY,
+            ))
+            .unwrap();
+        events
+            .send(liq_update(
+                OrderUpdateKind::Filled.code(),
+                order_id,
+                user,
+                FILL_QTY,
+                0.0,
+            ))
+            .unwrap();
         wait_for("liquidation settled", || {
-            state.risk_engine.positions.get(&(user, sym("BTC_USDT"))).is_none()
+            state
+                .risk_engine
+                .positions
+                .get(&(user, sym("BTC_USDT")))
+                .is_none()
                 && !cache.contains_key(&order_id)
         });
 
@@ -1212,8 +2000,22 @@ mod tests {
 
     /// Resting sell of the maker, as the entry path would have left it.
     fn rest_maker_order(state: &AppState, cache: &DashMap<u64, OrderRuntimeMeta>) {
-        remember_runtime_order(cache, MAKER_ORDER, MAKER, FILL_PRICE, FILL_QTY, Side::Sell, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
-        state.risk_engine.check_and_reserve_margin(MAKER, BUY_MARGIN).unwrap();
+        remember_runtime_order(
+            cache,
+            MAKER_ORDER,
+            MAKER,
+            FILL_PRICE,
+            FILL_QTY,
+            Side::Sell,
+            sym("BTC_USDT"),
+            BUY_MARGIN,
+            TimeInForce::GTC,
+            None,
+        );
+        state
+            .risk_engine
+            .check_and_reserve_margin(MAKER, BUY_MARGIN)
+            .unwrap();
     }
 
     fn spawn_market_recv(
@@ -1227,20 +2029,44 @@ mod tests {
         let s = state.clone();
         let rt = tokio::runtime::Handle::current();
         // run_market_recv never returns; the thread ends with the test binary.
-        std::thread::spawn(move || run_market_recv(
-            "test-market".into(), None, None, Some(trades), cache, desk_id, oms_mode,
-            s.persist_pub.clone().unwrap(), public_market_data, s.market_fanout.clone(),
-            s.last_trade_price.clone(), s.last_ticker.clone(),
-            s.user_tx.clone(), s.risk_engine.clone(),
-            s.exchange_config.clone(), None, 50, Arc::new(DashMap::new()),
-            Arc::new(AtomicU64::new(0)), s.last_depth.clone(), rt, None,
-        ));
+        std::thread::spawn(move || {
+            run_market_recv(
+                "test-market".into(),
+                None,
+                None,
+                Some(trades),
+                cache,
+                desk_id,
+                oms_mode,
+                s.persist_pub.clone().unwrap(),
+                public_market_data,
+                s.market_fanout.clone(),
+                s.last_trade_price.clone(),
+                s.last_ticker.clone(),
+                s.user_tx.clone(),
+                s.risk_engine.clone(),
+                s.exchange_config.clone(),
+                None,
+                50,
+                Arc::new(DashMap::new()),
+                Arc::new(AtomicU64::new(0)),
+                s.last_depth.clone(),
+                rt,
+                None,
+            )
+        });
     }
 
     fn trade_notification() -> lightning_transport::wire::sbe::TradeNotification {
         lightning_transport::wire::sbe::TradeNotification {
-            sequence: 1, taker_order_id: 600, maker_order_id: MAKER_ORDER,
-            price: FILL_PRICE, quantity: FILL_QTY, side: lightning_transport::side_to_wire(Side::Buy), _pad: [0; 7], symbol: sym("BTC_USDT"),
+            sequence: 1,
+            taker_order_id: 600,
+            maker_order_id: MAKER_ORDER,
+            price: FILL_PRICE,
+            quantity: FILL_QTY,
+            side: lightning_transport::side_to_wire(Side::Buy),
+            _pad: [0; 7],
+            symbol: sym("BTC_USDT"),
         }
     }
 
@@ -1260,18 +2086,29 @@ mod tests {
     }
 
     fn position_frame_for(frames: &[PersistFrame], uid: i64) -> bool {
-        frames.iter().any(|f| f.as_position_upsert().is_some_and(|p| {
-            let user_id = p.user_id;
-            user_id == uid
-        }))
+        frames.iter().any(|f| {
+            f.as_position_upsert().is_some_and(|p| {
+                let user_id = p.user_id;
+                user_id == uid
+            })
+        })
     }
 
     fn assert_settled_in_trading_accounts_only(state: &AppState, frames: &[PersistFrame]) {
         for uid in [TAKER, MAKER] {
-            assert!(state.risk_engine.positions.get(&(uid, sym("BTC_USDT"))).is_some());
+            assert!(
+                state
+                    .risk_engine
+                    .positions
+                    .get(&(uid, sym("BTC_USDT")))
+                    .is_some()
+            );
         }
         assert_eq!(order_margin(state, MAKER), 0);
-        assert!(frames.iter().all(|f| f.as_account_set().is_none()), "wallet frame published");
+        assert!(
+            frames.iter().all(|f| f.as_account_set().is_none()),
+            "wallet frame published"
+        );
     }
 
     /// OMS binary: the taker's fill arrives as its order update, the
@@ -1295,36 +2132,89 @@ mod tests {
             let (events, rx) = crossbeam_channel::unbounded();
             let (public, public_rx) = crossbeam_channel::unbounded();
             if public_market_data {
-                spawn_market_recv(&state, meta_cache.clone(), true, true, public_rx, state.desk_id as u64);
+                spawn_market_recv(
+                    &state,
+                    meta_cache.clone(),
+                    true,
+                    true,
+                    public_rx,
+                    state.desk_id as u64,
+                );
             }
             {
                 let s = state.clone();
                 let locks = locks.clone();
                 let meta_cache = meta_cache.clone();
                 // run_return_recv never returns; the thread ends with the test binary.
-                std::thread::spawn(move || run_return_recv(
-                    true, "test-return".into(), s.persist_pub.clone().unwrap(),
-                    s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
-                    meta_cache, HashMap::new(), None, None, s.desk_id as u64,
-                    Some(rx), Some(locks), None, s.pending_meta.clone(), s.pending_orders.clone(),
-                    Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
-                    0, None,
-                ));
+                std::thread::spawn(move || {
+                    run_return_recv(
+                        true,
+                        "test-return".into(),
+                        s.persist_pub.clone().unwrap(),
+                        s.user_tx.clone(),
+                        s.risk_engine.clone(),
+                        s.exchange_config.clone(),
+                        meta_cache,
+                        HashMap::new(),
+                        None,
+                        None,
+                        s.desk_id as u64,
+                        Some(rx),
+                        Some(locks),
+                        None,
+                        s.pending_meta.clone(),
+                        s.pending_orders.clone(),
+                        Arc::new(DashMap::new()),
+                        Arc::new(DashMap::new()),
+                        Arc::new(DashMap::new()),
+                        0,
+                        None,
+                    )
+                });
             }
             let engine_order_id = 600;
             let update = |kind, fill_qty, remaining_qty| OrderUpdateMsg {
-                kind, reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
-                order_id: engine_order_id, client_order_id: order_id, participant_id: TAKER as u64,
-                fill_price: FILL_PRICE, fill_qty, remaining_qty, timestamp: 0,
+                kind,
+                reject_reason: 0,
+                exact_reason: 0,
+                _pad1: [0; 5],
+                sequence: 0,
+                order_id: engine_order_id,
+                client_order_id: order_id,
+                participant_id: TAKER as u64,
+                fill_price: FILL_PRICE,
+                fill_qty,
+                remaining_qty,
+                timestamp: 0,
             };
-            events.send(OmsReturnEvent::Order(update(OrderUpdateKind::Accepted.code(), 0.0, FILL_QTY))).unwrap();
-            events.send(OmsReturnEvent::Trade(SettleTradeEntry {
-                sequence: 1, taker_id: engine_order_id as i64, maker_id: MAKER_ORDER as i64,
-                taker_uid: TAKER, maker_uid: MAKER, price: FILL_PRICE, qty: FILL_QTY, side: Side::Buy,
-                symbol: sym("BTC_USDT"),
-            })).unwrap();
+            events
+                .send(OmsReturnEvent::Order(update(
+                    OrderUpdateKind::Accepted.code(),
+                    0.0,
+                    FILL_QTY,
+                )))
+                .unwrap();
+            events
+                .send(OmsReturnEvent::Trade(SettleTradeEntry {
+                    sequence: 1,
+                    taker_id: engine_order_id as i64,
+                    maker_id: MAKER_ORDER as i64,
+                    taker_uid: TAKER,
+                    maker_uid: MAKER,
+                    price: FILL_PRICE,
+                    qty: FILL_QTY,
+                    side: Side::Buy,
+                    symbol: sym("BTC_USDT"),
+                }))
+                .unwrap();
             public.send(trade_notification()).unwrap();
-            events.send(OmsReturnEvent::Order(update(OrderUpdateKind::Filled.code(), FILL_QTY, 0.0))).unwrap();
+            events
+                .send(OmsReturnEvent::Order(update(
+                    OrderUpdateKind::Filled.code(),
+                    FILL_QTY,
+                    0.0,
+                )))
+                .unwrap();
 
             let frames = frames_until(&state, |frames| {
                 position_frame_for(frames, TAKER) && position_frame_for(frames, MAKER)
@@ -1349,76 +2239,184 @@ mod tests {
         let order_id = *state.pending_meta.iter().next().unwrap().key();
         let meta_cache = Arc::new(DashMap::new());
         rest_maker_order(&state, &meta_cache);
-        let fund_before = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
+        let fund_before = state
+            .risk_engine
+            .insurance_fund_atoms
+            .load(Ordering::Relaxed);
 
         let (events, rx) = crossbeam_channel::unbounded();
         {
             let s = state.clone();
             let locks = locks.clone();
             // run_return_recv never returns; the thread ends with the test binary.
-            std::thread::spawn(move || run_return_recv(
-                true, "test-return".into(), s.persist_pub.clone().unwrap(),
-                s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
-                meta_cache, HashMap::new(), None, None, s.desk_id as u64,
-                Some(rx), Some(locks), None, s.pending_meta.clone(), s.pending_orders.clone(),
-                Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
-                0, None,
-            ));
+            std::thread::spawn(move || {
+                run_return_recv(
+                    true,
+                    "test-return".into(),
+                    s.persist_pub.clone().unwrap(),
+                    s.user_tx.clone(),
+                    s.risk_engine.clone(),
+                    s.exchange_config.clone(),
+                    meta_cache,
+                    HashMap::new(),
+                    None,
+                    None,
+                    s.desk_id as u64,
+                    Some(rx),
+                    Some(locks),
+                    None,
+                    s.pending_meta.clone(),
+                    s.pending_orders.clone(),
+                    Arc::new(DashMap::new()),
+                    Arc::new(DashMap::new()),
+                    Arc::new(DashMap::new()),
+                    0,
+                    None,
+                )
+            });
         }
         // As the engine sends a crossing order: its execution against the
         // maker (trade 31), then its terminal update, both under the OMS
         // order id.
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
-            order_id, MAKER_ORDER, TAKER as u64, FILL_PRICE, FILL_QTY, 0, 31,
-        ))).unwrap();
-        events.send(OmsReturnEvent::Trade(SettleTradeEntry {
-            sequence: 31, taker_id: order_id as i64, maker_id: MAKER_ORDER as i64,
-            taker_uid: TAKER, maker_uid: MAKER, price: FILL_PRICE, qty: FILL_QTY, side: Side::Buy,
-            symbol: sym("BTC_USDT"),
-        })).unwrap();
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
-            order_id, client_order_id: order_id, participant_id: TAKER as u64,
-            fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 1_700_000_000_123_000_000,
-        })).unwrap();
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
+                order_id,
+                MAKER_ORDER,
+                TAKER as u64,
+                FILL_PRICE,
+                FILL_QTY,
+                0,
+                31,
+            )))
+            .unwrap();
+        events
+            .send(OmsReturnEvent::Trade(SettleTradeEntry {
+                sequence: 31,
+                taker_id: order_id as i64,
+                maker_id: MAKER_ORDER as i64,
+                taker_uid: TAKER,
+                maker_uid: MAKER,
+                price: FILL_PRICE,
+                qty: FILL_QTY,
+                side: Side::Buy,
+                symbol: sym("BTC_USDT"),
+            }))
+            .unwrap();
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+                kind: OrderUpdateKind::Filled.code(),
+                reject_reason: 0,
+                exact_reason: 0,
+                _pad1: [0; 5],
+                sequence: 0,
+                order_id,
+                client_order_id: order_id,
+                participant_id: TAKER as u64,
+                fill_price: FILL_PRICE,
+                fill_qty: FILL_QTY,
+                remaining_qty: 0.0,
+                timestamp: 1_700_000_000_123_000_000,
+            }))
+            .unwrap();
 
         let fill_of = |frames: &[PersistFrame], liquidity: lightning_model::Liquidity| {
-            frames.iter().filter_map(|f| f.as_fill_insert()).find(|p| p.liquidity == liquidity.code())
+            frames
+                .iter()
+                .filter_map(|f| f.as_fill_insert())
+                .find(|p| p.liquidity == liquidity.code())
         };
         let frames = frames_until(&state, |frames| {
             fill_of(frames, lightning_model::Liquidity::Taker).is_some()
                 && fill_of(frames, lightning_model::Liquidity::Maker).is_some()
         });
-        assert_eq!(frames.iter().filter(|f| f.as_fill_insert().is_some()).count(), 2, "one fill per side");
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f.as_fill_insert().is_some())
+                .count(),
+            2,
+            "one fill per side"
+        );
         let taker = fill_of(&frames, lightning_model::Liquidity::Taker).unwrap();
         let maker = fill_of(&frames, lightning_model::Liquidity::Maker).unwrap();
-        let (t_trade, t_order, t_user, t_side, t_fee, t_pnl, t_ts) =
-            (taker.trade_id, taker.order_id, taker.user_id, taker.side, taker.fee_atoms, taker.realized_pnl_atoms, taker.ts_ms);
-        assert_eq!((t_trade, t_order, t_user, t_side), (31, order_id as i64, TAKER, Side::Buy.code()));
-        assert_eq!((t_pnl, t_ts), (0, 1_700_000_000_123), "an opening fill realizes nothing; engine time in ms");
-        let (m_trade, m_order, m_user, m_side, m_fee) =
-            (maker.trade_id, maker.order_id, maker.user_id, maker.side, maker.fee_atoms);
-        assert_eq!((m_trade, m_order, m_user, m_side), (31, MAKER_ORDER as i64, MAKER, Side::Sell.code()));
+        let (t_trade, t_order, t_user, t_side, t_fee, t_pnl, t_ts) = (
+            taker.trade_id,
+            taker.order_id,
+            taker.user_id,
+            taker.side,
+            taker.fee_atoms,
+            taker.realized_pnl_atoms,
+            taker.ts_ms,
+        );
+        assert_eq!(
+            (t_trade, t_order, t_user, t_side),
+            (31, order_id as i64, TAKER, Side::Buy.code())
+        );
+        assert_eq!(
+            (t_pnl, t_ts),
+            (0, 1_700_000_000_123),
+            "an opening fill realizes nothing; engine time in ms"
+        );
+        let (m_trade, m_order, m_user, m_side, m_fee) = (
+            maker.trade_id,
+            maker.order_id,
+            maker.user_id,
+            maker.side,
+            maker.fee_atoms,
+        );
+        assert_eq!(
+            (m_trade, m_order, m_user, m_side),
+            (31, MAKER_ORDER as i64, MAKER, Side::Sell.code())
+        );
         for fill in [taker, maker] {
             let (symbol, price, qty) = (fill.symbol, fill.price_atoms, fill.quantity_atoms);
-            assert_eq!((symbol, price, qty), (sym("BTC_USDT"), 5_000_000_000_000, 1_000_000));
+            assert_eq!(
+                (symbol, price, qty),
+                (sym("BTC_USDT"), 5_000_000_000_000, 1_000_000)
+            );
         }
         assert_eq!(t_fee, fee_of_one_fill(&state, true));
         assert_eq!(m_fee, fee_of_one_fill(&state, false));
         assert!(t_fee > 0 && m_fee > 0, "fees under the default rates");
-        let fund_after = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
+        let fund_after = state
+            .risk_engine
+            .insurance_fund_atoms
+            .load(Ordering::Relaxed);
         assert_eq!(fund_after - fund_before, t_fee + m_fee);
         // The trade row from both sides' paths: the same row but for the
         // publisher's own time.
-        let trades: Vec<_> = frames.iter().filter_map(|f| f.as_trade_insert_v2()).collect();
-        assert_eq!(trades.len(), 2, "the taker's and the maker's paths each publish it");
+        let trades: Vec<_> = frames
+            .iter()
+            .filter_map(|f| f.as_trade_insert_v2())
+            .collect();
+        assert_eq!(
+            trades.len(),
+            2,
+            "the taker's and the maker's paths each publish it"
+        );
         let content = |p: &lightning_transport::wire::persist_event::TradeInsertV2Payload| {
-            (p.symbol, p.trade_id, p.buy_order_id, p.sell_order_id, p.price_atoms, p.quantity_atoms, p.taker_side)
+            (
+                p.symbol,
+                p.trade_id,
+                p.buy_order_id,
+                p.sell_order_id,
+                p.price_atoms,
+                p.quantity_atoms,
+                p.taker_side,
+            )
         };
         assert_eq!(content(&trades[0]), content(&trades[1]));
         assert_eq!(
             content(&trades[0]),
-            (sym("BTC_USDT"), 31, order_id as i64, MAKER_ORDER as i64, 5_000_000_000_000, 1_000_000, Side::Buy.code()),
+            (
+                sym("BTC_USDT"),
+                31,
+                order_id as i64,
+                MAKER_ORDER as i64,
+                5_000_000_000_000,
+                1_000_000,
+                Side::Buy.code()
+            ),
         );
 
         // The taker's ORDER_UPDATE names the trade.
@@ -1446,42 +2444,96 @@ mod tests {
         let order_id = *state.pending_meta.iter().next().unwrap().key();
         let events = spawn_return(&state, Arc::new(DashMap::new()));
         // (maker order, price, qty, trade id); quantities add up to 0.01.
-        let sweep = [(501u64, 49_990.0, 0.003, 1u64), (502, 50_000.0, 0.003, 2), (503, 50_010.0, 0.004, 3)];
+        let sweep = [
+            (501u64, 49_990.0, 0.003, 1u64),
+            (502, 50_000.0, 0.003, 2),
+            (503, 50_010.0, 0.004, 3),
+        ];
         for (maker, price, qty, trade_id) in sweep {
-            events.send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
-                order_id, maker, TAKER as u64, price, qty, 0, trade_id,
-            ))).unwrap();
+            events
+                .send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
+                    order_id,
+                    maker,
+                    TAKER as u64,
+                    price,
+                    qty,
+                    0,
+                    trade_id,
+                )))
+                .unwrap();
         }
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
-            order_id, client_order_id: order_id, participant_id: TAKER as u64,
-            fill_price: 50_010.0, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
-        })).unwrap();
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+                kind: OrderUpdateKind::Filled.code(),
+                reject_reason: 0,
+                exact_reason: 0,
+                _pad1: [0; 5],
+                sequence: 0,
+                order_id,
+                client_order_id: order_id,
+                participant_id: TAKER as u64,
+                fill_price: 50_010.0,
+                fill_qty: FILL_QTY,
+                remaining_qty: 0.0,
+                timestamp: 0,
+            }))
+            .unwrap();
 
-        let frames = frames_until(&state, |frames| frames.iter().filter(|f| f.as_fill_insert().is_some()).count() == 3);
+        let frames = frames_until(&state, |frames| {
+            frames
+                .iter()
+                .filter(|f| f.as_fill_insert().is_some())
+                .count()
+                == 3
+        });
         let fills: Vec<_> = frames.iter().filter_map(|f| f.as_fill_insert()).collect();
-        let trades: Vec<_> = frames.iter().filter_map(|f| f.as_trade_insert_v2()).collect();
+        let trades: Vec<_> = frames
+            .iter()
+            .filter_map(|f| f.as_trade_insert_v2())
+            .collect();
         assert_eq!((fills.len(), trades.len()), (3, 3));
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         let (_, taker_rate) = state.exchange_config.fee_rates_e6("BTC_USDT");
         for (i, (maker, price, qty, trade_id)) in sweep.into_iter().enumerate() {
             let notional = lightning_domain::risk::calc::calc_notional_atoms(
-                rules.price_to_ticks(price).unwrap(), rules.quantity_to_lots(qty).unwrap(), rules.notional_scale,
+                rules.price_to_ticks(price).unwrap(),
+                rules.quantity_to_lots(qty).unwrap(),
+                rules.notional_scale,
             );
             let fee = lightning_domain::risk::calc::fee_atoms_e6(notional, taker_rate);
             let f = fills[i];
-            let (id, liquidity, order, user, price_atoms, qty_atoms, fee_atoms) =
-                (f.trade_id, f.liquidity, f.order_id, f.user_id, f.price_atoms, f.quantity_atoms, f.fee_atoms);
-            assert_eq!((id, liquidity, order, user), (trade_id, 2, order_id as i64, TAKER), "fill {i}");
+            let (id, liquidity, order, user, price_atoms, qty_atoms, fee_atoms) = (
+                f.trade_id,
+                f.liquidity,
+                f.order_id,
+                f.user_id,
+                f.price_atoms,
+                f.quantity_atoms,
+                f.fee_atoms,
+            );
+            assert_eq!(
+                (id, liquidity, order, user),
+                (trade_id, 2, order_id as i64, TAKER),
+                "fill {i}"
+            );
             assert_eq!(
                 (price_atoms, qty_atoms, fee_atoms),
-                ((price * 1e8).round() as i64, (qty * 1e8).round() as i64, fee),
+                (
+                    (price * 1e8).round() as i64,
+                    (qty * 1e8).round() as i64,
+                    fee
+                ),
                 "fill {i}",
             );
             assert!(fee > 0, "fill {i}");
             let t = trades[i];
-            let (id, buy, sell, t_price) = (t.trade_id, t.buy_order_id, t.sell_order_id, t.price_atoms);
-            assert_eq!((id, buy, sell, t_price), (trade_id, order_id as i64, maker as i64, price_atoms), "trade {i}");
+            let (id, buy, sell, t_price) =
+                (t.trade_id, t.buy_order_id, t.sell_order_id, t.price_atoms);
+            assert_eq!(
+                (id, buy, sell, t_price),
+                (trade_id, order_id as i64, maker as i64, price_atoms),
+                "trade {i}"
+            );
         }
     }
 
@@ -1494,71 +2546,156 @@ mod tests {
         let locks = crate::gateway_link::new_user_locks();
         oms_command(&state, &locks, TAKER, BUY).await;
         let order_id = *state.pending_meta.iter().next().unwrap().key();
-        let fund_before = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
+        let fund_before = state
+            .risk_engine
+            .insurance_fund_atoms
+            .load(Ordering::Relaxed);
         let missing_before = fill_missing_trade_id_count();
         let events = spawn_return(&state, Arc::new(DashMap::new()));
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
-            order_id, MAKER_ORDER, TAKER as u64, FILL_PRICE, FILL_QTY, 0, 0,
-        ))).unwrap();
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
-            order_id, client_order_id: order_id, participant_id: TAKER as u64,
-            fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
-        })).unwrap();
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
+                order_id,
+                MAKER_ORDER,
+                TAKER as u64,
+                FILL_PRICE,
+                FILL_QTY,
+                0,
+                0,
+            )))
+            .unwrap();
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+                kind: OrderUpdateKind::Filled.code(),
+                reject_reason: 0,
+                exact_reason: 0,
+                _pad1: [0; 5],
+                sequence: 0,
+                order_id,
+                client_order_id: order_id,
+                participant_id: TAKER as u64,
+                fill_price: FILL_PRICE,
+                fill_qty: FILL_QTY,
+                remaining_qty: 0.0,
+                timestamp: 0,
+            }))
+            .unwrap();
 
         let frames = frames_until(&state, |frames| position_frame_for(frames, TAKER));
-        assert!(frames.iter().all(|f| f.as_fill_insert().is_none()), "no fill row without a trade id");
-        assert!(state.risk_engine.positions.get(&(TAKER, sym("BTC_USDT"))).is_some(), "the fill settled");
-        let fund_after = state.risk_engine.insurance_fund_atoms.load(Ordering::Relaxed);
-        assert_eq!(fund_after - fund_before, fee_of_one_fill(&state, true), "the fee was charged");
-        assert!(fill_missing_trade_id_count() > missing_before, "the skipped row is counted");
+        assert!(
+            frames.iter().all(|f| f.as_fill_insert().is_none()),
+            "no fill row without a trade id"
+        );
+        assert!(
+            state
+                .risk_engine
+                .positions
+                .get(&(TAKER, sym("BTC_USDT")))
+                .is_some(),
+            "the fill settled"
+        );
+        let fund_after = state
+            .risk_engine
+            .insurance_fund_atoms
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            fund_after - fund_before,
+            fee_of_one_fill(&state, true),
+            "the fee was charged"
+        );
+        assert!(
+            fill_missing_trade_id_count() > missing_before,
+            "the skipped row is counted"
+        );
     }
 
     /// A maker fill publishes the maker's fill row and the trade row, both
     /// under the trade's id, and tells the maker the trade id.
     #[test]
     fn maker_settlement_publishes_fill_and_trade() {
+        use crate::exchange_config::ExchangeConfig;
         use crate::risk::account_push::tests::connect;
         use lightning_domain::risk::RiskEngine;
         use lightning_transport::wire::ws_sbe;
-        use crate::exchange_config::ExchangeConfig;
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Sell, symbol, 0, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            1,
+            100.0,
+            2.0,
+            Side::Sell,
+            symbol,
+            0,
+            TimeInForce::GTC,
+            None,
+        );
         let users = crate::entry::rest::UserTxRegistry::new();
         let mut rx = connect(&users, 1, 8);
         let risk = Arc::new(RiskEngine::new());
         risk.initialize_account(1, 100_000_000_000);
         let config = Arc::new(ExchangeConfig::new());
         let fill = SettleTradeEntry {
-            sequence: 17, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 2,
-            price: 100.0, qty: 2.0, side: Side::Buy, symbol,
+            sequence: 17,
+            maker_id: 5,
+            maker_uid: 1,
+            taker_id: 7,
+            taker_uid: 2,
+            price: 100.0,
+            qty: 2.0,
+            side: Side::Buy,
+            symbol,
         };
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(64));
 
-        db_batch_settle_trade([fill; 64], 1, &users, &persist, &risk, &config, &cache, None);
+        db_batch_settle_trade(
+            [fill; 64], 1, &users, &persist, &risk, &config, &cache, None,
+        );
 
         let frames: Vec<PersistFrame> = std::iter::from_fn(|| persist.pop()).collect();
         let fills: Vec<_> = frames.iter().filter_map(|f| f.as_fill_insert()).collect();
         assert_eq!(fills.len(), 1);
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         let notional = lightning_domain::risk::calc::calc_notional_atoms(
-            rules.price_to_ticks(100.0).unwrap(), rules.quantity_to_lots(2.0).unwrap(), rules.notional_scale,
+            rules.price_to_ticks(100.0).unwrap(),
+            rules.quantity_to_lots(2.0).unwrap(),
+            rules.notional_scale,
         );
-        let expected_fee = lightning_domain::risk::calc::fee_atoms_e6(notional, config.fee_rates_e6("BTC_USDT").0);
+        let expected_fee =
+            lightning_domain::risk::calc::fee_atoms_e6(notional, config.fee_rates_e6("BTC_USDT").0);
         let f = fills[0];
-        let (trade_id, liquidity, side, order, user, fee, pnl) =
-            (f.trade_id, f.liquidity, f.side, f.order_id, f.user_id, f.fee_atoms, f.realized_pnl_atoms);
-        assert_eq!((trade_id, liquidity, side, order, user), (17, 1, Side::Sell.code(), 5, 1));
+        let (trade_id, liquidity, side, order, user, fee, pnl) = (
+            f.trade_id,
+            f.liquidity,
+            f.side,
+            f.order_id,
+            f.user_id,
+            f.fee_atoms,
+            f.realized_pnl_atoms,
+        );
+        assert_eq!(
+            (trade_id, liquidity, side, order, user),
+            (17, 1, Side::Sell.code(), 5, 1)
+        );
         assert_eq!((fee, pnl), (expected_fee, 0));
         let (price, qty) = (f.price_atoms, f.quantity_atoms);
         assert_eq!((price, qty), (10_000_000_000, 200_000_000));
-        let trades: Vec<_> = frames.iter().filter_map(|f| f.as_trade_insert_v2()).collect();
+        let trades: Vec<_> = frames
+            .iter()
+            .filter_map(|f| f.as_trade_insert_v2())
+            .collect();
         assert_eq!(trades.len(), 1);
-        let (trade_id, taker_side, buy, sell) =
-            (trades[0].trade_id, trades[0].taker_side, trades[0].buy_order_id, trades[0].sell_order_id);
-        assert_eq!((trade_id, taker_side, buy, sell), (17, Side::Buy.code(), 7, 5));
+        let (trade_id, taker_side, buy, sell) = (
+            trades[0].trade_id,
+            trades[0].taker_side,
+            trades[0].buy_order_id,
+            trades[0].sell_order_id,
+        );
+        assert_eq!(
+            (trade_id, taker_side, buy, sell),
+            (17, Side::Buy.code(), 7, 5)
+        );
         let update = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|(frame, _)| ws_sbe::decode_order_update(&frame))
             .expect("the maker's ORDER_UPDATE");
@@ -1568,30 +2705,71 @@ mod tests {
     /// A maker closing fill carries the PnL its settlement realized.
     #[test]
     fn maker_closing_fill_carries_the_realized_pnl() {
-        use lightning_domain::risk::RiskEngine;
         use crate::exchange_config::ExchangeConfig;
+        use lightning_domain::risk::RiskEngine;
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Sell, symbol, 0, TimeInForce::GTC, None);
-        remember_runtime_order(&cache, 6, 1, 90.0, 2.0, Side::Buy, symbol, 0, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            1,
+            100.0,
+            2.0,
+            Side::Sell,
+            symbol,
+            0,
+            TimeInForce::GTC,
+            None,
+        );
+        remember_runtime_order(
+            &cache,
+            6,
+            1,
+            90.0,
+            2.0,
+            Side::Buy,
+            symbol,
+            0,
+            TimeInForce::GTC,
+            None,
+        );
         let users = crate::entry::rest::UserTxRegistry::new();
         let risk = Arc::new(RiskEngine::new());
         risk.initialize_account(1, 100_000_000_000);
         let config = Arc::new(ExchangeConfig::new());
         let open = SettleTradeEntry {
-            sequence: 1, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 2,
-            price: 100.0, qty: 2.0, side: Side::Buy, symbol,
+            sequence: 1,
+            maker_id: 5,
+            maker_uid: 1,
+            taker_id: 7,
+            taker_uid: 2,
+            price: 100.0,
+            qty: 2.0,
+            side: Side::Buy,
+            symbol,
         };
-        let close = SettleTradeEntry { sequence: 2, maker_id: 6, taker_id: 8, price: 90.0, side: Side::Sell, ..open };
+        let close = SettleTradeEntry {
+            sequence: 2,
+            maker_id: 6,
+            taker_id: 8,
+            price: 90.0,
+            side: Side::Sell,
+            ..open
+        };
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(64));
         let mut entries = [open; 64];
         entries[1] = close;
 
         db_batch_settle_trade(entries, 2, &users, &persist, &risk, &config, &cache, None);
 
-        let fills: Vec<_> = std::iter::from_fn(|| persist.pop()).filter_map(|f| f.as_fill_insert()).collect();
-        let pnl: Vec<(u64, i64)> = fills.iter().map(|f| (f.trade_id, f.realized_pnl_atoms)).collect();
+        let fills: Vec<_> = std::iter::from_fn(|| persist.pop())
+            .filter_map(|f| f.as_fill_insert())
+            .collect();
+        let pnl: Vec<(u64, i64)> = fills
+            .iter()
+            .map(|f| (f.trade_id, f.realized_pnl_atoms))
+            .collect();
         // Short 2 at 100, bought back at 90: +20 USDT.
         assert_eq!(pnl, vec![(1, 0), (2, 20 * ONE_USDT)]);
     }
@@ -1599,13 +2777,24 @@ mod tests {
     /// A full personal channel drops the maker's push; the fill settles.
     #[test]
     fn maker_settlement_with_a_full_channel_still_settles() {
+        use crate::exchange_config::ExchangeConfig;
         use crate::risk::account_push::tests::{connect, pushed};
         use lightning_domain::risk::RiskEngine;
-        use crate::exchange_config::ExchangeConfig;
 
         let cache = DashMap::new();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, symbol, 5_000_000_000, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            1,
+            100.0,
+            2.0,
+            Side::Buy,
+            symbol,
+            5_000_000_000,
+            TimeInForce::GTC,
+            None,
+        );
         let users = crate::entry::rest::UserTxRegistry::new();
         let mut rx = connect(&users, 1, 1);
         users.get(1).unwrap().try_send((vec![0], 0)).unwrap();
@@ -1614,11 +2803,20 @@ mod tests {
         risk.initialize_account(1, 100_000_000_000);
         let config = Arc::new(ExchangeConfig::new());
         let fill = SettleTradeEntry {
-            sequence: 10, maker_id: 5, maker_uid: 1, taker_id: 7, taker_uid: 0,
-            price: 100.0, qty: 2.0, side: Side::Sell, symbol,
+            sequence: 10,
+            maker_id: 5,
+            maker_uid: 1,
+            taker_id: 7,
+            taker_uid: 0,
+            price: 100.0,
+            qty: 2.0,
+            side: Side::Sell,
+            symbol,
         };
 
-        db_batch_settle_trade([fill; 64], 1, &users, &persist, &risk, &config, &cache, None);
+        db_batch_settle_trade(
+            [fill; 64], 1, &users, &persist, &risk, &config, &cache, None,
+        );
 
         assert!(risk.positions.get(&(1, symbol)).is_some());
         assert_eq!(pushed(&mut rx), vec![]);
@@ -1632,19 +2830,47 @@ mod tests {
             let state = fill_state();
             let meta_cache = Arc::new(DashMap::new());
             rest_maker_order(&state, &meta_cache);
-            remember_runtime_order(&meta_cache, 600, TAKER, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), 0, TimeInForce::GTC, None);
+            remember_runtime_order(
+                &meta_cache,
+                600,
+                TAKER,
+                FILL_PRICE,
+                FILL_QTY,
+                Side::Buy,
+                sym("BTC_USDT"),
+                0,
+                TimeInForce::GTC,
+                None,
+            );
 
             let (public, public_rx) = crossbeam_channel::unbounded();
             let desk_id = lightning_domain::counter_shard::owner_shard_for_user_id(MAKER) as u64;
-            spawn_market_recv(&state, meta_cache, false, public_market_data, public_rx, desk_id);
+            spawn_market_recv(
+                &state,
+                meta_cache,
+                false,
+                public_market_data,
+                public_rx,
+                desk_id,
+            );
             public.send(trade_notification()).unwrap();
 
             let frames = frames_until(&state, |frames| {
-                position_frame_for(frames, MAKER) && frames.iter().any(|f| f.as_trade_insert_v2().is_some())
+                position_frame_for(frames, MAKER)
+                    && frames.iter().any(|f| f.as_trade_insert_v2().is_some())
             });
-            assert!(state.risk_engine.positions.get(&(MAKER, sym("BTC_USDT"))).is_some());
+            assert!(
+                state
+                    .risk_engine
+                    .positions
+                    .get(&(MAKER, sym("BTC_USDT")))
+                    .is_some()
+            );
             assert_eq!(order_margin(&state, MAKER), 0);
-            assert!(frames.iter().all(|f| f.as_account_set().is_none()), "wallet frame published");
+            assert!(
+                frames.iter().all(|f| f.as_account_set().is_none()),
+                "wallet frame published"
+            );
         }
     }
 
@@ -1655,11 +2881,15 @@ mod tests {
     fn fee_of_one_fill(state: &AppState, taker: bool) -> i64 {
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         let notional = lightning_domain::risk::calc::calc_notional_atoms(
-            rules.price_to_ticks(FILL_PRICE).unwrap(), rules.quantity_to_lots(FILL_QTY).unwrap(),
+            rules.price_to_ticks(FILL_PRICE).unwrap(),
+            rules.quantity_to_lots(FILL_QTY).unwrap(),
             rules.notional_scale,
         );
         let (maker_rate, taker_rate) = state.exchange_config.fee_rates_e6("BTC_USDT");
-        lightning_domain::risk::calc::fee_atoms_e6(notional, if taker { taker_rate } else { maker_rate })
+        lightning_domain::risk::calc::fee_atoms_e6(
+            notional,
+            if taker { taker_rate } else { maker_rate },
+        )
     }
 
     /// A fired sell trigger-market is reserved under the mark and fills
@@ -1670,40 +2900,82 @@ mod tests {
         let user = 7;
         let state = margin_state(user, 1_000);
         let cache = Arc::new(DashMap::new());
-        remember_runtime_order(&cache, 500, user, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
-        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
-        state.risk_engine.check_and_reserve_margin(user, LOW_RESERVE).unwrap();
+        remember_runtime_order(
+            &cache,
+            500,
+            user,
+            FILL_PRICE,
+            FILL_QTY,
+            Side::Buy,
+            sym("BTC_USDT"),
+            BUY_MARGIN,
+            TimeInForce::GTC,
+            None,
+        );
+        state
+            .risk_engine
+            .check_and_reserve_margin(user, BUY_MARGIN)
+            .unwrap();
+        state
+            .risk_engine
+            .check_and_reserve_margin(user, LOW_RESERVE)
+            .unwrap();
         let order_id = 900;
-        state.pending_meta.insert(order_id, lightning_transport::OrderMeta {
-            user_id: user,
-            symbol: sym("BTC_USDT"),
-            side: Side::Sell,
-            terms: test_terms(lightning_model::OrderType::Market, TimeInForce::IOC, lightning_model::OrderSource::Trigger),
-            created_at_ms: 1,
-            parent_order_id: Some(899),
-            price: None,
-            qty: FILL_QTY,
-            client_order_id: None,
-            freeze_price: FILL_PRICE * 0.95,
-            initial_margin_atoms: LOW_RESERVE,
-            first_reply_slot: None,
-            liq_price_ticks: 0,
-        });
+        state.pending_meta.insert(
+            order_id,
+            lightning_transport::OrderMeta {
+                user_id: user,
+                symbol: sym("BTC_USDT"),
+                side: Side::Sell,
+                terms: test_terms(
+                    lightning_model::OrderType::Market,
+                    TimeInForce::IOC,
+                    lightning_model::OrderSource::Trigger,
+                ),
+                created_at_ms: 1,
+                parent_order_id: Some(899),
+                price: None,
+                qty: FILL_QTY,
+                client_order_id: None,
+                freeze_price: FILL_PRICE * 0.95,
+                initial_margin_atoms: LOW_RESERVE,
+                first_reply_slot: None,
+                liq_price_ticks: 0,
+            },
+        );
         let before = state.risk_engine.stored_account_view(user).unwrap();
         let events = spawn_return(&state, cache.clone());
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
-            order_id, client_order_id: order_id, participant_id: user as u64,
-            fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
-        })).unwrap();
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+                kind: OrderUpdateKind::Filled.code(),
+                reject_reason: 0,
+                exact_reason: 0,
+                _pad1: [0; 5],
+                sequence: 0,
+                order_id,
+                client_order_id: order_id,
+                participant_id: user as u64,
+                fill_price: FILL_PRICE,
+                fill_qty: FILL_QTY,
+                remaining_qty: 0.0,
+                timestamp: 0,
+            }))
+            .unwrap();
         wait_for("fill settled", || {
-            state.risk_engine.positions.get(&(user, sym("BTC_USDT"))).is_some()
+            state
+                .risk_engine
+                .positions
+                .get(&(user, sym("BTC_USDT")))
+                .is_some()
                 && !cache.contains_key(&order_id)
         });
 
         let after = state.risk_engine.stored_account_view(user).unwrap();
         assert_eq!(after.equity, before.equity - fee_of_one_fill(&state, true));
-        assert_eq!((after.order_margin, after.used_margin), (BUY_MARGIN, BUY_MARGIN));
+        assert_eq!(
+            (after.order_margin, after.used_margin),
+            (BUY_MARGIN, BUY_MARGIN)
+        );
     }
 
     /// A fired sell trigger-market, the account's only order, filled above
@@ -1716,32 +2988,68 @@ mod tests {
         let cache = Arc::new(DashMap::new());
         let order_id = 901;
         // As inject_trigger_order leaves it: reserved at mark − 5 %.
-        remember_runtime_order(&cache, order_id, user, FILL_PRICE * 0.95, FILL_QTY, Side::Sell, sym("BTC_USDT"), LOW_RESERVE, TimeInForce::GTC, None);
-        state.risk_engine.check_and_reserve_margin(user, LOW_RESERVE).unwrap();
-        state.pending_meta.insert(order_id, lightning_transport::OrderMeta {
-            user_id: user,
-            symbol: sym("BTC_USDT"),
-            side: Side::Sell,
-            terms: test_terms(lightning_model::OrderType::Market, TimeInForce::IOC, lightning_model::OrderSource::Trigger),
-            created_at_ms: 1,
-            parent_order_id: Some(900),
-            price: Some(FILL_PRICE * 0.95),
-            qty: FILL_QTY,
-            client_order_id: None,
-            freeze_price: FILL_PRICE * 0.95,
-            initial_margin_atoms: LOW_RESERVE,
-            first_reply_slot: None,
-            liq_price_ticks: 0,
-        });
+        remember_runtime_order(
+            &cache,
+            order_id,
+            user,
+            FILL_PRICE * 0.95,
+            FILL_QTY,
+            Side::Sell,
+            sym("BTC_USDT"),
+            LOW_RESERVE,
+            TimeInForce::GTC,
+            None,
+        );
+        state
+            .risk_engine
+            .check_and_reserve_margin(user, LOW_RESERVE)
+            .unwrap();
+        state.pending_meta.insert(
+            order_id,
+            lightning_transport::OrderMeta {
+                user_id: user,
+                symbol: sym("BTC_USDT"),
+                side: Side::Sell,
+                terms: test_terms(
+                    lightning_model::OrderType::Market,
+                    TimeInForce::IOC,
+                    lightning_model::OrderSource::Trigger,
+                ),
+                created_at_ms: 1,
+                parent_order_id: Some(900),
+                price: Some(FILL_PRICE * 0.95),
+                qty: FILL_QTY,
+                client_order_id: None,
+                freeze_price: FILL_PRICE * 0.95,
+                initial_margin_atoms: LOW_RESERVE,
+                first_reply_slot: None,
+                liq_price_ticks: 0,
+            },
+        );
         let before = state.risk_engine.stored_account_view(user).unwrap();
         let events = spawn_return(&state, cache.clone());
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Filled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
-            order_id, client_order_id: order_id, participant_id: user as u64,
-            fill_price: FILL_PRICE, fill_qty: FILL_QTY, remaining_qty: 0.0, timestamp: 0,
-        })).unwrap();
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+                kind: OrderUpdateKind::Filled.code(),
+                reject_reason: 0,
+                exact_reason: 0,
+                _pad1: [0; 5],
+                sequence: 0,
+                order_id,
+                client_order_id: order_id,
+                participant_id: user as u64,
+                fill_price: FILL_PRICE,
+                fill_qty: FILL_QTY,
+                remaining_qty: 0.0,
+                timestamp: 0,
+            }))
+            .unwrap();
         wait_for("fill settled", || {
-            state.risk_engine.positions.get(&(user, sym("BTC_USDT"))).is_some()
+            state
+                .risk_engine
+                .positions
+                .get(&(user, sym("BTC_USDT")))
+                .is_some()
                 && !cache.contains_key(&order_id)
         });
 
@@ -1756,31 +3064,86 @@ mod tests {
     async fn maker_fill_above_its_reservation_conserves_equity() {
         let state = fill_state();
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 501, MAKER, FILL_PRICE, FILL_QTY, Side::Buy, sym("BTC_USDT"), BUY_MARGIN, TimeInForce::GTC, None);
-        state.risk_engine.check_and_reserve_margin(MAKER, BUY_MARGIN).unwrap();
-        remember_runtime_order(&cache, MAKER_ORDER, MAKER, FILL_PRICE * 0.95, FILL_QTY, Side::Sell, sym("BTC_USDT"), LOW_RESERVE, TimeInForce::GTC, None);
-        state.risk_engine.check_and_reserve_margin(MAKER, LOW_RESERVE).unwrap();
+        remember_runtime_order(
+            &cache,
+            501,
+            MAKER,
+            FILL_PRICE,
+            FILL_QTY,
+            Side::Buy,
+            sym("BTC_USDT"),
+            BUY_MARGIN,
+            TimeInForce::GTC,
+            None,
+        );
+        state
+            .risk_engine
+            .check_and_reserve_margin(MAKER, BUY_MARGIN)
+            .unwrap();
+        remember_runtime_order(
+            &cache,
+            MAKER_ORDER,
+            MAKER,
+            FILL_PRICE * 0.95,
+            FILL_QTY,
+            Side::Sell,
+            sym("BTC_USDT"),
+            LOW_RESERVE,
+            TimeInForce::GTC,
+            None,
+        );
+        state
+            .risk_engine
+            .check_and_reserve_margin(MAKER, LOW_RESERVE)
+            .unwrap();
         let before = state.risk_engine.stored_account_view(MAKER).unwrap();
         let fill = SettleTradeEntry {
-            sequence: 1, taker_id: 600, maker_id: MAKER_ORDER as i64, taker_uid: 0, maker_uid: MAKER,
-            price: FILL_PRICE, qty: FILL_QTY, side: Side::Buy, symbol: sym("BTC_USDT"),
+            sequence: 1,
+            taker_id: 600,
+            maker_id: MAKER_ORDER as i64,
+            taker_uid: 0,
+            maker_uid: MAKER,
+            price: FILL_PRICE,
+            qty: FILL_QTY,
+            side: Side::Buy,
+            symbol: sym("BTC_USDT"),
         };
 
         db_batch_settle_trade(
-            [fill; 64], 1, &state.user_tx, state.persist_pub.as_ref().unwrap(),
-            &state.risk_engine, &state.exchange_config, &cache, None,
+            [fill; 64],
+            1,
+            &state.user_tx,
+            state.persist_pub.as_ref().unwrap(),
+            &state.risk_engine,
+            &state.exchange_config,
+            &cache,
+            None,
         );
 
         let after = state.risk_engine.stored_account_view(MAKER).unwrap();
         assert_eq!(after.equity, before.equity - fee_of_one_fill(&state, false));
-        assert_eq!((after.order_margin, after.used_margin), (BUY_MARGIN, BUY_MARGIN));
+        assert_eq!(
+            (after.order_margin, after.used_margin),
+            (BUY_MARGIN, BUY_MARGIN)
+        );
         assert!(!cache.contains_key(&MAKER_ORDER));
     }
 
     #[test]
     fn runtime_fill_consumes_only_remaining_order_margin() {
         let cache = DashMap::new();
-        remember_runtime_order(&cache, 5, 1, 100.0, 2.0, Side::Buy, sym("X_Y"), 1_000, TimeInForce::GTC, None);
+        remember_runtime_order(
+            &cache,
+            5,
+            1,
+            100.0,
+            2.0,
+            Side::Buy,
+            sym("X_Y"),
+            1_000,
+            TimeInForce::GTC,
+            None,
+        );
 
         assert_eq!(runtime_consume_fill_margin(&cache, 5, 0.5, 300), Some(300));
         let m = runtime_meta(&cache, 5).unwrap();
@@ -1804,19 +3167,31 @@ mod tests {
         engine.initialize_account(2, 1_000);
         let settlement = FundingSettlement {
             deltas: vec![
-                FundingDelta { user_id: 1, equity_delta_atoms: -7 },
-                FundingDelta { user_id: 2, equity_delta_atoms: 6 },
+                FundingDelta {
+                    user_id: 1,
+                    equity_delta_atoms: -7,
+                },
+                FundingDelta {
+                    user_id: 2,
+                    equity_delta_atoms: 6,
+                },
             ],
             long_paid_atoms: 7,
             short_received_atoms: 6,
             residue_atoms: 1,
         };
 
-        apply_desk_funding(&engine, &crate::entry::rest::UserTxRegistry::new(), &settlement);
+        apply_desk_funding(
+            &engine,
+            &crate::entry::rest::UserTxRegistry::new(),
+            &settlement,
+        );
 
         let equity = |uid| engine.stored_account_view(uid).unwrap().equity;
         assert_eq!((equity(1), equity(2)), (993, 1_006));
-        let marker = crate::risk::risk_persist::margin_state_frames(&engine, 1, &sym("BTC_USDT")).pop().unwrap();
+        let marker = crate::risk::risk_persist::margin_state_frames(&engine, 1, &sym("BTC_USDT"))
+            .pop()
+            .unwrap();
         assert!(
             crate::risk::risk_persist::fund_frame_for_publish(&engine, marker).is_none(),
             "no fund delta from the desk: the residue is pg-writer's",
@@ -1843,7 +3218,10 @@ mod tests {
     /// Unique per call across parallel tests (macOS clocks tick in µs).
     fn nanos() -> u128 {
         static CALLS: AtomicU64 = AtomicU64::new(0);
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
             + u128::from(CALLS.fetch_add(1, Ordering::Relaxed))
     }
 
@@ -1920,40 +3298,89 @@ mod tests {
         };
         let user = boot_user(&pg).await;
         let order = boot_order_id();
-        insert_order(&pg, order, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
+        insert_order(
+            &pg,
+            order,
+            user,
+            lightning_model::OrderStatus::Open,
+            ONE_USDT / 100,
+            0,
+        )
+        .await;
 
         let cache = Arc::new(DashMap::new());
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &cache).await.unwrap();
-        assert_eq!(runtime_meta(&cache, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &cache)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime_meta(&cache, order as u64)
+                .unwrap()
+                .remaining_margin_atoms,
+            BUY_MARGIN
+        );
 
         // The hydrated account holds that order's margin. The user is
         // connected: a desk handles only its own users' order updates.
         let state = margin_state(user, 1_000);
-        state.risk_engine.check_and_reserve_margin(user, BUY_MARGIN).unwrap();
+        state
+            .risk_engine
+            .check_and_reserve_margin(user, BUY_MARGIN)
+            .unwrap();
         let _session = crate::risk::account_push::tests::connect(&state.user_tx, user, 64);
         let (events, rx) = crossbeam_channel::unbounded();
         {
             let s = state.clone();
             let cache = cache.clone();
             // run_return_recv never returns; the thread ends with the test binary.
-            std::thread::spawn(move || run_return_recv(
-                false, "test-return".into(), s.persist_pub.clone().unwrap(),
-                s.user_tx.clone(), s.risk_engine.clone(), s.exchange_config.clone(),
-                cache, HashMap::new(), None, None, s.desk_id as u64,
-                Some(rx), None, None, s.pending_meta.clone(), s.pending_orders.clone(),
-                Arc::new(DashMap::new()), Arc::new(DashMap::new()), Arc::new(DashMap::new()),
-                0, None,
-            ));
+            std::thread::spawn(move || {
+                run_return_recv(
+                    false,
+                    "test-return".into(),
+                    s.persist_pub.clone().unwrap(),
+                    s.user_tx.clone(),
+                    s.risk_engine.clone(),
+                    s.exchange_config.clone(),
+                    cache,
+                    HashMap::new(),
+                    None,
+                    None,
+                    s.desk_id as u64,
+                    Some(rx),
+                    None,
+                    None,
+                    s.pending_meta.clone(),
+                    s.pending_orders.clone(),
+                    Arc::new(DashMap::new()),
+                    Arc::new(DashMap::new()),
+                    Arc::new(DashMap::new()),
+                    0,
+                    None,
+                )
+            });
         }
         // The engine cancels the restored order.
-        events.send(OmsReturnEvent::Order(OrderUpdateMsg {
-            kind: OrderUpdateKind::Canceled.code(), reject_reason: 0, exact_reason: 0, _pad1: [0; 5], sequence: 0,
-            order_id: order as u64, client_order_id: order as u64, participant_id: user as u64,
-            fill_price: 0.0, fill_qty: 0.0, remaining_qty: 0.01, timestamp: 0,
-        })).unwrap();
+        events
+            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+                kind: OrderUpdateKind::Canceled.code(),
+                reject_reason: 0,
+                exact_reason: 0,
+                _pad1: [0; 5],
+                sequence: 0,
+                order_id: order as u64,
+                client_order_id: order as u64,
+                participant_id: user as u64,
+                fill_price: 0.0,
+                fill_qty: 0.0,
+                remaining_qty: 0.01,
+                timestamp: 0,
+            }))
+            .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while order_margin(&state, user) != 0 {
-            assert!(std::time::Instant::now() < deadline, "cancel released nothing");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancel released nothing"
+            );
             std::thread::yield_now();
         }
         cleanup_boot_user(&pg, user).await;
@@ -1971,29 +3398,77 @@ mod tests {
             return;
         };
         let user = boot_user(&pg).await;
-        let (open, filled, cancelled, rejected) =
-            (boot_order_id(), boot_order_id(), boot_order_id(), boot_order_id());
-        insert_order(&pg, open, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
+        let (open, filled, cancelled, rejected) = (
+            boot_order_id(),
+            boot_order_id(),
+            boot_order_id(),
+            boot_order_id(),
+        );
+        insert_order(
+            &pg,
+            open,
+            user,
+            lightning_model::OrderStatus::Open,
+            ONE_USDT / 100,
+            0,
+        )
+        .await;
         // Filled 0.01 but only 0.005 in trades.
-        insert_order(&pg, filled, user, lightning_model::OrderStatus::Filled, ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_order(
+            &pg,
+            filled,
+            user,
+            lightning_model::OrderStatus::Filled,
+            ONE_USDT / 100,
+            ONE_USDT / 100,
+        )
+        .await;
         insert_buy_trade(&pg, filled, 50_000 * ONE_USDT, ONE_USDT / 200).await;
         // Partly filled with no trade rows at all.
-        insert_order(&pg, cancelled, user, lightning_model::OrderStatus::Canceled, 2 * ONE_USDT / 100, ONE_USDT / 100).await;
-        insert_order(&pg, rejected, user, lightning_model::OrderStatus::Rejected, ONE_USDT / 100, 0).await;
+        insert_order(
+            &pg,
+            cancelled,
+            user,
+            lightning_model::OrderStatus::Canceled,
+            2 * ONE_USDT / 100,
+            ONE_USDT / 100,
+        )
+        .await;
+        insert_order(
+            &pg,
+            rejected,
+            user,
+            lightning_model::OrderStatus::Rejected,
+            ONE_USDT / 100,
+            0,
+        )
+        .await;
 
         let engine = lightning_domain::risk::RiskEngine::new();
         let restored = DashMap::new();
         let shard = boot_shard(user);
         crate::risk::risk_persist::hydrate_with_pending_transfers(
-            &engine, &pg, shard, shard.unwrap(), &restored,
+            &engine,
+            &pg,
+            shard,
+            shard.unwrap(),
+            &restored,
         )
         .await
         .expect("closed rows must not refuse the boot");
 
         let ids: std::collections::HashSet<u64> = restored.iter().map(|e| *e.key()).collect();
         assert_eq!(ids, std::collections::HashSet::from([open as u64]));
-        assert_eq!(runtime_meta(&restored, open as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
-        assert_eq!(order_margin_by_user(&restored), HashMap::from([(user, BUY_MARGIN)]));
+        assert_eq!(
+            runtime_meta(&restored, open as u64)
+                .unwrap()
+                .remaining_margin_atoms,
+            BUY_MARGIN
+        );
+        assert_eq!(
+            order_margin_by_user(&restored),
+            HashMap::from([(user, BUY_MARGIN)])
+        );
         cleanup_boot_user(&pg, user).await;
     }
 
@@ -2012,14 +3487,33 @@ mod tests {
         let user = boot_user(&pg).await;
         let order = boot_order_id();
         // 0.02 at 50,000; 0.01 filled at 49,000.
-        insert_order(&pg, order, user, lightning_model::OrderStatus::PartiallyFilled, 2 * ONE_USDT / 100, ONE_USDT / 100).await;
+        insert_order(
+            &pg,
+            order,
+            user,
+            lightning_model::OrderStatus::PartiallyFilled,
+            2 * ONE_USDT / 100,
+            ONE_USDT / 100,
+        )
+        .await;
         insert_buy_trade(&pg, order, 49_000 * ONE_USDT, ONE_USDT / 100).await;
 
         let restored = Arc::new(DashMap::new());
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &restored).await.unwrap();
+        preload_open_orders(
+            &mut *pg.acquire().await.unwrap(),
+            boot_shard(user),
+            &restored,
+        )
+        .await
+        .unwrap();
 
         // 0.01 left at 50,000.
-        assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+        assert_eq!(
+            runtime_meta(&restored, order as u64)
+                .unwrap()
+                .remaining_margin_atoms,
+            BUY_MARGIN
+        );
         cleanup_boot_user(&pg, user).await;
     }
 
@@ -2035,13 +3529,22 @@ mod tests {
             return;
         };
         let user = boot_user(&pg).await;
-        let (uncapped, capped, ioc, fok, gtc) =
-            (boot_order_id(), boot_order_id(), boot_order_id(), boot_order_id(), boot_order_id());
+        let (uncapped, capped, ioc, fok, gtc) = (
+            boot_order_id(),
+            boot_order_id(),
+            boot_order_id(),
+            boot_order_id(),
+            boot_order_id(),
+        );
         // (id, order_type, time_in_force, price)
         let price = Some(50_000 * ONE_USDT);
-        for (id, order_type, tif, price) in
-            [(uncapped, 2, 2, None), (capped, 2, 2, price), (ioc, 1, 2, price), (fok, 1, 3, price), (gtc, 1, 1, price)]
-        {
+        for (id, order_type, tif, price) in [
+            (uncapped, 2, 2, None),
+            (capped, 2, 2, price),
+            (ioc, 1, 2, price),
+            (fok, 1, 3, price),
+            (gtc, 1, 1, price),
+        ] {
             sqlx::query(
                 "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
                                      price_atoms, quantity_atoms)
@@ -2059,13 +3562,29 @@ mod tests {
         }
 
         let restored = DashMap::new();
-        let result = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &restored).await;
+        let result = preload_open_orders(
+            &mut *pg.acquire().await.unwrap(),
+            boot_shard(user),
+            &restored,
+        )
+        .await;
         cleanup_boot_user(&pg, user).await;
         result.expect("an order in flight must not refuse the boot");
         for id in [uncapped, capped, ioc, fok] {
-            assert_eq!(runtime_meta(&restored, id as u64).unwrap().remaining_margin_atoms, 0, "order {id}");
+            assert_eq!(
+                runtime_meta(&restored, id as u64)
+                    .unwrap()
+                    .remaining_margin_atoms,
+                0,
+                "order {id}"
+            );
         }
-        assert_eq!(runtime_meta(&restored, gtc as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+        assert_eq!(
+            runtime_meta(&restored, gtc as u64)
+                .unwrap()
+                .remaining_margin_atoms,
+            BUY_MARGIN
+        );
     }
 
     /// A fired trigger-limit order rests with the margin reserved at its
@@ -2104,16 +3623,33 @@ mod tests {
         .await
         .unwrap();
         inject_trigger_order(
-            &Arc::new(pg.clone()), &engine, &None, &pending, &live, 0, trigger, order, user, "BTC_USDT", Side::Buy,
-            false, Some(price_ticks), qty_lots,
+            &Arc::new(pg.clone()),
+            &engine,
+            &None,
+            &pending,
+            &live,
+            0,
+            trigger,
+            order,
+            user,
+            "BTC_USDT",
+            Side::Buy,
+            false,
+            Some(price_ticks),
+            qty_lots,
         )
         .await;
-        let parent: (i16, Option<i16>) = sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1")
-            .bind(trigger)
-            .fetch_one(&pg)
-            .await
-            .unwrap();
-        assert_eq!(parent, (5, Some(9)), "the trigger ends canceled / triggered");
+        let parent: (i16, Option<i16>) =
+            sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1")
+                .bind(trigger)
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+        assert_eq!(
+            parent,
+            (5, Some(9)),
+            "the trigger ends canceled / triggered"
+        );
 
         assert_eq!(engine.account_view(user).unwrap().order_margin, BUY_MARGIN);
         let stored: (Option<i64>, i16, i16, i16, i16, i16, Option<i64>, i16) = sqlx::query_as(
@@ -2124,14 +3660,34 @@ mod tests {
         .fetch_one(&pg)
         .await
         .unwrap();
-        assert_eq!(stored, (Some(50_000 * ONE_USDT), 1, 1, 1, 3, 1, Some(trigger), 0));
-        assert_eq!(runtime_meta(&live, order as u64).unwrap().freeze_price, 50_000.0);
+        assert_eq!(
+            stored,
+            (Some(50_000 * ONE_USDT), 1, 1, 1, 3, 1, Some(trigger), 0)
+        );
+        assert_eq!(
+            runtime_meta(&live, order as u64).unwrap().freeze_price,
+            50_000.0
+        );
         assert_eq!(pending.get(&(order as u64)).unwrap().freeze_price, 50_000.0);
 
         let restored = DashMap::new();
-        preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &restored).await.unwrap();
-        assert_eq!(runtime_meta(&restored, order as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
-        assert!(runtime_meta(&restored, trigger as u64).is_none(), "a trigger row is never a live order");
+        preload_open_orders(
+            &mut *pg.acquire().await.unwrap(),
+            boot_shard(user),
+            &restored,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime_meta(&restored, order as u64)
+                .unwrap()
+                .remaining_margin_atoms,
+            BUY_MARGIN
+        );
+        assert!(
+            runtime_meta(&restored, trigger as u64).is_none(),
+            "a trigger row is never a live order"
+        );
         cleanup_boot_user(&pg, user).await;
     }
 
@@ -2148,18 +3704,52 @@ mod tests {
         let user = boot_user(&pg).await;
         let (broken, fine) = (boot_order_id(), boot_order_id());
         // 0.01 of 0.02 filled, but no trades row.
-        insert_order(&pg, broken, user, lightning_model::OrderStatus::PartiallyFilled, 2 * ONE_USDT / 100, ONE_USDT / 100).await;
-        insert_order(&pg, fine, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
+        insert_order(
+            &pg,
+            broken,
+            user,
+            lightning_model::OrderStatus::PartiallyFilled,
+            2 * ONE_USDT / 100,
+            ONE_USDT / 100,
+        )
+        .await;
+        insert_order(
+            &pg,
+            fine,
+            user,
+            lightning_model::OrderStatus::Open,
+            ONE_USDT / 100,
+            0,
+        )
+        .await;
 
-        let counted = crate::runtime::orders::ORDERS_RESTORED_WITH_FULL_MARGIN.load(std::sync::atomic::Ordering::Relaxed);
+        let counted = crate::runtime::orders::ORDERS_RESTORED_WITH_FULL_MARGIN
+            .load(std::sync::atomic::Ordering::Relaxed);
         let restored = DashMap::new();
-        let result = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &restored).await;
+        let result = preload_open_orders(
+            &mut *pg.acquire().await.unwrap(),
+            boot_shard(user),
+            &restored,
+        )
+        .await;
         cleanup_boot_user(&pg, user).await;
         result.expect("an inconsistent order must not refuse the boot");
-        assert_eq!(runtime_meta(&restored, broken as u64).unwrap().remaining_margin_atoms, 2 * BUY_MARGIN);
-        assert_eq!(runtime_meta(&restored, fine as u64).unwrap().remaining_margin_atoms, BUY_MARGIN);
+        assert_eq!(
+            runtime_meta(&restored, broken as u64)
+                .unwrap()
+                .remaining_margin_atoms,
+            2 * BUY_MARGIN
+        );
+        assert_eq!(
+            runtime_meta(&restored, fine as u64)
+                .unwrap()
+                .remaining_margin_atoms,
+            BUY_MARGIN
+        );
         assert!(
-            crate::runtime::orders::ORDERS_RESTORED_WITH_FULL_MARGIN.load(std::sync::atomic::Ordering::Relaxed) > counted,
+            crate::runtime::orders::ORDERS_RESTORED_WITH_FULL_MARGIN
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > counted,
             "the fallback is counted"
         );
     }
@@ -2174,24 +3764,45 @@ mod tests {
         };
         let user = boot_user(&pg).await;
         let order = boot_order_id();
-        insert_order(&pg, order, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
+        insert_order(
+            &pg,
+            order,
+            user,
+            lightning_model::OrderStatus::Open,
+            ONE_USDT / 100,
+            0,
+        )
+        .await;
         sqlx::query("UPDATE orders SET symbol = 'ZZZ_USDT' WHERE id = $1")
             .bind(order)
             .execute(&pg)
             .await
             .unwrap();
 
-        let error = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &DashMap::new())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("ZZZ_USDT") && error.contains(&order.to_string()), "{error}");
+        let error = preload_open_orders(
+            &mut *pg.acquire().await.unwrap(),
+            boot_shard(user),
+            &DashMap::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("ZZZ_USDT") && error.contains(&order.to_string()),
+            "{error}"
+        );
         cleanup_boot_user(&pg, user).await;
     }
 
     /// The persisted trading account of `user`: `cash` with `order_margin`
     /// reserved, at `version`.
-    async fn insert_risk_account(pg: &sqlx::PgPool, user: i64, cash: i64, order_margin: i64, version: i64) {
+    async fn insert_risk_account(
+        pg: &sqlx::PgPool,
+        user: i64,
+        cash: i64,
+        order_margin: i64,
+        version: i64,
+    ) {
         sqlx::query(
             "INSERT INTO risk_accounts (user_id, equity_atoms, used_margin_atoms, order_margin_atoms,
                                         status, cash_atoms, version)
@@ -2211,13 +3822,25 @@ mod tests {
     async fn boot_user_shard(
         pg: &sqlx::PgPool,
         user: i64,
-    ) -> (Arc<lightning_domain::risk::RiskEngine>, crossbeam_queue::ArrayQueue<PersistFrame>) {
+    ) -> (
+        Arc<lightning_domain::risk::RiskEngine>,
+        crossbeam_queue::ArrayQueue<PersistFrame>,
+    ) {
         let engine = lightning_domain::risk::RiskEngine::new();
         let queue = crossbeam_queue::ArrayQueue::new(16);
-        let transfers = crate::transfer::TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let transfers = crate::transfer::TransferService::new(
+            crate::gateway_link::new_user_locks(),
+            Default::default(),
+        );
         let shard = boot_shard(user);
         crate::transfer::sweep::hydrate_and_redeliver(
-            &engine, pg, shard, shard.unwrap(), &transfers, &queue, &DashMap::new(),
+            &engine,
+            pg,
+            shard,
+            shard.unwrap(),
+            &transfers,
+            &queue,
+            &DashMap::new(),
         )
         .await
         .unwrap();
@@ -2237,8 +3860,24 @@ mod tests {
         };
         let user = boot_user(&pg).await;
         let (open, cancelled) = (boot_order_id(), boot_order_id());
-        insert_order(&pg, open, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
-        insert_order(&pg, cancelled, user, lightning_model::OrderStatus::Canceled, ONE_USDT / 100, 0).await;
+        insert_order(
+            &pg,
+            open,
+            user,
+            lightning_model::OrderStatus::Open,
+            ONE_USDT / 100,
+            0,
+        )
+        .await;
+        insert_order(
+            &pg,
+            cancelled,
+            user,
+            lightning_model::OrderStatus::Canceled,
+            ONE_USDT / 100,
+            0,
+        )
+        .await;
         insert_risk_account(&pg, user, 100 * ONE_USDT, 2 * BUY_MARGIN, 5).await;
         sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', 0, 0)")
             .bind(user)
@@ -2258,20 +3897,43 @@ mod tests {
 
         let view = engine.account_view(user).unwrap();
         assert_eq!(view.order_margin, BUY_MARGIN);
-        assert_eq!((view.available, view.transferable), (20 * ONE_USDT, 20 * ONE_USDT));
+        assert_eq!(
+            (view.available, view.transferable),
+            (20 * ONE_USDT, 20 * ONE_USDT)
+        );
         let frames: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
         assert_eq!(frames.len(), 2, "account snapshot, then the transfer");
-        let snapshot = frames[0].as_risk_account_set().expect("account snapshot first");
-        let (uid, order_margin, cash, version) =
-            (snapshot.user_id, snapshot.order_margin_atoms, snapshot.cash_atoms, snapshot.version);
-        assert_eq!((uid, order_margin, cash, version), (user, BUY_MARGIN, 100 * ONE_USDT, 6));
-        let applied = frames[1].as_transfer_applied().expect("transfer re-delivered");
-        let (tid, order_margin, version) =
-            (applied.transfer_id, applied.account.order_margin_atoms, applied.account.version);
+        let snapshot = frames[0]
+            .as_risk_account_set()
+            .expect("account snapshot first");
+        let (uid, order_margin, cash, version) = (
+            snapshot.user_id,
+            snapshot.order_margin_atoms,
+            snapshot.cash_atoms,
+            snapshot.version,
+        );
+        assert_eq!(
+            (uid, order_margin, cash, version),
+            (user, BUY_MARGIN, 100 * ONE_USDT, 6)
+        );
+        let applied = frames[1]
+            .as_transfer_applied()
+            .expect("transfer re-delivered");
+        let (tid, order_margin, version) = (
+            applied.transfer_id,
+            applied.account.order_margin_atoms,
+            applied.account.version,
+        );
         assert_eq!((tid, order_margin, version), (transfer.id, BUY_MARGIN, 7));
 
-        let _ = sqlx::query("DELETE FROM transfers WHERE user_id = $1").bind(user).execute(&pg).await;
-        let _ = sqlx::query("DELETE FROM accounts WHERE user_id = $1").bind(user).execute(&pg).await;
+        let _ = sqlx::query("DELETE FROM transfers WHERE user_id = $1")
+            .bind(user)
+            .execute(&pg)
+            .await;
+        let _ = sqlx::query("DELETE FROM accounts WHERE user_id = $1")
+            .bind(user)
+            .execute(&pg)
+            .await;
         cleanup_boot_user(&pg, user).await;
     }
 
@@ -2287,7 +3949,15 @@ mod tests {
         let user = boot_user(&pg).await;
         insert_risk_account(&pg, user, 100 * ONE_USDT, BUY_MARGIN, 2).await;
         // Lands where async_main used to have read the open orders already.
-        insert_order(&pg, boot_order_id(), user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
+        insert_order(
+            &pg,
+            boot_order_id(),
+            user,
+            lightning_model::OrderStatus::Open,
+            ONE_USDT / 100,
+            0,
+        )
+        .await;
 
         let (engine, _) = boot_user_shard(&pg, user).await;
         let order_margin = engine.account_view(user).unwrap().order_margin;
@@ -2322,11 +3992,20 @@ mod tests {
 
         let engine = lightning_domain::risk::RiskEngine::new();
         let queue = crossbeam_queue::ArrayQueue::new(16);
-        let transfers = crate::transfer::TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let transfers = crate::transfer::TransferService::new(
+            crate::gateway_link::new_user_locks(),
+            Default::default(),
+        );
         let shard = ((owned % n) as u16, N);
         let owner = ((owned % (2 * n)) as u16, 2 * N);
         crate::transfer::sweep::hydrate_and_redeliver(
-            &engine, &pg, Some(shard), owner, &transfers, &queue, &DashMap::new(),
+            &engine,
+            &pg,
+            Some(shard),
+            owner,
+            &transfers,
+            &queue,
+            &DashMap::new(),
         )
         .await
         .unwrap();
@@ -2338,7 +4017,10 @@ mod tests {
         for user in [owned, other] {
             cleanup_boot_user(&pg, user).await;
         }
-        assert_eq!((order_margin(owned), order_margin(other)), (0, 40 * ONE_USDT));
+        assert_eq!(
+            (order_margin(owned), order_margin(other)),
+            (0, 40 * ONE_USDT)
+        );
         assert_eq!(snapshots, vec![owned]);
     }
 
@@ -2350,14 +4032,25 @@ mod tests {
             return;
         };
         let user = boot_user(&pg).await;
-        insert_order(&pg, boot_order_id(), user, lightning_model::OrderStatus::Canceled, ONE_USDT / 100, 0).await;
+        insert_order(
+            &pg,
+            boot_order_id(),
+            user,
+            lightning_model::OrderStatus::Canceled,
+            ONE_USDT / 100,
+            0,
+        )
+        .await;
         insert_risk_account(&pg, user, 100 * ONE_USDT, 40 * ONE_USDT, 3).await;
 
         let (engine, queue) = boot_user_shard(&pg, user).await;
 
         let view = engine.account_view(user).unwrap();
         assert_eq!((view.order_margin, view.available), (0, 100 * ONE_USDT));
-        let snapshot = queue.pop().and_then(|f| f.as_risk_account_set()).expect("account snapshot");
+        let snapshot = queue
+            .pop()
+            .and_then(|f| f.as_risk_account_set())
+            .expect("account snapshot");
         let (order_margin, version) = (snapshot.order_margin_atoms, snapshot.version);
         assert_eq!((order_margin, version), (0, 4));
         assert!(queue.is_empty());
@@ -2387,7 +4080,11 @@ fn adl_ready(engine: &lightning_domain::risk::RiskEngine, symbol: &[u8; 16]) -> 
 /// `MARK_FREEZE_THRESHOLD_SECS`) guard marks taken from the depth mid. A
 /// posted mark is the index itself, so neither applies; a stale posted
 /// mark keeps liquidating on its last value (deliberate; the tick logs it).
-fn liquidation_gate(posted: bool, index_sources_empty: bool, depth_mark_stale: bool) -> Option<&'static str> {
+fn liquidation_gate(
+    posted: bool,
+    index_sources_empty: bool,
+    depth_mark_stale: bool,
+) -> Option<&'static str> {
     if posted {
         None
     } else if index_sources_empty {
@@ -2453,7 +4150,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let configured =
         std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string());
     if let Some(symbol) = lightning_domain::symbol_rules::first_unlisted(
-        configured.split(',').map(str::trim).filter(|s| !s.is_empty()),
+        configured
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) {
         anyhow::bail!("SYMBOLS lists {symbol:?}, which has no symbol rules");
     }
@@ -2461,10 +4161,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("DESK_PORT").unwrap_or_else(|_| "4003".to_owned());
     let oms_mode = oms.is_some();
-    let oms_shard = oms.as_ref().map(|config| (config.shard, config.shard_count));
-    let owns_user = move |uid| oms_shard.is_none_or(|(shard, count)| {
-        uid > 0 && uid % i64::from(count) == i64::from(shard)
-    });
+    let oms_shard = oms
+        .as_ref()
+        .map(|config| (config.shard, config.shard_count));
+    let owns_user = move |uid| {
+        oms_shard.is_none_or(|(shard, count)| uid > 0 && uid % i64::from(count) == i64::from(shard))
+    };
     let _oms_owner_lock = if let Some(config) = oms.as_ref() {
         use sqlx::Connection;
         let mut connection = sqlx::PgConnection::connect(&database_url).await?;
@@ -2489,8 +4191,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
 
     // Ensure the market-maker robot account and its API key exist.
     if oms_shard.is_none_or(|(shard, _)| shard == 0) {
-        let robot_api_key =
-            std::env::var("ROBOT_API_KEY").unwrap_or_else(|_| "robot_ak_2026_lightningx".to_string());
+        let robot_api_key = std::env::var("ROBOT_API_KEY")
+            .unwrap_or_else(|_| "robot_ak_2026_lightningx".to_string());
         match lightning_domain::user::user_service::ensure_robot_api_key(
             &pool,
             "robot@lightningx.exchange",
@@ -2500,14 +4202,20 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         )
         .await
         {
-            Ok(uid) => tracing::info!("Robot account ready (user_id={uid}, api_key={robot_api_key})"),
+            Ok(uid) => {
+                tracing::info!("Robot account ready (user_id={uid}, api_key={robot_api_key})")
+            }
             Err(e) => tracing::warn!("Robot account setup failed: {e}"),
         }
     }
 
     // Pre-sized so they do not rehash on the order threads (see hot_maps).
     // Only a single desk forwards orders between counter shards.
-    let forwarded_capacity = if oms_mode { 0 } else { hot_maps::HOT_MAP_CAPACITY };
+    let forwarded_capacity = if oms_mode {
+        0
+    } else {
+        hot_maps::HOT_MAP_CAPACITY
+    };
     // Filled by the boot hydrate, from the same snapshot as the accounts.
     let open_order_meta: std::sync::Arc<DashMap<u64, OrderRuntimeMeta>> =
         std::sync::Arc::new(DashMap::with_capacity(hot_maps::HOT_MAP_CAPACITY));
@@ -2530,9 +4238,15 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         AeronClient::new(&aeron_dir())
             .map_err(|e| anyhow::anyhow!("CounterForward resp Aeron init failed: {:?}", e))?,
     );
-    let desk_id = oms.as_ref().map(|config| u64::from(config.shard)).unwrap_or_else(|| {
-        std::env::var("DESK_ID").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
-    });
+    let desk_id = oms
+        .as_ref()
+        .map(|config| u64::from(config.shard))
+        .unwrap_or_else(|| {
+            std::env::var("DESK_ID")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+        });
     let response_stream_id = order_update_stream_for_desk(desk_id as u16);
 
     // PR2 dual-write: every DB-worker mutation also publishes the
@@ -2553,9 +4267,13 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         } else {
             client.clone()
         };
-        let mut persist_publisher =
-            PersistPublisher::with_session(persist_client, PERSIST_CHANNEL, PERSIST_STREAM, oms_mode)
-                .map_err(|e| anyhow::anyhow!("PersistPublisher: {}", e))?;
+        let mut persist_publisher = PersistPublisher::with_session(
+            persist_client,
+            PERSIST_CHANNEL,
+            PERSIST_STREAM,
+            oms_mode,
+        )
+        .map_err(|e| anyhow::anyhow!("PersistPublisher: {}", e))?;
         let funding_pub = if oms_shard.is_some_and(|(id, _)| id == 0) {
             let funding_client = AeronClient::new(&aeron_dir())?;
             let publisher = funding_client.add_exclusive_publication(
@@ -2638,7 +4356,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         did_work = true;
                         persist_seq += 1;
                         let Some(mut sequenced) = crate::risk::risk_persist::fund_frame_for_publish(
-                            &insurance_changes, frame,
+                            &insurance_changes,
+                            frame,
                         ) else {
                             persist_seq -= 1;
                             continue;
@@ -2657,7 +4376,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                         persist_publisher.do_work();
                                     }
                                     persist_publish_retries += 1;
-                                    if persist_publish_retries == 1 || persist_publish_retries % 10_000 == 0 {
+                                    if persist_publish_retries == 1
+                                        || persist_publish_retries % 10_000 == 0
+                                    {
                                         tracing::warn!(
                                             ?err,
                                             retries = persist_publish_retries,
@@ -2672,14 +4393,17 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         if let Some((funding_client, publisher)) = funding_pub.as_ref()
                             && sequenced.as_funding_settled().is_some()
                         {
-                                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                                while let Err(error) = publisher.send(sequenced.as_bytes()) {
-                                    if std::time::Instant::now() >= deadline {
-                                        panic!("funding decision could not reach OMS subscribers: {error}");
-                                    }
-                                    funding_client.do_work();
-                                    std::thread::sleep(std::time::Duration::from_micros(50));
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(2);
+                            while let Err(error) = publisher.send(sequenced.as_bytes()) {
+                                if std::time::Instant::now() >= deadline {
+                                    panic!(
+                                        "funding decision could not reach OMS subscribers: {error}"
+                                    );
                                 }
+                                funding_client.do_work();
+                                std::thread::sleep(std::time::Duration::from_micros(50));
+                            }
                         }
                     }
                     // Journal retention: purge stopped recordings beyond the
@@ -2744,29 +4468,37 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         client.clone()
     };
     let mut order_update_sub = Some(
-        DeskOrderUpdateSubscriber::new(return_client.clone(), &order_update_channel(), response_stream_id)
-            .map_err(|e| anyhow::anyhow!("DeskOrderUpdateSubscriber: {}", e))?,
+        DeskOrderUpdateSubscriber::new(
+            return_client.clone(),
+            &order_update_channel(),
+            response_stream_id,
+        )
+        .map_err(|e| anyhow::anyhow!("DeskOrderUpdateSubscriber: {}", e))?,
     );
 
     let counter_forward_cmd_sub = if oms_mode {
         None
     } else {
-        Some(CounterForwardSubscriber::new(
-            counter_forward_cmd_client.clone(),
-            &counter_forward_channel(),
-            counter_forward_cmd_stream_for_desk(desk_id as u16),
+        Some(
+            CounterForwardSubscriber::new(
+                counter_forward_cmd_client.clone(),
+                &counter_forward_channel(),
+                counter_forward_cmd_stream_for_desk(desk_id as u16),
+            )
+            .map_err(|e| anyhow::anyhow!("CounterForward cmd subscriber: {}", e))?,
         )
-        .map_err(|e| anyhow::anyhow!("CounterForward cmd subscriber: {}", e))?)
     };
     let mut counter_forward_resp_sub = if oms_mode {
         None
     } else {
-        Some(CounterForwardSubscriber::new(
-            counter_forward_resp_client.clone(),
-            &counter_forward_channel(),
-            counter_forward_resp_stream_for_desk(desk_id as u16),
+        Some(
+            CounterForwardSubscriber::new(
+                counter_forward_resp_client.clone(),
+                &counter_forward_channel(),
+                counter_forward_resp_stream_for_desk(desk_id as u16),
+            )
+            .map_err(|e| anyhow::anyhow!("CounterForward resp subscriber: {}", e))?,
         )
-        .map_err(|e| anyhow::anyhow!("CounterForward resp subscriber: {}", e))?)
     };
 
     let mut trade_sub = Some(
@@ -2848,9 +4580,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         .and_then(|s| s.parse().ok())
         .unwrap_or(65_536);
     let counter_forward_ring: std::sync::Arc<
-        crossbeam_queue::ArrayQueue<
-            lightning_transport::aeron::counter_forward::CounterForwardMsg,
-        >,
+        crossbeam_queue::ArrayQueue<lightning_transport::aeron::counter_forward::CounterForwardMsg>,
     > = std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(counter_forward_cap));
     let counter_forward_tx = counter_forward_ring.clone();
     let counter_forward_rx = counter_forward_ring;
@@ -2878,9 +4608,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // ── Shared state ──────────────────────────────────────────────────────────
     // read_pool must be created first: its market_senders() initialise MarketFanout.
     let read_pool = std::sync::Arc::new(crate::conn::read_actor::ReadActorPool::new());
-    let market_fanout = std::sync::Arc::new(
-        crate::entry::rest::MarketFanout::new_with_actors(read_pool.market_senders()),
-    );
+    let market_fanout = std::sync::Arc::new(crate::entry::rest::MarketFanout::new_with_actors(
+        read_pool.market_senders(),
+    ));
 
     let valid_symbols: std::collections::HashSet<String> = order_pubs.keys().cloned().collect();
 
@@ -2943,10 +4673,15 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // Split mode shares its workers' table; a single desk gets its own.
     let user_locks = oms
         .as_ref()
-        .map_or_else(crate::gateway_link::new_user_locks, |config| config.user_locks());
+        .map_or_else(crate::gateway_link::new_user_locks, |config| {
+            config.user_locks()
+        });
     // The customers' WebSocket channels; transfers push account updates.
     let user_tx = Arc::new(crate::entry::rest::UserTxRegistry::new());
-    let transfers = Arc::new(crate::transfer::TransferService::new(user_locks.clone(), user_tx.clone()));
+    let transfers = Arc::new(crate::transfer::TransferService::new(
+        user_locks.clone(),
+        user_tx.clone(),
+    ));
     // The users whose transfers this process finishes: its OMS shard, or
     // the counter shard of this desk.
     let transfer_owner = oms_shard.unwrap_or((
@@ -2980,13 +4715,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // Per-user order-entry rate limiter (WS_RL_* env; off by default).
     // Restore persisted buckets so a restart doesn't mint fresh budgets,
     // and snapshot them back to Redis every 2s.
-    let rate_limiter =
-        std::sync::Arc::new(crate::entry::rate_limit::SharedRateLimiter::from_env());
+    let rate_limiter = std::sync::Arc::new(crate::entry::rate_limit::SharedRateLimiter::from_env());
     if rate_limiter.is_enabled() {
         if let Some(conn) = redis_conn.clone() {
             let mut conn_restore = conn.clone();
-            match lightning_storage::redis_store::load_rate_buckets(&mut conn_restore).await
-            {
+            match lightning_storage::redis_store::load_rate_buckets(&mut conn_restore).await {
                 Ok(entries) if !entries.is_empty() => {
                     rate_limiter.restore(&entries);
                     tracing::info!("rate limiter: restored {} buckets", entries.len());
@@ -3048,7 +4781,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 {
                     Ok((sum_bal, sum_frz, rows)) => tracing::info!(
                         "conservation check: sum_balance_atoms={} sum_frozen_atoms={} account_rows={}",
-                        sum_bal, sum_frz, rows
+                        sum_bal,
+                        sum_frz,
+                        rows
                     ),
                     Err(e) => tracing::warn!("conservation check failed: {e}"),
                 }
@@ -3069,8 +4804,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let sources =
-            crate::risk::index_price::spawn_http_pollers(symbols);
+        let sources = crate::risk::index_price::spawn_http_pollers(symbols);
         let agg = if sources.is_empty() {
             tracing::warn!(
                 "INDEX_SOURCES is empty -- using raw book mid; liquidations disabled until real mark arrives"
@@ -3078,17 +4812,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             None
         } else {
             tracing::info!("S4: index aggregation over {} source(s)", sources.len());
-            Some(Arc::new(
-                crate::risk::index_price::IndexAggregator::new(sources),
-            ))
+            Some(Arc::new(crate::risk::index_price::IndexAggregator::new(
+                sources,
+            )))
         };
         (agg, Arc::new(std::sync::atomic::AtomicU64::new(0)))
     };
     // B4: flag shared with the risk-tick task; true when INDEX_SOURCES is empty.
     let index_sources_empty = index_agg.is_none();
     // B5: track last mark update time per symbol (spin thread writes, risk tick reads).
-    let last_mark_update: Arc<DashMap<[u8; 16], std::time::Instant>> =
-        Arc::new(DashMap::new());
+    let last_mark_update: Arc<DashMap<[u8; 16], std::time::Instant>> = Arc::new(DashMap::new());
     let mark_freeze_threshold_secs: u64 = std::env::var("MARK_FREEZE_THRESHOLD_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -3106,7 +4839,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         });
         let a = agg.clone();
         lightning_infra::metrics::register_gauge("index_outliers_dropped_total", move || {
-            a.health.outliers_dropped.load(std::sync::atomic::Ordering::Relaxed) as f64
+            a.health
+                .outliers_dropped
+                .load(std::sync::atomic::Ordering::Relaxed) as f64
         });
     }
     {
@@ -3125,9 +4860,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
 
     // ── S5: trigger-order books (hydrated + fired by the task below,
     //    after AppState exists so it can reach the cmd queue) ───────────
-    let trigger_books: Arc<
-        DashMap<String, parking_lot::Mutex<crate::risk::trigger::TriggerBook>>,
-    > = Arc::new(DashMap::new());
+    let trigger_books: Arc<DashMap<String, parking_lot::Mutex<crate::risk::trigger::TriggerBook>>> =
+        Arc::new(DashMap::new());
 
     // ── S3: funding scheduler/sampler task ────────────────────────────
     // Durable schedule anchor = funding_state (advanced by pg-writer in
@@ -3135,8 +4869,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let funding_view: Arc<DashMap<String, (i64, i64, i64)>> = Arc::new(DashMap::new());
     if oms_shard.is_none_or(|(id, _)| id == 0) {
         use lightning_domain::risk::funding::{
-            compute_settlement, load_funding_schedule, FundingConfig,
-            FundingScheduler, PremiumTracker,
+            FundingConfig, FundingScheduler, PremiumTracker, compute_settlement,
+            load_funding_schedule,
         };
         let cfg = FundingConfig::from_env()
             .expect("invalid FUNDING_CLAMP_E9 or FUNDING_INTEREST_E9 env var");
@@ -3223,8 +4957,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         });
                         let rate_e9 = tracker.close_period(&cfg);
                         // Listed: SYMBOLS, checked at boot.
-                        let rules =
-                            lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
+                        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                         // Settlement set = this engine's positions NOW;
                         // pg-writer recomputes over the table at the same
                         // sequence point — identical by construction.
@@ -3243,16 +4976,17 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         if !oms_mode {
                             apply_desk_funding(&engine_f, &user_tx_f, &settlement);
                         }
-                        let frame = lightning_transport::wire::persist_event::PersistFrame::funding_settled(
-                            lightning_transport::wire::persist_event::FundingSettledPayload {
-                                symbol: *sym16,
-                                rate_e9,
-                                mark_price_ticks: mark,
-                                notional_scale: rules.notional_scale,
-                                settled_at_ms: boundary_ms,
-                                next_settlement_at_ms: sched.next_settlement_at_ms,
-                            },
-                        );
+                        let frame =
+                            lightning_transport::wire::persist_event::PersistFrame::funding_settled(
+                                lightning_transport::wire::persist_event::FundingSettledPayload {
+                                    symbol: *sym16,
+                                    rate_e9,
+                                    mark_price_ticks: mark,
+                                    notional_scale: rules.notional_scale,
+                                    settled_at_ms: boundary_ms,
+                                    next_settlement_at_ms: sched.next_settlement_at_ms,
+                                },
+                            );
                         publish_frame(&persist_f, &frame);
                         view.insert(sym.clone(), (sched.next_settlement_at_ms, rate_e9, 0));
                         tracing::info!(
@@ -3310,8 +5044,14 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     hot_maps::watch_growth("pending_orders", state.pending_orders.clone());
     if !oms_mode {
         hot_maps::watch_growth("forwarded_order_origin", forwarded_order_origin.clone());
-        hot_maps::watch_growth("forwarded_public_to_engine", forwarded_public_to_engine.clone());
-        hot_maps::watch_growth("forwarded_engine_to_public", forwarded_engine_to_public.clone());
+        hot_maps::watch_growth(
+            "forwarded_public_to_engine",
+            forwarded_public_to_engine.clone(),
+        );
+        hot_maps::watch_growth(
+            "forwarded_engine_to_public",
+            forwarded_engine_to_public.clone(),
+        );
     }
 
     // DB worker thread removed. PR5 took every PG SQL call out of
@@ -3448,66 +5188,78 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let cache = open_order_meta.clone();
         let routing = config.clone();
         let name = format!("o{desk_id}-return-recv");
-        std::thread::Builder::new().name(name.clone()).spawn(move || {
-            pin_current_thread_to_core("DESK_RECV_CORE", &name);
-            let mut fence = OrderUpdateFence::new();
-            let mut idle = lightning_infra::idle::Idle::from_env("OMS_AERON_SPIN");
-            loop {
-                orders.do_work();
-                if senders.iter().any(|sender| sender.is_full())
-                    || public_tx.as_ref().is_some_and(|sender| sender.is_full())
-                {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                let order = orders.poll();
-                // A fill can arrive on the trade stream before a private cancel
-                // for the maker. Poll that source before dispatching the cancel.
-                let mut did_work = order.is_some();
-                for _ in 0..64 {
-                    let Some(trade) = trades.poll() else { break };
-                    did_work = true;
-                    let maker_id = trade.maker_order_id as i64;
-                    let taker_id = trade.taker_order_id as i64;
-                    let maker_uid = runtime_user_id(&cache, maker_id as u64);
-                    let taker_uid = runtime_user_id(&cache, taker_id as u64);
-                    let mut symbol = [0; 16];
-                    symbol.copy_from_slice(&trade.symbol[..16]);
-                    let Some(side) = lightning_transport::side_from_wire(trade.side) else {
-                        count_unknown_side_trade(trade.sequence, trade.side);
-                        continue;
-                    };
-                    let event = SettleTradeEntry {
-                        sequence: trade.sequence,
-                        maker_id,
-                        maker_uid: if owns_user(maker_uid) { maker_uid } else { 0 },
-                        taker_id,
-                        taker_uid,
-                        price: trade.price,
-                        qty: trade.quantity,
-                        side,
-                        symbol,
-                    };
-                    let route_id = if event.maker_uid != 0 { event.maker_uid } else { taker_id & i64::MAX };
-                    send_oms_return(&senders[routing.worker_index(route_id)], OmsReturnEvent::Trade(event));
-                    if let Some(tx) = &public_tx {
-                        send_oms_return(tx, trade);
-                    }
+        std::thread::Builder::new()
+            .name(name.clone())
+            .spawn(move || {
+                pin_current_thread_to_core("DESK_RECV_CORE", &name);
+                let mut fence = OrderUpdateFence::new();
+                let mut idle = lightning_infra::idle::Idle::from_env("OMS_AERON_SPIN");
+                loop {
+                    orders.do_work();
                     if senders.iter().any(|sender| sender.is_full())
                         || public_tx.as_ref().is_some_and(|sender| sender.is_full())
                     {
-                        break;
+                        std::hint::spin_loop();
+                        continue;
                     }
-                }
-                if let Some(order) = order {
-                    let user_id = order.participant_id as i64;
-                    if fence.observe(order.sequence, desk_id) && owns_user(user_id) {
-                        send_oms_return(&senders[routing.worker_index(user_id)], OmsReturnEvent::Order(order));
+                    let order = orders.poll();
+                    // A fill can arrive on the trade stream before a private cancel
+                    // for the maker. Poll that source before dispatching the cancel.
+                    let mut did_work = order.is_some();
+                    for _ in 0..64 {
+                        let Some(trade) = trades.poll() else { break };
+                        did_work = true;
+                        let maker_id = trade.maker_order_id as i64;
+                        let taker_id = trade.taker_order_id as i64;
+                        let maker_uid = runtime_user_id(&cache, maker_id as u64);
+                        let taker_uid = runtime_user_id(&cache, taker_id as u64);
+                        let mut symbol = [0; 16];
+                        symbol.copy_from_slice(&trade.symbol[..16]);
+                        let Some(side) = lightning_transport::side_from_wire(trade.side) else {
+                            count_unknown_side_trade(trade.sequence, trade.side);
+                            continue;
+                        };
+                        let event = SettleTradeEntry {
+                            sequence: trade.sequence,
+                            maker_id,
+                            maker_uid: if owns_user(maker_uid) { maker_uid } else { 0 },
+                            taker_id,
+                            taker_uid,
+                            price: trade.price,
+                            qty: trade.quantity,
+                            side,
+                            symbol,
+                        };
+                        let route_id = if event.maker_uid != 0 {
+                            event.maker_uid
+                        } else {
+                            taker_id & i64::MAX
+                        };
+                        send_oms_return(
+                            &senders[routing.worker_index(route_id)],
+                            OmsReturnEvent::Trade(event),
+                        );
+                        if let Some(tx) = &public_tx {
+                            send_oms_return(tx, trade);
+                        }
+                        if senders.iter().any(|sender| sender.is_full())
+                            || public_tx.as_ref().is_some_and(|sender| sender.is_full())
+                        {
+                            break;
+                        }
                     }
+                    if let Some(order) = order {
+                        let user_id = order.participant_id as i64;
+                        if fence.observe(order.sequence, desk_id) && owns_user(user_id) {
+                            send_oms_return(
+                                &senders[routing.worker_index(user_id)],
+                                OmsReturnEvent::Order(order),
+                            );
+                        }
+                    }
+                    idle.idle(did_work);
                 }
-                idle.idle(did_work);
-            }
-        })?;
+            })?;
         (receivers, public_rx, Some(config.user_locks()))
     } else {
         (vec![None], None, None)
@@ -3676,8 +5428,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         continue;
                     }
                     // Listed: SYMBOLS, checked at boot.
-                    let rules =
-                        lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
+                    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     let adl = risk_engine_tick.run_adl(
                         sym16,
                         rules.notional_scale,
@@ -3700,16 +5451,18 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             ev.price_ticks
                         );
                         for uid in [ev.bankrupt_user_id, ev.counterparty_user_id] {
-                            for frame in
-                                crate::risk::risk_persist::margin_state_frames(
-                                    &risk_engine_tick,
-                                    uid,
-                                    &sym16,
-                                )
-                            {
+                            for frame in crate::risk::risk_persist::margin_state_frames(
+                                &risk_engine_tick,
+                                uid,
+                                &sym16,
+                            ) {
                                 publish_frame(&persist_pub_tick, &frame);
                             }
-                            crate::risk::account_push::push_stored(&user_tx_tick, &risk_engine_tick, uid);
+                            crate::risk::account_push::push_stored(
+                                &user_tx_tick,
+                                &risk_engine_tick,
+                                uid,
+                            );
                         }
                     }
                 }
@@ -3720,7 +5473,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     if risk_engine_tick.posted_mark_is_stale(&sym16)
                         && stale_logged
                             .get(&sym16)
-                            .is_none_or(|at: &std::time::Instant| at.elapsed() >= std::time::Duration::from_secs(60))
+                            .is_none_or(|at: &std::time::Instant| {
+                                at.elapsed() >= std::time::Duration::from_secs(60)
+                            })
                     {
                         stale_logged.insert(sym16, std::time::Instant::now());
                         tracing::error!(
@@ -3746,8 +5501,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 }
                 for evt in to_liquidate {
                     use lightning_domain::risk::PositionSide;
-                    use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
                     use lightning_transport::AeronCmd;
+                    use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
                     use std::sync::atomic::Ordering;
 
                     // Guard: zero liq_price_ticks means position data is stale — skip
@@ -3799,21 +5554,23 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     let sym_str =
                         std::str::from_utf8(&evt.symbol[..sym_str_end]).unwrap_or("BTC_USDT");
                     // Listed: a position's symbol (see for_symbol).
-                    let rules =
-                        lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
+                    let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
 
                     // Liquidation side is opposite to position side.
-                    let liq_side = if evt.side == PositionSide::Long { Side::Sell } else { Side::Buy };
+                    let liq_side = if evt.side == PositionSide::Long {
+                        Side::Sell
+                    } else {
+                        Side::Buy
+                    };
                     let order_id = next_order_id_tick.fetch_add(1, Ordering::Relaxed);
 
                     // Liquidation order is a limit IOC at the liquidation price.
                     // This is deliberately aggressive (well into the book), so it
                     // fills at market while the user is settled at liq_price_ticks.
-                    let tranche_lots =
-                        lightning_domain::risk::calc::liquidation_tranche_lots(
-                            evt.qty_lots,
-                            tranche_bps,
-                        );
+                    let tranche_lots = lightning_domain::risk::calc::liquidation_tranche_lots(
+                        evt.qty_lots,
+                        tranche_bps,
+                    );
                     let sbe_req = SbeNewOrder {
                         client_order_id: order_id,
                         participant_id: evt.user_id as u64,
@@ -3849,7 +5606,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         if let Some((_, meta)) = pending_meta_tick.remove(&order_id) {
                             let staged = StagedPersistFrames::default();
                             release_rejected_reservation(
-                                order_id, &meta, &risk_engine_tick, &staged,
+                                order_id,
+                                &meta,
+                                &risk_engine_tick,
+                                &staged,
                                 OrderReason::SystemBusy,
                             );
                             publish_owed(Some(&persist_pub_tick), staged).await;
@@ -3881,7 +5641,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // ── S5: trigger hydrate + recovery + firing task ───────────────────
     {
         use crate::risk::trigger::firing_margin_atoms;
-        use lightning_transport::{pack_str16, AeronCmd, OrderMeta};
+        use lightning_transport::{AeronCmd, OrderMeta, pack_str16};
         let pool_t = state.db.clone();
         let runtime_meta_t = open_order_meta.clone();
         let books = trigger_books.clone();
@@ -3894,13 +5654,19 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         tokio::spawn(async move {
             // Hydrate the untriggered rows into the firing books.
             // Only this shard's users (split mode): see load_untriggered.
-            let rows = load_untriggered(pool_t.as_ref(), oms_shard).await.unwrap_or_else(|e| {
-                tracing::error!("trigger hydrate failed: {e}");
-                Vec::new()
-            });
+            let rows = load_untriggered(pool_t.as_ref(), oms_shard)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!("trigger hydrate failed: {e}");
+                    Vec::new()
+                });
             let hydrated = rows.len();
             for (symbol, direction, trigger) in rows {
-                books.entry(symbol).or_default().lock().insert(direction, trigger);
+                books
+                    .entry(symbol)
+                    .or_default()
+                    .lock()
+                    .insert(direction, trigger);
             }
             // Children of fired triggers the engine never answered (the
             // desk died between the firing commit and the answer) are left
@@ -3944,13 +5710,23 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             due_if_admitted(&mut book, mark, persist_t.as_deref())
                         };
                         for (direction, t) in fired {
-                            let oid = next_id_t
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                as i64;
+                            let oid =
+                                next_id_t.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
                             let back_to_book = inject_trigger_order(
-                                &pool_t, &engine_t, &cmd_tx_t, &pending_meta_t, &runtime_meta_t,
-                                resp_stream_t, t.id, oid, t.user_id, &symbol, t.side,
-                                t.is_market, t.price_ticks, t.qty_lots,
+                                &pool_t,
+                                &engine_t,
+                                &cmd_tx_t,
+                                &pending_meta_t,
+                                &runtime_meta_t,
+                                resp_stream_t,
+                                t.id,
+                                oid,
+                                t.user_id,
+                                &symbol,
+                                t.side,
+                                t.is_market,
+                                t.price_ticks,
+                                t.qty_lots,
                             )
                             .await;
                             // Still untriggered in PG: fires on a later tick
@@ -3978,13 +5754,18 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         .allow_headers(Any);
 
     if let Some(config) = oms {
-        anyhow::ensure!(config.shard_count == lightning_domain::counter_shard::counter_shard_count(), "OMS shard routing mismatch");
+        anyhow::ensure!(
+            config.shard_count == lightning_domain::counter_shard::counter_shard_count(),
+            "OMS shard routing mismatch"
+        );
         let order_meta = open_order_meta.clone();
         let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
         // Transfers and posted marks reach the workers through their
         // management queues.
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
-        state.risk_engine.set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
+        state
+            .risk_engine
+            .set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
         crate::gateway_link::start(config.clone(), state.clone(), is_owner, mgmt.clone()).await?;
         crate::mgmt::start(config, state, mgmt, database_url)?;
         tokio::signal::ctrl_c().await?;
@@ -3996,7 +5777,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let state = state.clone();
         let persist = persist_pub.clone();
         tokio::spawn(async move {
-            let exec = crate::transfer::Executor::Direct { engine: &state.risk_engine, queue: &persist };
+            let exec = crate::transfer::Executor::Direct {
+                engine: &state.risk_engine,
+                queue: &persist,
+            };
             crate::transfer::sweep::run(&state.transfers, &state.db, &exec, transfer_owner).await;
         });
     }

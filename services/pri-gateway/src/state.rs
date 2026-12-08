@@ -147,13 +147,21 @@ mod unsent_order_tests {
     #[test]
     fn unsent_order_rejection_echoes_the_client_order_id() {
         let mut payload = vec![0u8];
-        payload.extend_from_slice(&ws_sbe::encode_client_place_order(51000, "BTC_USDT", 1, 1, 100, 1));
-        let (reason, coid) = ws_sbe::decode_order_rejected(&unsent_order_rejection(&payload)).unwrap();
+        payload.extend_from_slice(&ws_sbe::encode_client_place_order(
+            51000, "BTC_USDT", 1, 1, 100, 1,
+        ));
+        let (reason, coid) =
+            ws_sbe::decode_order_rejected(&unsent_order_rejection(&payload)).unwrap();
         assert_eq!(reason, lightning_model::OrderReason::SystemBusy);
-        assert_eq!(coid.map(|c| c.as_str().to_owned()), Some("51000".to_owned()));
+        assert_eq!(
+            coid.map(|c| c.as_str().to_owned()),
+            Some("51000".to_owned())
+        );
 
         let mut no_coid = vec![0u8];
-        no_coid.extend_from_slice(&ws_sbe::encode_client_place_order(0, "BTC_USDT", 1, 1, 100, 1));
+        no_coid.extend_from_slice(&ws_sbe::encode_client_place_order(
+            0, "BTC_USDT", 1, 1, 100, 1,
+        ));
         assert_eq!(
             ws_sbe::decode_order_rejected(&unsent_order_rejection(&no_coid)),
             Some((lightning_model::OrderReason::SystemBusy, None)),

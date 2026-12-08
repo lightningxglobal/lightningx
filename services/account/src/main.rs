@@ -11,8 +11,8 @@ use axum::{
     routing::{get, patch, post},
 };
 use lightning_domain::user::profile_service;
-use lightning_infra::extract::JsonBody;
 use lightning_domain::user::user_service::{self, LoginRequest, RegisterRequest};
+use lightning_infra::extract::JsonBody;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -103,7 +103,9 @@ mod tests {
                 .unwrap();
             let response = app.call(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert!(body["error"].is_string(), "{method} {uri}: {body}");
         }

@@ -4,15 +4,15 @@ use super::*;
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BBOSnapshot {
-    pub timestamp: u64,       // 纳秒时间戳
-    pub sequence: u64,        // 序列号
-    pub best_bid_price: f64,  // 最高买价
-    pub best_bid_qty: f64,    // 最高买价数量
-    pub best_ask_price: f64,  // 最低卖价
-    pub best_ask_qty: f64,    // 最低卖价数量
-    pub bid_level_count: u16, // 买方档位数
-    pub ask_level_count: u16, // 卖方档位数
-    pub(crate) _padding: [u8; 12],       // 填充至64字节
+    pub timestamp: u64,            // 纳秒时间戳
+    pub sequence: u64,             // 序列号
+    pub best_bid_price: f64,       // 最高买价
+    pub best_bid_qty: f64,         // 最高买价数量
+    pub best_ask_price: f64,       // 最低卖价
+    pub best_ask_qty: f64,         // 最低卖价数量
+    pub bid_level_count: u16,      // 买方档位数
+    pub ask_level_count: u16,      // 卖方档位数
+    pub(crate) _padding: [u8; 12], // 填充至64字节
 }
 
 impl BBOSnapshot {
@@ -97,13 +97,13 @@ impl Default for PriceLevel {
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct Level2Snapshot {
-    pub timestamp: u64,         // 纳秒时间戳
-    pub sequence: u64,          // 序列号
-    pub bids: [PriceLevel; 10], // 买方前10档
-    pub asks: [PriceLevel; 10], // 卖方前10档
-    pub num_bids: u16,          // 实际买方档位数
-    pub num_asks: u16,          // 实际卖方档位数
-    pub(crate) _padding: [u8; 12],         // 填充至64字节
+    pub timestamp: u64,            // 纳秒时间戳
+    pub sequence: u64,             // 序列号
+    pub bids: [PriceLevel; 10],    // 买方前10档
+    pub asks: [PriceLevel; 10],    // 卖方前10档
+    pub num_bids: u16,             // 实际买方档位数
+    pub num_asks: u16,             // 实际卖方档位数
+    pub(crate) _padding: [u8; 12], // 填充至64字节
 }
 
 impl Level2Snapshot {

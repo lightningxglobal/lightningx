@@ -73,7 +73,11 @@ impl FrameMarks {
 /// The last delivered frame is the last applied one only once no
 /// delivered frame waits in the ring (`pending`).
 pub(super) fn applied_through(pending: bool, marks: &FrameMarks) -> Option<(i32, i64)> {
-    if pending { None } else { marks.delivered_through() }
+    if pending {
+        None
+    } else {
+        marks.delivered_through()
+    }
 }
 
 impl PollCallback for OrderInboundCallback {
@@ -102,8 +106,7 @@ impl PollCallback for OrderInboundCallback {
                 // Single audited decode path (covered by the hostile-input
                 // robustness suite) instead of a local unsafe read.
                 if let Some(req) = crate::wire::sbe::decode_new_order(data) {
-                    if let Err(rtrb::PushError::Full(_)) = self.tx.push(InboundMsg::NewOrder(req))
-                    {
+                    if let Err(rtrb::PushError::Full(_)) = self.tx.push(InboundMsg::NewOrder(req)) {
                         self.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 } else {
@@ -134,7 +137,8 @@ impl PollCallback for OrderInboundCallback {
 }
 
 pub struct AeronOrderSubscriber {
-    pub(super) subscriber: Arc<Mutex<Box<aeron_wrapper::Subscriber<OrderInboundCallback, ImageTracker>>>>,
+    pub(super) subscriber:
+        Arc<Mutex<Box<aeron_wrapper::Subscriber<OrderInboundCallback, ImageTracker>>>>,
     pub(super) rx: Consumer<InboundMsg>,
     pub(super) dropped: Arc<AtomicU64>,
     pub(super) last_reported_dropped: u64,
@@ -237,8 +241,7 @@ impl AeronOrderSubscriber {
 
     /// Bounded-replay completion (see PersistSubscriber::replay_image_closed).
     pub fn replay_image_closed(&self) -> bool {
-        self.image_ever.load(Ordering::Relaxed) > 0
-            && self.image_live.load(Ordering::Relaxed) <= 0
+        self.image_ever.load(Ordering::Relaxed) > 0 && self.image_live.load(Ordering::Relaxed) <= 0
     }
 
     /// (session_id, join_position) of every live image seen so far — the

@@ -7,9 +7,9 @@ pub mod trade;
 pub mod transfer;
 
 pub use account::TradingAccountNo;
-pub use trade::{Liquidity, FEE_RATE_SCALE};
-pub use transfer::{TransferDirection, TransferRejectReason, TransferStatus};
 pub use order::{
-    ClientOrderId, MatchingEventKind, OrderFlags, OrderReason, OrderSource, OrderStatus, OrderTerms, OrderType,
-    OrderUpdateKind, Side, TimeInForce, TriggerDirection, LIVE_STATUS_CODES,
+    ClientOrderId, LIVE_STATUS_CODES, MatchingEventKind, OrderFlags, OrderReason, OrderSource,
+    OrderStatus, OrderTerms, OrderType, OrderUpdateKind, Side, TimeInForce, TriggerDirection,
 };
+pub use trade::{FEE_RATE_SCALE, Liquidity};
+pub use transfer::{TransferDirection, TransferRejectReason, TransferStatus};

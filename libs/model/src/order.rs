@@ -68,11 +68,17 @@ pub const LIVE_STATUS_CODES: [u8; 3] = [1, 2, 3];
 
 impl OrderStatus {
     pub fn is_terminal(self) -> bool {
-        matches!(self, OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Rejected)
+        matches!(
+            self,
+            OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Rejected
+        )
     }
 
     pub fn is_live(self) -> bool {
-        matches!(self, OrderStatus::Pending | OrderStatus::Open | OrderStatus::PartiallyFilled)
+        matches!(
+            self,
+            OrderStatus::Pending | OrderStatus::Open | OrderStatus::PartiallyFilled
+        )
     }
 }
 
@@ -184,13 +190,17 @@ impl ClientOrderId {
         let b = s.as_bytes();
         let valid = !b.is_empty()
             && b.len() <= Self::MAX_LEN
-            && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':'));
+            && b.iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':'));
         if !valid {
             return Err(OrderReason::InvalidClientOrderId);
         }
         let mut bytes = [0u8; 32];
         bytes[..b.len()].copy_from_slice(b);
-        Ok(ClientOrderId { len: b.len() as u8, bytes })
+        Ok(ClientOrderId {
+            len: b.len() as u8,
+            bytes,
+        })
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -222,44 +232,101 @@ mod tests {
     fn order_codes_are_stable() {
         check_table!(Side, [(Buy, 1, "buy"), (Sell, 2, "sell")]);
         check_table!(OrderType, [(Limit, 1, "limit"), (Market, 2, "market")]);
-        check_table!(TimeInForce, [(GTC, 1, "gtc"), (IOC, 2, "ioc"), (FOK, 3, "fok"), (PostOnly, 4, "post_only")]);
-        check_table!(OrderSource, [
-            (ApiRest, 1, "api_rest"), (ApiWs, 2, "api_ws"), (Trigger, 3, "trigger"),
-            (Liquidation, 4, "liquidation"), (Adl, 5, "adl"), (Admin, 6, "admin"),
-        ]);
-        check_table!(TriggerDirection, [(Rising, 1, "rising"), (Falling, 2, "falling")]);
-        check_table!(OrderStatus, [
-            (Pending, 1, "pending"), (Open, 2, "open"), (PartiallyFilled, 3, "partially_filled"),
-            (Filled, 4, "filled"), (Canceled, 5, "canceled"), (Rejected, 6, "rejected"),
-            (Untriggered, 7, "untriggered"),
-        ]);
-        check_table!(OrderReason, [
-            (UserCanceled, 1, "user_canceled"), (AdminCanceled, 2, "admin_canceled"),
-            (IocRemainder, 3, "ioc_remainder"), (FokNotFilled, 4, "fok_not_filled"),
-            (PostOnlyWouldTake, 5, "post_only_would_take"), (LiquidationCanceled, 6, "liquidation_canceled"),
-            (InstrumentDelisted, 7, "instrument_delisted"), (ReduceOnlyCanceled, 8, "reduce_only_canceled"),
-            (Triggered, 9, "triggered"),
-            (InvalidSymbol, 20, "invalid_symbol"), (InstrumentNotTrading, 21, "instrument_not_trading"),
-            (InvalidSide, 22, "invalid_side"), (InvalidOrderType, 23, "invalid_order_type"),
-            (InvalidPrice, 24, "invalid_price"), (InvalidQuantity, 25, "invalid_quantity"),
-            (BelowMinNotional, 26, "below_min_notional"), (AboveMaxOrderQty, 27, "above_max_order_qty"),
-            (PriceOutOfBand, 28, "price_out_of_band"), (InvalidClientOrderId, 29, "invalid_client_order_id"),
-            (DuplicateClientOrderId, 30, "duplicate_client_order_id"), (InsufficientMargin, 31, "insufficient_margin"),
-            (PositionLimit, 32, "position_limit"), (OpenInterestLimit, 33, "open_interest_limit"),
-            (TooManyOpenOrders, 34, "too_many_open_orders"), (ReduceOnlyWouldIncrease, 35, "reduce_only_would_increase"),
-            (AccountRestricted, 36, "account_restricted"), (NoMarkPrice, 37, "no_mark_price"),
-            (RateLimited, 38, "rate_limited"), (SystemBusy, 39, "system_busy"),
-            (EngineSymbolMismatch, 40, "engine_symbol_mismatch"), (EngineUnavailable, 41, "engine_unavailable"),
-            (CircuitBreaker, 42, "circuit_breaker"),
-        ]);
-        check_table!(OrderUpdateKind, [
-            (Accepted, 1, "accepted"), (Filled, 2, "filled"), (PartialFill, 3, "partial_fill"),
-            (Canceled, 4, "canceled"), (Rejected, 5, "rejected"), (TakerExecution, 6, "taker_execution"),
-        ]);
-        check_table!(MatchingEventKind, [
-            (Accepted, 1, "accepted"), (Filled, 2, "filled"), (PartialFill, 3, "partial_fill"),
-            (Canceled, 4, "canceled"), (Rejected, 5, "rejected"), (Trade, 6, "trade"),
-        ]);
+        check_table!(
+            TimeInForce,
+            [
+                (GTC, 1, "gtc"),
+                (IOC, 2, "ioc"),
+                (FOK, 3, "fok"),
+                (PostOnly, 4, "post_only")
+            ]
+        );
+        check_table!(
+            OrderSource,
+            [
+                (ApiRest, 1, "api_rest"),
+                (ApiWs, 2, "api_ws"),
+                (Trigger, 3, "trigger"),
+                (Liquidation, 4, "liquidation"),
+                (Adl, 5, "adl"),
+                (Admin, 6, "admin"),
+            ]
+        );
+        check_table!(
+            TriggerDirection,
+            [(Rising, 1, "rising"), (Falling, 2, "falling")]
+        );
+        check_table!(
+            OrderStatus,
+            [
+                (Pending, 1, "pending"),
+                (Open, 2, "open"),
+                (PartiallyFilled, 3, "partially_filled"),
+                (Filled, 4, "filled"),
+                (Canceled, 5, "canceled"),
+                (Rejected, 6, "rejected"),
+                (Untriggered, 7, "untriggered"),
+            ]
+        );
+        check_table!(
+            OrderReason,
+            [
+                (UserCanceled, 1, "user_canceled"),
+                (AdminCanceled, 2, "admin_canceled"),
+                (IocRemainder, 3, "ioc_remainder"),
+                (FokNotFilled, 4, "fok_not_filled"),
+                (PostOnlyWouldTake, 5, "post_only_would_take"),
+                (LiquidationCanceled, 6, "liquidation_canceled"),
+                (InstrumentDelisted, 7, "instrument_delisted"),
+                (ReduceOnlyCanceled, 8, "reduce_only_canceled"),
+                (Triggered, 9, "triggered"),
+                (InvalidSymbol, 20, "invalid_symbol"),
+                (InstrumentNotTrading, 21, "instrument_not_trading"),
+                (InvalidSide, 22, "invalid_side"),
+                (InvalidOrderType, 23, "invalid_order_type"),
+                (InvalidPrice, 24, "invalid_price"),
+                (InvalidQuantity, 25, "invalid_quantity"),
+                (BelowMinNotional, 26, "below_min_notional"),
+                (AboveMaxOrderQty, 27, "above_max_order_qty"),
+                (PriceOutOfBand, 28, "price_out_of_band"),
+                (InvalidClientOrderId, 29, "invalid_client_order_id"),
+                (DuplicateClientOrderId, 30, "duplicate_client_order_id"),
+                (InsufficientMargin, 31, "insufficient_margin"),
+                (PositionLimit, 32, "position_limit"),
+                (OpenInterestLimit, 33, "open_interest_limit"),
+                (TooManyOpenOrders, 34, "too_many_open_orders"),
+                (ReduceOnlyWouldIncrease, 35, "reduce_only_would_increase"),
+                (AccountRestricted, 36, "account_restricted"),
+                (NoMarkPrice, 37, "no_mark_price"),
+                (RateLimited, 38, "rate_limited"),
+                (SystemBusy, 39, "system_busy"),
+                (EngineSymbolMismatch, 40, "engine_symbol_mismatch"),
+                (EngineUnavailable, 41, "engine_unavailable"),
+                (CircuitBreaker, 42, "circuit_breaker"),
+            ]
+        );
+        check_table!(
+            OrderUpdateKind,
+            [
+                (Accepted, 1, "accepted"),
+                (Filled, 2, "filled"),
+                (PartialFill, 3, "partial_fill"),
+                (Canceled, 4, "canceled"),
+                (Rejected, 5, "rejected"),
+                (TakerExecution, 6, "taker_execution"),
+            ]
+        );
+        check_table!(
+            MatchingEventKind,
+            [
+                (Accepted, 1, "accepted"),
+                (Filled, 2, "filled"),
+                (PartialFill, 3, "partial_fill"),
+                (Canceled, 4, "canceled"),
+                (Rejected, 5, "rejected"),
+                (Trade, 6, "trade"),
+            ]
+        );
 
         for z in [0u8, 255] {
             assert_eq!(Side::from_code(z), None);
@@ -300,7 +367,11 @@ mod tests {
         assert_eq!(OrderReason::CircuitBreaker.status(), OrderStatus::Rejected);
         for c in 1u8..=255 {
             if let Some(r) = OrderReason::from_code(c) {
-                let want = if c <= 9 { OrderStatus::Canceled } else { OrderStatus::Rejected };
+                let want = if c <= 9 {
+                    OrderStatus::Canceled
+                } else {
+                    OrderStatus::Rejected
+                };
                 assert_eq!(r.status(), want, "reason {}", r.name());
             }
         }
@@ -344,13 +415,19 @@ mod tests {
 
     #[test]
     fn client_order_id_rules() {
-        assert_eq!(ClientOrderId::parse("abc-1.2:x_Y").unwrap().as_str(), "abc-1.2:x_Y");
+        assert_eq!(
+            ClientOrderId::parse("abc-1.2:x_Y").unwrap().as_str(),
+            "abc-1.2:x_Y"
+        );
         assert_eq!(ClientOrderId::parse("abc").unwrap().as_bytes(), b"abc");
         assert!(ClientOrderId::parse("a").is_ok());
         assert!(ClientOrderId::parse(&"a".repeat(32)).is_ok());
         assert_eq!(ClientOrderId::MAX_LEN, 32);
         for bad in ["", &"a".repeat(33), "é", "a b", "a/b"] {
-            assert_eq!(ClientOrderId::parse(bad), Err(OrderReason::InvalidClientOrderId));
+            assert_eq!(
+                ClientOrderId::parse(bad),
+                Err(OrderReason::InvalidClientOrderId)
+            );
         }
         let a = ClientOrderId::parse("x1").unwrap();
         assert_eq!(a, ClientOrderId::parse("x1").unwrap());

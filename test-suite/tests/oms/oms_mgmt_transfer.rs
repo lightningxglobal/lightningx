@@ -14,8 +14,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::*;
-use lightning_infra::db;
 use lightning_domain::money::AmountAtoms;
+use lightning_infra::db;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -24,7 +24,12 @@ static MGMT_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const TOKEN: &str = "oms-mgmt-transfer-token-0123456789abcdef0123456789";
 
-fn spawn(name: &'static str, aeron_dir: &str, control: &str, extra: &[(&str, String)]) -> ProcGuard {
+fn spawn(
+    name: &'static str,
+    aeron_dir: &str,
+    control: &str,
+    extra: &[(&str, String)],
+) -> ProcGuard {
     let mut cmd = Command::new(service_bin::path(name));
     cmd.env("DATABASE_URL", pg_url())
         .env("AERON_DIR", aeron_dir)
@@ -57,7 +62,10 @@ fn spawn_oms(aeron_dir: &str, control: &str) -> ProcGuard {
 
 fn signal(proc: &ProcGuard, sig: &str) {
     let pid = proc.pid().expect("process running").to_string();
-    let status = Command::new("kill").args([sig, &pid]).status().expect("kill");
+    let status = Command::new("kill")
+        .args([sig, &pid])
+        .status()
+        .expect("kill");
     assert!(status.success(), "kill {sig} {pid}");
 }
 
@@ -68,20 +76,43 @@ fn url(path: &str) -> String {
 async fn wait_mgmt_up(http: &reqwest::Client) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok(r) = http.get(url("/mgmt/v1/health")).bearer_auth(TOKEN).send().await
+        if let Ok(r) = http
+            .get(url("/mgmt/v1/health"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
             && r.status().is_success()
         {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "OMS management port never came up");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "OMS management port never came up"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
-async fn transfer(http: &reqwest::Client, user: i64, direction: &str, amount: i64, client: &str) -> Value {
+async fn transfer(
+    http: &reqwest::Client,
+    user: i64,
+    direction: &str,
+    amount: i64,
+    client: &str,
+) -> Value {
     let body = json!({"user_id": user, "direction": direction, "amount_atoms": amount, "client_transfer_id": client});
-    let response = http.post(url("/mgmt/v1/transfers")).bearer_auth(TOKEN).json(&body).send().await.expect("post");
-    assert!(response.status().is_success(), "transfer {client}: {}", response.status());
+    let response = http
+        .post(url("/mgmt/v1/transfers"))
+        .bearer_auth(TOKEN)
+        .json(&body)
+        .send()
+        .await
+        .expect("post");
+    assert!(
+        response.status().is_success(),
+        "transfer {client}: {}",
+        response.status()
+    );
     response.json().await.expect("transfer json")
 }
 
@@ -95,8 +126,12 @@ async fn equity(http: &reqwest::Client, user: i64) -> i64 {
         .json()
         .await
         .expect("trading account json");
-    let equity = account["equity"].as_str().expect("equity is a decimal string");
-    AmountAtoms::from_decimal_str(equity).expect("equity decimal").atoms()
+    let equity = account["equity"]
+        .as_str()
+        .expect("equity is a decimal string");
+    AmountAtoms::from_decimal_str(equity)
+        .expect("equity decimal")
+        .atoms()
 }
 
 async fn wallet(pg: &PgPool, user: i64) -> i64 {
@@ -131,7 +166,10 @@ async fn status(pg: &PgPool, id: i64) -> i16 {
 async fn wait_done(pg: &PgPool, id: i64, within: Duration) {
     let deadline = std::time::Instant::now() + within;
     while status(pg, id).await != i16::from(lightning_model::TransferStatus::Done.code()) {
-        assert!(std::time::Instant::now() < deadline, "transfer {id} never turned Done");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "transfer {id} never turned Done"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
@@ -139,11 +177,13 @@ async fn wait_done(pg: &PgPool, id: i64, within: Duration) {
 /// A fresh user on OMS shard 0 (even id) with `atoms` in the wallet.
 async fn shard0_user(pg: &PgPool, run: &str, atoms: i64) -> i64 {
     for i in 0..8 {
-        let id: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-            .bind(format!("oms_mgmt_{run}_{i}@lightning.test"))
-            .fetch_one(pg)
-            .await
-            .expect("user");
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("oms_mgmt_{run}_{i}@lightning.test"))
+        .fetch_one(pg)
+        .await
+        .expect("user");
         if id % 2 == 0 {
             sqlx::query("INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms) VALUES ($1, 'USDT', $2, 0)")
                 .bind(id)
@@ -186,10 +226,19 @@ async fn transfers_over_the_management_port() {
         .await
         .expect("close leftover open orders");
 
-    let _engine = spawn("exchange-engine", &aeron_dir, &control, &[("ENGINE_IDLE_SPINS", "1000".into())]);
+    let _engine = spawn(
+        "exchange-engine",
+        &aeron_dir,
+        &control,
+        &[("ENGINE_IDLE_SPINS", "1000".into())],
+    );
     let mut pg_writer = spawn("pg-writer", &aeron_dir, &control, &[]);
     let mut oms = spawn_oms(&aeron_dir, &control);
-    let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
     wait_mgmt_up(&http).await;
 
     // Created after the OMS booted; its trading account starts at zero.
@@ -197,10 +246,26 @@ async fn transfers_over_the_management_port() {
     let user = shard0_user(&pg, &run, 1_000_000).await;
 
     // Token required.
-    let anonymous = http.get(url("/mgmt/v1/health")).send().await.expect("health").status();
+    let anonymous = http
+        .get(url("/mgmt/v1/health"))
+        .send()
+        .await
+        .expect("health")
+        .status();
     assert_eq!(anonymous, reqwest::StatusCode::UNAUTHORIZED);
-    let health: Value = http.get(url("/mgmt/v1/health")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
-    assert_eq!(health, json!({"status": "ok", "service": "oms", "shard": 0, "marks_fresh": false}));
+    let health: Value = http
+        .get(url("/mgmt/v1/health"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        health,
+        json!({"status": "ok", "service": "oms", "shard": 0, "marks_fresh": false})
+    );
     let no_token = http
         .post(url("/mgmt/v1/transfers"))
         .json(&json!({"user_id": user, "direction": "to_trading", "amount_atoms": 1, "client_transfer_id": "x"}))
@@ -226,8 +291,14 @@ async fn transfers_over_the_management_port() {
     let id_in = first["transfer_id"].as_i64().unwrap();
     wait_done(&pg, id_in, Duration::from_secs(10)).await;
     let again = transfer(&http, user, "to_trading", 600_000, "in-1").await;
-    assert_eq!((again["transfer_id"].as_i64(), again["status"].as_str()), (Some(id_in), Some("done")));
-    assert_eq!((wallet(&pg, user).await, equity(&http, user).await), (400_000, 600_000));
+    assert_eq!(
+        (again["transfer_id"].as_i64(), again["status"].as_str()),
+        (Some(id_in), Some("done"))
+    );
+    assert_eq!(
+        (wallet(&pg, user).await, equity(&http, user).await),
+        (400_000, 600_000)
+    );
     assert_eq!(wallet_plus_cash(&pg, user).await, 1_000_000);
 
     // Out while pg-writer is stopped: applied in memory, the row stays
@@ -244,9 +315,20 @@ async fn transfers_over_the_management_port() {
     // A client that timed out retries with the same id: the worker answers
     // from the outcome it recorded and moves nothing a second time.
     let retry = transfer(&http, user, "to_funding", 200_000, "out-1").await;
-    assert_eq!((retry["transfer_id"].as_i64(), retry["status"].as_str()), (Some(id_out), Some("pending")));
-    assert_eq!(equity(&http, user).await, 400_000, "a retry must not debit again");
-    assert_eq!(wallet_plus_cash(&pg, user).await, 1_000_000, "a Pending transfer out moved nothing in PG");
+    assert_eq!(
+        (retry["transfer_id"].as_i64(), retry["status"].as_str()),
+        (Some(id_out), Some("pending"))
+    );
+    assert_eq!(
+        equity(&http, user).await,
+        400_000,
+        "a retry must not debit again"
+    );
+    assert_eq!(
+        wallet_plus_cash(&pg, user).await,
+        1_000_000,
+        "a Pending transfer out moved nothing in PG"
+    );
     oms.kill9();
     oms = spawn_oms(&aeron_dir, &control);
     wait_mgmt_up(&http).await;
@@ -258,14 +340,32 @@ async fn transfers_over_the_management_port() {
         pg_writer = spawn("pg-writer", &aeron_dir, &control, &[]);
     }
     wait_done(&pg, id_out, Duration::from_secs(60)).await;
-    assert_eq!(wallet(&pg, user).await, 600_000, "wallet credited exactly once");
+    assert_eq!(
+        wallet(&pg, user).await,
+        600_000,
+        "wallet credited exactly once"
+    );
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(wallet(&pg, user).await, 600_000, "no second credit");
-    assert_eq!(equity(&http, user).await, 400_000, "trading account debited exactly once");
+    assert_eq!(
+        equity(&http, user).await,
+        400_000,
+        "trading account debited exactly once"
+    );
     let retry = transfer(&http, user, "to_funding", 200_000, "out-1").await;
-    assert_eq!((retry["transfer_id"].as_i64(), retry["status"].as_str()), (Some(id_out), Some("done")));
-    assert_eq!((wallet(&pg, user).await, equity(&http, user).await), (600_000, 400_000));
-    assert_eq!(wallet_plus_cash(&pg, user).await, 1_000_000, "wallet plus trading cash unchanged");
+    assert_eq!(
+        (retry["transfer_id"].as_i64(), retry["status"].as_str()),
+        (Some(id_out), Some("done"))
+    );
+    assert_eq!(
+        (wallet(&pg, user).await, equity(&http, user).await),
+        (600_000, 400_000)
+    );
+    assert_eq!(
+        wallet_plus_cash(&pg, user).await,
+        1_000_000,
+        "wallet plus trading cash unchanged"
+    );
 
     for sql in [
         "DELETE FROM transfers WHERE user_id = $1",

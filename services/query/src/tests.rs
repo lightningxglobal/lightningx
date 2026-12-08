@@ -36,7 +36,14 @@ fn upsert(id: i64, user: i64, side: u8, status: u8, reason: u8, filled_atoms: i6
     PersistFrame::order_upsert_v2(payload(id, user, side, status, reason, filled_atoms))
 }
 
-fn payload(id: i64, user: i64, side: u8, status: u8, reason: u8, filled_atoms: i64) -> OrderUpsertV2Payload {
+fn payload(
+    id: i64,
+    user: i64,
+    side: u8,
+    status: u8,
+    reason: u8,
+    filled_atoms: i64,
+) -> OrderUpsertV2Payload {
     OrderUpsertV2Payload {
         id,
         user_id: user,
@@ -82,8 +89,16 @@ fn bearer(user: i64) -> HeaderMap {
 }
 
 /// GET /api/orders with `status=` and `order_id=`; the status and body.
-async fn orders(pg: &PgPool, user: i64, status: Option<&str>, order_id: Option<&str>) -> (StatusCode, Value) {
-    let state = State(AppState { db: Arc::new(pg.clone()), revocations: None });
+async fn orders(
+    pg: &PgPool,
+    user: i64,
+    status: Option<&str>,
+    order_id: Option<&str>,
+) -> (StatusCode, Value) {
+    let state = State(AppState {
+        db: Arc::new(pg.clone()),
+        revocations: None,
+    });
     let query = OrderQuery {
         symbol: None,
         status: status.map(str::to_string),
@@ -96,8 +111,16 @@ async fn orders(pg: &PgPool, user: i64, status: Option<&str>, order_id: Option<&
 }
 
 /// GET /api/fills with `symbol=` and `order_id=`; the status and body.
-async fn fills(pg: &PgPool, user: i64, symbol: Option<&str>, order_id: Option<&str>) -> (StatusCode, Value) {
-    let state = State(AppState { db: Arc::new(pg.clone()), revocations: None });
+async fn fills(
+    pg: &PgPool,
+    user: i64,
+    symbol: Option<&str>,
+    order_id: Option<&str>,
+) -> (StatusCode, Value) {
+    let state = State(AppState {
+        db: Arc::new(pg.clone()),
+        revocations: None,
+    });
     let query = FillQuery {
         symbol: symbol.map(str::to_string),
         order_id: order_id.map(str::to_string),
@@ -110,7 +133,13 @@ async fn fills(pg: &PgPool, user: i64, symbol: Option<&str>, order_id: Option<&s
 
 /// A `status=` value for GET /api/orders ("" for none).
 async fn get(pg: &PgPool, user: i64, status_filter: &str) -> Value {
-    let (status, body) = orders(pg, user, (!status_filter.is_empty()).then_some(status_filter), None).await;
+    let (status, body) = orders(
+        pg,
+        user,
+        (!status_filter.is_empty()).then_some(status_filter),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }
@@ -183,9 +212,22 @@ async fn history_shows_closed_orders_and_fills_keep_their_order() {
     };
     let (trader, maker) = (user(&pg, "trader").await, user(&pg, "maker").await);
     let base = 970_000_000_000 + trader * 10;
-    let (open, cancelled, taker, rejected, maker_order) = (base, base + 1, base + 2, base + 3, base + 4);
-    let cancel = OrderFillV2Payload { id: cancelled, filled_atoms: 400_000, status: 5, reason: 1, _pad: [0; 6] };
-    let reject = OrderFillV2Payload { id: rejected, filled_atoms: 0, status: 6, reason: 31, _pad: [0; 6] };
+    let (open, cancelled, taker, rejected, maker_order) =
+        (base, base + 1, base + 2, base + 3, base + 4);
+    let cancel = OrderFillV2Payload {
+        id: cancelled,
+        filled_atoms: 400_000,
+        status: 5,
+        reason: 1,
+        _pad: [0; 6],
+    };
+    let reject = OrderFillV2Payload {
+        id: rejected,
+        filled_atoms: 0,
+        status: 6,
+        reason: 31,
+        _pad: [0; 6],
+    };
     write(
         &pg,
         &[
@@ -201,10 +243,32 @@ async fn history_shows_closed_orders_and_fills_keep_their_order() {
     )
     .await;
     // The filled taker bought from the maker: trade `taker`, two fills.
-    fill(&pg, "BTC_USDT", taker, 2, taker, trader, 1, 1_700_000_000_000).await;
-    fill(&pg, "BTC_USDT", taker, 1, maker_order, maker, 2, 1_700_000_000_000).await;
+    fill(
+        &pg,
+        "BTC_USDT",
+        taker,
+        2,
+        taker,
+        trader,
+        1,
+        1_700_000_000_000,
+    )
+    .await;
+    fill(
+        &pg,
+        "BTC_USDT",
+        taker,
+        1,
+        maker_order,
+        maker,
+        2,
+        1_700_000_000_000,
+    )
+    .await;
 
-    let row = |id, status: &str, reason: Option<&str>| (id, status.to_string(), reason.map(str::to_string));
+    let row = |id, status: &str, reason: Option<&str>| {
+        (id, status.to_string(), reason.map(str::to_string))
+    };
     let (user_canceled, rejected_reason) = ("user_canceled", "insufficient_margin");
     let history = ids_and_statuses(&get(&pg, trader, "history").await);
     assert_eq!(
@@ -222,7 +286,11 @@ async fn history_shows_closed_orders_and_fills_keep_their_order() {
         vec![row(cancelled, "canceled", Some(user_canceled))],
         "a status name"
     );
-    assert_eq!(ids_and_statuses(&get(&pg, trader, "").await).len(), 4, "no filter: every order");
+    assert_eq!(
+        ids_and_statuses(&get(&pg, trader, "").await).len(),
+        4,
+        "no filter: every order"
+    );
 
     // The filled taker's order row is there, so its fill is the trader's.
     let (_, trader_fills) = fills(&pg, trader, None, None).await;
@@ -253,15 +321,52 @@ async fn fills_newest_first_with_decimal_strings() {
         .execute(&pg)
         .await
         .unwrap();
-    fill(&pg, "BTC_USDT", base + 1, 2, order, trader, 1, 1_700_000_000_000).await;
-    fill(&pg, "BTC_USDT", base + 2, 2, order, trader, 1, 1_700_000_002_000).await;
-    fill(&pg, "BTC_USDT", base + 3, 2, order, trader, 1, 1_700_000_001_000).await;
+    fill(
+        &pg,
+        "BTC_USDT",
+        base + 1,
+        2,
+        order,
+        trader,
+        1,
+        1_700_000_000_000,
+    )
+    .await;
+    fill(
+        &pg,
+        "BTC_USDT",
+        base + 2,
+        2,
+        order,
+        trader,
+        1,
+        1_700_000_002_000,
+    )
+    .await;
+    fill(
+        &pg,
+        "BTC_USDT",
+        base + 3,
+        2,
+        order,
+        trader,
+        1,
+        1_700_000_001_000,
+    )
+    .await;
 
     let (status, body) = fills(&pg, trader, None, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let items = body["items"].as_array().unwrap();
-    let ids: Vec<&str> = items.iter().map(|i| i["trade_id"].as_str().unwrap()).collect();
-    assert_eq!(ids, [base + 2, base + 3, base + 1].map(|t| t.to_string()), "newest first");
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|i| i["trade_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [base + 2, base + 3, base + 1].map(|t| t.to_string()),
+        "newest first"
+    );
     assert_eq!(
         items[0],
         json!({
@@ -279,7 +384,16 @@ async fn fills_newest_first_with_decimal_strings() {
             "time": 1_700_000_002_000i64,
         })
     );
-    for key in ["items", "page", "page_size", "total", "total_capped", "total_pages", "source", "lag_note"] {
+    for key in [
+        "items",
+        "page",
+        "page_size",
+        "total",
+        "total_capped",
+        "total_pages",
+        "source",
+        "lag_note",
+    ] {
         assert!(body.get(key).is_some(), "the page envelope keeps {key}");
     }
     assert_eq!(body["total"], 3);
@@ -297,8 +411,25 @@ async fn self_trade_returns_both_fills() {
     let trader = user(&pg, "self").await;
     let base = 974_000_000_000 + trader * 10;
     let (buy, sell, trade) = (base, base + 1, base + 2);
-    write(&pg, &[upsert(buy, trader, 1, 4, 0, 1_000_000), upsert(sell, trader, 2, 4, 0, 1_000_000)]).await;
-    fill(&pg, "BTC_USDT", trade, 1, sell, trader, 2, 1_700_000_000_000).await;
+    write(
+        &pg,
+        &[
+            upsert(buy, trader, 1, 4, 0, 1_000_000),
+            upsert(sell, trader, 2, 4, 0, 1_000_000),
+        ],
+    )
+    .await;
+    fill(
+        &pg,
+        "BTC_USDT",
+        trade,
+        1,
+        sell,
+        trader,
+        2,
+        1_700_000_000_000,
+    )
+    .await;
     fill(&pg, "BTC_USDT", trade, 2, buy, trader, 1, 1_700_000_000_000).await;
 
     let (_, body) = fills(&pg, trader, None, None).await;
@@ -318,7 +449,10 @@ async fn self_trade_returns_both_fills() {
     let trade = trade.to_string();
     assert_eq!(
         got,
-        [(trade.clone(), "maker".into(), "sell".into()), (trade, "taker".into(), "buy".into())]
+        [
+            (trade.clone(), "maker".into(), "sell".into()),
+            (trade, "taker".into(), "buy".into())
+        ]
     );
 
     cleanup(&pg, &[trader]).await;
@@ -333,15 +467,44 @@ async fn fills_filter_by_symbol_and_order_id() {
     let (trader, other) = (user(&pg, "filter").await, user(&pg, "filter_other").await);
     let base = 975_000_000_000 + trader * 10;
     let (a, b) = (base, base + 1);
-    fill(&pg, "BTC_USDT", base + 2, 2, a, trader, 1, 1_700_000_000_000).await;
-    fill(&pg, "ETH_USDT", base + 3, 2, b, trader, 1, 1_700_000_001_000).await;
+    fill(
+        &pg,
+        "BTC_USDT",
+        base + 2,
+        2,
+        a,
+        trader,
+        1,
+        1_700_000_000_000,
+    )
+    .await;
+    fill(
+        &pg,
+        "ETH_USDT",
+        base + 3,
+        2,
+        b,
+        trader,
+        1,
+        1_700_000_001_000,
+    )
+    .await;
     fill(&pg, "BTC_USDT", base + 4, 2, b, other, 1, 1_700_000_002_000).await;
 
     let trade_ids = |body: &Value| -> Vec<String> {
-        body["items"].as_array().unwrap().iter().map(|i| i["trade_id"].as_str().unwrap().to_string()).collect()
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["trade_id"].as_str().unwrap().to_string())
+            .collect()
     };
     let (_, all) = fills(&pg, trader, None, None).await;
-    assert_eq!(trade_ids(&all), [base + 3, base + 2].map(|t| t.to_string()), "only the caller's");
+    assert_eq!(
+        trade_ids(&all),
+        [base + 3, base + 2].map(|t| t.to_string()),
+        "only the caller's"
+    );
     let (_, by_symbol) = fills(&pg, trader, Some("BTC_USDT"), None).await;
     assert_eq!(trade_ids(&by_symbol), [(base + 2).to_string()]);
     let (_, by_order) = fills(&pg, trader, None, Some(&b.to_string())).await;
@@ -371,9 +534,15 @@ async fn trades_route_serves_fills() {
     let base = 976_000_000_000 + trader * 10;
     fill(&pg, "BTC_USDT", base, 1, base, trader, 2, 1_700_000_000_000).await;
 
-    let mut app = router(AppState { db: Arc::new(pg.clone()), revocations: None });
+    let mut app = router(AppState {
+        db: Arc::new(pg.clone()),
+        revocations: None,
+    });
     let mut get = async |uri: &str| {
-        let mut request = axum::http::Request::builder().uri(uri).body(axum::body::Body::empty()).unwrap();
+        let mut request = axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
         *request.headers_mut() = bearer(trader);
         let response = app.call(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -398,34 +567,63 @@ async fn user_fills_plan_uses_user_index() {
         return;
     };
     let mut tx = pg.begin().await.unwrap();
-    sqlx::query("SET LOCAL enable_seqscan = off").execute(&mut *tx).await.unwrap();
-    let plan = sqlx::query(&format!("EXPLAIN (FORMAT JSON) {}", lightning_storage::pg::fills::LIST_SQL))
-        .bind(1_i64)
-        .bind(None::<String>)
-        .bind(None::<i64>)
-        .bind(20_i64)
-        .bind(0_i64)
-        .fetch_one(&mut *tx)
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
         .await
-        .unwrap()
-        .try_get::<Value, _>(0)
         .unwrap();
-    assert!(plan.to_string().contains("idx_fills_user_created"), "{plan}");
+    let plan = sqlx::query(&format!(
+        "EXPLAIN (FORMAT JSON) {}",
+        lightning_storage::pg::fills::LIST_SQL
+    ))
+    .bind(1_i64)
+    .bind(None::<String>)
+    .bind(None::<i64>)
+    .bind(20_i64)
+    .bind(0_i64)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap()
+    .try_get::<Value, _>(0)
+    .unwrap();
+    assert!(
+        plan.to_string().contains("idx_fills_user_created"),
+        "{plan}"
+    );
 }
 
 /// A query string serde refuses (a repeated key) is a JSON 400 on every
 /// list, not axum's plain-text one. Needs no database.
 #[tokio::test]
 async fn refused_query_string_is_a_json_400() {
-    let lazy = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
-    let state = AppState { db: Arc::new(lazy), revocations: None };
+    let lazy = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let state = AppState {
+        db: Arc::new(lazy),
+        revocations: None,
+    };
     let uri: axum::http::Uri = "/x?symbol=A&symbol=B".parse().unwrap();
     let fills = handle_fills(State(state.clone()), bearer(1), Query::try_from_uri(&uri)).await;
     let orders = handle_orders(State(state.clone()), bearer(1), Query::try_from_uri(&uri)).await;
     let (funding, positions, transfers) = (
-        handle_funding_account(State(state.clone()), bearer(1), Query::try_from_uri(&"/x?page=1&page=2".parse().unwrap())).await,
-        handle_positions(State(state.clone()), bearer(1), Query::try_from_uri(&"/x?page=1&page=2".parse().unwrap())).await,
-        handle_transfers(State(state), bearer(1), Query::try_from_uri(&"/x?page=1&page=2".parse().unwrap())).await,
+        handle_funding_account(
+            State(state.clone()),
+            bearer(1),
+            Query::try_from_uri(&"/x?page=1&page=2".parse().unwrap()),
+        )
+        .await,
+        handle_positions(
+            State(state.clone()),
+            bearer(1),
+            Query::try_from_uri(&"/x?page=1&page=2".parse().unwrap()),
+        )
+        .await,
+        handle_transfers(
+            State(state),
+            bearer(1),
+            Query::try_from_uri(&"/x?page=1&page=2".parse().unwrap()),
+        )
+        .await,
     );
     for response in [fills, orders, funding, positions, transfers] {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -443,10 +641,21 @@ fn params(page: Option<&str>, page_size: Option<&str>, limit: Option<&str>) -> P
 
 #[test]
 fn paging_defaults_alias_and_refusals() {
-    let ok = |p: PageParams| Paging::parse(&p).ok().map(|p| (p.page, p.page_size, p.offset()));
+    let ok = |p: PageParams| {
+        Paging::parse(&p)
+            .ok()
+            .map(|p| (p.page, p.page_size, p.offset()))
+    };
     assert_eq!(ok(params(None, None, None)), Some((1, 20, 0)));
-    assert_eq!(ok(params(Some("3"), Some("200"), None)), Some((3, 200, 400)));
-    assert_eq!(ok(params(None, None, Some("7"))), Some((1, 7, 0)), "limit is an alias");
+    assert_eq!(
+        ok(params(Some("3"), Some("200"), None)),
+        Some((3, 200, 400))
+    );
+    assert_eq!(
+        ok(params(None, None, Some("7"))),
+        Some((1, 7, 0)),
+        "limit is an alias"
+    );
     for bad in [
         params(None, Some("0"), None),
         params(None, Some("201"), None),
@@ -464,7 +673,10 @@ fn paging_defaults_alias_and_refusals() {
 
 #[test]
 fn page_body_counts_pages() {
-    let p = Paging { page: 2, page_size: 20 };
+    let p = Paging {
+        page: 2,
+        page_size: 20,
+    };
     let body = page_body(vec![], p, 41);
     assert_eq!(body["total_pages"], 3);
     assert_eq!(body["source"], "postgres");
@@ -472,27 +684,88 @@ fn page_body_counts_pages() {
     assert_eq!(page_body(vec![], p, 41)["total_capped"], false);
     // The count reads at most COUNT_CAP + 1 rows; one more than the cap
     // means "more than the cap".
-    let capped = page_body(vec![], Paging { page: 1, page_size: 200 }, COUNT_CAP + 1);
+    let capped = page_body(
+        vec![],
+        Paging {
+            page: 1,
+            page_size: 200,
+        },
+        COUNT_CAP + 1,
+    );
     assert_eq!(capped["total"], COUNT_CAP);
     assert_eq!(capped["total_capped"], true);
     assert_eq!(capped["total_pages"], 50);
-    let exact = page_body(vec![], Paging { page: 1, page_size: 200 }, COUNT_CAP);
+    let exact = page_body(
+        vec![],
+        Paging {
+            page: 1,
+            page_size: 200,
+        },
+        COUNT_CAP,
+    );
     assert_eq!(exact["total_capped"], false);
 }
 
 #[test]
 fn pages_past_the_cap_read_nothing() {
-    assert_eq!(Paging { page: 50, page_size: 200 }.read_limit(), 200);
-    assert_eq!(Paging { page: 51, page_size: 200 }.read_limit(), 0);
-    assert_eq!(Paging { page: 500, page_size: 20 }.read_limit(), 20);
-    assert_eq!(Paging { page: 501, page_size: 20 }.read_limit(), 0);
+    assert_eq!(
+        Paging {
+            page: 50,
+            page_size: 200
+        }
+        .read_limit(),
+        200
+    );
+    assert_eq!(
+        Paging {
+            page: 51,
+            page_size: 200
+        }
+        .read_limit(),
+        0
+    );
+    assert_eq!(
+        Paging {
+            page: 500,
+            page_size: 20
+        }
+        .read_limit(),
+        20
+    );
+    assert_eq!(
+        Paging {
+            page: 501,
+            page_size: 20
+        }
+        .read_limit(),
+        0
+    );
     // A page that straddles the cap stops at row 10000.
-    assert_eq!(Paging { page: 334, page_size: 30 }.read_limit(), 10);
-    assert_eq!(Paging { page: 335, page_size: 30 }.read_limit(), 0);
+    assert_eq!(
+        Paging {
+            page: 334,
+            page_size: 30
+        }
+        .read_limit(),
+        10
+    );
+    assert_eq!(
+        Paging {
+            page: 335,
+            page_size: 30
+        }
+        .read_limit(),
+        0
+    );
 }
 
 async fn body_of(response: Response) -> Value {
-    serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 /// The service pool cuts statements off; a cut-off statement is a 503 and
@@ -505,16 +778,25 @@ async fn statement_timeout_is_503_and_errors_are_generic() {
         println!("skip: no PostgreSQL");
         return;
     };
-    let timeout: String = sqlx::query_scalar("SHOW statement_timeout").fetch_one(&pg).await.unwrap();
+    let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
     assert_eq!(timeout, "50ms");
 
-    let slow = sqlx::query("SELECT pg_sleep(1)").execute(&pg).await.unwrap_err();
+    let slow = sqlx::query("SELECT pg_sleep(1)")
+        .execute(&pg)
+        .await
+        .unwrap_err();
     let response = db_error(slow);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = body_of(response).await;
     assert_eq!(body, json!({"error": "query timed out"}));
 
-    let broken = sqlx::query("SELECT no_such_column FROM orders").execute(&pg).await.unwrap_err();
+    let broken = sqlx::query("SELECT no_such_column FROM orders")
+        .execute(&pg)
+        .await
+        .unwrap_err();
     let response = db_error(broken);
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body_of(response).await, json!({"error": "internal error"}));
@@ -524,9 +806,15 @@ async fn statement_timeout_is_503_and_errors_are_generic() {
 fn unknown_symbol_warns_once_a_minute() {
     let t0 = std::time::Instant::now();
     assert!(should_warn("TEST_WARN_X", t0));
-    assert!(!should_warn("TEST_WARN_X", t0 + std::time::Duration::from_secs(59)));
+    assert!(!should_warn(
+        "TEST_WARN_X",
+        t0 + std::time::Duration::from_secs(59)
+    ));
     assert!(should_warn("TEST_WARN_Y", t0), "per symbol");
-    assert!(should_warn("TEST_WARN_X", t0 + std::time::Duration::from_secs(60)));
+    assert!(should_warn(
+        "TEST_WARN_X",
+        t0 + std::time::Duration::from_secs(60)
+    ));
 }
 
 /// A pool with no free connection gives up after the acquire timeout,
@@ -538,7 +826,11 @@ async fn pool_exhaustion_and_io_errors_are_503() {
     // The acquire timeout also bounds the first connect: at 100 ms a loaded
     // machine (parallel test run) reported "no PostgreSQL". 1 s still makes
     // the starved acquire below fail well inside its 2 s bound.
-    let Ok(pg) = pool_options(2000, 1000).max_connections(1).connect(&url).await else {
+    let Ok(pg) = pool_options(2000, 1000)
+        .max_connections(1)
+        .connect(&url)
+        .await
+    else {
         println!("skip: no PostgreSQL");
         return;
     };
@@ -547,7 +839,9 @@ async fn pool_exhaustion_and_io_errors_are_503() {
         .await
         .unwrap();
     assert_eq!(read_only, "on");
-    let write = sqlx::query("CREATE TEMP TABLE query_pool_probe (x int)").execute(&pg).await;
+    let write = sqlx::query("CREATE TEMP TABLE query_pool_probe (x int)")
+        .execute(&pg)
+        .await;
     assert!(write.is_err(), "the pool is read-only");
 
     let held = pg.acquire().await.unwrap();
@@ -557,10 +851,16 @@ async fn pool_exhaustion_and_io_errors_are_503() {
     assert!(matches!(starved, sqlx::Error::PoolTimedOut), "{starved:?}");
     let response = db_error(starved);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body_of(response).await, json!({"error": "database unavailable"}));
+    assert_eq!(
+        body_of(response).await,
+        json!({"error": "database unavailable"})
+    );
     drop(held);
 
-    let io = sqlx::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"));
+    let io = sqlx::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "reset",
+    ));
     assert_eq!(db_error(io).status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
@@ -596,10 +896,26 @@ async fn orders_json_uses_names_and_decimal_strings() {
     assert_eq!(o["created_at"], 1_700_000_000_000i64);
     assert!(o.get("user_id").is_none(), "no user_id: {o}");
     assert!(o.get("freeze_price").is_none());
-    for key in ["id", "price_atoms", "quantity_atoms", "filled_atoms", "order_type", "flags"] {
+    for key in [
+        "id",
+        "price_atoms",
+        "quantity_atoms",
+        "filled_atoms",
+        "order_type",
+        "flags",
+    ] {
         assert!(o.get(key).is_none(), "no {key}: {o}");
     }
-    for key in ["items", "page", "page_size", "total", "total_capped", "total_pages", "source", "lag_note"] {
+    for key in [
+        "items",
+        "page",
+        "page_size",
+        "total",
+        "total_capped",
+        "total_pages",
+        "source",
+        "lag_note",
+    ] {
         assert!(body.get(key).is_some(), "the page envelope keeps {key}");
     }
 
@@ -624,14 +940,34 @@ async fn orders_status_filter_aliases_and_names() {
             upsert(partial, trader, 1, 3, 0, 500_000),
             upsert(filled, trader, 1, 4, 0, 1_000_000),
             upsert(canceled, trader, 1, 2, 0, 0),
-            PersistFrame::order_fill_v2(OrderFillV2Payload { id: canceled, filled_atoms: 0, status: 5, reason: 1, _pad: [0; 6] }),
+            PersistFrame::order_fill_v2(OrderFillV2Payload {
+                id: canceled,
+                filled_atoms: 0,
+                status: 5,
+                reason: 1,
+                _pad: [0; 6],
+            }),
         ],
     )
     .await;
-    let ids = |body: &Value| ids_and_statuses(body).into_iter().map(|r| r.0).collect::<Vec<i64>>();
-    assert_eq!(ids(&get(&pg, trader, "open").await), vec![pending, open, partial]);
-    assert_eq!(ids(&get(&pg, trader, "history").await), vec![filled, canceled]);
-    assert_eq!(ids(&get(&pg, trader, "partially_filled").await), vec![partial]);
+    let ids = |body: &Value| {
+        ids_and_statuses(body)
+            .into_iter()
+            .map(|r| r.0)
+            .collect::<Vec<i64>>()
+    };
+    assert_eq!(
+        ids(&get(&pg, trader, "open").await),
+        vec![pending, open, partial]
+    );
+    assert_eq!(
+        ids(&get(&pg, trader, "history").await),
+        vec![filled, canceled]
+    );
+    assert_eq!(
+        ids(&get(&pg, trader, "partially_filled").await),
+        vec![partial]
+    );
     assert_eq!(ids(&get(&pg, trader, "pending").await), vec![pending]);
     assert_eq!(ids(&get(&pg, trader, "filled").await), vec![filled]);
     assert!(ids(&get(&pg, trader, "untriggered").await).is_empty());
@@ -673,24 +1009,41 @@ async fn orders_order_id_selects_one_and_hides_others() {
     let (mine, also_mine, theirs) = (base, base + 1, base + 2);
     write(
         &pg,
-        &[upsert(mine, a, 1, 2, 0, 0), upsert(also_mine, a, 2, 4, 0, 1_000_000), upsert(theirs, b, 1, 2, 0, 0)],
+        &[
+            upsert(mine, a, 1, 2, 0, 0),
+            upsert(also_mine, a, 2, 4, 0, 1_000_000),
+            upsert(theirs, b, 1, 2, 0, 0),
+        ],
     )
     .await;
 
     let (status, body) = orders(&pg, a, None, Some(&mine.to_string())).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(ids_and_statuses(&body), vec![(mine, "open".to_string(), None)]);
+    assert_eq!(
+        ids_and_statuses(&body),
+        vec![(mine, "open".to_string(), None)]
+    );
     assert_eq!(body["total"], 1);
 
     let (status, body) = orders(&pg, a, None, Some(&theirs.to_string())).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body["items"].as_array().unwrap().is_empty(), "another user's order is hidden");
+    assert!(
+        body["items"].as_array().unwrap().is_empty(),
+        "another user's order is hidden"
+    );
     assert_eq!(body["total"], 0);
     let (_, body) = orders(&pg, b, None, Some(&theirs.to_string())).await;
-    assert_eq!(body["items"].as_array().unwrap().len(), 1, "its owner sees it");
+    assert_eq!(
+        body["items"].as_array().unwrap().len(),
+        1,
+        "its owner sees it"
+    );
 
     let (_, body) = orders(&pg, a, Some("history"), Some(&mine.to_string())).await;
-    assert!(body["items"].as_array().unwrap().is_empty(), "filters combine");
+    assert!(
+        body["items"].as_array().unwrap().is_empty(),
+        "filters combine"
+    );
     let (_, body) = orders(&pg, a, Some("history"), Some(&also_mine.to_string())).await;
     assert_eq!(body["items"][0]["order_id"], also_mine.to_string());
 

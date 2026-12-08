@@ -1,6 +1,6 @@
 use dashmap::DashMap;
-use lightning_domain::user::models::DbOrder;
 use lightning_domain::symbol_rules::SymbolRules;
+use lightning_domain::user::models::DbOrder;
 use lightning_infra::db;
 use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
 use lightning_matching_core::order::{Order, Side, TimeInForce};
@@ -86,11 +86,12 @@ async fn main() -> anyhow::Result<()> {
                         .await;
                 }
             }
-            let _ =
-                sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE id = $1")
-                    .bind(id)
-                    .execute(&pool)
-                    .await;
+            let _ = sqlx::query(
+                "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await;
         }
         if !bot_stale.is_empty() {
             tracing::warn!(
@@ -128,9 +129,8 @@ async fn main() -> anyhow::Result<()> {
             // Market orders (and IOC orders missing a price) can never rest in the
             // book — they were left in PENDING by a crash mid-flight. Skip them
             // here; the cleanup pass below cancels them and releases frozen funds.
-            let Some(price_atoms) = db_order
-                .price_atoms
-                .filter(|_| db_order.order_type != 2) // 2 = OrderType::Market
+            let Some(price_atoms) = db_order.price_atoms.filter(|_| db_order.order_type != 2)
+            // 2 = OrderType::Market
             else {
                 skipped += 1;
                 continue;
@@ -148,18 +148,25 @@ async fn main() -> anyhow::Result<()> {
             };
             // A stored order in an unlisted symbol cannot be restored.
             let Some(rules) = SymbolRules::try_for_symbol(&db_order.symbol) else {
-                lightning_domain::symbol_rules::log_skipped_unlisted_symbol("order restore", &db_order.symbol);
+                lightning_domain::symbol_rules::log_skipped_unlisted_symbol(
+                    "order restore",
+                    &db_order.symbol,
+                );
                 skipped += 1;
                 continue;
             };
-            let price_ticks = match rules.price_atoms_to_ticks(lightning_domain::money::AmountAtoms::from_atoms(price_atoms)) {
+            let price_ticks = match rules.price_atoms_to_ticks(
+                lightning_domain::money::AmountAtoms::from_atoms(price_atoms),
+            ) {
                 Ok(v) => v,
                 Err(_) => {
                     skipped += 1;
                     continue;
                 }
             };
-            let quantity_lots = match rules.quantity_atoms_to_lots(lightning_domain::money::AmountAtoms::from_atoms(remaining_atoms)) {
+            let quantity_lots = match rules.quantity_atoms_to_lots(
+                lightning_domain::money::AmountAtoms::from_atoms(remaining_atoms),
+            ) {
                 Ok(v) => v,
                 Err(_) => {
                     skipped += 1;
@@ -241,18 +248,18 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            let _ =
-                sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE id = $1")
-                    .bind(id)
-                    .execute(&pool)
-                    .await;
+            let _ = sqlx::query(
+                "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await;
             cleaned += 1;
         }
         if cleaned > 0 {
             tracing::warn!("Cleaned up {} stale market orders from prior runs", cleaned);
         }
     }
-
 
     let read_pool = Arc::new(lightning_oms::conn::read_actor::ReadActorPool::new());
     let market_fanout = Arc::new(lightning_oms::entry::rest::MarketFanout::new_with_actors(
@@ -261,9 +268,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Per-user order-entry rate limiter (WS_RL_* env; off by default).
     // Restore persisted buckets so a restart doesn't mint fresh budgets.
-    let rate_limiter = std::sync::Arc::new(
-        lightning_oms::entry::rate_limit::SharedRateLimiter::from_env(),
-    );
+    let rate_limiter =
+        std::sync::Arc::new(lightning_oms::entry::rate_limit::SharedRateLimiter::from_env());
 
     let state = AppState {
         funding_view: std::sync::Arc::new(dashmap::DashMap::new()),

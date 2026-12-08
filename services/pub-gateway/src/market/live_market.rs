@@ -121,7 +121,9 @@ impl LiveSymbolMarketData {
         match self.window_24h.back_mut() {
             // A clock step backwards lands in the newest bucket.
             Some(last) if last.start >= minute => last.update(price, qty),
-            _ => self.window_24h.push_back(LiveBucket::new(minute, price, qty)),
+            _ => self
+                .window_24h
+                .push_back(LiveBucket::new(minute, price, qty)),
         }
         if self.high_24h == 0.0 || price > self.high_24h {
             self.high_24h = price;
@@ -170,7 +172,13 @@ pub(crate) struct LiveMarketData {
 }
 
 impl LiveMarketData {
-    pub(crate) fn ingest(&mut self, symbol: &str, ts_micros: u64, price: f64, qty: f64) -> [Vec<u8>; 4] {
+    pub(crate) fn ingest(
+        &mut self,
+        symbol: &str,
+        ts_micros: u64,
+        price: f64,
+        qty: f64,
+    ) -> [Vec<u8>; 4] {
         let ts_secs = (ts_micros / 1_000_000) as i64;
         let state = self.by_symbol.entry(symbol.to_string()).or_default();
         let (change, high, low, volume, kline, agg_1s, agg_5s) = state.ingest(ts_secs, price, qty);

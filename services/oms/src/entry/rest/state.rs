@@ -71,7 +71,8 @@ impl MarketFanout {
 /// Memory: 1 048 576 cells × 16 B ≈ 16 MB upfront. Cheap relative to the
 /// gain.
 pub struct UserTxRegistry {
-    slots: Box<[arc_swap::ArcSwapOption<lightning_transport::gateway_link::ws_reply::WsReplySender>]>,
+    slots:
+        Box<[arc_swap::ArcSwapOption<lightning_transport::gateway_link::ws_reply::WsReplySender>]>,
 }
 
 #[cfg(not(test))]
@@ -104,10 +105,17 @@ impl UserTxRegistry {
     }
 
     pub fn register(&self, user_id: i64, sender: mpsc::Sender<(Vec<u8>, u64)>) {
-        self.register_sender(user_id, lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(sender));
+        self.register_sender(
+            user_id,
+            lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(sender),
+        );
     }
 
-    pub fn register_sender(&self, user_id: i64, sender: lightning_transport::gateway_link::ws_reply::WsReplySender) {
+    pub fn register_sender(
+        &self,
+        user_id: i64,
+        sender: lightning_transport::gateway_link::ws_reply::WsReplySender,
+    ) {
         if let Some(idx) = self.idx(user_id) {
             self.slots[idx].store(Some(Arc::new(sender)));
         }
@@ -122,7 +130,10 @@ impl UserTxRegistry {
     /// Returns a sender ready for `try_send`. The Arc clone
     /// makes the call safe against concurrent unregister mid-send.
     #[inline]
-    pub fn get(&self, user_id: i64) -> Option<Arc<lightning_transport::gateway_link::ws_reply::WsReplySender>> {
+    pub fn get(
+        &self,
+        user_id: i64,
+    ) -> Option<Arc<lightning_transport::gateway_link::ws_reply::WsReplySender>> {
         let idx = self.idx(user_id)?;
         self.slots[idx].load_full()
     }
@@ -137,8 +148,9 @@ impl Default for UserTxRegistry {
 /// Shared queue for PersistEvent frames. A dedicated sync thread owns the
 /// Aeron publisher so REST/WS hot paths never spin on Aeron backpressure.
 /// `None` in standalone mode (no Aeron).
-pub type PersistPubHandle =
-    std::sync::Arc<crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>>;
+pub type PersistPubHandle = std::sync::Arc<
+    crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>,
+>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -177,7 +189,9 @@ pub struct AppState {
     /// send-spin thread and published to the owning counter desk.
     pub counter_forward_tx: Option<
         std::sync::Arc<
-            crossbeam_queue::ArrayQueue<lightning_transport::aeron::counter_forward::CounterForwardMsg>,
+            crossbeam_queue::ArrayQueue<
+                lightning_transport::aeron::counter_forward::CounterForwardMsg,
+            >,
         >,
     >,
     /// Priority ring for system-generated liquidation orders.
@@ -222,8 +236,7 @@ pub struct AppState {
     /// Per-symbol trigger books (S5). REST inserts/cancels; the desk's
     /// trigger task pops due entries on mark moves. parking_lot::Mutex —
     /// held for O(log n) operations only.
-    pub trigger_books:
-        Arc<DashMap<String, parking_lot::Mutex<crate::risk::trigger::TriggerBook>>>,
+    pub trigger_books: Arc<DashMap<String, parking_lot::Mutex<crate::risk::trigger::TriggerBook>>>,
     /// Write actor pool: N tokio tasks each driving M connections via
     /// FuturesUnordered. Handler tasks call write_pool.register() to hand
     /// off their WebSocket write half; all outgoing frames then go through
@@ -381,7 +394,10 @@ mod load_account_tests {
         };
         let (state, user) = pg_user(&pg, Some(10_000)).await;
         load_account_if_absent(&state, user);
-        state.risk_engine.transfer_in(user, 500 * ONE_USDT, |_| {}).unwrap();
+        state
+            .risk_engine
+            .transfer_in(user, 500 * ONE_USDT, |_| {})
+            .unwrap();
 
         load_account_if_absent(&state, user);
         assert_eq!(trading_equity(&state, user), Some(500 * ONE_USDT));
@@ -389,14 +405,17 @@ mod load_account_tests {
 
     #[tokio::test]
     async fn a_deposit_leaves_the_trading_account_unchanged() {
-        use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+        use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
         let Some(pg) = try_pg().await else {
             println!("skip: no PostgreSQL");
             return;
         };
         let (state, user) = pg_user(&pg, Some(0)).await;
         load_account_if_absent(&state, user);
-        state.risk_engine.transfer_in(user, 100 * ONE_USDT, |_| {}).unwrap();
+        state
+            .risk_engine
+            .transfer_in(user, 100 * ONE_USDT, |_| {})
+            .unwrap();
         let before = state.risk_engine.account_snapshot(user).unwrap();
 
         let req: DepositCreditRequest = serde_json::from_value(json!({
@@ -441,12 +460,21 @@ mod load_account_tests {
             "password": "registration-test",
         }))
         .unwrap();
-        let state = AppState { db: Arc::new(pg.clone()), ..crate::entry::rest::test_state(0) };
-        let response = handle_register(State(state), HeaderMap::new(), JsonBody(req)).await.into_response();
+        let state = AppState {
+            db: Arc::new(pg.clone()),
+            ..crate::entry::rest::test_state(0)
+        };
+        let response = handle_register(State(state), HeaderMap::new(), JsonBody(req))
+            .await
+            .into_response();
 
         assert_eq!(response.status(), StatusCode::CREATED);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let user = serde_json::from_slice::<Value>(&body).unwrap()["user"]["id"].as_i64().unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let user = serde_json::from_slice::<Value>(&body).unwrap()["user"]["id"]
+            .as_i64()
+            .unwrap();
         let wallet: Vec<(String, i64)> = sqlx::query_as(
             "SELECT asset, balance_atoms FROM accounts WHERE user_id = $1 ORDER BY asset",
         )
@@ -458,22 +486,28 @@ mod load_account_tests {
     }
 
     async fn wallet_rows(pg: &PgPool, user: i64) -> Vec<(String, i64)> {
-        sqlx::query_as("SELECT asset, balance_atoms FROM accounts WHERE user_id = $1 ORDER BY asset")
-            .bind(user)
-            .fetch_all(pg)
-            .await
-            .unwrap()
+        sqlx::query_as(
+            "SELECT asset, balance_atoms FROM accounts WHERE user_id = $1 ORDER BY asset",
+        )
+        .bind(user)
+        .fetch_all(pg)
+        .await
+        .unwrap()
     }
 
     /// Test and robot funds are USDT in the wallet, nothing else.
     #[tokio::test]
     async fn test_and_robot_funds_grant_only_usdt() {
-        use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+        use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
         let Some(pg) = try_pg().await else {
             println!("skip: no PostgreSQL");
             return;
         };
-        let claims = |sub, email: &str| user_service::Claims { sub, email: email.into(), exp: usize::MAX };
+        let claims = |sub, email: &str| user_service::Claims {
+            sub,
+            email: email.into(),
+            exp: usize::MAX,
+        };
 
         let (state, user) = pg_user(&pg, None).await;
         let response = with_principal(
@@ -483,7 +517,10 @@ mod load_account_tests {
         .await
         .into_response();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(wallet_rows(&pg, user).await, vec![("USDT".to_string(), 10_000 * ONE_USDT)]);
+        assert_eq!(
+            wallet_rows(&pg, user).await,
+            vec![("USDT".to_string(), 10_000 * ONE_USDT)]
+        );
 
         let (state, robot) = pg_user(&pg, None).await;
         let response = with_principal(
@@ -493,17 +530,24 @@ mod load_account_tests {
         .await
         .into_response();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(wallet_rows(&pg, robot).await, vec![("USDT".to_string(), 10_000_000 * ONE_USDT)]);
+        assert_eq!(
+            wallet_rows(&pg, robot).await,
+            vec![("USDT".to_string(), 10_000_000 * ONE_USDT)]
+        );
     }
 
     // ── The wallet is PostgreSQL-only ────────────────────────────────────
 
     use lightning_storage::pg::pg_store::PgWriteBatch;
     use lightning_storage::pg::transfer_repository::{Begin, TransferRepository};
-    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
 
     fn user_principal(user: i64) -> Principal {
-        Principal::User(user_service::Claims { sub: user, email: String::new(), exp: usize::MAX })
+        Principal::User(user_service::Claims {
+            sub: user,
+            email: String::new(),
+            exp: usize::MAX,
+        })
     }
 
     async fn deposit(state: &AppState, user: i64, tx_hash: &str, usdt: i64) {
@@ -521,7 +565,11 @@ mod load_account_tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    async fn request_withdrawal(state: &AppState, user: i64, usdt: i64) -> axum::response::Response {
+    async fn request_withdrawal(
+        state: &AppState,
+        user: i64,
+        usdt: i64,
+    ) -> axum::response::Response {
         let req: WithdrawalRequest = serde_json::from_value(json!({
             "asset": "USDT", "chain": "test", "to_address": "addr", "amount": usdt.to_string(),
         }))
@@ -548,11 +596,17 @@ mod load_account_tests {
         )
         .await
         .into_response();
-        assert_eq!(response.status(), StatusCode::OK, "withdrawal {id} -> {status}");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "withdrawal {id} -> {status}"
+        );
     }
 
     async fn body_json(response: axum::response::Response) -> Value {
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         serde_json::from_slice(&body).unwrap()
     }
 
@@ -619,10 +673,18 @@ mod load_account_tests {
             apply_queued_frames(&state, &pg).await;
 
             let withdrew = withdrawal.status() == StatusCode::OK;
-            let transferred = matches!(transfer.unwrap(), Begin::Created(row) if row.reject_reason.is_none());
-            assert!(withdrew != transferred, "exactly one of the two fits (round {round})");
+            let transferred =
+                matches!(transfer.unwrap(), Begin::Created(row) if row.reject_reason.is_none());
+            assert!(
+                withdrew != transferred,
+                "exactly one of the two fits (round {round})"
+            );
             let (balance, frozen) = wallet_atoms(&pg, user).await;
-            let expected = if withdrew { (1_000 * ONE_USDT, 701 * ONE_USDT) } else { (300 * ONE_USDT, 0) };
+            let expected = if withdrew {
+                (1_000 * ONE_USDT, 701 * ONE_USDT)
+            } else {
+                (300 * ONE_USDT, 0)
+            };
             assert_eq!((balance, frozen), expected, "round {round}");
         }
         println!("withdrawal-transfer race: done");
@@ -633,9 +695,16 @@ mod load_account_tests {
     #[tokio::test]
     async fn withdrawal_amount_is_a_decimal_string() {
         let state = test_state(7);
-        for body in [json!({"amount": 100}), json!({"amount_atoms": 100}), json!({"amount": "0"}), json!({"amount": "1x"})] {
+        for body in [
+            json!({"amount": 100}),
+            json!({"amount_atoms": 100}),
+            json!({"amount": "0"}),
+            json!({"amount": "1x"}),
+        ] {
             let mut req = json!({"asset": "USDT", "chain": "test", "to_address": "addr"});
-            req.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+            req.as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
             let req: WithdrawalRequest = serde_json::from_value(req).unwrap();
             let response = with_principal(
                 user_principal(7),
@@ -644,7 +713,11 @@ mod load_account_tests {
             .await
             .into_response();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
-            assert_eq!(body_json(response).await["error"], "invalid_amount", "{body}");
+            assert_eq!(
+                body_json(response).await["error"],
+                "invalid_amount",
+                "{body}"
+            );
         }
     }
 
@@ -656,14 +729,27 @@ mod load_account_tests {
             return;
         };
         let (state, robot) = pg_user(&pg, Some(1_000)).await;
-        assert_eq!(request_withdrawal(&state, robot, 100).await.status(), StatusCode::OK);
+        assert_eq!(
+            request_withdrawal(&state, robot, 100).await.status(),
+            StatusCode::OK
+        );
 
-        let claims = user_service::Claims { sub: robot, email: "robot@lightningx.exchange".into(), exp: usize::MAX };
-        let response = with_principal(Principal::User(claims), handle_robot_funds(State(state), HeaderMap::new()))
-            .await
-            .into_response();
+        let claims = user_service::Claims {
+            sub: robot,
+            email: "robot@lightningx.exchange".into(),
+            exp: usize::MAX,
+        };
+        let response = with_principal(
+            Principal::User(claims),
+            handle_robot_funds(State(state), HeaderMap::new()),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(wallet_atoms(&pg, robot).await, (10_000_000 * ONE_USDT, 101 * ONE_USDT));
+        assert_eq!(
+            wallet_atoms(&pg, robot).await,
+            (10_000_000 * ONE_USDT, 101 * ONE_USDT)
+        );
     }
 
     /// `/api/accounts` reads PostgreSQL, so a transfer shows at once.
@@ -675,9 +761,20 @@ mod load_account_tests {
         };
         let (state, user) = pg_user(&pg, Some(1_000)).await;
         load_account_if_absent(&state, user);
-        let get = || with_principal(user_principal(user), handle_accounts(State(state.clone()), HeaderMap::new()));
+        let get = || {
+            with_principal(
+                user_principal(user),
+                handle_accounts(State(state.clone()), HeaderMap::new()),
+            )
+        };
         let before = body_json(get().await.into_response()).await;
-        assert_eq!(before, json!([balance_json("USDT", AccountBalance::from_atoms(1_000 * ONE_USDT, 0))]));
+        assert_eq!(
+            before,
+            json!([balance_json(
+                "USDT",
+                AccountBalance::from_atoms(1_000 * ONE_USDT, 0)
+            )])
+        );
 
         TransferRepository::new(&pg)
             .begin_to_trading(user, 250 * ONE_USDT, &format!("show-{user}"))
@@ -685,7 +782,13 @@ mod load_account_tests {
             .unwrap();
 
         let after = body_json(get().await.into_response()).await;
-        assert_eq!(after, json!([balance_json("USDT", AccountBalance::from_atoms(750 * ONE_USDT, 0))]));
+        assert_eq!(
+            after,
+            json!([balance_json(
+                "USDT",
+                AccountBalance::from_atoms(750 * ONE_USDT, 0)
+            )])
+        );
         println!("accounts-after-transfer: done");
     }
 
@@ -702,19 +805,26 @@ mod load_account_tests {
         let queue = state.persist_pub.clone().unwrap();
         let assert_no_wallet_frame = |step: &str| {
             let frames: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
-            assert!(frames.iter().all(|f| f.as_account_set().is_none()), "{step} published a wallet balance");
+            assert!(
+                frames.iter().all(|f| f.as_account_set().is_none()),
+                "{step} published a wallet balance"
+            );
         };
 
         deposit(&state, user, "publish", 1_000).await;
         assert_no_wallet_frame("deposit");
 
-        let confirmed = body_json(request_withdrawal(&state, user, 100).await).await["id"].as_i64().unwrap();
+        let confirmed = body_json(request_withdrawal(&state, user, 100).await).await["id"]
+            .as_i64()
+            .unwrap();
         assert_no_wallet_frame("withdrawal request");
         set_withdrawal_status(&state, confirmed, "approved").await;
         set_withdrawal_status(&state, confirmed, "confirmed").await;
         assert_no_wallet_frame("withdrawal confirm");
 
-        let failed = body_json(request_withdrawal(&state, user, 100).await).await["id"].as_i64().unwrap();
+        let failed = body_json(request_withdrawal(&state, user, 100).await).await["id"]
+            .as_i64()
+            .unwrap();
         assert_no_wallet_frame("withdrawal request");
         set_withdrawal_status(&state, failed, "failed").await;
         assert_no_wallet_frame("withdrawal fail");

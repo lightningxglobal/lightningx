@@ -241,7 +241,9 @@ fn market_trade_json(
     time_ms: i64,
 ) -> Value {
     use lightning_domain::money::AmountAtoms;
-    let side = u8::try_from(taker_side).ok().and_then(lightning_model::Side::from_code);
+    let side = u8::try_from(taker_side)
+        .ok()
+        .and_then(lightning_model::Side::from_code);
     json!({
         "trade_id": trade_id.to_string(),
         "symbol": symbol,
@@ -304,7 +306,14 @@ mod tests {
     /// decimal-string price and quantity, side by name, Unix ms time.
     #[test]
     fn market_trade_json_is_the_customer_shape() {
-        let v = market_trade_json(7, "BTC_USDT", 5_000_050_000_000, 1_000_000, 2, 1_700_000_000_123);
+        let v = market_trade_json(
+            7,
+            "BTC_USDT",
+            5_000_050_000_000,
+            1_000_000,
+            2,
+            1_700_000_000_123,
+        );
         assert_eq!(
             v,
             json!({
@@ -316,6 +325,9 @@ mod tests {
                 "time": 1_700_000_000_123_i64,
             })
         );
-        assert_eq!(market_trade_json(8, "ETH_USDT", 100_000_000, 100_000_000, 1, 0)["side"], "buy");
+        assert_eq!(
+            market_trade_json(8, "ETH_USDT", 100_000_000, 100_000_000, 1, 0)["side"],
+            "buy"
+        );
     }
 }

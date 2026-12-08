@@ -38,7 +38,12 @@ pub fn free_port() -> u16 {
         if std::net::UdpSocket::bind(("127.0.0.1", port)).is_err() {
             continue;
         }
-        if GIVEN.lock().unwrap().get_or_insert_with(HashSet::new).insert(port) {
+        if GIVEN
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashSet::new)
+            .insert(port)
+        {
             return port;
         }
     }
@@ -74,7 +79,9 @@ pub const DRILL_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// on the root disk, because /tmp has a per-user quota), else the system
 /// temp dir.
 pub fn scratch_root() -> std::path::PathBuf {
-    std::env::var_os("LT_SCRATCH").map(Into::into).unwrap_or_else(std::env::temp_dir)
+    std::env::var_os("LT_SCRATCH")
+        .map(Into::into)
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 pub struct DriverGuard {
@@ -109,7 +116,11 @@ pub fn start_archiving_driver(jar: &str, control_port: u16) -> std::io::Result<D
 /// [`start_archiving_driver`] with extra `-D` system properties for the
 /// driver (e.g. a small IPC term so a stalled subscriber back-pressures
 /// publishers quickly).
-pub fn start_archiving_driver_with(jar: &str, control_port: u16, props: &[&str]) -> std::io::Result<DriverGuard> {
+pub fn start_archiving_driver_with(
+    jar: &str,
+    control_port: u16,
+    props: &[&str],
+) -> std::io::Result<DriverGuard> {
     let base = scratch_root().join(format!(
         "chaos-{}-{}-{}",
         control_port,
@@ -202,7 +213,9 @@ impl ProcGuard {
 
     /// How the child ended, if it has (e.g. `signal: 7 (SIGBUS)`).
     pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
-        self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
+        self.child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -238,7 +251,12 @@ pub fn pg_url() -> String {
 /// Move `amount_atoms` USDT from the user's wallet into their trading
 /// account through `POST /api/transfers`, then wait until the transfer row
 /// is `done` (10 s limit). Panics on a rejected transfer or a timeout.
-pub async fn transfer_to_trading(http: &reqwest::Client, base: &str, token: &str, amount_atoms: i64) {
+pub async fn transfer_to_trading(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    amount_atoms: i64,
+) {
     let client_transfer_id = format!("test-{}", uuid::Uuid::new_v4().simple());
     let reply: serde_json::Value = http
         .post(format!("{base}/api/transfers"))
@@ -271,7 +289,10 @@ pub async fn transfer_to_trading(http: &reqwest::Client, base: &str, token: &str
             .expect("list transfers json");
         let status = listed["transfers"]
             .as_array()
-            .and_then(|rows| rows.iter().find(|r| r["client_transfer_id"] == client_transfer_id.as_str()))
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|r| r["client_transfer_id"] == client_transfer_id.as_str())
+            })
             .map(|r| r["status"].clone());
         if status.as_ref().is_some_and(|s| s == "done") {
             return;
@@ -325,19 +346,28 @@ pub async fn funds_on_record(pg: &sqlx::PgPool, users: &[i64]) -> FundsOnRecord 
             (SELECT COALESCE(SUM(balance_atoms), 0)::bigint FROM insurance_fund)",
     )
     .bind(users)
-    .bind(i16::from(lightning_model::TransferDirection::ToTrading.code()))
+    .bind(i16::from(
+        lightning_model::TransferDirection::ToTrading.code(),
+    ))
     .bind(i16::from(lightning_model::TransferStatus::Pending.code()))
     .fetch_one(pg)
     .await
     .expect("funds on record");
-    FundsOnRecord { wallets, trading_cash, pending_in, insurance }
+    FundsOnRecord {
+        wallets,
+        trading_cash,
+        pending_in,
+        insurance,
+    }
 }
 
 pub type WsSocket = fastwebsockets::WebSocket<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
 
 struct SpawnExecutor;
 
-impl<F: std::future::Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for SpawnExecutor {
+impl<F: std::future::Future<Output = ()> + Send + 'static> hyper::rt::Executor<F>
+    for SpawnExecutor
+{
     fn execute(&self, future: F) {
         tokio::spawn(future);
     }
@@ -356,10 +386,17 @@ pub async fn ws_connect(port: u16, token: &str) -> WsSocket {
         .header("Sec-WebSocket-Version", "13")
         .body(http_body_util::Empty::<hyper::body::Bytes>::new())
         .expect("ws request");
-    let stream = tokio::net::TcpStream::connect(&address).await.expect("ws connect");
-    let (mut socket, _) = handshake::client(&SpawnExecutor, request, stream).await.expect("ws handshake");
+    let stream = tokio::net::TcpStream::connect(&address)
+        .await
+        .expect("ws connect");
+    let (mut socket, _) = handshake::client(&SpawnExecutor, request, stream)
+        .await
+        .expect("ws handshake");
     let login = serde_json::json!({"type": "auth", "token": token}).to_string();
-    socket.write_frame(Frame::text(login.into_bytes().into())).await.expect("ws auth send");
+    socket
+        .write_frame(Frame::text(login.into_bytes().into()))
+        .await
+        .expect("ws auth send");
     let auth = tokio::time::timeout(Duration::from_secs(5), socket.read_frame())
         .await
         .expect("ws auth reply in time")
@@ -389,9 +426,13 @@ pub async fn ws_account_update(
     loop {
         let frame = tokio::time::timeout_at(deadline, socket.read_frame())
             .await
-            .unwrap_or_else(|_| panic!("no matching trading-account update in {within:?}; last seen {last:?}"))
+            .unwrap_or_else(|_| {
+                panic!("no matching trading-account update in {within:?}; last seen {last:?}")
+            })
             .expect("ws read");
-        if let Some(update) = lightning_transport::wire::ws_sbe::decode_trading_account_update(&frame.payload) {
+        if let Some(update) =
+            lightning_transport::wire::ws_sbe::decode_trading_account_update(&frame.payload)
+        {
             if want(&update) {
                 return update;
             }
@@ -440,7 +481,9 @@ static IN_PROCESS_FREE: std::sync::Condvar = std::sync::Condvar::new();
 fn in_process_lock() {
     let mut busy = IN_PROCESS_BUSY.lock().unwrap_or_else(|e| e.into_inner());
     while *busy {
-        busy = IN_PROCESS_FREE.wait(busy).unwrap_or_else(|e| e.into_inner());
+        busy = IN_PROCESS_FREE
+            .wait(busy)
+            .unwrap_or_else(|e| e.into_inner());
     }
     *busy = true;
 }
@@ -454,8 +497,14 @@ impl Drop for DrillGuard {
 
 impl DrillGuard {
     fn slot_files() -> Vec<std::fs::File> {
-        let dir = std::env::var_os("LT_LOCK_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let n = std::env::var("LT_DRILL_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).max(1);
+        let dir = std::env::var_os("LT_LOCK_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let n = std::env::var("LT_DRILL_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1usize)
+            .max(1);
         (0..n)
             .map(|i| {
                 std::fs::OpenOptions::new()
@@ -476,10 +525,15 @@ impl DrillGuard {
         loop {
             for file in files.iter() {
                 if file.try_lock().is_ok() {
-                    return Self { _slots: vec![file.try_clone().expect("clone slot file")] };
+                    return Self {
+                        _slots: vec![file.try_clone().expect("clone slot file")],
+                    };
                 }
             }
-            assert!(Instant::now() < deadline, "timed out waiting for a drill slot");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for a drill slot"
+            );
             std::thread::sleep(Duration::from_millis(200));
         }
     }

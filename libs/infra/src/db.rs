@@ -61,7 +61,10 @@ pub async fn create_pool_sized(database_url: &str, max_conns: u32) -> Result<PgP
 /// the pool; otherwise the connection is closed instead. A waiter logs the
 /// holder's pid about every 10 s.
 pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let mut guard = MigrationLockConn { conn: Some(pool.acquire().await?), unlocked: false };
+    let mut guard = MigrationLockConn {
+        conn: Some(pool.acquire().await?),
+        unlocked: false,
+    };
     let conn = guard.conn.as_mut().expect("held until drop");
     // Polled, not a blocking pg_advisory_lock: a waiting statement is an
     // open transaction, and a migration with CREATE INDEX CONCURRENTLY
@@ -78,7 +81,9 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             tracing::warn!(holder_pid = ?holder, "still waiting for the migration lock");
         }
         // Short, so a concurrent index build waits at most this long.
-        sqlx::query("SELECT pg_sleep(0.05)").execute(&mut **conn).await?;
+        sqlx::query("SELECT pg_sleep(0.05)")
+            .execute(&mut **conn)
+            .await?;
     }
     let applied = apply_all_migrations(conn).await;
     let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
@@ -401,7 +406,11 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
     Ok(())
 }
 
-async fn apply_migration(conn: &mut PoolConnection<Postgres>, version: &str, sql: &str) -> Result<(), sqlx::Error> {
+async fn apply_migration(
+    conn: &mut PoolConnection<Postgres>,
+    version: &str,
+    sql: &str,
+) -> Result<(), sqlx::Error> {
     let already_applied: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM _schema_migrations WHERE version=$1")
             .bind(version)
@@ -433,13 +442,20 @@ mod tests {
             if path.extension().and_then(|e| e.to_str()) != Some("sql") {
                 continue;
             }
-            let stem = path.file_stem().and_then(|s| s.to_str()).expect("utf-8 name");
-            let registered = format!("\"{stem}\",\n        include_str!(\"../../../migrations/{stem}.sql\")");
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("utf-8 name");
+            let registered =
+                format!("\"{stem}\",\n        include_str!(\"../../../migrations/{stem}.sql\")");
             if !source.contains(&registered) {
                 missing.push(stem.to_string());
             }
         }
         missing.sort();
-        assert!(missing.is_empty(), "migrations not registered in run_migrations: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "migrations not registered in run_migrations: {missing:?}"
+        );
     }
 }

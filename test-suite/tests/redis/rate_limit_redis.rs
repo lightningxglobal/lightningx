@@ -3,13 +3,12 @@
 //! runs (2s snapshot task + restore at startup), i.e. a process restart
 //! cannot be used to mint fresh rate budgets.
 
-use lightning_storage::redis_store::{load_rate_buckets, store_rate_buckets};
 use lightning_oms::entry::rate_limit::{OpClass, RateLimitPolicy, SharedRateLimiter};
+use lightning_storage::redis_store::{load_rate_buckets, store_rate_buckets};
 use redis::AsyncCommands;
 
 async fn try_redis() -> Option<redis::aio::MultiplexedConnection> {
-    let url =
-        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
+    let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
     let client = redis::Client::open(url).ok()?;
     let mut conn = client.get_multiplexed_async_connection().await.ok()?;
     let pong: String = redis::cmd("PING").query_async(&mut conn).await.ok()?;

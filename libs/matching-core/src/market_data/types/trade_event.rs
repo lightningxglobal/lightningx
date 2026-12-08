@@ -5,16 +5,16 @@ use super::*;
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TradeEvent {
-    pub sequence: u64,       // 全局交易序列号
-    pub order_id: u64,       // 订单ID
-    pub maker_order_id: u64, // 挂单ID
-    pub timestamp: u64,      // 纳秒时间戳
-    pub price: f64,          // 成交价格
-    pub quantity: f64,       // 成交数量
-    pub taker_id: u64,       // 吃单者ID
-    pub maker_id: u64,       // 挂单者ID
-    pub side: Side,          // 吃单方向 (Buy/Sell)
-    pub(crate) _padding: [u8; 7],       // 填充至64字节
+    pub sequence: u64,            // 全局交易序列号
+    pub order_id: u64,            // 订单ID
+    pub maker_order_id: u64,      // 挂单ID
+    pub timestamp: u64,           // 纳秒时间戳
+    pub price: f64,               // 成交价格
+    pub quantity: f64,            // 成交数量
+    pub taker_id: u64,            // 吃单者ID
+    pub maker_id: u64,            // 挂单者ID
+    pub side: Side,               // 吃单方向 (Buy/Sell)
+    pub(crate) _padding: [u8; 7], // 填充至64字节
 }
 
 impl TradeEvent {

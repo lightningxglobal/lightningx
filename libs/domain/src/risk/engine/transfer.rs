@@ -156,7 +156,11 @@ impl RiskEngine {
             order_margin: acct.order_margin.load(Ordering::Relaxed),
             unrealized_pnl: upnl,
             // Invariant: never more than transfer_out would allow now.
-            transferable: if unmarked { 0 } else { transferable(available, upnl) },
+            transferable: if unmarked {
+                0
+            } else {
+                transferable(available, upnl)
+            },
             status: acct.status,
             mark_available: !unmarked,
         })
@@ -181,7 +185,11 @@ impl RiskEngine {
             used_margin: acct.used_margin,
             order_margin: acct.order_margin.load(Ordering::Relaxed),
             unrealized_pnl: acct.unrealized_pnl,
-            transferable: if unmarked { 0 } else { transferable(available, acct.unrealized_pnl) },
+            transferable: if unmarked {
+                0
+            } else {
+                transferable(available, acct.unrealized_pnl)
+            },
             status: acct.status,
             mark_available: !unmarked,
         })
@@ -206,9 +214,10 @@ impl RiskEngine {
             .entry(user_id)
             .or_insert_with(|| AccountRiskState::new(user_id, 0));
         let available = acct.available_margin.load(Ordering::Relaxed);
-        let (Some(equity), Some(available)) =
-            (acct.equity.checked_add(amount), available.checked_add(amount))
-        else {
+        let (Some(equity), Some(available)) = (
+            acct.equity.checked_add(amount),
+            available.checked_add(amount),
+        ) else {
             return Err(TransferRejectReason::InvalidAmount);
         };
         // Stores are safe: the exclusive guard shuts out every other writer.
@@ -253,7 +262,8 @@ impl RiskEngine {
         };
         // available - amount cannot overflow: amount <= available here.
         acct.equity = equity;
-        acct.available_margin.store(available - amount, Ordering::Relaxed);
+        acct.available_margin
+            .store(available - amount, Ordering::Relaxed);
         emit(locked_snapshot(user_id, &acct));
         Ok(())
     }

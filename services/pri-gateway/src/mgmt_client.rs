@@ -375,7 +375,8 @@ mod tests {
         let client = MgmtClient::new(&addr, TOKEN.into(), 1).unwrap();
         let gateway = gateway(1);
         for amount in [json!(100), json!(1.5), json!("0"), json!("1x"), Value::Null] {
-            let body = json!({"direction": "to_trading", "amount": amount, "client_transfer_id": "t-1"});
+            let body =
+                json!({"direction": "to_trading", "amount": amount, "client_transfer_id": "t-1"});
             let response = forward(
                 &gateway,
                 Some(&client),
@@ -383,7 +384,10 @@ mod tests {
             )
             .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{amount}");
-            assert_eq!(body_json(response).await, json!({"error": "invalid_amount"}));
+            assert_eq!(
+                body_json(response).await,
+                json!({"error": "invalid_amount"})
+            );
         }
         assert!(seen.lock().unwrap().is_empty(), "nothing reached OMS");
     }

@@ -230,9 +230,23 @@ mod tests {
     fn counter_forward_meta_size_unchanged() {
         assert_eq!(std::mem::size_of::<CounterForwardOrderMeta>(), 120);
         assert_eq!(std::mem::size_of::<CounterForwardNewOrder>(), 192);
-        let mut meta = CounterForwardOrderMeta::new(1, sym16("BTC_USDT"), 0, ws_limit(), 5, None, 1.0, 0.0, 0, None);
+        let mut meta = CounterForwardOrderMeta::new(
+            1,
+            sym16("BTC_USDT"),
+            0,
+            ws_limit(),
+            5,
+            None,
+            1.0,
+            0.0,
+            0,
+            None,
+        );
         assert_eq!(meta.client_order_id(), None);
-        assert_eq!((meta.order_type, meta.time_in_force, meta.flags, meta.source), (1, 4, 1, 2));
+        assert_eq!(
+            (meta.order_type, meta.time_in_force, meta.flags, meta.source),
+            (1, 4, 1, 2)
+        );
         meta.source = 0;
         assert_eq!(meta.terms(), None, "an unknown code is not guessed");
     }
@@ -262,7 +276,9 @@ mod tests {
             quantity_lots: 456,
             side: 0,
             time_in_force: 0,
-            response_stream_id: crate::aeron::aeron_channels::order_update_stream_for_desk(owner_desk),
+            response_stream_id: crate::aeron::aeron_channels::order_update_stream_for_desk(
+                owner_desk,
+            ),
             reduce_only: 0,
             _pad: [0; 9],
             symbol: sym16("SOL_USDT"),
@@ -296,7 +312,9 @@ mod tests {
         let req = CancelOrderRequest {
             order_id: 77,
             participant_id: 43,
-            response_stream_id: crate::aeron::aeron_channels::order_update_stream_for_desk(owner_desk),
+            response_stream_id: crate::aeron::aeron_channels::order_update_stream_for_desk(
+                owner_desk,
+            ),
             _pad: [0; 4],
         };
         let frame = CounterForwardCancel::new(0, req);

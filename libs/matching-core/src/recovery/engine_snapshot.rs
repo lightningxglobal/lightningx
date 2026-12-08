@@ -76,7 +76,14 @@ pub fn deserialize(buf: &[u8]) -> Option<EngineSnapshot> {
         let price_ticks = i64::from_le_bytes(buf[p + 10..p + 18].try_into().ok()?);
         let quantity_lots = i64::from_le_bytes(buf[p + 18..p + 26].try_into().ok()?);
         let timestamp = u64::from_le_bytes(buf[p + 26..p + 34].try_into().ok()?);
-        orders.push(Order::new(id, side, price_ticks, quantity_lots, tif, timestamp));
+        orders.push(Order::new(
+            id,
+            side,
+            price_ticks,
+            quantity_lots,
+            tif,
+            timestamp,
+        ));
         p += 34;
     }
     Some(EngineSnapshot {
@@ -123,13 +130,11 @@ pub async fn save(
     .bind(APPLIED_FRAME_END)
     .fetch_one(pool)
     .await?;
-    sqlx::query(
-        "DELETE FROM engine_snapshots WHERE symbol = $1 AND snapshot_seq <= $2 - 3",
-    )
-    .bind(symbol)
-    .bind(seq)
-    .execute(pool)
-    .await?;
+    sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1 AND snapshot_seq <= $2 - 3")
+        .bind(symbol)
+        .bind(seq)
+        .execute(pool)
+        .await?;
     Ok(seq)
 }
 
@@ -211,7 +216,10 @@ mod tests {
     }
 
     fn unhex(hex: &str) -> Vec<u8> {
-        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
@@ -227,8 +235,22 @@ mod tests {
         assert_eq!(snap.orders.len(), want.orders.len());
         for (got, want) in snap.orders.iter().zip(&want.orders) {
             assert_eq!(
-                (got.id, got.side, got.time_in_force, got.price_ticks, got.quantity_lots, got.timestamp),
-                (want.id, want.side, want.time_in_force, want.price_ticks, want.quantity_lots, want.timestamp),
+                (
+                    got.id,
+                    got.side,
+                    got.time_in_force,
+                    got.price_ticks,
+                    got.quantity_lots,
+                    got.timestamp
+                ),
+                (
+                    want.id,
+                    want.side,
+                    want.time_in_force,
+                    want.price_ticks,
+                    want.quantity_lots,
+                    want.timestamp
+                ),
             );
         }
     }

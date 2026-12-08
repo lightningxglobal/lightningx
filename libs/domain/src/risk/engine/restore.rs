@@ -68,7 +68,8 @@ impl RiskEngine {
         if restored == order_margin {
             return false;
         }
-        acct.available_margin.fetch_add(restored - order_margin, Ordering::SeqCst);
+        acct.available_margin
+            .fetch_add(restored - order_margin, Ordering::SeqCst);
         true
     }
 }

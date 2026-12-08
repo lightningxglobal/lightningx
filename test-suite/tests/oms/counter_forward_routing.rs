@@ -1,14 +1,14 @@
+use lightning_domain::counter_shard::{COUNTER_SHARD_COUNT, owner_shard_for_user_id};
 use lightning_transport::aeron::aeron_channels::{
     COUNTER_FORWARD_CMD_STREAM_BASE, COUNTER_FORWARD_RESP_STREAM_BASE, ORDER_UPDATE_STREAM_BASE,
     counter_forward_cmd_stream_for_desk, counter_forward_resp_stream_for_desk,
     order_update_stream_for_desk,
 };
-use lightning_domain::counter_shard::{COUNTER_SHARD_COUNT, owner_shard_for_user_id};
-use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 use lightning_transport::aeron::counter_forward::{
     COUNTER_FORWARD_KIND_CANCEL, COUNTER_FORWARD_KIND_NEW_ORDER, COUNTER_FORWARD_KIND_WS_FRAME,
     CounterForwardCancel, CounterForwardNewOrder, CounterForwardOrderMeta, CounterForwardWsFrame,
 };
+use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 
 fn limit_ws() -> lightning_model::OrderTerms {
     lightning_model::OrderTerms {
@@ -72,7 +72,9 @@ fn forwarded_order_targets_owner_private_update_stream() {
         1.0,
         50_000.0,
         5_000,
-        lightning_model::ClientOrderId::parse("client-1001").ok().as_ref(),
+        lightning_model::ClientOrderId::parse("client-1001")
+            .ok()
+            .as_ref(),
     );
     let frame = CounterForwardNewOrder::new(3, req, meta);
     assert_eq!({ frame.kind }, COUNTER_FORWARD_KIND_NEW_ORDER);
@@ -113,7 +115,9 @@ fn wrong_owner_order_uses_owner_cmd_stream_and_ingress_resp_stream() {
         2.0,
         102_000.0,
         10_200,
-        lightning_model::ClientOrderId::parse("client-2001").ok().as_ref(),
+        lightning_model::ClientOrderId::parse("client-2001")
+            .ok()
+            .as_ref(),
     );
     let frame = CounterForwardNewOrder::new(ingress, req, meta);
 

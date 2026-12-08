@@ -61,7 +61,13 @@ pub(crate) async fn handle_create_transfer(
     }
     match s
         .transfers
-        .submit(&s, user_id, direction, amount_atoms, &req.client_transfer_id)
+        .submit(
+            &s,
+            user_id,
+            direction,
+            amount_atoms,
+            &req.client_transfer_id,
+        )
         .await
     {
         Ok(reply) => (
@@ -103,14 +109,21 @@ pub(crate) async fn handle_list_transfers(
         Err(e) => return e,
     };
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
-    match TransferRepository::new(&s.db).list_for_user(user_id, limit).await {
+    match TransferRepository::new(&s.db)
+        .list_for_user(user_id, limit)
+        .await
+    {
         Ok(rows) => {
             let out: Vec<Value> = rows.iter().map(transfer_json).collect();
             (StatusCode::OK, Json(json!({"transfers": out}))).into_response()
         }
         Err(e) => {
             tracing::error!(error = %e, "transfer list failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "internal error"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "internal error"})),
+            )
+                .into_response()
         }
     }
 }
@@ -126,18 +139,44 @@ pub(crate) async fn handle_trading_account(
         Ok(id) => id,
         Err(e) => return e,
     };
-    (StatusCode::OK, Json(trading_account_json(&s.risk_engine, user_id))).into_response()
+    (
+        StatusCode::OK,
+        Json(trading_account_json(&s.risk_engine, user_id)),
+    )
+        .into_response()
 }
 
 /// The in-memory trading account, amounts as decimal strings (D2); zeros
 /// for a user without one.
-pub(crate) fn trading_account_json(engine: &lightning_domain::risk::RiskEngine, user_id: i64) -> Value {
-    let decimal = |atoms| lightning_domain::money::AmountAtoms::from_atoms(atoms).to_decimal_string();
+pub(crate) fn trading_account_json(
+    engine: &lightning_domain::risk::RiskEngine,
+    user_id: i64,
+) -> Value {
+    let decimal =
+        |atoms| lightning_domain::money::AmountAtoms::from_atoms(atoms).to_decimal_string();
     let (view, status, mark_available) = match engine.account_view(user_id) {
-        Some(v) => ([v.equity, v.available, v.used_margin, v.order_margin, v.unrealized_pnl, v.transferable], v.status, v.mark_available),
+        Some(v) => (
+            [
+                v.equity,
+                v.available,
+                v.used_margin,
+                v.order_margin,
+                v.unrealized_pnl,
+                v.transferable,
+            ],
+            v.status,
+            v.mark_available,
+        ),
         None => ([0; 6], lightning_domain::risk::RiskStatus::Normal, true),
     };
-    let [equity, available, used_margin, order_margin, unrealized_pnl, transferable] = view.map(decimal);
+    let [
+        equity,
+        available,
+        used_margin,
+        order_margin,
+        unrealized_pnl,
+        transferable,
+    ] = view.map(decimal);
     json!({
         "equity": equity,
         "available": available,
@@ -153,12 +192,22 @@ pub(crate) fn trading_account_json(engine: &lightning_domain::risk::RiskEngine, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
+    use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
 
     #[test]
     fn transfer_amounts_are_positive_decimal_strings() {
-        assert_eq!(transfer_amount_atoms(Some(&json!("1.5"))), Some(150_000_000));
-        for bad in [json!(1.5), json!(100), json!("0"), json!("-1"), json!("1x"), Value::Null] {
+        assert_eq!(
+            transfer_amount_atoms(Some(&json!("1.5"))),
+            Some(150_000_000)
+        );
+        for bad in [
+            json!(1.5),
+            json!(100),
+            json!("0"),
+            json!("-1"),
+            json!("1x"),
+            Value::Null,
+        ] {
             assert_eq!(transfer_amount_atoms(Some(&bad)), None, "{bad}");
         }
         assert_eq!(transfer_amount_atoms(None), None);
@@ -168,18 +217,29 @@ mod tests {
     #[tokio::test]
     async fn transfer_rejects_json_numbers() {
         let state = crate::entry::rest::test_state(7);
-        let claims = lightning_domain::user::user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+        let claims = lightning_domain::user::user_service::Claims {
+            sub: 7,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         let req: TransferRequest = serde_json::from_value(json!({
             "direction": "to_trading", "amount": 100, "client_transfer_id": "t-1",
         }))
         .unwrap();
         let response = with_principal(Principal::User(claims), async move {
-            handle_create_transfer(State(state), HeaderMap::new(), JsonBody(req)).await.into_response()
+            handle_create_transfer(State(state), HeaderMap::new(), JsonBody(req))
+                .await
+                .into_response()
         })
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": "invalid_amount"}));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "invalid_amount"})
+        );
     }
 
     #[test]
@@ -210,16 +270,30 @@ mod tests {
         let symbol = lightning_transport::pack_str16("BTC_USDT");
         engine.on_fill(7, symbol, Side::Buy, 1_000, 1, 100, 1_000_000, 10, 50, 0);
         let json = trading_account_json(&engine, 7);
-        assert_eq!((&json["transferable"], &json["mark_available"]), (&json!("0"), &json!(false)));
+        assert_eq!(
+            (&json["transferable"], &json["mark_available"]),
+            (&json!("0"), &json!(false))
+        );
         assert_eq!(json["available"], "0.000009");
 
         engine.update_mark_price(symbol, 1_000, 1_000_000);
         let json = trading_account_json(&engine, 7);
-        assert_eq!((&json["transferable"], &json["mark_available"]), (&json!("0.000009"), &json!(true)));
+        assert_eq!(
+            (&json["transferable"], &json["mark_available"]),
+            (&json!("0.000009"), &json!(true))
+        );
         assert_eq!(trading_account_json(&engine, 8)["mark_available"], true);
         // Decimal strings named without units; no *_atoms field is left.
-        let names: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        let names: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert!(names.iter().all(|n| !n.ends_with("_atoms")), "{names:?}");
-        assert_eq!((&json["equity"], &json["used_margin"]), (&json!("0.00001"), &json!("0.000001")));
+        assert_eq!(
+            (&json["equity"], &json["used_margin"]),
+            (&json!("0.00001"), &json!("0.000001"))
+        );
     }
 }

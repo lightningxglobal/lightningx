@@ -136,9 +136,7 @@ async fn main() -> anyhow::Result<()> {
     let bridge_pauses = Arc::new(AtomicU64::new(0));
     {
         let q = queue.clone();
-        lightning_infra::metrics::register_gauge("pgw_bridge_queue_depth", move || {
-            q.len() as f64
-        });
+        lightning_infra::metrics::register_gauge("pgw_bridge_queue_depth", move || q.len() as f64);
         lightning_infra::metrics::register_gauge("pgw_bridge_dropped_total", || 0.0);
         let pauses = bridge_pauses.clone();
         lightning_infra::metrics::register_gauge("pgw_bridge_backpressure_total", move || {
@@ -174,9 +172,7 @@ async fn main() -> anyhow::Result<()> {
             // are recovered. This thread drives its own client's conductor,
             // satisfying the archive threading contract.
             if let Some(cfg) = lightning_transport::aeron::journal::archive_config_from_env() {
-                use lightning_transport::aeron::journal::{
-                    JournalReplayer, PERSIST_REPLAY_STREAM,
-                };
+                use lightning_transport::aeron::journal::{JournalReplayer, PERSIST_REPLAY_STREAM};
                 let mut replayer = JournalReplayer::connect(&aeron, &cfg)
                     .expect("journal replay requested but archive connect failed");
                 let recordings = replayer
@@ -190,10 +186,13 @@ async fn main() -> anyhow::Result<()> {
                     else {
                         continue;
                     };
-                    let mut replay_sub =
-                        PersistSubscriber::new(aeron.clone(), &replay.session_channel(PERSIST_CHANNEL), PERSIST_REPLAY_STREAM)
-                            .map_err(|e| anyhow::anyhow!("{e}"))
-                            .expect("create replay subscriber");
+                    let mut replay_sub = PersistSubscriber::new(
+                        aeron.clone(),
+                        &replay.session_channel(PERSIST_CHANNEL),
+                        PERSIST_REPLAY_STREAM,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                    .expect("create replay subscriber");
                     // Bounded replay: the archive closes the replay image at
                     // bounded_to — image-close + drained ring is the exact,
                     // event-driven completion signal (no quiet-period
@@ -232,7 +231,11 @@ async fn main() -> anyhow::Result<()> {
             let mut idle = lightning_infra::idle::Idle::new((receiver_idle_us > 0).then(|| {
                 let cfg = lightning_infra::idle::BackoffIdleCfg::from_env();
                 let max_park = Duration::from_micros(u64::from(receiver_idle_us));
-                lightning_infra::idle::BackoffIdleCfg { min_park: cfg.min_park.min(max_park), max_park, ..cfg }
+                lightning_infra::idle::BackoffIdleCfg {
+                    min_park: cfg.min_park.min(max_park),
+                    max_park,
+                    ..cfg
+                }
             }));
             loop {
                 sub.do_work();
@@ -391,7 +394,10 @@ async fn main() -> anyhow::Result<()> {
             .await
             {
                 Ok((rows, oldest)) => {
-                    lightning_infra::metrics::register_gauge("pgw_order_parked_updates", move || rows as f64);
+                    lightning_infra::metrics::register_gauge(
+                        "pgw_order_parked_updates",
+                        move || rows as f64,
+                    );
                     info!("order_parked_updates: rows={rows} oldest={oldest:?}");
                 }
                 Err(e) => warn!("order_parked_updates count failed: {e}"),
@@ -437,7 +443,10 @@ async fn main() -> anyhow::Result<()> {
                         report.orders_overfill_total,
                     );
                     if !report.trades_drift_keys.is_empty() {
-                        error!("reconcile: trades drift keys={:?}", report.trades_drift_keys);
+                        error!(
+                            "reconcile: trades drift keys={:?}",
+                            report.trades_drift_keys
+                        );
                     }
                     if !report.orders_overfill_ids.is_empty() {
                         error!(

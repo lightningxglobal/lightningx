@@ -37,18 +37,20 @@
 mod common;
 
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aeron_wrapper::AeronClient;
 use common::*;
 use lightning_model::{OrderUpdateKind, Side, TimeInForce};
 use lightning_transport::aeron::aeron_channels::{
-    depth_channel, order_update_channel, order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
-    DEPTH50_STREAM, DEPTH_STREAM, LEVEL2_STREAM,
+    DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM, depth_channel, order_update_channel,
+    order_update_stream_for_desk, orders_channel, orders_stream_for_symbol,
 };
-use lightning_transport::aeron::aeron_transport::{DeskDepthSubscriber, DeskOrderPublisher, DeskOrderUpdateSubscriber};
+use lightning_transport::aeron::aeron_transport::{
+    DeskDepthSubscriber, DeskOrderPublisher, DeskOrderUpdateSubscriber,
+};
 use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
 use lightning_transport::{side_to_wire, tif_to_wire};
 
@@ -118,11 +120,18 @@ fn start_plain_driver(jar: &str) -> std::io::Result<PlainDriver> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    Ok(PlainDriver { child, dir, aeron_dir })
+    Ok(PlainDriver {
+        child,
+        dir,
+        aeron_dir,
+    })
 }
 
 fn now_us() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64
 }
 
 /// p50/p99/p999/max in µs of `v` (sorted in place); zeros when empty.
@@ -150,10 +159,15 @@ async fn burst_keeps_the_engine_input_non_empty() {
         eprintln!("skip: no PG");
         return;
     };
-    lightning_infra::db::run_migrations(&pg).await.expect("migrations");
+    lightning_infra::db::run_migrations(&pg)
+        .await
+        .expect("migrations");
     let journal = std::env::var("BURST_JOURNAL").as_deref() == Ok("1");
     let label = std::env::var("BURST_LABEL").unwrap_or_default();
-    let burst_secs: u64 = std::env::var("BURST_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    let burst_secs: u64 = std::env::var("BURST_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
     let orders_stream: i32 = std::env::var("BURST_ORDERS_STREAM")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -161,13 +175,20 @@ async fn burst_keeps_the_engine_input_non_empty() {
     let engine_cpus = std::env::var("BURST_ENGINE_CPUS").ok();
     let _drill_guard = DrillGuard::exclusive();
     for table in ["engine_snapshots", "orders", "matching_events"] {
-        let _ = sqlx::query(&format!("DELETE FROM {table}")).execute(&pg).await;
+        let _ = sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&pg)
+            .await;
     }
 
     // Driver: archiving in journal mode, plain otherwise.
     let (aeron_dir, control, _archive, _plain) = if journal {
         let d = start_archiving_driver(&jar, CONTROL_PORT.get()).expect("archiving driver");
-        (d.aeron_dir.clone(), Some(d.control_channel.clone()), Some(d), None)
+        (
+            d.aeron_dir.clone(),
+            Some(d.control_channel.clone()),
+            Some(d),
+            None,
+        )
     } else if let Ok(dir) = std::env::var("BURST_AERON_DIR") {
         (dir, None, None, None)
     } else {
@@ -176,7 +197,12 @@ async fn burst_keeps_the_engine_input_non_empty() {
     };
     let log_path = std::env::temp_dir().join(format!("burst-engine-{}.log", std::process::id()));
     let log = || {
-        std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map(Stdio::from).expect("log")
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map(Stdio::from)
+            .expect("log")
     };
     let mut cmd = match &engine_cpus {
         Some(cpus) => {
@@ -194,28 +220,40 @@ async fn burst_keeps_the_engine_input_non_empty() {
         .stdout(log())
         .stderr(log());
     if let Some(control) = &control {
-        cmd.env("EXCHANGE_ARCHIVE_CONTROL", control).env("SNAPSHOT_INTERVAL_SECS", "1");
+        cmd.env("EXCHANGE_ARCHIVE_CONTROL", control)
+            .env("SNAPSHOT_INTERVAL_SECS", "1");
     }
 
     let resp = order_update_stream_for_desk(0);
-    let client = wait_for("media driver", Duration::from_secs(20), || AeronClient::new(&aeron_dir).ok().map(Arc::new));
+    let client = wait_for("media driver", Duration::from_secs(20), || {
+        AeronClient::new(&aeron_dir).ok().map(Arc::new)
+    });
     // One Aeron client. Its conductor (do_work) must only ever run on one
     // thread at a time (two threads at once segfaulted on 88), and a second
     // client slowed the engine to seconds per batch: the publication and
     // subscriptions are made here, then only the consumer thread runs
     // do_work and the publisher thread only offers.
-    let mut order_pub = DeskOrderPublisher::new(client.clone(), &orders_channel(), orders_stream).expect("publisher");
-    let mut updates = DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), resp).expect("updates");
+    let mut order_pub = DeskOrderPublisher::new(client.clone(), &orders_channel(), orders_stream)
+        .expect("publisher");
+    let mut updates = DeskOrderUpdateSubscriber::new(client.clone(), &order_update_channel(), resp)
+        .expect("updates");
     // BURST_DEPTH=0: no depth subscriber (the engine's depth publication
     // then has no subscriber and never back-pressures).
     let mut depth = (std::env::var("BURST_DEPTH").as_deref() != Ok("0")).then(|| {
-        DeskDepthSubscriber::new(client.clone(), &depth_channel(), DEPTH_STREAM, DEPTH50_STREAM, LEVEL2_STREAM)
-            .expect("depth")
+        DeskDepthSubscriber::new(
+            client.clone(),
+            &depth_channel(),
+            DEPTH_STREAM,
+            DEPTH50_STREAM,
+            LEVEL2_STREAM,
+        )
+        .expect("depth")
     });
     let mut engine = ProcGuard::spawn("engine", &mut cmd).expect("engine");
 
     // Shared between the publishing thread and the consuming thread.
-    let send_us: Arc<Vec<AtomicU64>> = Arc::new((0..MAX_SAMPLES).map(|_| AtomicU64::new(0)).collect());
+    let send_us: Arc<Vec<AtomicU64>> =
+        Arc::new((0..MAX_SAMPLES).map(|_| AtomicU64::new(0)).collect());
     let phase = Arc::new(AtomicU8::new(0)); // 0 boot, 1 A, 2 B, 3 C, 4 drain
     let fills = Arc::new(AtomicU64::new(0));
     let probe_seen = Arc::new(AtomicU64::new(0));
@@ -275,7 +313,8 @@ async fn burst_keeps_the_engine_input_non_empty() {
                         continue;
                     }
                     if cid == SWEEP_ID {
-                        let lots = (sweep_qty / unit.expect("a buy executed before the sweep")).round();
+                        let lots =
+                            (sweep_qty / unit.expect("a buy executed before the sweep")).round();
                         sweep_filled.store(lots as u64, Ordering::Relaxed);
                         continue;
                     }
@@ -286,10 +325,12 @@ async fn burst_keeps_the_engine_input_non_empty() {
                     fills_by_phase[p] += 1;
                     let target = b_end.0.load(Ordering::Relaxed);
                     if drain_ms.is_none() && target != 0 && filled >= target {
-                        drain_ms = Some(now_us().saturating_sub(b_end.1.load(Ordering::Relaxed)) / 1000);
+                        drain_ms =
+                            Some(now_us().saturating_sub(b_end.1.load(Ordering::Relaxed)) / 1000);
                     }
                     if cid % SAMPLE_EVERY == 0 && ((cid / SAMPLE_EVERY) as usize) < MAX_SAMPLES {
-                        let sent = send_us[(cid / SAMPLE_EVERY) as usize].swap(0, Ordering::Relaxed);
+                        let sent =
+                            send_us[(cid / SAMPLE_EVERY) as usize].swap(0, Ordering::Relaxed);
                         if sent != 0 {
                             // Phase of the send: stored in the low 3 bits.
                             let sp = (sent & 7) as usize;
@@ -298,7 +339,10 @@ async fn burst_keeps_the_engine_input_non_empty() {
                             // The slowest phase-C order, and when it was sent
                             // relative to the end of the burst.
                             if sp == 3 && l > c_worst.0 {
-                                c_worst = (l, (sent >> 3) as i64 - b_end.1.load(Ordering::Relaxed) as i64);
+                                c_worst = (
+                                    l,
+                                    (sent >> 3) as i64 - b_end.1.load(Ordering::Relaxed) as i64,
+                                );
                             }
                         }
                     }
@@ -313,7 +357,14 @@ async fn burst_keeps_the_engine_input_non_empty() {
                 }
             }
             let pcts: Vec<[u64; 4]> = lat.iter_mut().map(|v| pct(v)).collect();
-            (pcts, fills_by_phase, depth_gap_us, depth_msgs, drain_ms, c_worst)
+            (
+                pcts,
+                fills_by_phase,
+                depth_gap_us,
+                depth_msgs,
+                drain_ms,
+                c_worst,
+            )
         })
     };
 
@@ -333,7 +384,10 @@ async fn burst_keeps_the_engine_input_non_empty() {
             let mut probe = PROBE_BASE;
             wait_for("engine live", Duration::from_secs(60), || {
                 if let Some(status) = engine.exit_status() {
-                    panic!("engine exited during boot: {status} (log {})", boot_log.display());
+                    panic!(
+                        "engine exited during boot: {status} (log {})",
+                        boot_log.display()
+                    );
                 }
                 probe += 1;
                 let _ = order_pub.publish_cancel(&CancelOrderRequest {
@@ -347,7 +401,13 @@ async fn burst_keeps_the_engine_input_non_empty() {
             });
             wait_for("publish maker", Duration::from_secs(5), || {
                 order_pub
-                    .publish_new_order(&order(MAKER_ID, Side::Sell, MAKER_LOTS, resp, TimeInForce::GTC))
+                    .publish_new_order(&order(
+                        MAKER_ID,
+                        Side::Sell,
+                        MAKER_LOTS,
+                        resp,
+                        TimeInForce::GTC,
+                    ))
                     .ok()
             });
             wait_for("publish bid", Duration::from_secs(5), || {
@@ -358,16 +418,23 @@ async fn burst_keeps_the_engine_input_non_empty() {
             let next_cid = std::cell::Cell::new(1u64);
             let mut buy = |order_pub: &mut DeskOrderPublisher, p: u8| -> bool {
                 let cid = next_cid.get();
-                if order_pub.publish_new_order(&order(cid, Side::Buy, 1, resp, TimeInForce::IOC)).is_err() {
+                if order_pub
+                    .publish_new_order(&order(cid, Side::Buy, 1, resp, TimeInForce::IOC))
+                    .is_err()
+                {
                     return false;
                 }
                 if cid % SAMPLE_EVERY == 0 && ((cid / SAMPLE_EVERY) as usize) < MAX_SAMPLES {
-                    send_us[(cid / SAMPLE_EVERY) as usize].store((now_us() << 3) | p as u64, Ordering::Relaxed);
+                    send_us[(cid / SAMPLE_EVERY) as usize]
+                        .store((now_us() << 3) | p as u64, Ordering::Relaxed);
                 }
                 next_cid.set(cid + 1);
                 true
             };
-            let steady = |order_pub: &mut DeskOrderPublisher, buy: &mut dyn FnMut(&mut DeskOrderPublisher, u8) -> bool, p: u8, secs: u64| {
+            let steady = |order_pub: &mut DeskOrderPublisher,
+                          buy: &mut dyn FnMut(&mut DeskOrderPublisher, u8) -> bool,
+                          p: u8,
+                          secs: u64| {
                 let start = Instant::now();
                 let mut sent = 0u64;
                 while start.elapsed() < Duration::from_secs(secs) {
@@ -404,7 +471,13 @@ async fn burst_keeps_the_engine_input_non_empty() {
             });
             wait_for("publish sweep", Duration::from_secs(30), || {
                 order_pub
-                    .publish_new_order(&order(SWEEP_ID, Side::Buy, MAKER_LOTS, resp, TimeInForce::IOC))
+                    .publish_new_order(&order(
+                        SWEEP_ID,
+                        Side::Buy,
+                        MAKER_LOTS,
+                        resp,
+                        TimeInForce::IOC,
+                    ))
                     .ok()
             });
             let swept = wait_for("sweep result", Duration::from_secs(30), || {
@@ -417,7 +490,8 @@ async fn burst_keeps_the_engine_input_non_empty() {
     });
     let (buys, buys_at_b_end, swept, b_start_us, b_end_us) = publish.await.expect("publisher");
     stop.store(true, Ordering::Relaxed);
-    let (pcts, fills_by_phase, depth_gap_us, depth_msgs, drain_ms, c_worst) = consumer.join().expect("consumer");
+    let (pcts, fills_by_phase, depth_gap_us, depth_msgs, drain_ms, c_worst) =
+        consumer.join().expect("consumer");
 
     // Snapshots saved during B, and the longest gap between them, from the
     // engine's "snapshot saved" log lines: the engine keeps only the last
@@ -430,10 +504,15 @@ async fn burst_keeps_the_engine_input_non_empty() {
             // "2026-12-07T05:39:40.136656Z" (27 bytes, after colour codes).
             let end = l.find("Z\x1b").or_else(|| l.find("Z "))?;
             let ts = l.get(end.checked_sub(26)?..=end)?;
-            chrono::DateTime::parse_from_rfc3339(ts).ok().map(|t| t.timestamp_micros())
+            chrono::DateTime::parse_from_rfc3339(ts)
+                .ok()
+                .map(|t| t.timestamp_micros())
         })
         .collect();
-    let in_b: Vec<i64> = snaps.into_iter().filter(|t| *t >= b_start_us as i64 && *t <= b_end_us as i64).collect();
+    let in_b: Vec<i64> = snaps
+        .into_iter()
+        .filter(|t| *t >= b_start_us as i64 && *t <= b_end_us as i64)
+        .collect();
     let snap_gap_ms = {
         let mut edges = vec![b_start_us as i64];
         edges.extend(&in_b);
@@ -460,5 +539,9 @@ async fn burst_keeps_the_engine_input_non_empty() {
             "engine_log": log_path.display().to_string(),
         })
     );
-    assert_eq!(swept, MAKER_LOTS as u64 - buys, "maker left after {buys} 1-lot buys");
+    assert_eq!(
+        swept,
+        MAKER_LOTS as u64 - buys,
+        "maker left after {buys} 1-lot buys"
+    );
 }

@@ -49,7 +49,9 @@ impl<T: PersistSink> PersistSink for Option<T> {
 
 /// Frames staged under a lock, published after it. `A` is the inline
 /// array: frames past it spill to the heap.
-pub(crate) struct StagedFrames<A: smallvec::Array<Item = PersistFrame>>(std::cell::RefCell<smallvec::SmallVec<A>>);
+pub(crate) struct StagedFrames<A: smallvec::Array<Item = PersistFrame>>(
+    std::cell::RefCell<smallvec::SmallVec<A>>,
+);
 
 /// Entry paths (tokio tasks, OMS order workers): 8 inline frames. Many of
 /// these are held across an `.await`, so the inline array is part of the
@@ -123,11 +125,15 @@ pub(crate) fn persist_admits(queue: Option<&crossbeam_queue::ArrayQueue<PersistF
     let admits = queue.len() < queue.capacity() - admission_headroom(queue.capacity());
     if !admits {
         static COUNTER: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
-        let refused = COUNTER.get_or_init(|| lightning_infra::metrics::counter("persist_admission_refusals_total"));
+        let refused = COUNTER
+            .get_or_init(|| lightning_infra::metrics::counter("persist_admission_refusals_total"));
         refused.inc();
         let n = refused.get();
         if n == 1 || n % 10_000 == 0 {
-            tracing::warn!(n, "persist queue near full: new orders refused as system busy");
+            tracing::warn!(
+                n,
+                "persist queue near full: new orders refused as system busy"
+            );
         }
     }
     admits
@@ -227,7 +233,10 @@ fn count_lossless_wait() {
 /// registered (`drive_conductor_while_spinning`) are driven each turn. If
 /// pg-writer stops draining for long, the thread stalls here until it
 /// drains again (counted once per wait).
-pub(crate) fn push_spinning(queue: &crossbeam_queue::ArrayQueue<PersistFrame>, mut frame: PersistFrame) {
+pub(crate) fn push_spinning(
+    queue: &crossbeam_queue::ArrayQueue<PersistFrame>,
+    mut frame: PersistFrame,
+) {
     let mut waited = false;
     while let Err(pending) = queue.push(frame) {
         if !waited {
@@ -290,7 +299,11 @@ pub(crate) fn publish_matching_order_event(
     } else {
         meta.freeze_price
     };
-    let qty = if fill_qty > 0.0 { fill_qty } else { meta.quantity };
+    let qty = if fill_qty > 0.0 {
+        fill_qty
+    } else {
+        meta.quantity
+    };
     let remaining = if remaining_qty > 0.0 {
         remaining_qty
     } else if event_kind == MatchingEventKind::Accepted {
@@ -335,9 +348,11 @@ pub(crate) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &S
     let symbol = unpack_str16(&trade.symbol).unwrap_or("BTC_USDT");
     // Listed: sent by an engine, which runs only SYMBOLS entries (checked at its boot).
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
-    let price_ticks = rules.price_to_ticks(trade.price)
+    let price_ticks = rules
+        .price_to_ticks(trade.price)
         .unwrap_or_else(|_| (trade.price / rules.price_tick).round() as i64);
-    let quantity_lots = rules.quantity_to_lots(trade.qty)
+    let quantity_lots = rules
+        .quantity_to_lots(trade.qty)
         .unwrap_or_else(|_| (trade.qty / rules.quantity_step).round() as i64);
     let ts_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -390,14 +405,30 @@ mod tests {
     use lightning_transport::wire::persist_event::OrderFillV2Payload;
 
     fn fill_frame(id: i64) -> PersistFrame {
-        PersistFrame::order_fill_v2(OrderFillV2Payload { id, filled_atoms: 1, status: 3, reason: 0, _pad: [0; 6] })
+        PersistFrame::order_fill_v2(OrderFillV2Payload {
+            id,
+            filled_atoms: 1,
+            status: 3,
+            reason: 0,
+            _pad: [0; 6],
+        })
     }
 
     fn lossy_frame() -> PersistFrame {
         PersistFrame::matching_event(MatchingEventPayload {
-            sequence: 1, response_stream_id: 0, event_kind: MatchingEventKind::Accepted.code(), _pad: [0; 3],
-            order_id: 1, client_order_id: 1, participant_id: 1, counterparty_order_id: 0,
-            symbol: pack_str("BTC_USDT"), price_ticks: 1, quantity_lots: 1, remaining_lots: 1, ts_ns: 1,
+            sequence: 1,
+            response_stream_id: 0,
+            event_kind: MatchingEventKind::Accepted.code(),
+            _pad: [0; 3],
+            order_id: 1,
+            client_order_id: 1,
+            participant_id: 1,
+            counterparty_order_id: 0,
+            symbol: pack_str("BTC_USDT"),
+            price_ticks: 1,
+            quantity_lots: 1,
+            remaining_lots: 1,
+            ts_ns: 1,
         })
     }
 
@@ -436,7 +467,10 @@ mod tests {
     /// drains the queue still runs — and the frame is published, not dropped.
     #[test]
     fn owed_frames_yield_while_the_queue_is_full() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
         assert!(queue.push(fill_frame(1)).is_ok());
         let staged = StagedPersistFrames::default();
@@ -464,8 +498,14 @@ mod tests {
             popped
         });
         assert_eq!(popped.as_order_fill_v2().map(|p| p.id), Some(1));
-        assert_eq!(queue.pop().and_then(|f| f.as_order_fill_v2()).map(|p| p.id), Some(2));
-        assert!(queue.pop().is_none(), "the lossy frame found the queue full");
+        assert_eq!(
+            queue.pop().and_then(|f| f.as_order_fill_v2()).map(|p| p.id),
+            Some(2)
+        );
+        assert!(
+            queue.pop().is_none(),
+            "the lossy frame found the queue full"
+        );
         assert!(persist_frames_dropped().get() > dropped);
     }
 
@@ -481,7 +521,10 @@ mod tests {
         assert!(persist_admits(Some(&queue)));
         assert!(queue.push(lossy_frame()).is_ok());
         assert!(!persist_admits(Some(&queue)));
-        assert!(persist_admits(None), "standalone: no persist stream, no gate");
+        assert!(
+            persist_admits(None),
+            "standalone: no persist stream, no gate"
+        );
     }
 
     /// D12: a full queue holds an order frame back, never drops it.
@@ -495,12 +538,22 @@ mod tests {
             std::thread::spawn(move || queue.enqueue(fill_frame(2)))
         };
         std::thread::sleep(std::time::Duration::from_millis(10));
-        assert!(!publisher.is_finished(), "the publisher waits while the queue is full");
+        assert!(
+            !publisher.is_finished(),
+            "the publisher waits while the queue is full"
+        );
         let first = queue.pop().unwrap().as_order_fill_v2().unwrap();
         publisher.join().unwrap();
-        let second = queue.pop().expect("the waiting frame landed").as_order_fill_v2().unwrap();
+        let second = queue
+            .pop()
+            .expect("the waiting frame landed")
+            .as_order_fill_v2()
+            .unwrap();
         assert_eq!(({ first.id }, { second.id }), (1, 2));
-        assert!(persist_lossless_waits().get() > waits, "the wait is counted");
+        assert!(
+            persist_lossless_waits().get() > waits,
+            "the wait is counted"
+        );
     }
 
     #[test]
@@ -520,6 +573,17 @@ mod tests {
         none.enqueue(fill_frame(1));
         let some = Some(Arc::new(crossbeam_queue::ArrayQueue::new(1)));
         some.enqueue(fill_frame(2));
-        assert_eq!({ some.as_ref().unwrap().pop().unwrap().as_order_fill_v2().unwrap().id }, 2);
+        assert_eq!(
+            {
+                some.as_ref()
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .as_order_fill_v2()
+                    .unwrap()
+                    .id
+            },
+            2
+        );
     }
 }

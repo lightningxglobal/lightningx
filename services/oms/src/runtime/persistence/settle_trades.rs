@@ -18,7 +18,16 @@ pub(crate) fn db_batch_settle_trade(
     let sink = persist_pub;
     let staged = SettlementStagedFrames::default();
     let persist_pub = &staged;
-    settle_staged(entries, count, user_tx, persist_pub, risk_engine, exchange_config_pdc, runtime_meta_cache, user_locks);
+    settle_staged(
+        entries,
+        count,
+        user_tx,
+        persist_pub,
+        risk_engine,
+        exchange_config_pdc,
+        runtime_meta_cache,
+        user_locks,
+    );
     staged.forward_to(sink);
 }
 
@@ -56,8 +65,7 @@ fn settle_staged(
         let sym_end = e.symbol.iter().position(|&b| b == 0).unwrap_or(16);
         let sym_str = std::str::from_utf8(&e.symbol[..sym_end]).unwrap_or("BTC_USDT");
         // Listed: sent by an engine, which runs only SYMBOLS entries (checked at its boot).
-        let rules =
-            lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
         let fp_ticks = (e.price / rules.price_tick).round() as i64;
         let fq_lots = rules.quantity_to_lots(e.qty).unwrap_or(0);
         if fq_lots <= 0 {
@@ -76,15 +84,20 @@ fn settle_staged(
             continue;
         };
         // Trades for one maker arrive in order from its symbol publisher.
-        if meta.user_id != e.maker_uid || meta.symbol != e.symbol
-            || meta.last_maker_trade_seq.is_some_and(|seq| e.sequence <= seq)
+        if meta.user_id != e.maker_uid
+            || meta.symbol != e.symbol
+            || meta
+                .last_maker_trade_seq
+                .is_some_and(|seq| e.sequence <= seq)
         {
             continue;
         }
         meta.last_maker_trade_seq = Some(e.sequence);
         // The maker settles on its own recorded side, not one inferred from the trade.
         let maker_side = meta.side;
-        let filled_lots = rules.quantity_to_lots(meta.filled).unwrap_or(0)
+        let filled_lots = rules
+            .quantity_to_lots(meta.filled)
+            .unwrap_or(0)
             .saturating_add(fq_lots);
         let total_lots = rules.quantity_to_lots(meta.quantity).unwrap_or(filled_lots);
         let cumulative = rules.lots_to_quantity(filled_lots.min(total_lots));
@@ -97,23 +110,33 @@ fn settle_staged(
         let client_order_id = meta.client_order_id;
         drop(meta);
 
-        let status = if complete { OrderStatus::Filled } else { OrderStatus::PartiallyFilled };
-        publish_frame(persist_pub, &order_fill_frame(e.maker_id as u64, cumulative, status, None));
+        let status = if complete {
+            OrderStatus::Filled
+        } else {
+            OrderStatus::PartiallyFilled
+        };
+        publish_frame(
+            persist_pub,
+            &order_fill_frame(e.maker_id as u64, cumulative, status, None),
+        );
         if let Some(tx) = user_tx.get(e.maker_uid) {
             use lightning_transport::wire::ws_sbe;
             // Fixed buffer: this runs on the return thread. The personal
             // channel itself carries an owned frame.
             let mut frame = [0u8; ws_sbe::ORDER_UPDATE_MAX_LEN];
-            let n = ws_sbe::encode_order_update_into(&ws_sbe::WsOrderUpdate {
-                order_id: e.maker_id as u64,
-                status,
-                reason: None,
-                client_order_id,
-                filled_qty: cumulative,
-                last_fill_price: e.price,
-                ts_ms: now_ms() as u64,
-                trade_id: e.sequence,
-            }, &mut frame);
+            let n = ws_sbe::encode_order_update_into(
+                &ws_sbe::WsOrderUpdate {
+                    order_id: e.maker_id as u64,
+                    status,
+                    reason: None,
+                    client_order_id,
+                    filled_qty: cumulative,
+                    last_fill_price: e.price,
+                    ts_ms: now_ms() as u64,
+                    trade_id: e.sequence,
+                },
+                &mut frame,
+            );
             let _ = tx.try_send((frame[..n].to_vec(), 0));
         }
 
@@ -140,25 +163,34 @@ fn settle_staged(
         let maker_fee = lightning_domain::risk::calc::fee_atoms_e6(fill_notional, maker_rate_e6);
         // The maker's side of the trade: what this settlement realized and
         // the fee charge_fee takes below.
-        publish_frame(persist_pub, &PersistFrame::fill_insert(fill_payload(
-            e.symbol, e.sequence, e.maker_id, e.maker_uid, maker_side, lightning_model::Liquidity::Maker,
-            e.price, e.qty, maker_fee, realized, now_ms(),
-        )));
+        publish_frame(
+            persist_pub,
+            &PersistFrame::fill_insert(fill_payload(
+                e.symbol,
+                e.sequence,
+                e.maker_id,
+                e.maker_uid,
+                maker_side,
+                lightning_model::Liquidity::Maker,
+                e.price,
+                e.qty,
+                maker_fee,
+                realized,
+                now_ms(),
+            )),
+        );
         if let Some(meta) = runtime_meta(runtime_meta_cache, e.maker_id as u64) {
             if meta.filled >= meta.quantity {
                 if meta.remaining_margin_atoms > 0 {
-                    risk_engine
-                        .release_order_margin(meta.user_id, meta.remaining_margin_atoms);
+                    risk_engine.release_order_margin(meta.user_id, meta.remaining_margin_atoms);
                 }
                 runtime_meta_cache.remove(&(e.maker_id as u64));
             }
         }
         risk_engine.charge_fee(e.maker_uid, maker_fee);
-        for frame in crate::risk::risk_persist::margin_state_frames(
-            risk_engine,
-            e.maker_uid,
-            &e.symbol,
-        ) {
+        for frame in
+            crate::risk::risk_persist::margin_state_frames(risk_engine, e.maker_uid, &e.symbol)
+        {
             publish_frame(persist_pub, &frame);
         }
         crate::risk::account_push::push_stored(user_tx, risk_engine, e.maker_uid);
@@ -184,6 +216,9 @@ fn settle_staged(
         if e.taker_id == 0 || e.maker_id == 0 {
             continue;
         }
-        publish_frame(persist_pub, &PersistFrame::trade_insert_v2(trade_payload(e, ts_ms)));
+        publish_frame(
+            persist_pub,
+            &PersistFrame::trade_insert_v2(trade_payload(e, ts_ms)),
+        );
     }
 }

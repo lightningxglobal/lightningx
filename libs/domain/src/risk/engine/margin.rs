@@ -26,7 +26,10 @@ impl RiskEngine {
         use lightning_model::OrderReason;
         use std::sync::atomic::Ordering;
         // An account the engine does not hold has no margin to reserve.
-        let entry = self.accounts.get(&user_id).ok_or(OrderReason::InsufficientMargin)?;
+        let entry = self
+            .accounts
+            .get(&user_id)
+            .ok_or(OrderReason::InsufficientMargin)?;
         if !entry.can_place_order() {
             // In liquidation: no new exposure until it is resolved.
             return Err(OrderReason::AccountRestricted);

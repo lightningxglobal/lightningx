@@ -10,16 +10,20 @@ use lightning_transport::wire::persist_event::{FillInsertPayload, TradeInsertV2P
 /// out of range) becomes 0, which pg-writer refuses and counts; it is
 /// counted here too, so the loss shows on the OMS side.
 fn atoms(value: f64) -> i64 {
-    AmountAtoms::from_f64_round(value).map(|a| a.atoms()).unwrap_or_else(|_| {
-        count_unconvertible_amount(value);
-        0
-    })
+    AmountAtoms::from_f64_round(value)
+        .map(|a| a.atoms())
+        .unwrap_or_else(|_| {
+            count_unconvertible_amount(value);
+            0
+        })
 }
 
 /// Fill / trade amounts that had no atom form.
 fn unconvertible_amounts() -> &'static lightning_infra::metrics::Counter {
     static COUNTER: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
-    COUNTER.get_or_init(|| lightning_infra::metrics::counter("oms_fill_amount_conversion_errors_total"))
+    COUNTER.get_or_init(|| {
+        lightning_infra::metrics::counter("oms_fill_amount_conversion_errors_total")
+    })
 }
 
 fn count_unconvertible_amount(value: f64) {
@@ -27,7 +31,11 @@ fn count_unconvertible_amount(value: f64) {
     errors.inc();
     let n = errors.get();
     if n == 1 || n % 10_000 == 0 {
-        tracing::error!(value, n, "fill or trade amount has no atom form: published as 0");
+        tracing::error!(
+            value,
+            n,
+            "fill or trade amount has no atom form: published as 0"
+        );
     }
 }
 
@@ -101,7 +109,11 @@ pub(crate) fn count_fill_missing_trade_id(order_id: u64) {
     missing.inc();
     let n = missing.get();
     if n == 1 || n % 10_000 == 0 {
-        tracing::error!(order_id, n, "taker fill without a trade id: no fill row published (engine older than the OMS?)");
+        tracing::error!(
+            order_id,
+            n,
+            "taker fill without a trade id: no fill row published (engine older than the OMS?)"
+        );
     }
 }
 
@@ -120,11 +132,38 @@ mod tests {
 
     #[test]
     fn taker_fill_payload_fields() {
-        let p = fill_payload(btc(), 42, 900, 7, Side::Sell, Liquidity::Taker, 50_000.5, 0.01, 25_000, -3, 1_700_000_000_123);
-        let (symbol, trade_id, order_id, user_id, account) = (p.symbol, p.trade_id, p.order_id, p.user_id, p.trading_account_no);
-        assert_eq!((symbol, trade_id, order_id, user_id, account), (btc(), 42, 900, 7, 0));
+        let p = fill_payload(
+            btc(),
+            42,
+            900,
+            7,
+            Side::Sell,
+            Liquidity::Taker,
+            50_000.5,
+            0.01,
+            25_000,
+            -3,
+            1_700_000_000_123,
+        );
+        let (symbol, trade_id, order_id, user_id, account) = (
+            p.symbol,
+            p.trade_id,
+            p.order_id,
+            p.user_id,
+            p.trading_account_no,
+        );
+        assert_eq!(
+            (symbol, trade_id, order_id, user_id, account),
+            (btc(), 42, 900, 7, 0)
+        );
         assert_eq!((p.side, p.liquidity), (2, 2));
-        let (price, qty, fee, pnl, ts) = (p.price_atoms, p.quantity_atoms, p.fee_atoms, p.realized_pnl_atoms, p.ts_ms);
+        let (price, qty, fee, pnl, ts) = (
+            p.price_atoms,
+            p.quantity_atoms,
+            p.fee_atoms,
+            p.realized_pnl_atoms,
+            p.ts_ms,
+        );
         assert_eq!((price, qty), (5_000_050_000_000, 1_000_000));
         assert_eq!((fee, pnl, ts), (25_000, -3, 1_700_000_000_123));
         let frame = PersistFrame::fill_insert(p);
@@ -135,15 +174,34 @@ mod tests {
     #[test]
     fn trade_payload_orders_ids_by_the_taker_side() {
         let entry = SettleTradeEntry {
-            sequence: 17, taker_id: 600, maker_id: 500, taker_uid: 7, maker_uid: 8,
-            price: 50_000.0, qty: 0.01, side: Side::Buy, symbol: btc(),
+            sequence: 17,
+            taker_id: 600,
+            maker_id: 500,
+            taker_uid: 7,
+            maker_uid: 8,
+            price: 50_000.0,
+            qty: 0.01,
+            side: Side::Buy,
+            symbol: btc(),
         };
         let buy = trade_payload(&entry, 5);
-        let (id, buy_id, sell_id, side, ts) = (buy.trade_id, buy.buy_order_id, buy.sell_order_id, buy.taker_side, buy.ts_ms);
+        let (id, buy_id, sell_id, side, ts) = (
+            buy.trade_id,
+            buy.buy_order_id,
+            buy.sell_order_id,
+            buy.taker_side,
+            buy.ts_ms,
+        );
         assert_eq!((id, buy_id, sell_id, side, ts), (17, 600, 500, 1, 5));
         let (price, qty, symbol) = (buy.price_atoms, buy.quantity_atoms, buy.symbol);
         assert_eq!((price, qty, symbol), (5_000_000_000_000, 1_000_000, btc()));
-        let sell = trade_payload(&SettleTradeEntry { side: Side::Sell, ..entry }, 5);
+        let sell = trade_payload(
+            &SettleTradeEntry {
+                side: Side::Sell,
+                ..entry
+            },
+            5,
+        );
         let (buy_id, sell_id, side) = (sell.buy_order_id, sell.sell_order_id, sell.taker_side);
         assert_eq!((buy_id, sell_id, side), (500, 600, 2));
     }
@@ -151,7 +209,19 @@ mod tests {
     #[test]
     fn unconvertible_amount_is_counted_as_zero() {
         let before = unconvertible_amounts().get();
-        let p = fill_payload(btc(), 1, 1, 1, Side::Buy, Liquidity::Taker, f64::NAN, f64::INFINITY, 0, 0, 0);
+        let p = fill_payload(
+            btc(),
+            1,
+            1,
+            1,
+            Side::Buy,
+            Liquidity::Taker,
+            f64::NAN,
+            f64::INFINITY,
+            0,
+            0,
+            0,
+        );
         let (price, qty) = (p.price_atoms, p.quantity_atoms);
         assert_eq!((price, qty), (0, 0));
         assert!(unconvertible_amounts().get() >= before + 2);

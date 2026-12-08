@@ -116,7 +116,10 @@ async fn wait_rest_up(http: &reqwest::Client) {
                 return;
             }
         }
-        assert!(std::time::Instant::now() < deadline, "desk REST did not come up");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "desk REST did not come up"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -180,12 +183,13 @@ const FIRED: (i16, Option<i16>) = (5, Some(9));
 async fn settled_child(pg: &sqlx::PgPool, trigger: i64) -> (i64, i16, Option<i16>, i16) {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let rows: Vec<(i64, i16, Option<i16>, i16)> =
-            sqlx::query_as("SELECT id, status, reason, source FROM orders WHERE parent_order_id = $1")
-                .bind(trigger)
-                .fetch_all(pg)
-                .await
-                .expect("child");
+        let rows: Vec<(i64, i16, Option<i16>, i16)> = sqlx::query_as(
+            "SELECT id, status, reason, source FROM orders WHERE parent_order_id = $1",
+        )
+        .bind(trigger)
+        .fetch_all(pg)
+        .await
+        .expect("child");
         assert!(rows.len() <= 1, "one child per trigger: {rows:?}");
         if let Some(&row) = rows.first() {
             if row.1 == 4 || (row.1, row.2) == (5, Some(3)) {
@@ -193,7 +197,10 @@ async fn settled_child(pg: &sqlx::PgPool, trigger: i64) -> (i64, i16, Option<i16
                 return row;
             }
         }
-        assert!(std::time::Instant::now() < deadline, "trigger {trigger}: child never settled: {rows:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "trigger {trigger}: child never settled: {rows:?}"
+        );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
@@ -283,7 +290,10 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         .json()
         .await
         .expect("t1 json");
-    let t1_id: i64 = t1["order_id"].as_str().and_then(|id| id.parse().ok()).expect("t1 order_id string");
+    let t1_id: i64 = t1["order_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("t1 order_id string");
 
     // Fires within a few polling ticks; the injected IOC sells into the
     // resting bid → a trade with the owner as a participant.
@@ -335,9 +345,16 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
         .json()
         .await
         .expect("t2 json");
-    let t2_id: i64 = t2["order_id"].as_str().and_then(|id| id.parse().ok()).expect("t2 order_id string");
+    let t2_id: i64 = t2["order_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("t2 order_id string");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(trigger_status(&pg, t2_id).await, UNTRIGGERED, "deep stop stays armed");
+    assert_eq!(
+        trigger_status(&pg, t2_id).await,
+        UNTRIGGERED,
+        "deep stop stays armed"
+    );
 
     desk.kill9();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -388,15 +405,16 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     let (t2_child, ..) = settled_child(&pg, t2_id).await;
     assert_ne!(t2_child, injected);
     // The owner ends with a SHORT position from the two fired stops.
-    let pos: Option<(String, i64)> = sqlx::query_as(
-        "SELECT side, qty_lots FROM positions WHERE user_id = $1 AND symbol = $2",
-    )
-    .bind(owner_uid)
-    .bind(SYMBOL)
-    .fetch_optional(&pg)
-    .await
-    .expect("owner position");
-    eprintln!("CHAOS-TRIG PASS: T1 fired+traded, T2 survived kill -9 and fired+traded (owner pos: {pos:?})");
+    let pos: Option<(String, i64)> =
+        sqlx::query_as("SELECT side, qty_lots FROM positions WHERE user_id = $1 AND symbol = $2")
+            .bind(owner_uid)
+            .bind(SYMBOL)
+            .fetch_optional(&pg)
+            .await
+            .expect("owner position");
+    eprintln!(
+        "CHAOS-TRIG PASS: T1 fired+traded, T2 survived kill -9 and fired+traded (owner pos: {pos:?})"
+    );
     eprintln!("CHAOS-TRIGGER-FIRE-TEST-RAN");
 
     // Test hygiene: drop this run's accounts so account_reconcile's

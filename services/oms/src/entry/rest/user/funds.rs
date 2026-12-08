@@ -121,7 +121,11 @@ pub(crate) async fn handle_request_withdrawal(
         return e.into_response();
     }
     let Some(amount_atoms) = super::transfers::transfer_amount_atoms(req.amount.as_ref()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_amount"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_amount"})),
+        )
+            .into_response();
     };
     // Flat withdrawal fee (atoms), env-tunable; the chain service's gas
     // is covered by this. WITHDRAW_FEE_ATOMS default 1 USDT.
@@ -132,7 +136,12 @@ pub(crate) async fn handle_request_withdrawal(
     let repo = lightning_storage::pg::account_repository::AccountRepository::new(s.db.as_ref());
     match repo
         .request_withdrawal(
-            user_id, &req.asset, &req.chain, &req.to_address, amount_atoms, fee_atoms,
+            user_id,
+            &req.asset,
+            &req.chain,
+            &req.to_address,
+            amount_atoms,
+            fee_atoms,
         )
         .await
     {
@@ -245,13 +254,11 @@ pub(crate) async fn handle_withdrawal_status(
         }
     };
     match result {
-        Ok(changed) => {
-            (
-                StatusCode::OK,
-                Json(json!({"id": id, "status": req.status, "changed": changed})),
-            )
-                .into_response()
-        }
+        Ok(changed) => (
+            StatusCode::OK,
+            Json(json!({"id": id, "status": req.status, "changed": changed})),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
@@ -281,14 +288,15 @@ pub(crate) async fn handle_list_withdrawals(
         "SELECT id, asset, chain, to_address, amount_atoms, fee_atoms, status, tx_hash
                FROM withdrawals WHERE user_id = $1 ORDER BY requested_at DESC LIMIT 200",
     )
-        .bind(user_id)
-        .fetch_all(s.db.as_ref())
-        .await
-        .unwrap_or_default();
+    .bind(user_id)
+    .fetch_all(s.db.as_ref())
+    .await
+    .unwrap_or_default();
     let out: Vec<Value> = rows
         .into_iter()
         .map(|(id, asset, chain, to, amt, fee, st, tx)| {
-            let decimal = |atoms| lightning_domain::money::AmountAtoms::from_atoms(atoms).to_decimal_string();
+            let decimal =
+                |atoms| lightning_domain::money::AmountAtoms::from_atoms(atoms).to_decimal_string();
             json!({"id": id, "asset": asset, "chain": chain, "to_address": to,
                    "amount": decimal(amt), "fee": decimal(fee), "status": st, "tx_hash": tx})
         })
@@ -300,7 +308,10 @@ pub(crate) async fn handle_list_withdrawals(
 
 /// Grant test funds to the authenticated user.
 /// Only works when total USDT balance is below 100 (prevents repeated claims).
-pub(crate) async fn handle_test_funds(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_test_funds(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let user_id = match auth_user(&headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -337,7 +348,11 @@ pub(crate) async fn handle_test_funds(State(s): State<AppState>, headers: Header
     .await;
 
     match result {
-        Ok(_) => (StatusCode::OK, Json(json!({"message": "Test funds granted: 10,000 USDT", "usdt": 10000}))).into_response(),
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({"message": "Test funds granted: 10,000 USDT", "usdt": 10000})),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -348,7 +363,10 @@ pub(crate) async fn handle_test_funds(State(s): State<AppState>, headers: Header
 
 /// Top up robot account to maintain sufficient inventory for market-making.
 /// Restricted to the robot service account — rejects all other callers.
-pub(crate) async fn handle_robot_funds(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn handle_robot_funds(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let claims = match auth_claims(&headers) {
         Ok(c) => c,
         Err(e) => return e.into_response(),

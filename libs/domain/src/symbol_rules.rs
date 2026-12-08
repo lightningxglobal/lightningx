@@ -105,14 +105,8 @@ impl SymbolRules {
                 .unwrap_or(d)
         };
         let up = symbol.to_uppercase();
-        let maker = get(
-            &[format!("FEE_{up}_MAKER_BPS"), "MAKER_FEE_BPS".into()],
-            1,
-        );
-        let taker = get(
-            &[format!("FEE_{up}_TAKER_BPS"), "TAKER_FEE_BPS".into()],
-            5,
-        );
+        let maker = get(&[format!("FEE_{up}_MAKER_BPS"), "MAKER_FEE_BPS".into()], 1);
+        let taker = get(&[format!("FEE_{up}_TAKER_BPS"), "TAKER_FEE_BPS".into()], 5);
         (maker, taker)
     }
 
@@ -130,7 +124,10 @@ impl SymbolRules {
                 // F1: unknown symbols must never silently return BTC params in production.
                 // In test builds, return BTC defaults for convenience (tests use synthetic symbols).
                 #[cfg(not(test))]
-                panic!("SymbolRules::for_symbol: unknown symbol {:?} -- add it to the match", symbol);
+                panic!(
+                    "SymbolRules::for_symbol: unknown symbol {:?} -- add it to the match",
+                    symbol
+                );
                 #[cfg(test)]
                 Self::btc_defaults()
             }
@@ -273,7 +270,9 @@ fn to_units(value: f64, step: f64, misaligned_error: &'static str) -> Result<i64
 /// rules. Services refuse to start on one: every later `for_symbol` on a
 /// configured symbol relies on it.
 pub fn first_unlisted<'a>(symbols: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    symbols.into_iter().find(|s| SymbolRules::try_for_symbol(s).is_none())
+    symbols
+        .into_iter()
+        .find(|s| SymbolRules::try_for_symbol(s).is_none())
 }
 
 /// Logs an ERROR for a stored or received row in an unlisted symbol that
@@ -287,7 +286,10 @@ pub fn log_skipped_unlisted_symbol(context: &str, symbol: &str) {
     let mut last = LAST.lock().unwrap_or_else(|poison| poison.into_inner());
     let last = last.get_or_insert_with(HashMap::new);
     let now = Instant::now();
-    if last.get(symbol).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60)) {
+    if last
+        .get(symbol)
+        .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
+    {
         return;
     }
     last.insert(symbol.to_string(), now);
@@ -307,8 +309,14 @@ pub const MAX_SYMBOL_LEN: usize = 16;
 pub fn validate_symbol(symbol: &str) -> Result<(), OrderReason> {
     let well_formed = !symbol.is_empty()
         && symbol.len() <= MAX_SYMBOL_LEN
-        && symbol.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-    if well_formed { Ok(()) } else { Err(OrderReason::InvalidSymbol) }
+        && symbol
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if well_formed {
+        Ok(())
+    } else {
+        Err(OrderReason::InvalidSymbol)
+    }
 }
 
 /// An entry request's price and quantity on the symbol's grid. Exact:
@@ -322,18 +330,30 @@ pub fn normalize_order_shape(
 ) -> Result<FixedOrderShape, OrderReason> {
     validate_symbol(symbol)?;
     let rules = SymbolRules::try_for_symbol(symbol).ok_or(OrderReason::InvalidSymbol)?;
-    let quantity_lots = rules.quantity_atoms_to_lots(quantity).map_err(|_| OrderReason::InvalidQuantity)?;
+    let quantity_lots = rules
+        .quantity_atoms_to_lots(quantity)
+        .map_err(|_| OrderReason::InvalidQuantity)?;
     if order_type == "market" {
-        return Ok(FixedOrderShape { price_ticks: None, quantity_lots });
+        return Ok(FixedOrderShape {
+            price_ticks: None,
+            quantity_lots,
+        });
     }
     let price = price.ok_or(OrderReason::InvalidPrice)?;
-    let price_ticks = rules.price_atoms_to_ticks(price).map_err(|_| OrderReason::InvalidPrice)?;
-    let notional_atoms = i128::from(price.atoms()) * i128::from(quantity.atoms()) / i128::from(AMOUNT_SCALE);
-    let min_notional_atoms = AmountAtoms::from_f64_round(rules.min_notional).map_or(0, |a| a.atoms());
+    let price_ticks = rules
+        .price_atoms_to_ticks(price)
+        .map_err(|_| OrderReason::InvalidPrice)?;
+    let notional_atoms =
+        i128::from(price.atoms()) * i128::from(quantity.atoms()) / i128::from(AMOUNT_SCALE);
+    let min_notional_atoms =
+        AmountAtoms::from_f64_round(rules.min_notional).map_or(0, |a| a.atoms());
     if notional_atoms < i128::from(min_notional_atoms) {
         return Err(OrderReason::BelowMinNotional);
     }
-    Ok(FixedOrderShape { price_ticks: Some(price_ticks), quantity_lots })
+    Ok(FixedOrderShape {
+        price_ticks: Some(price_ticks),
+        quantity_lots,
+    })
 }
 
 pub fn validate_order_shape(
@@ -369,7 +389,10 @@ mod tests {
     fn try_for_symbol_knows_listed_symbols_only() {
         for sym in ["BTC_USDT", "ETH_USDT", "SOL_USDT"] {
             let rules = SymbolRules::try_for_symbol(sym).expect(sym);
-            assert_eq!(rules.price_tick_atoms, SymbolRules::for_symbol(sym).price_tick_atoms);
+            assert_eq!(
+                rules.price_tick_atoms,
+                SymbolRules::for_symbol(sym).price_tick_atoms
+            );
         }
         assert!(SymbolRules::try_for_symbol("OTHER").is_none());
         assert!(SymbolRules::try_for_symbol("").is_none());
@@ -387,7 +410,9 @@ mod tests {
                 "price tick twin mismatch for {sym}"
             );
             assert_eq!(
-                AmountAtoms::from_f64_round(r.quantity_step).unwrap().atoms(),
+                AmountAtoms::from_f64_round(r.quantity_step)
+                    .unwrap()
+                    .atoms(),
                 r.quantity_step_atoms,
                 "quantity step twin mismatch for {sym}"
             );
@@ -437,22 +462,33 @@ mod tests {
         // The exact wire width must pass; one byte more must fail —
         // silent pack_str16 truncation is what this guards against.
         assert!(validate_symbol("ABCDEFGH_ABCDEFG").is_ok()); // 16 bytes
-        assert_eq!(validate_symbol("ABCDEFGH_ABCDEFGH").unwrap_err(), OrderReason::InvalidSymbol); // 17 bytes
+        assert_eq!(
+            validate_symbol("ABCDEFGH_ABCDEFGH").unwrap_err(),
+            OrderReason::InvalidSymbol
+        ); // 17 bytes
         assert!(validate_symbol("BTC_USDT").is_ok());
         assert!(validate_symbol("1000SHIB_USDT").is_ok());
         assert_eq!(validate_symbol("").unwrap_err(), OrderReason::InvalidSymbol);
         for bad in ["btc_usdt", "BTC-USDT", "BTC USDT", "BTC\0USDT", "BTC.USDT"] {
-            assert_eq!(validate_symbol(bad).unwrap_err(), OrderReason::InvalidSymbol, "must reject {bad:?}");
+            assert_eq!(
+                validate_symbol(bad).unwrap_err(),
+                OrderReason::InvalidSymbol,
+                "must reject {bad:?}"
+            );
         }
     }
 
     #[test]
     fn order_shape_rejects_invalid_symbol_at_entry() {
         assert_eq!(
-            normalize_order_shape("ABCDEFGH_ABCDEFGH", "limit", Some(a("100")), a("1")).unwrap_err(),
+            normalize_order_shape("ABCDEFGH_ABCDEFGH", "limit", Some(a("100")), a("1"))
+                .unwrap_err(),
             OrderReason::InvalidSymbol
         );
-        assert_eq!(validate_order_shape("btc_usdt", "market", None, a("1")).unwrap_err(), OrderReason::InvalidSymbol);
+        assert_eq!(
+            validate_order_shape("btc_usdt", "market", None, a("1")).unwrap_err(),
+            OrderReason::InvalidSymbol
+        );
     }
 
     /// A well-formed symbol that is not listed is rejected, not given the
@@ -470,7 +506,10 @@ mod tests {
             normalize_order_shape("ZZZ_USDT", "limit", Some(a("100")), a("1")).unwrap_err(),
             OrderReason::InvalidSymbol
         );
-        assert_eq!(validate_order_shape("ZZZ_USDT", "market", None, a("1")).unwrap_err(), OrderReason::InvalidSymbol);
+        assert_eq!(
+            validate_order_shape("ZZZ_USDT", "market", None, a("1")).unwrap_err(),
+            OrderReason::InvalidSymbol
+        );
     }
 
     #[test]
@@ -488,14 +527,18 @@ mod tests {
             OrderReason::InvalidPrice
         );
         assert_eq!(
-            normalize_order_shape("ETH_USDT", "limit", Some(a("100.01")), a("0.00001")).unwrap_err(),
+            normalize_order_shape("ETH_USDT", "limit", Some(a("100.01")), a("0.00001"))
+                .unwrap_err(),
             OrderReason::InvalidQuantity
         );
     }
 
     #[test]
     fn missing_or_non_positive_amounts_carry_their_reason() {
-        assert_eq!(normalize_order_shape("BTC_USDT", "limit", None, a("1")).unwrap_err(), OrderReason::InvalidPrice);
+        assert_eq!(
+            normalize_order_shape("BTC_USDT", "limit", None, a("1")).unwrap_err(),
+            OrderReason::InvalidPrice
+        );
         assert_eq!(
             normalize_order_shape("BTC_USDT", "limit", Some(a("0")), a("1")).unwrap_err(),
             OrderReason::InvalidPrice

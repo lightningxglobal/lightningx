@@ -80,7 +80,10 @@ async fn wait_rest_up(http: &reqwest::Client) {
                 return;
             }
         }
-        assert!(std::time::Instant::now() < deadline, "desk REST never came up");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "desk REST never came up"
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -186,7 +189,10 @@ async fn halt_resume_and_fee_override_persist() {
     let token = token.expect("shard-0 user");
 
     // Baseline: order accepted.
-    assert!(place_status(&http, &token).await.is_success(), "order ok before halt");
+    assert!(
+        place_status(&http, &token).await.is_success(),
+        "order ok before halt"
+    );
 
     // Admin without token → forbidden.
     let unauth = http
@@ -196,15 +202,26 @@ async fn halt_resume_and_fee_override_persist() {
         .await
         .expect("unauth")
         .status();
-    assert_eq!(unauth, reqwest::StatusCode::FORBIDDEN, "admin needs the token");
+    assert_eq!(
+        unauth,
+        reqwest::StatusCode::FORBIDDEN,
+        "admin needs the token"
+    );
 
     // Halt → order rejected at the REST edge.
-    assert!(set_config(&http, json!({"symbol": SYMBOL, "trading_halted": true})).await.is_success());
+    assert!(
+        set_config(&http, json!({"symbol": SYMBOL, "trading_halted": true}))
+            .await
+            .is_success()
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     // Refused before an id: 400 with the reason (21).
     assert_eq!(
         place_reply(&http, &token).await,
-        (reqwest::StatusCode::BAD_REQUEST, json!("instrument_not_trading")),
+        (
+            reqwest::StatusCode::BAD_REQUEST,
+            json!("instrument_not_trading")
+        ),
         "halted symbol must reject new orders"
     );
 
@@ -218,7 +235,10 @@ async fn halt_resume_and_fee_override_persist() {
         .is_success()
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(place_status(&http, &token).await.is_success(), "resume restores orders");
+    assert!(
+        place_status(&http, &token).await.is_success(),
+        "resume restores orders"
+    );
 
     // Override persisted to PG.
     let taker: Option<i64> =
@@ -230,7 +250,11 @@ async fn halt_resume_and_fee_override_persist() {
     assert_eq!(taker, Some(25), "fee override durable");
 
     // ── Restart: the desk must hydrate the config (halt again first) ───
-    assert!(set_config(&http, json!({"symbol": SYMBOL, "trading_halted": true})).await.is_success());
+    assert!(
+        set_config(&http, json!({"symbol": SYMBOL, "trading_halted": true}))
+            .await
+            .is_success()
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     desk.kill9();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -239,11 +263,16 @@ async fn halt_resume_and_fee_override_persist() {
     // The reborn desk hydrated trading_halted=true → still rejects.
     assert_eq!(
         place_reply(&http, &token).await,
-        (reqwest::StatusCode::BAD_REQUEST, json!("instrument_not_trading")),
+        (
+            reqwest::StatusCode::BAD_REQUEST,
+            json!("instrument_not_trading")
+        ),
         "halt survives desk restart via hydrate"
     );
 
-    eprintln!("ADMIN-OPS PASS: halt/resume gates orders, fee override durable, halt survives restart");
+    eprintln!(
+        "ADMIN-OPS PASS: halt/resume gates orders, fee override durable, halt survives restart"
+    );
     let _ = sqlx::query("DELETE FROM exchange_config WHERE symbol = $1")
         .bind(SYMBOL)
         .execute(&pg)

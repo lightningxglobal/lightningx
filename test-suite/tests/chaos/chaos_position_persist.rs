@@ -236,7 +236,11 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
             }
         }
     }
-    assert_eq!(owned.len(), 2, "needed two shard-0 users out of 16 registrations");
+    assert_eq!(
+        owned.len(),
+        2,
+        "needed two shard-0 users out of 16 registrations"
+    );
     let (buyer_email, buyer) = owned.remove(0);
     let (seller_email, seller) = owned.remove(0);
     // Each user moved 10,000 USDT into the trading account above —
@@ -265,13 +269,15 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
     // T3: the fill that opened these positions must also leave a trades
     // history row (the split-topology gap — trades were silently dropped
     // when the recv-public consumer couldn't resolve the taker uid).
-    let trade_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM trades WHERE symbol = $1")
-            .bind(SYMBOL)
-            .fetch_one(&pg)
-            .await
-            .expect("trades count");
-    assert!(trade_rows >= 1, "the opening fill must produce a trades row (T3)");
+    let trade_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades WHERE symbol = $1")
+        .bind(SYMBOL)
+        .fetch_one(&pg)
+        .await
+        .expect("trades count");
+    assert!(
+        trade_rows >= 1,
+        "the opening fill must produce a trades row (T3)"
+    );
     eprintln!("chaos-pos: trades history row present ({trade_rows})");
 
     // ── S3 end-to-end: a real funding settlement lands through the

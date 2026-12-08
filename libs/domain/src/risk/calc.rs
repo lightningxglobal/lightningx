@@ -251,7 +251,6 @@ mod tests {
         let pnl =
             calc_unrealized_pnl_atoms(PositionSide::Long, 1000, 5_000_000, 5_100_000, BTC_SCALE);
         assert_eq!(pnl, 100 * A); // $1
-
     }
 
     #[test]
@@ -329,7 +328,11 @@ mod tests {
         assert_eq!(tiers.len(), 3);
         let a = 100_000_000i64; // atoms per USDT
         assert_eq!(max_leverage_for_notional(500_000 * a, &tiers), 20);
-        assert_eq!(max_leverage_for_notional(1_000_000 * a, &tiers), 20, "boundary inclusive");
+        assert_eq!(
+            max_leverage_for_notional(1_000_000 * a, &tiers),
+            20,
+            "boundary inclusive"
+        );
         assert_eq!(max_leverage_for_notional(3_000_000 * a, &tiers), 10);
         assert_eq!(max_leverage_for_notional(50_000_000 * a, &tiers), 5);
         // Garbage entries skipped; empty disables (callers' contract).

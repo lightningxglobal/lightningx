@@ -8,7 +8,10 @@ pub fn router(state: AppState) -> Router {
 
 pub fn rest_router(state: AppState) -> Router {
     trading_routes()
-        .route("/internal/withdrawal-owner/:id", get(handle_withdrawal_owner))
+        .route(
+            "/internal/withdrawal-owner/:id",
+            get(handle_withdrawal_owner),
+        )
         .with_state(state)
 }
 
@@ -98,14 +101,29 @@ mod tests {
     }
 
     /// `method uri` against the REST router as `user` (signed in).
-    async fn call_as(user: i64, state: AppState, method: &str, uri: &str) -> axum::response::Response {
+    async fn call_as(
+        user: i64,
+        state: AppState,
+        method: &str,
+        uri: &str,
+    ) -> axum::response::Response {
         call_with_body(user, state, method, uri, "").await
     }
 
     /// `method uri` with a JSON `body` ("" for none) as `user` (signed in).
-    async fn call_with_body(user: i64, state: AppState, method: &str, uri: &str, body: &str) -> axum::response::Response {
-        use lightning_transport::gateway_link::oms_rpc::{with_principal, Principal};
-        let claims = user_service::Claims { sub: user, email: String::new(), exp: usize::MAX };
+    async fn call_with_body(
+        user: i64,
+        state: AppState,
+        method: &str,
+        uri: &str,
+        body: &str,
+    ) -> axum::response::Response {
+        use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
+        let claims = user_service::Claims {
+            sub: user,
+            email: String::new(),
+            exp: usize::MAX,
+        };
         let request = axum::http::Request::builder()
             .method(method)
             .uri(uri)
@@ -113,7 +131,10 @@ mod tests {
             .body(axum::body::Body::from(body.to_owned()))
             .unwrap();
         let mut app = rest_router(state);
-        with_principal(Principal::User(claims), async move { app.call(request).await.unwrap() }).await
+        with_principal(Principal::User(claims), async move {
+            app.call(request).await.unwrap()
+        })
+        .await
     }
 
     /// Order routes take query parameters only: the old path-parameter
@@ -130,7 +151,12 @@ mod tests {
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
         }
         // POST /api/trigger-orders stays; listing moved to /api/orders.
-        let response = call_as_user(crate::entry::rest::test_state(1), "GET", "/api/trigger-orders").await;
+        let response = call_as_user(
+            crate::entry::rest::test_state(1),
+            "GET",
+            "/api/trigger-orders",
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
@@ -141,10 +167,25 @@ mod tests {
     async fn cancel_with_malformed_order_id_is_400_and_cancels_nothing() {
         for bad in ["abc", "", "0", "-3", "1.5", "99999999999999999999"] {
             let state = crate::entry::rest::test_state(1);
-            let response = call_as_user(state.clone(), "DELETE", &format!("/api/orders?order_id={bad}")).await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "order_id={bad:?}");
-            assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "order_id={bad:?}: no engine command");
-            assert!(state.persist_pub.as_ref().unwrap().is_empty(), "order_id={bad:?}: no persist frame");
+            let response = call_as_user(
+                state.clone(),
+                "DELETE",
+                &format!("/api/orders?order_id={bad}"),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "order_id={bad:?}"
+            );
+            assert!(
+                state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+                "order_id={bad:?}: no engine command"
+            );
+            assert!(
+                state.persist_pub.as_ref().unwrap().is_empty(),
+                "order_id={bad:?}: no persist frame"
+            );
         }
         // A misspelt or repeated parameter, an order_id with a symbol, or
         // any request body is refused too, never read as "cancel all"; the
@@ -162,8 +203,14 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri} {body:?}");
             let error = body_json(response).await;
             assert!(error["error"].is_string(), "{uri} {body:?}: {error}");
-            assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "{uri} {body:?}: no engine command");
-            assert!(state.persist_pub.as_ref().unwrap().is_empty(), "{uri} {body:?}: no persist frame");
+            assert!(
+                state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+                "{uri} {body:?}: no engine command"
+            );
+            assert!(
+                state.persist_pub.as_ref().unwrap().is_empty(),
+                "{uri} {body:?}: no persist frame"
+            );
         }
     }
 
@@ -197,14 +244,22 @@ mod tests {
             .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy("postgres://unused@127.0.0.1:1/unused")
             .unwrap();
-        let state = AppState { db: Arc::new(dead), ..crate::entry::rest::test_state(1) };
+        let state = AppState {
+            db: Arc::new(dead),
+            ..crate::entry::rest::test_state(1)
+        };
         let response = crate::entry::rest::cancel_trigger_order(&state, 1, 5).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body_json(response).await["error"].is_string());
     }
 
     async fn body_json(response: axum::response::Response) -> Value {
-        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
     }
 
     /// Over PostgreSQL: an untriggered trigger is listed by
@@ -221,12 +276,17 @@ mod tests {
             return;
         };
         lightning_infra::db::run_migrations(&pg).await.unwrap();
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let user: i64 = sqlx::query_scalar("INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id")
-            .bind(format!("oms_router_{nanos}@lightning.test"))
-            .fetch_one(&pg)
-            .await
-            .unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
+        )
+        .bind(format!("oms_router_{nanos}@lightning.test"))
+        .fetch_one(&pg)
+        .await
+        .unwrap();
         let base = 9_200_000_000_000_000 + (nanos % 100_000_000_000_000) as i64;
         let (trigger, live) = (base, base + 1);
         const ONE: i64 = 100_000_000;
@@ -245,24 +305,60 @@ mod tests {
         .execute(&pg)
         .await
         .unwrap();
-        let pg_state = |uid: i64| AppState { db: Arc::new(pg.clone()), ..crate::entry::rest::test_state(uid) };
+        let pg_state = |uid: i64| AppState {
+            db: Arc::new(pg.clone()),
+            ..crate::entry::rest::test_state(uid)
+        };
         // "Another user" must be one no test creates: user + 1 is the next
         // serial id, which a test running concurrently can own, orders and all.
         let other = user + 1_000_000_000;
 
-        let listed = body_json(call_as(user, pg_state(user), "GET", "/api/orders?status=untriggered").await).await;
-        let foreign_read =
-            body_json(call_as(other, pg_state(other), "GET", &format!("/api/orders?order_id={trigger}")).await).await;
+        let listed = body_json(
+            call_as(
+                user,
+                pg_state(user),
+                "GET",
+                "/api/orders?status=untriggered",
+            )
+            .await,
+        )
+        .await;
+        let foreign_read = body_json(
+            call_as(
+                other,
+                pg_state(other),
+                "GET",
+                &format!("/api/orders?order_id={trigger}"),
+            )
+            .await,
+        )
+        .await;
 
         let trigger_state = pg_state(user);
-        let trigger_cancel = call_as(user, trigger_state.clone(), "DELETE", &format!("/api/orders?order_id={trigger}")).await;
+        let trigger_cancel = call_as(
+            user,
+            trigger_state.clone(),
+            "DELETE",
+            &format!("/api/orders?order_id={trigger}"),
+        )
+        .await;
         let trigger_status = trigger_cancel.status();
         let trigger_reply = body_json(trigger_cancel).await;
         let trigger_row: (i16, Option<i16>) =
-            sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1").bind(trigger).fetch_one(&pg).await.unwrap();
+            sqlx::query_as("SELECT status, reason FROM orders WHERE id = $1")
+                .bind(trigger)
+                .fetch_one(&pg)
+                .await
+                .unwrap();
 
         let live_state = pg_state(user);
-        let live_cancel = call_as(user, live_state.clone(), "DELETE", &format!("/api/orders?order_id={live}")).await;
+        let live_cancel = call_as(
+            user,
+            live_state.clone(),
+            "DELETE",
+            &format!("/api/orders?order_id={live}"),
+        )
+        .await;
         let live_status = live_cancel.status();
         let live_reply = body_json(live_cancel).await;
         let sent = live_state.aeron_cmd_tx.as_ref().unwrap().pop();
@@ -271,7 +367,13 @@ mod tests {
         // answered), so it is submitted again; the other user has nothing.
         let all = call_as(user, pg_state(user), "DELETE", "/api/orders").await;
         let all = (all.status(), body_json(all).await);
-        let none = call_as(other, pg_state(other), "DELETE", "/api/orders?symbol=BTC_USDT").await;
+        let none = call_as(
+            other,
+            pg_state(other),
+            "DELETE",
+            "/api/orders?symbol=BTC_USDT",
+        )
+        .await;
         let none = (none.status(), body_json(none).await);
 
         // A new trigger answers with its id as a string.
@@ -284,21 +386,35 @@ mod tests {
         )
         .await;
         let placed = (placed.status(), body_json(placed).await);
-        let placed_row: Option<i16> = match placed.1["order_id"].as_str().and_then(|id| id.parse::<i64>().ok()) {
-            Some(id) => sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND user_id = $2")
-                .bind(id)
-                .bind(user)
-                .fetch_optional(&pg)
-                .await
-                .unwrap(),
+        let placed_row: Option<i16> = match placed.1["order_id"]
+            .as_str()
+            .and_then(|id| id.parse::<i64>().ok())
+        {
+            Some(id) => {
+                sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND user_id = $2")
+                    .bind(id)
+                    .bind(user)
+                    .fetch_optional(&pg)
+                    .await
+                    .unwrap()
+            }
             None => None,
         };
 
         let foreign_state = pg_state(other);
-        let foreign = call_as(other, foreign_state.clone(), "DELETE", &format!("/api/orders?order_id={live}")).await;
+        let foreign = call_as(
+            other,
+            foreign_state.clone(),
+            "DELETE",
+            &format!("/api/orders?order_id={live}"),
+        )
+        .await;
         let foreign_status = foreign.status();
 
-        for sql in ["DELETE FROM orders WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
+        for sql in [
+            "DELETE FROM orders WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
             let _ = sqlx::query(sql).bind(user).execute(&pg).await;
         }
 
@@ -310,15 +426,28 @@ mod tests {
         assert_eq!(t["trigger_direction"], "rising");
         assert_eq!(t["price"], "50000");
         assert_eq!(t["quantity"], "0.01");
-        assert_eq!(foreign_read, json!([]), "another user's order reads as an empty list");
+        assert_eq!(
+            foreign_read,
+            json!([]),
+            "another user's order reads as an empty list"
+        );
 
         assert_eq!(trigger_status, StatusCode::OK);
-        assert_eq!(trigger_reply, json!({"order_id": trigger.to_string(), "status": "canceled"}));
+        assert_eq!(
+            trigger_reply,
+            json!({"order_id": trigger.to_string(), "status": "canceled"})
+        );
         assert_eq!(trigger_row, (5, Some(1)), "canceled / user_canceled");
-        assert!(trigger_state.aeron_cmd_tx.as_ref().unwrap().is_empty(), "a trigger cancel sends no engine command");
+        assert!(
+            trigger_state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+            "a trigger cancel sends no engine command"
+        );
 
         assert_eq!(live_status, StatusCode::ACCEPTED);
-        assert_eq!(live_reply, json!({"order_id": live.to_string(), "status": "cancel_submitted"}));
+        assert_eq!(
+            live_reply,
+            json!({"order_id": live.to_string(), "status": "cancel_submitted"})
+        );
         match sent {
             Some(lightning_transport::AeronCmd::Cancel(req)) => {
                 assert_eq!({ req.order_id }, live as u64);
@@ -335,7 +464,11 @@ mod tests {
 
         assert_eq!(placed.0, StatusCode::OK, "{}", placed.1);
         assert_eq!(placed.1["status"], "untriggered");
-        assert_eq!(placed_row, Some(7), "the reply's order_id is the stored untriggered row");
+        assert_eq!(
+            placed_row,
+            Some(7),
+            "the reply's order_id is the stored untriggered row"
+        );
         println!("OMS-ROUTER-PG-TEST-RAN");
     }
 }

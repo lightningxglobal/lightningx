@@ -34,6 +34,34 @@ pub struct FifoSnapshot {
     pub trade_sequence: u64,
 }
 
+impl FifoSnapshot {
+    pub fn validate(&self) -> Result<(), String> {
+        let mut best_bid = None::<i64>;
+        let mut best_ask = None::<i64>;
+        let mut ids = std::collections::HashSet::with_capacity(self.orders.len());
+        for order in &self.orders {
+            if !ids.insert(order.id) || order.price_ticks <= 0 || order.is_market
+                || order.filled_lots < 0 || order.filled_lots >= order.quantity_lots
+                || !matches!(order.time_in_force, TimeInForce::GTC | TimeInForce::PostOnly)
+            {
+                return Err(format!("invalid resting order {}", order.id));
+            }
+            let crosses = match order.side {
+                Side::Buy => best_ask.is_some_and(|ask| order.price_ticks >= ask),
+                Side::Sell => best_bid.is_some_and(|bid| order.price_ticks <= bid),
+            };
+            if crosses {
+                return Err(format!("crossed snapshot at order {}", order.id));
+            }
+            match order.side {
+                Side::Buy => best_bid = Some(best_bid.unwrap_or(order.price_ticks).max(order.price_ticks)),
+                Side::Sell => best_ask = Some(best_ask.unwrap_or(order.price_ticks).min(order.price_ticks)),
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct MatchingEngine {
     buy_book: OrderBookWrapper,
     sell_book: OrderBookWrapper,
@@ -196,20 +224,8 @@ impl MatchingEngine {
     /// Construct a silent book and expose it only after all rows have been restored.
     pub fn from_fifo(config: PoolConfig, snap: &FifoSnapshot) -> Result<Self, String> {
         let mut book = Self::new(config).map_err(|e| e.to_string())?;
+        snap.validate()?;
         for order in &snap.orders {
-            if order.price_ticks <= 0 || order.is_market
-                || order.filled_lots < 0 || order.filled_lots >= order.quantity_lots
-                || !matches!(order.time_in_force, TimeInForce::GTC | TimeInForce::PostOnly)
-            {
-                return Err(format!("invalid resting order {}", order.id));
-            }
-            let crosses = match order.side {
-                Side::Buy => book.best_price_ticks(false).is_some_and(|ask| order.price_ticks >= ask),
-                Side::Sell => book.best_price_ticks(true).is_some_and(|bid| order.price_ticks <= bid),
-            };
-            if crosses {
-                return Err(format!("crossed snapshot at order {}", order.id));
-            }
             book.add_to_book(*order).map_err(|e| e.to_string())?;
         }
         book.next_order_id = snap.next_order_id;

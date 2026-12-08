@@ -5,6 +5,7 @@ mod guards;
 mod publish;
 mod replica;
 mod snapshot_gate;
+mod dr_snapshot;
 mod streams;
 pub(crate) mod wal;
 mod symbol_thread;

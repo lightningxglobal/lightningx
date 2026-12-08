@@ -34,3 +34,39 @@ Linux 88 的三进程 IPC 探针验证了基础条件：A、B 注册同一 strea
 管理 HTTP 负责查询、发起升降级、取快照和查询操作状态。升级命令按操作编号依次执行：确认目标为备机、保存并验证快照、停止目标进程、启动指定版本、恢复并追平、发起交接、核实新主正常输出，再允许滚动替换原主。二进制由运维在本机预置；HTTP 请求引用已配置的版本，不能执行任意 shell 命令。升级中断重试时沿用操作编号，只执行未完成的步骤。
 
 在持续输入的受控 IPC 演练中启动至少两个 OMS 发布会话。按输入身份及顺序对照全部成交和委托回报；验证边界委托的多个成交、双方路由、无双主输出、无遗漏或重复、旧主失权以及重放时零业务输出。构造同价同时间戳且订单号顺序相反的挂单，验证恢复后第一笔吃单的实际对手。覆盖追赶期间继续来单、日志缺口、错误版本、重复控制请求、每个升级阶段控制器中断后续办。令外部订阅者在交接前暂留旧回报，交接后恢复读取，验证单个 session 上跨 H 的顺序连续；另在发布结果未决时验证禁止提升和重发。按 docs/perf/baseline.md 的相同 IPC 负载记录正常双机、取快照、追赶和交接的吞吐、分位数、最长回报间隔和在途峰值。
+
+## Linux 同机运行方式
+
+同一台机器运行一个固定入口和两个可替换的 worker，三个进程均使用 `exchange-engine`。共同设置 `SYMBOLS`（相同的完整品种集合）、`MATCHER_WAL_DIR`（本机持久文件系统）、`MATCHER_WAL_HISTORY`（本次输入历史的非零整数）和 `MATCHER_CONTROL_DIR`（同一服务用户拥有的 0700 目录）。各进程分别设置独立的 `ENGINE_MATCH_CORES`。入口可用 `ENGINE_WAL_CORES` 单独绑定各 symbol 的写盘线程，列表与 `SYMBOLS` 顺序一致。入口先以 `MATCHER_ROLE=ingress` 启动，每个 symbol 在接单前写出序号 0 的共同初态。A、B 分别以 `MATCHER_ROLE=a`、`MATCHER_ROLE=b` 启动，分别设置自己的 `MATCHER_DR_DIR` 和 `MATCHER_VERSION`。两个 worker 在首次授权前均静默。
+
+运维服务使用 [matcher_admin.py](../../../scripts/matcher_admin.py)，运行命令为 `python3 scripts/matcher_admin.py /etc/matcher/pair.json --port 9061`。配置的 `control_dir` 和 `symbols` 须与各节点一致。`versions` 把运维预置的版本名映射到本地可执行文件绝对路径。`environment` 指定启动新 worker 时继承的公共环境（包括 WAL、数据库及 Aeron 目录），`workers.a` 和 `workers.b` 分别指定节点的快照目录及绑核环境变量。管理 HTTP 监听本机回环地址。
+
+以单个 BTC_USDT 为例，配置中的版本路径应指向已经部署的可执行文件。启动时使用的其余数据库和 Aeron 环境可由运行管理服务的同一用户提供。
+
+```json
+{
+  "control_dir": "/run/matcher/pair",
+  "symbols": ["BTC_USDT"],
+  "versions": {"v2": "/opt/matcher/v2/exchange-engine"},
+  "environment": {"MATCHER_WAL_DIR": "/var/lib/matcher/input", "MATCHER_WAL_HISTORY": "731"},
+  "workers": {
+    "a": {"MATCHER_DR_DIR": "/var/lib/matcher/a", "ENGINE_MATCH_CORES": "8"},
+    "b": {"MATCHER_DR_DIR": "/var/lib/matcher/b", "ENGINE_MATCH_CORES": "2"}
+  }
+}
+```
+
+首次授权 A，之后将 A 降为备机，再以预置版本升级当前备机 A 的示例命令如下。实际操作先通过 `GET /status` 确认各 symbol 的现任主机及 epoch。
+
+```sh
+curl -fsS -X POST http://127.0.0.1:9061/bootstrap -H 'Content-Type: application/json' -d '{"id":"start-1","slot":"a","epoch":0}'
+curl -fsS -X POST http://127.0.0.1:9061/role -H 'Content-Type: application/json' -d '{"id":"handoff-2","slot":"a","role":"slave","epoch":1}'
+curl -fsS -X POST http://127.0.0.1:9061/upgrade -H 'Content-Type: application/json' -d '{"id":"upgrade-3","slot":"a","version":"v2","epoch":2}'
+curl -fsS http://127.0.0.1:9061/operations/upgrade-3
+```
+
+`POST /role` 同时完成双方角色交接。`role=master` 指定接任节点，`role=slave` 指定交回权限的节点。升级命令先为备机保存快照并替换、追平，再交接权限，然后将原主机按相同版本替换并恢复为新备机。控制方中断后，以相同参数和操作编号重试。每个 symbol 的操作位置、角色和进程身份可由管理接口及控制目录中的操作记录检查。恢复期间 OMS 持续使用原下单和回报 stream。
+
+若入口已暂停而备机无法追平，向 `POST /cancel` 提交原操作的 `id`，可在旧主开始交权前让已暂停的 symbol 继续从原主输出。已开始交权的操作须沿原操作编号续办。启动全新历史时入口通过 PG 获取初态；替换 worker 从共同初态、本机 SBE 快照和 WAL 恢复。
+
+当前每个 symbol 从序号 1 起保留一个 WAL 文件。启动恢复会读该文件的前缀，确认快照位置可用，再执行快照之后的记录。保留文件的大小会影响所需磁盘空间和冷启动时间。

@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Local management service for a matcher ingress and its two replaceable workers."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def store(path, value):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w") as out:
+        json.dump(value, out, sort_keys=True)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def load(path, default=None):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def release_identity(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def other(slot):
+    require(slot in ("a", "b"), "unknown worker")
+    return "b" if slot == "a" else "a"
+
+
+class Pair:
+    def __init__(self, config):
+        self.cfg = config
+        self.root = Path(config["control_dir"]).resolve()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require(self.root.stat().st_mode & 0o077 == 0, "control directory must be private")
+        self.symbols = config["symbols"]
+        require(self.symbols and len(set(self.symbols)) == len(self.symbols)
+                and all(re.fullmatch(r"[A-Z0-9_]{1,16}", s) for s in self.symbols), "invalid symbol list")
+        self.mutex = threading.Lock()
+        self.active_wait = None
+        self.guard = (self.root / "admin.lock").open("a")
+        fcntl.flock(self.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def call(self, slot, symbol, /, cmd="status", **params):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(30)
+            client.connect(str(self.root / f"{slot}.{symbol}.sock"))
+            peer = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            client.sendall(json.dumps(dict(cmd=cmd, **params)).encode() + b"\n")
+            with client.makefile("rb") as inp:
+                answer = json.loads(inp.readline(1024 * 1024))
+        if "error" in answer:
+            raise ValueError(answer["error"])
+        result = answer["ok"]
+        if "pid" in result:
+            require(result["pid"] == peer, "control reply did not come from the expected worker")
+        return result
+
+    def status(self):
+        return {s: {n: self.call(n, s) for n in ("ingress", "a", "b")} for s in self.symbols}
+
+    def until(self, test, detail):
+        end = time.monotonic() + self.cfg.get("operation_timeout_seconds", 60)
+        while True:
+            if self.active_wait and self.active_wait[1].is_set():
+                raise ValueError("handoff wait cancelled")
+            if test():
+                return
+            if time.monotonic() >= end:
+                raise TimeoutError(detail)
+            time.sleep(0.002)
+
+    def do(self, req):
+        with self.mutex:
+            op = req.get("id", "")
+            require(isinstance(op, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", op), "invalid operation id")
+            path = self.root / f"op-{op}.json"
+            state = load(path)
+            if state:
+                require(state["symbols"] == self.symbols, "symbol configuration changed during operation")
+                require(req == state["request"], "operation id already used with different parameters")
+                if state["phase"] in ("done", "cancelled"):
+                    return state
+            else:
+                for f in self.root.glob("op-*.json"):
+                    require(load(f)["phase"] in ("done", "cancelled"), f"resume pending {f.stem}")
+                authority = load(self.root / "authority.json", {"owner": None, "epoch": 0})
+                require(req.get("epoch") == authority["epoch"], "stale expected epoch")
+                action = req.get("action")
+                slot = req.get("slot")
+                other(slot)
+                old = authority["owner"]
+                if action == "bootstrap":
+                    require(old is None, "pair already initialized")
+                elif action == "role":
+                    require(req.get("role") in ("master", "slave"), "invalid role")
+                    slot = slot if req["role"] == "master" else other(slot)
+                    require(old == other(slot), "role already changed")
+                elif action == "upgrade":
+                    require(old == other(slot) and req.get("version") in self.cfg["versions"], "invalid standby or version")
+                else:
+                    raise ValueError("unknown operation")
+                for node in ("a", "b"):
+                    info = self.call(node, self.symbols[0])
+                    require(sorted(info["symbols"]) == sorted(self.symbols), "worker serves a different symbol set")
+                state = dict(request=req, symbols=self.symbols, phase="prepare", old=old, target=slot, cuts={}, depth={})
+                store(path, state)
+            require(state["phase"] != "cancelling", "resume cancellation")
+            self.active_wait = (op, threading.Event())
+            try:
+                return self.run(path, state)
+            finally:
+                self.active_wait = None
+
+    def cancel(self, op):
+        require(isinstance(op, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", op), "invalid operation id")
+        path = self.root / f"op-{op}.json"
+        waiting = self.active_wait
+        if waiting and waiting[0] == op and load(path, {}).get("phase") in ("hold", "drain"):
+            waiting[1].set()
+        with self.mutex:
+            st = load(path)
+            require(st and st["symbols"] == self.symbols and st["old"], "unknown or uninitialized operation")
+            if st["phase"] == "cancelled":
+                return st
+            require(st["phase"] in ("prepare", "hold", "drain", "cancelling"), "ownership release already started")
+            old, epoch = st["old"], st["request"]["epoch"]
+            for s in self.symbols:
+                node = self.call(old, s)
+                require(node["primary"] and node["epoch"] == epoch and
+                        sorted(node["symbols"]) == sorted(self.symbols), "old writer unavailable")
+                if s in st.get("old_pids", {}):
+                    require(node["pid"] == st["old_pids"][s], "old writer restarted")
+            st["phase"] = "cancelling"
+            store(path, st)
+            for s in self.symbols:
+                self.call("ingress", s, "resume", slot=old, epoch=epoch)
+            st["phase"] = "cancelled"
+            store(path, st)
+            return st
+
+    def run(self, path, st):
+        req = st["request"]
+        epoch, old, target = req["epoch"], st["old"], st["target"]
+        def phase(name):
+            st["phase"] = name
+            store(path, st)
+        if st["phase"] == "prepare":
+            if req["action"] == "upgrade":
+                self.replace(path, st, target)
+            # Confirm worker presence, matching history and shared output handles before holding ingress.
+            for s in self.symbols:
+                a, b = self.call("a", s), self.call("b", s)
+                require(sorted(a["symbols"]) == sorted(b["symbols"]) == sorted(self.symbols), "worker symbol set changed")
+                require(a["publications"] == b["publications"] and a["history"] == b["history"]
+                        == self.call("ingress", s)["history"], "different output publications or input history")
+                require(not self.call(target, s)["primary"], "target is already active")
+                if old:
+                    old_state = self.call(old, s)
+                    require(old_state["primary"] and old_state["epoch"] == epoch, "old primary unavailable")
+                    st.setdefault("old_pids", {})[s] = old_state["pid"]
+            phase("hold")
+        if st["phase"] == "hold":
+            for s in self.symbols:
+                if s not in st["cuts"]:
+                    def hold():
+                        try:
+                            st["cuts"][s] = self.call("ingress", s, "hold", epoch=epoch)["seq"]
+                        except ValueError as exc:
+                            if str(exc) == "active worker has an outstanding delivery":
+                                return False
+                            raise
+                        return True
+                    self.until(hold, f"waiting for ingress delivery on {s}")
+                    store(path, st)
+            phase("drain")
+        if st["phase"] == "drain":
+            for s, cut in st["cuts"].items():
+                self.until(lambda: self.call(target, s)["seq"] == cut, f"{target} waiting for {s} WAL through {cut}")
+                if old:
+                    def ready():
+                        a, b = self.call(old, s), self.call(target, s)
+                        require(a["pid"] == st["old_pids"][s], "old primary restarted before drain acknowledgement")
+                        if a["seq"] != cut or not a["drained"]:
+                            return False
+                        require(a["outputs"] == b["outputs"] and a["publications"] == b["publications"],
+                                "business sequence or shared publication mismatch")
+                        st["depth"][s] = a["depth"]
+                        return True
+                    self.until(ready, f"{old} waiting for mandatory outputs through {cut}")
+                else:
+                    st["depth"][s] = 0
+            phase("demote")
+        if st["phase"] == "demote":
+            for s, cut in st["cuts"].items():
+                if old:
+                    ack = self.call(old, s, "demote", epoch=epoch, cut=cut)
+                    require(ack["pid"] == st["old_pids"][s] and not ack["primary"], "old writer release unconfirmed")
+                    st["depth"][s] = ack["depth"]
+            phase("grant")
+        if st["phase"] == "grant":
+            store(self.root / "authority.json", {"owner": target, "epoch": epoch + 1, "cuts": st["cuts"]})
+            phase("promote")
+        if st["phase"] == "promote":
+            for s, cut in st["cuts"].items():
+                node = self.call(target, s, "promote", epoch=epoch + 1, cut=cut, depth=st["depth"][s])
+                st.setdefault("new_pids", {})[s] = node["pid"]
+            phase("release")
+        if st["phase"] == "release":
+            for s, cut in st["cuts"].items():
+                self.check_primary(st, s)
+                self.call("ingress", s, "release", epoch=epoch + 1, slot=target, cut=cut)
+            phase("replace_old" if req["action"] == "upgrade" else "done")
+        if st["phase"] == "replace_old":
+            for s in self.symbols:
+                self.check_primary(st, s)
+                ingress = self.call("ingress", s)
+                require(ingress["active"] == target and ingress["epoch"] == epoch + 1, "ingress has not handed over")
+            self.replace(path, st, old)
+            phase("done")
+        return st
+
+    def check_primary(self, st, symbol):
+        node = self.call(st["target"], symbol)
+        require(node["pid"] == st["new_pids"][symbol] and node["primary"]
+                and node["epoch"] == st["request"]["epoch"] + 1, "new primary grant no longer held")
+
+    def replace(self, path, st, slot):
+        version = st["request"]["version"]
+        exe = Path(self.cfg["versions"][version]).resolve(strict=True)
+        require(exe.is_file() and os.access(exe, os.X_OK), "staged binary is not executable")
+        release = release_identity(exe)
+        require(st.setdefault("release_file", release) == release, "staged release file changed")
+        progress = st.setdefault("workers", {}).setdefault(slot, {})
+        if not progress:
+            nodes = [self.call(slot, s) for s in self.symbols]
+            pid = nodes[0]["pid"]
+            with contextlib.ExitStack() as stack:
+                fd = os.pidfd_open(pid)
+                stack.callback(os.close, fd)
+                birth = process_birth(pid)
+                require(birth and all(not n["primary"] and n["pid"] == pid and
+                        sorted(n["symbols"]) == sorted(self.symbols) for n in nodes), "stop requires one silent standby")
+                for s in self.symbols:
+                    snap = self.call(slot, s, "snapshot")
+                    require(snap["pid"] == pid and not snap["primary"], "standby changed during snapshot")
+                require(process_birth(pid) == birth, "standby exited during snapshot")
+                signal.pidfd_send_signal(fd, 0)
+                progress.update(phase="stop", pid=pid, birth=birth)
+            store(path, st)
+        if progress["phase"] == "stop":
+            pid = progress["pid"]
+            if process_birth(pid) == progress["birth"]:
+                with contextlib.ExitStack() as stack:
+                    fd = os.pidfd_open(pid)
+                    stack.callback(os.close, fd)
+                    require(process_birth(pid) == progress["birth"], "standby process identity changed")
+                    signal.pidfd_send_signal(fd, signal.SIGINT)
+                    import select
+                    poller = select.poll()
+                    poller.register(fd, select.POLLIN)
+                    require(poller.poll(30000), "standby still shutting down")
+            progress["phase"] = "start"
+            store(path, st)
+        if progress["phase"] == "start":
+            # A controller restart may find the intended version already running.
+            try:
+                node = self.call(slot, self.symbols[0])
+            except (ConnectionError, FileNotFoundError):
+                node = None
+            if node is None:
+                env = dict(os.environ, **self.cfg["environment"])
+                env.update(self.cfg["workers"][slot])
+                env.update(MATCHER_ROLE=slot, MATCHER_CONTROL_DIR=str(self.root), MATCHER_VERSION=version,
+                           SYMBOLS=",".join(self.symbols))
+                with (self.root / f"{slot}.log").open("ab") as log:
+                    child = subprocess.Popen([str(exe)], env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                             stderr=subprocess.STDOUT, start_new_session=True)
+                def ready():
+                    require(child.poll() is None, "replacement worker exited")
+                    try:
+                        return self.call(slot, self.symbols[0])["version"] == version
+                    except (ConnectionError, FileNotFoundError):
+                        return False
+                self.until(ready, "replacement worker startup")
+            else:
+                require(node["version"] == version and not node["primary"], "unexpected running worker")
+            for s in self.symbols:
+                replacement = self.call(slot, s)
+                require(replacement["version"] == version and not replacement["primary"]
+                        and release_identity(Path(f"/proc/{replacement['pid']}/exe")) == st["release_file"],
+                        "replacement process is not running the staged executable")
+                horizon = self.call("ingress", s)["seq"]
+                self.until(lambda: self.call(slot, s)["seq"] >= horizon, f"replacement catching up {s}")
+            progress["phase"] = "ready"
+            store(path, st)
+
+
+def process_birth(pid):
+    try:
+        # Field 22 follows the parenthesized process name and 19 preceding fields.
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return None if fields[0] == "Z" else fields[19]
+    except FileNotFoundError:
+        return None
+
+
+def serve(pair, port):
+    class Handler(BaseHTTPRequestHandler):
+        def answer(self, action):
+            try:
+                response, status = action(), 200
+            except (ValueError, OSError, KeyError, TypeError) as e:
+                response, status = {"error": str(e)}, 409
+            data = json.dumps(response).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            def get():
+                if self.path == "/status":
+                    return pair.status()
+                m = re.fullmatch(r"/operations/([A-Za-z0-9_-]{1,64})", self.path)
+                require(m, "unknown endpoint")
+                return json.loads((pair.root / f"op-{m[1]}.json").read_text())
+            self.answer(get)
+
+        def do_POST(self):
+            def post():
+                require(self.path in ("/bootstrap", "/role", "/upgrade", "/cancel"), "unknown endpoint")
+                size = int(self.headers.get("Content-Length", "0"))
+                require(0 < size <= 4096, "invalid request size")
+                body = json.loads(self.rfile.read(size))
+                if self.path == "/cancel":
+                    return pair.cancel(body["id"])
+                body["action"] = self.path[1:]
+                return pair.do(body)
+            self.answer(post)
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path)
+    parser.add_argument("--port", type=int, default=9061)
+    args = parser.parse_args()
+    serve(Pair(json.loads(args.config.read_text())), args.port)

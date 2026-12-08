@@ -292,12 +292,36 @@ impl OrderSubscriber for AeronOrderSubscriber {
 // 出站发布者 - 发送订单更新
 // ============================================================================
 
+// Only an unclaimed frame may be retried. An ambiguous commit error stops this worker.
+fn try_required(publisher: &aeron_wrapper::Publisher, size: usize, write: impl FnOnce(&mut [u8])) -> bool {
+    let mut claim = match publisher.try_claim(size) {
+        Ok(claim) => claim,
+        Err(AeronError::BackPressured | AeronError::NotConnected) => return false,
+        Err(error) => panic!("required publication unavailable: {error}"),
+    };
+    write(claim.as_mut_slice());
+    claim.commit().expect("uncertain mandatory output publication");
+    true
+}
+
 pub struct AeronOrderUpdatePublisher {
     pub(super) client: Arc<AeronClient>,
+    required: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pending: std::collections::VecDeque<OrderUpdateMsg>,
     pub(super) publisher: aeron_wrapper::Publisher,
 }
 
 impl AeronOrderUpdatePublisher {
+    pub fn require_delivery(&mut self, pending: std::sync::Arc<std::sync::atomic::AtomicBool>) { self.required = Some(pending); }
+    pub fn flush_pending(&mut self) -> bool {
+        while let Some(msg) = self.pending.front() {
+            if !try_required(&self.publisher, 80, |buf| { sbe::encode_order_update(msg, buf).unwrap(); }) { return false; }
+            self.pending.pop_front();
+        }
+        true
+    }
+    pub fn delivery_required(&self) -> bool { self.required.is_some() }
+    pub fn stream_session(&self) -> (i32, i32) { (self.publisher.stream_id(), self.publisher.session_id()) }
     pub fn new(client: Arc<AeronClient>, channel: &str, stream_id: i32) -> Result<Self, String> {
         let publisher = client
             .add_publication(channel, stream_id)
@@ -307,7 +331,7 @@ impl AeronOrderUpdatePublisher {
         use tracing::info;
         info!("✓ Order update publisher created on stream {}", stream_id);
 
-        Ok(Self { client, publisher })
+        Ok(Self { client, publisher, required: None, pending: Default::default() })
     }
 }
 
@@ -318,6 +342,13 @@ impl OrderUpdatePublisher for AeronOrderUpdatePublisher {
 
     fn publish(&mut self, msg: &OrderUpdateMsg) -> Result<(), TransportError> {
         use tracing::info;
+        if let Some(blocked) = &self.required {
+            if !self.pending.is_empty() || !try_required(&self.publisher, 80, |buf| { sbe::encode_order_update(msg, buf).unwrap(); }) {
+                self.pending.push_back(*msg);
+                blocked.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(());
+        }
         let result = publish_with_retry_claim(&mut self.publisher, 80, |buf| {
             // Buffer is exactly 80 B (8-byte header + 72-byte body); the
             // encoder never errors here, so ignore the Result.
@@ -336,10 +367,22 @@ impl OrderUpdatePublisher for AeronOrderUpdatePublisher {
 
 pub struct AeronTradePublisher {
     pub(super) client: Arc<AeronClient>,
+    required: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pending: std::collections::VecDeque<TradeNotification>,
     pub(super) publisher: aeron_wrapper::Publisher,
 }
 
 impl AeronTradePublisher {
+    pub fn require_delivery(&mut self, pending: std::sync::Arc<std::sync::atomic::AtomicBool>) { self.required = Some(pending); }
+    pub fn flush_pending(&mut self) -> bool {
+        while let Some(msg) = self.pending.front() {
+            if !try_required(&self.publisher, 72, |buf| { sbe::encode_trade_notification(msg, buf).unwrap(); }) { return false; }
+            self.pending.pop_front();
+        }
+        true
+    }
+    pub fn delivery_required(&self) -> bool { self.required.is_some() }
+    pub fn stream_session(&self) -> (i32, i32) { (self.publisher.stream_id(), self.publisher.session_id()) }
     pub fn new(client: Arc<AeronClient>, channel: &str, stream_id: i32) -> Result<Self, String> {
         let publisher = client
             .add_publication(channel, stream_id)
@@ -349,7 +392,7 @@ impl AeronTradePublisher {
         use tracing::info;
         info!("✓ Trade publisher created on stream {}", stream_id);
 
-        Ok(Self { client, publisher })
+        Ok(Self { client, publisher, required: None, pending: Default::default() })
     }
 }
 
@@ -359,6 +402,13 @@ impl TradePublisher for AeronTradePublisher {
     }
 
     fn publish(&mut self, msg: &TradeNotification) -> Result<(), TransportError> {
+        if let Some(blocked) = &self.required {
+            if !self.pending.is_empty() || !try_required(&self.publisher, 72, |buf| { sbe::encode_trade_notification(msg, buf).unwrap(); }) {
+                self.pending.push_back(*msg);
+                blocked.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(());
+        }
         publish_with_retry_claim(&mut self.publisher, 72, |buf| {
             let _ = sbe::encode_trade_notification(msg, buf);
         })

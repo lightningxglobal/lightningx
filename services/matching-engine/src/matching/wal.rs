@@ -12,7 +12,7 @@ mod tests {
             fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
         }
         let _cleanup = Cleanup(path.clone());
-        let mut wal = InputWal::create(&path, "BTC_USDT", 33, 18, 16).unwrap();
+        let mut wal = InputWal::create(&path, "BTC_USDT", 33, 18, 16, 0).unwrap();
         for seq in 18..31 {
             let msg = InboundMsg::CancelOrder(CancelOrderRequest {
                 order_id: seq + 12, participant_id: 4, response_stream_id: 200, _pad: [0; 4],
@@ -62,7 +62,7 @@ mod tests {
     #[test]
     fn checkpoint_waits_for_a_delayed_wal_append() {
         let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
-        let mut log = InputWal::create(&path, "BTC_USDT", 1, 1, 4).unwrap();
+        let mut log = InputWal::create(&path, "BTC_USDT", 1, 1, 4, 0).unwrap();
         let mut reader = WalReader::open(&path, "BTC_USDT", 1, 1).unwrap();
         std::fs::remove_file(path).unwrap();
         let (ready, completed) = std::sync::mpsc::channel();
@@ -190,7 +190,7 @@ pub(super) struct InputWal {
 }
 
 impl InputWal {
-    pub(super) fn create(path: &Path, symbol: &str, history: u64, first: u64, capacity: usize) -> io::Result<Self> {
+    pub(super) fn create(path: &Path, symbol: &str, history: u64, first: u64, capacity: usize, core_index: usize) -> io::Result<Self> {
         let identity = header(symbol, history, first)?;
         if capacity == 0 { return Err(invalid("empty WAL queue")); }
         let mut file = File::create_new(path)?;
@@ -210,6 +210,7 @@ impl InputWal {
         let stalled = Arc::new(AtomicBool::new(false));
         let disk_error = stalled.clone();
         let worker = thread::Builder::new().name("matcher-wal".into()).spawn(move || {
+            crate::pin_current_thread_to_core("ENGINE_WAL_CORES", core_index, "WAL writer");
             use std::os::unix::fs::FileExt;
             let result = write_batches(reader, &progress, &disk_error, |offset, bytes| {
                 file.write_all_at(bytes, offset)?;

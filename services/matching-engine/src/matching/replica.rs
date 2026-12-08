@@ -17,7 +17,7 @@ mod tests {
             order_id: 7, participant_id: 8, response_stream_id: 201, _pad: [0; 4],
         });
         let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
-        let mut log = wal::InputWal::create(&path, "BTC_USDT", 4, 1, 8).unwrap();
+        let mut log = wal::InputWal::create(&path, "BTC_USDT", 4, 1, 8, 0).unwrap();
         log.append(1, 70, &msg()).unwrap();
         log.finish().unwrap();
         let reader = || wal::WalReader::open(&path, "BTC_USDT", 4, 1).unwrap();
@@ -127,6 +127,17 @@ impl<F: FnMut() -> Option<(u64, u64, InboundMsg)>> RecoveringInput<F> {
 
     pub(super) fn sync_through(&mut self, seq: u64) -> std::io::Result<()> {
         self.reader.sync_through(seq)
+    }
+
+    /// The ingress retries delivery to the current primary. It never releases the
+    /// next command until this slot owns the cut, so no disk read is needed here.
+    pub(super) fn poll_primary(&mut self, last: u64) -> std::io::Result<Option<(u64, u64, InboundMsg)>> {
+        let record = self.pending.take().or_else(&mut self.receive);
+        match record {
+            Some(r) if is_next(last, r.0) => Ok(Some(r)),
+            Some(r) if r.0 > last => Err(std::io::Error::other("active slot missed a sequenced input")),
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn poll(&mut self, last: u64) -> std::io::Result<Option<(u64, u64, InboundMsg)>> {

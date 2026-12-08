@@ -12,7 +12,7 @@ pub(crate) fn publish_order_update(
     // Journal-replay / standby mode: state is being rebuilt or shadowed,
     // nothing leaves the process — and the per-stream sequence must not
     // advance for messages that were never sent.
-    if !live && capture.is_none() && !publishers.is_empty() {
+    if !live && capture.is_none() && publishers.first().is_some_and(|p| !p.delivery_required()) {
         return;
     }
     let idx = response_stream_index(stream_id, sequences.len());

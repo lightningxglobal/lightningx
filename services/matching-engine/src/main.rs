@@ -613,18 +613,24 @@ async fn main() -> anyhow::Result<()> {
     let journal_mode = lightning_transport::aeron::journal::archive_config_from_env().is_some();
     let execution_dir = std::env::var_os("MATCHER_EXECUTION_DIR").map(PathBuf::from);
     let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");
-    let replica_role = std::env::var("MATCHER_EXPERIMENT_ROLE").ok();
+    let replica_role = std::env::var("MATCHER_ROLE").or_else(|_| std::env::var("MATCHER_EXPERIMENT_ROLE")).ok();
+    let managed_worker = matches!(replica_role.as_deref(), Some("a" | "b"));
+    let managed = managed_worker || replica_role.as_deref() == Some("ingress");
+    if managed {
+        anyhow::ensure!(std::env::var_os("MATCHER_CONTROL_DIR").is_some() && std::env::var_os("MATCHER_WAL_DIR").is_some()
+            && managed_worker == std::env::var_os("MATCHER_DR_DIR").is_some(), "invalid managed matcher directories");
+    }
     let dr_boot = std::env::var_os("MATCHER_DR_DIR").is_some();
     if std::env::var_os("MATCHER_WAL_DIR").is_some() {
-        anyhow::ensure!(replica_role.as_deref() == Some("primary") || dr_boot,
+        anyhow::ensure!(matches!(replica_role.as_deref(), Some("primary" | "ingress")) || dr_boot,
             "MATCHER_WAL_DIR requires a primary or a recovering standby");
     }
     if dr_boot {
-        anyhow::ensure!(replica_role.as_deref() == Some("standby")
+        anyhow::ensure!((replica_role.as_deref() == Some("standby") || managed_worker)
             && std::env::var_os("MATCHER_WAL_DIR").is_some(), "DR standby requires a sequenced WAL");
     }
     if let Some(role) = replica_role.as_deref() {
-        anyhow::ensure!(matches!(role, "primary" | "standby") && orders_channel() == "aeron:ipc"
+        anyhow::ensure!(matches!(role, "primary" | "standby" | "ingress" | "a" | "b") && orders_channel() == "aeron:ipc"
             && !journal_mode && !leader_election && execution_dir.is_none(),
             "experimental primary/standby requires plain IPC without election or journals");
     }
@@ -659,9 +665,12 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("SYMBOLS lists {symbol:?}, which has no symbol rules");
     }
 
-    tracing::info!("Connecting to database...");
-    let pool = db::create_pool(&database_url).await?;
-    tracing::info!("DB connected");
+    let pool = if dr_boot {
+        // Workers reconstruct the origin, routing and trade sequence from local files.
+        sqlx::PgPool::connect_lazy(&database_url)?
+    } else {
+        db::create_pool(&database_url).await?
+    };
 
     // Restore active limit orders from DB into per-symbol engines.
     let mut engines: HashMap<String, MatchingEngine> = symbols

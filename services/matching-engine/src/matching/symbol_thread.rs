@@ -51,38 +51,45 @@ pub(crate) fn spawn_symbol_thread(
     std::thread::Builder::new()
         .name(format!("match-{}", symbol))
         .spawn(move || {
-            let role = std::env::var("MATCHER_EXPERIMENT_ROLE").ok();
+            let role = std::env::var("MATCHER_ROLE").or_else(|_| std::env::var("MATCHER_EXPERIMENT_ROLE")).ok();
+            let ingress_role = role.as_deref() == Some("ingress");
+            let slot = match role.as_deref() { Some("a") => Some(0usize), Some("b") => Some(1usize), _ => None };
+            let control_dir = std::env::var_os("MATCHER_CONTROL_DIR").map(PathBuf::from);
+            let mut endpoint = (slot.is_some() || ingress_role).then(|| control::Endpoint::open(
+                control_dir.as_ref().unwrap(), role.as_deref().unwrap(), &symbol).expect("matcher control endpoint"));
             // Spawn before pinning the matching thread. Disk writes must use a housekeeping CPU.
-            let mut input_wal = std::env::var_os("MATCHER_WAL_DIR").filter(|_| role.as_deref() == Some("primary")).map(|dir| {
-                assert_eq!(role.as_deref(), Some("primary"), "input WAL requires a sequenced primary");
+            let mut input_wal = std::env::var_os("MATCHER_WAL_DIR").filter(|_| matches!(role.as_deref(), Some("primary" | "ingress"))).map(|dir| {
                 let history = std::env::var("MATCHER_WAL_HISTORY").expect("WAL history id")
                     .parse().expect("numeric WAL history id");
                 let path = std::path::PathBuf::from(dir).join(format!("{orders_stream}.wal",
                     orders_stream = orders_stream_for_symbol(&symbol)));
-                wal::InputWal::create(&path, &symbol, history, 1, 65_536)
+                wal::InputWal::create(&path, &symbol, history, 1, 65_536, core_index)
                     .unwrap_or_else(|err| panic!("[{symbol}] create input WAL at {}: {err}", path.display()))
             });
             pin_current_thread_to_core("ENGINE_MATCH_CORES", core_index, "matching");
             let snapshot_pool_thread = pool; // T4: PG handle for periodic save
             let client = Arc::new(AeronClient::new(&aeron_dir()).expect("AeronClient"));
             let orders_stream = orders_stream_for_symbol(&symbol);
-            let standby = role.as_deref() == Some("standby");
+            let standby = role.as_deref() == Some("standby") || slot.is_some();
             let mut subscriber = (!standby).then(|| AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
                 .unwrap_or_else(|e| panic!("[{symbol}] subscriber: {e}")));
             let history = std::env::var("MATCHER_WAL_HISTORY").ok().map(|s| s.parse().expect("numeric WAL history id"));
             let replica_session_file = std::env::var_os("MATCHER_WAL_DIR")
-                .map(|dir| PathBuf::from(dir).join(format!("{orders_stream}.session")));
+                .map(|dir| PathBuf::from(dir).join(slot.map_or_else(|| format!("{orders_stream}.session"),
+                    |s| format!("{orders_stream}.{s}.session"))));
             let replica_session = if standby { replica_session_file.as_ref().map(|path|
                 std::fs::read_to_string(path).expect("read WAL source session").parse().expect("WAL source session"))
             } else { None };
-            let mut replica_rx = standby.then(|| replica::receiver(&client, -orders_stream, history, replica_session));
+            let mut replica_rx = standby.then(|| replica::receiver(&client, slot.map_or(-orders_stream, |s| ingress::slot_stream(orders_stream, s)), history, replica_session));
             let replica_pub = (role.as_deref() == Some("primary")).then(|| client
                 .add_exclusive_publication("aeron:ipc", -orders_stream).expect("replica IPC publication"));
+            let mut managed_pubs = ingress_role.then(|| [0, 1].map(|s| client.add_exclusive_publication(
+                "aeron:ipc", ingress::slot_stream(orders_stream, s)).expect("slot IPC publication")));
             let mut seq = 0u64;
             let mut failed = 0u64;
             let mut proof_at = std::env::var("MATCHER_EXPERIMENT_PROOF_AT").ok().map(|n| n.parse::<u64>().expect("proof position"));
             let response_count = response_stream_count();
-            let mut ou_pubs: Vec<AeronOrderUpdatePublisher> = (0..if standby { 0 } else { response_count })
+            let mut ou_pubs: Vec<AeronOrderUpdatePublisher> = (0..if (standby && slot.is_none()) || ingress_role { 0 } else { response_count })
                 .map(|desk_id| {
                     let stream = order_update_stream_for_desk(desk_id);
                     AeronOrderUpdatePublisher::new(client.clone(), &order_update_channel(), stream)
@@ -98,10 +105,10 @@ pub(crate) fn spawn_symbol_thread(
                 .flat_map(|close| (0..ou_pubs.len()).map(move |stream| (close as u32, stream as u16)))
                 .collect();
             let boot_deadline = Instant::now() + BOOT_CLOSE_RETRY;
-            let mut trade_pub = (!standby).then(||
+            let mut trade_pub = ((!standby || slot.is_some()) && !ingress_role).then(||
                 AeronTradePublisher::new(client.clone(), &trade_channel(), TRADE_STREAM)
                     .unwrap_or_else(|e| panic!("[{}] trade_pub: {}", symbol, e)));
-            let mut md_pub = (!standby).then(|| AeronMarketDataPublisher::new(
+            let mut md_pub = ((!standby || slot.is_some()) && !ingress_role).then(|| AeronMarketDataPublisher::new(
                 client.clone(),
                 &depth_channel(),
                 DEPTH_STREAM,
@@ -245,7 +252,7 @@ pub(crate) fn spawn_symbol_thread(
                 ] };
                 let origin = wal_dir.join(format!("{orders_stream}.origin"));
                 if !standby {
-                    assert!(boot_pending.is_empty(), "resolve pending PG boot closes before starting WAL history");
+                    assert!(boot_closes.is_empty(), "resolve pending PG boot closes before starting WAL history");
                     for (user, _) in uid_map.values() { open_count_inc(&mut open_counts, *user); }
                     std::fs::create_dir(&origin).expect("new WAL history must have a fresh origin");
                     dr_snapshot::save(&origin, &id, &dr_snapshot::Snapshot {
@@ -255,10 +262,18 @@ pub(crate) fn spawn_symbol_thread(
                     }).expect("persist initial state before accepting sequenced inputs");
                     use aeron_wrapper::Pub;
                     use std::io::Write;
-                    let mut source = std::fs::File::create_new(replica_session_file.as_ref().unwrap())
-                        .expect("create unique WAL source session");
-                    write!(source, "{}", replica_pub.as_ref().unwrap().session_id()).expect("write WAL source session");
-                    source.sync_all().expect("sync WAL source session");
+                    let save_session = |path: &std::path::Path, session| {
+                        let mut file = std::fs::File::create_new(path).expect("create WAL source session");
+                        write!(file, "{session}").expect("write WAL source session");
+                        file.sync_all().expect("sync WAL source session");
+                    };
+                    if let Some(pubs) = &managed_pubs {
+                        for (s, p) in pubs.iter().enumerate() {
+                            save_session(&wal_dir.join(format!("{orders_stream}.{s}.session")), p.session_id());
+                        }
+                    } else {
+                        save_session(replica_session_file.as_ref().unwrap(), replica_pub.as_ref().unwrap().session_id());
+                    }
                     std::fs::File::open(&wal_dir).and_then(|f| f.sync_all()).expect("sync WAL origin directory");
                 } else {
                     let dir = PathBuf::from(std::env::var_os("MATCHER_DR_DIR").unwrap()).join(&symbol);
@@ -289,6 +304,22 @@ pub(crate) fn spawn_symbol_thread(
             }
 
 
+            if ingress_role {
+                ingress::run(client, subscriber.take().unwrap(), managed_pubs.take().unwrap(), history.unwrap(),
+                    input_wal.take().unwrap(), endpoint.take().unwrap(), stop).expect("matcher ingress");
+                return;
+            }
+            let pending_outputs = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let output_identity = slot.map(|_| {
+                let mut sessions = Vec::new();
+                for p in &mut ou_pubs { p.require_delivery(pending_outputs.clone()); sessions.push(p.stream_session()); }
+                let trade = trade_pub.as_mut().unwrap();
+                trade.require_delivery(pending_outputs.clone());
+                sessions.push(trade.stream_session());
+                control::output_identity(&aeron_dir(), &sessions).expect("identify required output publications")
+            });
+            let mut writer_lock = None;
+            let mut role_epoch = 0;
             let mut execution_log = execution_path.as_ref().map(|path| {
                 ExecutionLog::open(path)
                     .unwrap_or_else(|error| panic!("[{symbol}] open execution log: {error}"))
@@ -357,6 +388,60 @@ pub(crate) fn spawn_symbol_thread(
             let mut replay_sub: Option<AeronOrderSubscriber> = None;
 
             loop {
+                if let Some(admin) = &endpoint {
+                    use anyhow::{Context, ensure};
+                    use serde_json::json;
+                    admin.serve(|req| {
+                        let role = role.as_deref().unwrap();
+                        match req["cmd"].as_str() {
+                            Some("status") => (),
+                            Some("snapshot") => {
+                                ensure!(writer_lock.is_none(), "snapshot requires standby");
+                                dr_source.as_mut().unwrap().sync_through(seq)?;
+                                let (dir, id) = dr_store.as_ref().unwrap();
+                                dr_snapshot::save(dir, id, &dr_snapshot::Snapshot {
+                                    sequence: seq, book: engine.snapshot_fifo(), routes: uid_map.clone(),
+                                    outputs: ou_seqs.clone(), depth_seq, last_trade_ticks, halted,
+                                    window_start: breaker.window_start_ns, window_open: breaker.window_open_ticks,
+                                    halted_until: breaker.halted_until_ns,
+                                })?;
+                            }
+                            Some("demote") => {
+                                ensure!(!pending_outputs.load(std::sync::atomic::Ordering::Relaxed), "business outputs are pending");
+                                ensure!(seq == req["cut"].as_u64().context("missing cut")?
+                                    && role_epoch == req["epoch"].as_u64().context("missing epoch")?, "stale demotion");
+                                writer_lock.take();
+                            }
+                            Some("promote") => {
+                                let epoch = req["epoch"].as_u64().context("missing epoch")?;
+                                let root = control_dir.as_ref().unwrap();
+                                let grant: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("authority.json"))?)?;
+                                ensure!(grant["owner"] == role && grant["epoch"] == epoch && grant["cuts"][&symbol] == seq
+                                    && req["cut"] == seq, "grant does not match worker and cut");
+                                if writer_lock.is_none() {
+                                    ensure!(epoch > role_epoch, "stale promotion");
+                                    let lock = control::lock(&root.join(format!("{symbol}.writer.lock")))?;
+                                    depth_seq = req["depth"].as_u64().context("missing depth sequence")?;
+                                    writer_lock = Some(lock);
+                                    role_epoch = epoch;
+                                }
+                            }
+                            _ => anyhow::bail!("unknown worker command"),
+                        }
+                        Ok(json!({"seq":seq, "drained":!pending_outputs.load(std::sync::atomic::Ordering::Relaxed), "primary":writer_lock.is_some(), "epoch":role_epoch,
+                            "history":history, "outputs":ou_seqs, "publications":output_identity,
+                            "depth":depth_seq, "pid":std::process::id(),
+                            "symbols":std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".into())
+                                .split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>(), "version":std::env::var("MATCHER_VERSION").ok()}))
+                    });
+                }
+                if pending_outputs.load(std::sync::atomic::Ordering::Relaxed) {
+                    client.do_work();
+                    let mut drained = trade_pub.as_mut().unwrap().flush_pending();
+                    for stream in &mut ou_pubs { drained &= stream.flush_pending(); }
+                    pending_outputs.store(!drained, std::sync::atomic::Ordering::Relaxed);
+                    if !drained { continue; }
+                }
                 if dr_store.is_some() && stop.load(std::sync::atomic::Ordering::Acquire) {
                     let (dir, id) = dr_store.as_ref().unwrap();
                     dr_source.as_mut().unwrap().sync_through(seq).expect("sync WAL through standby snapshot");
@@ -492,7 +577,7 @@ pub(crate) fn spawn_symbol_thread(
                     None => Some(0),
                     Some(h) => h.current_epoch(),
                 };
-                let live = !standby && replay_sub.is_none()
+                let live = (!standby || writer_lock.is_some()) && replay_sub.is_none()
                     && journal_pending.is_empty()
                     && leader_epoch.is_some();
                 // Boot closes: every response stream (the engine cannot
@@ -566,7 +651,8 @@ pub(crate) fn spawn_symbol_thread(
                             .unwrap_or_else(|| panic!("[{symbol}] invalid recorded input {replay_next}"));
                         (msg, Some(timestamp))
                     } else if let Some(source) = &mut dr_source {
-                        let Some((next, ts, msg)) = source.poll(seq).expect("recover standby input") else { break };
+                        let input = if writer_lock.is_some() { source.poll_primary(seq) } else { source.poll(seq) };
+                        let Some((next, ts, msg)) = input.expect("sequenced worker input") else { break };
                         seq = next;
                         (msg, Some(ts))
                     } else if let Some(rx) = &mut replica_rx {
@@ -1134,6 +1220,7 @@ pub(crate) fn spawn_symbol_thread(
                         events.clear();
                     }
 
+                    if pending_outputs.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 }
 
                 if proof_at == Some(seq) && batch_count == 0 {

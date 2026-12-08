@@ -1609,6 +1609,7 @@ dependencies = [
  "lightning-model",
  "lightning-transport",
  "rtrb",
+ "serde_json",
  "sqlx",
  "tokio",
  "tracing",

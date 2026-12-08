@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Linux integration drill. Build exchange-engine, pg-writer and the matcher_upgrade_probe
+Cargo example in release mode. Supply the old and staged replacement engine paths
+and the Aeron C driver. Docker must have postgres:16 locally.
+"""
+import argparse
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+def wait(check, label, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := check():
+            return result
+        time.sleep(.02)
+    raise TimeoutError(label)
+
+
+def terminate(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(4)
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def drill(args, root, cleanup):
+    config_root = root / 'ctl'
+    config_root.mkdir(mode=0o700)
+    password = secrets.token_hex(16)
+    container = sp.check_output(['docker', 'run', '-d', '--pull', 'never', '--tmpfs',
+        '/var/lib/postgresql/data:rw,size=671088640', '-p', '127.0.0.1::5432',
+        '-e', 'POSTGRES_PASSWORD', 'postgres:16'], env=dict(os.environ, POSTGRES_PASSWORD=password), text=True).strip()
+    cleanup.callback(sp.run, ['docker', 'rm', '-f', container], stdout=sp.DEVNULL, check=True)
+    port = sp.check_output(['docker', 'port', container, '5432/tcp'], text=True).strip().split(':')[-1]
+    pg = ['docker', 'exec', container]
+    wait(lambda: sp.run(pg + ['pg_isready', '-qh', '127.0.0.1'], check=False).returncode == 0, 'PostgreSQL')
+    env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'],
+        DATABASE_URL=f'postgres://postgres:{password}@127.0.0.1:{port}/postgres',
+        AERON_DIR=str(root/'ipc'), AERON_TRANSPORT='ipc', AERON_IPC_ORDER_SESSIONS='separate',
+        SYMBOLS='BTC_USDT', ORDER_UPDATE_STREAM_COUNT='2', PG_RECONCILE_SECS='0', RUST_LOG='info',
+        MATCHER_CONTROL_DIR=str(config_root), MATCHER_WAL_DIR=str(root/'wal'), MATCHER_WAL_HISTORY='711',
+        ENGINE_IDLE_SPINS='0')
+    (root/'wal').mkdir()
+    if args.cores:
+        cores = args.cores.split(',')
+        if len(cores) != 3 or len(set(cores)) != 3:
+            raise ValueError('--cores requires three distinct ingress,a,b core numbers')
+    else:
+        cores = [None]*3
+    worker_env = {}
+    for i, slot in enumerate(('a','b'), 1):
+        dr = root/f'dr-{slot}'
+        dr.mkdir()
+        worker_env[slot] = dict(MATCHER_DR_DIR=str(dr))
+        if cores[i]:
+            worker_env[slot]['ENGINE_MATCH_CORES'] = cores[i]
+
+    def start(label, command, extra=None):
+        with (root/f'{label}.log').open('wb') as log:
+            child = sp.Popen(command, env=env | (extra or {}), cwd=root, stdout=log, stderr=log)
+        cleanup.callback(terminate, child)
+        return child
+
+    start('driver', [args.driver], dict(AERON_THREADING_MODE='SHARED',
+        LD_LIBRARY_PATH=str(args.driver.parent.parent/'lib'), AERON_IPC_TERM_BUFFER_LENGTH='64m'))
+    wait(lambda: (root/'ipc/cnc.dat').exists(), 'driver CnC')
+    pg_writer = start('pg-writer', [args.pg_writer])
+    # The PG writer opens its Aeron client after every migration has committed.
+    def migrated():
+        if pg_writer.poll() is not None:
+            raise RuntimeError('PG writer exited before migration completion')
+        return 'AeronClient started' in (root/'pg-writer.log').read_text()
+    wait(migrated, 'PG schema')
+    terminate(pg_writer)
+    ingress = start('ingress', [args.engine], dict(MATCHER_ROLE='ingress', MATCHER_VERSION='v1',
+        **({'ENGINE_MATCH_CORES':cores[0]} if cores[0] else {})))
+    def ingress_ready():
+        if ingress.poll() is not None:
+            raise RuntimeError(f'ingress exited {ingress.returncode}')
+        try:
+            sessions = [int((root/'wal'/f'10000.{i}.session').read_text()) for i in range(2)]
+        except (FileNotFoundError, ValueError):
+            return False
+        return all(-2**31 <= value < 2**31 for value in sessions) and (root/'wal/10000.origin/0.sbe').exists()
+    wait(ingress_ready, 'both IPC sessions and ingress origin')
+    initial = {}
+    for slot in ('a','b'):
+        initial[slot] = start(slot, [args.engine], dict(MATCHER_ROLE=slot, MATCHER_VERSION='v1') | worker_env[slot])
+    config = root/'config.json'
+    config.write_text(json.dumps(dict(control_dir=str(config_root), symbols=['BTC_USDT'],
+        versions={'v2':str(args.replacement)}, environment=env, workers=worker_env)))
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        admin_port = sock.getsockname()[1]
+    admin_cmd = [sys.executable, Path(__file__).resolve().parents[1]/'scripts/matcher_admin.py',
+                 config, '--port', str(admin_port)]
+    admin = start('admin', admin_cmd)
+
+    def api(route, body=None):
+        payload = None if body is None else json.dumps(body).encode()
+        req = Request(f'http://127.0.0.1:{admin_port}/{route}', data=payload,
+                      headers={'Content-Type':'application/json'})
+        try:
+            with urlopen(req, timeout=90) as reply:
+                return json.load(reply)
+        except HTTPError as exc:
+            raise RuntimeError(f'{route}: {exc.read().decode()}') from exc
+
+    def booted():
+        for child in [ingress, *initial.values()]:
+            if child.poll() is not None:
+                raise RuntimeError(f'engine {child.pid} exited {child.returncode}')
+        try:
+            return api('status')['BTC_USDT']
+        except (URLError, RuntimeError):
+            return False
+
+    status = wait(booted, 'control plane')
+    assert all(not status[s]['primary'] for s in initial)
+    assert api('bootstrap', dict(id='init', slot='a', epoch=0))['phase'] == 'done'
+    if args.cancel_blocked_drain:
+        (root/'defer-trades').touch()
+    observer = start('observer', [args.probe, 'observe'])
+    wait(lambda: (root/'observer-ready').exists(), 'output observer')
+    senders = [start(f'oms-{i}', [args.probe, str(i)]) for i in range(2)]
+    status = lambda: api('status')['BTC_USDT']
+    if args.cancel_blocked_drain:
+        wait(lambda: (root/'filled-without-trade-subscriber').exists(), 'same-fill order update')
+        assert not status()['a']['drained']
+        body = dict(id='blocked', slot='b', role='master', epoch=1)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            role = executor.submit(api, 'role', body)
+            def held():
+                if status()['ingress']['active'] is not None:
+                    return None
+                operation = api('operations/blocked')
+                return operation if operation['phase'] == 'drain' else None
+            pending = wait(held, 'drain blocked on mandatory trade', timeout=5)
+            assert not role.done()
+            started = time.monotonic()
+            for _ in range(2):
+                assert api('cancel', {'id':'blocked'})['phase'] == 'cancelled'
+            assert time.monotonic() - started < 5, 'cancel waited for operation timeout'
+            try:
+                role.result(timeout=5)
+            except RuntimeError as exc:
+                assert 'handoff wait cancelled' in str(exc), exc
+            else:
+                raise AssertionError('undrained handoff unexpectedly granted')
+        resumed = status()
+        assert resumed['a']['primary'] and resumed['a']['epoch'] == 1
+        assert not resumed['b']['primary'] and resumed['ingress']['active'] == 'a'
+        print('cancelled held ingress at', pending['cuts']['BTC_USDT'], 'same-fill order update delivered', flush=True)
+        (root/'defer-trades').unlink()
+    wait(lambda: min(status()['a']['outputs']) > 100, 'output on both OMS streams')
+    if not args.continuous_observer:
+        (root/'pause').touch()
+        wait(lambda: (root/'paused').exists(), 'observer paused')
+        observed = [int(n) for n in (root/'paused').read_text().split()]
+        wait(lambda: all(high-low > 100 for high,low in zip(status()['a']['outputs'], observed)), 'old primary backlog')
+    def change(route, body):
+        nonlocal admin
+        restarted = False
+        started = time.monotonic()
+        transitions = []
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            post = executor.submit(api, route, body)
+            while not post.done():
+                path = config_root/f"op-{body['id']}.json"
+                if path.exists():
+                    state = json.loads(path.read_text())
+                    phase = (state['phase'], [(s,n['phase']) for s,n in state.get('workers',{}).items()])
+                    if (args.restart_admin and route == 'upgrade' and not restarted and
+                            state.get('workers', {}).get('b', {}).get('phase') == 'stop'):
+                        # Terminate only the control service after it persists the standby stop.
+                        admin.kill()
+                        admin.wait(timeout=3)
+                        durable = json.loads(path.read_text())
+                        assert durable['phase'] == 'prepare'
+                        def old():
+                            with socket.socket(socket.AF_UNIX) as ctl:
+                                ctl.settimeout(2)
+                                ctl.connect(str(config_root/'a.BTC_USDT.sock'))
+                                ctl.sendall(b'{"cmd":"status"}\n')
+                                return json.loads(ctl.makefile('rb').readline())['ok']
+                        before = old()
+                        def serving():
+                            after = old()
+                            assert after['primary'] and after['epoch'] == before['epoch'] == 3
+                            assert after['pid'] == before['pid'] == initial['a'].pid
+                            return after if all(y > x+100 for x,y in zip(before['outputs'], after['outputs'])) else None
+                        after = wait(serving, 'old primary continued both OMS streams with controller offline')
+                        try:
+                            post.result(timeout=3)
+                        except (OSError, URLError):
+                            pass
+                        else:
+                            raise AssertionError('initial HTTP request survived terminated controller')
+                        admin = start('admin-restarted', admin_cmd)
+                        def recovered_operation():
+                            try:
+                                return api('operations/'+body['id'])
+                            except URLError:
+                                return None
+                        assert wait(recovered_operation, 'HTTP controller restarted') == durable
+                        print('HTTP restart at', durable['phase'], durable['workers']['b']['phase'],
+                              'old primary output counters', before['outputs'], after['outputs'], flush=True)
+                        post = executor.submit(api, route, body)
+                        restarted = True
+                    if not transitions or transitions[-1][1] != phase:
+                        transitions.append((round(1000*(time.monotonic()-started), 1),phase))
+                time.sleep(.002)
+            result = post.result()
+        if args.restart_admin and route == 'upgrade':
+            assert restarted, 'missed the persisted standby stop phase'
+        elapsed = time.monotonic()-started
+        assert result['phase'] == 'done' and api(route, body) == result
+        print(body['id'], 'cut', result['cuts']['BTC_USDT'], 'elapsed_ms', round(elapsed*1000,1),
+              'observed phases (ms)', transitions, flush=True)
+        return result['cuts']['BTC_USDT']
+    first = change('role',dict(id='promote-b', slot='b', role='master', epoch=1))
+    assert status()['b']['primary'] and not status()['a']['primary']
+    wait(lambda: status()['ingress']['seq'] > first+500, 'continued traffic on b')
+    second = change('role',dict(id='demote-b', slot='b', role='slave', epoch=2))
+    assert status()['a']['primary'] and not status()['b']['primary']
+    wait(lambda: status()['ingress']['seq'] > second+500, 'continued traffic on a')
+    last = change('upgrade',dict(id='upgrade-both', slot='b', epoch=3, version='v2'))
+    current = status()
+    for slot in ('a','b'):
+        node = current[slot]
+        assert initial[slot].wait(timeout=5) == 0 and node['pid'] != initial[slot].pid
+        assert node['version'] == 'v2' and node['primary'] == (slot == 'b')
+        assert Path(f"/proc/{node['pid']}/exe").resolve() == args.replacement
+        assert list((root/f'dr-{slot}'/'BTC_USDT').glob('*.sbe'))
+    wait(lambda: status()['ingress']['seq'] > last+500, 'continued traffic after full replacement')
+    if not args.continuous_observer:
+        # Both original processes have exited and cannot hold old publication handles.
+        (root/'pause').unlink()
+    (root/'finish-cross').touch()
+    wait(lambda: (root/'maker-remainder-cancelled').exists(), 'cross-OMS residual cancellation after upgrade')
+    (root/'stop').touch()
+    for child in senders:
+        assert child.wait(timeout=15) == 0
+    assert observer.wait(timeout=15) == 0
+    print((root/'observer.log').read_text().strip(), flush=True)
+    pairs = [int((root/f'pairs-{i}').read_text()) for i in range(2)]
+    final = 2*sum(pairs) + 4
+    wait(lambda: all(status()[slot]['seq'] == final for slot in ('ingress','a','b')), 'both workers caught up')
+    ingress.send_signal(signal.SIGINT)
+    assert ingress.wait(timeout=10) == 0
+    report = sp.check_output([args.engine,'verify-input-wal',root/'wal/10000.wal','BTC_USDT','711','1'],text=True)
+    assert report.strip() == f'last_sequence={final}'
+    print(report.strip(), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ['engine','replacement','pg-writer','driver','probe']:
+        parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
+    parser.add_argument('--cores', help='optional ingress,a,b worker CPU numbers')
+    parser.add_argument('--restart-admin', action='store_true', help='terminate the HTTP controller and resume the upgrade with its original operation ID')
+    parser.add_argument('--continuous-observer', action='store_true', help='read reports throughout the handoff')
+    parser.add_argument('--cancel-blocked-drain', action='store_true',
+                        help='withhold the trade subscription and cancel a held handoff; needs resume-capable ingress')
+    args = parser.parse_args()
+    for tag, path in [('v1', args.engine), ('v2', args.replacement)]:
+        print(tag, 'sha256', hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
+    if args.engine.samefile(args.replacement):
+        parser.error('supply an independently staged replacement executable')
+    with tempfile.TemporaryDirectory(prefix='matcher-roll-') as scratch:
+        root = Path(scratch)
+        try:
+            with contextlib.ExitStack() as cleanup:
+                drill(args, root, cleanup)
+        except BaseException:
+            for log in sorted([*root.glob('*.log'), *(root/'ctl').glob('*.log')]):
+                lines = log.read_text(errors='replace').splitlines()
+                print(log.name, '\n'.join(lines[-8:]), file=sys.stderr)
+            raise
+        finally:
+            # A replacement launched by the controller is outside the test parent's child list.
+            marker = f'MATCHER_CONTROL_DIR={root}/ctl'.encode()
+            def owned():
+                paths = []
+                for env in Path('/proc').glob('[0-9]*/environ'):
+                    try:
+                        if marker in env.read_bytes().split(b'\0'):
+                            paths.append(env)
+                    except (PermissionError, FileNotFoundError, ProcessLookupError):
+                        pass
+                return paths
+            for env in owned():
+                try:
+                    fd = os.pidfd_open(int(env.parent.name))
+                    try:
+                        if marker not in env.read_bytes().split(b'\0'):
+                            continue
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        exited = select.poll()
+                        exited.register(fd, select.POLLIN)
+                        assert exited.poll(3000), f'drill process did not exit: {env}'
+                    finally:
+                        os.close(fd)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+            assert not owned(), 'test-owned processes remain'
+
+
+if __name__ == '__main__':
+    main()

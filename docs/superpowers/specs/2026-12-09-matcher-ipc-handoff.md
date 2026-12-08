@@ -37,7 +37,7 @@ Linux 88 的三进程 IPC 探针验证了基础条件：A、B 注册同一 strea
 
 ## Linux 同机运行方式
 
-同一台机器运行一个固定入口和两个可替换的 worker，三个进程均使用 `exchange-engine`。共同设置 `SYMBOLS`（相同的完整品种集合）、`MATCHER_WAL_DIR`（本机持久文件系统）、`MATCHER_WAL_HISTORY`（本次输入历史的非零整数）和 `MATCHER_CONTROL_DIR`（同一服务用户拥有的 0700 目录）。各进程分别设置独立的 `ENGINE_MATCH_CORES`。入口可用 `ENGINE_WAL_CORES` 单独绑定各 symbol 的写盘线程，列表与 `SYMBOLS` 顺序一致。入口先以 `MATCHER_ROLE=ingress` 启动，每个 symbol 在接单前写出序号 0 的共同初态。A、B 分别以 `MATCHER_ROLE=a`、`MATCHER_ROLE=b` 启动，分别设置自己的 `MATCHER_DR_DIR` 和 `MATCHER_VERSION`。两个 worker 在首次授权前均静默。
+同一台机器运行一个固定入口和两个可替换的 worker，三个进程均使用 `exchange-engine`。共同设置 `SYMBOLS`（相同的完整品种集合）、`MATCHER_WAL_DIR`（本机持久文件系统）、`MATCHER_WAL_HISTORY`（本次输入历史的非零整数）和 `MATCHER_CONTROL_DIR`（同一服务用户拥有的 0700 目录）。各进程分别设置独立的 `ENGINE_MATCH_CORES`。入口可用 `ENGINE_WAL_CORES` 单独绑定各 symbol 的写盘线程，列表与 `SYMBOLS` 顺序一致。入口先以 `MATCHER_ROLE=ingress` 启动，每个 symbol 在接单前写出序号 0 的共同初态。A、B 分别以 `MATCHER_ROLE=a`、`MATCHER_ROLE=b` 启动，分别设置自己的 `MATCHER_DR_DIR` 和 `MATCHER_VERSION`。两个 worker 在首次授权前均静默。OMS 侧输入与回报沿用既有 `AERON_TRANSPORT` 配置，入口到同机 A/B 的复制使用 IPC。本文中的性能和切换实测均使用 IPC。
 
 运维服务使用 [matcher_admin.py](../../../scripts/matcher_admin.py)，运行命令为 `python3 scripts/matcher_admin.py /etc/matcher/pair.json --port 9061`。配置的 `control_dir` 和 `symbols` 须与各节点一致。`versions` 把运维预置的版本名映射到本地可执行文件绝对路径。`environment` 指定启动新 worker 时继承的公共环境（包括 WAL、数据库及 Aeron 目录），`workers.a` 和 `workers.b` 分别指定节点的快照目录及绑核环境变量。管理 HTTP 监听本机回环地址。
 

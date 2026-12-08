@@ -630,9 +630,10 @@ async fn main() -> anyhow::Result<()> {
             && std::env::var_os("MATCHER_WAL_DIR").is_some(), "DR standby requires a sequenced WAL");
     }
     if let Some(role) = replica_role.as_deref() {
-        anyhow::ensure!(matches!(role, "primary" | "standby" | "ingress" | "a" | "b") && orders_channel() == "aeron:ipc"
-            && !journal_mode && !leader_election && execution_dir.is_none(),
-            "experimental primary/standby requires plain IPC without election or journals");
+        anyhow::ensure!(managed || (matches!(role, "primary" | "standby") && orders_channel() == "aeron:ipc"),
+            "unknown matcher role or non-IPC fixed-role experiment");
+        anyhow::ensure!(!journal_mode && !leader_election && execution_dir.is_none(),
+            "sequenced matcher roles use local WAL and matcher-side ownership");
     }
     if separate_ipc_order_sessions_enabled(&orders_channel()) && (journal_mode || leader_election) {
         anyhow::bail!(

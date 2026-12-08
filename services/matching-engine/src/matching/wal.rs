@@ -35,6 +35,52 @@ mod tests {
         assert!(replay(&path,"BTC_USDT",33,18,|_,_,_| Ok(())).is_err());
     }
     #[test]
+    fn reader_waits_for_the_remainder_of_a_live_append() {
+        let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
+        let mut file = File::create_new(&path).unwrap();
+        let mut reader = {
+            file.write_all(&header("BTC_USDT", 1, 1).unwrap()).unwrap();
+            WalReader::open(&path, "BTC_USDT", 1, 1).unwrap()
+        };
+        // POSIX file remains accessible through our handles and is removed on close.
+        std::fs::remove_file(path).unwrap();
+        let msg = InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: 7, participant_id: 4, response_stream_id: 200, _pad: [0; 4],
+        });
+        let mut frame = [0; 48];
+        replica::encode(&mut frame, 1, 501, &msg);
+        file.write_all(&[48]).unwrap();
+        file.write_all(&frame[..12]).unwrap();
+        assert!(reader.next(true).unwrap().is_none());
+        file.write_all(&frame[12..]).unwrap();
+        file.write_all(&crc32c::crc32c(&frame).to_le_bytes()).unwrap();
+        let (seq, ts, _) = reader.next(true).unwrap().unwrap();
+        assert_eq!((seq, ts), (1, 501));
+        assert!(reader.next(true).unwrap().is_none());
+    }
+
+    #[test]
+    fn checkpoint_waits_for_a_delayed_wal_append() {
+        let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
+        let mut log = InputWal::create(&path, "BTC_USDT", 1, 1, 4).unwrap();
+        let mut reader = WalReader::open(&path, "BTC_USDT", 1, 1).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let (ready, completed) = std::sync::mpsc::channel();
+        let checkpoint = thread::spawn(move || {
+            reader.sync_through(1).unwrap();
+            ready.send(reader.last).unwrap();
+        });
+        assert!(completed.recv_timeout(Duration::from_millis(20)).is_err());
+        let msg = InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: 7, participant_id: 4, response_stream_id: 200, _pad: [0; 4],
+        });
+        log.append(1, 77, &msg).unwrap();
+        assert_eq!(log.finish().unwrap(), 1);
+        assert_eq!(completed.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        checkpoint.join().unwrap();
+    }
+
+    #[test]
     fn full_queue_and_sequence_gap_leave_input_unconsumed() {
         let (queue, mut reader) = RingBuffer::new(1);
         let mut wal = InputWal {
@@ -103,9 +149,20 @@ const MAGIC: &[u8; 8] = b"MATCHW01";
 const MAX_FRAME: usize = 88;
 const MAX_BATCH_BYTES: usize = 256 * 1024;
 
-struct Frame {
+#[derive(Clone, Copy)]
+pub(super) struct Frame {
     len: u8,
     bytes: [u8; MAX_FRAME],
+}
+
+impl Frame {
+    pub(super) fn new(seq: u64, ts: u64, msg: &InboundMsg) -> Self {
+        let len = replica::frame_len(msg);
+        let mut frame = Self { len: len as u8, bytes: [0; MAX_FRAME] };
+        replica::encode(&mut frame.bytes[..len], seq, ts, msg);
+        frame
+    }
+    pub(super) fn body(&self) -> &[u8] { &self.bytes[..usize::from(self.len)] }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -163,12 +220,14 @@ impl InputWal {
         Ok(!self.stalled.load(Ordering::Acquire) && !queue.is_full())
     }
 
+    #[cfg(test)]
     pub(super) fn append(&mut self, seq: u64, ts: u64, msg: &InboundMsg) -> io::Result<()> {
+        self.append_frame(seq, Frame::new(seq, ts, msg))
+    }
+
+    pub(super) fn append_frame(&mut self, seq: u64, frame: Frame) -> io::Result<()> {
         if seq != self.next { return Err(invalid("WAL input sequence is not contiguous")); }
         let next = seq.checked_add(1).ok_or_else(|| invalid("WAL sequence exhausted"))?;
-        let len = replica::frame_len(msg);
-        let mut frame = Frame { len: len as u8, bytes: [0; MAX_FRAME] };
-        replica::encode(&mut frame.bytes[..len], seq, ts, msg);
         self.queue.as_mut().unwrap().push(frame)
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "WAL queue is full"))?;
         self.next = next;
@@ -239,26 +298,80 @@ fn write_batches(mut queue: Consumer<Frame>, durable: &AtomicU64, stalled: &Atom
     }
 }
 
+type Record = (u64, u64, InboundMsg);
+
+pub(super) struct WalReader {
+    input: BufReader<File>,
+    offset: u64,
+    last: u64,
+}
+
+impl WalReader {
+    pub(super) fn open(path: &Path, symbol: &str, history: u64, first: u64) -> io::Result<Self> {
+        let mut input = BufReader::new(File::open(path)?);
+        let mut identity = [0; 40];
+        input.read_exact(&mut identity)?;
+        if identity != header(symbol, history, first)? { return Err(invalid("WAL segment identity mismatch")); }
+        Ok(Self { input, offset: 40, last: first - 1 })
+    }
+
+    pub(super) fn read_through(&mut self, seq: u64) -> io::Result<Option<Record>> {
+        if seq <= self.last { return Err(invalid("live overlap out of order")); }
+        for _ in 0..4096 {
+            match self.next(true)? {
+                Some(record) if record.0 == seq => return Ok(Some(record)),
+                Some(_) => {},
+                None => break,
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn sync_through(&mut self, seq: u64) -> io::Result<()> {
+        while self.last < seq {
+            if self.next(true)?.is_none() { thread::sleep(Duration::from_millis(1)); }
+        }
+        self.input.get_ref().sync_data()
+    }
+
+    pub(super) fn advance_to(&mut self, sequence: u64) -> io::Result<()> {
+        while self.last < sequence {
+            if self.next(false)?.is_none() { return Err(invalid("snapshot ahead of WAL")); }
+        }
+        Ok(())
+    }
+
+    /// A live append can stop inside a frame while the writer is in pwrite.
+    /// Leave the cursor at its first byte so the next poll reads it whole.
+    pub(super) fn next(&mut self, live: bool) -> io::Result<Option<Record>> {
+        use std::io::{Seek, SeekFrom};
+        let Some(&len) = self.input.fill_buf()?.first() else { return Ok(None) };
+        self.input.consume(1);
+        let mut bytes = [0; MAX_FRAME + 4];
+        if !matches!(len, 48 | 88) { return Err(invalid("invalid WAL frame size")); }
+        let n = len as usize;
+        if let Err(error) = self.input.read_exact(&mut bytes[..n+4]) {
+            if live && error.kind() == io::ErrorKind::UnexpectedEof {
+                self.input.seek(SeekFrom::Start(self.offset))?;
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let body = &bytes[..n];
+        if crc32c::crc32c(body).to_le_bytes() != bytes[n..n+4] {
+            return Err(invalid("invalid WAL checksum"));
+        }
+        let record = replica::decode(body).ok_or_else(|| invalid("invalid WAL command"))?;
+        if !replica::is_next(self.last, record.0) { return Err(invalid("noncontiguous WAL sequence")); }
+        self.last = record.0;
+        self.offset += n as u64 + 5;
+        Ok(Some(record))
+    }
+}
+
 pub(crate) fn replay(path: &Path, symbol: &str, history: u64, first: u64,
     mut apply: impl FnMut(u64, u64, InboundMsg) -> io::Result<()>) -> io::Result<u64> {
-    let expected = header(symbol, history, first)?;
-    let mut input = BufReader::new(File::open(path)?);
-    let mut identity = [0; 40];
-    input.read_exact(&mut identity)?;
-    if identity != expected { return Err(invalid("WAL segment identity mismatch")); }
-    let mut last = first - 1;
-    let mut frame = [0; MAX_FRAME];
-    while let Some(&len) = input.fill_buf()?.first() {
-        input.consume(1);
-        let body = frame.get_mut(..len as usize).ok_or_else(|| invalid("invalid WAL frame size"))?;
-        input.read_exact(body)?;
-        let mut crc = [0; 4];
-        input.read_exact(&mut crc)?;
-        if crc32c::crc32c(body) != u32::from_le_bytes(crc) { return Err(invalid("invalid WAL checksum")); }
-        let (seq, ts, msg) = replica::decode(body).ok_or_else(|| invalid("invalid WAL command"))?;
-        if !replica::is_next(last, seq) { return Err(invalid("noncontiguous WAL sequence")); }
-        apply(seq, ts, msg)?;
-        last = seq;
-    }
-    Ok(last)
+    let mut reader = WalReader::open(path, symbol, history, first)?;
+    while let Some((seq, ts, msg)) = reader.next(false)? { apply(seq, ts, msg)?; }
+    Ok(reader.last)
 }

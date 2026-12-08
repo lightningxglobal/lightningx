@@ -614,6 +614,15 @@ async fn main() -> anyhow::Result<()> {
     let execution_dir = std::env::var_os("MATCHER_EXECUTION_DIR").map(PathBuf::from);
     let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");
     let replica_role = std::env::var("MATCHER_EXPERIMENT_ROLE").ok();
+    let dr_boot = std::env::var_os("MATCHER_DR_DIR").is_some();
+    if std::env::var_os("MATCHER_WAL_DIR").is_some() {
+        anyhow::ensure!(replica_role.as_deref() == Some("primary") || dr_boot,
+            "MATCHER_WAL_DIR requires a primary or a recovering standby");
+    }
+    if dr_boot {
+        anyhow::ensure!(replica_role.as_deref() == Some("standby")
+            && std::env::var_os("MATCHER_WAL_DIR").is_some(), "DR standby requires a sequenced WAL");
+    }
     if let Some(role) = replica_role.as_deref() {
         anyhow::ensure!(matches!(role, "primary" | "standby") && orders_channel() == "aeron:ipc"
             && !journal_mode && !leader_election && execution_dir.is_none(),
@@ -689,8 +698,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
-    let rows = if journal_mode || execution_dir.is_some() {
+    let rows = if dr_boot || journal_mode || execution_dir.is_some() {
         Vec::new()
+    } else if std::env::var_os("MATCHER_WAL_DIR").is_some() {
+        load_live_orders(&pool).await?
     } else {
         // Still boots on a failed read (owner ruling), but never silently.
         load_live_orders(&pool).await.unwrap_or_else(|error| {
@@ -747,7 +758,7 @@ async fn main() -> anyhow::Result<()> {
 
     // PG-seeded boot only: no snapshot or log carries the trade sequence
     // here: continue each symbol's trade ids after the highest stored one.
-    if !(journal_mode || execution_dir.is_some()) {
+    if !(dr_boot || journal_mode || execution_dir.is_some()) {
         seed_trade_sequences(&pool, &mut engines).await?;
     }
 

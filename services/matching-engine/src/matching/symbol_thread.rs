@@ -53,7 +53,7 @@ pub(crate) fn spawn_symbol_thread(
         .spawn(move || {
             let role = std::env::var("MATCHER_EXPERIMENT_ROLE").ok();
             // Spawn before pinning the matching thread. Disk writes must use a housekeeping CPU.
-            let mut input_wal = std::env::var_os("MATCHER_WAL_DIR").map(|dir| {
+            let mut input_wal = std::env::var_os("MATCHER_WAL_DIR").filter(|_| role.as_deref() == Some("primary")).map(|dir| {
                 assert_eq!(role.as_deref(), Some("primary"), "input WAL requires a sequenced primary");
                 let history = std::env::var("MATCHER_WAL_HISTORY").expect("WAL history id")
                     .parse().expect("numeric WAL history id");
@@ -69,7 +69,13 @@ pub(crate) fn spawn_symbol_thread(
             let standby = role.as_deref() == Some("standby");
             let mut subscriber = (!standby).then(|| AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
                 .unwrap_or_else(|e| panic!("[{symbol}] subscriber: {e}")));
-            let mut replica_rx = standby.then(|| replica::receiver(&client, -orders_stream));
+            let history = std::env::var("MATCHER_WAL_HISTORY").ok().map(|s| s.parse().expect("numeric WAL history id"));
+            let replica_session_file = std::env::var_os("MATCHER_WAL_DIR")
+                .map(|dir| PathBuf::from(dir).join(format!("{orders_stream}.session")));
+            let replica_session = if standby { replica_session_file.as_ref().map(|path|
+                std::fs::read_to_string(path).expect("read WAL source session").parse().expect("WAL source session"))
+            } else { None };
+            let mut replica_rx = standby.then(|| replica::receiver(&client, -orders_stream, history, replica_session));
             let replica_pub = (role.as_deref() == Some("primary")).then(|| client
                 .add_exclusive_publication("aeron:ipc", -orders_stream).expect("replica IPC publication"));
             let mut seq = 0u64;
@@ -222,6 +228,66 @@ pub(crate) fn spawn_symbol_thread(
             let mut open_counts: HashMap<u64, u32> = HashMap::new();
             // Band fallback anchor when the book is empty/one-sided.
             let mut last_trade_ticks: i64 = 0;
+            let mut halted = halted;
+            let mut dr_source = None;
+            let mut dr_store = None;
+            if let Some(wal_dir) = std::env::var_os("MATCHER_WAL_DIR").map(PathBuf::from) {
+                let history = std::env::var("MATCHER_WAL_HISTORY").expect("WAL history id")
+                    .parse().expect("numeric WAL history id");
+                let id = dr_snapshot::Identity { symbol: sym_bytes_fixed, history, policy: [
+                    rules.price_tick.to_bits(), rules.quantity_step.to_bits(), rules.price_tick_atoms as u64,
+                    rules.quantity_step_atoms as u64, rules.min_notional.to_bits(), rules.notional_scale as u64,
+                    rules.default_leverage as u64, rules.maintenance_rate_bps as u64, rules.margin_call_rate_bps as u64,
+                    rules.price_band_bps as u64, rules.max_position_lots as u64, rules.max_symbol_oi_lots as u64,
+                    price_band_bps as u64, breaker.threshold_bps as u64, breaker.window_ns, breaker.cooldown_ns,
+                    max_order_lots as u64, max_order_notional as u64, (max_order_notional >> 64) as u64,
+                    max_open_orders as u64, response_count as u64,
+                ] };
+                let origin = wal_dir.join(format!("{orders_stream}.origin"));
+                if !standby {
+                    assert!(boot_pending.is_empty(), "resolve pending PG boot closes before starting WAL history");
+                    for (user, _) in uid_map.values() { open_count_inc(&mut open_counts, *user); }
+                    std::fs::create_dir(&origin).expect("new WAL history must have a fresh origin");
+                    dr_snapshot::save(&origin, &id, &dr_snapshot::Snapshot {
+                        sequence: 0, book: engine.snapshot_fifo(), routes: uid_map.clone(), outputs: ou_seqs.clone(),
+                        depth_seq, last_trade_ticks, halted, window_start: breaker.window_start_ns,
+                        window_open: breaker.window_open_ticks, halted_until: breaker.halted_until_ns,
+                    }).expect("persist initial state before accepting sequenced inputs");
+                    use aeron_wrapper::Pub;
+                    use std::io::Write;
+                    let mut source = std::fs::File::create_new(replica_session_file.as_ref().unwrap())
+                        .expect("create unique WAL source session");
+                    write!(source, "{}", replica_pub.as_ref().unwrap().session_id()).expect("write WAL source session");
+                    source.sync_all().expect("sync WAL source session");
+                    std::fs::File::open(&wal_dir).and_then(|f| f.sync_all()).expect("sync WAL origin directory");
+                } else {
+                    let dir = PathBuf::from(std::env::var_os("MATCHER_DR_DIR").unwrap()).join(&symbol);
+                    std::fs::create_dir_all(&dir).expect("create standby snapshot directory");
+                    let path = wal_dir.join(format!("{orders_stream}.wal"));
+                    let mut reader = wal::WalReader::open(&path, &symbol, history, 1).expect("open standby input WAL");
+                    let initial = dr_snapshot::latest(&origin, &id).expect("read WAL origin").expect("missing WAL origin");
+                    assert_eq!(initial.sequence, 0, "invalid WAL origin sequence");
+                    let saved = dr_snapshot::latest(&dir, &id).expect("read standby snapshot").unwrap_or(initial);
+                    reader.advance_to(saved.sequence).expect("snapshot not covered by WAL");
+                    assert_eq!(saved.outputs.len(), ou_seqs.len(), "snapshot output stream count");
+                    engine = MatchingEngine::from_fifo(PoolConfig::default(), &saved.book).expect("restore standby book");
+                    uid_map = saved.routes;
+                    for (user, _) in uid_map.values() { open_count_inc(&mut open_counts, *user); }
+                    ou_seqs = saved.outputs;
+                    seq = saved.sequence;
+                    depth_seq = saved.depth_seq;
+                    halted = saved.halted;
+                    last_trade_ticks = saved.last_trade_ticks;
+                    breaker.window_start_ns = saved.window_start;
+                    breaker.window_open_ticks = saved.window_open;
+                    breaker.halted_until_ns = saved.halted_until;
+                    tracing::info!("[{symbol}] restored standby snapshot at {seq}");
+                    let overlap = wal::WalReader::open(&path, &symbol, history, 1).expect("open WAL overlap cursor");
+                    dr_source = Some(replica::RecoveringInput::new(replica_rx.take().unwrap(), reader, overlap));
+                    dr_store = Some((dir, id));
+                }
+            }
+
 
             let mut execution_log = execution_path.as_ref().map(|path| {
                 ExecutionLog::open(path)
@@ -291,6 +357,17 @@ pub(crate) fn spawn_symbol_thread(
             let mut replay_sub: Option<AeronOrderSubscriber> = None;
 
             loop {
+                if dr_store.is_some() && stop.load(std::sync::atomic::Ordering::Acquire) {
+                    let (dir, id) = dr_store.as_ref().unwrap();
+                    dr_source.as_mut().unwrap().sync_through(seq).expect("sync WAL through standby snapshot");
+                    let snapshot = dr_snapshot::Snapshot { sequence: seq, book: engine.snapshot_fifo(),
+                        routes: uid_map, outputs: ou_seqs, depth_seq, last_trade_ticks, halted,
+                        window_start: breaker.window_start_ns, window_open: breaker.window_open_ticks,
+                        halted_until: breaker.halted_until_ns };
+                    dr_snapshot::save(dir, id, &snapshot).expect("save standby shutdown snapshot");
+                    tracing::info!("[{symbol}] persisted standby snapshot at {seq}");
+                    return;
+                }
                 if input_wal.is_some() && stop.load(std::sync::atomic::Ordering::Acquire)
                     && !subscriber.as_ref().is_some_and(|sub| sub.has_pending()) {
                     let last = input_wal.take().unwrap().finish().expect("drain and sync input WAL");
@@ -488,6 +565,10 @@ pub(crate) fn spawn_symbol_thread(
                         let (timestamp, msg) = execution_journal::decode_command(record)
                             .unwrap_or_else(|| panic!("[{symbol}] invalid recorded input {replay_next}"));
                         (msg, Some(timestamp))
+                    } else if let Some(source) = &mut dr_source {
+                        let Some((next, ts, msg)) = source.poll(seq).expect("recover standby input") else { break };
+                        seq = next;
+                        (msg, Some(ts))
                     } else if let Some(rx) = &mut replica_rx {
                         let Some((next, ts, msg)) = rx() else { break };
                         assert!(replica::is_next(seq, next), "[{symbol}] replica gap: after {seq} received {next}");
@@ -504,10 +585,11 @@ pub(crate) fn spawn_symbol_thread(
                     let timestamp = recovered_time.unwrap_or_else(now_ns);
                     if let Some(p) = &replica_pub {
                         seq += 1;
+                        let frame = wal::Frame::new(seq, timestamp, &msg);
                         if let Some(wal) = &mut input_wal {
-                            wal.append(seq, timestamp, &msg).expect("reserved input WAL slot");
+                            wal.append_frame(seq, frame).expect("reserved input WAL slot");
                         }
-                        if !replica::send(p, seq, timestamp, &msg) {
+                        if !replica::send(p, history.unwrap_or(0), &frame) {
                             failed += 1;
                             if failed == 1 { tracing::error!("[{symbol}] first replica publication failure at {seq}"); }
                         }

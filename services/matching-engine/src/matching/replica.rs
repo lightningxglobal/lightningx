@@ -11,6 +11,26 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_input_must_match_the_wal_in_both_arrival_orders() {
+        use lightning_transport::wire::sbe::CancelOrderRequest;
+        let msg = || InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: 7, participant_id: 8, response_stream_id: 201, _pad: [0; 4],
+        });
+        let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
+        let mut log = wal::InputWal::create(&path, "BTC_USDT", 4, 1, 8).unwrap();
+        log.append(1, 70, &msg()).unwrap();
+        log.finish().unwrap();
+        let reader = || wal::WalReader::open(&path, "BTC_USDT", 4, 1).unwrap();
+        let mut early = RecoveringInput::new(|| Some((1, 71, msg())), reader(), reader());
+        let mut records = vec![None, Some((1, 71, msg()))].into_iter();
+        let mut late = RecoveringInput::new(move || records.next().flatten(), reader(), reader());
+        std::fs::remove_file(path).unwrap();
+        assert!(early.poll(0).is_err());
+        assert_eq!(late.poll(0).unwrap().unwrap().1, 70);
+        assert!(late.poll(1).is_err());
+    }
+
+    #[test]
     fn a_replica_may_only_apply_the_immediate_successor() {
         assert!(is_next(0, 1) && is_next(100, 101));
         assert!(!is_next(0, 2) && !is_next(100, 100));
@@ -37,8 +57,11 @@ pub(super) fn is_next(last: u64, received: u64) -> bool {
 }
 
 // One application-level claim. The wrapper handles transient Aeron ADMIN_ACTION.
-pub(super) fn send(p: &ExclusivePublisher, seq: u64, ts: u64, msg: &InboundMsg) -> bool {
-    p.claim_and_write(frame_len(msg), |frame| encode(frame, seq, ts, msg)).is_ok()
+pub(super) fn send(p: &ExclusivePublisher, history: u64, record: &wal::Frame) -> bool {
+    p.claim_and_write(8 + record.body().len(), |frame| {
+        frame[..8].copy_from_slice(&history.to_le_bytes());
+        frame[8..].copy_from_slice(record.body());
+    }).is_ok()
 }
 
 pub(super) fn frame_len(msg: &InboundMsg) -> usize {
@@ -64,16 +87,95 @@ pub(super) fn decode(frame: &[u8]) -> Option<(u64, u64, InboundMsg)> {
     Some((seq, ts, msg))
 }
 
-pub(super) fn receiver(client: &AeronClient, stream: i32)
+pub(super) fn receiver(client: &AeronClient, stream: i32, history: Option<u64>, session: Option<i32>)
     -> impl FnMut() -> Option<(u64, u64, InboundMsg)> + use<> {
     // poll() invokes at most 256 callbacks synchronously; drain before polling again.
     let queue = Rc::new(RefCell::new(VecDeque::with_capacity(256)));
     let writer = queue.clone();
-    let mut sub = client.add_subscription("aeron:ipc", stream, 256,
-        move |frame: &[u8]| writer.borrow_mut().push_back(decode(frame)), NoopLifecycle)
+    let channel = session.map(|s| format!("aeron:ipc?session-id={s}")).unwrap_or_else(|| "aeron:ipc".into());
+    let mut sub = client.add_subscription(&channel, stream, 256,
+        move |frame: &[u8]| {
+            let decoded = frame.split_at_checked(8).and_then(|(tag, body)| {
+                let source = u64::from_le_bytes(tag.try_into().ok()?);
+                if history.is_some_and(|expected| expected != source) { return None; }
+                decode(body)
+            });
+            writer.borrow_mut().push_back(decoded);
+        }, NoopLifecycle)
         .expect("replica IPC subscription");
     move || {
         if queue.borrow().is_empty() { sub.poll(); }
         queue.borrow_mut().pop_front().map(|entry| entry.expect("invalid replica command"))
     }
+}
+
+/// Keep one out-of-order live input while the local log supplies its missing prefix.
+/// An idle primary may never send another input, so also inspect the log on idle.
+pub(super) struct RecoveringInput<F> {
+    receive: F,
+    pending: Option<(u64, u64, InboundMsg)>,
+    reader: wal::WalReader,
+    overlap: wal::WalReader,
+    next_idle_check: std::time::Instant,
+    joining: bool,
+}
+
+impl<F: FnMut() -> Option<(u64, u64, InboundMsg)>> RecoveringInput<F> {
+    pub(super) fn new(receive: F, reader: wal::WalReader, overlap: wal::WalReader) -> Self {
+        Self { receive, pending: None, reader, overlap, next_idle_check: std::time::Instant::now(), joining: true }
+    }
+
+    pub(super) fn sync_through(&mut self, seq: u64) -> std::io::Result<()> {
+        self.reader.sync_through(seq)
+    }
+
+    pub(super) fn poll(&mut self, last: u64) -> std::io::Result<Option<(u64, u64, InboundMsg)>> {
+        if self.pending.is_none() { self.pending = (self.receive)(); }
+        if let Some((seq, _, _)) = &self.pending {
+            if *seq <= last {
+                let live = self.pending.as_ref().unwrap();
+                let wal = self.overlap.read_through(live.0)?;
+                if let Some(wal) = wal {
+                    compare_overlap(live, &wal)?;
+                    self.pending.take();
+                }
+                return Ok(None);
+            }
+            if !self.joining && is_next(last, *seq) { return Ok(self.pending.take()); }
+            self.joining = true;
+        } else if std::time::Instant::now() < self.next_idle_check {
+            return Ok(None);
+        }
+        for _ in 0..4096 {
+            match self.reader.next(true)? {
+                Some(record) if record.0 > last => {
+                    if !is_next(last, record.0) { return Err(std::io::Error::other("WAL recovery gap")); }
+                    if let Some(live) = &self.pending
+                        && live.0 == record.0 {
+                        compare_overlap(live, &record)?;
+                        self.pending.take();
+                        self.joining = false;
+                    } else {
+                        self.joining = true;
+                    }
+                    return Ok(Some(record));
+                }
+                Some(_) => continue,
+                None => {
+                    self.next_idle_check = std::time::Instant::now() + std::time::Duration::from_millis(10);
+                    break;
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn compare_overlap(a: &(u64, u64, InboundMsg), b: &(u64, u64, InboundMsg)) -> std::io::Result<()> {
+    let mut left = [0; 88];
+    let mut right = [0; 88];
+    encode(&mut left[..frame_len(&a.2)], a.0, a.1, &a.2);
+    encode(&mut right[..frame_len(&b.2)], b.0, b.1, &b.2);
+    if left != right { return Err(std::io::Error::other("conflicting WAL and live input")); }
+    Ok(())
 }

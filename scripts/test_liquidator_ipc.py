@@ -55,10 +55,17 @@ def run(driver, oms_test, liquidator):
         until(lambda: any("shadow isolated mark owner=1 epoch=2" in line
                           and "price=Some(97000) accounts=[7]" in line
                           for line in (root / "shadow").read_text().splitlines()))
+        # The second leg stays unchanged across the subscriber's freshness window.
+        time.sleep(0.6)
+        owner.stdin.write(b"test combined cross margin moves\n")
+        owner.stdin.flush()
+        until(lambda: any("shadow cross mark owner=1 epoch=2" in line
+                          and "accounts=[(9, LiquidationPending)]" in line
+                          for line in (root / "shadow").read_text().splitlines()))
         owner.stdin.close()
         if owner.wait(timeout=3) != 0:
             raise RuntimeError((root / "owner").read_text())
-        print("OMS shard 1 published user 7 and liquidator detected bankruptcy and a short-lived isolated mark crossing over IPC")
+        print("OMS shard 1 published user 7 and liquidator detected an isolated crossing and cross-account liquidation over IPC")
 
 
 if __name__ == "__main__":

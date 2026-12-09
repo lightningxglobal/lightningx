@@ -179,6 +179,7 @@ fn start_mark_publication(
                             match last_sent.get(&symbol) {
                                 None => pending.push_back((symbol, price)),
                                 Some(Some(_)) if price.is_none() => pending.push_back((symbol, None)),
+                                Some(previous) if *previous == price => pending.push_back((symbol, price)),
                                 _ => {}
                             }
                         }
@@ -632,15 +633,24 @@ mod tests {
         engine.initialize_account(7, 1_000);
         engine.set_isolated_markets([(7, symbol)]).unwrap();
         engine.on_fill(7, symbol, Side::Buy, 100_000, 1, 1_000, 1_000_000, 10, 50, 0);
+        let eth = pack_str("ETH_USDT");
+        engine.initialize_account(9, 5_000);
+        engine.on_fill(9, symbol, Side::Buy, 100_000, 1, 1_000, 1_000_000, 10, 50, 0);
+        engine.on_fill(9, eth, Side::Buy, 1_000, 1, 1_000, 10_000, 10, 50, 0);
         engine.set_mark_price(symbol, 98_000, 1_000_000);
-        start_shadow(engine.clone(), crate::gateway_link::new_user_locks(), 1, 2, "BTC_USDT",
+        engine.set_mark_price(eth, 1_000, 10_000);
+        start_shadow(engine.clone(), crate::gateway_link::new_user_locks(), 1, 2, "BTC_USDT,ETH_USDT",
             Duration::from_secs(30)).unwrap();
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).unwrap() != 0 {
             for ticks in [102_000, 97_000, 102_000] {
                 engine.set_mark_price(symbol, ticks, 1_000_000);
             }
-            std::io::stdin().read_line(&mut line).unwrap();
+            if std::io::stdin().read_line(&mut line).unwrap() != 0 {
+                engine.set_mark_price(symbol, 98_000, 1_000_000);
+                engine.set_mark_price(eth, 980, 10_000);
+                std::io::stdin().read_line(&mut line).unwrap();
+            }
         }
     }
 

@@ -1,10 +1,41 @@
 use crate::adl::{AdlIndex, Pair, propose};
+use crate::cross_index::CrossIndex;
 use crate::isolated_index::IsolatedIndex;
+use lightning_domain::risk::RiskStatus;
 use crate::wire::{AccountFrame, MarkFrame, Sweep};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 type Accounts = BTreeMap<i64, AccountFrame>;
+type Marks = BTreeMap<[u8; 16], (MarkFrame, Instant)>;
+
+#[derive(Default)]
+pub struct MarkEvaluation {
+    pub isolated: Vec<i64>,
+    pub cross: Vec<(i64, RiskStatus)>,
+}
+
+fn evaluate_cross(
+    index: &mut CrossIndex, account: &AccountFrame, marks: &Marks, now: Instant, ttl: Duration,
+) -> Option<RiskStatus> {
+    index.update(account.user_id, account.cash_atoms, &account.positions, |symbol| {
+        let &(mark, received) = marks.get(symbol)?;
+        if mark.epoch != account.owner_epoch || now.saturating_duration_since(received) >= ttl {
+            return None;
+        }
+        mark.price_ticks
+    })
+}
+
+fn same_cross_inputs(a: &AccountFrame, b: &AccountFrame) -> bool {
+    a.cash_atoms == b.cash_atoms && a.positions.len() == b.positions.len()
+        && a.positions.iter().zip(&b.positions).all(|(a, b)| {
+            a.symbol == b.symbol && a.mode == b.mode && a.side == b.side
+                && a.qty_lots == b.qty_lots && a.notional_scale == b.notional_scale
+                && a.cost_atoms == b.cost_atoms && a.entry_ticks == b.entry_ticks
+                && a.maintenance_atoms == b.maintenance_atoms
+        })
+}
 
 #[derive(Default)]
 struct Owner {
@@ -14,10 +45,11 @@ struct Owner {
     pending: Accounts,
     complete: Option<(Instant, Accounts, AdlIndex)>,
     isolated: IsolatedIndex,
+    cross: CrossIndex,
     mark_epoch: u64,
     mark_sequence: u64,
     unprocessed_marks: std::collections::BTreeSet<[u8; 16]>,
-    marks: BTreeMap<[u8; 16], (MarkFrame, Instant)>,
+    marks: Marks,
 }
 
 impl Owner {
@@ -30,6 +62,7 @@ impl Owner {
             self.pending_first = None;
             self.complete = None;
             self.isolated = IsolatedIndex::default();
+            self.cross = CrossIndex::default();
             if self.mark_epoch != epoch { self.marks.clear(); self.unprocessed_marks.clear(); }
         }
         self.epoch = epoch;
@@ -41,16 +74,16 @@ impl Owner {
 /// The latest complete, contiguous account sweep from every configured owner.
 pub struct Roster {
     owners: Vec<Owner>,
-    index_isolated: bool,
+    index_mark_boundaries: bool,
 }
 
 impl Roster {
     pub fn new(count: u16) -> Self {
-        Self { owners: (0..count).map(|_| Owner::default()).collect(), index_isolated: false }
+        Self { owners: (0..count).map(|_| Owner::default()).collect(), index_mark_boundaries: false }
     }
 
-    pub fn with_isolated_marks(mut self) -> Self {
-        self.index_isolated = true;
+    pub fn with_mark_boundaries(mut self) -> Self {
+        self.index_mark_boundaries = true;
         self
     }
 
@@ -66,8 +99,8 @@ impl Roster {
         owner.pending.insert(frame.user_id, frame);
     }
 
-    pub fn complete(&mut self, sweep: Sweep, now: Instant) -> BTreeMap<[u8; 16], (MarkFrame, Vec<i64>)> {
-        let mut crossings = BTreeMap::<_, (MarkFrame, Vec<i64>)>::new();
+    pub fn complete(&mut self, sweep: Sweep, now: Instant) -> BTreeMap<[u8; 16], (MarkFrame, MarkEvaluation)> {
+        let mut crossings = BTreeMap::<_, (MarkFrame, MarkEvaluation)>::new();
         let Some(owner) = self.owners.get_mut(usize::from(sweep.owner)) else { return crossings };
         if !owner.accept(sweep.epoch, sweep.end) {
             return crossings;
@@ -82,9 +115,12 @@ impl Roster {
             };
             let (_, previous, mut index) = owner.complete.take().unwrap_or_else(|| (now, Accounts::new(), AdlIndex::default()));
             index.update(&previous, &accounts);
-            if self.index_isolated {
+            if self.index_mark_boundaries {
                 for (uid, previous) in &previous {
                     let current = accounts.get(uid);
+                    if current.is_none() {
+                        owner.cross.remove(*uid);
+                    }
                     for position in &previous.positions {
                         if current.is_none_or(|a| !a.positions.iter().any(|p| p.symbol == position.symbol)) {
                             owner.isolated.remove(*uid, position);
@@ -92,6 +128,24 @@ impl Roster {
                     }
                 }
                 for (uid, next) in &accounts {
+                    if previous.get(uid).is_none_or(|old| !same_cross_inputs(old, next)) {
+                        if now.saturating_duration_since(first_received) < Duration::from_millis(500) {
+                            if let Some(status) = evaluate_cross(&mut owner.cross, next, &owner.marks, now, Duration::from_millis(500)) {
+                                let quote = next.positions.iter().filter(|p| p.mode == crate::MarginMode::Cross)
+                                    .filter_map(|p| owner.marks.get(&p.symbol))
+                                    .max_by_key(|(_, received)| *received);
+                                if let Some(&(mark, _)) = quote {
+                                    crossings.entry(mark.symbol).or_insert_with(|| (mark, MarkEvaluation::default()))
+                                        .1.cross.push((*uid, status));
+                                }
+                            }
+                        } else {
+                            // Rebuild holdings without authorizing any price boundaries
+                            // from a snapshot that aged out before it was complete.
+                            owner.cross.update(*uid, next.cash_atoms, &next.positions, |_| None);
+                            owner.unprocessed_marks.extend(next.positions.iter().map(|p| p.symbol));
+                        }
+                    }
                     for position in &next.positions {
                         let old = previous.get(uid).and_then(|a| a.positions.iter().find(|p| p.symbol == position.symbol));
                         if !owner.isolated.replace(*uid, old, Some(position)) {
@@ -107,7 +161,7 @@ impl Roster {
                                 && now.saturating_duration_since(received) < Duration::from_millis(500)
                                 && mark.price_ticks.is_some_and(|price| IsolatedIndex::breached(position, price))
                             {
-                                crossings.entry(position.symbol).or_insert((mark, Vec::new())).1.push(*uid);
+                                crossings.entry(position.symbol).or_insert_with(|| (mark, MarkEvaluation::default())).1.isolated.push(*uid);
                             }
                         }
                     }
@@ -118,9 +172,18 @@ impl Roster {
                     let Some(&(mark, received)) = owner.marks.get(&symbol) else { continue };
                     if mark.epoch == sweep.epoch && now.saturating_duration_since(received) < Duration::from_millis(500) {
                         if let Some(price) = mark.price_ticks {
-                            let affected = owner.isolated.crossed(symbol, None, price);
-                            if !affected.is_empty() {
-                                crossings.insert(symbol, (mark, affected));
+                            let isolated = owner.isolated.crossed(symbol, None, price);
+                            let cross = owner.cross.affected(symbol, price, true).into_iter().filter_map(|uid| {
+                                evaluate_cross(&mut owner.cross, accounts.get(&uid)?, &owner.marks, now, Duration::from_millis(500))
+                                    .map(|status| (uid, status))
+                            }).collect::<Vec<_>>();
+                            if !isolated.is_empty() || !cross.is_empty() {
+                                let evaluated = &mut crossings.entry(symbol)
+                                    .or_insert_with(|| (mark, MarkEvaluation::default())).1;
+                                evaluated.isolated.extend(isolated);
+                                evaluated.cross.extend(cross);
+                                evaluated.cross.sort_unstable_by_key(|&(user_id, _)| user_id);
+                                evaluated.cross.dedup_by_key(|(user_id, _)| *user_id);
                             }
                         }
                     }
@@ -130,16 +193,17 @@ impl Roster {
         } else {
             owner.complete = None;
             owner.isolated = IsolatedIndex::default();
+            owner.cross = CrossIndex::default();
             owner.pending.clear();
         }
         owner.pending_first = None;
         crossings
     }
 
-    pub fn isolated_crossings(&mut self, frame: MarkFrame, now: Instant, ttl: Duration) -> Vec<i64> {
-        let Some(owner) = self.owners.get_mut(usize::from(frame.owner)) else { return Vec::new() };
+    pub fn evaluate_mark(&mut self, frame: MarkFrame, now: Instant, ttl: Duration) -> MarkEvaluation {
+        let Some(owner) = self.owners.get_mut(usize::from(frame.owner)) else { return MarkEvaluation::default() };
         if frame.epoch < owner.epoch || frame.epoch < owner.mark_epoch {
-            return Vec::new();
+            return MarkEvaluation::default();
         }
         if frame.epoch > owner.mark_epoch {
             owner.marks.clear();
@@ -147,12 +211,12 @@ impl Roster {
             owner.mark_epoch = frame.epoch;
             owner.mark_sequence = 0;
         }
-        if frame.sequence <= owner.mark_sequence { return Vec::new(); }
+        if frame.sequence <= owner.mark_sequence { return MarkEvaluation::default(); }
         owner.mark_sequence = frame.sequence;
         if frame.symbol == [0; 16] {
             owner.marks.clear();
             owner.unprocessed_marks.clear();
-            return Vec::new();
+            return MarkEvaluation::default();
         }
         let previous = match owner.marks.get(&frame.symbol) {
             Some((prev, received)) if now.saturating_duration_since(*received) < ttl => prev.price_ticks,
@@ -163,11 +227,16 @@ impl Roster {
             now.saturating_duration_since(*started) < ttl);
         if !ready {
             owner.unprocessed_marks.insert(frame.symbol);
-            return Vec::new();
+            return MarkEvaluation::default();
         }
         let previous = if owner.unprocessed_marks.remove(&frame.symbol) { None } else { previous };
-        frame.price_ticks.map_or_else(Vec::new, |mark|
-            owner.isolated.crossed(frame.symbol, previous, mark))
+        let Some(mark) = frame.price_ticks else { return MarkEvaluation::default() };
+        let Some((_, accounts, _)) = owner.complete.as_ref() else { return MarkEvaluation::default() };
+        let cross = owner.cross.affected(frame.symbol, mark, previous.is_none()).into_iter().filter_map(|uid| {
+            evaluate_cross(&mut owner.cross, accounts.get(&uid)?, &owner.marks, now, ttl)
+                .map(|status| (uid, status))
+        }).collect();
+        MarkEvaluation { isolated: owner.isolated.crossed(frame.symbol, previous, mark), cross }
     }
 
     pub fn fresh(&self, now: Instant, ttl: Duration) -> bool {
@@ -226,6 +295,38 @@ mod tests {
         assert!(roster.owners[0].complete.as_ref().unwrap().1.is_empty());
     }
     #[test]
+    fn account_arrival_reports_cross_breach_and_same_price_top_up() {
+        use crate::{MarginMode, Position, PositionSide};
+        let now = Instant::now();
+        let ttl = Duration::from_millis(500);
+        let mut roster = Roster::new(1).with_mark_boundaries();
+        let symbol = [1; 16];
+        let mark = |sequence, price_ticks| MarkFrame { owner: 0, epoch: 1, sequence, symbol, price_ticks: Some(price_ticks) };
+        let position = Position {
+            symbol, mode: MarginMode::Cross, side: PositionSide::Long,
+            qty_lots: 1, entry_ticks: 100, cost_atoms: Some(100), initial_margin_atoms: Some(10),
+            notional_scale: 1_000_000, mark_ticks: Some(100), maintenance_atoms: 10,
+            liquidation_remainder: None,
+        };
+        roster.complete(Sweep { owner: 0, epoch: 1, first: 1, end: 1 }, now);
+        assert!(roster.evaluate_mark(mark(1, 100), now, ttl).cross.is_empty());
+        let mut first = frame(0, 1, 2, 4);
+        first.cash_atoms = 20;
+        first.positions.push(position);
+        roster.account(first, now);
+        assert!(roster.evaluate_mark(mark(2, 85), now, ttl).cross.is_empty());
+        let crossed = roster.complete(Sweep { owner: 0, epoch: 1, first: 2, end: 3 }, now);
+        assert_eq!(crossed[&symbol].1.cross, vec![(4, RiskStatus::LiquidationPending)]);
+
+        let mut second = frame(0, 1, 4, 4);
+        second.cash_atoms = 35;
+        second.positions.push(position);
+        roster.account(second, now);
+        let recovered = roster.complete(Sweep { owner: 0, epoch: 1, first: 4, end: 5 }, now);
+        assert_eq!(recovered[&symbol].1.cross, vec![(4, RiskStatus::Normal)]);
+    }
+
+    #[test]
     fn slow_sweep_keeps_age_of_its_first_account() {
         let now = Instant::now();
         let ttl = Duration::from_millis(500);
@@ -244,11 +345,11 @@ mod tests {
         let now = Instant::now();
         let ttl = Duration::from_millis(500);
         let later = now + ttl;
-        let mut roster = Roster::new(1).with_isolated_marks();
+        let mut roster = Roster::new(1).with_mark_boundaries();
         let symbol = [1; 16];
         roster.complete(Sweep { owner: 0, epoch: 1, first: 1, end: 1 }, now);
         let mark = MarkFrame { owner: 0, epoch: 1, sequence: 1, symbol, price_ticks: Some(85) };
-        assert!(roster.isolated_crossings(mark, now, ttl).is_empty());
+        assert!(roster.evaluate_mark(mark, now, ttl).isolated.is_empty());
         let position = Position {
             symbol, mode: MarginMode::Isolated { collateral_atoms: 10 }, side: PositionSide::Long,
             qty_lots: 1, entry_ticks: 100, cost_atoms: Some(100), initial_margin_atoms: Some(10),
@@ -258,13 +359,13 @@ mod tests {
         let mut slow = frame(0, 1, 2, 2);
         slow.positions.push(position);
         roster.account(slow, now);
-        assert!(roster.isolated_crossings(MarkFrame { sequence: 2, ..mark }, later - Duration::from_millis(1), ttl).is_empty());
+        assert!(roster.evaluate_mark(MarkFrame { sequence: 2, ..mark }, later - Duration::from_millis(1), ttl).isolated.is_empty());
         assert!(roster.complete(Sweep { owner: 0, epoch: 1, first: 2, end: 3 }, later).is_empty());
         let mut next = frame(0, 1, 4, 2);
         next.positions.push(position);
         roster.account(next, later);
         let recovered = roster.complete(Sweep { owner: 0, epoch: 1, first: 4, end: 5 }, later);
-        assert_eq!(recovered[&symbol].1, vec![2]);
+        assert_eq!(recovered[&symbol].1.isolated, vec![2]);
     }
 
     #[test]
@@ -272,7 +373,7 @@ mod tests {
         use crate::{MarginMode, Position, PositionSide};
         let now = Instant::now();
         let ttl = Duration::from_millis(500);
-        let mut roster = Roster::new(1).with_isolated_marks();
+        let mut roster = Roster::new(1).with_mark_boundaries();
         let symbol = [1; 16];
         let mut account = frame(0, 2, 1, 2);
         account.positions.push(Position {
@@ -284,27 +385,27 @@ mod tests {
         roster.account(account, now);
         roster.complete(Sweep { owner: 0, epoch: 2, first: 1, end: 2 }, now);
         let quote = |epoch, sequence, price_ticks| MarkFrame { owner: 0, epoch, sequence, symbol, price_ticks };
-        assert!(roster.isolated_crossings(quote(1, 100, Some(90)), now, ttl).is_empty());
-        assert_eq!(roster.isolated_crossings(quote(2, 1, Some(90)), now, ttl), vec![2]);
-        assert!(roster.isolated_crossings(quote(2, 2, Some(90)), now, ttl).is_empty());
-        assert!(roster.isolated_crossings(quote(2, 3, None), now, ttl).is_empty());
-        assert!(roster.isolated_crossings(quote(2, 2, Some(90)), now, ttl).is_empty());
-        assert_eq!(roster.isolated_crossings(quote(2, 4, Some(90)), now, ttl), vec![2]);
-        assert!(roster.isolated_crossings(MarkFrame { symbol: [0; 16], ..quote(2, 5, None) }, now, ttl).is_empty());
-        assert!(roster.isolated_crossings(quote(2, 4, Some(90)), now, ttl).is_empty());
-        assert_eq!(roster.isolated_crossings(quote(2, 6, Some(90)), now, ttl), vec![2]);
+        assert!(roster.evaluate_mark(quote(1, 100, Some(90)), now, ttl).isolated.is_empty());
+        assert_eq!(roster.evaluate_mark(quote(2, 1, Some(90)), now, ttl).isolated, vec![2]);
+        assert!(roster.evaluate_mark(quote(2, 2, Some(90)), now, ttl).isolated.is_empty());
+        assert!(roster.evaluate_mark(quote(2, 3, None), now, ttl).isolated.is_empty());
+        assert!(roster.evaluate_mark(quote(2, 2, Some(90)), now, ttl).isolated.is_empty());
+        assert_eq!(roster.evaluate_mark(quote(2, 4, Some(90)), now, ttl).isolated, vec![2]);
+        assert!(roster.evaluate_mark(MarkFrame { symbol: [0; 16], ..quote(2, 5, None) }, now, ttl).isolated.is_empty());
+        assert!(roster.evaluate_mark(quote(2, 4, Some(90)), now, ttl).isolated.is_empty());
+        assert_eq!(roster.evaluate_mark(quote(2, 6, Some(90)), now, ttl).isolated, vec![2]);
         let mut second = frame(0, 2, 3, 4);
         let original = &roster.owners[0].complete.as_ref().unwrap().1[&2].positions[0];
         second.positions.push(Position { mark_ticks: None, ..*original });
         roster.account(second, now);
         let arrivals = roster.complete(Sweep { owner: 0, epoch: 2, first: 3, end: 4 }, now);
-        assert_eq!(arrivals[&symbol].1, vec![4]);
-        assert!(roster.isolated_crossings(quote(2, 7, Some(80)), now + ttl, ttl).is_empty());
+        assert_eq!(arrivals[&symbol].1.isolated, vec![4]);
+        assert!(roster.evaluate_mark(quote(2, 7, Some(80)), now + ttl, ttl).isolated.is_empty());
         let mut unchanged = frame(0, 2, 5, 4);
         unchanged.positions.push(*roster.owners[0].complete.as_ref().unwrap().1[&4].positions.first().unwrap());
         roster.account(unchanged, now + ttl);
         let resumed = roster.complete(Sweep { owner: 0, epoch: 2, first: 5, end: 6 }, now + ttl);
-        assert_eq!(resumed[&symbol].1, vec![4]);
+        assert_eq!(resumed[&symbol].1.isolated, vec![4]);
     }
 
 }

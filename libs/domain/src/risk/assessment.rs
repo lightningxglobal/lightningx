@@ -28,6 +28,21 @@ impl AccountAssessment {
         margin_status(i128::from(collateral) + i128::from(unrealized_pnl), i128::from(maintenance))
     }
 
+    /// Maximum absolute change in equity that preserves the current
+    /// classification while maintenance and exposures remain constant.
+    pub fn cross_status_buffer_atoms(&self) -> i128 {
+        let equity = self.cross_equity;
+        let maintenance = self.cross_maintenance;
+        let normal_floor = ((3 * maintenance + 1) / 2).max(maintenance + 1).max(1);
+        match self.cross_status() {
+            RiskStatus::Bankruptcy => -equity,
+            RiskStatus::LiquidationPending => (equity - 1).min(maintenance - equity),
+            RiskStatus::MarginCall => (equity - maintenance - 1).min(normal_floor - 1 - equity),
+            RiskStatus::Normal => (equity - normal_floor).max(0),
+            _ => 0,
+        }
+    }
+
     pub fn cross_status(&self) -> RiskStatus {
         if self.has_cross_position {
             margin_status(self.cross_equity, self.cross_maintenance)

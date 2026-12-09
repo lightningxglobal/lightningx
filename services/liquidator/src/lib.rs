@@ -170,3 +170,4 @@ pub mod wire;
 pub mod command;
 pub mod roster;
 mod isolated_index;
+mod cross_index;

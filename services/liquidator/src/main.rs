@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::{AeronClient, Error, Pub};
 use liquidator::command::{COMMAND_STREAM, LiquidationCommand};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
-use liquidator::{Decision, assess, roster::Roster, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
+use liquidator::{Decision, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
 use std::cell::RefCell;
 use lightning_domain::risk::RiskStatus;
 
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let count = value.parse::<u16>()?;
             if !(1..=100).contains(&count) { return Err("invalid OMS_SHARD_COUNT".into()); }
             let roster = Roster::new(count);
-            Some(if output.is_none() { roster.with_isolated_marks() } else { roster })
+            Some(if output.is_none() { roster.with_mark_boundaries() } else { roster })
         }
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
@@ -51,8 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(client.add_local_subscription(&channel, MARK_STREAM, 64, |bytes| {
             let Some(frame) = MarkFrame::decode(bytes) else { return };
             if let Some(roster) = roster.borrow_mut().as_mut() {
-                let accounts = roster.isolated_crossings(frame, Instant::now(), Duration::from_millis(500));
-                log_isolated_crossings(frame, &accounts);
+                let evaluated = roster.evaluate_mark(frame, Instant::now(), Duration::from_millis(500));
+                log_mark_evaluation(frame, &evaluated);
             }
         })?)
     } else {
@@ -65,8 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(sweep) = Sweep::decode(bytes) {
             if let Some(roster) = roster.borrow_mut().as_mut() {
                 let now = Instant::now();
-                for (_, (quote, accounts)) in roster.complete(sweep, now) {
-                    log_isolated_crossings(quote, &accounts);
+                for (_, (quote, evaluated)) in roster.complete(sweep, now) {
+                    log_mark_evaluation(quote, &evaluated);
                 }
                 {
                     let max_age = Duration::from_millis(500);
@@ -159,10 +159,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 
-fn log_isolated_crossings(frame: MarkFrame, accounts: &[i64]) {
-    if !accounts.is_empty() {
+fn log_mark_evaluation(frame: MarkFrame, evaluated: &MarkEvaluation) {
+    if !evaluated.isolated.is_empty() {
+        let accounts = &evaluated.isolated;
         eprintln!("liquidator shadow isolated mark owner={} epoch={} sequence={} symbol={:?} price={:?} accounts={accounts:?}",
             frame.owner, frame.epoch, frame.sequence, frame.symbol, frame.price_ticks);
+    }
+    if !evaluated.cross.is_empty() {
+        eprintln!("liquidator shadow cross mark owner={} epoch={} sequence={} symbol={:?} accounts={:?}",
+            frame.owner, frame.epoch, frame.sequence, frame.symbol, evaluated.cross);
     }
 }
 

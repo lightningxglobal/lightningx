@@ -248,7 +248,7 @@ impl RiskEngine {
         let Some(mut acct) = self.accounts.get_mut(&user_id) else {
             return Err(TransferRejectReason::UnknownAccount);
         };
-        if acct.status != RiskStatus::Normal {
+        if acct.adl_reserved() || acct.status != RiskStatus::Normal {
             return Err(TransferRejectReason::AccountRestricted);
         }
         // Without a mark the floating loss is unknown.

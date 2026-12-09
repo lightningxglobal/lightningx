@@ -4162,6 +4162,13 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("DESK_PORT").unwrap_or_else(|_| "4003".to_owned());
     let oms_mode = oms.is_some();
+    let external_adl = oms_mode
+        && std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() == Ok("1")
+        && std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");
+    anyhow::ensure!(!external_adl || (
+        std::env::var("LIQUIDATOR_COMMAND_CHANNEL").is_ok_and(|channel| !channel.trim().is_empty())
+        && std::env::var("LIQUIDATOR_STATE_CHANNEL").is_ok_and(|channel| !channel.trim().is_empty())),
+        "ADL preparation requires external liquidation");
     let oms_shard = oms
         .as_ref()
         .map(|config| (config.shard, config.shard_count));
@@ -4188,6 +4195,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     tracing::info!("Connecting to database…");
     let pool = db::create_pool(&database_url).await?;
     db::run_migrations(&pool).await?;
+    if let Some((shard, _)) = oms_shard {
+        liquidator_link::invalidate_old_adl_preparations(&pool, shard).await?;
+    }
     tracing::info!("Migrations applied");
 
     // Ensure the market-maker robot account and its API key exist.
@@ -5413,7 +5423,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         liquidator_link::start_shadow(state.risk_engine.clone(), user_locks.clone(), shard,
             count, &configured, mark_age)?;
         liquidator_link::start_adl_revalidation(state.db.clone(), state.risk_engine.clone(),
-            user_locks.clone(), shard, count, &configured, mark_age)?;
+            user_locks.clone(), shard, count, &configured, mark_age,
+            state.pending_meta.clone(), open_order_meta.clone())?;
     }
 
     // ── 10ms risk tick: mark-to-market account status check + liquidation ────
@@ -5453,7 +5464,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 interval.tick().await;
                 // S6.2 — ADL sweep: clear any bankrupt position whose
                 // liquidation IOC couldn't fill (rare; cold path).
-                for sym in symbols_tick.iter() {
+                for sym in symbols_tick.iter().filter(|_| !external_adl) {
                     let sym16 = lightning_transport::wire::persist_event::pack_str(sym);
                     if !adl_ready(&risk_engine_tick, &sym16) {
                         continue;

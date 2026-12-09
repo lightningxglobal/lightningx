@@ -37,6 +37,7 @@ pub struct AccountRiskState {
     /// Set to true by update_mark_price() the first time mark is updated for
     /// any of this account's symbols. run_risk_tick() skips unhydrated accounts.
     pub mark_price_ever_updated: bool,
+    pub(super) adl_reserved_until: Option<std::time::Instant>,
     /// Bumped once per persisted snapshot (funding settlement leaves it
     /// alone: it is a relative delta). pg-writer only applies a
     /// snapshot whose version is newer than the row's, so a stale frame
@@ -150,6 +151,7 @@ impl AccountRiskState {
             unrealized_pnl: 0,
             status: RiskStatus::Normal,
             mark_price_ever_updated: false,
+            adl_reserved_until: None,
             version: AtomicU64::new(0),
         }
     }
@@ -159,8 +161,12 @@ impl AccountRiskState {
         self.equity - self.unrealized_pnl
     }
 
+    pub(super) fn adl_reserved(&self) -> bool {
+        self.adl_reserved_until.is_some_and(|deadline| std::time::Instant::now() < deadline)
+    }
+
     pub fn can_place_order(&self) -> bool {
-        matches!(self.status, RiskStatus::Normal | RiskStatus::MarginCall)
+        !self.adl_reserved() && matches!(self.status, RiskStatus::Normal | RiskStatus::MarginCall)
     }
 }
 

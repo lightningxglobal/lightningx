@@ -169,7 +169,10 @@ impl CommandInput {
     /// Caller holds the user's state lock until the IOC enters the matching queue.
     pub fn recheck(&self, engine: &RiskEngine, cmd: &liquidator::command::LiquidationCommand)
         -> Option<lightning_domain::risk::LiquidationEvent> {
-        if cmd.user_id % i64::from(self.count) != i64::from(self.shard) { return None; }
+        if cmd.user_id % i64::from(self.count) != i64::from(self.shard)
+            || engine.adl_account_reserved(cmd.user_id) {
+            return None;
+        }
         let current = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, cmd.sequence,
             cmd.user_id, self.max_age)?;
         let qty_lots = cmd.rechecked_lots(&current, self.decision_epoch)?;
@@ -289,9 +292,43 @@ impl AdlOwnerCase {
     }
 }
 
+async fn expire_adl(
+    pool: &sqlx::PgPool, shard: u16, epoch: u64, decision_epoch: u64, restarting: bool,
+) -> anyhow::Result<()> {
+    // A process with an older epoch cannot cancel a newer owner's preparation.
+    sqlx::query(
+        "UPDATE adl_cases SET status = 'aborted'
+         WHERE status = 'pending' AND decision_epoch <= $3::text::numeric
+           AND ((bankrupt_owner = $1 AND bankrupt_epoch <= $2::text::numeric
+                 AND bankrupt_prepared_until IS NOT NULL AND ($4 OR bankrupt_prepared_until <= clock_timestamp()))
+             OR (counterparty_owner = $1 AND counterparty_epoch <= $2::text::numeric
+                 AND counterparty_prepared_until IS NOT NULL AND ($4 OR counterparty_prepared_until <= clock_timestamp())))",
+    ).bind(shard as i16).bind(epoch.to_string()).bind(decision_epoch.to_string())
+        .bind(restarting).execute(pool).await?;
+    Ok(())
+}
+
+pub(super) async fn invalidate_old_adl_preparations(pool: &sqlx::PgPool, shard: u16) -> anyhow::Result<()> {
+    if let (Ok(owner), Ok(decision)) = (std::env::var("LIQUIDATOR_OWNER_EPOCH"), std::env::var("LIQUIDATOR_EPOCH")) {
+        expire_adl(pool, shard, owner.parse()?, decision.parse()?, true).await?;
+    }
+    // The shard lock is already held. If this process cannot cancel a
+    // prior owner's preparation, admission waits for the database deadline.
+    while sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM adl_cases WHERE status = 'pending'
+            AND ((bankrupt_owner = $1 AND bankrupt_prepared_until > clock_timestamp())
+              OR (counterparty_owner = $1 AND counterparty_prepared_until > clock_timestamp())))",
+    ).bind(shard as i16).fetch_one(pool).await? {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
 pub(super) fn start_adl_revalidation(
     pool: Arc<sqlx::PgPool>, engine: Arc<RiskEngine>, locks: Arc<[UserLock]>,
     shard: u16, count: u16, configured: &str, max_age: Duration,
+    pending_orders: Arc<dashmap::DashMap<u64, lightning_transport::OrderMeta>>,
+    open_orders: Arc<dashmap::DashMap<u64, super::OrderRuntimeMeta>>,
 ) -> anyhow::Result<()> {
     if std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() != Ok("1") {
         return Ok(());
@@ -300,11 +337,29 @@ pub(super) fn start_adl_revalidation(
     let decision_epoch: u64 = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
     anyhow::ensure!(epoch > 0 && decision_epoch > 0, "invalid ADL epochs");
     let symbols = configured_symbols(configured);
+    let prepare = std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
+            let preparation_cut = if prepare {
+                if let Err(error) = expire_adl(&pool, shard, epoch, decision_epoch, false).await {
+                    tracing::error!(%error, "OMS could not expire ADL preparations");
+                    continue;
+                }
+                match sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+                    "SELECT clock_timestamp() + interval '2 seconds'"
+                ).fetch_one(&*pool).await {
+                    Ok(deadline) => Some((deadline, std::time::Instant::now() + Duration::from_secs(3))),
+                    Err(error) => {
+                        tracing::error!(%error, "OMS could not establish ADL preparation deadline");
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let rows = sqlx::query_as::<_, AdlOwnerCase>(
                 "SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
                         decision_epoch::text, bankrupt_user_id AS user_id,
@@ -329,10 +384,48 @@ pub(super) fn start_adl_revalidation(
                 if row.user_id <= 0 || row.user_id % i64::from(count) != i64::from(shard) {
                     continue;
                 }
+                if engine.adl_account_reserved(row.user_id) {
+                    continue;
+                }
+                let mut preparation = None;
                 let result = {
                     let Ok(_guard) = user_state_lock(&locks, row.user_id).state.try_lock() else { continue };
-                    row.recheck(&engine, &symbols, shard, epoch, decision_epoch, max_age)
+                    let result = row.recheck(&engine, &symbols, shard, epoch, decision_epoch, max_age);
+                    if let Some((expires_at, deadline)) = preparation_cut {
+                    if result == AdlCheck::Eligible
+                        && !pending_orders.iter().any(|order| order.user_id == row.user_id)
+                        && !open_orders.iter().any(|order| order.user_id == row.user_id)
+                        && engine.try_reserve_adl_account(row.user_id, deadline)
+                    {
+                        preparation = Some(expires_at);
+                    }
+                    }
+                    result
                 };
+                if let Some(expires_at) = preparation {
+                    let updated = sqlx::query(
+                        "UPDATE adl_cases
+                         SET bankrupt_prepared_until = CASE WHEN $6 THEN $7 ELSE bankrupt_prepared_until END,
+                             counterparty_prepared_until = CASE WHEN $6 THEN counterparty_prepared_until ELSE $7 END
+                         WHERE symbol = $1 AND ioc_order_id = $2::text::numeric
+                           AND bankrupt_user_id = $3 AND bankrupt_epoch = $4::text::numeric
+                           AND decision_epoch = $5::text::numeric AND status = 'pending'
+                           AND clock_timestamp() < $7
+                           AND (CASE WHEN $6 THEN bankrupt_prepared_until ELSE counterparty_prepared_until END) IS NULL",
+                    ).bind(&row.symbol).bind(&row.ioc_order_id)
+                        .bind(row.bankrupt_user_id).bind(&row.bankrupt_epoch).bind(&row.decision_epoch)
+                        .bind(row.bankrupt).bind(expires_at).execute(&*pool).await;
+                    match updated {
+                        Ok(result) if result.rows_affected() == 1 => {}
+                        Ok(_) => engine.release_adl_account(row.user_id),
+                        Err(error) => {
+                            // The database may have accepted the update before the connection failed.
+                            // Keep the local protection until its independent deadline.
+                            tracing::error!(%error, "OMS ADL preparation outcome uncertain");
+                        }
+                    }
+                    continue;
+                }
                 let query = match result {
                     AdlCheck::Abort => sqlx::query(
                         "UPDATE adl_cases SET status = 'aborted'

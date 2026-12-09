@@ -2390,3 +2390,19 @@ fn adl_pair_preview_conserves_cash_with_the_fund() {
     assert_eq!(engine.accounts.get(&winner).unwrap().cash(), 1_000);
     assert_eq!(engine.insurance_fund(), 0);
 }
+
+#[test]
+fn adl_reservation_blocks_new_orders_and_withdrawals_until_released() {
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    engine.set_mark_price(btc_sym(), 100, NOTIONAL_SCALE);
+    let now = std::time::Instant::now();
+    assert!(!engine.try_reserve_adl_account(uid, now));
+    let deadline = now + std::time::Duration::from_secs(10);
+    assert!(engine.try_reserve_adl_account(uid, deadline));
+    assert!(!engine.try_reserve_adl_account(uid, deadline));
+    assert_eq!(engine.check_and_reserve_margin(uid, 1), Err(lightning_model::OrderReason::AccountRestricted));
+    assert!(engine.transfer_out(uid, 1, |_| {}).is_err());
+    engine.release_adl_account(uid);
+    assert_eq!(engine.check_and_reserve_margin(uid, 1), Ok(1));
+}

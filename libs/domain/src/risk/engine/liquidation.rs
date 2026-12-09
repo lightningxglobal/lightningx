@@ -3,6 +3,28 @@ use lightning_model::Side;
 use smallvec::SmallVec;
 
 impl RiskEngine {
+    /// Called under the owner's user lock after checking that the account
+    /// has no outstanding matching orders.
+    pub fn try_reserve_adl_account(&self, user_id: i64, deadline: std::time::Instant) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(mut account) = self.accounts.get_mut(&user_id) else { return false };
+        if deadline <= std::time::Instant::now() || account.adl_reserved() || account.order_margin.load(Relaxed) != 0 {
+            return false;
+        }
+        account.adl_reserved_until = Some(deadline);
+        true
+    }
+
+    pub fn release_adl_account(&self, user_id: i64) {
+        if let Some(mut account) = self.accounts.get_mut(&user_id) {
+            account.adl_reserved_until = None;
+        }
+    }
+
+    pub fn adl_account_reserved(&self, user_id: i64) -> bool {
+        self.accounts.get(&user_id).is_some_and(|account| account.adl_reserved())
+    }
+
     pub fn record_liquidation_remainder(
         &self,
         user_id: i64,

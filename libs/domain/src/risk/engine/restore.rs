@@ -50,6 +50,7 @@ pub fn restore_account(
         // sets it, preventing false liquidations from stale equity right
         // after hydration.
         mark_price_ever_updated: false,
+        adl_reserved_until: None,
         version: AtomicU64::new(version),
     }
 }

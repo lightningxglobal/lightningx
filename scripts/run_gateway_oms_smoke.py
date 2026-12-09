@@ -106,10 +106,11 @@ def main():
     legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
     liquidator_scenario = os.environ.get("OMS_SMOKE_LIQUIDATOR")
-    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner", "adl-price", "adl-loss")
+    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner", "adl-price", "adl-loss", "adl-prepare")
     stale_adl_owner = liquidator_scenario == "adl-stale-owner"
     adl_loss = liquidator_scenario == "adl-loss"
-    adl_price = liquidator_scenario in ("adl-price", "adl-loss")
+    adl_prepare = liquidator_scenario == "adl-prepare"
+    adl_price = liquidator_scenario in ("adl-price", "adl-loss", "adl-prepare")
     no_liquidity = liquidator_scenario == "no-liquidity"
     partial_liquidation = liquidator_scenario == "partial"
     isolated_case = liquidator_scenario == "isolated"
@@ -149,6 +150,8 @@ def main():
     if adl_loss:
         env["MARK_FIRST_JUMP_BPS"] = "2000"
 
+    if adl_prepare:
+        env["LIQUIDATOR_PREPARE_ADL"] = "1"
     if stale_adl_owner or adl_price:
         env["LIQUIDATOR_VALIDATE_ADL"] = "1"
     if stale_adl_owner:
@@ -336,6 +339,58 @@ def main():
                       AND counterparty_user_id = 6 AND settlement_price_ticks = 9900 AND status = '{expected_status}'
                 )
             """) == "t", "both owners checked the common ADL settlement price", child_processes)
+            if adl_prepare:
+                wait_for(lambda: sql("""
+                    SELECT EXISTS (SELECT 1 FROM adl_cases WHERE status = 'pending'
+                        AND bankrupt_prepared_until > now() AND counterparty_prepared_until > now())
+                """) == "t", "both OMSes reserved their ADL accounts", child_processes)
+                _, active = next(child for child in child_processes if child[0] == "liquidator")
+                active.terminate()
+                active.wait(timeout=5)
+                child_processes.remove(("liquidator", active))
+                wait_for(lambda: sql("SELECT count(*) FROM adl_cases WHERE status = 'pending'") == "0",
+                         "uncommitted ADL preparations expired", child_processes)
+                assert sql("SELECT count(*) FROM positions WHERE qty_lots = 1000000") == "2"
+                assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
+                # A future recorded lease must be canceled at restart before serving.
+                sql("""
+                    UPDATE adl_cases SET status='pending',
+                        bankrupt_prepared_until = now() + interval '5 minutes',
+                        counterparty_prepared_until = now() + interval '5 minutes'
+                    WHERE ioc_order_id = (SELECT max(ioc_order_id) FROM adl_cases)
+                """)
+                _, previous = next(child for child in child_processes if child[0] == "oms-1")
+                previous.terminate()
+                previous.wait(timeout=5)
+                child_processes.remove(("oms-1", previous))
+                start("oms-1-restart", binaries / "oms", OMS_SHARD_ID="1", OMS_ADMIN_PORT=str(admin1),
+                      MGMT_ADDR=f"127.0.0.1:{mgmt1}", LIQUIDATOR_OWNER_EPOCH="2")
+                wait_for(lambda: "OMS ready on Aeron" in (output / "oms-1-restart.log").read_text(),
+                         "restarted OMS", child_processes)
+                assert sql("SELECT count(*) FROM adl_cases WHERE status = 'pending'") == "0"
+                _, previous = next(child for child in child_processes if child[0] == "oms-1-restart")
+                previous.terminate()
+                previous.wait(timeout=5)
+                child_processes.remove(("oms-1-restart", previous))
+                sql("""
+                    UPDATE adl_cases SET status='pending', decision_epoch=2, bankrupt_epoch=3,
+                        bankrupt_prepared_until = clock_timestamp() + interval '8 seconds',
+                        counterparty_prepared_until = NULL
+                    WHERE ioc_order_id = (SELECT max(ioc_order_id) FROM adl_cases)
+                """)
+                start("oms-1-older-config", binaries / "oms", OMS_SHARD_ID="1", OMS_ADMIN_PORT=str(admin1),
+                      MGMT_ADDR=f"127.0.0.1:{mgmt1}", LIQUIDATOR_OWNER_EPOCH="2")
+                wait_for(lambda: "Connecting to database" in (output / "oms-1-older-config.log").read_text(),
+                         "old-config OMS began startup", child_processes)
+                assert "OMS ready on Aeron" not in (output / "oms-1-older-config.log").read_text()
+                wait_for(lambda: "OMS ready on Aeron" in (output / "oms-1-older-config.log").read_text(),
+                         "old-config OMS waited out the newer preparation", child_processes)
+                assert sql("""
+                    SELECT count(*) FROM adl_cases
+                    WHERE status='pending' AND bankrupt_prepared_until > clock_timestamp()
+                """) == "0"
+                print("Both OMSes prepared, expired and fenced uncommitted ADL cases across an OMS restart")
+                return
             if adl_loss:
                 bid = Request(f"http://127.0.0.1:{gateway7}/api/orders",
                     headers={"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"},

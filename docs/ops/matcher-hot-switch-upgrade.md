@@ -1,12 +1,19 @@
 # 撮合值班手册：计划热切换与滚动热升级
 
-适用于 Linux 同机部署的固定入口 ingress、撮合进程 a/b 和本机管理服务。以下命令在撮合主机用 Bash、curl、jq 执行。切换范围是管理配置里的**全部 symbol**。OMS 保持现有下单和回报订阅。固定入口和 Aeron Media Driver 全程保持运行。旧主失联、整机故障或无法确认谁有发布权时，停止本流程，交由故障处置人员核对。
+适用于 Linux 同机部署的两个撮合进程 a/b 和本机管理服务。以下命令在撮合主机用 Bash、curl、jq 执行。切换范围是管理配置里的**全部 symbol**。OMS 保持现有下单和回报订阅。主撮合订阅同一组 OMS 流、定序并持有业务输出权。Aeron Media Driver 全程保持运行。整机故障或无法证明旧主已交权时，保留证据并暂停升主。
 
 ## 值班默认操作：一条命令完成并验收
 
-在撮合主机用运行撮合服务的账号操作。将仓库的 `scripts/` 加入 PATH（或直接执行 `./scripts/matcher-ops`）。首次部署从 [pair.example.json](../../ops/matcher/pair.example.json) 填好 `/etc/matcher/pair.json`，管理服务和 CLI 读取同一文件。运行 `python3 scripts/matcher_admin.py /etc/matcher/pair.json` 提供本机 HTTP 服务。已有管理服务须部署支持 `GET /pair` 的版本。版本映射在服务启动时载入，新增映射后在无待办操作时重启管理服务。入口和撮合 worker 保持运行。
+在撮合主机用运行撮合服务的账号操作。将仓库的 `scripts/` 加入 PATH（或直接执行 `./scripts/matcher-ops`）。首次部署从 [pair.example.json](../../ops/matcher/pair.example.json) 填好 `/etc/matcher/pair.json`，管理服务和 CLI 读取同一文件。运行 `python3 scripts/matcher_admin.py /etc/matcher/pair.json` 提供本机 HTTP 服务。已有管理服务须部署支持 `GET /pair` 的版本。版本映射在服务启动时载入，新增映射后在无待办操作时重启管理服务。两槽保持运行。
 
-配置中的 `versions` 指向预置的可执行发布件；提前按发布流程核验校验和。示例的 `v2.4.1` 放在 `/opt/matcher/releases/v2.4.1/exchange-engine`。`environment.MATCHER_WAL_DIR` 是入口和两槽共用的 WAL 目录；`workers.a/b.MATCHER_DR_DIR` 是各槽独立的快照目录；`control_dir` 存放控制 socket、发布权和操作记录，由运行账号持有、权限 0700。将品种、历史号、驱动目录、绑核改为实际部署值；替换进程所需的数据库等环境由管理服务继承。首次 POST 前，CLI 核对运行配置、目录、所有品种的主备与 epoch。
+配置中的 `versions` 指向预置的可执行发布件；提前按发布流程核验校验和。示例的 `v2.4.1` 放在 `/opt/matcher/releases/v2.4.1/exchange-engine`。`environment.MATCHER_WAL_DIR` 是两槽共用的 WAL 目录；`workers.a/b.MATCHER_DR_DIR` 是各槽独立的快照目录；`control_dir` 存放控制 socket、发布权和操作记录，由运行账号持有、权限 0700。将品种、历史号、驱动目录、绑核改为实际部署值；替换进程所需的数据库等环境由管理服务继承。首次 POST 前，CLI 核对运行配置、目录、所有品种的主备与 epoch。
+
+### 首次部署与历史迁移
+
+1. 在同一 Aeron 驱动、同一 WAL 历史上配置两个 `exchange-engine`。两槽设置相同的 `SYMBOLS`、`MATCHER_CONTROL_DIR`、`MATCHER_WAL_DIR`、`MATCHER_WAL_HISTORY`、IPC 配置及回报流数量。每个槽设置自己的 `MATCHER_ROLE=a` 或 `b`、`MATCHER_DR_DIR`、`ENGINE_MATCH_CORES` 和 `MATCHER_VERSION`。首次部署还需能读取已迁移的数据库和合约策略。
+2. 仅对**全新历史**，先单独启动 a 并设置 `MATCHER_INIT_HISTORY=1`。确认所有品种都写好了初始快照和零序号 WAL，再启动 b。b 和随后重启的任何进程均移除此初始化变量。配置文件供管理服务替换进程使用；首次启动由部署工具给两个进程传入上述环境。
+3. 启动管理服务。检查所有品种的两槽均为 `primary=false`、`accepting=false`、`seq=0` 且历史相符。使用唯一编号向 `POST /bootstrap` 提交 `{"id":"initial-1","slot":"a","epoch":0}`。读取 `GET /status` 确认 a 在 epoch 1 接单后再开放业务流量。
+4. 已有三进程部署转换到新拓扑须另行安排受控迁移窗口。保留当前运行文件、控制目录、快照和完整 WAL，记录旧主、历史号、耐久末序号及外部回报。先在隔离副本验证恢复与对账。当前 bootstrap 仅接受零序号无主的 pair；已有非零历史须有经过验证的恢复及授权流程才可迁移。不得删除现有授权、覆盖历史、并行运行两套写者或把旧 ingress 发布件当作滚动升级的起始版本。
 
 两条命令**按变更目的任选一条**，将编号、版本替换为现场值：
 
@@ -17,7 +24,7 @@ matcher-ops upgrade v2.4.1 --id CHG-1235
 
 非默认配置在子命令前指定，例如 `matcher-ops --config /etc/matcher/pair-east.json switch --id CHG-1236`。升级包含备机快照、替换、快照及 WAL 恢复、追平、交权、再升级原主机。每次新的变更用新编号；命令超时、断线或验收未完成时，**重跑原命令，保留同一编号**。CLI 使用保存的目标和 epoch；已完成的操作只复核当前状态，后来又切换过则报告当前状态与旧记录不符。
 
-**如何读结果**：逐品种查看新主、epoch、交接点 cut、两槽执行位置和 WAL 耐久位置。只有全部品种通过，且升级时两个进程实际运行的文件均匹配发布件，才打印 `PASS 撮合验收通过` 并退出 0。非零退出时保留输出与编号，按管理阶段处理；看到“控制操作已完成”说明交权已经完成，随后报 WAL 未到 cut 只表示耐久验收待定。CLI 末行单列“外部 OMS 客户回报：未验证”，业务签收仍按下文的 OMS 回报检查办理。以下 HTTP 步骤供排障及核查细节使用。
+**如何读结果**：逐品种查看新主、epoch、交接点 cut、两槽执行位置和 WAL 耐久位置。只有全部品种通过，且升级时两个进程实际运行的文件均匹配发布件，才打印 `PASS 撮合验收通过` 并退出 0。非零退出时保留输出与编号，按管理阶段处理；看到“控制操作已完成”说明交权已经完成，随后报 WAL 未到 cut 只表示耐久验收待定。CLI 另列外部 OMS 验证范围、旧主已预读请求核查状态和查询命令。业务签收按下文的 OMS 回报检查办理。以下 HTTP 步骤供排障及核查细节使用。
 
 ## 1. 开始前
 
@@ -31,13 +38,13 @@ matcher-ops upgrade v2.4.1 --id CHG-1235
    curl -fsS "$API/status" -o "$RUN/before.json" && jq . "$RUN/before.json"
    ```
 
-3. 对**每个 symbol** 检查：`ingress.active` 指向同一现任主机，只有该槽的 `primary=true`，其 `epoch` 等于 `ingress.epoch`，所有品种使用同一 epoch。三方 `history` 相同，a/b 的 `publications` 相同。连续采样，确认有来单时两端 `seq` 和入口 `durable` 都能推进，没有持续扩大的积压。持续有流量时采样位置可以不同。任何品种角色矛盾、接口不可达或历史不符时，先查原因。
+3. 对**每个 symbol** 检查：只有同一槽 `primary=true` 且 `accepting=true`，另一槽两项均为 false，所有品种使用同一主机 epoch。两槽 `history` 相同，a/b 的 `publications` 相同。连续采样，确认有来单时两端 `seq` 和主机 `durable` 都能推进，没有持续扩大的积压。持续有流量时采样位置可以不同。任何品种角色矛盾、接口不可达或历史不符时，先查原因。
 4. 仅升级时：把新二进制部署到独立版本路径，核对发布件校验和、执行权限及新旧版本快照/WAL 兼容性。确认运行中管理服务的 `versions` 已映射到这份文件；配置文件在启动时加载。核对两槽独立快照目录、共同 WAL、剩余磁盘空间。直至验收完成，保留版本文件、快照、WAL 和控制目录。
 5. 以下命令从刚才核对的状态取值。操作编号须唯一，限 1–64 位英文字母、数字、下划线和连字符。保留 `$RUN`、编号和请求文件供交班或断线续办。
 
    ```bash
-   OLD=$(jq -er 'first(.[]).ingress.active | select(. == "a" or . == "b")' "$RUN/before.json")
-   EPOCH=$(jq -er 'first(.[]).ingress.epoch | numbers' "$RUN/before.json")
+   OLD=$(jq -er 'first(.[]) | to_entries | map(select(.value.primary == true and .value.accepting == true)) | select(length == 1) | .[0].key' "$RUN/before.json")
+   EPOCH=$(jq -er --arg old "$OLD" 'first(.[])[$old].epoch | numbers' "$RUN/before.json")
    case "$OLD" in a) TARGET=b ;; b) TARGET=a ;; *) echo '无法确定主机';; esac
    printf '旧主=%s 接任槽=%s 当前epoch=%s\n' "$OLD" "$TARGET" "$EPOCH"
    ```
@@ -89,11 +96,11 @@ jq -e --slurpfile op "$RUN/op.json" --slurpfile before "$RUN/before.json" '
   $op[0] as $o | $o.target as $t | $o.old as $p | ($o.request.epoch + 1) as $e |
   (($o.symbols|type) == "array" and ($o.symbols|length) > 0) and (keys == ($o.symbols|sort)) and (keys == ($before[0]|keys)) and
   all(to_entries[]; .key as $s | .value as $v | $o.cuts[$s] as $cut |
-    ($cut|type) == "number" and $v.ingress.active == $t and $v.ingress.epoch == $e
+    ($cut|type) == "number" and $v[$t].accepting == true and $v[$p].accepting == false
     and $v[$t].primary == true and $v[$t].epoch == $e and $v[$p].primary == false
     and ($o.new_pids[$s]|type) == "number" and $v[$t].pid == $o.new_pids[$s]
-    and ($v.ingress.history|type) == "number" and $v.ingress.history == $before[0][$s].ingress.history
-    and $v[$t].history == $v.ingress.history and $v[$p].history == $v.ingress.history
+    and ($v[$t].history|type) == "number" and $v[$t].history == $before[0][$s][$p].history
+    and $v[$p].history == $v[$t].history and ($v[$t].durable|type) == "number" and $v[$t].durable >= $cut
     and ($v[$t].seq|type) == "number" and ($v[$p].seq|type) == "number"
     and $v[$t].seq >= $cut and $v[$p].seq >= $cut
     and (if $o.request.action == "upgrade" then
@@ -101,17 +108,31 @@ jq -e --slurpfile op "$RUN/op.json" --slurpfile before "$RUN/before.json" '
 ' "$RUN/after.json"
 ```
 
-**业务验收**：查看原 OMS 订阅上的真实流量。按品种、回报流及其业务序号检查交接前后连续、没有缺号或重复；抽查跨边界的委托和撤单，若有成交，按成交号核对双方委托及成交数量。确认业务继续时新主和备机的处理位置在推进，回报延迟和积压回落到本机正常水平。交接时入口会短暂停止取单，回报间隔可能变长。没有业务流量时记录“角色验收完成，业务回报待验证”，在下一笔真实业务或获准的测试流量后补验。将操作编号、前后状态、操作结果和对账区间附入变更单。
+**业务验收**：查看原 OMS 订阅上的真实流量。按品种、回报流及其业务序号检查交接前后连续、没有缺号或重复；抽查跨边界的委托和撤单，若有成交，按成交号核对双方委托及成交数量。确认业务继续时新主和备机的处理位置在推进，回报延迟和积压回落到本机正常水平。交接时旧主暂停定序，回报间隔可能变长。没有业务流量时记录“角色验收完成，业务回报待验证”，在下一笔真实业务或获准的测试流量后补验。将操作编号、前后状态、操作结果和对账区间附入变更单。
+
+### 查询切点预读委托
+
+备机先订阅相同 OMS 流，旧主在 H 停止定序。只有旧主排空必达回报、WAL 连续持久到 H、备机已执行到 H 且逐个 publication 覆盖输入边界后才能交权。新主先取得锁和 WAL 续写权，最后开放接单。异步核查范围为旧主切点已预读但尚未定序的请求。
+
+```bash
+matcher-ops report --id "$OP"
+matcher-ops report --id "$OP" --order-id 12345
+curl -fsS "$API/operations/$OP/reconciliation?order_id=12345" | jq .
+```
+
+核查结果按请求类型、来源会话和结束位置区分同一订单的下单与撤单。`pending` 表示证据尚不完整，`admitted` 有新主定序位置，`missed` 有同一来源后续完整覆盖证据。查阅 `counts`、各品种 `status`、`missed_requests`；按订单查询时逐条查看 `requests`。缺少清单、证据无效或阶段仍未完成时，保留记录待查。核查服务只读证据；禁止按报告自动补单。
 
 ## 4. 超时、中断或错误
 
 | 现场情况 | 值班动作 |
 |---|---|
 | HTTP 断开、超时、409 或管理服务重启 | 先查 `GET /operations/<原编号>`。若已 done，做第 3 节验收。若仍在推进，等待；确认原执行已中断且原因已处理后，用原接口和保存的原请求完整重发。若查不到记录，核对主机、编号、控制目录、当前角色和 epoch，再决定是否原样重试。 |
-| prepare、hold、drain 阶段决定放弃交接 | 旧主须仍健康且持原 epoch。hold/drain 可用下方 cancel 请求中止等待。prepare 仅在原执行已中断且仍停在该阶段时可取消；活动中的 prepare 持锁，取消请求可能一直等到交权完成后返回 409。遇到 409，立即用原编号查实际阶段。若已进入 cancelling，继续同一取消请求。确认 phase=cancelled，各品种入口仍指向旧主、epoch 未变、回报恢复。升级在 prepare 期间可能已替换目标备机；另查其版本与运行状态。 |
-| demote、grant、promote、release、replace_old | 交权已开始，只能按原编号续办。replace_old 表示新主已接管，但原主升级尚未完成。此时新主继续服务，修复原主替换问题后再验收。 |
-| stale expected epoch、resume pending、history/publication 不符、快照/WAL 异常，或旧主失联 | 核对实际角色及未完成操作；保存状态、操作记录和 worker 日志并升级处理。禁止用新编号绕过待办、强制升主、删除控制文件或用 bootstrap 重置权限。 |
+| prepare、hold、drain 阶段决定放弃交接 | 旧主须仍健康且持原 epoch。hold/drain 可用下方 cancel 请求中止等待。prepare 仅在原执行已中断且仍停在该阶段时可取消；活动中的 prepare 持锁，取消请求可能一直等到交权完成后返回 409。遇到 409，立即用原编号查实际阶段。若已进入 cancelling，继续同一取消请求。确认 phase=cancelled，各品种仍由旧主接单、epoch 未变、回报恢复。升级在 prepare 期间可能已替换目标备机；另查其版本与运行状态。 |
+| demote、grant、promote、release、replace_old | 交权已开始，禁止取消，只能按原编号续办。replace_old 表示新主已接管，但原主升级尚未完成。此时新主继续服务，修复原主替换问题后再验收。 |
+| stale expected epoch、resume pending、history/publication 不符、快照/WAL 异常，或旧主失联且未确认交权 | 核对实际角色及未完成操作；保存状态、操作记录和 worker 日志并升级处理。禁止用新编号绕过待办、强制升主、删除控制文件或用 bootstrap 重置权限。 |
 | 已完成后需要切回 | 重新从第 1 节读取状态，用新编号、新 epoch 发起反向角色切换。升级完成后 a/b 都是新版，反向切换只改变主机，不会回退软件版本。 |
+
+旧主在 demote 返回前失联时，管理服务只接受与原操作、PID、历史、epoch、H、深度序号匹配的落盘交权回执，并核对写权锁和 WAL 锁均已释放。证明不足时保持停单；不手工修改操作记录或授权。
 
 查询进度（另一终端请填实际端口与原编号）：
 
@@ -122,8 +143,7 @@ curl -fsS "$API/operations/$OP" | jq '{phase,old,target,cuts,workers}'
 仅在上表允许取消时运行：
 
 ```bash
-jq -n --arg id "$OP" '{id:$id}' |
-  curl -sS -H 'Content-Type: application/json' --data-binary @- "$API/cancel" -w '\nHTTP %{http_code}\n'
+matcher-ops cancel --id "$OP"
 ```
 
-升级时备机停进程的短时间内，聚合的 `GET /status` 可能返回 409；此时使用操作进度接口。替换进程的日志位于配置的 `control_dir/a.log` 和 `control_dir/b.log`。控制方只在确认旧主交权后授权新主，现场不要手动启动第二个发布者。配置示例见 [2026-12-09-matcher-ipc-handoff.md](../superpowers/specs/2026-12-09-matcher-ipc-handoff.md)，接口实现见 [matcher_admin.py](../../scripts/matcher_admin.py)。
+升级时备机停进程的短时间内，聚合的 `GET /status` 可能返回 409；此时使用操作进度接口。替换进程的日志位于配置的 `control_dir/a.log` 和 `control_dir/b.log`。控制方只在确认旧主交权后授权新主，现场不要手动启动第二个发布者。交接设计见 [双进程交接计划](../superpowers/plans/2026-12-09-matcher-two-process-handoff.md)，接口实现见 [matcher_admin.py](../../scripts/matcher_admin.py)。

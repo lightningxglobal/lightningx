@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
-use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, LiquidationCommand, batch_capacity, batch_stream, encode_batch};
+use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity, batch_stream, encode_batch};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::{Decision, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
 use std::cell::RefCell;
@@ -59,7 +59,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_case_enqueued = None;
     let mut retry_ioc = BTreeSet::new();
     let mut terminal_iocs = BTreeMap::new();
-    let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, 64, |bytes| {
+    let state_poll_fragments = if output.as_ref().is_some_and(|output| output.batched) { MAX_BATCH_RECORDS } else { 64 };
+    let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, state_poll_fragments, |bytes| {
         if let Some(sweep) = Sweep::decode(bytes) {
             if let Some(roster) = roster.borrow_mut().as_mut() {
                 let now = Instant::now();
@@ -197,8 +198,8 @@ impl CommandOutput {
         for owner in 0..count {
             let stream = if batched { batch_stream(owner) } else { COMMAND_STREAM };
             let publication = client.add_exclusive_publication(channel, stream)?;
-            anyhow::ensure!(!batched || batch_capacity(publication.max_payload_length()) > 0,
-                "Aeron payload is too small for a liquidation batch");
+            anyhow::ensure!(!batched || batch_capacity(batch_message_bytes(&publication)) > 0,
+                "Aeron message limit is too small for a liquidation batch");
             owners.push((publication, PendingCommands::default()));
         }
         Ok(Self { epoch, batched, owners })
@@ -217,11 +218,15 @@ impl CommandOutput {
     fn flush(&mut self) -> anyhow::Result<usize> {
         let mut sent = 0;
         for (publisher, queue) in &mut self.owners {
-            let payload = publisher.max_payload_length();
-            sent += queue.flush(self.batched, payload, |bytes| publisher.send(bytes))?;
+            sent += queue.flush(self.batched, batch_message_bytes(publisher), |bytes| publisher.send(bytes))?;
         }
         Ok(sent)
     }
+}
+
+fn batch_message_bytes(publisher: &ExclusivePublisher) -> usize {
+    // The wrapper's fragmented offer accepts sizes strictly below the limit.
+    publisher.max_message_length().saturating_sub(1)
 }
 
 #[derive(Default)]
@@ -280,7 +285,7 @@ impl PendingCommands {
     }
 
     fn flush(
-        &mut self, batched: bool, payload: usize, mut send: impl FnMut(&[u8]) -> Result<(), Error>,
+        &mut self, batched: bool, message_bytes: usize, mut send: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> anyhow::Result<usize> {
         let mut sent = 0;
         let mut wire = [0; MAX_BATCH_BYTES];
@@ -289,7 +294,7 @@ impl PendingCommands {
             let Some(first) = self.order.front().copied() else { break };
             let (result, count) = if batched {
                 let (records, _) = self.order.as_slices();
-                let count = batch_capacity(payload).min(records.len());
+                let count = batch_capacity(message_bytes).min(records.len());
                 let size = encode_batch(&records[..count], &mut wire)
                     .ok_or_else(|| anyhow::anyhow!("invalid liquidation batch"))?;
                 (send(&wire[..size]), count)
@@ -354,6 +359,54 @@ mod tests {
         assert_eq!(records[..5_000].iter().map(|c| c.sequence).collect::<Vec<_>>(),
             (1..=5_000).collect::<Vec<_>>());
         assert_eq!(&records[5_000..], &[revised]);
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated Aeron IPC media driver"]
+    fn large_liquidation_batches_cross_fragments() {
+        use lightning_domain::risk::PositionSide;
+        use liquidator::command::LiquidationBatch;
+
+        let client = AeronClient::new(&aeron_dir()).unwrap();
+        let channel = "aeron:ipc?term-length=1m|mtu=1408";
+        let stream = batch_stream(1);
+        let received = RefCell::new(Vec::new());
+        let mut sub = client.add_local_subscription(channel, stream, 4, |bytes| {
+            let batch = LiquidationBatch::decode(bytes).unwrap();
+            received.borrow_mut().push(batch.commands().collect::<Vec<_>>());
+        }).unwrap();
+        let publisher = client.add_exclusive_publication(channel, stream).unwrap();
+        let start = Instant::now();
+        while !publisher.is_connected() {
+            assert!(start.elapsed() < Duration::from_secs(2), "Aeron publication did not connect");
+            client.do_work();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let payload = publisher.max_payload_length();
+        assert!(payload < 3_294, "test requires fragmentation, max fragment payload is {payload}");
+        eprintln!("Aeron IPC max fragment payload is {payload} bytes");
+
+        let mut pending = PendingCommands::default();
+        let mut next_user = 1;
+        for count in [64, 128, 1] {
+            let expected: Vec<_> = (next_user..next_user + count as i64).map(|user_id| LiquidationCommand {
+                owner: 1, owner_epoch: 2, liquidator_epoch: 3, sequence: user_id as u64,
+                user_id, trading_account_no: 0, account_version: 7, symbol: [1; 16],
+                side: PositionSide::Long, qty_lots: 4,
+            }).collect();
+            next_user += count as i64;
+            for &command in &expected { pending.push(command, true); }
+            assert_eq!(pending.flush(true, batch_message_bytes(&publisher), |bytes| publisher.send(bytes)).unwrap(), count);
+
+            let start = Instant::now();
+            while received.borrow().is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(2), "batch of {count} did not arrive");
+                client.do_work();
+                sub.poll();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(received.borrow_mut().pop(), Some(expected));
+        }
     }
 
     #[test]

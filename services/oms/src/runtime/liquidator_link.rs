@@ -228,8 +228,10 @@ impl CommandInput {
                 let client = AeronClient::new(&aeron_dir())?;
                 use liquidator::command::{COMMAND_STREAM, LiquidationBatch, LiquidationCommand,
                     MAX_BATCH_RECORDS, batch_stream};
-                const POLL_FRAGMENTS: usize = 8;
                 let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
+                let poll_fragments = if batched { 4 } else { 8 };
+                // A poll can finish at most one batch per consumed fragment.
+                let required = poll_fragments * if batched { MAX_BATCH_RECORDS } else { 1 };
                 let stream = if batched { batch_stream(shard) } else { COMMAND_STREAM };
                 let route = |cmd: LiquidationCommand| {
                     if cmd.owner == shard && cmd.owner_epoch == owner_epoch
@@ -238,7 +240,7 @@ impl CommandInput {
                         let _ = send.push(cmd);
                     }
                 };
-                let mut sub = client.add_local_subscription(&channel, stream, POLL_FRAGMENTS, |bytes| {
+                let mut sub = client.add_local_subscription(&channel, stream, poll_fragments, |bytes| {
                     if batched {
                         if let Some(batch) = LiquidationBatch::decode(bytes) {
                             if batch.owner == shard && batch.owner_epoch == owner_epoch
@@ -253,7 +255,6 @@ impl CommandInput {
                 ready_tx.send(())?;
                 loop {
                     client.do_work();
-                    let required = POLL_FRAGMENTS * if batched { MAX_BATCH_RECORDS } else { 1 };
                     if send.capacity() - send.len() < required || sub.poll() == 0 {
                         std::thread::sleep(Duration::from_micros(100));
                     }

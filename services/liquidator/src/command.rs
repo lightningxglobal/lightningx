@@ -89,7 +89,7 @@ impl LiquidationCommand {
     }
 }
 
-pub const MAX_BATCH_RECORDS: usize = 16;
+pub const MAX_BATCH_RECORDS: usize = 128;
 const RECORD_BYTES: usize = 51;
 const BATCH_HEADER_BYTES: usize = 30;
 pub const MAX_BATCH_BYTES: usize = BATCH_HEADER_BYTES + MAX_BATCH_RECORDS * RECORD_BYTES;
@@ -98,8 +98,8 @@ pub fn batch_stream(owner: u16) -> i32 {
     91_000 + i32::from(owner)
 }
 
-pub fn batch_capacity(payload_bytes: usize) -> usize {
-    (payload_bytes.saturating_sub(BATCH_HEADER_BYTES) / RECORD_BYTES).min(MAX_BATCH_RECORDS)
+pub fn batch_capacity(message_bytes: usize) -> usize {
+    (message_bytes.saturating_sub(BATCH_HEADER_BYTES) / RECORD_BYTES).min(MAX_BATCH_RECORDS)
 }
 
 /// One SBE repeating group with a shared owner and both authority epochs.
@@ -180,6 +180,29 @@ mod tests {
         assert!(LiquidationBatch::decode(&bytes[..size - 1]).is_none());
         bytes[size - 1] = 255;
         assert!(LiquidationBatch::decode(&bytes[..size]).is_none());
+    }
+
+    #[test]
+    fn liquidation_batches_accept_64_and_128_records() {
+        let first = LiquidationCommand {
+            owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
+            user_id: 7, trading_account_no: 0, account_version: 82,
+            symbol: [2; 16], side: PositionSide::Long, qty_lots: 8,
+        };
+        let mut bytes = [0; MAX_BATCH_BYTES];
+        for (count, expected_size) in [(64, 3_294), (128, 6_558)] {
+            let commands: Vec<_> = (0..count).map(|i| LiquidationCommand {
+                user_id: first.user_id + i as i64,
+                sequence: first.sequence + i as u64,
+                ..first
+            }).collect();
+            assert_eq!(batch_capacity(expected_size), count);
+            assert_eq!(batch_capacity(expected_size - 1), count - 1);
+            let size = encode_batch(&commands, &mut bytes).unwrap();
+            assert_eq!(size, expected_size);
+            assert_eq!(LiquidationBatch::decode(&bytes[..size]).unwrap().commands().collect::<Vec<_>>(), commands);
+        }
+        assert!(encode_batch(&[first; 129], &mut bytes).is_none());
     }
 
     #[test]

@@ -5409,8 +5409,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     }
 
     if let Some((shard, count)) = oms_shard {
+        let mark_age = std::time::Duration::from_secs(mark_freeze_threshold_secs);
         liquidator_link::start_shadow(state.risk_engine.clone(), user_locks.clone(), shard,
-            count, &configured, std::time::Duration::from_secs(mark_freeze_threshold_secs))?;
+            count, &configured, mark_age)?;
+        liquidator_link::start_adl_revalidation(state.db.clone(), state.risk_engine.clone(),
+            user_locks.clone(), shard, count, &configured, mark_age)?;
     }
 
     // ── 10ms risk tick: mark-to-market account status check + liquidation ────

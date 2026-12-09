@@ -179,10 +179,185 @@ impl CommandInput {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct AdlOwnerCase {
+    symbol: String,
+    ioc_order_id: String,
+    bankrupt_user_id: i64,
+    bankrupt_epoch: String,
+    decision_epoch: String,
+    user_id: i64,
+    owner_epoch: String,
+    version: String,
+    side: i16,
+    qty_lots: i64,
+    bankrupt: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AdlCheck {
+    Eligible,
+    Retry,
+    Abort,
+}
+
+impl AdlOwnerCase {
+    fn recheck(
+        &self, engine: &RiskEngine, symbols: &[([u8; 16], i64)],
+        shard: u16, epoch: u64, decision_epoch: u64, max_age: Duration,
+    ) -> AdlCheck {
+        use lightning_domain::risk::{PositionSide, RiskStatus};
+        use liquidator::Decision;
+
+        let (Ok(owner_epoch), Ok(case_decision_epoch)) = (
+            self.owner_epoch.parse::<u64>(),
+            self.decision_epoch.parse::<u64>(),
+        ) else {
+            return AdlCheck::Retry;
+        };
+        if owner_epoch > epoch || case_decision_epoch > decision_epoch {
+            return AdlCheck::Retry;
+        }
+        if owner_epoch < epoch || case_decision_epoch < decision_epoch {
+            return AdlCheck::Abort;
+        }
+        let symbol = pack_str(&self.symbol);
+        if !symbols.iter().any(|(s, _)| *s == symbol) {
+            return AdlCheck::Abort;
+        }
+        let Some(account) = snapshot(engine, symbols, shard, epoch, 1, self.user_id, max_age) else {
+            return AdlCheck::Abort;
+        };
+        if self.version.parse::<u64>() != Ok(account.account_version) {
+            return AdlCheck::Abort;
+        }
+        let Some(position) = account.positions.iter().find(|p| p.symbol == symbol) else {
+            return AdlCheck::Abort;
+        };
+        let expected_side = u8::try_from(self.side).ok().and_then(PositionSide::from_u8);
+        let direction_matches = expected_side.is_some_and(|side| (position.side == side) == self.bankrupt);
+        if !direction_matches || self.qty_lots <= 0 || self.qty_lots > position.qty_lots {
+            return AdlCheck::Abort;
+        }
+
+        let decisions = liquidator::assess(account.cash_atoms, &account.positions);
+        if position.mark_ticks.is_none() || decisions.iter().any(|d| {
+            matches!(d, Decision::MissingMark { symbol: missing } if
+                position.mode == MarginMode::Cross && account.positions.iter()
+                    .any(|p| p.symbol == *missing && p.mode == MarginMode::Cross))
+        }) {
+            return AdlCheck::Retry;
+        }
+        if self.bankrupt {
+            let still_bankrupt = decisions.iter().any(|d| matches!(d,
+                Decision::Liquidate { symbol: breached, status: RiskStatus::Bankruptcy } if *breached == symbol));
+            let remainder_matches = position.liquidation_remainder.is_some_and(|r|
+                Ok(r.order_id) == self.ioc_order_id.parse::<u64>() && r.qty_lots >= self.qty_lots);
+            if still_bankrupt && remainder_matches { AdlCheck::Eligible } else { AdlCheck::Abort }
+        } else {
+            let distressed = decisions.iter().any(|d| matches!(d,
+                Decision::Liquidate { symbol: breached, .. } if *breached == symbol));
+            if !distressed && position.unrealized_pnl().is_some_and(|pnl| pnl > 0) {
+                AdlCheck::Eligible
+            } else {
+                AdlCheck::Abort
+            }
+        }
+    }
+}
+
+pub(super) fn start_adl_revalidation(
+    pool: Arc<sqlx::PgPool>, engine: Arc<RiskEngine>, locks: Arc<[UserLock]>,
+    shard: u16, count: u16, configured: &str, max_age: Duration,
+) -> anyhow::Result<()> {
+    if std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let epoch: u64 = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
+    let decision_epoch: u64 = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
+    anyhow::ensure!(epoch > 0 && decision_epoch > 0, "invalid ADL epochs");
+    let symbols = configured_symbols(configured);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let rows = sqlx::query_as::<_, AdlOwnerCase>(
+                "SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
+                        decision_epoch::text, bankrupt_user_id AS user_id,
+                        bankrupt_epoch::text AS owner_epoch, bankrupt_version::text AS version,
+                        bankrupt_side AS side, qty_lots, true AS bankrupt
+                 FROM adl_cases WHERE status = 'pending' AND bankrupt_owner = $1
+                 UNION ALL
+                 SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
+                        decision_epoch::text, counterparty_user_id, counterparty_epoch::text,
+                        counterparty_version::text, bankrupt_side, qty_lots, false
+                 FROM adl_cases WHERE status = 'pending' AND counterparty_owner = $1
+                 ORDER BY ioc_order_id",
+            ).bind(shard as i16).fetch_all(&*pool).await;
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::error!(%error, "OMS ADL case read failed");
+                    continue;
+                }
+            };
+            for row in rows {
+                if row.user_id <= 0 || row.user_id % i64::from(count) != i64::from(shard) {
+                    continue;
+                }
+                let result = {
+                    let Ok(_guard) = user_state_lock(&locks, row.user_id).state.try_lock() else { continue };
+                    row.recheck(&engine, &symbols, shard, epoch, decision_epoch, max_age)
+                };
+                if result == AdlCheck::Abort {
+                    let updated = sqlx::query(
+                        "UPDATE adl_cases SET status = 'aborted'
+                         WHERE symbol = $1 AND ioc_order_id = $2::text::numeric
+                           AND bankrupt_user_id = $3 AND bankrupt_epoch = $4::text::numeric
+                           AND decision_epoch = $5::text::numeric AND status = 'pending'",
+                    ).bind(&row.symbol).bind(&row.ioc_order_id)
+                      .bind(row.bankrupt_user_id).bind(&row.bankrupt_epoch)
+                      .bind(&row.decision_epoch).execute(&*pool).await;
+                    if let Err(error) = updated {
+                        tracing::error!(%error, "OMS ADL case abort failed");
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lightning_model::Side;
+
+    #[test]
+    fn owner_revalidation_distinguishes_recovery_from_missing_mark() {
+        use lightning_domain::risk::{LiquidationRemainder, PositionSide};
+        let engine = RiskEngine::new();
+        let symbol = pack_str("BTC_USDT");
+        engine.initialize_account(7, 5);
+        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.record_liquidation_remainder(7, symbol, PositionSide::Long,
+            LiquidationRemainder { order_id: 88, qty_lots: 1 });
+        let case = AdlOwnerCase { symbol: "BTC_USDT".into(), ioc_order_id: "88".into(),
+            bankrupt_user_id: 7, bankrupt_epoch: "3".into(), decision_epoch: "4".into(),
+            user_id: 7, owner_epoch: "3".into(), version: "0".into(), side: 0,
+            qty_lots: 1, bankrupt: true };
+        let symbols = [(symbol, 1_000_000)];
+        let validate = || case.recheck(&engine, &symbols, 1, 3, 4, Duration::from_secs(5));
+        assert_eq!(validate(), AdlCheck::Retry);
+        engine.set_mark_price(symbol, 90, 1_000_000);
+        assert_eq!(validate(), AdlCheck::Eligible);
+        engine.set_mark_price(symbol, 100, 1_000_000);
+        assert_eq!(validate(), AdlCheck::Abort);
+        assert_eq!(case.recheck(&engine, &symbols, 1, 2, 4, Duration::from_secs(5)), AdlCheck::Retry);
+        assert_eq!(case.recheck(&engine, &symbols, 1, 4, 3, Duration::from_secs(5)), AdlCheck::Retry);
+        assert_eq!(case.recheck(&engine, &symbols, 1, 4, 5, Duration::from_secs(5)), AdlCheck::Abort);
+    }
 
     #[test]
     fn owner_snapshot_exposes_cash_and_refuses_fill_seeded_mark() {

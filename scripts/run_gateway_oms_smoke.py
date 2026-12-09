@@ -106,7 +106,8 @@ def main():
     legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
     liquidator_scenario = os.environ.get("OMS_SMOKE_LIQUIDATOR")
-    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial")
+    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner")
+    stale_adl_owner = liquidator_scenario == "adl-stale-owner"
     no_liquidity = liquidator_scenario == "no-liquidity"
     partial_liquidation = liquidator_scenario == "partial"
     isolated_case = liquidator_scenario == "isolated"
@@ -142,6 +143,10 @@ def main():
                    LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc?term-length=1m",
                    LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
                    MARK_MAX_JUMP_BPS="2000")
+
+    if stale_adl_owner:
+        env["LIQUIDATOR_VALIDATE_ADL"] = "1"
+        env["LIQUIDATOR_OWNER_EPOCH"] = "2"
 
     if partial_liquidation:
         env["LIQ_TRANCHE_BPS"] = "5000"
@@ -288,6 +293,30 @@ def main():
                     raise AssertionError(f"OMS accepted a direct client request: {response.status}")
             except OSError as error:
                 assert not isinstance(error, HTTPError), "OMS unexpectedly has an HTTP listener"
+
+        if stale_adl_owner:
+            sql("""
+                INSERT INTO adl_cases (symbol, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                    bankrupt_epoch, bankrupt_version, bankrupt_side, counterparty_user_id, counterparty_owner,
+                    counterparty_epoch, counterparty_version, decision_epoch, qty_lots)
+                VALUES ('BTC_USDT', 12, 5, 1, 1, 0, 0, 6, 0, 2, 0, 1, 1000000)
+            """)
+            wait_for(lambda: sql("SELECT status FROM adl_cases WHERE ioc_order_id = 12") == "aborted",
+                     "OMS rejected a case from the previous owner epoch", child_processes)
+            sql("""
+                INSERT INTO adl_cases (symbol, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                    bankrupt_epoch, bankrupt_version, bankrupt_side, counterparty_user_id, counterparty_owner,
+                    counterparty_epoch, counterparty_version, decision_epoch, qty_lots)
+                VALUES ('BTC_USDT', 13, 5, 1, 3, 0, 0, 6, 0, 2, 0, 2, 1000000),
+                       ('BTC_USDT', 14, 6, 0, 1, 0, 1, 5, 1, 1, 0, 1, 1000000)
+            """)
+            wait_for(lambda: sql("SELECT status FROM adl_cases WHERE ioc_order_id = 14") == "aborted",
+                     "OMS advanced past the newer case without changing it", child_processes)
+            assert sql("SELECT status FROM adl_cases WHERE ioc_order_id = 13") == "pending"
+            assert sql("SELECT count(*) FROM positions WHERE qty_lots = 1000000") == "2"
+            assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
+            print("OMS aborted an ADL case from a previous owner epoch")
+            return
 
         if no_liquidity:
             env["LIQUIDATOR_RECORD_ADL"] = "1"

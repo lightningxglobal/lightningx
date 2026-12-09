@@ -7,6 +7,7 @@ use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::channel::with_term_length;
 use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity_using, batch_stream, encode_batch_using};
+use liquidator::snapshot_claims::{SnapshotAssembler, claim_bytes};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
 use std::cell::RefCell;
@@ -27,11 +28,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outbound = RefCell::new(Vec::with_capacity(128));
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
     let plan_adl = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
+    let mut owner_count = None;
     let roster = if record_adl || shadow || indexed_live {
         match std::env::var("OMS_SHARD_COUNT") {
         Ok(value) => {
             let count = value.parse::<u16>()?;
             if !(1..=100).contains(&count) { return Err("invalid OMS_SHARD_COUNT".into()); }
+            owner_count = Some(count);
             let mut roster = Roster::new(count);
             if shadow || indexed_live { roster = roster.with_mark_boundaries(); }
             if indexed_live && !record_adl { roster = roster.without_adl(); }
@@ -89,9 +92,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let mut last_case_enqueued = None;
+    let mut snapshots = SnapshotAssembler::new(owner_count);
     let state_poll_fragments = if indexed_live { MAX_BATCH_RECORDS } else { 64 };
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, state_poll_fragments, |bytes| {
         if let Some(sweep) = Sweep::decode(bytes) {
+            snapshots.discard_through(sweep.owner, sweep.epoch, sweep.end);
             if let Some(roster) = roster.borrow_mut().as_mut() {
                 let now = Instant::now();
                 let crossings = roster.complete(sweep, now);
@@ -139,8 +144,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         let now = Instant::now();
-        match AccountFrame::decode(bytes) {
-            Ok(frame) => {
+        match snapshots.receive(bytes) {
+            Ok(Some(frame)) => {
                 for decision in assess(frame.cash_atoms, &frame.positions) {
                     if let Some(epoch) = output_epoch {
                         if let Decision::Liquidate { symbol, status } = decision {
@@ -164,6 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     roster.account(frame, Instant::now());
                 }
             }
+            Ok(None) => {}
             Err(_) => eprintln!("liquidator rejected invalid account frame"),
         }
     })?;
@@ -231,8 +237,10 @@ impl CommandOutput {
         for owner in 0..count {
             let stream = if batched { batch_stream(owner) } else { COMMAND_STREAM };
             let publication = client.add_exclusive_publication(channel, stream)?;
-            anyhow::ensure!(!batched || batch_capacity_using(batch_message_bytes(&publication), catalog.is_some()) > 0,
-                "Aeron message limit is too small for a liquidation batch");
+            let payload = publication.max_payload_length();
+            anyhow::ensure!(if batched { batch_capacity_using(payload, catalog.is_some()) > 0 }
+                else { payload >= liquidator::command::COMMAND_BYTES },
+                "Aeron claim cannot hold a liquidation command");
             owners.push((publication, PendingCommands::default()));
         }
         Ok(Self { epoch, batched, catalog, owners })
@@ -251,16 +259,11 @@ impl CommandOutput {
     fn flush(&mut self) -> anyhow::Result<usize> {
         let mut sent = 0;
         for (publisher, queue) in &mut self.owners {
-            sent += queue.flush(self.batched, batch_message_bytes(publisher), self.catalog.as_ref(),
-                |bytes| publisher.send(bytes))?;
+            sent += queue.flush(self.batched, publisher.max_payload_length(), self.catalog.as_ref(),
+                |bytes| claim_bytes(publisher, bytes))?;
         }
         Ok(sent)
     }
-}
-
-fn batch_message_bytes(publisher: &ExclusivePublisher) -> usize {
-    // The wrapper's fragmented offer accepts sizes strictly below the limit.
-    publisher.max_message_length().saturating_sub(1)
 }
 
 #[derive(Default)]
@@ -407,7 +410,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a dedicated Aeron IPC media driver"]
-    fn large_liquidation_batches_cross_fragments() {
+    fn large_liquidation_sets_use_claims_within_mtu() {
         use lightning_domain::risk::PositionSide;
         use liquidator::command::LiquidationBatch;
         use lightning_transport::wire::persist_event::pack_str;
@@ -422,20 +425,17 @@ mod tests {
             received.borrow_mut().push((bytes.len(), batch.commands().collect::<Vec<_>>()));
         }).unwrap();
         let publisher = client.add_exclusive_publication(channel, stream).unwrap();
-        let start = Instant::now();
-        while !publisher.is_connected() {
-            assert!(start.elapsed() < Duration::from_secs(2), "Aeron publication did not connect");
-            client.do_work();
-            std::thread::sleep(Duration::from_millis(1));
-        }
         let payload = publisher.max_payload_length();
-        assert!(payload < 3_294, "test requires fragmentation, max fragment payload is {payload}");
-        eprintln!("Aeron IPC max fragment payload is {payload} bytes");
+        assert_eq!(payload, 1376);
 
         let mut pending = PendingCommands::default();
         let mut next_user = 1;
-        for (count, wire_bytes, catalog) in [(64, 3_294, None), (128, 6_558, None),
-            (1, 81, None), (128, 3_742, Some(&instruments))] {
+        for (count, wire_bytes, catalog) in [
+            (64, &[1356, 1356, 642][..], None),
+            (128, &[1356, 1356, 1356, 1356, 1254], None),
+            (1, &[81], None),
+            (128, &[1364, 1364, 1074], Some(&instruments)),
+        ] {
             let mut expected: Vec<_> = (next_user..next_user + count as i64).map(|user_id| LiquidationCommand {
                 owner: 1, owner_epoch: 2, liquidator_epoch: 3, sequence: user_id as u64,
                 user_id, trading_account_no: 0, account_version: 7, symbol: pack_str("BTC_USDT"),
@@ -443,19 +443,22 @@ mod tests {
             }).collect();
             next_user += count as i64;
             for &command in &expected { pending.push(command, true); }
-            assert_eq!(pending.flush(true, batch_message_bytes(&publisher), catalog, |bytes| publisher.send(bytes)).unwrap(), count);
             if catalog.is_some() {
                 expected.iter_mut().for_each(|command| command.sequence = 0);
             }
 
             let start = Instant::now();
-            while received.borrow().is_empty() {
+            loop {
                 assert!(start.elapsed() < Duration::from_secs(2), "batch of {count} did not arrive");
                 client.do_work();
+                pending.flush(true, payload, catalog, |bytes| claim_bytes(&publisher, bytes)).unwrap();
                 sub.poll();
+                if received.borrow().len() == wire_bytes.len() { break; }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            assert_eq!(received.borrow_mut().pop(), Some((wire_bytes, expected)));
+            let records = received.take();
+            assert_eq!(records.iter().map(|(size, _)| *size).collect::<Vec<_>>(), wire_bytes);
+            assert_eq!(records.into_iter().flat_map(|(_, commands)| commands).collect::<Vec<_>>(), expected);
         }
     }
 

@@ -3,7 +3,7 @@ use crate::catalog::InstrumentCatalog;
 use lightning_domain::risk::PositionSide;
 
 pub const COMMAND_STREAM: i32 = 90_001;
-const LENGTH: usize = 77;
+pub const COMMAND_BYTES: usize = 77;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiquidationCommand {
@@ -44,8 +44,8 @@ impl LiquidationCommand {
             .map(|p| self.qty_lots.min(p.qty_lots))
     }
 
-    pub fn encode(&self) -> [u8; LENGTH] {
-        let mut b = [0; LENGTH];
+    pub fn encode(&self) -> [u8; COMMAND_BYTES] {
+        let mut b = [0; COMMAND_BYTES];
         // SBE fixed block length, template 2, schema 81, version 1.
         b[..8].copy_from_slice(&[69, 0, 2, 0, 81, 0, 1, 0]);
         b[8..10].copy_from_slice(&self.owner.to_le_bytes());
@@ -77,7 +77,7 @@ impl LiquidationCommand {
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() != LENGTH || b[..8] != [69, 0, 2, 0, 81, 0, 1, 0] { return None; }
+        if b.len() != COMMAND_BYTES || b[..8] != [69, 0, 2, 0, 81, 0, 1, 0] { return None; }
         Self::decode_record(
             u16::from_le_bytes(b[8..10].try_into().ok()?),
             u64::from_le_bytes(b[10..18].try_into().ok()?),

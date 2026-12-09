@@ -1,7 +1,8 @@
-use aeron_wrapper::{AeronClient, Pub};
+use aeron_wrapper::{AeronClient, Error, Pub};
 use lightning_domain::risk::PositionSide;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::command::{LiquidationBatch, batch_stream};
+use liquidator::snapshot_claims::{AccountClaims, claim_bytes};
 use liquidator::wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep};
 use liquidator::{MarginMode, Position};
 use std::cell::RefCell;
@@ -14,6 +15,21 @@ impl Drop for Liquidator {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+fn publish(client: &AeronClient, mut send: impl FnMut() -> Result<(), Error>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        client.do_work();
+        match send() {
+            Ok(()) => return,
+            Err(Error::BackPressured | Error::NotConnected) => {
+                assert!(Instant::now() < deadline, "Aeron claim did not complete");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("Aeron claim failed: {error}"),
+        }
     }
 }
 
@@ -43,19 +59,6 @@ fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
         .env("OMS_SHARD_COUNT", "2")
         .env_remove("LIQUIDATOR_RECORD_ADL")
         .spawn().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !(snapshots.is_connected() && marks.is_connected() && orders.is_connected()) {
-        assert!(Instant::now() < deadline, "liquidator did not connect");
-        assert!(process.0.try_wait().unwrap().is_none());
-        client.do_work();
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    // A dedicated driver with 4 KiB file pages maps three terms plus metadata per publication.
-    let mut log_sizes: Vec<_> = std::fs::read_dir(std::path::Path::new(&directory).join("publications"))
-        .unwrap().map(|entry| entry.unwrap().metadata().unwrap().len()).collect();
-    log_sizes.sort_unstable();
-    assert_eq!(log_sizes, [201_330_688, 201_330_688, 402_657_280, 402_657_280]);
-
     let symbol = [1; 16];
     // User 7 has a lower trigger, so the price index emits snapshot 2 before snapshot 1.
     for (user_id, sequence, collateral_atoms) in [(5, 1, 6), (7, 2, 11)] {
@@ -69,10 +72,22 @@ fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
                 liquidation_remainder: None, bankruptcy_ticks: None,
             }],
         };
-        snapshots.send(&snapshot.encode().unwrap()).unwrap();
+        let mut snapshot = snapshot;
+        let template = snapshot.positions[0];
+        snapshot.positions.extend((2..=16).map(|id| Position { symbol: [id; 16], ..template }));
+        assert!(snapshot.encode().unwrap().len() > snapshots.max_payload_length());
+        let mut claims = AccountClaims::new(&snapshot, false).unwrap();
+        publish(&client, || claims.publish(&snapshots));
     }
-    snapshots.send(&Sweep { owner: 1, epoch: 1, first: 1, end: 3 }.encode()).unwrap();
-    marks.send(&MarkFrame { owner: 1, epoch: 1, sequence: 1, symbol, price_ticks: Some(100) }.encode()).unwrap();
+    let sweep = Sweep { owner: 1, epoch: 1, first: 1, end: 3 }.encode();
+    publish(&client, || claim_bytes(&snapshots, &sweep));
+    let mark = MarkFrame { owner: 1, epoch: 1, sequence: 1, symbol, price_ticks: Some(100) }.encode();
+    publish(&client, || claim_bytes(&marks, &mark));
+    // A dedicated driver with 4 KiB file pages maps three terms plus metadata per publication.
+    let mut log_sizes: Vec<_> = std::fs::read_dir(std::path::Path::new(&directory).join("publications"))
+        .unwrap().map(|entry| entry.unwrap().metadata().unwrap().len()).collect();
+    log_sizes.sort_unstable();
+    assert_eq!(log_sizes, [201_330_688, 201_330_688, 402_657_280, 402_657_280]);
     for _ in 0..10 {
         client.do_work();
         orders.poll();
@@ -80,7 +95,8 @@ fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(output.borrow().is_empty());
-    marks.send(&MarkFrame { owner: 1, epoch: 1, sequence: 2, symbol, price_ticks: Some(90) }.encode()).unwrap();
+    let mark = MarkFrame { owner: 1, epoch: 1, sequence: 2, symbol, price_ticks: Some(90) }.encode();
+    publish(&client, || claim_bytes(&marks, &mark));
     let deadline = Instant::now() + Duration::from_secs(2);
     while output.borrow().len() < 2 {
         assert!(Instant::now() < deadline, "mark crossing did not emit both positions");

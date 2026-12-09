@@ -22,6 +22,7 @@ def run(driver, oms_test, liquidator):
     with tempfile.TemporaryDirectory(prefix="liquidator-ipc-") as tmp, ExitStack() as resources:
         root = Path(tmp)
         env = dict(os.environ, AERON_DIR=str(root / "aeron"), AERON_THREADING_MODE="SHARED",
+                   AERON_TIMER_INTERVAL="100ms", AERON_CLIENT_LIVENESS_TIMEOUT="1500ms",
                    LIQUIDATOR_STATE_CHANNEL="aeron:ipc", LIQUIDATOR_OWNER_EPOCH="2", OMS_SHARD_COUNT="2")
         children = {}
 
@@ -62,6 +63,13 @@ def run(driver, oms_test, liquidator):
         until(lambda: any("shadow cross mark owner=1 epoch=2" in line
                           and "accounts=[(9, LiquidationPending)]" in line
                           for line in (root / "shadow").read_text().splitlines()))
+        # Let the driver reap the stopped subscriber while the producer remains live.
+        stop(children.pop("shadow"))
+        time.sleep(1.8)
+        start("shadow-restart", liquidator)
+        until(lambda: any("shadow cross mark owner=1 epoch=2" in line
+                          and "accounts=[(9, LiquidationPending)]" in line
+                          for line in (root / "shadow-restart").read_text().splitlines()))
         owner.stdin.close()
         if owner.wait(timeout=3) != 0:
             raise RuntimeError((root / "owner").read_text())

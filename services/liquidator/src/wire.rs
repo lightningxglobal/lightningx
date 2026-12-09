@@ -4,6 +4,7 @@ use super::{MarginMode, Position, PositionSide};
 
 pub const STATE_STREAM: i32 = 90_000;
 pub const MARK_STREAM: i32 = 90_002;
+pub const MARK_FRAME_BYTES: usize = 50;
 
 const HEADER: usize = 8;
 const ACCOUNT_BLOCK: u16 = 44;
@@ -14,6 +15,8 @@ const VERSION: u16 = 3;
 const ADL_VERSION: u16 = 4;
 const ADL_ACCOUNT_BLOCK: u16 = ACCOUNT_BLOCK + 8;
 const ADL_POSITION_BLOCK: u16 = POSITION_BLOCK + 8;
+pub(crate) const MAX_ACCOUNT_FRAME_BYTES: usize = HEADER + ADL_ACCOUNT_BLOCK as usize + 4
+    + u16::MAX as usize * ADL_POSITION_BLOCK as usize;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidAccountFrame;
@@ -221,8 +224,8 @@ pub struct MarkFrame {
 }
 
 impl MarkFrame {
-    pub fn encode(self) -> [u8; 50] {
-        let mut bytes = [0; 50];
+    pub fn encode(self) -> [u8; MARK_FRAME_BYTES] {
+        let mut bytes = [0; MARK_FRAME_BYTES];
         bytes[..8].copy_from_slice(&[42, 0, 4, 0, 81, 0, 1, 0]);
         bytes[8..10].copy_from_slice(&self.owner.to_le_bytes());
         bytes[10..18].copy_from_slice(&self.epoch.to_le_bytes());
@@ -233,7 +236,7 @@ impl MarkFrame {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != 50 || bytes[..8] != [42, 0, 4, 0, 81, 0, 1, 0] {
+        if bytes.len() != MARK_FRAME_BYTES || bytes[..8] != [42, 0, 4, 0, 81, 0, 1, 0] {
             return None;
         }
         let price = i64::from_le_bytes(bytes[42..50].try_into().ok()?);

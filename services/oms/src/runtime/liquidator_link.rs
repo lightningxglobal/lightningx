@@ -9,6 +9,7 @@ use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFra
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::channel::with_term_length;
 use liquidator::command::LiquidationCommand;
+use liquidator::snapshot_claims::{AccountClaims, MIN_SNAPSHOT_CLAIM_BYTES, claim_bytes};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::Ordering};
@@ -73,52 +74,53 @@ pub(super) fn start_shadow(
     anyhow::ensure!(epoch > 0, "invalid liquidator owner epoch");
     let symbols = configured_symbols(configured);
     let adl_inputs = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
-    start_mark_publication(engine.clone(), &symbols, channel.clone(), shard, epoch, max_age)?;
+    let client = AeronClient::new(&aeron_dir())?;
+    let publisher = client.add_exclusive_publication(&channel, STATE_STREAM)?;
+    anyhow::ensure!(publisher.max_payload_length() >= MIN_SNAPSHOT_CLAIM_BYTES,
+        "Aeron claim cannot hold a liquidator account segment");
+    start_mark_publication(engine.clone(), &symbols, &channel, shard, epoch, max_age)?;
     std::thread::Builder::new().name("liq-state".into()).spawn(move || {
         let run = || -> anyhow::Result<()> {
-            let client = AeronClient::new(&aeron_dir())?;
-            let mut publisher = client.add_exclusive_publication(&channel, STATE_STREAM)?;
             let mut sequence = 0u64;
             let mut next_user = None;
             loop {
                 client.do_work();
-                if publisher.is_connected() {
-                    let mut users: Vec<_> = engine.positions.iter().map(|p| p.key().0)
-                        .filter(|uid| *uid > 0 && *uid % i64::from(count) == i64::from(shard)).collect();
-                    order_users(&mut users, next_user.take());
-                    let first = sequence + 1;
-                    let mut complete = true;
-                    for uid in users {
-                        let frame = {
-                            let Ok(_guard) = user_state_lock(&locks, uid).state.try_lock() else {
-                                complete = false;
-                                continue;
-                            };
-                            snapshot(&engine, &symbols, shard, epoch, sequence + 1, uid, max_age, adl_inputs)
-                        };
-                        if let Some(frame) = frame {
-                            let bytes = frame.encode_with_adl_inputs(adl_inputs)
-                                .map_err(|_| anyhow::anyhow!("oversized liquidator snapshot"))?;
-                            match publisher.send(&bytes) {
-                                Ok(()) => sequence += 1,
-                                Err(Error::NotConnected | Error::BackPressured) => {
-                                    complete = false;
-                                    next_user = Some(uid);
-                                    break;
-                                }
-                                Err(e) => return Err(e.into()),
-                            }
-                        } else {
+                let mut users: Vec<_> = engine.positions.iter().map(|p| p.key().0)
+                    .filter(|uid| *uid > 0 && *uid % i64::from(count) == i64::from(shard)).collect();
+                order_users(&mut users, next_user.take());
+                let first = sequence + 1;
+                let mut complete = true;
+                for uid in users {
+                    let frame = {
+                        let Ok(_guard) = user_state_lock(&locks, uid).state.try_lock() else {
                             complete = false;
-                        }
-                    }
-                    if complete {
-                        let marker = Sweep { owner: shard, epoch, first, end: sequence + 1 };
-                        match publisher.send(&marker.encode()) {
-                            Ok(()) => sequence = marker.end,
-                            Err(Error::NotConnected | Error::BackPressured) => {}
+                            continue;
+                        };
+                        snapshot(&engine, &symbols, shard, epoch, sequence + 1, uid, max_age, adl_inputs)
+                    };
+                    if let Some(frame) = frame {
+                        let mut claims = AccountClaims::new(&frame, adl_inputs)
+                            .map_err(|_| anyhow::anyhow!("account snapshot exceeds its wire format"))?;
+                        match publish_state(&client, || claims.publish(&publisher)) {
+                            Ok(()) => sequence += 1,
+                            Err(Error::NotConnected) => {
+                                complete = false;
+                                next_user = Some(uid);
+                                break;
+                            }
                             Err(e) => return Err(e.into()),
                         }
+                    } else {
+                        complete = false;
+                    }
+                }
+                if complete {
+                    let marker = Sweep { owner: shard, epoch, first, end: sequence + 1 };
+                    let bytes = marker.encode();
+                    match publish_state(&client, || claim_bytes(&publisher, &bytes)) {
+                        Ok(()) => sequence = marker.end,
+                        Err(Error::NotConnected) => {}
+                        Err(e) => return Err(e.into()),
                     }
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -131,78 +133,85 @@ pub(super) fn start_shadow(
     Ok(())
 }
 
+fn publish_state(client: &AeronClient, mut claim: impl FnMut() -> Result<(), Error>) -> Result<(), Error> {
+    loop {
+        client.do_work();
+        match claim() {
+            Err(Error::BackPressured) => std::thread::sleep(Duration::from_millis(1)),
+            result => return result,
+        }
+    }
+}
+
 fn start_mark_publication(
-    engine: Arc<RiskEngine>, symbols: &[([u8; 16], i64)], channel: String,
+    engine: Arc<RiskEngine>, symbols: &[([u8; 16], i64)], channel: &str,
     owner: u16, epoch: u64, max_age: Duration,
 ) -> anyhow::Result<()> {
     let symbols: Vec<_> = symbols.iter().map(|(symbol, _)| *symbol).collect();
     let mut notices = engine.subscribe_mark_notices();
+    let client = AeronClient::new(&aeron_dir())?;
+    let publication = client.add_exclusive_publication(channel, MARK_STREAM)?;
+    anyhow::ensure!(publication.max_payload_length() >= liquidator::wire::MARK_FRAME_BYTES,
+        "Aeron claim cannot hold a liquidator mark frame");
     std::thread::Builder::new().name("liq-mark".into()).spawn(move || {
         let mut run = || -> anyhow::Result<()> {
             use tokio::sync::broadcast::error::TryRecvError;
 
-            let client = AeronClient::new(&aeron_dir())?;
-            let mut publication = client.add_exclusive_publication(&channel, MARK_STREAM)?;
             let mut sequence = 0;
-            let mut pending = std::collections::VecDeque::new();
+            let reset = ([0; 16], None);
+            let mut pending = std::collections::VecDeque::from([reset]);
             let mut last_sent = std::collections::BTreeMap::new();
-            let mut connected = false;
             let mut next_expiry_check = std::time::Instant::now();
             loop {
                 client.do_work();
                 let mut sent = 0;
-                if publication.is_connected() {
-                    if !connected {
-                        pending.push_front(([0; 16], None));
-                        connected = true;
-                    }
-                    for _ in 0..256 {
-                        let (symbol, price_ticks) = match pending.pop_front() {
-                            Some(event) => event,
-                            None => match notices.try_recv() {
-                                Ok(event) => event,
-                                Err(TryRecvError::Lagged(_)) => ([0; 16], None),
-                                Err(TryRecvError::Empty) => break,
-                                Err(TryRecvError::Closed) => return Ok(()),
-                            },
-                        };
-                        let frame = MarkFrame { owner, epoch, sequence: sequence + 1, symbol, price_ticks };
-                        match publication.send(&frame.encode()) {
-                            Ok(()) => {
-                                sequence = frame.sequence;
-                                sent += 1;
-                                if symbol == [0; 16] {
-                                    last_sent.clear();
-                                    next_expiry_check = std::time::Instant::now();
-                                } else {
-                                    last_sent.insert(symbol, price_ticks);
-                                }
-                            }
-                            Err(Error::NotConnected | Error::BackPressured) => {
-                                pending.push_front((symbol, price_ticks));
-                                break;
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                    let now = std::time::Instant::now();
-                    if pending.is_empty() && notices.is_empty() && now >= next_expiry_check {
-                        for &symbol in &symbols {
-                            let price = engine.liquidation_mark_ticks(&symbol, max_age);
-                            match last_sent.get(&symbol) {
-                                None => pending.push_back((symbol, price)),
-                                Some(Some(_)) if price.is_none() => pending.push_back((symbol, None)),
-                                Some(previous) if *previous == price => pending.push_back((symbol, price)),
-                                _ => {}
+                for _ in 0..256 {
+                    let (symbol, price_ticks) = match pending.pop_front() {
+                        Some(event) => event,
+                        None => match notices.try_recv() {
+                            Ok(event) => event,
+                            Err(TryRecvError::Lagged(_)) => reset,
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Closed) => return Ok(()),
+                        },
+                    };
+                    let frame = MarkFrame { owner, epoch, sequence: sequence + 1, symbol, price_ticks };
+                    match claim_bytes(&publication, &frame.encode()) {
+                        Ok(()) => {
+                            sequence = frame.sequence;
+                            sent += 1;
+                            if (symbol, price_ticks) == reset {
+                                last_sent.clear();
+                                next_expiry_check = std::time::Instant::now();
+                            } else {
+                                last_sent.insert(symbol, price_ticks);
                             }
                         }
-                        next_expiry_check = now + Duration::from_millis(100);
+                        Err(Error::BackPressured) => {
+                            pending.push_front((symbol, price_ticks));
+                            break;
+                        }
+                        Err(Error::NotConnected) => {
+                            pending.clear();
+                            pending.push_back(reset);
+                            notices = notices.resubscribe();
+                            break;
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                } else {
-                    // Queue data accumulated while disconnected is not a current quote.
-                    connected = false;
-                    pending.clear();
-                    notices = notices.resubscribe();
+                }
+                let now = std::time::Instant::now();
+                if pending.is_empty() && notices.is_empty() && now >= next_expiry_check {
+                    for &symbol in &symbols {
+                        let price = engine.liquidation_mark_ticks(&symbol, max_age);
+                        match last_sent.get(&symbol) {
+                            None => pending.push_back((symbol, price)),
+                            Some(Some(_)) if price.is_none() => pending.push_back((symbol, None)),
+                            Some(previous) if *previous == price => pending.push_back((symbol, price)),
+                            _ => {}
+                        }
+                    }
+                    next_expiry_check = now + Duration::from_millis(100);
                 }
                 if sent == 0 {
                     std::thread::sleep(Duration::from_millis(1));

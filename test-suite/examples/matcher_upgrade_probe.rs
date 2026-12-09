@@ -5,6 +5,7 @@ use lightning_transport::aeron::aeron_transport::DeskOrderPublisher;
 use lightning_transport::wire::sbe::{self, CancelOrderRequest, NewOrderRequest};
 use std::cell::RefCell;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,11 +17,16 @@ const CROSS: u64 = 2 * BASE;
 const LOTS: i64 = 100_000;
 const SYMBOL: [u8; 16] = *b"BTC_USDT\0\0\0\0\0\0\0\0";
 
+// On Linux Aeron uses CLOCK_MONOTONIC, the same clock as Python monotonic_ns.
+fn timestamp() -> i64 { unsafe { aeron_wrapper::bindings::aeron::aeron_nano_clock() } }
+
 fn sender(desk: usize, client: Arc<AeronClient>) {
     let mut publisher = DeskOrderPublisher::new(client, IPC, 10000).unwrap();
     let stream = 200 + desk as i32;
+    let mut samples = std::env::var_os("MATCHER_TEST_PHASE_TIMING").map(|_| Vec::with_capacity(65536));
     let mut crossing_done = false;
-    let offer_cross = |publisher: &mut DeskOrderPublisher, order_id, cancel| {
+    let offer_cross = |publisher: &mut DeskOrderPublisher, samples: &mut Option<Vec<_>>, order_id, cancel| {
+        if let Some(rows) = samples { rows.push((order_id, cancel, timestamp())); }
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             publisher.do_work();
@@ -38,22 +44,26 @@ fn sender(desk: usize, client: Arc<AeronClient>) {
         }
     };
     if desk == 1 {
-        offer_cross(&mut publisher, CROSS, false);
+        offer_cross(&mut publisher, &mut samples, CROSS, false);
     } else {
         while !Path::new("maker-accepted").exists() { publisher.do_work(); std::thread::sleep(Duration::from_millis(1)); }
-        offer_cross(&mut publisher, CROSS+1, false);
+        offer_cross(&mut publisher, &mut samples, CROSS+1, false);
     }
     let mut pairs = 0u64;
     let mut due = Instant::now();
     while !Path::new("stop").exists() {
         if !crossing_done && ((desk == 0 && Path::new("finish-cross").exists())
             || (desk == 1 && Path::new("second-cross-filled").exists())) {
-            offer_cross(&mut publisher, if desk == 0 { CROSS+2 } else { CROSS }, desk == 1);
+            offer_cross(&mut publisher, &mut samples, if desk == 0 { CROSS+2 } else { CROSS }, desk == 1);
             crossing_done = true;
         }
         let id = BASE * desk as u64 + 2 * pairs + 1;
         let deadline = Instant::now() + Duration::from_secs(15);
         for second in [false, true] {
+            if let Some(rows) = &mut samples {
+                let cancel = desk == 1 && second;
+                rows.push((id + u64::from(second && !cancel), cancel, timestamp()));
+            }
             loop {
                 publisher.do_work();
                 let result = if desk == 1 && second {
@@ -80,6 +90,11 @@ fn sender(desk: usize, client: Arc<AeronClient>) {
             std::thread::sleep(delay);
         }
     }
+    if let Some(rows) = samples {
+        let mut out = BufWriter::new(fs::File::create(format!("sends-{desk}")).unwrap());
+        for (id,cancel,t) in rows { writeln!(out, "{id} {} {t}", u8::from(cancel)).unwrap(); }
+        out.flush().unwrap();
+    }
     let tmp = format!("pairs-{desk}.tmp");
     fs::write(&tmp, pairs.to_string()).unwrap();
     fs::rename(tmp, format!("pairs-{desk}")).unwrap();
@@ -90,11 +105,15 @@ fn receiver(client: Arc<AeronClient>) {
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
     let qty = rules.lots_to_quantity(LOTS);
     let private_trades = Rc::new(RefCell::new(Vec::new()));
+    let timing = std::env::var_os("MATCHER_TEST_PHASE_TIMING").is_some();
+    let received_at = [Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(Vec::new()))];
     let mut subscriptions = Vec::new();
     for (desk, history) in updates.iter().enumerate() {
         let history = history.clone();
         let private = private_trades.clone();
+        let times = received_at[desk].clone();
         subscriptions.push(client.add_subscription(IPC, 200 + desk as i32, 256, move |frame: &[u8]| {
+            if timing { times.borrow_mut().push(timestamp()); }
             let m = sbe::decode_order_update(frame).unwrap();
             let (id, kind) = (m.order_id, m.kind);
             if id >= CROSS {
@@ -169,6 +188,15 @@ fn receiver(client: Arc<AeronClient>) {
                 if quiet_since.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(200) { continue; }
                 for (desk, pairs) in [a, b].into_iter().enumerate() {
                     let actual = updates[desk].borrow();
+                    if timing {
+                        let times = received_at[desk].borrow();
+                        assert_eq!(times.len(), actual.len());
+                        let mut out = BufWriter::new(fs::File::create(format!("receives-{desk}")).unwrap());
+                        for (row,t) in actual.iter().zip(times.iter()) {
+                            writeln!(out, "{} {} {t}", row.1, row.2).unwrap();
+                        }
+                        out.flush().unwrap();
+                    }
                     let kinds = if desk == 0 { vec![OrderUpdateKind::Accepted, OrderUpdateKind::TakerExecution, OrderUpdateKind::Filled] }
                                 else { vec![OrderUpdateKind::Accepted, OrderUpdateKind::Canceled] };
                     for (i, &(seq, _, _, _)) in actual.iter().enumerate() { assert_eq!(seq, i as u64+1); }

@@ -90,7 +90,7 @@ def drill(args, root, cleanup):
         return 'AeronClient started' in (root/'pg-writer.log').read_text()
     wait(migrated, 'PG schema')
     terminate(pg_writer)
-    ingress = start('ingress', [args.engine], dict(MATCHER_ROLE='ingress', MATCHER_VERSION='v1',
+    ingress = start('ingress', [args.ingress or args.engine], dict(MATCHER_ROLE='ingress', MATCHER_VERSION='v1',
         **({'ENGINE_MATCH_CORES':cores[0]} if cores[0] else {})))
     def ingress_ready():
         if ingress.poll() is not None:
@@ -112,6 +112,9 @@ def drill(args, root, cleanup):
         admin_port = sock.getsockname()[1]
     admin_cmd = [sys.executable, Path(__file__).resolve().parents[1]/'scripts/matcher_admin.py',
                  config, '--port', str(admin_port)]
+    if args.phase_timing:
+        admin_cmd[1] = Path(__file__).with_name('matcher_phase_timing.py').resolve()
+        env['MATCHER_TEST_PHASE_TIMING'] = '1'
     admin = start('admin', admin_cmd)
 
     def api(route, body=None):
@@ -266,22 +269,31 @@ def drill(args, root, cleanup):
     wait(lambda: all(status()[slot]['seq'] == final for slot in ('ingress','a','b')), 'both workers caught up')
     ingress.send_signal(signal.SIGINT)
     assert ingress.wait(timeout=10) == 0
-    report = sp.check_output([args.engine,'verify-input-wal',root/'wal/10000.wal','BTC_USDT','711','1'],text=True)
+    report = sp.check_output([args.ingress or args.engine,'verify-input-wal',root/'wal/10000.wal','BTC_USDT','711','1'],text=True)
     assert report.strip() == f'last_sequence={final}'
     print(report.strip(), flush=True)
+    if args.phase_timing:
+        from matcher_phase_timing import summarize
+        for desk in range(2):
+            summarize(root, desk)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ['engine','replacement','pg-writer','driver','probe']:
         parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
+    parser.add_argument('--ingress', type=lambda s: Path(s).resolve(strict=True), help='fixed ingress binary, defaults to --engine')
     parser.add_argument('--cores', help='optional ingress,a,b worker CPU numbers')
+    parser.add_argument('--phase-timing', action='store_true',
+                        help='group command-to-response and receive gaps by observed admin operation')
     parser.add_argument('--restart-admin', action='store_true', help='terminate the HTTP controller and resume the upgrade with its original operation ID')
     parser.add_argument('--continuous-observer', action='store_true', help='read reports throughout the handoff')
     parser.add_argument('--cancel-blocked-drain', action='store_true',
                         help='withhold the trade subscription and cancel a held handoff; needs resume-capable ingress')
     args = parser.parse_args()
-    for tag, path in [('v1', args.engine), ('v2', args.replacement)]:
+    if args.phase_timing and (not args.continuous_observer or args.restart_admin or args.cancel_blocked_drain):
+        parser.error('--phase-timing requires --continuous-observer and an uninterrupted control run')
+    for tag, path in [('ingress', args.ingress or args.engine), ('v1', args.engine), ('v2', args.replacement)]:
         print(tag, 'sha256', hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
     if args.engine.samefile(args.replacement):
         parser.error('supply an independently staged replacement executable')

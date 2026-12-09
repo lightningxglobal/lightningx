@@ -1,4 +1,4 @@
-"""Test-only timing for matcher_upgrade.py on Linux. All three processes use CLOCK_MONOTONIC."""
+"""Test-only timing for the two-slot Linux drill using CLOCK_MONOTONIC."""
 import argparse
 from collections import defaultdict
 import json
@@ -15,6 +15,7 @@ def timed_admin(config, port):
         def __init__(self, settings):
             super().__init__(settings)
             self.windows = []
+            self.held_at = {}
 
         def call(self, slot, symbol, /, cmd='status', **params):
             start = monotonic_ns()
@@ -22,9 +23,11 @@ def timed_admin(config, port):
             if cmd == 'snapshot':
                 self.windows.append(('snapshot', start, monotonic_ns()))
             elif cmd == 'hold':
-                self.held_at = start
-            elif cmd == 'release':
-                self.windows.append(('handoff', self.held_at, monotonic_ns()))
+                self.held_at.setdefault(symbol, start)
+            elif cmd == 'release' and symbol in self.held_at:
+                self.windows.append(('handoff', self.held_at.pop(symbol), monotonic_ns()))
+            elif cmd == 'resume':
+                self.held_at.pop(symbol, None)
             return result
 
         def until(self, test, detail):

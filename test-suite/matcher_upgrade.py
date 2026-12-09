@@ -61,12 +61,12 @@ def drill(args, root, cleanup):
     (root/'wal').mkdir()
     if args.cores:
         cores = args.cores.split(',')
-        if len(cores) != 3 or len(set(cores)) != 3:
-            raise ValueError('--cores requires three distinct ingress,a,b core numbers')
+        if len(cores) != 2 or len(set(cores)) != 2:
+            raise ValueError('--cores requires two distinct a,b core numbers')
     else:
-        cores = [None]*3
+        cores = [None]*2
     worker_env = {}
-    for i, slot in enumerate(('a','b'), 1):
+    for i, slot in enumerate(('a','b')):
         dr = root/f'dr-{slot}'
         dr.mkdir()
         worker_env[slot] = dict(MATCHER_DR_DIR=str(dr))
@@ -90,20 +90,18 @@ def drill(args, root, cleanup):
         return 'AeronClient started' in (root/'pg-writer.log').read_text()
     wait(migrated, 'PG schema')
     terminate(pg_writer)
-    ingress = start('ingress', [args.ingress or args.engine], dict(MATCHER_ROLE='ingress', MATCHER_VERSION='v1',
-        **({'ENGINE_MATCH_CORES':cores[0]} if cores[0] else {})))
-    def ingress_ready():
-        if ingress.poll() is not None:
-            raise RuntimeError(f'ingress exited {ingress.returncode}')
-        try:
-            sessions = [int((root/'wal'/f'10000.{i}.session').read_text()) for i in range(2)]
-        except (FileNotFoundError, ValueError):
-            return False
-        return all(-2**31 <= value < 2**31 for value in sessions) and (root/'wal/10000.origin/0.sbe').exists()
-    wait(ingress_ready, 'both IPC sessions and ingress origin')
     initial = {}
     for slot in ('a','b'):
-        initial[slot] = start(slot, [args.engine], dict(MATCHER_ROLE=slot, MATCHER_VERSION='v1') | worker_env[slot])
+        extra = dict(MATCHER_ROLE=slot, MATCHER_VERSION='v1') | worker_env[slot]
+        if slot == 'a':
+            extra['MATCHER_INIT_HISTORY'] = '1'
+        initial[slot] = start(slot, [args.engine], extra)
+        if slot == 'a':
+            def initialized():
+                if initial['a'].poll() is not None:
+                    raise RuntimeError(f"initial writer exited {initial['a'].returncode}")
+                return (root/'wal/10000.origin/0.sbe').exists()
+            wait(initialized, 'snapshot origin from slot a')
     config = root/'config.json'
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0))
@@ -128,7 +126,7 @@ def drill(args, root, cleanup):
             raise RuntimeError(f'{route}: {exc.read().decode()}') from exc
 
     def booted():
-        for child in [ingress, *initial.values()]:
+        for child in initial.values():
             if child.poll() is not None:
                 raise RuntimeError(f'engine {child.pid} exited {child.returncode}')
         try:
@@ -152,7 +150,7 @@ def drill(args, root, cleanup):
         with ThreadPoolExecutor(max_workers=1) as executor:
             role = executor.submit(api, 'role', body)
             def held():
-                if status()['ingress']['active'] is not None:
+                if status()['a']['accepting']:
                     return None
                 operation = api('operations/blocked')
                 return operation if operation['phase'] == 'drain' else None
@@ -170,8 +168,8 @@ def drill(args, root, cleanup):
                 raise AssertionError('undrained handoff unexpectedly granted')
         resumed = status()
         assert resumed['a']['primary'] and resumed['a']['epoch'] == 1
-        assert not resumed['b']['primary'] and resumed['ingress']['active'] == 'a'
-        print('cancelled held ingress at', pending['cuts']['BTC_USDT'], 'same-fill order update delivered', flush=True)
+        assert not resumed['b']['primary'] and resumed['a']['accepting']
+        print('cancelled held primary at', pending['cuts']['BTC_USDT'], 'same-fill order update delivered', flush=True)
         (root/'defer-trades').unlink()
     wait(lambda: min(status()['a']['outputs']) > 100, 'output on both OMS streams')
     if not args.continuous_observer:
@@ -250,10 +248,10 @@ def drill(args, root, cleanup):
         return result['cuts']['BTC_USDT']
     first = change('role',dict(id='promote-b', slot='b', role='master', epoch=1))
     assert status()['b']['primary'] and not status()['a']['primary']
-    wait(lambda: status()['ingress']['seq'] > first+500, 'continued traffic on b')
+    wait(lambda: status()['b']['seq'] > first+500, 'continued traffic on b')
     second = change('role',dict(id='demote-b', slot='b', role='slave', epoch=2))
     assert status()['a']['primary'] and not status()['b']['primary']
-    wait(lambda: status()['ingress']['seq'] > second+500, 'continued traffic on a')
+    wait(lambda: status()['a']['seq'] > second+500, 'continued traffic on a')
     last = change('upgrade',dict(id='upgrade-both', slot='b', epoch=3, version='v2'))
     current = status()
     for slot in ('a','b'):
@@ -262,7 +260,7 @@ def drill(args, root, cleanup):
         assert node['version'] == 'v2' and node['primary'] == (slot == 'b')
         assert Path(f"/proc/{node['pid']}/exe").resolve() == args.replacement
         assert list((root/f'dr-{slot}'/'BTC_USDT').glob('*.sbe'))
-    wait(lambda: status()['ingress']['seq'] > last+500, 'continued traffic after full replacement')
+    wait(lambda: status()['b']['seq'] > last+500, 'continued traffic after full replacement')
     if not args.continuous_observer:
         # Both original processes have exited and cannot hold old publication handles.
         (root/'pause').unlink()
@@ -275,11 +273,18 @@ def drill(args, root, cleanup):
     print((root/'observer.log').read_text().strip(), flush=True)
     pairs = [int((root/f'pairs-{i}').read_text()) for i in range(2)]
     final = 2*sum(pairs) + 4
-    wait(lambda: all(status()[slot]['seq'] == final for slot in ('ingress','a','b')), 'both workers caught up')
-    ingress.send_signal(signal.SIGINT)
-    assert ingress.wait(timeout=10) == 0
-    # An old worker must be able to recover the complete WAL produced by a newer ingress.
-    for binary in dict.fromkeys((args.ingress or args.engine, args.engine)):
+    wait(lambda: all(status()[slot]['seq'] == final for slot in ('a','b')), 'both workers caught up')
+    wait(lambda: status()['b']['durable'] == final, 'new primary WAL reached final input')
+    for change_id in ('promote-b','demote-b','upgrade-both'):
+        def reconciled():
+            result = api('operations/'+change_id+'/reconciliation')
+            assert result['status'] != 'invalid_evidence', result
+            return result if result['status'] == 'complete' else None
+        report = wait(reconciled, 'prefetch audit '+change_id)
+        assert report['counts']['missed'] == 0, report
+        print(change_id, 'prefetch', report['counts'], flush=True)
+    # Validate the same history with each deployed binary.
+    for binary in dict.fromkeys((args.engine, args.replacement)):
         report = sp.check_output([binary, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711', '1'], text=True)
         assert report.strip() == f'last_sequence={final}'
         print(f'{binary.name} verified {report.strip()}', flush=True)
@@ -293,21 +298,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ['engine','replacement','pg-writer','driver','probe']:
         parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
-    parser.add_argument('--ingress', type=lambda s: Path(s).resolve(strict=True), help='fixed ingress binary, defaults to --engine')
-    parser.add_argument('--cores', help='optional ingress,a,b worker CPU numbers')
+    parser.add_argument('--cores', help='optional a,b worker CPU numbers')
     parser.add_argument('--phase-timing', action='store_true',
                         help='group command-to-response and receive gaps by observed admin operation')
     parser.add_argument('--restart-admin', action='store_true', help='terminate the HTTP controller and resume the upgrade with its original operation ID')
     parser.add_argument('--continuous-observer', action='store_true', help='read reports throughout the handoff')
     parser.add_argument('--cancel-blocked-drain', action='store_true',
-                        help='withhold the trade subscription and cancel a held handoff; needs resume-capable ingress')
+                        help='withhold the trade subscription and cancel a held handoff; then resume the original primary')
     parser.add_argument('--operator-cli', action='store_true', help='perform both switches and the rolling upgrade with matcher-ops, including idempotent verification')
     args = parser.parse_args()
     if args.operator_cli and (args.restart_admin or args.phase_timing):
         parser.error('--operator-cli runs separately from controller restart and phase timing')
     if args.phase_timing and (not args.continuous_observer or args.restart_admin or args.cancel_blocked_drain):
         parser.error('--phase-timing requires --continuous-observer and an uninterrupted control run')
-    for tag, path in [('ingress', args.ingress or args.engine), ('v1', args.engine), ('v2', args.replacement)]:
+    for tag, path in [('v1', args.engine), ('v2', args.replacement)]:
         print(tag, 'sha256', hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
     if args.engine.samefile(args.replacement):
         parser.error('supply an independently staged replacement executable')

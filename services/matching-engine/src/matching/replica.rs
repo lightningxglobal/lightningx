@@ -16,7 +16,8 @@ mod tests {
         let msg = || InboundMsg::CancelOrder(CancelOrderRequest {
             order_id: 7, participant_id: 8, response_stream_id: 201, _pad: [0; 4],
         });
-        let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
+        let fixture = wal::TestWal::new();
+        let path = &fixture.0;
         let mut log = wal::InputWal::create(&path, "BTC_USDT", 4, 1, 8, 0).unwrap();
         log.append(1, 70, &msg()).unwrap();
         log.finish().unwrap();
@@ -24,7 +25,6 @@ mod tests {
         let mut early = RecoveringInput::new(|| Some((1, 71, msg())), reader(), reader());
         let mut records = vec![None, Some((1, 71, msg()))].into_iter();
         let mut late = RecoveringInput::new(move || records.next().flatten(), reader(), reader());
-        std::fs::remove_file(path).unwrap();
         assert!(early.poll(0).is_err());
         assert_eq!(late.poll(0).unwrap().unwrap().1, 70);
         assert!(late.poll(1).is_err());

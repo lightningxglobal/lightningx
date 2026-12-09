@@ -6,12 +6,8 @@ mod tests {
 
     #[test]
     fn durable_segment_reopens_in_sequence_and_rejects_corruption() {
-        let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
-        }
-        let _cleanup = Cleanup(path.clone());
+        let fixture = TestWal::new();
+        let path = &fixture.0;
         let mut wal = InputWal::create(&path, "BTC_USDT", 33, 18, 16, 0).unwrap();
         for seq in 18..31 {
             let msg = InboundMsg::CancelOrder(CancelOrderRequest {
@@ -36,14 +32,13 @@ mod tests {
     }
     #[test]
     fn reader_waits_for_the_remainder_of_a_live_append() {
-        let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
+        let fixture = TestWal::new();
+        let path = &fixture.0;
         let mut file = File::create_new(&path).unwrap();
         let mut reader = {
             file.write_all(&header("BTC_USDT", 1, 1).unwrap()).unwrap();
             WalReader::open(&path, "BTC_USDT", 1, 1).unwrap()
         };
-        // POSIX file remains accessible through our handles and is removed on close.
-        std::fs::remove_file(path).unwrap();
         let msg = InboundMsg::CancelOrder(CancelOrderRequest {
             order_id: 7, participant_id: 4, response_stream_id: 200, _pad: [0; 4],
         });
@@ -61,11 +56,11 @@ mod tests {
 
     #[test]
     fn snapshot_cannot_cross_a_missing_record_even_if_the_next_crc_is_valid() {
-        let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
+        let fixture = TestWal::new();
+        let path = &fixture.0;
         let mut file = File::create_new(&path).unwrap();
         file.write_all(&header("BTC_USDT", 7, 1).unwrap()).unwrap();
         let mut reader = WalReader::open(&path, "BTC_USDT", 7, 1).unwrap();
-        std::fs::remove_file(path).unwrap();
         let command = InboundMsg::CancelOrder(CancelOrderRequest {
             order_id: 12, participant_id: 3, response_stream_id: 200, _pad: [0; 4],
         });
@@ -80,10 +75,10 @@ mod tests {
 
     #[test]
     fn checkpoint_waits_for_a_delayed_wal_append() {
-        let path = std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4()));
+        let fixture = TestWal::new();
+        let path = &fixture.0;
         let mut log = InputWal::create(&path, "BTC_USDT", 1, 1, 4, 0).unwrap();
         let mut reader = WalReader::open(&path, "BTC_USDT", 1, 1).unwrap();
-        std::fs::remove_file(path).unwrap();
         let (ready, completed) = std::sync::mpsc::channel();
         let checkpoint = thread::spawn(move || {
             reader.sync_through(1).unwrap();
@@ -100,11 +95,53 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_waits_for_writer_even_when_the_full_record_is_already_readable() {
+        let fixture = TestWal::new();
+        let path = &fixture.0;
+        let identity = header("BTC_USDT", 7, 1).unwrap();
+        let position = Position::create(path, &identity, 0).unwrap();
+        let mut file = File::create_new(path).unwrap();
+        file.write_all(&identity).unwrap();
+        let command = InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: 9, participant_id: 3, response_stream_id: 200, _pad: [0; 4],
+        });
+        let frame = Frame::new(1, 18, &command);
+        file.write_all(&[frame.len]).unwrap();
+        file.write_all(frame.body()).unwrap();
+        file.write_all(&crc32c::crc32c(frame.body()).to_le_bytes()).unwrap();
+        let mut reader = WalReader::open(path, "BTC_USDT", 7, 1).unwrap();
+        reader.advance_to(1).unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        let checkpoint = thread::spawn(move || done.send(reader.sync_through(1)).unwrap());
+        assert!(result.recv_timeout(Duration::from_millis(20)).is_err());
+        file.sync_data().unwrap();
+        position.publish(1).unwrap();
+        result.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        checkpoint.join().unwrap();
+        assert!(Position::open(path, &header("BTC_USDT", 8, 1).unwrap()).is_err());
+        // Older writers used the same WAL format without the position file.
+        std::fs::remove_file(wal_position::path_for(path)).unwrap();
+        WalReader::open(path, "BTC_USDT", 7, 1).unwrap().sync_through(1).unwrap();
+    }
+
+    #[test]
+    fn corrupt_durable_position_fails_the_checkpoint() {
+        use std::os::unix::fs::FileExt;
+        let fixture = TestWal::new();
+        let path = &fixture.0;
+        InputWal::create(path, "BTC_USDT", 9, 1, 4, 0).unwrap().finish().unwrap();
+        let marker = std::fs::OpenOptions::new().write(true).open(wal_position::path_for(path)).unwrap();
+        marker.write_all_at(&[0], 48).unwrap();
+        let mut reader = WalReader::open(path, "BTC_USDT", 9, 1).unwrap();
+        assert_eq!(reader.sync_through(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn full_queue_and_sequence_gap_leave_input_unconsumed() {
         let (queue, mut reader) = RingBuffer::new(1);
         let mut wal = InputWal {
             queue: Some(queue), worker: None, next: 8,
-            durable: Arc::new(AtomicU64::new(7)), stalled: Arc::new(AtomicBool::new(false)),
+            durable: Arc::new(AtomicU64::new(7)), stalled: Arc::new(AtomicU8::new(0)),
         };
         let msg = InboundMsg::NewOrder(lightning_transport::wire::sbe::NewOrderRequest {
             client_order_id: 31, participant_id: 7, price_ticks: 100, quantity_lots: 3,
@@ -125,42 +162,121 @@ mod tests {
     }
 
     #[test]
+    fn slow_sync_allows_further_appends_and_failed_sync_repairs_the_whole_prefix() {
+        use std::sync::mpsc;
+        let (mut queue, reader) = RingBuffer::new(4);
+        let durable = AtomicU64::new(0);
+        let stalled = AtomicU8::new(0);
+        let (written, writes) = mpsc::channel();
+        let (entered, syncing) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut first = true;
+                drive_pipeline(reader, &durable, &stalled, |offset, bytes| {
+                    written.send((offset, bytes.to_vec())).unwrap();
+                    Ok(())
+                }, move || {
+                    if first {
+                        first = false;
+                        entered.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(2)).expect("test did not release sync");
+                        return Err(io::Error::other("injected sync failure"));
+                    }
+                    Ok(())
+                }, |_| Ok(())).unwrap();
+            });
+            queue.push(Frame { len: 1, bytes: [1; MAX_FRAME] }).ok().unwrap();
+            syncing.recv_timeout(Duration::from_secs(2)).unwrap();
+            let a = writes.recv_timeout(Duration::from_secs(2)).unwrap();
+            queue.push(Frame { len: 1, bytes: [2; MAX_FRAME] }).ok().unwrap();
+            let b = writes.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!((a.0, b.0), (40, 46));
+            assert_eq!(durable.load(Ordering::Acquire), 0);
+            drop(queue);
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(writes.try_iter().collect::<Vec<_>>(), [a, b]);
+        });
+        assert_eq!(durable.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn marker_failure_retries_the_synced_sequence_before_advancing() {
+        let (mut queue, reader) = RingBuffer::new(1);
+        queue.push(Frame { len: 1, bytes: [1; MAX_FRAME] }).ok().unwrap();
+        drop(queue);
+        let durable = AtomicU64::new(0);
+        let stalled = AtomicU8::new(0);
+        let mut attempts = 0;
+        drive_pipeline(reader, &durable, &stalled, |_, _| Ok(()), || Ok(()), |last| {
+            assert_eq!(last, 1);
+            assert_eq!(durable.load(Ordering::Acquire), 0);
+            attempts += 1;
+            if attempts == 1 { Err(io::Error::other("injected marker failure")) } else { Ok(()) }
+        }).unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(durable.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn disk_failure_retains_unsynced_bytes_and_retries_same_offset() {
         let (mut queue, reader) = RingBuffer::new(2);
         for seq in 1u8..=2 {
             queue.push(Frame { len: 1, bytes: [seq; MAX_FRAME] }).ok().unwrap();
         }
         drop(queue);
-        let stalled = AtomicBool::new(false);
+        let stalled = AtomicU8::new(0);
         let durable = AtomicU64::new(0);
-        let mut attempts = 0;
-        let mut original = Vec::new();
-        write_batches(reader, &durable, &stalled, |offset, bytes| {
+        let attempts = std::sync::Mutex::new((0, Vec::new()));
+        drive_pipeline(reader, &durable, &stalled, |offset, bytes| {
             assert_eq!(offset, 40);
             assert_eq!(durable.load(Ordering::Acquire), 0);
-            attempts += 1;
-            if attempts == 1 {
-                original = bytes.to_vec();
+            let mut state = attempts.lock().unwrap();
+            state.0 += 1;
+            if state.0 == 1 {
+                state.1 = bytes.to_vec();
                 Err(io::Error::other("injected disk failure"))
             } else {
-                assert!(stalled.load(Ordering::Acquire));
-                assert_eq!(bytes, original);
+                assert_ne!(stalled.load(Ordering::Acquire), 0);
+                assert_eq!(bytes, state.1);
                 Ok(())
             }
-        }).unwrap();
-        assert_eq!(attempts, 2);
+        }, || Ok(()), |_| Ok(())).unwrap();
+        assert_eq!(attempts.lock().unwrap().0, 2);
         assert_eq!(durable.load(Ordering::Acquire), 2);
-        assert!(!stalled.load(Ordering::Acquire));
+        assert_eq!(stalled.load(Ordering::Acquire), 0);
     }
 
 }
 
+#[cfg(test)]
+pub(super) struct TestWal(pub(super) std::path::PathBuf);
+
+#[cfg(test)]
+impl TestWal {
+    pub(super) fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("matcher-{}.wal", uuid::Uuid::new_v4())))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestWal {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(wal_position::path_for(&self.0));
+    }
+}
+
+#[path = "wal_position.rs"]
+mod wal_position;
+use wal_position::Position;
 use super::{replica, InboundMsg};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
+use std::sync::{Arc, atomic::{AtomicU8, AtomicU64, Ordering}};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -204,7 +320,7 @@ pub(super) struct InputWal {
     queue: Option<Producer<Frame>>,
     worker: Option<JoinHandle<io::Result<()>>>,
     durable: Arc<AtomicU64>,
-    stalled: Arc<AtomicBool>,
+    stalled: Arc<AtomicU8>,
     next: u64,
 }
 
@@ -213,6 +329,7 @@ impl InputWal {
         let identity = header(symbol, history, first)?;
         if capacity == 0 { return Err(invalid("empty WAL queue")); }
         let mut file = File::create_new(path)?;
+        let position = Position::create(path, &identity, first - 1)?;
         file.write_all(&identity)?;
         file.sync_all()?;
         File::open(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
@@ -226,15 +343,14 @@ impl InputWal {
         for _ in 0..capacity { std::hint::black_box(reader.pop().unwrap()); }
         let durable = Arc::new(AtomicU64::new(first - 1));
         let progress = durable.clone();
-        let stalled = Arc::new(AtomicBool::new(false));
+        let stalled = Arc::new(AtomicU8::new(0));
         let disk_error = stalled.clone();
         let worker = thread::Builder::new().name("matcher-wal".into()).spawn(move || {
             crate::pin_current_thread_to_core("ENGINE_WAL_CORES", core_index, "WAL writer");
             use std::os::unix::fs::FileExt;
-            let result = write_batches(reader, &progress, &disk_error, |offset, bytes| {
-                file.write_all_at(bytes, offset)?;
-                file.sync_data()
-            });
+            let result = drive_pipeline(reader, &progress, &disk_error,
+                |offset, bytes| file.write_all_at(bytes, offset), || file.sync_data(),
+                |last| position.publish(last)).and_then(|()| position.finish());
             if let Err(error) = &result { tracing::error!("matcher WAL stopped: {error}"); }
             result
         })?;
@@ -244,7 +360,7 @@ impl InputWal {
     pub(super) fn has_capacity(&self) -> io::Result<bool> {
         let queue = self.queue.as_ref().unwrap();
         if queue.is_abandoned() { return Err(io::Error::other("WAL writer stopped")); }
-        Ok(!self.stalled.load(Ordering::Acquire) && !queue.is_full())
+        Ok(self.stalled.load(Ordering::Acquire) == 0 && !queue.is_full())
     }
 
     #[cfg(test)]
@@ -283,10 +399,83 @@ impl Drop for InputWal {
     }
 }
 
-fn write_batches(mut queue: Consumer<Frame>, durable: &AtomicU64, stalled: &AtomicBool,
-    mut store: impl FnMut(u64, &[u8]) -> io::Result<()>) -> io::Result<()> {
+struct WrittenBatch {
+    offset: u64,
+    last: u64,
+    bytes: Vec<u8>,
+}
+
+fn retry_disk(stalled: &AtomicU8, bit: u8, mut operation: impl FnMut() -> io::Result<()>) {
+    if let Err(error) = operation() {
+        stalled.fetch_or(bit, Ordering::AcqRel);
+        tracing::error!("matcher WAL disk operation stalled: {error}");
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            if operation().is_ok() { break; }
+        }
+        stalled.fetch_and(!bit, Ordering::Release);
+    }
+}
+
+fn drive_pipeline(queue: Consumer<Frame>, durable: &AtomicU64, stalled: &AtomicU8,
+    write: impl Fn(u64, &[u8]) -> io::Result<()> + Sync,
+    mut sync: impl FnMut() -> io::Result<()> + Send,
+    mut publish: impl FnMut(u64) -> io::Result<()> + Send) -> io::Result<()> {
+    use std::sync::{mpsc, Mutex};
+    const BATCH_COUNT: usize = 128;
+    const WRITE_ERROR: u8 = 1;
+    const SYNC_ERROR: u8 = 2;
+    let first = durable.load(Ordering::Acquire);
+    let (free, buffers) = mpsc::sync_channel(BATCH_COUNT);
+    for _ in 0..BATCH_COUNT { free.send(Vec::new()).unwrap(); }
+    let (written, pending) = mpsc::channel::<WrittenBatch>();
+    let gate = Mutex::new(());
+    thread::scope(|scope| {
+        let (gate_ref, write_ref) = (&gate, &write);
+        let worker = thread::Builder::new().name("matcher-wal-sync".into()).spawn_scoped(scope, move || {
+            let mut group = Vec::with_capacity(BATCH_COUNT);
+            while let Ok(batch) = pending.recv() {
+                group.push(batch);
+                group.extend(pending.try_iter());
+                if let Err(error) = sync() {
+                    stalled.fetch_or(SYNC_ERROR, Ordering::AcqRel);
+                    tracing::error!("matcher WAL sync failed: {error}");
+                    // Include writes made while sync was in flight in the repair.
+                    let _guard = gate_ref.lock().unwrap();
+                    group.extend(pending.try_iter());
+                    retry_disk(stalled, SYNC_ERROR, || {
+                        for batch in &group { write_ref(batch.offset, &batch.bytes)?; }
+                        sync()
+                    });
+                    stalled.fetch_and(!SYNC_ERROR, Ordering::Release);
+                }
+                let last = group.last().unwrap().last;
+                retry_disk(stalled, SYNC_ERROR, || publish(last));
+                durable.store(last, Ordering::Release);
+                for mut batch in group.drain(..) {
+                    batch.bytes.clear();
+                    let _ = free.send(batch.bytes);
+                }
+            }
+        })?;
+        let result = collect_batches(queue, first, |offset, last, bytes| {
+            let mut buffer = buffers.recv().map_err(|_| io::Error::other("WAL sync thread stopped"))?;
+            if buffer.capacity() == 0 { buffer.reserve_exact(MAX_BATCH_BYTES + MAX_FRAME + 5); }
+            std::mem::swap(bytes, &mut buffer);
+            let _guard = gate.lock().unwrap();
+            retry_disk(stalled, WRITE_ERROR, || write(offset, &buffer));
+            written.send(WrittenBatch { offset, last, bytes: buffer })
+                .map_err(|_| io::Error::other("WAL sync thread stopped"))
+        });
+        drop(written);
+        worker.join().map_err(|_| io::Error::other("WAL sync thread panicked"))?;
+        result
+    })
+}
+
+fn collect_batches(mut queue: Consumer<Frame>, mut last: u64,
+    mut store: impl FnMut(u64, u64, &mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
     let mut bytes = Vec::with_capacity(MAX_BATCH_BYTES + MAX_FRAME + 5);
-    let mut last = durable.load(Ordering::Relaxed);
     let mut offset = 40u64;
     let sync_interval = Duration::from_millis(10);
     let mut sync_time = Instant::now();
@@ -306,18 +495,9 @@ fn write_batches(mut queue: Consumer<Frame>, durable: &AtomicU64, stalled: &Atom
         }
         let drained = bytes.len() < MAX_BATCH_BYTES;
         if !bytes.is_empty() && (!drained || closed || sync_time.elapsed() >= sync_interval) {
-            // Repeat at the same offset after partial writes or ambiguous sync failures.
-            // Keep this batch and every queued record while the operator repairs the disk.
-            while let Err(error) = store(offset, &bytes) {
-                if !stalled.swap(true, Ordering::AcqRel) {
-                    tracing::error!("matcher WAL stalled at byte {offset}: {error}");
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            offset += bytes.len() as u64;
-            bytes.clear();
-            durable.store(last, Ordering::Release);
-            stalled.store(false, Ordering::Release);
+            let size = bytes.len();
+            store(offset, last, &mut bytes)?;
+            offset += size as u64;
             sync_time = Instant::now();
         }
         if closed && drained { return Ok(()); }
@@ -328,6 +508,7 @@ fn write_batches(mut queue: Consumer<Frame>, durable: &AtomicU64, stalled: &Atom
 type Record = (u64, u64, InboundMsg);
 
 pub(super) struct WalReader {
+    position: Option<Position>,
     input: BufReader<File>,
     offset: u64,
     last: u64,
@@ -339,7 +520,7 @@ impl WalReader {
         let mut identity = [0; 40];
         input.read_exact(&mut identity)?;
         if identity != header(symbol, history, first)? { return Err(invalid("WAL segment identity mismatch")); }
-        Ok(Self { input, offset: 40, last: first - 1 })
+        Ok(Self { position: Position::open(path, &identity)?, input, offset: 40, last: first - 1 })
     }
 
     pub(super) fn read_through(&mut self, seq: u64) -> io::Result<Option<Record>> {
@@ -358,7 +539,15 @@ impl WalReader {
         while self.last < seq {
             if self.next(true)?.is_none() { thread::sleep(Duration::from_millis(1)); }
         }
-        self.input.get_ref().sync_data()
+        match &self.position {
+            Some(position) => {
+                while position.current()? < seq {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            }
+            None => self.input.get_ref().sync_data(),
+        }
     }
 
     pub(super) fn advance_to(&mut self, sequence: u64) -> io::Result<()> {

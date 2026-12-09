@@ -71,7 +71,9 @@ pub(crate) fn spawn_symbol_thread(
             let client = Arc::new(AeronClient::new(&aeron_dir()).expect("AeronClient"));
             let orders_stream = orders_stream_for_symbol(&symbol);
             let standby = role.as_deref() == Some("standby") || slot.is_some();
-            let mut subscriber = (!standby).then(|| AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
+            let raw_orders = ingress_role.then(|| AeronOrderSubscriber::<wal::OrderBody>::for_frames(client.clone(), &orders_channel(), orders_stream)
+                .unwrap_or_else(|e| panic!("[{symbol}] ingress subscriber: {e}")));
+            let mut subscriber = (!standby && !ingress_role).then(|| AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
                 .unwrap_or_else(|e| panic!("[{symbol}] subscriber: {e}")));
             let history = std::env::var("MATCHER_WAL_HISTORY").ok().map(|s| s.parse().expect("numeric WAL history id"));
             let replica_session_file = std::env::var_os("MATCHER_WAL_DIR")
@@ -305,7 +307,7 @@ pub(crate) fn spawn_symbol_thread(
 
 
             if ingress_role {
-                ingress::run(client, subscriber.take().unwrap(), managed_pubs.take().unwrap(), history.unwrap(),
+                ingress::run(client, raw_orders.unwrap(), managed_pubs.take().unwrap(), history.unwrap(),
                     input_wal.take().unwrap(), endpoint.take().unwrap(), stop).expect("matcher ingress");
                 return;
             }

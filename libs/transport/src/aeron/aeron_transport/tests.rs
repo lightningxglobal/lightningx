@@ -176,6 +176,46 @@ fn live_order_poll_limits_backlog_without_reordering() {
 
 #[test]
 #[ignore = "requires an isolated native Aeron Media Driver in AERON_DIR"]
+fn ingress_batch_ring_drains_two_backlogged_oms_sessions() {
+    let dir = std::env::var("AERON_DIR").unwrap();
+    let client = Arc::new(AeronClient::new(&dir).unwrap());
+    let stream = 703205;
+    let mut sub = AeronOrderSubscriber::<InboundMsg>::for_frames(client.clone(), "aeron:ipc", stream).unwrap();
+    assert_eq!(sub.rx.buffer().capacity(), 256);
+    let mut desks = [0, 1].map(|_| DeskOrderPublisher::new(client.clone(), "aeron:ipc", stream).unwrap());
+    let sessions = desks.each_ref().map(|desk| match &desk.publisher {
+        DeskOrderPublication::Separate(publication) => publication.session_id(),
+        _ => panic!("test requires separate OMS sessions"),
+    });
+    assert_ne!(sessions[0], sessions[1]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    for id in 1..=600 {
+        for (desk, publisher) in desks.iter_mut().enumerate() {
+            let req = CancelOrderRequest { order_id: id, participant_id: desk as u64,
+                response_stream_id: 200 + desk as i32, _pad: [0; 4] };
+            while publisher.publish_cancel(&req).is_err() {
+                assert!(std::time::Instant::now() < deadline);
+                client.do_work();
+            }
+        }
+    }
+    let mut last = [0; 2];
+    while last != [600, 600] {
+        assert!(std::time::Instant::now() < deadline);
+        client.do_work();
+        if let Some(InboundMsg::CancelOrder(order)) = sub.poll_frame() {
+            let desk = order.participant_id as usize;
+            let id = order.order_id;
+            assert_eq!(id, last[desk] + 1);
+            last[desk] = id;
+        }
+    }
+    assert_eq!(sub.dropped_messages(), 0);
+    assert!(sub.poll_frame().is_none());
+}
+
+#[test]
+#[ignore = "requires an isolated native Aeron Media Driver in AERON_DIR"]
 fn separate_ipc_order_sessions_isolate_an_uncommitted_claim() {
     assert_eq!(
         std::env::var("AERON_IPC_ORDER_SESSIONS").as_deref(),

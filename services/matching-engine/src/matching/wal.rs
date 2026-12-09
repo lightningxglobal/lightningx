@@ -5,6 +5,32 @@ mod tests {
     use std::io::{Seek, SeekFrom};
 
     #[test]
+    fn raw_order_frames_preserve_legacy_wal_bytes() {
+        use lightning_transport::aeron::aeron_transport::InboundOrderFrame;
+        use lightning_transport::wire::sbe;
+        for (template, size) in [(sbe::TEMPLATE_NEW_ORDER, 72), (sbe::TEMPLATE_CANCEL_ORDER, 32)] {
+            let copy = if template == sbe::TEMPLATE_NEW_ORDER { OrderBody::from_new_order } else { OrderBody::from_cancel_order };
+            for canonical in [true, false] {
+                let mut wire: Vec<u8> = (0..size + 7).map(|n| (n * 17) as u8).collect();
+                wire[2..4].copy_from_slice(&template.to_le_bytes());
+                if canonical {
+                    wire[..8].copy_from_slice(&sbe::encode_header(template, (size - 8) as u16));
+                    wire.truncate(size);
+                }
+                assert!(copy(&wire[..size - 1]).is_none());
+                let msg = if template == sbe::TEMPLATE_NEW_ORDER {
+                    InboundMsg::NewOrder(sbe::decode_new_order(&wire).unwrap())
+                } else {
+                    InboundMsg::CancelOrder(sbe::decode_cancel_order(&wire).unwrap())
+                };
+                let raw = copy(&wire).unwrap();
+                wire.fill(0); // The subscription callback no longer owns the Aeron bytes.
+                assert_eq!(raw.sequenced(71, 923).body(), Frame::new(71, 923, &msg).body());
+            }
+        }
+    }
+
+    #[test]
     fn durable_segment_reopens_in_sequence_and_rejects_corruption() {
         let fixture = TestWal::new();
         let path = &fixture.0;
@@ -290,7 +316,41 @@ pub(super) struct Frame {
     bytes: [u8; MAX_FRAME],
 }
 
+/// Only the OMS body lives in the callback ring. The sequencer owns the stamp.
+pub(super) enum OrderBody {
+    New([u8; 64]),
+    Cancel([u8; 24]),
+}
+
+impl lightning_transport::aeron::aeron_transport::InboundOrderFrame for OrderBody {
+    fn from_new_order(data: &[u8]) -> Option<Self> {
+        Some(Self::New(data.get(8..72)?.try_into().ok()?))
+    }
+    fn from_cancel_order(data: &[u8]) -> Option<Self> {
+        Some(Self::Cancel(data.get(8..32)?.try_into().ok()?))
+    }
+}
+
+impl OrderBody {
+    pub(super) fn sequenced(&self, seq: u64, ts: u64) -> Frame {
+        use lightning_transport::wire::sbe;
+        match self {
+            Self::New(body) => Frame::from_body(seq, ts, sbe::TEMPLATE_NEW_ORDER, body),
+            Self::Cancel(body) => Frame::from_body(seq, ts, sbe::TEMPLATE_CANCEL_ORDER, body),
+        }
+    }
+}
+
 impl Frame {
+    fn from_body<const N: usize>(seq: u64, ts: u64, template: u16, body: &[u8; N]) -> Self {
+        let mut frame = Self { len: (24 + N) as u8, bytes: [0; MAX_FRAME] };
+        replica::write_stamp(&mut frame.bytes[..16], seq, ts);
+        // Preserve the canonical header formerly emitted by the OMS decode/encode path.
+        frame.bytes[16..24].copy_from_slice(&lightning_transport::wire::sbe::encode_header(template, N as u16));
+        frame.bytes[24..24 + N].copy_from_slice(body);
+        frame
+    }
+
     pub(super) fn new(seq: u64, ts: u64, msg: &InboundMsg) -> Self {
         let len = replica::frame_len(msg);
         let mut frame = Self { len: len as u8, bytes: [0; MAX_FRAME] };

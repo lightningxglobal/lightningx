@@ -7,12 +7,29 @@ use super::*;
 // ou_pub spin → conductor timeout → entire Aeron client death.
 pub(super) const ORDER_INBOUND_RING: usize = 1 << 22; // 4_194_304
 
+const LIVE_ORDER_FRAGMENT_LIMIT: usize = 256;
+
 // ============================================================================
 // 入站订阅者 - 接收委托
 // ============================================================================
 
-pub(super) struct OrderInboundCallback {
-    pub(super) tx: Producer<InboundMsg>,
+/// The callback dispatches by template. Both forms own their bytes after poll returns.
+pub trait InboundOrderFrame: Sized + 'static {
+    fn from_new_order(data: &[u8]) -> Option<Self>;
+    fn from_cancel_order(data: &[u8]) -> Option<Self>;
+}
+
+impl InboundOrderFrame for InboundMsg {
+    fn from_new_order(data: &[u8]) -> Option<Self> {
+        crate::wire::sbe::decode_new_order(data).map(Self::NewOrder)
+    }
+    fn from_cancel_order(data: &[u8]) -> Option<Self> {
+        crate::wire::sbe::decode_cancel_order(data).map(Self::CancelOrder)
+    }
+}
+
+pub(super) struct OrderInboundCallback<T = InboundMsg> {
+    pub(super) tx: Producer<T>,
     pub(super) dropped: Arc<AtomicU64>,
     pub(super) marks: Arc<FrameMarks>,
 }
@@ -80,7 +97,7 @@ pub(super) fn applied_through(pending: bool, marks: &FrameMarks) -> Option<(i32,
     }
 }
 
-impl PollCallback for OrderInboundCallback {
+impl<T: InboundOrderFrame> PollCallback for OrderInboundCallback<T> {
     const FRAME_POSITION: bool = true;
 
     fn on_frame(&mut self, data: &[u8], session_id: i32, position: i64) {
@@ -103,10 +120,8 @@ impl PollCallback for OrderInboundCallback {
 
         match template_id {
             1 => {
-                // Single audited decode path (covered by the hostile-input
-                // robustness suite) instead of a local unsafe read.
-                if let Some(req) = crate::wire::sbe::decode_new_order(data) {
-                    if let Err(rtrb::PushError::Full(_)) = self.tx.push(InboundMsg::NewOrder(req)) {
+                if let Some(req) = T::from_new_order(data) {
+                    if let Err(rtrb::PushError::Full(_)) = self.tx.push(req) {
                         self.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 } else {
@@ -123,9 +138,9 @@ impl PollCallback for OrderInboundCallback {
                 }
             }
             2 => {
-                if let Some(req) = crate::wire::sbe::decode_cancel_order(data) {
+                if let Some(req) = T::from_cancel_order(data) {
                     if let Err(rtrb::PushError::Full(_)) =
-                        self.tx.push(InboundMsg::CancelOrder(req))
+                        self.tx.push(req)
                     {
                         self.dropped.fetch_add(1, Ordering::Relaxed);
                     }
@@ -136,10 +151,10 @@ impl PollCallback for OrderInboundCallback {
     }
 }
 
-pub struct AeronOrderSubscriber {
+pub struct AeronOrderSubscriber<T: InboundOrderFrame = InboundMsg> {
     pub(super) subscriber:
-        Arc<Mutex<Box<aeron_wrapper::Subscriber<OrderInboundCallback, ImageTracker>>>>,
-    pub(super) rx: Consumer<InboundMsg>,
+        Arc<Mutex<Box<aeron_wrapper::Subscriber<OrderInboundCallback<T>, ImageTracker>>>>,
+    pub(super) rx: Consumer<T>,
     pub(super) dropped: Arc<AtomicU64>,
     pub(super) last_reported_dropped: u64,
     pub(super) client: Arc<AeronClient>,
@@ -152,7 +167,7 @@ pub struct AeronOrderSubscriber {
 impl AeronOrderSubscriber {
     pub fn new(client: Arc<AeronClient>, channel: &str, stream_id: i32) -> Result<Self, String> {
         // Return to matching before decoding a large ready IPC backlog.
-        Self::with_fragment_limit(client, channel, stream_id, 256)
+        Self::with_limits(client, channel, stream_id, LIVE_ORDER_FRAGMENT_LIMIT, ORDER_INBOUND_RING)
     }
 
     pub fn new_for_replay(
@@ -160,16 +175,24 @@ impl AeronOrderSubscriber {
         channel: &str,
         stream_id: i32,
     ) -> Result<Self, String> {
-        Self::with_fragment_limit(client, channel, stream_id, 10_000)
+        Self::with_limits(client, channel, stream_id, 10_000, ORDER_INBOUND_RING)
+    }
+}
+
+impl<T: InboundOrderFrame> AeronOrderSubscriber<T> {
+    pub fn for_frames(client: Arc<AeronClient>, channel: &str, stream_id: i32) -> Result<Self, String> {
+        // poll_frame drains the ring before polling all Aeron images under one fragment budget.
+        Self::with_limits(client, channel, stream_id, LIVE_ORDER_FRAGMENT_LIMIT, LIVE_ORDER_FRAGMENT_LIMIT)
     }
 
-    pub(super) fn with_fragment_limit(
+    fn with_limits(
         client: Arc<AeronClient>,
         channel: &str,
         stream_id: i32,
         fragment_limit: usize,
+        capacity: usize,
     ) -> Result<Self, String> {
-        let (tx, rx) = RingBuffer::<InboundMsg>::new(ORDER_INBOUND_RING);
+        let (tx, rx) = RingBuffer::<T>::new(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
         let marks = Arc::new(FrameMarks::default());
         let live = Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -250,17 +273,7 @@ impl AeronOrderSubscriber {
         self.image_joins.lock().clone()
     }
 
-    pub fn dropped_messages(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
-    }
-}
-
-impl OrderSubscriber for AeronOrderSubscriber {
-    fn do_work(&mut self) {
-        self.client.do_work();
-    }
-
-    fn poll(&mut self) -> Option<InboundMsg> {
+    pub fn poll_frame(&mut self) -> Option<T> {
         if let Ok(message) = self.rx.pop() {
             return Some(message);
         }
@@ -282,6 +295,18 @@ impl OrderSubscriber for AeronOrderSubscriber {
 
         self.rx.pop().ok()
     }
+
+    pub fn dropped_messages(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl OrderSubscriber for AeronOrderSubscriber {
+    fn do_work(&mut self) {
+        self.client.do_work();
+    }
+
+    fn poll(&mut self) -> Option<InboundMsg> { self.poll_frame() }
 
     fn is_connected(&self) -> bool {
         self.subscriber.lock().is_connected()

@@ -9,7 +9,7 @@ pub(super) fn slot_stream(orders: i32, slot: usize) -> i32 { -2 * orders - slot 
 /// While held, the OMS subscription stays open. Aeron's bounded term buffers
 /// preserve arrivals and apply ordinary backpressure if the handoff outlasts them.
 pub(super) fn run(
-    client: Arc<AeronClient>, mut sub: AeronOrderSubscriber, pubs: [ExclusivePublisher; 2],
+    client: Arc<AeronClient>, mut sub: AeronOrderSubscriber<wal::OrderBody>, pubs: [ExclusivePublisher; 2],
     history: u64, mut wal: wal::InputWal, endpoint: control::Endpoint,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
@@ -63,9 +63,9 @@ pub(super) fn run(
         for _ in 0..256 {
             if pending.is_none() {
                 if !wal.has_capacity()? { break; }
-                let Some(msg) = sub.poll() else { break };
+                let Some(body) = sub.poll_frame() else { break };
                 seq += 1;
-                let frame = wal::Frame::new(seq, now_ns(), &msg);
+                let frame = body.sequenced(seq, now_ns());
                 wal.append_frame(seq, frame)?;
                 pending = Some(frame);
             }

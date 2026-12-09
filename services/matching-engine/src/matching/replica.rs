@@ -42,7 +42,7 @@ use aeron_wrapper::{ExclusivePublisher, NoopLifecycle, Pub};
 use lightning_transport::wire::sbe;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
-fn write_stamp(frame: &mut [u8], seq: u64, ts: u64) {
+pub(super) fn write_stamp(frame: &mut [u8], seq: u64, ts: u64) {
     frame[..8].copy_from_slice(&seq.to_le_bytes());
     frame[8..16].copy_from_slice(&ts.to_le_bytes());
 }

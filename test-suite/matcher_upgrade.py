@@ -269,9 +269,11 @@ def drill(args, root, cleanup):
     wait(lambda: all(status()[slot]['seq'] == final for slot in ('ingress','a','b')), 'both workers caught up')
     ingress.send_signal(signal.SIGINT)
     assert ingress.wait(timeout=10) == 0
-    report = sp.check_output([args.ingress or args.engine,'verify-input-wal',root/'wal/10000.wal','BTC_USDT','711','1'],text=True)
-    assert report.strip() == f'last_sequence={final}'
-    print(report.strip(), flush=True)
+    # An old worker must be able to recover the complete WAL produced by a newer ingress.
+    for binary in dict.fromkeys((args.ingress or args.engine, args.engine)):
+        report = sp.check_output([binary, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711', '1'], text=True)
+        assert report.strip() == f'last_sequence={final}'
+        print(f'{binary.name} verified {report.strip()}', flush=True)
     if args.phase_timing:
         from matcher_phase_timing import summarize
         for desk in range(2):

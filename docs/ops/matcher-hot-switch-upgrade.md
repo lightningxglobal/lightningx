@@ -2,6 +2,23 @@
 
 适用于 Linux 同机部署的固定入口 ingress、撮合进程 a/b 和本机管理服务。以下命令在撮合主机用 Bash、curl、jq 执行。切换范围是管理配置里的**全部 symbol**。OMS 保持现有下单和回报订阅。固定入口和 Aeron Media Driver 全程保持运行。旧主失联、整机故障或无法确认谁有发布权时，停止本流程，交由故障处置人员核对。
 
+## 值班默认操作：一条命令完成并验收
+
+在撮合主机用运行撮合服务的账号操作。将仓库的 `scripts/` 加入 PATH（或直接执行 `./scripts/matcher-ops`）。首次部署从 [pair.example.json](../../ops/matcher/pair.example.json) 填好 `/etc/matcher/pair.json`，管理服务和 CLI 读取同一文件。运行 `python3 scripts/matcher_admin.py /etc/matcher/pair.json` 提供本机 HTTP 服务。已有管理服务须部署支持 `GET /pair` 的版本。版本映射在服务启动时载入，新增映射后在无待办操作时重启管理服务。入口和撮合 worker 保持运行。
+
+配置中的 `versions` 指向预置的可执行发布件；提前按发布流程核验校验和。示例的 `v2.4.1` 放在 `/opt/matcher/releases/v2.4.1/exchange-engine`。`environment.MATCHER_WAL_DIR` 是入口和两槽共用的 WAL 目录；`workers.a/b.MATCHER_DR_DIR` 是各槽独立的快照目录；`control_dir` 存放控制 socket、发布权和操作记录，由运行账号持有、权限 0700。将品种、历史号、驱动目录、绑核改为实际部署值；替换进程所需的数据库等环境由管理服务继承。首次 POST 前，CLI 核对运行配置、目录、所有品种的主备与 epoch。
+
+两条命令**按变更目的任选一条**，将编号、版本替换为现场值：
+
+```bash
+matcher-ops switch --id CHG-1234
+matcher-ops upgrade v2.4.1 --id CHG-1235
+```
+
+非默认配置在子命令前指定，例如 `matcher-ops --config /etc/matcher/pair-east.json switch --id CHG-1236`。升级包含备机快照、替换、快照及 WAL 恢复、追平、交权、再升级原主机。每次新的变更用新编号；命令超时、断线或验收未完成时，**重跑原命令，保留同一编号**。CLI 使用保存的目标和 epoch；已完成的操作只复核当前状态，后来又切换过则报告当前状态与旧记录不符。
+
+**如何读结果**：逐品种查看新主、epoch、交接点 cut、两槽执行位置和 WAL 耐久位置。只有全部品种通过，且升级时两个进程实际运行的文件均匹配发布件，才打印 `PASS 撮合验收通过` 并退出 0。非零退出时保留输出与编号，按管理阶段处理；看到“控制操作已完成”说明交权已经完成，随后报 WAL 未到 cut 只表示耐久验收待定。CLI 末行单列“外部 OMS 客户回报：未验证”，业务签收仍按下文的 OMS 回报检查办理。以下 HTTP 步骤供排障及核查细节使用。
+
 ## 1. 开始前
 
 1. 登录目标机器，核对变更单、主机、端口和完整品种列表。确认正在运行的管理服务使用预期的 pair 配置。检查本次操作期间没有其他发布任务或进程守护程序自行替换 a/b。

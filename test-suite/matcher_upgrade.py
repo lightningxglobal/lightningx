@@ -105,11 +105,11 @@ def drill(args, root, cleanup):
     for slot in ('a','b'):
         initial[slot] = start(slot, [args.engine], dict(MATCHER_ROLE=slot, MATCHER_VERSION='v1') | worker_env[slot])
     config = root/'config.json'
-    config.write_text(json.dumps(dict(control_dir=str(config_root), symbols=['BTC_USDT'],
-        versions={'v2':str(args.replacement)}, environment=env, workers=worker_env)))
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0))
         admin_port = sock.getsockname()[1]
+    config.write_text(json.dumps(dict(admin_port=admin_port, control_dir=str(config_root), symbols=['BTC_USDT'],
+        versions={'v2':str(args.replacement)}, environment=env, workers=worker_env)))
     admin_cmd = [sys.executable, Path(__file__).resolve().parents[1]/'scripts/matcher_admin.py',
                  config, '--port', str(admin_port)]
     if args.phase_timing:
@@ -184,8 +184,17 @@ def drill(args, root, cleanup):
         restarted = False
         started = time.monotonic()
         transitions = []
+        def submit_change():
+            if not args.operator_cli:
+                return api(route, body)
+            cli = Path(__file__).resolve().parents[1]/'scripts/matcher-ops'
+            command = ['upgrade', body['version']] if route == 'upgrade' else ['switch']
+            output = sp.check_output([cli, '--config', config, *command, '--id', body['id']], text=True)
+            assert 'PASS 撮合验收通过' in output, output
+            print(output.strip(), flush=True)
+            return api('operations/'+body['id'])
         with ThreadPoolExecutor(max_workers=1) as executor:
-            post = executor.submit(api, route, body)
+            post = executor.submit(submit_change)
             while not post.done():
                 path = config_root/f"op-{body['id']}.json"
                 if path.exists():
@@ -226,7 +235,7 @@ def drill(args, root, cleanup):
                         assert wait(recovered_operation, 'HTTP controller restarted') == durable
                         print('HTTP restart at', durable['phase'], durable['workers']['b']['phase'],
                               'old primary output counters', before['outputs'], after['outputs'], flush=True)
-                        post = executor.submit(api, route, body)
+                        post = executor.submit(submit_change)
                         restarted = True
                     if not transitions or transitions[-1][1] != phase:
                         transitions.append((round(1000*(time.monotonic()-started), 1),phase))
@@ -235,7 +244,7 @@ def drill(args, root, cleanup):
         if args.restart_admin and route == 'upgrade':
             assert restarted, 'missed the persisted standby stop phase'
         elapsed = time.monotonic()-started
-        assert result['phase'] == 'done' and api(route, body) == result
+        assert result['phase'] == 'done' and submit_change() == result
         print(body['id'], 'cut', result['cuts']['BTC_USDT'], 'elapsed_ms', round(elapsed*1000,1),
               'observed phases (ms)', transitions, flush=True)
         return result['cuts']['BTC_USDT']
@@ -292,7 +301,10 @@ def main():
     parser.add_argument('--continuous-observer', action='store_true', help='read reports throughout the handoff')
     parser.add_argument('--cancel-blocked-drain', action='store_true',
                         help='withhold the trade subscription and cancel a held handoff; needs resume-capable ingress')
+    parser.add_argument('--operator-cli', action='store_true', help='perform both switches and the rolling upgrade with matcher-ops, including idempotent verification')
     args = parser.parse_args()
+    if args.operator_cli and (args.restart_admin or args.phase_timing):
+        parser.error('--operator-cli runs separately from controller restart and phase timing')
     if args.phase_timing and (not args.continuous_observer or args.restart_admin or args.cancel_blocked_drain):
         parser.error('--phase-timing requires --continuous-observer and an uninterrupted control run')
     for tag, path in [('ingress', args.ingress or args.engine), ('v1', args.engine), ('v2', args.replacement)]:

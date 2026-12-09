@@ -39,6 +39,18 @@ def load(path, default=None):
     return json.loads(path.read_text()) if path.exists() else default
 
 
+def pair_settings(cfg):
+    # Expose only deployment paths used by the operator, never the process environment.
+    env = cfg["environment"]
+    for slot in ("a", "b"):
+        worker = cfg["workers"][slot]
+        for key in ("MATCHER_WAL_DIR", "MATCHER_WAL_HISTORY"):
+            require(worker.get(key, env[key]) == env[key], f"槽 {slot} 的 {key} 与共用配置冲突")
+    return dict(control_dir=cfg["control_dir"], symbols=cfg["symbols"], versions=cfg["versions"],
+                wal_dir=env["MATCHER_WAL_DIR"], history=int(env["MATCHER_WAL_HISTORY"]),
+                snapshots={slot: cfg["workers"][slot]["MATCHER_DR_DIR"] for slot in ("a", "b")})
+
+
 def release_identity(path):
     stat = path.stat()
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
@@ -332,6 +344,8 @@ def serve(pair, port):
         def answer(self, action):
             try:
                 response, status = action(), 200
+                if response is None:
+                    response, status = {"error": "operation not found"}, 404
             except (ValueError, OSError, KeyError, TypeError) as e:
                 response, status = {"error": str(e)}, 409
             data = json.dumps(response).encode()
@@ -343,11 +357,13 @@ def serve(pair, port):
 
         def do_GET(self):
             def get():
+                if self.path == "/pair":
+                    return pair_settings(pair.cfg)
                 if self.path == "/status":
                     return pair.status()
                 m = re.fullmatch(r"/operations/([A-Za-z0-9_-]{1,64})", self.path)
                 require(m, "unknown endpoint")
-                return json.loads((pair.root / f"op-{m[1]}.json").read_text())
+                return load(pair.root / f"op-{m[1]}.json")
             self.answer(get)
 
         def do_POST(self):
@@ -367,6 +383,7 @@ def serve(pair, port):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
-    parser.add_argument("--port", type=int, default=9061)
+    parser.add_argument("--port", type=int)
     args = parser.parse_args()
-    serve(Pair(json.loads(args.config.read_text())), args.port)
+    config = json.loads(args.config.read_text())
+    serve(Pair(config), args.port if args.port is not None else config.get("admin_port", 9061))

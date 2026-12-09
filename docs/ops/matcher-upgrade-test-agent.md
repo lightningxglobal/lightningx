@@ -70,6 +70,19 @@ run_drill held "$OLD"
 
 默认的 `held` 轮故意暂停观察者，直至两个旧 worker 都已退出才继续读，用于发现跨 publication 交接的遗漏与重复。它打印的最大回报间隔包含人为停读时间。各轮的 `elapsed_ms` 是整个管理操作耗时；业务停顿要看持续读取那轮。不要将 `--phase-timing` 和取消或重启注入组合使用。
 
+### 验证 DevOps 的一键入口
+
+运维交付的两条命令为 `matcher-ops switch --id CHG-1234` 和 `matcher-ops upgrade v2.4.1 --id CHG-1235`。发布件、共用 WAL、两槽快照目录、控制目录、品种和端口的配置样例见 [pair.example.json](../../ops/matcher/pair.example.json)。值班步骤与结果解释见 [matcher-hot-switch-upgrade.md](matcher-hot-switch-upgrade.md)。脚本在 [matcher_ops.py](../../scripts/matcher_ops.py)，HTTP 管理状态机在 [matcher_admin.py](../../scripts/matcher_admin.py)。
+
+CLI 或管理接口有改动时，在第 2 节构建后，从第 3 节的同一 Bash 会话运行：
+
+```bash
+(cd "$NEW_TREE" && python3 -m unittest discover -s scripts -p 'test_matcher*.py')
+run_drill operator "$OLD" --operator-cli --continuous-observer
+```
+
+这轮由演练创建独立的 pair 配置、版本路径和回环端口。它从 CLI 做 A→B、B→A，再一键升级两个 worker，每次重复同一编号验证幂等。核对每个命令的退出码、逐品种结果和末行 PASS，接着核对本指南第 4 节的外部订单与成交流。报告中分别记录“CLI 撮合验收”和“外部观察者验收”。故障场景重点验证重复编号参数冲突、后来再次切换、主备身份不符、槽级 WAL 目录或历史号覆盖公用配置，以及 WAL 未到 cut 时均不会误报成功。
+
 ## 4. 如何签收
 
 |必须取得的证据|从哪里核实|

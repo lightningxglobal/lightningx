@@ -10,6 +10,26 @@
 
 示例中 A/B 的撮合线程分别绑 CPU 8/2，当前主槽的定序线程绑 CPU 12，WAL 追加和同步线程绑 CPU 14。两槽配置相同的 `ENGINE_SEQUENCE_CORES`，交权后由新主使用该核。多品种按 `SYMBOLS` 顺序配置核列表。按实际 CPU 拓扑避开同一物理核的兄弟线程。启动 C Media Driver 时设置 `AERON_TERM_BUFFER_SPARSE_FILE=false`，启动所有 Aeron 客户端时设置 `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true`。
 
+### 核验进程与线程的 CPU 掩码
+
+给普通线程预留 housekeeping CPU。部署时分两层配置。服务的 cgroup cpuset 须同时允许本服务的专用业务核和 housekeeping 核；初始 a/b 进程及管理服务的默认线程亲和掩码只包含 housekeeping 核。撮合、活动定序与 WAL 线程再按配置自行绑定。替换进程由管理服务启动并继承其掩码，因此首次启动和升级后的新 PID 都要检查。Linux 88 的对照实验让普通线程与 PostgreSQL 共用 CPU 30–31，生产应按管理线程、数据库和后台 I/O 的实际负载留出余量。
+
+在 cgroup v2 主机上，对管理服务、a 和 b 的 PID 分别执行以下只读检查。先确认实际 cgroup 上限，再核对进程主线程和每个业务线程。输出中的 `PSR` 仅用于观察，生效的允许范围以 `taskset` 和 `Cpus_allowed_list` 为准。
+
+```bash
+pid=${PID:?设置要核查的进程 PID}
+cg=$(awk -F: '$1=="0" {print $3}' "/proc/$pid/cgroup")
+cat "/sys/fs/cgroup${cg%/}/cpuset.cpus.effective"
+taskset -pc "$pid"
+ps -T -p "$pid" -o tid,psr,comm
+for t in /proc/"$pid"/task/*; do
+  printf '%s %s ' "${t##*/}" "$(cat "$t/comm")"
+  awk '/^Cpus_allowed_list:/ {print $2}' "$t/status"
+done
+```
+
+`matcher-admin` 和备用 `seq-*` 应使用 housekeeping 掩码；当前主槽的 `seq-*` 应使用定序核，`match-*` 使用各槽撮合核，`matcher-wal` 和 `matcher-wal-syn` 使用 WAL 核。交权后再查两槽，确认定序核已经随主权转移。对于由管理服务启动的新进程，重复检查新 PID 及其中的 `matcher-admin`。
+
 ### 首次部署与历史迁移
 
 1. 在同一 Aeron 驱动、同一 WAL 历史上配置两个 `exchange-engine`。两槽设置相同的 `SYMBOLS`、`MATCHER_CONTROL_DIR`、`MATCHER_WAL_DIR`、`MATCHER_WAL_HISTORY`、IPC 配置及回报流数量。每个槽设置自己的 `MATCHER_ROLE=a` 或 `b`、`MATCHER_DR_DIR`、`ENGINE_MATCH_CORES` 和 `MATCHER_VERSION`。首次部署还需能读取已迁移的数据库和合约策略。

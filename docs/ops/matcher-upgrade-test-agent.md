@@ -12,6 +12,8 @@
 
 在测试机上操作。确认 Docker 可用、本机已有 `postgres:16`、原生 C Media Driver 可执行、两个 Rust 源码目录均能解析 Cargo 的相邻路径依赖 `../aeron-wrapper`。用 `lscpu -e=CPU,CORE,SOCKET` 核对物理核并检查其他任务的绑核。选两个空闲且不互为 SMT 兄弟的核，顺序为 **a、b**。若场上有 OMS、网关或其他压测，优先错开运行。演练不连接线上控制端口、数据库或 Aeron 目录。
 
+开始演练前，记录 `cat /sys/devices/system/cpu/{isolated,nohz_full}`、服务 cgroup 的 `cpuset.cpus.effective` 以及进程主线程的实际掩码。cgroup 同时允许专用核与 housekeeping 核；启动 a、b 和管理服务时，把默认线程掩码设为 housekeeping，保留撮合、活动定序及 WAL 显式绑核。初始、A→B、B→A、替换进程启动后均记录两槽 PID 和管理服务 PID。用 `taskset -pc "$pid"`、`ps -T -p "$pid" -o tid,psr,comm` 和 `/proc/$pid/task/$tid/status` 的 `Cpus_allowed_list` 核对进程主线程、`matcher-admin`、`seq-*`、`match-*`、`matcher-wal*`。替换 PID 默认继承管理服务的掩码。记录 housekeeping 与 PG 的共享情况；生产宿主机按实际并发预留独立容量。完整命令见 [matcher-hot-switch-upgrade.md](matcher-hot-switch-upgrade.md#核验进程与线程的-cpu-掩码)。
+
 以下 Bash 命令中，先设置 `OLD_TREE`、`NEW_TREE` 为两个源码目录的绝对路径，`CORES` 为已核实的两个逻辑 CPU 编号，用逗号分隔。另设 `SEQ_CORE` 和 `WAL_CORE`，分别给活动定序线程及 WAL 写入线程分配独立的物理核。命令使用私有构建目录，避免覆盖运行中的共享 release。证据目录保留给发起人。
 
 ```bash

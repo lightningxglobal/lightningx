@@ -253,7 +253,18 @@ impl AdlOwnerCase {
                 Decision::Liquidate { symbol: breached, status: RiskStatus::Bankruptcy } if *breached == symbol));
             let remainder_matches = position.liquidation_remainder.is_some_and(|r|
                 Ok(r.order_id) == self.ioc_order_id.parse::<u64>() && r.qty_lots >= self.qty_lots);
-            if still_bankrupt && remainder_matches { AdlCheck::Eligible } else { AdlCheck::Abort }
+            if !still_bankrupt || !remainder_matches {
+                return AdlCheck::Abort;
+            }
+            let Some(settle_ticks) = engine.positions.get(&(self.user_id, symbol))
+                .map(|p| p.bankruptcy_price_ticks) else { return AdlCheck::Abort };
+            let rules = SymbolRules::for_symbol(&self.symbol);
+            if engine.preview_adl_close(self.user_id, symbol, position.side, self.qty_lots,
+                settle_ticks, true, rules.notional_scale, rules.maintenance_rate_bps).is_some() {
+                AdlCheck::Eligible
+            } else {
+                AdlCheck::Abort
+            }
         } else {
             let distressed = decisions.iter().any(|d| matches!(d,
                 Decision::Liquidate { symbol: breached, .. } if *breached == symbol));

@@ -354,6 +354,7 @@ fn refresh_unrealized_pnl(pos: &mut PositionRiskState, notional_scale: i64) {
     );
 }
 
+pub use fills::AdlClose;
 pub use restore::{hydrate_values, restore_account};
 pub use transfer::AccountView;
 

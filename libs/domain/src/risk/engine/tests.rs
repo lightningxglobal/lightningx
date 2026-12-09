@@ -2342,3 +2342,51 @@ fn external_admission_uses_exact_cost_after_averaging_fills() {
     assert_eq!(account.equity, 0);
     assert_eq!(account.status, RiskStatus::LiquidationPending);
 }
+
+#[test]
+fn adl_preview_matches_the_booked_isolated_and_cross_closes() {
+    for isolated in [false, true] {
+        let (engine, uid) = make_engine_with_account(if isolated { 1_000 } else { 10 });
+        let sym = btc_sym();
+        if isolated {
+            engine.set_isolated_markets([(uid, sym)]).unwrap();
+        }
+        engine.on_fill(uid, sym, Side::Buy, 100, 2, 10, NOTIONAL_SCALE, 10, 50, 0);
+        for (price, qty) in [(93, 1), (80, 1)] {
+            let before_fund = engine.insurance_fund();
+            let preview = engine.preview_adl_close(uid, sym, PositionSide::Long, qty, price, true,
+                NOTIONAL_SCALE, 50).unwrap();
+            assert!(engine.preview_adl_close(uid, sym, PositionSide::Short, qty, price, true,
+                NOTIONAL_SCALE, 50).is_none());
+            let realized = engine.on_fill(uid, sym, Side::Sell, price, qty, 0, NOTIONAL_SCALE, 10, 50, price);
+            let account = engine.accounts.get(&uid).unwrap();
+            assert_eq!(preview.realized_pnl_atoms, realized);
+            assert_eq!(preview.cash_atoms, account.cash());
+            assert_eq!(preview.used_margin_atoms, account.used_margin);
+            assert_eq!(preview.insurance_delta_atoms, engine.insurance_fund() - before_fund);
+            assert_eq!(preview.remaining_position.map(|p| (p.qty_lots, p.initial_margin, p.cost_atoms)),
+                engine.positions.get(&(uid, sym)).map(|p| (p.qty_lots, p.initial_margin, p.cost_atoms)));
+        }
+    }
+}
+
+#[test]
+fn adl_pair_preview_conserves_cash_with_the_fund() {
+    let (engine, bankrupt) = make_engine_with_account(10);
+    let winner = bankrupt + 1;
+    let symbol = btc_sym();
+    engine.initialize_account(winner, 1_000);
+    engine.on_fill(bankrupt, symbol, Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(winner, symbol, Side::Sell, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    let long = engine.preview_adl_close(bankrupt, symbol, PositionSide::Long, 1, 75, true,
+        NOTIONAL_SCALE, 50).unwrap();
+    let short = engine.preview_adl_close(winner, symbol, PositionSide::Short, 1, 75, false,
+        NOTIONAL_SCALE, 50).unwrap();
+    assert_eq!((long.cash_atoms, short.cash_atoms), (0, 1_025));
+    assert_eq!((long.insurance_delta_atoms, short.insurance_delta_atoms), (-15, 0));
+    assert_eq!(long.cash_atoms + short.cash_atoms + long.insurance_delta_atoms + short.insurance_delta_atoms, 1_010);
+    assert!(long.remaining_position.is_none() && short.remaining_position.is_none());
+    assert_eq!(engine.accounts.get(&bankrupt).unwrap().cash(), 10);
+    assert_eq!(engine.accounts.get(&winner).unwrap().cash(), 1_000);
+    assert_eq!(engine.insurance_fund(), 0);
+}

@@ -73,6 +73,21 @@ pub fn calc_unrealized_pnl_atoms(
     ((diff as i128 * qty_lots as i128 * ATOMS_PER_CENT) / notional_scale as i128) as i64
 }
 
+/// Value an open position against the exact cost carried by the ledger.
+pub fn pnl_from_cost_atoms(
+    side: PositionSide,
+    qty_lots: i64,
+    cost_atoms: i64,
+    mark_ticks: i64,
+    notional_scale: i64,
+) -> i64 {
+    let marked = calc_notional_atoms(mark_ticks, qty_lots, notional_scale);
+    match side {
+        PositionSide::Long => marked - cost_atoms,
+        PositionSide::Short => cost_atoms - marked,
+    }
+}
+
 /// S7.1 — fee on a fill: notional × rate_e6 / 1_000_000, atoms (D6: the
 /// rate is in millionths). A negative rate (maker rebate) yields a
 /// negative fee (a credit). i128 throughout, truncated toward zero.

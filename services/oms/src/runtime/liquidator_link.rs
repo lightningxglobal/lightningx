@@ -30,7 +30,8 @@ fn snapshot(
             MarginMode::Cross
         };
         positions.push(Position { symbol, mode, side: p.side,
-            qty_lots: p.qty_lots, entry_ticks: p.entry_price_ticks, notional_scale,
+            qty_lots: p.qty_lots, entry_ticks: p.entry_price_ticks, cost_atoms: Some(p.cost_atoms),
+            initial_margin_atoms: Some(p.initial_margin), notional_scale,
             mark_ticks, maintenance_atoms: p.maintenance_margin,
             liquidation_remainder: p.liquidation_remainder });
     }

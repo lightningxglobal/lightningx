@@ -345,10 +345,10 @@ fn refresh_risk_fields(
 }
 
 fn refresh_unrealized_pnl(pos: &mut PositionRiskState, notional_scale: i64) {
-    pos.unrealized_pnl = calc::calc_unrealized_pnl_atoms(
+    pos.unrealized_pnl = calc::pnl_from_cost_atoms(
         pos.side,
         pos.qty_lots,
-        pos.entry_price_ticks,
+        pos.cost_atoms,
         pos.mark_price_ticks,
         notional_scale,
     );

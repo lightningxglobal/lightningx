@@ -128,10 +128,10 @@ impl RiskEngine {
             let scale = self.usable_mark_scale(symbol);
             let mark = self.mark_prices.get(symbol).map(|v| *v);
             let pnl = match (scale, mark) {
-                (Some(scale), Some(mark)) => calc::calc_unrealized_pnl_atoms(
+                (Some(scale), Some(mark)) => calc::pnl_from_cost_atoms(
                         pos.side,
                         pos.qty_lots,
-                        pos.entry_price_ticks,
+                        pos.cost_atoms,
                         mark,
                         scale,
                     ),

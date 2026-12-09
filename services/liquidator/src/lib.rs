@@ -13,11 +13,27 @@ pub struct Position {
     pub side: PositionSide,
     pub qty_lots: i64,
     pub entry_ticks: i64,
+    pub cost_atoms: Option<i64>,
+    pub initial_margin_atoms: Option<i64>,
     pub notional_scale: i64,
     /// The OMS price input is absent when stale or disputed.
     pub mark_ticks: Option<i64>,
     pub maintenance_atoms: i64,
     pub liquidation_remainder: Option<lightning_domain::risk::LiquidationRemainder>,
+}
+
+impl Position {
+    pub fn unrealized_pnl(&self) -> Option<i64> {
+        let mark = self.mark_ticks.filter(|mark| *mark > 0)?;
+        let Some(cost) = self.cost_atoms else {
+            return Some(calc::calc_unrealized_pnl_atoms(
+                self.side, self.qty_lots, self.entry_ticks, mark, self.notional_scale,
+            ));
+        };
+        Some(calc::pnl_from_cost_atoms(
+            self.side, self.qty_lots, cost, mark, self.notional_scale,
+        ))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,9 +56,7 @@ pub fn assess(cash_atoms: i64, positions: &[Position]) -> Vec<Decision> {
     let mut account = AccountAssessment::new(cash_atoms);
     let mut cross_ready = true;
     for p in positions {
-        let pnl = p.mark_ticks.filter(|mark| *mark > 0).map(|mark| calc::calc_unrealized_pnl_atoms(
-            p.side, p.qty_lots, p.entry_ticks, mark, p.notional_scale,
-        ));
+        let pnl = p.unrealized_pnl();
         if pnl.is_none() {
             decisions.push(Decision::MissingMark { symbol: p.symbol });
         }
@@ -83,9 +97,21 @@ mod tests {
     fn position(symbol: u8, mode: MarginMode, mark: Option<i64>) -> Position {
         Position {
             symbol: [symbol; 16], mode, side: PositionSide::Long,
-            qty_lots: 1, entry_ticks: 100, notional_scale: 1_000_000,
+            qty_lots: 1, entry_ticks: 100, cost_atoms: None, initial_margin_atoms: None, notional_scale: 1_000_000,
             mark_ticks: mark, maintenance_atoms: 10, liquidation_remainder: None,
         }
+    }
+
+    #[test]
+    fn bankruptcy_boundary_uses_exact_open_cost_instead_of_truncated_entry() {
+        let mut position = position(1, MarginMode::Cross, Some(100));
+        position.qty_lots = 2;
+        position.cost_atoms = Some(201);
+        position.maintenance_atoms = 0;
+        assert_eq!(assess(1, &[position]), vec![Decision::Liquidate {
+            symbol: [1; 16],
+            status: RiskStatus::Bankruptcy,
+        }]);
     }
 
     #[test]

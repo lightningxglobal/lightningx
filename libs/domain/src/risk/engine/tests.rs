@@ -2328,3 +2328,17 @@ fn terminal_ioc_remainder_tracks_only_the_surviving_leg() {
     engine.on_fill(uid, sym, Side::Buy, 95, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
     assert_eq!(remainder(), None);
 }
+
+#[test]
+fn external_admission_uses_exact_cost_after_averaging_fills() {
+    let (engine, uid) = make_engine_with_account(1);
+    let symbol = btc_sym();
+    for price in [100, 101] {
+        engine.on_fill(uid, symbol, Side::Buy, price, 1, 1, NOTIONAL_SCALE, 10, 0, 0);
+    }
+    engine.set_mark_price(symbol, 100, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    let account = engine.accounts.get(&uid).unwrap();
+    assert_eq!(account.equity, 0);
+    assert_eq!(account.status, RiskStatus::LiquidationPending);
+}

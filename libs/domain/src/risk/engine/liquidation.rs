@@ -382,10 +382,10 @@ impl RiskEngine {
                     continue;
                 };
                 let old_upnl = pos.unrealized_pnl;
-                let new_upnl = calc::calc_unrealized_pnl_atoms(
+                let new_upnl = calc::pnl_from_cost_atoms(
                     pos.side,
                     pos.qty_lots,
-                    pos.entry_price_ticks,
+                    pos.cost_atoms,
                     mark_ticks,
                     notional_scale,
                 );

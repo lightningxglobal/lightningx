@@ -3,6 +3,9 @@
 use lightning_domain::risk::{PositionSide, RiskStatus, calc::SettlementPlan};
 use sqlx::{Connection, PgConnection, types::Json};
 
+mod prepare;
+pub(crate) use prepare::record_preparations;
+
 #[derive(Clone, Copy)]
 pub struct AdlCaseKey<'a> {
     pub symbol: &'a str,

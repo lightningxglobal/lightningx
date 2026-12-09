@@ -5439,7 +5439,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             count, &configured, mark_age)?;
         liquidator_link::start_adl_revalidation(state.db.clone(), state.risk_engine.clone(),
             user_locks.clone(), shard, count, &configured, mark_age,
-            state.pending_meta.clone(), open_order_meta.clone())?;
+            state.pending_meta.clone(), open_order_meta.clone(), persist_pub.clone())?;
     }
 
     // ── 10ms risk tick: mark-to-market account status check + liquidation ────

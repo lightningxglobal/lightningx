@@ -17,6 +17,7 @@ pub(super) fn lane_of(frame: &PersistFrame, lanes: usize) -> usize {
         Some(PersistKind::PositionDelete) => frame.as_position_delete().map(|p| p.user_id),
         Some(PersistKind::RiskAccountSet) => frame.as_risk_account_set().map(|p| p.user_id),
         Some(PersistKind::TransferApplied) => frame.as_transfer_applied().map(|p| p.user_id),
+        Some(PersistKind::AdlPrepare) => frame.as_adl_prepare().map(|p| p.user_id),
         _ => None,
     };
     key.map_or(0, |key| key.rem_euclid(lanes as i64) as usize)
@@ -27,11 +28,29 @@ pub(super) fn lane_of(frame: &PersistFrame, lanes: usize) -> usize {
 /// connection, and all lanes flush together.
 pub struct PgWriteLanes {
     pub(super) lanes: Vec<PgWriteBatch>,
+    group: WriteGroup,
     /// Highest sequence routed so far, per publisher.
     pub(super) dispatched: std::collections::HashMap<u16, u64>,
     pub duplicate_seq_frames: u64,
     pub seq_gap_frames: u64,
     pub publisher_restarts: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteGroup {
+    Ledger,
+    AdlPrepare,
+    Funding,
+}
+
+impl WriteGroup {
+    fn for_frame(frame: &PersistFrame) -> Self {
+        match frame.kind() {
+            Some(PersistKind::AdlPrepare) => Self::AdlPrepare,
+            Some(PersistKind::FundingSettled) => Self::Funding,
+            _ => Self::Ledger,
+        }
+    }
 }
 
 impl PgWriteLanes {
@@ -86,6 +105,7 @@ impl PgWriteLanes {
         }
         Ok(Self {
             lanes: batches,
+            group: WriteGroup::Ledger,
             dispatched,
             duplicate_seq_frames: 0,
             seq_gap_frames: 0,
@@ -93,9 +113,18 @@ impl PgWriteLanes {
         })
     }
 
+    /// Group adjacent ADL preparations and give each funding settlement its
+    /// own transaction. Both operate on the preceding committed ledger.
+    pub fn requires_flush_before(&self, frame: &PersistFrame) -> bool {
+        let next = WriteGroup::for_frame(frame);
+        (self.group != next || next == WriteGroup::Funding) && !self.is_empty()
+    }
+
     /// Route one frame to its lane. Returns false for duplicates and
     /// malformed frames.
     pub fn push(&mut self, frame: &PersistFrame) -> bool {
+        assert!(!self.requires_flush_before(frame), "flush before crossing a writer group");
+        self.group = WriteGroup::for_frame(frame);
         let lane = lane_of(frame, self.lanes.len());
         let (publisher_id, seq) = (frame.publisher_id, frame.seq);
         if seq == 0 {

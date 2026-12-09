@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use lightning_domain::risk::{AdlReservation, RiskEngine};
-use lightning_transport::wire::persist_event::{pack_str, unpack_str};
+use lightning_transport::wire::persist_event::{PersistFrame, pack_str, unpack_str};
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
 
@@ -53,30 +53,42 @@ pub(crate) async fn abort(
     Ok(result.rows_affected() == 1)
 }
 
-/// Report only positive terminal evidence for the current process's holds.
-pub(crate) async fn aborted_users(
-    pool: &PgPool, held: &HashMap<i64, (AdlReservation, bool)>,
-) -> anyhow::Result<Vec<i64>> {
+pub(crate) struct HeldAdl {
+    pub reservation: AdlReservation,
+    pub uncertain: bool,
+    pub prepare: Option<PersistFrame>,
+}
+
+/// Return aborted accounts and confirmed preparations for current holds.
+/// A confirmed preparation stops resends while the account stays held.
+pub(crate) async fn preparation_results(
+    pool: &PgPool, held: &HashMap<i64, HeldAdl>,
+) -> anyhow::Result<Vec<(i64, bool)>> {
     if held.is_empty() { return Ok(Vec::new()); }
     let mut users = Vec::with_capacity(held.len());
     let mut symbols = Vec::with_capacity(held.len());
     let mut bankrupt_users = Vec::with_capacity(held.len());
     let mut epochs = Vec::with_capacity(held.len());
     let mut iocs = Vec::with_capacity(held.len());
-    for (&user_id, (reservation, _)) in held {
+    let mut bankrupt = Vec::with_capacity(held.len());
+    for (&user_id, hold) in held {
+        let reservation = &hold.reservation;
         users.push(user_id);
         symbols.push(unpack_str(&reservation.symbol));
         bankrupt_users.push(reservation.bankrupt_user_id);
         epochs.push(reservation.bankrupt_epoch.to_string());
         iocs.push(reservation.ioc_order_id.to_string());
+        bankrupt.push(reservation.bankrupt);
     }
-    sqlx::query_scalar(
-        "SELECT held.user_id
-         FROM UNNEST($1::bigint[], $2::text[], $3::bigint[], $4::text[], $5::text[])
-             AS held(user_id, symbol, bankrupt_user_id, epoch, ioc)
+    sqlx::query_as(
+        "SELECT held.user_id, a.status='aborted'
+         FROM UNNEST($1::bigint[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::boolean[])
+             AS held(user_id, symbol, bankrupt_user_id, epoch, ioc, bankrupt)
          JOIN adl_cases a ON a.symbol=held.symbol AND a.bankrupt_user_id=held.bankrupt_user_id
            AND a.bankrupt_epoch=held.epoch::numeric AND a.ioc_order_id=held.ioc::numeric
-         WHERE a.status='aborted'",
+         WHERE (CASE WHEN held.bankrupt THEN a.bankrupt_user_id ELSE a.counterparty_user_id END)=held.user_id
+           AND (a.status='aborted' OR CASE WHEN held.bankrupt THEN a.bankrupt_commit_safe
+                                         ELSE a.counterparty_commit_safe END)",
     ).bind(&users).bind(&symbols).bind(&bankrupt_users).bind(&epochs).bind(&iocs)
-        .fetch_all(pool).await.context("read terminal ADL reservations")
+        .bind(&bankrupt).fetch_all(pool).await.context("read ADL preparation results")
 }

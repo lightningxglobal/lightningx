@@ -171,6 +171,18 @@ impl PgWriteBatch {
                     false
                 }
             },
+            Some(PersistKind::AdlPrepare) => match frame.as_adl_prepare() {
+                Some(p) if p.bankrupt <= 1 && p.position_side <= 1 && p.user_id > 0
+                    && p.qty_lots > 0 && p.price_ticks > 0 && p.symbol[0] != 0 => {
+                    self.adl_preparations.push(p);
+                    true
+                }
+                _ => {
+                    self.skipped += 1;
+                    self.skip_counts.payload_decode_failed += 1;
+                    false
+                }
+            },
             // The fund is maintained by deltas; an absolute value would
             // overwrite it.
             Some(PersistKind::InsuranceFundSet) => self.refuse_absolute("InsuranceFundSet"),

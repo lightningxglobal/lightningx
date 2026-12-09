@@ -3,6 +3,11 @@ use lightning_storage::pg::adl::{
     AdlBookBefore, AdlCaseKey, AdlCommitEpochs, AdlLeg, AdlLegPosting, AdlPostResult,
     apply_adl_leg, commit_ready_adl, pending_adl_legs,
 };
+use lightning_storage::pg::pg_store::PgWriteLanes;
+use lightning_transport::wire::persist_event::{
+    AdlPreparePayload, FundingSettledPayload, PersistFrame, PositionDeletePayload,
+    RiskAccountSetPayload, pack_str,
+};
 use sqlx::{PgPool, Executor};
 
 const EPOCHS: AdlCommitEpochs = AdlCommitEpochs { bankrupt: 7, counterparty: 9, decision: 12 };
@@ -56,6 +61,172 @@ fn winning_posting(user_id: i64, lots: i64) -> AdlLegPosting {
             qty_lots: lots, cost_atoms: 100 * lots, position_margin_atoms: 10 * lots },
         version: 6, equity_atoms: 100 + 10 * lots, status: RiskStatus::Normal,
     }
+}
+
+fn prepare_payload(bankrupt: i64, winner: i64, is_bankrupt: bool) -> AdlPreparePayload {
+    AdlPreparePayload {
+        symbol: pack_str("BTC_USDT"),
+        user_id: if is_bankrupt { bankrupt } else { winner },
+        bankrupt_user_id: bankrupt,
+        ioc_order_id: 11,
+        bankrupt_epoch: EPOCHS.bankrupt,
+        owner_epoch: if is_bankrupt { EPOCHS.bankrupt } else { EPOCHS.counterparty },
+        decision_epoch: EPOCHS.decision,
+        account_version: if is_bankrupt { 4 } else { 5 },
+        price_ticks: 90,
+        qty_lots: 1,
+        cash_atoms: if is_bankrupt { 5 } else { 100 },
+        used_margin_atoms: 10,
+        position_lots: 1,
+        cost_atoms: 100,
+        position_margin_atoms: 10,
+        owner: u16::from(is_bankrupt),
+        position_side: if is_bankrupt { 0 } else { 1 },
+        bankrupt: u8::from(is_bankrupt),
+        _pad: [0; 4],
+    }
+}
+
+fn sequenced(mut frame: PersistFrame, seq: u64) -> PersistFrame {
+    frame.publisher_id = 93;
+    frame.seq = seq;
+    frame
+}
+
+fn account_frame(user_id: i64, cash_atoms: i64, version: u64, seq: u64) -> PersistFrame {
+    sequenced(PersistFrame::risk_account_set(RiskAccountSetPayload {
+        user_id, equity_atoms: cash_atoms - 10, used_margin_atoms: 10, order_margin_atoms: 0,
+        status: RiskStatus::Bankruptcy.to_u8(), _pad: 0, trading_account_no: 0, _pad2: [0; 4],
+        cash_atoms, version,
+    }), seq)
+}
+
+async fn prepared_flags(pool: &PgPool, bankrupt: i64) -> (bool, bool) {
+    sqlx::query_as("SELECT bankrupt_commit_safe,counterparty_commit_safe FROM adl_cases WHERE bankrupt_user_id=$1")
+        .bind(bankrupt).fetch_one(pool).await.unwrap()
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL database migrated through 053"]
+async fn writer_prepares_both_legs_in_order_and_preserves_the_first_book() {
+    let url = std::env::var("ADL_STORAGE_TEST_DATABASE_URL").expect("disposable database URL");
+    let pool = PgPool::connect(&url).await.unwrap();
+    // Both owners' accounts map to the same writer lane.
+    seed(&pool, 2001, 2004, 1).await;
+    sqlx::query("UPDATE adl_cases SET bankrupt_version=5 WHERE bankrupt_user_id=2001")
+        .execute(&pool).await.unwrap();
+    let mut writer = PgWriteLanes::load(&pool, 3).await.unwrap();
+    let seller = AdlPreparePayload { account_version: 5, ..prepare_payload(2001, 2004, true) };
+    let buyer = prepare_payload(2001, 2004, false);
+    let before = account_frame(2001, 4, 4, 1);
+    let retry = sequenced(PersistFrame::adl_prepare(seller), 2);
+    assert!(writer.push(&before));
+    assert!(writer.requires_flush_before(&retry));
+    writer.flush(&pool).await.unwrap();
+    assert!(writer.push(&retry));
+    writer.flush(&pool).await.unwrap();
+    assert_eq!(prepared_flags(&pool, 2001).await, (false, false));
+
+    // The preceding transaction reached the in-memory ledger first. It
+    // reaches PG later, so the OMS sends the same preparation again.
+    let late = account_frame(2001, 5, 5, 3);
+    assert!(writer.push(&late));
+    let retry = sequenced(retry, 4);
+    assert!(writer.requires_flush_before(&retry));
+    writer.flush(&pool).await.unwrap();
+    assert!(writer.push(&retry));
+    assert!(writer.push(&sequenced(retry, 5)));
+    assert!(writer.push(&sequenced(PersistFrame::adl_prepare(buyer), 6)));
+
+    // A failed checkpoint write rolls back the preparations too.
+    pool.execute("ALTER TABLE persist_checkpoints ADD CONSTRAINT adl_prepare_fail_checkpoint
+        CHECK ((publisher_id & 65535) <> 93 OR last_seq <= 3)").await.unwrap();
+    assert!(writer.flush(&pool).await.is_err());
+    assert_eq!(prepared_flags(&pool, 2001).await, (false, false));
+    pool.execute("ALTER TABLE persist_checkpoints DROP CONSTRAINT adl_prepare_fail_checkpoint").await.unwrap();
+    let after = account_frame(2001, 7, 6, 8);
+    assert!(writer.requires_flush_before(&after));
+    writer.flush(&pool).await.unwrap();
+    assert_eq!(prepared_flags(&pool, 2001).await, (true, true));
+    assert_eq!(balances(&pool, 2001).await, (5, -5, 10));
+    assert_eq!(balances(&pool, 2004).await, (100, 110, 10));
+    pool.execute("UPDATE risk_accounts SET equity_atoms=-6 WHERE user_id=2001").await.unwrap();
+    assert!(writer.push(&sequenced(retry, 7)));
+    writer.flush(&pool).await.unwrap();
+    assert!(writer.push(&after));
+    writer.flush(&pool).await.unwrap();
+    let stored: (i64, i64) = sqlx::query_as(
+        "SELECT (bankrupt_prepared_book->>'cash_atoms')::bigint,
+                (bankrupt_prepared_book->>'equity_atoms')::bigint
+         FROM adl_cases WHERE bankrupt_user_id=2001",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(stored, (5, -5));
+    let settled: i64 = sqlx::query_scalar("SELECT count(*) FROM adl_cases WHERE status<>'pending' AND bankrupt_user_id=2001")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(settled, 0);
+
+    seed(&pool, 2011, 2014, 1).await;
+    // Funding changes cash without advancing the version in the ledger.
+    pool.execute("UPDATE risk_accounts SET version=4 WHERE user_id=2011").await.unwrap();
+    pool.execute("UPDATE risk_accounts SET cash_atoms=cash_atoms-1, equity_atoms=equity_atoms-1 WHERE user_id=2011")
+        .await.unwrap();
+    assert!(writer.push(&sequenced(PersistFrame::adl_prepare(prepare_payload(2011, 2014, true)), 10)));
+    assert!(writer.push(&sequenced(PersistFrame::adl_prepare(AdlPreparePayload {
+        owner_epoch: EPOCHS.counterparty - 1, ..prepare_payload(2011, 2014, false)
+    }), 11)));
+    writer.flush(&pool).await.unwrap();
+    assert_eq!(prepared_flags(&pool, 2011).await, (false, false));
+    assert!(writer.push(&sequenced(PersistFrame::adl_prepare(prepare_payload(2011, 2014, false)), 12)));
+    writer.flush(&pool).await.unwrap();
+    assert_eq!(prepared_flags(&pool, 2011).await, (false, true));
+
+    seed(&pool, 2021, 2024, 1).await;
+    let mut locked = pool.begin().await.unwrap();
+    locked.execute("UPDATE adl_cases SET bankrupt_prepared_until=clock_timestamp()+interval '150 milliseconds'
+        WHERE bankrupt_user_id=2021").await.unwrap();
+    assert!(writer.push(&sequenced(PersistFrame::adl_prepare(prepare_payload(2021, 2024, true)), 13)));
+    let (result, ()) = futures::join!(writer.flush(&pool), async move {
+        locked.execute("SELECT pg_sleep(0.2)").await.unwrap();
+        locked.commit().await.unwrap();
+    });
+    result.unwrap();
+    assert_eq!(prepared_flags(&pool, 2021).await, (false, false));
+
+    seed(&pool, 3001, 3004, 1).await;
+    pool.execute("UPDATE positions SET symbol='ETH_USDT' WHERE user_id IN (3001,3004)").await.unwrap();
+    pool.execute("UPDATE adl_cases SET symbol='ETH_USDT' WHERE bankrupt_user_id=3001").await.unwrap();
+    let eth = pack_str("ETH_USDT");
+    let funding = sequenced(PersistFrame::funding_settled(FundingSettledPayload {
+        symbol: eth, rate_e9: 10_000_000, mark_price_ticks: 100, notional_scale: 1_000_000,
+        settled_at_ms: 1_800_001_000_000, next_settlement_at_ms: 1_800_001_001_000,
+    }), 14);
+    let close = sequenced(PersistFrame::position_delete(PositionDeletePayload {
+        user_id: 3001, symbol: eth, trading_account_no: 0, _pad: [0; 6],
+    }), 15);
+    assert!(writer.push(&funding));
+    pool.execute("ALTER TABLE persist_checkpoints ADD CONSTRAINT adl_prepare_fail_checkpoint
+        CHECK ((publisher_id & 65535) <> 93 OR last_seq < 14)").await.unwrap();
+    assert!(writer.flush(&pool).await.is_err());
+    assert!(writer.requires_flush_before(&close));
+    assert_eq!(balances(&pool, 3001).await, (5, -5, 10));
+    assert_eq!(balances(&pool, 3004).await, (100, 110, 10));
+    pool.execute("ALTER TABLE persist_checkpoints DROP CONSTRAINT adl_prepare_fail_checkpoint").await.unwrap();
+    writer.flush(&pool).await.unwrap();
+    assert!(writer.push(&close));
+    let after_funding = sequenced(PersistFrame::adl_prepare(AdlPreparePayload {
+        symbol: eth, cash_atoms: 101, ..prepare_payload(3001, 3004, false)
+    }), 16);
+    assert!(writer.requires_flush_before(&after_funding));
+    writer.flush(&pool).await.unwrap();
+    assert!(writer.push(&after_funding));
+    writer.flush(&pool).await.unwrap();
+    assert_eq!(prepared_flags(&pool, 3001).await, (false, true));
+    assert_eq!(balances(&pool, 3001).await, (4, -6, 10));
+    assert_eq!(balances(&pool, 3004).await, (101, 111, 10));
+    let funding_rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT long_paid_atoms,short_received_atoms FROM funding_history WHERE symbol='ETH_USDT'",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(funding_rows, [(1, 1)]);
 }
 
 async fn balances(pool: &PgPool, user_id: i64) -> (i64, i64, i64) {

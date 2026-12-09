@@ -4,7 +4,7 @@ use aeron_wrapper::{AeronClient, Error, Pub};
 use lightning_domain::risk::{AdlReservation, RiskEngine};
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
-use lightning_transport::wire::persist_event::pack_str;
+use lightning_transport::wire::persist_event::{AdlPreparePayload, PersistFrame, pack_str};
 use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::channel::{aligned_frame_bytes, term_channel};
@@ -450,6 +450,40 @@ impl AdlOwnerCase {
             bankrupt: self.bankrupt })
     }
 
+    fn ledger_preparation(
+        &self, engine: &RiskEngine, reservation: AdlReservation, shard: u16, epoch: u64, decision_epoch: u64,
+    ) -> Option<PersistFrame> {
+        let (account_version, cash_atoms, used_margin_atoms) = {
+            let account = engine.accounts.get(&self.user_id)?;
+            (account.version.load(Ordering::Relaxed), account.cash(), account.used_margin)
+        };
+        let position = engine.positions.get(&(self.user_id, reservation.symbol))?;
+        if self.version.parse::<u64>() != Ok(account_version) {
+            return None;
+        }
+        Some(PersistFrame::adl_prepare(AdlPreparePayload {
+            symbol: reservation.symbol,
+            user_id: self.user_id,
+            bankrupt_user_id: reservation.bankrupt_user_id,
+            ioc_order_id: reservation.ioc_order_id,
+            bankrupt_epoch: reservation.bankrupt_epoch,
+            owner_epoch: epoch,
+            decision_epoch,
+            account_version,
+            price_ticks: self.settlement_price_ticks?,
+            qty_lots: self.qty_lots,
+            cash_atoms,
+            used_margin_atoms,
+            position_lots: position.qty_lots,
+            cost_atoms: position.cost_atoms,
+            position_margin_atoms: position.initial_margin,
+            owner: shard,
+            position_side: position.side.to_u8(),
+            bankrupt: u8::from(reservation.bankrupt),
+            _pad: [0; 4],
+        }))
+    }
+
     fn recheck(
         &self, engine: &RiskEngine, symbols: &[([u8; 16], i64)],
         shard: u16, epoch: u64, decision_epoch: u64, max_age: Duration,
@@ -596,6 +630,7 @@ pub(super) fn start_adl_revalidation(
     shard: u16, count: u16, configured: &str, max_age: Duration,
     pending_orders: Arc<dashmap::DashMap<u64, lightning_transport::OrderMeta>>,
     open_orders: Arc<dashmap::DashMap<u64, super::OrderRuntimeMeta>>,
+    persist: Arc<crossbeam_queue::ArrayQueue<PersistFrame>>,
 ) -> anyhow::Result<()> {
     if std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() != Ok("1") {
         return Ok(());
@@ -606,8 +641,8 @@ pub(super) fn start_adl_revalidation(
     let symbols = configured_symbols(configured);
     let prepare = std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");
     tokio::spawn(async move {
-        use crate::risk::adl_reservation;
-        let mut held: HashMap<i64, (AdlReservation, bool)> = HashMap::new();
+        use crate::risk::adl_reservation::{self, HeldAdl};
+        let mut held: HashMap<i64, HeldAdl> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -619,21 +654,33 @@ pub(super) fn start_adl_revalidation(
                 }
                 // Retry ambiguous writes by canceling the same pending case. A
                 // committed decision wins and keeps the reservation in place.
-                for (&user, (reservation, uncertain)) in &mut held {
-                    if *uncertain && adl_reservation::abort(&pool, user, *reservation).await.is_ok() {
-                        *uncertain = false;
+                for (&user, hold) in &mut held {
+                    if hold.uncertain && adl_reservation::abort(&pool, user, hold.reservation).await.is_ok() {
+                        hold.uncertain = false;
                     }
                 }
-                match adl_reservation::aborted_users(&pool, &held).await {
-                    Ok(users) => for user in users {
-                        let (reservation, _) = held.remove(&user).expect("held ADL user");
-                        let _guard = user_state_lock(&locks, user).state.lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
-                        engine.release_adl_account(user, reservation);
+                match adl_reservation::preparation_results(&pool, &held).await {
+                    Ok(results) => for (user, aborted) in results {
+                        if aborted {
+                            let hold = held.remove(&user).expect("held ADL user");
+                            let _guard = user_state_lock(&locks, user).state.lock()
+                                .unwrap_or_else(|poison| poison.into_inner());
+                            engine.release_adl_account(user, hold.reservation);
+                        } else {
+                            held.get_mut(&user).expect("held ADL user").prepare = None;
+                        }
                     },
                     Err(error) => {
                         tracing::error!(%error, "OMS could not reconcile ADL reservations");
                         continue;
+                    }
+                }
+                // An earlier transfer can have released its user lock before
+                // reaching the writer. Retry the original record until that
+                // ledger change arrives and preparation is confirmed.
+                for hold in held.values() {
+                    if let Some(frame) = hold.prepare && persist.push(frame).is_err() {
+                        break;
                     }
                 }
                 match sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
@@ -684,13 +731,21 @@ pub(super) fn start_adl_revalidation(
                         && let Some(reservation) = row.reservation()
                         && !pending_orders.iter().any(|order| order.user_id == row.user_id)
                         && !open_orders.iter().any(|order| order.user_id == row.user_id)
-                        && engine.try_reserve_adl_account(row.user_id, reservation)
                     {
-                        preparation = Some((expires_at, reservation));
+                        let frame = if row.settlement_plan.is_some() {
+                            let Some(frame) = row.ledger_preparation(&engine, reservation, shard, epoch, decision_epoch)
+                                else { continue };
+                            Some(frame)
+                        } else {
+                            None
+                        };
+                        if engine.try_reserve_adl_account(row.user_id, reservation) {
+                            preparation = Some((expires_at, reservation, frame));
+                        }
                     }
                     result
                 };
-                if let Some((expires_at, reservation)) = preparation {
+                if let Some((expires_at, reservation, frame)) = preparation {
                     let updated = sqlx::query(
                         "UPDATE adl_cases
                          SET bankrupt_prepared_until = CASE WHEN $6 THEN $7 ELSE bankrupt_prepared_until END,
@@ -704,7 +759,11 @@ pub(super) fn start_adl_revalidation(
                         .bind(row.bankrupt_user_id).bind(&row.bankrupt_epoch).bind(&row.decision_epoch)
                         .bind(row.bankrupt).bind(expires_at).execute(&*pool).await;
                     let uncertain = !matches!(&updated, Ok(result) if result.rows_affected() == 1);
-                    held.insert(row.user_id, (reservation, uncertain));
+                    let prepare = if uncertain { None } else { frame };
+                    if let Some(frame) = prepare {
+                        let _ = persist.push(frame);
+                    }
+                    held.insert(row.user_id, HeldAdl { reservation, uncertain, prepare });
                     if let Err(error) = updated {
                         tracing::error!(%error, "OMS ADL preparation outcome uncertain");
                     }

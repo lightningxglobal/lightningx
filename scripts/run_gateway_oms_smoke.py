@@ -434,7 +434,15 @@ def main():
                 if planned_adl:
                     assert_adl_plan("FROM adl_cases WHERE status='pending'")
                     assert sql("SELECT status FROM adl_cases WHERE ioc_order_id=11") == "aborted"
-                    print("Both OMSes verified and reserved the persisted ADL settlement plan")
+                    wait_for(lambda: sql("""
+                        SELECT EXISTS (SELECT 1 FROM adl_cases WHERE status='pending'
+                            AND bankrupt_commit_safe AND counterparty_commit_safe
+                            AND bankrupt_prepared_book->>'cash_atoms'='800000000'
+                            AND counterparty_prepared_book->>'cash_atoms'='100000000000'
+                            AND bankrupt_prepared_book->>'qty_lots'='1000000'
+                            AND counterparty_prepared_book->>'qty_lots'='1000000')
+                    """) == "t", "pg-writer durably prepared both ADL legs", child_processes)
+                    print("Both OMSes held their ADL legs and pg-writer recorded the two unchanged ledger books")
                 _, active = next(child for child in child_processes if child[0] == "liquidator")
                 active.terminate()
                 active.wait(timeout=5)
@@ -466,7 +474,8 @@ def main():
                 sql("""
                     UPDATE adl_cases SET status='pending', decision_epoch=2, bankrupt_epoch=3,
                         bankrupt_prepared_until = clock_timestamp() + interval '8 seconds',
-                        counterparty_prepared_until = NULL
+                        counterparty_prepared_until = NULL, bankrupt_commit_safe=FALSE, counterparty_commit_safe=FALSE,
+                        bankrupt_prepared_book=NULL, counterparty_prepared_book=NULL
                     WHERE ioc_order_id = (SELECT max(ioc_order_id) FROM adl_cases)
                 """)
                 start("oms-1-older-config", binaries / "oms", OMS_SHARD_ID="1", OMS_ADMIN_PORT=str(admin1),

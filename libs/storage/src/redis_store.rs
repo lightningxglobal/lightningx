@@ -306,7 +306,8 @@ pub async fn apply_frame(
         | Some(PersistKind::RiskAccountSet)
         | Some(PersistKind::InsuranceFundSet)
         | Some(PersistKind::InsuranceFundDelta)
-        | Some(PersistKind::FundingSettled) => {
+        | Some(PersistKind::FundingSettled)
+        | Some(PersistKind::AdlPrepare) => {
             // Swap margin state lives in PG only (S1): the desk hydrates it
             // straight from PG on startup, so an L1 copy would just be a
             // second thing to reconcile. pg-writer owns these frames.

@@ -261,28 +261,31 @@ async fn main() -> anyhow::Result<()> {
     let mut last_log = Instant::now();
     let mut last_parked_log = Instant::now();
     let mut last_reconcile = Instant::now();
+    let mut deferred = None;
 
     loop {
         let mut did_work = false;
         // Drain frames from the bridge queue.
-        while let Some(frame) = queue.pop() {
+        while let Some(frame) = deferred.take().or_else(|| queue.pop()) {
             did_work = true;
-            // S3.3 ordering: a funding settlement must see exactly the
-            // positions as of its sequence point — flush everything
-            // before it, give it its own batch/transaction, then flush
-            // immediately so later fills can't slip underneath it.
-            let is_funding = frame.kind()
-                == Some(lightning_transport::wire::persist_event::PersistKind::FundingSettled);
-            if is_funding && batch.len() > 0 {
+            if batch.requires_flush_before(&frame) {
                 match flush_now(&pg, &mut batch).await {
                     Ok(n) => {
                         total_applied += n as u64;
                         total_flushes += 1;
                         last_flush = Instant::now();
                     }
-                    Err(e) => tracing::error!("flush before funding failed: {e}"),
+                    Err(error) => {
+                        error!(%error, "flush before crossing writer group failed");
+                        deferred = Some(frame);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        break;
+                    }
                 }
             }
+            // Funding settles at this sequence point and flushes immediately.
+            let is_funding = frame.kind()
+                == Some(lightning_transport::wire::persist_event::PersistKind::FundingSettled);
             let _ = batch.push(&frame);
             if is_funding {
                 match flush_now(&pg, &mut batch).await {
@@ -291,7 +294,10 @@ async fn main() -> anyhow::Result<()> {
                         total_flushes += 1;
                         last_flush = Instant::now();
                     }
-                    Err(e) => tracing::error!("funding settlement flush failed: {e}"),
+                    Err(e) => {
+                        tracing::error!("funding settlement flush failed: {e}");
+                        break;
+                    }
                 }
             }
             if batch.len() >= max_batch {

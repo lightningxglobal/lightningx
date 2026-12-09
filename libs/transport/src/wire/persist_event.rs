@@ -64,6 +64,9 @@ pub enum PersistKind {
     TradeInsertV2 = 17,
     /// One side of one trade (`FillInsertPayload`). Never dropped.
     FillInsert = 18,
+    /// An OMS has held this ADL leg. The PG writer checks the account after
+    /// flushing earlier ledger records, then records the leg's preparation.
+    AdlPrepare = 19,
 }
 
 impl PersistKind {
@@ -82,6 +85,7 @@ impl PersistKind {
             16 => Some(Self::OrderFillV2),
             17 => Some(Self::TradeInsertV2),
             18 => Some(Self::FillInsert),
+            19 => Some(Self::AdlPrepare),
             _ => None,
         }
     }
@@ -96,6 +100,7 @@ impl PersistKind {
                 | Self::OrderFillV2
                 | Self::TradeInsertV2
                 | Self::FillInsert
+                | Self::AdlPrepare
         )
     }
 }
@@ -310,7 +315,33 @@ pub struct FundingSettledPayload {
 /// Largest payload size. Anything new must fit here or the union grows.
 pub const MAX_PAYLOAD: usize = 136;
 
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct AdlPreparePayload {
+    pub symbol: [u8; 16],
+    pub user_id: i64,
+    pub bankrupt_user_id: i64,
+    pub ioc_order_id: u64,
+    pub bankrupt_epoch: u64,
+    pub owner_epoch: u64,
+    pub decision_epoch: u64,
+    pub account_version: u64,
+    pub price_ticks: i64,
+    pub qty_lots: i64,
+    pub cash_atoms: i64,
+    pub used_margin_atoms: i64,
+    pub position_lots: i64,
+    pub cost_atoms: i64,
+    pub position_margin_atoms: i64,
+    pub owner: u16,
+    pub position_side: u8,
+    /// 1 for the bankrupt leg, 0 for the counterparty.
+    pub bankrupt: u8,
+    pub _pad: [u8; 4],
+}
+
 const _: () = {
+    assert!(size_of::<AdlPreparePayload>() == MAX_PAYLOAD);
     // Compile-time check that every payload fits in the union.
     assert!(size_of::<AccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<MatchingEventPayload>() <= MAX_PAYLOAD);
@@ -622,6 +653,20 @@ impl PersistFrame {
         Some(unsafe {
             std::ptr::read_unaligned(self.payload.as_ptr() as *const FundingSettledPayload)
         })
+    }
+
+    pub fn adl_prepare(payload: AdlPreparePayload) -> Self {
+        let mut frame = Self::zero();
+        frame.kind = PersistKind::AdlPrepare as u8;
+        frame.payload = unsafe { std::mem::transmute::<AdlPreparePayload, [u8; MAX_PAYLOAD]>(payload) };
+        frame
+    }
+
+    pub fn as_adl_prepare(&self) -> Option<AdlPreparePayload> {
+        if self.kind() != Some(PersistKind::AdlPrepare) {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(self.payload.as_ptr() as *const AdlPreparePayload) })
     }
 
     pub fn insurance_fund_delta(atoms: i64) -> Self {
@@ -1002,6 +1047,7 @@ mod tests {
             (16, true),
             (17, true),
             (18, true),
+            (19, true),
             (3, false),
             (6, false),
             (9, false),
@@ -1012,7 +1058,7 @@ mod tests {
         }
         assert_eq!(PersistKind::from_u8(15), Some(PersistKind::OrderUpsertV2));
         assert_eq!(PersistKind::from_u8(16), Some(PersistKind::OrderFillV2));
-        assert_eq!(PersistKind::from_u8(19), None);
+        assert_eq!(PersistKind::from_u8(20), None);
     }
 
     #[test]

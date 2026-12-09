@@ -1,10 +1,10 @@
 //! Consumes owner state and sends commands to the owning OMS.
 mod cases;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use aeron_wrapper::{AeronClient, Error, Pub};
-use liquidator::command::{COMMAND_STREAM, LiquidationCommand};
+use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
+use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, LiquidationCommand, batch_capacity, batch_stream, encode_batch};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::{Decision, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
 use std::cell::RefCell;
@@ -15,14 +15,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let channel = std::env::var("LIQUIDATOR_STATE_CHANNEL")
         .unwrap_or_else(|_| "aeron:ipc".to_owned());
     let mut output = match std::env::var("LIQUIDATOR_COMMAND_CHANNEL") {
-        Ok(channel) => {
-            let epoch: u64 = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
-            if epoch == 0 { return Err("LIQUIDATOR_EPOCH must be positive".into()); }
-            Some((client.add_exclusive_publication(&channel, COMMAND_STREAM)?, epoch))
-        }
+        Ok(channel) => Some(CommandOutput::open(&client, &channel)?),
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
     };
+    let output_epoch = output.as_ref().map(|output| output.epoch);
+    let outbound = RefCell::new(Vec::with_capacity(128));
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
     let roster = if record_adl || output.is_none() {
         match std::env::var("OMS_SHARD_COUNT") {
@@ -39,9 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let recorder = match (std::env::var("LIQUIDATOR_RECORD_ADL").as_deref(), &output) {
-        (Ok("1"), Some((_, epoch))) => {
+        (Ok("1"), Some(output)) => {
             if roster.is_none() { return Err("ADL requires OMS_SHARD_COUNT".into()); }
-            Some(cases::start(*epoch)?)
+            Some(cases::start(output.epoch)?)
         }
         _ => None,
     };
@@ -106,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match AccountFrame::decode(bytes) {
             Ok(frame) => {
                 for decision in assess(frame.cash_atoms, &frame.positions) {
-                    if let Some((publisher, epoch)) = output.as_mut() {
+                    if let Some(epoch) = output_epoch {
                         if let Decision::Liquidate { symbol, status } = decision {
                             if let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol) {
                                 // Decide ADL on the complete owner roster before
@@ -123,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                 }
-                                send_ioc(publisher, LiquidationCommand::new(&frame, p, *epoch));
+                                outbound.borrow_mut().push(LiquidationCommand::new(&frame, p, epoch));
                             }
                         }
                     } else {
@@ -148,11 +146,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         client.do_work();
         let account_frames = input.poll();
+        let sent = if let Some(output) = output.as_mut() {
+            output.enqueue(outbound.borrow_mut().drain(..))?;
+            output.flush()?
+        } else {
+            0
+        };
         let mark_frames = marks.as_mut().map_or(0, |marks| marks.poll());
         if account_frames < 0 || mark_frames < 0 {
             return Err("liquidator state or mark subscription poll failed".into());
         }
-        if account_frames == 0 && mark_frames == 0 {
+        if account_frames == 0 && mark_frames == 0 && sent == 0 {
             std::thread::sleep(Duration::from_micros(100));
         }
     }
@@ -171,13 +175,141 @@ fn log_mark_evaluation(frame: MarkFrame, evaluated: &MarkEvaluation) {
     }
 }
 
-fn send_ioc(publisher: &mut impl Pub, command: LiquidationCommand) {
-    match publisher.send(&command.encode()) {
-        Ok(()) | Err(Error::BackPressured | Error::NotConnected) => {}
-        Err(error) => eprintln!("liquidator command publication failed: {error}"),
+struct CommandOutput {
+    epoch: u64,
+    batched: bool,
+    owners: Vec<(ExclusivePublisher, PendingCommands)>,
+}
+
+impl CommandOutput {
+    fn open(client: &AeronClient, channel: &str) -> anyhow::Result<Self> {
+        let epoch: u64 = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
+        anyhow::ensure!(epoch > 0, "LIQUIDATOR_EPOCH must be positive");
+        let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
+        let count = if batched {
+            let count = std::env::var("OMS_SHARD_COUNT")?.parse::<u16>()?;
+            anyhow::ensure!((1..=100).contains(&count), "invalid OMS_SHARD_COUNT");
+            count
+        } else {
+            1
+        };
+        let mut owners = Vec::with_capacity(usize::from(count));
+        for owner in 0..count {
+            let stream = if batched { batch_stream(owner) } else { COMMAND_STREAM };
+            let publication = client.add_exclusive_publication(channel, stream)?;
+            anyhow::ensure!(!batched || batch_capacity(publication.max_payload_length()) > 0,
+                "Aeron payload is too small for a liquidation batch");
+            owners.push((publication, PendingCommands::default()));
+        }
+        Ok(Self { epoch, batched, owners })
+    }
+
+    fn enqueue(&mut self, commands: impl IntoIterator<Item = LiquidationCommand>) -> anyhow::Result<()> {
+        for command in commands {
+            let index = if self.batched { usize::from(command.owner) } else { 0 };
+            let (_, queue) = self.owners.get_mut(index).ok_or_else(||
+                anyhow::anyhow!("unconfigured liquidation command owner {}", command.owner))?;
+            queue.push(command, self.batched);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> anyhow::Result<usize> {
+        let mut sent = 0;
+        for (publisher, queue) in &mut self.owners {
+            let payload = publisher.max_payload_length();
+            sent += queue.flush(self.batched, payload, |bytes| publisher.send(bytes))?;
+        }
+        Ok(sent)
     }
 }
 
+#[derive(Default)]
+struct PendingCommands {
+    owner_epoch: u64,
+    order: VecDeque<LiquidationCommand>,
+    pending: HashSet<PendingCommandKey>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct PendingCommandKey {
+    owner: u16,
+    owner_epoch: u64,
+    liquidator_epoch: u64,
+    user_id: i64,
+    trading_account_no: u16,
+    account_version: u64,
+    symbol: [u8; 16],
+    side: u8,
+    qty_lots: i64,
+}
+
+impl From<LiquidationCommand> for PendingCommandKey {
+    fn from(command: LiquidationCommand) -> Self {
+        Self {
+            owner: command.owner,
+            owner_epoch: command.owner_epoch,
+            liquidator_epoch: command.liquidator_epoch,
+            user_id: command.user_id,
+            trading_account_no: command.trading_account_no,
+            account_version: command.account_version,
+            symbol: command.symbol,
+            side: command.side.to_u8(),
+            qty_lots: command.qty_lots,
+        }
+    }
+}
+
+impl PendingCommands {
+    fn push(&mut self, command: LiquidationCommand, batched: bool) {
+        if batched {
+            if command.owner_epoch < self.owner_epoch {
+                return;
+            }
+            if command.owner_epoch > self.owner_epoch {
+                self.owner_epoch = command.owner_epoch;
+                self.order.clear();
+                self.pending.clear();
+            }
+        }
+        // A new account version can still liquidate after OMS rejects an older one.
+        // Only coalesce snapshots that propose the same versioned close.
+        if self.pending.insert(command.into()) {
+            self.order.push_back(command);
+        }
+    }
+
+    fn flush(
+        &mut self, batched: bool, payload: usize, mut send: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> anyhow::Result<usize> {
+        let mut sent = 0;
+        let mut wire = [0; MAX_BATCH_BYTES];
+        // Limit work per owner so a large liquidation cannot starve other OMSes.
+        for _ in 0..64 {
+            let Some(first) = self.order.front().copied() else { break };
+            let (result, count) = if batched {
+                let (records, _) = self.order.as_slices();
+                let count = batch_capacity(payload).min(records.len());
+                let size = encode_batch(&records[..count], &mut wire)
+                    .ok_or_else(|| anyhow::anyhow!("invalid liquidation batch"))?;
+                (send(&wire[..size]), count)
+            } else {
+                (send(&first.encode()), 1)
+            };
+            match result {
+                Ok(()) => {
+                    for record in self.order.drain(..count) {
+                        self.pending.remove(&record.into());
+                    }
+                    sent += count;
+                }
+                Err(Error::BackPressured | Error::NotConnected) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(sent)
+    }
+}
 
 fn ioc_grace_elapsed(state: &mut (u64, Instant), order_id: u64, now: Instant) -> bool {
     if state.0 != order_id {
@@ -189,6 +321,40 @@ fn ioc_grace_elapsed(state: &mut (u64, Instant), order_id: u64, now: Instant) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_oms_keeps_all_distinct_liquidations_and_others_can_publish() {
+        use liquidator::command::LiquidationBatch;
+        use lightning_domain::risk::PositionSide;
+        let command = LiquidationCommand {
+            owner: 0, owner_epoch: 2, liquidator_epoch: 1, sequence: 1,
+            user_id: 1, trading_account_no: 0, account_version: 1,
+            symbol: [1; 16], side: PositionSide::Long, qty_lots: 2,
+        };
+        let mut blocked = PendingCommands::default();
+        let mut ready = PendingCommands::default();
+        for seq in 1..=5_000 {
+            blocked.push(LiquidationCommand { sequence: seq, user_id: seq as i64, ..command }, true);
+            blocked.push(LiquidationCommand { sequence: seq, user_id: seq as i64, ..command }, true);
+        }
+        blocked.push(LiquidationCommand { sequence: 5_001, ..command }, true);
+        let revised = LiquidationCommand { sequence: 5_002, account_version: 2, qty_lots: 1, ..command };
+        blocked.push(revised, true);
+        ready.push(LiquidationCommand { owner: 1, ..command }, true);
+        assert_eq!(blocked.flush(true, MAX_BATCH_BYTES, |_| Err(Error::BackPressured)).unwrap(), 0);
+        assert_eq!(ready.flush(true, MAX_BATCH_BYTES, |_| Ok(())).unwrap(), 1);
+
+        let mut records = Vec::new();
+        while !blocked.order.is_empty() {
+            blocked.flush(true, MAX_BATCH_BYTES, |bytes| {
+                records.extend(LiquidationBatch::decode(bytes).unwrap().commands());
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(records[..5_000].iter().map(|c| c.sequence).collect::<Vec<_>>(),
+            (1..=5_000).collect::<Vec<_>>());
+        assert_eq!(&records[5_000..], &[revised]);
+    }
 
     #[test]
     fn slow_owner_updates_do_not_extend_the_ioc_grace_period() {

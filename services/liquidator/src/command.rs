@@ -49,38 +49,138 @@ impl LiquidationCommand {
         b[8..10].copy_from_slice(&self.owner.to_le_bytes());
         b[10..18].copy_from_slice(&self.owner_epoch.to_le_bytes());
         b[18..26].copy_from_slice(&self.liquidator_epoch.to_le_bytes());
-        b[26..34].copy_from_slice(&self.sequence.to_le_bytes());
-        b[34..42].copy_from_slice(&self.user_id.to_le_bytes());
-        b[42..44].copy_from_slice(&self.trading_account_no.to_le_bytes());
-        b[44..52].copy_from_slice(&self.account_version.to_le_bytes());
-        b[52..68].copy_from_slice(&self.symbol);
-        b[68..76].copy_from_slice(&self.qty_lots.to_le_bytes());
-        b[76] = self.side.to_u8();
+        self.encode_record(&mut b[26..]);
         b
+    }
+
+    fn encode_record(&self, bytes: &mut [u8]) {
+        bytes[..8].copy_from_slice(&self.sequence.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.user_id.to_le_bytes());
+        bytes[16..18].copy_from_slice(&self.trading_account_no.to_le_bytes());
+        bytes[18..26].copy_from_slice(&self.account_version.to_le_bytes());
+        bytes[26..42].copy_from_slice(&self.symbol);
+        bytes[42..50].copy_from_slice(&self.qty_lots.to_le_bytes());
+        bytes[50] = self.side.to_u8();
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
         if b.len() != LENGTH || b[..8] != [69, 0, 2, 0, 81, 0, 1, 0] { return None; }
+        Self::decode_record(
+            u16::from_le_bytes(b[8..10].try_into().ok()?),
+            u64::from_le_bytes(b[10..18].try_into().ok()?),
+            u64::from_le_bytes(b[18..26].try_into().ok()?),
+            &b[26..],
+        )
+    }
+
+    fn decode_record(owner: u16, owner_epoch: u64, liquidator_epoch: u64, bytes: &[u8]) -> Option<Self> {
         let cmd = Self {
-            owner: u16::from_le_bytes(b[8..10].try_into().ok()?),
-            owner_epoch: u64::from_le_bytes(b[10..18].try_into().ok()?),
-            liquidator_epoch: u64::from_le_bytes(b[18..26].try_into().ok()?),
-            sequence: u64::from_le_bytes(b[26..34].try_into().ok()?),
-            user_id: i64::from_le_bytes(b[34..42].try_into().ok()?),
-            trading_account_no: u16::from_le_bytes(b[42..44].try_into().ok()?),
-            account_version: u64::from_le_bytes(b[44..52].try_into().ok()?),
-            symbol: b[52..68].try_into().ok()?,
-            qty_lots: i64::from_le_bytes(b[68..76].try_into().ok()?),
-            side: PositionSide::from_u8(b[76])?,
+            owner, owner_epoch, liquidator_epoch,
+            sequence: u64::from_le_bytes(bytes[..8].try_into().ok()?),
+            user_id: i64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            trading_account_no: u16::from_le_bytes(bytes[16..18].try_into().ok()?),
+            account_version: u64::from_le_bytes(bytes[18..26].try_into().ok()?),
+            symbol: bytes[26..42].try_into().ok()?,
+            qty_lots: i64::from_le_bytes(bytes[42..50].try_into().ok()?),
+            side: PositionSide::from_u8(bytes[50])?,
         };
-        (cmd.owner_epoch > 0 && cmd.liquidator_epoch > 0 && cmd.sequence > 0 &&
-            cmd.user_id > 0 && cmd.qty_lots > 0).then_some(cmd)
+        (cmd.owner_epoch > 0 && cmd.liquidator_epoch > 0 && cmd.sequence > 0
+            && cmd.user_id > 0 && cmd.qty_lots > 0).then_some(cmd)
+    }
+}
+
+pub const MAX_BATCH_RECORDS: usize = 16;
+const RECORD_BYTES: usize = 51;
+const BATCH_HEADER_BYTES: usize = 30;
+pub const MAX_BATCH_BYTES: usize = BATCH_HEADER_BYTES + MAX_BATCH_RECORDS * RECORD_BYTES;
+
+pub fn batch_stream(owner: u16) -> i32 {
+    91_000 + i32::from(owner)
+}
+
+pub fn batch_capacity(payload_bytes: usize) -> usize {
+    (payload_bytes.saturating_sub(BATCH_HEADER_BYTES) / RECORD_BYTES).min(MAX_BATCH_RECORDS)
+}
+
+/// One SBE repeating group with a shared owner and both authority epochs.
+pub fn encode_batch(commands: &[LiquidationCommand], bytes: &mut [u8; MAX_BATCH_BYTES]) -> Option<usize> {
+    let first = commands.first()?;
+    if commands.len() > MAX_BATCH_RECORDS || commands.iter().any(|cmd|
+        (cmd.owner, cmd.owner_epoch, cmd.liquidator_epoch) !=
+            (first.owner, first.owner_epoch, first.liquidator_epoch)) {
+        return None;
+    }
+    bytes[..8].copy_from_slice(&[18, 0, 5, 0, 81, 0, 1, 0]);
+    bytes[8..10].copy_from_slice(&first.owner.to_le_bytes());
+    bytes[10..18].copy_from_slice(&first.owner_epoch.to_le_bytes());
+    bytes[18..26].copy_from_slice(&first.liquidator_epoch.to_le_bytes());
+    bytes[26..28].copy_from_slice(&(RECORD_BYTES as u16).to_le_bytes());
+    bytes[28..30].copy_from_slice(&(commands.len() as u16).to_le_bytes());
+    for (command, destination) in commands.iter().zip(bytes[BATCH_HEADER_BYTES..].chunks_exact_mut(RECORD_BYTES)) {
+        command.encode_record(destination);
+    }
+    Some(BATCH_HEADER_BYTES + commands.len() * RECORD_BYTES)
+}
+
+pub struct LiquidationBatch {
+    pub owner: u16,
+    pub owner_epoch: u64,
+    pub liquidator_epoch: u64,
+    records: [Option<LiquidationCommand>; MAX_BATCH_RECORDS],
+    count: usize,
+}
+
+impl LiquidationBatch {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < BATCH_HEADER_BYTES || bytes[..8] != [18, 0, 5, 0, 81, 0, 1, 0] {
+            return None;
+        }
+        let record_bytes = usize::from(u16::from_le_bytes(bytes[26..28].try_into().ok()?));
+        let count = usize::from(u16::from_le_bytes(bytes[28..30].try_into().ok()?));
+        if !(1..=MAX_BATCH_RECORDS).contains(&count) || record_bytes != RECORD_BYTES
+            || bytes.len() != BATCH_HEADER_BYTES + count * RECORD_BYTES {
+            return None;
+        }
+        let owner = u16::from_le_bytes(bytes[8..10].try_into().ok()?);
+        let owner_epoch = u64::from_le_bytes(bytes[10..18].try_into().ok()?);
+        let liquidator_epoch = u64::from_le_bytes(bytes[18..26].try_into().ok()?);
+        let mut records = [None; MAX_BATCH_RECORDS];
+        for (destination, record) in records.iter_mut().zip(bytes[BATCH_HEADER_BYTES..].chunks_exact(RECORD_BYTES)) {
+            *destination = Some(LiquidationCommand::decode_record(owner, owner_epoch, liquidator_epoch, record)?);
+        }
+        Some(Self { owner, owner_epoch, liquidator_epoch, records, count })
+    }
+
+    pub fn commands(&self) -> impl Iterator<Item = LiquidationCommand> + '_ {
+        self.records[..self.count].iter().copied().flatten()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batches_preserve_order_and_reject_mixed_owners_or_epochs() {
+        let first = LiquidationCommand {
+            owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
+            user_id: 7, trading_account_no: 0, account_version: 82,
+            symbol: [2; 16], side: PositionSide::Long, qty_lots: 8,
+        };
+        let second = LiquidationCommand { user_id: 9, sequence: 10, side: PositionSide::Short, ..first };
+        let mut bytes = [0; MAX_BATCH_BYTES];
+        assert!(encode_batch(&[], &mut bytes).is_none());
+        assert!(encode_batch(&[first, LiquidationCommand { owner: 0, ..second }], &mut bytes).is_none());
+        assert!(encode_batch(&[first, LiquidationCommand { owner_epoch: 9, ..second }], &mut bytes).is_none());
+        let size = encode_batch(&[first, second], &mut bytes).unwrap();
+        assert!(size < first.encode().len() * 2);
+        let batch = LiquidationBatch::decode(&bytes[..size]).unwrap();
+        assert_eq!(batch.owner, 1);
+        assert_eq!(batch.commands().collect::<Vec<_>>(), [first, second]);
+        assert!(LiquidationBatch::decode(&bytes[..size - 1]).is_none());
+        bytes[size - 1] = 255;
+        assert!(LiquidationBatch::decode(&bytes[..size]).is_none());
+    }
 
     #[test]
     fn command_roundtrip_preserves_owner_fence_and_max_position() {

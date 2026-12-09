@@ -24,10 +24,19 @@ impl Position {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
+        Ok(Some(Self::checked(file, identity)?))
+    }
+
+    pub(super) fn open_writer(wal: &Path, identity: &[u8; 40]) -> io::Result<Self> {
+        let file = File::options().read(true).write(true).open(path_for(wal))?;
+        Self::checked(file, identity)
+    }
+
+    fn checked(file: File, identity: &[u8; 40]) -> io::Result<Self> {
         let mut found = [0; 40];
         file.read_exact_at(&mut found, 0)?;
         if &found != identity { return Err(super::invalid("WAL position history mismatch")); }
-        Ok(Some(Self(file)))
+        Ok(Self(file))
     }
 
     pub(super) fn publish(&self, seq: u64) -> io::Result<()> {

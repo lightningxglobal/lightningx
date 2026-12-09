@@ -57,6 +57,46 @@ mod tests {
         assert!(replay(&path,"BTC_USDT",33,18,|_,_,_| Ok(())).is_err());
     }
     #[test]
+    fn handoff_resumes_at_verified_eof_with_one_writer() {
+        use lightning_transport::aeron::aeron_transport::InboundOrderFrame;
+        use lightning_transport::wire::sbe;
+        let fixture = TestWal::new();
+        let path = &fixture.0;
+        let resume = |cut| InputWal::resume(path, "BTC_USDT", 33, 1, cut, 16, 0);
+        let mut writer = InputWal::create(path, "BTC_USDT", 33, 1, 16, 0).unwrap();
+        assert!(resume(0).is_err());
+        let mut raw = [0u8; 72];
+        raw[..8].copy_from_slice(&sbe::encode_header(sbe::TEMPLATE_NEW_ORDER, 64));
+        let new_order = OrderBody::from_new_order(&raw).unwrap();
+        let cancel = InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: 91, participant_id: 7, response_stream_id: 200, _pad: [0; 4],
+        });
+        writer.append_frame(1, new_order.sequenced(1, 77)).unwrap();
+        writer.append(2, 78, &cancel).unwrap();
+        assert_eq!(writer.finish().unwrap(), 2);
+        let prefix = std::fs::read(path).unwrap();
+        assert!(resume(1).is_err());
+        assert!(InputWal::resume(path, "BTC_USDT", 34, 1, 2, 16, 0).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), prefix);
+        let mut next = resume(2).unwrap();
+        assert!(resume(2).is_err());
+        next.append(3, 79, &cancel).unwrap();
+        assert_eq!(next.finish().unwrap(), 3);
+        assert!(std::fs::read(path).unwrap().starts_with(&prefix));
+        assert_eq!(replay(path, "BTC_USDT", 33, 1, |_,_,_| Ok(())).unwrap(), 3);
+        let marker = wal_position::path_for(path);
+        let saved = std::fs::read(&marker).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        assert!(resume(3).is_err());
+        assert_eq!(replay(path, "BTC_USDT", 33, 1, |_,_,_| Ok(())).unwrap(), 3);
+        std::fs::write(marker, saved).unwrap();
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&[48]).unwrap();
+        let broken = std::fs::read(path).unwrap();
+        assert!(resume(3).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), broken);
+    }
+
+    #[test]
     fn reader_waits_for_the_remainder_of_a_live_append() {
         let fixture = TestWal::new();
         let path = &fixture.0;
@@ -199,7 +239,7 @@ mod tests {
         thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 let mut first = true;
-                drive_pipeline(reader, &durable, &stalled, |offset, bytes| {
+                drive_pipeline(reader, 40, &durable, &stalled, |offset, bytes| {
                     written.send((offset, bytes.to_vec())).unwrap();
                     Ok(())
                 }, move || {
@@ -235,7 +275,7 @@ mod tests {
         let durable = AtomicU64::new(0);
         let stalled = AtomicU8::new(0);
         let mut attempts = 0;
-        drive_pipeline(reader, &durable, &stalled, |_, _| Ok(()), || Ok(()), |last| {
+        drive_pipeline(reader, 40, &durable, &stalled, |_, _| Ok(()), || Ok(()), |last| {
             assert_eq!(last, 1);
             assert_eq!(durable.load(Ordering::Acquire), 0);
             attempts += 1;
@@ -255,7 +295,7 @@ mod tests {
         let stalled = AtomicU8::new(0);
         let durable = AtomicU64::new(0);
         let attempts = std::sync::Mutex::new((0, Vec::new()));
-        drive_pipeline(reader, &durable, &stalled, |offset, bytes| {
+        drive_pipeline(reader, 40, &durable, &stalled, |offset, bytes| {
             assert_eq!(offset, 40);
             assert_eq!(durable.load(Ordering::Acquire), 0);
             let mut state = attempts.lock().unwrap();
@@ -389,10 +429,35 @@ impl InputWal {
         let identity = header(symbol, history, first)?;
         if capacity == 0 { return Err(invalid("empty WAL queue")); }
         let mut file = File::create_new(path)?;
+        file.try_lock()?;
         let position = Position::create(path, &identity, first - 1)?;
         file.write_all(&identity)?;
         file.sync_all()?;
         File::open(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
+        Self::start(file, position, first, identity.len() as u64, capacity, core_index)
+    }
+
+    /// Reopen only a fully durable and contiguous history. Keep the file lock
+    /// in the background writer until its last sync and position update finish.
+    pub(super) fn resume(path: &Path, symbol: &str, history: u64, first: u64, cut: u64,
+        capacity: usize, core_index: usize) -> io::Result<Self> {
+        if capacity == 0 { return Err(invalid("empty WAL queue")); }
+        let next = cut.checked_add(1).ok_or_else(|| invalid("WAL sequence exhausted"))?;
+        let file = File::options().read(true).write(true).open(path)?;
+        file.try_lock()?;
+        let identity = header(symbol, history, first)?;
+        let position = Position::open_writer(path, &identity)?;
+        if position.current()? != cut { return Err(invalid("WAL durable position differs from cut")); }
+        let mut reader = WalReader::open(path, symbol, history, first)?;
+        reader.advance_to(cut)?;
+        if reader.last != cut || reader.offset != file.metadata()?.len() {
+            return Err(invalid("WAL cut differs from end of history"));
+        }
+        Self::start(file, position, next, reader.offset, capacity, core_index)
+    }
+
+    fn start(file: File, position: Position, first: u64, offset: u64,
+        capacity: usize, core_index: usize) -> io::Result<Self> {
         // Fault in the queue before taking customer orders. The allocator reserves
         // address space, but the first producer write otherwise faults each page.
         let (mut queue, mut reader) = RingBuffer::new(capacity);
@@ -408,7 +473,7 @@ impl InputWal {
         let worker = thread::Builder::new().name("matcher-wal".into()).spawn(move || {
             crate::pin_current_thread_to_core("ENGINE_WAL_CORES", core_index, "WAL writer");
             use std::os::unix::fs::FileExt;
-            let result = drive_pipeline(reader, &progress, &disk_error,
+            let result = drive_pipeline(reader, offset, &progress, &disk_error,
                 |offset, bytes| file.write_all_at(bytes, offset), || file.sync_data(),
                 |last| position.publish(last)).and_then(|()| position.finish());
             if let Err(error) = &result { tracing::error!("matcher WAL stopped: {error}"); }
@@ -477,7 +542,7 @@ fn retry_disk(stalled: &AtomicU8, bit: u8, mut operation: impl FnMut() -> io::Re
     }
 }
 
-fn drive_pipeline(queue: Consumer<Frame>, durable: &AtomicU64, stalled: &AtomicU8,
+fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stalled: &AtomicU8,
     write: impl Fn(u64, &[u8]) -> io::Result<()> + Sync,
     mut sync: impl FnMut() -> io::Result<()> + Send,
     mut publish: impl FnMut(u64) -> io::Result<()> + Send) -> io::Result<()> {
@@ -518,7 +583,7 @@ fn drive_pipeline(queue: Consumer<Frame>, durable: &AtomicU64, stalled: &AtomicU
                 }
             }
         })?;
-        let result = collect_batches(queue, first, |offset, last, bytes| {
+        let result = collect_batches(queue, first, offset, |offset, last, bytes| {
             let mut buffer = buffers.recv().map_err(|_| io::Error::other("WAL sync thread stopped"))?;
             if buffer.capacity() == 0 { buffer.reserve_exact(MAX_BATCH_BYTES + MAX_FRAME + 5); }
             std::mem::swap(bytes, &mut buffer);
@@ -533,10 +598,9 @@ fn drive_pipeline(queue: Consumer<Frame>, durable: &AtomicU64, stalled: &AtomicU
     })
 }
 
-fn collect_batches(mut queue: Consumer<Frame>, mut last: u64,
+fn collect_batches(mut queue: Consumer<Frame>, mut last: u64, mut offset: u64,
     mut store: impl FnMut(u64, u64, &mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
     let mut bytes = Vec::with_capacity(MAX_BATCH_BYTES + MAX_FRAME + 5);
-    let mut offset = 40u64;
     let sync_interval = Duration::from_millis(10);
     let mut sync_time = Instant::now();
     loop {

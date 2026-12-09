@@ -166,6 +166,7 @@ mod tests {
     }
 }
 pub mod adl;
+pub mod catalog;
 pub mod wire;
 pub mod command;
 pub mod roster;

@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
-use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity, batch_stream, encode_batch};
+use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
+use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity_using, batch_stream, encode_batch_using};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
 use std::cell::RefCell;
@@ -198,6 +199,7 @@ fn log_mark_evaluation(frame: MarkFrame, evaluated: &MarkEvaluation) {
 struct CommandOutput {
     epoch: u64,
     batched: bool,
+    catalog: Option<InstrumentCatalog>,
     owners: Vec<(ExclusivePublisher, PendingCommands)>,
 }
 
@@ -206,6 +208,15 @@ impl CommandOutput {
         let epoch: u64 = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
         anyhow::ensure!(epoch > 0, "LIQUIDATOR_EPOCH must be positive");
         let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
+        let catalog = match std::env::var(CATALOG_URL_ENV) {
+            Ok(url) => {
+                anyhow::ensure!(batched, "the instrument catalog requires LIQUIDATOR_BATCH_COMMANDS=1");
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                Some(rt.block_on(InstrumentCatalog::load(&url))?)
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error.into()),
+        };
         let count = if batched {
             let count = std::env::var("OMS_SHARD_COUNT")?.parse::<u16>()?;
             anyhow::ensure!((1..=100).contains(&count), "invalid OMS_SHARD_COUNT");
@@ -217,11 +228,11 @@ impl CommandOutput {
         for owner in 0..count {
             let stream = if batched { batch_stream(owner) } else { COMMAND_STREAM };
             let publication = client.add_exclusive_publication(channel, stream)?;
-            anyhow::ensure!(!batched || batch_capacity(batch_message_bytes(&publication)) > 0,
+            anyhow::ensure!(!batched || batch_capacity_using(batch_message_bytes(&publication), catalog.is_some()) > 0,
                 "Aeron message limit is too small for a liquidation batch");
             owners.push((publication, PendingCommands::default()));
         }
-        Ok(Self { epoch, batched, owners })
+        Ok(Self { epoch, batched, catalog, owners })
     }
 
     fn enqueue(&mut self, commands: impl IntoIterator<Item = LiquidationCommand>) -> anyhow::Result<()> {
@@ -237,7 +248,8 @@ impl CommandOutput {
     fn flush(&mut self) -> anyhow::Result<usize> {
         let mut sent = 0;
         for (publisher, queue) in &mut self.owners {
-            sent += queue.flush(self.batched, batch_message_bytes(publisher), |bytes| publisher.send(bytes))?;
+            sent += queue.flush(self.batched, batch_message_bytes(publisher), self.catalog.as_ref(),
+                |bytes| publisher.send(bytes))?;
         }
         Ok(sent)
     }
@@ -253,6 +265,7 @@ struct PendingCommands {
     owner_epoch: u64,
     order: VecDeque<LiquidationCommand>,
     pending: HashSet<PendingCommandKey>,
+    last_unknown_instrument: Option<Instant>,
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -304,28 +317,37 @@ impl PendingCommands {
     }
 
     fn flush(
-        &mut self, batched: bool, message_bytes: usize, mut send: impl FnMut(&[u8]) -> Result<(), Error>,
+        &mut self, batched: bool, message_bytes: usize, catalog: Option<&InstrumentCatalog>,
+        mut send: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> anyhow::Result<usize> {
         let mut sent = 0;
         let mut wire = [0; MAX_BATCH_BYTES];
         // Limit work per owner so a large liquidation cannot starve other OMSes.
         for _ in 0..64 {
             let Some(first) = self.order.front().copied() else { break };
-            let (result, count) = if batched {
+            let (result, count, sent_records) = if batched {
                 let (records, _) = self.order.as_slices();
-                let count = batch_capacity(message_bytes).min(records.len());
-                let size = encode_batch(&records[..count], &mut wire)
+                let count = batch_capacity_using(message_bytes, catalog.is_some()).min(records.len());
+                let batch = encode_batch_using(&records[..count], &mut wire, catalog)
                     .ok_or_else(|| anyhow::anyhow!("invalid liquidation batch"))?;
-                (send(&wire[..size]), count)
+                let result = if batch.records == 0 { Ok(()) } else { send(&wire[..batch.bytes]) };
+                (result, count, batch.records)
             } else {
-                (send(&first.encode()), 1)
+                (send(&first.encode()), 1, 1)
             };
             match result {
                 Ok(()) => {
                     for record in self.order.drain(..count) {
                         self.pending.remove(&record.into());
                     }
-                    sent += count;
+                    sent += sent_records;
+                    if sent_records < count && self.last_unknown_instrument
+                        .is_none_or(|warned| warned.elapsed() >= Duration::from_secs(60))
+                    {
+                        eprintln!("liquidator skipped {} commands with instruments absent from the catalog for OMS {}",
+                            count - sent_records, first.owner);
+                        self.last_unknown_instrument = Some(Instant::now());
+                    }
                 }
                 Err(Error::BackPressured | Error::NotConnected) => break,
                 Err(error) => return Err(error.into()),
@@ -365,12 +387,12 @@ mod tests {
         let revised = LiquidationCommand { sequence: 5_002, account_version: 2, qty_lots: 1, ..command };
         blocked.push(revised, true);
         ready.push(LiquidationCommand { owner: 1, ..command }, true);
-        assert_eq!(blocked.flush(true, MAX_BATCH_BYTES, |_| Err(Error::BackPressured)).unwrap(), 0);
-        assert_eq!(ready.flush(true, MAX_BATCH_BYTES, |_| Ok(())).unwrap(), 1);
+        assert_eq!(blocked.flush(true, MAX_BATCH_BYTES, None, |_| Err(Error::BackPressured)).unwrap(), 0);
+        assert_eq!(ready.flush(true, MAX_BATCH_BYTES, None, |_| Ok(())).unwrap(), 1);
 
         let mut records = Vec::new();
         while !blocked.order.is_empty() {
-            blocked.flush(true, MAX_BATCH_BYTES, |bytes| {
+            blocked.flush(true, MAX_BATCH_BYTES, None, |bytes| {
                 records.extend(LiquidationBatch::decode(bytes).unwrap().commands());
                 Ok(())
             }).unwrap();
@@ -385,14 +407,16 @@ mod tests {
     fn large_liquidation_batches_cross_fragments() {
         use lightning_domain::risk::PositionSide;
         use liquidator::command::LiquidationBatch;
+        use lightning_transport::wire::persist_event::pack_str;
 
         let client = AeronClient::new(&aeron_dir()).unwrap();
         let channel = "aeron:ipc?term-length=1m|mtu=1408";
         let stream = batch_stream(1);
+        let instruments = InstrumentCatalog::from_entries([(65_535, "BTC_USDT")]).unwrap();
         let received = RefCell::new(Vec::new());
         let mut sub = client.add_local_subscription(channel, stream, 4, |bytes| {
-            let batch = LiquidationBatch::decode(bytes).unwrap();
-            received.borrow_mut().push(batch.commands().collect::<Vec<_>>());
+            let batch = LiquidationBatch::decode_using(bytes, Some(&instruments)).unwrap();
+            received.borrow_mut().push((bytes.len(), batch.commands().collect::<Vec<_>>()));
         }).unwrap();
         let publisher = client.add_exclusive_publication(channel, stream).unwrap();
         let start = Instant::now();
@@ -407,15 +431,16 @@ mod tests {
 
         let mut pending = PendingCommands::default();
         let mut next_user = 1;
-        for count in [64, 128, 1] {
+        for (count, wire_bytes, catalog) in [(64, 3_294, None), (128, 6_558, None),
+            (1, 81, None), (128, 4_766, Some(&instruments))] {
             let expected: Vec<_> = (next_user..next_user + count as i64).map(|user_id| LiquidationCommand {
                 owner: 1, owner_epoch: 2, liquidator_epoch: 3, sequence: user_id as u64,
-                user_id, trading_account_no: 0, account_version: 7, symbol: [1; 16],
+                user_id, trading_account_no: 0, account_version: 7, symbol: pack_str("BTC_USDT"),
                 side: PositionSide::Long, qty_lots: 4,
             }).collect();
             next_user += count as i64;
             for &command in &expected { pending.push(command, true); }
-            assert_eq!(pending.flush(true, batch_message_bytes(&publisher), |bytes| publisher.send(bytes)).unwrap(), count);
+            assert_eq!(pending.flush(true, batch_message_bytes(&publisher), catalog, |bytes| publisher.send(bytes)).unwrap(), count);
 
             let start = Instant::now();
             while received.borrow().is_empty() {
@@ -424,7 +449,7 @@ mod tests {
                 sub.poll();
                 std::thread::sleep(Duration::from_millis(1));
             }
-            assert_eq!(received.borrow_mut().pop(), Some(expected));
+            assert_eq!(received.borrow_mut().pop(), Some((wire_bytes, expected)));
         }
     }
 

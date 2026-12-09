@@ -223,6 +223,23 @@ pub(super) async fn handle_symbols(State(s): State<AppState>) -> impl IntoRespon
     (StatusCode::OK, Json(json!(symbols))).into_response()
 }
 
+pub(super) async fn handle_instruments(State(s): State<AppState>) -> impl IntoResponse {
+    let instruments = sqlx::query_as::<_, (i32, String)>(
+        "SELECT instrument_id, symbol FROM symbols WHERE instrument_id IS NOT NULL ORDER BY instrument_id",
+    ).fetch_all(s.db.as_ref()).await;
+    match instruments {
+        Ok(instruments) => {
+            let instruments: Vec<_> = instruments.into_iter().map(|(instrument_id, symbol)|
+                json!({ "instrument_id": instrument_id, "symbol": symbol })).collect();
+            (StatusCode::OK, Json(json!(instruments))).into_response()
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not read the instrument catalog");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "instrument catalog unavailable"}))).into_response()
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct TradeQuery {
     pub(super) symbol: Option<String>,

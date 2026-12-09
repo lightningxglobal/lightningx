@@ -1,4 +1,5 @@
 //! One proposed forced close on a versioned OMS account.
+use crate::catalog::InstrumentCatalog;
 use lightning_domain::risk::PositionSide;
 
 pub const COMMAND_STREAM: i32 = 90_001;
@@ -49,18 +50,24 @@ impl LiquidationCommand {
         b[8..10].copy_from_slice(&self.owner.to_le_bytes());
         b[10..18].copy_from_slice(&self.owner_epoch.to_le_bytes());
         b[18..26].copy_from_slice(&self.liquidator_epoch.to_le_bytes());
-        self.encode_record(&mut b[26..]);
+        self.encode_record(&mut b[26..], None);
         b
     }
 
-    fn encode_record(&self, bytes: &mut [u8]) {
+    fn encode_record(&self, bytes: &mut [u8], instrument_id: Option<u16>) {
         bytes[..8].copy_from_slice(&self.sequence.to_le_bytes());
         bytes[8..16].copy_from_slice(&self.user_id.to_le_bytes());
         bytes[16..18].copy_from_slice(&self.trading_account_no.to_le_bytes());
         bytes[18..26].copy_from_slice(&self.account_version.to_le_bytes());
-        bytes[26..42].copy_from_slice(&self.symbol);
-        bytes[42..50].copy_from_slice(&self.qty_lots.to_le_bytes());
-        bytes[50] = self.side.to_u8();
+        let qty_offset = if let Some(id) = instrument_id {
+            bytes[26..28].copy_from_slice(&id.to_le_bytes());
+            28
+        } else {
+            bytes[26..42].copy_from_slice(&self.symbol);
+            42
+        };
+        bytes[qty_offset..qty_offset + 8].copy_from_slice(&self.qty_lots.to_le_bytes());
+        bytes[qty_offset + 8] = self.side.to_u8();
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
@@ -69,20 +76,28 @@ impl LiquidationCommand {
             u16::from_le_bytes(b[8..10].try_into().ok()?),
             u64::from_le_bytes(b[10..18].try_into().ok()?),
             u64::from_le_bytes(b[18..26].try_into().ok()?),
-            &b[26..],
+            &b[26..], None,
         )
     }
 
-    fn decode_record(owner: u16, owner_epoch: u64, liquidator_epoch: u64, bytes: &[u8]) -> Option<Self> {
+    fn decode_record(
+        owner: u16, owner_epoch: u64, liquidator_epoch: u64, bytes: &[u8],
+        compact_symbol: Option<[u8; 16]>,
+    ) -> Option<Self> {
+        let (symbol, qty_offset) = if let Some(symbol) = compact_symbol {
+            (symbol, 28)
+        } else {
+            (bytes[26..42].try_into().ok()?, 42)
+        };
         let cmd = Self {
             owner, owner_epoch, liquidator_epoch,
             sequence: u64::from_le_bytes(bytes[..8].try_into().ok()?),
             user_id: i64::from_le_bytes(bytes[8..16].try_into().ok()?),
             trading_account_no: u16::from_le_bytes(bytes[16..18].try_into().ok()?),
             account_version: u64::from_le_bytes(bytes[18..26].try_into().ok()?),
-            symbol: bytes[26..42].try_into().ok()?,
-            qty_lots: i64::from_le_bytes(bytes[42..50].try_into().ok()?),
-            side: PositionSide::from_u8(bytes[50])?,
+            symbol,
+            qty_lots: i64::from_le_bytes(bytes[qty_offset..qty_offset + 8].try_into().ok()?),
+            side: PositionSide::from_u8(bytes[qty_offset + 8])?,
         };
         (cmd.owner_epoch > 0 && cmd.liquidator_epoch > 0 && cmd.sequence > 0
             && cmd.user_id > 0 && cmd.qty_lots > 0).then_some(cmd)
@@ -91,6 +106,7 @@ impl LiquidationCommand {
 
 pub const MAX_BATCH_RECORDS: usize = 128;
 const RECORD_BYTES: usize = 51;
+const COMPACT_RECORD_BYTES: usize = 37;
 const BATCH_HEADER_BYTES: usize = 30;
 pub const MAX_BATCH_BYTES: usize = BATCH_HEADER_BYTES + MAX_BATCH_RECORDS * RECORD_BYTES;
 
@@ -99,56 +115,104 @@ pub fn batch_stream(owner: u16) -> i32 {
 }
 
 pub fn batch_capacity(message_bytes: usize) -> usize {
-    (message_bytes.saturating_sub(BATCH_HEADER_BYTES) / RECORD_BYTES).min(MAX_BATCH_RECORDS)
+    batch_capacity_using(message_bytes, false)
+}
+
+pub fn batch_capacity_using(message_bytes: usize, compact: bool) -> usize {
+    let record_bytes = if compact { COMPACT_RECORD_BYTES } else { RECORD_BYTES };
+    (message_bytes.saturating_sub(BATCH_HEADER_BYTES) / record_bytes).min(MAX_BATCH_RECORDS)
 }
 
 /// One SBE repeating group with a shared owner and both authority epochs.
 pub fn encode_batch(commands: &[LiquidationCommand], bytes: &mut [u8; MAX_BATCH_BYTES]) -> Option<usize> {
+    Some(encode_batch_using(commands, bytes, None)?.bytes)
+}
+
+pub struct EncodedBatch {
+    pub bytes: usize,
+    pub records: usize,
+}
+
+pub fn encode_batch_using(
+    commands: &[LiquidationCommand], bytes: &mut [u8; MAX_BATCH_BYTES],
+    catalog: Option<&InstrumentCatalog>,
+) -> Option<EncodedBatch> {
     let first = commands.first()?;
     if commands.len() > MAX_BATCH_RECORDS || commands.iter().any(|cmd|
         (cmd.owner, cmd.owner_epoch, cmd.liquidator_epoch) !=
             (first.owner, first.owner_epoch, first.liquidator_epoch)) {
         return None;
     }
-    bytes[..8].copy_from_slice(&[18, 0, 5, 0, 81, 0, 1, 0]);
+    let (version, record_bytes) = if catalog.is_some() { (2, COMPACT_RECORD_BYTES) } else { (1, RECORD_BYTES) };
+    bytes[..8].copy_from_slice(&[18, 0, 5, 0, 81, 0, version, 0]);
     bytes[8..10].copy_from_slice(&first.owner.to_le_bytes());
     bytes[10..18].copy_from_slice(&first.owner_epoch.to_le_bytes());
     bytes[18..26].copy_from_slice(&first.liquidator_epoch.to_le_bytes());
-    bytes[26..28].copy_from_slice(&(RECORD_BYTES as u16).to_le_bytes());
-    bytes[28..30].copy_from_slice(&(commands.len() as u16).to_le_bytes());
-    for (command, destination) in commands.iter().zip(bytes[BATCH_HEADER_BYTES..].chunks_exact_mut(RECORD_BYTES)) {
-        command.encode_record(destination);
+    bytes[26..28].copy_from_slice(&(record_bytes as u16).to_le_bytes());
+    let mut records = 0;
+    for command in commands {
+        let id = if let Some(catalog) = catalog {
+            let Some(id) = catalog.id(&command.symbol) else { continue };
+            Some(id)
+        } else {
+            None
+        };
+        let offset = BATCH_HEADER_BYTES + records * record_bytes;
+        command.encode_record(&mut bytes[offset..offset + record_bytes], id);
+        records += 1;
     }
-    Some(BATCH_HEADER_BYTES + commands.len() * RECORD_BYTES)
+    bytes[28..30].copy_from_slice(&(records as u16).to_le_bytes());
+    Some(EncodedBatch { bytes: if records == 0 { 0 } else { BATCH_HEADER_BYTES + records * record_bytes }, records })
 }
 
 pub struct LiquidationBatch {
     pub owner: u16,
     pub owner_epoch: u64,
     pub liquidator_epoch: u64,
+    pub unknown_instruments: usize,
     records: [Option<LiquidationCommand>; MAX_BATCH_RECORDS],
     count: usize,
 }
 
 impl LiquidationBatch {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < BATCH_HEADER_BYTES || bytes[..8] != [18, 0, 5, 0, 81, 0, 1, 0] {
+        Self::decode_using(bytes, None)
+    }
+
+    pub fn decode_using(bytes: &[u8], catalog: Option<&InstrumentCatalog>) -> Option<Self> {
+        if bytes.len() < BATCH_HEADER_BYTES || bytes[..6] != [18, 0, 5, 0, 81, 0] || bytes[7] != 0 {
             return None;
         }
-        let record_bytes = usize::from(u16::from_le_bytes(bytes[26..28].try_into().ok()?));
+        let (record_bytes, catalog) = match bytes[6] {
+            1 => (RECORD_BYTES, None),
+            2 => (COMPACT_RECORD_BYTES, Some(catalog?)),
+            _ => return None,
+        };
         let count = usize::from(u16::from_le_bytes(bytes[28..30].try_into().ok()?));
-        if !(1..=MAX_BATCH_RECORDS).contains(&count) || record_bytes != RECORD_BYTES
-            || bytes.len() != BATCH_HEADER_BYTES + count * RECORD_BYTES {
+        if !(1..=MAX_BATCH_RECORDS).contains(&count)
+            || usize::from(u16::from_le_bytes(bytes[26..28].try_into().ok()?)) != record_bytes
+            || bytes.len() != BATCH_HEADER_BYTES + count * record_bytes {
             return None;
         }
         let owner = u16::from_le_bytes(bytes[8..10].try_into().ok()?);
         let owner_epoch = u64::from_le_bytes(bytes[10..18].try_into().ok()?);
         let liquidator_epoch = u64::from_le_bytes(bytes[18..26].try_into().ok()?);
+        let mut unknown_instruments = 0;
         let mut records = [None; MAX_BATCH_RECORDS];
-        for (destination, record) in records.iter_mut().zip(bytes[BATCH_HEADER_BYTES..].chunks_exact(RECORD_BYTES)) {
-            *destination = Some(LiquidationCommand::decode_record(owner, owner_epoch, liquidator_epoch, record)?);
+        for (destination, record) in records.iter_mut().zip(bytes[BATCH_HEADER_BYTES..].chunks_exact(record_bytes)) {
+            let instrument = if let Some(catalog) = catalog {
+                let id = u16::from_le_bytes(record[26..28].try_into().ok()?);
+                let Some(symbol) = catalog.symbol(id) else {
+                    unknown_instruments += 1;
+                    continue;
+                };
+                Some(symbol)
+            } else {
+                None
+            };
+            *destination = Some(LiquidationCommand::decode_record(owner, owner_epoch, liquidator_epoch, record, instrument)?);
         }
-        Some(Self { owner, owner_epoch, liquidator_epoch, records, count })
+        Some(Self { owner, owner_epoch, liquidator_epoch, unknown_instruments, records, count })
     }
 
     pub fn commands(&self) -> impl Iterator<Item = LiquidationCommand> + '_ {
@@ -180,6 +244,58 @@ mod tests {
         assert!(LiquidationBatch::decode(&bytes[..size - 1]).is_none());
         bytes[size - 1] = 255;
         assert!(LiquidationBatch::decode(&bytes[..size]).is_none());
+    }
+
+    #[test]
+    fn compact_batches_use_the_catalog_id_and_reject_an_unknown_id() {
+        use crate::catalog::InstrumentCatalog;
+        use lightning_transport::wire::persist_event::pack_str;
+        let catalog = InstrumentCatalog::from_entries([(40_000, "ETH_USDT"), (65_535, "BTC_USDT")]).unwrap();
+        let command = LiquidationCommand {
+            owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
+            user_id: 7, trading_account_no: 0, account_version: 82,
+            symbol: pack_str("BTC_USDT"), side: PositionSide::Long, qty_lots: 8,
+        };
+        let commands = [command; 128];
+        let mut bytes = [0; MAX_BATCH_BYTES];
+        let size = encode_batch_using(&commands, &mut bytes, Some(&catalog)).unwrap().bytes;
+        assert_eq!(size, 4_766);
+        assert_eq!(&bytes[56..58], &65_535u16.to_le_bytes());
+        assert_eq!(LiquidationBatch::decode_using(&bytes[..size], Some(&catalog)).unwrap()
+            .commands().collect::<Vec<_>>(), commands);
+        assert!(LiquidationBatch::decode(&bytes[..size]).is_none());
+        bytes[56..58].copy_from_slice(&7u16.to_le_bytes());
+        let batch = LiquidationBatch::decode_using(&bytes[..size], Some(&catalog)).unwrap();
+        assert_eq!(batch.unknown_instruments, 1);
+        assert_eq!(batch.commands().count(), 127);
+
+        let size = encode_batch(&commands, &mut bytes).unwrap();
+        assert_eq!(size, 6_558);
+        assert_eq!(LiquidationBatch::decode_using(&bytes[..size], Some(&catalog)).unwrap()
+            .commands().collect::<Vec<_>>(), commands);
+    }
+
+    #[test]
+    fn compact_batch_keeps_known_instruments_around_an_unknown_record() {
+        use lightning_transport::wire::persist_event::pack_str;
+        let btc_only = InstrumentCatalog::from_entries([(101, "BTC_USDT")]).unwrap();
+        let full = InstrumentCatalog::from_entries([(101, "BTC_USDT"), (203, "ETH_USDT")]).unwrap();
+        let first = LiquidationCommand {
+            owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
+            user_id: 7, trading_account_no: 0, account_version: 82, symbol: pack_str("BTC_USDT"),
+            side: PositionSide::Long, qty_lots: 8,
+        };
+        let second = LiquidationCommand { symbol: pack_str("ETH_USDT"), ..first };
+        let last = LiquidationCommand { sequence: 10, user_id: 9, ..first };
+        let mut bytes = [0; MAX_BATCH_BYTES];
+        for (sender, encoded_records, unknown_received) in [(&full, 3, 1), (&btc_only, 2, 0)] {
+            let encoded = encode_batch_using(&[first, second, last], &mut bytes, Some(sender)).unwrap();
+            assert_eq!(encoded.records, encoded_records);
+            let batch = LiquidationBatch::decode_using(&bytes[..encoded.bytes], Some(&btc_only)).unwrap();
+            assert_eq!(batch.unknown_instruments, unknown_received);
+            assert_eq!(batch.commands().collect::<Vec<_>>(), [first, last]);
+        }
+        assert_eq!(encode_batch_using(&[second], &mut bytes, Some(&btc_only)).unwrap().bytes, 0);
     }
 
     #[test]

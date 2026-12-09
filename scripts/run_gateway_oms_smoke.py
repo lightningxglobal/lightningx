@@ -107,6 +107,7 @@ def main():
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
     liquidator_scenario = os.environ.get("OMS_SMOKE_LIQUIDATOR")
     liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner", "adl-price", "adl-loss", "adl-prepare")
+    compact_liquidation = os.environ.get("OMS_SMOKE_COMPACT_LIQUIDATOR") == "1"
     stale_adl_owner = liquidator_scenario == "adl-stale-owner"
     adl_loss = liquidator_scenario == "adl-loss"
     adl_prepare = liquidator_scenario == "adl-prepare"
@@ -120,7 +121,7 @@ def main():
     deposit_secret = secrets.token_hex(32)
     mgmt_token = secrets.token_hex(32)
     password = secrets.token_hex(20)
-    db_port, admin0, admin1, gateway7, gateway8, mgmt0, mgmt1 = free_ports(7)
+    db_port, admin0, admin1, gateway7, gateway8, mgmt0, mgmt1, data_port = free_ports(8)
     container = f"oms-smoke-{secrets.token_hex(5)}"
     child_processes = []
     env = dict(os.environ,
@@ -199,6 +200,37 @@ def main():
             lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
             "migrations", child_processes,
         )
+        if compact_liquidation:
+            assert liquidator_case and not legacy
+            wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
+                     "instrument migration", child_processes)
+            sql("""
+                INSERT INTO symbols (symbol, base_asset, quote_asset, active, instrument_id)
+                VALUES ('BTC_USDT','BTC','USDT',TRUE,NULL), ('ETH_USDT','ETH','USDT',FALSE,40000),
+                       ('SOL_USDT','SOL','USDT',TRUE,NULL);
+                UPDATE symbols SET instrument_id=65535 WHERE symbol='BTC_USDT';
+            """)
+            for invalid in (
+                "UPDATE symbols SET instrument_id=2 WHERE symbol='BTC_USDT'",
+                "UPDATE symbols SET symbol='BTC_ALIAS' WHERE symbol='BTC_USDT'",
+                "DELETE FROM symbols WHERE symbol='ETH_USDT'",
+                "UPDATE symbols SET instrument_id=65536 WHERE symbol='SOL_USDT'",
+                "UPDATE symbols SET instrument_id=65535 WHERE symbol='SOL_USDT'",
+            ):
+                try:
+                    sql(invalid)
+                except subprocess.CalledProcessError:
+                    continue
+                raise AssertionError(f"instrument catalog accepted {invalid}")
+            start("lightning-data", binaries / "lightning-data", DATA_PORT=str(data_port))
+            wait_for(lambda: ready(data_port, "/api/instruments"), "instrument catalog", child_processes)
+            catalog_url = f"http://127.0.0.1:{data_port}/api/instruments"
+            with urlopen(catalog_url, timeout=2) as response:
+                assert json.load(response) == [
+                    {"instrument_id": 40000, "symbol": "ETH_USDT"},
+                    {"instrument_id": 65535, "symbol": "BTC_USDT"},
+                ]
+            env.update(LIQUIDATOR_BATCH_COMMANDS="1", LIQUIDATOR_INSTRUMENT_CATALOG_URL=catalog_url)
         if os.environ.get("OMS_SMOKE_FUNDING_TEST") == "1":
             subprocess.run(
                 ["cargo", "test", "--offline", "--test", "pg_store_flush",

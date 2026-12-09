@@ -6,6 +6,7 @@ use lightning_domain::symbol_rules::SymbolRules;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::pack_str;
 use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
+use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::command::LiquidationCommand;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::Ordering};
@@ -217,13 +218,27 @@ pub(super) struct CommandInput {
 }
 
 impl CommandInput {
-    pub fn start(shard: u16, count: u16, configured: &str, max_age: Duration) -> anyhow::Result<Option<Self>> {
+    pub async fn start(shard: u16, count: u16, configured: &str, max_age: Duration) -> anyhow::Result<Option<Self>> {
         let Ok(channel) = std::env::var("LIQUIDATOR_COMMAND_CHANNEL") else { return Ok(None) };
         anyhow::ensure!(std::env::var("LIQUIDATOR_STATE_CHANNEL").is_ok(), "external liquidation needs a state channel");
         let owner_epoch = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
         let decision_epoch = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
         anyhow::ensure!(owner_epoch > 0 && decision_epoch > 0, "invalid liquidator epochs");
         let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
+        let symbols = configured_symbols(configured);
+        let catalog = match std::env::var(CATALOG_URL_ENV) {
+            Ok(url) => {
+                anyhow::ensure!(batched, "the instrument catalog requires LIQUIDATOR_BATCH_COMMANDS=1");
+                let catalog = InstrumentCatalog::load(&url).await?;
+                for (symbol, _) in &symbols {
+                    anyhow::ensure!(catalog.id(symbol).is_some(), "instrument missing from catalog: {}",
+                        lightning_transport::wire::persist_event::unpack_str(symbol));
+                }
+                Some(catalog)
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error.into()),
+        };
         let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1024));
         let send = Arc::clone(&queue);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -243,30 +258,40 @@ impl CommandInput {
                         let _ = send.push(cmd);
                     }
                 };
+                let rejected_batch = std::cell::Cell::new(false);
                 let mut sub = client.add_local_subscription(&channel, stream, poll_fragments, |bytes| {
                     if batched {
-                        if let Some(batch) = LiquidationBatch::decode(bytes) {
+                        if let Some(batch) = LiquidationBatch::decode_using(bytes, catalog.as_ref()) {
                             if batch.owner == shard && batch.owner_epoch == owner_epoch
                                 && batch.liquidator_epoch == decision_epoch {
                                 batch.commands().for_each(&route);
+                                if batch.unknown_instruments != 0 { rejected_batch.set(true); }
                             }
+                        } else {
+                            rejected_batch.set(true);
                         }
                     } else if let Some(command) = LiquidationCommand::decode(bytes) {
                         route(command);
                     }
                 })?;
                 ready_tx.send(())?;
+                let mut last_warning = None::<std::time::Instant>;
                 loop {
                     client.do_work();
                     if send.capacity() - send.len() < required || sub.poll() == 0 {
                         std::thread::sleep(Duration::from_micros(100));
+                    }
+                    if rejected_batch.replace(false)
+                        && last_warning.is_none_or(|warned| warned.elapsed() >= Duration::from_secs(60)) {
+                        tracing::warn!(shard, "rejected an invalid liquidation batch or unknown instrument ID");
+                        last_warning = Some(std::time::Instant::now());
                     }
                 }
             };
             if let Err(e) = run() { tracing::error!(error = %e, "liquidator command receiver stopped"); }
         })?;
         ready_rx.recv()?;
-        Ok(Some(Self { queue, batched, shard, count, owner_epoch, decision_epoch, symbols: configured_symbols(configured), max_age }))
+        Ok(Some(Self { queue, batched, shard, count, owner_epoch, decision_epoch, symbols, max_age }))
     }
 
     /// Caller holds the user's state lock until the IOC enters the matching queue.

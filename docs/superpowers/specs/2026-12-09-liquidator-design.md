@@ -77,6 +77,14 @@ OMS 通过异步旁路发布发生变化的账户和仓位，标记价按合约�
 
 启用 `LIQUIDATOR_BATCH_COMMANDS=1` 后，普通强平按归属 OMS 分批，每批最多 128 条。64 条的 SBE 消息为 3,294 字节，128 条为 6,558 字节。Aeron 在接收端重组跨 fragment 的消息，OMS 再逐条复核。已有指令直接发送，无需等待凑满。从只支持 16 条的版本升级时，先升级所有接收批量指令的 OMS，再升级 liquidator。
 
+### 交易对编号
+
+`lightning-data` 维护全平台的资产与交易对目录。资产和交易对由未来的 `admin-web` 调用 `lightning-data` 创建。OMS、撮合和 liquidator 消费目录中分配的业务编号。目录中的 `instrument_id` 由 PostgreSQL 的 `symbols` 表保存，有效范围为 1 到 65,535。ID 首次分配后与 symbol 永久绑定。停牌和退市更新状态，保留原编号以处理历史记录和存量仓位。Aeron stream ID 仍用于传输路由。
+
+`lightning-data` 的 `GET /api/instruments` 返回已分配的 `instrument_id` 和 `symbol`，包括已停止交易的合约。将完整接口地址配置为 `LIQUIDATOR_INSTRUMENT_CATALOG_URL`，OMS 和 liquidator 启动时从同一目录加载映射并缓存。启用数字编号前，OMS 核对自己配置的所有合约。目录不可用、合约未分配、映射冲突或 symbol 超过当前 16 字节字段容量时，拒绝启用新编码。
+
+按归属 OMS 发送的 SBE 批次 v2 每条使用 2 字节 `instrument_id`，由 51 字节降至 37 字节。128 条连同 30 字节批头为 4,766 字节。先发布目录和升级接收端 OMS，再启用 liquidator 的 v2 发送。升级期间 OMS 可继续解码 v1 的 16 字节 symbol。OMS 用缓存映射还原 symbol 后执行原有账户、仓位和风险复核。目录更新过程中遇到未识别的记录时，发送方或接收方记录异常并继续处理同批其他合约。
+
 **ADL。** liquidator 在该合约所有归属 OMS 的合格对手中按既有规则排序，对同分候选使用稳定的次序。跨 OMS 的减仓需要让破产方和对手方对同一笔数量、价格及结算结果达成一致。
 
 每笔配对产生两条内部 ADL 结算记录。liquidator 按归属 OMS 汇总记录，以批次指令发送。liquidator 使用双方已确认的仓位成本、抵押余额、账户状态版本，以及同一个结算价和手数，以账本最小货币单位计算变动。部分减仓使用现有成本分摊和舍入规则。候选排序、价款、平仓盈亏、保证金释放和保险赔付在 liquidator 中算好。

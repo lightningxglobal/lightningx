@@ -9,5 +9,7 @@ aeron-wrapper.workspace = true
 lightning-transport.workspace = true
 lightning-infra.workspace = true
 anyhow.workspace = true
+reqwest.workspace = true
+serde.workspace = true
 sqlx.workspace = true
 tokio.workspace = true

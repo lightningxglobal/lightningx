@@ -5432,7 +5432,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let risk_engine_tick = state.risk_engine.clone();
         let external = match oms_shard {
             Some((shard, count)) => liquidator_link::CommandInput::start(shard, count, &configured,
-                std::time::Duration::from_secs(mark_freeze_threshold_secs))?,
+                std::time::Duration::from_secs(mark_freeze_threshold_secs)).await?,
             None => None,
         };
         let open_orders_tick = open_order_meta.clone();

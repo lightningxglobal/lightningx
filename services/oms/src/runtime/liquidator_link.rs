@@ -8,16 +8,18 @@ use lightning_transport::wire::persist_event::pack_str;
 use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::command::LiquidationCommand;
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
 fn snapshot(
     engine: &RiskEngine, symbols: &[([u8; 16], i64)], owner: u16, owner_epoch: u64,
-    sequence: u64, user_id: i64, max_age: Duration,
+    sequence: u64, user_id: i64, max_age: Duration, adl_inputs: bool,
 ) -> Option<AccountFrame> {
     let acct = engine.accounts.get(&user_id)?;
     let cash_atoms = acct.cash();
+    let used_margin = acct.used_margin;
     let account_version = acct.version.load(Ordering::Relaxed);
     drop(acct);
     let mut positions = Vec::new();
@@ -33,10 +35,14 @@ fn snapshot(
             qty_lots: p.qty_lots, entry_ticks: p.entry_price_ticks, cost_atoms: Some(p.cost_atoms),
             initial_margin_atoms: Some(p.initial_margin), notional_scale,
             mark_ticks, maintenance_atoms: p.maintenance_margin,
-            liquidation_remainder: p.liquidation_remainder });
+            liquidation_remainder: p.liquidation_remainder,
+            bankruptcy_ticks: (adl_inputs && p.bankruptcy_price_ticks > 0).then_some(p.bankruptcy_price_ticks) });
     }
+    // A zero-margin position can be missing without changing the margin total.
+    let complete_for_adl = adl_inputs && engine.symbol_position_index.iter().all(|holders|
+        !holders.contains(&user_id) || positions.iter().any(|position| &position.symbol == holders.key()));
     Some(AccountFrame { owner, owner_epoch, sequence, user_id, trading_account_no: 0,
-        account_version, cash_atoms, positions })
+        account_version, cash_atoms, used_margin_atoms: complete_for_adl.then_some(used_margin), positions })
 }
 
 fn configured_symbols(configured: &str) -> Vec<([u8; 16], i64)> {
@@ -64,6 +70,7 @@ pub(super) fn start_shadow(
     let epoch: u64 = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
     anyhow::ensure!(epoch > 0 && !channel.is_empty(), "invalid liquidator shadow configuration");
     let symbols = configured_symbols(configured);
+    let adl_inputs = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
     start_mark_publication(engine.clone(), &symbols, channel.clone(), shard, epoch, max_age)?;
     std::thread::Builder::new().name("liq-state".into()).spawn(move || {
         let run = || -> anyhow::Result<()> {
@@ -85,10 +92,11 @@ pub(super) fn start_shadow(
                                 complete = false;
                                 continue;
                             };
-                            snapshot(&engine, &symbols, shard, epoch, sequence + 1, uid, max_age)
+                            snapshot(&engine, &symbols, shard, epoch, sequence + 1, uid, max_age, adl_inputs)
                         };
                         if let Some(frame) = frame {
-                            let bytes = frame.encode().map_err(|_| anyhow::anyhow!("oversized liquidator snapshot"))?;
+                            let bytes = frame.encode_with_adl_inputs(adl_inputs)
+                                .map_err(|_| anyhow::anyhow!("oversized liquidator snapshot"))?;
                             match publisher.send(&bytes) {
                                 Ok(()) => sequence += 1,
                                 Err(Error::NotConnected | Error::BackPressured) => {
@@ -302,7 +310,7 @@ impl CommandInput {
             return None;
         }
         let current = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, cmd.sequence,
-            cmd.user_id, self.max_age)?;
+            cmd.user_id, self.max_age, false)?;
         let qty_lots = cmd.rechecked_lots(&current, self.decision_epoch)?;
         let position = engine.positions.get(&(cmd.user_id, cmd.symbol))?;
         Some(lightning_domain::risk::LiquidationEvent { user_id: cmd.user_id, symbol: cmd.symbol,
@@ -366,6 +374,7 @@ struct AdlOwnerCase {
     qty_lots: i64,
     bankrupt: bool,
     settlement_price_ticks: Option<i64>,
+    settlement_plan: Option<sqlx::types::Json<serde_json::Value>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -396,11 +405,20 @@ impl AdlOwnerCase {
         if owner_epoch < epoch || case_decision_epoch < decision_epoch {
             return AdlCheck::Abort;
         }
+        let plan = if let Some(plan) = &self.settlement_plan {
+            let Ok(plan) = liquidator::adl::SettlementPlan::deserialize(&plan.0) else {
+                return AdlCheck::Abort;
+            };
+            Some(plan)
+        } else {
+            None
+        };
         let symbol = pack_str(&self.symbol);
         if !symbols.iter().any(|(s, _)| *s == symbol) {
             return AdlCheck::Abort;
         }
-        let Some(account) = snapshot(engine, symbols, shard, epoch, 1, self.user_id, max_age) else {
+        let Some(account) = snapshot(engine, symbols, shard, epoch, 1, self.user_id, max_age,
+            plan.is_some()) else {
             return AdlCheck::Abort;
         };
         if self.version.parse::<u64>() != Ok(account.account_version) {
@@ -453,6 +471,21 @@ impl AdlOwnerCase {
         };
         if !self.bankrupt && (preview.realized_pnl_atoms < 0 || preview.insurance_delta_atoms < 0) {
             return AdlCheck::Abort;
+        }
+        if let Some(plan) = plan {
+            let expected = if self.bankrupt { plan.bankrupt } else { plan.counterparty };
+            let remaining = preview.remaining_position.as_ref();
+            if self.settlement_price_ticks != Some(plan.price_ticks) || account.used_margin_atoms.is_none()
+                || position.cost_atoms.and_then(|cost| cost.checked_sub(remaining.map_or(0, |p| p.cost_atoms)))
+                    != Some(expected.cost_reduction_atoms)
+                || position.initial_margin_atoms.and_then(|margin| margin.checked_sub(remaining.map_or(0, |p| p.initial_margin)))
+                    != Some(expected.margin_release_atoms)
+                || preview.realized_pnl_atoms != expected.realized_pnl_atoms
+                || preview.cash_atoms.checked_sub(account.cash_atoms) != Some(expected.cash_delta_atoms)
+                || preview.insurance_delta_atoms != expected.insurance_delta_atoms
+            {
+                return AdlCheck::Abort;
+            }
         }
         if self.bankrupt && self.settlement_price_ticks.is_none() {
             AdlCheck::SetPrice(settle_ticks)
@@ -534,12 +567,12 @@ pub(super) fn start_adl_revalidation(
                 "SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
                         decision_epoch::text, bankrupt_user_id AS user_id,
                         bankrupt_epoch::text AS owner_epoch, bankrupt_version::text AS version,
-                        bankrupt_side AS side, qty_lots, true AS bankrupt, settlement_price_ticks
+                        bankrupt_side AS side, qty_lots, true AS bankrupt, settlement_price_ticks, settlement_plan
                  FROM adl_cases WHERE status = 'pending' AND bankrupt_owner = $1
                  UNION ALL
                  SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
                         decision_epoch::text, counterparty_user_id, counterparty_epoch::text,
-                        counterparty_version::text, bankrupt_side, qty_lots, false, settlement_price_ticks
+                        counterparty_version::text, bankrupt_side, qty_lots, false, settlement_price_ticks, settlement_plan
                  FROM adl_cases WHERE status = 'pending' AND counterparty_owner = $1
                  ORDER BY ioc_order_id",
             ).bind(shard as i16).fetch_all(&*pool).await;
@@ -661,7 +694,7 @@ mod tests {
         engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         engine.set_mark_price(symbol, 90, 1_000_000);
         let symbols = [(symbol, 1_000_000)];
-        let read = |sequence| snapshot(&engine, &symbols, 1, 3, sequence, 7, Duration::from_secs(5)).unwrap();
+        let read = |sequence| snapshot(&engine, &symbols, 1, 3, sequence, 7, Duration::from_secs(5), false).unwrap();
         let cached = read(11);
         let command = LiquidationCommand::new(&cached, &cached.positions[0], 4);
         assert_eq!(command.rechecked_lots(&cached, 4), Some(1));
@@ -685,7 +718,7 @@ mod tests {
         engine.record_liquidation_remainder(7, symbol, PositionSide::Long,
             LiquidationRemainder { order_id: 88, qty_lots: 1 });
         let mut case = AdlOwnerCase { symbol: "BTC_USDT".into(), ioc_order_id: "88".into(),
-            settlement_price_ticks: None,
+            settlement_price_ticks: None, settlement_plan: None,
             bankrupt_user_id: 7, bankrupt_epoch: "3".into(), decision_epoch: "4".into(),
             user_id: 7, owner_epoch: "3".into(),
             version: engine.accounts.get(&7).unwrap().version.load(Ordering::Relaxed).to_string(),
@@ -700,12 +733,31 @@ mod tests {
         assert_eq!(validate(&case), AdlCheck::Abort);
         case.settlement_price_ticks = Some(90);
         assert_eq!(validate(&case), AdlCheck::Eligible);
+        let bankrupt_amounts = lightning_domain::risk::calc::AdlCloseAmounts {
+            cost_reduction_atoms: 100, margin_release_atoms: 10, realized_pnl_atoms: -10,
+            cash_delta_atoms: -5, insurance_delta_atoms: -5,
+        };
+        let plan = liquidator::adl::SettlementPlan {
+            price_ticks: 90, bankrupt: bankrupt_amounts,
+            counterparty: lightning_domain::risk::calc::AdlCloseAmounts {
+                realized_pnl_atoms: 10, cash_delta_atoms: 10, insurance_delta_atoms: 0, ..bankrupt_amounts
+            },
+        };
+        case.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
+        assert_eq!(validate(&case), AdlCheck::Eligible);
+        case.settlement_plan.as_mut().unwrap().0["bankrupt"]["insurance_delta_atoms"] = (-4).into();
+        assert_eq!(validate(&case), AdlCheck::Abort);
+        case.settlement_plan = Some(sqlx::types::Json(serde_json::json!({
+            "price_ticks": 90, "bankrupt": {}, "counterparty": {}
+        })));
+        assert_eq!(validate(&case), AdlCheck::Abort);
+        case.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
 
         engine.initialize_account(9, 100);
         engine.on_fill(9, symbol, Side::Sell, 100, 1, 10, 1_000_000, 10, 50, 0);
         engine.set_mark_price(symbol, 90, 1_000_000);
         let mut counterparty = AdlOwnerCase {
-            user_id: 9, bankrupt: false, settlement_price_ticks: None,
+            user_id: 9, bankrupt: false, settlement_price_ticks: None, settlement_plan: None,
             symbol: case.symbol.clone(), ioc_order_id: case.ioc_order_id.clone(),
             bankrupt_user_id: 7, bankrupt_epoch: "3".into(), decision_epoch: "4".into(),
             owner_epoch: "3".into(), version: "0".into(), side: 0, qty_lots: 1,
@@ -713,6 +765,11 @@ mod tests {
         assert_eq!(validate(&counterparty), AdlCheck::Retry);
         counterparty.settlement_price_ticks = Some(90);
         assert_eq!(validate(&counterparty), AdlCheck::Eligible);
+        counterparty.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
+        assert_eq!(validate(&counterparty), AdlCheck::Eligible);
+        counterparty.settlement_plan.as_mut().unwrap().0["counterparty"]["cash_delta_atoms"] = 9.into();
+        assert_eq!(validate(&counterparty), AdlCheck::Abort);
+        counterparty.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
         counterparty.settlement_price_ticks = Some(101);
         assert_eq!(validate(&counterparty), AdlCheck::Abort);
         engine.set_mark_price(symbol, 100, 1_000_000);
@@ -723,13 +780,30 @@ mod tests {
     }
 
     #[test]
+    fn missing_zero_margin_position_disables_adl_planning_inputs() {
+        let engine = RiskEngine::new();
+        let btc = pack_str("BTC_USDT");
+        let eth = pack_str("ETH_USDT");
+        engine.initialize_account(7, 200);
+        engine.on_fill(7, btc, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, eth, Side::Buy, 100, 1, 0, 10_000, 10, 50, 0);
+        let partial = snapshot(&engine, &[(btc, 1_000_000)], 1, 3, 1, 7,
+            Duration::from_secs(5), true).unwrap();
+        assert_eq!(partial.used_margin_atoms, None);
+        let full = snapshot(&engine, &[(btc, 1_000_000), (eth, 10_000)], 1, 3, 2, 7,
+            Duration::from_secs(5), true).unwrap();
+        assert_eq!(full.used_margin_atoms, Some(10));
+        assert_eq!(full.positions.len(), 2);
+    }
+
+    #[test]
     fn owner_snapshot_exposes_cash_and_refuses_fill_seeded_mark() {
         let engine = RiskEngine::new();
         engine.initialize_account(7, 200);
         let symbol = pack_str("BTC_USDT");
         engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         let symbols = [(symbol, 1_000_000)];
-        let read = || snapshot(&engine, &symbols, 1, 3, 5, 7, Duration::from_secs(5)).unwrap();
+        let read = || snapshot(&engine, &symbols, 1, 3, 5, 7, Duration::from_secs(5), false).unwrap();
         assert_eq!(read().positions[0].mark_ticks, None);
         engine.set_mark_price(symbol, 120, 1_000_000);
         let state = read();

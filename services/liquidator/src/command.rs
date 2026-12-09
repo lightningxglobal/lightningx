@@ -338,10 +338,10 @@ mod tests {
     fn owner_rechecks_risk_and_never_increases_the_proposed_quantity() {
         use crate::{MarginMode, Position, wire::AccountFrame};
         let mut frame = AccountFrame { owner: 1, owner_epoch: 55, sequence: 9, user_id: 7,
-            trading_account_no: 0, account_version: 82, cash_atoms: 5, positions: vec![
+            trading_account_no: 0, account_version: 82, cash_atoms: 5, used_margin_atoms: None, positions: vec![
             Position { symbol: [2;16], mode: MarginMode::Cross, side: PositionSide::Long,
                 qty_lots: 8, entry_ticks: 100, cost_atoms: None, initial_margin_atoms: None, notional_scale: 1_000_000, mark_ticks: Some(99),
-                maintenance_atoms: 3, liquidation_remainder: None }
+                maintenance_atoms: 3, liquidation_remainder: None, bankruptcy_ticks: None }
         ]};
         let cmd = LiquidationCommand::new(&frame, &frame.positions[0], 6);
         assert_eq!(cmd.rechecked_lots(&frame, 6), Some(8));

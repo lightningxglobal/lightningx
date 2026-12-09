@@ -54,12 +54,12 @@ fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
     for (user_id, sequence, collateral_atoms) in [(5, 1, 6), (7, 2, 11)] {
         let snapshot = AccountFrame {
             owner: 1, owner_epoch: 1, sequence, user_id, trading_account_no: 0,
-            account_version: 20, cash_atoms: 100,
+            account_version: 20, cash_atoms: 100, used_margin_atoms: None,
             positions: vec![Position {
                 symbol, mode: MarginMode::Isolated { collateral_atoms }, side: PositionSide::Long,
                 qty_lots: 1, entry_ticks: 100, cost_atoms: Some(100), initial_margin_atoms: Some(collateral_atoms),
                 notional_scale: 1_000_000, mark_ticks: Some(100), maintenance_atoms: 4,
-                liquidation_remainder: None,
+                liquidation_remainder: None, bankruptcy_ticks: None,
             }],
         };
         snapshots.send(&snapshot.encode().unwrap()).unwrap();

@@ -11,6 +11,9 @@ const POSITION_BLOCK: u16 = 98;
 const TEMPLATE: u16 = 1;
 const SCHEMA: u16 = 81;
 const VERSION: u16 = 3;
+const ADL_VERSION: u16 = 4;
+const ADL_ACCOUNT_BLOCK: u16 = ACCOUNT_BLOCK + 8;
+const ADL_POSITION_BLOCK: u16 = POSITION_BLOCK + 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidAccountFrame;
@@ -23,15 +26,26 @@ pub struct AccountFrame {
     pub trading_account_no: u16,
     pub account_version: u64,
     pub cash_atoms: i64,
+    /// Present only when the OMS included every held position.
+    pub used_margin_atoms: Option<i64>,
     pub positions: Vec<Position>,
 }
 
 impl AccountFrame {
     pub fn encode(&self) -> Result<Vec<u8>, InvalidAccountFrame> {
+        self.encode_with_adl_inputs(false)
+    }
+
+    pub fn encode_with_adl_inputs(&self, adl: bool) -> Result<Vec<u8>, InvalidAccountFrame> {
         let count = u16::try_from(self.positions.len()).map_err(|_| InvalidAccountFrame)?;
-        let mut bytes = Vec::with_capacity(HEADER + usize::from(ACCOUNT_BLOCK) + 4
-            + self.positions.len() * usize::from(POSITION_BLOCK));
-        for word in [ACCOUNT_BLOCK, TEMPLATE, SCHEMA, VERSION, self.owner] {
+        let (account_block, position_block, version) = if adl {
+            (ADL_ACCOUNT_BLOCK, ADL_POSITION_BLOCK, ADL_VERSION)
+        } else {
+            (ACCOUNT_BLOCK, POSITION_BLOCK, VERSION)
+        };
+        let mut bytes = Vec::with_capacity(HEADER + usize::from(account_block) + 4
+            + self.positions.len() * usize::from(position_block));
+        for word in [account_block, TEMPLATE, SCHEMA, version, self.owner] {
             bytes.extend(word.to_le_bytes());
         }
         bytes.extend(self.owner_epoch.to_le_bytes());
@@ -40,7 +54,8 @@ impl AccountFrame {
         bytes.extend(self.trading_account_no.to_le_bytes());
         bytes.extend(self.account_version.to_le_bytes());
         bytes.extend(self.cash_atoms.to_le_bytes());
-        bytes.extend(POSITION_BLOCK.to_le_bytes());
+        if adl { bytes.extend(self.used_margin_atoms.unwrap_or(-1).to_le_bytes()); }
+        bytes.extend(position_block.to_le_bytes());
         bytes.extend(count.to_le_bytes());
         for p in &self.positions {
             let (mode, collateral) = match p.mode {
@@ -61,6 +76,7 @@ impl AccountFrame {
             bytes.extend(qty_lots.to_le_bytes());
             bytes.extend(p.cost_atoms.unwrap_or(-1).to_le_bytes());
             bytes.extend(p.initial_margin_atoms.unwrap_or(-1).to_le_bytes());
+            if adl { bytes.extend(p.bankruptcy_ticks.unwrap_or(0).to_le_bytes()); }
         }
         Ok(bytes)
     }
@@ -71,7 +87,8 @@ impl AccountFrame {
             *input = rest;
             Ok(next.try_into().expect("fixed length"))
         }
-        for expected in [ACCOUNT_BLOCK, TEMPLATE, SCHEMA] {
+        let account_block = u16::from_le_bytes(take(&mut input)?);
+        for expected in [TEMPLATE, SCHEMA] {
             if u16::from_le_bytes(take(&mut input)?) != expected {
                 return Err(InvalidAccountFrame);
             }
@@ -81,8 +98,13 @@ impl AccountFrame {
             1 => 66,
             2 => 82,
             VERSION => POSITION_BLOCK,
+            ADL_VERSION => ADL_POSITION_BLOCK,
             _ => return Err(InvalidAccountFrame),
         };
+        let adl = version == ADL_VERSION;
+        if account_block != if adl { ADL_ACCOUNT_BLOCK } else { ACCOUNT_BLOCK } {
+            return Err(InvalidAccountFrame);
+        }
         let owner = u16::from_le_bytes(take(&mut input)?);
         let owner_epoch = u64::from_le_bytes(take(&mut input)?);
         let sequence = u64::from_le_bytes(take(&mut input)?);
@@ -90,6 +112,11 @@ impl AccountFrame {
         let trading_account_no = u16::from_le_bytes(take(&mut input)?);
         let account_version = u64::from_le_bytes(take(&mut input)?);
         let cash_atoms = i64::from_le_bytes(take(&mut input)?);
+        let used_margin_atoms = if adl {
+            let used = i64::from_le_bytes(take(&mut input)?);
+            if used < -1 { return Err(InvalidAccountFrame); }
+            (used >= 0).then_some(used)
+        } else { None };
         let block = u16::from_le_bytes(take(&mut input)?);
         let count = u16::from_le_bytes(take(&mut input)?);
         if block != expected_block || input.len() != usize::from(block) * usize::from(count)
@@ -136,11 +163,17 @@ impl AccountFrame {
             } else {
                 (None, None)
             };
+            let bankruptcy_ticks = if adl {
+                let price = i64::from_le_bytes(take(&mut input)?);
+                if price < 0 { return Err(InvalidAccountFrame); }
+                (price > 0).then_some(price)
+            } else { None };
             positions.push(Position { symbol, qty_lots, entry_ticks, cost_atoms, initial_margin_atoms, notional_scale,
                 mark_ticks: (mark > 0).then_some(mark), maintenance_atoms, side, mode,
-                liquidation_remainder });
+                liquidation_remainder, bankruptcy_ticks });
         }
-        Ok(Self { owner, owner_epoch, sequence, user_id, trading_account_no, account_version, cash_atoms, positions })
+        Ok(Self { owner, owner_epoch, sequence, user_id, trading_account_no, account_version, cash_atoms,
+            used_margin_atoms, positions })
     }
 }
 /// End of a full enumeration. The marker itself consumes sequence `end`.
@@ -238,12 +271,19 @@ mod tests {
     fn account_frame_preserves_owner_scope_and_rejects_truncation() {
         let frame = AccountFrame {
             owner: 2, owner_epoch: 5, sequence: 99, user_id: 12, trading_account_no: 3, account_version: 77, cash_atoms: 22,
+            used_margin_atoms: Some(12),
             positions: vec![Position { symbol: [4; 16], mode: MarginMode::Isolated { collateral_atoms: 12 },
                 side: PositionSide::Short, qty_lots: 3, entry_ticks: 220, cost_atoms: Some(132), initial_margin_atoms: Some(12), notional_scale: 5,
-                mark_ticks: None, maintenance_atoms: 2, liquidation_remainder: Some(lightning_domain::risk::LiquidationRemainder { order_id: 32, qty_lots: 2 }) }],
+                mark_ticks: None, maintenance_atoms: 2, bankruptcy_ticks: Some(240),
+                liquidation_remainder: Some(lightning_domain::risk::LiquidationRemainder { order_id: 32, qty_lots: 2 }) }],
         };
+        let v4 = AccountFrame::decode(&frame.encode_with_adl_inputs(true).unwrap()).unwrap();
+        assert_eq!(v4.used_margin_atoms, Some(12));
+        assert_eq!(v4.positions[0].bankruptcy_ticks, Some(240));
         let bytes = frame.encode().unwrap();
         let decoded = AccountFrame::decode(&bytes).unwrap();
+        assert_eq!(decoded.used_margin_atoms, None);
+        assert_eq!(decoded.positions[0].bankruptcy_ticks, None);
         assert_eq!(decoded.positions[0].liquidation_remainder, Some(lightning_domain::risk::LiquidationRemainder { order_id: 32, qty_lots: 2 }));
         assert_eq!(decoded.encode().unwrap(), bytes);
         let mut v2 = bytes[..bytes.len() - 16].to_vec();

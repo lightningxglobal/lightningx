@@ -77,11 +77,13 @@ pub struct Roster {
     owners: Vec<Owner>,
     index_mark_boundaries: bool,
     track_adl: bool,
+    require_adl_plan: bool,
 }
 
 impl Roster {
     pub fn new(count: u16) -> Self {
-        Self { owners: (0..count).map(|_| Owner::default()).collect(), index_mark_boundaries: false, track_adl: true }
+        Self { owners: (0..count).map(|_| Owner::default()).collect(), index_mark_boundaries: false,
+            track_adl: true, require_adl_plan: false }
     }
 
     pub fn with_mark_boundaries(mut self) -> Self {
@@ -91,6 +93,11 @@ impl Roster {
 
     pub fn without_adl(mut self) -> Self {
         self.track_adl = false;
+        self
+    }
+
+    pub fn with_adl_plans(mut self) -> Self {
+        self.require_adl_plan = true;
         self
     }
 
@@ -296,7 +303,7 @@ impl Roster {
         if !self.fresh(now, ttl) { return None; }
         let sweeps: Vec<_> = self.owners.iter().filter_map(|owner|
             owner.complete.as_ref().map(|(_, accounts, index)| (accounts, index))).collect();
-        let pairs = propose(&sweeps);
+        let pairs = propose(&sweeps, self.require_adl_plan);
         let sources = sweeps.into_iter().flat_map(|(accounts, index)|
             index.sources.iter().filter_map(|uid| accounts.get(uid)));
         Some((pairs, sources))
@@ -311,7 +318,7 @@ mod tests {
     fn frame(owner: u16, epoch: u64, sequence: u64, user_id: i64) -> AccountFrame {
         AccountFrame {
             owner, owner_epoch: epoch, sequence, user_id, trading_account_no: 0,
-            account_version: 1, cash_atoms: 100, positions: vec![],
+            account_version: 1, cash_atoms: 100, used_margin_atoms: None, positions: vec![],
         }
     }
 
@@ -354,7 +361,7 @@ mod tests {
             symbol, mode: MarginMode::Cross, side: PositionSide::Long,
             qty_lots: 1, entry_ticks: 100, cost_atoms: Some(100), initial_margin_atoms: Some(10),
             notional_scale: 1_000_000, mark_ticks: Some(100), maintenance_atoms: 10,
-            liquidation_remainder: None,
+            liquidation_remainder: None, bankruptcy_ticks: None,
         };
         roster.complete(Sweep { owner: 0, epoch: 1, first: 1, end: 1 }, now);
         assert!(roster.evaluate_mark(mark(1, 100), now, ttl).cross.is_empty());
@@ -383,7 +390,7 @@ mod tests {
         let long = |symbol, mode| Position {
             symbol, mode, side: PositionSide::Long, qty_lots: 1, entry_ticks: 100,
             cost_atoms: Some(100), initial_margin_atoms: Some(10), notional_scale: 1_000_000,
-            mark_ticks: Some(100), maintenance_atoms: 4, liquidation_remainder: None,
+            mark_ticks: Some(100), maintenance_atoms: 4, liquidation_remainder: None, bankruptcy_ticks: None,
         };
         let mut roster = Roster::new(1).with_mark_boundaries();
         let mut first = frame(0, 1, 1, 2);
@@ -450,7 +457,7 @@ mod tests {
             symbol, mode: MarginMode::Isolated { collateral_atoms: 10 }, side: PositionSide::Long,
             qty_lots: 1, entry_ticks: 100, cost_atoms: Some(100), initial_margin_atoms: Some(10),
             notional_scale: 1_000_000, mark_ticks: Some(85), maintenance_atoms: 3,
-            liquidation_remainder: None,
+            liquidation_remainder: None, bankruptcy_ticks: None,
         };
         let mut slow = frame(0, 1, 2, 2);
         slow.positions.push(position);
@@ -476,7 +483,7 @@ mod tests {
             symbol, mode: MarginMode::Isolated { collateral_atoms: 10 }, side: PositionSide::Long,
             qty_lots: 1, entry_ticks: 100, cost_atoms: Some(100), initial_margin_atoms: Some(10),
             notional_scale: 1_000_000, mark_ticks: Some(100), maintenance_atoms: 3,
-            liquidation_remainder: None,
+            liquidation_remainder: None, bankruptcy_ticks: None,
         });
         roster.account(account, now);
         roster.complete(Sweep { owner: 0, epoch: 2, first: 1, end: 2 }, now);

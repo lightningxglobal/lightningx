@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shadow = output.is_none();
     let outbound = RefCell::new(Vec::with_capacity(128));
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
+    let plan_adl = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
     let roster = if record_adl || shadow || indexed_live {
         match std::env::var("OMS_SHARD_COUNT") {
         Ok(value) => {
@@ -33,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut roster = Roster::new(count);
             if shadow || indexed_live { roster = roster.with_mark_boundaries(); }
             if indexed_live && !record_adl { roster = roster.without_adl(); }
+            if plan_adl { roster = roster.with_adl_plans(); }
             Some(roster)
         }
         Err(std::env::VarError::NotPresent) => None,

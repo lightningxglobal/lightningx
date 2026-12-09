@@ -21,6 +21,7 @@ pub struct Position {
     pub mark_ticks: Option<i64>,
     pub maintenance_atoms: i64,
     pub liquidation_remainder: Option<lightning_domain::risk::LiquidationRemainder>,
+    pub bankruptcy_ticks: Option<i64>,
 }
 
 impl Position {
@@ -99,7 +100,7 @@ mod tests {
         Position {
             symbol: [symbol; 16], mode, side: PositionSide::Long,
             qty_lots: 1, entry_ticks: 100, cost_atoms: None, initial_margin_atoms: None, notional_scale: 1_000_000,
-            mark_ticks: mark, maintenance_atoms: 10, liquidation_remainder: None,
+            mark_ticks: mark, maintenance_atoms: 10, liquidation_remainder: None, bankruptcy_ticks: None,
         }
     }
 

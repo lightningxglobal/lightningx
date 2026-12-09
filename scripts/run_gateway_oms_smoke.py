@@ -111,6 +111,7 @@ def main():
     stale_adl_owner = liquidator_scenario == "adl-stale-owner"
     adl_loss = liquidator_scenario == "adl-loss"
     adl_prepare = liquidator_scenario == "adl-prepare"
+    planned_adl = os.environ.get("OMS_SMOKE_PLAN_ADL") == "1"
     adl_price = liquidator_scenario in ("adl-price", "adl-loss", "adl-prepare")
     no_liquidity = liquidator_scenario == "no-liquidity"
     partial_liquidation = liquidator_scenario == "partial"
@@ -153,6 +154,9 @@ def main():
 
     if adl_prepare:
         env["LIQUIDATOR_PREPARE_ADL"] = "1"
+    if planned_adl:
+        assert adl_prepare or no_liquidity
+        env["LIQUIDATOR_PLAN_ADL"] = "1"
     if stale_adl_owner or adl_price:
         env["LIQUIDATOR_VALIDATE_ADL"] = "1"
     if stale_adl_owner:
@@ -185,6 +189,23 @@ def main():
         with urlopen(f"http://127.0.0.1:{port}{path}", timeout=0.3) as response:
             return response.status == 200
 
+    def assert_adl_plan(case_filter):
+        plan = json.loads(sql("SELECT settlement_plan::text " + case_filter))
+        assert plan == {
+            "price_ticks": 9900,
+            "bankrupt": {
+                "cost_reduction_atoms": 11_000_000_000, "margin_release_atoms": 1_100_000_000,
+                "realized_pnl_atoms": -1_100_000_000, "cash_delta_atoms": -800_000_000,
+                "insurance_delta_atoms": -300_000_000,
+            },
+            "counterparty": {
+                "cost_reduction_atoms": 11_000_000_000, "margin_release_atoms": 1_100_000_000,
+                "realized_pnl_atoms": 1_100_000_000, "cash_delta_atoms": 1_100_000_000,
+                "insurance_delta_atoms": 0,
+            },
+        }, plan
+        return plan
+
     subprocess.run([
         "docker", "run", "--rm", "-d", "--pull", "never", "--name", container,
         "-p", f"127.0.0.1:{db_port}:5432", "-e", "POSTGRES_USER=oms",
@@ -200,6 +221,9 @@ def main():
             lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
             "migrations", child_processes,
         )
+        if planned_adl:
+            wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='051_adl_settlement_plan')") == "t",
+                     "ADL settlement plan migration", child_processes)
         if compact_liquidation:
             assert liquidator_case and not legacy
             wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
@@ -275,6 +299,15 @@ def main():
                     UPDATE positions SET used_margin_atoms=800000000 WHERE user_id=5;
                     UPDATE risk_accounts SET equity_atoms=50000000000, cash_atoms=50000000000,
                         used_margin_atoms=800000000 WHERE user_id=5;
+                """)
+            if planned_adl and adl_prepare:
+                sql("""
+                    INSERT INTO adl_cases (symbol, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                        bankrupt_epoch, bankrupt_version, bankrupt_side, counterparty_user_id, counterparty_owner,
+                        counterparty_epoch, counterparty_version, decision_epoch, qty_lots,
+                        settlement_price_ticks, settlement_plan)
+                    VALUES ('BTC_USDT', 11, 7, 1, 1, 0, 0, 8, 0, 1, 0, 1, 1000000, 9900,
+                        '{"price_ticks":9900,"bankrupt":{},"counterparty":{}}');
                 """)
         start("engine", binaries / "exchange-engine")
         if legacy:
@@ -376,6 +409,10 @@ def main():
                     SELECT EXISTS (SELECT 1 FROM adl_cases WHERE status = 'pending'
                         AND bankrupt_prepared_until > now() AND counterparty_prepared_until > now())
                 """) == "t", "both OMSes reserved their ADL accounts", child_processes)
+                if planned_adl:
+                    assert_adl_plan("FROM adl_cases WHERE status='pending'")
+                    assert sql("SELECT status FROM adl_cases WHERE ioc_order_id=11") == "aborted"
+                    print("Both OMSes verified and reserved the persisted ADL settlement plan")
                 _, active = next(child for child in child_processes if child[0] == "liquidator")
                 active.terminate()
                 active.wait(timeout=5)
@@ -457,6 +494,7 @@ def main():
             wait_for(lambda: sql("SELECT count(*) " + case_filter) == "1",
                      "durable ADL case", child_processes)
             case_ioc = sql("SELECT ioc_order_id " + case_filter)
+            plan = assert_adl_plan(case_filter) if planned_adl else None
             _, active = next(child for child in child_processes if child[0] == "liquidator")
             active.terminate()
             active.wait(timeout=5)
@@ -466,6 +504,8 @@ def main():
                      in (output / "liquidator-replay.log").read_text(),
                      "ADL recorder recognized the existing case after restart", child_processes)
             assert sql("SELECT ioc_order_id " + case_filter) == case_ioc
+            if planned_adl:
+                assert assert_adl_plan(case_filter) == plan
             assert sql("SELECT count(*) FROM adl_cases") == "1"
             assert sql("SELECT qty_lots FROM positions WHERE user_id=5") == "1000000"
             assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"

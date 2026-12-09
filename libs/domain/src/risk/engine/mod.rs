@@ -318,7 +318,8 @@ fn compute_position_update(
         let exit_value =
             calc::calc_notional_atoms(fill_price_ticks, close_qty, notional_scale) as i128;
         let realized_pnl = sign * (exit_value - released_cost as i128);
-        let released_margin = pos.initial_margin * close_qty / pos.qty_lots;
+        let released_margin =
+            (i128::from(pos.initial_margin) * i128::from(close_qty) / i128::from(pos.qty_lots)) as i64;
 
         updated.qty_lots = pos.qty_lots - close_qty;
         updated.cost_atoms = pos.cost_atoms - released_cost;

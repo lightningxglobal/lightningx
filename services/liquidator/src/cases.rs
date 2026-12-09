@@ -32,7 +32,7 @@ pub fn start(decision_epoch: u64) -> anyhow::Result<SyncSender<Pair>> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let mut connection = runtime.block_on(async {
         let mut connection = PgConnection::connect(&url).await?;
-        sqlx::query("SELECT 1 FROM adl_cases LIMIT 0").execute(&mut connection).await?;
+        sqlx::query("SELECT settlement_plan FROM adl_cases LIMIT 0").execute(&mut connection).await?;
         Ok::<_, sqlx::Error>(connection)
     })?;
     let (send, recv) = sync_channel::<Pair>(32);
@@ -68,9 +68,10 @@ async fn insert(connection: &mut PgConnection, pair: &Pair, decision_epoch: &str
     let result = sqlx::query(
         "INSERT INTO adl_cases (symbol, ioc_order_id, bankrupt_user_id, bankrupt_owner,
            bankrupt_epoch, bankrupt_version, counterparty_user_id, counterparty_owner,
-           counterparty_epoch, counterparty_version, decision_epoch, qty_lots, bankrupt_side)
+           counterparty_epoch, counterparty_version, decision_epoch, qty_lots, bankrupt_side,
+           settlement_price_ticks, settlement_plan)
          VALUES ($1, $2::text::numeric, $3, $4, $5::text::numeric, $6::text::numeric,
-                 $7, $8, $9::text::numeric, $10::text::numeric, $11::text::numeric, $12, $13)
+                 $7, $8, $9::text::numeric, $10::text::numeric, $11::text::numeric, $12, $13, $14, $15)
          ON CONFLICT DO NOTHING",
     )
     .bind(symbol)
@@ -86,6 +87,8 @@ async fn insert(connection: &mut PgConnection, pair: &Pair, decision_epoch: &str
     .bind(decision_epoch)
     .bind(pair.counterparty.qty_lots)
     .bind(i16::from(pair.bankrupt_side.to_u8()))
+    .bind(pair.settlement.map(|plan| plan.price_ticks))
+    .bind(pair.settlement.map(sqlx::types::Json))
     .execute(connection)
     .await?;
     Ok(result.rows_affected() != 0)
@@ -107,7 +110,7 @@ mod tests {
                 ioc_order_id: 1, symbol: [1; 16], bankrupt_side: PositionSide::Long,
                 bankrupt: Leg { owner: 0, user_id, version: 1, qty_lots: 1 },
                 counterparty: Leg { owner: 1, user_id: 4, version: 1, qty_lots: 1 },
-                bankrupt_epoch: 1, counterparty_epoch: 1,
+                bankrupt_epoch: 1, counterparty_epoch: 1, settlement: None,
             }).collect();
             enqueue(&send, pairs, &mut cursor);
             assert_eq!(receive.try_recv().unwrap().bankrupt.user_id, expected);

@@ -113,7 +113,7 @@ mod tests {
             symbol, mode: MarginMode::Cross, side: PositionSide::Long, qty_lots: 1,
             entry_ticks: 100, cost_atoms: Some(100), initial_margin_atoms: Some(20),
             notional_scale: 1_000_000, mark_ticks: None, maintenance_atoms: 10,
-            liquidation_remainder: None,
+            liquidation_remainder: None, bankruptcy_ticks: None,
         }
     }
 

@@ -101,7 +101,7 @@ mod tests {
             symbol: [1; 16], mode: MarginMode::Isolated { collateral_atoms: 20 },
             side, qty_lots: 3, entry_ticks: 77, cost_atoms: Some(cost),
             initial_margin_atoms: Some(20), notional_scale: 7_000_000,
-            mark_ticks: None, maintenance_atoms: 4, liquidation_remainder: None,
+            mark_ticks: None, maintenance_atoms: 4, liquidation_remainder: None, bankruptcy_ticks: None,
         }
     }
 

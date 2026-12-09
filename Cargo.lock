@@ -1821,8 +1821,12 @@ name = "liquidator"
 version = "0.1.0"
 dependencies = [
  "aeron-wrapper",
+ "anyhow",
  "lightning-domain",
+ "lightning-infra",
  "lightning-transport",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

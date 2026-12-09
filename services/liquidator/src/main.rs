@@ -1,4 +1,5 @@
-//! Shadow consumer for the first stage of the OMS migration.
+//! Consumes owner state and sends commands to the owning OMS.
+mod cases;
 use std::time::{Duration, Instant};
 
 use aeron_wrapper::{AeronClient, Error, Pub};
@@ -28,15 +29,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
     };
+    let recorder = match (std::env::var("LIQUIDATOR_RECORD_ADL").as_deref(), &output) {
+        (Ok("1"), Some((_, epoch))) => {
+            if roster.is_none() { return Err("ADL requires OMS_SHARD_COUNT".into()); }
+            Some(cases::start(*epoch)?)
+        }
+        _ => None,
+    };
+    let mut last_case_enqueued = None;
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, 64, |bytes| {
         if let Some(sweep) = Sweep::decode(bytes) {
             if let Some(roster) = roster.as_mut() {
                 let now = Instant::now();
                 roster.complete(sweep, now);
-                if output.is_none() {
+                if recorder.is_some() || output.is_none() {
                     if let Some(accounts) = roster.ready(now, Duration::from_millis(500)) {
-                        for pair in liquidator::adl::propose(accounts) {
-                            eprintln!("liquidator shadow ADL pair {pair:?}");
+                        let pairs = liquidator::adl::propose(accounts);
+                        if let Some(recorder) = &recorder {
+                            cases::enqueue(recorder, pairs, &mut last_case_enqueued);
+                        } else {
+                            for pair in pairs {
+                                eprintln!("liquidator shadow ADL pair {pair:?}");
+                            }
                         }
                     }
                 }

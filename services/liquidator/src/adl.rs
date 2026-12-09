@@ -56,6 +56,7 @@ pub fn select(
 pub struct Pair {
     pub ioc_order_id: u64,
     pub symbol: [u8; 16],
+    pub bankrupt_side: PositionSide,
     pub bankrupt: Leg,
     pub counterparty: Leg,
     pub bankrupt_epoch: u64,
@@ -117,6 +118,7 @@ pub fn propose<'a>(accounts: impl IntoIterator<Item = &'a AccountFrame>) -> Vec<
         Some(Pair {
             ioc_order_id: remainder.order_id,
             symbol: position.symbol,
+            bankrupt_side: position.side,
             bankrupt: Leg { owner: account.owner, user_id: account.user_id,
                 version: account.account_version, qty_lots: counterparty.qty_lots },
             bankrupt_epoch: account.owner_epoch,

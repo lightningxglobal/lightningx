@@ -415,6 +415,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/046_isolated_margin_markets.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "047_adl_cases",
+        include_str!("../../../migrations/047_adl_cases.sql"),
+    )
+    .await?;
     Ok(())
 }
 

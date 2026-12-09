@@ -290,6 +290,7 @@ def main():
                 assert not isinstance(error, HTTPError), "OMS unexpectedly has an HTTP listener"
 
         if no_liquidity:
+            env["LIQUIDATOR_RECORD_ADL"] = "1"
             start("liquidator-shadow", binaries / "liquidator", LIQUIDATOR_COMMAND_CHANNEL=None)
             start("liquidator", binaries / "liquidator")
             wait_for(lambda: any("user=5 " in line and "status: Bankruptcy" in line
@@ -301,9 +302,24 @@ def main():
                                  "counterparty: Leg { owner: 0, user_id: 6," in line
                                  for line in (output / "liquidator-shadow.log").read_text().splitlines()),
                      "cross-owner ADL pair selected by liquidator", child_processes)
+            case_filter = ("FROM adl_cases WHERE symbol = 'BTC_USDT' AND bankrupt_user_id = 5 "
+                           "AND counterparty_user_id = 6 AND bankrupt_side = 0 AND qty_lots = 1000000 AND status = 'pending'")
+            wait_for(lambda: sql("SELECT count(*) " + case_filter) == "1",
+                     "durable ADL case", child_processes)
+            case_ioc = sql("SELECT ioc_order_id " + case_filter)
+            _, active = next(child for child in child_processes if child[0] == "liquidator")
+            active.terminate()
+            active.wait(timeout=5)
+            child_processes.remove(("liquidator", active))
+            start("liquidator-replay", binaries / "liquidator")
+            wait_for(lambda: "liquidator ADL case ready user=5 inserted=false"
+                     in (output / "liquidator-replay.log").read_text(),
+                     "ADL recorder recognized the existing case after restart", child_processes)
+            assert sql("SELECT ioc_order_id " + case_filter) == case_ioc
+            assert sql("SELECT count(*) FROM adl_cases") == "1"
             assert sql("SELECT qty_lots FROM positions WHERE user_id=5") == "1000000"
             assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
-            print("Liquidator selected the cross-owner ADL pair after an unfilled IOC")
+            print("Liquidator recorded one cross-owner ADL case across restart and repeated IOC results")
             return
 
         if liquidator_case:

@@ -7,3 +7,7 @@ edition.workspace = true
 lightning-domain.workspace = true
 aeron-wrapper.workspace = true
 lightning-transport.workspace = true
+lightning-infra.workspace = true
+anyhow.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

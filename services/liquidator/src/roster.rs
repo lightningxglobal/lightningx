@@ -1,3 +1,4 @@
+use crate::adl::{AdlIndex, Pair, propose};
 use crate::wire::{AccountFrame, Sweep};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ struct Owner {
     sequence: u64,
     pending_first: Option<(u64, Instant)>,
     pending: Accounts,
-    complete: Option<(Instant, Accounts)>,
+    complete: Option<(Instant, Accounts, AdlIndex)>,
 }
 
 impl Owner {
@@ -64,7 +65,9 @@ impl Roster {
             } else {
                 owner.pending_first.map_or(now, |(_, at)| at)
             };
-            owner.complete = Some((first_received, accounts));
+            let (_, previous, mut index) = owner.complete.take().unwrap_or_else(|| (now, Accounts::new(), AdlIndex::default()));
+            index.update(&previous, &accounts);
+            owner.complete = Some((first_received, accounts, index));
         } else {
             owner.complete = None;
             owner.pending.clear();
@@ -72,10 +75,19 @@ impl Roster {
         owner.pending_first = None;
     }
 
-    pub fn ready(&self, now: Instant, ttl: Duration) -> Option<impl Iterator<Item = &AccountFrame>> {
-        self.owners.iter().all(|owner| owner.complete.as_ref()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < ttl))
-            .then(|| self.owners.iter().filter_map(|o| o.complete.as_ref()).flat_map(|(_, a)| a.values()))
+    pub fn fresh(&self, now: Instant, ttl: Duration) -> bool {
+        self.owners.iter().all(|owner| owner.complete.as_ref().is_some_and(|(at, _, _)|
+            now.saturating_duration_since(*at) < ttl))
+    }
+
+    pub fn ready(&self, now: Instant, ttl: Duration) -> Option<(Vec<Pair>, impl Iterator<Item = &AccountFrame>)> {
+        if !self.fresh(now, ttl) { return None; }
+        let sweeps: Vec<_> = self.owners.iter().filter_map(|owner|
+            owner.complete.as_ref().map(|(_, accounts, index)| (accounts, index))).collect();
+        let pairs = propose(&sweeps);
+        let sources = sweeps.into_iter().flat_map(|(accounts, index)|
+            index.sources.iter().filter_map(|uid| accounts.get(uid)));
+        Some((pairs, sources))
     }
 }
 
@@ -105,7 +117,9 @@ mod tests {
         assert!(roster.ready(now, ttl).is_none());
 
         roster.complete(Sweep { owner: 1, epoch: 1, first: 4, end: 4 }, now);
-        assert_eq!(roster.ready(now, ttl).unwrap().count(), 1);
+        assert!(roster.ready(now, ttl).is_some());
+        assert_eq!(roster.owners[0].complete.as_ref().unwrap().1.len(), 1);
+        assert_eq!(roster.owners[1].complete.as_ref().unwrap().1.len(), 0);
         assert!(roster.ready(now + ttl, ttl).is_none());
 
         roster.account(frame(0, 2, 1, 4), now);
@@ -113,7 +127,8 @@ mod tests {
         roster.complete(Sweep { owner: 0, epoch: 1, first: 3, end: 3 }, now);
         assert!(roster.ready(now, ttl).is_none());
         roster.complete(Sweep { owner: 0, epoch: 2, first: 2, end: 2 }, now);
-        assert_eq!(roster.ready(now, ttl).unwrap().count(), 0);
+        assert!(roster.ready(now, ttl).is_some());
+        assert!(roster.owners[0].complete.as_ref().unwrap().1.is_empty());
     }
     #[test]
     fn slow_sweep_keeps_age_of_its_first_account() {
@@ -125,7 +140,7 @@ mod tests {
         assert!(roster.ready(now + ttl, ttl).is_none());
         roster.account(frame(0, 1, 3, 2), now + ttl);
         roster.complete(Sweep { owner: 0, epoch: 1, first: 3, end: 4 }, now + ttl);
-        assert_eq!(roster.ready(now + ttl, ttl).unwrap().count(), 1);
+        assert_eq!(roster.ready(now + ttl, ttl).unwrap().1.count(), 0);
     }
 
 }

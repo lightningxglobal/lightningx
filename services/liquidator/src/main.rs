@@ -22,7 +22,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
     };
-    let mut roster = match std::env::var("OMS_SHARD_COUNT") {
+    let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
+    let mut roster = if record_adl || output.is_none() {
+        match std::env::var("OMS_SHARD_COUNT") {
         Ok(value) => {
             let count = value.parse::<u16>()?;
             if !(1..=100).contains(&count) { return Err("invalid OMS_SHARD_COUNT".into()); }
@@ -30,6 +32,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
     };
     let recorder = match (std::env::var("LIQUIDATOR_RECORD_ADL").as_deref(), &output) {
         (Ok("1"), Some((_, epoch))) => {
@@ -46,12 +51,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(roster) = roster.as_mut() {
                 let now = Instant::now();
                 roster.complete(sweep, now);
-                if recorder.is_some() || output.is_none() {
-                    if let Some(accounts) = roster.ready(now, Duration::from_millis(500)) {
-                        let pairs = liquidator::adl::propose(accounts);
+                {
+                    let max_age = Duration::from_millis(500);
+                    retry_ioc.clear();
+                    if let Some((pairs, accounts)) = roster.ready(Instant::now(), max_age) {
+                        if !roster.fresh(Instant::now(), max_age) {
+                            return;
+                        }
                         if let Some(recorder) = &recorder {
-                            retry_ioc.clear();
-                            if let Some(accounts) = roster.ready(now, Duration::from_millis(500)) {
+                            {
                                 let mut seen = BTreeSet::new();
                                 for account in accounts {
                                     for position in &account.positions {

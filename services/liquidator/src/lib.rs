@@ -7,6 +7,7 @@ pub enum MarginMode {
     Portfolio,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Position {
     pub symbol: [u8; 16],
     pub mode: MarginMode,

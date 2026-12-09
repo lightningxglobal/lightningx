@@ -7,8 +7,8 @@ use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::pack_str;
 use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
-use liquidator::channel::with_term_length;
-use liquidator::command::LiquidationCommand;
+use liquidator::channel::{aligned_frame_bytes, term_channel};
+use liquidator::command::{LiquidationCommand, command_backlog_slots};
 use liquidator::snapshot_claims::{AccountClaims, MIN_SNAPSHOT_CLAIM_BYTES, claim_bytes};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -69,7 +69,7 @@ pub(super) fn start_shadow(
     configured: &str, max_age: Duration,
 ) -> anyhow::Result<()> {
     let Ok(channel) = std::env::var("LIQUIDATOR_STATE_CHANNEL") else { return Ok(()) };
-    let channel = with_term_length(&channel)?;
+    let (channel, term_bytes) = term_channel(&channel)?;
     let epoch: u64 = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
     anyhow::ensure!(epoch > 0, "invalid liquidator owner epoch");
     let symbols = configured_symbols(configured);
@@ -78,7 +78,7 @@ pub(super) fn start_shadow(
     let publisher = client.add_exclusive_publication(&channel, STATE_STREAM)?;
     anyhow::ensure!(publisher.max_payload_length() >= MIN_SNAPSHOT_CLAIM_BYTES,
         "Aeron claim cannot hold a liquidator account segment");
-    start_mark_publication(engine.clone(), &symbols, &channel, shard, epoch, max_age)?;
+    start_mark_publication(engine.clone(), &symbols, &channel, term_bytes, shard, epoch, max_age)?;
     std::thread::Builder::new().name("liq-state".into()).spawn(move || {
         let run = || -> anyhow::Result<()> {
             let mut sequence = 0u64;
@@ -144,11 +144,14 @@ fn publish_state(client: &AeronClient, mut claim: impl FnMut() -> Result<(), Err
 }
 
 fn start_mark_publication(
-    engine: Arc<RiskEngine>, symbols: &[([u8; 16], i64)], channel: &str,
+    engine: Arc<RiskEngine>, symbols: &[([u8; 16], i64)], channel: &str, term_bytes: usize,
     owner: u16, epoch: u64, max_age: Duration,
 ) -> anyhow::Result<()> {
     let symbols: Vec<_> = symbols.iter().map(|(symbol, _)| *symbol).collect();
-    let mut notices = engine.subscribe_mark_notices();
+    let slots = (term_bytes / aligned_frame_bytes(liquidator::wire::MARK_FRAME_BYTES)).next_power_of_two();
+    let mut notices = engine.subscribe_mark_notices(slots);
+    tracing::info!(shard = owner, term_bytes, slots,
+        payload_bytes = slots * size_of::<([u8; 16], Option<i64>)>(), "liquidator mark backlog allocated");
     let client = AeronClient::new(&aeron_dir())?;
     let publication = client.add_exclusive_publication(channel, MARK_STREAM)?;
     anyhow::ensure!(publication.max_payload_length() >= liquidator::wire::MARK_FRAME_BYTES,
@@ -225,8 +228,36 @@ fn start_mark_publication(
     Ok(())
 }
 
+pub(super) struct CommandTransport {
+    channel: String,
+    pub slots: usize,
+    batched: bool,
+    catalog_url: Option<String>,
+}
+
+impl CommandTransport {
+    pub fn configured() -> anyhow::Result<Option<Self>> {
+        let channel = match std::env::var("LIQUIDATOR_COMMAND_CHANNEL") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let (channel, term_bytes) = term_channel(&channel)?;
+        let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
+        let catalog_url = match std::env::var(CATALOG_URL_ENV) {
+            Ok(url) => Some(url),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(batched || catalog_url.is_none(), "the instrument catalog requires LIQUIDATOR_BATCH_COMMANDS=1");
+        let slots = command_backlog_slots(term_bytes, batched, catalog_url.is_some());
+        Ok(Some(Self { channel, slots, batched, catalog_url }))
+    }
+}
+
 pub(super) struct CommandInput {
     pub queue: Arc<crossbeam_queue::ArrayQueue<liquidator::command::LiquidationCommand>>,
+    pub ready: Arc<tokio::sync::Notify>,
     pub batched: bool,
     shard: u16,
     count: u16,
@@ -237,18 +268,15 @@ pub(super) struct CommandInput {
 }
 
 impl CommandInput {
-    pub async fn start(shard: u16, count: u16, configured: &str, max_age: Duration) -> anyhow::Result<Option<Self>> {
-        let Ok(channel) = std::env::var("LIQUIDATOR_COMMAND_CHANNEL") else { return Ok(None) };
-        let channel = with_term_length(&channel)?;
+    pub async fn start(transport: CommandTransport, shard: u16, count: u16, configured: &str, max_age: Duration) -> anyhow::Result<Self> {
+        let CommandTransport { channel, slots, batched, catalog_url } = transport;
         anyhow::ensure!(std::env::var("LIQUIDATOR_STATE_CHANNEL").is_ok(), "external liquidation needs a state channel");
         let owner_epoch = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
         let decision_epoch = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
         anyhow::ensure!(owner_epoch > 0 && decision_epoch > 0, "invalid liquidator epochs");
-        let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
         let symbols = configured_symbols(configured);
-        let catalog = match std::env::var(CATALOG_URL_ENV) {
-            Ok(url) => {
-                anyhow::ensure!(batched, "the instrument catalog requires LIQUIDATOR_BATCH_COMMANDS=1");
+        let catalog = match catalog_url {
+            Some(url) => {
                 let catalog = InstrumentCatalog::load(&url).await?;
                 for (symbol, _) in &symbols {
                     anyhow::ensure!(catalog.id(symbol).is_some(), "instrument missing from catalog: {}",
@@ -256,11 +284,14 @@ impl CommandInput {
                 }
                 Some(catalog)
             }
-            Err(std::env::VarError::NotPresent) => None,
-            Err(error) => return Err(error.into()),
+            None => None,
         };
-        let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1024));
+        let queue = Arc::new(crossbeam_queue::ArrayQueue::new(slots));
+        tracing::info!(shard, slots, payload_bytes = slots * size_of::<LiquidationCommand>(),
+            "liquidator command backlog allocated");
         let send = Arc::clone(&queue);
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&ready);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new().name("liq-command".into()).spawn(move || {
             let run = || -> anyhow::Result<()> {
@@ -275,7 +306,7 @@ impl CommandInput {
                     if cmd.owner == shard && cmd.owner_epoch == owner_epoch
                         && cmd.liquidator_epoch == decision_epoch
                         && cmd.user_id % i64::from(count) == i64::from(shard) {
-                        let _ = send.push(cmd);
+                        assert!(send.push(cmd).is_ok(), "liquidator receiver exceeded its poll reservation");
                     }
                 };
                 let rejected_batch = std::cell::Cell::new(false);
@@ -298,7 +329,9 @@ impl CommandInput {
                 let mut last_warning = None::<std::time::Instant>;
                 loop {
                     client.do_work();
-                    if send.capacity() - send.len() < required || sub.poll() == 0 {
+                    if send.capacity() - send.len() >= required && sub.poll() > 0 {
+                        notify.notify_one();
+                    } else {
                         std::thread::sleep(Duration::from_micros(100));
                     }
                     if rejected_batch.replace(false)
@@ -311,7 +344,16 @@ impl CommandInput {
             if let Err(e) = run() { tracing::error!(error = %e, "liquidator command receiver stopped"); }
         })?;
         ready_rx.recv()?;
-        Ok(Some(Self { queue, batched, shard, count, owner_epoch, decision_epoch, symbols, max_age }))
+        Ok(Self { queue, ready, batched, shard, count, owner_epoch, decision_epoch, symbols, max_age })
+    }
+
+    pub fn next_before_maintenance(
+        &self, deferred: &mut Option<LiquidationCommand>, now: tokio::time::Instant, maintenance_at: tokio::time::Instant,
+    ) -> Option<LiquidationCommand> {
+        if now >= maintenance_at {
+            return None;
+        }
+        deferred.take().or_else(|| self.queue.pop())
     }
 
     /// Caller holds the user's state lock until the IOC enters the matching queue.
@@ -350,16 +392,10 @@ impl LiquidationSequences {
         (command.user_id, command.trading_account_no, command.symbol)
     }
 
-    pub(super) fn accept(&mut self, command: LiquidationCommand) -> bool {
+    pub(super) fn accept(&self, command: LiquidationCommand) -> bool {
         match self {
-            Self::Legacy { sequence, symbols } => {
-                if command.sequence < *sequence { return false; }
-                if command.sequence > *sequence {
-                    *sequence = command.sequence;
-                    symbols.clear();
-                }
-                symbols.insert(command.symbol)
-            }
+            Self::Legacy { sequence, symbols } => command.sequence > *sequence
+                || (command.sequence == *sequence && !symbols.contains(&command.symbol)),
             Self::Batch(submitted) => command.sequence == 0 || submitted.get(&Self::key(command))
                 .is_none_or(|&sequence| command.sequence > sequence),
         }
@@ -367,8 +403,17 @@ impl LiquidationSequences {
 
     pub(super) fn record_submitted(&mut self, command: LiquidationCommand) {
         if command.sequence == 0 { return; }
-        if let Self::Batch(submitted) = self {
-            submitted.insert(Self::key(command), command.sequence);
+        match self {
+            Self::Legacy { sequence, symbols } => {
+                if command.sequence > *sequence {
+                    *sequence = command.sequence;
+                    symbols.clear();
+                }
+                symbols.insert(command.symbol);
+            }
+            Self::Batch(submitted) => {
+                submitted.insert(Self::key(command), command.sequence);
+            }
         }
     }
 }
@@ -697,6 +742,81 @@ pub(super) fn start_adl_revalidation(
 mod tests {
     use super::*;
     use lightning_model::Side;
+
+    #[test]
+    fn legacy_sequence_stays_eligible_until_the_ioc_is_queued() {
+        let command = LiquidationCommand {
+            owner: 1, owner_epoch: 2, liquidator_epoch: 3, sequence: 102,
+            user_id: 5, trading_account_no: 0, account_version: 4, symbol: [1; 16],
+            side: lightning_domain::risk::PositionSide::Long, qty_lots: 7,
+        };
+        let mut seen = LiquidationSequences::new(false);
+        assert!(seen.accept(command));
+        assert!(seen.accept(command), "temporary pressure must not consume the sequence");
+        seen.record_submitted(command);
+        assert!(!seen.accept(command));
+        assert!(seen.accept(LiquidationCommand { symbol: [2; 16], ..command }));
+        assert!(!seen.accept(LiquidationCommand { sequence: 101, ..command }));
+    }
+
+    fn test_input(symbol: [u8; 16]) -> CommandInput {
+        CommandInput {
+            queue: Arc::new(crossbeam_queue::ArrayQueue::new(1)),
+            ready: Arc::new(tokio::sync::Notify::new()),
+            batched: true,
+            shard: 1,
+            count: 2,
+            owner_epoch: 3,
+            decision_epoch: 4,
+            symbols: vec![(symbol, 1_000_000)],
+            max_age: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn a_full_input_stops_at_the_maintenance_deadline_and_then_resumes_in_order() {
+        let input = test_input(pack_str("BTC_USDT"));
+        let first = LiquidationCommand {
+            owner: 1, owner_epoch: 3, liquidator_epoch: 4, sequence: 11,
+            user_id: 7, trading_account_no: 0, account_version: 2, symbol: input.symbols[0].0,
+            side: lightning_domain::risk::PositionSide::Long, qty_lots: 1,
+        };
+        let second = LiquidationCommand { sequence: 12, ..first };
+        input.queue.push(second).unwrap();
+        let mut deferred = Some(first);
+        let deadline = tokio::time::Instant::now();
+        assert!(input.next_before_maintenance(&mut deferred, deadline, deadline).is_none());
+        assert_eq!(deferred, Some(first));
+        assert_eq!(input.queue.len(), 1);
+        let next_deadline = deadline + Duration::from_millis(10);
+        assert_eq!(input.next_before_maintenance(&mut deferred, deadline, next_deadline), Some(first));
+        assert_eq!(input.next_before_maintenance(&mut deferred, deadline, next_deadline), Some(second));
+    }
+
+    #[test]
+    fn a_deferred_ioc_is_rechecked_against_a_deposit() {
+        let engine = RiskEngine::new();
+        let symbol = pack_str("BTC_USDT");
+        engine.initialize_account(7, 5);
+        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.set_mark_price(symbol, 90, 1_000_000);
+        let input = test_input(symbol);
+        let frame = snapshot(&engine, &input.symbols, 1, 3, 11, 7, input.max_age, false).unwrap();
+        let command = LiquidationCommand::new(&frame, &frame.positions[0], 4);
+        assert!(input.recheck(&engine, &command).is_some());
+
+        let priority = crate::runtime::PriorityOrders::new(1);
+        let held = priority.try_reserve().unwrap();
+        assert!(priority.try_reserve().is_none());
+        engine.transfer_in(7, 100, |_| {}).unwrap();
+        drop(held);
+
+        let slot = priority.try_reserve().unwrap();
+        assert!(input.recheck(&engine, &command).is_none());
+        drop(slot);
+        assert!(priority.is_empty());
+        assert!(priority.try_reserve().is_some());
+    }
 
     #[test]
     fn batch_ioc_dedup_tracks_only_successful_submissions_per_position() {

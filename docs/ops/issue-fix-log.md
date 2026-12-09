@@ -19,6 +19,7 @@
 |症状|根因|修复与代码入口|复测证据|
 |---|---|---|---|
 |2026-12-10 · Gateway 与 OMS 的大帧绕过单次 claim 容量|发布封装在超过 MTU 载荷时回退到 Aeron fragmented offer|`libs/transport/src/gateway_link/oms_aeron.rs` 按实际 claim 载荷分段。接收按 Aeron session 和消息编号重组，image 移除后释放残片。发送方仅在真实背压时续传未提交段|Linux 88 原生 IPC 旧版在 MTU 1,408 时出现 1,377 字节的单条逻辑消息。新版的每个 claim 最多 1,376 字节。在 64 KiB 发送窗口下，1 MiB REST 帧触发背压且只完整交付一次。两个 Gateway 与两个 OMS 双向传输通过|
+|2026-12-10 · 外部强平在 OMS 拥塞时丢失重试机会|固定 1,024 槽优先环在分号后才检查入队结果，旧单条协议在入环前就推进去重序号，持久化准入也会丢掉已取出的命令|`services/oms/src/runtime/liquidator_link.rs` 和 `services/oms/src/runtime/priority_orders.rs` 按命令 term 配置容量，分号前保留队首并重新校验，确认入环后才推进去重。`services/oms/src/runtime/threads/order_send.rs` 按原 IOC 重试 claim|Linux 88 在 128 MiB 命令 term 和 64 KiB 撮合发送窗口下暂停撮合，观察实际背压。恢复后 1,050 个账户各成交一笔，拥塞时保留的原订单号仅成交一次，全部仓位关平|
 |客户端回报全收齐，PG 仍缺订单或撮合事件|Aeron 持久化订阅每取一帧就再拉取最多 10,000 个分片，溢出 16,384 项回调环|先消费回调环积压，之后按环容量限制下一次轮询。 `c8e04d8` · `src/transport/aeron_transport.rs`|独立原生 IPC 回归旧代码丢 3,615 帧，修复后 20,000 帧按序收齐|
 |PG writer 桥接环满后订单缺失|订阅线程仍从 Aeron 取新帧，桥接环塞不下时丢弃|桥接环满时暂停拉取，继续服务 Aeron 客户端。 `09a8d8a` · `src/bin/pg_writer.rs`|64 项桥接环同负载复测，落库由 2,643 笔恢复到 30,000 笔，30,000 条受理事件连续|
 |桥接环自己没丢帧，PG 事件仍出现序号缺口|桥接环的反压传回 Aeron 发布端，失败的发布帧未保留|柜台重试同一帧及其原序号，成功后再出队下一帧。 `09a8d8a` · `src/bin/desk_server.rs`|131,072 项桥接环下，8 和 12 条连接两档均观测到发布反压，每档含预热 110,000 笔订单和 220,000 条事件完整|

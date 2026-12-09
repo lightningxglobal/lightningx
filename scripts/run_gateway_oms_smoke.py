@@ -9,8 +9,10 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -106,7 +108,8 @@ def main():
     legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
     liquidator_scenario = os.environ.get("OMS_SMOKE_LIQUIDATOR")
-    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner", "adl-price", "adl-loss", "adl-prepare")
+    burst = liquidator_scenario == "burst"
+    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner", "adl-price", "adl-loss", "adl-prepare", "burst")
     compact_liquidation = os.environ.get("OMS_SMOKE_COMPACT_LIQUIDATOR") == "1"
     stale_adl_owner = liquidator_scenario == "adl-stale-owner"
     adl_loss = liquidator_scenario == "adl-loss"
@@ -148,6 +151,11 @@ def main():
                    LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
                    LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
                    MARK_MAX_JUMP_BPS="2000")
+
+    if burst:
+        assert compact_liquidation and not legacy
+        env.update(LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc?term-length=128m",
+                   AERON_IPC_PUBLICATION_TERM_WINDOW_LENGTH="64k")
 
     if adl_loss:
         env["MARK_FIRST_JUMP_BPS"] = "2000"
@@ -281,7 +289,21 @@ def main():
                 INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
                 VALUES (5, 'USDT', 1000000000000, 0), (6, 'USDT', 1000000000000, 0);
             """)
-        if liquidator_case:
+        if burst:
+            sql("""
+                INSERT INTO users (id, email, password_hash)
+                SELECT uid, 'burst-' || uid || '@test.invalid', 'fixture'
+                FROM generate_series(10001, 12099, 2) AS uid;
+                INSERT INTO risk_accounts (user_id, equity_atoms, cash_atoms, used_margin_atoms, order_margin_atoms)
+                SELECT uid, 8000000, 8000000, 11000000, 0 FROM generate_series(10001, 12099, 2) AS uid;
+                INSERT INTO positions(user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
+                SELECT uid, 'BTC_USDT', 'long', 10000, 11000, 10, 11000000, 110000000
+                FROM generate_series(10001, 12099, 2) AS uid;
+                INSERT INTO risk_accounts (user_id, equity_atoms, cash_atoms, used_margin_atoms, order_margin_atoms)
+                VALUES (6,100000000000,100000000000,0,0);
+                INSERT INTO exchange_config(symbol, maker_fee_bps, taker_fee_bps) VALUES ('BTC_USDT',0,0);
+            """)
+        elif liquidator_case:
             # One BTC long and short at 110. The long has 8 USDT of cash left.
             sql("""
                 INSERT INTO risk_accounts (user_id, equity_atoms, cash_atoms, used_margin_atoms, order_margin_atoms)
@@ -328,7 +350,7 @@ def main():
                     f"http://127.0.0.1:{mgmt}/mgmt/v1/mark-prices",
                     headers={"Authorization": f"Bearer {mgmt_token}", "Content-Type": "application/json"},
                     data=json.dumps({"source": "smoke", "seq": 1, "marks": [
-                        {"symbol": "BTC_USDT", "price_atoms": (90 if adl_loss else 100) * 100_000_000}]}).encode(),
+                        {"symbol": "BTC_USDT", "price_atoms": (110 if burst else 90 if adl_loss else 100) * 100_000_000}]}).encode(),
                 )
                 # "OMS ready on Aeron" can be logged before the management
                 # port listens, so retry the first connection briefly.
@@ -496,6 +518,44 @@ def main():
             assert sql("SELECT count(*) FROM positions WHERE qty_lots = 1000000") == "2"
             assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
             print("Bankrupt owner recorded the 9900-tick ADL settlement price")
+            return
+
+        if burst:
+            auth = {"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"}
+            bid = Request(f"http://127.0.0.1:{gateway7}/api/orders", headers=auth, data=json.dumps({
+                "symbol": "BTC_USDT", "side": "buy", "order_type": "gtc", "price": "101",
+                "quantity": "10.5", "client_order_id": "liq-burst-bid",
+            }).encode())
+            with urlopen(bid, timeout=5) as response:
+                bid_id = int(json.load(response)["order_id"])
+            wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={bid_id}") == "2",
+                     "resting liquidation burst counterparty", child_processes)
+            start("liquidator", binaries / "liquidator")
+            engine = next(process for name, process in child_processes if name == "engine")
+            engine.send_signal(signal.SIGSTOP)
+            try:
+                for port in (mgmt0, mgmt1):
+                    mark = Request(f"http://127.0.0.1:{port}/mgmt/v1/mark-prices",
+                                   headers={"Authorization": f"Bearer {mgmt_token}", "Content-Type": "application/json"},
+                                   data=json.dumps({"source": "smoke", "seq": 2, "marks": [
+                                       {"symbol": "BTC_USDT", "price_atoms": 100 * 100_000_000}]}).encode())
+                    with urlopen(mark, timeout=5) as response:
+                        assert json.load(response)["accepted"] == 1
+                wait_for(lambda: "OMS priority publication backpressured" in (output / "oms-1.log").read_text(),
+                         "priority claim hit actual backpressure", child_processes)
+                line = next(line for line in (output / "oms-1.log").read_text().splitlines()
+                            if "OMS priority publication backpressured" in line)
+                blocked_order = int(re.search(r"\border_id=(\d+)", re.sub(r"\x1b\[[0-9;]*m", "", line))[1])
+            finally:
+                engine.send_signal(signal.SIGCONT)
+            owner_events = "FROM matching_events WHERE participant_id BETWEEN 10001 AND 12099 AND response_stream_id=201"
+            wait_for(lambda: sql("SELECT count(DISTINCT participant_id) " + owner_events + " AND event_kind=2") == "1050",
+                     "each of the 1,050 IOCs filled on matching", child_processes)
+            assert sql("SELECT count(DISTINCT order_id) " + owner_events) == "1050"
+            assert sql(f"SELECT count(*) {owner_events} AND event_kind=2 AND order_id={blocked_order}") == "1"
+            wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id BETWEEN 10001 AND 12099") == "0",
+                     "all burst positions closed", child_processes)
+            print("1,050 compact liquidation IOCs crossed a backpressured matcher with one order ID per account")
             return
 
         if no_liquidity:

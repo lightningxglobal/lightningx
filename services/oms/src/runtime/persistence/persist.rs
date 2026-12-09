@@ -115,6 +115,10 @@ pub(crate) fn admission_headroom(capacity: usize) -> usize {
     ADMISSION_HEADROOM_FRAMES.min(capacity / 2)
 }
 
+pub(crate) fn persist_has_headroom(queue: &crossbeam_queue::ArrayQueue<PersistFrame>) -> bool {
+    queue.len() < queue.capacity() - admission_headroom(queue.capacity())
+}
+
 /// D12 admission gate, checked before an order gets an id or reserves
 /// margin: `false` (answer system busy; no id, no row) once the persist
 /// queue holds `capacity − headroom` frames or more.
@@ -122,7 +126,7 @@ pub(crate) fn persist_admits(queue: Option<&crossbeam_queue::ArrayQueue<PersistF
     let Some(queue) = queue else {
         return true;
     };
-    let admits = queue.len() < queue.capacity() - admission_headroom(queue.capacity());
+    let admits = persist_has_headroom(queue);
     if !admits {
         static COUNTER: OnceLock<Arc<lightning_infra::metrics::Counter>> = OnceLock::new();
         let refused = COUNTER

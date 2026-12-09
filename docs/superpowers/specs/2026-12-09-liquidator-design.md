@@ -81,6 +81,8 @@ OMS 通过异步旁路发布发生变化的账户和仓位，标记价按合约�
 
 启用 `LIQUIDATOR_BATCH_COMMANDS=1` 后，普通强平按归属 OMS 分批。协议每批最多 128 条，每次 claim 装入当前 MTU 能承载的记录，OMS 逐条复核。已有指令直接发送，无需等待凑满。启用账户分段前，先升级 liquidator 接收端，再升级 OMS 发布端。启用新版强平编码前，先升级接收指令的 OMS。
 
+OMS 的强平接收环和撮合优先环按一个命令 term 可容纳的记录数预分配，撮合优先环只存新单。标记价通知按状态通道一个 term 可容纳的标记价帧数向上取整。接收线程用本地通知唤醒风险任务。若本地持久化或优先环暂时饱和，OMS 保留队首指令，待恢复后在用户锁内重新校验后再分配订单号。已分号的 IOC 在撮合 claim 遇到背压时保留原编号和元数据，发送线程随后重试，并给普通订单发送机会。真实跨进程回归用 `OMS_SMOKE_LIQUIDATOR=burst OMS_SMOKE_COMPACT_LIQUIDATOR=1` 运行 `scripts/run_gateway_oms_smoke.py`。
+
 ### 交易对编号
 
 `lightning-data` 维护全平台的资产与交易对目录。资产和交易对由未来的 `admin-web` 调用 `lightning-data` 创建。OMS、撮合和 liquidator 消费目录中分配的业务编号。目录中的 `instrument_id` 由 PostgreSQL 的 `symbols` 表保存，有效范围为 1 到 65,535。ID 首次分配后与 symbol 永久绑定。停牌和退市更新状态，保留原编号以处理历史记录和存量仓位。Aeron stream ID 仍用于传输路由。

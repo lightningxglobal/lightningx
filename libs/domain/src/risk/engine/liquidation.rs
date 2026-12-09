@@ -330,8 +330,8 @@ impl RiskEngine {
         self.apply_mark(symbol, price_ticks, notional_scale, MarkSource::Posted);
     }
 
-    pub fn subscribe_mark_notices(&self) -> tokio::sync::broadcast::Receiver<([u8; 16], Option<i64>)> {
-        self.mark_notices.get_or_init(|| tokio::sync::broadcast::channel(1024).0).subscribe()
+    pub fn subscribe_mark_notices(&self, capacity: usize) -> tokio::sync::broadcast::Receiver<([u8; 16], Option<i64>)> {
+        self.mark_notices.get_or_init(|| tokio::sync::broadcast::channel(capacity).0).subscribe()
     }
 
     fn notify_mark(&self, symbol: [u8; 16], price_ticks: Option<i64>) {

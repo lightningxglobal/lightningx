@@ -135,6 +135,26 @@ pub fn batch_capacity_using(message_bytes: usize, compact: bool) -> usize {
     (message_bytes.saturating_sub(BATCH_HEADER_BYTES) / record_bytes).min(MAX_BATCH_RECORDS)
 }
 
+/// Upper bound on commands carried by one Aeron term in the configured format.
+pub fn command_backlog_slots(term_bytes: usize, batched: bool, compact: bool) -> usize {
+    let bytes_per_command = match (batched, compact) {
+        (true, true) => COMPACT_RECORD_BYTES,
+        (true, false) => RECORD_BYTES,
+        (false, _) => crate::channel::aligned_frame_bytes(COMMAND_BYTES),
+    };
+    term_bytes / bytes_per_command
+}
+
+#[cfg(test)]
+#[test]
+fn backlog_slots_follow_term_and_the_shortest_accepted_record() {
+    for term in [64 << 20, 128 << 20] {
+        for (batched, compact, wire_record_bytes) in [(false, false, 128), (true, false, 51), (true, true, 29)] {
+            assert_eq!(command_backlog_slots(term, batched, compact), term / wire_record_bytes);
+        }
+    }
+}
+
 /// One SBE repeating group with a shared owner and both authority epochs.
 pub fn encode_batch(commands: &[LiquidationCommand], bytes: &mut [u8; MAX_BATCH_BYTES]) -> Option<usize> {
     Some(encode_batch_using(commands, bytes, None)?.bytes)

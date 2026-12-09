@@ -294,7 +294,7 @@ pub(crate) async fn note_interrupted_children(
 pub(crate) async fn inject_trigger_order(
     pool: &std::sync::Arc<sqlx::PgPool>,
     engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
-    cmd_tx: &Option<std::sync::Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>>,
+    cmd_tx: &Option<std::sync::Arc<crate::runtime::PriorityOrders>>,
     pending_meta: &std::sync::Arc<DashMap<u64, lightning_transport::OrderMeta>>,
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
     response_stream_id: i32,
@@ -308,7 +308,7 @@ pub(crate) async fn inject_trigger_order(
     qty_lots: i64,
 ) -> bool {
     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
-    use lightning_transport::{AeronCmd, OrderMeta};
+    use lightning_transport::OrderMeta;
     // The child order's created_at: when the OMS fired the trigger.
     let fired_ms = crate::runtime::now_ms();
     // Recovered rows can be in a symbol this build does not list: such a
@@ -455,7 +455,7 @@ pub(crate) async fn inject_trigger_order(
         tracing::error!("trigger {trigger_id}: no engine command queue — order stranded");
         return false;
     };
-    if cmd_tx.push(AeronCmd::NewOrder(req)).is_err() {
+    if cmd_tx.push(req).is_err() {
         tracing::error!("trigger {trigger_id}: engine queue full — recovery will re-inject");
     } else {
         tracing::info!(

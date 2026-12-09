@@ -2418,7 +2418,7 @@ fn adl_reservation_blocks_mutations_and_only_its_own_resolution_releases_it() {
 fn mark_notices_keep_short_lived_accepted_moves_and_disputes() {
     let engine = RiskEngine::new();
     let symbol = btc_sym();
-    let mut notices = engine.subscribe_mark_notices();
+    let mut notices = engine.subscribe_mark_notices(2048);
     for price in [100, 85, 100] {
         engine.set_mark_price(symbol, price, NOTIONAL_SCALE);
     }
@@ -2429,4 +2429,11 @@ fn mark_notices_keep_short_lived_accepted_moves_and_disputes() {
         (symbol, Some(100)), (symbol, Some(85)), (symbol, Some(100)),
         (symbol, None), (symbol, Some(100)),
     ]);
+    let burst = (0..1200).map(|index| if index % 2 == 0 { 101 } else { 100 });
+    for price in burst.clone() {
+        engine.set_mark_price(symbol, price, NOTIONAL_SCALE);
+    }
+    for price in burst {
+        assert_eq!(notices.try_recv().unwrap(), (symbol, Some(price)));
+    }
 }

@@ -1,7 +1,7 @@
 //! Optional publisher for shadow comparison during the liquidator rollout.
 use crate::gateway_link::{UserLock, user_state_lock};
 use aeron_wrapper::{AeronClient, Error, Pub};
-use lightning_domain::risk::RiskEngine;
+use lightning_domain::risk::{AdlReservation, RiskEngine};
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::pack_str;
@@ -390,6 +390,12 @@ enum AdlCheck {
 }
 
 impl AdlOwnerCase {
+    fn reservation(&self) -> Option<AdlReservation> {
+        Some(AdlReservation { symbol: pack_str(&self.symbol), bankrupt_user_id: self.bankrupt_user_id,
+            bankrupt_epoch: self.bankrupt_epoch.parse().ok()?, ioc_order_id: self.ioc_order_id.parse().ok()?,
+            bankrupt: self.bankrupt })
+    }
+
     fn recheck(
         &self, engine: &RiskEngine, symbols: &[([u8; 16], i64)],
         shard: u16, epoch: u64, decision_epoch: u64, max_age: Duration,
@@ -546,6 +552,8 @@ pub(super) fn start_adl_revalidation(
     let symbols = configured_symbols(configured);
     let prepare = std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");
     tokio::spawn(async move {
+        use crate::risk::adl_reservation;
+        let mut held: HashMap<i64, (AdlReservation, bool)> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -555,10 +563,29 @@ pub(super) fn start_adl_revalidation(
                     tracing::error!(%error, "OMS could not expire ADL preparations");
                     continue;
                 }
+                // Retry ambiguous writes by canceling the same pending case. A
+                // committed decision wins and keeps the reservation in place.
+                for (&user, (reservation, uncertain)) in &mut held {
+                    if *uncertain && adl_reservation::abort(&pool, user, *reservation).await.is_ok() {
+                        *uncertain = false;
+                    }
+                }
+                match adl_reservation::aborted_users(&pool, &held).await {
+                    Ok(users) => for user in users {
+                        let (reservation, _) = held.remove(&user).expect("held ADL user");
+                        let _guard = user_state_lock(&locks, user).state.lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        engine.release_adl_account(user, reservation);
+                    },
+                    Err(error) => {
+                        tracing::error!(%error, "OMS could not reconcile ADL reservations");
+                        continue;
+                    }
+                }
                 match sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
                     "SELECT clock_timestamp() + interval '2 seconds'"
                 ).fetch_one(&*pool).await {
-                    Ok(deadline) => Some((deadline, std::time::Instant::now() + Duration::from_secs(3))),
+                    Ok(deadline) => Some(deadline),
                     Err(error) => {
                         tracing::error!(%error, "OMS could not establish ADL preparation deadline");
                         continue;
@@ -598,18 +625,18 @@ pub(super) fn start_adl_revalidation(
                 let result = {
                     let Ok(_guard) = user_state_lock(&locks, row.user_id).state.try_lock() else { continue };
                     let result = row.recheck(&engine, &symbols, shard, epoch, decision_epoch, max_age);
-                    if let Some((expires_at, deadline)) = preparation_cut {
-                    if result == AdlCheck::Eligible
+                    if let Some(expires_at) = preparation_cut
+                        && result == AdlCheck::Eligible
+                        && let Some(reservation) = row.reservation()
                         && !pending_orders.iter().any(|order| order.user_id == row.user_id)
                         && !open_orders.iter().any(|order| order.user_id == row.user_id)
-                        && engine.try_reserve_adl_account(row.user_id, deadline)
+                        && engine.try_reserve_adl_account(row.user_id, reservation)
                     {
-                        preparation = Some(expires_at);
-                    }
+                        preparation = Some((expires_at, reservation));
                     }
                     result
                 };
-                if let Some(expires_at) = preparation {
+                if let Some((expires_at, reservation)) = preparation {
                     let updated = sqlx::query(
                         "UPDATE adl_cases
                          SET bankrupt_prepared_until = CASE WHEN $6 THEN $7 ELSE bankrupt_prepared_until END,
@@ -622,14 +649,10 @@ pub(super) fn start_adl_revalidation(
                     ).bind(&row.symbol).bind(&row.ioc_order_id)
                         .bind(row.bankrupt_user_id).bind(&row.bankrupt_epoch).bind(&row.decision_epoch)
                         .bind(row.bankrupt).bind(expires_at).execute(&*pool).await;
-                    match updated {
-                        Ok(result) if result.rows_affected() == 1 => {}
-                        Ok(_) => engine.release_adl_account(row.user_id),
-                        Err(error) => {
-                            // The database may have accepted the update before the connection failed.
-                            // Keep the local protection until its independent deadline.
-                            tracing::error!(%error, "OMS ADL preparation outcome uncertain");
-                        }
+                    let uncertain = !matches!(&updated, Ok(result) if result.rows_affected() == 1);
+                    held.insert(row.user_id, (reservation, uncertain));
+                    if let Err(error) = updated {
+                        tracing::error!(%error, "OMS ADL preparation outcome uncertain");
                     }
                     continue;
                 }

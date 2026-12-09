@@ -200,7 +200,7 @@ impl RiskEngine {
     }
 
     /// Credits `amount` to the trading account, creating it if needed.
-    /// Allowed in every status. `emit` receives the post-transfer snapshot
+    /// Allowed in every status when the account has no ADL reservation. `emit` receives the post-transfer snapshot
     /// while the exclusive guard is still held, so no later-versioned
     /// snapshot can be queued ahead of it; `emit` must not touch
     /// `accounts`.
@@ -217,6 +217,9 @@ impl RiskEngine {
             .accounts
             .entry(user_id)
             .or_insert_with(|| AccountRiskState::new(user_id, 0));
+        if acct.adl_reserved() {
+            return Err(TransferRejectReason::AccountRestricted);
+        }
         let available = acct.available_margin.load(Ordering::Relaxed);
         let (Some(equity), Some(available)) = (
             acct.equity.checked_add(amount),

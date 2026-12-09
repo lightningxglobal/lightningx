@@ -1,24 +1,33 @@
 use super::*;
+use crate::risk::AdlReservation;
 use lightning_model::Side;
 use smallvec::SmallVec;
 
 impl RiskEngine {
     /// Called under the owner's user lock after checking that the account
     /// has no outstanding matching orders.
-    pub fn try_reserve_adl_account(&self, user_id: i64, deadline: std::time::Instant) -> bool {
+    pub fn try_reserve_adl_account(&self, user_id: i64, reservation: AdlReservation) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(mut account) = self.accounts.get_mut(&user_id) else { return false };
-        if deadline <= std::time::Instant::now() || account.adl_reserved() || account.order_margin.load(Relaxed) != 0 {
+        if account.adl_reserved() || account.order_margin.load(Relaxed) != 0 {
             return false;
         }
-        account.adl_reserved_until = Some(deadline);
+        account.adl_reservation = Some(Box::new(reservation));
         true
     }
 
-    pub fn release_adl_account(&self, user_id: i64) {
-        if let Some(mut account) = self.accounts.get_mut(&user_id) {
-            account.adl_reserved_until = None;
+    /// The caller holds the user's lock and has resolved this exact leg.
+    pub fn release_adl_account(&self, user_id: i64, reservation: AdlReservation) -> bool {
+        let Some(mut account) = self.accounts.get_mut(&user_id) else { return false };
+        if account.adl_reservation.as_deref() != Some(&reservation) {
+            return false;
         }
+        account.adl_reservation = None;
+        true
+    }
+
+    pub fn adl_reservation(&self, user_id: i64) -> Option<AdlReservation> {
+        self.accounts.get(&user_id)?.adl_reservation.as_deref().copied()
     }
 
     pub fn adl_account_reserved(&self, user_id: i64) -> bool {

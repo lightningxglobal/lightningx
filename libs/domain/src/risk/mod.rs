@@ -5,7 +5,7 @@ pub mod types;
 
 pub use engine::RiskEngine;
 pub use types::{
-    AccountRiskState, AccountSnapshot, LiquidationEvent, LiquidationRemainder, PositionRiskState, PositionSide,
+    AccountRiskState, AccountSnapshot, AdlReservation, LiquidationEvent, LiquidationRemainder, PositionRiskState, PositionSide,
     RiskStatus,
 };
 pub mod assessment;

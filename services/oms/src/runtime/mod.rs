@@ -3454,6 +3454,7 @@ mod tests {
             shard,
             shard.unwrap(),
             &restored,
+            false,
         )
         .await
         .expect("closed rows must not refuse the boot");
@@ -3842,6 +3843,7 @@ mod tests {
             &transfers,
             &queue,
             &DashMap::new(),
+            false,
         )
         .await
         .unwrap();
@@ -4007,6 +4009,7 @@ mod tests {
             &transfers,
             &queue,
             &DashMap::new(),
+            false,
         )
         .await
         .unwrap();
@@ -4724,6 +4727,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         &transfers,
         &persist_pub,
         &open_order_meta,
+        external_adl,
     )
     .await
     {

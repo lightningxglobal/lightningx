@@ -459,6 +459,28 @@ def main():
                     WHERE status='pending' AND bankrupt_prepared_until > clock_timestamp()
                 """) == "0"
                 print("Both OMSes prepared, expired and fenced uncommitted ADL cases across an OMS restart")
+                if planned_adl:
+                    _, previous = next(child for child in child_processes if child[0] == "oms-1-older-config")
+                    previous.terminate()
+                    previous.wait(timeout=5)
+                    child_processes.remove(("oms-1-older-config", previous))
+                    sql("""
+                        UPDATE adl_cases SET status='committed', committed_at=now(),
+                            bankrupt_prepared_until=now(), counterparty_prepared_until=now(),
+                            bankrupt_commit_safe=TRUE, counterparty_commit_safe=TRUE
+                        WHERE ioc_order_id = (SELECT max(ioc_order_id) FROM adl_cases)
+                    """)
+                    start("oms-1-local-adl", binaries / "oms", OMS_SHARD_ID="1", OMS_ADMIN_PORT=str(admin1),
+                          MGMT_ADDR=f"127.0.0.1:{mgmt1}", LIQUIDATOR_PREPARE_ADL=None,
+                          LIQUIDATOR_COMMAND_CHANNEL=None)
+                    _, legacy_owner = child_processes[-1]
+                    assert legacy_owner.wait(timeout=5) != 0
+                    log = (output / "oms-1-local-adl.log").read_text()
+                    assert "unposted committed ADL legs require external ADL" in log, log
+                    assert "OMS ready on Aeron" not in log
+                    assert sql("SELECT count(*) FROM positions WHERE qty_lots = 1000000") == "2"
+                    assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
+                    print("OMS refused to start local ADL with a committed, unposted leg")
                 return
             if adl_loss:
                 bid = Request(f"http://127.0.0.1:{gateway7}/api/orders",

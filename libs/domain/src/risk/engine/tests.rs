@@ -2392,18 +2392,25 @@ fn adl_pair_preview_conserves_cash_with_the_fund() {
 }
 
 #[test]
-fn adl_reservation_blocks_new_orders_and_withdrawals_until_released() {
+fn adl_reservation_blocks_mutations_and_only_its_own_resolution_releases_it() {
+    use crate::risk::AdlReservation;
     let (engine, uid) = make_engine_with_account(1_000);
     engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
     engine.set_mark_price(btc_sym(), 100, NOTIONAL_SCALE);
-    let now = std::time::Instant::now();
-    assert!(!engine.try_reserve_adl_account(uid, now));
-    let deadline = now + std::time::Duration::from_secs(10);
-    assert!(engine.try_reserve_adl_account(uid, deadline));
-    assert!(!engine.try_reserve_adl_account(uid, deadline));
+    let first = AdlReservation { symbol: btc_sym(), ioc_order_id: 3, bankrupt_epoch: 2,
+        bankrupt_user_id: uid, bankrupt: true };
+    let next = AdlReservation { ioc_order_id: 4, ..first };
+    assert!(engine.try_reserve_adl_account(uid, first));
+    assert!(!engine.try_reserve_adl_account(uid, next));
+    std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(engine.check_and_reserve_margin(uid, 1), Err(lightning_model::OrderReason::AccountRestricted));
+    assert!(engine.transfer_in(uid, 1, |_| panic!("a held deposit emitted a snapshot")).is_err());
     assert!(engine.transfer_out(uid, 1, |_| {}).is_err());
-    engine.release_adl_account(uid);
+    assert!(engine.release_adl_account(uid, first));
+    assert!(engine.try_reserve_adl_account(uid, next));
+    assert!(!engine.release_adl_account(uid, first));
+    assert_eq!(engine.adl_reservation(uid), Some(next));
+    assert!(engine.release_adl_account(uid, next));
     assert_eq!(engine.check_and_reserve_margin(uid, 1), Ok(1));
 }
 

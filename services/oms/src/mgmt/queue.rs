@@ -55,7 +55,7 @@ pub enum MgmtCommand {
 pub enum MgmtResult {
     Transfer {
         transfer_id: i64,
-        /// 0 = applied, otherwise the `TransferRejectReason` code.
+        /// 0 = applied, 255 = still pending, otherwise the `TransferRejectReason` code.
         outcome: u8,
     },
 }
@@ -110,6 +110,7 @@ pub(crate) fn drain_one_mgmt(
             let outcome = match outcome {
                 Outcome::Applied => 0,
                 Outcome::Rejected(reason) => reason.code(),
+                Outcome::Deferred => u8::MAX,
             };
             push_result(
                 results,

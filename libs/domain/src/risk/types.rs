@@ -20,6 +20,15 @@ pub enum PositionSide {
     Short,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdlReservation {
+    pub symbol: [u8; 16],
+    pub bankrupt_user_id: i64,
+    pub bankrupt_epoch: u64,
+    pub ioc_order_id: u64,
+    pub bankrupt: bool,
+}
+
 /// Hot-path fields (`available_margin`, `order_margin`) are `AtomicI64` so
 /// `check_and_reserve_margin` and `release_order_margin` can use a shared
 /// DashMap read-lock (`get`) instead of an exclusive write-lock (`get_mut`).
@@ -37,7 +46,7 @@ pub struct AccountRiskState {
     /// Set to true by update_mark_price() the first time mark is updated for
     /// any of this account's symbols. run_risk_tick() skips unhydrated accounts.
     pub mark_price_ever_updated: bool,
-    pub(super) adl_reserved_until: Option<std::time::Instant>,
+    pub(super) adl_reservation: Option<Box<AdlReservation>>,
     /// Bumped once per persisted snapshot (funding settlement leaves it
     /// alone: it is a relative delta). pg-writer only applies a
     /// snapshot whose version is newer than the row's, so a stale frame
@@ -151,7 +160,7 @@ impl AccountRiskState {
             unrealized_pnl: 0,
             status: RiskStatus::Normal,
             mark_price_ever_updated: false,
-            adl_reserved_until: None,
+            adl_reservation: None,
             version: AtomicU64::new(0),
         }
     }
@@ -162,7 +171,7 @@ impl AccountRiskState {
     }
 
     pub(super) fn adl_reserved(&self) -> bool {
-        self.adl_reserved_until.is_some_and(|deadline| std::time::Instant::now() < deadline)
+        self.adl_reservation.is_some()
     }
 
     pub fn can_place_order(&self) -> bool {

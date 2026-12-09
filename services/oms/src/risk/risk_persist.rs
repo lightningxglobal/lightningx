@@ -237,6 +237,7 @@ pub(crate) async fn hydrate_with_pending_transfers(
     shard: Option<(u16, u16)>,
     owner: (u16, u16),
     open_orders: &dashmap::DashMap<u64, crate::runtime::OrderRuntimeMeta>,
+    external_adl: bool,
 ) -> anyhow::Result<(
     HydrateStats,
     Vec<lightning_storage::pg::transfer_repository::TransferRow>,
@@ -248,6 +249,7 @@ pub(crate) async fn hydrate_with_pending_transfers(
         .await?;
     let stats = hydrate_on(engine, &mut tx, shard).await?;
     crate::runtime::preload_open_orders(&mut tx, shard, open_orders).await?;
+    super::adl_reservation::restore_committed(&mut tx, engine, shard, external_adl, open_orders).await?;
     let pending = TransferRepository::pending_for_shard_on(
         &mut *tx,
         u32::from(owner.0),

@@ -105,6 +105,7 @@ def main():
     lifecycle = os.environ.get('OMS_SMOKE_LIFECYCLE')
     legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
+    liquidator_case = os.environ.get("OMS_SMOKE_LIQUIDATOR") == "1"
     matcher_restart = os.environ.get('OMS_SMOKE_MATCHER_RESTART') == '1'
     owner_restart = os.environ.get('OMS_SMOKE_OWNER_RESTART') == '1'
     secret = secrets.token_hex(32)
@@ -132,6 +133,12 @@ def main():
         env["OMS_SHARD_COUNT"] = "1"
         env["ORDER_UPDATE_STREAM_COUNT"] = "1"
 
+    if liquidator_case:
+        env.update(LIQUIDATOR_STATE_CHANNEL="aeron:ipc?term-length=1m",
+                   LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc?term-length=1m",
+                   LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
+                   MARK_MAX_JUMP_BPS="2000")
+
     if live_funding:
         env.update(FUNDING_PERIOD_SECS="2", FUNDING_INTEREST_E9="1000000")
 
@@ -157,7 +164,7 @@ def main():
             return response.status == 200
 
     subprocess.run([
-        "docker", "run", "-d", "--pull", "never", "--name", container,
+        "docker", "run", "--rm", "-d", "--pull", "never", "--name", container,
         "-p", f"127.0.0.1:{db_port}:5432", "-e", "POSTGRES_USER=oms",
         "-e", "POSTGRES_DB=matching", "-e", f"POSTGRES_PASSWORD={password}",
         "--tmpfs", "/var/lib/postgresql/data:rw,size=4g", "postgres:16",
@@ -196,6 +203,16 @@ def main():
                 VALUES (5, 'oms-5@test.invalid', 'fixture'), (6, 'oms-6@test.invalid', 'fixture');
                 INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
                 VALUES (5, 'USDT', 1000000000000, 0), (6, 'USDT', 1000000000000, 0);
+            """)
+        if liquidator_case:
+            # One BTC long and short at 110. The long has 8 USDT of cash left.
+            sql("""
+                INSERT INTO risk_accounts (user_id, equity_atoms, cash_atoms, used_margin_atoms, order_margin_atoms)
+                VALUES (5,800000000,800000000,1100000000,0), (6,100000000000,100000000000,1100000000,0);
+                INSERT INTO positions(user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
+                VALUES (5,'BTC_USDT','long',1000000,11000,10,1100000000,11000000000),
+                       (6,'BTC_USDT','short',1000000,11000,10,1100000000,11000000000);
+                INSERT INTO exchange_config(symbol,maker_fee_bps,taker_fee_bps) VALUES ('BTC_USDT',0,0);
             """)
         start("engine", binaries / "exchange-engine")
         if legacy:
@@ -257,6 +274,29 @@ def main():
                     raise AssertionError(f"OMS accepted a direct client request: {response.status}")
             except OSError as error:
                 assert not isinstance(error, HTTPError), "OMS unexpectedly has an HTTP listener"
+
+        if liquidator_case:
+            # The sole decision service starts after the opposing bid is resting.
+            auth = {"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"}
+            bid = Request(f"http://127.0.0.1:{gateway7}/api/orders", headers=auth, data=json.dumps({
+                "symbol": "BTC_USDT", "side": "buy", "order_type": "gtc", "price": "101",
+                "quantity": "1", "client_order_id": "liq-bid",
+            }).encode())
+            with urlopen(bid, timeout=5) as response:
+                bid_id = int(json.load(response)["order_id"])
+            wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={bid_id}") == "2",
+                     "resting liquidation counterparty", child_processes)
+            assert sql("SELECT count(*) FROM orders WHERE user_id=5") == "0"
+            start("liquidator", binaries / "liquidator")
+            wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id IN (5,6)") == "0",
+                     "both liquidation positions flat", child_processes)
+            wait_for(lambda: sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "-100000000",
+                     "insurance payout posted", child_processes)
+            assert sql("SELECT cash_atoms FROM risk_accounts WHERE user_id=5") == "0"
+            assert sql("SELECT cash_atoms FROM risk_accounts WHERE user_id=6") == "100900000000"
+            assert sql("SELECT count(*) FROM fills WHERE user_id IN (5,6)") == "2"
+            print("liquidator triggered the IOC, both owners settled, insurance paid 1 USDT")
+            return
 
         if lifecycle:
             scripts = Path(__file__).resolve().parent

@@ -1,7 +1,8 @@
 //! Shadow consumer for the first stage of the OMS migration.
 use std::time::Duration;
 
-use aeron_wrapper::AeronClient;
+use aeron_wrapper::{AeronClient, Error, Pub};
+use liquidator::command::{COMMAND_STREAM, LiquidationCommand};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::{assess, wire::AccountFrame};
 
@@ -9,13 +10,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = AeronClient::new(&aeron_dir())?;
     let channel = std::env::var("LIQUIDATOR_STATE_CHANNEL")
         .unwrap_or_else(|_| "aeron:ipc".to_owned());
+    let mut output = match std::env::var("LIQUIDATOR_COMMAND_CHANNEL") {
+        Ok(channel) => {
+            let epoch: u64 = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
+            if epoch == 0 { return Err("LIQUIDATOR_EPOCH must be positive".into()); }
+            Some((client.add_exclusive_publication(&channel, COMMAND_STREAM)?, epoch))
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.into()),
+    };
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, 64, |bytes| {
         match AccountFrame::decode(bytes) {
             Ok(frame) => {
                 for decision in assess(frame.cash_atoms, &frame.positions) {
-                    eprintln!("liquidator shadow owner={} epoch={} seq={} user={} account={} version={} decision={decision:?}",
+                    if let Some((publisher, epoch)) = output.as_mut() {
+                        if let liquidator::Decision::Liquidate { symbol, .. } = decision {
+                            if let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol) {
+                                let cmd = LiquidationCommand::new(&frame, p, *epoch);
+                                match publisher.send(&cmd.encode()) {
+                                    Ok(()) | Err(Error::BackPressured | Error::NotConnected) => {}
+                                    Err(e) => eprintln!("liquidator command publication failed: {e}"),
+                                }
+                            }
+                        }
+                    } else {
+                        eprintln!("liquidator shadow owner={} epoch={} seq={} user={} account={} version={} decision={decision:?}",
                         frame.owner, frame.owner_epoch, frame.sequence, frame.user_id,
                         frame.trading_account_no, frame.account_version);
+                    }
                 }
             }
             Err(_) => eprintln!("liquidator rejected invalid account frame"),

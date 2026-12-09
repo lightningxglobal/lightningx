@@ -2202,3 +2202,35 @@ fn final_forced_close_pays_flat_account_deficit_from_fund() {
     assert_eq!(account.available_margin.load(Relaxed), 0);
     assert_eq!(engine.insurance_fund(), -20);
 }
+
+#[test]
+fn external_liquidation_keeps_margin_call_admission_and_releases_recovered_account() {
+    let (engine, uid) = make_engine_with_account(100);
+    engine.on_fill(uid, btc_sym(), Side::Buy, 1_000, 1, 100, NOTIONAL_SCALE, 10, 100, 0);
+    engine.set_mark_price(btc_sym(), 913, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::MarginCall);
+    engine.set_mark_price(btc_sym(), 920, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::Normal);
+
+    engine.set_account_status(uid, RiskStatus::Liquidating);
+    assert!(engine.rearm_liquidation(uid));
+    engine.transfer_in(uid, 100, |_| {}).unwrap();
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::Normal);
+}
+
+#[test]
+fn external_admission_refuses_new_exposure_before_liquidation_command_arrives() {
+    let (engine, uid) = make_engine_with_account(100);
+    engine.on_fill(uid, btc_sym(), Side::Buy, 1_000, 1, 100, NOTIONAL_SCALE, 10, 100, 0);
+    for mark in [910, 895] {
+        engine.set_mark_price(btc_sym(), mark, NOTIONAL_SCALE);
+        engine.update_external_admission();
+        assert_eq!(engine.check_and_reserve_margin(uid, 1), Err(lightning_model::OrderReason::AccountRestricted));
+    }
+    engine.transfer_in(uid, 150, |_| {}).unwrap();
+    engine.update_external_admission();
+    assert_eq!(engine.check_and_reserve_margin(uid, 1), Ok(1));
+}

@@ -5402,6 +5402,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // ── 10ms risk tick: mark-to-market account status check + liquidation ────
     {
         let risk_engine_tick = state.risk_engine.clone();
+        let external = match oms_shard {
+            Some((shard, count)) => liquidator_link::CommandInput::start(shard, count, &configured,
+                std::time::Duration::from_secs(mark_freeze_threshold_secs))?,
+            None => None,
+        };
+        let open_orders_tick = open_order_meta.clone();
         let next_order_id_tick = state.next_order_id.clone();
         let pending_meta_tick = state.pending_meta.clone();
         let liq_cmd_tick = state.liq_cmd_tx.clone();
@@ -5423,6 +5429,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(10));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut seen_sequence = 0;
+            let mut seen_symbols = std::collections::HashSet::new();
             let mut stale_logged = std::collections::HashMap::<[u8; 16], std::time::Instant>::new();
             loop {
                 interval.tick().await;
@@ -5490,7 +5498,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         );
                     }
                 }
-                let to_liquidate = risk_engine_tick.run_risk_tick();
+                enum Input {
+                    Local(lightning_domain::risk::LiquidationEvent),
+                    External(liquidator::command::LiquidationCommand),
+                }
+                let to_liquidate: Vec<_> = if let Some(input) = &external {
+                    risk_engine_tick.update_external_admission();
+                    (0..input.queue.len()).filter_map(|_| input.queue.pop()).map(Input::External).collect()
+                } else {
+                    risk_engine_tick.run_risk_tick().into_iter().map(Input::Local).collect()
+                };
                 // S6.1 — tiered liquidation: close LIQ_TRANCHE_BPS of the
                 // position per round (default 10_000 = full, pre-S6
                 // behavior). The partial close resets the account to
@@ -5500,12 +5517,34 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(10_000);
-                for evt in &to_liquidate {
+                for input in to_liquidate {
+                    let mut refused_frames = None;
+                    {
+                    let _owner_guard;
+                    let evt = match input {
+                        Input::Local(evt) => evt,
+                        Input::External(cmd) => {
+                            if cmd.sequence < seen_sequence { continue; }
+                            if cmd.sequence > seen_sequence {
+                                seen_sequence = cmd.sequence;
+                                seen_symbols.clear();
+                            }
+                            if !seen_symbols.insert(cmd.symbol) { continue; }
+                            _owner_guard = crate::gateway_link::user_state_lock(&user_locks_tick, cmd.user_id)
+                                .state.lock().unwrap_or_else(|poison| poison.into_inner());
+                            // A partial fill may rearm the account before its IOC is terminal.
+                            if pending_meta_tick.iter().any(|m| m.user_id == cmd.user_id && m.symbol == cmd.symbol && m.liq_price_ticks != 0)
+                                || open_orders_tick.iter().any(|m| m.user_id == cmd.user_id && m.symbol == cmd.symbol && m.liq_price_ticks != 0) {
+                                continue;
+                            }
+                            let Some(evt) = external.as_ref().and_then(|ext| ext.recheck(&risk_engine_tick, &cmd))
+                                else { continue };
+                            evt
+                        }
+                    };
                     if let Some(ref t) = tracer_liq {
                         t.record_sym(MS_LIQ_TICK_EMIT, evt.user_id as u64, &evt.symbol);
                     }
-                }
-                for evt in to_liquidate {
                     use lightning_domain::risk::PositionSide;
                     use lightning_transport::AeronCmd;
                     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
@@ -5618,7 +5657,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                 &staged,
                                 OrderReason::SystemBusy,
                             );
-                            publish_owed(Some(&persist_pub_tick), staged).await;
+                            refused_frames = Some(staged);
                         }
                         tracing::warn!(
                             user_id = evt.user_id,
@@ -5635,6 +5674,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             sym = sym_str,
                             "liquidation order sent"
                         );
+                    }
+                    }
+                    if let Some(staged) = refused_frames {
+                        publish_owed(Some(&persist_pub_tick), staged).await;
                     }
                 }
             }

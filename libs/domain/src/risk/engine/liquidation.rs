@@ -3,6 +3,33 @@ use lightning_model::Side;
 use smallvec::SmallVec;
 
 impl RiskEngine {
+    fn exposed_users(&self) -> Vec<i64> {
+        let mut users: Vec<_> = self.positions.iter().map(|p| p.key().0).collect();
+        users.sort_unstable();
+        users.dedup();
+        users
+    }
+
+    /// Account admission remains with the OMS when a separate liquidator owns
+    /// the decision to send IOC orders.
+    pub fn update_external_admission(&self) {
+        for uid in self.exposed_users() {
+            let Some(mut acct) = self.accounts.get_mut(&uid) else { continue };
+            if !acct.mark_price_ever_updated ||
+                !matches!(acct.status, RiskStatus::Normal | RiskStatus::MarginCall | RiskStatus::LiquidationPending) {
+                continue;
+            }
+            acct.status = if acct.used_margin == 0 {
+                RiskStatus::Normal
+            } else {
+                match crate::risk::assessment::margin_status(i128::from(acct.equity), i128::from(acct.maintenance_margin)) {
+                    RiskStatus::Bankruptcy => RiskStatus::LiquidationPending,
+                    status => status,
+                }
+            };
+        }
+    }
+
     /// S6.3 — leverage risk tiers: bigger total notional ⇒ less leverage
     /// allowed. `add_notional_atoms` is the incoming order's notional;
     /// the user's CURRENT position notional (at its mark) counts toward
@@ -364,17 +391,7 @@ impl RiskEngine {
         // Only accounts with open positions can breach maintenance margin.
         // Scanning every cached account every 10ms regresses 40K/100K WS tests even
         // when the test only places resting orders and no position exists.
-        let mut risk_user_ids: Vec<i64> = self.positions.iter().map(|e| e.key().0).collect();
-        if risk_user_ids.is_empty() {
-            return Vec::new();
-        }
-        // Keep sort+dedup for the current pressure-test shape. Benchmarked in
-        // benches/risk_dedup_bench.rs on 2026-06-05: with 40K users and 1-2
-        // positions/user, sort+dedup is ~7-9x faster than HashSet. HashSet only
-        // wins in high-duplicate shapes such as 10K users x 4 symbols. Revisit
-        // if the typical account position fanout grows beyond ~3 positions/user.
-        risk_user_ids.sort_unstable();
-        risk_user_ids.dedup();
+        let risk_user_ids = self.exposed_users();
 
         // Pass 1: read exposed accounts, compute new status for each.
         struct Update {

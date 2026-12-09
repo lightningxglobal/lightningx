@@ -99,6 +99,65 @@ pub(super) fn start_shadow(
     Ok(())
 }
 
+pub(super) struct CommandInput {
+    pub queue: Arc<crossbeam_queue::ArrayQueue<liquidator::command::LiquidationCommand>>,
+    shard: u16,
+    count: u16,
+    owner_epoch: u64,
+    decision_epoch: u64,
+    symbols: Vec<([u8; 16], i64)>,
+    max_age: Duration,
+}
+
+impl CommandInput {
+    pub fn start(shard: u16, count: u16, configured: &str, max_age: Duration) -> anyhow::Result<Option<Self>> {
+        let Ok(channel) = std::env::var("LIQUIDATOR_COMMAND_CHANNEL") else { return Ok(None) };
+        anyhow::ensure!(std::env::var("LIQUIDATOR_STATE_CHANNEL").is_ok(), "external liquidation needs a state channel");
+        let owner_epoch = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
+        let decision_epoch = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
+        anyhow::ensure!(owner_epoch > 0 && decision_epoch > 0, "invalid liquidator epochs");
+        let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1024));
+        let send = Arc::clone(&queue);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().name("liq-command".into()).spawn(move || {
+            let run = || -> anyhow::Result<()> {
+                let client = AeronClient::new(&aeron_dir())?;
+                let mut sub = client.add_local_subscription(&channel, liquidator::command::COMMAND_STREAM, 64, |bytes| {
+                    if let Some(c) = liquidator::command::LiquidationCommand::decode(bytes) {
+                        if c.owner == shard && c.owner_epoch == owner_epoch &&
+                            c.liquidator_epoch == decision_epoch && c.user_id % i64::from(count) == i64::from(shard) {
+                            // Only poll a batch when the queue can hold every fragment.
+                            let _ = send.push(c);
+                        }
+                    }
+                })?;
+                ready_tx.send(())?;
+                loop {
+                    client.do_work();
+                    if send.capacity() - send.len() < 64 || sub.poll() == 0 {
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                }
+            };
+            if let Err(e) = run() { tracing::error!(error = %e, "liquidator command receiver stopped"); }
+        })?;
+        ready_rx.recv()?;
+        Ok(Some(Self { queue, shard, count, owner_epoch, decision_epoch, symbols: configured_symbols(configured), max_age }))
+    }
+
+    /// Caller holds the user's state lock until the IOC enters the matching queue.
+    pub fn recheck(&self, engine: &RiskEngine, cmd: &liquidator::command::LiquidationCommand)
+        -> Option<lightning_domain::risk::LiquidationEvent> {
+        if cmd.user_id % i64::from(self.count) != i64::from(self.shard) { return None; }
+        let current = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, cmd.sequence,
+            cmd.user_id, self.max_age)?;
+        let qty_lots = cmd.rechecked_lots(&current, self.decision_epoch)?;
+        let position = engine.positions.get(&(cmd.user_id, cmd.symbol))?;
+        Some(lightning_domain::risk::LiquidationEvent { user_id: cmd.user_id, symbol: cmd.symbol,
+            side: position.side, qty_lots, liq_price_ticks: position.liquidation_price_ticks })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,6 +2,7 @@
 //! reconciliation.
 
 pub mod account_repository;
+pub mod adl;
 pub mod fills;
 pub mod pg_store;
 pub mod reconcile;

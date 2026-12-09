@@ -113,6 +113,13 @@ pub struct AdlCloseAmounts {
     pub insurance_delta_atoms: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct SettlementPlan {
+    pub price_ticks: i64,
+    pub bankrupt: AdlCloseAmounts,
+    pub counterparty: AdlCloseAmounts,
+}
+
 /// Prepare the exact accounting changes for a single ADL leg without updating an account.
 pub fn adl_close_amounts(input: AdlCloseInput) -> Option<AdlCloseAmounts> {
     if input.close_lots <= 0 || input.close_lots > input.position_lots

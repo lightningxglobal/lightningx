@@ -1,6 +1,7 @@
 use crate::{Decision, MarginMode, Position, assess, wire::AccountFrame};
 use lightning_domain::risk::{PositionSide, RiskStatus};
 use lightning_domain::risk::calc::{AdlCloseAmounts, AdlCloseInput, adl_close_amounts};
+pub use lightning_domain::risk::calc::SettlementPlan;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
@@ -165,13 +166,6 @@ pub struct Pair {
     pub bankrupt_epoch: u64,
     pub counterparty_epoch: u64,
     pub settlement: Option<SettlementPlan>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct SettlementPlan {
-    pub price_ticks: i64,
-    pub bankrupt: AdlCloseAmounts,
-    pub counterparty: AdlCloseAmounts,
 }
 
 fn plan_leg(

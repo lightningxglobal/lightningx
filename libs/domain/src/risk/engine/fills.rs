@@ -179,6 +179,7 @@ impl RiskEngine {
             Some(p) if p.side == fill_side => p.initial_margin,
             _ => 0,
         };
+        let mut check_final_deficit = false;
         if let Some(mut acct) = self.accounts.get_mut(&user_id) {
             use std::sync::atomic::Ordering::Relaxed;
             // Invariant: a fill moves margin between buckets and never
@@ -221,6 +222,18 @@ impl RiskEngine {
                 + acct.order_margin.load(Relaxed)
                 + acct.used_margin
                 + acct.unrealized_pnl;
+            check_final_deficit = liq_price_ticks != 0 && new_pos.is_none() && acct.equity < 0;
+        }
+        // The owner serializes fills for this user. Only a forced close with
+        // a deficit scans for other open legs, outside the account map guard.
+        if check_final_deficit && !self.positions.iter().any(|pos| pos.key().0 == user_id) {
+            use std::sync::atomic::Ordering::Relaxed;
+            if let Some(mut acct) = self.accounts.get_mut(&user_id) {
+                let deficit = acct.equity.min(0);
+                acct.equity -= deficit;
+                acct.available_margin.fetch_sub(deficit, Relaxed);
+                self.insurance_fund_atoms.fetch_add(deficit, Relaxed);
+            }
         }
 
         // Seed mark_prices with entry price the first time any position opens.

@@ -2186,3 +2186,19 @@ fn restored_liquidation_states_are_rearmed() {
     let acct = restore_account(1, 100, 0, 0, Some(100), 1, RiskStatus::Bankruptcy);
     assert_eq!(acct.status, RiskStatus::Bankruptcy);
 }
+
+#[test]
+fn final_forced_close_pays_flat_account_deficit_from_fund() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (engine, uid) = make_engine_with_account(10);
+    let sym = btc_sym();
+    engine.check_and_reserve_margin(uid, 10).unwrap();
+    engine.on_fill(uid, sym, Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    // Actual loss 30, user can pay 10. The fund pays 5 of execution
+    // spread and the remaining 15 deficit at the settlement price.
+    engine.on_fill(uid, sym, Side::Sell, 70, 1, 0, NOTIONAL_SCALE, 10, 50, 75);
+    let account = engine.accounts.get(&uid).unwrap();
+    assert_eq!(account.equity, 0);
+    assert_eq!(account.available_margin.load(Relaxed), 0);
+    assert_eq!(engine.insurance_fund(), -20);
+}

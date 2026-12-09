@@ -10,7 +10,7 @@
     "MATCHER_WAL_DIR": "/var/lib/matcher/input"
   },
   "workers": {
-    "a": {"MATCHER_DR_DIR": "/var/lib/matcher/a", "ENGINE_MATCH_CORES": "8"},
+    "a": {"MATCHER_INIT_HISTORY": "1", "MATCHER_DR_DIR": "/var/lib/matcher/a", "ENGINE_MATCH_CORES": "8"},
     "b": {"MATCHER_DR_DIR": "/var/lib/matcher/b", "ENGINE_MATCH_CORES": "2"}
   }
 }

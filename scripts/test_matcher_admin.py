@@ -1,3 +1,4 @@
+import fcntl
 import os
 import tempfile
 import threading
@@ -22,24 +23,25 @@ class ModelPair(admin.Pair):
         self.restarted = False
         self.calls = []
 
+    def schedule_report(self, state):
+        self.audit_operation = state["request"]["id"]
+
     def call(self, slot, symbol, /, cmd="status", **params):
         self.calls.append((slot, symbol, cmd))
-        if slot == "ingress":
-            if cmd == "hold":
-                self.active[symbol] = (None, 1)
-            if cmd == "resume":
-                self.active[symbol] = (params["slot"], params["epoch"])
-            if cmd == "release":
-                self.active[symbol] = (params["slot"], params["epoch"])
-            return dict(slot=slot, active=self.active[symbol][0], epoch=self.active[symbol][1],
-                        history=1, seq=self.trades[symbol])
+        if slot not in ("a", "b"):
+            raise AssertionError("only two workers exist")
+        if cmd == "hold":
+            self.active[symbol] = (None, params["epoch"])
+        if cmd in ("resume", "release"):
+            self.active[symbol] = (slot, params["epoch"])
         if cmd == "demote":
             self.owner[symbol] = None
         if cmd == "promote":
             self.owner[symbol] = slot
             self.epochs[symbol][slot] = params["epoch"]
         pid = (12 if self.restarted else 11) if slot == "b" else 10
-        return dict(primary=self.owner[symbol] == slot, drained=True, seq=self.trades[symbol],
+        return dict(images=[42], orders_stream=10000, ready=True, covered=True, durable=self.trades[symbol], boundaries=[[42, 128]],
+                    accepting=self.active[symbol][0] == slot, primary=self.owner[symbol] == slot, drained=True, seq=self.trades[symbol],
                     history=1, depth=7, pid=pid, epoch=self.epochs[symbol][slot], outputs=[57],
                     publications=[42], symbols=self.process_symbols)
 
@@ -69,6 +71,96 @@ class ManagementTest(unittest.TestCase):
                 self.assertEqual(before, pair.calls)
                 with self.assertRaisesRegex(ValueError, "stale"):
                     pair.do(dict(self.request, id="stale"))
+
+    def test_incomplete_session_coverage_preserves_old_authority(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            pair.cfg["operation_timeout_seconds"] = 0
+            original = pair.call
+            def no_coverage(slot, symbol, /, cmd="status", **params):
+                reply = original(slot, symbol, cmd, **params)
+                if cmd == "cover":
+                    self.assertEqual(params["boundaries"], [[42, 128]])
+                    reply["covered"] = False
+                return reply
+            with patch.object(pair, "call", no_coverage), self.assertRaises(TimeoutError):
+                pair.do(dict(self.request))
+            self.assertEqual(pair.owner, {"BTC": "a", "ETH": "a"})
+            self.assertEqual(pair.active, {"BTC": ("a", 1), "ETH": ("a", 1)})
+            self.assertEqual(admin.load(pair.root / "op-handoff.json")["phase"], "cancelled")
+
+    def test_cancel_resumes_old_primary_when_prepared_target_is_down(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            self.interrupted(pair, "drain")
+            original = pair.call
+            def target_down(slot, symbol, /, cmd="status", **params):
+                if slot == "b":
+                    raise ConnectionRefusedError("standby unavailable")
+                return original(slot, symbol, cmd, **params)
+            with patch.object(pair, "call", target_down):
+                with self.assertRaises(ConnectionRefusedError):
+                    pair.cancel("handoff")
+                self.assertEqual(pair.active, {"BTC": ("a", 1), "ETH": ("a", 1)})
+                self.assertEqual(admin.load(pair.root / "op-handoff.json")["phase"], "cancelling")
+            self.assertEqual(pair.cancel("handoff")["phase"], "cancelled")
+
+    def test_release_reply_lost_after_input_has_reopened(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            original = pair.call
+            def lost_reply(slot, symbol, /, cmd="status", **params):
+                reply = original(slot, symbol, cmd, **params)
+                if cmd == "release":
+                    raise ConnectionResetError("reply lost")
+                return reply
+            with patch.object(pair, "call", lost_reply), self.assertRaises(ConnectionResetError):
+                pair.do(dict(self.request))
+            self.assertEqual(pair.active["BTC"], ("b", 2))
+            pair.trades["BTC"] += 1
+            self.assertEqual(pair.do(dict(self.request))["phase"], "done")
+
+    def test_target_restart_after_cover_cannot_receive_grant(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            self.interrupted(pair, "grant")
+            pair.restarted = True
+            with self.assertRaisesRegex(ValueError, "target|standby"):
+                pair.do(dict(self.request))
+            self.assertEqual(admin.load(pair.root / "authority.json")["epoch"], 1)
+            self.assertTrue(all(owner is None for owner in pair.owner.values()))
+
+    def test_dead_old_worker_needs_matching_receipt_and_both_free_locks(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            self.interrupted(pair, "demote")
+            original = pair.call
+            def old_gone(slot, symbol, /, cmd="status", **params):
+                if slot == "a":
+                    raise ConnectionRefusedError()
+                return original(slot, symbol, cmd, **params)
+            pair.cfg["environment"] = {"MATCHER_WAL_DIR": root}
+            with patch.object(pair, "call", old_gone):
+                with self.assertRaisesRegex(ValueError, "receipt"):
+                    pair.do(dict(self.request))
+                for symbol in pair.symbols:
+                    admin.store(pair.root / f"a.{symbol}.demoted.json",
+                                dict(id="handoff", epoch=1, cut=91, history=1, pid=10, depth=7))
+                    (pair.root / f"{symbol}.writer.lock").touch()
+                wal = pair.root / "10000.wal"
+                wal.touch()
+                for path in (wal, pair.root / "BTC.writer.lock"):
+                    with path.open("rb") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        with self.assertRaises(BlockingIOError):
+                            pair.do(dict(self.request))
+                        self.assertEqual(admin.load(pair.root / "authority.json")["epoch"], 1)
+                self.assertEqual(pair.do(dict(self.request))["phase"], "done")
 
     def test_running_binary_must_match_the_release_pinned_before_shutdown(self):
         with tempfile.TemporaryDirectory() as root:
@@ -125,7 +217,7 @@ class ManagementTest(unittest.TestCase):
             pair = ModelPair(root)
             self.addCleanup(pair.guard.close)
             self.interrupted(pair, "hold")
-            pair.call("ingress", "BTC", "hold", epoch=1)
+            pair.call("a", "BTC", "hold", id="handoff", epoch=1)
             with self.assertRaisesRegex(ValueError, "resume pending"):
                 pair.do(dict(self.request, id="opposite", slot="a"))
             self.assertEqual(pair.cancel("handoff")["phase"], "cancelled")

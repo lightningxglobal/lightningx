@@ -23,13 +23,16 @@ def inspect_pair(nodes, symbols, history):
     require(bool(symbols) and set(nodes) == set(symbols), "品种集合不一致或为空")
     owners = set()
     for symbol, state in nodes.items():
-        ingress = state["ingress"]
-        active, epoch = ingress.get("active"), ingress.get("epoch")
-        require(active in ("a", "b") and number(epoch), f"{symbol} 入口的主机或 epoch 无效")
-        require(state[active].get("primary") is True and state[other(active)].get("primary") is False
-                and state[active].get("epoch") == epoch, f"{symbol} 主备角色或 epoch 不一致")
-        require(all(number(state[n].get("history")) and state[n]["history"] == history
-                    for n in ("a", "b", "ingress")), f"{symbol} WAL 历史不一致")
+        require(set(state) == {"a", "b"}, f"{symbol} 需要两个撮合进程")
+        primaries = [n for n in state if state[n].get("primary") is True]
+        require(len(primaries) == 1, f"{symbol} 主机数量异常")
+        active = primaries[0]
+        epoch = state[active].get("epoch")
+        require(number(epoch) and state[active].get("accepting") is True
+                and state[other(active)].get("primary") is False and state[other(active)].get("accepting") is False,
+                f"{symbol} 主备角色或接单状态不一致")
+        require(all(number(n.get("history")) and n["history"] == history for n in state.values()),
+                f"{symbol} WAL 历史不一致")
         require(bool(state["a"].get("publications")) and state["a"]["publications"] == state["b"].get("publications"),
                 f"{symbol} 两槽输出 publication 不一致")
         owners.add((active, epoch))
@@ -47,7 +50,7 @@ def verify(op, nodes, symbols, history):
     for symbol in symbols:
         state, cut = nodes[symbol], op["cuts"][symbol]
         require(number(cut) and all(number(state[n].get("seq")) and state[n]["seq"] >= cut
-                                    for n in ("ingress", "a", "b")), f"{symbol} 处理位置未覆盖交接点")
+                                    for n in ("a", "b")), f"{symbol} 处理位置未覆盖交接点")
         require(number(state[active].get("pid")) and state[active]["pid"] == op["new_pids"][symbol],
                 f"{symbol} 新主进程身份已变化")
         if req["action"] == "upgrade":
@@ -58,7 +61,7 @@ def verify(op, nodes, symbols, history):
                         and release_identity(Path(f"/proc/{node['pid']}/exe")) == op["release_file"],
                         f"{symbol} 槽 {slot} 的版本或实际运行文件未通过核对")
             print(f"{symbol} 两槽运行文件已核对：A={state['a']['version']} B={state['b']['version']}")
-        durable = state["ingress"].get("durable")
+        durable = state[active].get("durable")
         require(number(durable), f"{symbol} 缺少 WAL 耐久位置")
         ready &= durable >= cut
         print(f"{symbol} 主={active} epoch={epoch} cut={cut} A={state['a']['seq']} B={state['b']['seq']} WAL={durable}")
@@ -89,6 +92,14 @@ def execute(call, ident, version, symbols, history, preflight, timeout):
         require(time.monotonic() < end, "已交权，WAL 耐久位置尚未达到交接点")
         time.sleep(.25)
     print(f"PASS 撮合验收通过，操作编号={ident}；外部 OMS 客户回报：未验证")
+    try:
+        result = call(f"/operations/{ident}/reconciliation")
+        counts = result["counts"]
+        summary = (f"{result['status']}，已接单={counts['admitted']}，"
+                   f"待核查={counts['pending']}，已错失={counts['missed']}")
+    except (OSError, ValueError, KeyError, TypeError):
+        summary = "核查中，暂未取得报告"
+    print(f"旧主预读委托：{summary}。查询命令 matcher-ops report --id {ident}")
 
 
 def check_paths(settings, nodes, version):
@@ -101,8 +112,8 @@ def check_paths(settings, nodes, version):
     if version is not None:
         exe = Path(settings["versions"][version])
         require(exe.is_absolute() and exe.is_file() and os.access(exe, os.X_OK), "升级文件须是可执行的绝对路径")
-    for slot in ("ingress", "a", "b"):
-        # The Unix socket peer binds these paths to this live deployment, including ingress.
+    for slot in ("a", "b"):
+        # The Unix socket peer binds these paths to this live deployment, using the kernel peer identity.
         symbol = next(iter(nodes))
         with socket.socket(socket.AF_UNIX) as sock:
             sock.settimeout(3)
@@ -112,9 +123,8 @@ def check_paths(settings, nodes, version):
             sock.sendall(b'{"cmd":"status"}\n')
             with sock.makefile("rb") as inp:
                 reply = json.loads(inp.readline(1024*1024))["ok"]
-        if slot != "ingress":
-            require(all(st[slot]["pid"] == pid for st in nodes.values()) and reply["pid"] == pid,
-                    f"槽 {slot} 的控制端口与 HTTP 状态不匹配")
+        require(all(st[slot]["pid"] == pid for st in nodes.values()) and reply["pid"] == pid,
+                f"槽 {slot} 的控制端口与 HTTP 状态不匹配")
         env = dict(x.split(b"=", 1) for x in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if b"=" in x)
         expected = {"MATCHER_CONTROL_DIR": root, "MATCHER_WAL_DIR": wal}
         if slot in snaps:
@@ -133,6 +143,11 @@ def main():
         command.add_argument("--id", required=True)
         if name == "upgrade":
             command.add_argument("version")
+    report_cmd = commands.add_parser("report")
+    report_cmd.add_argument("--id", required=True)
+    report_cmd.add_argument("--order-id", type=int)
+    cancel_cmd = commands.add_parser("cancel")
+    cancel_cmd.add_argument("--id", required=True)
     args = parser.parse_args()
     call = None
     verified_endpoint = False
@@ -155,6 +170,18 @@ def main():
                 raise ValueError(f"{route}: {msg}") from exc
         require(call("/pair") == settings, "正在运行的管理服务配置不匹配")
         verified_endpoint = True
+        if args.command == "report":
+            require(args.order_id is None or 0 <= args.order_id < 2**64, "委托编号无效")
+            route = f"/operations/{args.id}/reconciliation"
+            if args.order_id is not None:
+                route += f"?order_id={args.order_id}"
+            result = call(route)
+            require(result is not None, "操作不存在")
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "cancel":
+            print(json.dumps(call("/cancel", {"id": args.id}), ensure_ascii=False, indent=2))
+            return 0
         version = getattr(args, "version", None)
         execute(call, args.id, version, settings["symbols"], settings["history"],
                 lambda nodes: check_paths(settings, nodes, version), cfg.get("operation_timeout_seconds", 60))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local management service for a matcher ingress and its two replaceable workers."""
+"""Local management service for a two-process matcher pair."""
 import argparse
 import contextlib
 import fcntl
@@ -75,11 +75,12 @@ class Pair:
         self.guard = (self.root / "admin.lock").open("a")
         fcntl.flock(self.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def call(self, slot, symbol, /, cmd="status", **params):
+    def call(self, slot, symbol, /, cmd="status", *, expected_pid=None, **params):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(30)
             client.connect(str(self.root / f"{slot}.{symbol}.sock"))
             peer = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            require(expected_pid is None or peer == expected_pid, "worker PID changed before command")
             client.sendall(json.dumps(dict(cmd=cmd, **params)).encode() + b"\n")
             with client.makefile("rb") as inp:
                 answer = json.loads(inp.readline(1024 * 1024))
@@ -91,7 +92,7 @@ class Pair:
         return result
 
     def status(self):
-        return {s: {n: self.call(n, s) for n in ("ingress", "a", "b")} for s in self.symbols}
+        return {s: {n: self.call(n, s) for n in ("a", "b")} for s in self.symbols}
 
     def until(self, test, detail):
         end = time.monotonic() + self.cfg.get("operation_timeout_seconds", 60)
@@ -158,106 +159,168 @@ class Pair:
             if st["phase"] == "cancelled":
                 return st
             require(st["phase"] in ("prepare", "hold", "drain", "cancelling"), "ownership release already started")
-            old, epoch = st["old"], st["request"]["epoch"]
-            for s in self.symbols:
-                node = self.call(old, s)
-                require(node["primary"] and node["epoch"] == epoch and
-                        sorted(node["symbols"]) == sorted(self.symbols), "old writer unavailable")
-                if s in st.get("old_pids", {}):
-                    require(node["pid"] == st["old_pids"][s], "old writer restarted")
-            st["phase"] = "cancelling"
-            store(path, st)
-            for s in self.symbols:
-                self.call("ingress", s, "resume", slot=old, epoch=epoch)
-            st["phase"] = "cancelled"
-            store(path, st)
-            return st
+            return self.rollback(path, st)
+
+    def rollback(self, path, st):
+        old, target = st["old"], st["target"]
+        epoch, ident = st["request"]["epoch"], st["request"]["id"]
+        for s in self.symbols:
+            node = self.call(old, s)
+            require(node["primary"] and node["epoch"] == epoch and
+                    sorted(node["symbols"]) == sorted(self.symbols), "old writer unavailable")
+            require(node["pid"] == st.get("old_pids", {}).get(s, node["pid"]), "old writer restarted")
+        st["phase"] = "cancelling"
+        store(path, st)
+        # Only the old writer owns this epoch. Restore service even if the shadow is unreachable.
+        for s, pid in st.get("old_pids", {}).items():
+            self.call(old, s, "resume", expected_pid=pid, id=ident, epoch=epoch)
+        for s, pid in st.get("target_pids", {}).items():
+            node = self.call(target, s)
+            require(not node["primary"] and not node["accepting"], "standby unexpectedly active during cancellation")
+            if node["pid"] == pid:
+                self.call(target, s, "cancel", expected_pid=pid, id=ident, epoch=epoch)
+        st["phase"] = "cancelled"
+        store(path, st)
+        return st
 
     def run(self, path, st):
         req = st["request"]
-        epoch, old, target = req["epoch"], st["old"], st["target"]
+        epoch, ident, old, target = req["epoch"], req["id"], st["old"], st["target"]
+
         def phase(name):
             st["phase"] = name
             store(path, st)
+
+        def target_call(s, cmd="status", **params):
+            return self.call(target, s, cmd, expected_pid=st["target_pids"][s], **params)
+
         if st["phase"] == "prepare":
             if req["action"] == "upgrade":
                 self.replace(path, st, target)
-            # Confirm worker presence, matching history and shared output handles before holding ingress.
             for s in self.symbols:
-                a, b = self.call("a", s), self.call("b", s)
+                nodes = {slot: self.call(slot, s) for slot in ("a", "b")}
+                a, b = nodes["a"], nodes["b"]
                 require(sorted(a["symbols"]) == sorted(b["symbols"]) == sorted(self.symbols), "worker symbol set changed")
-                require(a["publications"] == b["publications"] and a["history"] == b["history"]
-                        == self.call("ingress", s)["history"], "different output publications or input history")
-                require(not self.call(target, s)["primary"], "target is already active")
+                require(a["publications"] == b["publications"] and a["history"] == b["history"],
+                        "different output publications or input history")
+                require(not nodes[target]["primary"] and not nodes[target]["accepting"], "target is already active")
                 if old:
-                    old_state = self.call(old, s)
-                    require(old_state["primary"] and old_state["epoch"] == epoch, "old primary unavailable")
-                    st.setdefault("old_pids", {})[s] = old_state["pid"]
-            phase("hold")
-        if st["phase"] == "hold":
-            for s in self.symbols:
-                if s not in st["cuts"]:
-                    def hold():
-                        try:
-                            st["cuts"][s] = self.call("ingress", s, "hold", epoch=epoch)["seq"]
-                        except ValueError as exc:
-                            if str(exc) == "active worker has an outstanding delivery":
-                                return False
-                            raise
-                        return True
-                    self.until(hold, f"waiting for ingress delivery on {s}")
-                    store(path, st)
-            phase("drain")
-        if st["phase"] == "drain":
-            for s, cut in st["cuts"].items():
-                self.until(lambda: self.call(target, s)["seq"] == cut, f"{target} waiting for {s} WAL through {cut}")
-                if old:
-                    def ready():
-                        a, b = self.call(old, s), self.call(target, s)
-                        require(a["pid"] == st["old_pids"][s], "old primary restarted before drain acknowledgement")
-                        if a["seq"] != cut or not a["drained"]:
-                            return False
-                        require(a["outputs"] == b["outputs"] and a["publications"] == b["publications"],
-                                "business sequence or shared publication mismatch")
-                        st["depth"][s] = a["depth"]
-                        return True
-                    self.until(ready, f"{old} waiting for mandatory outputs through {cut}")
+                    source = nodes[old]
+                    require(source["primary"] and source["accepting"] and source["epoch"] == epoch, "old primary unavailable")
+                    st.setdefault("old_pids", {})[s] = source["pid"]
+                    st.setdefault("streams", {})[s] = source["orders_stream"]
                 else:
-                    st["depth"][s] = 0
-            phase("demote")
+                    require(all(not n["primary"] and n["seq"] == 0 for n in nodes.values()), "bootstrap requires empty pair")
+                st.setdefault("histories", {})[s] = a["history"]
+                st.setdefault("target_pids", {})[s] = nodes[target]["pid"]
+            phase("hold")
+        try:
+            if st["phase"] == "hold":
+                for s in self.symbols:
+                    if s in st["cuts"]:
+                        continue
+                    def prepared():
+                        params = {}
+                        if old:
+                            source = self.call(old, s, expected_pid=st["old_pids"][s])
+                            params["images"] = source["images"]
+                        return target_call(s, "prepare", id=ident, epoch=epoch, **params)["ready"]
+                    self.until(prepared,
+                               f"waiting for target subscription on {s}")
+                    if old:
+                        held = self.call(old, s, "hold", expected_pid=st["old_pids"][s], id=ident, epoch=epoch)
+                        require(held["primary"] and not held["accepting"] and held["epoch"] == epoch, "old writer is not held")
+                        st.setdefault("boundaries", {})[s] = held["boundaries"]
+                        st["cuts"][s] = held["seq"]
+                    else:
+                        st["cuts"][s] = 0
+                    store(path, st)
+                phase("drain")
+            if st["phase"] == "drain":
+                for s, cut in st["cuts"].items():
+                    if old:
+                        def ready():
+                            a, b = self.call(old, s, expected_pid=st["old_pids"][s]), target_call(s)
+                            require(a["primary"] and not a["accepting"] and a["epoch"] == epoch and a["seq"] == cut
+                                    and not b["primary"] and b["seq"] <= cut, "handoff position or ownership changed")
+                            if not a["drained"] or a["durable"] != cut or b["seq"] != cut:
+                                return False
+                            require(a["outputs"] == b["outputs"] and a["publications"] == b["publications"],
+                                    "business sequence or shared publication mismatch")
+                            covered = target_call(s, "cover", id=ident, epoch=epoch, cut=cut, boundaries=st["boundaries"][s])
+                            st["depth"][s] = a["depth"]
+                            return covered["covered"]
+                        self.until(ready, f"waiting for outputs, durable WAL or input coverage on {s}")
+                    else:
+                        st["depth"][s] = 0
+                phase("demote")
+        except (ValueError, TimeoutError):
+            if old and st["phase"] in ("hold", "drain"):
+                self.rollback(path, st)
+            raise
         if st["phase"] == "demote":
             for s, cut in st["cuts"].items():
                 if old:
-                    ack = self.call(old, s, "demote", epoch=epoch, cut=cut)
-                    require(ack["pid"] == st["old_pids"][s] and not ack["primary"], "old writer release unconfirmed")
-                    st["depth"][s] = ack["depth"]
+                    try:
+                        ack = self.call(old, s, "demote", expected_pid=st["old_pids"][s], id=ident, epoch=epoch, cut=cut)
+                        require(not ack["primary"] and not ack["accepting"] and ack["depth"] == st["depth"][s],
+                                "old writer release unconfirmed")
+                    except (ConnectionError, FileNotFoundError):
+                        self.check_demotion_receipt(st, s)
             phase("grant")
         if st["phase"] == "grant":
-            store(self.root / "authority.json", {"owner": target, "epoch": epoch + 1, "cuts": st["cuts"]})
+            for s in self.symbols:
+                standby = target_call(s)
+                require(standby["pid"] == st["target_pids"][s] and not standby["primary"]
+                        and standby["seq"] == st["cuts"][s], "target changed after handoff preparation")
+            authority = load(self.root / "authority.json", {"owner": None, "epoch": 0})
+            grant = {"owner": target, "epoch": epoch + 1, "cuts": st["cuts"]}
+            require(authority == grant or (authority["owner"] == old and authority["epoch"] == epoch),
+                    "durable grant changed")
+            store(self.root / "authority.json", grant)
             phase("promote")
         if st["phase"] == "promote":
             for s, cut in st["cuts"].items():
-                node = self.call(target, s, "promote", epoch=epoch + 1, cut=cut, depth=st["depth"][s])
+                node = target_call(s, "promote", id=ident, epoch=epoch + 1, cut=cut, depth=st["depth"][s])
+                require(node["primary"] and not node["accepting"] and node["epoch"] == epoch + 1, "target grant unconfirmed")
                 st.setdefault("new_pids", {})[s] = node["pid"]
             phase("release")
         if st["phase"] == "release":
             for s, cut in st["cuts"].items():
-                self.check_primary(st, s)
-                self.call("ingress", s, "release", epoch=epoch + 1, slot=target, cut=cut)
+                node = self.check_primary(st, s)
+                if not node["accepting"]:
+                    node = target_call(s, "release", id=ident, epoch=epoch + 1, cut=cut)
+                    require(node["accepting"] and node["primary"] and node["epoch"] == epoch + 1, "input not open")
             phase("replace_old" if req["action"] == "upgrade" else "done")
+            if old:
+                self.schedule_report(st)
         if st["phase"] == "replace_old":
             for s in self.symbols:
-                self.check_primary(st, s)
-                ingress = self.call("ingress", s)
-                require(ingress["active"] == target and ingress["epoch"] == epoch + 1, "ingress has not handed over")
+                require(self.check_primary(st, s)["accepting"], "new primary input closed")
             self.replace(path, st, old)
             phase("done")
         return st
+
+    def check_demotion_receipt(self, st, symbol):
+        old, req = st["old"], st["request"]
+        proof = load(self.root / f"{old}.{symbol}.demoted.json", {})
+        expected = dict(id=req["id"], epoch=req["epoch"], cut=st["cuts"][symbol], pid=st["old_pids"][symbol],
+                        history=st["histories"][symbol], depth=st["depth"][symbol])
+        require(all(proof.get(k) == v for k, v in expected.items()), "old writer release receipt missing or stale")
+        wal_dir = Path(self.cfg["environment"]["MATCHER_WAL_DIR"])
+        with (self.root / f"{symbol}.writer.lock").open("rb") as writer, (wal_dir / f"{st['streams'][symbol]}.wal").open("rb") as wal:
+            for handle in (writer, wal):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def schedule_report(self, state):
+        from matcher_reconciliation import schedule
+        schedule(self.root, state, self.cfg)
 
     def check_primary(self, st, symbol):
         node = self.call(st["target"], symbol)
         require(node["pid"] == st["new_pids"][symbol] and node["primary"]
                 and node["epoch"] == st["request"]["epoch"] + 1, "new primary grant no longer held")
+        return node
 
     def replace(self, path, st, slot):
         version = st["request"]["version"]
@@ -305,6 +368,7 @@ class Pair:
             if node is None:
                 env = dict(os.environ, **self.cfg["environment"])
                 env.update(self.cfg["workers"][slot])
+                env.pop("MATCHER_INIT_HISTORY", None)
                 env.update(MATCHER_ROLE=slot, MATCHER_CONTROL_DIR=str(self.root), MATCHER_VERSION=version,
                            SYMBOLS=",".join(self.symbols))
                 with (self.root / f"{slot}.log").open("ab") as log:
@@ -324,7 +388,7 @@ class Pair:
                 require(replacement["version"] == version and not replacement["primary"]
                         and release_identity(Path(f"/proc/{replacement['pid']}/exe")) == st["release_file"],
                         "replacement process is not running the staged executable")
-                horizon = self.call("ingress", s)["seq"]
+                horizon = self.call(other(slot), s)["seq"]
                 self.until(lambda: self.call(slot, s)["seq"] >= horizon, f"replacement catching up {s}")
             progress["phase"] = "ready"
             store(path, st)
@@ -340,6 +404,12 @@ def process_birth(pid):
 
 
 def serve(pair, port):
+    from matcher_reconciliation import report
+    for path in pair.root.glob("op-*.json"):
+        state = load(path)
+        if state["old"] and state["phase"] in ("done", "replace_old"):
+            pair.schedule_report(state)
+
     class Handler(BaseHTTPRequestHandler):
         def answer(self, action):
             try:
@@ -361,6 +431,15 @@ def serve(pair, port):
                     return pair_settings(pair.cfg)
                 if self.path == "/status":
                     return pair.status()
+                inquiry = re.fullmatch(r"/operations/([A-Za-z0-9_-]{1,64})/reconciliation(?:\?order_id=([0-9]+))?", self.path)
+                if inquiry:
+                    state = load(pair.root / f"op-{inquiry[1]}.json")
+                    if state is None:
+                        return None
+                    result = report(pair.root, inquiry[1], order_id=inquiry[2])
+                    if state["old"] and state["phase"] in ("replace_old", "done") and result["status"] == "pending":
+                        pair.schedule_report(state)
+                    return result
                 m = re.fullmatch(r"/operations/([A-Za-z0-9_-]{1,64})", self.path)
                 require(m, "unknown endpoint")
                 return load(pair.root / f"op-{m[1]}.json")

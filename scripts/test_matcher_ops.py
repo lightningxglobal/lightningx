@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import unittest
 from unittest.mock import Mock
 
@@ -6,9 +8,12 @@ from matcher_ops import execute, inspect_pair, verify
 
 
 def sample():
-    return {"BTC": {"ingress": {"active": "b", "epoch": 4, "history": 9, "seq": 15, "durable": 13},
-                    "a": {"primary": False, "epoch": 3, "history": 9, "seq": 14, "pid": 10, "publications": [2]},
-                    "b": {"primary": True, "epoch": 4, "history": 9, "seq": 15, "pid": 11, "publications": [2]}}}
+    return {"BTC": {
+        "a": {"primary": False, "accepting": False, "epoch": 3, "history": 9,
+              "seq": 14, "pid": 10, "publications": [2]},
+        "b": {"primary": True, "accepting": True, "durable": 13, "epoch": 4, "history": 9,
+              "seq": 15, "pid": 11, "publications": [2]},
+    }}
 
 
 REQUEST = {"action": "role", "role": "master", "epoch": 3, "slot": "b", "id": "ticket"}
@@ -32,9 +37,9 @@ class MatcherOpsTests(unittest.TestCase):
 
     def test_durable_lag_only_can_retry(self):
         nodes = sample()
-        nodes["BTC"]["ingress"]["durable"] = 11
+        nodes["BTC"]["b"]["durable"] = 11
         self.assertFalse(verify(DONE, nodes, ["BTC"], 9))
-        del nodes["BTC"]["ingress"]["durable"]
+        del nodes["BTC"]["b"]["durable"]
         with self.assertRaises(ValueError):
             verify(DONE, nodes, ["BTC"], 9)
 
@@ -47,13 +52,27 @@ class MatcherOpsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             inspect_pair(sample(), ["BTC", "ETH"], 9)
 
+    def test_success_reports_prefetch_audit_without_waiting(self):
+        for report, expected in [
+            (ConnectionRefusedError(), "核查中"),
+            ({"status": "pending", "counts": {"pending": 2, "admitted": 3, "missed": 0}}, "待核查=2"),
+            ({"status": "complete", "counts": {"pending": 0, "admitted": 3, "missed": 1}}, "已错失=1"),
+        ]:
+            output = io.StringIO()
+            call = Mock(side_effect=[DONE, sample(), report])
+            with redirect_stdout(output):
+                execute(call, "ticket", None, ["BTC"], 9, None, 0)
+            self.assertIn(expected, output.getvalue())
+            self.assertIn("matcher-ops report --id ticket", output.getvalue())
+            self.assertEqual(call.call_args.args, ("/operations/ticket/reconciliation",))
+
     def test_existing_done_does_not_post_again(self):
-        call = Mock(side_effect=[DONE, sample()])
+        call = Mock(side_effect=[DONE, sample(), {"status": "pending", "counts": {}}])
         execute(call, "ticket", None, ["BTC"], 9, None, 0)
         self.assertTrue(all(len(c.args) == 1 for c in call.call_args_list))
 
     def test_existing_operation_cannot_change_version_or_reverse_a_later_switch(self):
-        for version, responses in [("v2", [DONE]), (None, [DONE, {"BTC": dict(sample()["BTC"], ingress={"active":"a","epoch":5})}])]:
+        for version, responses in [("v2", [DONE]), (None, [DONE, {"BTC": dict(sample()["BTC"], b=dict(sample()["BTC"]["b"], epoch=5))}])]:
             call = Mock(side_effect=responses)
             with self.assertRaises(ValueError):
                 execute(call, "ticket", version, ["BTC"], 9, None, 0)
@@ -61,7 +80,7 @@ class MatcherOpsTests(unittest.TestCase):
 
     def test_resume_uses_saved_request_even_if_status_unavailable_mid_upgrade(self):
         pending = dict(DONE, phase="release")
-        call = Mock(side_effect=[pending, DONE, sample()])
+        call = Mock(side_effect=[pending, DONE, sample(), {"status": "pending", "counts": {}}])
         execute(call, "ticket", None, ["BTC"], 9, None, 0)
         self.assertEqual(call.call_args_list[1].args, ("/role", REQUEST))
 

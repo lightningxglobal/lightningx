@@ -192,11 +192,13 @@ struct AdlOwnerCase {
     side: i16,
     qty_lots: i64,
     bankrupt: bool,
+    settlement_price_ticks: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum AdlCheck {
     Eligible,
+    SetPrice(i64),
     Retry,
     Abort,
 }
@@ -248,7 +250,7 @@ impl AdlOwnerCase {
         }) {
             return AdlCheck::Retry;
         }
-        if self.bankrupt {
+        let settle_ticks = if self.bankrupt {
             let still_bankrupt = decisions.iter().any(|d| matches!(d,
                 Decision::Liquidate { symbol: breached, status: RiskStatus::Bankruptcy } if *breached == symbol));
             let remainder_matches = position.liquidation_remainder.is_some_and(|r|
@@ -256,23 +258,33 @@ impl AdlOwnerCase {
             if !still_bankrupt || !remainder_matches {
                 return AdlCheck::Abort;
             }
-            let Some(settle_ticks) = engine.positions.get(&(self.user_id, symbol))
+            let Some(price) = engine.positions.get(&(self.user_id, symbol))
                 .map(|p| p.bankruptcy_price_ticks) else { return AdlCheck::Abort };
-            let rules = SymbolRules::for_symbol(&self.symbol);
-            if engine.preview_adl_close(self.user_id, symbol, position.side, self.qty_lots,
-                settle_ticks, true, rules.notional_scale, rules.maintenance_rate_bps).is_some() {
-                AdlCheck::Eligible
-            } else {
-                AdlCheck::Abort
+            if self.settlement_price_ticks.is_some_and(|agreed| agreed != price) {
+                return AdlCheck::Abort;
             }
+            price
         } else {
             let distressed = decisions.iter().any(|d| matches!(d,
                 Decision::Liquidate { symbol: breached, .. } if *breached == symbol));
-            if !distressed && position.unrealized_pnl().is_some_and(|pnl| pnl > 0) {
-                AdlCheck::Eligible
-            } else {
-                AdlCheck::Abort
+            if distressed || !position.unrealized_pnl().is_some_and(|pnl| pnl > 0) {
+                return AdlCheck::Abort;
             }
+            let Some(price) = self.settlement_price_ticks else { return AdlCheck::Retry };
+            price
+        };
+        let rules = SymbolRules::for_symbol(&self.symbol);
+        let Some(preview) = engine.preview_adl_close(self.user_id, symbol, position.side, self.qty_lots,
+            settle_ticks, self.bankrupt, rules.notional_scale, rules.maintenance_rate_bps) else {
+            return AdlCheck::Abort;
+        };
+        if !self.bankrupt && (preview.realized_pnl_atoms < 0 || preview.insurance_delta_atoms < 0) {
+            return AdlCheck::Abort;
+        }
+        if self.bankrupt && self.settlement_price_ticks.is_none() {
+            AdlCheck::SetPrice(settle_ticks)
+        } else {
+            AdlCheck::Eligible
         }
     }
 }
@@ -297,12 +309,12 @@ pub(super) fn start_adl_revalidation(
                 "SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
                         decision_epoch::text, bankrupt_user_id AS user_id,
                         bankrupt_epoch::text AS owner_epoch, bankrupt_version::text AS version,
-                        bankrupt_side AS side, qty_lots, true AS bankrupt
+                        bankrupt_side AS side, qty_lots, true AS bankrupt, settlement_price_ticks
                  FROM adl_cases WHERE status = 'pending' AND bankrupt_owner = $1
                  UNION ALL
                  SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
                         decision_epoch::text, counterparty_user_id, counterparty_epoch::text,
-                        counterparty_version::text, bankrupt_side, qty_lots, false
+                        counterparty_version::text, bankrupt_side, qty_lots, false, settlement_price_ticks
                  FROM adl_cases WHERE status = 'pending' AND counterparty_owner = $1
                  ORDER BY ioc_order_id",
             ).bind(shard as i16).fetch_all(&*pool).await;
@@ -321,18 +333,27 @@ pub(super) fn start_adl_revalidation(
                     let Ok(_guard) = user_state_lock(&locks, row.user_id).state.try_lock() else { continue };
                     row.recheck(&engine, &symbols, shard, epoch, decision_epoch, max_age)
                 };
-                if result == AdlCheck::Abort {
-                    let updated = sqlx::query(
+                let query = match result {
+                    AdlCheck::Abort => sqlx::query(
                         "UPDATE adl_cases SET status = 'aborted'
                          WHERE symbol = $1 AND ioc_order_id = $2::text::numeric
                            AND bankrupt_user_id = $3 AND bankrupt_epoch = $4::text::numeric
                            AND decision_epoch = $5::text::numeric AND status = 'pending'",
-                    ).bind(&row.symbol).bind(&row.ioc_order_id)
-                      .bind(row.bankrupt_user_id).bind(&row.bankrupt_epoch)
-                      .bind(&row.decision_epoch).execute(&*pool).await;
-                    if let Err(error) = updated {
-                        tracing::error!(%error, "OMS ADL case abort failed");
-                    }
+                    ),
+                    AdlCheck::SetPrice(_) => sqlx::query(
+                        "UPDATE adl_cases SET settlement_price_ticks = $6
+                         WHERE symbol = $1 AND ioc_order_id = $2::text::numeric
+                           AND bankrupt_user_id = $3 AND bankrupt_epoch = $4::text::numeric
+                           AND decision_epoch = $5::text::numeric AND status = 'pending'
+                           AND settlement_price_ticks IS NULL",
+                    ),
+                    AdlCheck::Eligible | AdlCheck::Retry => continue,
+                };
+                let query = query.bind(&row.symbol).bind(&row.ioc_order_id)
+                    .bind(row.bankrupt_user_id).bind(&row.bankrupt_epoch).bind(&row.decision_epoch);
+                let query = if let AdlCheck::SetPrice(price) = result { query.bind(price) } else { query };
+                if let Err(error) = query.execute(&*pool).await {
+                    tracing::error!(%error, "OMS ADL case update failed");
                 }
             }
         }
@@ -354,17 +375,37 @@ mod tests {
         engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         engine.record_liquidation_remainder(7, symbol, PositionSide::Long,
             LiquidationRemainder { order_id: 88, qty_lots: 1 });
-        let case = AdlOwnerCase { symbol: "BTC_USDT".into(), ioc_order_id: "88".into(),
+        let mut case = AdlOwnerCase { symbol: "BTC_USDT".into(), ioc_order_id: "88".into(),
+            settlement_price_ticks: None,
             bankrupt_user_id: 7, bankrupt_epoch: "3".into(), decision_epoch: "4".into(),
             user_id: 7, owner_epoch: "3".into(), version: "0".into(), side: 0,
             qty_lots: 1, bankrupt: true };
         let symbols = [(symbol, 1_000_000)];
-        let validate = || case.recheck(&engine, &symbols, 1, 3, 4, Duration::from_secs(5));
-        assert_eq!(validate(), AdlCheck::Retry);
+        let validate = |case: &AdlOwnerCase| case.recheck(&engine, &symbols, 1, 3, 4, Duration::from_secs(5));
+        assert_eq!(validate(&case), AdlCheck::Retry);
         engine.set_mark_price(symbol, 90, 1_000_000);
-        assert_eq!(validate(), AdlCheck::Eligible);
+        assert_eq!(validate(&case), AdlCheck::SetPrice(90));
+        case.settlement_price_ticks = Some(89);
+        assert_eq!(validate(&case), AdlCheck::Abort);
+        case.settlement_price_ticks = Some(90);
+        assert_eq!(validate(&case), AdlCheck::Eligible);
+
+        engine.initialize_account(9, 100);
+        engine.on_fill(9, symbol, Side::Sell, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.set_mark_price(symbol, 90, 1_000_000);
+        let mut counterparty = AdlOwnerCase {
+            user_id: 9, bankrupt: false, settlement_price_ticks: None,
+            symbol: case.symbol.clone(), ioc_order_id: case.ioc_order_id.clone(),
+            bankrupt_user_id: 7, bankrupt_epoch: "3".into(), decision_epoch: "4".into(),
+            owner_epoch: "3".into(), version: "0".into(), side: 0, qty_lots: 1,
+        };
+        assert_eq!(validate(&counterparty), AdlCheck::Retry);
+        counterparty.settlement_price_ticks = Some(90);
+        assert_eq!(validate(&counterparty), AdlCheck::Eligible);
+        counterparty.settlement_price_ticks = Some(101);
+        assert_eq!(validate(&counterparty), AdlCheck::Abort);
         engine.set_mark_price(symbol, 100, 1_000_000);
-        assert_eq!(validate(), AdlCheck::Abort);
+        assert_eq!(validate(&case), AdlCheck::Abort);
         assert_eq!(case.recheck(&engine, &symbols, 1, 2, 4, Duration::from_secs(5)), AdlCheck::Retry);
         assert_eq!(case.recheck(&engine, &symbols, 1, 4, 3, Duration::from_secs(5)), AdlCheck::Retry);
         assert_eq!(case.recheck(&engine, &symbols, 1, 4, 5, Duration::from_secs(5)), AdlCheck::Abort);

@@ -1,11 +1,13 @@
 //! Consumes owner state and sends commands to the owning OMS.
 mod cases;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use aeron_wrapper::{AeronClient, Error, Pub};
 use liquidator::command::{COMMAND_STREAM, LiquidationCommand};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
-use liquidator::{assess, roster::Roster, wire::{AccountFrame, Sweep}};
+use liquidator::{Decision, assess, roster::Roster, wire::{AccountFrame, Sweep}};
+use lightning_domain::risk::RiskStatus;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = AeronClient::new(&aeron_dir())?;
@@ -37,6 +39,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
     let mut last_case_enqueued = None;
+    let mut retry_ioc = BTreeSet::new();
+    let mut terminal_iocs = BTreeMap::new();
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, 64, |bytes| {
         if let Some(sweep) = Sweep::decode(bytes) {
             if let Some(roster) = roster.as_mut() {
@@ -46,6 +50,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(accounts) = roster.ready(now, Duration::from_millis(500)) {
                         let pairs = liquidator::adl::propose(accounts);
                         if let Some(recorder) = &recorder {
+                            retry_ioc.clear();
+                            if let Some(accounts) = roster.ready(now, Duration::from_millis(500)) {
+                                let mut seen = BTreeSet::new();
+                                for account in accounts {
+                                    for position in &account.positions {
+                                        if let Some(remainder) = position.liquidation_remainder {
+                                            seen.insert((account.user_id, position.symbol));
+                                            if !pairs.iter().any(|pair| pair.bankrupt.user_id == account.user_id
+                                                && pair.symbol == position.symbol) {
+                                                retry_ioc.insert((account.user_id, position.symbol, remainder.order_id));
+                                            }
+                                        }
+                                    }
+                                }
+                                terminal_iocs.retain(|key, _| seen.contains(key));
+                            }
                             cases::enqueue(recorder, pairs, &mut last_case_enqueued);
                         } else {
                             for pair in pairs {
@@ -57,17 +77,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return;
         }
+        let now = Instant::now();
         match AccountFrame::decode(bytes) {
             Ok(frame) => {
                 for decision in assess(frame.cash_atoms, &frame.positions) {
                     if let Some((publisher, epoch)) = output.as_mut() {
-                        if let liquidator::Decision::Liquidate { symbol, .. } = decision {
+                        if let Decision::Liquidate { symbol, status } = decision {
                             if let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol) {
-                                let cmd = LiquidationCommand::new(&frame, p, *epoch);
-                                match publisher.send(&cmd.encode()) {
-                                    Ok(()) | Err(Error::BackPressured | Error::NotConnected) => {}
-                                    Err(e) => eprintln!("liquidator command publication failed: {e}"),
+                                // Decide ADL on the complete owner roster before
+                                // another IOC can replace this terminal remainder.
+                                if recorder.is_some() && status == RiskStatus::Bankruptcy {
+                                    if let Some(remainder) = p.liquidation_remainder {
+                                        let grace_elapsed = ioc_grace_elapsed(
+                                            terminal_iocs.entry((frame.user_id, symbol))
+                                                .or_insert((remainder.order_id, now)),
+                                            remainder.order_id, now,
+                                        );
+                                        if !grace_elapsed && !retry_ioc.remove(&(frame.user_id, symbol, remainder.order_id)) {
+                                            continue;
+                                        }
+                                    }
                                 }
+                                send_ioc(publisher, LiquidationCommand::new(&frame, p, *epoch));
                             }
                         }
                     } else {
@@ -96,5 +127,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             n if n < 0 => return Err("liquidator state subscription poll failed".into()),
             _ => {}
         }
+    }
+}
+
+
+fn send_ioc(publisher: &mut impl Pub, command: LiquidationCommand) {
+    match publisher.send(&command.encode()) {
+        Ok(()) | Err(Error::BackPressured | Error::NotConnected) => {}
+        Err(error) => eprintln!("liquidator command publication failed: {error}"),
+    }
+}
+
+
+fn ioc_grace_elapsed(state: &mut (u64, Instant), order_id: u64, now: Instant) -> bool {
+    if state.0 != order_id {
+        *state = (order_id, now);
+    }
+    now.duration_since(state.1) >= Duration::from_secs(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_owner_updates_do_not_extend_the_ioc_grace_period() {
+        let first = Instant::now();
+        let mut state = (42, first);
+        assert!(!ioc_grace_elapsed(&mut state, 42, first));
+        let next = first + Duration::from_millis(1200);
+        assert!(ioc_grace_elapsed(&mut state, 42, next));
+        assert!(!ioc_grace_elapsed(&mut state, 43, next));
     }
 }

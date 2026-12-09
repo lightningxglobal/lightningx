@@ -106,8 +106,10 @@ def main():
     legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
     liquidator_scenario = os.environ.get("OMS_SMOKE_LIQUIDATOR")
-    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner")
+    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner", "adl-price", "adl-loss")
     stale_adl_owner = liquidator_scenario == "adl-stale-owner"
+    adl_loss = liquidator_scenario == "adl-loss"
+    adl_price = liquidator_scenario in ("adl-price", "adl-loss")
     no_liquidity = liquidator_scenario == "no-liquidity"
     partial_liquidation = liquidator_scenario == "partial"
     isolated_case = liquidator_scenario == "isolated"
@@ -144,8 +146,12 @@ def main():
                    LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
                    MARK_MAX_JUMP_BPS="2000")
 
-    if stale_adl_owner:
+    if adl_loss:
+        env["MARK_FIRST_JUMP_BPS"] = "2000"
+
+    if stale_adl_owner or adl_price:
         env["LIQUIDATOR_VALIDATE_ADL"] = "1"
+    if stale_adl_owner:
         env["LIQUIDATOR_OWNER_EPOCH"] = "2"
 
     if partial_liquidation:
@@ -226,6 +232,8 @@ def main():
                        (6,'BTC_USDT','short',1000000,11000,10,1100000000,11000000000);
                 INSERT INTO exchange_config(symbol,maker_fee_bps,taker_fee_bps) VALUES ('BTC_USDT',0,0);
             """)
+            if adl_loss:
+                sql("UPDATE positions SET entry_price_ticks=9500, cost_atoms=9500000000 WHERE user_id=6")
             if isolated_case:
                 sql("""
                     INSERT INTO isolated_margin_markets VALUES (5,'BTC_USDT');
@@ -252,7 +260,7 @@ def main():
                     f"http://127.0.0.1:{mgmt}/mgmt/v1/mark-prices",
                     headers={"Authorization": f"Bearer {mgmt_token}", "Content-Type": "application/json"},
                     data=json.dumps({"source": "smoke", "seq": 1, "marks": [
-                        {"symbol": "BTC_USDT", "price_atoms": 100 * 100_000_000}]}).encode(),
+                        {"symbol": "BTC_USDT", "price_atoms": (90 if adl_loss else 100) * 100_000_000}]}).encode(),
                 )
                 # "OMS ready on Aeron" can be logged before the management
                 # port listens, so retry the first connection briefly.
@@ -316,6 +324,32 @@ def main():
             assert sql("SELECT count(*) FROM positions WHERE qty_lots = 1000000") == "2"
             assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
             print("OMS aborted an ADL case from a previous owner epoch")
+            return
+
+        if adl_price:
+            env["LIQUIDATOR_RECORD_ADL"] = "1"
+            start("liquidator", binaries / "liquidator")
+            expected_status = "aborted" if adl_loss else "pending"
+            wait_for(lambda: sql(f"""
+                SELECT EXISTS (
+                    SELECT 1 FROM adl_cases WHERE bankrupt_user_id = 5
+                      AND counterparty_user_id = 6 AND settlement_price_ticks = 9900 AND status = '{expected_status}'
+                )
+            """) == "t", "both owners checked the common ADL settlement price", child_processes)
+            if adl_loss:
+                bid = Request(f"http://127.0.0.1:{gateway7}/api/orders",
+                    headers={"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"},
+                    data=json.dumps({"symbol": "BTC_USDT", "side": "buy", "order_type": "gtc",
+                                     "price": "101", "quantity": "1", "client_order_id": "adl-fallback"}).encode())
+                with urlopen(bid, timeout=5) as response:
+                    assert "order_id" in json.load(response)
+                wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id=5") == "0",
+                         "ordinary IOC completed after ADL abort", child_processes)
+                print("Ordinary IOC recovered after the counterparty rejected the ADL price")
+                return
+            assert sql("SELECT count(*) FROM positions WHERE qty_lots = 1000000") == "2"
+            assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
+            print("Bankrupt owner recorded the 9900-tick ADL settlement price")
             return
 
         if no_liquidity:

@@ -1,5 +1,7 @@
 # 运维配置 (ops)
 
+撮合主备热切换、滚动升级和验收步骤见 [matcher-hot-switch-upgrade.md](../docs/ops/matcher-hot-switch-upgrade.md)。
+
 ## Grafana 仪表盘
 `grafana/lightning_swap_dashboard.json` — 导入 Grafana（Dashboards →
 Import → Upload JSON），选择 VictoriaMetrics 的 Prometheus 数据源。

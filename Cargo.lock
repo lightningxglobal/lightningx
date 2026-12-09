@@ -1822,6 +1822,7 @@ version = "0.1.0"
 dependencies = [
  "aeron-wrapper",
  "anyhow",
+ "arc-swap",
  "lightning-domain",
  "lightning-infra",
  "lightning-transport",

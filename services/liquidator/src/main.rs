@@ -91,7 +91,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let mut last_case_enqueued = None;
     let mut snapshots = SnapshotAssembler::new(owner_count);
     let state_poll_fragments = if indexed_live { MAX_BATCH_RECORDS } else { 64 };
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, state_poll_fragments, |bytes| {
@@ -110,13 +109,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if let Some(recorder) = &recorder {
                             {
+                                let paired: HashSet<_> = pairs.iter().map(|pair| (pair.bankrupt.owner,
+                                    pair.bankrupt.user_id, pair.symbol, pair.ioc_order_id)).collect();
                                 let mut seen = BTreeSet::new();
                                 for account in accounts {
                                     for position in &account.positions {
                                         if let Some(remainder) = position.liquidation_remainder {
                                             seen.insert((account.user_id, position.symbol));
-                                            if !pairs.iter().any(|pair| pair.bankrupt.user_id == account.user_id
-                                                && pair.symbol == position.symbol) {
+                                            if !paired.contains(&(account.owner, account.user_id,
+                                                position.symbol, remainder.order_id)) {
                                                 retry_ioc.insert((account.user_id, position.symbol, remainder.order_id));
                                             }
                                         }
@@ -124,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 terminal_iocs.borrow_mut().retain(|key, _| seen.contains(key));
                             }
-                            cases::enqueue(recorder, pairs, &mut last_case_enqueued);
+                            recorder.publish(pairs);
                         } else {
                             for pair in pairs {
                                 eprintln!("liquidator shadow ADL pair {pair:?}");

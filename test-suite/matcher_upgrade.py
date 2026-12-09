@@ -55,6 +55,7 @@ def drill(args, root, cleanup):
     env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'],
         DATABASE_URL=f'postgres://postgres:{password}@127.0.0.1:{port}/postgres',
         AERON_DIR=str(root/'ipc'), AERON_TRANSPORT='ipc', AERON_IPC_ORDER_SESSIONS='separate',
+        AERON_TERM_BUFFER_SPARSE_FILE='false', AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY='true',
         SYMBOLS='BTC_USDT', ORDER_UPDATE_STREAM_COUNT='2', PG_RECONCILE_SECS='0', RUST_LOG='info',
         MATCHER_CONTROL_DIR=str(config_root), MATCHER_WAL_DIR=str(root/'wal'), MATCHER_WAL_HISTORY='711',
         ENGINE_IDLE_SPINS='0')

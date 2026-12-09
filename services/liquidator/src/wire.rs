@@ -142,6 +142,40 @@ impl AccountFrame {
         Ok(Self { owner, owner_epoch, sequence, user_id, trading_account_no, account_version, cash_atoms, positions })
     }
 }
+/// End of a full enumeration. The marker itself consumes sequence `end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sweep {
+    pub owner: u16,
+    pub epoch: u64,
+    pub first: u64,
+    pub end: u64,
+}
+
+impl Sweep {
+    pub fn encode(self) -> [u8; 34] {
+        let mut bytes = [0; 34];
+        bytes[..8].copy_from_slice(&[26, 0, 3, 0, 81, 0, 1, 0]);
+        bytes[8..10].copy_from_slice(&self.owner.to_le_bytes());
+        bytes[10..18].copy_from_slice(&self.epoch.to_le_bytes());
+        bytes[18..26].copy_from_slice(&self.first.to_le_bytes());
+        bytes[26..34].copy_from_slice(&self.end.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 34 || bytes[..8] != [26, 0, 3, 0, 81, 0, 1, 0] {
+            return None;
+        }
+        let sweep = Self {
+            owner: u16::from_le_bytes(bytes[8..10].try_into().ok()?),
+            epoch: u64::from_le_bytes(bytes[10..18].try_into().ok()?),
+            first: u64::from_le_bytes(bytes[18..26].try_into().ok()?),
+            end: u64::from_le_bytes(bytes[26..34].try_into().ok()?),
+        };
+        (sweep.epoch > 0 && sweep.first > 0 && sweep.end >= sweep.first).then_some(sweep)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

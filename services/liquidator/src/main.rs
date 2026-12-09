@@ -1,10 +1,10 @@
 //! Shadow consumer for the first stage of the OMS migration.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aeron_wrapper::{AeronClient, Error, Pub};
 use liquidator::command::{COMMAND_STREAM, LiquidationCommand};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
-use liquidator::{assess, wire::AccountFrame};
+use liquidator::{assess, roster::Roster, wire::{AccountFrame, Sweep}};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = AeronClient::new(&aeron_dir())?;
@@ -19,7 +19,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
     };
+    let mut roster = match std::env::var("OMS_SHARD_COUNT") {
+        Ok(value) => {
+            let count = value.parse::<u16>()?;
+            if !(1..=100).contains(&count) { return Err("invalid OMS_SHARD_COUNT".into()); }
+            Some(Roster::new(count))
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.into()),
+    };
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, 64, |bytes| {
+        if let Some(sweep) = Sweep::decode(bytes) {
+            if let Some(roster) = roster.as_mut() {
+                let now = Instant::now();
+                roster.complete(sweep, now);
+                if output.is_none() {
+                    if let Some(accounts) = roster.ready(now, Duration::from_millis(500)) {
+                        for pair in liquidator::adl::propose(accounts) {
+                            eprintln!("liquidator shadow ADL pair {pair:?}");
+                        }
+                    }
+                }
+            }
+            return;
+        }
         match AccountFrame::decode(bytes) {
             Ok(frame) => {
                 for decision in assess(frame.cash_atoms, &frame.positions) {
@@ -44,6 +67,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         frame.owner, frame.owner_epoch, frame.sequence, frame.user_id,
                         frame.trading_account_no, frame.account_version);
                     }
+                }
+                if let Some(roster) = roster.as_mut() {
+                    roster.account(frame, Instant::now());
                 }
             }
             Err(_) => eprintln!("liquidator rejected invalid account frame"),

@@ -296,9 +296,14 @@ def main():
                                  and "ioc_remainder=Some(" in line and "qty_lots: 1000000" in line
                                  for line in (output / "liquidator-shadow.log").read_text().splitlines()),
                      "terminal IOC remainder received by liquidator", child_processes)
+            wait_for(lambda: any("shadow ADL pair" in line and
+                                 "bankrupt: Leg { owner: 1, user_id: 5," in line and
+                                 "counterparty: Leg { owner: 0, user_id: 6," in line
+                                 for line in (output / "liquidator-shadow.log").read_text().splitlines()),
+                     "cross-owner ADL pair selected by liquidator", child_processes)
             assert sql("SELECT qty_lots FROM positions WHERE user_id=5") == "1000000"
             assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
-            print("Unfilled IOC reported to liquidator with the original position and fund intact")
+            print("Liquidator selected the cross-owner ADL pair after an unfilled IOC")
             return
 
         if liquidator_case:

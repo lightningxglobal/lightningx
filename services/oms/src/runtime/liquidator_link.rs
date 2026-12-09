@@ -5,7 +5,7 @@ use lightning_domain::risk::RiskEngine;
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::pack_str;
-use liquidator::{MarginMode, Position, wire::{AccountFrame, STATE_STREAM}};
+use liquidator::{MarginMode, Position, wire::{AccountFrame, STATE_STREAM, Sweep}};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
@@ -76,9 +76,14 @@ pub(super) fn start_shadow(
                     let mut users: Vec<_> = engine.positions.iter().map(|p| p.key().0)
                         .filter(|uid| *uid > 0 && *uid % i64::from(count) == i64::from(shard)).collect();
                     order_users(&mut users, next_user.take());
+                    let first = sequence + 1;
+                    let mut complete = true;
                     for uid in users {
                         let frame = {
-                            let Ok(_guard) = user_state_lock(&locks, uid).state.try_lock() else { continue };
+                            let Ok(_guard) = user_state_lock(&locks, uid).state.try_lock() else {
+                                complete = false;
+                                continue;
+                            };
                             snapshot(&engine, &symbols, shard, epoch, sequence + 1, uid, max_age)
                         };
                         if let Some(frame) = frame {
@@ -86,11 +91,22 @@ pub(super) fn start_shadow(
                             match publisher.send(&bytes) {
                                 Ok(()) => sequence += 1,
                                 Err(Error::NotConnected | Error::BackPressured) => {
+                                    complete = false;
                                     next_user = Some(uid);
                                     break;
                                 }
                                 Err(e) => return Err(e.into()),
                             }
+                        } else {
+                            complete = false;
+                        }
+                    }
+                    if complete {
+                        let marker = Sweep { owner: shard, epoch, first, end: sequence + 1 };
+                        match publisher.send(&marker.encode()) {
+                            Ok(()) => sequence = marker.end,
+                            Err(Error::NotConnected | Error::BackPressured) => {}
+                            Err(e) => return Err(e.into()),
                         }
                     }
                 }

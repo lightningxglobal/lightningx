@@ -231,7 +231,7 @@ class Pair:
                         held = self.call(old, s, "hold", expected_pid=st["old_pids"][s], id=ident, epoch=epoch)
                         require(held["primary"] and not held["accepting"] and held["epoch"] == epoch, "old writer is not held")
                         st.setdefault("boundaries", {})[s] = held["boundaries"]
-                        st["cuts"][s] = held["seq"]
+                        st["cuts"][s] = held.get("cut", held["seq"])
                     else:
                         st["cuts"][s] = 0
                     store(path, st)
@@ -241,9 +241,9 @@ class Pair:
                     if old:
                         def ready():
                             a, b = self.call(old, s, expected_pid=st["old_pids"][s]), target_call(s)
-                            require(a["primary"] and not a["accepting"] and a["epoch"] == epoch and a["seq"] == cut
+                            require(a["primary"] and not a["accepting"] and a["epoch"] == epoch and a["seq"] <= cut
                                     and not b["primary"] and b["seq"] <= cut, "handoff position or ownership changed")
-                            if not a["drained"] or a["durable"] != cut or b["seq"] != cut:
+                            if a["seq"] != cut or not a["drained"] or a["durable"] != cut or b["seq"] != cut:
                                 return False
                             require(a["outputs"] == b["outputs"] and a["publications"] == b["publications"],
                                     "business sequence or shared publication mismatch")

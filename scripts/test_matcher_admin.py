@@ -72,6 +72,31 @@ class ManagementTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "stale"):
                     pair.do(dict(self.request, id="stale"))
 
+    def test_waits_for_local_execution_to_reach_the_assigned_cut(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            remaining = {}
+            original = pair.call
+
+            def pending(slot, symbol, /, cmd="status", **params):
+                reply = original(slot, symbol, cmd, **params)
+                if cmd == "hold":
+                    reply.update(seq=89, cut=91)
+                    remaining[symbol] = 1
+                elif slot == "a" and cmd == "status" and remaining.get(symbol):
+                    reply["seq"] = 90
+                    remaining[symbol] -= 1
+                if cmd == "cover":
+                    self.assertEqual(remaining[symbol], 0)
+                    self.assertEqual(params["cut"], 91)
+                return reply
+
+            with patch.object(pair, "call", pending):
+                result = pair.do(dict(self.request))
+            self.assertEqual(result["cuts"], {"BTC": 91, "ETH": 91})
+            self.assertEqual(result["phase"], "done")
+
     def test_incomplete_session_coverage_preserves_old_authority(self):
         with tempfile.TemporaryDirectory() as root:
             pair = ModelPair(root)

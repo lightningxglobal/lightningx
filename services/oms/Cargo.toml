@@ -7,6 +7,7 @@ edition.workspace = true
 lightning-matching-core.workspace = true
 lightning-infra.workspace = true
 lightning-domain.workspace = true
+liquidator = { path = "../liquidator" }
 lightning-transport.workspace = true
 lightning-storage.workspace = true
 lightning-model.workspace = true

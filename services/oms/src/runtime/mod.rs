@@ -38,6 +38,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 mod hot_maps;
 mod live_market;
+mod liquidator_link;
 mod orders;
 mod os;
 mod persistence;
@@ -5391,6 +5392,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     spin_tracer,
                 )
             })?;
+    }
+
+    if let Some((shard, count)) = oms_shard {
+        liquidator_link::start_shadow(state.risk_engine.clone(), user_locks.clone(), shard,
+            count, &configured, std::time::Duration::from_secs(mark_freeze_threshold_secs))?;
     }
 
     // ── 10ms risk tick: mark-to-market account status check + liquidation ────

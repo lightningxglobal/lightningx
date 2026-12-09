@@ -1648,6 +1648,7 @@ dependencies = [
  "lightning-model",
  "lightning-storage",
  "lightning-transport",
+ "liquidator",
  "parking_lot",
  "redis",
  "reqwest",
@@ -1819,7 +1820,9 @@ dependencies = [
 name = "liquidator"
 version = "0.1.0"
 dependencies = [
+ "aeron-wrapper",
  "lightning-domain",
+ "lightning-transport",
 ]
 
 [[package]]

@@ -5,3 +5,5 @@ edition.workspace = true
 
 [dependencies]
 lightning-domain.workspace = true
+aeron-wrapper.workspace = true
+lightning-transport.workspace = true

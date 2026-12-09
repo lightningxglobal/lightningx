@@ -138,3 +138,4 @@ mod tests {
     }
 }
 pub mod adl;
+pub mod wire;

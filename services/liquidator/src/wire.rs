@@ -1,0 +1,131 @@
+//! SBE little-endian account snapshot. One message contains the complete
+//! account so evaluation cannot mix a cash update with an older position.
+use super::{MarginMode, Position, PositionSide};
+
+pub const STATE_STREAM: i32 = 90_000;
+
+const HEADER: usize = 8;
+const ACCOUNT_BLOCK: u16 = 44;
+const POSITION_BLOCK: u16 = 66;
+const TEMPLATE: u16 = 1;
+const SCHEMA: u16 = 81;
+const VERSION: u16 = 1;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct InvalidAccountFrame;
+
+pub struct AccountFrame {
+    pub owner: u16,
+    pub owner_epoch: u64,
+    pub sequence: u64,
+    pub user_id: i64,
+    pub trading_account_no: u16,
+    pub account_version: u64,
+    pub cash_atoms: i64,
+    pub positions: Vec<Position>,
+}
+
+impl AccountFrame {
+    pub fn encode(&self) -> Result<Vec<u8>, InvalidAccountFrame> {
+        let count = u16::try_from(self.positions.len()).map_err(|_| InvalidAccountFrame)?;
+        let mut bytes = Vec::with_capacity(HEADER + usize::from(ACCOUNT_BLOCK) + 4
+            + self.positions.len() * usize::from(POSITION_BLOCK));
+        for word in [ACCOUNT_BLOCK, TEMPLATE, SCHEMA, VERSION, self.owner] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(self.owner_epoch.to_le_bytes());
+        bytes.extend(self.sequence.to_le_bytes());
+        bytes.extend(self.user_id.to_le_bytes());
+        bytes.extend(self.trading_account_no.to_le_bytes());
+        bytes.extend(self.account_version.to_le_bytes());
+        bytes.extend(self.cash_atoms.to_le_bytes());
+        bytes.extend(POSITION_BLOCK.to_le_bytes());
+        bytes.extend(count.to_le_bytes());
+        for p in &self.positions {
+            let (mode, collateral) = match p.mode {
+                MarginMode::Cross => (0, 0),
+                MarginMode::Isolated { collateral_atoms } => (1, collateral_atoms),
+                MarginMode::Portfolio => (2, 0),
+            };
+            bytes.extend(p.symbol);
+            for value in [p.qty_lots, p.entry_ticks, p.notional_scale, p.mark_ticks.unwrap_or(0),
+                p.maintenance_atoms, collateral] {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.push(p.side.to_u8());
+            bytes.push(mode);
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode(mut input: &[u8]) -> Result<Self, InvalidAccountFrame> {
+        fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], InvalidAccountFrame> {
+            let (next, rest) = input.split_at_checked(N).ok_or(InvalidAccountFrame)?;
+            *input = rest;
+            Ok(next.try_into().expect("fixed length"))
+        }
+        for expected in [ACCOUNT_BLOCK, TEMPLATE, SCHEMA, VERSION] {
+            if u16::from_le_bytes(take(&mut input)?) != expected {
+                return Err(InvalidAccountFrame);
+            }
+        }
+        let owner = u16::from_le_bytes(take(&mut input)?);
+        let owner_epoch = u64::from_le_bytes(take(&mut input)?);
+        let sequence = u64::from_le_bytes(take(&mut input)?);
+        let user_id = i64::from_le_bytes(take(&mut input)?);
+        let trading_account_no = u16::from_le_bytes(take(&mut input)?);
+        let account_version = u64::from_le_bytes(take(&mut input)?);
+        let cash_atoms = i64::from_le_bytes(take(&mut input)?);
+        let block = u16::from_le_bytes(take(&mut input)?);
+        let count = u16::from_le_bytes(take(&mut input)?);
+        if block != POSITION_BLOCK || input.len() != usize::from(block) * usize::from(count)
+            || owner_epoch == 0 || sequence == 0 || user_id <= 0 {
+            return Err(InvalidAccountFrame);
+        }
+        let mut positions = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let symbol = take(&mut input)?;
+            let qty_lots = i64::from_le_bytes(take(&mut input)?);
+            let entry_ticks = i64::from_le_bytes(take(&mut input)?);
+            let notional_scale = i64::from_le_bytes(take(&mut input)?);
+            let mark = i64::from_le_bytes(take(&mut input)?);
+            let maintenance_atoms = i64::from_le_bytes(take(&mut input)?);
+            let collateral_atoms = i64::from_le_bytes(take(&mut input)?);
+            let side = PositionSide::from_u8(take::<1>(&mut input)?[0]).ok_or(InvalidAccountFrame)?;
+            let mode = match take::<1>(&mut input)?[0] {
+                0 if collateral_atoms == 0 => MarginMode::Cross,
+                1 if collateral_atoms >= 0 => MarginMode::Isolated { collateral_atoms },
+                2 if collateral_atoms == 0 => MarginMode::Portfolio,
+                _ => return Err(InvalidAccountFrame),
+            };
+            if qty_lots <= 0 || entry_ticks <= 0 || notional_scale <= 0 || maintenance_atoms < 0 {
+                return Err(InvalidAccountFrame);
+            }
+            positions.push(Position { symbol, qty_lots, entry_ticks, notional_scale,
+                mark_ticks: (mark > 0).then_some(mark), maintenance_atoms, side, mode });
+        }
+        Ok(Self { owner, owner_epoch, sequence, user_id, trading_account_no, account_version, cash_atoms, positions })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn account_frame_preserves_owner_scope_and_rejects_truncation() {
+        let frame = AccountFrame {
+            owner: 2, owner_epoch: 5, sequence: 99, user_id: 12, trading_account_no: 3, account_version: 77, cash_atoms: 22,
+            positions: vec![Position { symbol: [4; 16], mode: MarginMode::Isolated { collateral_atoms: 12 },
+                side: PositionSide::Short, qty_lots: 3, entry_ticks: 220, notional_scale: 5,
+                mark_ticks: None, maintenance_atoms: 2 }],
+        };
+        let bytes = frame.encode().unwrap();
+        let decoded = AccountFrame::decode(&bytes).unwrap();
+        assert_eq!(decoded.encode().unwrap(), bytes);
+        for cut in 0..bytes.len() {
+            assert!(AccountFrame::decode(&bytes[..cut]).is_err());
+        }
+        let mut invalid = bytes.clone();
+        *invalid.last_mut().unwrap() = 255;
+        assert!(AccountFrame::decode(&invalid).is_err());
+    }
+}

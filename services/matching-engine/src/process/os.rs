@@ -41,3 +41,17 @@ pub(crate) fn pin_current_thread_to_core(name: &str, index: usize, label: &str) 
         );
     }
 }
+
+/// Leave the sequencer or symbol thread's inherited pin before background I/O.
+pub(crate) fn restore_process_affinity() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut mask: libc::cpu_set_t = std::mem::zeroed();
+        let size = std::mem::size_of_val(&mask);
+        if libc::sched_getaffinity(libc::getpid(), size, &mut mask) != 0
+            || libc::sched_setaffinity(0, size, &mask) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}

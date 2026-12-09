@@ -12,11 +12,11 @@
 
 在测试机上操作。确认 Docker 可用、本机已有 `postgres:16`、原生 C Media Driver 可执行、两个 Rust 源码目录均能解析 Cargo 的相邻路径依赖 `../aeron-wrapper`。用 `lscpu -e=CPU,CORE,SOCKET` 核对物理核并检查其他任务的绑核。选两个空闲且不互为 SMT 兄弟的核，顺序为 **a、b**。若场上有 OMS、网关或其他压测，优先错开运行。演练不连接线上控制端口、数据库或 Aeron 目录。
 
-以下 Bash 命令中，先设置 `OLD_TREE`、`NEW_TREE` 为两个源码目录的绝对路径，`CORES` 为已核实的两个逻辑 CPU 编号，用逗号分隔。命令使用私有构建目录，避免覆盖运行中的共享 release。证据目录保留给发起人。
+以下 Bash 命令中，先设置 `OLD_TREE`、`NEW_TREE` 为两个源码目录的绝对路径，`CORES` 为已核实的两个逻辑 CPU 编号，用逗号分隔。另设 `SEQ_CORE` 和 `WAL_CORE`，分别给活动定序线程及 WAL 写入线程分配独立的物理核。命令使用私有构建目录，避免覆盖运行中的共享 release。证据目录保留给发起人。
 
 ```bash
 set -euo pipefail
-: "${OLD_TREE:?设置旧版目录}" "${NEW_TREE:?设置新版目录}" "${CORES:?设置 a,b 的 CPU}"
+: "${OLD_TREE:?设置旧版目录}" "${NEW_TREE:?设置新版目录}" "${CORES:?设置 a,b 的 CPU}" "${SEQ_CORE:?设置定序 CPU}" "${WAL_CORE:?设置 WAL CPU}"
 EVIDENCE=$(mktemp -d "$HOME/matcher-drill-evidence.XXXXXX")
 BUILD=$(mktemp -d "$HOME/matcher-drill-build.XXXXXX")
 mkdir -m 700 "$BUILD/tmp"
@@ -27,7 +27,7 @@ unset PYTHONOPTIMIZE
 DRIVER=$(realpath "$(command -v aeronmd)")
 docker image inspect postgres:16 --format '{{.Id}}' > "$EVIDENCE/pg-image.txt"
 lscpu -e=CPU,CORE,SOCKET > "$EVIDENCE/cpus.txt"
-printf 'cores=%s\n' "$CORES" >> "$EVIDENCE/cpus.txt"
+printf 'match=%s sequence=%s wal=%s\n' "$CORES" "$SEQ_CORE" "$WAL_CORE" >> "$EVIDENCE/cpus.txt"
 for tree in "$OLD_TREE" "$NEW_TREE"; do
   git -C "$tree" rev-parse HEAD
   git -C "$tree" status --short --untracked-files=no
@@ -58,7 +58,7 @@ run_drill() {
   python3 -u "$NEW_TREE/test-suite/matcher_upgrade.py" \
     --engine "$OLD" --replacement "$NEW" \
     --pg-writer "$WRITER" --driver "$DRIVER" --probe "$PROBE" \
-    --cores "$CORES" "$@" 2>&1 | tee "$EVIDENCE/$label.log"
+    --cores "$CORES" --sequence-core "$SEQ_CORE" --wal-core "$WAL_CORE" "$@" 2>&1 | tee "$EVIDENCE/$label.log"
 }
 run_drill held
 ```
@@ -95,7 +95,7 @@ run_drill operator --operator-cli --continuous-observer
 |异常流程确实触发|取消轮须出现 `cancelled held primary at`；控制方重启轮须出现 `HTTP restart at` 并报告旧主输出计数增加。未命中注入点视作该场景未通过。|
 |切点预读核查|三个操作均查询 `/operations/<id>/reconciliation`，核对 `status=complete`、`counts.missed=0`。若当次候选为空，该轮只覆盖空集合；覆盖预读撤单需记录非空旧主样本、相同 publication/session/end 的新主序号、请求类型及双方业务回报。缺证据或报告仍 pending 时单列未验证。|
 
-报告每轮的版本与 SHA、参数、退出码、三个 cut、两路回报数、成交数、WAL 末序号、失败或跳过项。功能演练的 `--cores` 仅为两个撮合业务线程设置绑核；做性能对比还须核对运行中的线程亲和掩码，把 driver、WAL、探针等独立分核，记录负载及实发率。按 main 与双进程分支相同单合约负载、亲和性、数据、完成率，交替测量吞吐和 p50/p99/p99.9。历史三进程结果保留原拓扑标签。性能口径见 [baseline.md](../perf/baseline.md)。
+报告每轮的版本与 SHA、参数、退出码、三个 cut、两路回报数、成交数、WAL 末序号、失败或跳过项。做性能对比时，用 `/proc/<pid>/task/<tid>/status` 核验 match、seq 和 WAL 线程切换前后的实际亲和掩码，另给 driver 和探针分核，记录负载及实发率。按 main 与双进程分支相同单合约负载、亲和性、数据、完成率，交替测量吞吐和 p50/p99/p99.9。历史三进程结果保留原拓扑标签。性能口径见 [baseline.md](../perf/baseline.md)。
 
 ## 5. 失败与清理
 

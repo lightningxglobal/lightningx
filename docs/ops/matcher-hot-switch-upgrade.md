@@ -8,6 +8,8 @@
 
 配置中的 `versions` 指向预置的可执行发布件；提前按发布流程核验校验和。示例的 `v2.4.1` 放在 `/opt/matcher/releases/v2.4.1/exchange-engine`。`environment.MATCHER_WAL_DIR` 是两槽共用的 WAL 目录；`workers.a/b.MATCHER_DR_DIR` 是各槽独立的快照目录；`control_dir` 存放控制 socket、发布权和操作记录，由运行账号持有、权限 0700。将品种、历史号、驱动目录、绑核改为实际部署值；替换进程所需的数据库等环境由管理服务继承。首次 POST 前，CLI 核对运行配置、目录、所有品种的主备与 epoch。
 
+示例中 A/B 的撮合线程分别绑 CPU 8/2，当前主槽的定序线程绑 CPU 12，WAL 追加和同步线程绑 CPU 14。两槽配置相同的 `ENGINE_SEQUENCE_CORES`，交权后由新主使用该核。多品种按 `SYMBOLS` 顺序配置核列表。按实际 CPU 拓扑避开同一物理核的兄弟线程。启动 C Media Driver 时设置 `AERON_TERM_BUFFER_SPARSE_FILE=false`，启动所有 Aeron 客户端时设置 `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true`。
+
 ### 首次部署与历史迁移
 
 1. 在同一 Aeron 驱动、同一 WAL 历史上配置两个 `exchange-engine`。两槽设置相同的 `SYMBOLS`、`MATCHER_CONTROL_DIR`、`MATCHER_WAL_DIR`、`MATCHER_WAL_HISTORY`、IPC 配置及回报流数量。每个槽设置自己的 `MATCHER_ROLE=a` 或 `b`、`MATCHER_DR_DIR`、`ENGINE_MATCH_CORES` 和 `MATCHER_VERSION`。首次部署还需能读取已迁移的数据库和合约策略。

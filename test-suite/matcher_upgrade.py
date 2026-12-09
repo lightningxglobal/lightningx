@@ -66,6 +66,12 @@ def drill(args, root, cleanup):
             raise ValueError('--cores requires two distinct a,b core numbers')
     else:
         cores = [None]*2
+    for option, variable in [(args.sequence_core, 'ENGINE_SEQUENCE_CORES'), (args.wal_core, 'ENGINE_WAL_CORES')]:
+        if option is not None:
+            env[variable] = str(option)
+    pins = [int(c) for c in cores if c is not None] + [c for c in (args.sequence_core, args.wal_core) if c is not None]
+    if len(set(pins)) != len(pins):
+        raise ValueError('matcher, sequencer and WAL CPUs must be distinct')
     worker_env = {}
     for i, slot in enumerate(('a','b')):
         dr = root/f'dr-{slot}'
@@ -300,6 +306,8 @@ def main():
     for option in ['engine','replacement','pg-writer','driver','probe']:
         parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
     parser.add_argument('--cores', help='optional a,b worker CPU numbers')
+    parser.add_argument('--sequence-core', type=int, help='CPU for the active sequencer')
+    parser.add_argument('--wal-core', type=int, help='CPU for the WAL writer and sync thread')
     parser.add_argument('--phase-timing', action='store_true',
                         help='group command-to-response and receive gaps by observed admin operation')
     parser.add_argument('--restart-admin', action='store_true', help='terminate the HTTP controller and resume the upgrade with its original operation ID')

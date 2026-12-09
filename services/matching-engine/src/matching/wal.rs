@@ -471,17 +471,7 @@ impl InputWal {
         let stalled = Arc::new(AtomicU8::new(0));
         let disk_error = stalled.clone();
         let worker = thread::Builder::new().name("matcher-wal".into()).spawn(move || {
-            // A resumed writer is spawned by a pinned symbol thread. Start with the
-            // process leader's CPU mask before applying the configured writer pin.
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let mut mask: libc::cpu_set_t = std::mem::zeroed();
-                let size = std::mem::size_of_val(&mask);
-                if libc::sched_getaffinity(libc::getpid(), size, &mut mask) != 0
-                    || libc::sched_setaffinity(0, size, &mask) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
+            crate::restore_process_affinity()?;
             crate::pin_current_thread_to_core("ENGINE_WAL_CORES", core_index, "WAL writer");
             use std::os::unix::fs::FileExt;
             let result = drive_pipeline(reader, offset, &progress, &disk_error,

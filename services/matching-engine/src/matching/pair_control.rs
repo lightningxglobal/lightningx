@@ -55,20 +55,25 @@ impl PairRuntime {
         }
     }
 
-    pub(super) fn poll(&mut self, seq: u64, failed: &mut u64) -> Result<Option<(u64, u64, InboundMsg)>> {
-        if !self.accepting() { return Ok(None); }
-        let writer = self.wal.as_mut().unwrap();
-        if !writer.has_capacity()? { return Ok(None); }
-        let next = seq.checked_add(1).context("input sequence exhausted")?;
+    pub(super) fn preparing(&self) -> bool {
+        matches!(self.phase, Phase::Prepared | Phase::Covered | Phase::Armed)
+    }
+
+    pub(super) fn sequence(&mut self, last: u64, local: &mut local_feed::LocalSender,
+        failures: &std::sync::atomic::AtomicU64) -> Result<bool> {
+        let writer = self.wal.as_mut().context("no active WAL writer")?;
+        if !local.ready()? || !writer.has_capacity()? { return Ok(false); }
+        let next = last.checked_add(1).context("input sequence exhausted")?;
         let input = self.input.as_mut().unwrap();
-        let Some(body) = input.poll_active(next)? else { return Ok(None) };
+        let Some(body) = input.poll_active(next)? else { return Ok(false) };
         let frame = body.sequenced(next, now_ns());
         writer.append_frame(next, frame)?;
+        local.push(frame)?;
         input.confirm_admission(next);
         if !replica::send(self.publication.as_ref().unwrap(), self.history, &frame) {
-            *failed += 1;
+            failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(Some(replica::decode(frame.body()).context("invalid OMS input")?))
+        Ok(true)
     }
 
     fn check_shadow(&self) -> Result<()> {
@@ -100,7 +105,14 @@ impl PairRuntime {
                         let grant: Value = if auth.try_exists()? { serde_json::from_slice(&std::fs::read(auth)?)? }
                             else { json!({"owner":null,"epoch":0}) };
                         ensure!(grant["epoch"] == epoch && grant["owner"] != role, "stale preparation epoch");
-                        self.input = Some(PairInput::new(self.client.clone(), &orders_channel(), self.stream)?);
+                        let input = PairInput::new(self.client.clone(), &orders_channel(), self.stream)?;
+                        // Prepare the mapped term buffers while the current primary still serves.
+                        // The peer learns this session only after the new writer holds its grant.
+                        let publication = self.client.add_exclusive_publication("aeron:ipc",
+                            replica::slot_stream(self.stream, 1 - self.slot))
+                            .map_err(|e| anyhow::anyhow!("prepare replication publisher: {e}"))?;
+                        self.input = Some(input);
+                        self.publication = Some(publication);
                         self.phase = Phase::Prepared;
                         self.id = id.to_owned();
                         self.epoch = epoch;
@@ -139,6 +151,7 @@ impl PairRuntime {
                     ensure!(self.phase == Phase::Standby || (same && matches!(self.phase, Phase::Prepared | Phase::Covered)),
                         "cannot cancel target");
                     self.input.take();
+                    self.publication.take();
                     self.shadow_error = None;
                     self.phase = Phase::Standby;
                 }
@@ -189,12 +202,10 @@ impl PairRuntime {
                         let wal = wal::InputWal::resume(&self.wal_dir.join(format!("{}.wal", self.stream)),
                             &self.symbol, self.history, 1, seq, 65_536, self.core)?;
                         let target = 1 - self.slot;
-                        let publisher = self.client.add_exclusive_publication("aeron:ipc", replica::slot_stream(self.stream, target))
-                            .map_err(|e| anyhow::anyhow!("create replication publisher: {e}"))?;
+                        let publisher = self.publication.as_ref().context("missing prepared replication publisher")?;
                         control::store(&replica::session_path(&self.wal_dir, self.stream, target),
                             &json!([self.history, epoch, publisher.session_id()]))?;
                         self.writer = Some(writer);
-                        self.publication = Some(publisher);
                         self.wal = Some(wal);
                         self.epoch = epoch;
                         self.cut = seq;
@@ -237,6 +248,25 @@ impl PairRuntime {
 #[cfg(test)]
 mod tests {
     use super::Phase;
+
+    #[test]
+    #[ignore = "requires an isolated Aeron IPC driver"]
+    fn prepared_replication_publication_stays_silent_until_grant_and_drops_on_cancel() {
+        use super::*;
+        let client = Arc::new(AeronClient::new(&aeron_dir()).unwrap());
+        let dir = PathBuf::from(std::env::var_os("AERON_DIR").unwrap());
+        let mut owner = PairRuntime::new(client, dir.clone(), dir.clone(), "BTC_USDT".into(), 0, 709019, 4, 0);
+        let mut depth = 0;
+        let prepare = json!({"cmd":"prepare","id":"candidate","epoch":0});
+        owner.command(&prepare, 0, true, &mut depth).unwrap();
+        let prepared = owner.publication.as_ref().expect("prepare must create the publication").session_id();
+        owner.command(&prepare, 0, true, &mut depth).unwrap();
+        assert_eq!(owner.publication.as_ref().unwrap().session_id(), prepared);
+        assert!(!owner.owns_writer() && !owner.accepting());
+        assert!(!replica::session_path(&dir, 709019, 1).exists());
+        owner.command(&json!({"cmd":"cancel","id":"candidate","epoch":0}), 0, true, &mut depth).unwrap();
+        assert!(owner.publication.is_none());
+    }
 
     #[test]
     fn changed_publications_revoke_an_earlier_coverage_acknowledgement() {

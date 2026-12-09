@@ -3,6 +3,8 @@ use super::*;
 mod decode;
 mod control;
 mod pair_control;
+mod local_feed;
+mod pair_thread;
 mod guards;
 mod publish;
 mod replica;

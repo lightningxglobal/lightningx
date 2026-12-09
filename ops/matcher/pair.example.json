@@ -6,6 +6,9 @@
   "environment": {
     "AERON_DIR": "/dev/shm/matcher-aeron",
     "AERON_TRANSPORT": "ipc",
+    "AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY": "true",
+    "ENGINE_SEQUENCE_CORES": "12",
+    "ENGINE_WAL_CORES": "14",
     "MATCHER_WAL_HISTORY": "731",
     "MATCHER_WAL_DIR": "/var/lib/matcher/input"
   },

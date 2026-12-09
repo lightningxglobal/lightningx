@@ -66,15 +66,17 @@ pub(crate) fn spawn_symbol_thread(
                 wal::InputWal::create(&path, &symbol, history, 1, 65_536, core_index)
                     .unwrap_or_else(|err| panic!("[{symbol}] create input WAL at {}: {err}", path.display()))
             });
+            let orders_stream = orders_stream_for_symbol(&symbol);
+            let history = std::env::var("MATCHER_WAL_HISTORY").ok().map(|s| s.parse().expect("numeric WAL history id"));
+            let wal_dir = std::env::var_os("MATCHER_WAL_DIR").map(PathBuf::from);
+            let mut pair = slot.map(|s| pair_thread::PairThread::spawn(control_dir.clone().unwrap(), wal_dir.clone().unwrap(),
+                symbol.clone(), s, orders_stream, history.unwrap(), core_index).expect("spawn symbol sequencer"));
             pin_current_thread_to_core("ENGINE_MATCH_CORES", core_index, "matching");
             let snapshot_pool_thread = pool; // T4: PG handle for periodic save
             let client = Arc::new(AeronClient::new(&aeron_dir()).expect("AeronClient"));
-            let orders_stream = orders_stream_for_symbol(&symbol);
             let standby = role.as_deref() == Some("standby") || slot.is_some();
             let mut subscriber = (!standby).then(|| AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
                 .unwrap_or_else(|e| panic!("[{symbol}] subscriber: {e}")));
-            let history = std::env::var("MATCHER_WAL_HISTORY").ok().map(|s| s.parse().expect("numeric WAL history id"));
-            let wal_dir = std::env::var_os("MATCHER_WAL_DIR").map(PathBuf::from);
             let replica_session_file = wal_dir.as_ref().map(|dir| dir.join(format!("{orders_stream}.session")));
             let replica_session = if standby && slot.is_none() { replica_session_file.as_ref().map(|path|
                 std::fs::read_to_string(path).expect("read WAL source session").parse().expect("WAL source session"))
@@ -313,8 +315,6 @@ pub(crate) fn spawn_symbol_thread(
                 sessions.push(trade.stream_session());
                 control::output_identity(&aeron_dir(), &sessions).expect("identify required output publications")
             });
-            let mut pair = slot.map(|s| pair_control::PairRuntime::new(client.clone(), control_dir.clone().unwrap(),
-                wal_dir.clone().unwrap(), symbol.clone(), s, orders_stream, history.unwrap(), core_index));
             let mut execution_log = execution_path.as_ref().map(|path| {
                 ExecutionLog::open(path)
                     .unwrap_or_else(|error| panic!("[{symbol}] open execution log: {error}"))
@@ -384,7 +384,10 @@ pub(crate) fn spawn_symbol_thread(
 
             loop {
                 if let (Some(admin), Some(pair)) = (&endpoint, &mut pair) {
-                    pair.shadow_work();
+                    pair.check_worker().expect("symbol sequencer failed");
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        pair.stop_intake(seq).expect("stop sequencer intake");
+                    }
                     admin.serve(|req| {
                         use anyhow::ensure;
                         let drained = !pending_outputs.load(std::sync::atomic::Ordering::Relaxed);
@@ -400,7 +403,7 @@ pub(crate) fn spawn_symbol_thread(
                             })?;
                         }
                         let mut state = pair.command(req, seq, drained, &mut depth_seq)?;
-                        state.as_object_mut().unwrap().extend(serde_json::json!({"drained":drained, "outputs":ou_seqs,
+                        state.as_object_mut().unwrap().extend(serde_json::json!({"outputs":ou_seqs,
                             "publications":output_identity, "depth":depth_seq, "pid":std::process::id(),
                             "symbols":std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".into())
                                 .split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
@@ -415,8 +418,8 @@ pub(crate) fn spawn_symbol_thread(
                     pending_outputs.store(!drained, std::sync::atomic::Ordering::Relaxed);
                     if !drained { continue; }
                 }
-                if dr_store.is_some() && stop.load(std::sync::atomic::Ordering::Acquire) {
-                    if let Some(pair) = &mut pair { pair.shutdown(seq).expect("finish primary WAL"); }
+                if dr_store.is_some() && stop.load(std::sync::atomic::Ordering::Acquire)
+                    && pair.as_mut().is_none_or(|p| p.finish_if_drained(seq, true).expect("finish sequencer WAL")) {
                     let (dir, id) = dr_store.as_ref().unwrap();
                     dr_source.as_mut().unwrap().sync_through(seq).expect("sync WAL through standby snapshot");
                     let snapshot = dr_snapshot::Snapshot { sequence: seq, book: engine.snapshot_fifo(),
@@ -551,7 +554,7 @@ pub(crate) fn spawn_symbol_thread(
                     None => Some(0),
                     Some(h) => h.current_epoch(),
                 };
-                let live = (!standby || pair.as_ref().is_some_and(|p| p.accepting())) && replay_sub.is_none()
+                let live = (!standby || pair.as_ref().is_some_and(|p| p.owns_writer())) && replay_sub.is_none()
                     && journal_pending.is_empty()
                     && leader_epoch.is_some();
                 // Boot closes: every response stream (the engine cannot
@@ -626,7 +629,7 @@ pub(crate) fn spawn_symbol_thread(
                         (msg, Some(timestamp))
                     } else if let Some(source) = &mut dr_source {
                         let input = if let Some(owner) = pair.as_mut().filter(|p| p.owns_writer()) {
-                            owner.poll(seq, &mut failed).expect("sequence raw OMS input")
+                            owner.poll(seq).expect("receive local sequenced input")
                         } else { source.poll(seq).expect("recover sequenced input") };
                         let Some((next, ts, msg)) = input else { break };
                         seq = next;
@@ -1210,6 +1213,7 @@ pub(crate) fn spawn_symbol_thread(
                     counts.hash(&mut digest);
                     (last_trade_ticks, halted, breaker.window_start_ns, breaker.window_open_ticks,
                         breaker.halted_until_ns, &ou_seqs).hash(&mut digest);
+                    let failed = pair.as_ref().map_or(failed, |p| p.failures());
                     tracing::info!("replica-proof symbol={symbol} seq={seq} failed={failed} trades={} book={} digest={:016x}",
                         book.trade_sequence, book.orders.len(), digest.finish());
                     proof_at = None;
@@ -1325,7 +1329,7 @@ pub(crate) fn spawn_symbol_thread(
                 let now = Instant::now();
                 let mut did_work = batch_count > 0;
                 // A halted (crossed) book is not published as market data.
-                if live && !halted && now.duration_since(last_depth) >= depth_interval {
+                if live && pair.as_ref().is_none_or(|p| p.accepting()) && !halted && now.duration_since(last_depth) >= depth_interval {
                     last_depth = now;
                     depth_seq += 1;
                     let mut snap = DepthSnapshotEvent::new(now_ns(), depth_seq);

@@ -6,7 +6,8 @@ static WORKERS: std::sync::Mutex<Vec<thread::JoinHandle<()>>> = std::sync::Mutex
 
 fn spawn_writer(f: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
     let worker = thread::Builder::new().name("matcher-cut-audit".into()).spawn(move || {
-        if let Err(error) = f() { tracing::error!("write handoff audit: {error}"); }
+        let result = crate::restore_process_affinity().map_err(anyhow::Error::from).and_then(|()| f());
+        if let Err(error) = result { tracing::error!("write handoff audit: {error}"); }
     })?;
     let mut workers = WORKERS.lock().map_err(|_| anyhow::anyhow!("audit registry poisoned"))?;
     workers.retain(|old| !old.is_finished());
@@ -119,5 +120,34 @@ impl Admissions {
         if end >= horizon { self.horizons.remove(&publication); }
         let row = Admission { publication, session, end, seq, within_horizon: end <= horizon };
         self.tx.send(row).is_err() || self.horizons.is_empty()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_writer_leaves_the_parent_sequencer_cpu() {
+        fn allowed(path: &str) -> String {
+            fs::read_to_string(path).unwrap().lines()
+                .find_map(|s| s.strip_prefix("Cpus_allowed_list:")).unwrap().trim().to_owned()
+        }
+        let leader_cpus = allowed("/proc/self/status");
+        let (result, reply) = mpsc::channel();
+        let expected = leader_cpus.clone();
+        thread::spawn(move || {
+            let first = expected.split([',','-']).next().unwrap().parse::<usize>().unwrap();
+            unsafe {
+                let mut mask: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(first, &mut mask);
+                assert_eq!(libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &mask), 0);
+            }
+            spawn_writer(move || {
+                result.send(allowed("/proc/thread-self/status"))?;
+                Ok(())
+            }).unwrap();
+        }).join().unwrap();
+        assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), leader_cpus);
     }
 }

@@ -406,14 +406,8 @@ impl RiskEngine {
 
                 let new_status = if used_margin == 0 {
                     RiskStatus::Normal
-                } else if equity <= 0 {
-                    RiskStatus::Bankruptcy
-                } else if equity <= maintenance_margin {
-                    RiskStatus::LiquidationPending
-                } else if equity * 2 < 3 * maintenance_margin {
-                    RiskStatus::MarginCall
                 } else {
-                    RiskStatus::Normal
+                    crate::risk::assessment::margin_status(i128::from(equity), i128::from(maintenance_margin))
                 };
 
                 Some(Update {

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::{AeronClient, Error, Pub};
 use liquidator::command::{COMMAND_STREAM, LiquidationCommand};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
-use liquidator::{Decision, assess, roster::Roster, wire::{AccountFrame, Sweep}};
+use liquidator::{Decision, assess, roster::Roster, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
+use std::cell::RefCell;
 use lightning_domain::risk::RiskStatus;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,12 +24,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => return Err(e.into()),
     };
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
-    let mut roster = if record_adl || output.is_none() {
+    let roster = if record_adl || output.is_none() {
         match std::env::var("OMS_SHARD_COUNT") {
         Ok(value) => {
             let count = value.parse::<u16>()?;
             if !(1..=100).contains(&count) { return Err("invalid OMS_SHARD_COUNT".into()); }
-            Some(Roster::new(count))
+            let roster = Roster::new(count);
+            Some(if output.is_none() { roster.with_isolated_marks() } else { roster })
         }
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
@@ -43,14 +45,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => None,
     };
+    let roster = RefCell::new(roster);
+    let shadow = output.is_none();
+    let mut marks = if shadow {
+        Some(client.add_local_subscription(&channel, MARK_STREAM, 64, |bytes| {
+            let Some(frame) = MarkFrame::decode(bytes) else { return };
+            if let Some(roster) = roster.borrow_mut().as_mut() {
+                let accounts = roster.isolated_crossings(frame, Instant::now(), Duration::from_millis(500));
+                log_isolated_crossings(frame, &accounts);
+            }
+        })?)
+    } else {
+        None
+    };
     let mut last_case_enqueued = None;
     let mut retry_ioc = BTreeSet::new();
     let mut terminal_iocs = BTreeMap::new();
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, 64, |bytes| {
         if let Some(sweep) = Sweep::decode(bytes) {
-            if let Some(roster) = roster.as_mut() {
+            if let Some(roster) = roster.borrow_mut().as_mut() {
                 let now = Instant::now();
-                roster.complete(sweep, now);
+                for (_, (quote, accounts)) in roster.complete(sweep, now) {
+                    log_isolated_crossings(quote, &accounts);
+                }
                 {
                     let max_age = Duration::from_millis(500);
                     retry_ioc.clear();
@@ -121,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         frame.trading_account_no, frame.account_version);
                     }
                 }
-                if let Some(roster) = roster.as_mut() {
+                if let Some(roster) = roster.borrow_mut().as_mut() {
                     roster.account(frame, Instant::now());
                 }
             }
@@ -130,14 +147,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     loop {
         client.do_work();
-        match input.poll() {
-            0 => std::thread::sleep(Duration::from_micros(100)),
-            n if n < 0 => return Err("liquidator state subscription poll failed".into()),
-            _ => {}
+        let account_frames = input.poll();
+        let mark_frames = marks.as_mut().map_or(0, |marks| marks.poll());
+        if account_frames < 0 || mark_frames < 0 {
+            return Err("liquidator state or mark subscription poll failed".into());
+        }
+        if account_frames == 0 && mark_frames == 0 {
+            std::thread::sleep(Duration::from_micros(100));
         }
     }
 }
 
+
+fn log_isolated_crossings(frame: MarkFrame, accounts: &[i64]) {
+    if !accounts.is_empty() {
+        eprintln!("liquidator shadow isolated mark owner={} epoch={} sequence={} symbol={:?} price={:?} accounts={accounts:?}",
+            frame.owner, frame.epoch, frame.sequence, frame.symbol, frame.price_ticks);
+    }
+}
 
 fn send_ioc(publisher: &mut impl Pub, command: LiquidationCommand) {
     match publisher.send(&command.encode()) {

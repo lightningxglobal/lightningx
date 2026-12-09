@@ -22,7 +22,7 @@ def run(driver, oms_test, liquidator):
     with tempfile.TemporaryDirectory(prefix="liquidator-ipc-") as tmp, ExitStack() as resources:
         root = Path(tmp)
         env = dict(os.environ, AERON_DIR=str(root / "aeron"), AERON_THREADING_MODE="SHARED",
-                   LIQUIDATOR_STATE_CHANNEL="aeron:ipc?term-length=1m", LIQUIDATOR_OWNER_EPOCH="2")
+                   LIQUIDATOR_STATE_CHANNEL="aeron:ipc?term-length=1m", LIQUIDATOR_OWNER_EPOCH="2", OMS_SHARD_COUNT="2")
         children = {}
 
         def start(name, *args):
@@ -47,10 +47,18 @@ def run(driver, oms_test, liquidator):
                       "runtime::liquidator_link::tests::publish_insolvent_owner_over_ipc")
         until(lambda: any("owner=1 epoch=2" in line and "user=7 account=0" in line
                           and "status: Bankruptcy" in line for line in (root / "shadow").read_text().splitlines()))
+        until(lambda: any("shadow isolated mark owner=1 epoch=2" in line
+                          and "price=Some(98000) accounts=[7]" in line
+                          for line in (root / "shadow").read_text().splitlines()))
+        owner.stdin.write(b"test a short-lived price move\n")
+        owner.stdin.flush()
+        until(lambda: any("shadow isolated mark owner=1 epoch=2" in line
+                          and "price=Some(97000) accounts=[7]" in line
+                          for line in (root / "shadow").read_text().splitlines()))
         owner.stdin.close()
         if owner.wait(timeout=3) != 0:
             raise RuntimeError((root / "owner").read_text())
-        print("OMS shard 1 published user 7 and liquidator detected bankruptcy over IPC")
+        print("OMS shard 1 published user 7 and liquidator detected bankruptcy and a short-lived isolated mark crossing over IPC")
 
 
 if __name__ == "__main__":

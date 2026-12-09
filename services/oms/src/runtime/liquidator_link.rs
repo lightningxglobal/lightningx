@@ -5,7 +5,7 @@ use lightning_domain::risk::RiskEngine;
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::pack_str;
-use liquidator::{MarginMode, Position, wire::{AccountFrame, STATE_STREAM, Sweep}};
+use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
@@ -20,10 +20,7 @@ fn snapshot(
     let mut positions = Vec::new();
     for &(symbol, notional_scale) in symbols {
         let Some(p) = engine.positions.get(&(user_id, symbol)).map(|p| p.clone()) else { continue };
-        let current = engine.mark_updated_symbols.get(&symbol)
-            .is_some_and(|m| m.at.elapsed() <= max_age)
-            && !engine.posted_mark_is_stale(&symbol) && !engine.mark_disputed(&symbol);
-        let mark_ticks = current.then(|| engine.mark_prices.get(&symbol).map(|m| *m)).flatten();
+        let mark_ticks = engine.liquidation_mark_ticks(&symbol, max_age);
         let mode = if engine.is_isolated(user_id, &symbol) {
             MarginMode::Isolated { collateral_atoms: p.initial_margin }
         } else {
@@ -64,6 +61,7 @@ pub(super) fn start_shadow(
     let epoch: u64 = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
     anyhow::ensure!(epoch > 0 && !channel.is_empty(), "invalid liquidator shadow configuration");
     let symbols = configured_symbols(configured);
+    start_mark_publication(engine.clone(), &symbols, channel.clone(), shard, epoch, max_age)?;
     std::thread::Builder::new().name("liq-state".into()).spawn(move || {
         let run = || -> anyhow::Result<()> {
             let client = AeronClient::new(&aeron_dir())?;
@@ -115,6 +113,90 @@ pub(super) fn start_shadow(
         };
         if let Err(e) = run() {
             tracing::error!(error = %e, "liquidator shadow state publisher stopped");
+        }
+    })?;
+    Ok(())
+}
+
+fn start_mark_publication(
+    engine: Arc<RiskEngine>, symbols: &[([u8; 16], i64)], channel: String,
+    owner: u16, epoch: u64, max_age: Duration,
+) -> anyhow::Result<()> {
+    let symbols: Vec<_> = symbols.iter().map(|(symbol, _)| *symbol).collect();
+    let mut notices = engine.subscribe_mark_notices();
+    std::thread::Builder::new().name("liq-mark".into()).spawn(move || {
+        let mut run = || -> anyhow::Result<()> {
+            use tokio::sync::broadcast::error::TryRecvError;
+
+            let client = AeronClient::new(&aeron_dir())?;
+            let mut publication = client.add_exclusive_publication(&channel, MARK_STREAM)?;
+            let mut sequence = 0;
+            let mut pending = std::collections::VecDeque::new();
+            let mut last_sent = std::collections::BTreeMap::new();
+            let mut connected = false;
+            let mut next_expiry_check = std::time::Instant::now();
+            loop {
+                client.do_work();
+                let mut sent = 0;
+                if publication.is_connected() {
+                    if !connected {
+                        pending.push_front(([0; 16], None));
+                        connected = true;
+                    }
+                    for _ in 0..256 {
+                        let (symbol, price_ticks) = match pending.pop_front() {
+                            Some(event) => event,
+                            None => match notices.try_recv() {
+                                Ok(event) => event,
+                                Err(TryRecvError::Lagged(_)) => ([0; 16], None),
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Closed) => return Ok(()),
+                            },
+                        };
+                        let frame = MarkFrame { owner, epoch, sequence: sequence + 1, symbol, price_ticks };
+                        match publication.send(&frame.encode()) {
+                            Ok(()) => {
+                                sequence = frame.sequence;
+                                sent += 1;
+                                if symbol == [0; 16] {
+                                    last_sent.clear();
+                                    next_expiry_check = std::time::Instant::now();
+                                } else {
+                                    last_sent.insert(symbol, price_ticks);
+                                }
+                            }
+                            Err(Error::NotConnected | Error::BackPressured) => {
+                                pending.push_front((symbol, price_ticks));
+                                break;
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    let now = std::time::Instant::now();
+                    if pending.is_empty() && notices.is_empty() && now >= next_expiry_check {
+                        for &symbol in &symbols {
+                            let price = engine.liquidation_mark_ticks(&symbol, max_age);
+                            match last_sent.get(&symbol) {
+                                None => pending.push_back((symbol, price)),
+                                Some(Some(_)) if price.is_none() => pending.push_back((symbol, None)),
+                                _ => {}
+                            }
+                        }
+                        next_expiry_check = now + Duration::from_millis(100);
+                    }
+                } else {
+                    // Queue data accumulated while disconnected is not a current quote.
+                    connected = false;
+                    pending.clear();
+                    notices = notices.resubscribe();
+                }
+                if sent == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        if let Err(error) = run() {
+            tracing::error!(%error, "liquidator mark publisher stopped");
         }
     })?;
     Ok(())
@@ -548,13 +630,18 @@ mod tests {
         let engine = RiskEngine::new();
         let symbol = pack_str("BTC_USDT");
         engine.initialize_account(7, 1_000);
+        engine.set_isolated_markets([(7, symbol)]).unwrap();
         engine.on_fill(7, symbol, Side::Buy, 100_000, 1, 1_000, 1_000_000, 10, 50, 0);
         engine.set_mark_price(symbol, 98_000, 1_000_000);
-        start_shadow(engine, crate::gateway_link::new_user_locks(), 1, 2, "BTC_USDT",
+        start_shadow(engine.clone(), crate::gateway_link::new_user_locks(), 1, 2, "BTC_USDT",
             Duration::from_secs(30)).unwrap();
-        // The IPC harness closes stdin after receiving the decision.
         let mut line = String::new();
-        std::io::stdin().read_line(&mut line).unwrap();
+        if std::io::stdin().read_line(&mut line).unwrap() != 0 {
+            for ticks in [102_000, 97_000, 102_000] {
+                engine.set_mark_price(symbol, ticks, 1_000_000);
+            }
+            std::io::stdin().read_line(&mut line).unwrap();
+        }
     }
 
 }

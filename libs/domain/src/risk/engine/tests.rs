@@ -2406,3 +2406,20 @@ fn adl_reservation_blocks_new_orders_and_withdrawals_until_released() {
     engine.release_adl_account(uid);
     assert_eq!(engine.check_and_reserve_margin(uid, 1), Ok(1));
 }
+
+#[test]
+fn mark_notices_keep_short_lived_accepted_moves_and_disputes() {
+    let engine = RiskEngine::new();
+    let symbol = btc_sym();
+    let mut notices = engine.subscribe_mark_notices();
+    for price in [100, 85, 100] {
+        engine.set_mark_price(symbol, price, NOTIONAL_SCALE);
+    }
+    let epoch = engine.dispute_mark(symbol);
+    engine.clear_mark_dispute(symbol, epoch);
+    let actual: Vec<_> = std::iter::from_fn(|| notices.try_recv().ok()).collect();
+    assert_eq!(actual, [
+        (symbol, Some(100)), (symbol, Some(85)), (symbol, Some(100)),
+        (symbol, None), (symbol, Some(100)),
+    ]);
+}

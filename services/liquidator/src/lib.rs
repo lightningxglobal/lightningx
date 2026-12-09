@@ -7,7 +7,7 @@ pub enum MarginMode {
     Portfolio,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Position {
     pub symbol: [u8; 16],
     pub mode: MarginMode,
@@ -169,3 +169,4 @@ pub mod adl;
 pub mod wire;
 pub mod command;
 pub mod roster;
+mod isolated_index;

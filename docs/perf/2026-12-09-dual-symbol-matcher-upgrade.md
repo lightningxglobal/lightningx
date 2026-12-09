@@ -1,8 +1,8 @@
 # Linux 88 双 OMS、双合约撮合滚动升级测试
 
-测试版本为 `9bf8da9`。两个 Gateway 对接两个按账户分片的 OMS。同一负载进程中的两条真实 WebSocket 连接各自交替向 BTC_USDT 和 ETH_USDT 发 GTC 买单，每个合约由独立的一对主备撮合承载。两套主备共用 Aeron IPC Media Driver，各自持有 WAL、快照和控制目录。客户端从开始发送 WebSocket 委托计时，到首次收到同一笔委托的 OPEN 为止。PG 排空及对账在客户端计时结束后进行。
+原始测试版本为 `9bf8da9`。两个 Gateway 对接两个按账户分片的 OMS。同一负载进程中的两条真实 WebSocket 连接各自交替向 BTC_USDT 和 ETH_USDT 发 GTC 买单，每个合约由独立的一对主备撮合承载。两套主备共用 Aeron IPC Media Driver，各自持有 WAL、快照和控制目录。客户端从开始发送 WebSocket 委托计时，到首次收到同一笔委托的 OPEN 为止。PG 排空及对账在客户端计时结束后进行。
 
-**升级验收发现退出故障。** 在 72 万笔升级轮中，BTC 对外持续服务，委托和持久化对账通过，但被替换的两个进程在收到 SIGINT 时均触发 panic，报告 WAL 排空失败。管理接口仍返回 HTTP 200、阶段为 `done`。该轮的业务数据可用于衡量升级抖动，进程退出验收失败。
+**原版本升级验收发现退出故障。** 修复后的两轮 72 万笔复测结果见本文件末节。 在 72 万笔升级轮中，BTC 对外持续服务，委托和持久化对账通过，但被替换的两个进程在收到 SIGINT 时均触发 panic，报告 WAL 排空失败。管理接口仍返回 HTTP 200、阶段为 `done`。该轮的业务数据可用于衡量升级抖动，进程退出验收失败。
 
 ## 路由与持久化验收
 
@@ -61,6 +61,26 @@ finish sequencer WAL: sequencer has outstanding local input or outputs
 Error: failed to drain input WAL for ["BTC_USDT"]
 ```
 
-撮合工作循环先检查停止标志并调用 `stop_intake`，稍后再次读取同一标志并调用 `finish_if_drained`。SIGINT 在两次读取之间到达时，工作线程可能先发送 Finish；定序线程要求先收到 Stop。该路径可解释日志中的错误，尚未用确定性调度复现。管理端等到旧进程退出就继续拉起新进程，缺少对正常排空完成的确认。72 万轮的对账证明该轮最终业务记录完整，无法据此把这次异常退出判为正常。[symbol_thread.rs](../../services/matching-engine/src/matching/symbol_thread.rs) · [pair_thread.rs](../../services/matching-engine/src/matching/pair_thread.rs) · [matcher_admin.py](../../scripts/matcher_admin.py)
+撮合工作循环先检查停止标志并调用 `stop_intake`，稍后再次读取同一标志并调用 `finish_if_drained`。SIGINT 在两次读取之间到达时，工作线程可能先发送 Finish；定序线程要求先收到 Stop。后续在 88 上用确定性回归测试重现了这一时序，见下文停机修复。管理端等到旧进程退出就继续拉起新进程，缺少对正常排空完成的确认。72 万轮的对账证明该轮最终业务记录完整，无法据此把这次异常退出判为正常。[symbol_thread.rs](../../services/matching-engine/src/matching/symbol_thread.rs) · [pair_thread.rs](../../services/matching-engine/src/matching/pair_thread.rs) · [matcher_admin.py](../../scripts/matcher_admin.py)
 
 在有完整 PG 和 WAL 对账的两对中，升级轮整轮 OPEN 吞吐率（笔/秒）分别比正常轮低 0.27% 和 0.69%。交权时段内，与窗口重叠的最长相邻 OPEN 间隔分别为 BTC 128.14 / 138.48 ms、ETH 3.15 / 3.13 ms；上述 48 万笔重复轮对应 BTC 147.40 ms、ETH 5.63 ms。整体吞吐受客户端发单节拍约束，合约级回报间隔更直接地反映本次交权的用户影响。
+
+## 停机修复与回归
+
+旧进程收到 SIGINT 的这一轮，即使第一次检查停止标志时仍为 false，结束定序前也必须先让定序线程停止接单并返回切点。修复把这个顺序放入 `finish_if_drained` 自身，取得切点的操作可重复调用。撮合按原规则继续处理切点前的委托和待发回报。新增控制交互只在停机时执行。[pair_thread.rs](../../services/matching-engine/src/matching/pair_thread.rs)
+
+管理端在替换旧槽时核对正常退出。新版撮合在所有合约线程成功完成 WAL 和快照收尾、审计线程结束后，才落盘本次停机回执。管理端遇到非零退出码、回执不匹配或确定无法核实的旧槽退出时，会记录 `failed_stop`、故障槽及原因，并拒绝将本次操作标为完成。运维恢复静默备机的步骤见 [matcher-hot-switch-upgrade.md](../ops/matcher-hot-switch-upgrade.md)。
+
+在两个独立的真实双 OMS、双合约测试中，分别对待替换的原备 B、已交权的原主 A 注入 SIGKILL。管理接口均返回 HTTP 409，记录旧进程退出码 -9；重复提交同一编号仍失败。两次都是当前授权主机继续服务，故障前后各四笔委托均 OPEN 并留存于 PG。
+
+在相同 CPU 绑定、IPC 驱动预分配和客户端预触页设置下，以修复后的 release 重跑正常轮和两次 BTC 滚动升级。每轮预热 1 万笔，正式发送 72 万笔，每笔均收到 OPEN。表中时延从客户端发单算到首次收到该笔 OPEN。
+
+| 场景 | OPEN/秒 | OPEN P50 | OPEN P99 | OPEN P99.9 | 升级请求耗时 | 交权窗口 |
+|---|---:|---:|---:|---:|---:|---:|
+| 正常 | 77,964 | 102.232 µs | 10.643 ms | 28.546 ms | — | — |
+| BTC 升级 1 | 77,038 | 139.603 µs | 6.919 ms | 106.424 ms | 6.046 s | 125.702 ms |
+| BTC 升级 2 | 77,403 | 135.846 µs | 6.569 ms | 120.020 ms | 6.004 s | 142.627 ms |
+
+升级轮吞吐较正常轮分别低 1.19% 和 0.72%。交权窗口内，BTC 相邻 OPEN 的最长间隔分别为 122.48 ms、137.49 ms，同时段 ETH 分别为 2.63 ms、3.15 ms。每轮含预热的四条 OMS → 合约路由各有 182,500 笔，PG 逐笔对账完整，两个合约的主备最终序号均为 365,000。两次升级均在持续发单期间完成，ETH 两个 PID 保持稳定；BTC 四个被替换的原进程均由父进程独立取得退出码 0，两轮管理记录都确认两个旧槽完成正常停机，切换审计均报告漏单 0。两次压测的替换前后均使用修复版二进制，SHA-256 为 `f60a15c18b1e33c622d3907c04d1a61453f0f79425a7e22a5a73acdb264e8555`。
+
+另用运维 CLI 将实际旧版本 `9bf8da9` 升至修复版，持续观察撮合输出，升级完成后两版从 WAL 均重放到序号 45,584。单独在备槽停机阶段重启管理进程，原主在此期间继续发出回报，同一操作编号恢复执行，两槽最终均重放至 37,518。后续升级验收同时核查业务对账、被替换进程的退出状态和管理端结果。

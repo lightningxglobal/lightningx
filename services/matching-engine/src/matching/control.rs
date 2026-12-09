@@ -129,9 +129,84 @@ pub(super) fn store(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
+type SymbolWorker = (String, std::thread::JoinHandle<()>);
+
+/// SIGINT/SIGTERM also serve unmanaged operator stops. Only an operation
+/// addressed to this worker receives a durable completion acknowledgement.
+fn stop_request(root: &Path, slot: &str, workers: &[SymbolWorker]) -> Result<Option<(PathBuf, Value)>> {
+    let path = root.join(format!("{slot}.stop-request.json"));
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let request: Value = serde_json::from_slice(&bytes)?;
+    if request["slot"] != slot || request["pid"] != std::process::id() { return Ok(None); }
+    let stat = std::fs::read_to_string("/proc/self/stat")?;
+    let birth = stat.rsplit_once(')').and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .context("cannot read matcher process birth")?;
+    if request["birth"] != birth { return Ok(None); }
+    let token = request["token"].as_str().context("missing managed stop token")?;
+    ensure!(token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()), "invalid managed stop token");
+    let mut hosted: Vec<&str> = workers.iter().map(|(s, _)| s.as_str()).collect();
+    hosted.sort_unstable();
+    ensure!(request["symbols"] == serde_json::json!(hosted), "managed stop symbol set differs");
+    Ok(Some((root.join(format!("{slot}.stopped.json")), request)))
+}
+
+pub(crate) fn drain_and_confirm_stop(
+    stop: &AtomicBool, workers: Vec<SymbolWorker>, managed: Option<(&Path, &str)>,
+) -> Result<()> {
+    let receipt = managed.map(|(root,slot)| stop_request(root,slot,&workers)).transpose();
+    stop.store(true, Ordering::Release);
+    let mut failed = Vec::new();
+    for (symbol, worker) in workers {
+        if worker.join().is_err() { failed.push(symbol); }
+    }
+    super::finish_audits()?;
+    ensure!(failed.is_empty(), "failed to drain input WAL for {failed:?}");
+    if let Some((path, request)) = receipt?.flatten() { store(&path, &request)?; }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_receipt_requires_this_process_and_all_symbol_workers() {
+        let dir = std::env::temp_dir().join(format!("matcher-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let symbols = ["ETH_USDT".to_owned(), "BTC_USDT".to_owned()];
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let birth = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap();
+        let mut req = serde_json::json!({"slot":"b","pid":std::process::id(),"birth":birth,
+            "symbols":["BTC_USDT","ETH_USDT"],"token":uuid::Uuid::new_v4().simple().to_string()});
+        let path = dir.join("b.stop-request.json");
+        let receipt = dir.join("b.stopped.json");
+        let stopping = AtomicBool::new(false);
+        let managed = Some((dir.as_path(), "b"));
+        store(&path, &req).unwrap();
+        let workers = vec![(symbols[0].clone(),std::thread::spawn(|| {})),
+            (symbols[1].clone(),std::thread::spawn(|| panic!("injected snapshot failure")))];
+        assert!(drain_and_confirm_stop(&stopping, workers, managed).is_err());
+        assert!(!receipt.exists());
+        req["birth"] = "old-process".into();
+        store(&path, &req).unwrap();
+        drain_and_confirm_stop(&stopping, Vec::new(), managed).unwrap();
+        assert!(!receipt.exists());
+        req["birth"] = birth.into();
+        store(&path, &req).unwrap();
+        let workers = symbols.iter().map(|s| (s.clone(),std::thread::spawn(|| {}))).collect();
+        drain_and_confirm_stop(&stopping, workers, managed).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(receipt).unwrap()).unwrap(), req);
+    }
 
     #[test]
     fn control_transports_a_cut_with_many_independent_oms_images() {

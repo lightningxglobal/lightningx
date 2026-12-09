@@ -1018,13 +1018,9 @@ async fn main() -> anyhow::Result<()> {
             signal?;
             tracing::info!("Shutting down exchange engine...");
             if std::env::var_os("MATCHER_WAL_DIR").is_some() {
-                stop.store(true, std::sync::atomic::Ordering::Release);
-                let mut failed = Vec::new();
-                for (symbol, worker) in handles {
-                    if worker.join().is_err() { failed.push(symbol); }
-                }
-                matching::finish_audits()?;
-                anyhow::ensure!(failed.is_empty(), "failed to drain input WAL for {failed:?}");
+                let control = std::env::var_os("MATCHER_CONTROL_DIR").map(PathBuf::from);
+                let slot = replica_role.as_deref().filter(|_| managed);
+                matching::drain_and_confirm_stop(&stop, handles, control.as_deref().zip(slot))?;
             }
             Ok(())
         }

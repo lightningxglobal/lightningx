@@ -406,7 +406,7 @@ pub(crate) fn spawn_symbol_thread(
                         let mut state = pair.command(req, seq, drained, &mut depth_seq)?;
                         state.as_object_mut().unwrap().extend(serde_json::json!({"outputs":ou_seqs,
                             "publications":output_identity, "depth":depth_seq, "pid":std::process::id(),
-                            "symbols":hosted_symbols,
+                            "symbols":hosted_symbols, "stop_receipt_version":1,
                             "version":std::env::var("MATCHER_VERSION").ok()}).as_object().unwrap().clone());
                         Ok(state)
                     });

@@ -6,6 +6,8 @@
 
 在撮合主机用运行撮合服务的账号操作。将仓库的 `scripts/` 加入 PATH（或直接执行 `./scripts/matcher-ops`）。首次部署从 [pair.example.json](../../ops/matcher/pair.example.json) 填好 `/etc/matcher/pair.json`，管理服务和 CLI 读取同一文件。运行 `python3 scripts/matcher_admin.py /etc/matcher/pair.json` 提供本机 HTTP 服务。已有管理服务须部署支持 `GET /pair` 的版本。版本映射在服务启动时载入，新增映射后在无待办操作时重启管理服务。两槽保持运行。
 
+更新管理服务前，先用原控制端完成已有待办操作。新撮合在全部承载合约排空 WAL、完成停止快照并结束审计线程后才写本次停机回执。管理端在两槽各自的替换记录中保存 `stop_verified=true` 后才认可旧进程正常退出；若能取得退出码，还要求为零。旧版撮合可凭内核返回的真实退出码验收。在当前内核不能读取非子进程退出码且该旧槽也不是管理端子进程时，管理端会在发 SIGINT 前报错并保留正在运行的备机。此种部署首次转换需用能取得退出码的进程管理器在受控窗口完成。新版 CLI 可查询旧操作，但缺少停机确认的旧 `done` 无法取得本次验收标准的 PASS。
+
 配置中的 `versions` 指向预置的可执行发布件；提前按发布流程核验校验和。示例的 `v2.4.1` 放在 `/opt/matcher/releases/v2.4.1/exchange-engine`。`environment.MATCHER_WAL_DIR` 是两槽共用的 WAL 目录；`workers.a/b.MATCHER_DR_DIR` 是各槽独立的快照目录；`control_dir` 存放控制 socket、发布权和操作记录，由运行账号持有、权限 0700。将品种、历史号、驱动目录、绑核改为实际部署值；替换进程所需的数据库等环境由管理服务继承。首次 POST 前，CLI 核对运行配置、目录、所有品种的主备与 epoch。
 
 示例中 A/B 的撮合线程分别绑 CPU 8/2，当前主槽的定序线程绑 CPU 12，WAL 追加和同步线程绑 CPU 14。两槽配置相同的 `ENGINE_SEQUENCE_CORES`，交权后由新主使用该核。按本实例承载的合约顺序配置核列表。按实际 CPU 拓扑避开同一物理核的兄弟线程。启动 C Media Driver 时设置 `AERON_TERM_BUFFER_SPARSE_FILE=false`，启动所有 Aeron 客户端时设置 `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true`。
@@ -57,7 +59,7 @@ matcher-ops switch --id CHG-1234
 matcher-ops upgrade v2.4.1 --id CHG-1235
 ```
 
-非默认配置在子命令前指定，例如 `matcher-ops --config /etc/matcher/pair-east.json switch --id CHG-1236`。升级包含备机快照、替换、快照及 WAL 恢复、追平、交权、再升级原主机。每次新的变更用新编号；命令超时、断线或验收未完成时，**重跑原命令，保留同一编号**。CLI 使用保存的目标和 epoch；已完成的操作只复核当前状态，后来又切换过则报告当前状态与旧记录不符。
+非默认配置在子命令前指定，例如 `matcher-ops --config /etc/matcher/pair-east.json switch --id CHG-1236`。升级包含备机快照、替换、快照及 WAL 恢复、追平、交权、再升级原主机。每次新的变更用新编号；操作仍可续办且命令超时、断线或验收未完成时，**重跑原命令，保留同一编号**。CLI 使用保存的目标和 epoch；已完成的操作只复核当前状态，后来又切换过则报告当前状态与旧记录不符。
 
 **如何读结果**：逐品种查看新主、epoch、交接点 cut、两槽执行位置和 WAL 耐久位置。只有全部品种通过，且升级时两个进程实际运行的文件均匹配发布件，才打印 `PASS 撮合验收通过` 并退出 0。非零退出时保留输出与编号，按管理阶段处理；看到“控制操作已完成”说明交权已经完成，随后报 WAL 未到 cut 只表示耐久验收待定。CLI 另列外部 OMS 验证范围、旧主已预读请求核查状态和查询命令。业务签收按下文的 OMS 回报检查办理。以下 HTTP 步骤供排障及核查细节使用。
 
@@ -167,6 +169,7 @@ curl -fsS "$API/operations/$OP/reconciliation?order_id=12345" | jq .
 | prepare、hold、drain 阶段决定放弃交接 | 旧主须仍健康且持原 epoch。hold/drain 可用下方 cancel 请求中止等待。prepare 仅在原执行已中断且仍停在该阶段时可取消；活动中的 prepare 持锁，取消请求可能一直等到交权完成后返回 409。遇到 409，立即用原编号查实际阶段。若已进入 cancelling，继续同一取消请求。确认 phase=cancelled，各品种仍由旧主接单、epoch 未变、回报恢复。升级在 prepare 期间可能已替换目标备机；另查其版本与运行状态。 |
 | demote、grant、promote、release、replace_old | 交权已开始，禁止人工取消，只能按原编号续办。若旧主在关闭 WAL 前明确拒绝输入覆盖，且管理服务确认所有品种仍持有原操作、原 PID、原 epoch 和 H 对应的可恢复写者，则自动取消，查看原编号确认结果。replace_old 表示新主已接管，但原主升级尚未完成。此时新主继续服务，修复原主替换问题后再验收。 |
 | stale expected epoch、resume pending、history/publication 不符、快照/WAL 异常，或旧主失联且未确认交权 | 核对实际角色及未完成操作；保存状态、操作记录和 worker 日志并升级处理。禁止用新编号绕过待办、强制升主、删除控制文件或用 bootstrap 重置权限。 |
+| `failed_stop` | 从 `GET /operations/<id>` 读取 `failed_slot`、`stop_error` 和槽位退出码（若可取得）。同编号的失败结果保留。先确认现任主机仍在原授权下接单；保留快照、WAL、旧进程日志及该操作记录。查明异常后，按故障槽原来的 `MATCHER_ROLE`、快照目录和共享 WAL 恢复一个静默备机，移除 `MATCHER_INIT_HISTORY`。核对其 PID、版本、`primary=false`、`accepting=false`，并确认其 `seq` 追过核查开始时记录的主机序号，再使用新编号操作。 |
 | 已完成后需要切回 | 重新从第 1 节读取状态，用新编号、新 epoch 发起反向角色切换。升级完成后 a/b 都是新版，反向切换只改变主机，不会回退软件版本。 |
 
 旧主在 demote 返回前失联时，管理服务只接受与原操作、PID、历史、epoch、H、深度序号匹配的落盘交权回执，并核对写权锁和 WAL 锁均已释放。证明不足时保持停单；不手工修改操作记录或授权。

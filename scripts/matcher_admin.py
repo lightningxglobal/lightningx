@@ -2,17 +2,21 @@
 """Local management service for a two-process matcher pair."""
 import argparse
 import contextlib
+import errno
 import fcntl
+import functools
 import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import struct
 import subprocess
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -116,9 +120,14 @@ class Pair:
                 require(req == state["request"], "operation id already used with different parameters")
                 if state["phase"] in ("done", "cancelled"):
                     return state
+                if state["phase"] == "failed_stop":
+                    raise ValueError(state["stop_error"])
+                require(all(w.get("phase") not in ("start", "ready") or w.get("stop_verified") is True
+                            for w in state.get("workers", {}).values()),
+                        "pending legacy upgrade has no verified stop; finish with its original controller")
             else:
                 for f in self.root.glob("op-*.json"):
-                    require(load(f)["phase"] in ("done", "cancelled"), f"resume pending {f.stem}")
+                    require(load(f)["phase"] in ("done", "cancelled", "failed_stop"), f"resume pending {f.stem}")
                 authority = load(self.root / "authority.json", {"owner": None, "epoch": 0})
                 require(req.get("epoch") == authority["epoch"], "stale expected epoch")
                 action = req.get("action")
@@ -138,6 +147,12 @@ class Pair:
                 for node in ("a", "b"):
                     info = self.call(node, self.symbols[0])
                     require(sorted(info["symbols"]) == sorted(self.symbols), "worker serves a different symbol set")
+                    if action == "upgrade" and info.get("stop_receipt_version") != 1:
+                        fd = os.pidfd_open(info["pid"])
+                        try:
+                            require_legacy_status(fd)
+                        finally:
+                            os.close(fd)
                 state = dict(request=req, symbols=self.symbols, phase="prepare", old=old, target=slot, cuts={}, depth={})
                 store(path, state)
             require(state["phase"] != "cancelling", "resume cancellation")
@@ -371,19 +386,52 @@ class Pair:
                 require(process_birth(pid) == birth, "standby exited during snapshot")
                 signal.pidfd_send_signal(fd, 0)
                 progress.update(phase="stop", pid=pid, birth=birth)
+                if all(n.get("stop_receipt_version") == 1 for n in nodes):
+                    progress["stop_request"] = dict(token=uuid.uuid4().hex, slot=slot, pid=pid,
+                                                    birth=birth, symbols=sorted(self.symbols))
             store(path, st)
         if progress["phase"] == "stop":
             pid = progress["pid"]
-            if process_birth(pid) == progress["birth"]:
+            receipt = progress.get("stop_request")
+            birth = progress["birth"]
+            if process_birth(pid, include_zombie=True) == birth:
                 with contextlib.ExitStack() as stack:
                     fd = os.pidfd_open(pid)
                     stack.callback(os.close, fd)
-                    require(process_birth(pid) == progress["birth"], "standby process identity changed")
-                    signal.pidfd_send_signal(fd, signal.SIGINT)
-                    import select
+                    require(process_birth(pid, include_zombie=True) == birth, "standby process identity changed")
+                    if process_birth(pid) == birth:
+                        if receipt:
+                            store(self.root / f"{slot}.stop-request.json", receipt)
+                        else:
+                            require_legacy_status(fd)
+                        signal.pidfd_send_signal(fd, signal.SIGINT)
                     poller = select.poll()
                     poller.register(fd, select.POLLIN)
                     require(poller.poll(30000), "standby still shutting down")
+                    code = exit_code(fd, pid, birth)
+                    if code is None and not receipt and process_birth(pid, include_zombie=True) == birth:
+                        raise TimeoutError("old worker is an unreadable zombie; retry this stop while its supervisor reaps it")
+                    if code is not None:
+                        progress["exit_code"] = code
+                        store(path, st)
+            code = progress.get("exit_code")
+            reason = None
+            if code not in (0, None):
+                reason = f"standby {slot} pid {pid} exit code {code}"
+            elif receipt:
+                try:
+                    acknowledged = load(self.root / f"{slot}.stopped.json")
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    acknowledged = None
+                if acknowledged != receipt:
+                    reason = f"standby {slot} pid {pid} clean shutdown receipt missing or stale"
+            elif code != 0:
+                reason = f"legacy standby {slot} pid {pid} exit status unavailable"
+            if reason:
+                st.update(phase="failed_stop", failed_slot=slot, stop_error=reason)
+                store(path, st)
+                raise ValueError(reason)
+            progress["stop_verified"] = True
             progress["phase"] = "start"
             store(path, st)
         if progress["phase"] == "start":
@@ -418,11 +466,95 @@ class Pair:
             store(path, st)
 
 
-def process_birth(pid):
+def pidfd_exit_code(fd):
+    # Linux UAPI linux/pidfd.h: PIDFD_GET_INFO with the original 64-byte
+    # struct. The returned mask indicates whether exit_code is available.
+    info = bytearray(64)
+    struct.pack_into("=Q", info, 0, 1 << 3)  # PIDFD_INFO_EXIT
+    try:
+        fcntl.ioctl(fd, 0xc040ff0b, info, True)
+    except OSError as error:
+        if error.errno not in (errno.ENOTTY, errno.EINVAL, errno.ENOSYS, errno.ESRCH):
+            raise
+        return None
+    if struct.unpack_from("=Q", info)[0] & (1 << 3):
+        return os.waitstatus_to_exitcode(struct.unpack_from("=i", info, 60)[0])
+    return None
+
+
+@functools.cache
+def pidfd_exit_status_supported():
+    # Probe a completed process once. Older kernels may recognize GET_INFO
+    # without supporting EXIT; a live pidfd cannot distinguish the two.
+    with subprocess.Popen(["/bin/true"]) as child:
+        fd = os.pidfd_open(child.pid)
+        try:
+            child.wait()
+            return pidfd_exit_code(fd) == 0
+        finally:
+            os.close(fd)
+
+
+def child_exit_status(fd):
+    return os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+
+
+def require_legacy_status(fd):
+    if pidfd_exit_status_supported():
+        return
+    try:
+        child_exit_status(fd)
+    except (ChildProcessError, AttributeError):
+        raise ValueError("cannot verify old worker exit on this kernel; keep it running") from None
+
+
+def zombie_exit_code(pid, birth):
+    # proc_pid_stat(5): a ptrace restriction masks exit_code as zero.
+    # namespaces(7): reading the namespace symlink uses the same
+    # PTRACE_MODE_READ_FSCREDS check. A zombie's credentials are final.
+    try:
+        directory = os.open(f"/proc/{pid}", os.O_DIRECTORY)
+        try:
+            with os.fdopen(os.open("stat", os.O_RDONLY, dir_fd=directory)) as stat:
+                fields = stat.read().rsplit(")", 1)[1].split()
+            if fields[0] != "Z" or fields[19] != birth:
+                return None
+            os.readlink("ns/pid", dir_fd=directory)
+            return os.waitstatus_to_exitcode(int(fields[49]))
+        finally:
+            os.close(directory)
+    except (PermissionError, FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def exit_code(fd, pid, birth):
+    code = pidfd_exit_code(fd)
+    if code is not None:
+        return code
+    try:
+        info = child_exit_status(fd)
+    except (ChildProcessError, AttributeError):
+        info = None
+    if info:
+        return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+    code = zombie_exit_code(pid, birth)
+    if code is not None:
+        return code
+    # On Linux POLLIN also fires for zombies. GET_INFO publishes EXIT after
+    # the external parent reaps the process, signalled separately by POLLHUP.
+    if pidfd_exit_status_supported():
+        poller = select.poll()
+        poller.register(fd, select.POLLHUP)
+        if poller.poll(30000):
+            return pidfd_exit_code(fd)
+    return None
+
+
+def process_birth(pid, include_zombie=False):
     try:
         # Field 22 follows the parenthesized process name and 19 preceding fields.
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return None if fields[0] == "Z" else fields[19]
+        return None if fields[0] == "Z" and not include_zombie else fields[19]
     except FileNotFoundError:
         return None
 
@@ -431,7 +563,8 @@ def serve(pair, port):
     from matcher_reconciliation import report
     for path in pair.root.glob("op-*.json"):
         state = load(path)
-        if state["old"] and state["phase"] in ("done", "replace_old"):
+        if state["old"] and (state["phase"] in ("done", "replace_old")
+                             or (state["phase"] == "failed_stop" and state.get("new_pids"))):
             pair.schedule_report(state)
 
     class Handler(BaseHTTPRequestHandler):
@@ -461,7 +594,8 @@ def serve(pair, port):
                     if state is None:
                         return None
                     result = report(pair.root, inquiry[1], order_id=inquiry[2])
-                    if state["old"] and state["phase"] in ("replace_old", "done") and result["status"] == "pending":
+                    if state["old"] and (state["phase"] in ("replace_old", "done")
+                                         or (state["phase"] == "failed_stop" and state.get("new_pids"))) and result["status"] == "pending":
                         pair.schedule_report(state)
                     return result
                 m = re.fullmatch(r"/operations/([A-Za-z0-9_-]{1,64})", self.path)

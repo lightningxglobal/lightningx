@@ -195,7 +195,7 @@ main `b33fe63`，1 Gateway、1 OMS、BTC_USDT、真实 WS 非成交挂单，按�
 
 ### Linux 88 双 OMS、双合约撮合滚动升级（2026-12-09）
 
-两个 OMS 同时向 BTC、ETH 各自的主备撮合下单，只升级 BTC。两组成对测试的整体 OPEN 吞吐率（笔/秒）下降 0.27% / 0.69%，BTC 交权期间出现约 128 / 138 ms 的回报间隔，ETH 保持回报。72 万笔升级轮发现原主备进程异常退出，管理接口仍返回完成。[2026-12-09-dual-symbol-matcher-upgrade.md](2026-12-09-dual-symbol-matcher-upgrade.md)
+两个 OMS 同时向 BTC、ETH 各自的主备撮合下单，只升级 BTC。两组成对测试的整体 OPEN 吞吐率（笔/秒）下降 0.27% / 0.69%，BTC 交权期间出现约 128 / 138 ms 的回报间隔，ETH 保持回报。原版本的 72 万笔升级轮发现原主备进程异常退出，管理接口仍返回完成。修复后另跑两轮 72 万笔升级，四个被替换进程的实际退出码均为 0，全部 OPEN 与 PG 对账通过。正常及两次升级的 OPEN P50 为 102.2 / 139.6 / 135.8 µs。[2026-12-09-dual-symbol-matcher-upgrade.md](2026-12-09-dual-symbol-matcher-upgrade.md)
 
 ### Linux 88 双 OMS 同合约与撮合主备切换（2026-12-09）
 

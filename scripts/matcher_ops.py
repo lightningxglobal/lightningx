@@ -56,6 +56,8 @@ def verify(op, nodes, symbols, history):
         if req["action"] == "upgrade":
             for slot in ("a", "b"):
                 node = state[slot]
+                require(op["workers"][slot].get("stop_verified") is True,
+                        f"{symbol} 槽 {slot} 缺少正常停机记录，无法验收该次升级")
                 require(number(node.get("pid")) and node.get("version") == req["version"]
                         and op["workers"][slot]["phase"] == "ready"
                         and release_identity(Path(f"/proc/{node['pid']}/exe")) == op["release_file"],
@@ -82,6 +84,8 @@ def execute(call, ident, version, symbols, history, preflight, timeout):
         req = op["request"]
         require(req["id"] == ident and req["action"] == action and req.get("version") == version
                 and (action == "upgrade" or req.get("role") == "master"), "编号已用于另一项请求")
+    if op is not None and op["phase"] == "failed_stop":
+        raise ValueError(f"升级停机失败：{op['stop_error']}")
     if op is None or op["phase"] not in ("done", "cancelled"):
         print(f"执行 {ident}：目标={req['slot']} 原 epoch={req['epoch']} 版本={version or '沿用当前版本'}", flush=True)
         op = call("/" + action, req)
@@ -188,13 +192,17 @@ def main():
         return 0
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"未通过：{exc}。操作编号={args.id}", file=sys.stderr)
+        saved = None
         if verified_endpoint:
             try:
                 saved = call("/operations/" + args.id)
                 print(f"管理阶段：{saved['phase'] if saved else '未创建'}", file=sys.stderr)
             except (OSError, ValueError, KeyError, TypeError):
                 print("管理阶段：未知", file=sys.stderr)
-        print("核对原因后用原命令和原编号续办或复核。外部 OMS 客户回报：未验证", file=sys.stderr)
+        if saved and saved.get("phase") == "failed_stop":
+            print(f"故障槽 {saved['failed_slot']}；核查 {saved['stop_error']}，恢复静默备机后用新编号操作。", file=sys.stderr)
+        else:
+            print("核对原因后用原命令和原编号续办或复核。外部 OMS 客户回报：未验证", file=sys.stderr)
         return 1
 
 

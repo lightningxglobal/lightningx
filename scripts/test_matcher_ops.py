@@ -1,7 +1,7 @@
 from contextlib import redirect_stdout
 import io
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from matcher_admin import pair_settings
 from matcher_ops import execute, inspect_pair, verify
@@ -31,6 +31,27 @@ class MatcherOpsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, key):
                 pair_settings(cfg)
             del cfg["workers"]["b"][key]
+
+    def test_upgrade_verification_requires_both_old_slots_to_have_stopped_cleanly(self):
+        nodes = sample()
+        for node in nodes["BTC"].values():
+            node["version"] = "v2"
+        slots = {"a": {"phase": "ready", "stop_verified": True}, "b": {"phase": "ready"}}
+        op = dict(DONE, request=dict(REQUEST, action="upgrade", version="v2"),
+                  workers=slots, release_file=[1, 2, 3, 4])
+        with patch("matcher_ops.release_identity", return_value=op["release_file"]):
+            with self.assertRaisesRegex(ValueError, "槽 b.*停机"):
+                verify(op, nodes, ["BTC"], 9)
+            slots["b"]["stop_verified"] = True
+            self.assertTrue(verify(op, nodes, ["BTC"], 9))
+
+    def test_failed_stop_prints_recorded_reason_without_resubmitting(self):
+        op = dict(DONE, request=dict(REQUEST, action="upgrade", version="v2"),
+                  phase="failed_stop", stop_error="exit code 17")
+        call = Mock(side_effect=[op])
+        with self.assertRaisesRegex(ValueError, "exit code 17"):
+            execute(call, "ticket", "v2", ["BTC"], 9, None, 0)
+        call.assert_called_once_with("/operations/ticket")
 
     def test_verify_busy_pair_at_distinct_positions(self):
         self.assertTrue(verify(DONE, sample(), ["BTC"], 9))

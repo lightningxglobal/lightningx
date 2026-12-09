@@ -14,6 +14,7 @@ mod streams;
 pub(crate) mod wal;
 mod symbol_thread;
 
+pub(crate) use control::drain_and_confirm_stop;
 pub(crate) use decode::*;
 pub(crate) use guards::*;
 pub(crate) use publish::*;

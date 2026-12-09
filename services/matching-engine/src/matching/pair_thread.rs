@@ -1,6 +1,28 @@
 #[cfg(test)]
 mod tests {
-    use super::drained_at_cut;
+    use super::*;
+
+    #[test]
+    fn shutdown_observed_before_intake_check_cuts_before_finishing() {
+        let (sender, local) = LocalSender::new(16);
+        let (requests, rx) = mpsc::channel::<Request>();
+        let worker = thread::spawn(move || -> Result<()> {
+            let _sender = sender;
+            let request = rx.recv()?;
+            ensure!(matches!(request.action, Action::Stop), "finish arrived before stop");
+            request.reply.send(Ok(Value::Null)).unwrap();
+            let request = rx.recv()?;
+            ensure!(matches!(request.action, Action::Finish) && request.delivered, "wrong finish");
+            request.reply.send(Ok(Value::Null)).unwrap();
+            Ok(())
+        });
+        let mut pair = PairThread { requests, local, worker: Some(worker), failed: Arc::new(AtomicU64::new(0)),
+            owner: false, accepting: false, stopping: false, shutdown_cut: None };
+        // Signal arrived after this iteration's first stop check. Draining the
+        // outputs on a later pass must still begin with a sequencer stop.
+        assert!(!pair.finish_if_drained(12, false).unwrap());
+        assert!(pair.finish_if_drained(12, true).unwrap());
+    }
 
     #[test]
     fn old_writer_requires_the_current_marker_applied_cut_and_successful_outputs() {
@@ -114,6 +136,9 @@ impl PairThread {
     }
 
     pub(super) fn finish_if_drained(&mut self, applied: u64, delivered: bool) -> Result<bool> {
+        // A shutdown signal may arrive after the match loop last checked intake.
+        // Obtain the sequencer's cut before deciding whether it can finish.
+        self.stop_intake(applied)?;
         if !drained_at_cut(applied, self.shutdown_cut, self.local.last_cut(), delivered) { return Ok(false); }
         self.call(Action::Finish, applied, delivered, 0)?;
         self.join()?;

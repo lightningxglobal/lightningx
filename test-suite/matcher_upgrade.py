@@ -201,6 +201,10 @@ def drill(args, root, cleanup):
         with ThreadPoolExecutor(max_workers=1) as executor:
             post = executor.submit(submit_change)
             while not post.done():
+                # This drill owns the original workers. Reap exited children as
+                # a supervisor would, retaining each returncode for verification.
+                for child in initial.values():
+                    child.poll()
                 path = config_root/f"op-{body['id']}.json"
                 if path.exists():
                     state = json.loads(path.read_text())

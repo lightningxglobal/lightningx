@@ -34,7 +34,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     } else {
-                        eprintln!("liquidator shadow owner={} epoch={} seq={} user={} account={} version={} decision={decision:?}",
+                        let remainder = match decision {
+                            liquidator::Decision::Liquidate { symbol, .. } => frame.positions.iter()
+                                .find(|position| position.symbol == symbol)
+                                .and_then(|position| position.liquidation_remainder),
+                            _ => None,
+                        };
+                        eprintln!("liquidator shadow owner={} epoch={} seq={} user={} account={} version={} decision={decision:?} ioc_remainder={remainder:?}",
                         frame.owner, frame.owner_epoch, frame.sequence, frame.user_id,
                         frame.trading_account_no, frame.account_version);
                     }

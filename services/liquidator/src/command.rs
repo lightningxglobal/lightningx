@@ -102,7 +102,7 @@ mod tests {
             trading_account_no: 0, account_version: 82, cash_atoms: 5, positions: vec![
             Position { symbol: [2;16], mode: MarginMode::Cross, side: PositionSide::Long,
                 qty_lots: 8, entry_ticks: 100, notional_scale: 1_000_000, mark_ticks: Some(99),
-                maintenance_atoms: 3 }
+                maintenance_atoms: 3, liquidation_remainder: None }
         ]};
         let cmd = LiquidationCommand::new(&frame, &frame.positions[0], 6);
         assert_eq!(cmd.rechecked_lots(&frame, 6), Some(8));

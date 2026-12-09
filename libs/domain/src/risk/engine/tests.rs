@@ -2313,3 +2313,18 @@ fn isolated_flip_preserves_the_new_legs_margin() {
     let new_leg = engine.positions.get(&(uid, btc_sym())).unwrap();
     assert_eq!((new_leg.side, new_leg.qty_lots, new_leg.initial_margin), (PositionSide::Short, 1, 7));
 }
+
+#[test]
+fn terminal_ioc_remainder_tracks_only_the_surviving_leg() {
+    let (engine, uid) = make_engine_with_account(100);
+    let sym = btc_sym();
+    engine.on_fill(uid, sym, Side::Buy, 100, 3, 30, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(uid, sym, Side::Sell, 91, 1, 0, NOTIONAL_SCALE, 10, 50, 91);
+    engine.record_liquidation_remainder(uid, sym, PositionSide::Long, crate::risk::LiquidationRemainder { order_id: 42, qty_lots: 1 });
+    let remainder = || engine.positions.get(&(uid, sym)).unwrap().liquidation_remainder;
+    assert_eq!(remainder(), Some(crate::risk::LiquidationRemainder { order_id: 42, qty_lots: 1 }));
+    engine.record_liquidation_remainder(uid, sym, PositionSide::Short, crate::risk::LiquidationRemainder { order_id: 43, qty_lots: 1 });
+    assert_eq!(remainder(), Some(crate::risk::LiquidationRemainder { order_id: 42, qty_lots: 1 }));
+    engine.on_fill(uid, sym, Side::Buy, 95, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    assert_eq!(remainder(), None);
+}

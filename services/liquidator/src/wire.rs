@@ -6,10 +6,10 @@ pub const STATE_STREAM: i32 = 90_000;
 
 const HEADER: usize = 8;
 const ACCOUNT_BLOCK: u16 = 44;
-const POSITION_BLOCK: u16 = 66;
+const POSITION_BLOCK: u16 = 82;
 const TEMPLATE: u16 = 1;
 const SCHEMA: u16 = 81;
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidAccountFrame;
@@ -54,6 +54,10 @@ impl AccountFrame {
             }
             bytes.push(p.side.to_u8());
             bytes.push(mode);
+            let (order_id, qty_lots) = p.liquidation_remainder
+                .map_or((0, 0), |r| (r.order_id, r.qty_lots));
+            bytes.extend(order_id.to_le_bytes());
+            bytes.extend(qty_lots.to_le_bytes());
         }
         Ok(bytes)
     }
@@ -64,11 +68,17 @@ impl AccountFrame {
             *input = rest;
             Ok(next.try_into().expect("fixed length"))
         }
-        for expected in [ACCOUNT_BLOCK, TEMPLATE, SCHEMA, VERSION] {
+        for expected in [ACCOUNT_BLOCK, TEMPLATE, SCHEMA] {
             if u16::from_le_bytes(take(&mut input)?) != expected {
                 return Err(InvalidAccountFrame);
             }
         }
+        let version = u16::from_le_bytes(take(&mut input)?);
+        let expected_block = match version {
+            1 => 66,
+            VERSION => POSITION_BLOCK,
+            _ => return Err(InvalidAccountFrame),
+        };
         let owner = u16::from_le_bytes(take(&mut input)?);
         let owner_epoch = u64::from_le_bytes(take(&mut input)?);
         let sequence = u64::from_le_bytes(take(&mut input)?);
@@ -78,7 +88,7 @@ impl AccountFrame {
         let cash_atoms = i64::from_le_bytes(take(&mut input)?);
         let block = u16::from_le_bytes(take(&mut input)?);
         let count = u16::from_le_bytes(take(&mut input)?);
-        if block != POSITION_BLOCK || input.len() != usize::from(block) * usize::from(count)
+        if block != expected_block || input.len() != usize::from(block) * usize::from(count)
             || owner_epoch == 0 || sequence == 0 || user_id <= 0 {
             return Err(InvalidAccountFrame);
         }
@@ -101,8 +111,22 @@ impl AccountFrame {
             if qty_lots <= 0 || entry_ticks <= 0 || notional_scale <= 0 || maintenance_atoms < 0 {
                 return Err(InvalidAccountFrame);
             }
+            let liquidation_remainder = if version == 1 {
+                None
+            } else {
+                let order_id = u64::from_le_bytes(take(&mut input)?);
+                let remaining = i64::from_le_bytes(take(&mut input)?);
+                match (order_id, remaining) {
+                    (0, 0) => None,
+                    (1.., 1..) if remaining <= qty_lots => Some(lightning_domain::risk::LiquidationRemainder {
+                        order_id, qty_lots: remaining,
+                    }),
+                    _ => return Err(InvalidAccountFrame),
+                }
+            };
             positions.push(Position { symbol, qty_lots, entry_ticks, notional_scale,
-                mark_ticks: (mark > 0).then_some(mark), maintenance_atoms, side, mode });
+                mark_ticks: (mark > 0).then_some(mark), maintenance_atoms, side, mode,
+                liquidation_remainder });
         }
         Ok(Self { owner, owner_epoch, sequence, user_id, trading_account_no, account_version, cash_atoms, positions })
     }
@@ -116,11 +140,16 @@ mod tests {
             owner: 2, owner_epoch: 5, sequence: 99, user_id: 12, trading_account_no: 3, account_version: 77, cash_atoms: 22,
             positions: vec![Position { symbol: [4; 16], mode: MarginMode::Isolated { collateral_atoms: 12 },
                 side: PositionSide::Short, qty_lots: 3, entry_ticks: 220, notional_scale: 5,
-                mark_ticks: None, maintenance_atoms: 2 }],
+                mark_ticks: None, maintenance_atoms: 2, liquidation_remainder: Some(lightning_domain::risk::LiquidationRemainder { order_id: 32, qty_lots: 2 }) }],
         };
         let bytes = frame.encode().unwrap();
         let decoded = AccountFrame::decode(&bytes).unwrap();
+        assert_eq!(decoded.positions[0].liquidation_remainder, Some(lightning_domain::risk::LiquidationRemainder { order_id: 32, qty_lots: 2 }));
         assert_eq!(decoded.encode().unwrap(), bytes);
+        let mut old = bytes[..bytes.len() - 16].to_vec();
+        old[6..8].copy_from_slice(&1u16.to_le_bytes());
+        old[52..54].copy_from_slice(&66u16.to_le_bytes());
+        assert_eq!(AccountFrame::decode(&old).unwrap().positions[0].liquidation_remainder, None);
         for cut in 0..bytes.len() {
             assert!(AccountFrame::decode(&bytes[..cut]).is_err());
         }

@@ -369,6 +369,7 @@ async fn hydrate_on(
                 maintenance_margin: maint,
                 liquidation_price_ticks: liq,
                 bankruptcy_price_ticks: bkrpt,
+                liquidation_remainder: None,
                 leverage,
             },
         );

@@ -17,6 +17,7 @@ pub struct Position {
     /// The OMS price input is absent when stale or disputed.
     pub mark_ticks: Option<i64>,
     pub maintenance_atoms: i64,
+    pub liquidation_remainder: Option<lightning_domain::risk::LiquidationRemainder>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,7 +84,7 @@ mod tests {
         Position {
             symbol: [symbol; 16], mode, side: PositionSide::Long,
             qty_lots: 1, entry_ticks: 100, notional_scale: 1_000_000,
-            mark_ticks: mark, maintenance_atoms: 10,
+            mark_ticks: mark, maintenance_atoms: 10, liquidation_remainder: None,
         }
     }
 

@@ -31,7 +31,8 @@ fn snapshot(
         };
         positions.push(Position { symbol, mode, side: p.side,
             qty_lots: p.qty_lots, entry_ticks: p.entry_price_ticks, notional_scale,
-            mark_ticks, maintenance_atoms: p.maintenance_margin });
+            mark_ticks, maintenance_atoms: p.maintenance_margin,
+            liquidation_remainder: p.liquidation_remainder });
     }
     Some(AccountFrame { owner, owner_epoch, sequence, user_id, trading_account_no: 0,
         account_version, cash_atoms, positions })

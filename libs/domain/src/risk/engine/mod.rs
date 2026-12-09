@@ -220,6 +220,7 @@ fn compute_position_update(
                 maintenance_margin: maint,
                 liquidation_price_ticks: liq,
                 bankruptcy_price_ticks: bkrpt,
+                liquidation_remainder: None,
                 leverage,
             }),
             0,
@@ -229,6 +230,7 @@ fn compute_position_update(
 
     let mut updated = pos.clone();
     updated.mark_price_ticks = fill_price_ticks;
+    updated.liquidation_remainder = None;
 
     if pos.side == fill_side {
         // Adding to same-side position — weighted-average entry price for
@@ -297,6 +299,7 @@ fn compute_position_update(
                 maintenance_margin: maint,
                 liquidation_price_ticks: liq,
                 bankruptcy_price_ticks: bkrpt,
+                liquidation_remainder: None,
                 leverage,
             }),
             released_margin,

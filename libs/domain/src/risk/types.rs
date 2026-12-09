@@ -183,6 +183,8 @@ pub struct PositionRiskState {
     pub maintenance_margin: i64,
     pub liquidation_price_ticks: i64,
     pub bankruptcy_price_ticks: i64,
+    /// Terminal forced IOC that could not close this leg. A subsequent fill invalidates it.
+    pub liquidation_remainder: Option<LiquidationRemainder>,
     pub leverage: u8,
 }
 
@@ -206,4 +208,10 @@ pub struct LiquidationEvent {
     /// The price at which the user is settled (from PositionRiskState::liquidation_price_ticks).
     /// Exchange revenue = |actual_fill_price - liq_price| * qty / notional_scale.
     pub liq_price_ticks: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiquidationRemainder {
+    pub order_id: u64,
+    pub qty_lots: i64,
 }

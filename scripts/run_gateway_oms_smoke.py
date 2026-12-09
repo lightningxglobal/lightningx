@@ -105,8 +105,11 @@ def main():
     lifecycle = os.environ.get('OMS_SMOKE_LIFECYCLE')
     legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
-    liquidator_case = os.environ.get("OMS_SMOKE_LIQUIDATOR") in ("1", "isolated")
-    isolated_case = os.environ.get("OMS_SMOKE_LIQUIDATOR") == "isolated"
+    liquidator_scenario = os.environ.get("OMS_SMOKE_LIQUIDATOR")
+    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial")
+    no_liquidity = liquidator_scenario == "no-liquidity"
+    partial_liquidation = liquidator_scenario == "partial"
+    isolated_case = liquidator_scenario == "isolated"
     matcher_restart = os.environ.get('OMS_SMOKE_MATCHER_RESTART') == '1'
     owner_restart = os.environ.get('OMS_SMOKE_OWNER_RESTART') == '1'
     secret = secrets.token_hex(32)
@@ -140,6 +143,9 @@ def main():
                    LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
                    MARK_MAX_JUMP_BPS="2000")
 
+    if partial_liquidation:
+        env["LIQ_TRANCHE_BPS"] = "5000"
+
     if live_funding:
         env.update(FUNDING_PERIOD_SECS="2", FUNDING_INTEREST_E9="1000000")
 
@@ -149,7 +155,7 @@ def main():
     def start(name, path, **overrides):
         with (output / f"{name}.log").open("w") as log:
             process = subprocess.Popen(
-                [str(path)], cwd=output, env=dict(env, **overrides),
+                [str(path)], cwd=output, env={key: val for key, val in dict(env, **overrides).items() if val is not None},
                 stdout=log, stderr=subprocess.STDOUT,
             )
         child_processes.append((name, process))
@@ -283,19 +289,42 @@ def main():
             except OSError as error:
                 assert not isinstance(error, HTTPError), "OMS unexpectedly has an HTTP listener"
 
+        if no_liquidity:
+            start("liquidator-shadow", binaries / "liquidator", LIQUIDATOR_COMMAND_CHANNEL=None)
+            start("liquidator", binaries / "liquidator")
+            wait_for(lambda: any("user=5 " in line and "status: Bankruptcy" in line
+                                 and "ioc_remainder=Some(" in line and "qty_lots: 1000000" in line
+                                 for line in (output / "liquidator-shadow.log").read_text().splitlines()),
+                     "terminal IOC remainder received by liquidator", child_processes)
+            assert sql("SELECT qty_lots FROM positions WHERE user_id=5") == "1000000"
+            assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
+            print("Unfilled IOC reported to liquidator with the original position and fund intact")
+            return
+
         if liquidator_case:
             # The sole decision service starts after the opposing bid is resting.
             auth = {"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"}
             bid = Request(f"http://127.0.0.1:{gateway7}/api/orders", headers=auth, data=json.dumps({
                 "symbol": "BTC_USDT", "side": "buy", "order_type": "gtc", "price": "101",
-                "quantity": "1", "client_order_id": "liq-bid",
+                "quantity": "0.25" if partial_liquidation else "1", "client_order_id": "liq-bid",
             }).encode())
             with urlopen(bid, timeout=5) as response:
                 bid_id = int(json.load(response)["order_id"])
             wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={bid_id}") == "2",
                      "resting liquidation counterparty", child_processes)
             assert sql("SELECT count(*) FROM orders WHERE user_id=5") == "0"
+            if partial_liquidation:
+                start("liquidator-shadow", binaries / "liquidator", LIQUIDATOR_COMMAND_CHANNEL=None)
             start("liquidator", binaries / "liquidator")
+            if partial_liquidation:
+                wait_for(lambda: any("user=5 " in line and "ioc_remainder=Some(" in line
+                                     and "qty_lots: 250000" in line
+                                     for line in (output / "liquidator-shadow.log").read_text().splitlines()),
+                         "partial IOC remainder received by liquidator", child_processes)
+                wait_for(lambda: sql("SELECT qty_lots FROM positions WHERE user_id=5") == "750000",
+                         "remaining bankruptcy position persisted", child_processes)
+                print("Half-position tranche filled 250000 lots and reported its 250000 unfilled lots")
+                return
             wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id IN (5,6)") == "0",
                      "both liquidation positions flat", child_processes)
             wait_for(lambda: sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "-100000000",
@@ -430,7 +459,7 @@ def main():
                 expected_ready = "OMS ready on Aeron"
                 overrides = {"OMS_SHARD_ID": "1"}
                 probe = subprocess.run(
-                    [str(target)], cwd=output, env=dict(env, **overrides),
+                    [str(target)], cwd=output, env={key: val for key, val in dict(env, **overrides).items() if val is not None},
                     capture_output=True, text=True, timeout=5,
                 )
                 assert probe.returncode != 0 and "already has an owner" in probe.stderr, probe.stderr

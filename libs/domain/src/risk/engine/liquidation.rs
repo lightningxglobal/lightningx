@@ -3,6 +3,23 @@ use lightning_model::Side;
 use smallvec::SmallVec;
 
 impl RiskEngine {
+    pub fn record_liquidation_remainder(
+        &self,
+        user_id: i64,
+        symbol: [u8; 16],
+        side: PositionSide,
+        remainder: crate::risk::LiquidationRemainder,
+    ) {
+        if let Some(mut position) = self.positions.get_mut(&(user_id, symbol)) {
+            if position.side == side && remainder.qty_lots > 0 && remainder.order_id != 0 {
+                position.liquidation_remainder = Some(crate::risk::LiquidationRemainder {
+                    qty_lots: remainder.qty_lots.min(position.qty_lots),
+                    ..remainder
+                });
+            }
+        }
+    }
+
     fn exposed_users(&self) -> Vec<i64> {
         let mut users: Vec<_> = self.positions.iter().map(|p| p.key().0).collect();
         users.sort_unstable();

@@ -1,7 +1,8 @@
 use crate::adl::{AdlIndex, Pair, propose};
 use crate::cross_index::CrossIndex;
 use crate::isolated_index::IsolatedIndex;
-use lightning_domain::risk::RiskStatus;
+use crate::{MarginMode, Position, needs_liquidation};
+use lightning_domain::risk::{RiskStatus, assessment::AccountAssessment};
 use crate::wire::{AccountFrame, MarkFrame, Sweep};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -75,15 +76,21 @@ impl Owner {
 pub struct Roster {
     owners: Vec<Owner>,
     index_mark_boundaries: bool,
+    track_adl: bool,
 }
 
 impl Roster {
     pub fn new(count: u16) -> Self {
-        Self { owners: (0..count).map(|_| Owner::default()).collect(), index_mark_boundaries: false }
+        Self { owners: (0..count).map(|_| Owner::default()).collect(), index_mark_boundaries: false, track_adl: true }
     }
 
     pub fn with_mark_boundaries(mut self) -> Self {
         self.index_mark_boundaries = true;
+        self
+    }
+
+    pub fn without_adl(mut self) -> Self {
+        self.track_adl = false;
         self
     }
 
@@ -114,7 +121,9 @@ impl Roster {
                 owner.pending_first.map_or(now, |(_, at)| at)
             };
             let (_, previous, mut index) = owner.complete.take().unwrap_or_else(|| (now, Accounts::new(), AdlIndex::default()));
-            index.update(&previous, &accounts);
+            if self.track_adl {
+                index.update(&previous, &accounts);
+            }
             if self.index_mark_boundaries {
                 for (uid, previous) in &previous {
                     let current = accounts.get(uid);
@@ -212,6 +221,10 @@ impl Roster {
             owner.mark_sequence = 0;
         }
         if frame.sequence <= owner.mark_sequence { return MarkEvaluation::default(); }
+        if owner.mark_sequence != 0 && owner.mark_sequence.checked_add(1) != Some(frame.sequence) {
+            owner.marks.clear();
+            owner.unprocessed_marks.clear();
+        }
         owner.mark_sequence = frame.sequence;
         if frame.symbol == [0; 16] {
             owner.marks.clear();
@@ -237,6 +250,41 @@ impl Roster {
                 .map(|status| (uid, status))
         }).collect();
         MarkEvaluation { isolated: owner.isolated.crossed(frame.symbol, previous, mark), cross }
+    }
+
+    pub fn liquidate_on_mark(
+        &mut self, frame: MarkFrame, now: Instant, ttl: Duration,
+        visit: impl FnMut(&AccountFrame, &Position, RiskStatus),
+    ) {
+        let evaluated = self.evaluate_mark(frame, now, ttl);
+        self.visit_liquidations(frame, &evaluated, visit);
+    }
+
+    pub fn visit_liquidations(
+        &self, frame: MarkFrame, evaluated: &MarkEvaluation,
+        mut visit: impl FnMut(&AccountFrame, &Position, RiskStatus),
+    ) {
+        let Some((_, accounts, _)) = self.owners.get(usize::from(frame.owner))
+            .and_then(|owner| owner.complete.as_ref()) else { return };
+        for &(uid, status) in &evaluated.cross {
+            if !needs_liquidation(status) { continue; }
+            let Some(account) = accounts.get(&uid) else { continue };
+            for position in account.positions.iter().filter(|position| position.mode == MarginMode::Cross) {
+                visit(account, position, status);
+            }
+        }
+        for uid in &evaluated.isolated {
+            let Some(account) = accounts.get(uid) else { continue };
+            if account.positions.iter().any(|p| p.mode == MarginMode::Portfolio) { continue; }
+            let Some(position) = account.positions.iter().find(|p| p.symbol == frame.symbol) else { continue };
+            let MarginMode::Isolated { collateral_atoms } = position.mode else { continue };
+            let marked = Position { mark_ticks: frame.price_ticks, ..*position };
+            let Some(pnl) = marked.unrealized_pnl() else { continue };
+            let status = AccountAssessment::new(0).add_isolated(collateral_atoms, pnl, position.maintenance_atoms);
+            if needs_liquidation(status) {
+                visit(account, position, status);
+            }
+        }
     }
 
     pub fn fresh(&self, now: Instant, ttl: Duration) -> bool {
@@ -324,6 +372,54 @@ mod tests {
         roster.account(second, now);
         let recovered = roster.complete(Sweep { owner: 0, epoch: 1, first: 4, end: 5 }, now);
         assert_eq!(recovered[&symbol].1.cross, vec![(4, RiskStatus::Normal)]);
+    }
+
+    #[test]
+    fn mark_turns_only_triggered_scopes_into_liquidation_commands() {
+        use crate::{MarginMode, Position, PositionSide, command::LiquidationCommand};
+        let now = Instant::now();
+        let btc = [1; 16];
+        let eth = [2; 16];
+        let long = |symbol, mode| Position {
+            symbol, mode, side: PositionSide::Long, qty_lots: 1, entry_ticks: 100,
+            cost_atoms: Some(100), initial_margin_atoms: Some(10), notional_scale: 1_000_000,
+            mark_ticks: Some(100), maintenance_atoms: 4, liquidation_remainder: None,
+        };
+        let mut roster = Roster::new(1).with_mark_boundaries();
+        let mut first = frame(0, 1, 1, 2);
+        first.positions.push(long(btc, MarginMode::Isolated { collateral_atoms: 6 }));
+        let mut second = frame(0, 1, 2, 4);
+        second.positions.push(long(btc, MarginMode::Isolated { collateral_atoms: 11 }));
+        let mut cross = frame(0, 1, 3, 6);
+        cross.cash_atoms = 16;
+        cross.positions.extend([long(btc, MarginMode::Cross), long(eth, MarginMode::Cross)]);
+        let mut portfolio = frame(0, 1, 4, 8);
+        portfolio.positions.extend([long(btc, MarginMode::Isolated { collateral_atoms: 6 }),
+            long(eth, MarginMode::Portfolio)]);
+        for account in [first, second, cross, portfolio] { roster.account(account, now); }
+        roster.complete(Sweep { owner: 0, epoch: 1, first: 1, end: 5 }, now);
+
+        let evaluate = |roster: &mut Roster, sequence, symbol, price_ticks| {
+            let frame = MarkFrame { owner: 0, epoch: 1, sequence, symbol, price_ticks };
+            let mut output = Vec::new();
+            roster.liquidate_on_mark(frame, now, Duration::from_millis(500), |account, position, status| {
+                output.push((LiquidationCommand::new(account, position, 2), status));
+            });
+            output
+        };
+        assert!(evaluate(&mut roster, 1, btc, Some(100)).is_empty());
+        let first_move = evaluate(&mut roster, 2, btc, Some(90));
+        assert_eq!(first_move.iter().map(|(c, status)| (c.user_id, c.sequence, c.symbol, *status)).collect::<Vec<_>>(),
+            [(4, 2, btc, RiskStatus::LiquidationPending), (2, 1, btc, RiskStatus::Bankruptcy)]);
+        let recovery = evaluate(&mut roster, 3, eth, Some(100));
+        assert_eq!(recovery.iter().map(|(c, status)| (c.user_id, c.sequence, c.symbol, *status)).collect::<Vec<_>>(),
+            [(6, 3, btc, RiskStatus::LiquidationPending), (6, 3, eth, RiskStatus::LiquidationPending)]);
+        assert!(evaluate(&mut roster, 2, btc, Some(50)).is_empty());
+        // The missing quote could have disputed ETH. Revalidate the cross account
+        // only after ETH is received again, even though its price is unchanged.
+        let after_gap = evaluate(&mut roster, 5, btc, Some(75));
+        assert!(after_gap.iter().all(|(command, _)| command.user_id != 6));
+        assert_eq!(evaluate(&mut roster, 6, eth, Some(100)).len(), 2);
     }
 
     #[test]

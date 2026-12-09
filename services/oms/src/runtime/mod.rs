@@ -5457,8 +5457,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(10));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut seen_sequence = 0;
-            let mut seen_symbols = std::collections::HashSet::new();
+            let mut liquidation_sequences = liquidator_link::LiquidationSequences::new(
+                external.as_ref().is_some_and(|input| input.batched),
+            );
             let mut stale_logged = std::collections::HashMap::<[u8; 16], std::time::Instant>::new();
             loop {
                 interval.tick().await;
@@ -5549,15 +5550,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     let mut refused_frames = None;
                     {
                     let _owner_guard;
-                    let evt = match input {
-                        Input::Local(evt) => evt,
+                    let (evt, external_command) = match input {
+                        Input::Local(evt) => (evt, None),
                         Input::External(cmd) => {
-                            if cmd.sequence < seen_sequence { continue; }
-                            if cmd.sequence > seen_sequence {
-                                seen_sequence = cmd.sequence;
-                                seen_symbols.clear();
-                            }
-                            if !seen_symbols.insert(cmd.symbol) { continue; }
+                            if !liquidation_sequences.accept(cmd) { continue; }
                             _owner_guard = crate::gateway_link::user_state_lock(&user_locks_tick, cmd.user_id)
                                 .state.lock().unwrap_or_else(|poison| poison.into_inner());
                             // A partial fill may rearm the account before its IOC is terminal.
@@ -5567,7 +5563,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             }
                             let Some(evt) = external.as_ref().and_then(|ext| ext.recheck(&risk_engine_tick, &cmd))
                                 else { continue };
-                            evt
+                            (evt, Some(cmd))
                         }
                     };
                     if let Some(ref t) = tracer_liq {
@@ -5692,6 +5688,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             "liquidation order dropped: ring full"
                         );
                     } else {
+                        if let Some(command) = external_command {
+                            liquidation_sequences.record_submitted(command);
+                        }
                         if let Some(ref t) = tracer_liq {
                             t.record_sym(MS_LIQ_ORDER_SENT, order_id, &evt.symbol);
                         }

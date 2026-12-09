@@ -34,10 +34,18 @@ impl RiskEngine {
     ) {
         if let Some(mut position) = self.positions.get_mut(&(user_id, symbol)) {
             if position.side == side && remainder.qty_lots > 0 && remainder.order_id != 0 {
-                position.liquidation_remainder = Some(crate::risk::LiquidationRemainder {
+                let remainder = Some(crate::risk::LiquidationRemainder {
                     qty_lots: remainder.qty_lots.min(position.qty_lots),
                     ..remainder
                 });
+                if position.liquidation_remainder == remainder { return; }
+                position.liquidation_remainder = remainder;
+                drop(position);
+                // The OMS serializes this with account snapshots and IOC admission.
+                // A price update using an older snapshot must not replace this ADL source.
+                if let Some(account) = self.accounts.get(&user_id) {
+                    account.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
             }
         }
     }

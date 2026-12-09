@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
 use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity, batch_stream, encode_batch};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
-use liquidator::{Decision, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
+use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
 use std::cell::RefCell;
 use lightning_domain::risk::RiskStatus;
 
@@ -20,15 +20,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => return Err(e.into()),
     };
     let output_epoch = output.as_ref().map(|output| output.epoch);
+    let indexed_live = output.as_ref().is_some_and(|output| output.batched);
+    let shadow = output.is_none();
     let outbound = RefCell::new(Vec::with_capacity(128));
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
-    let roster = if record_adl || output.is_none() {
+    let roster = if record_adl || shadow || indexed_live {
         match std::env::var("OMS_SHARD_COUNT") {
         Ok(value) => {
             let count = value.parse::<u16>()?;
             if !(1..=100).contains(&count) { return Err("invalid OMS_SHARD_COUNT".into()); }
-            let roster = Roster::new(count);
-            Some(if output.is_none() { roster.with_mark_boundaries() } else { roster })
+            let mut roster = Roster::new(count);
+            if shadow || indexed_live { roster = roster.with_mark_boundaries(); }
+            if indexed_live && !record_adl { roster = roster.without_adl(); }
+            Some(roster)
         }
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
@@ -44,31 +48,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
     let roster = RefCell::new(roster);
-    let shadow = output.is_none();
-    let mut marks = if shadow {
+    let retry_ioc = RefCell::new(BTreeSet::new());
+    let terminal_iocs = RefCell::new(BTreeMap::new());
+    let propose_ioc = |frame: &AccountFrame, position: &Position, status, now, epoch| {
+        // Decide ADL on the complete owner roster before replacing a terminal IOC.
+        if recorder.is_some() && status == RiskStatus::Bankruptcy {
+            if let Some(remainder) = position.liquidation_remainder {
+                let grace_elapsed = ioc_grace_elapsed(
+                    terminal_iocs.borrow_mut().entry((frame.user_id, position.symbol))
+                        .or_insert((remainder.order_id, now)),
+                    remainder.order_id, now,
+                );
+                if !grace_elapsed && !retry_ioc.borrow_mut().remove(&(frame.user_id, position.symbol, remainder.order_id)) {
+                    return;
+                }
+            }
+        }
+        outbound.borrow_mut().push(LiquidationCommand::new(frame, position, epoch));
+    };
+    let mut marks = if shadow || indexed_live {
         Some(client.add_local_subscription(&channel, MARK_STREAM, 64, |bytes| {
             let Some(frame) = MarkFrame::decode(bytes) else { return };
             if let Some(roster) = roster.borrow_mut().as_mut() {
-                let evaluated = roster.evaluate_mark(frame, Instant::now(), Duration::from_millis(500));
-                log_mark_evaluation(frame, &evaluated);
+                let now = Instant::now();
+                let max_age = Duration::from_millis(500);
+                if let Some(epoch) = output_epoch {
+                    roster.liquidate_on_mark(frame, now, max_age, |account, position, status|
+                        propose_ioc(account, position, status, now, epoch));
+                } else {
+                    let evaluated = roster.evaluate_mark(frame, now, max_age);
+                    log_mark_evaluation(frame, &evaluated);
+                }
             }
         })?)
     } else {
         None
     };
     let mut last_case_enqueued = None;
-    let mut retry_ioc = BTreeSet::new();
-    let mut terminal_iocs = BTreeMap::new();
-    let state_poll_fragments = if output.as_ref().is_some_and(|output| output.batched) { MAX_BATCH_RECORDS } else { 64 };
+    let state_poll_fragments = if indexed_live { MAX_BATCH_RECORDS } else { 64 };
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, state_poll_fragments, |bytes| {
         if let Some(sweep) = Sweep::decode(bytes) {
             if let Some(roster) = roster.borrow_mut().as_mut() {
                 let now = Instant::now();
-                for (_, (quote, evaluated)) in roster.complete(sweep, now) {
-                    log_mark_evaluation(quote, &evaluated);
-                }
-                {
+                let crossings = roster.complete(sweep, now);
+                if recorder.is_some() || shadow {
                     let max_age = Duration::from_millis(500);
+                    let mut retry_ioc = retry_ioc.borrow_mut();
                     retry_ioc.clear();
                     if let Some((pairs, accounts)) = roster.ready(Instant::now(), max_age) {
                         if !roster.fresh(Instant::now(), max_age) {
@@ -88,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                 }
-                                terminal_iocs.retain(|key, _| seen.contains(key));
+                                terminal_iocs.borrow_mut().retain(|key, _| seen.contains(key));
                             }
                             cases::enqueue(recorder, pairs, &mut last_case_enqueued);
                         } else {
@@ -96,6 +121,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("liquidator shadow ADL pair {pair:?}");
                             }
                         }
+                    }
+                }
+                for (_, (quote, evaluated)) in crossings {
+                    if let Some(epoch) = output_epoch {
+                        roster.visit_liquidations(quote, &evaluated, |account, position, status|
+                            propose_ioc(account, position, status, now, epoch));
+                    } else {
+                        log_mark_evaluation(quote, &evaluated);
                     }
                 }
             }
@@ -108,21 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(epoch) = output_epoch {
                         if let Decision::Liquidate { symbol, status } = decision {
                             if let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol) {
-                                // Decide ADL on the complete owner roster before
-                                // another IOC can replace this terminal remainder.
-                                if recorder.is_some() && status == RiskStatus::Bankruptcy {
-                                    if let Some(remainder) = p.liquidation_remainder {
-                                        let grace_elapsed = ioc_grace_elapsed(
-                                            terminal_iocs.entry((frame.user_id, symbol))
-                                                .or_insert((remainder.order_id, now)),
-                                            remainder.order_id, now,
-                                        );
-                                        if !grace_elapsed && !retry_ioc.remove(&(frame.user_id, symbol, remainder.order_id)) {
-                                            continue;
-                                        }
-                                    }
-                                }
-                                outbound.borrow_mut().push(LiquidationCommand::new(&frame, p, epoch));
+                                propose_ioc(&frame, p, status, now, epoch);
                             }
                         }
                     } else {
@@ -146,6 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     loop {
         client.do_work();
+        let mark_frames = marks.as_mut().map_or(0, |marks| marks.poll());
         let account_frames = input.poll();
         let sent = if let Some(output) = output.as_mut() {
             output.enqueue(outbound.borrow_mut().drain(..))?;
@@ -153,7 +173,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             0
         };
-        let mark_frames = marks.as_mut().map_or(0, |marks| marks.poll());
         if account_frames < 0 || mark_frames < 0 {
             return Err("liquidator state or mark subscription poll failed".into());
         }

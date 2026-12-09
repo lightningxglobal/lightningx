@@ -6,6 +6,8 @@ use lightning_domain::symbol_rules::SymbolRules;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::pack_str;
 use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
+use liquidator::command::LiquidationCommand;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
@@ -205,6 +207,7 @@ fn start_mark_publication(
 
 pub(super) struct CommandInput {
     pub queue: Arc<crossbeam_queue::ArrayQueue<liquidator::command::LiquidationCommand>>,
+    pub batched: bool,
     shard: u16,
     count: u16,
     owner_epoch: u64,
@@ -220,6 +223,7 @@ impl CommandInput {
         let owner_epoch = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
         let decision_epoch = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
         anyhow::ensure!(owner_epoch > 0 && decision_epoch > 0, "invalid liquidator epochs");
+        let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
         let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1024));
         let send = Arc::clone(&queue);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -228,7 +232,6 @@ impl CommandInput {
                 let client = AeronClient::new(&aeron_dir())?;
                 use liquidator::command::{COMMAND_STREAM, LiquidationBatch, LiquidationCommand,
                     MAX_BATCH_RECORDS, batch_stream};
-                let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
                 let poll_fragments = if batched { 4 } else { 8 };
                 // A poll can finish at most one batch per consumed fragment.
                 let required = poll_fragments * if batched { MAX_BATCH_RECORDS } else { 1 };
@@ -263,7 +266,7 @@ impl CommandInput {
             if let Err(e) = run() { tracing::error!(error = %e, "liquidator command receiver stopped"); }
         })?;
         ready_rx.recv()?;
-        Ok(Some(Self { queue, shard, count, owner_epoch, decision_epoch, symbols: configured_symbols(configured), max_age }))
+        Ok(Some(Self { queue, batched, shard, count, owner_epoch, decision_epoch, symbols: configured_symbols(configured), max_age }))
     }
 
     /// Caller holds the user's state lock until the IOC enters the matching queue.
@@ -279,6 +282,48 @@ impl CommandInput {
         let position = engine.positions.get(&(cmd.user_id, cmd.symbol))?;
         Some(lightning_domain::risk::LiquidationEvent { user_id: cmd.user_id, symbol: cmd.symbol,
             side: position.side, qty_lots, liq_price_ticks: position.liquidation_price_ticks })
+    }
+}
+
+type PositionKey = (i64, u16, [u8; 16]);
+
+pub(super) enum LiquidationSequences {
+    Legacy { sequence: u64, symbols: HashSet<[u8; 16]> },
+    Batch(HashMap<PositionKey, u64>),
+}
+
+impl LiquidationSequences {
+    pub(super) fn new(batched: bool) -> Self {
+        if batched {
+            Self::Batch(HashMap::new())
+        } else {
+            Self::Legacy { sequence: 0, symbols: HashSet::new() }
+        }
+    }
+
+    fn key(command: LiquidationCommand) -> PositionKey {
+        (command.user_id, command.trading_account_no, command.symbol)
+    }
+
+    pub(super) fn accept(&mut self, command: LiquidationCommand) -> bool {
+        match self {
+            Self::Legacy { sequence, symbols } => {
+                if command.sequence < *sequence { return false; }
+                if command.sequence > *sequence {
+                    *sequence = command.sequence;
+                    symbols.clear();
+                }
+                symbols.insert(command.symbol)
+            }
+            Self::Batch(submitted) => submitted.get(&Self::key(command))
+                .is_none_or(|&sequence| command.sequence > sequence),
+        }
+    }
+
+    pub(super) fn record_submitted(&mut self, command: LiquidationCommand) {
+        if let Self::Batch(submitted) = self {
+            submitted.insert(Self::key(command), command.sequence);
+        }
     }
 }
 
@@ -560,6 +605,52 @@ mod tests {
     use lightning_model::Side;
 
     #[test]
+    fn batch_ioc_dedup_tracks_only_successful_submissions_per_position() {
+        use lightning_domain::risk::PositionSide;
+        use liquidator::command::LiquidationCommand;
+        let first = LiquidationCommand {
+            owner: 1, owner_epoch: 2, liquidator_epoch: 3, sequence: 102,
+            user_id: 5, trading_account_no: 0, account_version: 4, symbol: [1; 16],
+            side: PositionSide::Long, qty_lots: 7,
+        };
+        let second = LiquidationCommand { sequence: 101, user_id: 7, ..first };
+        let mut seen = LiquidationSequences::new(true);
+        assert!(seen.accept(first));
+        assert!(seen.accept(first), "a failed recheck or enqueue leaves the position eligible");
+        seen.record_submitted(first);
+        assert!(seen.accept(second), "another user on the same contract has its own sequence");
+        seen.record_submitted(second);
+        assert!(!seen.accept(second));
+        assert!(!seen.accept(LiquidationCommand { sequence: 99, ..first }));
+        assert!(seen.accept(LiquidationCommand { sequence: 103, ..first }),
+            "a fresh snapshot can retry a zero-fill IOC without a version change");
+        assert!(seen.accept(LiquidationCommand { symbol: [2; 16], ..first }));
+    }
+
+    #[test]
+    fn a_cached_mark_command_cannot_replace_an_ioc_that_just_left_an_adl_remainder() {
+        use lightning_domain::risk::{LiquidationRemainder, PositionSide};
+        let engine = RiskEngine::new();
+        let symbol = pack_str("BTC_USDT");
+        engine.initialize_account(7, 5);
+        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.set_mark_price(symbol, 90, 1_000_000);
+        let symbols = [(symbol, 1_000_000)];
+        let read = |sequence| snapshot(&engine, &symbols, 1, 3, sequence, 7, Duration::from_secs(5)).unwrap();
+        let cached = read(11);
+        let command = LiquidationCommand::new(&cached, &cached.positions[0], 4);
+        assert_eq!(command.rechecked_lots(&cached, 4), Some(1));
+        let remainder = LiquidationRemainder { order_id: 88, qty_lots: 1 };
+        engine.record_liquidation_remainder(7, symbol, PositionSide::Long, remainder);
+        let updated = read(12);
+        assert_eq!(updated.positions[0].liquidation_remainder, Some(remainder));
+        assert_eq!(command.rechecked_lots(&updated, 4), None);
+        let retry = LiquidationCommand::new(&updated, &updated.positions[0], 4);
+        engine.record_liquidation_remainder(7, symbol, PositionSide::Long, remainder);
+        assert_eq!(retry.rechecked_lots(&read(13), 4), Some(1), "duplicate terminal reports keep the version");
+    }
+
+    #[test]
     fn owner_revalidation_distinguishes_recovery_from_missing_mark() {
         use lightning_domain::risk::{LiquidationRemainder, PositionSide};
         let engine = RiskEngine::new();
@@ -571,7 +662,9 @@ mod tests {
         let mut case = AdlOwnerCase { symbol: "BTC_USDT".into(), ioc_order_id: "88".into(),
             settlement_price_ticks: None,
             bankrupt_user_id: 7, bankrupt_epoch: "3".into(), decision_epoch: "4".into(),
-            user_id: 7, owner_epoch: "3".into(), version: "0".into(), side: 0,
+            user_id: 7, owner_epoch: "3".into(),
+            version: engine.accounts.get(&7).unwrap().version.load(Ordering::Relaxed).to_string(),
+            side: 0,
             qty_lots: 1, bankrupt: true };
         let symbols = [(symbol, 1_000_000)];
         let validate = |case: &AdlOwnerCase| case.recheck(&engine, &symbols, 1, 3, 4, Duration::from_secs(5));

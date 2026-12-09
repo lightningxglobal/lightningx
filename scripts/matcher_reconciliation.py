@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS audit_symbol (
 CREATE TABLE IF NOT EXISTS audit_request (
     operation TEXT, symbol TEXT, publication INTEGER, session INTEGER, end INTEGER,
     kind TEXT NOT NULL, participant_id TEXT NOT NULL, order_id TEXT NOT NULL,
-    status TEXT NOT NULL, matcher_seq TEXT,
+    status TEXT NOT NULL, matcher_seq TEXT, raw_sbe TEXT,
     PRIMARY KEY (operation, symbol, publication, session, end)
 );
 CREATE INDEX IF NOT EXISTS audit_order ON audit_request(operation, order_id);
@@ -93,9 +93,14 @@ def _classify(directory, identity):
             status = "admitted"
         elif frontiers.get(key[:2], -1) > key[2]:
             status = "missed"
+        raw = row.get("raw_sbe")
+        if raw is not None:
+            size = 144 if row["kind"] == "new" else 64
+            if not isinstance(raw, str) or len(raw) != size or not re.fullmatch("[0-9a-f]+", raw):
+                raise ValueError("invalid raw SBE payload")
         rows.append((*key, row["kind"], _u64(row["participant_id"]), _u64(row["order_id"]),
-                     status, str(seq) if seq is not None else None))
-    pending = any(r[-2] == "pending" for r in rows)
+                     status, str(seq) if seq is not None else None, raw))
+    pending = any(r[-3] == "pending" for r in rows)
     return rows, "pending" if pending else "complete", "" if rows else "empty recorded prefetch set"
 
 
@@ -119,10 +124,12 @@ def refresh(root, state, cfg):
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(_SCHEMA)
         with db:
+            if "raw_sbe" not in {r[1] for r in db.execute("PRAGMA table_info(audit_request)")}:
+                db.execute("ALTER TABLE audit_request ADD COLUMN raw_sbe TEXT")
             for symbol, (rows, status, detail) in computed.items():
                 db.execute("INSERT OR REPLACE INTO audit_symbol VALUES (?, ?, ?, ?)", (op, symbol, status, detail))
                 db.execute("DELETE FROM audit_request WHERE operation=? AND symbol=?", (op, symbol))
-                db.executemany("INSERT INTO audit_request VALUES (?,?,?,?,?,?,?,?,?,?)",
+                db.executemany("INSERT INTO audit_request VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                                ((op, symbol, *r) for r in rows))
     return all(result[1] != "pending" for result in computed.values())
 
@@ -151,8 +158,10 @@ def report(root, operation_id, *, order_id=None):
             (operation_id,))]
         # Summary stays bounded; an order lookup returns each occurrence, including repeat cancels.
         if order_id is not None:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(audit_request)")}
+            raw = "raw_sbe" if "raw_sbe" in cols else "NULL AS raw_sbe"
             result["requests"] = [dict(r) for r in db.execute(
-                "SELECT symbol,publication,session,end,kind,participant_id,order_id,status,matcher_seq "
+                f"SELECT symbol,publication,session,end,kind,participant_id,order_id,status,matcher_seq,{raw} "
                 "FROM audit_request WHERE operation=? AND order_id=? ORDER BY symbol,publication,session,end",
                 (operation_id, str(order_id)))]
     states = {s["status"] for s in result["symbols"]}

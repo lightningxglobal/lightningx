@@ -1,4 +1,6 @@
+import contextlib
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -41,6 +43,19 @@ class HandoffAuditTest(unittest.TestCase):
         self.assertEqual(self.refresh()["missed_requests"][0]["order_id"], str(2**64-1))
         result = audit.report(self.root, self.op, order_id=str(2**64-1))
         self.assertEqual([(r["kind"], r["status"]) for r in result["requests"]], [("cancel", "missed")])
+
+    def test_order_lookup_preserves_payload_across_database_upgrade(self):
+        legacy_schema = audit._SCHEMA.split("CREATE INDEX")[0].replace("raw_sbe TEXT,", "")
+        with contextlib.closing(sqlite3.connect(self.root / "handoff-audit.sqlite3")) as db:
+            db.executescript(legacy_schema)
+        body = bytes(range(32)).hex()
+        self.write("old", candidates=[self.candidate, self.candidate | {"end": 192, "raw_sbe": body}])
+        for _ in range(2):
+            self.refresh()
+            rows = audit.report(self.root, self.op, order_id=self.candidate["order_id"])["requests"]
+            self.assertEqual([r["raw_sbe"] for r in rows], [None, body])
+        self.write("old", candidates=[self.candidate | {"raw_sbe": "00"}])
+        self.assertEqual(self.refresh()["status"], "invalid_evidence")
 
     def test_admission_correlates_by_source_position_and_is_idempotent(self):
         self.write("old", candidates=[self.candidate, self.candidate | {"end": 192}])

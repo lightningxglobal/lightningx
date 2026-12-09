@@ -120,6 +120,8 @@ matcher-ops report --id "$OP" --order-id 12345
 curl -fsS "$API/operations/$OP/reconciliation?order_id=12345" | jq .
 ```
 
+按单查询的 `requests[].raw_sbe` 保存十六进制的 OMS 请求（标准 SBE 消息头和完整业务体）。旧版本清单缺少载荷时返回 `null`。运维可据此核对原始下单参数或撤单目标。
+
 核查结果按请求类型、来源会话和结束位置区分同一订单的下单与撤单。`pending` 表示证据尚不完整，`admitted` 有新主定序位置，`missed` 有同一来源后续完整覆盖证据。查阅 `counts`、各品种 `status`、`missed_requests`；按订单查询时逐条查看 `requests`。缺少清单、证据无效或阶段仍未完成时，保留记录待查。核查服务只读证据；禁止按报告自动补单。
 
 ## 4. 超时、中断或错误

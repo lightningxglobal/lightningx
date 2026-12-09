@@ -128,7 +128,7 @@ curl -fsS "$API/operations/$OP/reconciliation?order_id=12345" | jq .
 |---|---|
 | HTTP 断开、超时、409 或管理服务重启 | 先查 `GET /operations/<原编号>`。若已 done，做第 3 节验收。若仍在推进，等待；确认原执行已中断且原因已处理后，用原接口和保存的原请求完整重发。若查不到记录，核对主机、编号、控制目录、当前角色和 epoch，再决定是否原样重试。 |
 | prepare、hold、drain 阶段决定放弃交接 | 旧主须仍健康且持原 epoch。hold/drain 可用下方 cancel 请求中止等待。prepare 仅在原执行已中断且仍停在该阶段时可取消；活动中的 prepare 持锁，取消请求可能一直等到交权完成后返回 409。遇到 409，立即用原编号查实际阶段。若已进入 cancelling，继续同一取消请求。确认 phase=cancelled，各品种仍由旧主接单、epoch 未变、回报恢复。升级在 prepare 期间可能已替换目标备机；另查其版本与运行状态。 |
-| demote、grant、promote、release、replace_old | 交权已开始，禁止取消，只能按原编号续办。replace_old 表示新主已接管，但原主升级尚未完成。此时新主继续服务，修复原主替换问题后再验收。 |
+| demote、grant、promote、release、replace_old | 交权已开始，禁止人工取消，只能按原编号续办。若旧主在关闭 WAL 前明确拒绝输入覆盖，且管理服务确认所有品种仍持有原操作、原 PID、原 epoch 和 H 对应的可恢复写者，则自动取消，查看原编号确认结果。replace_old 表示新主已接管，但原主升级尚未完成。此时新主继续服务，修复原主替换问题后再验收。 |
 | stale expected epoch、resume pending、history/publication 不符、快照/WAL 异常，或旧主失联且未确认交权 | 核对实际角色及未完成操作；保存状态、操作记录和 worker 日志并升级处理。禁止用新编号绕过待办、强制升主、删除控制文件或用 bootstrap 重置权限。 |
 | 已完成后需要切回 | 重新从第 1 节读取状态，用新编号、新 epoch 发起反向角色切换。升级完成后 a/b 都是新版，反向切换只改变主机，不会回退软件版本。 |
 

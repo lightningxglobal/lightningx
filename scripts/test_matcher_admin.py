@@ -162,6 +162,28 @@ class ManagementTest(unittest.TestCase):
                         self.assertEqual(admin.load(pair.root / "authority.json")["epoch"], 1)
                 self.assertEqual(pair.do(dict(self.request))["phase"], "done")
 
+    def test_late_coverage_refusal_resumes_only_if_every_old_writer_is_intact(self):
+        for refuse_at in ("BTC", "ETH"):
+            with self.subTest(symbol=refuse_at), tempfile.TemporaryDirectory() as root:
+                pair = ModelPair(root)
+                self.addCleanup(pair.guard.close)
+                original = pair.call
+                def changed(slot, symbol, /, cmd="status", **params):
+                    if cmd == "demote" and symbol == refuse_at:
+                        raise ValueError("input coverage changed before demotion")
+                    reply = original(slot, symbol, cmd, **params)
+                    reply.update(id="handoff", resumable=reply["primary"] and not reply["accepting"])
+                    return reply
+                with patch.object(pair, "call", changed), self.assertRaisesRegex(ValueError, "coverage"):
+                    pair.do(dict(self.request))
+                saved = admin.load(pair.root / "op-handoff.json")
+                if refuse_at == "BTC":
+                    self.assertEqual(saved["phase"], "cancelled")
+                    self.assertEqual(pair.active, {"BTC": ("a", 1), "ETH": ("a", 1)})
+                else:
+                    self.assertEqual(saved["phase"], "demote")
+                    self.assertTrue(all(slot is None for slot, _ in pair.active.values()))
+
     def test_running_binary_must_match_the_release_pinned_before_shutdown(self):
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / "exchange-engine"

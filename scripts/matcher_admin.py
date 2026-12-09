@@ -265,6 +265,16 @@ class Pair:
                         ack = self.call(old, s, "demote", expected_pid=st["old_pids"][s], id=ident, epoch=epoch, cut=cut)
                         require(not ack["primary"] and not ack["accepting"] and ack["depth"] == st["depth"][s],
                                 "old writer release unconfirmed")
+                    except ValueError as error:
+                        if str(error) == "input coverage changed before demotion":
+                            resumable = True
+                            for symbol, held_cut in st["cuts"].items():
+                                held = self.call(old, symbol, expected_pid=st["old_pids"][symbol])
+                                resumable &= (held.get("resumable") is True and held["primary"] and not held["accepting"]
+                                              and held["id"] == ident and held["epoch"] == epoch and held["seq"] == held_cut)
+                            if resumable:
+                                self.rollback(path, st)
+                        raise
                     except (ConnectionError, FileNotFoundError):
                         self.check_demotion_receipt(st, s)
             phase("grant")

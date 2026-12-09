@@ -434,8 +434,8 @@ mod tests {
         let mut pending = PendingCommands::default();
         let mut next_user = 1;
         for (count, wire_bytes, catalog) in [(64, 3_294, None), (128, 6_558, None),
-            (1, 81, None), (128, 4_766, Some(&instruments))] {
-            let expected: Vec<_> = (next_user..next_user + count as i64).map(|user_id| LiquidationCommand {
+            (1, 81, None), (128, 3_742, Some(&instruments))] {
+            let mut expected: Vec<_> = (next_user..next_user + count as i64).map(|user_id| LiquidationCommand {
                 owner: 1, owner_epoch: 2, liquidator_epoch: 3, sequence: user_id as u64,
                 user_id, trading_account_no: 0, account_version: 7, symbol: pack_str("BTC_USDT"),
                 side: PositionSide::Long, qty_lots: 4,
@@ -443,6 +443,9 @@ mod tests {
             next_user += count as i64;
             for &command in &expected { pending.push(command, true); }
             assert_eq!(pending.flush(true, batch_message_bytes(&publisher), catalog, |bytes| publisher.send(bytes)).unwrap(), count);
+            if catalog.is_some() {
+                expected.iter_mut().for_each(|command| command.sequence = 0);
+            }
 
             let start = Instant::now();
             while received.borrow().is_empty() {

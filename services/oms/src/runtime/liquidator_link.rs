@@ -348,12 +348,13 @@ impl LiquidationSequences {
                 }
                 symbols.insert(command.symbol)
             }
-            Self::Batch(submitted) => submitted.get(&Self::key(command))
+            Self::Batch(submitted) => command.sequence == 0 || submitted.get(&Self::key(command))
                 .is_none_or(|&sequence| command.sequence > sequence),
         }
     }
 
     pub(super) fn record_submitted(&mut self, command: LiquidationCommand) {
+        if command.sequence == 0 { return; }
         if let Self::Batch(submitted) = self {
             submitted.insert(Self::key(command), command.sequence);
         }
@@ -680,9 +681,13 @@ mod tests {
         seen.record_submitted(second);
         assert!(!seen.accept(second));
         assert!(!seen.accept(LiquidationCommand { sequence: 99, ..first }));
-        assert!(seen.accept(LiquidationCommand { sequence: 103, ..first }),
-            "a fresh snapshot can retry a zero-fill IOC without a version change");
+        assert!(seen.accept(LiquidationCommand { sequence: 103, ..first }));
         assert!(seen.accept(LiquidationCommand { symbol: [2; 16], ..first }));
+
+        let v3 = LiquidationCommand { sequence: 0, ..first };
+        assert!(seen.accept(v3), "v3 uses account rechecks and in-flight IOC state");
+        seen.record_submitted(v3);
+        assert!(!seen.accept(first), "v3 does not clear the legacy sequence bound");
     }
 
     #[test]
@@ -696,14 +701,18 @@ mod tests {
         let symbols = [(symbol, 1_000_000)];
         let read = |sequence| snapshot(&engine, &symbols, 1, 3, sequence, 7, Duration::from_secs(5), false).unwrap();
         let cached = read(11);
-        let command = LiquidationCommand::new(&cached, &cached.positions[0], 4);
+        let command = LiquidationCommand {
+            sequence: 0, ..LiquidationCommand::new(&cached, &cached.positions[0], 4)
+        };
         assert_eq!(command.rechecked_lots(&cached, 4), Some(1));
         let remainder = LiquidationRemainder { order_id: 88, qty_lots: 1 };
         engine.record_liquidation_remainder(7, symbol, PositionSide::Long, remainder);
         let updated = read(12);
         assert_eq!(updated.positions[0].liquidation_remainder, Some(remainder));
         assert_eq!(command.rechecked_lots(&updated, 4), None);
-        let retry = LiquidationCommand::new(&updated, &updated.positions[0], 4);
+        let retry = LiquidationCommand {
+            sequence: 0, ..LiquidationCommand::new(&updated, &updated.positions[0], 4)
+        };
         engine.record_liquidation_remainder(7, symbol, PositionSide::Long, remainder);
         assert_eq!(retry.rechecked_lots(&read(13), 4), Some(1), "duplicate terminal reports keep the version");
     }

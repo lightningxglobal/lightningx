@@ -127,6 +127,23 @@ fn stored_last_trade_id(symbol: &str, max: i64) -> anyhow::Result<u64> {
         .map_err(|_| anyhow::anyhow!("[{symbol}] negative MAX(trade_id) {max} in trades"))
 }
 
+/// SYMBOLS is the shared routing directory. MATCHER_SYMBOLS selects which
+/// entries this process hosts without changing their positions in the directory.
+fn hosted_symbols(directory: &str, selected: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let mut symbols = Vec::new();
+    for symbol in selected.unwrap_or(directory).split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if selected.is_some() {
+            anyhow::ensure!(directory.split(',').any(|entry| entry.trim() == symbol),
+                "MATCHER_SYMBOLS contains {symbol:?}, absent from SYMBOLS");
+            anyhow::ensure!(!symbols.iter().any(|entry| entry == symbol),
+                "MATCHER_SYMBOLS repeats {symbol:?}");
+        }
+        symbols.push(symbol.to_owned());
+    }
+    anyhow::ensure!(selected.is_none() || !symbols.is_empty(), "MATCHER_SYMBOLS is empty");
+    Ok(symbols)
+}
+
 fn pair_initializer(root: &Path, symbols: &[String], designated: bool) -> anyhow::Result<bool> {
     let mut existing = 0;
     for symbol in symbols {
@@ -173,7 +190,17 @@ mod tests {
         }
     }
 
-    /// Only a priced limit GTC or post-only order rests in a book.
+    #[test]
+    fn hosted_symbols_are_a_subset_of_the_shared_routing_directory() {
+        let directory = "BTC_USDT,ETH_USDT";
+        assert_eq!(hosted_symbols(directory, Some(" ETH_USDT ")).unwrap(), ["ETH_USDT"]);
+        assert_eq!(hosted_symbols("ETH_USDT", None).unwrap(), ["ETH_USDT"]);
+        assert_eq!(hosted_symbols(directory, None).unwrap(), ["BTC_USDT", "ETH_USDT"]);
+        for invalid in ["", "BTC_USDT,BTC_USDT", "SOL_USDT"] {
+            assert!(hosted_symbols(directory, Some(invalid)).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn pair_boot_requires_an_explicit_fresh_history_and_rejects_partial_state() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -189,6 +216,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Only a priced limit GTC or post-only order rests in a book.
     #[test]
     fn only_resting_orders_are_seeded() {
         let price = Some(5_000_000_000_000);
@@ -680,12 +708,8 @@ async fn main() -> anyhow::Result<()> {
     let database_url = db::database_url_from_env()
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
 
-    let symbols: Vec<String> = std::env::var("SYMBOLS")
-        .unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string())
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let directory = std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string());
+    let symbols = hosted_symbols(&directory, std::env::var("MATCHER_SYMBOLS").ok().as_deref())?;
     // Each symbol thread and the restore below take SymbolRules::for_symbol
     // on these: refuse to start without rules.
     if let Some(symbol) =
@@ -951,6 +975,7 @@ async fn main() -> anyhow::Result<()> {
         };
         let handle = spawn_symbol_thread(
             idx,
+            symbols.clone(),
             stop.clone(),
             symbol.clone(),
             engine,

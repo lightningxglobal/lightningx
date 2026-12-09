@@ -263,22 +263,19 @@ pub(crate) fn publish_frame(tx: &impl PersistSink, frame: &PersistFrame) {
     tx.enqueue(*frame);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_matching_order_event(
     tx: &impl PersistSink,
-    sequence: u64,
     response_stream_id: i32,
+    msg: &OrderUpdateMsg,
     kind: OrderUpdateKind,
-    order_id: u64,
-    client_order_id: u64,
-    participant_id: u64,
-    fill_price: f64,
-    fill_qty: f64,
-    remaining_qty: f64,
-    timestamp_ns: u64,
-    meta: &OrderRuntimeMeta,
+    meta: Option<&OrderRuntimeMeta>,
 ) {
-    let symbol = unpack_str16(&meta.symbol).unwrap_or("BTC_USDT");
+    let OrderUpdateMsg { sequence, order_id, client_order_id, participant_id, fill_price,
+        fill_qty, remaining_qty, timestamp: timestamp_ns, .. } = *msg;
+    let source_symbol = lightning_transport::order_update_source_symbol(msg.source());
+    let Some(symbol) = source_symbol.or_else(|| meta.and_then(|m| unpack_str16(&m.symbol)).filter(|s| !s.is_empty())) else {
+        return;
+    };
     // Listed: an order's symbol (entry rejects unlisted symbols; the boot preload refuses stored ones).
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
     let event_kind = match kind {
@@ -297,17 +294,17 @@ pub(crate) fn publish_matching_order_event(
     let price = if fill_price > 0.0 {
         fill_price
     } else {
-        meta.freeze_price
+        meta.map_or(0.0, |m| m.freeze_price)
     };
     let qty = if fill_qty > 0.0 {
         fill_qty
     } else {
-        meta.quantity
+        meta.map_or(0.0, |m| m.quantity)
     };
     let remaining = if remaining_qty > 0.0 {
         remaining_qty
     } else if event_kind == MatchingEventKind::Accepted {
-        meta.quantity
+        meta.map_or(0.0, |m| m.quantity)
     } else {
         0.0
     };
@@ -342,6 +339,17 @@ pub(crate) fn publish_matching_order_event(
             ts_ns: timestamp_ns,
         }),
     );
+}
+
+// The split OMS dispatcher has already checked that the participant belongs to
+// this shard. An untracked rejection can be audited without applying it to an
+// account or pretending its unknown order terms are known.
+pub(crate) fn audit_untracked_rejection(
+    tx: &impl PersistSink, dispatched_to_owner: bool, stream: i32, msg: &OrderUpdateMsg,
+) {
+    if dispatched_to_owner && msg.kind() == Some(OrderUpdateKind::Rejected) {
+        publish_matching_order_event(tx, stream, msg, OrderUpdateKind::Rejected, None);
+    }
 }
 
 pub(crate) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &SettleTradeEntry) {
@@ -565,6 +573,19 @@ mod tests {
         assert!(persist_frames_dropped().get() > dropped, "drop counted");
         assert_eq!({ queue.pop().unwrap().as_order_fill_v2().unwrap().id }, 1);
         assert!(queue.pop().is_none(), "the lossy frame was dropped");
+    }
+
+    #[test]
+    fn rejected_matching_event_uses_source_even_without_order_metadata() {
+        let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
+        let msg = OrderUpdateMsg::rejected(51, 9, OrderReason::InvalidSide, 1)
+            .with_sequence(7).with_source(lightning_transport::order_update_source("ETH_USDT").unwrap());
+        audit_untracked_rejection(&queue, false, 201, &msg);
+        assert!(queue.is_empty());
+        audit_untracked_rejection(&queue, true, 201, &msg);
+        let event = queue.pop().unwrap().as_matching_event().unwrap();
+        assert_eq!(unpack_str16(&event.symbol), Some("ETH_USDT"));
+        assert_eq!(({ event.order_id }, { event.sequence }), (51, 7));
     }
 
     #[test]

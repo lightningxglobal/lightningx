@@ -109,6 +109,7 @@ pub struct OrderUpdateMsg {
     /// when the engine is answering a cancel request; an OMS that predates
     /// it ignores the byte there and records the cancel as the user's.
     pub exact_reason: u8,
+    /// Byte 0 is the order update source, remaining bytes are reserved.
     pub _pad1: [u8; 5],
     pub sequence: u64,
     pub order_id: u64,
@@ -174,7 +175,31 @@ pub fn reject_reason_from_wire(code: u8) -> Option<OrderReason> {
     })
 }
 
+// Permanent wire codes, independent of order stream routing and the symbols
+// enabled on a host. Append new symbols without renumbering existing entries.
+const ORDER_UPDATE_SOURCES: &[&str] = &["BTC_USDT", "ETH_USDT", "SOL_USDT"];
+
+pub fn order_update_source(symbol: &str) -> Option<u8> {
+    ORDER_UPDATE_SOURCES.iter().position(|&s| s == symbol)
+        .and_then(|i| u8::try_from(i + 1).ok())
+}
+
+pub fn order_update_source_symbol(source: u8) -> Option<&'static str> {
+    ORDER_UPDATE_SOURCES.get(usize::from(source.checked_sub(1)?)).copied()
+}
+
 impl OrderUpdateMsg {
+    /// Body byte 3 was zero in earlier releases. It identifies the symbol
+    /// authority on a private response stream shared by multiple matchers.
+    pub fn source(&self) -> u8 {
+        self._pad1[0]
+    }
+
+    pub fn with_source(mut self, source: u8) -> Self {
+        self._pad1[0] = source;
+        self
+    }
+
     /// The update kind, or `None` for a code this build does not know.
     #[inline]
     pub fn kind(&self) -> Option<OrderUpdateKind> {

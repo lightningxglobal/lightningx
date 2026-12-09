@@ -6,6 +6,23 @@ mod sbe_encoding_tests {
         TEMPLATE_TRADE_NOTIFICATION, TradeNotification,
     };
 
+    #[test]
+    fn rejection_keeps_its_source_in_the_existing_wire_frame() {
+        let reject = OrderUpdateMsg::rejected(7, 9, lightning_model::OrderReason::InvalidSide, 2);
+        let mut old = [0; 80];
+        assert_eq!(sbe::encode_order_update(&reject, &mut old), Ok(80));
+        assert_eq!(sbe::decode_order_update(&old).unwrap().source(), 0);
+        for (symbol, code) in [("BTC_USDT", 1), ("ETH_USDT", 2), ("SOL_USDT", 3)] {
+            assert_eq!(crate::order_update_source(symbol), Some(code));
+            assert_eq!(crate::order_update_source_symbol(code), Some(symbol));
+            let mut tagged = [0; 80];
+            sbe::encode_order_update(&reject.with_source(code), &mut tagged).unwrap();
+            assert_eq!(sbe::decode_order_update(&tagged).unwrap().source(), code);
+            tagged[11] = 0;
+            assert_eq!(tagged, old);
+        }
+    }
+
     // Test OrderUpdateMsg SBE encoding (with header)
     #[test]
     fn test_orderupdate_sbe_encoding_with_header() {

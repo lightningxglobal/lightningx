@@ -1,8 +1,14 @@
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+struct OutputCursor {
+    epoch: u16,
+    sequence: u64,
+}
+
 pub(crate) struct OrderUpdateFence {
-    pub(crate) last_order_update_epoch: u16,
-    pub(crate) last_order_update_seq: u64,
+    cursors: [OutputCursor; 256],
+    legacy_source: u8,
     pub(crate) fenced_drop_count: u64,
     pub(crate) order_update_gap_count: u64,
     pub(crate) m_fenced: Arc<lightning_infra::metrics::Counter>,
@@ -11,9 +17,18 @@ pub(crate) struct OrderUpdateFence {
 
 impl OrderUpdateFence {
     pub(crate) fn new() -> Self {
+        let legacy_source = std::env::var("SYMBOLS").ok().and_then(|v| {
+            let mut symbols = v.split(',').map(str::trim).filter(|s| !s.is_empty());
+            let first = symbols.next()?;
+            if symbols.next().is_none() { lightning_transport::order_update_source(first) } else { None }
+        }).unwrap_or(0);
+        Self::new_with_legacy_source(legacy_source)
+    }
+
+    fn new_with_legacy_source(legacy_source: u8) -> Self {
         Self {
-            last_order_update_epoch: 0,
-            last_order_update_seq: 0,
+            cursors: [OutputCursor::default(); 256],
+            legacy_source,
             fenced_drop_count: 0,
             order_update_gap_count: 0,
             m_fenced: lightning_infra::metrics::counter("desk_fenced_drops_total"),
@@ -21,41 +36,43 @@ impl OrderUpdateFence {
         }
     }
 
-    pub(crate) fn observe(&mut self, sequence: u64, desk_id: u64) -> bool {
+    pub(crate) fn observe(&mut self, source: u8, sequence: u64, desk_id: u64) -> bool {
         if sequence != 0 {
+            let source = if source == 0 { self.legacy_source } else { source };
+            let cursor = &mut self.cursors[usize::from(source)];
             // Fencing: high 16 bits carry the leader epoch.
             // Output from an epoch BELOW the highest seen is
             // a zombie ex-leader — drop the message entirely.
             let (epoch, seq) = lightning_infra::leader::split_epoch(sequence);
-            if epoch < self.last_order_update_epoch {
+            if epoch < cursor.epoch {
                 self.fenced_drop_count += 1;
                 self.m_fenced.inc();
                 if self.fenced_drop_count == 1 || self.fenced_drop_count % 1024 == 0 {
                     tracing::warn!(
                         "FENCED: dropped order_update from stale epoch {} (current {}), total {}",
                         epoch,
-                        self.last_order_update_epoch,
+                        cursor.epoch,
                         self.fenced_drop_count
                     );
                 }
                 return false;
             }
-            if epoch > self.last_order_update_epoch {
+            if epoch > cursor.epoch {
                 tracing::info!(
                     "leader epoch {} → {} (failover); sequence tracking reset",
-                    self.last_order_update_epoch,
+                    cursor.epoch,
                     epoch
                 );
-                self.last_order_update_epoch = epoch;
-                self.last_order_update_seq = 0;
+                cursor.epoch = epoch;
+                cursor.sequence = 0;
             }
-            let expected = self.last_order_update_seq.saturating_add(1);
+            let expected = cursor.sequence.saturating_add(1);
             if seq != expected {
                 self.order_update_gap_count += 1;
                 self.m_gaps.inc();
                 if self.order_update_gap_count == 1 || self.order_update_gap_count % 1024 == 0 {
                     tracing::warn!(
-                        "order_update sequence gap desk={} expected={} got={} gaps={}",
+                        "order_update sequence gap desk={} source={source} expected={} got={} gaps={}",
                         desk_id,
                         expected,
                         seq,
@@ -63,7 +80,7 @@ impl OrderUpdateFence {
                     );
                 }
             }
-            self.last_order_update_seq = seq;
+            cursor.sequence = seq;
         }
         true
     }
@@ -176,6 +193,22 @@ pub(crate) fn send_oms_return<T>(sender: &crossbeam_channel::Sender<T>, mut even
 #[cfg(test)]
 mod engine_reject_reason_tests {
     use super::*;
+
+    #[test]
+    fn matching_authorities_fence_only_their_own_symbol() {
+        let mut f = OrderUpdateFence::new_with_legacy_source(1);
+        let seq = lightning_infra::leader::stamp_epoch;
+        assert!(f.observe(0, seq(1, 1), 0));
+        assert!(f.observe(1, seq(1, 2), 0));
+        assert!(f.observe(2, seq(1, 1), 0));
+        assert!(f.observe(1, seq(2, 1), 0));
+        assert!(f.observe(2, seq(1, 2), 0));
+        assert!(!f.observe(0, seq(1, 3), 0));
+        assert!(!f.observe(1, seq(1, 3), 0));
+        assert!(f.observe(2, seq(1, 4), 0));
+        assert_eq!(f.order_update_gap_count, 1);
+        assert_eq!(f.fenced_drop_count, 2);
+    }
 
     #[test]
     fn engine_reject_reason_maps_codes() {

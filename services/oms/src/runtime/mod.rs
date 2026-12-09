@@ -5250,7 +5250,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     }
                     if let Some(order) = order {
                         let user_id = order.participant_id as i64;
-                        if fence.observe(order.sequence, desk_id) && owns_user(user_id) {
+                        if fence.observe(order.source(), order.sequence, desk_id) && owns_user(user_id) {
                             send_oms_return(
                                 &senders[routing.worker_index(user_id)],
                                 OmsReturnEvent::Order(order),

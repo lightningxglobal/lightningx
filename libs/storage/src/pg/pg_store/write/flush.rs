@@ -1037,7 +1037,7 @@ pub(crate) async fn flush_matching_events(
             participant_id, counterparty_order_id, symbol, price_ticks,
             quantity_lots, remaining_lots, ts_ns
         )
-        ON CONFLICT (response_stream_id, sequence) DO NOTHING
+        ON CONFLICT DO NOTHING
         "#,
     )
     .bind(&sequences)

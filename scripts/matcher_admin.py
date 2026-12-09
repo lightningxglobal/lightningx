@@ -201,6 +201,7 @@ class Pair:
                 nodes = {slot: self.call(slot, s) for slot in ("a", "b")}
                 a, b = nodes["a"], nodes["b"]
                 require(sorted(a["symbols"]) == sorted(b["symbols"]) == sorted(self.symbols), "worker symbol set changed")
+                require(a["orders_stream"] == b["orders_stream"], "different input streams")
                 require(a["publications"] == b["publications"] and a["history"] == b["history"],
                         "different output publications or input history")
                 require(not nodes[target]["primary"] and not nodes[target]["accepting"], "target is already active")
@@ -332,8 +333,24 @@ class Pair:
                 and node["epoch"] == st["request"]["epoch"] + 1, "new primary grant no longer held")
         return node
 
+    def replacement_environment(self, slot, version):
+        configured = self.cfg["environment"] | self.cfg["workers"][slot]
+        env = os.environ | configured
+        local = ",".join(self.symbols)
+        if "MATCHER_SYMBOLS" in configured:
+            directory = {s.strip() for s in configured.get("SYMBOLS", "").split(",")}
+            require(set(self.symbols) <= directory, "cluster SYMBOLS directory is missing hosted symbols")
+            env["MATCHER_SYMBOLS"] = local
+        else:
+            env.pop("MATCHER_SYMBOLS", None)
+            env["SYMBOLS"] = local
+        env.pop("MATCHER_INIT_HISTORY", None)
+        env.update(MATCHER_ROLE=slot, MATCHER_CONTROL_DIR=str(self.root), MATCHER_VERSION=version)
+        return env
+
     def replace(self, path, st, slot):
         version = st["request"]["version"]
+        env = self.replacement_environment(slot, version)
         exe = Path(self.cfg["versions"][version]).resolve(strict=True)
         require(exe.is_file() and os.access(exe, os.X_OK), "staged binary is not executable")
         release = release_identity(exe)
@@ -376,11 +393,6 @@ class Pair:
             except (ConnectionError, FileNotFoundError):
                 node = None
             if node is None:
-                env = dict(os.environ, **self.cfg["environment"])
-                env.update(self.cfg["workers"][slot])
-                env.pop("MATCHER_INIT_HISTORY", None)
-                env.update(MATCHER_ROLE=slot, MATCHER_CONTROL_DIR=str(self.root), MATCHER_VERSION=version,
-                           SYMBOLS=",".join(self.symbols))
                 with (self.root / f"{slot}.log").open("ab") as log:
                     child = subprocess.Popen([str(exe)], env=env, stdin=subprocess.DEVNULL, stdout=log,
                                              stderr=subprocess.STDOUT, start_new_session=True)
@@ -398,7 +410,9 @@ class Pair:
                 require(replacement["version"] == version and not replacement["primary"]
                         and release_identity(Path(f"/proc/{replacement['pid']}/exe")) == st["release_file"],
                         "replacement process is not running the staged executable")
-                horizon = self.call(other(slot), s)["seq"]
+                source = self.call(other(slot), s)
+                require(source["orders_stream"] == replacement["orders_stream"], "different input streams")
+                horizon = source["seq"]
                 self.until(lambda: self.call(slot, s)["seq"] >= horizon, f"replacement catching up {s}")
             progress["phase"] = "ready"
             store(path, st)

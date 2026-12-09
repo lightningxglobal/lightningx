@@ -210,7 +210,7 @@ pub(crate) fn run_return_recv(
                 }
                 // Copy packed struct fields to locals to avoid misaligned refs.
                 let sequence: u64 = msg.sequence;
-                if oms_user_locks.is_none() && !sequence_fence.observe(sequence, desk_id) {
+                if oms_user_locks.is_none() && !sequence_fence.observe(msg.source(), sequence, desk_id) {
                     continue;
                 }
                 let order_id: u64 = msg.order_id;
@@ -218,7 +218,6 @@ pub(crate) fn run_return_recv(
                 let participant_id: u64 = msg.participant_id;
                 let fill_qty: f64 = msg.fill_qty;
                 let fill_price: f64 = msg.fill_price;
-                let remaining_qty: f64 = msg.remaining_qty;
                 let update_ts: u64 = msg.timestamp;
                 let Some(kind) = msg.kind() else {
                     tracing::warn!("order update with unknown kind {} dropped", { msg.kind });
@@ -301,6 +300,7 @@ pub(crate) fn run_return_recv(
                         == participant_id as i64
                     && participant_id != 0);
                 if !owned {
+                    audit_untracked_rejection(&persist_pub, oms_user_locks.is_some(), response_stream_id, &msg);
                     continue;
                 }
                 // if let Some(ref t) = spin_tracer { t.record(MS_AERON_UPDATE_RECV, client_order_id); }
@@ -448,7 +448,7 @@ pub(crate) fn run_return_recv(
                     );
                     frame_buf[..n].to_vec()
                 };
-                if let Some(meta) = ws_meta
+                let audit_meta = ws_meta
                     .as_ref()
                     .map(|m| OrderRuntimeMeta {
                         user_id: m.user_id,
@@ -464,23 +464,8 @@ pub(crate) fn run_return_recv(
                         time_in_force: m.terms.time_in_force,
                         client_order_id: m.client_order_id,
                     })
-                    .or_else(|| runtime_meta(&order_meta_cache, order_id))
-                {
-                    publish_matching_order_event(
-                        &persist_pub,
-                        sequence,
-                        response_stream_id,
-                        kind,
-                        order_id,
-                        client_order_id,
-                        participant_id,
-                        fill_price,
-                        fill_qty,
-                        remaining_qty,
-                        update_ts,
-                        &meta,
-                    );
-                }
+                    .or(known_order);
+                publish_matching_order_event(&persist_pub, response_stream_id, &msg, kind, audit_meta.as_ref());
                 let mut update_pushed = false;
 
                 // For the client's place-order SLA, ACCEPTED is the

@@ -403,6 +403,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/044_engine_snapshots_position_kind.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "045_matching_events_symbol_identity",
+        include_str!("../../../migrations/045_matching_events_symbol_identity.sql"),
+    )
+    .await?;
     Ok(())
 }
 

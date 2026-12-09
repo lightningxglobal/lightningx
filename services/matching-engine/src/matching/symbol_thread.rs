@@ -28,6 +28,7 @@ const MAX_INPUT_BATCH: u32 = 4096;
 
 pub(crate) fn spawn_symbol_thread(
     core_index: usize,
+    hosted_symbols: Vec<String>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     symbol: String,
     engine: MatchingEngine,
@@ -94,7 +95,7 @@ pub(crate) fn spawn_symbol_thread(
                     AeronOrderUpdatePublisher::new(client.clone(), &order_update_channel(), stream)
                         .unwrap_or_else(|e| {
                             panic!("[{}] ou_pub stream {}: {}", symbol, stream, e)
-                        })
+                        }).for_symbol(&symbol)
                 })
                 .collect();
             let mut ou_seqs = vec![0_u64; usize::from(response_count)];
@@ -405,8 +406,7 @@ pub(crate) fn spawn_symbol_thread(
                         let mut state = pair.command(req, seq, drained, &mut depth_seq)?;
                         state.as_object_mut().unwrap().extend(serde_json::json!({"outputs":ou_seqs,
                             "publications":output_identity, "depth":depth_seq, "pid":std::process::id(),
-                            "symbols":std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".into())
-                                .split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+                            "symbols":hosted_symbols,
                             "version":std::env::var("MATCHER_VERSION").ok()}).as_object().unwrap().clone());
                         Ok(state)
                     });

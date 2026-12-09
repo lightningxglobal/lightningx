@@ -8,7 +8,20 @@
 
 配置中的 `versions` 指向预置的可执行发布件；提前按发布流程核验校验和。示例的 `v2.4.1` 放在 `/opt/matcher/releases/v2.4.1/exchange-engine`。`environment.MATCHER_WAL_DIR` 是两槽共用的 WAL 目录；`workers.a/b.MATCHER_DR_DIR` 是各槽独立的快照目录；`control_dir` 存放控制 socket、发布权和操作记录，由运行账号持有、权限 0700。将品种、历史号、驱动目录、绑核改为实际部署值；替换进程所需的数据库等环境由管理服务继承。首次 POST 前，CLI 核对运行配置、目录、所有品种的主备与 epoch。
 
-示例中 A/B 的撮合线程分别绑 CPU 8/2，当前主槽的定序线程绑 CPU 12，WAL 追加和同步线程绑 CPU 14。两槽配置相同的 `ENGINE_SEQUENCE_CORES`，交权后由新主使用该核。多品种按 `SYMBOLS` 顺序配置核列表。按实际 CPU 拓扑避开同一物理核的兄弟线程。启动 C Media Driver 时设置 `AERON_TERM_BUFFER_SPARSE_FILE=false`，启动所有 Aeron 客户端时设置 `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true`。
+示例中 A/B 的撮合线程分别绑 CPU 8/2，当前主槽的定序线程绑 CPU 12，WAL 追加和同步线程绑 CPU 14。两槽配置相同的 `ENGINE_SEQUENCE_CORES`，交权后由新主使用该核。按本实例承载的合约顺序配置核列表。按实际 CPU 拓扑避开同一物理核的兄弟线程。启动 C Media Driver 时设置 `AERON_TERM_BUFFER_SPARSE_FILE=false`，启动所有 Aeron 客户端时设置 `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true`。
+
+多个撮合实例共用驱动时，所有 OMS 和撮合进程的 `SYMBOLS` 均填写同一份全量合约目录。例如 `SYMBOLS=BTC_USDT,ETH_USDT` 对应 BTC 的输入流 10000 和 ETH 的 10001。每套主备使用独立的控制、WAL 和快照目录。BTC 两槽另设 `MATCHER_SYMBOLS=BTC_USDT`，ETH 两槽设 `MATCHER_SYMBOLS=ETH_USDT`。每套管理配置的 `symbols` 只列本套承载的合约，`environment` 里同时填写全量 `SYMBOLS` 和本套 `MATCHER_SYMBOLS`，使升级替换的进程使用同一目录。开放流量前对照两套状态的 `orders_stream`，每套两槽须一致，两合约分别为 10000、10001。
+
+现有部署省略 `MATCHER_SYMBOLS` 时延续旧映射。只配置 ETH 的旧部署使用 10000。将 BTC 加入全量目录会把 ETH 改为 10001，已有 ETH WAL 与快照应按原流号恢复。这种重编号需要单独的历史迁移；滚动切换时须保持已有合约的流号。独立承载合约前，两槽的软件均须支持 `MATCHER_SYMBOLS`。
+
+首次启用多合约前，先替换所有旧版 PG writer，再更新 OMS，最后更新撮合并启用双合约流量。PG writer、OMS 和撮合启动时均可能自动执行 [045_matching_events_symbol_identity.sql](../../migrations/045_matching_events_symbol_identity.sql)。旧版 writer 的写入语句依赖旧主键。首次迁移安排独立维护窗口。若现场没有已经验证可供 writer 重放的完整持久化输入，先暂停接单及其他产生持久化事件的业务入口，等待在途请求完成。逐个记录生产者最后发送的持久化序号，等待 PG writer 排空队列，按生产者和写入 lane 核对 `persist_checkpoints` 与已发记录，核对委托及回报行数。确认全部已落库后停止旧 writer，再启动新版 writer 执行迁移。确认 writer 已连接全部持久化输入，迁移版本已登记、旧水位保留后恢复入口，核对首批新事件入库。任何生产者缺少可核对水位或排空证据时保留旧 writer 并暂停迁移。后续日常撮合滚动升级沿用已升级的 writer。已有大量事件的数据库可提前运行以下 SQL 在线建索引，使迁移只需短暂独占表锁来切换主键。旧数据原样保留，曾因旧主键冲突而缺失的事件须按历史日志对账。
+
+```sql
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS matching_events_symbol_identity
+ON matching_events (symbol, response_stream_id, sequence);
+```
+
+新版 OMS 按撮合回报携带的稳定合约编号独立跟踪 epoch 和序号。旧撮合的回报没有编号，OMS 只配置一个合约时可归入该合约。多合约环境下，旧回报只共用一个旧版序号游标，直到各撮合都升级才具备逐合约隔离。核对私有回报和公共成交记录时，按 `symbol, response_stream_id, sequence` 定位。
 
 ### 核验进程与线程的 CPU 掩码
 

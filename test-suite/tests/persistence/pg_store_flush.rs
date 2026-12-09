@@ -1187,6 +1187,35 @@ async fn matching_event_lands_idempotently() {
 }
 
 #[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database"]
+async fn matching_events_with_equal_sequences_survive_per_symbol_and_stream() {
+    assert!(std::env::var_os("DATABASE_URL").is_some());
+    let pg = try_pg().await.expect("isolated PostgreSQL");
+    let sequence = Uuid::new_v4().as_u128() as u64 & i64::MAX as u64;
+    let mut batch = PgWriteBatch::new();
+    for symbol in ["BTC_USDT", "ETH_USDT"] {
+        for (stream, kind) in [(200, MatchingEventKind::Rejected), (3, MatchingEventKind::Trade)] {
+            let frame = PersistFrame::matching_event(MatchingEventPayload {
+                sequence, response_stream_id: stream, event_kind: kind.code(), _pad: [0; 3],
+                order_id: 8, client_order_id: 8, participant_id: 1, counterparty_order_id: 0,
+                symbol: pack_str(symbol), price_ticks: 0, quantity_lots: 0, remaining_lots: 0,
+                ts_ns: 10,
+            });
+            assert!(batch.push(&frame));
+            assert!(batch.push(&frame));
+        }
+    }
+    let inserted = batch.flush(&pg).await.unwrap();
+    let stored: Vec<(String, i32)> = sqlx::query_as(
+        "DELETE FROM matching_events WHERE sequence=$1 AND response_stream_id IN (200,3) RETURNING symbol,response_stream_id")
+        .bind(sequence as i64).fetch_all(&pg).await.unwrap();
+    assert_eq!(inserted, 4);
+    assert_eq!(stored.into_iter().collect::<std::collections::BTreeSet<_>>(), [
+        ("BTC_USDT".into(), 3), ("BTC_USDT".into(), 200),
+        ("ETH_USDT".into(), 3), ("ETH_USDT".into(), 200)].into());
+}
+
+#[tokio::test]
 async fn failed_flush_rolls_back_matching_event() {
     let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");

@@ -49,6 +49,39 @@ class ModelPair(admin.Pair):
 class ManagementTest(unittest.TestCase):
     request = {"action": "role", "slot": "b", "role": "master", "epoch": 1, "id": "handoff"}
 
+    def test_replacement_preserves_cluster_directory_and_selects_only_pair_symbols(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            pair.symbols = ["ETH_USDT"]
+            pair.cfg["environment"] = {"SYMBOLS": "BTC_USDT,ETH_USDT", "MATCHER_SYMBOLS": "ETH_USDT"}
+            pair.cfg["workers"] = {"a": {}}
+            env = pair.replacement_environment("a", "v2")
+            self.assertEqual(env["SYMBOLS"], "BTC_USDT,ETH_USDT")
+            self.assertEqual(env["MATCHER_SYMBOLS"], "ETH_USDT")
+            pair.cfg["environment"]["SYMBOLS"] = "BTC_USDT"
+            with self.assertRaisesRegex(ValueError, "missing hosted symbols"):
+                pair.replacement_environment("a", "v2")
+            # Legacy configurations specify the hosted symbols only in the pair.
+            pair.cfg["environment"] = {}
+            with patch.dict(os.environ, {"SYMBOLS": "BTC_USDT,ETH_USDT"}):
+                self.assertEqual(pair.replacement_environment("a", "v2")["SYMBOLS"], "ETH_USDT")
+
+    def test_rejects_different_input_streams_before_holding_current_primary(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            original = pair.call
+            def call(slot, symbol, cmd="status", **params):
+                reply = original(slot, symbol, cmd, **params)
+                if slot == "b":
+                    reply["orders_stream"] += 1
+                return reply
+            pair.call = call
+            with self.assertRaisesRegex(ValueError, "different input streams"):
+                pair.do(dict(self.request))
+            self.assertFalse(any(cmd == "hold" for _, _, cmd in pair.calls))
+
     def interrupted(self, pair, stage):
         write = admin.store
         def save(path, obj):

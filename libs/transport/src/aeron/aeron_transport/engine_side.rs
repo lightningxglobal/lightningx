@@ -365,11 +365,16 @@ fn try_required(publisher: &aeron_wrapper::Publisher, size: usize, write: impl F
 pub struct AeronOrderUpdatePublisher {
     pub(super) client: Arc<AeronClient>,
     required: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    source: u8,
     pending: std::collections::VecDeque<OrderUpdateMsg>,
     pub(super) publisher: aeron_wrapper::Publisher,
 }
 
 impl AeronOrderUpdatePublisher {
+    pub fn for_symbol(mut self, symbol: &str) -> Self {
+        self.source = crate::order_update_source(symbol).expect("listed matcher response source");
+        self
+    }
     pub fn require_delivery(&mut self, pending: std::sync::Arc<std::sync::atomic::AtomicBool>) { self.required = Some(pending); }
     pub fn flush_pending(&mut self) -> bool {
         while let Some(msg) = self.pending.front() {
@@ -389,7 +394,7 @@ impl AeronOrderUpdatePublisher {
         use tracing::info;
         info!("✓ Order update publisher created on stream {}", stream_id);
 
-        Ok(Self { client, publisher, required: None, pending: Default::default() })
+        Ok(Self { client, publisher, source: 0, required: None, pending: Default::default() })
     }
 }
 
@@ -400,6 +405,10 @@ impl OrderUpdatePublisher for AeronOrderUpdatePublisher {
 
     fn publish(&mut self, msg: &OrderUpdateMsg) -> Result<(), TransportError> {
         use tracing::info;
+        // Stamp at delivery so captures and deterministic journal replay retain
+        // the same bytes as historical logs. Buffered retries keep this source.
+        let tagged = msg.with_source(self.source);
+        let msg = &tagged;
         if let Some(blocked) = &self.required {
             if !self.pending.is_empty() || !try_required(&self.publisher, 80, |buf| { sbe::encode_order_update(msg, buf).unwrap(); }) {
                 self.pending.push_back(*msg);

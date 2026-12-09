@@ -7,6 +7,7 @@ use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::pack_str;
 use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
+use liquidator::channel::with_term_length;
 use liquidator::command::LiquidationCommand;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -67,8 +68,9 @@ pub(super) fn start_shadow(
     configured: &str, max_age: Duration,
 ) -> anyhow::Result<()> {
     let Ok(channel) = std::env::var("LIQUIDATOR_STATE_CHANNEL") else { return Ok(()) };
+    let channel = with_term_length(&channel)?;
     let epoch: u64 = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
-    anyhow::ensure!(epoch > 0 && !channel.is_empty(), "invalid liquidator shadow configuration");
+    anyhow::ensure!(epoch > 0, "invalid liquidator owner epoch");
     let symbols = configured_symbols(configured);
     let adl_inputs = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
     start_mark_publication(engine.clone(), &symbols, channel.clone(), shard, epoch, max_age)?;
@@ -228,6 +230,7 @@ pub(super) struct CommandInput {
 impl CommandInput {
     pub async fn start(shard: u16, count: u16, configured: &str, max_age: Duration) -> anyhow::Result<Option<Self>> {
         let Ok(channel) = std::env::var("LIQUIDATOR_COMMAND_CHANNEL") else { return Ok(None) };
+        let channel = with_term_length(&channel)?;
         anyhow::ensure!(std::env::var("LIQUIDATOR_STATE_CHANNEL").is_ok(), "external liquidation needs a state channel");
         let owner_epoch = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
         let decision_epoch = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;

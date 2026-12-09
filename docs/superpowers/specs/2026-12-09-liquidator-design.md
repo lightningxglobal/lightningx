@@ -37,6 +37,8 @@
 
 使用 Aeron Media Driver 和 SBE。同机使用 IPC，跨机使用 UDP。以下为逻辑消息流，具体 stream ID 和字段编码在实现阶段分配。
 
+OMS 与 liquidator 在启动时为 `LIQUIDATOR_STATE_CHANNEL` 和 `LIQUIDATOR_COMMAND_CHANNEL` 补上缺省值 `term-length=64m`，应用于账户状态、标记价和强平指令。可在两端对应的 URI 显式设置 `term-length=128m`。小于 64 MiB 或不符合 Aeron 长度限制的值会导致启动失败。Aeron 每个 publication 的日志包含三个 term，部署时按每个活跃 publication 约 192 MiB 或 384 MiB 加元数据为 `AERON_DIR` 预留空间。
+
 | 方向 | 消息及约束 |
 | --- | --- |
 | OMS → liquidator | 每个分片提供带截止序号的账户与仓位快照，以及此后的有序增量。每次业务变更携带分片代次、流序号、账户版本和相关仓位变化。一次成交同时改变现金和仓位时，接收端收齐该变更后才评估 |

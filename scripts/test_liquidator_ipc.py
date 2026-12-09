@@ -22,7 +22,7 @@ def run(driver, oms_test, liquidator):
     with tempfile.TemporaryDirectory(prefix="liquidator-ipc-") as tmp, ExitStack() as resources:
         root = Path(tmp)
         env = dict(os.environ, AERON_DIR=str(root / "aeron"), AERON_THREADING_MODE="SHARED",
-                   LIQUIDATOR_STATE_CHANNEL="aeron:ipc?term-length=1m", LIQUIDATOR_OWNER_EPOCH="2", OMS_SHARD_COUNT="2")
+                   LIQUIDATOR_STATE_CHANNEL="aeron:ipc", LIQUIDATOR_OWNER_EPOCH="2", OMS_SHARD_COUNT="2")
         children = {}
 
         def start(name, *args):

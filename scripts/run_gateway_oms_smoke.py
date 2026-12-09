@@ -144,8 +144,8 @@ def main():
         env["ORDER_UPDATE_STREAM_COUNT"] = "1"
 
     if liquidator_case:
-        env.update(LIQUIDATOR_STATE_CHANNEL="aeron:ipc?term-length=1m",
-                   LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc?term-length=1m",
+        env.update(LIQUIDATOR_STATE_CHANNEL="aeron:ipc",
+                   LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
                    LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
                    MARK_MAX_JUMP_BPS="2000")
 

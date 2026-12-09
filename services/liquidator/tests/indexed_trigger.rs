@@ -20,22 +20,24 @@ impl Drop for Liquidator {
 #[test]
 #[ignore = "requires a dedicated Aeron IPC media driver"]
 fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
-    let client = AeronClient::new(&aeron_dir()).unwrap();
-    let channel = "aeron:ipc?term-length=1m";
-    let snapshots = client.add_exclusive_publication(channel, STATE_STREAM).unwrap();
-    let marks = client.add_exclusive_publication(channel, MARK_STREAM).unwrap();
+    let directory = aeron_dir();
+    let client = AeronClient::new(&directory).unwrap();
+    let state_channel = liquidator::channel::with_term_length("aeron:ipc").unwrap();
+    let command_channel = "aeron:ipc?term-length=128m";
+    let snapshots = client.add_exclusive_publication(&state_channel, STATE_STREAM).unwrap();
+    let marks = client.add_exclusive_publication(&state_channel, MARK_STREAM).unwrap();
     let output = RefCell::new(Vec::new());
-    let mut orders = client.add_local_subscription(channel, batch_stream(1), 4, |bytes| {
+    let mut orders = client.add_local_subscription(command_channel, batch_stream(1), 4, |bytes| {
         let batch = LiquidationBatch::decode(bytes).unwrap();
         assert_eq!((batch.owner, batch.owner_epoch, batch.liquidator_epoch), (1, 1, 3));
         output.borrow_mut().extend(batch.commands());
     }).unwrap();
-    let mut other_owner = client.add_local_subscription(channel, batch_stream(0), 4, |_| {
+    let mut other_owner = client.add_local_subscription(command_channel, batch_stream(0), 4, |_| {
         panic!("owner 0 received an instruction for owner 1");
     }).unwrap();
     let mut process = Liquidator(Command::new(env!("CARGO_BIN_EXE_liquidator"))
-        .env("LIQUIDATOR_COMMAND_CHANNEL", channel)
-        .env("LIQUIDATOR_STATE_CHANNEL", channel)
+        .env("LIQUIDATOR_COMMAND_CHANNEL", command_channel)
+        .env("LIQUIDATOR_STATE_CHANNEL", "aeron:ipc")
         .env("LIQUIDATOR_BATCH_COMMANDS", "1")
         .env("LIQUIDATOR_EPOCH", "3")
         .env("OMS_SHARD_COUNT", "2")
@@ -48,6 +50,11 @@ fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
         client.do_work();
         std::thread::sleep(Duration::from_millis(1));
     }
+    // A dedicated driver with 4 KiB file pages maps three terms plus metadata per publication.
+    let mut log_sizes: Vec<_> = std::fs::read_dir(std::path::Path::new(&directory).join("publications"))
+        .unwrap().map(|entry| entry.unwrap().metadata().unwrap().len()).collect();
+    log_sizes.sort_unstable();
+    assert_eq!(log_sizes, [201_330_688, 201_330_688, 402_657_280, 402_657_280]);
 
     let symbol = [1; 16];
     // User 7 has a lower trigger, so the price index emits snapshot 2 before snapshot 1.

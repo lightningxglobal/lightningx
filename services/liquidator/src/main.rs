@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
+use liquidator::channel::with_term_length;
 use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity_using, batch_stream, encode_batch_using};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
@@ -12,11 +13,11 @@ use std::cell::RefCell;
 use lightning_domain::risk::RiskStatus;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let channel = with_term_length(&std::env::var("LIQUIDATOR_STATE_CHANNEL")
+        .unwrap_or_else(|_| "aeron:ipc".to_owned()))?;
     let client = AeronClient::new(&aeron_dir())?;
-    let channel = std::env::var("LIQUIDATOR_STATE_CHANNEL")
-        .unwrap_or_else(|_| "aeron:ipc".to_owned());
     let mut output = match std::env::var("LIQUIDATOR_COMMAND_CHANNEL") {
-        Ok(channel) => Some(CommandOutput::open(&client, &channel)?),
+        Ok(channel) => Some(CommandOutput::open(&client, &with_term_length(&channel)?)?),
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
     };

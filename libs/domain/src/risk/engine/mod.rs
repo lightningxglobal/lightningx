@@ -9,6 +9,8 @@ use super::types::{
 };
 
 pub struct RiskEngine {
+    // Selected by the account owner before trading starts; absent entries use cross margin.
+    isolated_markets: std::sync::OnceLock<std::collections::HashMap<i64, Vec<[u8; 16]>>>,
     pub accounts: DashMap<i64, AccountRiskState>,
     pub positions: DashMap<(i64, [u8; 16]), PositionRiskState>,
     pub mark_prices: DashMap<[u8; 16], i64>,
@@ -60,8 +62,22 @@ pub struct MarkState {
 pub const DEFAULT_MARK_STALE_MS: u64 = 30_000;
 
 impl RiskEngine {
+    pub fn set_isolated_markets(&self, markets: impl IntoIterator<Item = (i64, [u8; 16])>)
+        -> Result<(), &'static str> {
+        let mut by_user = std::collections::HashMap::<i64, Vec<[u8; 16]>>::new();
+        for (user, symbol) in markets {
+            by_user.entry(user).or_default().push(symbol);
+        }
+        self.isolated_markets.set(by_user).map_err(|_| "margin modes already loaded")
+    }
+
+    pub fn is_isolated(&self, user: i64, symbol: &[u8; 16]) -> bool {
+        self.isolated_markets.get().and_then(|m| m.get(&user)).is_some_and(|symbols| symbols.contains(symbol))
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            isolated_markets: std::sync::OnceLock::new(),
             accounts: DashMap::new(),
             positions: DashMap::new(),
             mark_prices: DashMap::new(),

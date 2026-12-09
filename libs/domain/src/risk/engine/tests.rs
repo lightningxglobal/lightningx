@@ -2234,3 +2234,82 @@ fn external_admission_refuses_new_exposure_before_liquidation_command_arrives() 
     engine.update_external_admission();
     assert_eq!(engine.check_and_reserve_margin(uid, 1), Ok(1));
 }
+
+#[test]
+fn isolated_forced_close_protects_free_cash_and_charges_only_the_shortfall() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.set_isolated_markets([(uid, btc_sym())]).unwrap();
+    engine.check_and_reserve_margin(uid, 10).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    // Loss 30; the BTC collateral bears 10, and 990 cross cash stays intact.
+    engine.on_fill(uid, btc_sym(), Side::Sell, 70, 1, 0, NOTIONAL_SCALE, 10, 50, 75);
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.equity, 990);
+    assert_eq!(acct.available_margin.load(Relaxed), 990);
+    assert_eq!(engine.insurance_fund(), -20);
+}
+
+#[test]
+fn final_cross_deficit_cannot_spend_a_remaining_isolated_positions_collateral() {
+    let (engine, uid) = make_engine_with_account(110);
+    engine.set_isolated_markets([(uid, eth_sym())]).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(uid, eth_sym(), Side::Buy, 1_000, 1, 100, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(uid, btc_sym(), Side::Sell, 70, 1, 0, NOTIONAL_SCALE, 10, 50, 75);
+    assert_eq!(engine.accounts.get(&uid).unwrap().cash(), 100);
+    assert_eq!(engine.insurance_fund(), -20);
+}
+
+#[test]
+fn isolated_maintenance_breach_restricts_admission_with_healthy_total_equity() {
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.set_isolated_markets([(uid, btc_sym())]).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 100, 0);
+    engine.set_mark_price(btc_sym(), 91, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::LiquidationPending);
+    engine.set_mark_price(btc_sym(), 95, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::Normal);
+}
+
+#[test]
+fn isolated_profit_cannot_increase_transferable_cross_cash() {
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.set_isolated_markets([(uid, eth_sym())]).unwrap();
+    for symbol in [btc_sym(), eth_sym()] {
+        engine.on_fill(uid, symbol, Side::Buy, 500, 1, 50, NOTIONAL_SCALE, 10, 50, 0);
+    }
+    engine.set_mark_price(btc_sym(), 480, NOTIONAL_SCALE);
+    engine.set_mark_price(eth_sym(), 550, NOTIONAL_SCALE);
+    assert_eq!(engine.account_view(uid).unwrap().transferable, 880);
+    assert_eq!(engine.stored_account_view(uid).unwrap().transferable, 880);
+    assert!(engine.transfer_out(uid, 881, |_| {}).is_err());
+}
+
+#[test]
+fn isolated_partial_close_uses_remaining_collateral_before_the_fund() {
+    let (engine, uid) = make_engine_with_account(100);
+    engine.set_isolated_markets([(uid, btc_sym())]).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 2, 10, NOTIONAL_SCALE, 20, 50, 0);
+    engine.on_fill(uid, btc_sym(), Side::Sell, 92, 1, 0, NOTIONAL_SCALE, 20, 50, 0);
+    assert_eq!(engine.insurance_fund(), 0);
+    assert_eq!(engine.positions.get(&(uid, btc_sym())).unwrap().initial_margin, 2);
+    assert_eq!(engine.accounts.get(&uid).unwrap().cash(), 92);
+    engine.on_fill(uid, btc_sym(), Side::Sell, 95, 1, 0, NOTIONAL_SCALE, 20, 50, 0);
+    assert_eq!(engine.insurance_fund(), -3);
+    assert_eq!(engine.accounts.get(&uid).unwrap().cash(), 90);
+}
+
+#[test]
+fn isolated_flip_preserves_the_new_legs_margin() {
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.set_isolated_markets([(uid, btc_sym())]).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(uid, btc_sym(), Side::Sell, 70, 2, 14, NOTIONAL_SCALE, 10, 50, 0);
+    assert_eq!(engine.insurance_fund(), -20);
+    assert_eq!(engine.accounts.get(&uid).unwrap().cash(), 990);
+    let new_leg = engine.positions.get(&(uid, btc_sym())).unwrap();
+    assert_eq!((new_leg.side, new_leg.qty_lots, new_leg.initial_margin), (PositionSide::Short, 1, 7));
+}

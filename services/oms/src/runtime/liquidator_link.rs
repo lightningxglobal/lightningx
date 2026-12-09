@@ -24,9 +24,12 @@ fn snapshot(
             .is_some_and(|m| m.at.elapsed() <= max_age)
             && !engine.posted_mark_is_stale(&symbol) && !engine.mark_disputed(&symbol);
         let mark_ticks = current.then(|| engine.mark_prices.get(&symbol).map(|m| *m)).flatten();
-        // Legacy OMS accounts share cash across positions. Isolated collateral
-        // must come from the owner when isolated positions are enabled.
-        positions.push(Position { symbol, mode: MarginMode::Cross, side: p.side,
+        let mode = if engine.is_isolated(user_id, &symbol) {
+            MarginMode::Isolated { collateral_atoms: p.initial_margin }
+        } else {
+            MarginMode::Cross
+        };
+        positions.push(Position { symbol, mode, side: p.side,
             qty_lots: p.qty_lots, entry_ticks: p.entry_price_ticks, notional_scale,
             mark_ticks, maintenance_atoms: p.maintenance_margin });
     }

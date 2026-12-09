@@ -14,18 +14,40 @@ impl RiskEngine {
     /// the decision to send IOC orders.
     pub fn update_external_admission(&self) {
         for uid in self.exposed_users() {
+            let mut isolated_equity = 0i128;
+            let mut isolated_maintenance = 0i128;
+            let mut isolated_used = 0i128;
+            let mut isolated_status = RiskStatus::Normal;
+            if let Some(markets) = self.isolated_markets.get().and_then(|users| users.get(&uid)) {
+                for symbol in markets {
+                    if let Some(p) = self.positions.get(&(uid, *symbol)) {
+                        let equity = i128::from(p.initial_margin) + i128::from(p.unrealized_pnl);
+                        let maintenance = i128::from(p.maintenance_margin);
+                        isolated_equity += equity;
+                        isolated_maintenance += maintenance;
+                        isolated_used += i128::from(p.initial_margin);
+                        let status = crate::risk::assessment::margin_status(equity, maintenance);
+                        if status.to_u8() > isolated_status.to_u8() {
+                            isolated_status = status;
+                        }
+                    }
+                }
+            }
             let Some(mut acct) = self.accounts.get_mut(&uid) else { continue };
             if !acct.mark_price_ever_updated ||
                 !matches!(acct.status, RiskStatus::Normal | RiskStatus::MarginCall | RiskStatus::LiquidationPending) {
                 continue;
             }
-            acct.status = if acct.used_margin == 0 {
+            let cross_status = if i128::from(acct.used_margin) <= isolated_used {
                 RiskStatus::Normal
             } else {
-                match crate::risk::assessment::margin_status(i128::from(acct.equity), i128::from(acct.maintenance_margin)) {
-                    RiskStatus::Bankruptcy => RiskStatus::LiquidationPending,
-                    status => status,
-                }
+                crate::risk::assessment::margin_status(i128::from(acct.equity) - isolated_equity,
+                    i128::from(acct.maintenance_margin) - isolated_maintenance)
+            };
+            let status = if isolated_status.to_u8() > cross_status.to_u8() { isolated_status } else { cross_status };
+            acct.status = match status {
+                RiskStatus::Bankruptcy => RiskStatus::LiquidationPending,
+                other => other,
             };
         }
     }

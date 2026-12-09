@@ -105,7 +105,8 @@ def main():
     lifecycle = os.environ.get('OMS_SMOKE_LIFECYCLE')
     legacy = os.environ.get('OMS_SMOKE_LEGACY') == '1'
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
-    liquidator_case = os.environ.get("OMS_SMOKE_LIQUIDATOR") == "1"
+    liquidator_case = os.environ.get("OMS_SMOKE_LIQUIDATOR") in ("1", "isolated")
+    isolated_case = os.environ.get("OMS_SMOKE_LIQUIDATOR") == "isolated"
     matcher_restart = os.environ.get('OMS_SMOKE_MATCHER_RESTART') == '1'
     owner_restart = os.environ.get('OMS_SMOKE_OWNER_RESTART') == '1'
     secret = secrets.token_hex(32)
@@ -214,6 +215,13 @@ def main():
                        (6,'BTC_USDT','short',1000000,11000,10,1100000000,11000000000);
                 INSERT INTO exchange_config(symbol,maker_fee_bps,taker_fee_bps) VALUES ('BTC_USDT',0,0);
             """)
+            if isolated_case:
+                sql("""
+                    INSERT INTO isolated_margin_markets VALUES (5,'BTC_USDT');
+                    UPDATE positions SET used_margin_atoms=800000000 WHERE user_id=5;
+                    UPDATE risk_accounts SET equity_atoms=50000000000, cash_atoms=50000000000,
+                        used_margin_atoms=800000000 WHERE user_id=5;
+                """)
         start("engine", binaries / "exchange-engine")
         if legacy:
             start("desk-server", binaries / "desk-server", DESK_ID="0", DESK_PORT=str(gateway7))
@@ -292,7 +300,7 @@ def main():
                      "both liquidation positions flat", child_processes)
             wait_for(lambda: sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "-100000000",
                      "insurance payout posted", child_processes)
-            assert sql("SELECT cash_atoms FROM risk_accounts WHERE user_id=5") == "0"
+            assert sql("SELECT cash_atoms FROM risk_accounts WHERE user_id=5") == ("49200000000" if isolated_case else "0")
             assert sql("SELECT cash_atoms FROM risk_accounts WHERE user_id=6") == "100900000000"
             assert sql("SELECT count(*) FROM fills WHERE user_id IN (5,6)") == "2"
             print("liquidator triggered the IOC, both owners settled, insurance paid 1 USDT")

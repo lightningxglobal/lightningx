@@ -71,7 +71,7 @@ impl RiskEngine {
     /// holder index (kept with the positions map by `on_fill` and the
     /// hydrate): O(symbols), not a walk over every user's positions. Only
     /// the index's guards are held while it runs.
-    fn held_symbols(&self, user_id: i64) -> SmallVec<[[u8; 16]; 8]> {
+    pub(super) fn held_symbols(&self, user_id: i64) -> SmallVec<[[u8; 16]; 8]> {
         self.symbol_position_index
             .iter()
             .filter(|holders| holders.value().contains(&user_id))
@@ -112,7 +112,7 @@ impl RiskEngine {
     /// `account_view` uses the sum then). Must be called without holding
     /// an account guard; positions are copied out before the mark maps
     /// are read, so no two guards are ever held at once.
-    fn positions_upnl(&self, user_id: i64) -> (i64, bool) {
+    fn positions_upnl(&self, user_id: i64) -> (i64, i64, bool) {
         let held: SmallVec<[(PositionRiskState, [u8; 16]); 8]> = self
             .held_symbols(user_id)
             .into_iter()
@@ -122,31 +122,32 @@ impl RiskEngine {
             })
             .collect();
         let mut upnl = 0;
+        let mut cross_upnl = 0;
         let mut unmarked = false;
         for (pos, symbol) in &held {
             let scale = self.usable_mark_scale(symbol);
             let mark = self.mark_prices.get(symbol).map(|v| *v);
-            match (scale, mark) {
-                (Some(scale), Some(mark)) => {
-                    upnl += calc::calc_unrealized_pnl_atoms(
+            let pnl = match (scale, mark) {
+                (Some(scale), Some(mark)) => calc::calc_unrealized_pnl_atoms(
                         pos.side,
                         pos.qty_lots,
                         pos.entry_price_ticks,
                         mark,
                         scale,
-                    );
-                }
+                    ),
                 _ => {
                     unmarked = true;
-                    upnl += pos.unrealized_pnl;
+                    pos.unrealized_pnl
                 }
-            }
+            };
+            upnl += pnl;
+            if !self.is_isolated(user_id, symbol) { cross_upnl += pnl; }
         }
-        (upnl, unmarked)
+        (upnl, cross_upnl, unmarked)
     }
 
     pub fn account_view(&self, user_id: i64) -> Option<AccountView> {
-        let (upnl, unmarked) = self.positions_upnl(user_id);
+        let (upnl, cross_upnl, unmarked) = self.positions_upnl(user_id);
         let acct = self.accounts.get(&user_id)?;
         let available = acct.available_margin.load(Ordering::Relaxed);
         Some(AccountView {
@@ -159,7 +160,7 @@ impl RiskEngine {
             transferable: if unmarked {
                 0
             } else {
-                transferable(available, upnl)
+                transferable(available, cross_upnl)
             },
             status: acct.status,
             mark_available: !unmarked,
@@ -176,6 +177,9 @@ impl RiskEngine {
     /// it reports 0, as the transfer would refuse.
     pub fn stored_account_view(&self, user_id: i64) -> Option<AccountView> {
         // Read before the account guard (lock order).
+        if self.isolated_markets.get().is_some_and(|m| m.contains_key(&user_id)) {
+            return self.account_view(user_id);
+        }
         let unmarked = self.holds_unmarked_symbol(user_id);
         let acct = self.accounts.get(&user_id)?;
         let available = acct.available_margin.load(Ordering::Relaxed);
@@ -240,7 +244,7 @@ impl RiskEngine {
         }
         // Read before the account guard (lock order). A mark update landing
         // in between only shifts uPnL by that tick's move.
-        let (upnl, unmarked) = self.positions_upnl(user_id);
+        let (_, cross_upnl, unmarked) = self.positions_upnl(user_id);
         let Some(mut acct) = self.accounts.get_mut(&user_id) else {
             return Err(TransferRejectReason::UnknownAccount);
         };
@@ -254,7 +258,7 @@ impl RiskEngine {
         // The exclusive guard shuts out check_and_reserve_margin, so
         // available cannot shrink between this check and the debit.
         let available = acct.available_margin.load(Ordering::Relaxed);
-        if amount > transferable(available, upnl) {
+        if amount > transferable(available, cross_upnl) {
             return Err(TransferRejectReason::InsufficientTransferable);
         }
         let Some(equity) = acct.equity.checked_sub(amount) else {

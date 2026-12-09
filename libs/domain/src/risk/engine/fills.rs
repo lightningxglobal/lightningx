@@ -79,13 +79,13 @@ impl RiskEngine {
         };
 
         // Compute new position state without holding shard locks.
-        let (old_unrealized_pnl, old_maintenance_margin, old_qty_lots) = self
+        let (old_unrealized_pnl, old_maintenance_margin, old_qty_lots, closing) = self
             .positions
             .get(&key)
-            .map(|p| (p.unrealized_pnl, p.maintenance_margin, p.qty_lots))
-            .unwrap_or((0, 0, 0));
+            .map(|p| (p.unrealized_pnl, p.maintenance_margin, p.qty_lots, p.side != fill_side))
+            .unwrap_or((0, 0, 0, false));
 
-        let (new_pos, released_used_margin, realized_pnl_cents) = {
+        let (mut new_pos, mut released_used_margin, realized_pnl_cents) = {
             let existing = self.positions.get(&key);
             compute_position_update(
                 existing.as_deref(),
@@ -100,6 +100,17 @@ impl RiskEngine {
                 maintenance_rate_bps,
             )
         };
+        let isolated_close = closing && self.is_isolated(user_id, &symbol);
+        if isolated_close {
+            if let Some(remaining) = new_pos.as_mut().filter(|p| p.side != fill_side) {
+                // A partial close consumes the whole original leg's collateral
+                // before insurance pays. A flipped leg has its own new collateral.
+                let shortage = (-i128::from(realized_pnl_cents) - i128::from(released_used_margin)).max(0);
+                let from_remaining = shortage.min(i128::from(remaining.initial_margin)) as i64;
+                remaining.initial_margin -= from_remaining;
+                released_used_margin += from_remaining;
+            }
+        }
         let new_unrealized_pnl = new_pos.as_ref().map(|p| p.unrealized_pnl).unwrap_or(0);
         let unrealized_pnl_delta = new_unrealized_pnl - old_unrealized_pnl;
         let new_maintenance_margin = new_pos.as_ref().map(|p| p.maintenance_margin).unwrap_or(0);
@@ -130,7 +141,7 @@ impl RiskEngine {
         // When liq_price_ticks is set: exchange revenue = |fill - liq| × qty / scale.
         // When the account is Liquidating without liq_price: fund absorbs the full realized_pnl
         // (legacy path, should not occur in normal operation).
-        let insurance_delta: i64 = if released_used_margin > 0 {
+        let insurance_delta: i64 = if closing {
             if liq_price_ticks != 0 {
                 // Exchange pockets the spread between actual fill and liquidation price.
                 // sell close (long liq): fill > liq → (fill - liq) * qty / scale > 0
@@ -152,7 +163,7 @@ impl RiskEngine {
                     .get(&user_id)
                     .map(|a| a.status == RiskStatus::Liquidating)
                     .unwrap_or(false);
-                if is_liquidating {
+                if is_liquidating && !isolated_close {
                     realized_pnl_cents
                 } else {
                     0
@@ -191,7 +202,7 @@ impl RiskEngine {
                 .min(fill_margin_atoms)
                 .clamp(0, old_om.max(0));
             acct.order_margin.store(old_om - consumed, Relaxed);
-            if released_used_margin > 0 {
+            if closing {
                 // Closing (or closing+flipping): release old position's used_margin and credit pnl.
                 acct.used_margin = (acct.used_margin - released_used_margin).max(0);
                 // For flip: flip_margin portion stays in used_margin, not available.
@@ -216,23 +227,44 @@ impl RiskEngine {
                 acct.available_margin
                     .fetch_sub(fill_margin_atoms - consumed, Relaxed);
             }
+            if isolated_close {
+                // Credit only the loss beyond the released share of the isolated
+                // collateral. The execution-price spread is already booked above.
+                let deficit = (i128::from(released_used_margin) + i128::from(realized_pnl_cents)).min(0) as i64;
+                if deficit < 0 {
+                    acct.available_margin.fetch_sub(deficit, Relaxed);
+                    self.insurance_fund_atoms.fetch_add(deficit, Relaxed);
+                }
+            }
             acct.unrealized_pnl += unrealized_pnl_delta;
             acct.maintenance_margin = (acct.maintenance_margin + maintenance_margin_delta).max(0);
             acct.equity = acct.available_margin.load(Relaxed)
                 + acct.order_margin.load(Relaxed)
                 + acct.used_margin
                 + acct.unrealized_pnl;
-            check_final_deficit = liq_price_ticks != 0 && new_pos.is_none() && acct.equity < 0;
+            check_final_deficit = liq_price_ticks != 0 && !isolated_close && new_pos.is_none() && acct.cash() < acct.used_margin;
         }
-        // The owner serializes fills for this user. Only a forced close with
-        // a deficit scans for other open legs, outside the account map guard.
-        if check_final_deficit && !self.positions.iter().any(|pos| pos.key().0 == user_id) {
-            use std::sync::atomic::Ordering::Relaxed;
-            if let Some(mut acct) = self.accounts.get_mut(&user_id) {
-                let deficit = acct.equity.min(0);
-                acct.equity -= deficit;
-                acct.available_margin.fetch_sub(deficit, Relaxed);
-                self.insurance_fund_atoms.fetch_add(deficit, Relaxed);
+        // After the last cross leg closes, all remaining isolated collateral
+        // is protected. Their unrealized PnL belongs to those positions too.
+        if check_final_deficit {
+            let mut cross_flat = true;
+            let mut protected = 0;
+            for held in self.held_symbols(user_id) {
+                let Some(p) = self.positions.get(&(user_id, held)) else { continue };
+                if !self.is_isolated(user_id, &held) {
+                    cross_flat = false;
+                    break;
+                }
+                protected += p.initial_margin;
+            }
+            if cross_flat {
+                use std::sync::atomic::Ordering::Relaxed;
+                if let Some(mut acct) = self.accounts.get_mut(&user_id) {
+                    let deficit = (acct.cash() - protected).min(0);
+                    acct.equity -= deficit;
+                    acct.available_margin.fetch_sub(deficit, Relaxed);
+                    self.insurance_fund_atoms.fetch_add(deficit, Relaxed);
+                }
             }
         }
 

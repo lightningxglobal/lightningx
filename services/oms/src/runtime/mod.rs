@@ -4689,6 +4689,20 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         lightning_domain::counter_shard::counter_shard_for_desk_id(desk_id as u16),
         lightning_domain::counter_shard::counter_shard_count(),
     ));
+    let isolated = sqlx::query_as::<_, (i64, String)>(
+        "SELECT user_id, symbol FROM isolated_margin_markets WHERE mod(user_id, $1::bigint) = $2",
+    ).bind(i64::from(transfer_owner.1)).bind(i64::from(transfer_owner.0)).fetch_all(&pool).await?;
+    if !isolated.is_empty() {
+        anyhow::ensure!(oms_mode && std::env::var("LIQUIDATOR_COMMAND_CHANNEL").is_ok(),
+            "isolated margin requires the external liquidator");
+        let mut markets = Vec::with_capacity(isolated.len());
+        for (uid, symbol) in isolated {
+            anyhow::ensure!(configured.split(',').any(|s| s.trim() == symbol),
+                "isolated margin market {symbol} is not configured");
+            markets.push((uid, pack_str(&symbol)));
+        }
+        risk_engine.set_isolated_markets(markets).map_err(anyhow::Error::msg)?;
+    }
     // Hydrate, restore the open orders and re-deliver the Pending transfers
     // of the same snapshot, before anything is served (see
     // transfer::sweep::hydrate_and_redeliver).

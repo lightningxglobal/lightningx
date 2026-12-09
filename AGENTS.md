@@ -94,3 +94,5 @@ The repository defaults to PostgreSQL at `postgres://user:password@localhost:543
 - For API or persistence changes, run the relevant binary or tests with Postgres available; use `docker compose up -d postgres redis` if needed.
 - For performance-sensitive changes, run `cargo bench --bench matching_bench` when feasible and report any notable throughput/latency change.
 
+
+For planned matcher handoff, rolling upgrade, or snapshot/WAL compatibility verification, follow [docs/ops/matcher-upgrade-test-agent.md](docs/ops/matcher-upgrade-test-agent.md). The live operator procedure is [docs/ops/matcher-hot-switch-upgrade.md](docs/ops/matcher-hot-switch-upgrade.md).

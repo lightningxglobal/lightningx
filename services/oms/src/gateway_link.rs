@@ -288,7 +288,8 @@ fn run_order_receiver(
 ) -> Result<()> {
     let client = AeronClient::new(&aeron_dir())?;
     let shards = OmsShardMap::new(config.shard_count)?;
-    let mut sub = subscribe(&client, oms_command_stream(config.shard), |bytes| {
+    let worker_commands = commands.clone();
+    let mut sub = subscribe(&client, oms_command_stream(config.shard), move |bytes| {
         let Ok(frame) = Frame::decode(bytes) else {
             return;
         };
@@ -317,7 +318,7 @@ fn run_order_receiver(
         let accepted = if request {
             management.try_send(packet).is_ok()
         } else {
-            commands[config.worker_index(route.user_id())]
+            worker_commands[config.worker_index(route.user_id())]
                 .push(packet)
                 .is_ok()
         };
@@ -328,7 +329,8 @@ fn run_order_receiver(
             );
         }
     })?;
-    let mut funding_sub = subscribe(&client, OMS_FUNDING_STREAM, |bytes| {
+    let funding_channel = lightning_transport::gateway_link::oms_aeron::channel();
+    let mut funding_sub = client.add_local_subscription(&funding_channel, OMS_FUNDING_STREAM, FRAGMENT_LIMIT, |bytes| {
         if let Some(decision) =
             PersistFrame::from_bytes(bytes).and_then(|frame| frame.as_funding_settled())
         {
@@ -394,7 +396,7 @@ fn run_reply_sender(
                     break;
                 };
                 let frame = Frame::new(packet.kind, packet.route, &packet.payload)?;
-                match output.publication.send(&frame) {
+                match output.publication.publish(&frame) {
                     Ok(()) => {
                         output.disconnected_since = None;
                         output.pending.pop_front();

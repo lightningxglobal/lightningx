@@ -4409,7 +4409,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         {
                             let deadline =
                                 std::time::Instant::now() + std::time::Duration::from_secs(2);
-                            while let Err(error) = publisher.send(sequenced.as_bytes()) {
+                            let frame_bytes = sequenced.as_bytes();
+                            while let Err(error) = publisher.claim_and_write(frame_bytes.len(), |claim| {
+                                claim.copy_from_slice(frame_bytes);
+                            }) {
                                 if std::time::Instant::now() >= deadline {
                                     panic!(
                                         "funding decision could not reach OMS subscribers: {error}"

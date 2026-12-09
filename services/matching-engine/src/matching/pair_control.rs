@@ -1,0 +1,249 @@
+use super::*;
+use super::pair_input::PairInput;
+use aeron_wrapper::{ExclusivePublisher, Pub};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::fs::File;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase { Standby, Prepared, Covered, Armed, Active, Held, Closing }
+
+impl Phase {
+    fn record_coverage(&mut self, covered: bool) {
+        *self = if covered { Self::Covered } else { Self::Prepared };
+    }
+}
+
+pub(super) struct PairRuntime {
+    phase: Phase,
+    input: Option<PairInput>,
+    wal: Option<wal::InputWal>,
+    publication: Option<ExclusivePublisher>,
+    writer: Option<File>,
+    id: String,
+    epoch: u64,
+    cut: u64,
+    boundaries: Value,
+    shadow_error: Option<String>,
+    close_error: Option<String>,
+    client: Arc<AeronClient>,
+    control: PathBuf,
+    wal_dir: PathBuf,
+    symbol: String,
+    slot: usize,
+    stream: i32,
+    history: u64,
+    core: usize,
+}
+
+impl PairRuntime {
+    pub(super) fn new(client: Arc<AeronClient>, control: PathBuf, wal_dir: PathBuf, symbol: String,
+        slot: usize, stream: i32, history: u64, core: usize) -> Self {
+        Self { phase: Phase::Standby, input: None, wal: None, publication: None, writer: None,
+            id: String::new(), epoch: 0, cut: 0, boundaries: Value::Null, shadow_error: None, close_error: None,
+            client, control, wal_dir, symbol, slot, stream, history, core }
+    }
+
+    pub(super) fn owns_writer(&self) -> bool { self.writer.is_some() }
+    pub(super) fn accepting(&self) -> bool { self.phase == Phase::Active }
+
+    pub(super) fn shadow_work(&mut self) {
+        if matches!(self.phase, Phase::Prepared | Phase::Covered | Phase::Armed) && self.shadow_error.is_none() {
+            if let Err(error) = self.input.as_mut().unwrap().poll_shadow() {
+                self.shadow_error = Some(error.to_string());
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self, seq: u64, failed: &mut u64) -> Result<Option<(u64, u64, InboundMsg)>> {
+        if !self.accepting() { return Ok(None); }
+        let writer = self.wal.as_mut().unwrap();
+        if !writer.has_capacity()? { return Ok(None); }
+        let next = seq.checked_add(1).context("input sequence exhausted")?;
+        let input = self.input.as_mut().unwrap();
+        let Some(body) = input.poll_active(next)? else { return Ok(None) };
+        let frame = body.sequenced(next, now_ns());
+        writer.append_frame(next, frame)?;
+        input.confirm_admission(next);
+        if !replica::send(self.publication.as_ref().unwrap(), self.history, &frame) {
+            *failed += 1;
+        }
+        Ok(Some(replica::decode(frame.body()).context("invalid OMS input")?))
+    }
+
+    fn check_shadow(&self) -> Result<()> {
+        ensure!(self.shadow_error.is_none(), "shadow input unavailable: {:?}", self.shadow_error);
+        Ok(())
+    }
+
+    pub(super) fn shutdown(&mut self, seq: u64) -> Result<()> {
+        if let Some(writer) = self.wal.take() {
+            ensure!(writer.finish()? == seq, "shutdown WAL endpoint differs from executed input");
+        }
+        Ok(())
+    }
+
+    pub(super) fn command(&mut self, req: &Value, seq: u64, drained: bool, depth: &mut u64) -> Result<Value> {
+        let cmd = req["cmd"].as_str().context("missing command")?;
+        let role = ["a", "b"][self.slot];
+        if cmd != "status" && cmd != "snapshot" {
+            let id = req["id"].as_str().context("missing operation id")?;
+            ensure!(!id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
+                "invalid operation id");
+            let epoch = req["epoch"].as_u64().context("missing epoch")?;
+            let same = self.id == id && self.epoch == epoch;
+            let cut = req["cut"].as_u64();
+            match cmd {
+                "prepare" => {
+                    if self.phase == Phase::Standby {
+                        let auth = self.control.join("authority.json");
+                        let grant: Value = if auth.try_exists()? { serde_json::from_slice(&std::fs::read(auth)?)? }
+                            else { json!({"owner":null,"epoch":0}) };
+                        ensure!(grant["epoch"] == epoch && grant["owner"] != role, "stale preparation epoch");
+                        self.input = Some(PairInput::new(self.client.clone(), &orders_channel(), self.stream)?);
+                        self.phase = Phase::Prepared;
+                        self.id = id.to_owned();
+                        self.epoch = epoch;
+                        self.boundaries = Value::Null;
+                        self.shadow_error = None;
+                    } else {
+                        ensure!(same && matches!(self.phase, Phase::Prepared | Phase::Covered), "different preparation active");
+                    }
+                    self.check_shadow()?;
+                }
+                "hold" => {
+                    ensure!(self.epoch == epoch && (self.accepting() || (same && self.phase == Phase::Held)), "stale hold");
+                    if self.accepting() {
+                        let boundaries = self.input.as_mut().unwrap().hold()?;
+                        self.boundaries = boundaries;
+                        self.cut = seq;
+                        self.phase = Phase::Held;
+                        self.id = id.to_owned();
+                    }
+                }
+                "cover" => {
+                    ensure!(same && matches!(self.phase, Phase::Prepared | Phase::Covered), "unprepared coverage");
+                    self.check_shadow()?;
+                    let cut = cut.context("missing cut")?;
+                    ensure!(seq <= cut, "standby passed cut");
+                    if !self.boundaries.is_null() {
+                        ensure!(self.boundaries == req["boundaries"] && self.cut == cut, "changed coverage request");
+                    }
+                    self.phase.record_coverage(false);
+                    let covered = seq == cut && self.input.as_mut().unwrap().cover(&req["boundaries"])?;
+                    self.phase.record_coverage(covered);
+                    self.boundaries = req["boundaries"].clone();
+                    self.cut = cut;
+                }
+                "cancel" => {
+                    ensure!(self.phase == Phase::Standby || (same && matches!(self.phase, Phase::Prepared | Phase::Covered)),
+                        "cannot cancel target");
+                    self.input.take();
+                    self.shadow_error = None;
+                    self.phase = Phase::Standby;
+                }
+                "resume" => {
+                    ensure!(self.epoch == epoch && (self.accepting() || (same && self.phase == Phase::Held)), "cannot resume old primary");
+                    if self.phase == Phase::Held {
+                        self.input.as_mut().unwrap().resume();
+                        self.boundaries = Value::Null;
+                        self.phase = Phase::Active;
+                    }
+                }
+                "demote" => {
+                    ensure!(same && cut == Some(self.cut) && seq == self.cut && drained &&
+                        matches!(self.phase, Phase::Held | Phase::Closing | Phase::Standby), "old primary has not drained at requested cut");
+                    if self.phase == Phase::Held {
+                        ensure!(self.wal.as_ref().is_none_or(|wal| wal.durable_through() == seq), "WAL has not reached cut");
+                        self.input.as_ref().unwrap().validate_hold(&self.boundaries)
+                            .map_err(|_| anyhow::anyhow!("input coverage changed before demotion"))?;
+                        self.phase = Phase::Closing;
+                        if let Err(error) = self.shutdown(seq) {
+                            self.close_error = Some(error.to_string());
+                        }
+                    }
+                    if self.phase == Phase::Closing {
+                        ensure!(self.close_error.is_none(), "failed to close WAL: {:?}", self.close_error);
+                        if let Err(error) = self.input.as_mut().unwrap().start_audit(&self.control, id, &self.symbol,
+                            self.history, epoch.checked_add(1).context("authority epoch exhausted")?, seq, true, &self.boundaries) {
+                            tracing::error!(%error, id, "could not enqueue old input audit");
+                        }
+                        control::store(&self.control.join(format!("{role}.{}.demoted.json",self.symbol)),
+                            &json!({"id":id,"epoch":epoch,"cut":seq,"depth":*depth,"pid":std::process::id(),"history":self.history}))?;
+                        self.input.take();
+                        self.publication.take();
+                        self.writer.take();
+                        self.phase = Phase::Standby;
+                    }
+                }
+                "promote" => {
+                    let grant: Value = serde_json::from_slice(&std::fs::read(self.control.join("authority.json"))?)?;
+                    ensure!(grant["owner"] == role && grant["epoch"] == epoch && grant["cuts"][&self.symbol] == seq
+                        && cut == Some(seq) && self.id == id, "grant differs from prepared operation and cut");
+                    if self.phase != Phase::Armed {
+                        ensure!(self.epoch.checked_add(1) == Some(epoch) &&
+                            (self.phase == Phase::Covered || (epoch == 1 && seq == 0 && self.phase == Phase::Prepared)), "unverified promotion");
+                        self.check_shadow()?;
+                        let next_depth = req["depth"].as_u64().context("missing depth sequence")?;
+                        let writer = control::lock(&self.control.join(format!("{}.writer.lock", self.symbol)))?;
+                        let wal = wal::InputWal::resume(&self.wal_dir.join(format!("{}.wal", self.stream)),
+                            &self.symbol, self.history, 1, seq, 65_536, self.core)?;
+                        let target = 1 - self.slot;
+                        let publisher = self.client.add_exclusive_publication("aeron:ipc", replica::slot_stream(self.stream, target))
+                            .map_err(|e| anyhow::anyhow!("create replication publisher: {e}"))?;
+                        control::store(&replica::session_path(&self.wal_dir, self.stream, target),
+                            &json!([self.history, epoch, publisher.session_id()]))?;
+                        self.writer = Some(writer);
+                        self.publication = Some(publisher);
+                        self.wal = Some(wal);
+                        self.epoch = epoch;
+                        self.cut = seq;
+                        self.phase = Phase::Armed;
+                        *depth = next_depth;
+                    } else { ensure!(same, "stale armed promotion"); }
+                }
+                "release" => {
+                    ensure!(same && matches!(self.phase, Phase::Armed | Phase::Active) && cut == Some(self.cut), "stale activation");
+                    if self.phase == Phase::Armed {
+                        self.check_shadow()?;
+                        if epoch > 1 {
+                            let input = self.input.as_mut().unwrap();
+                            ensure!(input.cover(&self.boundaries)?, "input does not cover cut");
+                            if let Err(error) = input.start_audit(&self.control, id, &self.symbol, self.history,
+                                epoch, self.cut, false, &self.boundaries) {
+                                tracing::error!(%error, id, "could not enqueue new input audit");
+                            }
+                        }
+                        self.phase = Phase::Active;
+                    }
+                }
+                _ => anyhow::bail!("unknown worker command"),
+            }
+        }
+        let ready = if cmd == "prepare" && !req["images"].is_null() {
+            self.input.as_ref().unwrap().ready(&req["images"])?
+        } else { true };
+        let images = if cmd == "status" && self.accepting() {
+            self.input.as_ref().unwrap().images()?
+        } else { Value::Null };
+        Ok(json!({"seq":seq,"primary":self.owns_writer(),"accepting":self.accepting(),"epoch":self.epoch,
+            "resumable":self.phase==Phase::Held && self.wal.is_some() && self.writer.is_some(),
+            "history":self.history,"durable":self.wal.as_ref().map_or(self.cut,wal::InputWal::durable_through),
+            "ready":ready,"input_error":self.shadow_error,"covered":self.phase==Phase::Covered && self.shadow_error.is_none(),"boundaries":self.boundaries,"images":images,
+            "orders_stream":self.stream,"id":self.id}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Phase;
+
+    #[test]
+    fn changed_publications_revoke_an_earlier_coverage_acknowledgement() {
+        let mut phase = Phase::Prepared;
+        phase.record_coverage(true);
+        assert_eq!(phase, Phase::Covered);
+        phase.record_coverage(false);
+        assert_eq!(phase, Phase::Prepared);
+    }
+}

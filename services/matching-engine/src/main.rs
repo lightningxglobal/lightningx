@@ -127,6 +127,20 @@ fn stored_last_trade_id(symbol: &str, max: i64) -> anyhow::Result<u64> {
         .map_err(|_| anyhow::anyhow!("[{symbol}] negative MAX(trade_id) {max} in trades"))
 }
 
+fn pair_initializer(root: &Path, symbols: &[String], designated: bool) -> anyhow::Result<bool> {
+    let mut existing = 0;
+    for symbol in symbols {
+        let stream = orders_stream_for_symbol(symbol);
+        let wal = root.join(format!("{stream}.wal")).try_exists()?;
+        let origin = root.join(format!("{stream}.origin")).try_exists()?;
+        anyhow::ensure!(wal == origin, "incomplete history for {symbol}");
+        existing += usize::from(wal);
+    }
+    anyhow::ensure!(existing == symbols.len() || (existing == 0 && designated),
+        "incomplete pair history or no designated initializer");
+    Ok(existing == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +174,21 @@ mod tests {
     }
 
     /// Only a priced limit GTC or post-only order rests in a book.
+    #[test]
+    fn pair_boot_requires_an_explicit_fresh_history_and_rejects_partial_state() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let symbols = vec!["BTC_USDT".to_string()];
+        assert!(pair_initializer(&root, &symbols, true).unwrap());
+        assert!(pair_initializer(&root, &symbols, false).is_err());
+        let stream = orders_stream_for_symbol(&symbols[0]);
+        std::fs::write(root.join(format!("{stream}.wal")), []).unwrap();
+        assert!(pair_initializer(&root, &symbols, true).is_err());
+        std::fs::create_dir(root.join(format!("{stream}.origin"))).unwrap();
+        assert!(!pair_initializer(&root, &symbols, true).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn only_resting_orders_are_seeded() {
         let price = Some(5_000_000_000_000);
@@ -614,19 +643,18 @@ async fn main() -> anyhow::Result<()> {
     let execution_dir = std::env::var_os("MATCHER_EXECUTION_DIR").map(PathBuf::from);
     let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");
     let replica_role = std::env::var("MATCHER_ROLE").or_else(|_| std::env::var("MATCHER_EXPERIMENT_ROLE")).ok();
-    let managed_worker = matches!(replica_role.as_deref(), Some("a" | "b"));
-    let managed = managed_worker || replica_role.as_deref() == Some("ingress");
+    let managed = matches!(replica_role.as_deref(), Some("a" | "b"));
     if managed {
         anyhow::ensure!(std::env::var_os("MATCHER_CONTROL_DIR").is_some() && std::env::var_os("MATCHER_WAL_DIR").is_some()
-            && managed_worker == std::env::var_os("MATCHER_DR_DIR").is_some(), "invalid managed matcher directories");
+            && std::env::var_os("MATCHER_DR_DIR").is_some(), "invalid managed matcher directories");
     }
     let dr_boot = std::env::var_os("MATCHER_DR_DIR").is_some();
     if std::env::var_os("MATCHER_WAL_DIR").is_some() {
-        anyhow::ensure!(matches!(replica_role.as_deref(), Some("primary" | "ingress")) || dr_boot,
+        anyhow::ensure!(matches!(replica_role.as_deref(), Some("primary")) || dr_boot,
             "MATCHER_WAL_DIR requires a primary or a recovering standby");
     }
     if dr_boot {
-        anyhow::ensure!((replica_role.as_deref() == Some("standby") || managed_worker)
+        anyhow::ensure!((replica_role.as_deref() == Some("standby") || managed)
             && std::env::var_os("MATCHER_WAL_DIR").is_some(), "DR standby requires a sequenced WAL");
     }
     if let Some(role) = replica_role.as_deref() {
@@ -665,6 +693,19 @@ async fn main() -> anyhow::Result<()> {
     {
         anyhow::bail!("SYMBOLS lists {symbol:?}, which has no symbol rules");
     }
+
+    let initialize_pair = if managed {
+        let wal_dir = PathBuf::from(std::env::var_os("MATCHER_WAL_DIR").unwrap());
+        let initialize = pair_initializer(&wal_dir, &symbols,
+            std::env::var("MATCHER_INIT_HISTORY").as_deref() == Ok("1"))?;
+        if initialize {
+            // An incomplete deployment must be inspected before another initializer runs.
+            std::fs::File::create_new(wal_dir.join("pair-initialized"))?.sync_all()?;
+            std::fs::File::open(&wal_dir)?.sync_all()?;
+        }
+        initialize
+    } else { false };
+    let dr_boot = dr_boot && !initialize_pair;
 
     let pool = if dr_boot {
         // Workers reconstruct the origin, routing and trade sequence from local files.
@@ -925,6 +966,7 @@ async fn main() -> anyhow::Result<()> {
             journal_trade_seeds.remove(symbol),
             boot_closes.remove(symbol).unwrap_or_default(),
             halted.contains(symbol),
+            initialize_pair,
         );
         handles.push((symbol.clone(), handle));
     }
@@ -939,8 +981,15 @@ async fn main() -> anyhow::Result<()> {
     // election, keeps renewing the lease — while that symbol executes
     // nothing. Release a held lease first so a standby takes over without
     // waiting out the TTL (exit alone would leave it to expire).
+    let mut termination = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = termination.recv() => Ok(()),
+        }
+    };
     tokio::select! {
-        signal = tokio::signal::ctrl_c() => {
+        signal = shutdown => {
             signal?;
             tracing::info!("Shutting down exchange engine...");
             if std::env::var_os("MATCHER_WAL_DIR").is_some() {
@@ -949,6 +998,7 @@ async fn main() -> anyhow::Result<()> {
                 for (symbol, worker) in handles {
                     if worker.join().is_err() { failed.push(symbol); }
                 }
+                matching::finish_audits()?;
                 anyhow::ensure!(failed.is_empty(), "failed to drain input WAL for {failed:?}");
             }
             Ok(())

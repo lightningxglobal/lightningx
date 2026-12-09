@@ -2,7 +2,7 @@ use super::*;
 
 mod decode;
 mod control;
-mod ingress;
+mod pair_control;
 mod guards;
 mod publish;
 mod replica;
@@ -18,3 +18,5 @@ pub(crate) use publish::*;
 pub(crate) use snapshot_gate::*;
 pub(crate) use streams::*;
 pub(crate) use symbol_thread::*;
+mod pair_input;
+pub(crate) use pair_input::finish_audits;

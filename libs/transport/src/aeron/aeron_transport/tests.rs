@@ -592,3 +592,16 @@ fn restart_applies_each_frame_once_wherever_the_live_join_lands() {
         assert_eq!(marks.delivered_through(), Some((7, N as i64 * FRAME)));
     }
 }
+
+#[test]
+fn raw_subscription_lifecycle_distinguishes_reused_oms_session() {
+    let mut images = OrderImages::default();
+    images.available(7, 101, 64);
+    let original = images.clone();
+    images.unavailable(101);
+    images.available(7, 102, 64);
+    assert_ne!(images, original);
+    assert_eq!(images.live, [(7, (102, 64))].into_iter().collect());
+    images.unavailable(101);
+    assert_eq!(images.live, [(7, (102, 64))].into_iter().collect());
+}

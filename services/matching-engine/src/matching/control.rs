@@ -23,8 +23,11 @@ fn transact(stream: &mut UnixStream, tx: &mpsc::SyncSender<Request>, signal: &At
     use std::io::Read;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut line = Vec::new();
-    BufReader::new(&mut *stream).take(4097).read_until(b'\n', &mut line)?;
-    ensure!(line.len() <= 4096 && line.last() == Some(&b'\n'), "invalid control request");
+    // Match the administration client's one-MiB reply bound. A cut contains a row
+    // for every OMS publication; even 128 healthy images exceed the former 4 KiB.
+    const MAX_CONTROL_BYTES: usize = 1024 * 1024;
+    BufReader::new(&mut *stream).take(MAX_CONTROL_BYTES as u64 + 1).read_until(b'\n', &mut line)?;
+    ensure!(line.len() <= MAX_CONTROL_BYTES && line.last() == Some(&b'\n'), "invalid control request");
     let body = serde_json::from_slice(&line)?;
     let (reply, result) = mpsc::sync_channel(1);
     tx.send(Request { body, reply })?;
@@ -113,4 +116,43 @@ pub(super) fn output_identity(dir: &str, sessions: &[(i32, i32)]) -> Result<Valu
         ensure!(found.next().is_none(), "ambiguous publication counter");
     }
     Ok(serde_json::json!([stat.dev(), stat.ino(), outputs]))
+}
+
+/// Persist a complete receipt before exposing the next ownership transition.
+pub(super) fn store(path: &Path, value: &Value) -> Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = File::create(&temp)?;
+    serde_json::to_writer(&mut file, value)?;
+    file.sync_all()?;
+    std::fs::rename(temp, path)?;
+    File::open(path.parent().context("missing control directory")?)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_transports_a_cut_with_many_independent_oms_images() {
+        let (mut sender, mut listener) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::sync_channel::<Request>(1);
+        let images: Vec<_> = (0..128).map(|i| serde_json::json!(
+            {"session":i,"publication":i+1000,"end":8192,"horizon":12288}
+        )).collect();
+        let body = serde_json::json!({"cmd":"cover","boundaries":{"images":images}});
+        sender.write_all(&serde_json::to_vec(&body).unwrap()).unwrap();
+        sender.write_all(b"\n").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                if let Ok(request) = rx.recv() {
+                    assert_eq!(request.body, body);
+                    request.reply.send(Value::Bool(true)).unwrap();
+                }
+            });
+            let reply = transact(&mut listener, &tx, &AtomicBool::new(false));
+            drop(tx);
+            reply.unwrap();
+        });
+    }
 }

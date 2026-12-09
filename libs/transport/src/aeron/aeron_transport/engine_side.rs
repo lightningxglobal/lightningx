@@ -15,6 +15,7 @@ const LIVE_ORDER_FRAGMENT_LIMIT: usize = 256;
 
 /// The callback dispatches by template. Both forms own their bytes after poll returns.
 pub trait InboundOrderFrame: Sized + 'static {
+    const TRACK_IMAGES: bool = false;
     fn from_new_order(data: &[u8]) -> Option<Self>;
     fn from_cancel_order(data: &[u8]) -> Option<Self>;
     fn with_position(self, _session_id: i32, _end_position: i64) -> Self { self }
@@ -28,6 +29,7 @@ pub struct PositionedOrder<T> {
 }
 
 impl<T: InboundOrderFrame> InboundOrderFrame for PositionedOrder<T> {
+    const TRACK_IMAGES: bool = true;
     fn from_new_order(data: &[u8]) -> Option<Self> {
         T::from_new_order(data).map(Self::unpositioned)
     }
@@ -164,6 +166,7 @@ impl<T: InboundOrderFrame> OrderInboundCallback<T> {
 }
 
 pub struct AeronOrderSubscriber<T: InboundOrderFrame = InboundMsg> {
+    tracked: Option<Arc<TrackedImages>>,
     pub(super) subscriber:
         Arc<Mutex<Box<aeron_wrapper::Subscriber<OrderInboundCallback<T>, ImageTracker>>>>,
     pub(super) rx: Consumer<T>,
@@ -211,6 +214,7 @@ impl<T: InboundOrderFrame> AeronOrderSubscriber<T> {
         let ever = Arc::new(AtomicU64::new(0));
         let joins: Arc<Mutex<Vec<(i32, i64)>>> = Arc::new(Mutex::new(Vec::new()));
 
+        let tracked = T::TRACK_IMAGES.then(|| Arc::new(TrackedImages::default()));
         let subscriber = client
             .add_subscription(
                 channel,
@@ -222,6 +226,7 @@ impl<T: InboundOrderFrame> AeronOrderSubscriber<T> {
                     marks: marks.clone(),
                 },
                 ImageTracker {
+                    tracked: tracked.clone(),
                     live: live.clone(),
                     ever: ever.clone(),
                     joins: joins.clone(),
@@ -238,6 +243,7 @@ impl<T: InboundOrderFrame> AeronOrderSubscriber<T> {
         );
 
         Ok(Self {
+            tracked,
             subscriber: Arc::new(Mutex::new(subscriber)),
             rx,
             dropped,
@@ -311,6 +317,21 @@ impl<T: InboundOrderFrame> AeronOrderSubscriber<T> {
     pub fn dropped_messages(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+}
+
+impl<T: InboundOrderFrame> AeronOrderSubscriber<PositionedOrder<T>> {
+    pub fn image_revision(&self) -> u64 {
+        self.tracked.as_ref().unwrap().revision.load(Ordering::Acquire)
+    }
+
+    pub fn current_images(&self) -> OrderImages {
+        self.tracked.as_ref().unwrap().state.lock().clone()
+    }
+
+    /// Preserve the input cut: this call never polls Aeron.
+    pub fn peek_prefetched(&self) -> Option<&PositionedOrder<T>> { self.rx.peek().ok() }
+
+    pub fn pop_prefetched(&mut self) -> Option<PositionedOrder<T>> { self.rx.pop().ok() }
 }
 
 impl OrderSubscriber for AeronOrderSubscriber {

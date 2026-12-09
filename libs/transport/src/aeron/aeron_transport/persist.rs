@@ -83,11 +83,39 @@ pub struct PersistSubscriber {
     pub(super) image_joins: Arc<Mutex<Vec<(i32, i64)>>>,
 }
 
+/// Current raw OMS publication incarnations for one subscription.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct OrderImages {
+    // Session ID to (original publication registration ID, image join position).
+    pub live: std::collections::BTreeMap<i32, (i64, i64)>,
+    pub revision: u64,
+    pub invalid: bool,
+}
+
+impl OrderImages {
+    pub(super) fn available(&mut self, session: i32, publication: i64, join: i64) {
+        if self.live.insert(session, (publication, join)).is_some() { self.invalid = true; }
+        self.revision += 1;
+    }
+
+    pub(super) fn unavailable(&mut self, publication: i64) {
+        self.live.retain(|_, (id, _)| *id != publication);
+        self.revision += 1;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TrackedImages {
+    pub state: Mutex<OrderImages>,
+    pub revision: AtomicU64,
+}
+
 /// Lifecycle hook counting live images. A bounded archive replay closes its
 /// image when the configured length has been delivered, so
 /// "saw an image, now zero live" == replay complete — event-driven, no
 /// quiet-period heuristic.
 pub struct ImageTracker {
+    pub(super) tracked: Option<Arc<TrackedImages>>,
     pub(super) live: Arc<std::sync::atomic::AtomicI64>,
     pub(super) ever: Arc<AtomicU64>,
     /// session_id → join position of every image seen on this
@@ -105,11 +133,34 @@ impl aeron_wrapper::LifecycleCallbacks for ImageTracker {
             let mut c: aeron_wrapper::bindings::aeron::aeron_image_constants_t = std::mem::zeroed();
             if aeron_wrapper::bindings::aeron::aeron_image_constants(image, &mut c) == 0 {
                 self.joins.lock().push((c.session_id, c.join_position));
+                if let Some(tracked) = &self.tracked {
+                    let mut state = tracked.state.lock();
+                    state.available(c.session_id, c.correlation_id, c.join_position);
+                    tracked.revision.store(state.revision, Ordering::Release);
+                }
+            } else if let Some(tracked) = &self.tracked {
+                let mut state = tracked.state.lock();
+                state.invalid = true;
+                state.revision += 1;
+                tracked.revision.store(state.revision, Ordering::Release);
             }
         }
     }
-    fn on_image_unavailable(&mut self, _image: *mut aeron_wrapper::bindings::aeron::aeron_image_t) {
+    fn on_image_unavailable(&mut self, image: *mut aeron_wrapper::bindings::aeron::aeron_image_t) {
         self.live.fetch_sub(1, Ordering::Relaxed);
+        if let Some(tracked) = &self.tracked {
+            let mut state = tracked.state.lock();
+            unsafe {
+                let mut c = std::mem::zeroed();
+                if aeron_wrapper::bindings::aeron::aeron_image_constants(image, &mut c) == 0 {
+                    state.unavailable(c.correlation_id);
+                } else {
+                    state.invalid = true;
+                    state.revision += 1;
+                }
+            }
+            tracked.revision.store(state.revision, Ordering::Release);
+        }
     }
 }
 
@@ -130,6 +181,7 @@ impl PersistSubscriber {
                     dropped: dropped.clone(),
                 },
                 ImageTracker {
+                    tracked: None,
                     live: live.clone(),
                     ever: ever.clone(),
                     joins: joins.clone(),

@@ -109,6 +109,42 @@ pub(super) fn receiver(client: &AeronClient, stream: i32, history: Option<u64>, 
     }
 }
 
+pub(super) fn slot_stream(orders: i32, slot: usize) -> i32 { -2 * orders - slot as i32 }
+
+type NextInput = Box<dyn FnMut() -> Option<(u64, u64, InboundMsg)>>;
+
+pub(super) fn session_path(dir: &std::path::Path, orders: i32, target: usize) -> PathBuf {
+    dir.join(format!("{orders}.{target}.source.json"))
+}
+
+/// Refresh the peer subscription only on idle. Each promotion creates an exclusive
+/// publication and publishes its session under the writer lock before accepting.
+pub(super) fn managed_receiver(client: Arc<AeronClient>, dir: PathBuf, orders: i32,
+    target: usize, history: u64) -> NextInput {
+    let path = session_path(&dir, orders, target);
+    let mut subscription: Option<NextInput> = None;
+    let mut epoch = 0;
+    let mut next_check = std::time::Instant::now();
+    Box::new(move || {
+        if let Some(record) = subscription.as_mut().and_then(|poll| poll()) { return Some(record); }
+        if std::time::Instant::now() < next_check { return None; }
+        next_check = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => panic!("replication session manifest: {e}"),
+        };
+        let record: (u64, u64, i32) = serde_json::from_slice(&bytes).expect("replication session manifest");
+        assert_eq!(history, record.0, "foreign replication history");
+        assert!(record.1 >= epoch, "replication epoch rollback");
+        if record.1 > epoch {
+            subscription = Some(Box::new(receiver(&client, slot_stream(orders, target), Some(history), Some(record.2))));
+            epoch = record.1;
+        }
+        None
+    })
+}
+
 /// Keep one out-of-order live input while the local log supplies its missing prefix.
 /// An idle primary may never send another input, so also inspect the log on idle.
 pub(super) struct RecoveringInput<F> {
@@ -127,17 +163,6 @@ impl<F: FnMut() -> Option<(u64, u64, InboundMsg)>> RecoveringInput<F> {
 
     pub(super) fn sync_through(&mut self, seq: u64) -> std::io::Result<()> {
         self.reader.sync_through(seq)
-    }
-
-    /// The ingress retries delivery to the current primary. It never releases the
-    /// next command until this slot owns the cut, so no disk read is needed here.
-    pub(super) fn poll_primary(&mut self, last: u64) -> std::io::Result<Option<(u64, u64, InboundMsg)>> {
-        let record = self.pending.take().or_else(&mut self.receive);
-        match record {
-            Some(r) if is_next(last, r.0) => Ok(Some(r)),
-            Some(r) if r.0 > last => Err(std::io::Error::other("active slot missed a sequenced input")),
-            _ => Ok(None),
-        }
     }
 
     pub(super) fn poll(&mut self, last: u64) -> std::io::Result<Option<(u64, u64, InboundMsg)>> {

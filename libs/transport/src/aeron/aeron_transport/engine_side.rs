@@ -17,6 +17,34 @@ const LIVE_ORDER_FRAGMENT_LIMIT: usize = 256;
 pub trait InboundOrderFrame: Sized + 'static {
     fn from_new_order(data: &[u8]) -> Option<Self>;
     fn from_cancel_order(data: &[u8]) -> Option<Self>;
+    fn with_position(self, _session_id: i32, _end_position: i64) -> Self { self }
+}
+
+/// Retains the original OMS image position until the sequencer consumes this frame.
+pub struct PositionedOrder<T> {
+    pub body: T,
+    pub session_id: i32,
+    pub end_position: i64,
+}
+
+impl<T: InboundOrderFrame> InboundOrderFrame for PositionedOrder<T> {
+    fn from_new_order(data: &[u8]) -> Option<Self> {
+        T::from_new_order(data).map(Self::unpositioned)
+    }
+    fn from_cancel_order(data: &[u8]) -> Option<Self> {
+        T::from_cancel_order(data).map(Self::unpositioned)
+    }
+    fn with_position(mut self, session_id: i32, end_position: i64) -> Self {
+        self.session_id = session_id;
+        self.end_position = end_position;
+        self
+    }
+}
+
+impl<T> PositionedOrder<T> {
+    fn unpositioned(body: T) -> Self {
+        Self { body, session_id: 0, end_position: NO_POSITION }
+    }
 }
 
 impl InboundOrderFrame for InboundMsg {
@@ -104,49 +132,33 @@ impl<T: InboundOrderFrame> PollCallback for OrderInboundCallback<T> {
         if self.marks.already_applied(session_id, position) {
             return;
         }
-        self.on_data(data);
+        self.enqueue(data, session_id, position);
         self.marks.session.store(session_id, Ordering::Relaxed);
         self.marks.position.store(position, Ordering::Relaxed);
     }
 
     fn on_data(&mut self, data: &[u8]) {
-        // 解析SBE消息：首8字节是header，后续是消息体
-        if data.len() < 8 {
-            return;
-        }
+        self.enqueue(data, 0, NO_POSITION);
+    }
+}
 
-        // 读取template_id (offset 2, 2字节, little-endian)
-        let template_id = u16::from_le_bytes([data[2], data[3]]);
-
-        match template_id {
-            1 => {
-                if let Some(req) = T::from_new_order(data) {
-                    if let Err(rtrb::PushError::Full(_)) = self.tx.push(req) {
-                        self.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                } else {
-                    // A frame that claims template 1 but fails the audited
-                    // decode is either corruption or a producer bug — both
-                    // worth screaming about (S5 drill debugging found this
-                    // silent-drop hiding a real defect).
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(
-                        "NewOrder frame failed decode: len={} head={:02x?}",
-                        data.len(),
-                        &data[..data.len().min(24)]
-                    );
-                }
+impl<T: InboundOrderFrame> OrderInboundCallback<T> {
+    fn enqueue(&mut self, data: &[u8], session_id: i32, end_position: i64) {
+        if data.len() < 8 { return; }
+        let template = u16::from_le_bytes([data[2], data[3]]);
+        let body = match template {
+            1 => T::from_new_order(data),
+            2 => T::from_cancel_order(data),
+            _ => return,
+        };
+        if let Some(body) = body {
+            if self.tx.push(body.with_position(session_id, end_position)).is_err() {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
             }
-            2 => {
-                if let Some(req) = T::from_cancel_order(data) {
-                    if let Err(rtrb::PushError::Full(_)) =
-                        self.tx.push(req)
-                    {
-                        self.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            _ => {}
+        } else if template == 1 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!("NewOrder frame failed decode: len={} head={:02x?}",
+                data.len(), &data[..data.len().min(24)]);
         }
     }
 }

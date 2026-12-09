@@ -180,7 +180,7 @@ fn ingress_batch_ring_drains_two_backlogged_oms_sessions() {
     let dir = std::env::var("AERON_DIR").unwrap();
     let client = Arc::new(AeronClient::new(&dir).unwrap());
     let stream = 703205;
-    let mut sub = AeronOrderSubscriber::<InboundMsg>::for_frames(client.clone(), "aeron:ipc", stream).unwrap();
+    let mut sub = AeronOrderSubscriber::<PositionedOrder<InboundMsg>>::for_frames(client.clone(), "aeron:ipc", stream).unwrap();
     assert_eq!(sub.rx.buffer().capacity(), 256);
     let mut desks = [0, 1].map(|_| DeskOrderPublisher::new(client.clone(), "aeron:ipc", stream).unwrap());
     let sessions = desks.each_ref().map(|desk| match &desk.publisher {
@@ -200,12 +200,17 @@ fn ingress_batch_ring_drains_two_backlogged_oms_sessions() {
         }
     }
     let mut last = [0; 2];
+    let mut positions = [0; 2];
     while last != [600, 600] {
         assert!(std::time::Instant::now() < deadline);
         client.do_work();
-        if let Some(InboundMsg::CancelOrder(order)) = sub.poll_frame() {
+        if let Some(frame) = sub.poll_frame() {
+            let InboundMsg::CancelOrder(order) = frame.body else { panic!("expected cancellation") };
             let desk = order.participant_id as usize;
             let id = order.order_id;
+            assert_eq!(frame.session_id, sessions[desk]);
+            assert!(frame.end_position > positions[desk]);
+            positions[desk] = frame.end_position;
             assert_eq!(id, last[desk] + 1);
             last[desk] = id;
         }
@@ -486,6 +491,23 @@ fn order_callback_marks_the_last_frame_it_delivered() {
     callback.on_frame(&cancel_frame(2), 7, 128);
     assert_eq!(marks.delivered_through(), Some((7, 128)));
     assert_eq!(cancel_ids(&mut rx), [1, 2]);
+}
+
+#[test]
+fn prefetched_commands_keep_their_own_session_and_end_position() {
+    let (tx, mut rx) = RingBuffer::<PositionedOrder<InboundMsg>>::new(3);
+    let mut callback = OrderInboundCallback {
+        tx, dropped: Arc::default(), marks: Arc::default(),
+    };
+    for (id, session, end) in [(101, 7, 64), (201, 9, 384), (102, 7, 128)] {
+        callback.on_frame(&cancel_frame(id), session, end);
+    }
+    for (id, session, end) in [(101, 7, 64), (201, 9, 384), (102, 7, 128)] {
+        let order = rx.pop().unwrap();
+        let InboundMsg::CancelOrder(cancel) = order.body else { panic!("expected cancellation") };
+        let order_id = cancel.order_id;
+        assert_eq!((order_id, order.session_id, order.end_position), (id, session, end));
+    }
 }
 
 /// After a restart from a snapshot at (session 7, position 128), live

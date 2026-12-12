@@ -176,9 +176,9 @@ def drill(args, root, cleanup):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             kafka = sock.getsockname()[1]
-        rp = sp.check_output(['docker', 'run', '-d', '--pull', 'never',
+        rp = sp.check_output(['docker', 'run', '-d', '--pull', 'never', *(['--cpuset-cpus', args.redpanda_cpus] if args.redpanda_cpus else []),
             '-p', f'127.0.0.1:{kafka}:{kafka}', 'docker.redpanda.com/redpandadata/redpanda:v24.3.7', 'redpanda', 'start',
-            '--mode', 'dev-container', '--smp', '1', '--memory', '512M', '--reserve-memory', '0M', '--overprovisioned',
+            '--mode', 'dev-container', '--smp', str(args.redpanda_smp), '--memory', '512M', '--reserve-memory', '0M', '--overprovisioned',
             '--kafka-addr', f'0.0.0.0:{kafka}', '--advertise-kafka-addr', f'127.0.0.1:{kafka}'], text=True).strip()
         cleanup.callback(sp.run, ['docker', 'rm', '-f', rp], stdout=sp.DEVNULL, check=True)
         wait(lambda: sp.run(['docker', 'exec', rp, 'rpk', 'topic', 'create', 'matcher-wal-711-BTC_USDT', '-p', '1',
@@ -459,6 +459,8 @@ def main():
     for option in ['engine','replacement','pg-writer','driver','probe']:
         parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
     parser.add_argument('--env', action='append', default=[], metavar='K=V', help='extra environment for every drill process')
+    parser.add_argument('--redpanda-cpus', help='docker cpuset for the throwaway Redpanda')
+    parser.add_argument('--redpanda-smp', type=int, default=1)
     parser.add_argument('--redpanda', action='store_true', help='replicate the WAL to a throwaway Redpanda and follow it with a secondary')
     parser.add_argument('--promote', action='store_true', help='with --redpanda: lose machine 1 and promote the secondary')
     parser.add_argument('--load', metavar='RATE,COUNT', help='only measure: paced mixed load of COUNT commands at RATE per second against the primary')

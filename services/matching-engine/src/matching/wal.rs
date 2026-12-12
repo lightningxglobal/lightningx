@@ -958,12 +958,12 @@ pub(super) fn queue_capacity() -> usize {
     })
 }
 
-/// Most bytes allowed to wait for the disk, from `MATCHER_WAL_BACKLOG_MB` (default 4096). Past it
+/// Most bytes allowed to wait for the disk, from `MATCHER_WAL_BACKLOG_MB` (default 512). Past it
 /// the ring fills and commands are refused rather than the backlog growing.
 fn backlog_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let mb = setting("MATCHER_WAL_BACKLOG_MB", 4096);
+        let mb = setting("MATCHER_WAL_BACKLOG_MB", 512);
         tracing::info!("matcher WAL backlog limit: {mb} MiB");
         mb << 20
     })

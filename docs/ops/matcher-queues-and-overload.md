@@ -37,7 +37,7 @@ integer aborts start-up. The effective value is logged at start.
 |---|---|---|---|
 | `MATCHER_LOCAL_QUEUE` | 262,144 | frames of 89 B (22 MiB) | commands waiting for the matching thread; **this is the latency knob** |
 | `MATCHER_WAL_QUEUE` | 1,048,576 | frames of 89 B (89 MiB) | commands waiting for the WAL collector |
-| `MATCHER_WAL_BACKLOG_MB` | 4096 | MiB | WAL bytes accepted but not yet durable |
+| `MATCHER_WAL_BACKLOG_MB` | 512 | MiB | WAL bytes accepted but not yet durable |
 | `MATCHER_SHADOW_QUEUE` | 262,144 | commands | what a preparing standby may buffer |
 
 ### Choosing `MATCHER_LOCAL_QUEUE` (latency vs refusals)
@@ -56,10 +56,10 @@ bursts and stalls and lets the tail grow. Raising it later is safe and needs onl
 
 ### Choosing `MATCHER_WAL_BACKLOG_MB` (how much may be non-durable)
 
-This is a durability window, not a latency setting. At about 94 B per command, 4096 MiB is about 43 s
+This is a durability window, not a latency setting. At about 94 B per command, the default 512 MiB is about 5 s
 at 1M/s. If the machine dies, acknowledged commands inside that window are what the disk lost
-(the standby and the Redpanda WAL topic cover part of it). Lower it to shrink the window: at
-1M/s, 512 MiB is about 5 s. When the cap is reached the collector stops draining, the WAL ring
+(the standby and the Redpanda WAL topic cover part of it). Lower it to shrink the window, raise it to ride out longer disk stalls (4096 MiB is about 43 s at
+1M/s). When the cap is reached the collector stops draining, the WAL ring
 fills and commands are refused.
 
 ### Choosing `MATCHER_WAL_QUEUE`

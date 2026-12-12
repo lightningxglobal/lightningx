@@ -686,7 +686,7 @@ impl InputWal {
         })?;
         Ok(Self { queue: Some(queue), worker: Some(worker), durable, stalled, next: first, base: std::path::PathBuf::new(),
             symbol: String::new(), history: 0, capacity, core_index, segment_limit: u64::MAX, segment_bytes: offset,
-            upcoming: None, ready: None, prepared: 0, waiting_since: None, waiting_since: None })
+            upcoming: None, ready: None, prepared: 0, waiting_since: None })
     }
 
     fn begin_prepare(&mut self) -> io::Result<()> {

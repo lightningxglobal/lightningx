@@ -41,7 +41,137 @@ def terminate(proc):
             proc.wait()
 
 
+def check_secondary(root, secondary, final):
+    """Let the secondary on its own driver drain Redpanda, stop it gracefully, and compare its snapshot with the primary's log."""
+    time.sleep(10)
+    assert secondary.poll() is None, 'secondary exited early'
+    secondary.terminate()
+    secondary.wait(timeout=30)
+    snapshots = sorted(int(p.stem) for p in (root/'dr-sec/BTC_USDT').glob('*.sbe'))
+    resume = (root/'dr-sec/BTC_USDT/redpanda.offset').read_bytes()
+    saved = int.from_bytes(resume[:8], 'little')
+    print('secondary snapshots', snapshots[-3:], 'resume offset seq', saved, 'primary final', final, flush=True)
+    assert snapshots and snapshots[-1] == final and saved == final, (snapshots, saved, final)
+
+
+def crash_takeover(args, root, api, status, initial, senders, observer, secondary=None):
+    """kill -9 the primary under load, promote the standby, check it takes new orders and the WAL verifies."""
+    before = status()['b']['seq']
+    old = status()['a']
+    assert old['primary'] and old['accepting']
+    os.kill(old['pid'], signal.SIGKILL)
+    initial['a'].wait(timeout=10)
+    started = time.monotonic()
+    done = api('takeover', dict(id='crash-1', slot='b', epoch=1, old_isolated=True))
+    took = time.monotonic() - started
+    assert done['phase'] == 'done', done
+    now = status()['b']
+    assert now['primary'] and now['accepting'] and now['epoch'] == 2, now
+    cut = done['cuts']['BTC_USDT']
+    print(f'takeover: standby was at {before} at the crash, cut {cut}, took {took:.2f}s', flush=True)
+    wait(lambda: status()['b']['seq'] > cut + 200, 'new primary sequences fresh input')
+    # Stopping the probes: some replies from before the crash never come, so their exit status is not checked.
+    (root/'stop').touch()
+    for child in senders:
+        try:
+            child.wait(timeout=30)
+        except sp.TimeoutExpired:
+            child.kill()
+    # Inputs the senders published before they stopped may still be queued; wait until the
+    # assigned sequence stays put for three seconds and the matcher has applied all of it.
+    quiet = [None, 0.0]
+    def settled():
+        now = status()['b']
+        if now['assigned'] != quiet[0]:
+            quiet[:] = [now['assigned'], time.monotonic()]
+            return None
+        return now['seq'] if now['seq'] == now['assigned'] and time.monotonic() - quiet[1] >= 3 else None
+    final = wait(settled, 'new primary to apply every queued input', timeout=120)
+    try:
+        wait(lambda: status()['b']['durable'] == final, 'new primary WAL durable')
+    except TimeoutError:
+        print('stuck: final', final, 'status', status()['b'], flush=True)
+        print('wal dir', sorted((p.name, p.stat().st_size) for p in (root/'wal').iterdir()), flush=True)
+        raise
+    report = sp.check_output([args.engine, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711'], text=True)
+    if report.strip() != f'last_sequence={final}':
+        print('mismatch: final', final, 'wal', report.strip(), 'status now', status()['b'], flush=True)
+        print('wal dir', sorted((p.name, p.stat().st_size) for p in (root/'wal').iterdir()), flush=True)
+    assert report.strip() == f'last_sequence={final}', (report, final)
+    for line in (root/'b.log').read_text(errors='replace').splitlines():
+        if 'takeover backfill' in line:
+            print(line.split('INFO')[-1].split('WARN')[-1].strip(), flush=True)
+    if secondary:
+        check_secondary(root, secondary, final)
+    print('crash takeover verified', report.strip(), 'segments:', sorted(p.name for p in (root/'wal').glob('10000.wal*') if not p.name.endswith('position')), flush=True)
+
+
+def start_secondary(args, root, env, start, promote=False):
+    """A secondary on its own Aeron driver, as if on another machine: it only sees Redpanda and the copied origin snapshot."""
+    import shutil
+    if not (root/'sec-wal').exists():
+        (root/'sec-wal').mkdir()
+        shutil.copytree(root/'wal/10000.origin', root/'sec-wal/10000.origin')
+        (root/'dr-sec').mkdir()
+        start('driver2', [args.driver], dict(AERON_DIR=str(root/'ipc2'), AERON_THREADING_MODE='SHARED',
+            LD_LIBRARY_PATH=str(args.driver.parent.parent/'lib'), AERON_IPC_TERM_BUFFER_LENGTH='64m'))
+        wait(lambda: (root/'ipc2/cnc.dat').exists(), 'second driver CnC')
+    extra = dict(AERON_DIR=str(root/'ipc2'), MATCHER_ROLE='secondary', MATCHER_WAL_DIR=str(root/'sec-wal'),
+        MATCHER_DR_DIR=str(root/'dr-sec'), MATCHER_SECONDARY_SNAPSHOT_EVERY='3000', MATCHER_VERSION='sec')
+    if promote:
+        extra['MATCHER_PROMOTE'] = '1'
+    return start('promoted' if promote else 'secondary', [args.engine], extra)
+
+
+def promote_secondary(args, root, env, start, initial, senders, observer, secondary):
+    """Machine 1 is lost: kill its engines and OMS probes, promote the secondary, send fresh orders to it."""
+    time.sleep(3)
+    for child in (*initial.values(), *senders, observer):
+        child.kill()
+        child.wait(timeout=10)
+    secondary.terminate()
+    secondary.wait(timeout=30)
+    promoted = start_secondary(args, root, env, start, promote=True)
+    def announced():
+        assert promoted.poll() is None, 'promoted engine exited'
+        return 'PROMOTED to primary' in (root/'promoted.log').read_text(errors='replace')
+    wait(announced, 'promotion', timeout=90)
+    line = next(l for l in (root/'promoted.log').read_text(errors='replace').splitlines() if 'PROMOTED to primary' in l)
+    print(line.split('WARN')[-1].strip(), flush=True)
+    at = int(line.split('sequence ')[1].split(',')[0])
+    # Fresh OMS processes on the secondary's own driver, in an empty working directory.
+    phase = root/'phase2'
+    phase.mkdir()
+    extra = dict(AERON_DIR=str(root/'ipc2'))
+    observer2 = start('observer2', [args.probe, 'observe'], extra, cwd=phase)
+    wait(lambda: (phase/'observer-ready').exists(), 'observer on the promoted engine')
+    (phase/'maker-accepted').touch()
+    senders2 = [start(f'oms2-{i}', [args.probe, str(i)], extra, cwd=phase) for i in range(2)]
+    time.sleep(8)
+    (phase/'stop').touch()
+    for child in senders2:
+        child.wait(timeout=30)
+    observer2.terminate()
+    observer2.wait(timeout=30)
+    promoted.terminate()
+    promoted.wait(timeout=30)
+    report = sp.check_output([args.engine, 'verify-input-wal', root/'sec-wal/10000.wal', 'BTC_USDT', '711'], text=True).strip()
+    final = int(report.split('=')[1])
+    published = int.from_bytes((root/'sec-wal/10000.wal.published').read_bytes(), 'little')
+    print(f'promoted at {at}; new WAL {report}; copied to Redpanda through {published}', flush=True)
+    assert final > at + 100, (at, final)
+    assert published == final, (published, final)
+
+
 def drill(args, root, cleanup):
+    ipc = root/'ipc'
+    if args.ipc_in_shm:
+        # Aeron term buffers on tmpfs, as in production; the WAL stays under the drill root. Everyone gets the
+        # tmpfs path itself: the driver deletes and recreates its directory, which would replace a symlink
+        # with a real directory on the disk (term pages then wait on the ext4 journal).
+        import shutil
+        ipc = Path(tempfile.mkdtemp(prefix='matcher-ipc-', dir='/dev/shm'))
+        cleanup.callback(shutil.rmtree, ipc, True)
     config_root = root / 'ctl'
     config_root.mkdir(mode=0o700)
     password = secrets.token_hex(16)
@@ -54,12 +184,26 @@ def drill(args, root, cleanup):
     wait(lambda: sp.run(pg + ['pg_isready', '-qh', '127.0.0.1'], check=False).returncode == 0, 'PostgreSQL')
     env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'],
         DATABASE_URL=f'postgres://postgres:{password}@127.0.0.1:{port}/postgres',
-        AERON_DIR=str(root/'ipc'), AERON_TRANSPORT='ipc', AERON_IPC_ORDER_SESSIONS='separate',
+        AERON_DIR=str(ipc), AERON_TRANSPORT='ipc', AERON_IPC_ORDER_SESSIONS='separate',
         AERON_TERM_BUFFER_SPARSE_FILE='false', AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY='true',
         SYMBOLS='BTC_USDT', ORDER_UPDATE_STREAM_COUNT='2', PG_RECONCILE_SECS='0', RUST_LOG='info',
         MATCHER_CONTROL_DIR=str(config_root), MATCHER_WAL_DIR=str(root/'wal'), MATCHER_WAL_HISTORY='711',
         ENGINE_IDLE_SPINS='0')
     (root/'wal').mkdir()
+    env.update(item.split('=', 1) for item in args.env)
+    if args.redpanda:
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            kafka = sock.getsockname()[1]
+        rp = sp.check_output(['docker', 'run', '-d', '--pull', 'never', *(['--cpuset-cpus', args.redpanda_cpus] if args.redpanda_cpus else []),
+            '-p', f'127.0.0.1:{kafka}:{kafka}', 'docker.redpanda.com/redpandadata/redpanda:v24.3.7', 'redpanda', 'start',
+            '--mode', 'dev-container', '--smp', str(args.redpanda_smp), '--memory', '512M', '--reserve-memory', '0M', '--overprovisioned',
+            '--kafka-addr', f'0.0.0.0:{kafka}', '--advertise-kafka-addr', f'127.0.0.1:{kafka}'], text=True).strip()
+        cleanup.callback(sp.run, ['docker', 'rm', '-f', rp], stdout=sp.DEVNULL, check=True)
+        wait(lambda: sp.run(['docker', 'exec', rp, 'rpk', 'topic', 'create', 'matcher-wal-711-BTC_USDT', '-p', '1',
+            '-X', f'brokers=127.0.0.1:{kafka}'], capture_output=True).returncode == 0, 'Redpanda topic', timeout=60)
+        env['MATCHER_REDPANDA_BROKERS'] = f'127.0.0.1:{kafka}'
+        print('redpanda on', kafka, flush=True)
     if args.cores:
         cores = args.cores.split(',')
         if len(cores) != 2 or len(set(cores)) != 2:
@@ -80,15 +224,15 @@ def drill(args, root, cleanup):
         if cores[i]:
             worker_env[slot]['ENGINE_MATCH_CORES'] = cores[i]
 
-    def start(label, command, extra=None):
+    def start(label, command, extra=None, cwd=None):
         with (root/f'{label}.log').open('wb') as log:
-            child = sp.Popen(command, env=env | (extra or {}), cwd=root, stdout=log, stderr=log)
+            child = sp.Popen(command, env=env | (extra or {}), cwd=cwd or root, stdout=log, stderr=log)
         cleanup.callback(terminate, child)
         return child
 
     start('driver', [args.driver], dict(AERON_THREADING_MODE='SHARED',
         LD_LIBRARY_PATH=str(args.driver.parent.parent/'lib'), AERON_IPC_TERM_BUFFER_LENGTH='64m'))
-    wait(lambda: (root/'ipc/cnc.dat').exists(), 'driver CnC')
+    wait(lambda: (ipc/'cnc.dat').exists(), 'driver CnC')
     pg_writer = start('pg-writer', [args.pg_writer])
     # The PG writer opens its Aeron client after every migration has committed.
     def migrated():
@@ -144,12 +288,28 @@ def drill(args, root, cleanup):
     status = wait(booted, 'control plane')
     assert all(not status[s]['primary'] for s in initial)
     assert api('bootstrap', dict(id='init', slot='a', epoch=0))['phase'] == 'done'
+    if args.load:
+        rate, count = args.load.split(',')
+        wait(lambda: api('status')['BTC_USDT']['a']['accepting'], 'primary accepting')
+        report = sp.check_output([args.probe, 'load', rate, count, '200000', *args.load_cpus.split(',')],
+                                 cwd=root, env=env, text=True, timeout=900)
+        print(report, end='', flush=True)
+        names = sorted(p.name for p in (root/'wal').glob('10000.wal*'))
+        published = [p for p in names if p.endswith('.published')]
+        time.sleep(2)
+        names = sorted(p.name for p in (root/'wal').glob('10000.wal*'))
+        published = [p for p in names if p.endswith('.published')]
+        print('wal files', names, flush=True)
+        print('wal segments', len([n for n in names if not n.endswith(('.position', '.published', '.lock'))]),
+              'published through', int.from_bytes((root/'wal'/published[0]).read_bytes()[:8], 'little') if published else '-', flush=True)
+        return
     if args.cancel_blocked_drain:
         (root/'defer-trades').touch()
     observer = start('observer', [args.probe, 'observe'])
     wait(lambda: (root/'observer-ready').exists(), 'output observer')
     senders = [start(f'oms-{i}', [args.probe, str(i)]) for i in range(2)]
     status = lambda: api('status')['BTC_USDT']
+    secondary = start_secondary(args, root, env, start) if args.redpanda else None
     if args.cancel_blocked_drain:
         wait(lambda: (root/'filled-without-trade-subscriber').exists(), 'same-fill order update')
         assert not status()['a']['drained']
@@ -179,6 +339,12 @@ def drill(args, root, cleanup):
         print('cancelled held primary at', pending['cuts']['BTC_USDT'], 'same-fill order update delivered', flush=True)
         (root/'defer-trades').unlink()
     wait(lambda: min(status()['a']['outputs']) > 100, 'output on both OMS streams')
+    if args.promote:
+        promote_secondary(args, root, env, start, initial, senders, observer, secondary)
+        return
+    if args.crash_takeover:
+        crash_takeover(args, root, api, status, initial, senders, observer, secondary)
+        return
     if not args.continuous_observer:
         (root/'pause').touch()
         wait(lambda: (root/'paused').exists(), 'observer paused')
@@ -295,8 +461,10 @@ def drill(args, root, cleanup):
         assert report['counts']['missed'] == 0, report
         print(change_id, 'prefetch', report['counts'], flush=True)
     # Validate the same history with each deployed binary.
+    if secondary:
+        check_secondary(root, secondary, final)
     for binary in dict.fromkeys((args.engine, args.replacement)):
-        report = sp.check_output([binary, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711', '1'], text=True)
+        report = sp.check_output([binary, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711'], text=True)
         assert report.strip() == f'last_sequence={final}'
         print(f'{binary.name} verified {report.strip()}', flush=True)
     if args.phase_timing:
@@ -309,6 +477,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ['engine','replacement','pg-writer','driver','probe']:
         parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
+    parser.add_argument('--env', action='append', default=[], metavar='K=V', help='extra environment for every drill process')
+    parser.add_argument('--redpanda-cpus', help='docker cpuset for the throwaway Redpanda')
+    parser.add_argument('--redpanda-smp', type=int, default=1)
+    parser.add_argument('--redpanda', action='store_true', help='replicate the WAL to a throwaway Redpanda and follow it with a secondary')
+    parser.add_argument('--promote', action='store_true', help='with --redpanda: lose machine 1 and promote the secondary')
+    parser.add_argument('--load', metavar='RATE,COUNT', help='only measure: paced mixed load of COUNT commands at RATE per second against the primary')
+    parser.add_argument('--ipc-in-shm', action='store_true', help='keep the Aeron directory in /dev/shm while the rest stays under TMPDIR')
+    parser.add_argument('--load-cpus', default='6,10', help='sender,receiver CPUs of --load')
+    parser.add_argument('--crash-takeover', action='store_true', help='kill -9 the primary under load, then promote the standby with /takeover')
     parser.add_argument('--cores', help='optional a,b worker CPU numbers')
     parser.add_argument('--sequence-core', type=int, help='CPU for the active sequencer')
     parser.add_argument('--wal-core', type=int, help='CPU for the WAL writer and sync thread')
@@ -337,6 +514,9 @@ def main():
             for log in sorted([*root.glob('*.log'), *(root/'ctl').glob('*.log')]):
                 lines = log.read_text(errors='replace').splitlines()
                 print(log.name, '\n'.join(lines[-8:]), file=sys.stderr)
+                if os.environ.get('DRILL_KEEP_LOGS'):
+                    Path(os.environ['DRILL_KEEP_LOGS']).mkdir(exist_ok=True)
+                    (Path(os.environ['DRILL_KEEP_LOGS'])/log.name).write_text('\n'.join(lines))
             raise
         finally:
             # A replacement launched by the controller is outside the test parent's child list.

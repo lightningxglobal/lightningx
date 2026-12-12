@@ -73,6 +73,14 @@ metadata, so a recreation under the same name can escape detection when
 the new log already covers the old cursor. Use a fresh topic name for
 a replacement backup log.
 
+## Finding where a stream stopped
+
+`last_record(&brokers, topic, partition, timeout)` returns the newest record of a
+partition, or `None` if it is empty. A publisher that restarts uses it to learn
+how far the broker has accepted its stream. The probe assigns the partition
+directly and never commits, so it does not move any consumer group's offsets.
+A last record that fails framing or its CRC returns `Error::BadRecord`.
+
 ## Building and testing
 
 The crate builds its bundled librdkafka with CMake and a C compiler. Run

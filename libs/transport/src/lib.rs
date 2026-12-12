@@ -96,7 +96,7 @@ pub enum MarketDataMsg {
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct OrderUpdateMsg {
-    /// Update kind wire code (1..=6); equal to the `OrderUpdateKind` codes.
+    /// Update kind wire code (1..=7); equal to the `OrderUpdateKind` codes.
     pub kind: u8,
     /// Engine reject wire code (see `reject_reason_to_wire`); 0 when the
     /// update is not a reject.
@@ -327,6 +327,12 @@ impl OrderUpdateMsg {
             remaining_qty: 0.0,
             timestamp: ts,
         }
+    }
+
+    /// A cancel the engine refused without touching the book (sequencer overload): the order,
+    /// if it exists, is still live. Carries no engine sequence number.
+    pub fn cancel_rejected(order_id: u64, participant_id: u64, reason: OrderReason, ts: u64) -> Self {
+        Self { kind: OrderUpdateKind::CancelRejected.code(), order_id, ..Self::rejected(0, participant_id, reason, ts) }
     }
 
     pub fn rejected(
@@ -730,8 +736,10 @@ mod tests {
         let mut bad = ioc;
         bad.kind = 0;
         assert_eq!(bad.kind(), None);
-        bad.kind = 7;
+        bad.kind = 8;
         assert_eq!(bad.kind(), None);
+        let refused = OrderUpdateMsg::cancel_rejected(9, 4, OrderReason::SystemBusy, 5);
+        assert_eq!((refused.kind(), refused.order_id, { refused.sequence }), (Some(OrderUpdateKind::CancelRejected), 9, 0));
     }
 
     #[test]

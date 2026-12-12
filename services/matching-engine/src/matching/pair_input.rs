@@ -10,7 +10,11 @@ use std::sync::Arc;
 
 type Sources = BTreeMap<i32, (i64, i64)>;
 type Cuts = BTreeMap<i64, i64>;
-const SHADOW_CAPACITY: usize = 65_536;
+/// OMS commands a preparing standby may buffer, from `MATCHER_SHADOW_QUEUE`.
+fn shadow_capacity() -> usize {
+    static CAPACITY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAPACITY.get_or_init(|| super::wal::setting("MATCHER_SHADOW_QUEUE", 262_144))
+}
 
 fn image_rows(value: &Value) -> Result<&Vec<Value>> {
     value["images"].as_array().context("invalid handoff image inventory")
@@ -120,7 +124,7 @@ impl PairInput {
     }
 
     pub(super) fn poll_shadow(&mut self) -> Result<()> {
-        ensure!(self.buffered.len() < SHADOW_CAPACITY, "shadow OMS buffer full");
+        ensure!(self.buffered.len() < shadow_capacity(), "shadow OMS buffer full");
         if let Some(cmd) = self.read()? { self.buffered.push_back(cmd); }
         Ok(())
     }
@@ -199,6 +203,17 @@ impl PairInput {
             self.outstanding = Some((command.publication, command.frame.session_id, end, next_seq));
             return Ok(Some(command.frame.body));
         }
+    }
+
+    /// Whether a polled command may be refused now. During a handoff audit every admission is
+    /// recorded by sequence, so nothing is refused then.
+    pub(super) fn can_refuse(&self) -> bool { self.audit.is_none() }
+
+    /// The polled command is answered with a refusal and never sequenced; its position still
+    /// counts as consumed from that publication.
+    pub(super) fn refuse_admission(&mut self) {
+        let (publication, _, end, _) = self.outstanding.take().expect("no pending OMS admission");
+        self.last.insert(publication, end);
     }
 
     pub(super) fn confirm_admission(&mut self, seq: u64) {

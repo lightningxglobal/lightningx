@@ -269,6 +269,10 @@ def drill(args, root, cleanup):
         report = sp.check_output([args.probe, 'load', rate, count, '10000', *args.load_cpus.split(',')],
                                  cwd=root, env=env, text=True, timeout=900)
         print(report, end='', flush=True)
+        names = sorted(p.name for p in (root/'wal').glob('10000.wal*'))
+        published = [p for p in names if p.endswith('.published')]
+        print('wal segments', len([n for n in names if not n.endswith(('.position', '.published', '.lock'))]),
+              'published through', int.from_bytes((root/'wal'/published[0]).read_bytes()[:8], 'little') if published else '-', flush=True)
         return
     if args.cancel_blocked_drain:
         (root/'defer-trades').touch()

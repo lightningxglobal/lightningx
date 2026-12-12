@@ -270,6 +270,42 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_disk_never_holds_back_the_producer_until_the_backlog_is_spent() {
+        use std::sync::atomic::AtomicBool;
+        let (mut queue, reader) = RingBuffer::new(4);
+        let durable = AtomicU64::new(0);
+        let stalled = AtomicU8::new(0);
+        let released = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                drive_pipeline(reader, 40, &durable, &stalled, |_, _| {
+                    // Writes wait as a stalled disk would.
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while !released.load(Ordering::Acquire) {
+                        assert!(Instant::now() < until, "test did not release the disk");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                }, || Ok(()), |_| Ok(())).unwrap();
+            });
+            let started = Instant::now();
+            // Far more frames than the ring holds: every push must succeed while the write is stuck.
+            for _ in 0..5000 {
+                let frame = Frame { len: 1, bytes: [7; MAX_FRAME] };
+                while queue.push(frame).is_err() {
+                    assert!(started.elapsed() < Duration::from_secs(5), "producer was held back by a stalled disk");
+                    thread::sleep(Duration::from_micros(50));
+                }
+            }
+            assert_eq!(durable.load(Ordering::Acquire), 0);
+            drop(queue);
+            released.store(true, Ordering::Release);
+            worker.join().unwrap();
+        });
+        assert_eq!(durable.load(Ordering::Acquire), 5000);
+    }
+
+    #[test]
     fn marker_failure_retries_the_synced_sequence_before_advancing() {
         let (mut queue, reader) = RingBuffer::new(1);
         queue.push(Frame { len: 1, bytes: [1; MAX_FRAME] }).ok().unwrap();
@@ -811,23 +847,62 @@ fn retry_disk(stalled: &AtomicU8, bit: u8, mut operation: impl FnMut() -> io::Re
     }
 }
 
+fn setting(name: &str, default: usize) -> usize {
+    match std::env::var(name) {
+        Ok(value) => value.parse().ok().filter(|&n| n > 0)
+            .unwrap_or_else(|| panic!("{name} must be a positive integer, got {value:?}")),
+        Err(_) => default,
+    }
+}
+
+/// Frames the sequencer can queue before the WAL threads take them, from `MATCHER_WAL_QUEUE`
+/// (89 bytes each; the default of 1,048,576 is 89 MiB, about a second at a million commands a second).
+pub(super) fn queue_capacity() -> usize {
+    static CAPACITY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAPACITY.get_or_init(|| {
+        let frames = setting("MATCHER_WAL_QUEUE", 1_048_576);
+        tracing::info!("matcher WAL queue: {frames} frames ({} MiB)", frames * 89 >> 20);
+        frames
+    })
+}
+
+/// How many bytes of input may wait in memory for a slow disk before the sequencer is held back,
+/// from `MATCHER_WAL_BACKLOG_MB` (default 512). The hot threads never wait for I/O: a stalled write
+/// or sync only grows this backlog, which lives in the WAL threads. Only when it is exhausted does
+/// the ring fill and the sequencer stop.
+fn backlog_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let megabytes = setting("MATCHER_WAL_BACKLOG_MB", 512);
+        tracing::info!("matcher WAL backlog limit: {megabytes} MiB");
+        megabytes << 20
+    })
+}
+
+/// Three stages on three threads, so that none of them waits for another's I/O:
+/// the collector drains the sequencer's ring into batches, the writer thread writes them,
+/// the sync thread makes them durable and publishes the durable position.
 fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stalled: &AtomicU8,
     write: impl Fn(u64, &[u8]) -> io::Result<()> + Sync,
     mut sync: impl FnMut() -> io::Result<()> + Send,
     mut publish: impl FnMut(u64) -> io::Result<()> + Send) -> io::Result<()> {
     use std::sync::{mpsc, Mutex};
-    const BATCH_COUNT: usize = 128;
+    use std::sync::atomic::AtomicUsize;
     const WRITE_ERROR: u8 = 1;
     const SYNC_ERROR: u8 = 2;
     let first = durable.load(Ordering::Acquire);
-    let (free, buffers) = mpsc::sync_channel(BATCH_COUNT);
-    for _ in 0..BATCH_COUNT { free.send(Vec::new()).unwrap(); }
+    let limit = backlog_limit();
+    // Bytes handed to the writer and not yet durable.
+    let backlog = AtomicUsize::new(0);
+    let (free, buffers) = mpsc::channel::<Vec<u8>>();
+    let (submit, submitted) = mpsc::channel::<WrittenBatch>();
     let (written, pending) = mpsc::channel::<WrittenBatch>();
     let gate = Mutex::new(());
     thread::scope(|scope| {
-        let (gate_ref, write_ref) = (&gate, &write);
+        let (gate_ref, write_ref, backlog_ref) = (&gate, &write, &backlog);
+        let free_sync = free.clone();
         let worker = thread::Builder::new().name("matcher-wal-sync".into()).spawn_scoped(scope, move || {
-            let mut group = Vec::with_capacity(BATCH_COUNT);
+            let mut group = Vec::new();
             while let Ok(batch) = pending.recv() {
                 group.push(batch);
                 group.extend(pending.try_iter());
@@ -847,21 +922,52 @@ fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stal
                 retry_disk(stalled, SYNC_ERROR, || publish(last));
                 durable.store(last, Ordering::Release);
                 for mut batch in group.drain(..) {
+                    backlog_ref.fetch_sub(batch.bytes.len(), Ordering::AcqRel);
                     batch.bytes.clear();
-                    let _ = free.send(batch.bytes);
+                    let _ = free_sync.send(batch.bytes);
                 }
             }
         })?;
+        let writer = thread::Builder::new().name("matcher-wal-write".into()).spawn_scoped(scope, move || {
+            while let Ok(batch) = submitted.recv() {
+                let _guard = gate_ref.lock().unwrap();
+                retry_disk(stalled, WRITE_ERROR, || write_ref(batch.offset, &batch.bytes));
+                drop(_guard);
+                if written.send(batch).is_err() { break; }
+            }
+        })?;
+        let mut behind_since: Option<Instant> = None;
+        let mut full_since: Option<Instant> = None;
         let result = collect_batches(queue, first, offset, |offset, last, bytes| {
-            let mut buffer = buffers.recv().map_err(|_| io::Error::other("WAL sync thread stopped"))?;
+            let mut buffer = buffers.try_recv().unwrap_or_default();
             if buffer.capacity() == 0 { buffer.reserve_exact(MAX_BATCH_BYTES + MAX_FRAME + 5); }
             std::mem::swap(bytes, &mut buffer);
-            let _guard = gate.lock().unwrap();
-            retry_disk(stalled, WRITE_ERROR, || write(offset, &buffer));
-            written.send(WrittenBatch { offset, last, bytes: buffer })
-                .map_err(|_| io::Error::other("WAL sync thread stopped"))
+            let size = buffer.len();
+            let queued = backlog.fetch_add(size, Ordering::AcqRel) + size;
+            if queued > 32 << 20 {
+                if behind_since.is_none() {
+                    behind_since = Some(Instant::now());
+                    tracing::warn!("matcher WAL is {} MiB behind the disk", queued >> 20);
+                }
+            } else if let Some(since) = behind_since.take() {
+                tracing::info!("matcher WAL caught up with the disk after {:?}", since.elapsed());
+            }
+            // Last resort: the memory budget is gone, so the sequencer will be held back.
+            while backlog.load(Ordering::Acquire) > limit {
+                if full_since.is_none() {
+                    full_since = Some(Instant::now());
+                    tracing::error!("matcher WAL backlog exceeded {} MiB: the input will wait for the disk", limit >> 20);
+                }
+                thread::sleep(Duration::from_micros(200));
+            }
+            if let Some(since) = full_since.take() {
+                tracing::error!("matcher WAL backlog drained again after {:?}", since.elapsed());
+            }
+            submit.send(WrittenBatch { offset, last, bytes: buffer })
+                .map_err(|_| io::Error::other("WAL writer thread stopped"))
         });
-        drop(written);
+        drop(submit);
+        writer.join().map_err(|_| io::Error::other("WAL writer thread panicked"))?;
         worker.join().map_err(|_| io::Error::other("WAL sync thread panicked"))?;
         result
     })

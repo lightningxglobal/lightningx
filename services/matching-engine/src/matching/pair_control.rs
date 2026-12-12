@@ -216,7 +216,7 @@ impl PairRuntime {
                         let next_depth = req["depth"].as_u64().context("missing depth sequence")?;
                         let writer = control::lock(&self.control.join(format!("{}.writer.lock", self.symbol)))?;
                         let wal = wal::InputWal::resume(&self.wal_dir.join(format!("{}.wal", self.stream)),
-                            &self.symbol, self.history, seq, 65_536, self.core)?;
+                            &self.symbol, self.history, seq, wal::queue_capacity(), self.core)?;
                         let target = 1 - self.slot;
                         let publisher = self.publication.as_ref().context("missing prepared replication publisher")?;
                         control::store(&replica::session_path(&self.wal_dir, self.stream, target),

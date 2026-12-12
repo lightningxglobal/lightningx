@@ -64,7 +64,7 @@ pub(crate) fn spawn_symbol_thread(
                     .parse().expect("numeric WAL history id");
                 let path = std::path::PathBuf::from(dir).join(format!("{orders_stream}.wal",
                     orders_stream = orders_stream_for_symbol(&symbol)));
-                wal::InputWal::create(&path, &symbol, history, 1, 65_536, core_index)
+                wal::InputWal::create(&path, &symbol, history, 1, wal::queue_capacity(), core_index)
                     .unwrap_or_else(|err| panic!("[{symbol}] create input WAL at {}: {err}", path.display()))
             });
             let orders_stream = orders_stream_for_symbol(&symbol);
@@ -489,7 +489,7 @@ pub(crate) fn spawn_symbol_thread(
                         dr_source = None;
                         secondary_feed = None;
                         let base = wal_dir.as_ref().expect("promotion needs MATCHER_WAL_DIR").join(format!("{orders_stream}.wal"));
-                        input_wal = Some(wal::InputWal::create(&base, &symbol, history.unwrap(), seq + 1, 65_536, core_index)
+                        input_wal = Some(wal::InputWal::create(&base, &symbol, history.unwrap(), seq + 1, wal::queue_capacity(), core_index)
                             .unwrap_or_else(|err| panic!("[{symbol}] create the promoted WAL at {}: {err}", base.display())));
                         replica_pub = Some(client.add_exclusive_publication("aeron:ipc", -orders_stream).expect("replica IPC publication"));
                         subscriber = Some(AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)

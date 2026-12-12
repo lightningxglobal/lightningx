@@ -761,6 +761,8 @@ pub(super) struct WalReader {
     base: std::path::PathBuf,
     symbol: String,
     history: u64,
+    /// First sequence of the segment being read.
+    first: u64,
     position: Option<Position>,
     input: BufReader<File>,
     offset: u64,
@@ -785,7 +787,7 @@ impl WalReader {
         let mut identity = [0; 40];
         input.read_exact(&mut identity)?;
         if identity != header(symbol, history, first)? { return Err(invalid("WAL segment identity mismatch")); }
-        Ok(Self { base: base.to_path_buf(), symbol: symbol.to_owned(), history,
+        Ok(Self { base: base.to_path_buf(), symbol: symbol.to_owned(), history, first,
             position: Position::open(segment, &identity)?, input, offset: 40, last: first - 1 })
     }
 
@@ -793,7 +795,9 @@ impl WalReader {
     /// this segment has been read.
     fn enter_next_segment(&mut self) -> io::Result<bool> {
         let next = self.last + 1;
-        let path = seg_path(&self.base, next);
+        // A segment with no records yet has nothing after it; never mistake it for its own successor.
+        if next <= self.first { return Ok(false); }
+        let path = self.base.with_added_extension(next.to_string());
         if !path.exists() { return Ok(false); }
         let mut reader = Self::open_segment(&self.base, &path, &self.symbol, self.history, next)?;
         reader.last = self.last;
@@ -1202,6 +1206,21 @@ mod segment_tests {
         let mut seen = Vec::new();
         replay(base, "BTC_USDT", 7, 1, |seq, _, _| { seen.push(seq); Ok(()) }).unwrap();
         seen
+    }
+
+    #[test]
+    fn reading_an_empty_or_fully_read_segment_ends_instead_of_looping() {
+        let fixture = TestWal::new();
+        InputWal::create(&fixture.0, "BTC_USDT", 7, 1, 16, 0).unwrap().finish().unwrap();
+        let mut reader = WalReader::open(&fixture.0, "BTC_USDT", 7, 1).unwrap();
+        assert!(reader.next(true).unwrap().is_none());
+        assert!(reader.next(false).unwrap().is_none());
+        let rolled = rolled(7);
+        let mut reader = WalReader::open(&rolled.0, "BTC_USDT", 7, 1).unwrap();
+        let mut count = 0;
+        while reader.next(true).unwrap().is_some() { count += 1; }
+        assert_eq!(count, 7);
+        assert!(reader.next(true).unwrap().is_none());
     }
 
     #[test]

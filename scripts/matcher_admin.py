@@ -92,8 +92,11 @@ class Pair:
             peer = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
             require(expected_pid is None or peer == expected_pid, "worker PID changed before command")
             client.sendall(json.dumps(dict(cmd=cmd, **params)).encode() + b"\n")
-            with client.makefile("rb") as inp:
-                answer = json.loads(inp.readline(1024 * 1024))
+            try:
+                with client.makefile("rb") as inp:
+                    answer = json.loads(inp.readline(1024 * 1024))
+            except TimeoutError:
+                raise TimeoutError(f"worker {slot} did not answer {cmd} for {symbol}") from None
         if "error" in answer:
             raise ValueError(answer["error"])
         result = answer["ok"]

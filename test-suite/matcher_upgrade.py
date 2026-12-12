@@ -41,6 +41,36 @@ def terminate(proc):
             proc.wait()
 
 
+def crash_takeover(args, root, api, status, initial, senders, observer):
+    """kill -9 the primary under load, promote the standby, check it takes new orders and the WAL verifies."""
+    before = status()['b']['seq']
+    old = status()['a']
+    assert old['primary'] and old['accepting']
+    os.kill(old['pid'], signal.SIGKILL)
+    initial['a'].wait(timeout=10)
+    started = time.monotonic()
+    done = api('takeover', dict(id='crash-1', slot='b', epoch=1, old_isolated=True))
+    took = time.monotonic() - started
+    assert done['phase'] == 'done', done
+    now = status()['b']
+    assert now['primary'] and now['accepting'] and now['epoch'] == 2, now
+    cut = done['cuts']['BTC_USDT']
+    print(f'takeover: standby was at {before} at the crash, cut {cut}, took {took:.2f}s', flush=True)
+    wait(lambda: status()['b']['seq'] > cut + 200, 'new primary sequences fresh input')
+    # Stopping the probes: some replies from before the crash never come, so their exit status is not checked.
+    (root/'stop').touch()
+    for child in senders:
+        try:
+            child.wait(timeout=30)
+        except sp.TimeoutExpired:
+            child.kill()
+    final = status()['b']['seq']
+    wait(lambda: status()['b']['durable'] == final, 'new primary WAL durable')
+    report = sp.check_output([args.engine, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711', '1'], text=True)
+    assert report.strip() == f'last_sequence={final}', (report, final)
+    print('crash takeover verified', report.strip(), 'segments:', sorted(p.name for p in (root/'wal').glob('10000.wal*') if not p.name.endswith('position')), flush=True)
+
+
 def drill(args, root, cleanup):
     config_root = root / 'ctl'
     config_root.mkdir(mode=0o700)
@@ -60,6 +90,7 @@ def drill(args, root, cleanup):
         MATCHER_CONTROL_DIR=str(config_root), MATCHER_WAL_DIR=str(root/'wal'), MATCHER_WAL_HISTORY='711',
         ENGINE_IDLE_SPINS='0')
     (root/'wal').mkdir()
+    env.update(item.split('=', 1) for item in args.env)
     if args.cores:
         cores = args.cores.split(',')
         if len(cores) != 2 or len(set(cores)) != 2:
@@ -179,6 +210,9 @@ def drill(args, root, cleanup):
         print('cancelled held primary at', pending['cuts']['BTC_USDT'], 'same-fill order update delivered', flush=True)
         (root/'defer-trades').unlink()
     wait(lambda: min(status()['a']['outputs']) > 100, 'output on both OMS streams')
+    if args.crash_takeover:
+        crash_takeover(args, root, api, status, initial, senders, observer)
+        return
     if not args.continuous_observer:
         (root/'pause').touch()
         wait(lambda: (root/'paused').exists(), 'observer paused')
@@ -309,6 +343,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ['engine','replacement','pg-writer','driver','probe']:
         parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
+    parser.add_argument('--env', action='append', default=[], metavar='K=V', help='extra environment for every drill process')
+    parser.add_argument('--crash-takeover', action='store_true', help='kill -9 the primary under load, then promote the standby with /takeover')
     parser.add_argument('--cores', help='optional a,b worker CPU numbers')
     parser.add_argument('--sequence-core', type=int, help='CPU for the active sequencer')
     parser.add_argument('--wal-core', type=int, help='CPU for the WAL writer and sync thread')

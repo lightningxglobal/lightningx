@@ -249,55 +249,51 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
     };
     #[cfg(not(target_os = "linux"))]
     let pin = |_cpu: usize| {};
+    use std::sync::atomic::AtomicI64;
     let sending_done = Arc::new(AtomicBool::new(false));
     let retries = Arc::new(AtomicU64::new(0));
-    let ready = Arc::new(AtomicBool::new(false));
+    let table = || Arc::new((0..cycles * 10).map(|_| AtomicI64::new(0)).collect::<Vec<_>>());
+    let (accept, cancel) = (table(), table());
+    let seen = Arc::new(AtomicU64::new(0));
+    // Only this thread drives the Aeron client; the receiver thread merely polls the subscriptions.
+    let (a, c, n) = (accept.clone(), cancel.clone(), seen.clone());
+    let updates = client.add_subscription(IPC, 200, 256, move |frame: &[u8]| {
+        let now = timestamp();
+        let m = sbe::decode_order_update(frame).unwrap();
+        let slot = (m.order_id - BASE) as usize;
+        match m.kind {
+            1 => { a[slot].store(now, Ordering::Relaxed); n.fetch_add(1, Ordering::Release); }
+            4 => { c[slot].store(now, Ordering::Relaxed); n.fetch_add(1, Ordering::Release); }
+            _ => {}
+        }
+    }, NoopLifecycle).unwrap();
+    // The engine requires a trade subscriber; this load discards what it reads.
+    let trades = client.add_subscription(IPC, 3, 256, |_: &[u8]| {}, NoopLifecycle).unwrap();
+    let mut publisher = DeskOrderPublisher::new(client.clone(), IPC, 10000).unwrap();
+    let connected = Instant::now() + Duration::from_secs(60);
+    while !(updates.is_connected() && trades.is_connected()) {
+        publisher.do_work();
+        assert!(Instant::now() < connected, "subscriptions never connected");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let receiver = {
-        let (client, done, ready) = (client.clone(), sending_done.clone(), ready.clone());
+        let (done, seen) = (sending_done.clone(), seen.clone());
         std::thread::spawn(move || {
             pin(recv_cpu);
-            let accept = Rc::new(RefCell::new(vec![0i64; cycles * 10]));
-            let cancel = Rc::new(RefCell::new(vec![0i64; cycles * 10]));
-            let seen = Rc::new(RefCell::new(0usize));
-            let (a, c, n) = (accept.clone(), cancel.clone(), seen.clone());
-            let mut updates = client.add_subscription(IPC, 200, 256, move |frame: &[u8]| {
-                let now = timestamp();
-                let m = sbe::decode_order_update(frame).unwrap();
-                let slot = (m.order_id - BASE) as usize;
-                match m.kind {
-                    1 => { a.borrow_mut()[slot] = now; *n.borrow_mut() += 1; }
-                    4 => { c.borrow_mut()[slot] = now; *n.borrow_mut() += 1; }
-                    _ => {}
-                }
-            }, NoopLifecycle).unwrap();
-            // The engine requires a trade subscriber; this load discards what it reads.
-            let mut trades = client.add_subscription(IPC, 3, 256, |_: &[u8]| {}, NoopLifecycle).unwrap();
-            let expected = cycles * 19;
-            let mut last = (0usize, Instant::now());
-            let mut flagged = false;
+            let (mut updates, mut trades) = (updates, trades);
+            let expected = (cycles * 19) as u64;
+            let mut last = (0u64, Instant::now());
             loop {
-                client.do_work();
                 updates.poll();
                 trades.poll();
-                if !flagged && updates.is_connected() && trades.is_connected() {
-                    ready.store(true, Ordering::Release);
-                    flagged = true;
-                }
-                let got = *seen.borrow();
+                let got = seen.load(Ordering::Acquire);
                 if got >= expected { break; }
                 if got != last.0 { last = (got, Instant::now()); }
                 if done.load(Ordering::Acquire) && last.1.elapsed() > Duration::from_secs(20) { break; }
             }
-            let (accept, cancel) = (accept.borrow().clone(), cancel.borrow().clone());
-            (accept, cancel)
         })
     };
-    while !ready.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(1)); }
     pin(send_cpu);
-    let mut publisher = DeskOrderPublisher::new(client.clone(), IPC, 10000).unwrap();
-    // Wait for the engine to see the publication before the clock starts.
-    let connected = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < connected { publisher.do_work(); std::thread::sleep(Duration::from_millis(1)); }
     let mut send_accept = vec![0i64; cycles * 10];
     let mut send_cancel = vec![0i64; cycles * 10];
     let period_ns = 1_000_000_000.0 / rate as f64;
@@ -323,7 +319,7 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
     for cycle in 0..cycles {
         for step in 0..20 {
             let due = begin + (sent as f64 * period_ns) as i64;
-            while timestamp() < due { std::hint::spin_loop(); }
+            while timestamp() < due { publisher.do_work(); }
             let now = timestamp();
             match step {
                 0..=9 => {
@@ -342,7 +338,9 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
     }
     let sent_at = timestamp();
     sending_done.store(true, Ordering::Release);
-    let (accept, cancel) = receiver.join().unwrap();
+    receiver.join().unwrap();
+    let load = |t: &Vec<AtomicI64>| t.iter().map(|x| x.load(Ordering::Relaxed)).collect::<Vec<_>>();
+    let (accept, cancel) = (load(&accept), load(&cancel));
     let mut errors = 0u64;
     let mut lat = |sent: &[i64], got: &[i64], ks: &[usize]| {
         let mut v = Vec::new();

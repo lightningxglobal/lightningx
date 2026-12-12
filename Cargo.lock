@@ -1776,6 +1776,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonwebtoken",
+ "libc",
  "lightning-domain",
  "lightning-infra",
  "lightning-matching-core",

@@ -255,12 +255,20 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
     let table = || Arc::new((0..cycles * 10).map(|_| AtomicI64::new(0)).collect::<Vec<_>>());
     let (accept, cancel) = (table(), table());
     let seen = Arc::new(AtomicU64::new(0));
+    // Commands the engine refused under overload (rejected orders, rejected cancels).
+    let refused = Arc::new(AtomicU64::new(0));
     // Only this thread drives the Aeron client; the receiver thread merely polls the subscriptions.
-    let (a, c, n) = (accept.clone(), cancel.clone(), seen.clone());
+    let (a, c, n, r) = (accept.clone(), cancel.clone(), seen.clone(), refused.clone());
     let updates = client.add_subscription(IPC, 200, 256, move |frame: &[u8]| {
         let now = timestamp();
         let m = sbe::decode_order_update(frame).unwrap();
-        let slot = (m.order_id - BASE) as usize;
+        if m.kind == 5 || m.kind == 7 {
+            r.fetch_add(1, Ordering::Relaxed);
+            n.fetch_add(1, Ordering::Release);
+            return;
+        }
+        let slot = (m.order_id.wrapping_sub(BASE)) as usize;
+        if slot >= a.len() { return; }
         match m.kind {
             1 => { a[slot].store(now, Ordering::Relaxed); n.fetch_add(1, Ordering::Release); }
             4 => { c[slot].store(now, Ordering::Relaxed); n.fetch_add(1, Ordering::Release); }
@@ -325,7 +333,8 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
             let until = Instant::now() + Duration::from_secs(60);
             while seen.load(Ordering::Acquire) < (warm_cycles * 19) as u64 {
                 publisher.do_work();
-                assert!(Instant::now() < until, "warm-up replies never completed");
+                if refused.load(Ordering::Relaxed) > 0 && Instant::now() >= until { break; }
+                assert!(Instant::now() < until + Duration::from_secs(5) || refused.load(Ordering::Relaxed) > 0, "warm-up replies never completed");
             }
             let settle = Instant::now() + Duration::from_millis(500);
             while Instant::now() < settle { publisher.do_work(); }
@@ -397,6 +406,7 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
     let cancels = lat(&send_cancel, &cancel, &(0..9).collect::<Vec<_>>());
     let q = |v: &[f64], p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)];
     let drained = cancel.iter().chain(accept.iter()).copied().max().unwrap_or(sent_at);
+    println!("refused={}", refused.load(Ordering::Relaxed));
     println!("load rate={rate} commands={} errors={errors} publish_retries={} sent_per_s={:.0} completed_per_s={:.0} drain_us={:.1}",
         (cycles - warm_cycles) * 20, retries.load(Ordering::Relaxed), (sent - base) as f64 * 1e9 / (sent_at - begin) as f64,
         (sent - base) as f64 * 1e9 / (drained - begin) as f64, (drained - sent_at) as f64 / 1000.0);

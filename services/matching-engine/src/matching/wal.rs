@@ -209,7 +209,7 @@ mod tests {
             queue: Some(queue), worker: None, next: 8,
             durable: Arc::new(AtomicU64::new(7)), stalled: Arc::new(AtomicU8::new(0)),
             base: std::path::PathBuf::new(), symbol: String::new(), history: 0, capacity: 1, core_index: 0,
-            segment_limit: u64::MAX, segment_bytes: 0, upcoming: None, ready: None, prepared: 0, waiting_since: None,
+            segment_limit: u64::MAX, segment_bytes: 0, upcoming: None, ready: None, prepared: 0, waiting_since: None, overflow: std::collections::VecDeque::new(),
         };
         let msg = InboundMsg::NewOrder(lightning_transport::wire::sbe::NewOrderRequest {
             client_order_id: 31, participant_id: 7, price_ticks: 100, quantity_lots: 3,
@@ -218,15 +218,21 @@ mod tests {
         });
         assert!(wal.append(9, 200, &msg).is_err());
         wal.append(8, 200, &msg).unwrap();
-        assert!(!wal.has_capacity().unwrap());
-        assert_eq!(wal.append(9, 201, &msg).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        // The queue is full, but matching is never held back: the frame waits in the overflow.
+        assert!(wal.has_capacity().unwrap());
+        wal.append(9, 201, &msg).unwrap();
         let frame = reader.pop().unwrap();
         let (seq, ts, InboundMsg::NewOrder(order)) = replica::decode(&frame.bytes[..frame.len as usize]).unwrap()
             else { panic!("expected new order") };
         assert_eq!((seq, ts, order.client_order_id, order.participant_id, order.price_ticks,
             order.quantity_lots, order.side, order.time_in_force, order.response_stream_id,
             order.reduce_only, order.symbol), (8,200,31,7,100,3,1,1,202,1,*b"BTC_USDT\0\0\0\0\0\0\0\0"));
-        wal.append(9, 201, &msg).unwrap();
+        // Frame 9 goes in ahead of frame 10, which waits in turn.
+        wal.append(10, 202, &msg).unwrap();
+        let seqs: Vec<u64> = std::iter::from_fn(|| reader.pop().ok())
+            .map(|f| replica::decode(&f.bytes[..f.len as usize]).unwrap().0).collect();
+        assert_eq!(seqs, [9]);
+        assert_eq!(wal.overflow.len(), 1);
     }
 
     #[test]
@@ -566,6 +572,9 @@ pub(super) struct InputWal {
     ready: Option<Prepared>,
     prepared: u64,
     waiting_since: Option<Instant>,
+    /// Frames that did not fit the ring (only if the WAL threads stopped draining it), in order.
+    /// They go in ahead of any later frame, and the segment does not roll while any remain.
+    overflow: std::collections::VecDeque<Frame>,
 }
 
 /// A segment file, queue and writer thread built ahead of the roll. Its file is
@@ -722,7 +731,7 @@ impl InputWal {
         })?;
         Ok(Self { queue: Some(queue), worker: Some(worker), durable, stalled, next: first, base: std::path::PathBuf::new(),
             symbol: String::new(), history: 0, capacity, core_index, segment_limit: u64::MAX, segment_bytes: offset,
-            upcoming: None, ready: None, prepared: 0, waiting_since: None })
+            upcoming: None, ready: None, prepared: 0, waiting_since: None, overflow: std::collections::VecDeque::new() })
     }
 
     fn begin_prepare(&mut self) -> io::Result<()> {
@@ -761,19 +770,21 @@ impl InputWal {
         Ok(())
     }
 
-    /// Roll to a new segment once the current one is full. The next segment is built
-    /// in the background from 90% on; the sequencer only waits if that is not done.
+    /// Roll to a new segment once the current one is full. The next segment is built in the
+    /// background from 90% on. This never waits for the disk: when the next segment is not
+    /// ready yet the current one simply keeps growing, and a slow disk only grows the backlog
+    /// held by the WAL threads.
     pub(super) fn has_capacity(&mut self) -> io::Result<bool> {
         if self.upcoming.is_none() && self.ready.is_none() && self.segment_bytes >= self.segment_limit / 10 * 9 {
             self.begin_prepare()?;
         }
-        if self.segment_bytes >= self.segment_limit {
+        if self.segment_bytes >= self.segment_limit && self.overflow.is_empty() {
             if self.ready.is_none() {
                 match self.upcoming.as_ref().map(|channel| channel.try_recv()) {
                     Some(Ok(prepared)) => { self.upcoming = None; self.ready = Some(prepared?); }
                     Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
                         self.waiting_since.get_or_insert_with(Instant::now);
-                        return Ok(false);
+                        return Ok(true);
                     }
                     _ => return Err(io::Error::other("WAL segment preparation stopped")),
                 }
@@ -783,7 +794,17 @@ impl InputWal {
         }
         let queue = self.queue.as_ref().unwrap();
         if queue.is_abandoned() { return Err(io::Error::other("WAL writer stopped")); }
-        Ok(self.stalled.load(Ordering::Acquire) == 0 && !queue.is_full())
+        Ok(true)
+    }
+
+    /// Tests want deterministic segments: wait until a full segment has really rolled.
+    #[cfg(test)]
+    pub(super) fn roll_if_due(&mut self) {
+        loop {
+            self.has_capacity().unwrap();
+            if self.segment_bytes < self.segment_limit { return; }
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[cfg(test)]
@@ -794,8 +815,16 @@ impl InputWal {
     pub(super) fn append_frame(&mut self, seq: u64, frame: Frame) -> io::Result<()> {
         if seq != self.next { return Err(invalid("WAL input sequence is not contiguous")); }
         let next = seq.checked_add(1).ok_or_else(|| invalid("WAL sequence exhausted"))?;
-        self.queue.as_mut().unwrap().push(frame)
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "WAL queue is full"))?;
+        let queue = self.queue.as_mut().unwrap();
+        while let Some(front) = self.overflow.front() {
+            if queue.push(*front).is_err() { break; }
+            self.overflow.pop_front();
+        }
+        if !self.overflow.is_empty() || queue.push(frame).is_err() {
+            // Never wait for the WAL threads: keep the frame, in order, and hand it over later.
+            if self.overflow.is_empty() { tracing::warn!("matcher WAL ring is full at sequence {seq}; holding frames until the WAL threads drain it"); }
+            self.overflow.push_back(frame);
+        }
         self.next = next;
         self.segment_bytes += u64::from(frame.len) + 5;
         Ok(())
@@ -804,6 +833,11 @@ impl InputWal {
     pub(super) fn durable_through(&self) -> u64 { self.durable.load(Ordering::Acquire) }
 
     fn close(&mut self) -> io::Result<()> {
+        // Shutdown only: hand over what the ring could not take before closing it.
+        while let (Some(front), Some(queue)) = (self.overflow.front(), self.queue.as_mut()) {
+            if queue.is_abandoned() { break; }
+            if queue.push(*front).is_ok() { self.overflow.pop_front(); } else { thread::sleep(Duration::from_millis(1)); }
+        }
         self.queue.take();
         // A prepared segment that was never used is deleted by its own writer.
         let unused = self.ready.take().or_else(|| self.upcoming.take().and_then(|channel| channel.recv().ok()?.ok()));
@@ -866,20 +900,8 @@ pub(super) fn queue_capacity() -> usize {
     })
 }
 
-/// How many bytes of input may wait in memory for a slow disk before the sequencer is held back,
-/// from `MATCHER_WAL_BACKLOG_MB` (default 512). The hot threads never wait for I/O: a stalled write
-/// or sync only grows this backlog, which lives in the WAL threads. Only when it is exhausted does
-/// the ring fill and the sequencer stop.
-fn backlog_limit() -> usize {
-    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        let megabytes = setting("MATCHER_WAL_BACKLOG_MB", 512);
-        tracing::info!("matcher WAL backlog limit: {megabytes} MiB");
-        megabytes << 20
-    })
-}
-
-/// Three stages on three threads, so that none of them waits for another's I/O:
+/// Three stages on three threads, so that none of them waits for another's I/O (the backlog between
+/// them is not limited: a slow disk only costs memory):
 /// the collector drains the sequencer's ring into batches, the writer thread writes them,
 /// the sync thread makes them durable and publishes the durable position.
 fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stalled: &AtomicU8,
@@ -891,7 +913,6 @@ fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stal
     const WRITE_ERROR: u8 = 1;
     const SYNC_ERROR: u8 = 2;
     let first = durable.load(Ordering::Acquire);
-    let limit = backlog_limit();
     // Bytes handed to the writer and not yet durable.
     let backlog = AtomicUsize::new(0);
     let (free, buffers) = mpsc::channel::<Vec<u8>>();
@@ -937,7 +958,6 @@ fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stal
             }
         })?;
         let mut behind_since: Option<Instant> = None;
-        let mut full_since: Option<Instant> = None;
         let result = collect_batches(queue, first, offset, |offset, last, bytes| {
             let mut buffer = buffers.try_recv().unwrap_or_default();
             if buffer.capacity() == 0 { buffer.reserve_exact(MAX_BATCH_BYTES + MAX_FRAME + 5); }
@@ -951,17 +971,6 @@ fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stal
                 }
             } else if let Some(since) = behind_since.take() {
                 tracing::info!("matcher WAL caught up with the disk after {:?}", since.elapsed());
-            }
-            // Last resort: the memory budget is gone, so the sequencer will be held back.
-            while backlog.load(Ordering::Acquire) > limit {
-                if full_since.is_none() {
-                    full_since = Some(Instant::now());
-                    tracing::error!("matcher WAL backlog exceeded {} MiB: the input will wait for the disk", limit >> 20);
-                }
-                thread::sleep(Duration::from_micros(200));
-            }
-            if let Some(since) = full_since.take() {
-                tracing::error!("matcher WAL backlog drained again after {:?}", since.elapsed());
             }
             submit.send(WrittenBatch { offset, last, bytes: buffer })
                 .map_err(|_| io::Error::other("WAL writer thread stopped"))
@@ -1447,7 +1456,7 @@ mod segment_tests {
         let fixture = TestWal::new();
         let mut wal = InputWal::create(&fixture.0, "BTC_USDT", 7, 1, 16, 0).unwrap().with_segment_bytes(5 * 53);
         for seq in 1..=count {
-            while !wal.has_capacity().unwrap() { std::thread::sleep(Duration::from_millis(1)); }
+            wal.roll_if_due();
             wal.append(seq, 1000 + seq, &cancel(seq)).unwrap();
         }
         assert_eq!(wal.finish().unwrap(), count);
@@ -1502,7 +1511,7 @@ mod segment_tests {
         let fixture = TestWal::new();
         let mut wal = InputWal::create(&fixture.0, "BTC_USDT", 7, 1, 16, 0).unwrap().with_segment_bytes(5 * 53);
         for seq in 1..=40 {
-            while !wal.has_capacity().unwrap() { std::thread::sleep(Duration::from_millis(1)); }
+            wal.roll_if_due();
             let claimed = wal.durable_through();
             wal.append(seq, 1000 + seq, &cancel(seq)).unwrap();
             // Whatever is claimed durable must be readable from the files already.

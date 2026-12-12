@@ -42,6 +42,8 @@ pub(super) trait Sink {
     /// Records the broker refused for good; any increase means a possible hole.
     fn skipped(&self) -> u64;
     fn backlog_bytes(&self) -> u64;
+    /// Wait for everything sent to be delivered; true when nothing is left outstanding.
+    fn finish(&mut self) -> bool { true }
 }
 
 pub(super) struct Pump {
@@ -181,6 +183,13 @@ impl Sink for RedpandaSink {
     }
     fn skipped(&self) -> u64 { self.publisher.as_ref().map_or(0, |p| p.stats().skipped) }
     fn backlog_bytes(&self) -> u64 { self.publisher.as_ref().map_or(0, |p| p.stats().backlog_bytes) }
+    fn finish(&mut self) -> bool {
+        let Some(publisher) = self.publisher.take() else { return true };
+        match publisher.close(Duration::from_secs(5)) {
+            Ok(left) => left.records == 0,
+            Err(error) => { tracing::warn!("closing WAL publisher: {error}"); false }
+        }
+    }
 }
 
 impl Drop for RedpandaSink {
@@ -281,8 +290,17 @@ fn run(config: &Config, stop: &AtomicBool, status: &Status) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
+            // The engine stops this thread after its WAL is fully durable: send what is left first.
+            while pump.step(&mut sink)? {}
+            status.sent.store(pump.sent(), Ordering::Relaxed);
             let behind = pump.behind();
-            if behind > 0 { tracing::warn!("[{}] WAL publisher stopped with {behind} durable records unsent after sequence {}", config.symbol, pump.sent()); }
+            let backlog = sink.backlog_bytes();
+            // Everything handed over is delivered or reported: write the final position so it is not left at the
+            // last quiet moment, which under steady load can be far behind what the broker holds.
+            let delivered = sink.finish();
+            if delivered && pump.sent() > acked && record_published(&config.base, pump.sent()).is_ok() { acked = pump.sent(); }
+            tracing::info!("[{}] WAL publisher stopped: sent through {}, {behind} durable records unsent, {backlog} bytes were awaiting the broker, delivered={delivered}, recorded through {acked}",
+                config.symbol, pump.sent());
             Ok(())
         });
         if let Err(error) = result {

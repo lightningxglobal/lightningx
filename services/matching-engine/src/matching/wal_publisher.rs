@@ -61,6 +61,11 @@ impl Pump {
 
     pub(super) fn sent(&self) -> u64 { self.sent }
 
+    /// Durable records not yet sent (0 when caught up or not started).
+    pub(super) fn behind(&self) -> u64 {
+        self.reader.as_ref().and_then(|r| r.durable().ok()).map_or(0, |d| d.saturating_sub(self.sent))
+    }
+
     /// Find where the broker stopped and line the file reader up behind it.
     pub(super) fn start(&mut self, sink: &mut impl Sink) -> Result<()> {
         let last = sink.last_sent()?;
@@ -254,6 +259,7 @@ fn run(config: &Config, stop: &AtomicBool, status: &Status) {
         let result = RedpandaSink::new(config.brokers.clone(), config.topic.clone()).and_then(|mut sink| {
             pump.start(&mut sink)?;
             let mut acked = 0;
+            let (mut stalled_since, mut last_warned): (Option<std::time::Instant>, Option<std::time::Instant>) = (None, None);
             while !stop.load(Ordering::Acquire) {
                 let progressed = pump.step(&mut sink)?;
                 status.sent.store(pump.sent(), Ordering::Relaxed);
@@ -261,8 +267,22 @@ fn run(config: &Config, stop: &AtomicBool, status: &Status) {
                 if sink.backlog_bytes() == 0 && pump.sent() > acked {
                     if record_published(&config.base, pump.sent()).is_ok() { acked = pump.sent(); }
                 }
-                if !progressed { std::thread::sleep(Duration::from_millis(5)); }
+                if progressed { stalled_since = None; } else {
+                    // Durable records are waiting but nothing goes out: say so, once every few seconds.
+                    let behind = pump.behind();
+                    if behind == 0 { stalled_since = None; } else {
+                        let since = *stalled_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= Duration::from_secs(2) && last_warned.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                            tracing::warn!("[{}] WAL publisher is stalled for {:?}: {behind} durable records unsent after sequence {}, {} bytes awaiting the broker",
+                                config.symbol, since.elapsed(), pump.sent(), sink.backlog_bytes());
+                            last_warned = Some(std::time::Instant::now());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
+            let behind = pump.behind();
+            if behind > 0 { tracing::warn!("[{}] WAL publisher stopped with {behind} durable records unsent after sequence {}", config.symbol, pump.sent()); }
             Ok(())
         });
         if let Err(error) = result {

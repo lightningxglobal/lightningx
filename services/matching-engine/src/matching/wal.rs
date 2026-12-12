@@ -209,7 +209,7 @@ mod tests {
             queue: Some(queue), worker: None, next: 8,
             durable: Arc::new(AtomicU64::new(7)), stalled: Arc::new(AtomicU8::new(0)),
             base: std::path::PathBuf::new(), symbol: String::new(), history: 0, capacity: 1, core_index: 0,
-            segment_limit: u64::MAX, segment_bytes: 0,
+            segment_limit: u64::MAX, segment_bytes: 0, upcoming: None, ready: None, prepared: 0,
         };
         let msg = InboundMsg::NewOrder(lightning_transport::wire::sbe::NewOrderRequest {
             client_order_id: 31, participant_id: 7, price_ticks: 100, quantity_lots: 3,
@@ -525,12 +525,100 @@ pub(super) struct InputWal {
     core_index: usize,
     segment_limit: u64,
     segment_bytes: u64,
+    /// The next segment, being prepared on a helper thread once this one is 90% full.
+    upcoming: Option<std::sync::mpsc::Receiver<io::Result<Prepared>>>,
+    ready: Option<Prepared>,
+    prepared: u64,
+}
+
+/// A segment file, queue and writer thread built ahead of the roll. Its file is
+/// invisible to readers (`<base>.next`) and its writer does nothing until the
+/// sequencer hands it the old writer: only after the old segment is complete and
+/// durable does it get its header and its final name.
+struct Prepared {
+    queue: Producer<Frame>,
+    worker: JoinHandle<io::Result<()>>,
+    durable: Arc<AtomicU64>,
+    stalled: Arc<AtomicU8>,
+    handoff: std::sync::mpsc::Sender<Handoff>,
+}
+
+struct Handoff {
+    old: Option<JoinHandle<io::Result<()>>>,
+    first: u64,
+}
+
+fn prefaulted_ring(capacity: usize) -> (Producer<Frame>, Consumer<Frame>) {
+    // Fault in the queue before taking customer orders. The allocator reserves
+    // address space, but the first producer write otherwise faults each page.
+    let (mut queue, mut reader) = RingBuffer::new(capacity);
+    for _ in 0..capacity {
+        queue.push(Frame { len: 0, bytes: [0; MAX_FRAME] }).ok().unwrap();
+    }
+    std::hint::black_box(&mut reader);
+    for _ in 0..capacity { std::hint::black_box(reader.pop().unwrap()); }
+    (queue, reader)
+}
+
+/// Delete segment files an earlier process prepared but never used.
+fn remove_pending(base: &Path) {
+    let dir = base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let Some(name) = base.file_name().and_then(|n| n.to_str()) else { return };
+    let prefix = format!("{name}.next-");
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(|file| file.starts_with(&prefix)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn prepare_next(base: &Path, serial: u64, symbol: &str, history: u64, capacity: usize, core_index: usize) -> io::Result<Prepared> {
+    let pending = base.with_added_extension(format!("next-{serial}"));
+    let file = File::create_new(&pending)?;
+    file.try_lock()?;
+    let (queue, reader) = prefaulted_ring(capacity);
+    let durable = Arc::new(AtomicU64::new(0));
+    let stalled = Arc::new(AtomicU8::new(0));
+    let (handoff, wait) = std::sync::mpsc::channel::<Handoff>();
+    let (base, symbol) = (base.to_path_buf(), symbol.to_owned());
+    let (progress, disk_error) = (durable.clone(), stalled.clone());
+    let worker = thread::Builder::new().name("matcher-wal".into()).spawn(move || {
+        crate::restore_process_affinity()?;
+        crate::pin_current_thread_to_core("ENGINE_WAL_CORES", core_index, "WAL writer");
+        use std::os::unix::fs::FileExt;
+        let Ok(Handoff { old, first }) = wait.recv() else {
+            // The engine closed before it needed this segment.
+            let _ = std::fs::remove_file(&pending);
+            return Ok(());
+        };
+        if let Some(old) = old {
+            old.join().map_err(|_| io::Error::other("WAL writer panicked"))??;
+        }
+        // The old segment is complete and its lock released: this one becomes visible.
+        let identity = header(&symbol, history, first)?;
+        file.write_all_at(&identity, 0)?;
+        file.sync_all()?;
+        let position = Position::create(&pending, &identity, first - 1)?;
+        let named = base.with_added_extension(first.to_string());
+        std::fs::rename(&pending, &named)?;
+        std::fs::rename(wal_position::path_for(&pending), wal_position::path_for(&named))?;
+        File::open(base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
+        progress.store(first - 1, Ordering::Release);
+        let result = drive_pipeline(reader, identity.len() as u64, &progress, &disk_error,
+            |offset, bytes| file.write_all_at(bytes, offset), || file.sync_data(),
+            |last| position.publish(last)).and_then(|()| position.finish());
+        if let Err(error) = &result { tracing::error!("matcher WAL stopped: {error}"); }
+        result
+    })?;
+    Ok(Prepared { queue, worker, durable, stalled, handoff })
 }
 
 impl InputWal {
     pub(super) fn create(path: &Path, symbol: &str, history: u64, first: u64, capacity: usize, core_index: usize) -> io::Result<Self> {
         let identity = header(symbol, history, first)?;
         if capacity == 0 { return Err(invalid("empty WAL queue")); }
+        remove_pending(path);
         let segment = seg_path(path, first);
         let mut file = File::create_new(&segment)?;
         file.try_lock()?;
@@ -555,6 +643,7 @@ impl InputWal {
         capacity: usize, core_index: usize) -> io::Result<Self> {
         if capacity == 0 { return Err(invalid("empty WAL queue")); }
         let next = cut.checked_add(1).ok_or_else(|| invalid("WAL sequence exhausted"))?;
+        remove_pending(path);
         let (first, segment) = newest_segment(path, false)?;
         let file = File::options().read(true).write(true).open(&segment)?;
         file.try_lock()?;
@@ -577,14 +666,7 @@ impl InputWal {
 
     fn start(file: File, position: Position, first: u64, offset: u64,
         capacity: usize, core_index: usize) -> io::Result<Self> {
-        // Fault in the queue before taking customer orders. The allocator reserves
-        // address space, but the first producer write otherwise faults each page.
-        let (mut queue, mut reader) = RingBuffer::new(capacity);
-        for _ in 0..capacity {
-            queue.push(Frame { len: 0, bytes: [0; MAX_FRAME] }).ok().unwrap();
-        }
-        std::hint::black_box(&mut reader);
-        for _ in 0..capacity { std::hint::black_box(reader.pop().unwrap()); }
+        let (queue, reader) = prefaulted_ring(capacity);
         let durable = Arc::new(AtomicU64::new(first - 1));
         let progress = durable.clone();
         let stalled = Arc::new(AtomicU8::new(0));
@@ -600,25 +682,57 @@ impl InputWal {
             result
         })?;
         Ok(Self { queue: Some(queue), worker: Some(worker), durable, stalled, next: first, base: std::path::PathBuf::new(),
-            symbol: String::new(), history: 0, capacity, core_index, segment_limit: u64::MAX, segment_bytes: offset })
+            symbol: String::new(), history: 0, capacity, core_index, segment_limit: u64::MAX, segment_bytes: offset,
+            upcoming: None, ready: None, prepared: 0 })
     }
 
-    /// Roll to a new segment once the current one is full. The rolling input waits
-    /// (reported as no capacity) until everything written so far is durable, so a
-    /// segment is always complete before the next one exists.
-    fn roll(&mut self) -> io::Result<bool> {
-        if self.durable_through() + 1 < self.next { return Ok(false); }
-        let first = self.next;
-        self.close()?;
-        let (base, symbol, limit) = (self.base.clone(), self.symbol.clone(), self.segment_limit);
-        let mut fresh = Self::create(&base, &symbol, self.history, first, self.capacity, self.core_index)?;
-        fresh.segment_limit = limit;
-        *self = fresh;
-        Ok(true)
+    fn begin_prepare(&mut self) -> io::Result<()> {
+        let (base, symbol, history) = (self.base.clone(), self.symbol.clone(), self.history);
+        let (capacity, core_index) = (self.capacity, self.core_index);
+        self.prepared += 1;
+        let serial = self.prepared;
+        let (done, upcoming) = std::sync::mpsc::channel();
+        thread::Builder::new().name("matcher-wal-prep".into()).spawn(move || {
+            let _ = done.send(prepare_next(&base, serial, &symbol, history, capacity, core_index));
+        })?;
+        self.upcoming = Some(upcoming);
+        Ok(())
     }
 
+    /// Move the input to the prepared segment. Nothing here touches the disk: the
+    /// old writer drains and finishes on its own, and the new writer waits for it.
+    fn switch_to(&mut self, next: Prepared) -> io::Result<()> {
+        let old_durable = self.durable.load(Ordering::Acquire);
+        self.queue.take();
+        let old = self.worker.take();
+        // Until the old segment completes, nothing of the new one counts as durable.
+        next.durable.store(old_durable, Ordering::Release);
+        next.handoff.send(Handoff { old, first: self.next }).map_err(|_| io::Error::other("WAL writer stopped"))?;
+        self.queue = Some(next.queue);
+        self.worker = Some(next.worker);
+        self.durable = next.durable;
+        self.stalled = next.stalled;
+        self.segment_bytes = 40;
+        Ok(())
+    }
+
+    /// Roll to a new segment once the current one is full. The next segment is built
+    /// in the background from 90% on; the sequencer only waits if that is not done.
     pub(super) fn has_capacity(&mut self) -> io::Result<bool> {
-        if self.segment_bytes >= self.segment_limit && !self.roll()? { return Ok(false); }
+        if self.upcoming.is_none() && self.ready.is_none() && self.segment_bytes >= self.segment_limit / 10 * 9 {
+            self.begin_prepare()?;
+        }
+        if self.segment_bytes >= self.segment_limit {
+            if self.ready.is_none() {
+                match self.upcoming.as_ref().map(|channel| channel.try_recv()) {
+                    Some(Ok(prepared)) => { self.upcoming = None; self.ready = Some(prepared?); }
+                    Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Ok(false),
+                    _ => return Err(io::Error::other("WAL segment preparation stopped")),
+                }
+            }
+            let next = self.ready.take().unwrap();
+            self.switch_to(next)?;
+        }
         let queue = self.queue.as_ref().unwrap();
         if queue.is_abandoned() { return Err(io::Error::other("WAL writer stopped")); }
         Ok(self.stalled.load(Ordering::Acquire) == 0 && !queue.is_full())
@@ -643,6 +757,12 @@ impl InputWal {
 
     fn close(&mut self) -> io::Result<()> {
         self.queue.take();
+        // A prepared segment that was never used is deleted by its own writer.
+        let unused = self.ready.take().or_else(|| self.upcoming.take().and_then(|channel| channel.recv().ok()?.ok()));
+        if let Some(unused) = unused {
+            drop(unused.handoff);
+            let _ = unused.worker.join();
+        }
         if let Some(worker) = self.worker.take() {
             worker.join().map_err(|_| io::Error::other("WAL writer panicked"))??;
         }
@@ -1257,6 +1377,40 @@ mod segment_tests {
         let segments = list_segments(&fixture.0).unwrap();
         assert_eq!(segments.iter().map(|s| s.0).collect::<Vec<_>>(), vec![1, 6, 11]);
         assert_eq!(replayed(&fixture.0), (1..=12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_durable_position_never_runs_ahead_of_the_files_across_rolls() {
+        let fixture = TestWal::new();
+        let mut wal = InputWal::create(&fixture.0, "BTC_USDT", 7, 1, 16, 0).unwrap().with_segment_bytes(5 * 53);
+        for seq in 1..=40 {
+            while !wal.has_capacity().unwrap() { std::thread::sleep(Duration::from_millis(1)); }
+            let claimed = wal.durable_through();
+            wal.append(seq, 1000 + seq, &cancel(seq)).unwrap();
+            // Whatever is claimed durable must be readable from the files already.
+            let on_disk = replayed(&fixture.0).len() as u64;
+            assert!(claimed <= on_disk, "durable {claimed} but the files hold {on_disk}");
+        }
+        assert_eq!(wal.finish().unwrap(), 40);
+        assert_eq!(replayed(&fixture.0), (1..=40).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_prepared_segment_that_was_never_used_leaves_no_file_behind() {
+        let fixture = TestWal::new();
+        let mut wal = InputWal::create(&fixture.0, "BTC_USDT", 7, 1, 16, 0).unwrap().with_segment_bytes(5 * 53);
+        for seq in 1..=4 {
+            assert!(wal.has_capacity().unwrap());
+            wal.append(seq, 1000 + seq, &cancel(seq)).unwrap();
+        }
+        assert!(wal.has_capacity().unwrap()); // 90% full: the next segment is being prepared
+        assert_eq!(wal.finish().unwrap(), 4);
+        let dir = fixture.0.parent().unwrap();
+        let prefix = format!("{}.next-", fixture.0.file_name().unwrap().to_str().unwrap());
+        let left: Vec<_> = std::fs::read_dir(dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_str().unwrap().starts_with(&prefix)).collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+        assert_eq!(list_segments(&fixture.0).unwrap().len(), 1);
     }
 
     #[test]

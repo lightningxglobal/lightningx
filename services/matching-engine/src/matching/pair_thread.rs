@@ -76,7 +76,7 @@ impl PairThread {
     /// housekeeping CPU mask and acquires the sequencer CPU only on activation.
     pub(super) fn spawn(control: PathBuf, wal_dir: PathBuf, symbol: String, slot: usize,
         stream: i32, history: u64, core: usize) -> Result<Self> {
-        let (tx, local) = LocalSender::new(65_536);
+        let (tx, local) = LocalSender::new(super::wal::local_queue_capacity());
         let (requests, control_rx) = mpsc::channel();
         let failed = Arc::new(AtomicU64::new(0));
         let errors = failed.clone();

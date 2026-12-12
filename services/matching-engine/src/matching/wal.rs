@@ -881,7 +881,7 @@ fn retry_disk(stalled: &AtomicU8, bit: u8, mut operation: impl FnMut() -> io::Re
     }
 }
 
-fn setting(name: &str, default: usize) -> usize {
+pub(super) fn setting(name: &str, default: usize) -> usize {
     match std::env::var(name) {
         Ok(value) => value.parse().ok().filter(|&n| n > 0)
             .unwrap_or_else(|| panic!("{name} must be a positive integer, got {value:?}")),
@@ -896,6 +896,18 @@ pub(super) fn queue_capacity() -> usize {
     *CAPACITY.get_or_init(|| {
         let frames = setting("MATCHER_WAL_QUEUE", 1_048_576);
         tracing::info!("matcher WAL queue: {frames} frames ({} MiB)", frames * 89 >> 20);
+        frames
+    })
+}
+
+/// Frames between the sequencer and the matching thread, from `MATCHER_LOCAL_QUEUE`
+/// (89 bytes each; the default of 262,144 is 22 MiB, about a quarter of a second at a million
+/// commands a second).
+pub(super) fn local_queue_capacity() -> usize {
+    static CAPACITY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAPACITY.get_or_init(|| {
+        let frames = setting("MATCHER_LOCAL_QUEUE", 262_144);
+        tracing::info!("matcher local queue: {frames} frames ({} MiB)", frames * 89 >> 20);
         frames
     })
 }

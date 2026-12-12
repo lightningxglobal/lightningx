@@ -1,11 +1,12 @@
 //! Optional publisher for shadow comparison during the liquidator rollout.
+use crate::entry::rest::UserTxRegistry;
 use crate::gateway_link::{UserLock, user_state_lock};
 use aeron_wrapper::{AeronClient, Error, Pub};
-use lightning_domain::risk::{AdlReservation, RiskEngine, RiskStatus, assessment::AccountAssessment, engine::AdlClose};
+use lightning_domain::risk::{AccountSnapshot, AdlReservation, RiskEngine, RiskStatus, assessment::AccountAssessment, engine::AdlClose};
 use lightning_domain::symbol_rules::SymbolRules;
-use lightning_storage::pg::adl::AdlProjection;
+use lightning_storage::pg::adl::{AdlPostedLeg, AdlProjection};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
-use lightning_transport::wire::persist_event::{AdlPreparePayload, PersistFrame, pack_str};
+use lightning_transport::wire::persist_event::{AdlPreparePayload, PersistFrame, pack_str, unpack_str};
 use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::channel::{aligned_frame_bytes, term_channel};
@@ -665,7 +666,7 @@ pub(super) async fn invalidate_old_adl_preparations(pool: &sqlx::PgPool, shard: 
 }
 
 pub(super) fn start_adl_revalidation(
-    pool: Arc<sqlx::PgPool>, engine: Arc<RiskEngine>, locks: Arc<[UserLock]>,
+    pool: Arc<sqlx::PgPool>, engine: Arc<RiskEngine>, locks: Arc<[UserLock]>, user_tx: Arc<UserTxRegistry>,
     shard: u16, count: u16, configured: &str, max_age: Duration,
     pending_orders: Arc<dashmap::DashMap<u64, lightning_transport::OrderMeta>>,
     open_orders: Arc<dashmap::DashMap<u64, super::OrderRuntimeMeta>>,
@@ -698,16 +699,28 @@ pub(super) fn start_adl_revalidation(
                         hold.uncertain = false;
                     }
                 }
-                match adl_reservation::preparation_results(&pool, &held).await {
-                    Ok(results) => for (user, aborted) in results {
-                        if aborted {
-                            let hold = held.remove(&user).expect("held ADL user");
-                            let _guard = user_state_lock(&locks, user).state.lock()
-                                .unwrap_or_else(|poison| poison.into_inner());
-                            engine.release_adl_account(user, hold.reservation);
+                match adl_reservation::preparation_results(&pool, &held, shard, epoch, decision_epoch).await {
+                    Ok(results) => for (user, aborted, receipt) in results {
+                        let hold = held.get_mut(&user).expect("held ADL user");
+                        hold.prepare = None;
+                        if !aborted && receipt.is_none() { continue; }
+                        let _guard = user_state_lock(&locks, user).state.lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        if let Some(sqlx::types::Json(leg)) = receipt {
+                            if install_receipt(&engine, user, hold.reservation, &leg).is_none() {
+                                drop(_guard);
+                                if !hold.reported_receipt_mismatch {
+                                    tracing::error!(user, ioc_order_id = hold.reservation.ioc_order_id,
+                                        "OMS held account does not match its committed ADL receipt");
+                                    hold.reported_receipt_mismatch = true;
+                                }
+                                continue;
+                            }
+                            crate::risk::account_push::push_stored(&user_tx, &engine, user);
                         } else {
-                            held.get_mut(&user).expect("held ADL user").prepare = None;
+                            engine.release_adl_account(user, hold.reservation);
                         }
+                        held.remove(&user);
                     },
                     Err(error) => {
                         tracing::error!(%error, "OMS could not reconcile ADL reservations");
@@ -805,7 +818,7 @@ pub(super) fn start_adl_revalidation(
                     if let Some(frame) = prepare {
                         let _ = persist.push(frame);
                     }
-                    held.insert(row.user_id, HeldAdl { reservation, uncertain, prepare });
+                    held.insert(row.user_id, HeldAdl { reservation, uncertain, prepare, reported_receipt_mismatch: false });
                     if let Err(error) = updated {
                         tracing::error!(%error, "OMS ADL preparation outcome uncertain");
                     }
@@ -837,6 +850,16 @@ pub(super) fn start_adl_revalidation(
         }
     });
     Ok(())
+}
+
+fn install_receipt(engine: &RiskEngine, user: i64, reservation: AdlReservation, leg: &AdlPostedLeg) -> Option<()> {
+    if user != leg.user_id { return None; }
+    let account = AccountSnapshot {
+        user_id: user, cash: leg.cash_atoms, equity: leg.equity_atoms, used_margin: leg.used_margin_atoms,
+        order_margin: 0, version: u64::try_from(leg.version).ok()?, status: RiskStatus::from_db_str(&leg.status)?,
+    };
+    let position = (leg.position_lots, leg.position_cost_atoms, leg.position_margin_atoms);
+    engine.install_adl_receipt(reservation, account, position, SymbolRules::for_symbol(unpack_str(&reservation.symbol)))
 }
 
 #[cfg(test)]

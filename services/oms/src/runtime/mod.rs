@@ -5438,7 +5438,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         liquidator_link::start_shadow(state.risk_engine.clone(), user_locks.clone(), shard,
             count, &configured, mark_age)?;
         liquidator_link::start_adl_revalidation(state.db.clone(), state.risk_engine.clone(),
-            user_locks.clone(), shard, count, &configured, mark_age,
+            user_locks.clone(), state.user_tx.clone(), shard, count, &configured, mark_age,
             state.pending_meta.clone(), open_order_meta.clone(), persist_pub.clone())?;
     }
 

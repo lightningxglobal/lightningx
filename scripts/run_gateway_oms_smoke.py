@@ -115,6 +115,9 @@ def main():
     adl_loss = liquidator_scenario == "adl-loss"
     adl_prepare = liquidator_scenario == "adl-prepare"
     planned_adl = os.environ.get("OMS_SMOKE_PLAN_ADL") == "1"
+    adl_commit_test = os.environ.get("OMS_SMOKE_ADL_COMMIT_TEST")
+    if adl_commit_test:
+        assert adl_prepare and planned_adl and not live_funding
     adl_price = liquidator_scenario in ("adl-price", "adl-loss", "adl-prepare")
     no_liquidity = liquidator_scenario == "no-liquidity"
     partial_liquidation = liquidator_scenario == "partial"
@@ -445,6 +448,39 @@ def main():
                             AND counterparty_prepared_book->>'qty_lots'='1000000')
                     """) == "t", "pg-writer durably prepared both ADL legs", child_processes)
                     print("Both OMSes held their ADL legs and pg-writer recorded the two unchanged ledger books")
+                if adl_commit_test:
+                    subprocess.run(
+                        [str(Path(adl_commit_test).resolve()), "post_prepared_smoke_case", "--ignored", "--exact"],
+                        env=dict(env, ADL_STORAGE_TEST_DATABASE_URL=env["DATABASE_URL"]),
+                        check=True, timeout=5,
+                    )
+
+                    def live_account(uid, expected_equity):
+                        request = Request(f"http://127.0.0.1:{gateway7}/api/trading-account",
+                                          headers={"Authorization": f"Bearer {token(secret, uid)}"})
+                        with urlopen(request, timeout=0.5) as response:
+                            account = json.load(response)
+                        return (Decimal(account["equity"]) == expected_equity
+                                and Decimal(account["used_margin"]) == 0
+                                and Decimal(account["unrealized_pnl"]) == 0)
+
+                    wait_for(lambda: live_account(5, 0) and live_account(6, 1011),
+                             "both live OMSes to adopt their durable ADL legs", child_processes)
+                    assert sql("SELECT count(*) FROM positions WHERE user_id IN (5,6)") == "0"
+                    assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "-300000000"
+                    _, previous = next(child for child in child_processes if child[0] == "oms-1")
+                    previous.terminate()
+                    previous.wait(timeout=5)
+                    child_processes.remove(("oms-1", previous))
+                    start("oms-1-after-adl", binaries / "oms", OMS_SHARD_ID="1", OMS_ADMIN_PORT=str(admin1),
+                          MGMT_ADDR=f"127.0.0.1:{mgmt1}", LIQUIDATOR_OWNER_EPOCH="2")
+                    wait_for(lambda: "OMS ready on Aeron" in (output / "oms-1-after-adl.log").read_text(),
+                             "OMS restarted after completed ADL", child_processes)
+                    wait_for(lambda: live_account(5, 0) and live_account(6, 1011),
+                             "recovered OMS to use the completed ADL balances", child_processes)
+                    assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "-300000000"
+                    print("Both live OMSes applied committed ADL once and reloaded the same ledger at restart")
+                    return
                 _, active = next(child for child in child_processes if child[0] == "liquidator")
                 active.terminate()
                 active.wait(timeout=5)

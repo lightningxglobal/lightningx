@@ -2,8 +2,9 @@
 
 use anyhow::Context;
 use lightning_domain::risk::{AdlReservation, RiskEngine};
+use lightning_storage::pg::adl::AdlPostedLeg;
 use lightning_transport::wire::persist_event::{PersistFrame, pack_str, unpack_str};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, types::Json};
 use std::collections::HashMap;
 
 /// Account hydration and the unapplied-leg read must share one snapshot.
@@ -57,13 +58,13 @@ pub(crate) struct HeldAdl {
     pub reservation: AdlReservation,
     pub uncertain: bool,
     pub prepare: Option<PersistFrame>,
+    pub reported_receipt_mismatch: bool,
 }
 
-/// Return aborted accounts and confirmed preparations for current holds.
-/// A confirmed preparation stops resends while the account stays held.
+/// Read the outcome of this owner's current holds, with only its own leg.
 pub(crate) async fn preparation_results(
-    pool: &PgPool, held: &HashMap<i64, HeldAdl>,
-) -> anyhow::Result<Vec<(i64, bool)>> {
+    pool: &PgPool, held: &HashMap<i64, HeldAdl>, owner: u16, owner_epoch: u64, decision_epoch: u64,
+) -> anyhow::Result<Vec<(i64, bool, Option<Json<AdlPostedLeg>>)>> {
     if held.is_empty() { return Ok(Vec::new()); }
     let mut users = Vec::with_capacity(held.len());
     let mut symbols = Vec::with_capacity(held.len());
@@ -81,14 +82,19 @@ pub(crate) async fn preparation_results(
         bankrupt.push(reservation.bankrupt);
     }
     sqlx::query_as(
-        "SELECT held.user_id, a.status='aborted'
+        "SELECT held.user_id, a.status='aborted',
+                a.ledger_receipt->(CASE WHEN held.bankrupt THEN 'bankrupt' ELSE 'counterparty' END)
          FROM UNNEST($1::bigint[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::boolean[])
              AS held(user_id, symbol, bankrupt_user_id, epoch, ioc, bankrupt)
          JOIN adl_cases a ON a.symbol=held.symbol AND a.bankrupt_user_id=held.bankrupt_user_id
            AND a.bankrupt_epoch=held.epoch::numeric AND a.ioc_order_id=held.ioc::numeric
          WHERE (CASE WHEN held.bankrupt THEN a.bankrupt_user_id ELSE a.counterparty_user_id END)=held.user_id
+           AND (CASE WHEN held.bankrupt THEN a.bankrupt_owner ELSE a.counterparty_owner END)=$7
+           AND (CASE WHEN held.bankrupt THEN a.bankrupt_epoch ELSE a.counterparty_epoch END)=$8::text::numeric
+           AND a.decision_epoch=$9::text::numeric
            AND (a.status='aborted' OR CASE WHEN held.bankrupt THEN a.bankrupt_commit_safe
                                          ELSE a.counterparty_commit_safe END)",
     ).bind(&users).bind(&symbols).bind(&bankrupt_users).bind(&epochs).bind(&iocs)
-        .bind(&bankrupt).fetch_all(pool).await.context("read ADL preparation results")
+        .bind(&bankrupt).bind(owner as i16).bind(owner_epoch.to_string()).bind(decision_epoch.to_string())
+        .fetch_all(pool).await.context("read ADL preparation results")
 }

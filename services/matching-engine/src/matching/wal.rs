@@ -768,6 +768,44 @@ pub(crate) fn repair_tail(path: &Path, symbol: &str, history: u64, first: u64, a
     Ok(report)
 }
 
+/// After the writer died, bring the file up to `through` using frames the
+/// standby already executed but the writer had not yet persisted. The standby
+/// must be at or ahead of the file, and `frame_at` must cover every missing
+/// sequence; otherwise nothing is appended. Owner only, like `repair_tail`.
+pub(crate) fn backfill(path: &Path, symbol: &str, history: u64, first: u64, through: u64,
+    frame_at: impl Fn(u64) -> Option<Frame>) -> io::Result<TailRepair> {
+    let repair = repair_tail(path, symbol, history, first, true)?;
+    if repair.last > through {
+        return Err(io::Error::other(format!("WAL holds {} but the standby is only at {through}", repair.last)));
+    }
+    for seq in repair.last + 1..=through {
+        if frame_at(seq).is_none() {
+            return Err(io::Error::other(format!("standby buffer no longer holds sequence {seq}")));
+        }
+    }
+    if repair.last == through { return Ok(repair); }
+    use std::os::unix::fs::FileExt;
+    let file = File::options().read(true).write(true).open(path)?;
+    file.try_lock()?;
+    let position = Position::open_writer(path, &header(symbol, history, first)?)?;
+    let mut offset = repair.kept_bytes;
+    for seq in repair.last + 1..=through {
+        let frame = frame_at(seq).expect("checked above");
+        let body = frame.body();
+        let mut record = [0u8; MAX_FRAME + 5];
+        record[0] = frame.len;
+        record[1..1 + body.len()].copy_from_slice(body);
+        record[1 + body.len()..5 + body.len()].copy_from_slice(&crc32c::crc32c(body).to_le_bytes());
+        let size = body.len() + 5;
+        file.write_all_at(&record[..size], offset)?;
+        offset += size as u64;
+    }
+    file.sync_all()?;
+    position.publish(through)?;
+    position.finish()?;
+    Ok(TailRepair { last: through, durable: through, kept_bytes: offset, discarded_bytes: repair.discarded_bytes })
+}
+
 #[cfg(test)]
 mod tail_tests {
     use super::*;
@@ -926,5 +964,46 @@ mod tail_tests {
         let fixture = durable_wal(4);
         let report = repair(&fixture.0, true).unwrap();
         assert_eq!((report.last, report.discarded_bytes), (4, 0));
+    }
+
+    fn ring(from: u64, to: u64) -> std::collections::HashMap<u64, Frame> {
+        (from..=to).map(|seq| (seq, Frame::new(seq, 1000 + seq, &cancel(seq)))).collect()
+    }
+
+    #[test]
+    fn backfill_appends_frames_the_dead_writer_never_persisted() {
+        let fixture = durable_wal(5);
+        let path = &fixture.0;
+        append_raw(path, &[48, 1, 2]); // torn tail as well
+        let frames = ring(1, 9);
+        let report = backfill(path, "BTC_USDT", 7, 1, 9, |s| frames.get(&s).copied()).unwrap();
+        assert_eq!((report.last, report.durable), (9, 9));
+        recovers_to(path, 9);
+        let reference = durable_wal(9);
+        assert_eq!(std::fs::read(path).unwrap(), std::fs::read(&reference.0).unwrap());
+    }
+
+    #[test]
+    fn backfill_refuses_when_the_buffer_has_lost_the_gap() {
+        let fixture = durable_wal(5);
+        let before = std::fs::read(&fixture.0).unwrap();
+        let frames = ring(8, 9);
+        assert!(backfill(&fixture.0, "BTC_USDT", 7, 1, 9, |s| frames.get(&s).copied()).is_err());
+        assert_eq!(std::fs::read(&fixture.0).unwrap(), before);
+    }
+
+    #[test]
+    fn backfill_refuses_when_the_standby_is_behind_the_file() {
+        let fixture = durable_wal(5);
+        let frames = ring(1, 9);
+        assert!(backfill(&fixture.0, "BTC_USDT", 7, 1, 4, |s| frames.get(&s).copied()).is_err());
+    }
+
+    #[test]
+    fn backfill_is_a_no_op_when_the_file_already_matches() {
+        let fixture = durable_wal(5);
+        let before = std::fs::read(&fixture.0).unwrap();
+        assert_eq!(backfill(&fixture.0, "BTC_USDT", 7, 1, 5, |_| None).unwrap().last, 5);
+        assert_eq!(std::fs::read(&fixture.0).unwrap(), before);
     }
 }

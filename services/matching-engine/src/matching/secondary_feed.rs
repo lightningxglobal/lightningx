@@ -64,6 +64,9 @@ impl RedpandaFeed {
         Ok(self.queue.pop_front())
     }
 
+    /// Highest epoch seen in the topic so far.
+    pub(super) fn max_epoch(&self) -> u64 { self.max_epoch }
+
     /// Offset of the batch holding `seq`, to resume from after a snapshot at `seq`.
     pub(super) fn offset_for(&self, seq: u64) -> Option<i64> {
         self.batches.iter().rev().find(|(first, last, _)| *first <= seq && seq <= *last).map(|b| b.2)

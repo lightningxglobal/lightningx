@@ -160,11 +160,16 @@ impl RedpandaSink {
     }
 }
 
+/// (epoch, last sequence) of the newest batch in the topic, or `None` when it is empty.
+pub(super) fn topic_end(brokers: &[String], topic: &str) -> Result<Option<(u64, u64)>> {
+    let Some(message) = redpandalink::last_record(brokers, topic, 0, Duration::from_secs(5))? else { return Ok(None) };
+    let (epoch, first, count) = decode_header(&message.value).context("last Redpanda record is not a WAL batch")?;
+    Ok(Some((epoch, first + u64::from(count) - 1)))
+}
+
 impl Sink for RedpandaSink {
     fn last_sent(&mut self) -> Result<Option<(u64, u64)>> {
-        let Some(message) = redpandalink::last_record(&self.brokers, &self.topic, 0, Duration::from_secs(5))? else { return Ok(None) };
-        let (epoch, first, count) = decode_header(&message.value).context("last Redpanda record is not a WAL batch")?;
-        Ok(Some((epoch, first + u64::from(count) - 1)))
+        topic_end(&self.brokers, &self.topic)
     }
     fn send(&mut self, batch: Vec<u8>) -> Result<()> {
         Ok(self.publisher.as_mut().context("publisher closed")?.append_owned(1, KIND_WAL_BATCH, batch)?)

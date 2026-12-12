@@ -70,6 +70,11 @@ pub(crate) fn spawn_symbol_thread(
             let orders_stream = orders_stream_for_symbol(&symbol);
             let history = std::env::var("MATCHER_WAL_HISTORY").ok().map(|s| s.parse().expect("numeric WAL history id"));
             let wal_dir = std::env::var_os("MATCHER_WAL_DIR").map(PathBuf::from);
+            // Unmanaged primary only; a managed pair starts it when the grant is released.
+            let mut wal_copy = if role.as_deref() == Some("primary") {
+                wal_dir.as_ref().zip(history).and_then(|(dir, h)|
+                    wal_publisher::from_env(dir.join(format!("{orders_stream}.wal")), &symbol, h, 0))
+            } else { None };
             let mut pair = slot.map(|s| pair_thread::PairThread::spawn(control_dir.clone().unwrap(), wal_dir.clone().unwrap(),
                 symbol.clone(), s, orders_stream, history.unwrap(), core_index).expect("spawn symbol sequencer"));
             pin_current_thread_to_core("ENGINE_MATCH_CORES", core_index, "matching");
@@ -451,6 +456,7 @@ pub(crate) fn spawn_symbol_thread(
                 if input_wal.is_some() && stop.load(std::sync::atomic::Ordering::Acquire)
                     && !subscriber.as_ref().is_some_and(|sub| sub.has_pending()) {
                     let last = input_wal.take().unwrap().finish().expect("drain and sync input WAL");
+                    if let Some(copy) = wal_copy.take() { copy.shutdown(); }
                     assert_eq!(last, seq, "WAL shutdown endpoint");
                     return;
                 }

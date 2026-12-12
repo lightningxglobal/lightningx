@@ -1608,6 +1608,7 @@ dependencies = [
  "lightning-matching-core",
  "lightning-model",
  "lightning-transport",
+ "redpandalink",
  "rtrb",
  "serde_json",
  "sqlx",

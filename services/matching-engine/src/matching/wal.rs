@@ -402,6 +402,12 @@ impl Frame {
         frame
     }
     pub(super) fn body(&self) -> &[u8] { &self.bytes[..usize::from(self.len)] }
+    /// The record exactly as it is stored in the WAL file.
+    pub(super) fn append_record(&self, out: &mut Vec<u8>) {
+        out.push(self.len);
+        out.extend_from_slice(self.body());
+        out.extend_from_slice(&crc32c::crc32c(self.body()).to_le_bytes());
+    }
     pub(super) fn empty() -> Self { Self { len: 0, bytes: [0; MAX_FRAME] } }
 }
 
@@ -806,6 +812,16 @@ impl WalReader {
         }
         Ok(None)
     }
+
+    /// Highest sequence the writer has published as synced, in the current segment.
+    pub(super) fn durable(&self) -> io::Result<u64> {
+        self.position.as_ref().ok_or_else(|| invalid("WAL has no position file"))?.current()
+    }
+
+    pub(super) fn last(&self) -> u64 { self.last }
+
+    /// Move on once the current segment is completely read and a later one exists.
+    pub(super) fn try_next_segment(&mut self) -> io::Result<bool> { self.enter_next_segment() }
 
     pub(super) fn sync_through(&mut self, seq: u64) -> io::Result<()> {
         while self.last < seq {

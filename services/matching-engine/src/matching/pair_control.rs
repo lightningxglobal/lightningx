@@ -25,6 +25,7 @@ pub(super) struct PairRuntime {
     cut: u64,
     boundaries: Value,
     takeover: bool,
+    publisher: Option<wal_publisher::Handle>,
     shadow_error: Option<String>,
     close_error: Option<String>,
     client: Arc<AeronClient>,
@@ -41,7 +42,7 @@ impl PairRuntime {
     pub(super) fn new(client: Arc<AeronClient>, control: PathBuf, wal_dir: PathBuf, symbol: String,
         slot: usize, stream: i32, history: u64, core: usize) -> Self {
         Self { phase: Phase::Standby, input: None, wal: None, publication: None, writer: None,
-            id: String::new(), epoch: 0, cut: 0, boundaries: Value::Null, takeover: false, shadow_error: None, close_error: None,
+            id: String::new(), epoch: 0, cut: 0, boundaries: Value::Null, takeover: false, publisher: None, shadow_error: None, close_error: None,
             client, control, wal_dir, symbol, slot, stream, history, core }
     }
 
@@ -82,7 +83,15 @@ impl PairRuntime {
         Ok(())
     }
 
+    fn start_publisher(&mut self) {
+        if self.publisher.is_none() {
+            self.publisher = wal_publisher::from_env(self.wal_dir.join(format!("{}.wal", self.stream)),
+                &self.symbol, self.history, self.epoch);
+        }
+    }
+
     pub(super) fn shutdown(&mut self, seq: u64) -> Result<()> {
+        if let Some(publisher) = self.publisher.take() { publisher.shutdown(); }
         if let Some(writer) = self.wal.take() {
             ensure!(writer.finish()? == seq, "shutdown WAL endpoint differs from executed input");
         }
@@ -184,6 +193,8 @@ impl PairRuntime {
                         }
                         control::store(&self.control.join(format!("{role}.{}.demoted.json",self.symbol)),
                             &json!({"id":id,"epoch":epoch,"cut":seq,"depth":*depth,"pid":std::process::id(),"history":self.history}))?;
+                        // Do not wait for Redpanda: the new primary resumes from the broker's last record.
+                        if let Some(publisher) = self.publisher.take() { publisher.stop(); }
                         self.input.take();
                         self.publication.take();
                         self.writer.take();
@@ -231,6 +242,7 @@ impl PairRuntime {
                             }
                         }
                         self.phase = Phase::Active;
+                        self.start_publisher();
                     }
                 }
                 _ => anyhow::bail!("unknown worker command"),
@@ -246,7 +258,8 @@ impl PairRuntime {
             "resumable":self.phase==Phase::Held && self.wal.is_some() && self.writer.is_some(),
             "history":self.history,"durable":self.wal.as_ref().map_or(self.cut,wal::InputWal::durable_through),
             "ready":ready,"input_error":self.shadow_error,"covered":self.phase==Phase::Covered && self.shadow_error.is_none(),"boundaries":self.boundaries,"images":images,
-            "orders_stream":self.stream,"id":self.id}))
+            "orders_stream":self.stream,"id":self.id,
+            "publisher":self.publisher.as_ref().map(wal_publisher::Handle::report)}))
     }
 }
 

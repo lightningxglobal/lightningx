@@ -20,7 +20,7 @@ members = [
     "tools/clients",
     "tools/journal",
     "legacy/exchange-server",
-    "test-suite",
+    "test-suite", "services/analytics", "services/admin", "services/risk-feed",
 ]
 # Root commands use the trading stack; --workspace also selects Redpanda.
 default-members = [

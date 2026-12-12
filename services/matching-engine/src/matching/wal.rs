@@ -468,6 +468,17 @@ fn list_segments(base: &Path) -> io::Result<Vec<(u64, std::path::PathBuf)>> {
     Ok(found)
 }
 
+/// Whether any segment of this WAL exists. The base file itself disappears once retention
+/// has trimmed the first segment, so its absence does not mean the history is missing.
+pub(crate) fn exists(base: &Path) -> io::Result<bool> {
+    Ok(base.try_exists()? || !list_segments(base)?.is_empty())
+}
+
+/// First sequence still held by the oldest segment.
+pub(crate) fn oldest_first(base: &Path) -> io::Result<u64> {
+    list_segments(base)?.first().map(|s| s.0).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no WAL segment"))
+}
+
 /// Delete segments whose records are all at or below `covered` (a snapshot
 /// sequence every consumer already has). The newest segment is never removed.
 /// Returns how many were deleted.
@@ -1221,6 +1232,20 @@ mod segment_tests {
         while reader.next(true).unwrap().is_some() { count += 1; }
         assert_eq!(count, 7);
         assert!(reader.next(true).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_trimmed_history_still_exists_and_starts_at_its_oldest_segment() {
+        let fixture = rolled(12);
+        assert!(exists(&fixture.0).unwrap());
+        trim(&fixture.0, 7).unwrap();
+        assert!(!fixture.0.exists());
+        assert!(exists(&fixture.0).unwrap());
+        assert_eq!(oldest_first(&fixture.0).unwrap(), 6);
+        let mut seen = Vec::new();
+        replay(&fixture.0, "BTC_USDT", 7, 6, |seq, _, _| { seen.push(seq); Ok(()) }).unwrap();
+        assert_eq!(seen, (6..=12).collect::<Vec<_>>());
+        assert!(!exists(&TestWal::new().0).unwrap());
     }
 
     #[test]

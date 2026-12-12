@@ -66,7 +66,7 @@ def crash_takeover(args, root, api, status, initial, senders, observer):
             child.kill()
     final = status()['b']['seq']
     wait(lambda: status()['b']['durable'] == final, 'new primary WAL durable')
-    report = sp.check_output([args.engine, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711', '1'], text=True)
+    report = sp.check_output([args.engine, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711'], text=True)
     assert report.strip() == f'last_sequence={final}', (report, final)
     print('crash takeover verified', report.strip(), 'segments:', sorted(p.name for p in (root/'wal').glob('10000.wal*') if not p.name.endswith('position')), flush=True)
 
@@ -330,7 +330,7 @@ def drill(args, root, cleanup):
         print(change_id, 'prefetch', report['counts'], flush=True)
     # Validate the same history with each deployed binary.
     for binary in dict.fromkeys((args.engine, args.replacement)):
-        report = sp.check_output([binary, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711', '1'], text=True)
+        report = sp.check_output([binary, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711'], text=True)
         assert report.strip() == f'last_sequence={final}'
         print(f'{binary.name} verified {report.strip()}', flush=True)
     if args.phase_timing:

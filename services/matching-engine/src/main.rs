@@ -148,7 +148,7 @@ fn pair_initializer(root: &Path, symbols: &[String], designated: bool) -> anyhow
     let mut existing = 0;
     for symbol in symbols {
         let stream = orders_stream_for_symbol(symbol);
-        let wal = root.join(format!("{stream}.wal")).try_exists()?;
+        let wal = matching::wal::exists(&root.join(format!("{stream}.wal")))?;
         let origin = root.join(format!("{stream}.origin")).try_exists()?;
         anyhow::ensure!(wal == origin, "incomplete history for {symbol}");
         existing += usize::from(wal);
@@ -661,9 +661,13 @@ async fn main() -> anyhow::Result<()> {
 
     if std::env::args().nth(1).as_deref() == Some("verify-input-wal") {
         let args: Vec<_> = std::env::args().skip(2).collect();
-        anyhow::ensure!(args.len() == 4, "usage: verify-input-wal PATH SYMBOL HISTORY FIRST");
-        let last = matching::wal::replay(Path::new(&args[0]), &args[1], args[2].parse()?,
-            args[3].parse()?, |_, _, _| Ok(()))?;
+        anyhow::ensure!(matches!(args.len(), 3 | 4), "usage: verify-input-wal PATH SYMBOL HISTORY [FIRST]");
+        // Without FIRST, verify from the oldest segment retention has left.
+        let first = match args.get(3) {
+            Some(first) => first.parse()?,
+            None => matching::wal::oldest_first(Path::new(&args[0]))?,
+        };
+        let last = matching::wal::replay(Path::new(&args[0]), &args[1], args[2].parse()?, first, |_, _, _| Ok(()))?;
         println!("last_sequence={last}");
         return Ok(());
     }

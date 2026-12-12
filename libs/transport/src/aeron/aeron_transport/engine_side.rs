@@ -362,10 +362,18 @@ fn try_required(publisher: &aeron_wrapper::Publisher, size: usize, write: impl F
     true
 }
 
+/// One attempt, never waiting. false means Aeron cannot take it now (back-pressured or no
+/// subscriber yet): keep the message and try again. ADMIN_ACTION is retried inside the wrapper.
+/// Any other failure means the publication is unusable, which is not something to retry silently.
 fn try_required_soft(publisher: &aeron_wrapper::Publisher, size: usize, write: impl FnOnce(&mut [u8])) -> bool {
-    let Ok(mut claim) = publisher.try_claim(size) else { return false };
+    let mut claim = match publisher.try_claim(size) {
+        Ok(claim) => claim,
+        Err(AeronError::BackPressured | AeronError::NotConnected) => return false,
+        Err(error) => panic!("publication unusable: {error}"),
+    };
     write(claim.as_mut_slice());
-    claim.commit().is_ok()
+    claim.commit().expect("uncertain output publication");
+    true
 }
 
 pub struct AeronOrderUpdatePublisher {
@@ -390,6 +398,13 @@ impl AeronOrderUpdatePublisher {
         true
     }
     pub fn delivery_required(&self) -> bool { self.required.is_some() }
+    /// Retry the answers that Aeron could not take, oldest first, without waiting.
+    pub fn flush_backlog(&mut self) {
+        while let Some(msg) = self.pending.front() {
+            if !try_required_soft(&self.publisher, 80, |buf| { sbe::encode_order_update(msg, buf).unwrap(); }) { return; }
+            self.pending.pop_front();
+        }
+    }
     /// One non-blocking attempt: false when Aeron is back-pressured or not connected. For
     /// answers the sender would rather drop than wait for.
     pub fn try_publish(&mut self, msg: &OrderUpdateMsg) -> bool {
@@ -428,15 +443,13 @@ impl OrderUpdatePublisher for AeronOrderUpdatePublisher {
             }
             return Ok(());
         }
-        let result = publish_with_retry_claim(&mut self.publisher, 80, |buf| {
-            // Buffer is exactly 80 B (8-byte header + 72-byte body); the
-            // encoder never errors here, so ignore the Result.
-            let _ = sbe::encode_order_update(msg, buf);
-        });
-        if let Err(ref e) = result {
-            info!("[AeronOrderUpdatePublisher] publish failed: {:?}", e);
+        // Never spin on back-pressure: keep the answer, in order, and retry on the next call.
+        self.flush_backlog();
+        if !self.pending.is_empty() || !try_required_soft(&self.publisher, 80, |buf| { sbe::encode_order_update(msg, buf).unwrap(); }) {
+            self.pending.push_back(*msg);
+            if self.pending.len() == 65_536 { info!("[AeronOrderUpdatePublisher] {} answers are waiting for the consumer", self.pending.len()); }
         }
-        result
+        Ok(())
     }
 }
 
@@ -459,6 +472,13 @@ impl AeronTradePublisher {
             self.pending.pop_front();
         }
         true
+    }
+    /// Retry the notifications that Aeron could not take, oldest first, without waiting.
+    pub fn flush_backlog(&mut self) {
+        while let Some(msg) = self.pending.front() {
+            if !try_required_soft(&self.publisher, 72, |buf| { sbe::encode_trade_notification(msg, buf).unwrap(); }) { return; }
+            self.pending.pop_front();
+        }
     }
     pub fn delivery_required(&self) -> bool { self.required.is_some() }
     pub fn stream_session(&self) -> (i32, i32) { (self.publisher.stream_id(), self.publisher.session_id()) }
@@ -488,9 +508,11 @@ impl TradePublisher for AeronTradePublisher {
             }
             return Ok(());
         }
-        publish_with_retry_claim(&mut self.publisher, 72, |buf| {
-            let _ = sbe::encode_trade_notification(msg, buf);
-        })
+        self.flush_backlog();
+        if !self.pending.is_empty() || !try_required_soft(&self.publisher, 72, |buf| { sbe::encode_trade_notification(msg, buf).unwrap(); }) {
+            self.pending.push_back(*msg);
+        }
+        Ok(())
     }
 }
 

@@ -691,7 +691,12 @@ pub(crate) fn spawn_symbol_thread(
                 // IPC publishers write directly to mapped memory; no do_work() needed.
                 match replay_sub.as_mut() {
                     Some(rs) => rs.do_work(),
-                    None => { client.do_work(); }
+                    None => {
+                        client.do_work();
+                        // Answers Aeron could not take wait here, in order; nothing spins for them.
+                        for stream in &mut ou_pubs { stream.flush_backlog(); }
+                        if let Some(trade) = trade_pub.as_mut() { trade.flush_backlog(); }
+                    }
                 }
 
                 let batch_start = Instant::now();

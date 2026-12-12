@@ -162,6 +162,77 @@ class Pair:
             finally:
                 self.active_wait = None
 
+    def takeover(self, req):
+        """Crash takeover on one host: the old primary is gone, the standby becomes primary.
+
+        Every step is repeatable, so a failed call is retried with the same request.
+        Orders the old primary had not yet passed to the standby are lost; users resend.
+        """
+        with self.mutex:
+            ident, epoch, target = req.get("id", ""), req.get("epoch"), req.get("slot")
+            require(isinstance(ident, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ident), "invalid operation id")
+            require(req.get("old_isolated") is True, "confirm the old primary is stopped or isolated (old_isolated=true)")
+            path = self.root / f"op-{ident}.json"
+            prior = load(path)
+            if prior:
+                require(prior["request"] == req, "operation id already used with different parameters")
+                if prior["phase"] == "done":
+                    return prior
+            else:
+                for f in self.root.glob("op-*.json"):
+                    require(load(f)["phase"] in ("done", "cancelled", "failed_stop"), f"resume pending {f.stem}")
+            authority = load(self.root / "authority.json", {"owner": None, "epoch": 0})
+            grant_epoch = epoch + 1
+            old = other(target)
+            resumed = authority["owner"] == target and authority["epoch"] == grant_epoch
+            require(resumed or (authority["owner"] == old and authority["epoch"] == epoch), "stale expected epoch or owner")
+            state = prior or dict(request=req, symbols=self.symbols, phase="takeover", old=old, target=target, cuts={}, depth={})
+            store(path, state)
+            for s in self.symbols:
+                try:
+                    self.call(old, s)
+                except (OSError, ConnectionError):
+                    pass
+                else:
+                    raise ValueError(f"old primary still answers for {s}; stop it first")
+                with (self.root / f"{s}.writer.lock").open("a+b") as writer:
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            pids = {}
+            for s in self.symbols:
+                node = self.call(target, s)
+                require(sorted(node["symbols"]) == sorted(self.symbols), "worker symbol set changed")
+                pids[s] = node["pid"]
+                if resumed:
+                    require(node["primary"] and node["epoch"] == grant_epoch, "takeover grant not held")
+                    continue
+                require(not node["primary"] and not node["accepting"], "target is already active")
+                self.until(lambda: self.call(target, s, "prepare", expected_pid=pids[s], id=ident, epoch=epoch)["ready"],
+                           f"waiting for target subscription on {s}")
+                # Late frames already in the shared buffer may still arrive; take the cut once it is stable.
+                last = None
+                for _ in range(20):
+                    node = self.call(target, s, "backfill", expected_pid=pids[s])
+                    if node["seq"] == last:
+                        break
+                    last = node["seq"]
+                    time.sleep(0.05)
+                else:
+                    raise ValueError(f"standby position on {s} keeps moving")
+                state["cuts"][s] = node["seq"]
+                state["depth"][s] = node["depth"]
+            if not resumed:
+                store(self.root / "authority.json", {"owner": target, "epoch": grant_epoch, "cuts": state["cuts"]})
+            for s in self.symbols:
+                cut = state["cuts"][s]
+                node = self.call(target, s, "promote", expected_pid=pids[s], id=ident, epoch=grant_epoch,
+                                 cut=cut, depth=state["depth"][s], takeover=True)
+                require(node["primary"] and node["epoch"] == grant_epoch, "target grant unconfirmed")
+                node = self.call(target, s, "release", expected_pid=pids[s], id=ident, epoch=grant_epoch, cut=cut)
+                require(node["accepting"] and node["primary"], "input not open")
+            state["phase"] = "done"
+            store(path, state)
+            return state
+
     def cancel(self, op):
         require(isinstance(op, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", op), "invalid operation id")
         path = self.root / f"op-{op}.json"
@@ -605,12 +676,14 @@ def serve(pair, port):
 
         def do_POST(self):
             def post():
-                require(self.path in ("/bootstrap", "/role", "/upgrade", "/cancel"), "unknown endpoint")
+                require(self.path in ("/bootstrap", "/role", "/upgrade", "/cancel", "/takeover"), "unknown endpoint")
                 size = int(self.headers.get("Content-Length", "0"))
                 require(0 < size <= 4096, "invalid request size")
                 body = json.loads(self.rfile.read(size))
                 if self.path == "/cancel":
                     return pair.cancel(body["id"])
+                if self.path == "/takeover":
+                    return pair.takeover(body)
                 body["action"] = self.path[1:]
                 return pair.do(body)
             self.answer(post)

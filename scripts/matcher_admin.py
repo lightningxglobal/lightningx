@@ -104,8 +104,14 @@ class Pair:
             require(result["pid"] == peer, "control reply did not come from the expected worker")
         return result
 
+    def node_status(self, slot, symbol):
+        try:
+            return self.call(slot, symbol)
+        except OSError:
+            return {"unreachable": True}
+
     def status(self):
-        return {s: {n: self.call(n, s) for n in ("a", "b")} for s in self.symbols}
+        return {s: {n: self.node_status(n, s) for n in ("a", "b")} for s in self.symbols}
 
     def until(self, test, detail):
         end = time.monotonic() + self.cfg.get("operation_timeout_seconds", 60)

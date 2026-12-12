@@ -429,8 +429,8 @@ pub(crate) fn spawn_symbol_thread(
                             let path = wal_dir.as_ref().context("missing WAL directory")?
                                 .join(format!("{}.wal", orders_stream_for_symbol(&symbol)));
                             let report = wal::backfill(&path, &symbol, history.unwrap(), seq, |s| source.recent(s))?;
-                            tracing::warn!("[{symbol}] takeover backfill: WAL now ends at {}, cut {} bytes of damaged tail",
-                                report.last, report.discarded_bytes);
+                            tracing::warn!("[{symbol}] takeover backfill: WAL now ends at {}, appended {} frames from the standby, cut {} bytes of damaged tail",
+                                report.last, report.appended, report.discarded_bytes);
                             backfilled = serde_json::json!({"cmd":"status"});
                             &backfilled
                         } else { req };

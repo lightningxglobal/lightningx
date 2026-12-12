@@ -905,6 +905,8 @@ pub(crate) struct TailRepair {
     pub durable: u64,
     pub kept_bytes: u64,
     pub discarded_bytes: u64,
+    /// Frames added from the standby's buffer (backfill only).
+    pub appended: u64,
 }
 
 /// Cut the unusable tail off a WAL whose writer is gone, as after a power cut.
@@ -940,7 +942,7 @@ pub(crate) fn repair_tail(base: &Path, symbol: &str, history: u64, apply: bool) 
             format!("WAL is intact only through {} but sequence {durable} was published as durable", reader.last)));
     }
     let report = TailRepair { last: reader.last, durable, kept_bytes: reader.offset,
-        discarded_bytes: file.metadata()?.len() - reader.offset };
+        discarded_bytes: file.metadata()?.len() - reader.offset, appended: 0 };
     if apply {
         if report.discarded_bytes > 0 { file.set_len(reader.offset)?; }
         file.sync_all()?;
@@ -987,7 +989,8 @@ pub(crate) fn backfill(base: &Path, symbol: &str, history: u64, through: u64,
     file.sync_all()?;
     position.publish(through)?;
     position.finish()?;
-    Ok(TailRepair { last: through, durable: through, kept_bytes: offset, discarded_bytes: repair.discarded_bytes })
+    Ok(TailRepair { last: through, durable: through, kept_bytes: offset, discarded_bytes: repair.discarded_bytes,
+        appended: through - repair.last })
 }
 
 #[cfg(test)]
@@ -1161,7 +1164,7 @@ mod tail_tests {
         append_raw(path, &[48, 1, 2]); // torn tail as well
         let frames = ring(1, 9);
         let report = backfill(path, "BTC_USDT", 7, 9, |s| frames.get(&s).copied()).unwrap();
-        assert_eq!((report.last, report.durable), (9, 9));
+        assert_eq!((report.last, report.durable, report.appended), (9, 9, 4));
         recovers_to(path, 9);
         let reference = durable_wal(9);
         assert_eq!(std::fs::read(path).unwrap(), std::fs::read(&reference.0).unwrap());

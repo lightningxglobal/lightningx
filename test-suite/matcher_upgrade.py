@@ -68,6 +68,9 @@ def crash_takeover(args, root, api, status, initial, senders, observer):
     wait(lambda: status()['b']['durable'] == final, 'new primary WAL durable')
     report = sp.check_output([args.engine, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711'], text=True)
     assert report.strip() == f'last_sequence={final}', (report, final)
+    for line in (root/'b.log').read_text(errors='replace').splitlines():
+        if 'takeover backfill' in line:
+            print(line.split('INFO')[-1].split('WARN')[-1].strip(), flush=True)
     print('crash takeover verified', report.strip(), 'segments:', sorted(p.name for p in (root/'wal').glob('10000.wal*') if not p.name.endswith('position')), flush=True)
 
 

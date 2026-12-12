@@ -102,6 +102,28 @@ impl Pump {
     }
 }
 
+fn published_path(base: &std::path::Path) -> PathBuf { base.with_added_extension("published") }
+
+/// Remember how far the broker is known to hold the log, so segment trimming in
+/// another process never removes what has not been sent. Written only when no
+/// delivery is outstanding.
+fn record_published(base: &std::path::Path, seq: u64) -> std::io::Result<()> {
+    let tmp = base.with_added_extension("published.tmp");
+    std::fs::write(&tmp, seq.to_le_bytes())?;
+    std::fs::rename(tmp, published_path(base))
+}
+
+/// Lowest sequence that may still be needed because of replication: the snapshot
+/// bound unless replication is on, then also what Redpanda is known to hold
+/// (nothing may be trimmed until a first value exists).
+pub(super) fn trim_bound(base: &std::path::Path, snapshot_covered: u64) -> u64 {
+    if std::env::var_os("MATCHER_REDPANDA_BROKERS").is_none() { return snapshot_covered; }
+    match std::fs::read(published_path(base)) {
+        Ok(bytes) if bytes.len() == 8 => snapshot_covered.min(u64::from_le_bytes(bytes.try_into().unwrap())),
+        _ => 0,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Status {
     pub sent: AtomicU64,
@@ -217,10 +239,14 @@ fn run(config: &Config, stop: &AtomicBool, status: &Status) {
         let mut pump = Pump::new(config.base.clone(), config.symbol.clone(), config.history, config.epoch);
         let result = RedpandaSink::new(config.brokers.clone(), config.topic.clone()).and_then(|mut sink| {
             pump.start(&mut sink)?;
+            let mut acked = 0;
             while !stop.load(Ordering::Acquire) {
                 let progressed = pump.step(&mut sink)?;
                 status.sent.store(pump.sent(), Ordering::Relaxed);
                 status.backlog_bytes.store(sink.backlog_bytes(), Ordering::Relaxed);
+                if sink.backlog_bytes() == 0 && pump.sent() > acked {
+                    if record_published(&config.base, pump.sent()).is_ok() { acked = pump.sent(); }
+                }
                 if !progressed { std::thread::sleep(Duration::from_millis(5)); }
             }
             Ok(())
@@ -336,6 +362,19 @@ mod tests {
         sink.backlog = 0;
         sink.skipped = 1;
         assert!(pump.step(&mut sink).is_err());
+    }
+
+    #[test]
+    fn trimming_waits_for_what_replication_has_confirmed() {
+        let base = std::env::temp_dir().join(format!("pub-bound-{}.wal", uuid::Uuid::new_v4()));
+        assert_eq!(trim_bound(&base, 50), 50); // replication off
+        unsafe { std::env::set_var("MATCHER_REDPANDA_BROKERS", "x:1"); }
+        assert_eq!(trim_bound(&base, 50), 0); // nothing confirmed yet
+        record_published(&base, 30).unwrap();
+        assert_eq!(trim_bound(&base, 50), 30);
+        assert_eq!(trim_bound(&base, 10), 10);
+        unsafe { std::env::remove_var("MATCHER_REDPANDA_BROKERS"); }
+        let _ = std::fs::remove_file(published_path(&base));
     }
 
     #[test]

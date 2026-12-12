@@ -422,7 +422,8 @@ pub(crate) fn spawn_symbol_thread(
                                 halted_until: breaker.halted_until_ns,
                             })?;
                             if let (Some(wal_dir), Some(covered)) = (&wal_dir, dr_snapshot::oldest_kept(dir, id)?) {
-                                let removed = wal::trim(&wal_dir.join(format!("{}.wal", orders_stream_for_symbol(&symbol))), covered)?;
+                                let base = wal_dir.join(format!("{}.wal", orders_stream_for_symbol(&symbol)));
+                                let removed = wal::trim(&base, wal_publisher::trim_bound(&base, covered))?;
                                 if removed > 0 { tracing::info!("[{symbol}] removed {removed} WAL segments covered by snapshot {covered}"); }
                             }
                         }

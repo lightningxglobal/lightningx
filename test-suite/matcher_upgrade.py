@@ -164,12 +164,14 @@ def promote_secondary(args, root, env, start, initial, senders, observer, second
 
 
 def drill(args, root, cleanup):
+    ipc = root/'ipc'
     if args.ipc_in_shm:
-        # Aeron term buffers on tmpfs, as in production; the WAL stays under the drill root.
+        # Aeron term buffers on tmpfs, as in production; the WAL stays under the drill root. Everyone gets the
+        # tmpfs path itself: the driver deletes and recreates its directory, which would replace a symlink
+        # with a real directory on the disk (term pages then wait on the ext4 journal).
         import shutil
-        shm = tempfile.mkdtemp(prefix='matcher-ipc-', dir='/dev/shm')
-        cleanup.callback(shutil.rmtree, shm, True)
-        (root/'ipc').symlink_to(shm)
+        ipc = Path(tempfile.mkdtemp(prefix='matcher-ipc-', dir='/dev/shm'))
+        cleanup.callback(shutil.rmtree, ipc, True)
     config_root = root / 'ctl'
     config_root.mkdir(mode=0o700)
     password = secrets.token_hex(16)
@@ -182,7 +184,7 @@ def drill(args, root, cleanup):
     wait(lambda: sp.run(pg + ['pg_isready', '-qh', '127.0.0.1'], check=False).returncode == 0, 'PostgreSQL')
     env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'],
         DATABASE_URL=f'postgres://postgres:{password}@127.0.0.1:{port}/postgres',
-        AERON_DIR=str(root/'ipc'), AERON_TRANSPORT='ipc', AERON_IPC_ORDER_SESSIONS='separate',
+        AERON_DIR=str(ipc), AERON_TRANSPORT='ipc', AERON_IPC_ORDER_SESSIONS='separate',
         AERON_TERM_BUFFER_SPARSE_FILE='false', AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY='true',
         SYMBOLS='BTC_USDT', ORDER_UPDATE_STREAM_COUNT='2', PG_RECONCILE_SECS='0', RUST_LOG='info',
         MATCHER_CONTROL_DIR=str(config_root), MATCHER_WAL_DIR=str(root/'wal'), MATCHER_WAL_HISTORY='711',
@@ -230,7 +232,7 @@ def drill(args, root, cleanup):
 
     start('driver', [args.driver], dict(AERON_THREADING_MODE='SHARED',
         LD_LIBRARY_PATH=str(args.driver.parent.parent/'lib'), AERON_IPC_TERM_BUFFER_LENGTH='64m'))
-    wait(lambda: (root/'ipc/cnc.dat').exists(), 'driver CnC')
+    wait(lambda: (ipc/'cnc.dat').exists(), 'driver CnC')
     pg_writer = start('pg-writer', [args.pg_writer])
     # The PG writer opens its Aeron client after every migration has committed.
     def migrated():

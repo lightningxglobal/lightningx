@@ -277,6 +277,10 @@ def drill(args, root, cleanup):
         print(report, end='', flush=True)
         names = sorted(p.name for p in (root/'wal').glob('10000.wal*'))
         published = [p for p in names if p.endswith('.published')]
+        time.sleep(2)
+        names = sorted(p.name for p in (root/'wal').glob('10000.wal*'))
+        published = [p for p in names if p.endswith('.published')]
+        print('wal files', names, flush=True)
         print('wal segments', len([n for n in names if not n.endswith(('.position', '.published', '.lock'))]),
               'published through', int.from_bytes((root/'wal'/published[0]).read_bytes()[:8], 'little') if published else '-', flush=True)
         return

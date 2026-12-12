@@ -308,8 +308,8 @@ mod tests {
         let fixture = TestWal::new();
         let mut log = InputWal::create(&fixture.0, "BTC_USDT", 7, 1, 16, 0).unwrap().with_segment_bytes(segment);
         for seq in 1..=count {
-            while !log.has_capacity().unwrap() { std::thread::sleep(Duration::from_millis(1)); }
-            log.append(seq, 1000 + seq, &cancel(seq)).unwrap();
+            // A full ring refuses the append (the engine answers "busy"); a fixture waits for the writer instead.
+            while log.append(seq, 1000 + seq, &cancel(seq)).is_err() { std::thread::sleep(Duration::from_millis(1)); }
         }
         log.finish().unwrap();
         fixture

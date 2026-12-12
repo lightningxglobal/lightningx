@@ -147,6 +147,12 @@ jq -e --slurpfile op "$RUN/op.json" --slurpfile before "$RUN/before.json" '
 
 **业务验收**：查看原 OMS 订阅上的真实流量。按品种、回报流及其业务序号检查交接前后连续、没有缺号或重复；抽查跨边界的委托和撤单，若有成交，按成交号核对双方委托及成交数量。确认业务继续时新主和备机的处理位置在推进，回报延迟和积压回落到本机正常水平。交接时旧主暂停定序，回报间隔可能变长。没有业务流量时记录“角色验收完成，业务回报待验证”，在下一笔真实业务或获准的测试流量后补验。将操作编号、前后状态、操作结果和对账区间附入变更单。
 
+### WAL 分段与保留
+
+WAL 按段滚动：第一段是 `<流号>.wal`，之后是 `<流号>.wal.<首序号>`，每段自带头和位置文件。段满（`MATCHER_WAL_SEGMENT_BYTES`，默认 256 MiB）后，写入方等当前段全部落盘再开新段，所以段内记录总是完整的。备机每次存快照后，删除只含已被最老保留快照覆盖的旧段，最新段永不删；没有可用快照就不删。`repair-input-wal`、`verify-input-wal` 的路径参数仍填基础路径。
+
+**不可回退点：** 一旦发生过滚动，旧版本（只认单文件）只能读到第一段，不能回退到分段前的版本；备机需要的最早序号被删后也不能从更早的快照恢复。
+
 ### 主撮合崩溃后接管（同机备机提升）
 
 只用于主撮合进程已经死亡或已被隔离的情形，计划内切换仍用 `/upgrade`、`/role`。确认旧主已停后：
@@ -162,7 +168,7 @@ curl -X POST 127.0.0.1:9061/takeover -d '{"id":"tk-1","epoch":<当前 authority.
 掉电或内核崩溃后，WAL 文件尾可能有写了一半的记录或补零的区域，`verify-input-wal` 和恢复会因此报错。只有**两个撮合进程都已停止**（没有任何进程持有该币对的 WAL 写锁）时才能修复。先只看报告：
 
 ```bash
-exchange-engine repair-input-wal /path/10000.wal BTC_USDT 731 1
+exchange-engine repair-input-wal /path/10000.wal BTC_USDT 731
 # last_sequence=… durable_sequence=… kept_bytes=… discarded_bytes=… applied=false
 ```
 

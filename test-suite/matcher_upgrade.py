@@ -77,7 +77,16 @@ def crash_takeover(args, root, api, status, initial, senders, observer, secondar
             child.wait(timeout=30)
         except sp.TimeoutExpired:
             child.kill()
-    final = status()['b']['seq']
+    # Inputs the senders published before they stopped may still be queued; wait until the
+    # assigned sequence stays put for three seconds and the matcher has applied all of it.
+    quiet = [None, 0.0]
+    def settled():
+        now = status()['b']
+        if now['assigned'] != quiet[0]:
+            quiet[:] = [now['assigned'], time.monotonic()]
+            return None
+        return now['seq'] if now['seq'] == now['assigned'] and time.monotonic() - quiet[1] >= 3 else None
+    final = wait(settled, 'new primary to apply every queued input', timeout=120)
     try:
         wait(lambda: status()['b']['durable'] == final, 'new primary WAL durable')
     except TimeoutError:

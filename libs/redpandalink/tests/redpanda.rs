@@ -172,3 +172,46 @@ fn close_reports_unconfirmed_records() {
         }
     );
 }
+
+#[test]
+#[ignore = "requires an empty one-partition Redpanda topic in REDPANDALINK_TEST_LAST_TOPIC"]
+fn last_record_reports_the_tail_without_touching_group_offsets() {
+    let brokers = std::env::var("REDPANDALINK_TEST_BROKERS").unwrap();
+    let topic = std::env::var("REDPANDALINK_TEST_LAST_TOPIC").unwrap();
+    let hosts = vec![brokers.clone()];
+    let probe = || redpandalink::last_record(&hosts, &topic, 0, Duration::from_secs(10));
+    assert!(probe().unwrap().is_none(), "the topic must start empty");
+
+    let mut publisher = Publisher::new(PublisherConfig {
+        brokers: hosts.clone(),
+        streams: BTreeMap::from([(
+            5,
+            Target {
+                topic: topic.clone(),
+                partition: 0,
+            },
+        )]),
+        delivery_timeout: Duration::from_secs(5),
+        warn_watermark: 0,
+    })
+    .unwrap();
+    for n in 0u8..3 {
+        publisher.append(5, 1, &[n; 8]).unwrap();
+    }
+    wait_for(|| (publisher.stats().delivered == 3).then_some(()));
+    let tail = probe().unwrap().unwrap();
+    assert_eq!((tail.offset, tail.stream, tail.kind), (2, 5, 1));
+    assert_eq!(tail.value, vec![2; 8]);
+
+    // A probe is not a reader: a group that never committed has no position.
+    let group: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .set("group.id", format!("{topic}-untouched"))
+        .create()
+        .unwrap();
+    let mut asked = TopicPartitionList::new();
+    asked.add_partition(&topic, 0);
+    let committed = group.committed_offsets(asked, Duration::from_secs(5)).unwrap();
+    assert_eq!(committed.elements()[0].offset(), Offset::Invalid);
+    publisher.close(Duration::from_secs(5)).unwrap();
+}

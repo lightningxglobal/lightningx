@@ -128,6 +128,7 @@ def promote_secondary(args, root, env, start, initial, senders, observer, second
     extra = dict(AERON_DIR=str(root/'ipc2'))
     observer2 = start('observer2', [args.probe, 'observe'], extra, cwd=phase)
     wait(lambda: (phase/'observer-ready').exists(), 'observer on the promoted engine')
+    (phase/'maker-accepted').touch()
     senders2 = [start(f'oms2-{i}', [args.probe, str(i)], extra, cwd=phase) for i in range(2)]
     time.sleep(8)
     (phase/'stop').touch()

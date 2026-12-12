@@ -231,10 +231,149 @@ fn receiver(client: Arc<AeronClient>) {
     }
 }
 
+
+/// `probe load RATE COUNT WARMUP SEND_CPU RECV_CPU`: paced mixed load for the WAL cost comparison.
+/// Each 20 commands are 10 resting buys, one sell that fills the best of them, and 9 cancels.
+fn load(client: Arc<AeronClient>, args: &[String]) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let num = |i: usize| args[i].parse::<u64>().unwrap();
+    let (rate, count, warmup) = (num(0), num(1) as usize, num(2) as usize);
+    let (send_cpu, recv_cpu) = (num(3) as usize, num(4) as usize);
+    let cycles = (count + warmup).div_ceil(20);
+    let warm_cycles = warmup.div_ceil(20);
+    #[cfg(target_os = "linux")]
+    let pin = |cpu: usize| unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        assert_eq!(libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set), 0, "pin to CPU {cpu}");
+    };
+    #[cfg(not(target_os = "linux"))]
+    let pin = |_cpu: usize| {};
+    let sending_done = Arc::new(AtomicBool::new(false));
+    let retries = Arc::new(AtomicU64::new(0));
+    let ready = Arc::new(AtomicBool::new(false));
+    let receiver = {
+        let (client, done, ready) = (client.clone(), sending_done.clone(), ready.clone());
+        std::thread::spawn(move || {
+            pin(recv_cpu);
+            let accept = Rc::new(RefCell::new(vec![0i64; cycles * 10]));
+            let cancel = Rc::new(RefCell::new(vec![0i64; cycles * 10]));
+            let seen = Rc::new(RefCell::new(0usize));
+            let (a, c, n) = (accept.clone(), cancel.clone(), seen.clone());
+            let mut updates = client.add_subscription(IPC, 200, 256, move |frame: &[u8]| {
+                let now = timestamp();
+                let m = sbe::decode_order_update(frame).unwrap();
+                let slot = (m.order_id - BASE) as usize;
+                match m.kind {
+                    1 => { a.borrow_mut()[slot] = now; *n.borrow_mut() += 1; }
+                    4 => { c.borrow_mut()[slot] = now; *n.borrow_mut() += 1; }
+                    _ => {}
+                }
+            }, NoopLifecycle).unwrap();
+            // The engine requires a trade subscriber; this load discards what it reads.
+            let mut trades = client.add_subscription(IPC, 3, 256, |_: &[u8]| {}, NoopLifecycle).unwrap();
+            let expected = cycles * 19;
+            let mut last = (0usize, Instant::now());
+            let mut flagged = false;
+            loop {
+                client.do_work();
+                updates.poll();
+                trades.poll();
+                if !flagged && updates.is_connected() && trades.is_connected() {
+                    ready.store(true, Ordering::Release);
+                    flagged = true;
+                }
+                let got = *seen.borrow();
+                if got >= expected { break; }
+                if got != last.0 { last = (got, Instant::now()); }
+                if done.load(Ordering::Acquire) && last.1.elapsed() > Duration::from_secs(20) { break; }
+            }
+            let (accept, cancel) = (accept.borrow().clone(), cancel.borrow().clone());
+            (accept, cancel)
+        })
+    };
+    while !ready.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(1)); }
+    pin(send_cpu);
+    let mut publisher = DeskOrderPublisher::new(client.clone(), IPC, 10000).unwrap();
+    // Wait for the engine to see the publication before the clock starts.
+    let connected = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < connected { publisher.do_work(); std::thread::sleep(Duration::from_millis(1)); }
+    let mut send_accept = vec![0i64; cycles * 10];
+    let mut send_cancel = vec![0i64; cycles * 10];
+    let period_ns = 1_000_000_000.0 / rate as f64;
+    let begin = timestamp();
+    let mut sent = 0u64;
+    let mut offer = |publisher: &mut DeskOrderPublisher, cancel: Option<u64>, order: Option<(u64, u8, i64)>| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            publisher.do_work();
+            let result = match (cancel, order) {
+                (Some(order_id), _) => publisher.publish_cancel(&CancelOrderRequest {
+                    order_id, participant_id: 13, response_stream_id: 200, _pad: [0; 4] }),
+                (_, Some((id, side, price))) => publisher.publish_new_order(&NewOrderRequest {
+                    client_order_id: id, participant_id: 13, price_ticks: price, quantity_lots: LOTS, side,
+                    time_in_force: 0, reduce_only: 0, response_stream_id: 200, _pad: [0; 9], symbol: SYMBOL }),
+                _ => unreachable!(),
+            };
+            if result.is_ok() { return; }
+            retries.fetch_add(1, Ordering::Relaxed);
+            assert!(Instant::now() < deadline, "input stalled");
+        }
+    };
+    for cycle in 0..cycles {
+        for step in 0..20 {
+            let due = begin + (sent as f64 * period_ns) as i64;
+            while timestamp() < due { std::hint::spin_loop(); }
+            let now = timestamp();
+            match step {
+                0..=9 => {
+                    send_accept[cycle * 10 + step] = now;
+                    offer(&mut publisher, None, Some((BASE + (cycle * 10 + step) as u64, 0, 4_999_000 + step as i64)));
+                }
+                10 => offer(&mut publisher, None, Some((3 * BASE + cycle as u64, 1, 4_999_009))),
+                _ => {
+                    let k = step - 11;
+                    send_cancel[cycle * 10 + k] = now;
+                    offer(&mut publisher, Some(BASE + (cycle * 10 + k) as u64), None);
+                }
+            }
+            sent += 1;
+        }
+    }
+    let sent_at = timestamp();
+    sending_done.store(true, Ordering::Release);
+    let (accept, cancel) = receiver.join().unwrap();
+    let mut errors = 0u64;
+    let mut lat = |sent: &[i64], got: &[i64], ks: &[usize]| {
+        let mut v = Vec::new();
+        for cycle in warm_cycles..cycles {
+            for &k in ks {
+                let i = cycle * 10 + k;
+                if got[i] == 0 { errors += 1; continue; }
+                v.push((got[i] - sent[i]) as f64 / 1000.0);
+            }
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v
+    };
+    let accepts = lat(&send_accept, &accept, &(0..10).collect::<Vec<_>>());
+    let cancels = lat(&send_cancel, &cancel, &(0..9).collect::<Vec<_>>());
+    let q = |v: &[f64], p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)];
+    let drained = cancel.iter().chain(accept.iter()).copied().max().unwrap_or(sent_at);
+    println!("load rate={rate} commands={} errors={errors} publish_retries={} sent_per_s={:.0} completed_per_s={:.0} drain_us={:.1}",
+        cycles * 20, retries.load(Ordering::Relaxed), sent as f64 * 1e9 / (sent_at - begin) as f64,
+        sent as f64 * 1e9 / (drained - begin) as f64, (drained - sent_at) as f64 / 1000.0);
+    for (name, v) in [("accepted", &accepts), ("cancelled", &cancels)] {
+        println!("{name}: n={} p50={:.3} p90={:.3} p99={:.3} p99.9={:.3} max={:.3} us",
+            v.len(), q(v, 0.5), q(v, 0.9), q(v, 0.99), q(v, 0.999), v[v.len() - 1]);
+    }
+}
+
 fn main() {
     let client = Arc::new(AeronClient::new(&std::env::var("AERON_DIR").unwrap()).unwrap());
     match std::env::args().nth(1).as_deref() {
         Some("observe") => receiver(client),
+        Some("load") => load(client, &std::env::args().skip(2).collect::<Vec<_>>()),
         Some("0") => sender(0, client),
         Some("1") => sender(1, client),
         _ => panic!("expected observe, 0, or 1"),

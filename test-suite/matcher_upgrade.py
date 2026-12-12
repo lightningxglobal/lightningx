@@ -263,6 +263,13 @@ def drill(args, root, cleanup):
     status = wait(booted, 'control plane')
     assert all(not status[s]['primary'] for s in initial)
     assert api('bootstrap', dict(id='init', slot='a', epoch=0))['phase'] == 'done'
+    if args.load:
+        rate, count = args.load.split(',')
+        wait(lambda: api('status')['BTC_USDT']['a']['accepting'], 'primary accepting')
+        report = sp.check_output([args.probe, 'load', rate, count, '10000', *args.load_cpus.split(',')],
+                                 cwd=root, env=env, text=True, timeout=900)
+        print(report, end='', flush=True)
+        return
     if args.cancel_blocked_drain:
         (root/'defer-trades').touch()
     observer = start('observer', [args.probe, 'observe'])
@@ -440,6 +447,8 @@ def main():
     parser.add_argument('--env', action='append', default=[], metavar='K=V', help='extra environment for every drill process')
     parser.add_argument('--redpanda', action='store_true', help='replicate the WAL to a throwaway Redpanda and follow it with a secondary')
     parser.add_argument('--promote', action='store_true', help='with --redpanda: lose machine 1 and promote the secondary')
+    parser.add_argument('--load', metavar='RATE,COUNT', help='only measure: paced mixed load of COUNT commands at RATE per second against the primary')
+    parser.add_argument('--load-cpus', default='6,10', help='sender,receiver CPUs of --load')
     parser.add_argument('--crash-takeover', action='store_true', help='kill -9 the primary under load, then promote the standby with /takeover')
     parser.add_argument('--cores', help='optional a,b worker CPU numbers')
     parser.add_argument('--sequence-core', type=int, help='CPU for the active sequencer')

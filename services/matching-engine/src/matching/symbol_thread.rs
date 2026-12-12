@@ -390,7 +390,21 @@ pub(crate) fn spawn_symbol_thread(
                         pair.stop_intake(seq).expect("stop sequencer intake");
                     }
                     admin.serve(|req| {
-                        use anyhow::ensure;
+                        use anyhow::{Context, ensure};
+                        let backfilled;
+                        let req = if req["cmd"] == "backfill" {
+                            // Crash takeover: the old writer is gone. Make the WAL file contain everything
+                            // this standby already executed, so promotion can resume at exactly `seq`.
+                            ensure!(!pair.owns_writer(), "backfill requires standby");
+                            let source = dr_source.as_ref().context("backfill requires a standby input source")?;
+                            let path = wal_dir.as_ref().context("missing WAL directory")?
+                                .join(format!("{}.wal", orders_stream_for_symbol(&symbol)));
+                            let report = wal::backfill(&path, &symbol, history.unwrap(), 1, seq, |s| source.recent(s))?;
+                            tracing::warn!("[{symbol}] takeover backfill: WAL now ends at {}, cut {} bytes of damaged tail",
+                                report.last, report.discarded_bytes);
+                            backfilled = serde_json::json!({"cmd":"status"});
+                            &backfilled
+                        } else { req };
                         let drained = !pending_outputs.load(std::sync::atomic::Ordering::Relaxed);
                         if req["cmd"] == "snapshot" {
                             ensure!(!pair.owns_writer(), "snapshot requires standby");

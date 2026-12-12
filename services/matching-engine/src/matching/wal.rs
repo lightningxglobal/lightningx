@@ -398,6 +398,7 @@ impl Frame {
         frame
     }
     pub(super) fn body(&self) -> &[u8] { &self.bytes[..usize::from(self.len)] }
+    pub(super) fn empty() -> Self { Self { len: 0, bytes: [0; MAX_FRAME] } }
 }
 
 fn invalid(message: &'static str) -> io::Error {

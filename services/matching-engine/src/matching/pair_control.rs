@@ -24,6 +24,7 @@ pub(super) struct PairRuntime {
     epoch: u64,
     cut: u64,
     boundaries: Value,
+    takeover: bool,
     shadow_error: Option<String>,
     close_error: Option<String>,
     client: Arc<AeronClient>,
@@ -40,7 +41,7 @@ impl PairRuntime {
     pub(super) fn new(client: Arc<AeronClient>, control: PathBuf, wal_dir: PathBuf, symbol: String,
         slot: usize, stream: i32, history: u64, core: usize) -> Self {
         Self { phase: Phase::Standby, input: None, wal: None, publication: None, writer: None,
-            id: String::new(), epoch: 0, cut: 0, boundaries: Value::Null, shadow_error: None, close_error: None,
+            id: String::new(), epoch: 0, cut: 0, boundaries: Value::Null, takeover: false, shadow_error: None, close_error: None,
             client, control, wal_dir, symbol, slot, stream, history, core }
     }
 
@@ -194,8 +195,12 @@ impl PairRuntime {
                     ensure!(grant["owner"] == role && grant["epoch"] == epoch && grant["cuts"][&self.symbol] == seq
                         && cut == Some(seq) && self.id == id, "grant differs from prepared operation and cut");
                     if self.phase != Phase::Armed {
+                        // Takeover after a crash: there is no old primary to cover the cut with.
+                        // The admin tool has verified the old writer is gone and the WAL was backfilled.
+                        let takeover = req["takeover"] == true && self.phase == Phase::Prepared;
                         ensure!(self.epoch.checked_add(1) == Some(epoch) &&
-                            (self.phase == Phase::Covered || (epoch == 1 && seq == 0 && self.phase == Phase::Prepared)), "unverified promotion");
+                            (self.phase == Phase::Covered || takeover || (epoch == 1 && seq == 0 && self.phase == Phase::Prepared)), "unverified promotion");
+                        self.takeover = takeover;
                         self.check_shadow()?;
                         let next_depth = req["depth"].as_u64().context("missing depth sequence")?;
                         let writer = control::lock(&self.control.join(format!("{}.writer.lock", self.symbol)))?;
@@ -217,7 +222,7 @@ impl PairRuntime {
                     ensure!(same && matches!(self.phase, Phase::Armed | Phase::Active) && cut == Some(self.cut), "stale activation");
                     if self.phase == Phase::Armed {
                         self.check_shadow()?;
-                        if epoch > 1 {
+                        if epoch > 1 && !self.takeover {
                             let input = self.input.as_mut().unwrap();
                             ensure!(input.cover(&self.boundaries)?, "input does not cover cut");
                             if let Err(error) = input.start_audit(&self.control, id, &self.symbol, self.history,

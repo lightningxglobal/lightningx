@@ -3,6 +3,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recent_frames_keep_only_the_newest_window() {
+        use lightning_transport::wire::sbe::CancelOrderRequest;
+        let frame = |seq: u64| wal::Frame::new(seq, 10 + seq, &InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: seq, participant_id: 1, response_stream_id: 2, _pad: [0; 4] }));
+        let mut ring = RecentFrames::with_bytes(4 * std::mem::size_of::<wal::Frame>());
+        assert!(ring.get(1).is_none());
+        for seq in 1..=6 { ring.record(frame(seq)); }
+        assert!(ring.get(2).is_none(), "overwritten");
+        assert_eq!(read_stamp(ring.get(3).unwrap().body()), Some((3, 13)));
+        assert_eq!(read_stamp(ring.get(6).unwrap().body()), Some((6, 16)));
+        assert!(ring.get(7).is_none());
+    }
+
+    #[test]
     fn sequence_and_business_time_survive_the_handoff() {
         let mut header = [0; 16];
         write_stamp(&mut header, 41, 123456);
@@ -147,8 +161,42 @@ pub(super) fn managed_receiver(client: Arc<AeronClient>, dir: PathBuf, orders: i
 
 /// Keep one out-of-order live input while the local log supplies its missing prefix.
 /// An idle primary may never send another input, so also inspect the log on idle.
+/// The most recent frames the standby executed, kept so a takeover can persist
+/// what the dead primary's WAL writer had not yet written. Sized once at start.
+pub(super) struct RecentFrames {
+    slots: Box<[wal::Frame]>,
+}
+
+pub(super) const DEFAULT_TAKEOVER_BUFFER_BYTES: usize = 32 << 20;
+
+impl RecentFrames {
+    pub(super) fn with_bytes(bytes: usize) -> Self {
+        let count = (bytes / std::mem::size_of::<wal::Frame>()).max(1);
+        let slots = vec![wal::Frame::empty(); count].into_boxed_slice();
+        Self { slots }
+    }
+
+    pub(super) fn from_env() -> Self {
+        Self::with_bytes(std::env::var("MATCHER_TAKEOVER_BUFFER_BYTES").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_TAKEOVER_BUFFER_BYTES))
+    }
+
+    pub(super) fn record(&mut self, frame: wal::Frame) {
+        if let Some((seq, _)) = read_stamp(frame.body()) {
+            let index = seq as usize % self.slots.len();
+            self.slots[index] = frame;
+        }
+    }
+
+    pub(super) fn get(&self, seq: u64) -> Option<wal::Frame> {
+        let frame = self.slots[seq as usize % self.slots.len()];
+        (read_stamp(frame.body())?.0 == seq).then_some(frame)
+    }
+}
+
 pub(super) struct RecoveringInput<F> {
     receive: F,
+    recent: RecentFrames,
     pending: Option<(u64, u64, InboundMsg)>,
     reader: wal::WalReader,
     overlap: wal::WalReader,
@@ -158,14 +206,22 @@ pub(super) struct RecoveringInput<F> {
 
 impl<F: FnMut() -> Option<(u64, u64, InboundMsg)>> RecoveringInput<F> {
     pub(super) fn new(receive: F, reader: wal::WalReader, overlap: wal::WalReader) -> Self {
-        Self { receive, pending: None, reader, overlap, next_idle_check: std::time::Instant::now(), joining: true }
+        Self { receive, recent: RecentFrames::from_env(), pending: None, reader, overlap, next_idle_check: std::time::Instant::now(), joining: true }
     }
 
     pub(super) fn sync_through(&mut self, seq: u64) -> std::io::Result<()> {
         self.reader.sync_through(seq)
     }
 
+    pub(super) fn recent(&self, seq: u64) -> Option<wal::Frame> { self.recent.get(seq) }
+
     pub(super) fn poll(&mut self, last: u64) -> std::io::Result<Option<(u64, u64, InboundMsg)>> {
+        let record = self.poll_next(last)?;
+        if let Some((seq, ts, msg)) = &record { self.recent.record(wal::Frame::new(*seq, *ts, msg)); }
+        Ok(record)
+    }
+
+    fn poll_next(&mut self, last: u64) -> std::io::Result<Option<(u64, u64, InboundMsg)>> {
         if self.pending.is_none() { self.pending = (self.receive)(); }
         if let Some((seq, _, _)) = &self.pending {
             if *seq <= last {

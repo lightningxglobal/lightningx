@@ -39,7 +39,8 @@ pub(crate) fn order_outcome(
                 OrderReason::from_code(reject_reason).unwrap_or(OrderReason::EngineUnavailable);
             (reason.status(), Some(reason))
         }
-        OrderUpdateKind::TakerExecution => return None,
+        // A refused cancel leaves the order exactly as it was.
+        OrderUpdateKind::TakerExecution | OrderUpdateKind::CancelRejected => return None,
     })
 }
 

@@ -223,6 +223,12 @@ pub(crate) fn run_return_recv(
                     tracing::warn!("order update with unknown kind {} dropped", { msg.kind });
                     continue;
                 };
+                if kind == OrderUpdateKind::CancelRejected {
+                    // The engine refused the cancel before sequencing it: the order is unchanged
+                    // and still live, so there is no state to apply; the user may cancel again.
+                    tracing::warn!("cancel of order {order_id} refused by the engine (reason code {})", { msg.exact_reason });
+                    continue;
+                }
                 // The engine publishes a boot close on every response stream.
                 // OMS shards get only their own users from the dispatcher; a
                 // single desk preloads every user's orders, so only the desk

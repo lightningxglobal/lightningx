@@ -89,19 +89,59 @@ def crash_takeover(args, root, api, status, initial, senders, observer, secondar
     print('crash takeover verified', report.strip(), 'segments:', sorted(p.name for p in (root/'wal').glob('10000.wal*') if not p.name.endswith('position')), flush=True)
 
 
-def start_secondary(args, root, env, start):
+def start_secondary(args, root, env, start, promote=False):
     """A secondary on its own Aeron driver, as if on another machine: it only sees Redpanda and the copied origin snapshot."""
     import shutil
-    (root/'sec-wal').mkdir()
-    shutil.copytree(root/'wal/10000.origin', root/'sec-wal/10000.origin')
-    start('driver2', [args.driver], dict(AERON_DIR=str(root/'ipc2'), AERON_THREADING_MODE='SHARED',
-        LD_LIBRARY_PATH=str(args.driver.parent.parent/'lib'), AERON_IPC_TERM_BUFFER_LENGTH='64m'))
-    wait(lambda: (root/'ipc2/cnc.dat').exists(), 'second driver CnC')
+    if not (root/'sec-wal').exists():
+        (root/'sec-wal').mkdir()
+        shutil.copytree(root/'wal/10000.origin', root/'sec-wal/10000.origin')
+        (root/'dr-sec').mkdir()
+        start('driver2', [args.driver], dict(AERON_DIR=str(root/'ipc2'), AERON_THREADING_MODE='SHARED',
+            LD_LIBRARY_PATH=str(args.driver.parent.parent/'lib'), AERON_IPC_TERM_BUFFER_LENGTH='64m'))
+        wait(lambda: (root/'ipc2/cnc.dat').exists(), 'second driver CnC')
     extra = dict(AERON_DIR=str(root/'ipc2'), MATCHER_ROLE='secondary', MATCHER_WAL_DIR=str(root/'sec-wal'),
         MATCHER_DR_DIR=str(root/'dr-sec'), MATCHER_SECONDARY_SNAPSHOT_EVERY='3000', MATCHER_VERSION='sec')
-    extra.pop('MATCHER_CONTROL_DIR', None)
-    (root/'dr-sec').mkdir()
-    return start('secondary', [args.engine], extra)
+    if promote:
+        extra['MATCHER_PROMOTE'] = '1'
+    return start('promoted' if promote else 'secondary', [args.engine], extra)
+
+
+def promote_secondary(args, root, env, start, initial, senders, observer, secondary):
+    """Machine 1 is lost: kill its engines and OMS probes, promote the secondary, send fresh orders to it."""
+    time.sleep(3)
+    for child in (*initial.values(), *senders, observer):
+        child.kill()
+        child.wait(timeout=10)
+    secondary.terminate()
+    secondary.wait(timeout=30)
+    promoted = start_secondary(args, root, env, start, promote=True)
+    def announced():
+        assert promoted.poll() is None, 'promoted engine exited'
+        return 'PROMOTED to primary' in (root/'promoted.log').read_text(errors='replace')
+    wait(announced, 'promotion', timeout=90)
+    line = next(l for l in (root/'promoted.log').read_text(errors='replace').splitlines() if 'PROMOTED to primary' in l)
+    print(line.split('WARN')[-1].strip(), flush=True)
+    at = int(line.split('sequence ')[1].split(',')[0])
+    # Fresh OMS processes on the secondary's own driver, in an empty working directory.
+    phase = root/'phase2'
+    phase.mkdir()
+    extra = dict(AERON_DIR=str(root/'ipc2'))
+    observer2 = start('observer2', [args.probe, 'observe'], extra, cwd=phase)
+    wait(lambda: (phase/'observer-ready').exists(), 'observer on the promoted engine')
+    senders2 = [start(f'oms2-{i}', [args.probe, str(i)], extra, cwd=phase) for i in range(2)]
+    time.sleep(8)
+    (phase/'stop').touch()
+    for child in senders2:
+        child.wait(timeout=30)
+    observer2.wait(timeout=30)
+    promoted.terminate()
+    promoted.wait(timeout=30)
+    report = sp.check_output([args.engine, 'verify-input-wal', root/'sec-wal/10000.wal', 'BTC_USDT', '711'], text=True).strip()
+    final = int(report.split('=')[1])
+    published = int.from_bytes((root/'sec-wal/10000.wal.published').read_bytes(), 'little')
+    print(f'promoted at {at}; new WAL {report}; copied to Redpanda through {published}', flush=True)
+    assert final > at + 100, (at, final)
+    assert published == final, (published, final)
 
 
 def drill(args, root, cleanup):
@@ -157,9 +197,9 @@ def drill(args, root, cleanup):
         if cores[i]:
             worker_env[slot]['ENGINE_MATCH_CORES'] = cores[i]
 
-    def start(label, command, extra=None):
+    def start(label, command, extra=None, cwd=None):
         with (root/f'{label}.log').open('wb') as log:
-            child = sp.Popen(command, env=env | (extra or {}), cwd=root, stdout=log, stderr=log)
+            child = sp.Popen(command, env=env | (extra or {}), cwd=cwd or root, stdout=log, stderr=log)
         cleanup.callback(terminate, child)
         return child
 
@@ -257,6 +297,9 @@ def drill(args, root, cleanup):
         print('cancelled held primary at', pending['cuts']['BTC_USDT'], 'same-fill order update delivered', flush=True)
         (root/'defer-trades').unlink()
     wait(lambda: min(status()['a']['outputs']) > 100, 'output on both OMS streams')
+    if args.promote:
+        promote_secondary(args, root, env, start, initial, senders, observer, secondary)
+        return
     if args.crash_takeover:
         crash_takeover(args, root, api, status, initial, senders, observer, secondary)
         return
@@ -394,6 +437,7 @@ def main():
         parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
     parser.add_argument('--env', action='append', default=[], metavar='K=V', help='extra environment for every drill process')
     parser.add_argument('--redpanda', action='store_true', help='replicate the WAL to a throwaway Redpanda and follow it with a secondary')
+    parser.add_argument('--promote', action='store_true', help='with --redpanda: lose machine 1 and promote the secondary')
     parser.add_argument('--crash-takeover', action='store_true', help='kill -9 the primary under load, then promote the standby with /takeover')
     parser.add_argument('--cores', help='optional a,b worker CPU numbers')
     parser.add_argument('--sequence-core', type=int, help='CPU for the active sequencer')

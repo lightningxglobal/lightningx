@@ -421,7 +421,7 @@ fn header(symbol: &str, history: u64, first: u64) -> io::Result<[u8; 40]> {
     Ok(data)
 }
 
-const DEFAULT_SEGMENT_BYTES: u64 = 256 << 20;
+const DEFAULT_SEGMENT_BYTES: u64 = 1 << 30;
 
 /// First sequence recorded in the header of the base file, if it exists.
 fn base_first(base: &Path) -> Option<u64> {

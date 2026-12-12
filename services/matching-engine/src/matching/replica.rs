@@ -3,6 +3,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_input_applies_in_order_skips_repeats_and_stops_on_a_gap() {
+        use lightning_transport::wire::sbe::CancelOrderRequest;
+        let record = |seq: u64, order: u64| (seq, 10 + seq, InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: order, participant_id: 1, response_stream_id: 2, _pad: [0; 4] }));
+        let mut feed = std::collections::VecDeque::from([record(4, 4), record(5, 5), record(5, 5), record(6, 6), record(8, 8)]);
+        let mut input = RecoveringInput::remote(move || feed.pop_front());
+        assert_eq!(input.poll(5).unwrap().unwrap().0, 6); // 4 and 5 were applied before; repeats are skipped
+        assert!(input.poll(6).is_err()); // 8 after 6 is a gap
+
+        let mut conflict = RecoveringInput::remote({
+            let mut feed = std::collections::VecDeque::from([record(1, 1), record(1, 99)]);
+            move || feed.pop_front()
+        });
+        let first = conflict.poll(0).unwrap().unwrap();
+        conflict.recent.record(wal::Frame::new(first.0, first.1, &first.2));
+        assert!(conflict.poll(1).is_err()); // same sequence, different command
+    }
+
+    #[test]
     fn recent_frames_keep_only_the_newest_window() {
         use lightning_transport::wire::sbe::CancelOrderRequest;
         let frame = |seq: u64| wal::Frame::new(seq, 10 + seq, &InboundMsg::CancelOrder(CancelOrderRequest {
@@ -198,19 +217,45 @@ pub(super) struct RecoveringInput<F> {
     receive: F,
     recent: RecentFrames,
     pending: Option<(u64, u64, InboundMsg)>,
-    reader: wal::WalReader,
-    overlap: wal::WalReader,
+    reader: Option<wal::WalReader>,
+    overlap: Option<wal::WalReader>,
     next_idle_check: std::time::Instant,
     joining: bool,
 }
 
 impl<F: FnMut() -> Option<(u64, u64, InboundMsg)>> RecoveringInput<F> {
     pub(super) fn new(receive: F, reader: wal::WalReader, overlap: wal::WalReader) -> Self {
-        Self { receive, recent: RecentFrames::from_env(), pending: None, reader, overlap, next_idle_check: std::time::Instant::now(), joining: true }
+        Self { receive, recent: RecentFrames::from_env(), pending: None, reader: Some(reader), overlap: Some(overlap), next_idle_check: std::time::Instant::now(), joining: true }
+    }
+
+    /// A secondary on another machine has no WAL file: its only source is the feed.
+    pub(super) fn remote(receive: F) -> Self {
+        Self { receive, recent: RecentFrames::from_env(), pending: None, reader: None, overlap: None,
+            next_idle_check: std::time::Instant::now(), joining: false }
     }
 
     pub(super) fn sync_through(&mut self, seq: u64) -> std::io::Result<()> {
-        self.reader.sync_through(seq)
+        match &mut self.reader { Some(reader) => reader.sync_through(seq), None => Ok(()) }
+    }
+
+    /// Same cursor rule as the file path: apply the next sequence, skip repeats after
+    /// checking them against what was applied, stop on a gap.
+    fn poll_remote(&mut self, last: u64) -> std::io::Result<Option<(u64, u64, InboundMsg)>> {
+        loop {
+            let Some(record) = (self.receive)() else { return Ok(None) };
+            if record.0 > last {
+                if !is_next(last, record.0) {
+                    return Err(std::io::Error::other(format!("secondary input gap: after {last} received {}", record.0)));
+                }
+                return Ok(Some(record));
+            }
+            if let Some(known) = self.recent.get(record.0) {
+                let mut again = [0; 88];
+                let n = frame_len(&record.2);
+                encode(&mut again[..n], record.0, record.1, &record.2);
+                if known.body() != &again[..n] { return Err(std::io::Error::other("conflicting repeated input")); }
+            }
+        }
     }
 
     pub(super) fn recent(&self, seq: u64) -> Option<wal::Frame> { self.recent.get(seq) }
@@ -222,11 +267,12 @@ impl<F: FnMut() -> Option<(u64, u64, InboundMsg)>> RecoveringInput<F> {
     }
 
     fn poll_next(&mut self, last: u64) -> std::io::Result<Option<(u64, u64, InboundMsg)>> {
+        if self.reader.is_none() { return self.poll_remote(last); }
         if self.pending.is_none() { self.pending = (self.receive)(); }
         if let Some((seq, _, _)) = &self.pending {
             if *seq <= last {
                 let live = self.pending.as_ref().unwrap();
-                let wal = self.overlap.read_through(live.0)?;
+                let wal = self.overlap.as_mut().unwrap().read_through(live.0)?;
                 if let Some(wal) = wal {
                     compare_overlap(live, &wal)?;
                     self.pending.take();
@@ -239,7 +285,7 @@ impl<F: FnMut() -> Option<(u64, u64, InboundMsg)>> RecoveringInput<F> {
             return Ok(None);
         }
         for _ in 0..4096 {
-            match self.reader.next(true)? {
+            match self.reader.as_mut().unwrap().next(true)? {
                 Some(record) if record.0 > last => {
                     if !is_next(last, record.0) { return Err(std::io::Error::other("WAL recovery gap")); }
                     if let Some(live) = &self.pending

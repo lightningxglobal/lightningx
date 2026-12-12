@@ -211,14 +211,23 @@ pub(super) fn spawn(config: Config) -> std::io::Result<Handle> {
     Ok(Handle { stop, status, thread: Some(thread) })
 }
 
-/// Start replication when `MATCHER_REDPANDA_BROKERS` is set (comma separated).
-/// The topic `<MATCHER_REDPANDA_WAL_TOPIC_PREFIX or "matcher-wal">-<history>-<symbol>` must already exist.
-pub(super) fn from_env(base: PathBuf, symbol: &str, history: u64, epoch: u64) -> Option<Handle> {
+/// Brokers from `MATCHER_REDPANDA_BROKERS` (comma separated); `None` leaves replication off.
+pub(super) fn brokers_from_env() -> Option<Vec<String>> {
     let brokers: Vec<String> = std::env::var("MATCHER_REDPANDA_BROKERS").ok()?
         .split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-    if brokers.is_empty() { return None; }
+    (!brokers.is_empty()).then_some(brokers)
+}
+
+/// `<MATCHER_REDPANDA_WAL_TOPIC_PREFIX or "matcher-wal">-<history>-<symbol>`; it must already exist.
+pub(super) fn topic(history: u64, symbol: &str) -> String {
     let prefix = std::env::var("MATCHER_REDPANDA_WAL_TOPIC_PREFIX").unwrap_or_else(|_| "matcher-wal".into());
-    let config = Config { brokers, topic: format!("{prefix}-{history}-{symbol}"), base, symbol: symbol.to_owned(), history, epoch };
+    format!("{prefix}-{history}-{symbol}")
+}
+
+/// Start replication when `MATCHER_REDPANDA_BROKERS` is set.
+pub(super) fn from_env(base: PathBuf, symbol: &str, history: u64, epoch: u64) -> Option<Handle> {
+    let brokers = brokers_from_env()?;
+    let config = Config { brokers, topic: topic(history, symbol), base, symbol: symbol.to_owned(), history, epoch };
     match spawn(config) {
         Ok(handle) => Some(handle),
         Err(error) => { tracing::error!("[{symbol}] cannot start WAL publisher: {error}"); None }
@@ -425,5 +434,35 @@ mod tests {
         let stale = spawn(config(2)).unwrap();
         wait(&|| stale.status.stale_epoch.load(Ordering::Relaxed));
         stale.shutdown();
+    }
+    #[test]
+    #[ignore = "requires the wal-pub-test-rp Redpanda container"]
+    fn a_secondary_feed_reads_what_the_publisher_sent_and_resumes_from_a_saved_offset() {
+        use super::super::secondary_feed::RedpandaFeed;
+        let topic = format!("wal-test-{}", uuid::Uuid::new_v4());
+        assert!(std::process::Command::new("docker").args(["exec", "wal-pub-test-rp", "rpk", "topic", "create", &topic,
+            "-p", "1", "-X", "brokers=127.0.0.1:49092"]).status().unwrap().success());
+        let fixture = wal(40, 12 * 53);
+        let publisher = spawn(Config { brokers: vec!["127.0.0.1:49092".into()], topic: topic.clone(), base: fixture.0.clone(),
+            symbol: "BTC_USDT".into(), history: 7, epoch: 1 }).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while publisher.status.sent.load(Ordering::Relaxed) < 40 { assert!(std::time::Instant::now() < end); std::thread::sleep(Duration::from_millis(50)); }
+        publisher.shutdown();
+        let read = |offset: i64, until: u64| {
+            let mut feed = RedpandaFeed::open(vec!["127.0.0.1:49092".into()], topic.clone(), "g".into(), offset).unwrap();
+            let (mut seen, end) = (Vec::new(), std::time::Instant::now() + Duration::from_secs(30));
+            while seen.last().copied().unwrap_or(0) < until {
+                assert!(std::time::Instant::now() < end, "timed out");
+                match feed.next().unwrap() { Some(r) => seen.push(r.0), None => std::thread::sleep(Duration::from_millis(5)) }
+            }
+            (seen, feed)
+        };
+        let (all, feed) = read(0, 40);
+        assert_eq!(all, (1..=40).collect::<Vec<_>>());
+        let resume = feed.offset_for(25).expect("batch holding 25 is remembered");
+        let (rest, _) = read(resume, 40);
+        assert_eq!(rest.last(), Some(&40));
+        assert!(rest.contains(&25) || rest[0] <= 26, "resumes at or before the next record");
+        assert!(rest.windows(2).all(|w| w[1] == w[0] + 1));
     }
 }

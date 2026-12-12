@@ -9,6 +9,7 @@ mod guards;
 mod publish;
 mod replica;
 mod wal_publisher;
+mod secondary_feed;
 mod snapshot_gate;
 mod dr_snapshot;
 mod streams;

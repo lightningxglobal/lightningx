@@ -80,14 +80,15 @@ pub(crate) fn spawn_symbol_thread(
             pin_current_thread_to_core("ENGINE_MATCH_CORES", core_index, "matching");
             let snapshot_pool_thread = pool; // T4: PG handle for periodic save
             let client = Arc::new(AeronClient::new(&aeron_dir()).expect("AeronClient"));
-            let standby = role.as_deref() == Some("standby") || slot.is_some();
+            let secondary = role.as_deref() == Some("secondary");
+            let standby = role.as_deref() == Some("standby") || secondary || slot.is_some();
             let mut subscriber = (!standby).then(|| AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
                 .unwrap_or_else(|e| panic!("[{symbol}] subscriber: {e}")));
             let replica_session_file = wal_dir.as_ref().map(|dir| dir.join(format!("{orders_stream}.session")));
-            let replica_session = if standby && slot.is_none() { replica_session_file.as_ref().map(|path|
+            let replica_session = if standby && slot.is_none() && !secondary { replica_session_file.as_ref().map(|path|
                 std::fs::read_to_string(path).expect("read WAL source session").parse().expect("WAL source session"))
             } else { None };
-            let mut replica_rx = (standby && slot.is_none()).then(|| replica::receiver(&client, -orders_stream, history, replica_session));
+            let mut replica_rx = (standby && slot.is_none() && !secondary).then(|| replica::receiver(&client, -orders_stream, history, replica_session));
             let replica_pub = (role.as_deref() == Some("primary")).then(|| client
                 .add_exclusive_publication("aeron:ipc", -orders_stream).expect("replica IPC publication"));
             let mut seq = 0u64;
@@ -242,6 +243,10 @@ pub(crate) fn spawn_symbol_thread(
             let mut last_trade_ticks: i64 = 0;
             let mut halted = halted;
             let mut dr_source = None;
+            let secondary_snapshot_every: u64 = std::env::var("MATCHER_SECONDARY_SNAPSHOT_EVERY").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(1_000_000);
+            let mut next_secondary_snapshot = 0u64;
+            let mut secondary_feed: Option<std::rc::Rc<std::cell::RefCell<secondary_feed::RedpandaFeed>>> = None;
             let mut dr_store = None;
             if let Some(wal_dir) = std::env::var_os("MATCHER_WAL_DIR").map(PathBuf::from) {
                 let history = std::env::var("MATCHER_WAL_HISTORY").expect("WAL history id")
@@ -286,8 +291,11 @@ pub(crate) fn spawn_symbol_thread(
                     let initial = dr_snapshot::latest(&origin, &id).expect("read WAL origin").expect("missing WAL origin");
                     assert_eq!(initial.sequence, 0, "invalid WAL origin sequence");
                     let saved = dr_snapshot::latest(&dir, &id).expect("read standby snapshot").unwrap_or(initial);
-                    let mut reader = wal::WalReader::open_from(&path, &symbol, history, saved.sequence).expect("open standby input WAL");
-                    reader.advance_to(saved.sequence).expect("snapshot not covered by WAL");
+                    let mut files = (!secondary).then(|| {
+                        let mut reader = wal::WalReader::open_from(&path, &symbol, history, saved.sequence).expect("open standby input WAL");
+                        reader.advance_to(saved.sequence).expect("snapshot not covered by WAL");
+                        reader
+                    });
                     assert_eq!(saved.outputs.len(), ou_seqs.len(), "snapshot output stream count");
                     engine = MatchingEngine::from_fifo(PoolConfig::default(), &saved.book).expect("restore standby book");
                     uid_map = saved.routes;
@@ -301,12 +309,28 @@ pub(crate) fn spawn_symbol_thread(
                     breaker.window_open_ticks = saved.window_open;
                     breaker.halted_until_ns = saved.halted_until;
                     tracing::info!("[{symbol}] restored standby snapshot at {seq}");
-                    let overlap = wal::WalReader::open_from(&path, &symbol, history, saved.sequence).expect("open WAL overlap cursor");
-                    let receive = match slot {
-                        Some(s) => replica::managed_receiver(client.clone(), wal_dir.clone(), orders_stream, s, history),
-                        None => Box::new(replica_rx.take().unwrap()),
-                    };
-                    dr_source = Some(replica::RecoveringInput::new(receive, reader, overlap));
+                    next_secondary_snapshot = seq + secondary_snapshot_every;
+                    if secondary {
+                        // No WAL file and no Aeron here: Redpanda is the only input.
+                        let brokers = wal_publisher::brokers_from_env().expect("secondary needs MATCHER_REDPANDA_BROKERS");
+                        let start = secondary_feed::load_offset(&dir).expect("read secondary resume offset")
+                            .filter(|(at, _)| *at <= saved.sequence).map_or(0, |(_, offset)| offset);
+                        let feed = std::rc::Rc::new(std::cell::RefCell::new(secondary_feed::RedpandaFeed::open(
+                            brokers, wal_publisher::topic(history, &symbol), format!("matcher-secondary-{symbol}"), start)
+                            .expect("open secondary Redpanda input")));
+                        let reading = feed.clone();
+                        secondary_feed = Some(feed);
+                        dr_source = Some(replica::RecoveringInput::remote(Box::new(move || reading.borrow_mut().next()
+                            .unwrap_or_else(|error| panic!("secondary input failed: {error}")))
+                            as Box<dyn FnMut() -> Option<(u64, u64, InboundMsg)>>));
+                    } else {
+                        let overlap = wal::WalReader::open_from(&path, &symbol, history, saved.sequence).expect("open WAL overlap cursor");
+                        let receive = match slot {
+                            Some(s) => replica::managed_receiver(client.clone(), wal_dir.clone(), orders_stream, s, history),
+                            None => Box::new(replica_rx.take().unwrap()),
+                        };
+                        dr_source = Some(replica::RecoveringInput::new(receive, files.take().unwrap(), overlap));
+                    }
                     dr_store = Some((dir, id));
                 }
             }
@@ -442,6 +466,19 @@ pub(crate) fn spawn_symbol_thread(
                     pending_outputs.store(!drained, std::sync::atomic::Ordering::Relaxed);
                     if !drained { continue; }
                 }
+                // A secondary has nothing else to restart from, so it snapshots on its own schedule.
+                if let (Some(feed), Some((dir, id))) = (&secondary_feed, &dr_store) {
+                    if seq >= next_secondary_snapshot {
+                        let snapshot = dr_snapshot::Snapshot { sequence: seq, book: engine.snapshot_fifo(), routes: uid_map.clone(),
+                            outputs: ou_seqs.clone(), depth_seq, last_trade_ticks, halted, window_start: breaker.window_start_ns,
+                            window_open: breaker.window_open_ticks, halted_until: breaker.halted_until_ns };
+                        dr_snapshot::save(dir, id, &snapshot).expect("save secondary snapshot");
+                        if let Some(offset) = feed.borrow().offset_for(seq) {
+                            secondary_feed::save_offset(dir, seq, offset).expect("save secondary resume offset");
+                        }
+                        next_secondary_snapshot = seq + secondary_snapshot_every;
+                    }
+                }
                 if dr_store.is_some() && stop.load(std::sync::atomic::Ordering::Acquire)
                     && pair.as_mut().is_none_or(|p| p.finish_if_drained(seq, true).expect("finish sequencer WAL")) {
                     let (dir, id) = dr_store.as_ref().unwrap();
@@ -451,6 +488,11 @@ pub(crate) fn spawn_symbol_thread(
                         window_start: breaker.window_start_ns, window_open: breaker.window_open_ticks,
                         halted_until: breaker.halted_until_ns };
                     dr_snapshot::save(dir, id, &snapshot).expect("save standby shutdown snapshot");
+                    if let Some(feed) = &secondary_feed {
+                        if let Some(offset) = feed.borrow().offset_for(seq) {
+                            secondary_feed::save_offset(dir, seq, offset).expect("save secondary resume offset");
+                        }
+                    }
                     tracing::info!("[{symbol}] persisted standby snapshot at {seq}");
                     return;
                 }

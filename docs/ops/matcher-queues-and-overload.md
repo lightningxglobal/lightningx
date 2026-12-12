@@ -73,6 +73,30 @@ On the consumer NVMe test machine `fdatasync` took 100 ms to 2.7 s occasionally,
 Those stalls now cost nothing on the hot path; they only grow the backlog. Size the backlog cap
 for the longest stall you expect times the write rate.
 
+## CPU placement: the sequencer must be on an isolated core
+
+The queues above absorb a stall; they do not make a stall harmless. The sequencer thread
+(`seq-<symbol>`) is the one thread every command passes through, so if the scheduler takes its CPU
+away, every command behind it waits.
+
+- Pin it with `ENGINE_SEQUENCE_CORES` (one core per pair, comma separated), and the matching
+  threads with `ENGINE_MATCH_CORES`. Put the sequencer on a core that is isolated from the
+  scheduler (`isolcpus` / `nohz_full`), like the matching threads, not on a general-purpose core.
+- `ENGINE_WAL_CORES` (WAL writer and sync threads) may sit on a general-purpose core: it is off the
+  hot path and only grows the backlog when delayed.
+- Do not share a core with the Aeron media driver or with the process that reads replies; on the
+  Linux test machine the driver is on core 4 and the probe's reply reader on core 10, and putting the
+  sequencer on either made latency far worse.
+- Keep the SMT sibling of a pinned core idle (siblings are adjacent there: 8 and 9, 4 and 5).
+
+Why: on the test machine the sequencer was on a general-purpose core (12) alongside desktop
+background tasks. In 2–3 of 30–40 one-second runs it was kept off the CPU for 3.0 ms (the scheduler
+time slice) and the WAL thread on core 14 waited as long at the same moment. Commands queued for
+those 3 ms and drained afterwards, so the maximum latency was 3.0 ms; nothing was refused, because
+about 3,000 queued commands is far below the local ring. The task that took the CPU was not
+identified, and the same run on an isolated core was not completed, so treat the isolated-core
+placement as the required setting and the cause as probable, not proven.
+
 ## What to watch
 
 - `matcher is overloaded: N commands refused so far, M refusals not delivered` (warns on the first

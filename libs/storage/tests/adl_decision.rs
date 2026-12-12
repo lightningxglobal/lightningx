@@ -1,7 +1,7 @@
 use lightning_domain::risk::{PositionSide, RiskStatus};
 use lightning_storage::pg::adl::{
     AdlBookBefore, AdlCaseKey, AdlCommitEpochs, AdlLeg, AdlLegPosting, AdlPostResult,
-    apply_adl_leg, commit_ready_adl, pending_adl_legs,
+    apply_adl_leg, commit_ready_adl, pending_adl_legs, settle_prepared_adl,
 };
 use lightning_storage::pg::pg_store::PgWriteLanes;
 use lightning_transport::wire::persist_event::{
@@ -232,6 +232,146 @@ async fn writer_prepares_both_legs_in_order_and_preserves_the_first_book() {
 async fn balances(pool: &PgPool, user_id: i64) -> (i64, i64, i64) {
     sqlx::query_as("SELECT cash_atoms,equity_atoms,used_margin_atoms FROM risk_accounts WHERE user_id=$1")
         .bind(user_id).fetch_one(pool).await.unwrap()
+}
+
+async fn prepare_paired_case(pool: &PgPool, case: AdlCaseKey<'_>, winner: i64) {
+    seed(pool, case.bankrupt_user_id, winner, 1).await;
+    sqlx::query("UPDATE positions SET symbol=$1 WHERE user_id IN ($2,$3)")
+        .bind(case.symbol).bind(case.bankrupt_user_id).bind(winner).execute(pool).await.unwrap();
+    sqlx::query(
+        r#"UPDATE adl_cases SET symbol=$1,
+            bankrupt_projection='{"equity_atoms":0,"status":"normal"}',
+            counterparty_projection='{"equity_atoms":110,"status":"normal"}'
+           WHERE bankrupt_user_id=$2"#,
+    ).bind(case.symbol).bind(case.bankrupt_user_id).execute(pool).await.unwrap();
+    let mut writer = PgWriteLanes::load(pool, 3).await.unwrap();
+    for bankrupt in [true, false] {
+        assert!(writer.push(&PersistFrame::adl_prepare(AdlPreparePayload {
+            symbol: pack_str(case.symbol), ..prepare_payload(case.bankrupt_user_id, winner, bankrupt)
+        })));
+    }
+    writer.flush(pool).await.unwrap();
+    assert_eq!(prepared_flags(pool, case.bankrupt_user_id).await, (true, true));
+}
+
+async fn insurance_balance(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id=1")
+        .fetch_one(pool).await.unwrap()
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL database migrated through 054"]
+async fn ready_case_posts_both_legs_and_fund_on_commit() {
+    let url = std::env::var("ADL_STORAGE_TEST_DATABASE_URL").expect("disposable database URL");
+    let pool = PgPool::connect(&url).await.unwrap();
+    let case = key(5501);
+    prepare_paired_case(&pool, case, 5504).await;
+    let balance_before = insurance_balance(&pool).await;
+
+    let mut connection = pool.acquire().await.unwrap();
+    pool.execute("ALTER TABLE risk_accounts ADD CONSTRAINT adl_winner_post_fails
+        CHECK (user_id<>5504 OR cash_atoms<=100)").await.unwrap();
+    let failed = settle_prepared_adl(&mut connection, case, EPOCHS).await.unwrap_err();
+    assert!(failed.to_string().contains("adl_winner_post_fails"), "{failed:#}");
+    assert_eq!(balances(&pool, 5501).await, (5, -5, 10));
+    assert_eq!(balances(&pool, 5504).await, (100, 110, 10));
+    assert_eq!(insurance_balance(&pool).await, balance_before);
+    let positions: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT user_id,qty_lots FROM positions WHERE user_id IN (5501,5504) ORDER BY user_id",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(positions, [(5501, 1), (5504, 1)]);
+    let funding_unblocked: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('lightning:funding-adl', 0))",
+    ).fetch_one(&pool).await.unwrap();
+    assert!(funding_unblocked, "a failed ADL retained the funding lock");
+    let still_pending: bool = sqlx::query_scalar(
+        "SELECT status='pending' AND ledger_receipt IS NULL AND bankrupt_applied_at IS NULL
+           AND counterparty_applied_at IS NULL FROM adl_cases WHERE bankrupt_user_id=5501",
+    ).fetch_one(&pool).await.unwrap();
+    assert!(still_pending);
+    pool.execute("ALTER TABLE risk_accounts DROP CONSTRAINT adl_winner_post_fails").await.unwrap();
+
+    let receipt = settle_prepared_adl(&mut connection, case, EPOCHS).await.unwrap().unwrap();
+    assert_eq!(balances(&pool, 5501).await, (0, 0, 0));
+    assert_eq!(balances(&pool, 5504).await, (110, 110, 0));
+    assert_eq!(insurance_balance(&pool).await, balance_before - 5);
+    assert_eq!((receipt.bankrupt.user_id, receipt.bankrupt.version, receipt.bankrupt.position_lots), (5501, 5, 0));
+    assert_eq!((receipt.counterparty.user_id, receipt.counterparty.version, receipt.counterparty.position_lots), (5504, 6, 0));
+    pool.execute("UPDATE risk_accounts SET cash_atoms=200,version=7 WHERE user_id=5504").await.unwrap();
+    assert_eq!(settle_prepared_adl(&mut connection, case, EPOCHS).await.unwrap(), Some(receipt));
+    assert!(settle_prepared_adl(&mut connection, case, AdlCommitEpochs { decision: 11, ..EPOCHS })
+        .await.unwrap().is_none());
+    assert_eq!(balances(&pool, 5504).await, (200, 110, 0));
+    assert_eq!(insurance_balance(&pool).await, balance_before - 5);
+}
+
+async fn wait_for_funding_adl_waiters(pool: &PgPool, want: i64) {
+    let start = std::time::Instant::now();
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted",
+        ).fetch_one(pool).await.unwrap();
+        if waiting == want {
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 2, "wanted {want} advisory lock waiters, found {waiting}");
+        pool.execute("SELECT pg_sleep(0.005)").await.unwrap();
+    }
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL database migrated through 054"]
+async fn funding_and_paired_adl_use_one_position_boundary() {
+    let url = std::env::var("ADL_STORAGE_TEST_DATABASE_URL").expect("disposable database URL");
+    let pool = PgPool::connect(&url).await.unwrap();
+    for (funding_first, symbol, bankrupt, winner) in [
+        (true, "ETH_LOCK", 5601, 5604), (false, "BTC_LOCK", 5701, 5704),
+    ] {
+        let case = AdlCaseKey { symbol, ..key(bankrupt) };
+        prepare_paired_case(&pool, case, winner).await;
+        let balance_before = insurance_balance(&pool).await;
+        let mut writer = PgWriteLanes::load(&pool, 3).await.unwrap();
+        assert!(writer.push(&PersistFrame::funding_settled(FundingSettledPayload {
+            symbol: pack_str(symbol), rate_e9: 10_000_000, mark_price_ticks: 100, notional_scale: 1_000_000,
+            settled_at_ms: 1_800_001_000_000, next_settlement_at_ms: 1_800_001_001_000,
+        })));
+        let mut adl = pool.acquire().await.unwrap();
+        let mut blocker = pool.begin().await.unwrap();
+        blocker.execute("SELECT pg_advisory_xact_lock(hashtextextended('lightning:funding-adl', 0))")
+            .await.unwrap();
+
+        let (funding, settlement, ()) = futures::join!(
+            async {
+                if !funding_first { wait_for_funding_adl_waiters(&pool, 1).await; }
+                writer.flush(&pool).await
+            },
+            async {
+                if funding_first { wait_for_funding_adl_waiters(&pool, 1).await; }
+                settle_prepared_adl(&mut adl, case, EPOCHS).await
+            },
+            async {
+                wait_for_funding_adl_waiters(&pool, 2).await;
+                blocker.commit().await.unwrap();
+            },
+        );
+        funding.unwrap();
+        let amounts: (i64, i64) = sqlx::query_as(
+            "SELECT long_paid_atoms,short_received_atoms FROM funding_history WHERE symbol=$1",
+        ).bind(symbol).fetch_one(&pool).await.unwrap();
+        if funding_first {
+            assert!(settlement.unwrap_err().to_string().contains("ADL account ledger baseline changed"));
+            assert_eq!(amounts, (1, 1));
+            assert_eq!(balances(&pool, bankrupt).await, (4, -6, 10));
+            assert_eq!(balances(&pool, winner).await, (101, 111, 10));
+            assert_eq!(insurance_balance(&pool).await, balance_before);
+        } else {
+            assert!(settlement.unwrap().is_some());
+            assert_eq!(amounts, (0, 0));
+            assert_eq!(balances(&pool, bankrupt).await, (0, 0, 0));
+            assert_eq!(balances(&pool, winner).await, (110, 110, 0));
+            assert_eq!(insurance_balance(&pool).await, balance_before - 5);
+        }
+    }
 }
 
 #[sqlx::test]

@@ -439,6 +439,8 @@ def main():
                             AND bankrupt_commit_safe AND counterparty_commit_safe
                             AND bankrupt_prepared_book->>'cash_atoms'='800000000'
                             AND counterparty_prepared_book->>'cash_atoms'='100000000000'
+                            AND bankrupt_projection='{"equity_atoms":0,"status":"normal"}'::jsonb
+                            AND counterparty_projection='{"equity_atoms":101100000000,"status":"normal"}'::jsonb
                             AND bankrupt_prepared_book->>'qty_lots'='1000000'
                             AND counterparty_prepared_book->>'qty_lots'='1000000')
                     """) == "t", "pg-writer durably prepared both ADL legs", child_processes)
@@ -475,7 +477,8 @@ def main():
                     UPDATE adl_cases SET status='pending', decision_epoch=2, bankrupt_epoch=3,
                         bankrupt_prepared_until = clock_timestamp() + interval '8 seconds',
                         counterparty_prepared_until = NULL, bankrupt_commit_safe=FALSE, counterparty_commit_safe=FALSE,
-                        bankrupt_prepared_book=NULL, counterparty_prepared_book=NULL
+                        bankrupt_prepared_book=NULL, counterparty_prepared_book=NULL,
+                        bankrupt_projection=NULL, counterparty_projection=NULL
                     WHERE ioc_order_id = (SELECT max(ioc_order_id) FROM adl_cases)
                 """)
                 start("oms-1-older-config", binaries / "oms", OMS_SHARD_ID="1", OMS_ADMIN_PORT=str(admin1),

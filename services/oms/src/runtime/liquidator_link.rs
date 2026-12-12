@@ -1,8 +1,9 @@
 //! Optional publisher for shadow comparison during the liquidator rollout.
 use crate::gateway_link::{UserLock, user_state_lock};
 use aeron_wrapper::{AeronClient, Error, Pub};
-use lightning_domain::risk::{AdlReservation, RiskEngine};
+use lightning_domain::risk::{AdlReservation, RiskEngine, RiskStatus, assessment::AccountAssessment, engine::AdlClose};
 use lightning_domain::symbol_rules::SymbolRules;
+use lightning_storage::pg::adl::AdlProjection;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::{AdlPreparePayload, PersistFrame, pack_str};
 use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
@@ -437,10 +438,44 @@ struct AdlOwnerCase {
 
 #[derive(Debug, PartialEq, Eq)]
 enum AdlCheck {
-    Eligible,
+    Eligible(Option<AdlProjection>),
     SetPrice(i64),
     Retry,
     Abort,
+}
+
+fn project_adl_account(account: &AccountFrame, symbol: [u8; 16], close: &AdlClose) -> Option<AdlProjection> {
+    let mut equity = i128::from(close.cash_atoms);
+    let mut assessment = AccountAssessment::new(close.cash_atoms);
+    let mut worst = RiskStatus::Normal;
+    for mut position in account.positions.iter().copied() {
+        if position.symbol == symbol {
+            let Some(remaining) = &close.remaining_position else { continue };
+            position.qty_lots = remaining.qty_lots;
+            position.cost_atoms = Some(remaining.cost_atoms);
+            position.maintenance_atoms = remaining.maintenance_margin;
+            if matches!(position.mode, MarginMode::Isolated { .. }) {
+                position.mode = MarginMode::Isolated { collateral_atoms: remaining.initial_margin };
+            }
+        }
+        let pnl = position.unrealized_pnl()?;
+        equity += i128::from(pnl);
+        match position.mode {
+            MarginMode::Cross => assessment.add_cross(pnl, position.maintenance_atoms),
+            MarginMode::Isolated { collateral_atoms } => {
+                let status = assessment.add_isolated(collateral_atoms, pnl, position.maintenance_atoms);
+                worst = [worst, status].into_iter().max_by_key(|s| s.to_u8())?;
+            }
+            MarginMode::Portfolio => return None,
+        }
+    }
+    let status = [worst, assessment.cross_status()].into_iter().max_by_key(|s| s.to_u8())?;
+    // Match update_external_admission so a deposit can reopen admission.
+    let status = match status {
+        RiskStatus::Bankruptcy => RiskStatus::LiquidationPending,
+        other => other,
+    };
+    Some(AdlProjection { equity_atoms: i64::try_from(equity).ok()?, status: status.as_db_str().to_owned() })
 }
 
 impl AdlOwnerCase {
@@ -488,7 +523,7 @@ impl AdlOwnerCase {
         &self, engine: &RiskEngine, symbols: &[([u8; 16], i64)],
         shard: u16, epoch: u64, decision_epoch: u64, max_age: Duration,
     ) -> AdlCheck {
-        use lightning_domain::risk::{PositionSide, RiskStatus};
+        use lightning_domain::risk::PositionSide;
         use liquidator::Decision;
 
         let (Ok(owner_epoch), Ok(case_decision_epoch)) = (
@@ -570,7 +605,7 @@ impl AdlOwnerCase {
         if !self.bankrupt && (preview.realized_pnl_atoms < 0 || preview.insurance_delta_atoms < 0) {
             return AdlCheck::Abort;
         }
-        if let Some(plan) = plan {
+        let projection = if let Some(plan) = plan {
             let expected = if self.bankrupt { plan.bankrupt } else { plan.counterparty };
             let remaining = preview.remaining_position.as_ref();
             if self.settlement_price_ticks != Some(plan.price_ticks) || account.used_margin_atoms.is_none()
@@ -584,11 +619,15 @@ impl AdlOwnerCase {
             {
                 return AdlCheck::Abort;
             }
-        }
+            let Some(projection) = project_adl_account(&account, symbol, &preview) else { return AdlCheck::Retry };
+            Some(projection)
+        } else {
+            None
+        };
         if self.bankrupt && self.settlement_price_ticks.is_none() {
             AdlCheck::SetPrice(settle_ticks)
         } else {
-            AdlCheck::Eligible
+            AdlCheck::Eligible(projection)
         }
     }
 }
@@ -727,7 +766,7 @@ pub(super) fn start_adl_revalidation(
                     let Ok(_guard) = user_state_lock(&locks, row.user_id).state.try_lock() else { continue };
                     let result = row.recheck(&engine, &symbols, shard, epoch, decision_epoch, max_age);
                     if let Some(expires_at) = preparation_cut
-                        && result == AdlCheck::Eligible
+                        && let AdlCheck::Eligible(projection) = &result
                         && let Some(reservation) = row.reservation()
                         && !pending_orders.iter().any(|order| order.user_id == row.user_id)
                         && !open_orders.iter().any(|order| order.user_id == row.user_id)
@@ -740,16 +779,18 @@ pub(super) fn start_adl_revalidation(
                             None
                         };
                         if engine.try_reserve_adl_account(row.user_id, reservation) {
-                            preparation = Some((expires_at, reservation, frame));
+                            preparation = Some((expires_at, reservation, frame, projection.clone()));
                         }
                     }
                     result
                 };
-                if let Some((expires_at, reservation, frame)) = preparation {
+                if let Some((expires_at, reservation, frame, projection)) = preparation {
                     let updated = sqlx::query(
                         "UPDATE adl_cases
                          SET bankrupt_prepared_until = CASE WHEN $6 THEN $7 ELSE bankrupt_prepared_until END,
-                             counterparty_prepared_until = CASE WHEN $6 THEN counterparty_prepared_until ELSE $7 END
+                             counterparty_prepared_until = CASE WHEN $6 THEN counterparty_prepared_until ELSE $7 END,
+                             bankrupt_projection = CASE WHEN $6 THEN $8 ELSE bankrupt_projection END,
+                             counterparty_projection = CASE WHEN $6 THEN counterparty_projection ELSE $8 END
                          WHERE symbol = $1 AND ioc_order_id = $2::text::numeric
                            AND bankrupt_user_id = $3 AND bankrupt_epoch = $4::text::numeric
                            AND decision_epoch = $5::text::numeric AND status = 'pending'
@@ -757,7 +798,8 @@ pub(super) fn start_adl_revalidation(
                            AND (CASE WHEN $6 THEN bankrupt_prepared_until ELSE counterparty_prepared_until END) IS NULL",
                     ).bind(&row.symbol).bind(&row.ioc_order_id)
                         .bind(row.bankrupt_user_id).bind(&row.bankrupt_epoch).bind(&row.decision_epoch)
-                        .bind(row.bankrupt).bind(expires_at).execute(&*pool).await;
+                        .bind(row.bankrupt).bind(expires_at).bind(projection.map(sqlx::types::Json))
+                        .execute(&*pool).await;
                     let uncertain = !matches!(&updated, Ok(result) if result.rows_affected() == 1);
                     let prepare = if uncertain { None } else { frame };
                     if let Some(frame) = prepare {
@@ -783,7 +825,7 @@ pub(super) fn start_adl_revalidation(
                            AND decision_epoch = $5::text::numeric AND status = 'pending'
                            AND settlement_price_ticks IS NULL",
                     ),
-                    AdlCheck::Eligible | AdlCheck::Retry => continue,
+                    AdlCheck::Eligible(_) | AdlCheck::Retry => continue,
                 };
                 let query = query.bind(&row.symbol).bind(&row.ioc_order_id)
                     .bind(row.bankrupt_user_id).bind(&row.bankrupt_epoch).bind(&row.decision_epoch);
@@ -932,6 +974,30 @@ mod tests {
     }
 
     #[test]
+    fn partial_adl_projection_allows_external_admission_to_recover() {
+        use lightning_domain::risk::PositionSide;
+
+        let engine = RiskEngine::new();
+        let symbol = pack_str("BTC_USDT");
+        let scale = 1_000_000;
+        engine.initialize_account(7, 20);
+        engine.on_fill(7, symbol, Side::Buy, 100, 2, 20, scale, 10, 50, 0);
+        engine.set_mark_price(symbol, 85, scale);
+        let account = snapshot(&engine, &[(symbol, scale)], 1, 3, 1, 7, Duration::from_secs(5), true).unwrap();
+        let preview = engine.preview_adl_close(7, symbol, PositionSide::Long, 1, 90, true, scale, 50).unwrap();
+        let projected = project_adl_account(&account, symbol, &preview).unwrap();
+        assert_eq!(projected.equity_atoms, -5);
+        assert_eq!(projected.status, RiskStatus::LiquidationPending.as_db_str());
+
+        engine.on_fill(7, symbol, Side::Sell, 90, 1, 0, scale, 10, 50, 0);
+        engine.set_mark_price(symbol, 85, scale);
+        engine.set_account_status(7, RiskStatus::from_db_str(&projected.status).unwrap());
+        engine.transfer_in(7, 20, |_| {}).unwrap();
+        engine.update_external_admission();
+        assert_eq!(engine.accounts.get(&7).unwrap().status, RiskStatus::Normal);
+    }
+
+    #[test]
     fn owner_revalidation_distinguishes_recovery_from_missing_mark() {
         use lightning_domain::risk::{LiquidationRemainder, PositionSide};
         let engine = RiskEngine::new();
@@ -955,7 +1021,7 @@ mod tests {
         case.settlement_price_ticks = Some(89);
         assert_eq!(validate(&case), AdlCheck::Abort);
         case.settlement_price_ticks = Some(90);
-        assert_eq!(validate(&case), AdlCheck::Eligible);
+        assert_eq!(validate(&case), AdlCheck::Eligible(None));
         let bankrupt_amounts = lightning_domain::risk::calc::AdlCloseAmounts {
             cost_reduction_atoms: 100, margin_release_atoms: 10, realized_pnl_atoms: -10,
             cash_delta_atoms: -5, insurance_delta_atoms: -5,
@@ -967,7 +1033,9 @@ mod tests {
             },
         };
         case.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
-        assert_eq!(validate(&case), AdlCheck::Eligible);
+        assert_eq!(validate(&case), AdlCheck::Eligible(Some(AdlProjection {
+            equity_atoms: 0, status: "normal".to_owned(),
+        })));
         case.settlement_plan.as_mut().unwrap().0["bankrupt"]["insurance_delta_atoms"] = (-4).into();
         assert_eq!(validate(&case), AdlCheck::Abort);
         case.settlement_plan = Some(sqlx::types::Json(serde_json::json!({
@@ -987,9 +1055,11 @@ mod tests {
         };
         assert_eq!(validate(&counterparty), AdlCheck::Retry);
         counterparty.settlement_price_ticks = Some(90);
-        assert_eq!(validate(&counterparty), AdlCheck::Eligible);
+        assert_eq!(validate(&counterparty), AdlCheck::Eligible(None));
         counterparty.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
-        assert_eq!(validate(&counterparty), AdlCheck::Eligible);
+        assert_eq!(validate(&counterparty), AdlCheck::Eligible(Some(AdlProjection {
+            equity_atoms: 110, status: "normal".to_owned(),
+        })));
         counterparty.settlement_plan.as_mut().unwrap().0["counterparty"]["cash_delta_atoms"] = 9.into();
         assert_eq!(validate(&counterparty), AdlCheck::Abort);
         counterparty.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));

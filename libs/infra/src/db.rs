@@ -457,6 +457,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/053_adl_prepared_books.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "054_adl_ledger_receipts",
+        include_str!("../../../migrations/054_adl_ledger_receipts.sql"),
+    )
+    .await?;
     Ok(())
 }
 

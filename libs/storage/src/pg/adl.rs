@@ -4,7 +4,17 @@ use lightning_domain::risk::{PositionSide, RiskStatus, calc::SettlementPlan};
 use sqlx::{Connection, PgConnection, types::Json};
 
 mod prepare;
+mod settle;
 pub(crate) use prepare::record_preparations;
+pub use settle::{AdlLedgerReceipt, AdlPostedLeg, AdlProjection, settle_prepared_adl};
+
+/// Funding must read positions and post its deltas within the same lock as
+/// paired ADL. Accounts can be affected by funding on more than one symbol.
+pub(crate) async fn lock_funding_and_adl(conn: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('lightning:funding-adl', 0))")
+        .execute(conn).await?;
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub struct AdlCaseKey<'a> {
@@ -104,15 +114,25 @@ pub async fn pending_adl_legs(
     Ok(legs)
 }
 
+#[derive(serde::Deserialize)]
 pub struct AdlBookBefore {
     pub version: i64,
     pub cash_atoms: i64,
     pub equity_atoms: i64,
     pub used_margin_atoms: i64,
+    #[serde(deserialize_with = "position_side_from_book")]
     pub side: PositionSide,
     pub qty_lots: i64,
     pub cost_atoms: i64,
     pub position_margin_atoms: i64,
+}
+
+fn position_side_from_book<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PositionSide, D::Error> {
+    match <String as serde::Deserialize>::deserialize(d)?.as_str() {
+        "long" => Ok(PositionSide::Long),
+        "short" => Ok(PositionSide::Short),
+        value => Err(serde::de::Error::unknown_variant(value, &["long", "short"])),
+    }
 }
 
 pub struct AdlLegPosting {

@@ -330,10 +330,7 @@ pub(crate) async fn apply_funding_settlement(
     use lightning_domain::risk::funding::compute_settlement;
     let symbol = lightning_transport::wire::persist_event::unpack_str(&f.symbol).to_string();
 
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('funding:' || $1, 0))")
-        .bind(&symbol)
-        .execute(&mut **tx)
-        .await?;
+    crate::pg::adl::lock_funding_and_adl(tx).await?;
     let already_applied: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM funding_history
             WHERE symbol=$1 AND settled_at=to_timestamp($2::double precision / 1000.0))",

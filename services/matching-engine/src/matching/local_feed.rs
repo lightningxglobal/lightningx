@@ -108,6 +108,10 @@ impl LocalSender {
         Ok(self.pending_cut.is_none() && !self.ring.is_full())
     }
 
+    /// The ring is full because the matching thread is not keeping up (not because a cut is
+    /// pending): the sequencer refuses new commands rather than wait.
+    pub(super) fn overloaded(&self) -> bool { self.ring.is_full() }
+
     pub(super) fn push(&mut self, frame: Frame) -> Result<()> {
         ensure!(self.pending_cut.is_none(), "local cut still awaits publication");
         self.ring.push(Entry::Command(frame)).map_err(|_| anyhow::anyhow!("local matching ring is full"))

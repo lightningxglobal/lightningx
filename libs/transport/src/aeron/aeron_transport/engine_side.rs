@@ -362,6 +362,12 @@ fn try_required(publisher: &aeron_wrapper::Publisher, size: usize, write: impl F
     true
 }
 
+fn try_required_soft(publisher: &aeron_wrapper::Publisher, size: usize, write: impl FnOnce(&mut [u8])) -> bool {
+    let Ok(mut claim) = publisher.try_claim(size) else { return false };
+    write(claim.as_mut_slice());
+    claim.commit().is_ok()
+}
+
 pub struct AeronOrderUpdatePublisher {
     pub(super) client: Arc<AeronClient>,
     required: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -384,6 +390,12 @@ impl AeronOrderUpdatePublisher {
         true
     }
     pub fn delivery_required(&self) -> bool { self.required.is_some() }
+    /// One non-blocking attempt: false when Aeron is back-pressured or not connected. For
+    /// answers the sender would rather drop than wait for.
+    pub fn try_publish(&mut self, msg: &OrderUpdateMsg) -> bool {
+        let tagged = msg.with_source(self.source);
+        try_required_soft(&self.publisher, 80, |buf| { sbe::encode_order_update(&tagged, buf).unwrap(); })
+    }
     pub fn stream_session(&self) -> (i32, i32) { (self.publisher.stream_id(), self.publisher.session_id()) }
     pub fn new(client: Arc<AeronClient>, channel: &str, stream_id: i32) -> Result<Self, String> {
         let publisher = client

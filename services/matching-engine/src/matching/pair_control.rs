@@ -14,6 +14,38 @@ impl Phase {
     }
 }
 
+/// What one attempt to read a command from the OMS did.
+pub(super) enum Step { Idle, Sequenced, Refused }
+
+/// Answers for commands refused under overload, written straight to the response streams from
+/// the sequencer thread. They carry no output sequence, so the matching thread's numbering is
+/// untouched, and an answer that Aeron cannot take at once is dropped and counted, never waited for.
+pub(super) struct Refusals {
+    publishers: Vec<AeronOrderUpdatePublisher>,
+    pub(super) count: u64,
+    pub(super) dropped: u64,
+}
+
+impl Refusals {
+    pub(super) fn new(client: &Arc<AeronClient>, symbol: &str) -> Result<Self> {
+        let publishers = (0..response_stream_count())
+            .map(|desk| AeronOrderUpdatePublisher::new(client.clone(), &order_update_channel(), order_update_stream_for_desk(desk))
+                .map(|p| p.for_symbol(symbol)).map_err(|e| anyhow::anyhow!("refusal publisher: {e}")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { publishers, count: 0, dropped: 0 })
+    }
+
+    fn send(&mut self, body: &wal::OrderBody, ts: u64) {
+        let (stream, msg) = body.refusal(ts);
+        let idx = response_stream_index(stream, self.publishers.len());
+        self.count += 1;
+        if !self.publishers[idx].try_publish(&msg) { self.dropped += 1; }
+        if self.count == 1 || self.count % 65_536 == 0 {
+            tracing::warn!("matcher is overloaded: {} commands refused so far, {} refusals not delivered", self.count, self.dropped);
+        }
+    }
+}
+
 pub(super) struct PairRuntime {
     phase: Phase,
     input: Option<PairInput>,
@@ -62,12 +94,22 @@ impl PairRuntime {
     }
 
     pub(super) fn sequence(&mut self, last: u64, local: &mut local_feed::LocalSender,
-        failures: &std::sync::atomic::AtomicU64) -> Result<bool> {
+        failures: &std::sync::atomic::AtomicU64, refusals: &mut Refusals) -> Result<Step> {
         let writer = self.wal.as_mut().context("no active WAL writer")?;
-        if !local.ready()? || !writer.has_capacity()? { return Ok(false); }
+        writer.has_capacity()?;
+        let overloaded = local.overloaded() || writer.ring_full();
+        // A pending cut is a handoff, not overload: wait for it.
+        if !overloaded && !local.ready()? { return Ok(Step::Idle); }
         let next = last.checked_add(1).context("input sequence exhausted")?;
         let input = self.input.as_mut().unwrap();
-        let Some(body) = input.poll_active(next)? else { return Ok(false) };
+        if overloaded && !input.can_refuse() { return Ok(Step::Idle); }
+        let Some(body) = input.poll_active(next)? else { return Ok(Step::Idle) };
+        if overloaded {
+            // The matcher or the WAL is behind: answer now instead of letting the command wait.
+            refusals.send(&body, now_ns());
+            input.refuse_admission();
+            return Ok(Step::Refused);
+        }
         let frame = body.sequenced(next, now_ns());
         writer.append_frame(next, frame)?;
         local.push(frame)?;
@@ -75,7 +117,7 @@ impl PairRuntime {
         if !replica::send(self.publication.as_ref().unwrap(), self.history, &frame) {
             failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(true)
+        Ok(Step::Sequenced)
     }
 
     fn check_shadow(&self) -> Result<()> {

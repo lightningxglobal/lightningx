@@ -209,7 +209,7 @@ mod tests {
             queue: Some(queue), worker: None, next: 8,
             durable: Arc::new(AtomicU64::new(7)), stalled: Arc::new(AtomicU8::new(0)),
             base: std::path::PathBuf::new(), symbol: String::new(), history: 0, capacity: 1, core_index: 0,
-            segment_limit: u64::MAX, segment_bytes: 0, upcoming: None, ready: None, prepared: 0, waiting_since: None, overflow: std::collections::VecDeque::new(),
+            segment_limit: u64::MAX, segment_bytes: 0, upcoming: None, ready: None, prepared: 0, waiting_since: None,
         };
         let msg = InboundMsg::NewOrder(lightning_transport::wire::sbe::NewOrderRequest {
             client_order_id: 31, participant_id: 7, price_ticks: 100, quantity_lots: 3,
@@ -218,21 +218,35 @@ mod tests {
         });
         assert!(wal.append(9, 200, &msg).is_err());
         wal.append(8, 200, &msg).unwrap();
-        // The queue is full, but matching is never held back: the frame waits in the overflow.
-        assert!(wal.has_capacity().unwrap());
-        wal.append(9, 201, &msg).unwrap();
+        // The ring is full: the sequencer must see it and refuse, never wait.
+        assert!(wal.ring_full());
+        assert!(wal.append(9, 201, &msg).is_err());
         let frame = reader.pop().unwrap();
         let (seq, ts, InboundMsg::NewOrder(order)) = replica::decode(&frame.bytes[..frame.len as usize]).unwrap()
             else { panic!("expected new order") };
         assert_eq!((seq, ts, order.client_order_id, order.participant_id, order.price_ticks,
             order.quantity_lots, order.side, order.time_in_force, order.response_stream_id,
             order.reduce_only, order.symbol), (8,200,31,7,100,3,1,1,202,1,*b"BTC_USDT\0\0\0\0\0\0\0\0"));
-        // Frame 9 goes in ahead of frame 10, which waits in turn.
-        wal.append(10, 202, &msg).unwrap();
-        let seqs: Vec<u64> = std::iter::from_fn(|| reader.pop().ok())
-            .map(|f| replica::decode(&f.bytes[..f.len as usize]).unwrap().0).collect();
-        assert_eq!(seqs, [9]);
-        assert_eq!(wal.overflow.len(), 1);
+        assert!(!wal.ring_full());
+        wal.append(9, 201, &msg).unwrap();
+    }
+
+    #[test]
+    fn refused_commands_answer_on_their_own_stream_without_a_sequence() {
+        use lightning_model::{OrderReason, OrderUpdateKind};
+        use lightning_transport::wire::sbe::{CancelOrderRequest, NewOrderRequest};
+        let (stream, reply) = super::super::publish::overload_reply(&InboundMsg::NewOrder(NewOrderRequest {
+            client_order_id: 31, participant_id: 7, price_ticks: 100, quantity_lots: 3,
+            side: 1, time_in_force: 1, response_stream_id: 202, reduce_only: 0,
+            _pad: [0; 9], symbol: *b"BTC_USDT\0\0\0\0\0\0\0\0",
+        }), 9);
+        assert_eq!((stream, reply.kind(), { reply.sequence }, { reply.client_order_id }, reply.exact_reason),
+            (202, Some(OrderUpdateKind::Rejected), 0, 31, OrderReason::SystemBusy.code()));
+        let (stream, reply) = super::super::publish::overload_reply(&InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: 77, participant_id: 7, response_stream_id: 203, _pad: [0; 4],
+        }), 9);
+        assert_eq!((stream, reply.kind(), { reply.sequence }, { reply.order_id }),
+            (203, Some(OrderUpdateKind::CancelRejected), 0, 77));
     }
 
     #[test]
@@ -309,6 +323,39 @@ mod tests {
             worker.join().unwrap();
         });
         assert_eq!(durable.load(Ordering::Acquire), 5000);
+    }
+
+    #[test]
+    fn a_stalled_disk_fills_the_ring_once_the_backlog_limit_is_reached() {
+        use std::sync::atomic::AtomicBool;
+        let (mut queue, reader) = RingBuffer::new(8);
+        let durable = AtomicU64::new(0);
+        let stalled = AtomicU8::new(0);
+        let released = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                drive_pipeline_limited(reader, 40, &durable, &stalled, 1, |_, _| {
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while !released.load(Ordering::Acquire) {
+                        assert!(Instant::now() < until, "test did not release the disk");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                }, || Ok(()), |_| Ok(())).unwrap();
+            });
+            let mut accepted = 0u64;
+            let until = Instant::now() + Duration::from_secs(5);
+            // The first batch is taken (the limit is one byte); everything after it stays in the ring.
+            while Instant::now() < until {
+                if queue.push(Frame { len: 1, bytes: [7; MAX_FRAME] }).is_ok() { accepted += 1; } else { break; }
+                thread::sleep(Duration::from_micros(300));
+            }
+            assert!(queue.is_full(), "ring never filled after {accepted} frames");
+            assert!(accepted < 100);
+            drop(queue);
+            released.store(true, Ordering::Release);
+            worker.join().unwrap();
+        });
     }
 
     #[test]
@@ -418,6 +465,28 @@ impl lightning_transport::aeron::aeron_transport::InboundOrderFrame for OrderBod
 }
 
 impl OrderBody {
+    /// The answer to a command refused before sequencing, on its response stream: a new order
+    /// is rejected and a cancel is rejected without touching the order. Neither carries an
+    /// output sequence.
+    pub(super) fn refusal(&self, ts: u64) -> (i32, lightning_transport::OrderUpdateMsg) {
+        use lightning_transport::wire::sbe;
+        let msg = match self {
+            Self::New(body) => {
+                let mut wire = [0u8; 72];
+                wire[..8].copy_from_slice(&sbe::encode_header(sbe::TEMPLATE_NEW_ORDER, 64));
+                wire[8..].copy_from_slice(body);
+                InboundMsg::NewOrder(sbe::decode_new_order(&wire).expect("canonical new order"))
+            }
+            Self::Cancel(body) => {
+                let mut wire = [0u8; 32];
+                wire[..8].copy_from_slice(&sbe::encode_header(sbe::TEMPLATE_CANCEL_ORDER, 24));
+                wire[8..].copy_from_slice(body);
+                InboundMsg::CancelOrder(sbe::decode_cancel_order(&wire).expect("canonical cancel"))
+            }
+        };
+        super::publish::overload_reply(&msg, ts)
+    }
+
     pub(super) fn sequenced(&self, seq: u64, ts: u64) -> Frame {
         use lightning_transport::wire::sbe;
         match self {
@@ -572,9 +641,6 @@ pub(super) struct InputWal {
     ready: Option<Prepared>,
     prepared: u64,
     waiting_since: Option<Instant>,
-    /// Frames that did not fit the ring (only if the WAL threads stopped draining it), in order.
-    /// They go in ahead of any later frame, and the segment does not roll while any remain.
-    overflow: std::collections::VecDeque<Frame>,
 }
 
 /// A segment file, queue and writer thread built ahead of the roll. Its file is
@@ -731,7 +797,7 @@ impl InputWal {
         })?;
         Ok(Self { queue: Some(queue), worker: Some(worker), durable, stalled, next: first, base: std::path::PathBuf::new(),
             symbol: String::new(), history: 0, capacity, core_index, segment_limit: u64::MAX, segment_bytes: offset,
-            upcoming: None, ready: None, prepared: 0, waiting_since: None, overflow: std::collections::VecDeque::new() })
+            upcoming: None, ready: None, prepared: 0, waiting_since: None })
     }
 
     fn begin_prepare(&mut self) -> io::Result<()> {
@@ -778,7 +844,7 @@ impl InputWal {
         if self.upcoming.is_none() && self.ready.is_none() && self.segment_bytes >= self.segment_limit / 10 * 9 {
             self.begin_prepare()?;
         }
-        if self.segment_bytes >= self.segment_limit && self.overflow.is_empty() {
+        if self.segment_bytes >= self.segment_limit {
             if self.ready.is_none() {
                 match self.upcoming.as_ref().map(|channel| channel.try_recv()) {
                     Some(Ok(prepared)) => { self.upcoming = None; self.ready = Some(prepared?); }
@@ -812,19 +878,16 @@ impl InputWal {
         self.append_frame(seq, Frame::new(seq, ts, msg))
     }
 
+    /// True when the in-memory ring cannot take another frame. The sequencer then refuses the
+    /// command instead of waiting for the disk.
+    pub(super) fn ring_full(&self) -> bool { self.queue.as_ref().is_some_and(|queue| queue.is_full()) }
+
     pub(super) fn append_frame(&mut self, seq: u64, frame: Frame) -> io::Result<()> {
         if seq != self.next { return Err(invalid("WAL input sequence is not contiguous")); }
         let next = seq.checked_add(1).ok_or_else(|| invalid("WAL sequence exhausted"))?;
         let queue = self.queue.as_mut().unwrap();
-        while let Some(front) = self.overflow.front() {
-            if queue.push(*front).is_err() { break; }
-            self.overflow.pop_front();
-        }
-        if !self.overflow.is_empty() || queue.push(frame).is_err() {
-            // Never wait for the WAL threads: keep the frame, in order, and hand it over later.
-            if self.overflow.is_empty() { tracing::warn!("matcher WAL ring is full at sequence {seq}; holding frames until the WAL threads drain it"); }
-            self.overflow.push_back(frame);
-        }
+        // The caller refuses input while `ring_full()`; the matcher never waits for the WAL threads.
+        queue.push(frame).map_err(|_| io::Error::other("WAL ring is full"))?;
         self.next = next;
         self.segment_bytes += u64::from(frame.len) + 5;
         Ok(())
@@ -833,11 +896,6 @@ impl InputWal {
     pub(super) fn durable_through(&self) -> u64 { self.durable.load(Ordering::Acquire) }
 
     fn close(&mut self) -> io::Result<()> {
-        // Shutdown only: hand over what the ring could not take before closing it.
-        while let (Some(front), Some(queue)) = (self.overflow.front(), self.queue.as_mut()) {
-            if queue.is_abandoned() { break; }
-            if queue.push(*front).is_ok() { self.overflow.pop_front(); } else { thread::sleep(Duration::from_millis(1)); }
-        }
         self.queue.take();
         // A prepared segment that was never used is deleted by its own writer.
         let unused = self.ready.take().or_else(|| self.upcoming.take().and_then(|channel| channel.recv().ok()?.ok()));
@@ -900,6 +958,17 @@ pub(super) fn queue_capacity() -> usize {
     })
 }
 
+/// Most bytes allowed to wait for the disk, from `MATCHER_WAL_BACKLOG_MB` (default 4096). Past it
+/// the ring fills and commands are refused rather than the backlog growing.
+fn backlog_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = setting("MATCHER_WAL_BACKLOG_MB", 4096);
+        tracing::info!("matcher WAL backlog limit: {mb} MiB");
+        mb << 20
+    })
+}
+
 /// Frames between the sequencer and the matching thread, from `MATCHER_LOCAL_QUEUE`
 /// (89 bytes each; the default of 262,144 is 22 MiB, about a quarter of a second at a million
 /// commands a second).
@@ -913,10 +982,19 @@ pub(super) fn local_queue_capacity() -> usize {
 }
 
 /// Three stages on three threads, so that none of them waits for another's I/O (the backlog between
-/// them is not limited: a slow disk only costs memory):
+/// them is capped by `MATCHER_WAL_BACKLOG_MB`; at the cap the ring fills and commands are refused):
 /// the collector drains the sequencer's ring into batches, the writer thread writes them,
 /// the sync thread makes them durable and publishes the durable position.
 fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stalled: &AtomicU8,
+    write: impl Fn(u64, &[u8]) -> io::Result<()> + Sync,
+    sync: impl FnMut() -> io::Result<()> + Send,
+    publish: impl FnMut(u64) -> io::Result<()> + Send) -> io::Result<()> {
+    drive_pipeline_limited(queue, offset, durable, stalled, backlog_limit(), write, sync, publish)
+}
+
+/// `limit` is the most bytes allowed to wait for the disk; past it the collector stops draining
+/// the ring, so the ring fills and the sequencer refuses commands instead of the backlog growing.
+fn drive_pipeline_limited(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stalled: &AtomicU8, limit: usize,
     write: impl Fn(u64, &[u8]) -> io::Result<()> + Sync,
     mut sync: impl FnMut() -> io::Result<()> + Send,
     mut publish: impl FnMut(u64) -> io::Result<()> + Send) -> io::Result<()> {
@@ -970,7 +1048,7 @@ fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stal
             }
         })?;
         let mut behind_since: Option<Instant> = None;
-        let result = collect_batches(queue, first, offset, |offset, last, bytes| {
+        let result = collect_batches(queue, first, offset, || backlog.load(Ordering::Acquire) >= limit, |offset, last, bytes| {
             let mut buffer = buffers.try_recv().unwrap_or_default();
             if buffer.capacity() == 0 { buffer.reserve_exact(MAX_BATCH_BYTES + MAX_FRAME + 5); }
             std::mem::swap(bytes, &mut buffer);
@@ -995,6 +1073,7 @@ fn drive_pipeline(queue: Consumer<Frame>, offset: u64, durable: &AtomicU64, stal
 }
 
 fn collect_batches(mut queue: Consumer<Frame>, mut last: u64, mut offset: u64,
+    held: impl Fn() -> bool,
     mut store: impl FnMut(u64, u64, &mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
     let mut bytes = Vec::with_capacity(MAX_BATCH_BYTES + MAX_FRAME + 5);
     let sync_interval = Duration::from_millis(10);
@@ -1005,7 +1084,8 @@ fn collect_batches(mut queue: Consumer<Frame>, mut last: u64, mut offset: u64,
             // rtrb observes the last producer drop through a relaxed Arc count.
             std::sync::atomic::fence(Ordering::Acquire);
         }
-        while bytes.len() < MAX_BATCH_BYTES {
+        let held_back = held();
+        while bytes.len() < MAX_BATCH_BYTES && !held_back {
             let Ok(frame) = queue.pop() else { break };
             let body = &frame.bytes[..frame.len as usize];
             bytes.push(frame.len);
@@ -1020,7 +1100,7 @@ fn collect_batches(mut queue: Consumer<Frame>, mut last: u64, mut offset: u64,
             offset += size as u64;
             sync_time = Instant::now();
         }
-        if closed && drained { return Ok(()); }
+        if closed && drained && !held_back { return Ok(()); }
         if drained { thread::sleep(Duration::from_micros(100)); }
     }
 }

@@ -37,7 +37,7 @@ mod tests {
 
 use super::*;
 use super::local_feed::{LocalReceiver, LocalSender};
-use super::pair_control::PairRuntime;
+use super::pair_control::{PairRuntime, Refusals, Step};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::sync::{atomic::{AtomicU64, Ordering}, mpsc};
@@ -80,11 +80,13 @@ impl PairThread {
         let (requests, control_rx) = mpsc::channel();
         let failed = Arc::new(AtomicU64::new(0));
         let errors = failed.clone();
+        let symbol_for_refusals = symbol.clone();
         let worker = thread::Builder::new().name(format!("seq-{symbol}")).spawn(move || {
             let client = Arc::new(AeronClient::new(&aeron_dir()).map_err(|e| anyhow::anyhow!("sequencer Aeron client: {e}"))?);
             let owner = PairRuntime::new(client.clone(), control, wal_dir, symbol, slot, stream, history, core);
+            let refusals = Refusals::new(&client, &symbol_for_refusals)?;
             Sequencer { owner, local: tx, assigned: 0, fence: None, stopping: false,
-                affinity: SequencerAffinity::new(core)? }.run(client, control_rx, errors)
+                affinity: SequencerAffinity::new(core)?, refusals }.run(client, control_rx, errors)
         })?;
         Ok(Self { requests, local, worker: Some(worker), failed, owner: false,
             accepting: false, stopping: false, shutdown_cut: None })
@@ -153,6 +155,7 @@ struct Sequencer {
     fence: Option<Fence>,
     stopping: bool,
     affinity: SequencerAffinity,
+    refusals: Refusals,
 }
 
 impl Sequencer {
@@ -190,8 +193,11 @@ impl Sequencer {
             if self.stopping { continue; }
             if self.owner.accepting() {
                 for _ in 0..256 {
-                    if !self.owner.sequence(self.assigned, &mut self.local, &failed)? { break; }
-                    self.assigned += 1;
+                    match self.owner.sequence(self.assigned, &mut self.local, &failed, &mut self.refusals)? {
+                        Step::Idle => break,
+                        Step::Sequenced => self.assigned += 1,
+                        Step::Refused => {}
+                    }
                 }
             } else if self.owner.preparing() {
                 self.owner.shadow_work();

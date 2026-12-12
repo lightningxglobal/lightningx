@@ -749,6 +749,13 @@ pub(crate) fn spawn_symbol_thread(
                         (msg, None)
                     };
                     let timestamp = recovered_time.unwrap_or_else(now_ns);
+                    // The WAL ring is full: refuse the command now rather than wait for the disk.
+                    if recovered_time.is_none() && input_wal.as_ref().is_some_and(|wal| wal.ring_full()) {
+                        let (stream, reply) = publish::overload_reply(&msg, timestamp);
+                        let idx = response_stream_index(stream, ou_pubs.len());
+                        if let Some(p) = ou_pubs.get_mut(idx) { p.try_publish(&reply); }
+                        continue;
+                    }
                     if let Some(p) = &replica_pub {
                         seq += 1;
                         let frame = wal::Frame::new(seq, timestamp, &msg);

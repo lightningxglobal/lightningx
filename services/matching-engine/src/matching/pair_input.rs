@@ -205,6 +205,17 @@ impl PairInput {
         }
     }
 
+    /// Whether a polled command may be refused now. During a handoff audit every admission is
+    /// recorded by sequence, so nothing is refused then.
+    pub(super) fn can_refuse(&self) -> bool { self.audit.is_none() }
+
+    /// The polled command is answered with a refusal and never sequenced; its position still
+    /// counts as consumed from that publication.
+    pub(super) fn refuse_admission(&mut self) {
+        let (publication, _, end, _) = self.outstanding.take().expect("no pending OMS admission");
+        self.last.insert(publication, end);
+    }
+
     pub(super) fn confirm_admission(&mut self, seq: u64) {
         let (publication, session, end, expected) = self.outstanding.take().expect("no pending OMS admission");
         assert_eq!(seq, expected);

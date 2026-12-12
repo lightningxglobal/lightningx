@@ -41,7 +41,20 @@ def terminate(proc):
             proc.wait()
 
 
-def crash_takeover(args, root, api, status, initial, senders, observer):
+def check_secondary(root, secondary, final):
+    """Let the secondary on its own driver drain Redpanda, stop it gracefully, and compare its snapshot with the primary's log."""
+    time.sleep(10)
+    assert secondary.poll() is None, 'secondary exited early'
+    secondary.terminate()
+    secondary.wait(timeout=30)
+    snapshots = sorted(int(p.stem) for p in (root/'dr-sec/BTC_USDT').glob('*.sbe'))
+    resume = (root/'dr-sec/BTC_USDT/redpanda.offset').read_bytes()
+    saved = int.from_bytes(resume[:8], 'little')
+    print('secondary snapshots', snapshots[-3:], 'resume offset seq', saved, 'primary final', final, flush=True)
+    assert snapshots and snapshots[-1] == final and saved == final, (snapshots, saved, final)
+
+
+def crash_takeover(args, root, api, status, initial, senders, observer, secondary=None):
     """kill -9 the primary under load, promote the standby, check it takes new orders and the WAL verifies."""
     before = status()['b']['seq']
     old = status()['a']
@@ -71,7 +84,24 @@ def crash_takeover(args, root, api, status, initial, senders, observer):
     for line in (root/'b.log').read_text(errors='replace').splitlines():
         if 'takeover backfill' in line:
             print(line.split('INFO')[-1].split('WARN')[-1].strip(), flush=True)
+    if secondary:
+        check_secondary(root, secondary, final)
     print('crash takeover verified', report.strip(), 'segments:', sorted(p.name for p in (root/'wal').glob('10000.wal*') if not p.name.endswith('position')), flush=True)
+
+
+def start_secondary(args, root, env, start):
+    """A secondary on its own Aeron driver, as if on another machine: it only sees Redpanda and the copied origin snapshot."""
+    import shutil
+    (root/'sec-wal').mkdir()
+    shutil.copytree(root/'wal/10000.origin', root/'sec-wal/10000.origin')
+    start('driver2', [args.driver], dict(AERON_DIR=str(root/'ipc2'), AERON_THREADING_MODE='SHARED',
+        LD_LIBRARY_PATH=str(args.driver.parent.parent/'lib'), AERON_IPC_TERM_BUFFER_LENGTH='64m'))
+    wait(lambda: (root/'ipc2/cnc.dat').exists(), 'second driver CnC')
+    extra = dict(AERON_DIR=str(root/'ipc2'), MATCHER_ROLE='secondary', MATCHER_WAL_DIR=str(root/'sec-wal'),
+        MATCHER_DR_DIR=str(root/'dr-sec'), MATCHER_SECONDARY_SNAPSHOT_EVERY='3000', MATCHER_VERSION='sec')
+    extra.pop('MATCHER_CONTROL_DIR', None)
+    (root/'dr-sec').mkdir()
+    return start('secondary', [args.engine], extra)
 
 
 def drill(args, root, cleanup):
@@ -94,6 +124,19 @@ def drill(args, root, cleanup):
         ENGINE_IDLE_SPINS='0')
     (root/'wal').mkdir()
     env.update(item.split('=', 1) for item in args.env)
+    if args.redpanda:
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            kafka = sock.getsockname()[1]
+        rp = sp.check_output(['docker', 'run', '-d', '--pull', 'never',
+            '-p', f'127.0.0.1:{kafka}:{kafka}', 'docker.redpanda.com/redpandadata/redpanda:v24.3.7', 'redpanda', 'start',
+            '--mode', 'dev-container', '--smp', '1', '--memory', '512M', '--reserve-memory', '0M', '--overprovisioned',
+            '--kafka-addr', f'0.0.0.0:{kafka}', '--advertise-kafka-addr', f'127.0.0.1:{kafka}'], text=True).strip()
+        cleanup.callback(sp.run, ['docker', 'rm', '-f', rp], stdout=sp.DEVNULL, check=True)
+        wait(lambda: sp.run(['docker', 'exec', rp, 'rpk', 'topic', 'create', 'matcher-wal-711-BTC_USDT', '-p', '1',
+            '-X', f'brokers=127.0.0.1:{kafka}'], capture_output=True).returncode == 0, 'Redpanda topic', timeout=60)
+        env['MATCHER_REDPANDA_BROKERS'] = f'127.0.0.1:{kafka}'
+        print('redpanda on', kafka, flush=True)
     if args.cores:
         cores = args.cores.split(',')
         if len(cores) != 2 or len(set(cores)) != 2:
@@ -184,6 +227,7 @@ def drill(args, root, cleanup):
     wait(lambda: (root/'observer-ready').exists(), 'output observer')
     senders = [start(f'oms-{i}', [args.probe, str(i)]) for i in range(2)]
     status = lambda: api('status')['BTC_USDT']
+    secondary = start_secondary(args, root, env, start) if args.redpanda else None
     if args.cancel_blocked_drain:
         wait(lambda: (root/'filled-without-trade-subscriber').exists(), 'same-fill order update')
         assert not status()['a']['drained']
@@ -214,7 +258,7 @@ def drill(args, root, cleanup):
         (root/'defer-trades').unlink()
     wait(lambda: min(status()['a']['outputs']) > 100, 'output on both OMS streams')
     if args.crash_takeover:
-        crash_takeover(args, root, api, status, initial, senders, observer)
+        crash_takeover(args, root, api, status, initial, senders, observer, secondary)
         return
     if not args.continuous_observer:
         (root/'pause').touch()
@@ -332,6 +376,8 @@ def drill(args, root, cleanup):
         assert report['counts']['missed'] == 0, report
         print(change_id, 'prefetch', report['counts'], flush=True)
     # Validate the same history with each deployed binary.
+    if secondary:
+        check_secondary(root, secondary, final)
     for binary in dict.fromkeys((args.engine, args.replacement)):
         report = sp.check_output([binary, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711'], text=True)
         assert report.strip() == f'last_sequence={final}'
@@ -347,6 +393,7 @@ def main():
     for option in ['engine','replacement','pg-writer','driver','probe']:
         parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
     parser.add_argument('--env', action='append', default=[], metavar='K=V', help='extra environment for every drill process')
+    parser.add_argument('--redpanda', action='store_true', help='replicate the WAL to a throwaway Redpanda and follow it with a secondary')
     parser.add_argument('--crash-takeover', action='store_true', help='kill -9 the primary under load, then promote the standby with /takeover')
     parser.add_argument('--cores', help='optional a,b worker CPU numbers')
     parser.add_argument('--sequence-core', type=int, help='CPU for the active sequencer')

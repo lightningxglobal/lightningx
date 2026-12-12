@@ -78,8 +78,16 @@ def crash_takeover(args, root, api, status, initial, senders, observer, secondar
         except sp.TimeoutExpired:
             child.kill()
     final = status()['b']['seq']
-    wait(lambda: status()['b']['durable'] == final, 'new primary WAL durable')
+    try:
+        wait(lambda: status()['b']['durable'] == final, 'new primary WAL durable')
+    except TimeoutError:
+        print('stuck: final', final, 'status', status()['b'], flush=True)
+        print('wal dir', sorted((p.name, p.stat().st_size) for p in (root/'wal').iterdir()), flush=True)
+        raise
     report = sp.check_output([args.engine, 'verify-input-wal', root/'wal/10000.wal', 'BTC_USDT', '711'], text=True)
+    if report.strip() != f'last_sequence={final}':
+        print('mismatch: final', final, 'wal', report.strip(), 'status now', status()['b'], flush=True)
+        print('wal dir', sorted((p.name, p.stat().st_size) for p in (root/'wal').iterdir()), flush=True)
     assert report.strip() == f'last_sequence={final}', (report, final)
     for line in (root/'b.log').read_text(errors='replace').splitlines():
         if 'takeover backfill' in line:
@@ -495,6 +503,9 @@ def main():
             for log in sorted([*root.glob('*.log'), *(root/'ctl').glob('*.log')]):
                 lines = log.read_text(errors='replace').splitlines()
                 print(log.name, '\n'.join(lines[-8:]), file=sys.stderr)
+                if os.environ.get('DRILL_KEEP_LOGS'):
+                    Path(os.environ['DRILL_KEEP_LOGS']).mkdir(exist_ok=True)
+                    (Path(os.environ['DRILL_KEEP_LOGS'])/log.name).write_text('\n'.join(lines))
             raise
         finally:
             # A replacement launched by the controller is outside the test parent's child list.

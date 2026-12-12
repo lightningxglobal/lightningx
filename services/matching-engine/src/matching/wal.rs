@@ -209,7 +209,7 @@ mod tests {
             queue: Some(queue), worker: None, next: 8,
             durable: Arc::new(AtomicU64::new(7)), stalled: Arc::new(AtomicU8::new(0)),
             base: std::path::PathBuf::new(), symbol: String::new(), history: 0, capacity: 1, core_index: 0,
-            segment_limit: u64::MAX, segment_bytes: 0, upcoming: None, ready: None, prepared: 0,
+            segment_limit: u64::MAX, segment_bytes: 0, upcoming: None, ready: None, prepared: 0, waiting_since: None,
         };
         let msg = InboundMsg::NewOrder(lightning_transport::wire::sbe::NewOrderRequest {
             client_order_id: 31, participant_id: 7, price_ticks: 100, quantity_lots: 3,
@@ -529,6 +529,7 @@ pub(super) struct InputWal {
     upcoming: Option<std::sync::mpsc::Receiver<io::Result<Prepared>>>,
     ready: Option<Prepared>,
     prepared: u64,
+    waiting_since: Option<Instant>,
 }
 
 /// A segment file, queue and writer thread built ahead of the roll. Its file is
@@ -596,6 +597,7 @@ fn prepare_next(base: &Path, serial: u64, symbol: &str, history: u64, capacity: 
             old.join().map_err(|_| io::Error::other("WAL writer panicked"))??;
         }
         // The old segment is complete and its lock released: this one becomes visible.
+        let handed = Instant::now();
         let identity = header(&symbol, history, first)?;
         file.write_all_at(&identity, 0)?;
         file.sync_all()?;
@@ -605,6 +607,7 @@ fn prepare_next(base: &Path, serial: u64, symbol: &str, history: u64, capacity: 
         std::fs::rename(wal_position::path_for(&pending), wal_position::path_for(&named))?;
         File::open(base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
         progress.store(first - 1, Ordering::Release);
+        tracing::info!("WAL segment {first} visible {:?} after the handoff", handed.elapsed());
         let result = drive_pipeline(reader, identity.len() as u64, &progress, &disk_error,
             |offset, bytes| file.write_all_at(bytes, offset), || file.sync_data(),
             |last| position.publish(last)).and_then(|()| position.finish());
@@ -683,7 +686,7 @@ impl InputWal {
         })?;
         Ok(Self { queue: Some(queue), worker: Some(worker), durable, stalled, next: first, base: std::path::PathBuf::new(),
             symbol: String::new(), history: 0, capacity, core_index, segment_limit: u64::MAX, segment_bytes: offset,
-            upcoming: None, ready: None, prepared: 0 })
+            upcoming: None, ready: None, prepared: 0, waiting_since: None, waiting_since: None })
     }
 
     fn begin_prepare(&mut self) -> io::Result<()> {
@@ -693,7 +696,11 @@ impl InputWal {
         let serial = self.prepared;
         let (done, upcoming) = std::sync::mpsc::channel();
         thread::Builder::new().name("matcher-wal-prep".into()).spawn(move || {
+            // Inherited the sequencer's CPU pin; this work must not run on that core.
+            let _ = crate::restore_process_affinity();
+            let started = Instant::now();
             let _ = done.send(prepare_next(&base, serial, &symbol, history, capacity, core_index));
+            tracing::info!("WAL segment prepared in {:?}", started.elapsed());
         })?;
         self.upcoming = Some(upcoming);
         Ok(())
@@ -702,6 +709,8 @@ impl InputWal {
     /// Move the input to the prepared segment. Nothing here touches the disk: the
     /// old writer drains and finishes on its own, and the new writer waits for it.
     fn switch_to(&mut self, next: Prepared) -> io::Result<()> {
+        let waited = self.waiting_since.take().map_or(Duration::ZERO, |since| since.elapsed());
+        tracing::info!("WAL rolling to a segment starting at {}; the input waited {waited:?} for it", self.next);
         let old_durable = self.durable.load(Ordering::Acquire);
         self.queue.take();
         let old = self.worker.take();
@@ -726,7 +735,10 @@ impl InputWal {
             if self.ready.is_none() {
                 match self.upcoming.as_ref().map(|channel| channel.try_recv()) {
                     Some(Ok(prepared)) => { self.upcoming = None; self.ready = Some(prepared?); }
-                    Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Ok(false),
+                    Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                        self.waiting_since.get_or_insert_with(Instant::now);
+                        return Ok(false);
+                    }
                     _ => return Err(io::Error::other("WAL segment preparation stopped")),
                 }
             }

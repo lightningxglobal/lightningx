@@ -667,6 +667,16 @@ async fn main() -> anyhow::Result<()> {
         println!("last_sequence={last}");
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("repair-input-wal") {
+        let mut args: Vec<_> = std::env::args().skip(2).collect();
+        let apply = args.last().is_some_and(|arg| arg == "--apply");
+        if apply { args.pop(); }
+        anyhow::ensure!(args.len() == 4, "usage: repair-input-wal PATH SYMBOL HISTORY FIRST [--apply]");
+        let report = matching::wal::repair_tail(Path::new(&args[0]), &args[1], args[2].parse()?, args[3].parse()?, apply)?;
+        println!("last_sequence={} durable_sequence={} kept_bytes={} discarded_bytes={} applied={}",
+            report.last, report.durable, report.kept_bytes, report.discarded_bytes, apply && report.discarded_bytes > 0);
+        return Ok(());
+    }
     let journal_mode = lightning_transport::aeron::journal::archive_config_from_env().is_some();
     let execution_dir = std::env::var_os("MATCHER_EXECUTION_DIR").map(PathBuf::from);
     let leader_election = std::env::var("EXCHANGE_LEADER_ELECT").as_deref() == Ok("1");

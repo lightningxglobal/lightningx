@@ -716,3 +716,215 @@ pub(crate) fn replay(path: &Path, symbol: &str, history: u64, first: u64,
     while let Some((seq, ts, msg)) = reader.next(false)? { apply(seq, ts, msg)?; }
     Ok(reader.last)
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TailRepair {
+    /// Last sequence that is complete and contiguous in the file.
+    pub last: u64,
+    /// Sequence the position file promised was synced.
+    pub durable: u64,
+    pub kept_bytes: u64,
+    pub discarded_bytes: u64,
+}
+
+/// Cut the unusable tail off a WAL whose writer is gone, as after a power cut.
+///
+/// The position file bounds what the writer promised was synced. Everything up
+/// to it must be intact, otherwise durable data was lost and the repair is
+/// refused. Past it, complete contiguous records are kept and published; the
+/// first incomplete, damaged or out-of-order record ends the log, because the
+/// sequence cannot continue across a hole. Only the owner may call this: it
+/// fails while another process holds the writer lock, since a live writer's
+/// half-written record looks the same as a torn one. With `apply` false it only
+/// reports what it would cut.
+pub(crate) fn repair_tail(path: &Path, symbol: &str, history: u64, first: u64, apply: bool) -> io::Result<TailRepair> {
+    let file = File::options().read(true).write(true).open(path)?;
+    file.try_lock()?;
+    let identity = header(symbol, history, first)?;
+    // A log without a position file cannot tell a torn tail from damage.
+    let position = Position::open_writer(path, &identity)?;
+    let durable = position.current()?;
+    let mut reader = WalReader::open(path, symbol, history, first)?;
+    loop {
+        match reader.next(false) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    if reader.last < durable {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("WAL is intact only through {} but sequence {durable} was published as durable", reader.last)));
+    }
+    let report = TailRepair { last: reader.last, durable, kept_bytes: reader.offset,
+        discarded_bytes: file.metadata()?.len() - reader.offset };
+    if apply {
+        if report.discarded_bytes > 0 { file.set_len(reader.offset)?; }
+        file.sync_all()?;
+        if reader.last > durable { position.publish(reader.last)?; }
+        position.finish()?;
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    use lightning_transport::wire::sbe::CancelOrderRequest;
+
+    fn cancel(seq: u64) -> InboundMsg {
+        InboundMsg::CancelOrder(CancelOrderRequest {
+            order_id: seq + 100, participant_id: 4, response_stream_id: 200, _pad: [0; 4],
+        })
+    }
+
+    /// A WAL with `durable` records, all synced and published, writer closed.
+    fn durable_wal(durable: u64) -> TestWal {
+        let fixture = TestWal::new();
+        let mut wal = InputWal::create(&fixture.0, "BTC_USDT", 7, 1, 16, 0).unwrap();
+        for seq in 1..=durable { wal.append(seq, 1000 + seq, &cancel(seq)).unwrap(); }
+        assert_eq!(wal.finish().unwrap(), durable);
+        fixture
+    }
+
+    /// Append a complete record without touching the position file, as a crash
+    /// leaves it when the sync finished but the position update did not.
+    fn append_unpublished(path: &Path, seq: u64) {
+        let frame = Frame::new(seq, 1000 + seq, &cancel(seq));
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(&[frame.len]).unwrap();
+        file.write_all(frame.body()).unwrap();
+        file.write_all(&crc32c::crc32c(frame.body()).to_le_bytes()).unwrap();
+    }
+
+    fn append_raw(path: &Path, bytes: &[u8]) {
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(bytes).unwrap();
+    }
+
+    fn repair(path: &Path, apply: bool) -> io::Result<TailRepair> {
+        repair_tail(path, "BTC_USDT", 7, 1, apply)
+    }
+
+    fn recovers_to(path: &Path, last: u64) {
+        assert_eq!(replay(path, "BTC_USDT", 7, 1, |_, _, _| Ok(())).unwrap(), last);
+        InputWal::resume(path, "BTC_USDT", 7, 1, last, 16, 0).unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn half_written_record_after_the_durable_prefix_is_cut_off() {
+        let fixture = durable_wal(5);
+        let path = &fixture.0;
+        let clean = std::fs::read(path).unwrap();
+        append_raw(path, &[48, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert!(replay(path, "BTC_USDT", 7, 1, |_, _, _| Ok(())).is_err());
+        let report = repair(path, true).unwrap();
+        assert_eq!((report.last, report.durable, report.discarded_bytes), (5, 5, 12));
+        assert_eq!(std::fs::read(path).unwrap(), clean);
+        recovers_to(path, 5);
+    }
+
+    #[test]
+    fn zero_filled_tail_from_a_power_cut_is_cut_off() {
+        let fixture = durable_wal(3);
+        let path = &fixture.0;
+        let clean = std::fs::read(path).unwrap();
+        append_raw(path, &[0; 4096]);
+        let report = repair(path, true).unwrap();
+        assert_eq!((report.last, report.discarded_bytes), (3, 4096));
+        assert_eq!(std::fs::read(path).unwrap(), clean);
+        recovers_to(path, 3);
+    }
+
+    #[test]
+    fn complete_records_past_the_published_position_are_kept_and_published() {
+        let fixture = durable_wal(5);
+        let path = &fixture.0;
+        append_unpublished(path, 6);
+        append_unpublished(path, 7);
+        let before = std::fs::read(path).unwrap();
+        append_raw(path, &[88, 9, 9, 9]);
+        let report = repair(path, true).unwrap();
+        assert_eq!((report.last, report.durable, report.discarded_bytes), (7, 5, 4));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        let position = Position::open(path, &header("BTC_USDT", 7, 1).unwrap()).unwrap().unwrap();
+        assert_eq!(position.current().unwrap(), 7);
+        recovers_to(path, 7);
+    }
+
+    #[test]
+    fn a_damaged_record_past_the_durable_prefix_ends_the_log_there() {
+        let fixture = durable_wal(2);
+        let path = &fixture.0;
+        append_unpublished(path, 3);
+        let good = std::fs::read(path).unwrap();
+        append_unpublished(path, 4);
+        let mut bytes = std::fs::read(path).unwrap();
+        let last = bytes.len() - 3;
+        bytes[last] ^= 0xff;
+        append_unpublished(path, 5); // valid, but unreachable behind the damaged record
+        let mut tail = std::fs::read(path).unwrap();
+        tail[..bytes.len()].copy_from_slice(&bytes);
+        std::fs::write(path, &tail).unwrap();
+        let report = repair(path, true).unwrap();
+        assert_eq!(report.last, 3);
+        assert_eq!(std::fs::read(path).unwrap(), good);
+    }
+
+    #[test]
+    fn damage_inside_the_durable_prefix_is_refused_and_the_file_is_untouched() {
+        let fixture = durable_wal(5);
+        let path = &fixture.0;
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[40 + 53 * 2 + 10] ^= 0xff; // inside the third record
+        std::fs::write(path, &bytes).unwrap();
+        assert!(repair(path, true).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn position_beyond_what_the_file_holds_is_refused() {
+        let fixture = durable_wal(5);
+        let path = &fixture.0;
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes.truncate(bytes.len() - 53); // the fifth record was lost although published
+        std::fs::write(path, &bytes).unwrap();
+        assert!(repair(path, true).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_log_without_a_position_file_is_refused() {
+        let fixture = durable_wal(2);
+        let path = &fixture.0;
+        append_raw(path, &[48, 1]);
+        std::fs::remove_file(wal_position::path_for(path)).unwrap();
+        assert!(repair(path, true).is_err());
+    }
+
+    #[test]
+    fn a_live_writer_blocks_the_repair() {
+        let fixture = TestWal::new();
+        let path = &fixture.0;
+        let _writer = InputWal::create(path, "BTC_USDT", 7, 1, 4, 0).unwrap();
+        assert!(repair(path, true).is_err());
+    }
+
+    #[test]
+    fn dry_run_reports_without_changing_anything() {
+        let fixture = durable_wal(4);
+        let path = &fixture.0;
+        append_raw(path, &[0; 10]);
+        let before = std::fs::read(path).unwrap();
+        let report = repair(path, false).unwrap();
+        assert_eq!((report.last, report.discarded_bytes), (4, 10));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_intact_log_reports_nothing_to_cut() {
+        let fixture = durable_wal(4);
+        let report = repair(&fixture.0, true).unwrap();
+        assert_eq!((report.last, report.discarded_bytes), (4, 0));
+    }
+}

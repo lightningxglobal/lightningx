@@ -87,4 +87,4 @@ for the longest stall you expect times the write rate.
 
 - The Aeron IPC term window of the reply streams is still the Aeron default; a smaller window would
   make an unread OMS push back sooner.
-- Overload behaviour has unit tests; a measured overload run on the Linux test machine is pending.
+- Overload behaviour has unit tests and one measured run on the Linux test machine (see docs/perf/2026-12-12-stalls-wal-decoupling-and-overload.md); per-command accounting against engine counters is not done.

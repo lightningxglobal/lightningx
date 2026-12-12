@@ -147,6 +147,12 @@ def promote_secondary(args, root, env, start, initial, senders, observer, second
 
 
 def drill(args, root, cleanup):
+    if args.ipc_in_shm:
+        # Aeron term buffers on tmpfs, as in production; the WAL stays under the drill root.
+        import shutil
+        shm = tempfile.mkdtemp(prefix='matcher-ipc-', dir='/dev/shm')
+        cleanup.callback(shutil.rmtree, shm, True)
+        (root/'ipc').symlink_to(shm)
     config_root = root / 'ctl'
     config_root.mkdir(mode=0o700)
     password = secrets.token_hex(16)
@@ -266,7 +272,7 @@ def drill(args, root, cleanup):
     if args.load:
         rate, count = args.load.split(',')
         wait(lambda: api('status')['BTC_USDT']['a']['accepting'], 'primary accepting')
-        report = sp.check_output([args.probe, 'load', rate, count, '10000', *args.load_cpus.split(',')],
+        report = sp.check_output([args.probe, 'load', rate, count, '200000', *args.load_cpus.split(',')],
                                  cwd=root, env=env, text=True, timeout=900)
         print(report, end='', flush=True)
         names = sorted(p.name for p in (root/'wal').glob('10000.wal*'))
@@ -452,6 +458,7 @@ def main():
     parser.add_argument('--redpanda', action='store_true', help='replicate the WAL to a throwaway Redpanda and follow it with a secondary')
     parser.add_argument('--promote', action='store_true', help='with --redpanda: lose machine 1 and promote the secondary')
     parser.add_argument('--load', metavar='RATE,COUNT', help='only measure: paced mixed load of COUNT commands at RATE per second against the primary')
+    parser.add_argument('--ipc-in-shm', action='store_true', help='keep the Aeron directory in /dev/shm while the rest stays under TMPDIR')
     parser.add_argument('--load-cpus', default='6,10', help='sender,receiver CPUs of --load')
     parser.add_argument('--crash-takeover', action='store_true', help='kill -9 the primary under load, then promote the standby with /takeover')
     parser.add_argument('--cores', help='optional a,b worker CPU numbers')

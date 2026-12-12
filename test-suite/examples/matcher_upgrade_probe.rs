@@ -297,8 +297,11 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
     let mut send_accept = vec![0i64; cycles * 10];
     let mut send_cancel = vec![0i64; cycles * 10];
     let period_ns = 1_000_000_000.0 / rate as f64;
-    let begin = timestamp();
+    let mut begin = timestamp();
     let mut sent = 0u64;
+    let mut base = 0u64;
+    let slices = (cycles * 20).div_ceil(50_000) + 1;
+    let (mut lag_max, mut offer_max) = (vec![0i64; slices], vec![0i64; slices]);
     let mut offer = |publisher: &mut DeskOrderPublisher, cancel: Option<u64>, order: Option<(u64, u8, i64)>| {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -317,10 +320,24 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
         }
     };
     for cycle in 0..cycles {
+        if cycle == warm_cycles {
+            // Warm-up is a closed phase: wait for every reply, let the engine settle, then start the clock.
+            let until = Instant::now() + Duration::from_secs(60);
+            while seen.load(Ordering::Acquire) < (warm_cycles * 19) as u64 {
+                publisher.do_work();
+                assert!(Instant::now() < until, "warm-up replies never completed");
+            }
+            let settle = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < settle { publisher.do_work(); }
+            begin = timestamp();
+            base = sent;
+        }
         for step in 0..20 {
-            let due = begin + (sent as f64 * period_ns) as i64;
+            let due = begin + ((sent - base) as f64 * period_ns) as i64;
             while timestamp() < due { publisher.do_work(); }
             let now = timestamp();
+            let slice = (sent - base) as usize / 50_000;
+            lag_max[slice] = lag_max[slice].max(now - due);
             match step {
                 0..=9 => {
                     send_accept[cycle * 10 + step] = now;
@@ -333,6 +350,7 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
                     offer(&mut publisher, Some(BASE + (cycle * 10 + k) as u64), None);
                 }
             }
+            offer_max[slice] = offer_max[slice].max(timestamp() - now);
             sent += 1;
         }
     }
@@ -354,13 +372,27 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         v
     };
+    if std::env::var_os("LOAD_TIMELINE").is_some() {
+        // Per 50,000-command slice of the run: where do the slow replies sit in time?
+        for slice in 0..cycles.div_ceil(2500) {
+            let mut v: Vec<f64> = (slice * 2500..((slice + 1) * 2500).min(cycles))
+                .flat_map(|c| (0..10).map(move |k| c * 10 + k))
+                .filter(|&i| accept[i] != 0)
+                .map(|i| (accept[i] - send_accept[i]) as f64 / 1000.0).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let at_ms = (send_accept[slice * 25000] - begin) as f64 / 1e6;
+            println!("slice {slice:3} at {at_ms:8.1} ms: n={} p50={:.2} p99={:.2} max={:.1} us | sender lag max {:.1} us, one offer max {:.1} us",
+                v.len(), v[v.len() / 2], v[(v.len() as f64 * 0.99) as usize], v[v.len() - 1],
+                lag_max[slice] as f64 / 1000.0, offer_max[slice] as f64 / 1000.0);
+        }
+    }
     let accepts = lat(&send_accept, &accept, &(0..10).collect::<Vec<_>>());
     let cancels = lat(&send_cancel, &cancel, &(0..9).collect::<Vec<_>>());
     let q = |v: &[f64], p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)];
     let drained = cancel.iter().chain(accept.iter()).copied().max().unwrap_or(sent_at);
     println!("load rate={rate} commands={} errors={errors} publish_retries={} sent_per_s={:.0} completed_per_s={:.0} drain_us={:.1}",
-        cycles * 20, retries.load(Ordering::Relaxed), sent as f64 * 1e9 / (sent_at - begin) as f64,
-        sent as f64 * 1e9 / (drained - begin) as f64, (drained - sent_at) as f64 / 1000.0);
+        (cycles - warm_cycles) * 20, retries.load(Ordering::Relaxed), (sent - base) as f64 * 1e9 / (sent_at - begin) as f64,
+        (sent - base) as f64 * 1e9 / (drained - begin) as f64, (drained - sent_at) as f64 / 1000.0);
     for (name, v) in [("accepted", &accepts), ("cancelled", &cancels)] {
         println!("{name}: n={} p50={:.3} p90={:.3} p99={:.3} p99.9={:.3} max={:.3} us",
             v.len(), q(v, 0.5), q(v, 0.9), q(v, 0.99), q(v, 0.999), v[v.len() - 1]);

@@ -65,6 +65,12 @@ def other(slot):
     return "b" if slot == "a" else "a"
 
 
+def newest_wal(wal_dir, stream):
+    """The WAL segment the writer holds locked: the highest `<stream>.wal.<first>`, else `<stream>.wal`."""
+    rolled = [p for p in wal_dir.glob(f"{stream}.wal.*") if p.suffix[1:].isdigit()]
+    return max(rolled, key=lambda p: int(p.suffix[1:])) if rolled else wal_dir / f"{stream}.wal"
+
+
 class Pair:
     def __init__(self, config):
         self.cfg = config
@@ -405,7 +411,7 @@ class Pair:
                         history=st["histories"][symbol], depth=st["depth"][symbol])
         require(all(proof.get(k) == v for k, v in expected.items()), "old writer release receipt missing or stale")
         wal_dir = Path(self.cfg["environment"]["MATCHER_WAL_DIR"])
-        with (self.root / f"{symbol}.writer.lock").open("rb") as writer, (wal_dir / f"{st['streams'][symbol]}.wal").open("rb") as wal:
+        with (self.root / f"{symbol}.writer.lock").open("rb") as writer, newest_wal(wal_dir, st["streams"][symbol]).open("rb") as wal:
             for handle in (writer, wal):
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 

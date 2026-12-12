@@ -62,7 +62,7 @@ mod tests {
         use lightning_transport::wire::sbe;
         let fixture = TestWal::new();
         let path = &fixture.0;
-        let resume = |cut| InputWal::resume(path, "BTC_USDT", 33, 1, cut, 16, 0);
+        let resume = |cut| InputWal::resume(path, "BTC_USDT", 33, cut, 16, 0);
         let mut writer = InputWal::create(path, "BTC_USDT", 33, 1, 16, 0).unwrap();
         assert!(resume(0).is_err());
         let mut raw = [0u8; 72];
@@ -76,7 +76,7 @@ mod tests {
         assert_eq!(writer.finish().unwrap(), 2);
         let prefix = std::fs::read(path).unwrap();
         assert!(resume(1).is_err());
-        assert!(InputWal::resume(path, "BTC_USDT", 34, 1, 2, 16, 0).is_err());
+        assert!(InputWal::resume(path, "BTC_USDT", 34, 2, 16, 0).is_err());
         assert_eq!(std::fs::read(path).unwrap(), prefix);
         let mut next = resume(2).unwrap();
         assert!(resume(2).is_err());
@@ -208,6 +208,8 @@ mod tests {
         let mut wal = InputWal {
             queue: Some(queue), worker: None, next: 8,
             durable: Arc::new(AtomicU64::new(7)), stalled: Arc::new(AtomicU8::new(0)),
+            base: std::path::PathBuf::new(), symbol: String::new(), history: 0, capacity: 1, core_index: 0,
+            segment_limit: u64::MAX, segment_bytes: 0,
         };
         let msg = InboundMsg::NewOrder(lightning_transport::wire::sbe::NewOrderRequest {
             client_order_id: 31, participant_id: 7, price_ticks: 100, quantity_lots: 3,
@@ -329,8 +331,10 @@ impl TestWal {
 #[cfg(test)]
 impl Drop for TestWal {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(wal_position::path_for(&self.0));
+        for (_, path) in list_segments(&self.0).unwrap_or_default() {
+            let _ = std::fs::remove_file(wal_position::path_for(&path));
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -417,44 +421,141 @@ fn header(symbol: &str, history: u64, first: u64) -> io::Result<[u8; 40]> {
     Ok(data)
 }
 
+const DEFAULT_SEGMENT_BYTES: u64 = 256 << 20;
+
+/// First sequence recorded in the header of the base file, if it exists.
+fn base_first(base: &Path) -> Option<u64> {
+    use std::os::unix::fs::FileExt;
+    let mut bytes = [0; 8];
+    File::open(base).ok()?.read_exact_at(&mut bytes, 16).ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// The first segment of a history is the base path itself; every later segment
+/// is `<base>.<first>`. Each segment is a complete WAL file with its own header
+/// and position file, so rolling never rewrites an existing file.
+fn seg_path(base: &Path, first: u64) -> std::path::PathBuf {
+    match list_segments(base) {
+        Ok(found) if found.is_empty() => base.to_path_buf(),
+        Ok(found) => found.into_iter().find(|(f, _)| *f == first).map(|(_, p)| p)
+            .unwrap_or_else(|| base.with_added_extension(first.to_string())),
+        Err(_) => base.to_path_buf(),
+    }
+}
+
+/// Segments of one WAL, oldest first, as (first sequence, path).
+fn list_segments(base: &Path) -> io::Result<Vec<(u64, std::path::PathBuf)>> {
+    let dir = base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = base.file_name().and_then(|n| n.to_str()).ok_or_else(|| invalid("invalid WAL path"))?;
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        if file == name {
+            if let Some(first) = base_first(&entry.path()) { found.push((first, entry.path())); }
+        } else if let Some(first) = file.strip_prefix(name).and_then(|rest| rest.strip_prefix('.')).and_then(|n| n.parse::<u64>().ok()) {
+            found.push((first, entry.path()));
+        }
+    }
+    found.sort_unstable_by_key(|(first, _)| *first);
+    Ok(found)
+}
+
+/// Delete segments whose records are all at or below `covered` (a snapshot
+/// sequence every consumer already has). The newest segment is never removed.
+/// Returns how many were deleted.
+pub(crate) fn trim(base: &Path, covered: u64) -> io::Result<usize> {
+    let segments = list_segments(base)?;
+    let mut removed = 0;
+    for pair in segments.windows(2) {
+        // Segment i holds [first_i, first_{i+1} - 1].
+        if pair[1].0 - 1 > covered { break; }
+        std::fs::remove_file(wal_position::path_for(&pair[0].1)).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+        std::fs::remove_file(&pair[0].1)?;
+        removed += 1;
+    }
+    if removed > 0 {
+        File::open(base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(removed)
+}
+
+/// The newest segment, ignoring one whose header was never completely written
+/// (a crash while rolling). The incomplete file is removed.
+fn newest_segment(base: &Path, discard_torn: bool) -> io::Result<(u64, std::path::PathBuf)> {
+    let mut segments = list_segments(base)?;
+    if discard_torn {
+        while segments.len() > 1 && std::fs::metadata(&segments.last().unwrap().1)?.len() < 40 {
+            let (_, torn) = segments.pop().unwrap();
+            let _ = std::fs::remove_file(wal_position::path_for(&torn));
+            std::fs::remove_file(torn)?;
+        }
+    }
+    segments.pop().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no WAL segment"))
+}
+
 pub(super) struct InputWal {
     queue: Option<Producer<Frame>>,
     worker: Option<JoinHandle<io::Result<()>>>,
     durable: Arc<AtomicU64>,
     stalled: Arc<AtomicU8>,
     next: u64,
+    base: std::path::PathBuf,
+    symbol: String,
+    history: u64,
+    capacity: usize,
+    core_index: usize,
+    segment_limit: u64,
+    segment_bytes: u64,
 }
 
 impl InputWal {
     pub(super) fn create(path: &Path, symbol: &str, history: u64, first: u64, capacity: usize, core_index: usize) -> io::Result<Self> {
         let identity = header(symbol, history, first)?;
         if capacity == 0 { return Err(invalid("empty WAL queue")); }
-        let mut file = File::create_new(path)?;
+        let segment = seg_path(path, first);
+        let mut file = File::create_new(&segment)?;
         file.try_lock()?;
-        let position = Position::create(path, &identity, first - 1)?;
+        let position = Position::create(&segment, &identity, first - 1)?;
         file.write_all(&identity)?;
         file.sync_all()?;
         File::open(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
-        Self::start(file, position, first, identity.len() as u64, capacity, core_index)
+        let mut wal = Self::start(file, position, first, identity.len() as u64, capacity, core_index)?;
+        wal.base = path.to_path_buf();
+        wal.symbol = symbol.to_owned();
+        wal.history = history;
+        wal.segment_limit = std::env::var("MATCHER_WAL_SEGMENT_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_SEGMENT_BYTES);
+        Ok(wal)
     }
+
+    #[cfg(test)]
+    pub(super) fn with_segment_bytes(mut self, bytes: u64) -> Self { self.segment_limit = bytes; self }
 
     /// Reopen only a fully durable and contiguous history. Keep the file lock
     /// in the background writer until its last sync and position update finish.
-    pub(super) fn resume(path: &Path, symbol: &str, history: u64, first: u64, cut: u64,
+    pub(super) fn resume(path: &Path, symbol: &str, history: u64, cut: u64,
         capacity: usize, core_index: usize) -> io::Result<Self> {
         if capacity == 0 { return Err(invalid("empty WAL queue")); }
         let next = cut.checked_add(1).ok_or_else(|| invalid("WAL sequence exhausted"))?;
-        let file = File::options().read(true).write(true).open(path)?;
+        let (first, segment) = newest_segment(path, false)?;
+        let file = File::options().read(true).write(true).open(&segment)?;
         file.try_lock()?;
         let identity = header(symbol, history, first)?;
-        let position = Position::open_writer(path, &identity)?;
+        let position = Position::open_writer(&segment, &identity)?;
         if position.current()? != cut { return Err(invalid("WAL durable position differs from cut")); }
-        let mut reader = WalReader::open(path, symbol, history, first)?;
+        let mut reader = WalReader::open_segment(path, &segment, symbol, history, first)?;
         reader.advance_to(cut)?;
         if reader.last != cut || reader.offset != file.metadata()?.len() {
             return Err(invalid("WAL cut differs from end of history"));
         }
-        Self::start(file, position, next, reader.offset, capacity, core_index)
+        let mut wal = Self::start(file, position, next, reader.offset, capacity, core_index)?;
+        wal.base = path.to_path_buf();
+        wal.symbol = symbol.to_owned();
+        wal.history = history;
+        wal.segment_limit = std::env::var("MATCHER_WAL_SEGMENT_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_SEGMENT_BYTES);
+        wal.segment_bytes = reader.offset;
+        Ok(wal)
     }
 
     fn start(file: File, position: Position, first: u64, offset: u64,
@@ -481,10 +582,26 @@ impl InputWal {
             if let Err(error) = &result { tracing::error!("matcher WAL stopped: {error}"); }
             result
         })?;
-        Ok(Self { queue: Some(queue), worker: Some(worker), durable, stalled, next: first })
+        Ok(Self { queue: Some(queue), worker: Some(worker), durable, stalled, next: first, base: std::path::PathBuf::new(),
+            symbol: String::new(), history: 0, capacity, core_index, segment_limit: u64::MAX, segment_bytes: offset })
     }
 
-    pub(super) fn has_capacity(&self) -> io::Result<bool> {
+    /// Roll to a new segment once the current one is full. The rolling input waits
+    /// (reported as no capacity) until everything written so far is durable, so a
+    /// segment is always complete before the next one exists.
+    fn roll(&mut self) -> io::Result<bool> {
+        if self.durable_through() + 1 < self.next { return Ok(false); }
+        let first = self.next;
+        self.close()?;
+        let (base, symbol, limit) = (self.base.clone(), self.symbol.clone(), self.segment_limit);
+        let mut fresh = Self::create(&base, &symbol, self.history, first, self.capacity, self.core_index)?;
+        fresh.segment_limit = limit;
+        *self = fresh;
+        Ok(true)
+    }
+
+    pub(super) fn has_capacity(&mut self) -> io::Result<bool> {
+        if self.segment_bytes >= self.segment_limit && !self.roll()? { return Ok(false); }
         let queue = self.queue.as_ref().unwrap();
         if queue.is_abandoned() { return Err(io::Error::other("WAL writer stopped")); }
         Ok(self.stalled.load(Ordering::Acquire) == 0 && !queue.is_full())
@@ -501,6 +618,7 @@ impl InputWal {
         self.queue.as_mut().unwrap().push(frame)
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "WAL queue is full"))?;
         self.next = next;
+        self.segment_bytes += u64::from(frame.len) + 5;
         Ok(())
     }
 
@@ -634,6 +752,9 @@ fn collect_batches(mut queue: Consumer<Frame>, mut last: u64, mut offset: u64,
 type Record = (u64, u64, InboundMsg);
 
 pub(super) struct WalReader {
+    base: std::path::PathBuf,
+    symbol: String,
+    history: u64,
     position: Option<Position>,
     input: BufReader<File>,
     offset: u64,
@@ -641,12 +762,37 @@ pub(super) struct WalReader {
 }
 
 impl WalReader {
-    pub(super) fn open(path: &Path, symbol: &str, history: u64, first: u64) -> io::Result<Self> {
-        let mut input = BufReader::new(File::open(path)?);
+    pub(super) fn open(base: &Path, symbol: &str, history: u64, first: u64) -> io::Result<Self> {
+        Self::open_segment(base, &seg_path(base, first), symbol, history, first)
+    }
+
+    /// Open the segment that holds record `after + 1`; the caller then skips to `after`.
+    /// Fails when retention already removed it.
+    pub(super) fn open_from(base: &Path, symbol: &str, history: u64, after: u64) -> io::Result<Self> {
+        let (first, _) = list_segments(base)?.into_iter().rev().find(|(first, _)| *first <= after + 1)
+            .ok_or_else(|| invalid("WAL no longer holds the requested sequence"))?;
+        Self::open(base, symbol, history, first)
+    }
+
+    fn open_segment(base: &Path, segment: &Path, symbol: &str, history: u64, first: u64) -> io::Result<Self> {
+        let mut input = BufReader::new(File::open(segment)?);
         let mut identity = [0; 40];
         input.read_exact(&mut identity)?;
         if identity != header(symbol, history, first)? { return Err(invalid("WAL segment identity mismatch")); }
-        Ok(Self { position: Position::open(path, &identity)?, input, offset: 40, last: first - 1 })
+        Ok(Self { base: base.to_path_buf(), symbol: symbol.to_owned(), history,
+            position: Position::open(segment, &identity)?, input, offset: 40, last: first - 1 })
+    }
+
+    /// At a clean end of segment, continue in the next one once every record of
+    /// this segment has been read.
+    fn enter_next_segment(&mut self) -> io::Result<bool> {
+        let next = self.last + 1;
+        let path = seg_path(&self.base, next);
+        if !path.exists() { return Ok(false); }
+        let mut reader = Self::open_segment(&self.base, &path, &self.symbol, self.history, next)?;
+        reader.last = self.last;
+        *self = reader;
+        Ok(true)
     }
 
     pub(super) fn read_through(&mut self, seq: u64) -> io::Result<Option<Record>> {
@@ -687,7 +833,9 @@ impl WalReader {
     /// Leave the cursor at its first byte so the next poll reads it whole.
     pub(super) fn next(&mut self, live: bool) -> io::Result<Option<Record>> {
         use std::io::{Seek, SeekFrom};
-        let Some(&len) = self.input.fill_buf()?.first() else { return Ok(None) };
+        let Some(&len) = self.input.fill_buf()?.first() else {
+            return if self.enter_next_segment()? { self.next(live) } else { Ok(None) };
+        };
         self.input.consume(1);
         let mut bytes = [0; MAX_FRAME + 4];
         if !matches!(len, 48 | 88) { return Err(invalid("invalid WAL frame size")); }
@@ -738,14 +886,16 @@ pub(crate) struct TailRepair {
 /// fails while another process holds the writer lock, since a live writer's
 /// half-written record looks the same as a torn one. With `apply` false it only
 /// reports what it would cut.
-pub(crate) fn repair_tail(path: &Path, symbol: &str, history: u64, first: u64, apply: bool) -> io::Result<TailRepair> {
+pub(crate) fn repair_tail(base: &Path, symbol: &str, history: u64, apply: bool) -> io::Result<TailRepair> {
+    let (first, path) = newest_segment(base, apply)?;
+    let path = path.as_path();
     let file = File::options().read(true).write(true).open(path)?;
     file.try_lock()?;
     let identity = header(symbol, history, first)?;
     // A log without a position file cannot tell a torn tail from damage.
     let position = Position::open_writer(path, &identity)?;
     let durable = position.current()?;
-    let mut reader = WalReader::open(path, symbol, history, first)?;
+    let mut reader = WalReader::open_segment(base, path, symbol, history, first)?;
     loop {
         match reader.next(false) {
             Ok(Some(_)) => {}
@@ -773,9 +923,11 @@ pub(crate) fn repair_tail(path: &Path, symbol: &str, history: u64, first: u64, a
 /// standby already executed but the writer had not yet persisted. The standby
 /// must be at or ahead of the file, and `frame_at` must cover every missing
 /// sequence; otherwise nothing is appended. Owner only, like `repair_tail`.
-pub(crate) fn backfill(path: &Path, symbol: &str, history: u64, first: u64, through: u64,
+pub(crate) fn backfill(base: &Path, symbol: &str, history: u64, through: u64,
     frame_at: impl Fn(u64) -> Option<Frame>) -> io::Result<TailRepair> {
-    let repair = repair_tail(path, symbol, history, first, true)?;
+    let repair = repair_tail(base, symbol, history, true)?;
+    let (first, path) = newest_segment(base, false)?;
+    let path = path.as_path();
     if repair.last > through {
         return Err(io::Error::other(format!("WAL holds {} but the standby is only at {through}", repair.last)));
     }
@@ -842,12 +994,12 @@ mod tail_tests {
     }
 
     fn repair(path: &Path, apply: bool) -> io::Result<TailRepair> {
-        repair_tail(path, "BTC_USDT", 7, 1, apply)
+        repair_tail(path, "BTC_USDT", 7, apply)
     }
 
     fn recovers_to(path: &Path, last: u64) {
         assert_eq!(replay(path, "BTC_USDT", 7, 1, |_, _, _| Ok(())).unwrap(), last);
-        InputWal::resume(path, "BTC_USDT", 7, 1, last, 16, 0).unwrap().finish().unwrap();
+        InputWal::resume(path, "BTC_USDT", 7, last, 16, 0).unwrap().finish().unwrap();
     }
 
     #[test]
@@ -977,7 +1129,7 @@ mod tail_tests {
         let path = &fixture.0;
         append_raw(path, &[48, 1, 2]); // torn tail as well
         let frames = ring(1, 9);
-        let report = backfill(path, "BTC_USDT", 7, 1, 9, |s| frames.get(&s).copied()).unwrap();
+        let report = backfill(path, "BTC_USDT", 7, 9, |s| frames.get(&s).copied()).unwrap();
         assert_eq!((report.last, report.durable), (9, 9));
         recovers_to(path, 9);
         let reference = durable_wal(9);
@@ -989,7 +1141,7 @@ mod tail_tests {
         let fixture = durable_wal(5);
         let before = std::fs::read(&fixture.0).unwrap();
         let frames = ring(8, 9);
-        assert!(backfill(&fixture.0, "BTC_USDT", 7, 1, 9, |s| frames.get(&s).copied()).is_err());
+        assert!(backfill(&fixture.0, "BTC_USDT", 7, 9, |s| frames.get(&s).copied()).is_err());
         assert_eq!(std::fs::read(&fixture.0).unwrap(), before);
     }
 
@@ -997,14 +1149,105 @@ mod tail_tests {
     fn backfill_refuses_when_the_standby_is_behind_the_file() {
         let fixture = durable_wal(5);
         let frames = ring(1, 9);
-        assert!(backfill(&fixture.0, "BTC_USDT", 7, 1, 4, |s| frames.get(&s).copied()).is_err());
+        assert!(backfill(&fixture.0, "BTC_USDT", 7, 4, |s| frames.get(&s).copied()).is_err());
     }
 
     #[test]
     fn backfill_is_a_no_op_when_the_file_already_matches() {
         let fixture = durable_wal(5);
         let before = std::fs::read(&fixture.0).unwrap();
-        assert_eq!(backfill(&fixture.0, "BTC_USDT", 7, 1, 5, |_| None).unwrap().last, 5);
+        assert_eq!(backfill(&fixture.0, "BTC_USDT", 7, 5, |_| None).unwrap().last, 5);
         assert_eq!(std::fs::read(&fixture.0).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod segment_tests {
+    use super::*;
+    use lightning_transport::wire::sbe::CancelOrderRequest;
+
+    fn cancel(seq: u64) -> InboundMsg {
+        InboundMsg::CancelOrder(CancelOrderRequest { order_id: seq, participant_id: 1, response_stream_id: 2, _pad: [0; 4] })
+    }
+
+    /// Write `count` records, rolling every ~5 records, then close the writer.
+    fn rolled(count: u64) -> TestWal {
+        let fixture = TestWal::new();
+        let mut wal = InputWal::create(&fixture.0, "BTC_USDT", 7, 1, 16, 0).unwrap().with_segment_bytes(5 * 53);
+        for seq in 1..=count {
+            while !wal.has_capacity().unwrap() { std::thread::sleep(Duration::from_millis(1)); }
+            wal.append(seq, 1000 + seq, &cancel(seq)).unwrap();
+        }
+        assert_eq!(wal.finish().unwrap(), count);
+        fixture
+    }
+
+    fn replayed(base: &Path) -> Vec<u64> {
+        let mut seen = Vec::new();
+        replay(base, "BTC_USDT", 7, 1, |seq, _, _| { seen.push(seq); Ok(()) }).unwrap();
+        seen
+    }
+
+    #[test]
+    fn the_writer_rolls_to_new_segments_and_replay_reads_across_them() {
+        let fixture = rolled(12);
+        let segments = list_segments(&fixture.0).unwrap();
+        assert_eq!(segments.iter().map(|s| s.0).collect::<Vec<_>>(), vec![1, 6, 11]);
+        assert_eq!(replayed(&fixture.0), (1..=12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn open_from_starts_in_the_segment_holding_the_next_record() {
+        let fixture = rolled(12);
+        let mut reader = WalReader::open_from(&fixture.0, "BTC_USDT", 7, 7).unwrap();
+        reader.advance_to(7).unwrap();
+        assert_eq!(reader.next(false).unwrap().unwrap().0, 8);
+    }
+
+    #[test]
+    fn trim_removes_only_segments_entirely_covered_and_never_the_newest() {
+        let fixture = rolled(12);
+        assert_eq!(trim(&fixture.0, 7).unwrap(), 1); // segment 1..=5 only; 6..=10 still holds 8
+        assert_eq!(list_segments(&fixture.0).unwrap().iter().map(|s| s.0).collect::<Vec<_>>(), vec![6, 11]);
+        assert!(!wal_position::path_for(&fixture.0).exists());
+        assert_eq!(trim(&fixture.0, 1000).unwrap(), 1); // newest segment stays
+        assert_eq!(list_segments(&fixture.0).unwrap().iter().map(|s| s.0).collect::<Vec<_>>(), vec![11]);
+        let mut reader = WalReader::open_from(&fixture.0, "BTC_USDT", 7, 10).unwrap();
+        reader.advance_to(10).unwrap();
+        assert_eq!(reader.next(false).unwrap().unwrap().0, 11);
+        assert!(WalReader::open_from(&fixture.0, "BTC_USDT", 7, 4).is_err());
+        for (_, path) in list_segments(&fixture.0).unwrap() { let _ = std::fs::remove_file(wal_position::path_for(&path)); let _ = std::fs::remove_file(path); }
+    }
+
+    #[test]
+    fn resume_continues_in_the_newest_segment() {
+        let fixture = rolled(12);
+        let mut wal = InputWal::resume(&fixture.0, "BTC_USDT", 7, 12, 16, 0).unwrap();
+        wal.append(13, 1013, &cancel(13)).unwrap();
+        assert_eq!(wal.finish().unwrap(), 13);
+        assert_eq!(replayed(&fixture.0), (1..=13).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn repair_and_backfill_work_on_the_newest_segment() {
+        let fixture = rolled(12);
+        let newest = list_segments(&fixture.0).unwrap().pop().unwrap().1;
+        std::fs::OpenOptions::new().append(true).open(&newest).unwrap().write_all(&[48, 1, 2]).unwrap();
+        let frames: std::collections::HashMap<u64, Frame> =
+            (1..=14).map(|s| (s, Frame::new(s, 1000 + s, &cancel(s)))).collect();
+        let report = backfill(&fixture.0, "BTC_USDT", 7, 14, |s| frames.get(&s).copied()).unwrap();
+        assert_eq!((report.last, report.discarded_bytes), (14, 3));
+        assert_eq!(replayed(&fixture.0), (1..=14).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_newest_segment_with_a_torn_header_is_dropped_by_repair() {
+        let fixture = rolled(10); // segments 1, 6; 11 not created yet
+        let torn = seg_path(&fixture.0, 11);
+        std::fs::write(&torn, [1u8; 17]).unwrap();
+        let report = repair_tail(&fixture.0, "BTC_USDT", 7, true).unwrap();
+        assert_eq!(report.last, 10);
+        assert!(!torn.exists());
+        assert_eq!(replayed(&fixture.0), (1..=10).collect::<Vec<_>>());
     }
 }

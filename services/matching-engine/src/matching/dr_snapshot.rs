@@ -49,6 +49,7 @@ mod tests {
         bytes[crc..].copy_from_slice(&checksum.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(latest(&dir, &identity).unwrap().unwrap().sequence, 19);
+        assert_eq!(oldest_kept(&dir, &identity).unwrap(), Some(19));
         let other = Identity { history: 11, ..identity };
         assert!(latest(&dir, &other).is_err());
     }
@@ -218,6 +219,16 @@ pub(super) fn save(dir: &Path, id: &Identity, snap: &Snapshot) -> Result<PathBuf
     }
     directory.sync_all()?;
     Ok(dest)
+}
+
+/// Sequence of the oldest intact snapshot still kept. Anything the log held up
+/// to this point is no longer needed to recover; `None` means no usable snapshot.
+pub(super) fn oldest_kept(dir: &Path, id: &Identity) -> Result<Option<u64>> {
+    let mut oldest = None;
+    for (seq, path) in snapshots(dir)? {
+        if decode(id, &fs::read(path)?).is_ok_and(|s| s.sequence == seq) { oldest = Some(seq); }
+    }
+    Ok(oldest)
 }
 
 pub(super) fn latest(dir: &Path, id: &Identity) -> Result<Option<Snapshot>> {

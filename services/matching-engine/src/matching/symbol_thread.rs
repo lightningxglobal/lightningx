@@ -278,10 +278,10 @@ pub(crate) fn spawn_symbol_thread(
                     let dir = PathBuf::from(std::env::var_os("MATCHER_DR_DIR").unwrap()).join(&symbol);
                     std::fs::create_dir_all(&dir).expect("create standby snapshot directory");
                     let path = wal_dir.join(format!("{orders_stream}.wal"));
-                    let mut reader = wal::WalReader::open(&path, &symbol, history, 1).expect("open standby input WAL");
                     let initial = dr_snapshot::latest(&origin, &id).expect("read WAL origin").expect("missing WAL origin");
                     assert_eq!(initial.sequence, 0, "invalid WAL origin sequence");
                     let saved = dr_snapshot::latest(&dir, &id).expect("read standby snapshot").unwrap_or(initial);
+                    let mut reader = wal::WalReader::open_from(&path, &symbol, history, saved.sequence).expect("open standby input WAL");
                     reader.advance_to(saved.sequence).expect("snapshot not covered by WAL");
                     assert_eq!(saved.outputs.len(), ou_seqs.len(), "snapshot output stream count");
                     engine = MatchingEngine::from_fifo(PoolConfig::default(), &saved.book).expect("restore standby book");
@@ -296,7 +296,7 @@ pub(crate) fn spawn_symbol_thread(
                     breaker.window_open_ticks = saved.window_open;
                     breaker.halted_until_ns = saved.halted_until;
                     tracing::info!("[{symbol}] restored standby snapshot at {seq}");
-                    let overlap = wal::WalReader::open(&path, &symbol, history, 1).expect("open WAL overlap cursor");
+                    let overlap = wal::WalReader::open_from(&path, &symbol, history, saved.sequence).expect("open WAL overlap cursor");
                     let receive = match slot {
                         Some(s) => replica::managed_receiver(client.clone(), wal_dir.clone(), orders_stream, s, history),
                         None => Box::new(replica_rx.take().unwrap()),
@@ -399,7 +399,7 @@ pub(crate) fn spawn_symbol_thread(
                             let source = dr_source.as_ref().context("backfill requires a standby input source")?;
                             let path = wal_dir.as_ref().context("missing WAL directory")?
                                 .join(format!("{}.wal", orders_stream_for_symbol(&symbol)));
-                            let report = wal::backfill(&path, &symbol, history.unwrap(), 1, seq, |s| source.recent(s))?;
+                            let report = wal::backfill(&path, &symbol, history.unwrap(), seq, |s| source.recent(s))?;
                             tracing::warn!("[{symbol}] takeover backfill: WAL now ends at {}, cut {} bytes of damaged tail",
                                 report.last, report.discarded_bytes);
                             backfilled = serde_json::json!({"cmd":"status"});
@@ -416,6 +416,10 @@ pub(crate) fn spawn_symbol_thread(
                                 window_start: breaker.window_start_ns, window_open: breaker.window_open_ticks,
                                 halted_until: breaker.halted_until_ns,
                             })?;
+                            if let (Some(wal_dir), Some(covered)) = (&wal_dir, dr_snapshot::oldest_kept(dir, id)?) {
+                                let removed = wal::trim(&wal_dir.join(format!("{}.wal", orders_stream_for_symbol(&symbol))), covered)?;
+                                if removed > 0 { tracing::info!("[{symbol}] removed {removed} WAL segments covered by snapshot {covered}"); }
+                            }
                         }
                         let mut state = pair.command(req, seq, drained, &mut depth_seq)?;
                         state.as_object_mut().unwrap().extend(serde_json::json!({"outputs":ou_seqs,
@@ -625,7 +629,7 @@ pub(crate) fn spawn_symbol_thread(
                     {
                         break;
                     }
-                    if let Some(wal) = &input_wal {
+                    if let Some(wal) = &mut input_wal {
                         if stop.load(std::sync::atomic::Ordering::Relaxed)
                             && !subscriber.as_ref().is_some_and(|sub| sub.has_pending()) { break; }
                         if !wal.has_capacity().expect("input WAL writer failed") { break; }

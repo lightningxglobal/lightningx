@@ -134,6 +134,7 @@ def promote_secondary(args, root, env, start, initial, senders, observer, second
     (phase/'stop').touch()
     for child in senders2:
         child.wait(timeout=30)
+    observer2.terminate()
     observer2.wait(timeout=30)
     promoted.terminate()
     promoted.wait(timeout=30)

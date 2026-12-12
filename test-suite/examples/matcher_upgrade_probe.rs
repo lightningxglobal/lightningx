@@ -381,7 +381,14 @@ fn load(client: Arc<AeronClient>, args: &[String]) {
                 .map(|i| (accept[i] - send_accept[i]) as f64 / 1000.0).collect();
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let at_ms = (send_accept[slice * 25000] - begin) as f64 / 1e6;
-            println!("slice {slice:3} at {at_ms:8.1} ms: n={} p50={:.2} p99={:.2} max={:.1} us | sender lag max {:.1} us, one offer max {:.1} us",
+            // Wall-clock second of this slice's first command, so it can be lined up with system samples.
+            let wall = {
+                let mut real = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut real) };
+                let real_ns = real.tv_sec as i64 * 1_000_000_000 + real.tv_nsec as i64;
+                (real_ns - timestamp() + send_accept[slice * 25000]) as f64 / 1e9
+            };
+            println!("slice {slice:3} at {at_ms:8.1} ms wall {wall:.3}: n={} p50={:.2} p99={:.2} max={:.1} us | sender lag max {:.1} us, one offer max {:.1} us",
                 v.len(), v[v.len() / 2], v[(v.len() as f64 * 0.99) as usize], v[v.len() - 1],
                 lag_max[slice] as f64 / 1000.0, offer_max[slice] as f64 / 1000.0);
         }

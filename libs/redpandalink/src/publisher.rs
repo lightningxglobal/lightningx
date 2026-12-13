@@ -177,6 +177,8 @@ impl Publisher {
             .set("enable.idempotence", "true")
             .set("acks", "all")
             .set("allow.auto.create.topics", "false")
+            // Send at once: each record is already a whole batch of WAL records, and latency matters more than request count.
+            .set("linger.ms", "0")
             .set(
                 "message.timeout.ms",
                 config.delivery_timeout.as_millis().max(1).to_string(),

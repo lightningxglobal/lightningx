@@ -54,7 +54,13 @@ fn order_path_latency_while_the_projection_revalues_holders() {
     let pace_ns = env("PACE_NS", 10_000);
     let lazy = env("LAZY", 0) == 1;
     let engine = RiskEngine::new();
-    if lazy { engine.enable_lazy_valuation(vec![SYMBOL]); }
+    let clock = lightning_domain::risk::mark_snapshot::MarkClock::new(Instant::now(), 100_000);
+    let feed = std::sync::Arc::new(lightning_domain::risk::mark_snapshot::FeedMarks::new([(9, SYMBOL)], clock));
+    if lazy {
+        engine.attach_feed_marks(feed.clone()).unwrap();
+        engine.enable_lazy_valuation(vec![(SYMBOL, SCALE)]);
+        feed.snapshots.publish(9, Some(100_000), clock.timestamp(Instant::now()), 1);
+    }
     // Users 1..=holders hold a long position; the workers place orders as the same users, so they
     // read the same shards the projection writes.
     for uid in 1..=holders {
@@ -67,7 +73,7 @@ fn order_path_latency_while_the_projection_revalues_holders() {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let (passes, merged) = std::thread::scope(|scope| {
         let projection = (pass_ms > 0).then(|| {
-            let engine = &engine;
+            let (engine, feed) = (&engine, &feed);
             let stop = &stop;
             scope.spawn(move || {
                 let mut passes = 0u64;
@@ -77,7 +83,13 @@ fn order_path_latency_while_the_projection_revalues_holders() {
                 while !stop.load(Ordering::Relaxed) {
                     let started = Instant::now();
                     price = if price == 100_000 { 100_010 } else { 100_000 };
-                    engine.set_mark_price(SYMBOL, price, SCALE);
+                    if lazy {
+                        // What the OMS's projection does for a lazy engine: record the mark; workers read the feed's slot.
+                        feed.snapshots.publish(9, Some(price), clock.timestamp(Instant::now()), 1);
+                        engine.set_mark_price(SYMBOL, price, SCALE);
+                    } else {
+                        engine.set_mark_price(SYMBOL, price, SCALE);
+                    }
                     if !lazy { engine.update_external_admission(); }
                     passes += 1;
                     let took = started.elapsed();

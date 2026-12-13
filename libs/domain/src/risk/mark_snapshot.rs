@@ -116,6 +116,9 @@ pub struct MarkSnapshots {
     dirty: Box<[DirtyWord]>,
     changed: AtomicBool,
     online: AtomicBool,
+    /// Bumped by every accepted publication; readers that cache a decision made from the
+    /// slots compare it to know whether any slot moved.
+    version: AtomicU64,
 }
 
 impl MarkSnapshots {
@@ -139,6 +142,7 @@ impl MarkSnapshots {
                 .collect(),
             changed: AtomicBool::new(false),
             online: AtomicBool::new(false),
+            version: AtomicU64::new(0),
         }
     }
 
@@ -187,8 +191,13 @@ impl MarkSnapshots {
             meta
         };
         slot.meta.store(next, Ordering::Release);
+        self.version.fetch_add(1, Ordering::Release);
         word.pending.fetch_or(bit, Ordering::Release);
         self.changed.store(true, Ordering::Release);
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     pub fn read(&self, id: u16) -> Option<MarkSnapshot> {

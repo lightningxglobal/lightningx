@@ -48,8 +48,9 @@ pub struct RiskEngine {
     lazy_valuation: std::sync::atomic::AtomicBool,
     /// Bumped by every mark change in lazy mode; part of the per-account admission cache key.
     mark_generation: AtomicU64,
-    /// The symbols a lazy-mode account can hold, so admission probes them instead of walking the holder index.
-    lazy_symbols: std::sync::OnceLock<Vec<[u8; 16]>>,
+    /// The symbols a lazy-mode account can hold with their notional scale, so admission probes
+    /// them instead of walking the holder index, and reads their prices from the feed's atomics.
+    lazy_symbols: std::sync::OnceLock<Vec<([u8; 16], i64)>>,
     /// Origin of the 16 ms buckets in the admission cache key.
     started: Instant,
 }
@@ -114,7 +115,7 @@ impl RiskEngine {
     /// Switch to valuing positions from the marks when read. Call once at start-up, before
     /// any mark arrives; the stored per-position and per-account uPnL then stay as the last
     /// fill left them (consistent with each other, not current).
-    pub fn enable_lazy_valuation(&self, symbols: Vec<[u8; 16]>) {
+    pub fn enable_lazy_valuation(&self, symbols: Vec<([u8; 16], i64)>) {
         let _ = self.lazy_symbols.set(symbols);
         self.lazy_valuation.store(true, Ordering::Relaxed);
     }

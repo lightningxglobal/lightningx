@@ -2425,7 +2425,7 @@ mod lazy_valuation {
             engine.check_and_reserve_margin(7, 20_000 * A).unwrap();
             engine.on_fill(7, btc_sym(), Side::Buy, 5_000_000, 100_000, 20_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
         }
-        engines[1].enable_lazy_valuation(vec![btc_sym()]);
+        engines[1].enable_lazy_valuation(vec![(btc_sym(), NOTIONAL_SCALE)]);
         let [eager, lazy] = engines;
         (eager, lazy, 7)
     }
@@ -2472,5 +2472,34 @@ mod lazy_valuation {
             lazy.refresh_admission(uid);
             assert_eq!(eager.accounts.get(&uid).unwrap().status, lazy.accounts.get(&uid).unwrap().status, "price {price}");
         }
+    }
+
+    #[test]
+    fn with_a_feed_admission_reads_the_atomic_slot_and_never_the_mark_maps() {
+        use crate::risk::mark_snapshot::{FeedMarks, MarkClock};
+        let engine = RiskEngine::new();
+        let clock = MarkClock::new(std::time::Instant::now(), 100_000);
+        let feed = Arc::new(FeedMarks::new([(9, btc_sym())], clock));
+        engine.attach_feed_marks(feed.clone()).unwrap();
+        engine.enable_lazy_valuation(vec![(btc_sym(), NOTIONAL_SCALE)]);
+        engine.initialize_account(7, 100_000 * A);
+        engine.check_and_reserve_margin(7, 20_000 * A).unwrap();
+        engine.on_fill(7, btc_sym(), Side::Buy, 5_000_000, 100_000, 20_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+        let now = || clock.timestamp(std::time::Instant::now());
+        // No quote yet: the account is guarded.
+        assert_eq!(engine.check_and_reserve_margin(7, 1), Err(lightning_model::OrderReason::AccountRestricted));
+        // A healthy quote, published to the slot only; the projection never ran.
+        feed.snapshots.publish(9, Some(5_000_000), now(), 1);
+        assert_eq!(engine.mark_updated_symbols.len(), 0);
+        assert!(engine.check_and_reserve_margin(7, 1).is_ok());
+        engine.release_order_margin(7, 1);
+        // The price falls below maintenance: refused with no projection and no sweep.
+        feed.snapshots.publish(9, Some(4_000_000), now(), 1);
+        assert_eq!(engine.check_and_reserve_margin(7, 1), Err(lightning_model::OrderReason::AccountRestricted));
+        // The feed withdraws the quote (dispute / upstream down): still guarded after recovery of the price only if eligible again.
+        feed.snapshots.publish(9, None, now(), 2);
+        assert_eq!(engine.check_and_reserve_margin(7, 1), Err(lightning_model::OrderReason::AccountRestricted));
+        feed.snapshots.publish(9, Some(5_000_000), now(), 2);
+        assert!(engine.check_and_reserve_margin(7, 1).is_ok());
     }
 }

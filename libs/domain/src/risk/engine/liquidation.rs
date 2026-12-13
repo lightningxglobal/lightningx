@@ -81,19 +81,35 @@ impl RiskEngine {
         let (mut upnl, mut isolated_equity, mut isolated_maintenance, mut isolated_used) = (0i128, 0i128, 0i128, 0i128);
         let mut isolated_status = RiskStatus::Normal;
         let mut held_any = false;
-        let held: SmallVec<[[u8; 16]; 8]> = match self.lazy_symbols.get() {
-            Some(symbols) if self.lazy_valuation() => symbols.iter().copied().collect(),
-            _ => self.held_symbols(uid),
+        let stale_ms = self.mark_stale_after_ms.load(Ordering::Relaxed);
+        // Lazy mode with a feed reads prices from the feed's atomic slots only: no map lock,
+        // no allocation, nothing the projection thread could hold.
+        let lazy_feed = self.feed_marks.get().filter(|_| self.lazy_valuation())
+            .zip(self.lazy_symbols.get());
+        let now_ms = lazy_feed.map(|(feed, _)| feed.clock.timestamp(Instant::now()));
+        let held: SmallVec<[([u8; 16], i64); 8]> = match lazy_feed {
+            Some((_, symbols)) => symbols.iter().copied().collect(),
+            None => self.held_symbols(uid).into_iter().map(|symbol| (symbol, 0)).collect(),
         };
-        let stale_ms = u128::from(self.mark_stale_after_ms.load(Ordering::Relaxed));
-        for symbol in held {
+        for (symbol, scale) in held {
             let Some(p) = self.positions.get(&(uid, symbol)).map(|p| p.clone()) else { continue };
             held_any = true;
-            let mark = self.mark_updated_symbols.get(&symbol).map(|m| *m);
-            eligible &= mark.is_some_and(|mark| mark.source == MarkSource::Posted
-                && mark.at.elapsed().as_millis() <= stale_ms
-                && self.feed_projection_is_current(&symbol, mark.price_ticks)
-                && !self.mark_disputed(&symbol));
+            let mark = match lazy_feed {
+                Some((feed, _)) => {
+                    let quote = feed.quote(&symbol);
+                    eligible &= quote.zip(now_ms).is_some_and(|(q, now)| q.eligible_price(now, stale_ms).is_some());
+                    quote.and_then(|q| q.price_ticks).map(|price| MarkState {
+                        price_ticks: price, notional_scale: scale, at: Instant::now(), source: MarkSource::Posted })
+                }
+                None => {
+                    let mark = self.mark_updated_symbols.get(&symbol).map(|m| *m);
+                    eligible &= mark.is_some_and(|mark| mark.source == MarkSource::Posted
+                        && mark.at.elapsed().as_millis() <= u128::from(stale_ms)
+                        && self.feed_projection_is_current(&symbol, mark.price_ticks)
+                        && !self.mark_disputed(&symbol));
+                    mark
+                }
+            };
             let pnl = match mark {
                 Some(mark) => calc::pnl_from_cost_atoms(p.side, p.qty_lots, p.cost_atoms, mark.price_ticks, mark.notional_scale),
                 None => p.unrealized_pnl,
@@ -141,7 +157,9 @@ impl RiskEngine {
         // Evaluated again when a mark changed or 16 ms passed (the old sweep ran every 10 ms),
         // and whenever the status moved. One shared-lock read and one clock read otherwise.
         let bucket = (self.started.elapsed().as_millis() >> 4) as u64 & 0xFFFF;
-        let key = |status: RiskStatus| 1 | (self.mark_generation.load(Ordering::Relaxed) & 0xFF_FFFF) << 8
+        let moved = self.mark_generation.load(Ordering::Relaxed)
+            .wrapping_add(self.feed_marks.get().map_or(0, |feed| feed.snapshots.version()));
+        let key = |status: RiskStatus| 1 | (moved & 0xFF_FFFF) << 8
             | bucket << 32 | u64::from(status.to_u8()) << 48;
         if cached && let Some(acct) = self.accounts.get(&uid)
             && acct.admission_key.load(Ordering::Relaxed) == key(acct.status)

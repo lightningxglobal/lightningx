@@ -259,6 +259,10 @@ def run_case(case, layout, args, directory, aeron_dir):
     # liquidator process (lazy valuation). OMS_BENCH_HOLDERS=N seeds N extra accounts holding a position.
     marks_mode = os.environ.get("OMS_BENCH_MARKS", "")
     holders = int(os.environ.get("OMS_BENCH_HOLDERS", "0"))
+    # =seed: only the holder rows, no feed, no liquidator, no mark moves (isolates the cost of the data size).
+    seed_only = marks_mode == "seed"
+    if seed_only:
+        marks_mode = ""
     feed_file = directory / "marks.json"
     if marks_mode:
         env.update(RISK_FEED_GRPC_ADDR=f"127.0.0.1:{feed_port}", RISK_FEED_GRPC_URL=f"http://127.0.0.1:{feed_port}",
@@ -329,7 +333,7 @@ def run_case(case, layout, args, directory, aeron_dir):
             writing.write_text(json.dumps(mark_history))
             writing.replace(feed_file)
 
-        if marks_mode:
+        if marks_mode or seed_only:
             wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
                      "instrument migration", children)
             sql("INSERT INTO symbols(symbol, base_asset, quote_asset, active, instrument_id) "
@@ -339,6 +343,8 @@ def run_case(case, layout, args, directory, aeron_dir):
                 # Every holder owns a healthy long: 0.1 BTC at 10000 ticks (100.00), margin 10x, cash 1000 USDT.
                 # The bench's own trading users hold one too, so every order of the run passes admission.
                 first_holder = 10_000_000
+                bench_users = "" if seed_only else f"UNION ALL SELECT generate_series({first_uid}, {first_uid + case.sockets - 1})"
+                only_holders = f"WHERE user_id >= {first_holder}" if seed_only else ""
                 sql(f"""
                     INSERT INTO users (id, email, password_hash)
                     SELECT id, 'holder-' || id || '@test.invalid', 'bench'
@@ -346,10 +352,11 @@ def run_case(case, layout, args, directory, aeron_dir):
                     INSERT INTO risk_accounts (user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status, cash_atoms, version)
                     SELECT id, 100000000000, 100000000, 0, 'normal', 100000000000, 1
                       FROM (SELECT generate_series({first_holder}, {first_holder + holders - 1}) id
-                            UNION ALL SELECT generate_series({first_uid}, {first_uid + case.sockets - 1})) u;
+                            {bench_users}) u;
                     INSERT INTO positions (user_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, cost_atoms)
-                    SELECT user_id, 'BTC_USDT', 'long', 100000, 10000, 10, 100000000, 1000000000 FROM risk_accounts;
+                    SELECT user_id, 'BTC_USDT', 'long', 100000, 10000, 10, 100000000, 1000000000 FROM risk_accounts {only_holders};
                 """)
+        if marks_mode:
             publish_mark(10000)
             start("lightning-data", args.bin_dir / "lightning-data", DATA_PORT=str(data_port))
             wait_for(lambda: ready(data_port), "instrument catalog", children)

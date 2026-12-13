@@ -43,24 +43,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
     let plan_adl = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
     let quote_ttl_ms = lightning_domain::risk::mark_policy::mark_stale_ms();
-    let mut owner_count = None;
-    let roster = if record_adl || shadow || indexed_live {
-        match std::env::var("OMS_SHARD_COUNT") {
+    let owner_count = match std::env::var("OMS_SHARD_COUNT") {
         Ok(value) => {
             let count = value.parse::<u16>()?;
             if !(1..=100).contains(&count) { return Err("invalid OMS_SHARD_COUNT".into()); }
-            owner_count = Some(count);
+            Some(count)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let roster = match owner_count {
+        Some(count) if record_adl || shadow || indexed_live => {
             let mut roster = Roster::new(count);
             if shadow || indexed_live { roster = roster.with_mark_boundaries(); }
             if indexed_live && !record_adl { roster = roster.without_adl(); }
             if plan_adl { roster = roster.with_adl_plans(); }
             Some(roster)
         }
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => return Err(e.into()),
-        }
-    } else {
-        None
+        _ => None,
     };
     let recorder = match (std::env::var("LIQUIDATOR_RECORD_ADL").as_deref(), &output) {
         (Ok("1"), Some(output)) => {

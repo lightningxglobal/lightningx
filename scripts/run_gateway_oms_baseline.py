@@ -419,7 +419,7 @@ def run_case(case, layout, args, directory, aeron_dir):
                 publish_mark(10000 + (tick % 4))
 
         mover = threading.Thread(target=move_marks, daemon=True)
-        if marks_mode:
+        if marks_mode and os.environ.get("OMS_BENCH_MARK_MOVE", "1") != "0":
             mover.start()
         with path.open("w") as log:
             code, alive = asyncio.run(run_with_idle(args.bin_dir / "examples/ws_ack_latency", actual_env, idle_sessions, log, args.client_timeout))

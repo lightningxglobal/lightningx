@@ -14,6 +14,7 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,43 @@ async def check_partial_ws_frame(observer_port, order_port, jwt):
         observer.transport.write(payload)
         await receive_type(observer, 12)  # PONG_MSG
         await asyncio.wait_for(await observer.ping(), timeout=3)
+
+
+async def check_adl_ws_notifications(ports, tokens, post):
+    import websockets
+
+    async def receive(socket, user, side, equity):
+        pending = {16, 17}
+        try:
+            async with asyncio.timeout(3):
+                while pending:
+                    frame = await socket.recv()
+                    if not isinstance(frame, bytes) or not frame or frame[0] not in pending:
+                        continue
+                    if frame[0] == 16:
+                        _, actual_equity, _, used, order_margin, upnl, _, _ = struct.unpack("<B6qB", frame)
+                        assert (actual_equity, used, order_margin, upnl) == (equity, 0, 0, 0)
+                    else:
+                        _, symbol, actual_side, lots, entry, margin, version = struct.unpack("<B16sB3qQ", frame)
+                        assert (symbol.rstrip(b"\0"), actual_side, lots, entry, margin) == (b"BTC_USDT", side, 0, 0, 0)
+                        assert version > 0
+                    pending.remove(frame[0])
+        except TimeoutError as error:
+            raise AssertionError(f"ADL WebSocket user {user} missed frame types {sorted(pending)}") from error
+
+    async with (
+        websockets.connect(f"ws://127.0.0.1:{ports[0]}/ws") as bankrupt,
+        websockets.connect(f"ws://127.0.0.1:{ports[1]}/ws") as counterparty,
+    ):
+        for socket, user in ((bankrupt, 5), (counterparty, 6)):
+            await socket.send(json.dumps({"type": "auth", "token": tokens[user]}))
+            auth = await asyncio.wait_for(socket.recv(), timeout=3)
+            assert auth == struct.pack("<Bq", 1, user), auth
+        await asyncio.to_thread(post)
+        await asyncio.gather(
+            receive(bankrupt, 5, 0, 0),
+            receive(counterparty, 6, 1, 101_100_000_000),
+        )
 
 
 def main():
@@ -292,6 +330,12 @@ def main():
                 INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
                 VALUES (5, 'USDT', 1000000000000, 0), (6, 'USDT', 1000000000000, 0);
             """)
+        if adl_commit_test:
+            sql(f"""
+                CREATE EXTENSION IF NOT EXISTS pgcrypto;
+                UPDATE users SET password_hash = crypt('{password}', gen_salt('bf', 4))
+                WHERE id IN (5, 6);
+            """)
         if burst:
             sql("""
                 INSERT INTO users (id, email, password_hash)
@@ -420,6 +464,14 @@ def main():
             return
 
         if adl_price:
+            tokens = {}
+            if adl_commit_test:
+                for user, port in ((5, gateway7), (6, gateway8)):
+                    request = Request(f"http://127.0.0.1:{port}/api/auth/login",
+                                      headers={"Content-Type": "application/json"},
+                                      data=json.dumps({"email": f"oms-{user}@test.invalid", "password": password}).encode())
+                    with urlopen(request, timeout=2) as response:
+                        tokens[user] = json.load(response)["token"]
             env["LIQUIDATOR_RECORD_ADL"] = "1"
             start("liquidator", binaries / "liquidator")
             expected_status = "aborted" if adl_loss else "pending"
@@ -449,11 +501,15 @@ def main():
                     """) == "t", "pg-writer durably prepared both ADL legs", child_processes)
                     print("Both OMSes held their ADL legs and pg-writer recorded the two unchanged ledger books")
                 if adl_commit_test:
-                    subprocess.run(
-                        [str(Path(adl_commit_test).resolve()), "post_prepared_smoke_case", "--ignored", "--exact"],
-                        env=dict(env, ADL_STORAGE_TEST_DATABASE_URL=env["DATABASE_URL"]),
-                        check=True, timeout=5,
-                    )
+                    def post_adl():
+                        subprocess.run(
+                            [str(Path(adl_commit_test).resolve()), "post_prepared_smoke_case", "--ignored", "--exact"],
+                            env=dict(env, ADL_STORAGE_TEST_DATABASE_URL=env["DATABASE_URL"]),
+                            check=True, timeout=5,
+                        )
+
+                    asyncio.run(check_adl_ws_notifications((gateway7, gateway8), tokens, post_adl))
+                    print("Both ADL parties received their balance and position updates on private WebSockets")
 
                     def live_account(uid, expected_equity):
                         request = Request(f"http://127.0.0.1:{gateway7}/api/trading-account",

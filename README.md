@@ -689,6 +689,8 @@ npm run dev          # http://localhost:5173
 
 Connect to `wss://<host>/ws`.
 
+For a web client, call `POST /api/auth/login` with the user's email and password to obtain a JWT. Send `{"type":"auth","token":"<jwt>"}` on the private WebSocket and wait for `AUTH_OK` before loading `GET /api/trading-account` and `GET /api/positions` with `Authorization: Bearer <jwt>`. In the gateway/OMS deployment, the authenticated user's sockets receive private updates automatically. Load both snapshots again after reconnecting. If an update arrives while a snapshot request is in flight, refresh the affected snapshot so an older response does not replace it.
+
 **Production private order flow is SBE binary both ways.** Every binary WebSocket frame begins with a 1-byte `msg_type`, followed by a fixed-layout little-endian payload. Legacy JSON/text parsing may still exist for compatibility and non-hot-path local tools, but production clients should use the binary frames below.
 
 Public market data is served by `market-data-gateway`, not by `desk-server`.
@@ -729,7 +731,7 @@ liquidations) carry no client order id; a fired trigger's child links to it by
 
 All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs` for exact byte layouts.
 
-**Unicast (sent to the requesting client only):**
+**Private messages:**
 
 | `msg_type` | Name | Key fields |
 |---|---|---|
@@ -745,6 +747,9 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | 9 | `POSITION_UPDATE` | `symbol: [u8;8]`, `qty: f64`, `avg_price: f64` |
 | 13 | `ERROR_MSG` | `message: str` |
 | 16 | `TRADING_ACCOUNT_UPDATE` | `equity`, `available`, `used_margin`, `order_margin`, `unrealized_pnl`, `transferable: i64` (atoms), `status: u8` |
+| 17 | `PERP_POSITION_UPDATE` | `symbol: [u8;16]` (zero-padded), `side: u8` (0 long, 1 short), `quantity_lots: i64`, `entry_price_ticks: i64`, `used_margin_atoms: i64`, `account_version: u64` (50 B including type) |
+
+After an ADL is committed and applied by the owning OMS, frame 16 refreshes the trading balance and frame 17 updates the named perpetual position. A zero `quantity_lots` removes that position. Convert lots and ticks with the instrument's quantity step and price tick. `account_version` is the committed version for the position update.
 
 **Public market-data broadcast (`market-data-gateway`):**
 

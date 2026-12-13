@@ -7,6 +7,7 @@ use lightning_domain::symbol_rules::SymbolRules;
 use lightning_storage::pg::adl::{AdlPostedLeg, AdlProjection};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::{AdlPreparePayload, PersistFrame, pack_str, unpack_str};
+use lightning_transport::wire::ws_sbe::PerpPositionUpdate;
 use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::channel::{aligned_frame_bytes, term_channel};
@@ -704,23 +705,29 @@ pub(super) fn start_adl_revalidation(
                         let hold = held.get_mut(&user).expect("held ADL user");
                         hold.prepare = None;
                         if !aborted && receipt.is_none() { continue; }
-                        let _guard = user_state_lock(&locks, user).state.lock()
+                        let lock = user_state_lock(&locks, user);
+                        let guard = lock.state.lock()
                             .unwrap_or_else(|poison| poison.into_inner());
-                        if let Some(sqlx::types::Json(leg)) = receipt {
-                            if install_receipt(&engine, user, hold.reservation, &leg).is_none() {
-                                drop(_guard);
+                        let position = if let Some(sqlx::types::Json(leg)) = receipt {
+                            let Some(position) = install_receipt(&engine, user, hold.reservation, &leg) else {
+                                drop(guard);
                                 if !hold.reported_receipt_mismatch {
                                     tracing::error!(user, ioc_order_id = hold.reservation.ioc_order_id,
                                         "OMS held account does not match its committed ADL receipt");
                                     hold.reported_receipt_mismatch = true;
                                 }
                                 continue;
-                            }
-                            crate::risk::account_push::push_stored(&user_tx, &engine, user);
+                            };
+                            Some(position)
                         } else {
                             engine.release_adl_account(user, hold.reservation);
-                        }
+                            None
+                        };
                         held.remove(&user);
+                        drop(guard);
+                        if let Some(position) = position {
+                            push_adl_update(&engine, &user_tx, lock, user, position).await;
+                        }
                     },
                     Err(error) => {
                         tracing::error!(%error, "OMS could not reconcile ADL reservations");
@@ -852,20 +859,113 @@ pub(super) fn start_adl_revalidation(
     Ok(())
 }
 
-fn install_receipt(engine: &RiskEngine, user: i64, reservation: AdlReservation, leg: &AdlPostedLeg) -> Option<()> {
+async fn push_adl_update(
+    engine: &RiskEngine,
+    user_tx: &UserTxRegistry,
+    lock: &UserLock,
+    user: i64,
+    position: PerpPositionUpdate,
+) {
+    use tokio::sync::mpsc::error::TrySendError;
+
+    let Some(tx) = user_tx.get(user) else { return };
+    loop {
+        // A later transfer or fill can run while the queue drains. Enqueue a
+        // fresh balance while holding the user lock so it cannot go backward.
+        let sent = {
+            let _guard = lock.state.lock().unwrap_or_else(|poison| poison.into_inner());
+            let Some(balance) = crate::risk::account_push::stored_frame(engine, user) else { return };
+            tx.try_send((balance, 0))
+        };
+        match sent {
+            Ok(()) => break,
+            Err(TrySendError::Closed(_)) => return,
+            Err(TrySendError::Full(_)) => tokio::task::yield_now().await,
+        }
+    }
+    let _ = tx.send((position.encode(), 0)).await;
+}
+
+fn install_receipt(
+    engine: &RiskEngine,
+    user: i64,
+    reservation: AdlReservation,
+    leg: &AdlPostedLeg,
+) -> Option<PerpPositionUpdate> {
     if user != leg.user_id { return None; }
+    let (side, entry_price_ticks) = {
+        let before = engine.positions.get(&(user, reservation.symbol))?;
+        (before.side, before.entry_price_ticks)
+    };
     let account = AccountSnapshot {
         user_id: user, cash: leg.cash_atoms, equity: leg.equity_atoms, used_margin: leg.used_margin_atoms,
         order_margin: 0, version: u64::try_from(leg.version).ok()?, status: RiskStatus::from_db_str(&leg.status)?,
     };
     let position = (leg.position_lots, leg.position_cost_atoms, leg.position_margin_atoms);
-    engine.install_adl_receipt(reservation, account, position, SymbolRules::for_symbol(unpack_str(&reservation.symbol)))
+    engine.install_adl_receipt(reservation, account, position, SymbolRules::for_symbol(unpack_str(&reservation.symbol)))?;
+    Some(PerpPositionUpdate {
+        symbol: reservation.symbol,
+        side: side.to_u8(),
+        quantity_lots: leg.position_lots,
+        entry_price_ticks: if leg.position_lots == 0 { 0 } else { entry_price_ticks },
+        used_margin_atoms: leg.position_margin_atoms,
+        account_version: account.version,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lightning_model::Side;
+
+    #[tokio::test]
+    async fn partial_adl_push_retries_with_current_balance_after_queue_pressure() {
+        use crate::risk::account_push::tests::connect;
+        use lightning_transport::wire::ws_sbe::decode_trading_account_update;
+
+        let user = 7;
+        let symbol = pack_str("BTC_USDT");
+        let rules = SymbolRules::for_symbol("BTC_USDT");
+        let engine = RiskEngine::new();
+        engine.initialize_account(user, 30);
+        engine.on_fill(user, symbol, Side::Sell, 100, 2, 20, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+        let reservation = AdlReservation { symbol, bankrupt_user_id: 5, bankrupt_epoch: 1, ioc_order_id: 11, bankrupt: false };
+        assert!(engine.try_reserve_adl_account(user, reservation));
+        let version = engine.account_snapshot(user).unwrap().version + 1;
+        let leg = AdlPostedLeg {
+            user_id: user, version: version as i64, cash_atoms: 20, equity_atoms: 20,
+            used_margin_atoms: 10, status: "normal".into(), position_lots: 1,
+            position_cost_atoms: 100, position_margin_atoms: 10,
+        };
+        let position = install_receipt(&engine, user, reservation, &leg).unwrap();
+        assert!(install_receipt(&engine, user, reservation, &leg).is_none());
+
+        let registry = UserTxRegistry::new();
+        let mut rx = connect(&registry, user, 1);
+        registry.get(user).unwrap().try_send((vec![0], 0)).unwrap();
+        let lock = UserLock::default();
+        let push = push_adl_update(&engine, &registry, &lock, user, position);
+        tokio::pin!(push);
+        assert!(futures::poll!(push.as_mut()).is_pending());
+        {
+            let _guard = lock.state.try_lock().expect("notification must release the user lock");
+            engine.transfer_in(user, 25, |_| {}).unwrap();
+        }
+        assert_eq!(rx.try_recv().unwrap().0, vec![0]);
+
+        let (_, (balance, position)) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(push, async { (rx.recv().await.unwrap().0, rx.recv().await.unwrap().0) })
+        }).await.unwrap();
+        let (equity, available, used, _, _, _, _) = decode_trading_account_update(&balance).unwrap();
+        assert_eq!((equity, available, used), (45, 35, 10));
+        assert_eq!(position[0], 17);
+        assert_eq!(position[1..17], symbol);
+        assert_eq!(position[17], 1);
+        assert_eq!(i64::from_le_bytes(position[18..26].try_into().unwrap()), 1);
+        assert_eq!(i64::from_le_bytes(position[26..34].try_into().unwrap()), 100);
+        assert_eq!(i64::from_le_bytes(position[34..42].try_into().unwrap()), 10);
+        assert_eq!(u64::from_le_bytes(position[42..50].try_into().unwrap()), version);
+    }
 
     #[test]
     fn legacy_sequence_stays_eligible_until_the_ioc_is_queued() {

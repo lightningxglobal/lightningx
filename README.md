@@ -560,6 +560,12 @@ confirmation limit, release the symbol on the live OMS consumers and on the
 liquidator before publishing the next quote. Liquidator serves the same route on
 its optional management port, on the existing feed thread.
 
+Liquidator resolves instrument IDs from the lightning-data catalog at startup.
+Its feed thread publishes accepted ticks and quote metadata to atomic slots for
+those IDs. The evaluation loop polls changed slots and sees the latest accepted
+price visible at that poll. Multiple quotes between polls can coalesce. Commands
+that already entered the outbound queue continue through the ordinary OMS recheck.
+
 The included [test risk-feed](services/risk-feed/README.md) serves an ordered
 fixture. Configure a real price source before using the direct feed for live trading.
 Standalone desk mode continues to use its existing depth-derived marks.
@@ -578,6 +584,7 @@ Account- and transfer-related settings (not a complete list).
 |---|---|---|
 | `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). Its mid is the single desk's mark-price feed; split OMS marks come from `RISK_FEED_GRPC_URL` |
 | `RISK_FEED_GRPC_URL` | `oms`, `liquidator` | Direct gRPC mark feed endpoint |
+| `MARK_INSTRUMENT_CATALOG_URL` | `liquidator` | lightning-data `/api/instruments` URL for mark slots. The existing compact-command catalog setting also supplies it |
 | `MARK_STALE_MS` | `oms`, `liquidator` | Maximum eligible mark age measured from the provider's observation. Default `30000` |
 | `RISK_FEED_RPC_TIMEOUT_MS` | `oms`, `liquidator` | Feed connection and request timeout. Default `500` |
 | `LIQUIDATOR_OWNER_SWEEP_TTL_MS` | `liquidator` | Maximum age of an OMS account sweep when making indexed decisions. Default `500` |

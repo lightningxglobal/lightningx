@@ -2,24 +2,36 @@
 mod cases;
 mod mark_feed;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
 
 use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
-use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
+use liquidator::catalog::{CATALOG_URL_ENV, MARK_CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::channel::with_term_length;
 use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity_using, batch_stream, encode_batch_using};
 use liquidator::snapshot_claims::{SnapshotAssembler, claim_bytes};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MarkFrame, Sweep}};
-use std::cell::RefCell;
-use lightning_domain::risk::RiskStatus;
+use std::cell::{Cell, RefCell};
+use lightning_domain::risk::{RiskStatus, mark_snapshot::{MarkClock, MarkSnapshot, MarkSnapshots}};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let channel = with_term_length(&std::env::var("LIQUIDATOR_STATE_CHANNEL")
         .unwrap_or_else(|_| "aeron:ipc".to_owned()))?;
+    let compact = std::env::var(CATALOG_URL_ENV).ok();
+    let catalog_url = compact.clone().or_else(|| std::env::var(MARK_CATALOG_URL_ENV).ok())
+        .ok_or("liquidator needs a lightning-data instrument catalog")?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let catalog = Arc::new(runtime.block_on(InstrumentCatalog::load(&catalog_url))?);
+    drop(runtime);
+    let max_id = catalog.instruments().map(|(id, _)| id).max().expect("nonempty catalog");
+    let marks = Arc::new(MarkSnapshots::new(catalog.instruments().map(|(id, _)| id)));
+    let visible_marks = RefCell::new(vec![None::<MarkSnapshot>; usize::from(max_id) + 1]);
+    let clock = MarkClock::new(Instant::now(), risk_feed::unix_ms(SystemTime::now()));
     let client = AeronClient::new(&aeron_dir())?;
     let mut output = match std::env::var("LIQUIDATOR_COMMAND_CHANNEL") {
-        Ok(channel) => Some(CommandOutput::open(&client, &with_term_length(&channel)?)?),
+        Ok(channel) => Some(CommandOutput::open(&client, &with_term_length(&channel)?,
+            compact.map(|_| Arc::clone(&catalog)))?),
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
     };
@@ -29,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outbound = RefCell::new(Vec::with_capacity(128));
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
     let plan_adl = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
-    let quote_ttl = Duration::from_millis(lightning_domain::risk::mark_policy::mark_stale_ms());
+    let quote_ttl_ms = lightning_domain::risk::mark_policy::mark_stale_ms();
     let owner_ttl = Duration::from_millis(std::env::var("LIQUIDATOR_OWNER_SWEEP_TTL_MS").ok()
         .and_then(|value| value.parse().ok()).unwrap_or(500));
     let mut owner_count = None;
@@ -77,8 +89,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         outbound.borrow_mut().push(LiquidationCommand::new(frame, position, epoch));
     };
-    let feed = mark_feed::start()?;
-    let direct = RefCell::new(DirectMarks::default());
+    mark_feed::start(Arc::clone(&catalog), Arc::clone(&marks), clock)?;
+    let adl_dirty = Cell::new(false);
+    let last_adl_sweep_ms = Cell::new(0);
     let mut snapshots = SnapshotAssembler::new(owner_count);
     let state_poll_fragments = if indexed_live { MAX_BATCH_RECORDS } else { 64 };
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, state_poll_fragments, |bytes| {
@@ -86,14 +99,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snapshots.discard_through(sweep.owner, sweep.epoch, sweep.end);
             if let Some(roster) = roster.borrow_mut().as_mut() {
                 let now = Instant::now();
-                let mut marks = direct.borrow_mut();
-                marks.expire_adl(now, quote_ttl);
-                let crossings = roster.complete_with_feed(sweep, now, |symbol| marks.adl_price(symbol));
-                if (recorder.is_some() || shadow) && marks.online {
-                    if std::mem::take(&mut marks.adl_dirty) {
-                        roster.refresh_adl_marks(|symbol| marks.adl_price(symbol));
+                let now_ms = clock.timestamp(now);
+                let quotes = visible_marks.borrow();
+                let adl_price = |symbol: &[u8; 16]| {
+                    quotes[usize::from(catalog.id(symbol)?)].and_then(|mark| mark.eligible_price(now_ms, quote_ttl_ms))
+                };
+                let crossings = roster.complete_with_feed(sweep, now, adl_price);
+                if (recorder.is_some() || shadow) && marks.online() {
+                    let previous_ms = last_adl_sweep_ms.replace(now_ms);
+                    let expired = catalog.instruments().any(|(id, _)| {
+                        quotes[usize::from(id)].is_some_and(|quote| {
+                            quote.eligible_price(previous_ms, quote_ttl_ms).is_some()
+                                && quote.eligible_price(now_ms, quote_ttl_ms).is_none()
+                        })
+                    });
+                    if adl_dirty.replace(false) || expired {
+                        roster.refresh_adl_marks(adl_price);
                     }
-                    drop(marks);
                     let mut retry_ioc = retry_ioc.borrow_mut();
                     retry_ioc.clear();
                     if let Some((pairs, accounts)) = roster.ready(Instant::now(), owner_ttl) {
@@ -140,12 +162,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let now = Instant::now();
         match snapshots.receive(bytes) {
             Ok(Some(mut frame)) => {
-                let quotes = direct.borrow();
+                let quotes = visible_marks.borrow();
                 for position in &mut frame.positions {
-                    position.mark_ticks = quotes.last_price(&position.symbol);
+                    position.mark_ticks = catalog.id(&position.symbol)
+                        .and_then(|id| quotes[usize::from(id)]).and_then(|mark| mark.price_ticks);
                 }
                 if let Some(roster) = roster.borrow_mut().as_mut() {
-                    let prices = quotes.prices.iter().filter_map(|(symbol, quote)| Some((*symbol, quote.last?)));
+                    let prices = catalog.instruments().filter_map(|(id, symbol)| {
+                        Some((symbol, quotes[usize::from(id)]?.price_ticks?))
+                    });
                     roster.seed_feed_marks(frame.owner, frame.owner_epoch, prices, now);
                 }
                 for decision in assess(frame.cash_atoms, &frame.positions) {
@@ -178,33 +203,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         client.do_work();
         let mut feed_work = false;
-        while let Ok(update) = feed.try_recv() {
+        marks.drain_changes(|id| {
             feed_work = true;
-            let mut quotes = direct.borrow_mut();
-            if update.reset {
-                quotes.invalidate_adl();
-            }
-            quotes.online = update.online;
-            if update.marks.is_empty() { continue; }
-            let mut roster = roster.borrow_mut();
+            let Some(symbol) = catalog.symbol(id) else { return };
+            let Some(mark) = marks.read(id) else { return };
+            let previous = visible_marks.borrow_mut()[usize::from(id)].replace(mark);
             let now = Instant::now();
-            for quote in update.marks {
-                let Some(price) = quotes.update(quote.symbol, quote.price, quote.as_of, quote.at) else { continue };
-                let symbol = quote.symbol;
-                if let (Some(roster), Some(count)) = (roster.as_mut(), owner_count) {
-                    for owner in 0..count {
-                        let Some(frame) = roster.feed_frame(owner, symbol, Some(price)) else { continue };
-                        if let Some(epoch) = output_epoch {
-                            roster.liquidate_on_mark(frame, now, owner_ttl, |account, position, status|
-                                propose_ioc(account, position, status, now, epoch));
-                        } else {
-                            let evaluated = roster.evaluate_mark(frame, now, owner_ttl);
-                            log_mark_evaluation(frame, &evaluated);
-                        }
+            if adl_changed(previous, mark, last_adl_sweep_ms.get(), clock.timestamp(now), quote_ttl_ms) {
+                adl_dirty.set(true);
+            }
+            if previous.and_then(|mark| mark.price_ticks) == mark.price_ticks {
+                return;
+            }
+            let Some(price) = mark.price_ticks else { return };
+            let mut roster = roster.borrow_mut();
+            if let (Some(roster), Some(count)) = (roster.as_mut(), owner_count) {
+                for owner in 0..count {
+                    let Some(frame) = roster.feed_frame(owner, symbol, Some(price)) else { continue };
+                    if let Some(epoch) = output_epoch {
+                        roster.liquidate_on_mark(frame, now, owner_ttl, |account, position, status|
+                            propose_ioc(account, position, status, now, epoch));
+                    } else {
+                        let evaluated = roster.evaluate_mark(frame, now, owner_ttl);
+                        log_mark_evaluation(frame, &evaluated);
                     }
                 }
             }
-        }
+        });
         let account_frames = input.poll();
         let sent = if let Some(output) = output.as_mut() {
             output.enqueue(outbound.borrow_mut().drain(..))?;
@@ -222,62 +247,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 
-#[derive(Default)]
-struct DirectQuote {
-    last: Option<i64>,
-    as_of: u64,
-    fresh_at: Option<Instant>,
-}
-
-#[derive(Default)]
-struct DirectMarks {
-    prices: BTreeMap<[u8; 16], DirectQuote>,
-    online: bool,
-    adl_dirty: bool,
-}
-
-impl DirectMarks {
-    fn last_price(&self, symbol: &[u8; 16]) -> Option<i64> {
-        self.prices.get(symbol)?.last
-    }
-
-    fn adl_price(&self, symbol: &[u8; 16]) -> Option<i64> {
-        let quote = self.prices.get(symbol)?;
-        quote.fresh_at.and(quote.last)
-    }
-
-    fn update(&mut self, symbol: [u8; 16], price: Option<i64>, as_of: u64, observed: Option<Instant>)
-        -> Option<i64> {
-        let quote = self.prices.entry(symbol).or_default();
-        let Some(observed) = observed else {
-            self.adl_dirty |= quote.fresh_at.take().is_some();
-            return None;
-        };
-        if as_of < quote.as_of { return None; }
-        quote.as_of = as_of;
-        let Some(price) = price else {
-            self.adl_dirty |= quote.fresh_at.take().is_some();
-            return None;
-        };
-        let changed = quote.last.replace(price) != Some(price);
-        self.adl_dirty |= quote.fresh_at.replace(observed).is_none() || changed;
-        changed.then_some(price)
-    }
-
-    fn invalidate_adl(&mut self) {
-        for quote in self.prices.values_mut() {
-            self.adl_dirty |= quote.fresh_at.take().is_some();
-        }
-    }
-
-    fn expire_adl(&mut self, now: Instant, ttl: Duration) {
-        for quote in self.prices.values_mut() {
-            if quote.fresh_at.is_some_and(|at| now.saturating_duration_since(at) > ttl) {
-                quote.fresh_at = None;
-                self.adl_dirty = true;
-            }
-        }
-    }
+fn adl_changed(previous: Option<MarkSnapshot>, mark: MarkSnapshot, indexed_at_ms: u64, now_ms: u64, ttl_ms: u64) -> bool {
+    previous.and_then(|old| old.eligible_price(indexed_at_ms, ttl_ms)) != mark.eligible_price(now_ms, ttl_ms)
 }
 
 fn log_mark_evaluation(frame: MarkFrame, evaluated: &MarkEvaluation) {
@@ -295,24 +266,16 @@ fn log_mark_evaluation(frame: MarkFrame, evaluated: &MarkEvaluation) {
 struct CommandOutput {
     epoch: u64,
     batched: bool,
-    catalog: Option<InstrumentCatalog>,
+    catalog: Option<Arc<InstrumentCatalog>>,
     owners: Vec<(ExclusivePublisher, PendingCommands)>,
 }
 
 impl CommandOutput {
-    fn open(client: &AeronClient, channel: &str) -> anyhow::Result<Self> {
+    fn open(client: &AeronClient, channel: &str, catalog: Option<Arc<InstrumentCatalog>>) -> anyhow::Result<Self> {
         let epoch: u64 = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
         anyhow::ensure!(epoch > 0, "LIQUIDATOR_EPOCH must be positive");
         let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
-        let catalog = match std::env::var(CATALOG_URL_ENV) {
-            Ok(url) => {
-                anyhow::ensure!(batched, "the instrument catalog requires LIQUIDATOR_BATCH_COMMANDS=1");
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-                Some(rt.block_on(InstrumentCatalog::load(&url))?)
-            }
-            Err(std::env::VarError::NotPresent) => None,
-            Err(error) => return Err(error.into()),
-        };
+        anyhow::ensure!(batched || catalog.is_none(), "the compact instrument catalog requires LIQUIDATOR_BATCH_COMMANDS=1");
         let count = if batched {
             let count = std::env::var("OMS_SHARD_COUNT")?.parse::<u16>()?;
             anyhow::ensure!((1..=100).contains(&count), "invalid OMS_SHARD_COUNT");
@@ -346,7 +309,7 @@ impl CommandOutput {
     fn flush(&mut self) -> anyhow::Result<usize> {
         let mut sent = 0;
         for (publisher, queue) in &mut self.owners {
-            sent += queue.flush(self.batched, publisher.max_payload_length(), self.catalog.as_ref(),
+            sent += queue.flush(self.batched, publisher.max_payload_length(), self.catalog.as_deref(),
                 |bytes| claim_bytes(publisher, bytes))?;
         }
         Ok(sent)
@@ -462,23 +425,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adl_quote_expiry_never_discards_the_last_force_liquidation_price() {
-        let now = Instant::now();
-        let mut quotes = DirectMarks::default();
-        let btc = [1; 16];
-        let eth = [2; 16];
-        quotes.update(btc, Some(80), 100, Some(now - Duration::from_secs(3)));
-        quotes.update(eth, Some(90), 200, Some(now));
-        quotes.expire_adl(now, Duration::from_secs(1));
-        assert_eq!(quotes.adl_price(&btc), None);
-        assert_eq!(quotes.adl_price(&eth), Some(90));
-        assert_eq!(quotes.last_price(&btc), Some(80));
-        assert_eq!(quotes.update(btc, Some(120), 99, Some(now)), None);
-        assert_eq!(quotes.last_price(&btc), Some(80));
-        quotes.invalidate_adl();
-        assert_eq!(quotes.adl_price(&eth), None);
-        assert_eq!(quotes.last_price(&eth), Some(90));
+    fn same_price_timestamp_refresh_leaves_adl_ranks_alone_until_eligibility_changes() {
+        let marks = MarkSnapshots::new([1]);
+        marks.publish(1, Some(90), 1000, 1);
+        let original = marks.read(1).unwrap();
+        marks.publish(1, Some(90), 1010, 1);
+        let renewed = marks.read(1).unwrap();
+        assert!(!adl_changed(Some(original), renewed, 1005, 1025, 100));
+        marks.publish(1, None, 0, 1);
+        let revoked = marks.read(1).unwrap();
+        assert!(adl_changed(Some(renewed), revoked, 1020, 1025, 100));
+        assert!(adl_changed(Some(renewed), revoked, 1020, 1115, 100));
+        assert_eq!(revoked.price_ticks, Some(90));
+        marks.publish(1, Some(90), 1110, 1);
+        assert!(adl_changed(Some(renewed), marks.read(1).unwrap(), 1111, 1115, 100));
     }
+
 
     #[test]
     fn a_blocked_oms_keeps_all_distinct_liquidations_and_others_can_publish() {

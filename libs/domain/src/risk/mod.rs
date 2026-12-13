@@ -2,6 +2,7 @@ pub mod calc;
 pub mod engine;
 pub mod funding;
 pub mod mark_policy;
+pub mod mark_snapshot;
 pub mod types;
 
 pub use engine::RiskEngine;

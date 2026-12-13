@@ -2,10 +2,12 @@
 import argparse
 import json
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -28,6 +30,24 @@ def run(driver, oms_test, liquidator, risk_feed):
         children = {}
         fixture = root / "marks.json"
         history = []
+
+        class Catalog(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'[{"instrument_id":65535,"symbol":"BTC_USDT"},'
+                                 b'{"instrument_id":40000,"symbol":"ETH_USDT"}]')
+
+            def log_message(self, *_):
+                pass
+
+        catalog = resources.enter_context(HTTPServer(("127.0.0.1", 0), Catalog))
+        catalog_thread = threading.Thread(target=catalog.serve_forever, kwargs={"poll_interval": 0.02})
+        catalog_thread.start()
+        resources.callback(catalog_thread.join)
+        resources.callback(catalog.shutdown)
+        env["MARK_INSTRUMENT_CATALOG_URL"] = f"http://127.0.0.1:{catalog.server_port}/api/instruments"
 
         def publish_marks(*updates):
             now_ms = time.time_ns() // 1_000_000
@@ -68,12 +88,15 @@ def run(driver, oms_test, liquidator, risk_feed):
         until(lambda: any("shadow isolated mark owner=1 epoch=2" in line
                           and "price=Some(98000) accounts=[7]" in line
                           for line in (root / "shadow").read_text().splitlines()))
-        publish_marks(("BTC_USDT", 102_000), ("BTC_USDT", 97_000), ("BTC_USDT", 102_000))
+        publish_marks(("BTC_USDT", 102_000))
+        time.sleep(0.05)  # Let the fixture poll expose the recovery before crossing again.
+        publish_marks(("BTC_USDT", 97_000))
         owner.stdin.write(b"test a short-lived price move\n")
         owner.stdin.flush()
         until(lambda: any("shadow isolated mark owner=1 epoch=2" in line
                           and "price=Some(97000) accounts=[7]" in line
                           for line in (root / "shadow").read_text().splitlines()))
+        publish_marks(("BTC_USDT", 102_000))
         # The second leg stays unchanged across the subscriber's freshness window.
         time.sleep(0.6)
         publish_marks(("BTC_USDT", 98_000), ("ETH_USDT", 980))

@@ -1905,7 +1905,6 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "axum",
- "crossbeam-channel",
  "lightning-domain",
  "lightning-infra",
  "lightning-transport",

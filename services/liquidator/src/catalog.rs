@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::{collections::HashMap, time::Duration};
 
 pub const CATALOG_URL_ENV: &str = "LIQUIDATOR_INSTRUMENT_CATALOG_URL";
+pub const MARK_CATALOG_URL_ENV: &str = "MARK_INSTRUMENT_CATALOG_URL";
 
 #[derive(Deserialize)]
 struct InstrumentEntry {
@@ -48,6 +49,10 @@ impl InstrumentCatalog {
 
     pub fn symbol(&self, id: u16) -> Option<[u8; 16]> {
         self.by_id.get(&id).copied()
+    }
+
+    pub fn instruments(&self) -> impl Iterator<Item = (u16, [u8; 16])> + '_ {
+        self.by_id.iter().map(|(&id, &symbol)| (id, symbol))
     }
 }
 

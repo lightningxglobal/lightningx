@@ -60,6 +60,17 @@ async fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
     let server = tokio::spawn(risk_feed::serve_fixture(listener, fixture.clone(), async move {
         let _ = stopping.await;
     }));
+    let catalog = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let catalog_url = format!("http://{}/api/instruments", catalog.local_addr().unwrap());
+    let (stop_catalog, stopping_catalog) = tokio::sync::oneshot::channel();
+    let catalog = tokio::spawn(async move {
+        let router = axum::Router::new().route("/api/instruments", axum::routing::get(|| async {
+            axum::Json(serde_json::json!([{"instrument_id": 65535, "symbol": "BTC_USDT"}]))
+        }));
+        axum::serve(catalog, router).with_graceful_shutdown(async {
+            let _ = stopping_catalog.await;
+        }).await.unwrap();
+    });
     let mut process = Liquidator(Command::new(env!("CARGO_BIN_EXE_liquidator"))
         .env("LIQUIDATOR_COMMAND_CHANNEL", command_channel)
         .env("LIQUIDATOR_STATE_CHANNEL", "aeron:ipc")
@@ -67,6 +78,7 @@ async fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
         .env("LIQUIDATOR_EPOCH", "3")
         .env("OMS_SHARD_COUNT", "2")
         .env("RISK_FEED_GRPC_URL", url)
+        .env("MARK_INSTRUMENT_CATALOG_URL", catalog_url)
         .env_remove("LIQUIDATOR_RECORD_ADL")
         .spawn().unwrap());
     let symbol = lightning_transport::pack_str16("BTC_USDT");
@@ -122,4 +134,6 @@ async fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
     drop(process);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
+    stop_catalog.send(()).unwrap();
+    catalog.await.unwrap();
 }

@@ -319,15 +319,27 @@ def main():
                 raise AssertionError(f"instrument catalog accepted {invalid}")
             if cancel_first:
                 sql("UPDATE symbols SET active = TRUE WHERE symbol='ETH_USDT'")
+        if liquidator_case:
+            if not compact_liquidation:
+                wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
+                         "instrument migration", child_processes)
+                sql("""
+                    INSERT INTO symbols(symbol, base_asset, quote_asset, active, instrument_id)
+                    VALUES ('BTC_USDT', 'BTC', 'USDT', TRUE, 1),
+                           ('ETH_USDT', 'ETH', 'USDT', TRUE, 2)
+                    ON CONFLICT (symbol) DO UPDATE SET active=TRUE, instrument_id=EXCLUDED.instrument_id
+                """)
             start("lightning-data", binaries / "lightning-data", DATA_PORT=str(data_port))
             wait_for(lambda: ready(data_port, "/api/instruments"), "instrument catalog", child_processes)
             catalog_url = f"http://127.0.0.1:{data_port}/api/instruments"
-            with urlopen(catalog_url, timeout=2) as response:
-                assert json.load(response) == [
-                    {"instrument_id": 40000, "symbol": "ETH_USDT"},
-                    {"instrument_id": 65535, "symbol": "BTC_USDT"},
-                ]
-            env.update(LIQUIDATOR_BATCH_COMMANDS="1", LIQUIDATOR_INSTRUMENT_CATALOG_URL=catalog_url)
+            env["MARK_INSTRUMENT_CATALOG_URL"] = catalog_url
+            if compact_liquidation:
+                with urlopen(catalog_url, timeout=2) as response:
+                    assert json.load(response) == [
+                        {"instrument_id": 40000, "symbol": "ETH_USDT"},
+                        {"instrument_id": 65535, "symbol": "BTC_USDT"},
+                    ]
+                env.update(LIQUIDATOR_BATCH_COMMANDS="1", LIQUIDATOR_INSTRUMENT_CATALOG_URL=catalog_url)
         if os.environ.get("OMS_SMOKE_FUNDING_TEST") == "1":
             subprocess.run(
                 ["cargo", "test", "--offline", "--test", "pg_store_flush",

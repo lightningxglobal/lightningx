@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, atomic::AtomicBool},
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 
 use axum::{
@@ -13,32 +13,36 @@ use axum::{
 };
 use lightning_domain::{
     money::AmountAtoms,
-    risk::mark_policy::{MarkDecision, MarkGuard, MarkPolicy, Quote},
+    risk::{
+        mark_policy::{MarkDecision, MarkGuard, MarkPolicy, Quote},
+        mark_snapshot::{MarkClock, MarkSnapshots},
+    },
     symbol_rules::SymbolRules,
 };
 use lightning_transport::pack_str16;
+use liquidator::catalog::InstrumentCatalog;
 use risk_feed::proto::{GetMarkPricesResponse, MarkPrice};
 use serde_json::json;
 
 pub struct ValidatedMark {
     pub symbol: [u8; 16],
     pub price: Option<i64>,
-    pub as_of: u64,
-    pub at: Option<Instant>,
+    pub observed: Option<Instant>,
 }
 
 pub struct FeedUpdate {
     pub reset: bool,
     pub online: bool,
     pub marks: Vec<ValidatedMark>,
+    pub epoch: u64,
 }
 
 #[derive(Default)]
 struct SymbolGuard {
     guard: MarkGuard,
     last_price: Option<i64>,
-    last_observed: Option<Instant>,
     latest_as_of: u64,
+    last_observation: Option<(u64, Instant)>,
     disputed: bool,
     applied_release: u64,
 }
@@ -72,22 +76,26 @@ impl SymbolGuard {
         ) {
             MarkDecision::Accepted => {
                 self.applied_release = release;
+                if let Some(observed) = observed
+                    && self
+                        .last_observation
+                        .is_none_or(|(previous, _)| previous != as_of)
+                {
+                    self.last_observation = Some((as_of, observed));
+                }
                 self.last_price = Some(frame.ticks);
-                self.last_observed = observed;
                 self.latest_as_of = as_of;
                 self.disputed = false;
                 Some(ValidatedMark {
                     symbol,
                     price: self.last_price,
-                    as_of,
-                    at: observed,
+                    observed: self.last_observation.map(|(_, at)| at),
                 })
             }
             MarkDecision::StaleSequence if reconnect => Some(ValidatedMark {
                 symbol,
                 price: self.last_price,
-                as_of,
-                at: self.last_observed,
+                observed: self.last_observation.map(|(_, at)| at),
             }),
             MarkDecision::OutOfBand | MarkDecision::Unavailable | MarkDecision::BadPrice => {
                 if observed.is_some() {
@@ -97,8 +105,7 @@ impl SymbolGuard {
                 Some(ValidatedMark {
                     symbol,
                     price: None,
-                    as_of,
-                    at: observed,
+                    observed: None,
                 })
             }
             _ => None,
@@ -128,6 +135,7 @@ impl ColdBook {
                 reset: true,
                 online: false,
                 marks: Vec::new(),
+                epoch: self.epoch,
             };
         };
         if self.epoch != response.instance_epoch {
@@ -181,6 +189,7 @@ impl ColdBook {
             reset: response.snapshot,
             online: true,
             marks,
+            epoch: self.epoch,
         }
     }
 }
@@ -220,7 +229,11 @@ async fn release_reference(
     Json(json!({"released": symbol})).into_response()
 }
 
-pub fn start() -> anyhow::Result<crossbeam_channel::Receiver<FeedUpdate>> {
+pub fn start(
+    catalog: Arc<InstrumentCatalog>,
+    snapshots: Arc<MarkSnapshots>,
+    clock: MarkClock,
+) -> anyhow::Result<()> {
     let endpoint = risk_feed::Endpoint::from_shared(std::env::var("RISK_FEED_GRPC_URL")?)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -249,7 +262,6 @@ pub fn start() -> anyhow::Result<crossbeam_channel::Receiver<FeedUpdate>> {
             }
         });
     }
-    let (send, receive) = crossbeam_channel::bounded(1024);
     std::thread::Builder::new()
         .name("liquidator-mark-feed".into())
         .spawn(move || {
@@ -263,15 +275,32 @@ pub fn start() -> anyhow::Result<crossbeam_channel::Receiver<FeedUpdate>> {
                     let update = book.receive(
                         response,
                         received,
-                        risk_feed::unix_ms(SystemTime::now()),
+                        clock.timestamp(received),
                         &policy,
                         &releases,
                     );
-                    send.send(update).is_ok()
+                    if update.reset {
+                        snapshots.set_online(false);
+                        for (id, _) in catalog.instruments() {
+                            snapshots.publish(id, None, 0, update.epoch);
+                        }
+                    }
+                    for mark in update.marks {
+                        if let Some(id) = catalog.id(&mark.symbol) {
+                            snapshots.publish(
+                                id,
+                                mark.price,
+                                mark.observed.map_or(0, |at| clock.timestamp(at)),
+                                update.epoch,
+                            );
+                        }
+                    }
+                    snapshots.set_online(update.online);
+                    true
                 },
             ));
         })?;
-    Ok(receive)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -61,3 +61,23 @@ rise to 139 µs (100k) and 170 µs (1M) in the table above is not the data size.
 the 50 ms mark moves running. The control does not say which of the three it is, and the lazy order path
 (a per-order feed-slot read and admission) is also in that set; not separated yet. (The `@s0` p50 of 88 vs 100 for the `@plain`
 cell above is day-to-day / build difference, so only compare within one table.)
+
+## Tiers at 1M holders
+
+`tools/perf/oms-order-path/rounds-tiers.sh lbr4 1000000 3`, i30, 3 rounds, tiers interleaved and rotated per round, 0 rejections.
+`seed` = holder rows only; `still` = + risk-feed + liquidator, marks not moving (`OMS_BENCH_MARK_MOVE=0`); `moving` = + a new mark every 50 ms.
+
+| tier | orders/s | ACK p50 | ACK p99 | OPEN p50 | OPEN p99 | OPEN p99.9 |
+|---|---|---|---|---|---|---|
+| seed | 205,695 | 104 | 2068 | 110 | 6674 | 22622 |
+| still | 199,841 | 127 | 2153 | 134 | 6301 | 22503 |
+| moving | 193,542 | 163 | 2826 | 172 | 9608 | 24657 |
+
+Reading (p50 adds): holder rows +14 (control above), feed + liquidator running with a fixed mark about +23, mark moves every
+50 ms about +36 more. p99.9 stays within 1–2 ms of the seed tier. The p99 of `moving` has one bad round (4357 / 1888 / 2233), so
+its p99 is not stable with n=3.
+
+Not explained: why a mark change every 50 ms raises the median by ~36 µs. By design a move only records the mark (O(1)) and each
+account re-values at most once per 50 ms bucket, which cannot cost this much per order; so some other effect is involved
+(cache line traffic on the shared mark slots, the OMS mgmt thread applying the mark, or CPU taken by the feed/liquidator
+processes when marks flow). Needs a thread-level profile (`threadtop.sh`) of the `still` vs `moving` tiers. Recorded as P-020.

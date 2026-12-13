@@ -105,12 +105,13 @@
 - **相关代码版本：** main 75115e8（`services/oms/src/bin/desk_server.rs`、`runtime/mod.rs`）。
 - **下一步：** 用户决定是否删除；删除前先确认测试里（如 `test-suite` 中的旧柜台测试）还有多少依赖它。
 
-## P-020 懒估值下行情每 50 ms 变动一次，下单 p50 多约 36 µs，原因未查清（2026-12-13）
+## P-020 带 liquidator 时下单 p50 多约 25 µs，原因未查清（2026-12-14）
 - 状态：未决。
-- 内容：100 万持仓者、i30、88 上三档对比（见 fix/liquidator-blockers 的 docs/perf/2026-12-13-liquidator-lazy-valuation-end-to-end.md）：只种数据 p50 104 µs；加 risk-feed+liquidator 但行情不动 127 µs；行情每 50 ms 动一次 163 µs。按设计行情变动只记价格、每账户每 50 ms 至多重估一次，不该有这么大代价。
-- 背景：n=3；moving 档 p99 有一轮偏高（4357/1888/2233 µs），不稳。
-- 相关代码版本：分支 fix/liquidator-blockers，3fc521e 之后的提交（lbr4 构建）。
-- 下一步：对 still 与 moving 两档用 threadtop.sh 做线程级剖析；怀疑项：共享行情槽位的缓存行来回、OMS 管理线程应用行情、feed/liquidator 进程占 CPU。
+- 内容：100 万持仓者、i30、88：只种数据 p50 约 101–104 µs；加上 risk-feed + liquidator 后约 127 µs（两次独立运行都是）。每 50 ms 行情变动的额外代价（第一次测到 +36 µs）第二次复测没出现（130 µs），判定为噪声。夹具 CPU 很小，绑核无变化。
+- 背景：嫌疑（未验证）：挂了 liquidator 后 OMS 在下单路径上经 Aeron IPC 向它发布订单/持仓状态。n=3。
+- 相关代码版本：分支 fix/liquidator-blockers，报告 docs/perf/2026-12-13-liquidator-lazy-valuation-end-to-end.md。
+- 下一步：看 OMS 下单线程每单向 liquidator 发布了什么；对比有无状态通道的运行。
+- 此前的说法「行情变动让 p50 多 36 µs」已更正。
 
 ## 已解决
 

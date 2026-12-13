@@ -92,20 +92,23 @@
 - **相关代码版本：** 75115e8。
 - **下一步：** 按 `docs/perf/2026-12-12-stalls-wal-decoupling-and-overload.md` 的「未解决」逐项处理。
 
-## P-012 运维文档「Redpanda 复制与故障」还没写
-- **状态：** 等做
-- **时间：** 2026-12-13
-- **内容：** 用户要求把「Redpanda 不可用/落后/保留期/磁盘」讲清楚，作为 HA/DR 必须掌握的知识。已完成代码核对和实测（见 P-003～P-009），文档本身待写：`docs/ops/matcher-redpanda-replication.md`。
-- **相关代码版本：** 8eab629。
-- **下一步：** 写文档，区分「已实测 / 读代码得出 / 未验证」。
-
 ## P-013 本地提交未推送；其他清理
 - **状态：** 等用户
 - **时间：** 2026-12-13
 - **内容：** 本地 main 比远端多 6 个提交（08f825d、b57e94f、491b6e4、75115e8、47c1921、8eab629）和后续提交，用户尚未批准推送。88 上我留下的临时目录（`~/work/rs/matching-rp`、`~/work/rs/matching-soakdiag`、`~/rp-bin`、`~/rp-*.sh`、`~/rp-*.txt`、`~/soakloop.sh`、`~/lt-runs/soakdiag-*`）待清理。88 上两个 postgres 容器 `sleepy_edison`、`brave_elion` 来源不确定，没动。已合并分支和未合并工作树（liquidator、test-parallel 等）待清理。
 - **相关代码版本：** 8eab629。
 
+## P-014 发布线程的状态没有对外暴露
+- **状态：** 未决
+- **时间：** 2026-12-13
+- **内容：** `wal_publisher::Handle::report()`（running/sent/restarts/backlog_bytes/stale_epoch）没有任何调用，运维只能靠日志发现发布停滞、重启、纪元过期。
+- **相关代码版本：** 8eab629（`wal_publisher.rs`）。
+- **下一步：** 决定放进哪个状态接口（引擎控制面的 status）；再决定是否加 Prometheus 指标。
+
 ## 已解决
+
+### R-003 运维文档「Redpanda 复制与故障」
+- **解决：** 2026-12-13。写成 `docs/ops/matcher-redpanda-replication.md`（代码 8eab629），逐条标注【实测】/【代码】/【未验证】。
 
 ### R-001 `--redpanda --promote` 演练偶发失败
 - **解决：** 2026-12-13。根因是演练里的 Redpanda 测试容器内存太小（每核 128 MiB，低于推荐的 1 GiB，压力下 OOM 崩溃），不是引擎问题。演练脚本改为每核 1 GiB（75115e8），连续 40 次通过。

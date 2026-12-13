@@ -196,6 +196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|value| value.parse().ok()).unwrap_or(60));
     let (mut persist, mut book): (_, AccountBook) =
         persist_intake::start(Arc::clone(&client), &db_runtime, &pool, count, owner_epoch, symbols, start_timeout)?;
+    eprintln!("liquidator loaded {} accounts from the database", book.accounts().count());
     {
         let now = Instant::now();
         if let Some(roster) = roster.borrow_mut().as_mut() {

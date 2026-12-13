@@ -151,7 +151,23 @@ pub fn start(
             }
             buffered.push(frame);
         }
-        let baseline = runtime.block_on(crate::baseline::read_baseline(pool, count, epoch, &symbols))?;
+        // Keep draining the stream while the database is read: a subscriber that stops polling
+        // back-pressures the OMS's persist publisher, and at a million holders the read takes seconds.
+        let read = runtime.spawn({
+            let (pool, symbols) = (pool.clone(), symbols.clone());
+            async move { crate::baseline::read_baseline(&pool, count, epoch, &symbols).await }
+        });
+        while !read.is_finished() {
+            subscriber.do_work();
+            while let Some(frame) = subscriber.poll() {
+                if frame.seq != 0 {
+                    first_seen.entry(frame.publisher_id).or_insert(frame.seq);
+                }
+                buffered.push(frame);
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let baseline = runtime.block_on(read)??;
         // Nothing seen yet means nothing to compare with: accept the database once it has stopped moving.
         let settled = last_checkpoints.as_ref() == Some(&baseline.checkpoints);
         if baseline_covers(&first_seen, &baseline.checkpoints) && (!first_seen.is_empty() || settled) {

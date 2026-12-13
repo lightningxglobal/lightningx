@@ -113,6 +113,14 @@
 - **相关代码版本：** feat/liquidator 337938e；评审时 main 为 75115e8 起。
 - **下一步：** 用户决定：是否按「拆分合并」处理；逐条复核阻塞项；把报告发给 codex 修。
 
+## P-017 强平的标记价改为 OMS 和 liquidator 各自经 gRPC 从 risk-feed 拉取
+- **状态：** 等 codex 修改
+- **时间：** 2026-12-13（用户口头指示 codex）
+- **内容：** 用户发现 codex 的分支在 OMS 里用 tokio 广播传标记价（费时），已要求改成 OMS 和 liquidator 各自通过 gRPC 从 risk-feed 拿 mark price。评审子代理的报告没有提到这一点；我在已提交的 `feat/liquidator` 里没有找到这处广播（搜到的 `broadcast` 都是原有的行情推送代码），可能在 codex 未提交的改动里。
+- **背景：** 与已有决定的关系需要确认：OMS 的标记价原来只来自外部 `POST /mgmt/v1/mark-prices`（管理端口，带 token，每分片各发），过期则转出拒绝但强平沿用最后标记价。改成 gRPC 拉取后这条要不要保留、过期规则怎么处理，没有定。tonic 基于 tokio，OMS 工作线程不能直接用 tokio 同步原语，需要辅助运行时加无锁队列交给工作线程。
+- **相关代码版本：** feat/liquidator 337938e（改动之前）。
+- **下一步：** codex 改完后对新分支头再评审一次，重点看标记价路径、过期处理、工作线程有没有被 tokio 阻塞。
+
 ## 已解决
 
 ### R-004 发布者没设 `linger.ms`（原 P-015）

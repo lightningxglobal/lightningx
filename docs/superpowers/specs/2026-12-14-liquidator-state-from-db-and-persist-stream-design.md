@@ -9,13 +9,14 @@ order threads for tables and cache, and its cost grows with the number of holder
 reads the database when it starts, then listens to the funds and position changes the OMS publishes.
 
 ## Goals
-- Remove the `liq-state` sweep and the Aeron full-snapshot path (STATE_STREAM sweeps, sweep markers, owner sweep TTL).
+- Remove the `liq-state` sweep and the Aeron full-snapshot path (STATE_STREAM sweeps, sweep markers, owner sweep TTL, freshness checks).
 - The liquidator's account state is current within the latency of one change event, not one sweep.
 - Start-up state comes from the database; everything the liquidator needs to decide is in the database.
 - Work per OMS change is proportional to the number of changed accounts, not to the number of holders.
 
 ## Non-goals
-- No handling of persist-queue overflow or dropped events (user ruling: not our concern here).
+- No handling of persist-queue overflow or dropped events, and no detection of gaps or stale state (user rulings: the liquidator
+  uses what it receives).
 - No new retention (no Aeron Archive); no change to how marks reach the liquidator (risk-feed stays).
 - No change to ADL planning logic, only to where its inputs come from.
 
@@ -24,6 +25,7 @@ reads the database when it starts, then listens to the funds and position change
    persist events and written by pg-writer.
 2. The liquidator starts from the database, then follows the OMS's published funds/position changes.
 3. Queue-full / drop behaviour of those events is ignored.
+4. The liquidator applies whatever it receives, as received: no gap restart, no heartbeat/TTL freshness.
 
 ## Design
 1. **Events.** `PositionUpsert` and `RiskAccountSet` (and `TransferApplied`'s embedded account) carry the missing fields; the payload
@@ -34,13 +36,13 @@ reads the database when it starts, then listens to the funds and position change
 3. **Start-up without losing changes.** Subscribe first and buffer; note the first sequence S seen per publisher. Poll
    `persist_checkpoints` until pg-writer has written up to S-1 for that publisher; read the positions and risk-account rows; apply the
    buffered events with sequence > the checkpoint read in the same transaction (REPEATABLE READ); then go live.
-4. **Gap.** A sequence that is not previous+1 (or an epoch change) drops that publisher's state and repeats step 3. This is a
-   correctness check, kept even though overflow is out of scope.
-5. **Freshness.** Replaces "a complete sweep arrived within the TTL". A publisher is fresh when its stream is contiguous and a
-   message (event or heartbeat) was seen within the heartbeat TTL. The OMS publishes a heartbeat on the persist stream when idle
-   (my call: every 100 ms, TTL 500 ms as now). Stale => the same behaviour as an expired sweep today.
+4. **No gap, freshness or heartbeat logic (user ruling 2026-12-14: "the liquidator uses whatever it receives").** The liquidator
+   applies each event as it arrives. No sequence-gap restart, no heartbeat, no owner TTL, no staleness cut-off. Events carry absolute
+   values, so applying one twice is harmless.
+5. **Removed with it.** The owner sweep TTL (`LIQUIDATOR_OWNER_SWEEP_TTL_MS`), `Roster::fresh`/`ready` freshness checks, and the
+   "complete sweep" requirement for ADL (ADL plans use the account state as currently held).
 6. **Liquidator internals.** `Roster` stops being rebuilt from sweeps: it applies per-account updates to its indices (cross, isolated,
-   ADL) incrementally. The ADL "complete sweep" notion becomes "publisher fresh and baseline loaded".
+   ADL) incrementally. ADL uses the account state as currently held.
 7. **Removed.** `start_shadow` in `services/oms/src/runtime/liquidator_link.rs`, `LIQUIDATOR_STATE_CHANNEL` and its startup check,
    `snapshot_claims`, `Sweep`, the sweep-related roster code.
 
@@ -57,5 +59,6 @@ account update; the liquidator's PG access (read-only role, connection config); 
 apply across a pg-writer lag, gap restart, stale publisher, and the existing roster/ADL suites.
 
 ## My calls (please check)
-Heartbeat 100 ms / TTL 500 ms; REPEATABLE READ for the baseline read; gap => per-publisher restart; the wire change requires
-OMS and pg-writer to upgrade together.
+REPEATABLE READ for the baseline read; the start-up wait for pg-writer's checkpoint (step 3) is kept because without it the
+baseline can miss changes made before the subscription began; the wire change requires OMS and pg-writer to upgrade together.
+Consequence of ruling 4 to be aware of: if the OMS stops publishing, the liquidator keeps deciding on the last state it holds.

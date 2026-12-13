@@ -289,8 +289,11 @@ def run_case(case, layout, args, directory, aeron_dir):
             pin = os.environ.get("OMS_BENCH_FEED_CPU")
             if pin and name in ("risk-feed", "liquidator"):
                 command = ["taskset", "-c", pin] + command
+            child_env = dict(env, **kwargs)
+            if name.startswith("oms-") and os.environ.get("OMS_BENCH_NO_STATE") == "1":
+                child_env.pop("LIQUIDATOR_STATE_CHANNEL", None)  # the OMS's liq-state publisher stays off
             process = sp.Popen(command, cwd=directory,
-                               env=dict(env, **kwargs), stdout=log, stderr=sp.STDOUT)
+                               env=child_env, stdout=log, stderr=sp.STDOUT)
         children.append((name, process))
 
     def sql(query, copy_input=None):

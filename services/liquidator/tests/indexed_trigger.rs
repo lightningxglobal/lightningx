@@ -82,7 +82,8 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
         .env_remove("LIQUIDATOR_RECORD_ADL")
         .spawn().unwrap());
     let symbol = lightning_transport::pack_str16("BTC_USDT");
-    for _ in 0..10 {
+    // Start-up reads the database first; give it time so the crossing arrives as a change, not as the first quote.
+    for _ in 0..1500 {
         client.do_work();
         orders.poll();
         other_owner.poll();

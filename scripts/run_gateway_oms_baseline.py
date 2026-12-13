@@ -285,7 +285,11 @@ def run_case(case, layout, args, directory, aeron_dir):
 
     def start(name, executable=None, **kwargs):
         with (directory / f"{name}.log").open("w") as log:
-            process = sp.Popen([str(executable or args.bin_dir / name)], cwd=directory,
+            command = [str(executable or args.bin_dir / name)]
+            pin = os.environ.get("OMS_BENCH_FEED_CPU")
+            if pin and name in ("risk-feed", "liquidator"):
+                command = ["taskset", "-c", pin] + command
+            process = sp.Popen(command, cwd=directory,
                                env=dict(env, **kwargs), stdout=log, stderr=sp.STDOUT)
         children.append((name, process))
 
@@ -426,6 +430,10 @@ def run_case(case, layout, args, directory, aeron_dir):
         stop_marks.set()
         stats = summarize(path.read_text(), case)
         stats["marks_mode"], stats["holders"] = marks_mode, holders
+        for name, process in children:
+            if name in ("risk-feed", "liquidator"):
+                fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
+                stats[f"{name}_cpu_s"] = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
         stats["exit_code"], stats["extra_pongs"] = code, alive
         expected_orders = warm + case.samples
         expected_events = expected_orders * (1 if case.interval else 2)

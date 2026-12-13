@@ -363,6 +363,14 @@ def run_case(case, layout, args, directory, aeron_dir):
                       MGMT_ADDR=f"127.0.0.1:{mgmt_ports[shard]}")
                 wait_for(lambda: "OMS ready on Aeron" in (directory / f"{name}.log").read_text(),
                          name, children)
+            if marks_mode:
+                # The OMS must have the feed's mark before the run, or every holder is guarded.
+                def mark_fresh(port=mgmt_ports[0]):
+                    request = Request(f"http://127.0.0.1:{port}/mgmt/v1/mark-prices",
+                                      headers={"Authorization": f"Bearer {env['OMS_MGMT_TOKEN']}"})
+                    with urlopen(request, timeout=0.5) as response:
+                        return any(m["symbol"] == "BTC_USDT" and m["fresh"] for m in json.load(response)["marks"])
+                wait_for(mark_fresh, "risk-feed mark on the OMS", children)
             if marks_mode == "liquidator":
                 start("liquidator", args.bin_dir / "liquidator")
             for index in range(gateways):

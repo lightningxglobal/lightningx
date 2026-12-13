@@ -238,6 +238,7 @@ pub(crate) fn start_mark_feed(
     if external_liquidation {
         // A mark change then only records the mark; each account is valued and its admission
         // decided where it is read, so nothing here walks the holders.
+        tracing::info!(target: LOG_TARGET, "external liquidation: positions are valued when read");
         engine.enable_lazy_valuation(projection.values().copied().collect());
     }
     let projection_feed = feed.clone();

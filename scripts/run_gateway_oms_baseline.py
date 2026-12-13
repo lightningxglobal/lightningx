@@ -269,7 +269,7 @@ def run_case(case, layout, args, directory, aeron_dir):
                    RISK_FEED_TEST_MARKS_FILE=str(feed_file), MARK_STALE_MS="3600000",
                    MARK_INSTRUMENT_CATALOG_URL=f"http://127.0.0.1:{data_port}/api/instruments")
     if marks_mode == "liquidator":
-        env.update(LIQUIDATOR_STATE_CHANNEL="aeron:ipc", LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
+        env.update(LIQUIDATOR_DB_URL=env["DATABASE_URL"], LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
                    LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1")
     if case.name.startswith("pipeline-"):
         env["OMS_WORKER_COUNT"] = "1"
@@ -290,8 +290,6 @@ def run_case(case, layout, args, directory, aeron_dir):
             if pin and name in ("risk-feed", "liquidator"):
                 command = ["taskset", "-c", pin] + command
             child_env = dict(env, **kwargs)
-            if name.startswith("oms-") and os.environ.get("OMS_BENCH_NO_STATE") == "1":
-                child_env.pop("LIQUIDATOR_STATE_CHANNEL", None)  # the OMS's liq-state publisher stays off
             process = sp.Popen(command, cwd=directory,
                                env=child_env, stdout=log, stderr=sp.STDOUT)
         children.append((name, process))

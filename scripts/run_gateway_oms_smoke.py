@@ -212,9 +212,9 @@ def main():
         env["ORDER_UPDATE_STREAM_COUNT"] = "1"
 
     if liquidator_case:
-        env.update(LIQUIDATOR_STATE_CHANNEL="aeron:ipc",
-                   LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
-                   LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1")
+        env.update(LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
+                   LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
+                   LIQUIDATOR_DB_URL=env["DATABASE_URL"])
     if cancel_first:
         env["SYMBOLS"] = "BTC_USDT,ETH_USDT"
 

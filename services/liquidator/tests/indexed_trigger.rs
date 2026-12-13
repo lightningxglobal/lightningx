@@ -1,10 +1,7 @@
-use aeron_wrapper::{AeronClient, Error, Pub};
-use lightning_domain::risk::PositionSide;
+use aeron_wrapper::AeronClient;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::command::{LiquidationBatch, batch_stream};
-use liquidator::snapshot_claims::{AccountClaims, claim_bytes};
-use liquidator::wire::{AccountFrame, STATE_STREAM, Sweep};
-use liquidator::{MarginMode, Position};
+use lightning_infra::db;
 use std::cell::RefCell;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -18,29 +15,31 @@ impl Drop for Liquidator {
     }
 }
 
-fn publish(client: &AeronClient, mut send: impl FnMut() -> Result<(), Error>) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        client.do_work();
-        match send() {
-            Ok(()) => return,
-            Err(Error::BackPressured | Error::NotConnected) => {
-                assert!(Instant::now() < deadline, "Aeron claim did not complete");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(error) => panic!("Aeron claim failed: {error}"),
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a dedicated Aeron IPC media driver"]
-async fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
+async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_database() {
     let directory = aeron_dir();
     let client = AeronClient::new(&directory).unwrap();
-    let state_channel = liquidator::channel::with_term_length("aeron:ipc").unwrap();
     let command_channel = "aeron:ipc?term-length=128m";
-    let snapshots = client.add_exclusive_publication(&state_channel, STATE_STREAM).unwrap();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let pg = db::create_pool_sized(&database_url, 2).await.unwrap();
+    db::run_migrations(&pg).await.unwrap();
+    // Users 5 and 7 belong to owner 1 of 2. User 7 has the lower trigger, so the price index emits it first.
+    for (user_id, collateral_atoms) in [(5i64, 6i64), (7, 11)] {
+        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x') ON CONFLICT DO NOTHING")
+            .bind(user_id).bind(format!("trigger-{user_id}@test.invalid")).execute(&pg).await.unwrap();
+        sqlx::query("DELETE FROM positions WHERE user_id = $1").bind(user_id).execute(&pg).await.unwrap();
+        sqlx::query("INSERT INTO risk_accounts (user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status, cash_atoms, version)
+                     VALUES ($1, 100, $2, 0, 'normal', 100, 20)
+                     ON CONFLICT (user_id) DO UPDATE SET equity_atoms=100, used_margin_atoms=$2, cash_atoms=100, version=20")
+            .bind(user_id).bind(collateral_atoms).execute(&pg).await.unwrap();
+        sqlx::query("INSERT INTO positions (user_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms,
+                                            cost_atoms, maintenance_atoms)
+                     VALUES ($1, 'BTC_USDT', 'long', 1, 100, 10, $2, 100, 4)")
+            .bind(user_id).bind(collateral_atoms).execute(&pg).await.unwrap();
+        sqlx::query("INSERT INTO isolated_margin_markets (user_id, symbol) VALUES ($1, 'BTC_USDT') ON CONFLICT DO NOTHING")
+            .bind(user_id).execute(&pg).await.unwrap();
+    }
     let output = RefCell::new(Vec::new());
     let mut orders = client.add_local_subscription(command_channel, batch_stream(1), 4, |bytes| {
         let batch = LiquidationBatch::decode(bytes).unwrap();
@@ -73,7 +72,8 @@ async fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
     });
     let mut process = Liquidator(Command::new(env!("CARGO_BIN_EXE_liquidator"))
         .env("LIQUIDATOR_COMMAND_CHANNEL", command_channel)
-        .env("LIQUIDATOR_STATE_CHANNEL", "aeron:ipc")
+        .env("LIQUIDATOR_DB_URL", &database_url)
+        .env("LIQUIDATOR_OWNER_EPOCH", "1")
         .env("LIQUIDATOR_BATCH_COMMANDS", "1")
         .env("LIQUIDATOR_EPOCH", "3")
         .env("OMS_SHARD_COUNT", "2")
@@ -82,32 +82,6 @@ async fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
         .env_remove("LIQUIDATOR_RECORD_ADL")
         .spawn().unwrap());
     let symbol = lightning_transport::pack_str16("BTC_USDT");
-    // User 7 has a lower trigger, so the price index emits snapshot 2 before snapshot 1.
-    for (user_id, sequence, collateral_atoms) in [(5, 1, 6), (7, 2, 11)] {
-        let snapshot = AccountFrame {
-            owner: 1, owner_epoch: 1, sequence, user_id, trading_account_no: 0,
-            account_version: 20, cash_atoms: 100, used_margin_atoms: None,
-            positions: vec![Position {
-                symbol, mode: MarginMode::Isolated { collateral_atoms }, side: PositionSide::Long,
-                qty_lots: 1, entry_ticks: 100, cost_atoms: Some(100), initial_margin_atoms: Some(collateral_atoms),
-                notional_scale: 1_000_000, mark_ticks: Some(90), maintenance_atoms: 4,
-                liquidation_remainder: None, bankruptcy_ticks: None,
-            }],
-        };
-        let mut snapshot = snapshot;
-        let template = snapshot.positions[0];
-        snapshot.positions.extend((2..=16).map(|id| Position { symbol: [id; 16], ..template }));
-        assert!(snapshot.encode().unwrap().len() > snapshots.max_payload_length());
-        let mut claims = AccountClaims::new(&snapshot, false).unwrap();
-        publish(&client, || claims.publish(&snapshots));
-    }
-    let sweep = Sweep { owner: 1, epoch: 1, first: 1, end: 3 }.encode();
-    publish(&client, || claim_bytes(&snapshots, &sweep));
-    // A dedicated driver with 4 KiB file pages maps three terms plus metadata per publication.
-    let mut log_sizes: Vec<_> = std::fs::read_dir(std::path::Path::new(&directory).join("publications"))
-        .unwrap().map(|entry| entry.unwrap().metadata().unwrap().len()).collect();
-    log_sizes.sort_unstable();
-    assert_eq!(log_sizes, [201_330_688, 402_657_280, 402_657_280]);
     for _ in 0..10 {
         client.do_work();
         orders.poll();
@@ -129,8 +103,8 @@ async fn a_mark_move_sends_real_oms_batches_without_another_account_sweep() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let received = output.borrow();
-    assert_eq!(received.iter().map(|cmd| (cmd.user_id, cmd.sequence, cmd.account_version, cmd.symbol))
-        .collect::<Vec<_>>(), [(7, 2, 20, symbol), (5, 1, 20, symbol)]);
+    assert_eq!(received.iter().map(|cmd| (cmd.user_id, cmd.account_version, cmd.symbol))
+        .collect::<Vec<_>>(), [(7, 20, symbol), (5, 20, symbol)]);
     drop(process);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();

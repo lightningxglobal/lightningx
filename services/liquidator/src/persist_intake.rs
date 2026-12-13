@@ -1,7 +1,7 @@
 //! Account state kept from the OMS's persist events (stream 30), on top of the database baseline.
 //! The liquidator uses what it receives, as received: no gap detection and no freshness check.
 
-use crate::baseline::{BASELINE_EPOCH, Baseline};
+use crate::baseline::Baseline;
 use crate::wire::AccountFrame;
 use crate::{MarginMode, Position};
 use lightning_domain::risk::{LiquidationRemainder, PositionSide};
@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 
 pub struct AccountBook {
     count: u16,
+    epoch: u64,
     symbols: Vec<([u8; 16], i64)>,
     isolated: HashSet<(i64, [u8; 16])>,
     accounts: BTreeMap<i64, AccountFrame>,
@@ -17,8 +18,17 @@ pub struct AccountBook {
 }
 
 impl AccountBook {
-    pub fn new(count: u16, symbols: Vec<([u8; 16], i64)>, baseline: Baseline) -> Self {
-        Self { count, symbols, isolated: baseline.isolated, accounts: baseline.accounts, sequence: 0 }
+    pub fn new(count: u16, epoch: u64, symbols: Vec<([u8; 16], i64)>, baseline: Baseline) -> Self {
+        let mut book = Self { count, epoch, symbols, isolated: baseline.isolated, accounts: baseline.accounts, sequence: 0 };
+        // A command carries its account's sequence, and 0 means "none": number the baseline accounts.
+        let users: Vec<i64> = book.accounts.keys().copied().collect();
+        for user_id in users {
+            let sequence = book.next_sequence();
+            if let Some(account) = book.accounts.get_mut(&user_id) {
+                account.sequence = sequence;
+            }
+        }
+        book
     }
 
     pub fn accounts(&self) -> impl Iterator<Item = &AccountFrame> {
@@ -103,7 +113,7 @@ impl AccountBook {
         }
         let owner = (user_id % i64::from(self.count)) as u16;
         Some(self.accounts.entry(user_id).or_insert_with(|| AccountFrame {
-            owner, owner_epoch: BASELINE_EPOCH, sequence: 0, user_id, trading_account_no: 0,
+            owner, owner_epoch: self.epoch, sequence: 0, user_id, trading_account_no: 0,
             account_version: 0, cash_atoms: 0, used_margin_atoms: None, positions: Vec::new(),
         }))
     }
@@ -123,7 +133,7 @@ pub fn baseline_covers(first_seen: &BTreeMap<u16, u64>, checkpoints: &BTreeMap<i
 /// Returns the subscriber (still live) and the book.
 pub fn start(
     client: std::sync::Arc<aeron_wrapper::AeronClient>, runtime: &tokio::runtime::Runtime,
-    pool: &sqlx::PgPool, count: u16, symbols: Vec<([u8; 16], i64)>, timeout: std::time::Duration,
+    pool: &sqlx::PgPool, count: u16, epoch: u64, symbols: Vec<([u8; 16], i64)>, timeout: std::time::Duration,
 ) -> anyhow::Result<(lightning_transport::aeron::aeron_transport::PersistSubscriber, AccountBook)> {
     use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM};
     use std::time::{Duration, Instant};
@@ -141,7 +151,7 @@ pub fn start(
             }
             buffered.push(frame);
         }
-        let baseline = runtime.block_on(crate::baseline::read_baseline(pool, count, &symbols))?;
+        let baseline = runtime.block_on(crate::baseline::read_baseline(pool, count, epoch, &symbols))?;
         // Nothing seen yet means nothing to compare with: accept the database once it has stopped moving.
         let settled = last_checkpoints.as_ref() == Some(&baseline.checkpoints);
         if baseline_covers(&first_seen, &baseline.checkpoints) && (!first_seen.is_empty() || settled) {
@@ -149,7 +159,7 @@ pub fn start(
             while let Some(frame) = subscriber.poll() {
                 buffered.push(frame);
             }
-            let mut book = AccountBook::new(count, symbols, baseline);
+            let mut book = AccountBook::new(count, epoch, symbols, baseline);
             for frame in &buffered {
                 book.apply(frame);
             }
@@ -176,7 +186,7 @@ mod tests {
     }
 
     fn book() -> AccountBook {
-        AccountBook::new(2, vec![(sym(), 1_000_000)], Baseline {
+        AccountBook::new(2, 1, vec![(sym(), 1_000_000)], Baseline {
             checkpoints: BTreeMap::new(), accounts: BTreeMap::new(), isolated: HashSet::new(),
         })
     }
@@ -206,6 +216,21 @@ mod tests {
         assert!(!baseline_covers(&seen, &BTreeMap::from([(1i64, 99)])), "publisher 2 has no checkpoint yet");
         assert!(baseline_covers(&BTreeMap::from([(3u16, 1u64)]), &BTreeMap::new()), "a publisher whose first frame is 1 has nothing before it");
         assert!(baseline_covers(&BTreeMap::new(), &BTreeMap::new()));
+    }
+
+    #[test]
+    fn baseline_accounts_get_distinct_nonzero_sequences() {
+        let mut baseline = Baseline { checkpoints: BTreeMap::new(), accounts: BTreeMap::new(), isolated: HashSet::new() };
+        for user_id in [3, 5, 9] {
+            baseline.accounts.insert(user_id, AccountFrame {
+                owner: 1, owner_epoch: 1, sequence: 0, user_id, trading_account_no: 0, account_version: 1,
+                cash_atoms: 1, used_margin_atoms: None, positions: Vec::new(),
+            });
+        }
+        let book = AccountBook::new(2, 1, vec![(sym(), 1_000_000)], baseline);
+        let mut sequences: Vec<u64> = book.accounts().map(|a| a.sequence).collect();
+        sequences.sort_unstable();
+        assert_eq!(sequences, [1, 2, 3]);
     }
 
     #[test]
@@ -273,7 +298,7 @@ mod tests {
         start.apply(&upsert(11, 8, 20));
         start.apply(&PersistFrame::risk_account_set(account(11, 4_000, 6)));
         baseline.accounts = start.accounts;
-        let mut book = AccountBook::new(2, vec![(sym(), 1_000_000)], baseline);
+        let mut book = AccountBook::new(2, 1, vec![(sym(), 1_000_000)], baseline);
         for frame in [upsert(11, 3, 12), PersistFrame::risk_account_set(account(11, 3_000, 4)),
                       upsert(11, 8, 20), PersistFrame::risk_account_set(account(11, 4_000, 6))] {
             book.apply(&frame);
@@ -286,7 +311,7 @@ mod tests {
     fn isolated_market_from_the_baseline_makes_a_new_position_isolated() {
         let mut baseline = Baseline { checkpoints: BTreeMap::new(), accounts: BTreeMap::new(), isolated: HashSet::new() };
         baseline.isolated.insert((11, sym()));
-        let mut book = AccountBook::new(2, vec![(sym(), 1_000_000)], baseline);
+        let mut book = AccountBook::new(2, 1, vec![(sym(), 1_000_000)], baseline);
         book.apply(&upsert(11, 3, 12));
         assert!(book.get(11).unwrap().positions[0].mode == MarginMode::Isolated { collateral_atoms: 50 });
     }

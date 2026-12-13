@@ -7,8 +7,9 @@ use lightning_domain::risk::{LiquidationRemainder, PositionSide};
 use sqlx::{PgPool, Row};
 use std::collections::BTreeMap;
 
-/// Owner epoch every baseline account carries. Marks are matched to accounts by this epoch,
-/// so it is the same constant for the whole run of the process.
+/// Default owner epoch. Marks are matched to accounts by the owner epoch, and the OMS checks it on
+/// every command, so the liquidator runs with the OMS's `LIQUIDATOR_OWNER_EPOCH` (this default only
+/// serves tests and shadow runs without one).
 pub const BASELINE_EPOCH: u64 = 1;
 
 pub struct Baseline {
@@ -23,7 +24,7 @@ pub struct Baseline {
 /// with the pg-writer checkpoints. `count` is the number of OMS shards (owner = user_id % count);
 /// `symbols` are the configured symbols with their notional scale.
 pub async fn read_baseline(
-    pool: &PgPool, count: u16, symbols: &[([u8; 16], i64)],
+    pool: &PgPool, count: u16, epoch: u64, symbols: &[([u8; 16], i64)],
 ) -> anyhow::Result<Baseline> {
     anyhow::ensure!(count > 0, "owner count must be positive");
     let mut tx = pool.begin().await?;
@@ -44,7 +45,7 @@ pub async fn read_baseline(
         let user_id: i64 = row.get(0);
         accounts.insert(user_id, AccountFrame {
             owner: (user_id % i64::from(count)) as u16,
-            owner_epoch: BASELINE_EPOCH,
+            owner_epoch: epoch,
             sequence: 0,
             user_id,
             trading_account_no: 0,

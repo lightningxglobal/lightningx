@@ -120,10 +120,10 @@ impl Roster {
 
     /// Install an owner's accounts from the database baseline. Nothing is judged here: the first
     /// quote of each symbol evaluates every holder, as after any gap in quotes.
-    pub fn load(&mut self, owner: u16, accounts: impl IntoIterator<Item = AccountFrame>, now: Instant) {
+    pub fn load(&mut self, owner: u16, epoch: u64, accounts: impl IntoIterator<Item = AccountFrame>, now: Instant) {
         let Some(state) = self.owners.get_mut(usize::from(owner)) else { return };
         let accounts: Accounts = accounts.into_iter().map(|account| (account.user_id, account)).collect();
-        state.epoch = crate::baseline::BASELINE_EPOCH;
+        state.epoch = epoch;
         state.isolated = IsolatedIndex::default();
         state.cross = CrossIndex::default();
         state.unprocessed_marks.clear();
@@ -324,9 +324,9 @@ mod tests {
             });
             account
         };
-        roster.load(0, [with_remainder(0, 2)], now);
+        roster.load(0, crate::baseline::BASELINE_EPOCH, [with_remainder(0, 2)], now);
         assert!(roster.ready().is_none(), "owner 1 has no baseline yet");
-        roster.load(1, [], now);
+        roster.load(1, crate::baseline::BASELINE_EPOCH, [], now);
         assert_eq!(roster.ready().unwrap().1.count(), 1, "the account with an unfilled IOC is an ADL source");
 
         roster.update(with_remainder(1, 3));
@@ -342,7 +342,7 @@ mod tests {
         let now = Instant::now();
         let mut roster = Roster::new(1).with_mark_boundaries();
         let symbol = [1; 16];
-        roster.load(0, [], now);
+        roster.load(0, crate::baseline::BASELINE_EPOCH, [], now);
         assert!(roster.evaluate_mark(mark(0, 1, symbol, Some(100)), now).cross.is_empty());
         let account = |cash| {
             let mut account = frame(0, 4);
@@ -374,7 +374,7 @@ mod tests {
         let mut portfolio = frame(0, 8);
         portfolio.positions.extend([long(btc, MarginMode::Isolated { collateral_atoms: 6 }, 4),
             long(eth, MarginMode::Portfolio, 4)]);
-        roster.load(0, [first, second, cross, portfolio], now);
+        roster.load(0, crate::baseline::BASELINE_EPOCH, [first, second, cross, portfolio], now);
 
         let evaluate = |roster: &mut Roster, sequence, symbol, price_ticks| {
             let mut output = Vec::new();
@@ -400,7 +400,7 @@ mod tests {
         let now = Instant::now();
         let mut roster = Roster::new(1).with_mark_boundaries();
         let symbol = [1; 16];
-        roster.load(0, [], now);
+        roster.load(0, crate::baseline::BASELINE_EPOCH, [], now);
         assert!(roster.evaluate_mark(mark(0, 1, symbol, Some(85)), now).isolated.is_empty());
         let mut arrival = frame(0, 2);
         arrival.positions.push(Position { maintenance_atoms: 3, ..long(symbol, MarginMode::Isolated { collateral_atoms: 10 }, 3) });
@@ -415,7 +415,7 @@ mod tests {
         let symbol = [1; 16];
         let mut account = frame(0, 2);
         account.positions.push(long(symbol, MarginMode::Isolated { collateral_atoms: 10 }, 3));
-        roster.load(0, [account], now);
+        roster.load(0, crate::baseline::BASELINE_EPOCH, [account], now);
         let quote = |sequence, price_ticks| mark(0, sequence, symbol, price_ticks);
         assert_eq!(roster.evaluate_mark(quote(1, Some(90)), now).isolated, vec![2]);
         assert!(roster.evaluate_mark(quote(2, Some(90)), now).isolated.is_empty());

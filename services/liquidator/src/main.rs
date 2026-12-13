@@ -179,6 +179,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Start from the database, then follow the OMS's persist events.
+    let owner_epoch = match std::env::var("LIQUIDATOR_OWNER_EPOCH") {
+        Ok(value) => value.parse::<u64>().ok().filter(|epoch| *epoch > 0).ok_or("invalid LIQUIDATOR_OWNER_EPOCH")?,
+        Err(_) => liquidator::baseline::BASELINE_EPOCH,
+    };
     let count = owner_count.ok_or("liquidator needs OMS_SHARD_COUNT to know whose accounts it holds")?;
     let db_url = std::env::var("LIQUIDATOR_DB_URL").map_err(|_| "liquidator needs LIQUIDATOR_DB_URL")?;
     let db_runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -190,12 +194,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start_timeout = Duration::from_secs(std::env::var("LIQUIDATOR_START_TIMEOUT_S").ok()
         .and_then(|value| value.parse().ok()).unwrap_or(60));
     let (mut persist, mut book): (_, AccountBook) =
-        persist_intake::start(Arc::clone(&client), &db_runtime, &pool, count, symbols, start_timeout)?;
+        persist_intake::start(Arc::clone(&client), &db_runtime, &pool, count, owner_epoch, symbols, start_timeout)?;
     {
         let now = Instant::now();
         if let Some(roster) = roster.borrow_mut().as_mut() {
             for owner in 0..count {
-                roster.load(owner, book.accounts().filter(|a| a.owner == owner).map(AccountFrame::duplicate), now);
+                roster.load(owner, owner_epoch, book.accounts().filter(|a| a.owner == owner).map(AccountFrame::duplicate), now);
             }
         }
         let accounts: Vec<_> = book.accounts().map(AccountFrame::duplicate).collect();
@@ -206,7 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let quotes = visible_marks.borrow();
             let prices = || catalog.instruments().filter_map(|(id, symbol)| Some((symbol, quotes[usize::from(id)]?.price_ticks?)));
             for owner in 0..count {
-                roster.seed_feed_marks(owner, liquidator::baseline::BASELINE_EPOCH, prices(), now);
+                roster.seed_feed_marks(owner, owner_epoch, prices(), now);
             }
         }
         for account in accounts {

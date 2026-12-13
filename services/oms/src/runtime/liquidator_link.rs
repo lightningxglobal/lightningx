@@ -1,18 +1,17 @@
-//! Optional publisher for shadow comparison during the liquidator rollout.
+//! The OMS side of the external liquidator: command intake and ADL revalidation.
 use crate::entry::rest::UserTxRegistry;
 use crate::gateway_link::{UserLock, user_state_lock};
-use aeron_wrapper::{AeronClient, Error, Pub};
+use aeron_wrapper::AeronClient;
 use lightning_domain::risk::{AccountSnapshot, AdlReservation, RiskEngine, RiskStatus, assessment::AccountAssessment, engine::AdlClose};
 use lightning_domain::symbol_rules::SymbolRules;
 use lightning_storage::pg::adl::{AdlPostedLeg, AdlProjection};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::{AdlPreparePayload, PersistFrame, pack_str, unpack_str};
 use lightning_transport::wire::ws_sbe::PerpPositionUpdate;
-use liquidator::{MarginMode, Position, wire::{AccountFrame, STATE_STREAM, Sweep}};
+use liquidator::{MarginMode, Position, wire::AccountFrame};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
-use liquidator::channel::{aligned_frame_bytes, term_channel};
+use liquidator::channel::term_channel;
 use liquidator::command::{LiquidationCommand, command_backlog_slots};
-use liquidator::snapshot_claims::{AccountClaims, MIN_SNAPSHOT_CLAIM_BYTES, claim_bytes};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::Ordering};
@@ -61,93 +60,6 @@ fn configured_symbols(configured: &str) -> Vec<([u8; 16], i64)> {
     symbols
 }
 
-fn order_users(users: &mut Vec<i64>, next: Option<i64>) {
-    users.sort_unstable();
-    users.dedup();
-    if let Some(uid) = next {
-        let start = users.partition_point(|candidate| *candidate < uid);
-        users.rotate_left(start);
-    }
-}
-
-pub(super) fn start_shadow(
-    engine: Arc<RiskEngine>, locks: Arc<[UserLock]>, shard: u16, count: u16,
-    configured: &str, max_age: Duration,
-) -> anyhow::Result<()> {
-    let Ok(channel) = std::env::var("LIQUIDATOR_STATE_CHANNEL") else { return Ok(()) };
-    let (channel, _) = term_channel(&channel)?;
-    let epoch: u64 = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
-    anyhow::ensure!(epoch > 0, "invalid liquidator owner epoch");
-    let symbols = configured_symbols(configured);
-    let adl_inputs = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
-    let client = AeronClient::new(&aeron_dir())?;
-    let publisher = client.add_exclusive_publication(&channel, STATE_STREAM)?;
-    anyhow::ensure!(publisher.max_payload_length() >= MIN_SNAPSHOT_CLAIM_BYTES,
-        "Aeron claim cannot hold a liquidator account segment");
-    std::thread::Builder::new().name("liq-state".into()).spawn(move || {
-        let run = || -> anyhow::Result<()> {
-            let mut sequence = 0u64;
-            let mut next_user = None;
-            loop {
-                client.do_work();
-                let mut users: Vec<_> = engine.positions.iter().map(|p| p.key().0)
-                    .filter(|uid| *uid > 0 && *uid % i64::from(count) == i64::from(shard)).collect();
-                order_users(&mut users, next_user.take());
-                let first = sequence + 1;
-                let mut complete = true;
-                for uid in users {
-                    let frame = {
-                        let Ok(_guard) = user_state_lock(&locks, uid).state.try_lock() else {
-                            complete = false;
-                            continue;
-                        };
-                        snapshot(&engine, &symbols, shard, epoch, sequence + 1, uid, Some(max_age), adl_inputs)
-                    };
-                    if let Some(frame) = frame {
-                        let mut claims = AccountClaims::new(&frame, adl_inputs)
-                            .map_err(|_| anyhow::anyhow!("account snapshot exceeds its wire format"))?;
-                        match publish_state(&client, || claims.publish(&publisher)) {
-                            Ok(()) => sequence += 1,
-                            Err(Error::NotConnected) => {
-                                complete = false;
-                                next_user = Some(uid);
-                                break;
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    } else {
-                        complete = false;
-                    }
-                }
-                if complete {
-                    let marker = Sweep { owner: shard, epoch, first, end: sequence + 1 };
-                    let bytes = marker.encode();
-                    match publish_state(&client, || claim_bytes(&publisher, &bytes)) {
-                        Ok(()) => sequence = marker.end,
-                        Err(Error::NotConnected) => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        };
-        if let Err(e) = run() {
-            tracing::error!(error = %e, "liquidator shadow state publisher stopped");
-        }
-    })?;
-    Ok(())
-}
-
-fn publish_state(client: &AeronClient, mut claim: impl FnMut() -> Result<(), Error>) -> Result<(), Error> {
-    loop {
-        client.do_work();
-        match claim() {
-            Err(Error::BackPressured) => std::thread::sleep(Duration::from_millis(1)),
-            result => return result,
-        }
-    }
-}
-
 pub(super) struct CommandTransport {
     channel: String,
     pub slots: usize,
@@ -190,7 +102,6 @@ pub(super) struct CommandInput {
 impl CommandInput {
     pub async fn start(transport: CommandTransport, shard: u16, count: u16, configured: &str, max_age: Duration) -> anyhow::Result<Self> {
         let CommandTransport { channel, slots, batched, catalog_url } = transport;
-        anyhow::ensure!(std::env::var("LIQUIDATOR_STATE_CHANNEL").is_ok(), "external liquidation needs a state channel");
         let owner_epoch = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
         let decision_epoch = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
         anyhow::ensure!(owner_epoch > 0 && decision_epoch > 0, "invalid liquidator epochs");
@@ -1292,48 +1203,4 @@ mod tests {
         assert_eq!(symbols.len(), 2);
         assert_eq!(symbols.iter().filter(|(s, _)| *s == pack_str("BTC_USDT")).count(), 1);
     }
-
-    #[test]
-    fn backpressure_resumes_from_first_unsent_user() {
-        let mut cursor = None;
-        let mut sent = Vec::new();
-        for _ in 0..3 {
-            let mut users = vec![3, 1, 2, 2];
-            order_users(&mut users, cursor);
-            sent.push(users[0]);
-            cursor = Some(users[1]);
-        }
-        assert_eq!(sent, [1, 2, 3]);
-    }
-
-    /// Run with a dedicated media driver and a liquidator subscriber.
-    #[test]
-    #[ignore = "requires the liquidator IPC integration harness"]
-    fn publish_insolvent_owner_over_ipc() {
-        let engine = RiskEngine::new();
-        let symbol = pack_str("BTC_USDT");
-        engine.initialize_account(7, 1_000);
-        engine.set_isolated_markets([(7, symbol)]).unwrap();
-        engine.on_fill(7, symbol, Side::Buy, 100_000, 1, 1_000, 1_000_000, 10, 50, 0);
-        let eth = pack_str("ETH_USDT");
-        engine.initialize_account(9, 5_000);
-        engine.on_fill(9, symbol, Side::Buy, 100_000, 1, 1_000, 1_000_000, 10, 50, 0);
-        engine.on_fill(9, eth, Side::Buy, 1_000, 1, 1_000, 10_000, 10, 50, 0);
-        engine.set_mark_price(symbol, 98_000, 1_000_000);
-        engine.set_mark_price(eth, 1_000, 10_000);
-        start_shadow(engine.clone(), crate::gateway_link::new_user_locks(), 1, 2, "BTC_USDT,ETH_USDT",
-            Duration::from_secs(30)).unwrap();
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).unwrap() != 0 {
-            for ticks in [102_000, 97_000, 102_000] {
-                engine.set_mark_price(symbol, ticks, 1_000_000);
-            }
-            if std::io::stdin().read_line(&mut line).unwrap() != 0 {
-                engine.set_mark_price(symbol, 98_000, 1_000_000);
-                engine.set_mark_price(eth, 980, 10_000);
-                std::io::stdin().read_line(&mut line).unwrap();
-            }
-        }
-    }
-
 }

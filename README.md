@@ -590,7 +590,9 @@ Account- and transfer-related settings (not a complete list).
 | `MARK_INSTRUMENT_CATALOG_URL` | `oms`, `liquidator` | lightning-data `/api/instruments` URL for mark slots. The existing compact-command catalog setting also supplies it |
 | `MARK_STALE_MS` | `oms`, `liquidator` | Maximum eligible mark age measured from the provider's observation. Default `30000` |
 | `RISK_FEED_RPC_TIMEOUT_MS` | `oms`, `liquidator` | Feed connection and request timeout. Default `500` |
-| `LIQUIDATOR_OWNER_SWEEP_TTL_MS` | `liquidator` | Maximum age of an OMS account sweep when making indexed decisions. Default `500` |
+| `LIQUIDATOR_DB_URL` | `liquidator` | PostgreSQL URL the liquidator reads its start-up state from (cash, positions, margin mode, pg-writer checkpoints). After that it follows the OMS's persist events (stream 30) and applies whatever it receives |
+| `LIQUIDATOR_START_TIMEOUT_S` | `liquidator` | How long start-up waits for pg-writer to catch up with the persist stream before reading the baseline. Default `60` |
+| `LIQUIDATOR_OWNER_EPOCH` | `oms`, `liquidator` | The same value on both; the OMS checks it on every liquidation command |
 | `MARK_MAX_JUMP_BPS` | `oms`, `liquidator` | Ordinary jump band and agreement band for confirmations. Default `1000` |
 | `MARK_FIRST_JUMP_BPS` | `oms`, `liquidator` | Jump band against the last known anchor at startup or after a quote ages out. Default `1000` |
 | `MARK_CONFIRM_MIN_MS` | `oms`, `liquidator` | Minimum elapsed time for a large-move confirmation. Default `10000` |
@@ -603,6 +605,8 @@ Account- and transfer-related settings (not a complete list).
 | `OMS_MGMT_TOKEN` | `oms`, `gateway` | Bearer token of the management port, at least 32 characters |
 | `GATEWAY_OMS_MGMT_TARGETS` | `gateway` | Management `host:port` of each OMS shard, in shard order; unset = transfer routes answer 503 |
 | `MM_TRANSFER_ATOMS` | `market-maker` | Amount moved into trading at start; default `1000000000000` (10,000 USDT) |
+
+**Liquidator state source (wire change, upgrade together).** The liquidator no longer receives periodic full account snapshots from the OMS. It reads cash, positions and margin mode from PostgreSQL when it starts, then applies the OMS's persist events as it receives them (no gap, freshness or heartbeat check). For this the position persist frame grew from 64 to 96 bytes (maintenance margin, bankruptcy price, liquidation remainder) and migration `055_position_liquidation_inputs` adds the columns. Upgrade the OMS, pg-writer and liquidator together, and roll them back together: an old OMS sends 64-byte frames that read the new fields as 0, and old pg-writer ignores the new fields, so a liquidator started on such rows would judge positions with zero maintenance margin. `LIQUIDATOR_STATE_CHANNEL` and `LIQUIDATOR_OWNER_SWEEP_TTL_MS` no longer exist.
 
 ---
 

@@ -44,12 +44,13 @@ async fn baseline_reads_cash_positions_mode_and_checkpoints() {
                  ON CONFLICT (publisher_id) DO UPDATE SET last_seq = 42").execute(&pg).await.unwrap();
 
     let symbols = [(symbol(), 1_000_000i64)];
-    let baseline = read_baseline(&pg, 2, &symbols).await.expect("baseline");
+    let baseline = read_baseline(&pg, 2, 5, &symbols).await.expect("baseline");
 
     assert_eq!(baseline.checkpoints.get(&910_001), Some(&42));
 
     let cross = baseline.accounts.get(&910_001).expect("shard-1 user present");
     assert_eq!((cross.owner, cross.cash_atoms, cross.account_version), (1, 4000, 7));
+    assert_eq!(cross.owner_epoch, 5);
     assert_eq!(cross.used_margin_atoms, Some(100));
     let p = &cross.positions[0];
     assert!(p.mode == MarginMode::Cross);

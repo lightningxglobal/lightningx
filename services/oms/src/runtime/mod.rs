@@ -4239,8 +4239,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         && std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() == Ok("1")
         && std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");
     anyhow::ensure!(!external_adl || (
-        std::env::var("LIQUIDATOR_COMMAND_CHANNEL").is_ok_and(|channel| !channel.trim().is_empty())
-        && std::env::var("LIQUIDATOR_STATE_CHANNEL").is_ok_and(|channel| !channel.trim().is_empty())),
+        std::env::var("LIQUIDATOR_COMMAND_CHANNEL").is_ok_and(|channel| !channel.trim().is_empty())),
         "ADL preparation requires external liquidation");
     let oms_shard = oms
         .as_ref()
@@ -5518,8 +5517,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         state.risk_engine.set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
         crate::mgmt::start_mark_feed(state.risk_engine.clone(), marks.clone(), liquidation_transport.is_some())?;
         let mark_age = std::time::Duration::from_secs(mark_freeze_threshold_secs);
-        liquidator_link::start_shadow(state.risk_engine.clone(), user_locks.clone(), shard,
-            count, &configured, mark_age)?;
         liquidator_link::start_adl_revalidation(state.db.clone(), state.risk_engine.clone(),
             user_locks.clone(), state.user_tx.clone(), shard, count, &configured, mark_age,
             state.pending_meta.clone(), open_order_meta.clone(), persist_pub.clone())?;

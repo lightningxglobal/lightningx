@@ -114,12 +114,26 @@
 - 下一步：拆剩余部分（liquidator 进程/命令通道/每单读槽位各自开关）。
 - 此前的说法「行情变动让 p50 多 36 µs」已更正。
 
-## P-021 liq-state 线程全量扫描持仓再发给 liquidator，设计不合理（2026-12-14）
+## P-021 liq-state 线程全量扫描持仓再发给 liquidator，设计不合理（2026-12-14）——已按「库基线 + 持久化事件」改完（fix/liquidator-blockers 366df1a），待 88 全集与性能复测后移入已解决
 - 状态：未决（等用户决定是否让 codex 改；对照实验结果见 P-020）。
 - 内容：`services/oms/src/runtime/liquidator_link.rs` 的 `start_shadow` 起常驻线程 `liq-state`：每轮遍历全部持仓者（取 key、排序、逐个加用户锁取快照、经 Aeron 发出），一轮结束后歇 100 ms。100 万持仓者时一轮要几秒，数据对强平判断来说太旧，且与下单线程抢表、缓存、内存带宽。
 - 背景：用户 2026-12-14 的意见：与其周期全量发布，不如 liquidator 启动时读库，之后监听 OMS 的增量。注意点：库由 PG 写入进程异步写、落后于 OMS 内存，增量要带序号从库里对应序号接上，序号断档就重新拉快照。
 - 相关代码版本：分支 fix/liquidator-blockers（来自 codex 的 feat/liquidator）。
 - 下一步：用户决定；若改，设计增量事件格式、序号与补快照流程，再与现有 shadow 比对期的用法合并考虑。
+
+## P-022 liquidator 读不到逐仓/全仓模式的变更（2026-12-14）
+- 状态：未决（设计取舍，等用户定）。
+- 内容：liquidator 启动时从库读 `isolated_margin_markets`，之后模式切换不是持久化事件，不会更新；运行中切换要重启 liquidator 才生效。
+- 背景：旧的全量扫描会带上模式；改成「库基线 + 持久化事件」后事件里没有模式字段。
+- 代码版本：fix/liquidator-blockers 307c835。
+- 下一步：要么模式切换也发持久化事件（OMS+pg-writer 都要改），要么写进运维文档「切模式后重启 liquidator」。
+
+## P-023 冒烟场景 adl-loss 超时：risk-feed 标记价没到 OMS 1（2026-12-14）
+- 状态：未决，旧问题。
+- 内容：`OMS_SMOKE_LIQUIDATOR=adl-loss` 在 `wait_for(mark_applied…)` 超时；改动前的构建（lbr7）同样失败，所以与去掉 liq-state 无关。其余场景（1、isolated、no-liquidity、partial、cancel-first、burst、adl-stale-owner、adl-price、adl-prepare）在 88 上通过。
+- 背景：该场景首个标记价是 90（其余 100/110），OMS 1 日志无任何标记价相关输出。
+- 代码版本：307c835（旧构建 621dccad 也失败）。
+- 下一步：查 OMS 1 为何不接受 90 的首个标记价（怀疑首跳带宽或 risk-feed 对 OMS 1 的推送）。
 
 ## 已解决
 

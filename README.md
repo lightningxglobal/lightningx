@@ -213,8 +213,8 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
   `unknown_account`, `no_mark_price`). A transfer out is `done` once the wallet is credited.
 - Only free margin can leave the trading account: `transferable = max(0, available +
   min(0, unrealized PnL))`. Floating profit never counts; floating loss does. With an open
-  position and no mark price since the process started, or a posted mark older than
-  `MARK_STALE_MS` (see Mark prices), every transfer out is refused (`no_mark_price`); `GET /api/trading-account` then reports `transferable: "0"` and
+  position and no eligible mark (see Mark prices), every transfer out is refused
+  (`no_mark_price`). `GET /api/trading-account` then reports `transferable: "0"` and
   `mark_available: false`, and `TRADING_ACCOUNT_UPDATE` reports `transferable` 0.
 - Transfers and `GET /api/trading-account` accept a JWT or an API key (`X-API-KEY`, plus
   `X-API-TIMESTAMP` and `X-API-SIGNATURE` for keys with a secret). The market maker, trade bot
@@ -537,82 +537,21 @@ management command goes the same way: the route validates it and puts a fixed-si
 on a bounded queue, one per order worker; the worker takes at most one command per loop and
 applies it; a command that needs an answer (a transfer) puts its result on a result queue,
 which the `oms-mgmt` thread drains every millisecond. Transfers go to the user's worker and
-answer 503 when its queue is full; marks go to worker 0. Later control commands (snapshots,
-pausing the OMS or a symbol) take the same route.
+answer 503 when its queue is full.
 
 ### Mark prices
 
-A split OMS does not derive marks from market data. An external index service posts them to
-EVERY OMS shard's management port (the gateway does not forward them):
+Split OMSes and liquidator independently pull marks with the unary gRPC
+`riskfeed.v1.MarkFeed/GetMarkPrices` method. Set `RISK_FEED_GRPC_URL` on each
+consumer. OMS applies marks on its mark-feed thread. Aeron carries account
+snapshots to liquidator, which uses its own gRPC prices for risk decisions.
+An unavailable quote blocks liquidator decisions and the OMS recheck of external
+liquidation commands. OMS exposes read-only status at `GET /mgmt/v1/mark-prices`
+and `GET /mgmt/v1/health`.
 
-```
-POST /mgmt/v1/mark-prices        Authorization: Bearer $OMS_MGMT_TOKEN
-{"source": "index-svc-1", "seq": 123456,
- "marks": [{"symbol": "BTC_USDT", "price_atoms": 4496685000000}]}
--> 200 {"accepted": 1, "ignored": [{"symbol": "...", "reason": "..."}]}
-```
-
-- `source` is 1 to 64 bytes, `marks` 1 to 64 entries, prices in atoms (1e8) on the symbol's
-  tick grid; a malformed body is a 400, a bad token a 401.
-- Ignored, per mark: `unknown_symbol` (not in `SYMBOLS`), `bad_price` (not positive or off
-  the tick grid; the symbol rules have no price ceiling), `stale_seq` (`seq` not above the
-  last accepted one of this source for this symbol; replays are harmless), `bad_seq` (`seq`
-  above 2^53 or more than 10^12 above that last one; a poster that lost its seq starts over
-  under a new `source`), `duplicate_symbol` (the symbol already appeared earlier in the same
-  body; only the first is evaluated), `out_of_band` (see below), `queue_full` (worker 0's
-  management queue is full: the mark is dropped and a warning logged at most once a second;
-  post again).
-- Band: a mark more than `MARK_MAX_JUMP_BPS` from the symbol's last accepted posted value is
-  `out_of_band`. With no such value, or one older than `MARK_STALE_MS`, the mark is checked
-  instead against the engine's anchor (its current mark, else a holder's entry price) within
-  `MARK_FIRST_JUMP_BPS` (default 10%, the same as the steady band; at 10x leverage
-  maintenance and bankruptcy are about 9.5% apart, so raise it only knowingly); with no anchor
-  at all (nobody holds the symbol) it is accepted. A refused mark never becomes the reference.
-  While posts are refused as `out_of_band` the symbol counts as having no mark for transfers
-  out (`no_mark_price`, `mark_available: false`) until an accepted mark is applied.
-- Following a real large move: an out-of-band post is accepted when it is the 3rd consecutive
-  out-of-band post of the symbol that agrees with the first of them within
-  `MARK_MAX_JUMP_BPS`, each with a higher `seq` than the last counted one of its source (a
-  replay of a refused post is `stale_seq`), at least `MARK_CONFIRM_MIN_MS` after the first,
-  and no more than `MARK_CONFIRM_MAX_BPS` from the reference. A run whose first post is older
-  than `MARK_STALE_MS` starts over. A move beyond `MARK_CONFIRM_MAX_BPS` needs an operator:
-  after checking the price, `DELETE /mgmt/v1/mark-prices/{symbol}/reference` (same token) lets
-  the next valid post of that symbol through with no band; restarting the poster or using a
-  new `source` does not. Transfers out of its holders stay refused until then.
-- `accepted` marks are applied by worker 0 right after the answer: set as given (no
-  smoothing), unrealised PnL recomputed for the symbol's holders; the 10 ms risk tick then
-  liquidates as needed. Marks are not persisted.
-- Cost: applying one mark walks every holder of the symbol on worker 0 (a list of their ids,
-  then a position and an account write per holder), while that worker's orders wait. With
-  tens of thousands of holders that is milliseconds per mark: size the posting rate and the
-  number of symbols against it.
-- Known behaviour: the risk tick sends a liquidation order only when an account first falls
-  to maintenance margin. A single posted step that takes an account straight past it to zero
-  equity skips the market liquidation order and goes to bankruptcy and ADL (auto-deleveraging
-  of profitable opposite positions). To keep liquidations in the market, post often (well
-  under `MARK_STALE_MS / 3` when prices move fast) and in steps smaller than the gap between
-  maintenance margin and bankruptcy.
-- `GET /mgmt/v1/mark-prices` lists per symbol `price_atoms`, `ticks`, `age_ms`, `source`,
-  `seq`, `fresh`, and `marks_fresh` (every configured symbol fresh), which
-  `GET /mgmt/v1/health` also reports.
-- Stale: a posted mark older than `MARK_STALE_MS` counts as no mark for transfers out of its
-  holders (`no_mark_price`, `transferable_atoms: 0`, `mark_available: false`). Liquidation
-  deliberately keeps using the last posted mark, however old, and the risk tick logs an error
-  per stale symbol once a minute: a stale mark is a risk the operator must watch through
-  `marks_fresh`. ADL does not run for a symbol while its posted mark is stale or disputed;
-  when it may run again, bankrupt holders that are solvent at the current mark go back to
-  margin call first instead of being deleveraged. For symbols whose mark was posted the `INDEX_SOURCES` and
-  `MARK_FREEZE_THRESHOLD_SECS` liquidation gates do not apply; they still guard depth marks.
-- After an OMS restart there are no marks until the first post: transfers out with a position
-  are refused and accounts are not liquidated. Someone must post: at least every
-  `MARK_STALE_MS / 3`, and at once when an OMS shows `marks_fresh: false` or drops the
-  connection. `tools/mark_poster/mark_poster.py` posts fixed prices (`MARK_POST_TARGETS`,
-  `OMS_MGMT_TOKEN`, `MARK_PRICES=BTC_USDT=4500000000000`) and is for tests only: in production
-  a fixed price never moves, so marks look fresh while liquidation keeps using a wrong price.
-  The real index service is separate.
-- A single desk has no management port and keeps its depth feed (`DESK_PUBLIC_MARKET_DATA=1`).
-  A split OMS with that flag set takes marks from both and the later write wins; the GET
-  route lists posted marks only, so it does not show a depth mark that replaced one.
+The included [test risk-feed](services/risk-feed/README.md) serves an ordered
+fixture. Configure a real price source before using the direct feed for live trading.
+Standalone desk mode continues to use its existing depth-derived marks.
 
 `legacy/exchange-server` still builds but is unsupported pending a decision: all order entry
 goes through the trading-account margin gate and it has no transfers, so its users cannot
@@ -626,12 +565,9 @@ Account- and transfer-related settings (not a complete list).
 
 | Variable | Process | Meaning |
 |---|---|---|
-| `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). Its mid is the single desk's mark-price feed; a split OMS takes marks from `POST /mgmt/v1/mark-prices` and does not need it |
-| `MARK_STALE_MS` | `oms` | A posted mark older than this blocks transfers out of its holders; default `30000` |
-| `MARK_MAX_JUMP_BPS` | `oms` | A posted mark further than this from the last fresh one is ignored (`out_of_band`); default `1000` (10%) |
-| `MARK_FIRST_JUMP_BPS` | `oms` | Band for a first posted mark (or one after the last went stale) around the engine's anchor; default `1000` (10%) |
-| `MARK_CONFIRM_MIN_MS` | `oms` | Least time between the first and the confirming post of a large move; default `10000` |
-| `MARK_CONFIRM_MAX_BPS` | `oms` | Largest move from the reference that posts can confirm; beyond it the operator releases the reference; default `5000` (50%) |
+| `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). Its mid is the single desk's mark-price feed; split OMS marks come from `RISK_FEED_GRPC_URL` |
+| `RISK_FEED_GRPC_URL` | `oms`, `liquidator` | Direct gRPC mark feed endpoint |
+| `MARK_STALE_MS` | `oms` | Maximum eligible mark age in milliseconds. The direct gRPC feed also enforces its 500 ms lease |
 | `TEST_ENDPOINTS` | `desk-server`, `oms`, `gateway` | `1`: enable `POST /api/debug/mark-price` |
 | `WITHDRAW_FEE_ATOMS` | `desk-server`, `oms` | Flat withdrawal fee added to the amount and frozen with it; default `100000000` (1 USDT) |
 | `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`, `/mgmt/v1/mark-prices`); unset = not served; set but unusable (short token, bind failure) = the OMS exits |

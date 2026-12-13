@@ -83,7 +83,7 @@ impl AdlIndex {
         }
     }
 
-    fn insert(&mut self, account: &AccountFrame) {
+    pub(crate) fn insert(&mut self, account: &AccountFrame) {
         if account.positions.iter().any(|p| p.mode == MarginMode::Portfolio) {
             return;
         }
@@ -95,7 +95,7 @@ impl AdlIndex {
         }
     }
 
-    fn remove(&mut self, account: &AccountFrame) {
+    pub(crate) fn remove(&mut self, account: &AccountFrame) {
         self.sources.remove(&account.user_id);
         for candidate in Self::candidates(account) {
             if let Some(ranked) = self.candidates.ranks.get_mut(&(candidate.symbol, candidate.side.to_u8())) {

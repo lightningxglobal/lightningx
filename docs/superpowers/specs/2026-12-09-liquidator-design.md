@@ -4,7 +4,7 @@ liquidator 汇总风险、选择处置对象并跟踪执行进度。每个用户
 
 ## 当前实现与拆分边界
 
-启用外置 liquidator 时，归属 OMS 周期性通过 Aeron 异步发布账户和仓位快照，并独立发布标记价。liquidator 用收到的状态筛选候选。OMS 收到强平指令后在账户锁内使用当前版本、仓位和有效标记价复核，版本变化的指令直接跳过，后续快照反映成交、划转或资金费后的状态。ADL 目前经 PostgreSQL 协调，双方 OMS 分别复核并预留，再由同一账本事务提交。下文的实时增量和 Aeron 批量 ADL 协调描述目标流程。参见 [services/oms/src/runtime/liquidator_link.rs](../../../services/oms/src/runtime/liquidator_link.rs)。
+启用外置 liquidator 时，归属 OMS 周期性通过 Aeron 异步发布账户和仓位快照。OMS 和 liquidator 分别从 risk-feed 主动通过 gRPC 读取标记价。liquidator 以直读标记价和 OMS 快照筛选候选。OMS 收到强平指令后在账户锁内使用当前版本、仓位和有效标记价复核，版本变化的指令直接跳过，后续快照反映成交、划转或资金费后的状态。ADL 目前经 PostgreSQL 协调，双方 OMS 分别复核并预留，再由同一账本事务提交。下文的实时增量和 Aeron 批量 ADL 协调描述目标流程。参见 [services/oms/src/runtime/liquidator_link.rs](../../../services/oms/src/runtime/liquidator_link.rs)。
 
 | 组件 | 职责 |
 | --- | --- |
@@ -83,7 +83,7 @@ OMS 通过异步旁路发布发生变化的账户和仓位，标记价按合约�
 
 启用 `LIQUIDATOR_BATCH_COMMANDS=1` 后，普通强平按归属 OMS 分批。协议每批最多 128 条，每次 claim 装入当前 MTU 能承载的记录，OMS 逐条复核。已有指令直接发送，无需等待凑满。启用账户分段前，先升级 liquidator 接收端，再升级 OMS 发布端。启用新版强平编码前，先升级接收指令的 OMS。
 
-OMS 的强平接收环和撮合优先环按一个命令 term 可容纳的记录数预分配，撮合优先环只存新单。标记价通知按状态通道一个 term 可容纳的标记价帧数向上取整。接收线程用本地通知唤醒风险任务。撤单用现有命令环，发送线程对目标合约执行单次 claim。仍有挂单的账户由风险任务在后续轮次重试。若本地持久化或优先环暂时饱和，OMS 保留该账户的处置进度，待恢复后在用户锁内重新校验再分配订单号。已分号的 IOC 在撮合 claim 遇到背压时保留原编号和元数据，发送线程随后重试，并给普通订单发送机会。`scripts/run_gateway_oms_smoke.py` 的 `OMS_SMOKE_LIQUIDATOR=cancel-first` 验证跨合约清理及预留释放，`OMS_SMOKE_LIQUIDATOR=burst` 验证强平发送背压。两者均可搭配 `OMS_SMOKE_COMPACT_LIQUIDATOR=1`。
+OMS 的强平接收环和撮合优先环按一个命令 term 可容纳的记录数预分配，撮合优先环只存新单。接收线程用本地通知唤醒风险任务。撤单用现有命令环，发送线程对目标合约执行单次 claim。仍有挂单的账户由风险任务在后续轮次重试。若本地持久化或优先环暂时饱和，OMS 保留该账户的处置进度，待恢复后在用户锁内重新校验再分配订单号。已分号的 IOC 在撮合 claim 遇到背压时保留原编号和元数据，发送线程随后重试，并给普通订单发送机会。`scripts/run_gateway_oms_smoke.py` 的 `OMS_SMOKE_LIQUIDATOR=cancel-first` 验证跨合约清理及预留释放，`OMS_SMOKE_LIQUIDATOR=burst` 验证强平发送背压。两者均可搭配 `OMS_SMOKE_COMPACT_LIQUIDATOR=1`。
 
 ### 交易对编号
 

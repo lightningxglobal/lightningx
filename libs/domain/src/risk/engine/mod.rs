@@ -9,7 +9,6 @@ use super::types::{
 };
 
 pub struct RiskEngine {
-    mark_notices: std::sync::OnceLock<tokio::sync::broadcast::Sender<([u8; 16], Option<i64>)>>,
     // Selected by the account owner before trading starts; absent entries use cross margin.
     isolated_markets: std::sync::OnceLock<std::collections::HashMap<i64, Vec<[u8; 16]>>>,
     pub accounts: DashMap<i64, AccountRiskState>,
@@ -80,7 +79,6 @@ impl RiskEngine {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             isolated_markets: std::sync::OnceLock::new(),
-            mark_notices: std::sync::OnceLock::new(),
             accounts: DashMap::new(),
             positions: DashMap::new(),
             mark_prices: DashMap::new(),

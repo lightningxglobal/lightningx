@@ -1,6 +1,7 @@
 //! Consumes owner state and sends commands to the owning OMS.
 mod cases;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
@@ -9,7 +10,7 @@ use liquidator::channel::with_term_length;
 use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity_using, batch_stream, encode_batch_using};
 use liquidator::snapshot_claims::{SnapshotAssembler, claim_bytes};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
-use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MARK_STREAM, MarkFrame, Sweep}};
+use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MarkFrame, Sweep}};
 use std::cell::RefCell;
 use lightning_domain::risk::RiskStatus;
 
@@ -73,24 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         outbound.borrow_mut().push(LiquidationCommand::new(frame, position, epoch));
     };
-    let mut marks = if shadow || indexed_live {
-        Some(client.add_local_subscription(&channel, MARK_STREAM, 64, |bytes| {
-            let Some(frame) = MarkFrame::decode(bytes) else { return };
-            if let Some(roster) = roster.borrow_mut().as_mut() {
-                let now = Instant::now();
-                let max_age = Duration::from_millis(500);
-                if let Some(epoch) = output_epoch {
-                    roster.liquidate_on_mark(frame, now, max_age, |account, position, status|
-                        propose_ioc(account, position, status, now, epoch));
-                } else {
-                    let evaluated = roster.evaluate_mark(frame, now, max_age);
-                    log_mark_evaluation(frame, &evaluated);
-                }
-            }
-        })?)
-    } else {
-        None
-    };
+    let (feed, snapshot_needed) = start_mark_feed()?;
+    let direct = RefCell::new(DirectMarks::default());
     let mut snapshots = SnapshotAssembler::new(owner_count);
     let state_poll_fragments = if indexed_live { MAX_BATCH_RECORDS } else { 64 };
     let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, state_poll_fragments, |bytes| {
@@ -98,8 +83,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snapshots.discard_through(sweep.owner, sweep.epoch, sweep.end);
             if let Some(roster) = roster.borrow_mut().as_mut() {
                 let now = Instant::now();
-                let crossings = roster.complete(sweep, now);
-                if recorder.is_some() || shadow {
+                let crossings = roster.complete_with_feed(sweep, now, &direct.borrow().prices);
+                if (recorder.is_some() || shadow) && direct.borrow().fresh(now) {
+                    let mut marks = direct.borrow_mut();
+                    if std::mem::take(&mut marks.adl_dirty) {
+                        roster.refresh_adl_marks(&marks.prices);
+                    }
+                    drop(marks);
                     let max_age = Duration::from_millis(500);
                     let mut retry_ioc = retry_ioc.borrow_mut();
                     retry_ioc.clear();
@@ -146,7 +136,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let now = Instant::now();
         match snapshots.receive(bytes) {
-            Ok(Some(frame)) => {
+            Ok(Some(mut frame)) => {
+                let quotes = direct.borrow();
+                for position in &mut frame.positions {
+                    position.mark_ticks = if quotes.fresh(now) { quotes.prices.get(&position.symbol).copied() } else { None };
+                }
+                if let Some(roster) = roster.borrow_mut().as_mut() && quotes.fresh(now) {
+                    roster.seed_feed_marks(frame.owner, frame.owner_epoch, &quotes.prices, quotes.received.unwrap());
+                }
                 for decision in assess(frame.cash_atoms, &frame.positions) {
                     if let Some(epoch) = output_epoch {
                         if let Decision::Liquidate { symbol, status } = decision {
@@ -176,23 +173,115 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     loop {
         client.do_work();
-        let mark_frames = marks.as_mut().map_or(0, |marks| marks.poll());
+        let mut feed_work = false;
+        while let Ok((received, response)) = feed.try_recv() {
+            feed_work = true;
+            let mut quotes = direct.borrow_mut();
+            let mut roster = roster.borrow_mut();
+            let response = if received.elapsed() < risk_feed::QUOTE_LEASE {
+                response
+            } else {
+                snapshot_needed.store(true, Ordering::Release);
+                None
+            };
+            if response.as_ref().is_none_or(|response| response.snapshot) {
+                quotes.prices.clear();
+                quotes.received = None;
+                quotes.adl_dirty = true;
+                if let Some(roster) = roster.as_mut() { roster.clear_feed_marks(); }
+                outbound.borrow_mut().clear();
+                if let Some(output) = output.as_mut() { output.clear_pending(); }
+            }
+            let Some(response) = response else { continue };
+            quotes.received = Some(received);
+            if let Some(roster) = roster.as_mut() { roster.refresh_feed_marks(received); }
+            for quote in response.marks {
+                let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&quote.symbol) else { continue };
+                let symbol = lightning_transport::pack_str16(&quote.symbol);
+                let price = rules.price_atoms_to_ticks(lightning_domain::money::AmountAtoms::from_atoms(quote.price_atoms)).ok();
+                if let Some(price) = price {
+                    let changed = quotes.prices.insert(symbol, price) != Some(price);
+                    quotes.adl_dirty |= changed;
+                } else {
+                    let changed = quotes.prices.remove(&symbol).is_some();
+                    quotes.adl_dirty |= changed;
+                    outbound.borrow_mut().clear();
+                    if let Some(output) = output.as_mut() { output.clear_pending(); }
+                }
+                if let (Some(roster), Some(count)) = (roster.as_mut(), owner_count) {
+                    for owner in 0..count {
+                        let Some(frame) = roster.feed_frame(owner, symbol, price) else { continue };
+                        if let Some(epoch) = output_epoch {
+                            roster.liquidate_on_mark(frame, received, risk_feed::QUOTE_LEASE, |account, position, status|
+                                propose_ioc(account, position, status, received, epoch));
+                        } else {
+                            let evaluated = roster.evaluate_mark(frame, received, risk_feed::QUOTE_LEASE);
+                            log_mark_evaluation(frame, &evaluated);
+                        }
+                    }
+                }
+            }
+        }
+        if !direct.borrow().fresh(Instant::now()) {
+            if direct.borrow().received.is_some() {
+                snapshot_needed.store(true, Ordering::Release);
+                *direct.borrow_mut() = DirectMarks::default();
+                if let Some(roster) = roster.borrow_mut().as_mut() { roster.clear_feed_marks(); }
+            }
+            outbound.borrow_mut().clear();
+            if let Some(output) = output.as_mut() { output.clear_pending(); }
+        }
         let account_frames = input.poll();
         let sent = if let Some(output) = output.as_mut() {
-            output.enqueue(outbound.borrow_mut().drain(..))?;
-            output.flush()?
+            if direct.borrow().fresh(Instant::now()) {
+                output.enqueue(outbound.borrow_mut().drain(..))?;
+                output.flush()?
+            } else {
+                outbound.borrow_mut().clear();
+                output.clear_pending();
+                0
+            }
         } else {
             0
         };
-        if account_frames < 0 || mark_frames < 0 {
-            return Err("liquidator state or mark subscription poll failed".into());
+        if account_frames < 0 {
+            return Err("liquidator state subscription poll failed".into());
         }
-        if account_frames == 0 && mark_frames == 0 && sent == 0 {
+        if account_frames == 0 && !feed_work && sent == 0 {
             std::thread::sleep(Duration::from_micros(100));
         }
     }
 }
 
+
+#[derive(Default)]
+struct DirectMarks {
+    prices: BTreeMap<[u8; 16], i64>,
+    received: Option<Instant>,
+    adl_dirty: bool,
+}
+
+impl DirectMarks {
+    fn fresh(&self, now: Instant) -> bool {
+        self.received.is_some_and(|received| now.saturating_duration_since(received) < risk_feed::QUOTE_LEASE)
+    }
+}
+
+type FeedRead = (Instant, Option<risk_feed::proto::GetMarkPricesResponse>);
+
+fn start_mark_feed() -> anyhow::Result<(crossbeam_channel::Receiver<FeedRead>, Arc<AtomicBool>)> {
+    let endpoint = risk_feed::Endpoint::from_shared(std::env::var("RISK_FEED_GRPC_URL")?)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let snapshot_needed = Arc::new(AtomicBool::new(false));
+    let task_snapshot_needed = snapshot_needed.clone();
+    let (send, receive) = crossbeam_channel::bounded(1024);
+    std::thread::Builder::new().name("liquidator-mark-feed".into()).spawn(move || {
+        runtime.block_on(risk_feed::poll_prices(endpoint, &task_snapshot_needed, |received, response| {
+            send.send((received, response)).is_ok()
+        }));
+    })?;
+    Ok((receive, snapshot_needed))
+}
 
 fn log_mark_evaluation(frame: MarkFrame, evaluated: &MarkEvaluation) {
     if !evaluated.isolated.is_empty() {
@@ -255,6 +344,13 @@ impl CommandOutput {
             queue.push(command, self.batched);
         }
         Ok(())
+    }
+
+    fn clear_pending(&mut self) {
+        for (_, queue) in &mut self.owners {
+            queue.order.clear();
+            queue.pending.clear();
+        }
     }
 
     fn flush(&mut self) -> anyhow::Result<usize> {

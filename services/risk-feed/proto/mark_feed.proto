@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package riskfeed.v1;
+
+service MarkFeed {
+  rpc GetMarkPrices(GetMarkPricesRequest) returns (GetMarkPricesResponse);
+}
+
+message GetMarkPricesRequest {
+  // Zero requests the current snapshot. Otherwise return subsequent changes.
+  uint64 after_sequence = 1;
+}
+
+message GetMarkPricesResponse {
+  // Clients replace their entire mark set when this flag is set.
+  bool snapshot = 1;
+  // Use this cursor on the next call, including when marks is empty.
+  uint64 sequence = 2;
+  repeated MarkPrice marks = 3;
+}
+
+message MarkPrice {
+  uint64 sequence = 1;
+  string symbol = 2;
+  // Fixed-point price with eight decimal places. Zero marks it unavailable.
+  int64 price_atoms = 3;
+}

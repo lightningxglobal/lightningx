@@ -167,7 +167,9 @@ def main():
     deposit_secret = secrets.token_hex(32)
     mgmt_token = secrets.token_hex(32)
     password = secrets.token_hex(20)
-    db_port, admin0, admin1, gateway7, gateway8, mgmt0, mgmt1, data_port = free_ports(8)
+    db_port, admin0, admin1, gateway7, gateway8, mgmt0, mgmt1, data_port, feed_port = free_ports(9)
+    feed_file = output / "marks.json"
+    history = []
     container = f"oms-smoke-{secrets.token_hex(5)}"
     child_processes = []
     env = dict(os.environ,
@@ -184,6 +186,26 @@ def main():
         MARK_STALE_MS="3600000",
     )
 
+    if not legacy:
+        env.update(RISK_FEED_GRPC_ADDR=f"127.0.0.1:{feed_port}",
+                   RISK_FEED_GRPC_URL=f"http://127.0.0.1:{feed_port}",
+                   RISK_FEED_TEST_MARKS_FILE=str(feed_file))
+
+    def publish_mark(price):
+        price_atoms = price * 100_000_000
+        history.append({"symbol": "BTC_USDT", "price_atoms": price_atoms})
+        writing = feed_file.with_suffix(".new")
+        writing.write_text(json.dumps(history))
+        writing.replace(feed_file)
+        return price_atoms
+
+    def mark_applied(port, price_atoms):
+        req = Request(f"http://127.0.0.1:{port}/mgmt/v1/mark-prices",
+                      headers={"Authorization": f"Bearer {mgmt_token}"})
+        with urlopen(req, timeout=0.5) as response:
+            return any(mark["symbol"] == "BTC_USDT" and mark["fresh"] and mark["price_atoms"] == price_atoms
+                       for mark in json.load(response)["marks"])
+
     if legacy:
         env["OMS_SHARD_COUNT"] = "1"
         env["ORDER_UPDATE_STREAM_COUNT"] = "1"
@@ -191,8 +213,7 @@ def main():
     if liquidator_case:
         env.update(LIQUIDATOR_STATE_CHANNEL="aeron:ipc",
                    LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
-                   LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
-                   MARK_MAX_JUMP_BPS="2000")
+                   LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1")
     if cancel_first:
         env["SYMBOLS"] = "BTC_USDT,ETH_USDT"
 
@@ -200,9 +221,6 @@ def main():
         assert compact_liquidation and not legacy
         env.update(LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc?term-length=128m",
                    AERON_IPC_PUBLICATION_TERM_WINDOW_LENGTH="64k")
-
-    if adl_loss:
-        env["MARK_FIRST_JUMP_BPS"] = "2000"
 
     if adl_prepare:
         env["LIQUIDATOR_PREPARE_ADL"] = "1"
@@ -390,6 +408,8 @@ def main():
             start("desk-server", binaries / "desk-server", DESK_ID="0", DESK_PORT=str(gateway7))
             wait_for(lambda: ready(gateway7, "/metrics"), "legacy desk", child_processes)
         else:
+            initial_mark = publish_mark(110 if burst or cancel_first else 90 if adl_loss else 100)
+            start("risk-feed", binaries / "risk-feed")
             for shard, (port, mgmt) in enumerate(((admin0, mgmt0), (admin1, mgmt1))):
                 start(f"oms-{shard}", binaries / "oms", OMS_SHARD_ID=str(shard), OMS_ADMIN_PORT=str(port),
                       MGMT_ADDR=f"127.0.0.1:{mgmt}")
@@ -397,27 +417,7 @@ def main():
                     lambda: "OMS ready on Aeron" in (output / f"oms-{shard}.log").read_text(),
                     f"OMS {shard}", child_processes,
                 )
-                # Split OMSes get marks only by POST; without one, transfers
-                # out with a position are refused (no_mark_price). One post
-                # at the scenarios' trade price; MARK_STALE_MS keeps it fresh.
-                post_mark = Request(
-                    f"http://127.0.0.1:{mgmt}/mgmt/v1/mark-prices",
-                    headers={"Authorization": f"Bearer {mgmt_token}", "Content-Type": "application/json"},
-                    data=json.dumps({"source": "smoke", "seq": 1, "marks": [
-                        {"symbol": "BTC_USDT", "price_atoms": (110 if burst or cancel_first else 90 if adl_loss else 100) * 100_000_000}]}).encode(),
-                )
-                # "OMS ready on Aeron" can be logged before the management
-                # port listens, so retry the first connection briefly.
-                for attempt in range(50):
-                    try:
-                        with urlopen(post_mark, timeout=5) as response:
-                            answer = json.load(response)
-                        break
-                    except URLError:
-                        if attempt == 49:
-                            raise
-                        time.sleep(0.1)
-                assert answer["accepted"] == 1, answer
+                wait_for(lambda: mark_applied(mgmt, initial_mark), f"risk-feed mark on OMS {shard}", child_processes)
             for instance, port in [(7, gateway7), (8, gateway8)]:
                 start(f"gateway-{instance}", binaries / "gateway", GATEWAY_ID=str(instance),
                       GATEWAY_ADDR=f"127.0.0.1:{port}",
@@ -645,13 +645,9 @@ def main():
             engine = next(process for name, process in child_processes if name == "engine")
             engine.send_signal(signal.SIGSTOP)
             try:
-                for port in (mgmt0, mgmt1):
-                    mark = Request(f"http://127.0.0.1:{port}/mgmt/v1/mark-prices",
-                                   headers={"Authorization": f"Bearer {mgmt_token}", "Content-Type": "application/json"},
-                                   data=json.dumps({"source": "smoke", "seq": 2, "marks": [
-                                       {"symbol": "BTC_USDT", "price_atoms": 100 * 100_000_000}]}).encode())
-                    with urlopen(mark, timeout=5) as response:
-                        assert json.load(response)["accepted"] == 1
+                stressed_mark = publish_mark(100)
+                wait_for(lambda: all(mark_applied(port, stressed_mark) for port in (mgmt0, mgmt1)),
+                         "both OMSes pulled the stressed mark", child_processes)
                 wait_for(lambda: "OMS priority publication backpressured" in (output / "oms-1.log").read_text(),
                          "priority claim hit actual backpressure", child_processes)
                 line = next(line for line in (output / "oms-1.log").read_text().splitlines()
@@ -720,23 +716,21 @@ def main():
             maker = place_order(6, "BTC_USDT", "buy", "101", "1")
             wait_for(lambda: sql(f"SELECT count(*) FROM orders WHERE id IN ({btc_bid},{eth_bid},{maker}) AND status=2") == "3",
                      "both user orders and the opposing bid to rest", child_processes)
-            for port in (mgmt0, mgmt1):
-                request = Request(f"http://127.0.0.1:{port}/mgmt/v1/mark-prices",
-                                  headers={"Authorization": f"Bearer {mgmt_token}", "Content-Type": "application/json"},
-                                  data=json.dumps({"source": "smoke", "seq": 2, "marks": [
-                                      {"symbol": "BTC_USDT", "price_atoms": 90 * 100_000_000}]}).encode())
-                with urlopen(request, timeout=2) as response:
-                    assert json.load(response)["accepted"] == 1
+            stressed_mark = publish_mark(90)
+            wait_for(lambda: all(mark_applied(port, stressed_mark) for port in (mgmt0, mgmt1)),
+                     "both OMSes pulled the stressed mark", child_processes)
             start("liquidator", binaries / "liquidator")
             wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id=5") == "0",
                      "forced IOC closed the insolvent position", child_processes)
             assert sql(f"SELECT count(*) FROM orders WHERE id IN ({btc_bid},{eth_bid}) AND status=5 AND reason=6") == "2"
             assert sql("SELECT order_margin_atoms FROM risk_accounts WHERE user_id=5") == "0"
-            assert sql(f"""
-                SELECT max(sequence) FILTER (WHERE order_id={btc_bid}) <
-                       min(sequence) FILTER (WHERE order_id NOT IN ({btc_bid},{eth_bid}))
-                FROM matching_events WHERE participant_id=5 AND symbol='BTC_USDT'
-            """) == "t"
+            order_events = f"""
+                SELECT min(sequence) FILTER (WHERE event_kind=4 AND order_id={btc_bid}) <
+                       min(sequence) FILTER (WHERE event_kind=2 AND order_id<>{btc_bid})
+                FROM matching_events
+                WHERE participant_id=5 AND symbol='BTC_USDT' AND response_stream_id=201
+            """
+            wait_for(lambda: sql(order_events) == "t", "BTC cancel ahead of the IOC on the OMS order stream", child_processes)
             print("Both symbols drained before liquidation and the user's order margin was released")
             return
 

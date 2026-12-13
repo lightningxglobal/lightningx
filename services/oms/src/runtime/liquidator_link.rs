@@ -8,7 +8,7 @@ use lightning_storage::pg::adl::{AdlPostedLeg, AdlProjection};
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::{AdlPreparePayload, PersistFrame, pack_str, unpack_str};
 use lightning_transport::wire::ws_sbe::PerpPositionUpdate;
-use liquidator::{MarginMode, Position, wire::{AccountFrame, MARK_STREAM, MarkFrame, STATE_STREAM, Sweep}};
+use liquidator::{MarginMode, Position, wire::{AccountFrame, STATE_STREAM, Sweep}};
 use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::channel::{aligned_frame_bytes, term_channel};
 use liquidator::command::{LiquidationCommand, command_backlog_slots};
@@ -72,7 +72,7 @@ pub(super) fn start_shadow(
     configured: &str, max_age: Duration,
 ) -> anyhow::Result<()> {
     let Ok(channel) = std::env::var("LIQUIDATOR_STATE_CHANNEL") else { return Ok(()) };
-    let (channel, term_bytes) = term_channel(&channel)?;
+    let (channel, _) = term_channel(&channel)?;
     let epoch: u64 = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
     anyhow::ensure!(epoch > 0, "invalid liquidator owner epoch");
     let symbols = configured_symbols(configured);
@@ -81,7 +81,6 @@ pub(super) fn start_shadow(
     let publisher = client.add_exclusive_publication(&channel, STATE_STREAM)?;
     anyhow::ensure!(publisher.max_payload_length() >= MIN_SNAPSHOT_CLAIM_BYTES,
         "Aeron claim cannot hold a liquidator account segment");
-    start_mark_publication(engine.clone(), &symbols, &channel, term_bytes, shard, epoch, max_age)?;
     std::thread::Builder::new().name("liq-state".into()).spawn(move || {
         let run = || -> anyhow::Result<()> {
             let mut sequence = 0u64;
@@ -144,91 +143,6 @@ fn publish_state(client: &AeronClient, mut claim: impl FnMut() -> Result<(), Err
             result => return result,
         }
     }
-}
-
-fn start_mark_publication(
-    engine: Arc<RiskEngine>, symbols: &[([u8; 16], i64)], channel: &str, term_bytes: usize,
-    owner: u16, epoch: u64, max_age: Duration,
-) -> anyhow::Result<()> {
-    let symbols: Vec<_> = symbols.iter().map(|(symbol, _)| *symbol).collect();
-    let slots = (term_bytes / aligned_frame_bytes(liquidator::wire::MARK_FRAME_BYTES)).next_power_of_two();
-    let mut notices = engine.subscribe_mark_notices(slots);
-    tracing::info!(shard = owner, term_bytes, slots,
-        payload_bytes = slots * size_of::<([u8; 16], Option<i64>)>(), "liquidator mark backlog allocated");
-    let client = AeronClient::new(&aeron_dir())?;
-    let publication = client.add_exclusive_publication(channel, MARK_STREAM)?;
-    anyhow::ensure!(publication.max_payload_length() >= liquidator::wire::MARK_FRAME_BYTES,
-        "Aeron claim cannot hold a liquidator mark frame");
-    std::thread::Builder::new().name("liq-mark".into()).spawn(move || {
-        let mut run = || -> anyhow::Result<()> {
-            use tokio::sync::broadcast::error::TryRecvError;
-
-            let mut sequence = 0;
-            let reset = ([0; 16], None);
-            let mut pending = std::collections::VecDeque::from([reset]);
-            let mut last_sent = std::collections::BTreeMap::new();
-            let mut next_expiry_check = std::time::Instant::now();
-            loop {
-                client.do_work();
-                let mut sent = 0;
-                for _ in 0..256 {
-                    let (symbol, price_ticks) = match pending.pop_front() {
-                        Some(event) => event,
-                        None => match notices.try_recv() {
-                            Ok(event) => event,
-                            Err(TryRecvError::Lagged(_)) => reset,
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Closed) => return Ok(()),
-                        },
-                    };
-                    let frame = MarkFrame { owner, epoch, sequence: sequence + 1, symbol, price_ticks };
-                    match claim_bytes(&publication, &frame.encode()) {
-                        Ok(()) => {
-                            sequence = frame.sequence;
-                            sent += 1;
-                            if (symbol, price_ticks) == reset {
-                                last_sent.clear();
-                                next_expiry_check = std::time::Instant::now();
-                            } else {
-                                last_sent.insert(symbol, price_ticks);
-                            }
-                        }
-                        Err(Error::BackPressured) => {
-                            pending.push_front((symbol, price_ticks));
-                            break;
-                        }
-                        Err(Error::NotConnected) => {
-                            pending.clear();
-                            pending.push_back(reset);
-                            notices = notices.resubscribe();
-                            break;
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                let now = std::time::Instant::now();
-                if pending.is_empty() && notices.is_empty() && now >= next_expiry_check {
-                    for &symbol in &symbols {
-                        let price = engine.liquidation_mark_ticks(&symbol, max_age);
-                        match last_sent.get(&symbol) {
-                            None => pending.push_back((symbol, price)),
-                            Some(Some(_)) if price.is_none() => pending.push_back((symbol, None)),
-                            Some(previous) if *previous == price => pending.push_back((symbol, price)),
-                            _ => {}
-                        }
-                    }
-                    next_expiry_check = now + Duration::from_millis(100);
-                }
-                if sent == 0 {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-        };
-        if let Err(error) = run() {
-            tracing::error!(%error, "liquidator mark publisher stopped");
-        }
-    })?;
-    Ok(())
 }
 
 pub(super) struct CommandTransport {

@@ -8,6 +8,7 @@ lightning-matching-core.workspace = true
 lightning-infra.workspace = true
 lightning-domain.workspace = true
 liquidator = { path = "../liquidator" }
+risk-feed = { path = "../risk-feed" }
 lightning-transport.workspace = true
 lightning-storage.workspace = true
 lightning-model.workspace = true

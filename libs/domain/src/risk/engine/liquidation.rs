@@ -319,25 +319,27 @@ impl RiskEngine {
             // α=0.1 in integer: (1*new + 9*old) / 10
             (new_price_ticks + 9 * old) / 10
         };
-        self.apply_mark(symbol, mark_ticks, notional_scale, MarkSource::Depth);
+        self.apply_mark(symbol, mark_ticks, notional_scale, MarkSource::Depth, None);
     }
 
     /// Sets a posted mark as given, without smoothing: the poster sends an
     /// already-aggregated index. Otherwise as [`Self::update_mark_price`].
     pub fn set_mark_price(&self, symbol: [u8; 16], price_ticks: i64, notional_scale: i64) {
+        self.set_mark_price_at(symbol, price_ticks, notional_scale, None);
+    }
+
+    pub fn set_mark_price_at(&self, symbol: [u8; 16], price_ticks: i64, notional_scale: i64,
+        observed: Option<std::time::Instant>) {
         if price_ticks <= 0 {
             return;
         }
-        self.apply_mark(symbol, price_ticks, notional_scale, MarkSource::Posted);
+        self.apply_mark(symbol, price_ticks, notional_scale, MarkSource::Posted, observed);
     }
 
-    pub fn subscribe_mark_notices(&self, capacity: usize) -> tokio::sync::broadcast::Receiver<([u8; 16], Option<i64>)> {
-        self.mark_notices.get_or_init(|| tokio::sync::broadcast::channel(capacity).0).subscribe()
-    }
-
-    fn notify_mark(&self, symbol: [u8; 16], price_ticks: Option<i64>) {
-        if let Some(sender) = self.mark_notices.get() {
-            let _ = sender.send((symbol, price_ticks));
+    /// Refresh the timestamp of an unchanged authoritative risk-feed quote.
+    pub fn refresh_mark_observation(&self, symbol: &[u8; 16], received: std::time::Instant) {
+        if let Some(mut mark) = self.mark_updated_symbols.get_mut(symbol) {
+            mark.at = received;
         }
     }
 
@@ -388,7 +390,6 @@ impl RiskEngine {
         dispute.0 += 1;
         dispute.1 = true;
         let epoch = dispute.0;
-        self.notify_mark(symbol, None);
         epoch
     }
 
@@ -405,10 +406,6 @@ impl RiskEngine {
         {
             if dispute.1 {
                 dispute.1 = false;
-                drop(dispute);
-                if let Some(mark) = self.liquidation_mark_ticks(&symbol, std::time::Duration::MAX) {
-                    self.notify_mark(symbol, Some(mark));
-                }
             }
         }
     }
@@ -432,6 +429,7 @@ impl RiskEngine {
         mark_ticks: i64,
         notional_scale: i64,
         source: MarkSource,
+        observed: Option<std::time::Instant>,
     ) {
         self.mark_prices.insert(symbol, mark_ticks);
 
@@ -478,14 +476,10 @@ impl RiskEngine {
             MarkState {
                 price_ticks: mark_ticks,
                 notional_scale,
-                at: std::time::Instant::now(),
+                at: observed.unwrap_or_else(std::time::Instant::now),
                 source,
             },
         );
-        if self.mark_notices.get().is_some() {
-            let usable = (!self.mark_disputed(&symbol) && mark_ticks > 0).then_some(mark_ticks);
-            self.notify_mark(symbol, usable);
-        }
     }
 
     /// Called every ~10ms from a dedicated timer task.  Scans open-position users,

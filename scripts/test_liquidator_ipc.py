@@ -1,5 +1,6 @@
 """Exercise OMS account publication and the liquidator binary on an isolated Media Driver."""
 import argparse
+import json
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -18,13 +19,21 @@ def stop(process):
         process.wait()
 
 
-def run(driver, oms_test, liquidator):
+def run(driver, oms_test, liquidator, risk_feed):
     with tempfile.TemporaryDirectory(prefix="liquidator-ipc-") as tmp, ExitStack() as resources:
         root = Path(tmp)
         env = dict(os.environ, AERON_DIR=str(root / "aeron"), AERON_THREADING_MODE="SHARED",
                    AERON_TIMER_INTERVAL="100ms", AERON_CLIENT_LIVENESS_TIMEOUT="1500ms",
                    LIQUIDATOR_STATE_CHANNEL="aeron:ipc", LIQUIDATOR_OWNER_EPOCH="2", OMS_SHARD_COUNT="2")
         children = {}
+        fixture = root / "marks.json"
+        history = []
+
+        def publish_marks(*updates):
+            history.extend({"symbol": symbol, "price_atoms": ticks * 1_000_000} for symbol, ticks in updates)
+            writing = fixture.with_suffix(".new")
+            writing.write_text(json.dumps(history))
+            writing.replace(fixture)
 
         def start(name, *args):
             log = resources.enter_context((root / name).open("w"))
@@ -43,6 +52,12 @@ def run(driver, oms_test, liquidator):
 
         start("driver", driver)
         until(lambda: (root / "aeron/cnc.dat").exists())
+        publish_marks(("BTC_USDT", 98_000), ("ETH_USDT", 1_000))
+        env.update(RISK_FEED_GRPC_ADDR="127.0.0.1:0", RISK_FEED_TEST_MARKS_FILE=str(fixture))
+        start("risk-feed", risk_feed)
+        until(lambda: "test risk-feed gRPC listening on " in (root / "risk-feed").read_text())
+        endpoint = (root / "risk-feed").read_text().splitlines()[0].split()[-1]
+        env["RISK_FEED_GRPC_URL"] = "http://" + endpoint
         start("shadow", liquidator)
         owner = start("owner", oms_test, "--ignored", "--exact",
                       "runtime::liquidator_link::tests::publish_insolvent_owner_over_ipc")
@@ -51,6 +66,7 @@ def run(driver, oms_test, liquidator):
         until(lambda: any("shadow isolated mark owner=1 epoch=2" in line
                           and "price=Some(98000) accounts=[7]" in line
                           for line in (root / "shadow").read_text().splitlines()))
+        publish_marks(("BTC_USDT", 102_000), ("BTC_USDT", 97_000), ("BTC_USDT", 102_000))
         owner.stdin.write(b"test a short-lived price move\n")
         owner.stdin.flush()
         until(lambda: any("shadow isolated mark owner=1 epoch=2" in line
@@ -58,6 +74,7 @@ def run(driver, oms_test, liquidator):
                           for line in (root / "shadow").read_text().splitlines()))
         # The second leg stays unchanged across the subscriber's freshness window.
         time.sleep(0.6)
+        publish_marks(("BTC_USDT", 98_000), ("ETH_USDT", 980))
         owner.stdin.write(b"test combined cross margin moves\n")
         owner.stdin.flush()
         until(lambda: any("shadow cross mark owner=1 epoch=2" in line
@@ -81,4 +98,5 @@ if __name__ == "__main__":
     parser.add_argument("--driver", required=True)
     parser.add_argument("--oms-test", required=True, help="lightning-oms libtest executable")
     parser.add_argument("--liquidator", required=True)
+    parser.add_argument("--risk-feed", required=True)
     run(**vars(parser.parse_args()))

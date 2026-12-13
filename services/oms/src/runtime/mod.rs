@@ -3676,7 +3676,7 @@ mod tests {
         inject_trigger_order(
             &Arc::new(pg.clone()),
             &engine,
-            &None,
+            &Some(Arc::new(PriorityOrders::new(1))),
             &pending,
             &live,
             0,
@@ -4996,6 +4996,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let engine_f = risk_engine.clone();
         let persist_f = persist_pub.clone();
         let user_tx_f = user_tx.clone();
+        let max_funding_mark_age = std::time::Duration::from_millis(crate::mgmt::mark_stale_ms());
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5011,7 +5012,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     last_sample = std::time::Instant::now();
                 }
                 for (sym, sym16, sched, tracker) in books.iter_mut() {
-                    let Some(mark) = engine_f.mark_price_ticks(sym16) else {
+                    let mark = if oms_mode {
+                        engine_f.liquidation_mark_ticks(sym16, max_funding_mark_age)
+                    } else {
+                        engine_f.mark_price_ticks(sym16)
+                    };
+                    let Some(mark) = mark else {
                         continue; // no market yet — nothing to sample/settle
                     };
                     if do_sample {
@@ -5481,6 +5487,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     }
 
     if let Some((shard, count)) = oms_shard {
+        anyhow::ensure!(liquidation_transport.is_none() || std::env::var("RISK_FEED_GRPC_URL").is_ok(),
+            "external liquidation requires RISK_FEED_GRPC_URL");
+        state.risk_engine.set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
+        crate::mgmt::start_mark_feed(state.risk_engine.clone(), &configured)?;
         let mark_age = std::time::Duration::from_secs(mark_freeze_threshold_secs);
         liquidator_link::start_shadow(state.risk_engine.clone(), user_locks.clone(), shard,
             count, &configured, mark_age)?;
@@ -5907,6 +5917,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             // The book that starts the sweep moves one place per tick, so
             // one symbol cannot take the persist headroom (D12) every tick.
             let mut first_book: usize = 0;
+            let max_mark_age = std::time::Duration::from_millis(crate::mgmt::mark_stale_ms());
             loop {
                 tick.tick().await;
                 first_book = first_book.wrapping_add(1);
@@ -5919,7 +5930,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         }
                         let symbol = entry.key().clone();
                         let sym16 = lightning_transport::wire::persist_event::pack_str(&symbol);
-                        let Some(mark) = engine_t.mark_price_ticks(&sym16) else {
+                        let mark = if oms_mode {
+                            engine_t.liquidation_mark_ticks(&sym16, max_mark_age)
+                        } else {
+                            engine_t.mark_price_ticks(&sym16)
+                        };
+                        let Some(mark) = mark else {
                             continue;
                         };
                         let fired = {
@@ -5982,12 +5998,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         );
         let order_meta = open_order_meta.clone();
         let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
-        // Transfers and posted marks reach the workers through their
-        // management queues.
+        // Transfers reach the workers through their management queues.
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
-        state
-            .risk_engine
-            .set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
         crate::gateway_link::start(config.clone(), state.clone(), is_owner, mgmt.clone()).await?;
         crate::mgmt::start(config, state, mgmt, database_url)?;
         tokio::signal::ctrl_c().await?;

@@ -32,6 +32,7 @@ jsonwebtoken.workspace = true
 criterion.workspace = true
 libc = "0.2"
 serial_test.workspace = true
+tempfile = "3"
 
 # Integration tests are grouped in subfolders; each file is still its own test binary.
 [[test]]

@@ -37,6 +37,7 @@ default-members = [
     "services/matching-engine",
     "services/oms",
     "services/liquidator",
+    "services/risk-feed",
     "services/pg-writer",
     "services/pri-gateway",
     "services/pub-gateway",

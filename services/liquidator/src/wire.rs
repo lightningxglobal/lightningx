@@ -3,8 +3,6 @@
 use super::{MarginMode, Position, PositionSide};
 
 pub const STATE_STREAM: i32 = 90_000;
-pub const MARK_STREAM: i32 = 90_002;
-pub const MARK_FRAME_BYTES: usize = 50;
 
 const HEADER: usize = 8;
 const ACCOUNT_BLOCK: u16 = 44;
@@ -213,7 +211,7 @@ impl Sweep {
     }
 }
 
-/// Absolute quote validity from an OMS owner, sequenced independently of account snapshots.
+/// An in-process feed quote aligned with one owner risk index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkFrame {
     pub owner: u16,
@@ -223,53 +221,9 @@ pub struct MarkFrame {
     pub price_ticks: Option<i64>,
 }
 
-impl MarkFrame {
-    pub fn encode(self) -> [u8; MARK_FRAME_BYTES] {
-        let mut bytes = [0; MARK_FRAME_BYTES];
-        bytes[..8].copy_from_slice(&[42, 0, 4, 0, 81, 0, 1, 0]);
-        bytes[8..10].copy_from_slice(&self.owner.to_le_bytes());
-        bytes[10..18].copy_from_slice(&self.epoch.to_le_bytes());
-        bytes[18..26].copy_from_slice(&self.sequence.to_le_bytes());
-        bytes[26..42].copy_from_slice(&self.symbol);
-        bytes[42..50].copy_from_slice(&self.price_ticks.unwrap_or(0).to_le_bytes());
-        bytes
-    }
-
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != MARK_FRAME_BYTES || bytes[..8] != [42, 0, 4, 0, 81, 0, 1, 0] {
-            return None;
-        }
-        let price = i64::from_le_bytes(bytes[42..50].try_into().ok()?);
-        let frame = Self {
-            owner: u16::from_le_bytes(bytes[8..10].try_into().ok()?),
-            epoch: u64::from_le_bytes(bytes[10..18].try_into().ok()?),
-            sequence: u64::from_le_bytes(bytes[18..26].try_into().ok()?),
-            symbol: bytes[26..42].try_into().ok()?,
-            price_ticks: (price > 0).then_some(price),
-        };
-        (frame.epoch > 0 && frame.sequence > 0 && price >= 0 && (frame.symbol[0] != 0 || (frame.symbol == [0; 16] && price == 0)))
-            .then_some(frame)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn mark_frame_roundtrips_price_and_unavailable_state() {
-        let mut frame = MarkFrame {
-            owner: 1, epoch: 9, sequence: 30, symbol: *b"BTC_USDT\0\0\0\0\0\0\0\0",
-            price_ticks: Some(10_500),
-        };
-        assert_eq!(MarkFrame::decode(&frame.encode()), Some(frame));
-        frame.price_ticks = None;
-        assert_eq!(MarkFrame::decode(&frame.encode()), Some(frame));
-        frame.sequence = 0;
-        assert_eq!(MarkFrame::decode(&frame.encode()), None);
-        frame.sequence = 31;
-        frame.price_ticks = Some(-1);
-        assert_eq!(MarkFrame::decode(&frame.encode()), None);
-    }
-
     #[test]
     fn account_frame_preserves_owner_scope_and_rejects_truncation() {
         let frame = AccountFrame {

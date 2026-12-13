@@ -81,6 +81,59 @@ pub struct Roster {
 }
 
 impl Roster {
+    pub fn seed_feed_marks(
+        &mut self, owner: u16, epoch: u64, prices: &BTreeMap<[u8; 16], i64>, at: Instant,
+    ) {
+        let Some(state) = self.owners.get_mut(usize::from(owner)) else { return };
+        if epoch <= state.mark_epoch || epoch < state.epoch { return; }
+        state.mark_epoch = epoch;
+        state.mark_sequence = 0;
+        state.unprocessed_marks.clear();
+        state.marks = prices.iter().map(|(&symbol, &price)| {
+            let mark = MarkFrame { owner, epoch, sequence: 0, symbol, price_ticks: Some(price) };
+            (symbol, (mark, at))
+        }).collect();
+    }
+
+    pub fn feed_frame(&self, owner: u16, symbol: [u8; 16], price_ticks: Option<i64>) -> Option<MarkFrame> {
+        let state = self.owners.get(usize::from(owner))?;
+        if state.epoch == 0 { return None; }
+        Some(MarkFrame { owner, epoch: state.epoch, sequence: state.mark_sequence + 1, symbol, price_ticks })
+    }
+
+    pub fn refresh_feed_marks(&mut self, received: Instant) {
+        for state in &mut self.owners {
+            for (_, at) in state.marks.values_mut() {
+                *at = received;
+            }
+        }
+    }
+
+    pub fn clear_feed_marks(&mut self) {
+        for state in &mut self.owners {
+            state.marks.clear();
+            state.unprocessed_marks.clear();
+        }
+    }
+
+    /// ADL's ranks must use the same direct quote set as liquidation, even
+    /// if another owner's complete account sweep arrived before a price move.
+    pub fn refresh_adl_marks(&mut self, prices: &BTreeMap<[u8; 16], i64>) {
+        for state in &mut self.owners {
+            let Some((_, accounts, index)) = state.complete.as_mut() else { continue };
+            for account in accounts.values_mut() {
+                if account.positions.iter().all(|p| p.mark_ticks == prices.get(&p.symbol).copied()) {
+                    continue;
+                }
+                index.remove(account);
+                for position in &mut account.positions {
+                    position.mark_ticks = prices.get(&position.symbol).copied();
+                }
+                index.insert(account);
+            }
+        }
+    }
+
     pub fn new(count: u16) -> Self {
         Self { owners: (0..count).map(|_| Owner::default()).collect(), index_mark_boundaries: false,
             track_adl: true, require_adl_plan: false }
@@ -111,6 +164,18 @@ impl Roster {
         }
         owner.pending_first.get_or_insert((frame.sequence, now));
         owner.pending.insert(frame.user_id, frame);
+    }
+
+    pub fn complete_with_feed(&mut self, sweep: Sweep, now: Instant, prices: &BTreeMap<[u8; 16], i64>)
+        -> BTreeMap<[u8; 16], (MarkFrame, MarkEvaluation)> {
+        if self.track_adl && let Some(owner) = self.owners.get_mut(usize::from(sweep.owner)) {
+            for account in owner.pending.values_mut() {
+                for position in &mut account.positions {
+                    position.mark_ticks = prices.get(&position.symbol).copied();
+                }
+            }
+        }
+        self.complete(sweep, now)
     }
 
     pub fn complete(&mut self, sweep: Sweep, now: Instant) -> BTreeMap<[u8; 16], (MarkFrame, MarkEvaluation)> {

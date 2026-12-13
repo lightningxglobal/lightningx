@@ -120,3 +120,30 @@ Reading: the sweep accounts for about 9 µs of the ~25 µs p50 that comes with a
 (sweep off 113 vs seed-only ~100) is still unexplained (liquidator process, command channel, per-order lazy admission read).
 p99 and p99.9 do not move with the sweep in this run (OPEN p99 has one high round, 10 ms, in the sweep-off build).
 Separately, the sweep's design is wrong regardless of its cost: P-021.
+
+## After removing the liq-state sweep (2026-12-14)
+
+The liquidator now reads its start-up state from PostgreSQL and follows the OMS persist stream (head 090289a, label `lsd4`).
+Same cell as above (c8-i30, 800k orders, 1,000,000 holders), tiers `seed` (holder rows only) and `still`
+(risk-feed + liquidator, marks not moving), interleaved, 3 rounds each, run back to back with the old build
+(`lbr7`, with the sweep) on the same shared host.
+
+send_to_ack p50 (µs), rounds 1/2/3:
+
+| build | seed | still | median still − seed |
+|---|---|---|---|
+| old (with sweep) | 94 / 119 / 133 | 103 / 105 / 135 | −14 |
+| new (DB + persist events) | 117 / 140 / 139 | 139 / 140 / 145 | +1 |
+
+What this does and does not show:
+
+- The host was noisy: the same tier drifts 94 → 133 µs across three rounds of the same build, which is larger than any gap between tiers. Neither pairing is conclusive at this sample size; the earlier 101 → 127 µs gap (+26 µs) is not reproduced by either build now.
+- p99 follows p50 (old still 1.5/1.5/2.6 ms, new still 2.6/2.6/2.9 ms), and the new build ran later in a busier period, so no regression is claimed and no gain is claimed.
+- A decisive comparison needs a quiet host and more rounds (P-020 stays open for that).
+
+### Bug found by the 1M-holder run
+
+The first new-build run (`lsd3`) failed in the `still` tier: the OMS logged `persist queue near full: new orders refused`.
+Cause: at start-up the liquidator read the baseline with `block_on` (seconds at 1M holders) without polling its persist
+subscription, and an Aeron IPC subscriber that stops polling back-pressures the OMS persist publisher. Fixed in 090289a
+by reading on a background task while the main thread keeps draining and buffering frames; `lsd4` ran clean.

@@ -23,13 +23,14 @@ fn env(name: &str, default: u64) -> u64 {
 struct Histogram {
     counts: Vec<u64>,
     max: u64,
+    refused: u64,
 }
 
 impl Histogram {
-    fn new() -> Self { Self { counts: vec![0; 256], max: 0 } }
+    fn new() -> Self { Self { counts: vec![0; 256], max: 0, refused: 0 } }
     fn bucket(ns: u64) -> usize { if ns < 16 { 0 } else { (((ns as f64 / 16.0).ln() / 1.1f64.ln()) as usize + 1).min(255) } }
     fn record(&mut self, ns: u64) { self.counts[Self::bucket(ns)] += 1; self.max = self.max.max(ns); }
-    fn merge(&mut self, other: &Self) { for (a, b) in self.counts.iter_mut().zip(&other.counts) { *a += b; } self.max = self.max.max(other.max); }
+    fn merge(&mut self, other: &Self) { for (a, b) in self.counts.iter_mut().zip(&other.counts) { *a += b; } self.max = self.max.max(other.max); self.refused += other.refused; }
     fn quantile(&self, q: f64) -> u64 {
     let total: u64 = self.counts.iter().sum();
         let target = (total as f64 * q).ceil() as u64;
@@ -95,6 +96,8 @@ fn order_path_latency_while_the_projection_revalues_holders() {
                     let started = Instant::now();
                     if engine.check_and_reserve_margin(uid, 100).is_ok() {
                         engine.release_order_margin(uid, 100);
+                    } else {
+                        histogram.refused += 1;
                     }
                     histogram.record(started.elapsed().as_nanos() as u64);
                 }
@@ -109,7 +112,7 @@ fn order_path_latency_while_the_projection_revalues_holders() {
     });
     let (passes, pass_total, pass_max) = passes;
     let total: u64 = merged.counts.iter().sum();
-    println!("holders={holders} pass_ms={pass_ms} workers={workers} cores={cores} passes={passes} pass_avg={:?} pass_max={pass_max:?} ops={total} \
+    println!("holders={holders} pass_ms={pass_ms} workers={workers} cores={cores} passes={passes} pass_avg={:?} pass_max={pass_max:?} ops={total} refused={} \
         p50={}ns p99={}ns p99.9={}ns p99.99={}ns max={}ns",
-        pass_total.checked_div(passes.max(1) as u32).unwrap_or_default(), merged.quantile(0.5), merged.quantile(0.99), merged.quantile(0.999), merged.quantile(0.9999), merged.max);
+        pass_total.checked_div(passes.max(1) as u32).unwrap_or_default(), merged.refused, merged.quantile(0.5), merged.quantile(0.99), merged.quantile(0.999), merged.quantile(0.9999), merged.max);
 }

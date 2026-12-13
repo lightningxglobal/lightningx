@@ -163,6 +163,73 @@ def promote_secondary(args, root, env, start, initial, senders, observer, second
     assert published == final, (published, final)
 
 
+def measure_lag(args, wal, rp, topic):
+    """Start sampling; return a function that stops it and prints how long records waited between becoming durable in
+    the primary's WAL and being readable in Redpanda. Durable time of a sequence is when the position file first showed it;
+    arrival is when a tail consumer received the batch. Both clocks are this process's monotonic clock."""
+    import bisect, threading
+    stop = threading.Event()
+    durable = [(0.0, 0)]
+    def poll():
+        last = 0
+        while not stop.is_set():
+            best = last
+            for f in wal.glob('10000.wal*.position'):
+                try:
+                    with open(f, 'rb') as h:
+                        h.seek(40)
+                        raw = h.read(16)
+                except OSError:
+                    continue
+                if len(raw) == 16:
+                    seq = int.from_bytes(raw[:8], 'little')
+                    if seq == (~int.from_bytes(raw[8:], 'little')) & (2**64 - 1):
+                        best = max(best, seq)
+            if best > last:
+                durable.append((time.monotonic(), best))
+                last = best
+            time.sleep(.0005)
+    arrivals = []
+    tail = sp.Popen(['docker', 'exec', rp, 'rpk', 'topic', 'consume', topic, '-o', 'end', '-f', '%v{hex}\\n'],
+                    stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, bufsize=1<<20)
+    def read():
+        for line in tail.stdout:
+            now = time.monotonic()
+            if len(line) >= 56 and line.startswith('574c4231'):  # "WLB1"
+                first = int.from_bytes(bytes.fromhex(line[24:40]), 'little')
+                count = int.from_bytes(bytes.fromhex(line[40:48]), 'little')
+                arrivals.append((now, first, first + count - 1))
+    threads = [threading.Thread(target=poll, daemon=True), threading.Thread(target=read, daemon=True)]
+    for t in threads:
+        t.start()
+    def finish():
+        time.sleep(3)
+        stop.set()
+        tail.terminate()
+        times = [t for t, _ in durable]
+        seqs = [q for _, q in durable]
+        def when(seq):
+            i = bisect.bisect_left(seqs, seq)
+            return times[i] if i < len(times) else None
+        rows = []
+        for t, first, last in arrivals:
+            a, b = when(first), when(last)
+            if a is not None and b is not None:
+                rows.append(((t - a) * 1e3, (t - b) * 1e3, last - first + 1))
+        def pct(values, q):
+            values = sorted(values)
+            return values[min(len(values) - 1, int(len(values) * q))]
+        if not rows:
+            print('lag: no samples', flush=True)
+            return
+        for name, i in (('oldest record in batch', 0), ('newest record in batch', 1)):
+            v = [r[i] for r in rows]
+            print(f'lag durable->redpanda, {name}: batches={len(v)} p50={pct(v,.5):.1f}ms p90={pct(v,.9):.1f}ms p99={pct(v,.99):.1f}ms max={max(v):.1f}ms', flush=True)
+        sizes = [r[2] for r in rows]
+        print(f'batch records p50={pct(sizes,.5)} max={max(sizes)}', flush=True)
+    return finish
+
+
 def drill(args, root, cleanup):
     ipc = root/'ipc'
     if args.ipc_in_shm:
@@ -291,6 +358,9 @@ def drill(args, root, cleanup):
     if args.load:
         rate, count = args.load.split(',')
         wait(lambda: api('status')['BTC_USDT']['a']['accepting'], 'primary accepting')
+        lag = None
+        if args.measure_lag:
+            lag = measure_lag(args, root/'wal', rp, 'matcher-wal-711-BTC_USDT')
         if args.redpanda_outage:
             import threading
             def outage():
@@ -305,6 +375,8 @@ def drill(args, root, cleanup):
         report = sp.check_output([args.probe, 'load', rate, count, '200000', *args.load_cpus.split(',')],
                                  cwd=root, env=env, text=True, timeout=900)
         print(report, end='', flush=True)
+        if lag:
+            lag()
         if args.redpanda_outage:
             # The probe's last command ends the WAL; wait for the publisher to catch up with it.
             wal = root/'wal'
@@ -504,6 +576,7 @@ def main():
     parser.add_argument('--load', metavar='RATE,COUNT', help='only measure: paced mixed load of COUNT commands at RATE per second against the primary')
     parser.add_argument('--ipc-in-shm', action='store_true', help='keep the Aeron directory in /dev/shm while the rest stays under TMPDIR')
     parser.add_argument('--redpanda-outage', type=int, metavar='SECONDS', help='with --redpanda --load: stop Redpanda for SECONDS during the load, then start it again')
+    parser.add_argument('--measure-lag', action='store_true', help='with --redpanda --load: time from a record becoming durable in the WAL to its arrival in Redpanda')
     parser.add_argument('--load-cpus', default='6,10', help='sender,receiver CPUs of --load')
     parser.add_argument('--crash-takeover', action='store_true', help='kill -9 the primary under load, then promote the standby with /takeover')
     parser.add_argument('--cores', help='optional a,b worker CPU numbers')

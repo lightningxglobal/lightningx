@@ -105,6 +105,13 @@
 - **相关代码版本：** main 75115e8（`services/oms/src/bin/desk_server.rs`、`runtime/mod.rs`）。
 - **下一步：** 用户决定是否删除；删除前先确认测试里（如 `test-suite` 中的旧柜台测试）还有多少依赖它。
 
+## P-020 懒估值下行情每 50 ms 变动一次，下单 p50 多约 36 µs，原因未查清（2026-12-13）
+- 状态：未决。
+- 内容：100 万持仓者、i30、88 上三档对比（见 fix/liquidator-blockers 的 docs/perf/2026-12-13-liquidator-lazy-valuation-end-to-end.md）：只种数据 p50 104 µs；加 risk-feed+liquidator 但行情不动 127 µs；行情每 50 ms 动一次 163 µs。按设计行情变动只记价格、每账户每 50 ms 至多重估一次，不该有这么大代价。
+- 背景：n=3；moving 档 p99 有一轮偏高（4357/1888/2233 µs），不稳。
+- 相关代码版本：分支 fix/liquidator-blockers，3fc521e 之后的提交（lbr4 构建）。
+- 下一步：对 still 与 moving 两档用 threadtop.sh 做线程级剖析；怀疑项：共享行情槽位的缓存行来回、OMS 管理线程应用行情、feed/liquidator 进程占 CPU。
+
 ## 已解决
 
 ### R-006 不做：`.published` 按确认数推算位置（原 P-004）

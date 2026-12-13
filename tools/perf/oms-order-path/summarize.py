@@ -24,7 +24,10 @@ for label in labels:
                 "done": r["open_per_second"], "ack50": q["send_to_ack"]["p50"], "ack99": q["send_to_ack"]["p99"],
                 "open50": q["send_to_first_order_update"]["p50"], "open99": q["send_to_first_order_update"]["p99"],
                 "open999": q["send_to_first_order_update"]["p99.9"], "rej": int(r["wire"].get("rejected", 0))})
-cells = sorted({c for c, _ in rows}, key=lambda c: (int(c.split("-")[0][1:]), -int(c.split("-i")[1])))
+def order(c):
+    name, _, variant = c.partition("@")
+    return (int(name.split("-")[0][1:]), -int(name.split("-i")[1]), variant != "plain", int(variant[1:]) if variant.startswith("h") else 0)
+cells = sorted({c for c, _ in rows}, key=order)
 print("| cell | build | n | completed/s | ACK p50 | ACK p99 | OPEN p50 | OPEN p99 | OPEN p99.9 | rejected |")
 print("|---|---|---|---|---|---|---|---|---|---|")
 for c in cells:

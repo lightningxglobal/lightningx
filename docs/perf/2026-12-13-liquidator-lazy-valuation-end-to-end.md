@@ -103,3 +103,20 @@ same method, i30, 1M holders, 0 rejections:
   state to it over Aeron IPC on the order path. A run with the liquidator but without its state channel, or a look at what the OMS
   order threads publish per order, would show it.
 - `movingpin` has n=2 (one cell is missing from the run).
+
+## What the liq-state sweep costs (1M holders, marks not moving, i30)
+
+The OMS refuses to start with a liquidator command channel but no state channel ("external liquidation needs a state channel"),
+so the sweep cannot be switched off by configuration. A measurement-only build (the `liq-state` thread sleeps instead of sweeping;
+branch `exp/no-liq-state`, not kept, not for merge) was run interleaved with the branch head, 3 rounds, 0 rejections:
+
+| build | ACK p50 | ACK p99 | OPEN p50 | OPEN p99 | OPEN p99.9 | orders/s |
+|---|---|---|---|---|---|---|
+| branch head (sweep on) | 122 | 1871 | 128 | 6193 | 22537 | 200,624 |
+| sweep off | 113 | 1837 | 121 | 7646 | 23815 | 206,054 |
+| (reference: seed only, no feed/liquidator) | 96–104 | | | | | |
+
+Reading: the sweep accounts for about 9 µs of the ~25 µs p50 that comes with attaching the liquidator; the other ~12–16 µs
+(sweep off 113 vs seed-only ~100) is still unexplained (liquidator process, command channel, per-order lazy admission read).
+p99 and p99.9 do not move with the sweep in this run (OPEN p99 has one high round, 10 ms, in the sweep-off build).
+Separately, the sweep's design is wrong regardless of its cost: P-021.

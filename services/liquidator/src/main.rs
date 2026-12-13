@@ -185,7 +185,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let count = owner_count.ok_or("liquidator needs OMS_SHARD_COUNT to know whose accounts it holds")?;
     let db_url = std::env::var("LIQUIDATOR_DB_URL").map_err(|_| "liquidator needs LIQUIDATOR_DB_URL")?;
-    let db_runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    // One worker: start-up reads the baseline on a spawned task while this thread keeps draining the stream.
+    let db_runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let pool = db_runtime.block_on(sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&db_url))?;
     let symbols: Vec<([u8; 16], i64)> = catalog.instruments().map(|(_, symbol)| {
         let name = String::from_utf8_lossy(&symbol).trim_end_matches('\0').to_owned();

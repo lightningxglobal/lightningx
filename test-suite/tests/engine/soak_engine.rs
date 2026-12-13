@@ -67,6 +67,34 @@ fn assert_engine_alive(engine: &mut ProcGuard, during: &str) {
     }
 }
 
+/// What the engine's threads were doing: name, state, CPU ticks, kernel
+/// wait point. Printed when the soak cannot publish, so a stuck engine can be
+/// told from a slow one.
+fn engine_state(pid: u32) -> String {
+    let mut out = format!("engine {pid} threads:\n");
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return out + "  (no /proc)\n";
+    };
+    for t in dir.flatten() {
+        let p = t.path();
+        let rd = |f: &str| std::fs::read_to_string(p.join(f)).unwrap_or_default();
+        let stat = rd("stat");
+        // fields after the ")" closing the comm: state is first, utime 12th, stime 13th
+        let after = stat.rsplit_once(')').map(|x| x.1).unwrap_or("");
+        let f: Vec<&str> = after.split_whitespace().collect();
+        out += &format!(
+            "  {:<16} state={} utime={} stime={} cpu={} wchan={}\n",
+            rd("comm").trim(),
+            f.first().unwrap_or(&"?"),
+            f.get(11).unwrap_or(&"?"),
+            f.get(12).unwrap_or(&"?"),
+            f.get(36).unwrap_or(&"?"),
+            rd("wchan").trim()
+        );
+    }
+    out
+}
+
 fn spawn_engine(aeron_dir: &str, control: &str) -> std::io::Result<ProcGuard> {
     let mut cmd = Command::new(service_bin::path("exchange-engine"));
     cmd.env("DATABASE_URL", pg_url())
@@ -196,11 +224,27 @@ async fn engine_does_not_degrade_under_sustained_load() {
             next_id += 1;
             let side = if placed % 2 == 0 { Side::Buy } else { Side::Sell };
             let price = if side == Side::Buy { 100 + (placed as i64 % 100) } else { 100_000 + (placed as i64 % 100) };
-            wait_for("publish", Duration::from_secs(5), || {
+            let stuck_since = Instant::now();
+            let mut last_err = String::new();
+            loop {
                 assert_engine_alive(&mut engine, "the soak");
                 client.do_work();
-                order_pub.publish_new_order(&order(id, side, price, 5, resp_stream, TimeInForce::GTC)).ok()
-            });
+                match order_pub.publish_new_order(&order(id, side, price, 5, resp_stream, TimeInForce::GTC)) {
+                    Ok(()) => break,
+                    Err(e) => last_err = format!("{e:?}"),
+                }
+                // Keep reading the replies while waiting: a reader that
+                // stops makes the engine's reply stream back up.
+                updates.do_work();
+                while updates.poll().is_some() {}
+                if stuck_since.elapsed() > Duration::from_secs(5) {
+                    panic!(
+                        "timed out waiting for publish after {placed} orders; last error {last_err}\n{}",
+                        engine_state(engine_pid)
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
             live.push_back(id);
             placed += 1;
 

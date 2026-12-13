@@ -549,6 +549,13 @@ An unavailable quote blocks liquidator decisions and the OMS recheck of external
 liquidation commands. OMS exposes read-only status at `GET /mgmt/v1/mark-prices`
 and `GET /mgmt/v1/health`.
 
+The OMS applies first-mark and ordinary jump bands to gRPC quotes. A disputed quote
+keeps the last accepted price and blocks mark-dependent withdrawals. A large move
+requires three agreeing updates across at least `MARK_CONFIRM_MIN_MS`. Per-source
+sequence checks prevent replay from counting toward confirmation. The management
+bearer token authorizes `DELETE /mgmt/v1/mark-prices/:symbol/reference` to release
+the band for the next valid quote of that symbol.
+
 The included [test risk-feed](services/risk-feed/README.md) serves an ordered
 fixture. Configure a real price source before using the direct feed for live trading.
 Standalone desk mode continues to use its existing depth-derived marks.
@@ -568,6 +575,10 @@ Account- and transfer-related settings (not a complete list).
 | `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). Its mid is the single desk's mark-price feed; split OMS marks come from `RISK_FEED_GRPC_URL` |
 | `RISK_FEED_GRPC_URL` | `oms`, `liquidator` | Direct gRPC mark feed endpoint |
 | `MARK_STALE_MS` | `oms` | Maximum eligible mark age in milliseconds. The direct gRPC feed also enforces its 500 ms lease |
+| `MARK_MAX_JUMP_BPS` | `oms` | Ordinary jump band and agreement band for confirmations. Default `1000` |
+| `MARK_FIRST_JUMP_BPS` | `oms` | Jump band against the engine anchor at startup or after the last accepted quote ages out. Default `1000` |
+| `MARK_CONFIRM_MIN_MS` | `oms` | Minimum elapsed time for a large-move confirmation. Default `10000` |
+| `MARK_CONFIRM_MAX_BPS` | `oms` | Largest move that confirmation can accept. Default `5000` |
 | `TEST_ENDPOINTS` | `desk-server`, `oms`, `gateway` | `1`: enable `POST /api/debug/mark-price` |
 | `WITHDRAW_FEE_ATOMS` | `desk-server`, `oms` | Flat withdrawal fee added to the amount and frozen with it; default `100000000` (1 USDT) |
 | `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`, `/mgmt/v1/mark-prices`); unset = not served; set but unusable (short token, bind failure) = the OMS exits |

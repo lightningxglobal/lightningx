@@ -20,8 +20,12 @@ message GetMarkPricesResponse {
 }
 
 message MarkPrice {
+  // Position in the feed's ordered history, used by the transport cursor.
   uint64 sequence = 1;
   string symbol = 2;
   // Fixed-point price with eight decimal places. Zero marks it unavailable.
   int64 price_atoms = 3;
+  string source = 4;
+  // Strictly increasing for each (source, symbol) within a provider instance.
+  uint64 source_sequence = 5;
 }

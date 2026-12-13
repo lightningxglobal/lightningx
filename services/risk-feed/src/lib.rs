@@ -18,6 +18,8 @@ use proto::{
 struct FixtureMark {
     symbol: String,
     price_atoms: i64,
+    source: Option<String>,
+    source_sequence: Option<u64>,
 }
 
 struct FixtureFeed {
@@ -54,6 +56,8 @@ impl MarkFeed for FixtureFeed {
                 sequence: index as u64 + 1,
                 symbol: mark.symbol,
                 price_atoms: mark.price_atoms,
+                source: mark.source.unwrap_or_else(|| "risk-feed".into()),
+                source_sequence: mark.source_sequence.unwrap_or(index as u64 + 1),
             });
         let marks = if snapshot {
             let mut latest = BTreeMap::new();

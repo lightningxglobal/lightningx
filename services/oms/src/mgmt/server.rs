@@ -10,7 +10,7 @@ use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{delete, get};
 use axum::{Json, Router};
 use crossbeam_queue::ArrayQueue;
 use lightning_domain::risk::RiskEngine;
@@ -125,7 +125,7 @@ pub(super) struct Ctx {
     pub(super) dispatch: Arc<Dispatch>,
     shard: u16,
     shards: OmsShardMap,
-    pub(super) marks: super::marks::Marks,
+    pub(super) marks: Arc<super::marks::Marks>,
 }
 
 impl Ctx {
@@ -269,6 +269,7 @@ fn router(ctx: Arc<Ctx>, token: Arc<str>) -> Router {
         )
         .route("/mgmt/v1/trading-account", get(trading_account))
         .route("/mgmt/v1/mark-prices", get(super::marks::get_marks))
+        .route("/mgmt/v1/mark-prices/:symbol/reference", delete(super::marks::release_reference))
         .layer(middleware::from_fn_with_state(token, require_token))
         .with_state(ctx)
 }
@@ -317,7 +318,8 @@ async fn listen(ctx: Arc<Ctx>) {
 }
 
 /// Body of the `oms-mgmt` thread.
-pub(super) async fn run(config: Config, state: AppState, queues: MgmtQueues, database_url: String) {
+pub(super) async fn run(config: Config, state: AppState, queues: MgmtQueues, database_url: String,
+    marks: Arc<super::marks::Marks>) {
     let db = match lightning_infra::db::create_pool_sized(&database_url, 2).await {
         Ok(db) => db,
         Err(error) => {
@@ -336,7 +338,6 @@ pub(super) async fn run(config: Config, state: AppState, queues: MgmtQueues, dat
     });
     tokio::spawn(drain_results(db.clone(), queues.results, waiters));
     let (transfers, engine) = (state.transfers, state.risk_engine);
-    let marks = super::marks::Marks::from_env();
     let ctx = Arc::new(Ctx {
         transfers,
         engine,
@@ -464,7 +465,7 @@ mod tests {
         });
         tokio::spawn(drain_results(pg.clone(), queues.results, waiters));
         let shards = OmsShardMap::new(2).unwrap();
-        let marks = Marks::default();
+        let marks = Arc::new(Marks::new("BTC_USDT"));
         let ctx = Arc::new(Ctx {
             transfers,
             engine: engine.clone(),
@@ -586,7 +587,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mark_management_route_is_read_only() {
+    async fn mark_management_allows_read_and_reference_reset_only() {
         let queues = MgmtQueues::new(1);
         let ctx = Arc::new(Ctx {
             transfers: Arc::new(TransferService::new(crate::gateway_link::new_user_locks(), Default::default())),
@@ -599,7 +600,7 @@ mod tests {
             }),
             shard: 0,
             shards: OmsShardMap::new(1).unwrap(),
-            marks: Marks::default(),
+            marks: Arc::new(Marks::new("BTC_USDT")),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mgmt/v1/mark-prices", listener.local_addr().unwrap());
@@ -610,6 +611,19 @@ mod tests {
             }).await.unwrap();
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reset = format!("{url}/UNKNOWN/reference");
+        assert_eq!(
+            client.delete(&reset).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+        );
+        assert_eq!(
+            client.delete(reset).bearer_auth(TOKEN).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+        );
+        let reset = format!("{url}/BTC_USDT/reference");
+        let response = client.delete(reset).bearer_auth(TOKEN).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap(), json!({"released": "BTC_USDT"}));
         let response = client.post(&url).bearer_auth(TOKEN).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         let response = client.get(url).bearer_auth(TOKEN).send().await.unwrap();

@@ -5486,11 +5486,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             })?;
     }
 
+    let marks = Arc::new(crate::mgmt::Marks::new(&configured));
     if let Some((shard, count)) = oms_shard {
         anyhow::ensure!(liquidation_transport.is_none() || std::env::var("RISK_FEED_GRPC_URL").is_ok(),
             "external liquidation requires RISK_FEED_GRPC_URL");
         state.risk_engine.set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
-        crate::mgmt::start_mark_feed(state.risk_engine.clone(), &configured)?;
+        crate::mgmt::start_mark_feed(state.risk_engine.clone(), marks.clone())?;
         let mark_age = std::time::Duration::from_secs(mark_freeze_threshold_secs);
         liquidator_link::start_shadow(state.risk_engine.clone(), user_locks.clone(), shard,
             count, &configured, mark_age)?;
@@ -6001,7 +6002,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         // Transfers reach the workers through their management queues.
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
         crate::gateway_link::start(config.clone(), state.clone(), is_owner, mgmt.clone()).await?;
-        crate::mgmt::start(config, state, mgmt, database_url)?;
+        crate::mgmt::start(config, state, mgmt, database_url, marks)?;
         tokio::signal::ctrl_c().await?;
         return Ok(());
     }

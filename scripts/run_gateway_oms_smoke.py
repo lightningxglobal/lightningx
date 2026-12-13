@@ -716,6 +716,8 @@ def main():
             maker = place_order(6, "BTC_USDT", "buy", "101", "1")
             wait_for(lambda: sql(f"SELECT count(*) FROM orders WHERE id IN ({btc_bid},{eth_bid},{maker}) AND status=2") == "3",
                      "both user orders and the opposing bid to rest", child_processes)
+            # Walk the guard's normal band before publishing the final low.
+            publish_mark(100)
             stressed_mark = publish_mark(90)
             wait_for(lambda: all(mark_applied(port, stressed_mark) for port in (mgmt0, mgmt1)),
                      "both OMSes pulled the stressed mark", child_processes)

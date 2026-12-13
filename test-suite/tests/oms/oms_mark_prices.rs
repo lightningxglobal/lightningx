@@ -114,6 +114,24 @@ async fn transfer_out(http: &reqwest::Client, user: i64, amount: i64, client: &s
     response.json().await.expect("transfer json")
 }
 
+fn write_marks(fixture: &std::path::Path, history: &[Value]) {
+    let writing = fixture.with_extension("new");
+    std::fs::write(&writing, serde_json::to_vec(history).unwrap()).unwrap();
+    std::fs::rename(writing, fixture).unwrap();
+}
+
+async fn wait_mark(http: &reqwest::Client, atoms: i64, fresh: bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let marks = get(http, "/mgmt/v1/mark-prices").await;
+        if marks["marks"][0]["price_atoms"] == atoms && marks["marks"][0]["fresh"] == fresh {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "expected mark {atoms} ({fresh}): {marks}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// A shard-0 user (even id) with an empty wallet, a trading account and
 /// one BTC long, all seeded before the OMS boots and hydrates them.
 async fn seeded_user(pg: &PgPool, run: &str) -> i64 {
@@ -191,10 +209,11 @@ async fn grpc_marks_gate_transfers_out() {
     let fixture = temp.path().join("marks.json");
     std::fs::write(&fixture, "[]").unwrap();
     let feed_addr = format!("127.0.0.1:{FEED_PORT}");
-    let feed = spawn("risk-feed", &aeron_dir, &control, &[
+    let feed_config = [
         ("RISK_FEED_GRPC_ADDR", feed_addr.clone()),
         ("RISK_FEED_TEST_MARKS_FILE", fixture.display().to_string()),
-    ]);
+    ];
+    let feed = spawn("risk-feed", &aeron_dir, &control, &feed_config);
     let _oms = spawn(
         "oms",
         &aeron_dir,
@@ -224,9 +243,8 @@ async fn grpc_marks_gate_transfers_out() {
     );
 
     let price_atoms = ENTRY_TICKS * 101 / 100 * 1_000_000;
-    let writing = fixture.with_extension("new");
-    std::fs::write(&writing, json!([{"symbol": SYMBOL, "price_atoms": price_atoms}]).to_string()).unwrap();
-    std::fs::rename(writing, &fixture).unwrap();
+    let mut history = vec![json!({"symbol": SYMBOL, "price_atoms": price_atoms})];
+    write_marks(&fixture, &history);
     let path = format!("/mgmt/v1/trading-account?user_id={user}");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let account = loop {
@@ -253,6 +271,28 @@ async fn grpc_marks_gate_transfers_out() {
     let out = transfer_out(&http, user, 10 * ONE_USDT, "out-marked").await;
     assert_ne!(out["status"], "rejected", "{out}");
 
+    let far_price = price_atoms * 2;
+    history.push(json!({"symbol": SYMBOL, "price_atoms": far_price}));
+    write_marks(&fixture, &history);
+    wait_mark(&http, price_atoms, false).await;
+    let disputed = transfer_out(&http, user, ONE_USDT, "out-disputed").await;
+    assert_eq!(disputed["reject_reason"], "no_mark_price");
+
+    let reference = url(&format!("/mgmt/v1/mark-prices/{SYMBOL}/reference"));
+    let reset = http.delete(&reference).send().await.unwrap();
+    assert_eq!(reset.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let reset = http.delete(reference).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(reset.status(), reqwest::StatusCode::OK);
+    // Replaying the rejected seq and then publishing an unavailable quote
+    // leaves the release pending for the next valid positive quote.
+    history.push(json!({"symbol": SYMBOL, "price_atoms": far_price, "source_sequence": 2}));
+    history.push(json!({"symbol": SYMBOL, "price_atoms": 0}));
+    write_marks(&fixture, &history);
+    wait_mark(&http, price_atoms, false).await;
+    history.push(json!({"symbol": SYMBOL, "price_atoms": far_price}));
+    write_marks(&fixture, &history);
+    wait_mark(&http, far_price, true).await;
+
     drop(feed);
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while get(&http, "/mgmt/v1/health").await["marks_fresh"] == true {
@@ -270,6 +310,8 @@ async fn grpc_marks_gate_transfers_out() {
         (&stale["status"], &stale["reject_reason"]),
         (&json!("rejected"), &json!("no_mark_price"))
     );
+    let _reconnected_feed = spawn("risk-feed", &aeron_dir, &control, &feed_config);
+    wait_mark(&http, far_price, true).await;
 
     for sql in [
         "DELETE FROM transfers WHERE user_id = $1",

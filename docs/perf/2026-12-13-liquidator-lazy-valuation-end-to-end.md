@@ -44,3 +44,20 @@ round, cell repeated when foreign CPU > 50 %. Mark mover thread: new mark every 
 - Liquidation actually firing and ADL (the mark mover is flat-ish; no account crosses maintenance margin).
 - Only 3 rounds (1 valid lbef sample at 1M); the 1M lbef deltas are single-sample.
 - risk-feed is a fixture (see the merge note).
+
+## Control: holder rows only (no feed, no liquidator, no mark moves)
+
+`tools/perf/oms-order-path/rounds-seed.sh lbr3 "100000 1000000" 3` (`OMS_BENCH_MARKS=seed`), same method, i30, 3 rounds,
+build lbr3 = this branch head. Isolates what the size of the account data does to order latency.
+
+| cell | n | orders/s | ACK p50 | ACK p99 | OPEN p50 | OPEN p99 | OPEN p99.9 | rejected |
+|---|---|---|---|---|---|---|---|---|
+| @s0 | 3 | 213,371 | 88 | 1275 | 94 | 6715 | 22165 | 0 |
+| @s100000 | 3 | 208,296 | 103 | 1616 | 110 | 6700 | 22815 | 0 |
+| @s1000000 | 3 | 208,225 | 102 | 1435 | 109 | 6726 | 22806 | 0 |
+
+Reading: seeding rows alone costs about +14 µs p50 (88 → 103) and the cost does **not** grow from 100k to 1M rows. So the
+rise to 139 µs (100k) and 170 µs (1M) in the table above is not the data size. It appears only with the feed, the liquidator and
+the 50 ms mark moves running. The control does not say which of the three it is, and the lazy order path
+(a per-order feed-slot read and admission) is also in that set; not separated yet. (The `@s0` p50 of 88 vs 100 for the `@plain`
+cell above is day-to-day / build difference, so only compare within one table.)

@@ -279,7 +279,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let now = Instant::now();
-        if adl_dirty.get() || now.duration_since(last_adl_run) >= Duration::from_millis(100) {
+        // At most every 100 ms: every account event marks ADL dirty, and each run walks every account.
+        if now.duration_since(last_adl_run) >= Duration::from_millis(100) {
             run_adl(now);
             last_adl_run = now;
         }

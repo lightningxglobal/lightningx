@@ -55,6 +55,7 @@ pub fn restore_account(
         // after hydration.
         mark_price_ever_updated: false,
         adl_reservation: None,
+        admission_key: AtomicU64::new(0),
         version: AtomicU64::new(version),
     }
 }

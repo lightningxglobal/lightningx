@@ -52,7 +52,9 @@ fn order_path_latency_while_the_projection_revalues_holders() {
     let workers = env("WORKERS", 4);
     // Gap between a worker's orders. 0 is a tight loop, which starves the projection's write lock and is not a real order rate.
     let pace_ns = env("PACE_NS", 10_000);
+    let lazy = env("LAZY", 0) == 1;
     let engine = RiskEngine::new();
+    if lazy { engine.enable_lazy_valuation(vec![SYMBOL]); }
     // Users 1..=holders hold a long position; the workers place orders as the same users, so they
     // read the same shards the projection writes.
     for uid in 1..=holders {
@@ -76,7 +78,7 @@ fn order_path_latency_while_the_projection_revalues_holders() {
                     let started = Instant::now();
                     price = if price == 100_000 { 100_010 } else { 100_000 };
                     engine.set_mark_price(SYMBOL, price, SCALE);
-                    engine.update_external_admission();
+                    if !lazy { engine.update_external_admission(); }
                     passes += 1;
                     let took = started.elapsed();
                     pass_total += took;
@@ -116,7 +118,7 @@ fn order_path_latency_while_the_projection_revalues_holders() {
     });
     let (passes, pass_total, pass_max) = passes;
     let total: u64 = merged.counts.iter().sum();
-    println!("holders={holders} pass_ms={pass_ms} workers={workers} pace_ns={pace_ns} cores={cores} passes={passes} pass_avg={:?} pass_max={pass_max:?} ops={total} refused={} \
+    println!("lazy={lazy} holders={holders} pass_ms={pass_ms} workers={workers} pace_ns={pace_ns} cores={cores} passes={passes} pass_avg={:?} pass_max={pass_max:?} ops={total} refused={} \
         p50={}ns p99={}ns p99.9={}ns p99.99={}ns max={}ns",
         pass_total.checked_div(passes.max(1) as u32).unwrap_or_default(), merged.refused, merged.quantile(0.5), merged.quantile(0.99), merged.quantile(0.999), merged.quantile(0.9999), merged.max);
 }

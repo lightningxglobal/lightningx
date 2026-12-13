@@ -42,6 +42,16 @@ pub struct RiskEngine {
     /// the latest dispute is applied, the symbol counts as having no mark
     /// for transfers out and the account view. Liquidation ignores it.
     mark_disputes: DashMap<[u8; 16], (u64, bool)>,
+    /// OMS with an external liquidator: a mark change only records the mark. Positions are
+    /// valued from the marks when read (`refresh_admission`, `account_view`), so a price
+    /// change costs O(1) however many accounts hold the symbol.
+    lazy_valuation: std::sync::atomic::AtomicBool,
+    /// Bumped by every mark change in lazy mode; part of the per-account admission cache key.
+    mark_generation: AtomicU64,
+    /// The symbols a lazy-mode account can hold, so admission probes them instead of walking the holder index.
+    lazy_symbols: std::sync::OnceLock<Vec<[u8; 16]>>,
+    /// Origin of the 16 ms buckets in the admission cache key.
+    started: Instant,
 }
 
 /// Where a symbol's mark last came from.
@@ -90,11 +100,27 @@ impl RiskEngine {
             mark_updated_symbols: DashMap::new(),
             mark_stale_after_ms: AtomicU64::new(DEFAULT_MARK_STALE_MS),
             mark_disputes: DashMap::new(),
+            lazy_valuation: std::sync::atomic::AtomicBool::new(false),
+            mark_generation: AtomicU64::new(0),
+            lazy_symbols: std::sync::OnceLock::new(),
+            started: Instant::now(),
         })
     }
 
     pub fn attach_feed_marks(&self, marks: Arc<super::mark_snapshot::FeedMarks>) -> Result<(), &'static str> {
         self.feed_marks.set(marks).map_err(|_| "mark feed already attached")
+    }
+
+    /// Switch to valuing positions from the marks when read. Call once at start-up, before
+    /// any mark arrives; the stored per-position and per-account uPnL then stay as the last
+    /// fill left them (consistent with each other, not current).
+    pub fn enable_lazy_valuation(&self, symbols: Vec<[u8; 16]>) {
+        let _ = self.lazy_symbols.set(symbols);
+        self.lazy_valuation.store(true, Ordering::Relaxed);
+    }
+
+    pub fn lazy_valuation(&self) -> bool {
+        self.lazy_valuation.load(Ordering::Relaxed)
     }
 
     pub fn has_feed_marks(&self) -> bool {

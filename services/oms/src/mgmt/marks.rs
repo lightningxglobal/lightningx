@@ -235,12 +235,16 @@ pub(crate) fn start_mark_feed(
             projection.insert(id, (key, rules.notional_scale));
         }
     }
+    if external_liquidation {
+        // A mark change then only records the mark; each account is valued and its admission
+        // decided where it is read, so nothing here walks the holders.
+        engine.enable_lazy_valuation(projection.values().map(|(key, _)| *key).collect());
+    }
     let projection_feed = feed.clone();
     let projection_engine = engine.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut admission_at = Instant::now();
         loop {
             tick.tick().await;
             projection_feed.snapshots.drain_changes(|id| {
@@ -248,10 +252,6 @@ pub(crate) fn start_mark_feed(
                     projection_engine.apply_feed_projection(key, scale);
                 }
             });
-            if external_liquidation && admission_at.elapsed() >= Duration::from_millis(10) {
-                projection_engine.update_external_admission();
-                admission_at = Instant::now();
-            }
         }
     });
     std::thread::Builder::new()

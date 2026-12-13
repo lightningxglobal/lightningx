@@ -2413,3 +2413,64 @@ fn adl_reservation_blocks_mutations_and_only_its_own_resolution_releases_it() {
     assert!(engine.release_adl_account(uid, next));
     assert_eq!(engine.check_and_reserve_margin(uid, 1), Ok(1));
 }
+
+mod lazy_valuation {
+    use super::*;
+
+    /// Two engines with the same long position; one values eagerly, the other when read.
+    fn pair() -> (Arc<RiskEngine>, Arc<RiskEngine>, i64) {
+        let engines = [RiskEngine::new(), RiskEngine::new()];
+        for engine in &engines {
+            engine.initialize_account(7, 100_000 * A);
+            engine.check_and_reserve_margin(7, 20_000 * A).unwrap();
+            engine.on_fill(7, btc_sym(), Side::Buy, 5_000_000, 100_000, 20_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+        }
+        engines[1].enable_lazy_valuation(vec![btc_sym()]);
+        let [eager, lazy] = engines;
+        (eager, lazy, 7)
+    }
+
+    #[test]
+    fn a_mark_change_leaves_the_stored_values_and_the_view_still_follows_the_mark() {
+        let (eager, lazy, uid) = pair();
+        for engine in [&eager, &lazy] {
+            engine.set_mark_price(btc_sym(), 4_900_000, NOTIONAL_SCALE);
+        }
+        assert_ne!(eager.accounts.get(&uid).unwrap().unrealized_pnl, 0);
+        assert_eq!(lazy.accounts.get(&uid).unwrap().unrealized_pnl, 0, "lazy mode must not revalue on a mark change");
+        let (e, l) = (eager.account_view(uid).unwrap(), lazy.account_view(uid).unwrap());
+        assert_eq!((l.equity, l.unrealized_pnl, l.transferable), (e.equity, e.unrealized_pnl, e.transferable));
+        let position = lazy.positions.get(&(uid, btc_sym())).unwrap().clone();
+        assert_eq!(lazy.position_at_mark(&position), (4_900_000, e.unrealized_pnl));
+    }
+
+    #[test]
+    fn admission_follows_the_mark_at_order_entry_without_any_sweep() {
+        let (_, lazy, uid) = pair();
+        lazy.set_mark_price(btc_sym(), 5_000_000, NOTIONAL_SCALE);
+        assert!(lazy.check_and_reserve_margin(uid, 1).is_ok());
+        lazy.release_order_margin(uid, 1);
+        // Down far enough that equity is below maintenance.
+        lazy.set_mark_price(btc_sym(), 4_000_000, NOTIONAL_SCALE);
+        assert_eq!(lazy.check_and_reserve_margin(uid, 1), Err(lightning_model::OrderReason::AccountRestricted));
+        // The price recovers: the same user is admitted again, nothing else ran.
+        lazy.set_mark_price(btc_sym(), 5_000_000, NOTIONAL_SCALE);
+        assert!(lazy.check_and_reserve_margin(uid, 1).is_ok());
+    }
+
+    #[test]
+    fn lazy_admission_equals_the_eager_sweep_over_a_price_walk() {
+        let (eager, lazy, uid) = pair();
+        let mut state = 99u64;
+        for _ in 0..300 {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            let price = 3_800_000 + (state % 1_400_000) as i64;
+            for engine in [&eager, &lazy] {
+                engine.set_mark_price(btc_sym(), price, NOTIONAL_SCALE);
+            }
+            eager.update_external_admission();
+            lazy.refresh_admission(uid);
+            assert_eq!(eager.accounts.get(&uid).unwrap().status, lazy.accounts.get(&uid).unwrap().status, "price {price}");
+        }
+    }
+}

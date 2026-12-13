@@ -99,6 +99,16 @@ impl RiskEngine {
         Some(mark)
     }
 
+    /// A position's mark and unrealized PnL from the live mark: what the stored fields hold when
+    /// valuation is eager, and the only current value when it is lazy.
+    pub fn position_at_mark(&self, position: &PositionRiskState) -> (i64, i64) {
+        match self.mark_updated_symbols.get(&position.symbol).map(|m| *m) {
+            Some(mark) => (mark.price_ticks, calc::pnl_from_cost_atoms(position.side, position.qty_lots,
+                position.cost_atoms, mark.price_ticks, mark.notional_scale)),
+            None => (position.mark_price_ticks, position.unrealized_pnl),
+        }
+    }
+
     /// Whether any held symbol has no usable mark.
     fn holds_unmarked_symbol(&self, user_id: i64) -> bool {
         self.held_symbols(user_id)
@@ -156,6 +166,9 @@ impl RiskEngine {
     }
 
     pub fn account_view(&self, user_id: i64) -> Option<AccountView> {
+        if self.lazy_valuation() {
+            self.refresh_admission(user_id);
+        }
         let (upnl, cross_upnl, unmarked) = self.positions_upnl(user_id);
         let acct = self.accounts.get(&user_id)?;
         let available = acct.available_margin.load(Ordering::Relaxed);
@@ -186,7 +199,7 @@ impl RiskEngine {
     /// it reports 0, as the transfer would refuse.
     pub fn stored_account_view(&self, user_id: i64) -> Option<AccountView> {
         // Read before the account guard (lock order).
-        if self.isolated_markets.get().is_some_and(|m| m.contains_key(&user_id)) {
+        if self.lazy_valuation() || self.isolated_markets.get().is_some_and(|m| m.contains_key(&user_id)) {
             return self.account_view(user_id);
         }
         let unmarked = self.holds_unmarked_symbol(user_id);
@@ -258,6 +271,9 @@ impl RiskEngine {
         // Read before the account guard (lock order). A mark update landing
         // in between only shifts uPnL by that tick's move.
         let (_, cross_upnl, unmarked) = self.positions_upnl(user_id);
+        if self.lazy_valuation() {
+            self.refresh_admission(user_id);
+        }
         let Some(mut acct) = self.accounts.get_mut(&user_id) else {
             return Err(TransferRejectReason::UnknownAccount);
         };

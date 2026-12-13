@@ -49,6 +49,9 @@ pub struct AccountRiskState {
     /// any of this account's symbols. run_risk_tick() skips unhydrated accounts.
     pub mark_price_ever_updated: bool,
     pub(super) adl_reservation: Option<Box<AdlReservation>>,
+    /// Lazy valuation: (mark generation, 16 ms bucket, status) at which admission was last found
+    /// unchanged; equal now means nothing it depends on moved. 0 = never.
+    pub(super) admission_key: AtomicU64,
     /// Bumped once per persisted snapshot (funding settlement leaves it
     /// alone: it is a relative delta). pg-writer only applies a
     /// snapshot whose version is newer than the row's, so a stale frame
@@ -164,6 +167,7 @@ impl AccountRiskState {
             liquidation_blocked: false,
             mark_price_ever_updated: false,
             adl_reservation: None,
+            admission_key: AtomicU64::new(0),
             version: AtomicU64::new(0),
         }
     }

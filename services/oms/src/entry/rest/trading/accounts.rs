@@ -95,6 +95,7 @@ pub(crate) async fn handle_positions(
         let Some(position) = s.risk_engine.positions.get(&(user_id, key)) else {
             continue;
         };
+        let (mark_ticks, upnl) = s.risk_engine.position_at_mark(&position);
         // Listed: valid_symbols comes from SYMBOLS, checked at boot.
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
         // Decimal strings (D2), as the query service answers; null only on
@@ -110,9 +111,9 @@ pub(crate) async fn handle_positions(
             "side": position.side.as_db_str(),
             "quantity": rules.lots_to_quantity_atoms(position.qty_lots).ok().map(AmountAtoms::to_decimal_string),
             "entry_price": price(position.entry_price_ticks),
-            "mark_price": price(position.mark_price_ticks),
+            "mark_price": price(mark_ticks),
             "liquidation_price": price(position.liquidation_price_ticks),
-            "unrealized_pnl": AmountAtoms::from_atoms(position.unrealized_pnl).to_decimal_string(),
+            "unrealized_pnl": AmountAtoms::from_atoms(upnl).to_decimal_string(),
             "used_margin": AmountAtoms::from_atoms(position.initial_margin).to_decimal_string(),
             "leverage": position.leverage,
         }));

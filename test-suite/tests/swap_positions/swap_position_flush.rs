@@ -213,3 +213,60 @@ async fn margin_frames_flush_exactly_once() {
 
     cleanup(&pg, user).await;
 }
+
+#[tokio::test]
+async fn position_upsert_flush_persists_liquidation_inputs() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let _ = sqlx::query("DELETE FROM persist_checkpoints WHERE publisher_id = $1")
+        .bind(PUBLISHER as i32)
+        .execute(&pg)
+        .await;
+    let user = make_user(&pg).await;
+
+    let mut with_inputs = PositionUpsertPayload {
+        user_id: user,
+        symbol: pack_str("BTC_USDT"),
+        side: 0,
+        leverage: 10,
+        trading_account_no: 0,
+        _pad: [0; 4],
+        qty_lots: 5,
+        entry_price_ticks: 50_000,
+        used_margin_atoms: 1_000,
+        cost_atoms: 10_000,
+        maintenance_atoms: 321,
+        bankruptcy_price_ticks: 45_000,
+        remainder_order_id: 99,
+        remainder_qty_lots: 4,
+    };
+    let mut batch = PgWriteBatch::new();
+    batch.push(&seq(PersistFrame::position_upsert(with_inputs), 1));
+    batch.flush(&pg).await.expect("flush 1");
+
+    let read = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT maintenance_atoms, bankruptcy_price_ticks, remainder_order_id, remainder_qty_lots
+               FROM positions WHERE user_id = $1 AND symbol = 'BTC_USDT'",
+        )
+        .bind(user)
+        .fetch_one(&pg)
+        .await
+        .expect("position row")
+    };
+    assert_eq!(read().await, (321, 45_000, 99, 4));
+
+    // A later frame overwrites all four, including back to "absent".
+    with_inputs.maintenance_atoms = 400;
+    with_inputs.bankruptcy_price_ticks = 44_000;
+    with_inputs.remainder_order_id = 0;
+    with_inputs.remainder_qty_lots = 0;
+    let mut batch = PgWriteBatch::new();
+    batch.push(&seq(PersistFrame::position_upsert(with_inputs), 2));
+    batch.flush(&pg).await.expect("flush 2");
+    assert_eq!(read().await, (400, 44_000, 0, 0));
+
+    cleanup(&pg, user).await;
+}

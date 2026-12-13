@@ -93,6 +93,10 @@ impl PgWriteBatch {
                         leverage: p.leverage as i16,
                         used_margin_atoms: p.used_margin_atoms,
                         cost_atoms: p.cost_atoms,
+                        maintenance_atoms: p.maintenance_atoms,
+                        bankruptcy_price_ticks: p.bankruptcy_price_ticks,
+                        remainder_order_id: p.remainder_order_id as i64,
+                        remainder_qty_lots: p.remainder_qty_lots,
                     });
                     true
                 }

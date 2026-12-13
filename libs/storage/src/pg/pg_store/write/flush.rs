@@ -489,6 +489,10 @@ pub(crate) async fn flush_positions(
     let mut up_lev: Vec<i16> = Vec::new();
     let mut up_margin = Vec::new();
     let mut up_cost = Vec::new();
+    let mut up_maint = Vec::new();
+    let mut up_bankrupt = Vec::new();
+    let mut up_rem_id = Vec::new();
+    let mut up_rem_qty = Vec::new();
     let mut del_user = Vec::new();
     let mut del_symbol: Vec<String> = Vec::new();
     for i in keep_idx {
@@ -502,6 +506,10 @@ pub(crate) async fn flush_positions(
                 leverage,
                 used_margin_atoms,
                 cost_atoms,
+                maintenance_atoms,
+                bankruptcy_price_ticks,
+                remainder_order_id,
+                remainder_qty_lots,
             } => {
                 up_user.push(*user_id);
                 up_symbol.push(symbol.clone());
@@ -511,6 +519,10 @@ pub(crate) async fn flush_positions(
                 up_lev.push(*leverage);
                 up_margin.push(*used_margin_atoms);
                 up_cost.push(*cost_atoms);
+                up_maint.push(*maintenance_atoms);
+                up_bankrupt.push(*bankruptcy_price_ticks);
+                up_rem_id.push(*remainder_order_id);
+                up_rem_qty.push(*remainder_qty_lots);
             }
             PositionOp::Delete { user_id, symbol } => {
                 del_user.push(*user_id);
@@ -525,12 +537,15 @@ pub(crate) async fn flush_positions(
             r#"
             INSERT INTO positions
                 (user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
-                 used_margin_atoms, cost_atoms, updated_at)
+                 used_margin_atoms, cost_atoms, maintenance_atoms, bankruptcy_price_ticks,
+                 remainder_order_id, remainder_qty_lots, updated_at)
             SELECT *, NOW() FROM UNNEST(
                 $1::bigint[], $2::text[], $3::text[], $4::bigint[],
-                $5::bigint[], $6::smallint[], $7::bigint[], $8::bigint[]
+                $5::bigint[], $6::smallint[], $7::bigint[], $8::bigint[],
+                $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[]
             ) AS t(user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
-                   used_margin_atoms, cost_atoms)
+                   used_margin_atoms, cost_atoms, maintenance_atoms, bankruptcy_price_ticks,
+                   remainder_order_id, remainder_qty_lots)
             ON CONFLICT (user_id, symbol) DO UPDATE SET
                 side = EXCLUDED.side,
                 qty_lots = EXCLUDED.qty_lots,
@@ -538,6 +553,10 @@ pub(crate) async fn flush_positions(
                 leverage = EXCLUDED.leverage,
                 used_margin_atoms = EXCLUDED.used_margin_atoms,
                 cost_atoms = EXCLUDED.cost_atoms,
+                maintenance_atoms = EXCLUDED.maintenance_atoms,
+                bankruptcy_price_ticks = EXCLUDED.bankruptcy_price_ticks,
+                remainder_order_id = EXCLUDED.remainder_order_id,
+                remainder_qty_lots = EXCLUDED.remainder_qty_lots,
                 updated_at = NOW()
             "#,
         )
@@ -549,6 +568,10 @@ pub(crate) async fn flush_positions(
         .bind(&up_lev)
         .bind(&up_margin)
         .bind(&up_cost)
+        .bind(&up_maint)
+        .bind(&up_bankrupt)
+        .bind(&up_rem_id)
+        .bind(&up_rem_qty)
         .execute(&mut *conn)
         .await?;
         total += res.rows_affected() as usize;

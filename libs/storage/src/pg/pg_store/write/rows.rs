@@ -183,6 +183,10 @@ pub(crate) enum PositionOp {
         leverage: i16,
         used_margin_atoms: i64,
         cost_atoms: i64,
+        maintenance_atoms: i64,
+        bankruptcy_price_ticks: i64,
+        remainder_order_id: i64,
+        remainder_qty_lots: i64,
     },
     Delete {
         user_id: i64,

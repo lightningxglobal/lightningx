@@ -121,6 +121,7 @@
 - **未定：** 权重怎么定；某个来源价格过期或离群时怎么处理（在 risk-feed 一侧剔除还是由 OMS 校验）；gRPC 流里「一帖」和「同源序号」对应什么（原来每帖带 source 和 seq，3 帖确认和防重放依赖它）；运维手动重置参照（原来 `DELETE /mgmt/v1/mark-prices/:symbol/reference`）改走哪个入口（管理路线是 HTTP，管理端口，带 token）。tonic 基于 tokio，OMS 工作线程不能直接用 tokio 同步原语，需要辅助运行时加无锁队列交给工作线程。
 - **已找到的 tokio 广播：** 分支里 `libs/domain/src/risk/engine/mod.rs:12` 的 `mark_notices`（`tokio::sync::broadcast::Sender`）、`liquidation.rs:334` 的 `subscribe_mark_notices`、`services/oms/src/runtime/liquidator_link.rs:164` 的接收端。评审子代理没提到，是评审遗漏。
 - **相关代码版本：** feat/liquidator 337938e（改动之前）。
+- **第二次评审（87a9004，2026-12-13，报告 `docs/reviews/2026-12-13-feat-liquidator-review-2.md`，未编译未运行，我未逐条复核）：** 热路径变干净（tokio 广播、`liq-mark` 线程、Aeron 标记流、POST 入口都已删）；但阻塞两项：B1 保护规则（跳变校验、3 帖确认、seq 防重放、争议、重置参照）整体丢失且没有迁到 gRPC 接收处，争议在同一回调里立刻解除形同虚设，一帧错价（如 BTC=1）直接触发强平；B2 过期阈值被钳到 500 ms，feed 断开 500 ms 后强平就停，与「强平沿用最后标记价」相反，协议也没有价格时间戳。risk-feed 目前只是读文件的夹具。liquidator 侧用 `crossbeam_channel::bounded(1024)` 加 `try_recv`，主线程上有 prost 的堆分配，需要用户裁定是否接受。OMS 侧辅助线程直接调 `set_mark_price_at`，与工作线程争 DashMap 分片锁，对下单 p99 的影响未测。
 - **下一步：** codex 改完后对新分支头再评审一次，重点看标记价路径、过期处理、工作线程有没有被 tokio 阻塞；gRPC 拉取就位后，删除 main 上的外部 POST 入口（保留校验逻辑并迁到 gRPC 接收处，等用户确认时机）。
 
 ## P-018 移除 OMS crate 里旧的 desk-server（单进程柜台）模式

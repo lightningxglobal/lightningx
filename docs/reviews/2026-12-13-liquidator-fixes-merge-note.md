@@ -20,7 +20,7 @@ The pass time no longer depends on the number of holders. The price is per-order
 - Ignored tests run on 88 with an own docker PostgreSQL and an own aeronmd: liquidator `cases` (3), OMS `boot_reserves_an_unposted_adl_leg_before_pending_transfers`, `funding_resumes_the_held_account_without_replaying_an_earlier_delta`, storage `adl_decision` (4), `pg_store_flush` (2), engine `overloaded_forced_ioc_keeps_its_place_across_handoff`: all pass.
 
 ## Not done
-- **Main vs branch order p99:** not valid. The microbenchmark does not run on main (different risk-engine API; every order is refused there). The end-to-end harness (same script, pinned cores, interleaved) was not run. The order path in eager mode differs from main by one atomic load; lazy mode adds the per-order admission above.
+- **Main vs branch order path (end to end):** done with the standing harness (`tools/perf/oms-order-path`, report `docs/perf/2026-12-13-liquidator-blockers-order-path.md`): 48 interleaved runs, 4 cells, no measurable difference (throughput within 0.8%, p99 gaps inside the run-to-run spread; main and the merge base run the identical OMS binary, which shows the noise floor). That runner does not enable risk-feed or the liquidator, so lazy mode is not in it.
 - Still open from the fix brief: M3 (ADL not wired into production, hence the guard), M4, I1, I2, I7, I8.
 - **risk-feed is a fixture, not a production service:** it reads a file on each RPC, its sequence is the file length, it has no instance epoch and no weighting. Do not deploy it as the mark source.
 - Not run: the ignored tests that need the liquidator IPC harness (`liquidator_link.rs:1311`, `liquidator main.rs:482`, `indexed_trigger`).

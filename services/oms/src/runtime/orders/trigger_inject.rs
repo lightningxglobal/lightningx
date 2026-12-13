@@ -352,14 +352,24 @@ pub(crate) async fn inject_trigger_order(
         rules.notional_scale,
         rules.default_leverage,
     );
-    engine.ensure_account(user_id);
-    if engine.check_and_reserve_margin(user_id, margin).is_err() {
-        tracing::warn!(
-            "trigger {trigger_id}: margin reserve {margin} failed for user {user_id} — rejected"
-        );
-        close_unsent(pool, trigger_id, OrderReason::InsufficientMargin).await;
+    if margin <= 0 {
+        close_unsent(pool, trigger_id, OrderReason::BelowMinNotional).await;
         return false;
     }
+    engine.ensure_account(user_id);
+    match engine.check_and_reserve_margin(user_id, margin) {
+        Ok(_) => {}
+        Err(OrderReason::AccountRestricted) => return true,
+        Err(reason) => {
+            tracing::warn!(trigger_id, user_id, margin, ?reason, "trigger margin reservation rejected");
+            close_unsent(pool, trigger_id, reason).await;
+            return false;
+        }
+    }
+    let Some(slot) = cmd_tx.as_deref().and_then(crate::runtime::PriorityOrders::try_reserve) else {
+        engine.release_order_margin(user_id, margin);
+        return true;
+    };
 
     let price_f = exec_ticks as f64 * rules.price_tick;
     let qty_f = rules.lots_to_quantity(qty_lots);
@@ -451,19 +461,12 @@ pub(crate) async fn inject_trigger_order(
         _pad: [0; 9],
         symbol: sym16,
     };
-    let Some(cmd_tx) = cmd_tx else {
-        tracing::error!("trigger {trigger_id}: no engine command queue — order stranded");
-        return false;
-    };
-    if cmd_tx.push(req).is_err() {
-        tracing::error!("trigger {trigger_id}: engine queue full — recovery will re-inject");
-    } else {
-        tracing::info!(
-            "trigger {trigger_id} FIRED → order {order_id} ({symbol} {} {} @ {exec_ticks})",
-            side.name(),
-            qty_lots
-        );
-    }
+    slot.commit(req);
+    tracing::info!(
+        "trigger {trigger_id} FIRED → order {order_id} ({symbol} {} {} @ {exec_ticks})",
+        side.name(),
+        qty_lots
+    );
     false
 }
 
@@ -738,7 +741,7 @@ mod pg_tests {
         let back_to_book = inject_trigger_order(
             &Arc::new(pg.clone()),
             &engine,
-            &None,
+            &Some(Arc::new(crate::runtime::PriorityOrders::new(1))),
             &pending,
             &DashMap::new(),
             0,
@@ -882,6 +885,11 @@ mod pg_tests {
                 t.id
             })
             .collect();
+        let restored = DashMap::new();
+        {
+            let mut conn = pg.acquire().await.unwrap();
+            super::super::preload_open_orders(&mut conn, None, &restored).await.unwrap();
+        }
         let _ = sqlx::query(
             "DELETE FROM matching_events WHERE response_stream_id = -7 AND order_id = $1",
         )
@@ -889,6 +897,8 @@ mod pg_tests {
         .execute(&pg)
         .await;
         cleanup(&pg, user).await;
+        assert!(restored.get(&(lost_c as u64)).unwrap().recovered_pending_trigger);
+        assert!(!restored.get(&(seen_c as u64)).unwrap().recovered_pending_trigger);
 
         assert_eq!(
             found,

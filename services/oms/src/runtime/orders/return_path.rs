@@ -131,6 +131,26 @@ pub(crate) fn oms_cancel_waits_for_fill(
     filled < total.saturating_sub(cancelled)
 }
 
+/// The matcher also returns zero for an absent order; a maker fill can be
+/// on its way on a separate stream. Actual cancel commands get client id
+/// zero. Keep explicit terminal updates and the pending-trigger recovery cancel.
+pub(crate) fn oms_ignores_unconfirmed_cancel(
+    cache: &DashMap<u64, OrderRuntimeMeta>,
+    engine: &lightning_domain::risk::RiskEngine,
+    msg: &OrderUpdateMsg,
+) -> bool {
+    msg.kind() == Some(OrderUpdateKind::Canceled)
+        && msg.fill_qty == 0.0
+        && msg.client_order_id == 0
+        && msg.engine_cancel_reason().is_none()
+        && !runtime_meta(cache, msg.order_id).is_some_and(|meta|
+            meta.user_id == msg.participant_id as i64
+            && meta.recovered_pending_trigger
+            && meta.filled == 0.0
+            && meta.cancel_reason != Some(OrderReason::LiquidationCanceled)
+            && !engine.accounts.get(&meta.user_id).is_some_and(|account| account.liquidation_blocked))
+}
+
 /// The model reason of an engine REJECTED update: the exact byte when set,
 /// else the coarse wire code (older engines). The coarse "not filled" code
 /// is narrowed by the order's own time-in-force (`fok_not_filled`,

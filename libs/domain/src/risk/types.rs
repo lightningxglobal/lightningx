@@ -42,6 +42,8 @@ pub struct AccountRiskState {
     pub maintenance_margin: i64,
     pub unrealized_pnl: i64,
     pub status: RiskStatus,
+    /// OMS freezes admission while it drains ordinary orders and settles the forced IOC.
+    pub liquidation_blocked: bool,
     /// B2: guard against stale-equity false liquidation after hydration.
     /// Set to true by update_mark_price() the first time mark is updated for
     /// any of this account's symbols. run_risk_tick() skips unhydrated accounts.
@@ -159,6 +161,7 @@ impl AccountRiskState {
             maintenance_margin: 0,
             unrealized_pnl: 0,
             status: RiskStatus::Normal,
+            liquidation_blocked: false,
             mark_price_ever_updated: false,
             adl_reservation: None,
             version: AtomicU64::new(0),
@@ -175,7 +178,8 @@ impl AccountRiskState {
     }
 
     pub fn can_place_order(&self) -> bool {
-        !self.adl_reserved() && matches!(self.status, RiskStatus::Normal | RiskStatus::MarginCall)
+        !self.liquidation_blocked && !self.adl_reserved()
+            && matches!(self.status, RiskStatus::Normal | RiskStatus::MarginCall)
     }
 }
 

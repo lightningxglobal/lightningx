@@ -362,16 +362,48 @@ impl CommandInput {
     /// Caller holds the user's state lock until the IOC enters the matching queue.
     pub fn recheck(&self, engine: &RiskEngine, cmd: &liquidator::command::LiquidationCommand)
         -> Option<lightning_domain::risk::LiquidationEvent> {
+        self.recheck_current(engine, cmd, false)
+    }
+
+    /// A validated instruction can outlive its initial account version while the
+    /// OMS cancels orders. Reassess the current positions with the latest marks.
+    pub fn recheck_after_cancel(&self, engine: &RiskEngine, cmd: &LiquidationCommand)
+        -> Option<lightning_domain::risk::LiquidationEvent> {
+        self.recheck_current(engine, cmd, true)
+    }
+
+    fn recheck_current(&self, engine: &RiskEngine, cmd: &LiquidationCommand, after_cancel: bool)
+        -> Option<lightning_domain::risk::LiquidationEvent> {
         if cmd.user_id % i64::from(self.count) != i64::from(self.shard)
             || engine.adl_account_reserved(cmd.user_id) {
             return None;
         }
         let current = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, cmd.sequence,
             cmd.user_id, self.max_age, false)?;
-        let qty_lots = cmd.rechecked_lots(&current, self.decision_epoch)?;
+        let account_version = if after_cancel { current.account_version } else { cmd.account_version };
+        let qty_lots = LiquidationCommand { account_version, ..*cmd }
+            .rechecked_lots(&current, self.decision_epoch)?;
         let position = engine.positions.get(&(cmd.user_id, cmd.symbol))?;
         Some(lightning_domain::risk::LiquidationEvent { user_id: cmd.user_id, symbol: cmd.symbol,
             side: position.side, qty_lots, liq_price_ticks: position.liquidation_price_ticks })
+    }
+
+    /// Closing a tranche can rearm the old status before the account is safe.
+    /// The owner checks current exposure under its state lock before unfreezing.
+    pub fn release_liquidation(&self, engine: &RiskEngine, user: i64) {
+        let Some(current) = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, 0,
+            user, self.max_age, false) else { return };
+        let restricted = !liquidator::assess(current.cash_atoms, &current.positions).is_empty();
+        if let Some(mut account) = engine.accounts.get_mut(&user) {
+            if restricted {
+                account.status = RiskStatus::LiquidationPending;
+            } else if matches!(account.status,
+                RiskStatus::Liquidating | RiskStatus::LiquidationPending | RiskStatus::Bankruptcy)
+            {
+                account.status = if current.positions.is_empty() { RiskStatus::Normal } else { RiskStatus::MarginCall };
+            }
+            account.liquidation_blocked = false;
+        }
     }
 }
 
@@ -412,7 +444,9 @@ impl LiquidationSequences {
                     *sequence = command.sequence;
                     symbols.clear();
                 }
-                symbols.insert(command.symbol);
+                if command.sequence == *sequence {
+                    symbols.insert(command.symbol);
+                }
             }
             Self::Batch(submitted) => {
                 submitted.insert(Self::key(command), command.sequence);
@@ -788,6 +822,7 @@ pub(super) fn start_adl_revalidation(
                     if let Some(expires_at) = preparation_cut
                         && let AdlCheck::Eligible(projection) = &result
                         && let Some(reservation) = row.reservation()
+                        && engine.accounts.get(&row.user_id).is_some_and(|account| !account.liquidation_blocked)
                         && !pending_orders.iter().any(|order| order.user_id == row.user_id)
                         && !open_orders.iter().any(|order| order.user_id == row.user_id)
                     {
@@ -917,6 +952,62 @@ fn install_receipt(
 mod tests {
     use super::*;
     use lightning_model::Side;
+
+    #[test]
+    fn liquidation_rechecks_position_after_an_ordinary_fill_during_cancel() {
+        let symbol = pack_str("BTC_USDT");
+        let input = test_input(symbol);
+        let engine = RiskEngine::new();
+        let user = 7;
+        let rules = SymbolRules::for_symbol("BTC_USDT");
+        engine.initialize_account(user, 30);
+        engine.on_fill(user, symbol, Side::Buy, 100, 2, 20, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+        engine.force_mark_price_for_test(symbol, 70);
+        engine.set_mark_price(symbol, 70, rules.notional_scale);
+        let command = LiquidationCommand {
+            owner: 1, owner_epoch: 3, liquidator_epoch: 4, sequence: 0, user_id: user,
+            trading_account_no: 0, account_version: engine.account_snapshot(user).unwrap().version,
+            symbol, side: lightning_domain::risk::PositionSide::Long, qty_lots: 2,
+        };
+        assert_eq!(input.recheck(&engine, &command).unwrap().qty_lots, 2);
+        engine.set_liquidation_blocked(user, true);
+        assert_eq!(engine.check_and_reserve_margin(user, 1), Err(lightning_model::OrderReason::AccountRestricted));
+
+        engine.on_fill(user, symbol, Side::Sell, 70, 1, 0, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+        engine.account_snapshot(user).unwrap();
+        assert_eq!(engine.insurance_fund_atoms.load(Ordering::Relaxed), 0);
+        assert!(input.recheck(&engine, &command).is_none());
+        assert_eq!(input.recheck_after_cancel(&engine, &command).unwrap().qty_lots, 1);
+        input.release_liquidation(&engine, user);
+        let account = engine.accounts.get(&user).unwrap();
+        assert!(!account.liquidation_blocked);
+        assert_eq!(account.status, RiskStatus::LiquidationPending);
+        drop(account);
+
+        engine.transfer_in(user, 100, |_| {}).unwrap();
+        assert!(input.recheck_after_cancel(&engine, &command).is_none());
+    }
+
+    #[test]
+    fn local_adl_skips_accounts_while_ordinary_orders_are_draining() {
+        let engine = RiskEngine::new();
+        let symbol = pack_str("BTC_USDT");
+        let rules = SymbolRules::for_symbol("BTC_USDT");
+        for (user, side) in [(7, Side::Buy), (8, Side::Sell), (9, Side::Sell)] {
+            engine.initialize_account(user, 30);
+            engine.on_fill(user, symbol, side, 100, 1, 10, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+        }
+        engine.set_account_status(7, RiskStatus::Bankruptcy);
+        let run = || engine.run_adl(symbol, rules.notional_scale, 10, rules.maintenance_rate_bps, |_| ());
+        engine.set_liquidation_blocked(7, true);
+        assert!(run().is_empty());
+        engine.set_liquidation_blocked(7, false);
+        engine.set_liquidation_blocked(8, true);
+        let events = run();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].counterparty_user_id, 9);
+        assert_eq!(engine.positions.get(&(8, symbol)).unwrap().qty_lots, 1);
+    }
 
     #[tokio::test]
     async fn partial_adl_push_retries_with_current_balance_after_queue_pressure() {

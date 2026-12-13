@@ -159,7 +159,10 @@ pub(crate) fn run_return_recv(
                 user_lock.map(|lock| lock.state.lock().expect("OMS user state lock poisoned"));
             let mut private = match event {
                 Some(OmsReturnEvent::Order(msg)) => {
-                    if oms_cancel_waits_for_fill(&order_meta_cache, &msg) {
+                    if oms_ignores_unconfirmed_cancel(&order_meta_cache, &risk_engine, &msg) {
+                        did_work = true;
+                        None
+                    } else if oms_cancel_waits_for_fill(&order_meta_cache, &msg) {
                         deferred_cancels.insert(msg.order_id, msg);
                         did_work = true;
                         None
@@ -467,6 +470,7 @@ pub(crate) fn run_return_recv(
                         remaining_margin_atoms: m.initial_margin_atoms,
                         liq_price_ticks: m.liq_price_ticks,
                         cancel_reason: None,
+                        recovered_pending_trigger: false,
                         time_in_force: m.terms.time_in_force,
                         client_order_id: m.client_order_id,
                     })

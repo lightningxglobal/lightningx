@@ -147,7 +147,8 @@ def main():
     live_funding = os.environ.get('OMS_SMOKE_LIVE_FUNDING') == '1'
     liquidator_scenario = os.environ.get("OMS_SMOKE_LIQUIDATOR")
     burst = liquidator_scenario == "burst"
-    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner", "adl-price", "adl-loss", "adl-prepare", "burst")
+    cancel_first = liquidator_scenario == "cancel-first"
+    liquidator_case = liquidator_scenario in ("1", "isolated", "no-liquidity", "partial", "adl-stale-owner", "adl-price", "adl-loss", "adl-prepare", "burst", "cancel-first")
     compact_liquidation = os.environ.get("OMS_SMOKE_COMPACT_LIQUIDATOR") == "1"
     stale_adl_owner = liquidator_scenario == "adl-stale-owner"
     adl_loss = liquidator_scenario == "adl-loss"
@@ -192,6 +193,8 @@ def main():
                    LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
                    LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
                    MARK_MAX_JUMP_BPS="2000")
+    if cancel_first:
+        env["SYMBOLS"] = "BTC_USDT,ETH_USDT"
 
     if burst:
         assert compact_liquidation and not legacy
@@ -295,6 +298,8 @@ def main():
                 except subprocess.CalledProcessError:
                     continue
                 raise AssertionError(f"instrument catalog accepted {invalid}")
+            if cancel_first:
+                sql("UPDATE symbols SET active = TRUE WHERE symbol='ETH_USDT'")
             start("lightning-data", binaries / "lightning-data", DATA_PORT=str(data_port))
             wait_for(lambda: ready(data_port, "/api/instruments"), "instrument catalog", child_processes)
             catalog_url = f"http://127.0.0.1:{data_port}/api/instruments"
@@ -362,6 +367,8 @@ def main():
             """)
             if adl_loss:
                 sql("UPDATE positions SET entry_price_ticks=9500, cost_atoms=9500000000 WHERE user_id=6")
+            if cancel_first:
+                sql("UPDATE risk_accounts SET equity_atoms=1500000000, cash_atoms=1500000000 WHERE user_id=5")
             if isolated_case:
                 sql("""
                     INSERT INTO isolated_margin_markets VALUES (5,'BTC_USDT');
@@ -397,7 +404,7 @@ def main():
                     f"http://127.0.0.1:{mgmt}/mgmt/v1/mark-prices",
                     headers={"Authorization": f"Bearer {mgmt_token}", "Content-Type": "application/json"},
                     data=json.dumps({"source": "smoke", "seq": 1, "marks": [
-                        {"symbol": "BTC_USDT", "price_atoms": (110 if burst else 90 if adl_loss else 100) * 100_000_000}]}).encode(),
+                        {"symbol": "BTC_USDT", "price_atoms": (110 if burst or cancel_first else 90 if adl_loss else 100) * 100_000_000}]}).encode(),
                 )
                 # "OMS ready on Aeron" can be logged before the management
                 # port listens, so retry the first connection briefly.
@@ -696,6 +703,41 @@ def main():
             assert sql("SELECT qty_lots FROM positions WHERE user_id=5") == "1000000"
             assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
             print("Liquidator recorded one cross-owner ADL case across restart and repeated IOC results")
+            return
+
+        if cancel_first:
+            def place_order(user, symbol, side, price, quantity):
+                request = Request(f"http://127.0.0.1:{gateway7}/api/orders",
+                                  headers={"Authorization": f"Bearer {token(secret, user)}", "Content-Type": "application/json"},
+                                  data=json.dumps({"symbol": symbol, "side": side, "order_type": "gtc",
+                                                   "price": price, "quantity": quantity,
+                                                   "client_order_id": f"cancel-first-{user}-{symbol}"}).encode())
+                with urlopen(request, timeout=2) as response:
+                    return int(json.load(response)["order_id"])
+
+            btc_bid = place_order(5, "BTC_USDT", "buy", "80", "0.1")
+            eth_bid = place_order(5, "ETH_USDT", "buy", "20", "0.3")
+            maker = place_order(6, "BTC_USDT", "buy", "101", "1")
+            wait_for(lambda: sql(f"SELECT count(*) FROM orders WHERE id IN ({btc_bid},{eth_bid},{maker}) AND status=2") == "3",
+                     "both user orders and the opposing bid to rest", child_processes)
+            for port in (mgmt0, mgmt1):
+                request = Request(f"http://127.0.0.1:{port}/mgmt/v1/mark-prices",
+                                  headers={"Authorization": f"Bearer {mgmt_token}", "Content-Type": "application/json"},
+                                  data=json.dumps({"source": "smoke", "seq": 2, "marks": [
+                                      {"symbol": "BTC_USDT", "price_atoms": 90 * 100_000_000}]}).encode())
+                with urlopen(request, timeout=2) as response:
+                    assert json.load(response)["accepted"] == 1
+            start("liquidator", binaries / "liquidator")
+            wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id=5") == "0",
+                     "forced IOC closed the insolvent position", child_processes)
+            assert sql(f"SELECT count(*) FROM orders WHERE id IN ({btc_bid},{eth_bid}) AND status=5 AND reason=6") == "2"
+            assert sql("SELECT order_margin_atoms FROM risk_accounts WHERE user_id=5") == "0"
+            assert sql(f"""
+                SELECT max(sequence) FILTER (WHERE order_id={btc_bid}) <
+                       min(sequence) FILTER (WHERE order_id NOT IN ({btc_bid},{eth_bid}))
+                FROM matching_events WHERE participant_id=5 AND symbol='BTC_USDT'
+            """) == "t"
+            print("Both symbols drained before liquidation and the user's order margin was released")
             return
 
         if liquidator_case:

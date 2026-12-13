@@ -381,8 +381,54 @@ mod tests {
         );
         let cancel = OrderUpdateMsg::cancelled(10, 0, 7, 2.0, 1);
         assert!(oms_cancel_waits_for_fill(&cache, &cancel));
+        let duplicate = OrderUpdateMsg::cancelled(10, 0, 7, 0.0, 2);
+        let engine = lightning_domain::risk::RiskEngine::new();
+        engine.initialize_account(7, 100);
+        assert!(oms_ignores_unconfirmed_cancel(&cache, &engine, &duplicate));
+        cache.get_mut(&10).unwrap().recovered_pending_trigger = true;
+        assert!(!oms_ignores_unconfirmed_cancel(&cache, &engine, &duplicate));
+        engine.set_liquidation_blocked(7, true);
+        assert!(oms_ignores_unconfirmed_cancel(&cache, &engine, &duplicate));
+        note_cancel_reason(&cache, 10, OrderReason::LiquidationCanceled);
+        assert!(oms_ignores_unconfirmed_cancel(&cache, &engine, &duplicate));
+        assert!(!oms_ignores_unconfirmed_cancel(&cache, &engine, &cancel));
         runtime_bump_filled(&cache, 10, 3.0);
         assert!(!oms_cancel_waits_for_fill(&cache, &cancel));
+    }
+
+    #[test]
+    fn liquidation_waits_for_both_an_unregistered_reservation_and_a_resting_order() {
+        let user = 7;
+        let engine = lightning_domain::risk::RiskEngine::new();
+        engine.initialize_account(user, 100);
+        engine.check_and_reserve_margin(user, 20).unwrap();
+        engine.set_liquidation_blocked(user, true);
+        let pending = DashMap::new();
+        let live = DashMap::new();
+        let commands = crossbeam_queue::ArrayQueue::new(2);
+        let drained = || liquidation_orders_drained(user, &engine, &pending, &live, &commands, 7, true);
+        assert!(!drained(), "reservation may be held before the order is registered");
+        assert!(commands.is_empty());
+
+        remember_runtime_order(&live, 40, user, 100.0, 1.0, Side::Sell, sym("ETH_USDT"), 20, TimeInForce::GTC, None);
+        pending.insert(40, lightning_transport::OrderMeta {
+            liq_price_ticks: 0,
+            ..liquidation_order_meta(user, sym("ETH_USDT"), Side::Sell, 100, 1.0)
+        });
+        assert!(!drained());
+        assert!(commands.is_empty(), "a cancel must follow the order's acceptance");
+
+        pending.remove(&40);
+        assert!(!drained());
+        let Some(AeronCmd::LiquidationCancel(batch)) = commands.pop() else { panic!("expected a liquidation cancel") };
+        assert_eq!(batch.iter().map(|req| req.order_id).collect::<Vec<_>>(), vec![40]);
+        assert_eq!(runtime_meta(&live, 40).unwrap().cancel_reason, Some(OrderReason::LiquidationCanceled));
+        assert_eq!(engine.stored_account_view(user).unwrap().order_margin, 20);
+        assert!(!drained(), "enqueue is not a terminal response");
+        remove_runtime_order(&live, 40, 40);
+        assert!(!drained(), "the reserve still has to be released");
+        engine.release_order_margin(user, 20);
+        assert!(drained());
     }
 
     #[test]
@@ -1447,6 +1493,7 @@ mod tests {
             None,
         );
         // The child's margin plus another live order's, as rebuilt at boot.
+        cache.get_mut(&child).unwrap().recovered_pending_trigger = true;
         state
             .risk_engine
             .check_and_reserve_margin(user, 2 * BUY_MARGIN)
@@ -5455,6 +5502,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let next_order_id_tick = state.next_order_id.clone();
         let pending_meta_tick = state.pending_meta.clone();
         let liq_cmd_tick = Arc::clone(&liq_cmd_rx);
+        let order_cmd_tick = aeron_cmd_rx.clone();
         let persist_pub_tick = persist_pub.clone();
         let user_tx_tick = state.user_tx.clone();
         let user_locks_tick = user_locks.clone();
@@ -5479,7 +5527,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 external.as_ref().is_some_and(|input| input.batched),
             );
             let mut stale_logged = std::collections::HashMap::<[u8; 16], std::time::Instant>::new();
-            let mut deferred = None;
+            let mut canceling = HashMap::<i64, (liquidator::command::LiquidationCommand, tokio::time::Instant)>::new();
+            let mut forced = HashMap::<i64, u64>::new();
+            let mut resume_cancels = VecDeque::new();
             // A partial close is re-evaluated before submitting the next tranche.
             let tranche_bps = std::env::var("LIQ_TRANCHE_BPS")
                 .ok()
@@ -5560,7 +5610,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     tokio::select! {
                         biased;
                         _ = interval.tick() => true,
-                        _ = input.ready.notified(), if deferred.is_none() => false,
+                        _ = input.ready.notified() => false,
                     }
                 } else {
                     interval.tick().await;
@@ -5568,14 +5618,29 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 };
                 if maintenance {
                     maintain();
-                    if external.is_some() {
+                    if let Some(ext) = &external {
+                        forced.retain(|&user, id| {
+                            if pending_meta_tick.contains_key(id) || open_orders_tick.contains_key(id) {
+                                return true;
+                            }
+                            let lock = crate::gateway_link::user_state_lock(&user_locks_tick, user);
+                            let _guard = lock.state.lock().unwrap_or_else(|poison| poison.into_inner());
+                            if pending_meta_tick.contains_key(id) || open_orders_tick.contains_key(id) {
+                                return true;
+                            }
+                            ext.release_liquidation(&risk_engine_tick, user);
+                            false
+                        });
+                        if resume_cancels.is_empty() {
+                            resume_cancels.extend(canceling.values().map(|(cmd, _)| *cmd));
+                        }
                         maintenance_at = tokio::time::Instant::now() + maintenance_period;
                         interval.reset_at(maintenance_at);
                     }
                 }
                 enum Input {
                     Local(lightning_domain::risk::LiquidationEvent),
-                    External(liquidator::command::LiquidationCommand),
+                    External(liquidator::command::LiquidationCommand, bool),
                 }
                 let mut local_events = if external.is_none() {
                     risk_engine_tick.run_risk_tick()
@@ -5585,8 +5650,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 loop {
                     let next = if let Some(input) = &external {
                         tokio::task::consume_budget().await;
-                        input.next_before_maintenance(&mut deferred, tokio::time::Instant::now(), maintenance_at)
-                            .map(Input::External)
+                        let now = tokio::time::Instant::now();
+                        if now >= maintenance_at { break; }
+                        let mut waiting = resume_cancels.pop_front();
+                        let resuming = waiting.is_some();
+                        input.next_before_maintenance(&mut waiting, now, maintenance_at)
+                            .map(|cmd| Input::External(cmd, resuming))
                     } else {
                         local_events.next().map(Input::Local)
                     };
@@ -5596,21 +5665,34 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     let _owner_guard;
                     let (evt, submission) = match input {
                         Input::Local(evt) => (evt, None),
-                        Input::External(cmd) => {
-                            if !liquidation_sequences.accept(cmd) { continue; }
-                            let Some(slot) = liq_cmd_tick.try_reserve() else {
-                                deferred = Some(cmd);
-                                break;
-                            };
+                        Input::External(cmd, resuming) => {
+                            let user = cmd.user_id;
+                            if !resuming && (!liquidation_sequences.accept(cmd)
+                                || canceling.contains_key(&user) || forced.contains_key(&user)) { continue; }
                             _owner_guard = crate::gateway_link::user_state_lock(&user_locks_tick, cmd.user_id)
                                 .state.lock().unwrap_or_else(|poison| poison.into_inner());
-                            // A partial fill may rearm the account before its IOC is terminal.
-                            if pending_meta_tick.iter().any(|m| m.user_id == cmd.user_id && m.symbol == cmd.symbol && m.liq_price_ticks != 0)
-                                || open_orders_tick.iter().any(|m| m.user_id == cmd.user_id && m.symbol == cmd.symbol && m.liq_price_ticks != 0) {
+                            let ext = external.as_ref().expect("external liquidation input");
+                            let now = tokio::time::Instant::now();
+                            if !resuming {
+                                if ext.recheck(&risk_engine_tick, &cmd).is_none() { continue; }
+                                risk_engine_tick.set_liquidation_blocked(user, true);
+                                canceling.insert(user, (cmd, now));
+                            }
+                            let Some((_, retry_at)) = canceling.get_mut(&user) else { continue };
+                            let send_cancels = now >= *retry_at;
+                            if !liquidation_orders_drained(
+                                user, &risk_engine_tick, &pending_meta_tick, &open_orders_tick,
+                                &order_cmd_tick, response_stream_id, send_cancels,
+                            ) {
+                                if send_cancels { *retry_at = now + std::time::Duration::from_millis(50); }
                                 continue;
                             }
-                            let Some(evt) = external.as_ref().and_then(|ext| ext.recheck(&risk_engine_tick, &cmd))
-                                else { continue };
+                            let Some(evt) = ext.recheck_after_cancel(&risk_engine_tick, &cmd) else {
+                                canceling.remove(&user);
+                                ext.release_liquidation(&risk_engine_tick, user);
+                                continue;
+                            };
+                            let Some(slot) = liq_cmd_tick.try_reserve() else { continue };
                             (evt, Some((cmd, slot)))
                         }
                     };
@@ -5622,6 +5704,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     // rather than sending a zero-price order that would be rejected and
                     // leave the account permanently stuck in Liquidating.
                     if evt.liq_price_ticks == 0 {
+                        if submission.is_some() {
+                            canceling.remove(&evt.user_id);
+                            external.as_ref().unwrap().release_liquidation(&risk_engine_tick, evt.user_id);
+                        }
                         tracing::warn!(
                             user_id = evt.user_id,
                             "liquidation skipped: zero liq_price_ticks"
@@ -5642,6 +5728,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         if let Some(reason) =
                             liquidation_gate(posted, index_sources_empty_tick, is_stale)
                         {
+                            if submission.is_some() {
+                                canceling.remove(&evt.user_id);
+                                external.as_ref().unwrap().release_liquidation(&risk_engine_tick, evt.user_id);
+                            }
                             tracing::warn!(user_id = evt.user_id, symbol = sym_str_b5, "{reason}");
                             continue;
                         }
@@ -5656,10 +5746,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         persist_admits(Some(&persist_pub_tick))
                     };
                     if !persist_ready {
-                        if let Some((cmd, _slot)) = submission {
-                            deferred = Some(cmd);
-                            break;
-                        }
                         continue;
                     }
                     if let Some(ref t) = tracer_liq {
@@ -5723,6 +5809,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     let queued = if let Some((command, slot)) = submission {
                         slot.commit(sbe_req);
                         liquidation_sequences.record_submitted(command);
+                        canceling.remove(&evt.user_id);
+                        forced.insert(evt.user_id, order_id);
                         true
                     } else {
                         liq_cmd_tick.push(sbe_req).is_ok()

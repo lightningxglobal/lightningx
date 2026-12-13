@@ -27,6 +27,9 @@ pub(crate) struct OrderRuntimeMeta {
     /// Why the OMS itself asked the engine to cancel this order (the engine
     /// cannot know); `None` = the user's cancel.
     pub(crate) cancel_reason: Option<OrderReason>,
+    /// An interrupted trigger child restored as pending can still be retired
+    /// by its owner's recovery cancel when the engine never received it.
+    pub(crate) recovered_pending_trigger: bool,
     /// Narrows the engine's coarse "not filled" reject code when the
     /// placement metadata is gone (see `engine_reject_reason`).
     pub(crate) time_in_force: TimeInForce,
@@ -61,6 +64,7 @@ pub(crate) fn remember_runtime_order(
         liq_price_ticks: 0,
         remaining_margin_atoms: initial_margin_atoms,
         cancel_reason,
+        recovered_pending_trigger: false,
         time_in_force,
         client_order_id,
     };
@@ -74,10 +78,7 @@ pub(crate) fn remember_runtime_order(
 
 /// Records why the OMS is about to send the engine a cancel for `order_id`
 /// that is not the user's: the CANCELED update then closes the order with
-/// this reason. Call it before the cancel goes out. (No OMS path sends such
-/// a cancel yet: liquidation and admin flows place orders, they do not
-/// cancel resting ones.)
-#[cfg_attr(not(test), allow(dead_code))]
+/// this reason. Call it before the cancel goes out.
 pub(crate) fn note_cancel_reason(
     cache: &DashMap<u64, OrderRuntimeMeta>,
     order_id: u64,
@@ -86,6 +87,44 @@ pub(crate) fn note_cancel_reason(
     if let Some(mut meta) = cache.get_mut(&order_id) {
         meta.cancel_reason = Some(reason);
     }
+}
+
+/// Caller freezes admission and owns the user's state lock. A reservation
+/// can precede pending_meta registration, for example on REST or a trigger.
+pub(crate) fn liquidation_orders_drained(
+    user: i64,
+    engine: &lightning_domain::risk::RiskEngine,
+    pending: &DashMap<u64, lightning_transport::OrderMeta>,
+    orders: &DashMap<u64, OrderRuntimeMeta>,
+    cancel_sink: &crossbeam_queue::ArrayQueue<AeronCmd>,
+    response_stream_id: i32,
+    send_cancels: bool,
+) -> bool {
+    let mut all_terminal = !pending.iter().any(|order| order.user_id == user);
+    let mut cancel = smallvec::SmallVec::<[lightning_transport::CancelOrderRequest; 64]>::new();
+    for order in orders.iter().filter(|order| order.user_id == user) {
+        all_terminal = false;
+        let id = *order.key();
+        if send_cancels && order.liq_price_ticks == 0 && !pending.contains_key(&id) {
+            cancel.push(lightning_transport::CancelOrderRequest {
+                order_id: id,
+                participant_id: user as u64,
+                response_stream_id,
+                _pad: [0; 4],
+            });
+        }
+    }
+    for chunk in cancel.chunks(64) {
+        for req in chunk {
+            note_cancel_reason(orders, req.order_id, OrderReason::LiquidationCanceled);
+        }
+        if cancel_sink.push(AeronCmd::LiquidationCancel(smallvec::SmallVec::from_slice(chunk))).is_err() {
+            break;
+        }
+    }
+    all_terminal && engine.accounts.get(&user).is_some_and(|account| {
+        account.order_margin.load(Ordering::Relaxed) == 0
+    })
 }
 
 pub(crate) fn remap_runtime_order_id(cache: &DashMap<u64, OrderRuntimeMeta>, from: u64, to: u64) {
@@ -176,13 +215,17 @@ pub(crate) async fn preload_open_orders(
         f64,
         f64,
         Option<String>,
+        bool,
     )> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, time_in_force,
                 price_atoms::float8 / 1e8::float8 AS freeze_price,
                 quantity_atoms::float8 / 1e8::float8 AS quantity,
                 filled_atoms::float8 / 1e8::float8 AS filled,
-                client_order_id
-         FROM orders WHERE status IN (1, 2, 3)",
+                client_order_id, status = 1 AND source = 3
+                    AND EXISTS (SELECT 1 FROM orders p WHERE p.id = o.parent_order_id
+                                AND p.status = 5 AND p.reason = 9)
+                    AND NOT EXISTS (SELECT 1 FROM matching_events m WHERE m.order_id = o.id)
+         FROM orders o WHERE status IN (1, 2, 3)",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -220,6 +263,7 @@ pub(crate) async fn preload_open_orders(
         quantity,
         filled,
         coid,
+        recovered_pending_trigger,
     ) in rows
     {
         if !owns_user(user_id) {
@@ -283,6 +327,7 @@ pub(crate) async fn preload_open_orders(
                 liq_price_ticks: 0,
                 remaining_margin_atoms,
                 cancel_reason: None,
+                recovered_pending_trigger,
                 time_in_force: u8::try_from(time_in_force)
                     .ok()
                     .and_then(TimeInForce::from_code)

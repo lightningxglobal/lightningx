@@ -607,6 +607,18 @@ pub(crate) fn run_order_send(
                         }
                     }
                 }
+                AeronCmd::LiquidationCancel(reqs) => {
+                    for req in &reqs {
+                        let id = req.order_id;
+                        let Some(order) = runtime_meta(&order_meta_cache, id) else { continue };
+                        let Some(publisher) = unpack_str16(&order.symbol)
+                            .and_then(|symbol| order_pubs.get_mut(symbol)) else { continue };
+                        if let Err(TransportError::Closed) = publisher.try_publish_cancel(req) {
+                            tracing::error!(id, "OMS liquidation cancel publication closed");
+                            std::process::exit(1);
+                        }
+                    }
+                }
                 AeronCmd::BatchNewOrder(reqs) => {
                     for req in &reqs {
                         submit_local(req, &mut order_pubs);

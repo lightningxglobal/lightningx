@@ -151,7 +151,7 @@ impl RiskEngine {
             .filter(|uid| {
                 self.accounts
                     .get(uid)
-                    .map(|a| a.status == RiskStatus::Bankruptcy)
+                    .map(|a| a.status == RiskStatus::Bankruptcy && !a.liquidation_blocked)
                     .unwrap_or(false)
             })
             .filter_map(|uid| {
@@ -169,6 +169,7 @@ impl RiskEngine {
             let mut candidates: Vec<(i64, i64, i128)> = holders
                 .iter()
                 .filter(|uid| **uid != bankrupt_uid)
+                .filter(|uid| self.accounts.get(uid).is_none_or(|account| !account.liquidation_blocked))
                 .filter_map(|uid| {
                     let p = self.positions.get(&(*uid, symbol))?;
                     if p.side == b_side {

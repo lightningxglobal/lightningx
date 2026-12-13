@@ -49,6 +49,7 @@ pub fn restore_account(
             RiskStatus::Liquidating | RiskStatus::LiquidationPending => RiskStatus::MarginCall,
             other => other,
         },
+        liquidation_blocked: false,
         // B2: run_risk_tick skips this account until update_mark_price()
         // sets it, preventing false liquidations from stale equity right
         // after hydration.
@@ -59,6 +60,13 @@ pub fn restore_account(
 }
 
 impl RiskEngine {
+    /// The account's write guard synchronizes the restriction with margin reservations.
+    pub fn set_liquidation_blocked(&self, user: i64, blocked: bool) {
+        if let Some(mut account) = self.accounts.get_mut(&user) {
+            account.liquidation_blocked = blocked;
+        }
+    }
+
     /// Install an already committed ADL leg while the caller owns the user's
     /// state lock. Only the exact held case can change the account.
     pub fn install_adl_receipt(

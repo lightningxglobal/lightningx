@@ -40,6 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let indexed_live = output.as_ref().is_some_and(|output| output.batched);
     let shadow = output.is_none();
     let outbound = RefCell::new(Vec::with_capacity(128));
+    lightning_domain::risk::adl_guard::require_from_env(&["LIQUIDATOR_RECORD_ADL", liquidator::adl::ADL_PLAN_ENV])?;
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
     let plan_adl = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
     let quote_ttl_ms = lightning_domain::risk::mark_policy::mark_stale_ms();

@@ -223,6 +223,8 @@ def main():
         env.update(LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc?term-length=128m",
                    AERON_IPC_PUBLICATION_TERM_WINDOW_LENGTH="64k")
 
+    # The smoke commits ADL cases by hand; production refuses these switches (adl_guard).
+    env["LIQUIDATOR_ADL_INCOMPLETE_OK"] = "1"
     if adl_prepare:
         env["LIQUIDATOR_PREPARE_ADL"] = "1"
     if planned_adl:

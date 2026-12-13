@@ -4231,6 +4231,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("DESK_PORT").unwrap_or_else(|_| "4003".to_owned());
     let oms_mode = oms.is_some();
+    if oms_mode {
+        lightning_domain::risk::adl_guard::require_from_env(&["LIQUIDATOR_VALIDATE_ADL", "LIQUIDATOR_PREPARE_ADL"])
+            .map_err(|message| anyhow::anyhow!(message))?;
+    }
     let external_adl = oms_mode
         && std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() == Ok("1")
         && std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");

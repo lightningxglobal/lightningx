@@ -291,9 +291,28 @@ def drill(args, root, cleanup):
     if args.load:
         rate, count = args.load.split(',')
         wait(lambda: api('status')['BTC_USDT']['a']['accepting'], 'primary accepting')
+        if args.redpanda_outage:
+            import threading
+            def outage():
+                time.sleep(8)
+                size = lambda: sum(p.stat().st_size for p in (root/'wal').glob('10000.wal*') if p.is_file())
+                print(f'redpanda stopped; WAL {size()>>20} MiB', flush=True)
+                sp.run(['docker', 'stop', '-t', '2', rp], stdout=sp.DEVNULL, check=True)
+                time.sleep(args.redpanda_outage)
+                print(f'redpanda down {args.redpanda_outage}s; WAL {size()>>20} MiB', flush=True)
+                sp.run(['docker', 'start', rp], stdout=sp.DEVNULL, check=True)
+            threading.Thread(target=outage, daemon=True).start()
         report = sp.check_output([args.probe, 'load', rate, count, '200000', *args.load_cpus.split(',')],
                                  cwd=root, env=env, text=True, timeout=900)
         print(report, end='', flush=True)
+        if args.redpanda_outage:
+            # The probe's last command ends the WAL; wait for the publisher to catch up with it.
+            wal = root/'wal'
+            last = api('status')['BTC_USDT']['a']['seq']
+            behind = lambda: int.from_bytes((wal/'10000.wal.published').read_bytes()[:8], 'little')
+            began = time.monotonic()
+            wait(lambda: behind() >= last, 'publisher catches up after the outage', timeout=300)
+            print(f'publisher caught up to {last} {time.monotonic()-began:.1f}s after the load ended', flush=True)
         names = sorted(p.name for p in (root/'wal').glob('10000.wal*'))
         published = [p for p in names if p.endswith('.published')]
         time.sleep(2)
@@ -484,6 +503,7 @@ def main():
     parser.add_argument('--promote', action='store_true', help='with --redpanda: lose machine 1 and promote the secondary')
     parser.add_argument('--load', metavar='RATE,COUNT', help='only measure: paced mixed load of COUNT commands at RATE per second against the primary')
     parser.add_argument('--ipc-in-shm', action='store_true', help='keep the Aeron directory in /dev/shm while the rest stays under TMPDIR')
+    parser.add_argument('--redpanda-outage', type=int, metavar='SECONDS', help='with --redpanda --load: stop Redpanda for SECONDS during the load, then start it again')
     parser.add_argument('--load-cpus', default='6,10', help='sender,receiver CPUs of --load')
     parser.add_argument('--crash-takeover', action='store_true', help='kill -9 the primary under load, then promote the standby with /takeover')
     parser.add_argument('--cores', help='optional a,b worker CPU numbers')

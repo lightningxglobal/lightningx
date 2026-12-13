@@ -122,7 +122,7 @@
 - **已找到的 tokio 广播：** 分支里 `libs/domain/src/risk/engine/mod.rs:12` 的 `mark_notices`（`tokio::sync::broadcast::Sender`）、`liquidation.rs:334` 的 `subscribe_mark_notices`、`services/oms/src/runtime/liquidator_link.rs:164` 的接收端。评审子代理没提到，是评审遗漏。
 - **相关代码版本：** feat/liquidator 337938e（改动之前）。
 - **第二次评审（87a9004，2026-12-13，报告 `docs/reviews/2026-12-13-feat-liquidator-review-2.md`，未编译未运行，我未逐条复核）：** 热路径变干净（tokio 广播、`liq-mark` 线程、Aeron 标记流、POST 入口都已删）；但阻塞两项：B1 保护规则（跳变校验、3 帖确认、seq 防重放、争议、重置参照）整体丢失且没有迁到 gRPC 接收处，争议在同一回调里立刻解除形同虚设，一帧错价（如 BTC=1）直接触发强平；B2 过期阈值被钳到 500 ms，feed 断开 500 ms 后强平就停，与「强平沿用最后标记价」相反，协议也没有价格时间戳。risk-feed 目前只是读文件的夹具。liquidator 侧用 `crossbeam_channel::bounded(1024)` 加 `try_recv`，主线程上有 prost 的堆分配，需要用户裁定是否接受。OMS 侧辅助线程直接调 `set_mark_price_at`，与工作线程争 DashMap 分片锁，对下单 p99 的影响未测。
-- **用户决定（2026-12-13）：** 标记价从辅助线程到工作线程，改成「辅助线程写原子快照、工作线程轮询读」（seqlock，预分配固定数组，按币对序号索引；liquidator 同样，替代 `crossbeam_channel` 加 `try_recv`；OMS 不再让辅助线程直接调 `set_mark_price_at` 去争 DashMap 分片锁）。给 codex 的修改说明：`docs/reviews/2026-12-13-liquidator-fix-brief.md`。
+- **用户决定（2026-12-13）：** 标记价从辅助线程到工作线程，改成「辅助线程写原子快照、工作线程轮询读」（每合约两个原子变量：价格 `AtomicI64` 和打包了时间戳、epoch、标志位的 `AtomicU64`，预分配固定数组，按币对序号索引，不用 seqlock；liquidator 同样，替代 `crossbeam_channel` 加 `try_recv`；OMS 不再让辅助线程直接调 `set_mark_price_at` 去争 DashMap 分片锁）。给 codex 的修改说明：`docs/reviews/2026-12-13-liquidator-fix-brief.md`。
 - **下一步：** codex 改完后对新分支头再评审一次，重点看标记价路径、过期处理、工作线程有没有被 tokio 阻塞；gRPC 拉取就位后，删除 main 上的外部 POST 入口（保留校验逻辑并迁到 gRPC 接收处，等用户确认时机）。
 
 ## P-018 移除 OMS crate 里旧的 desk-server（单进程柜台）模式

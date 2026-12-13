@@ -30,11 +30,14 @@ pub async fn read_baseline(
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
 
-    let checkpoints = sqlx::query("SELECT publisher_id, last_seq FROM persist_checkpoints")
-        .fetch_all(&mut *tx).await?
-        .into_iter()
-        .map(|row| (i64::from(row.get::<i32, _>(0)), row.get::<i64, _>(1)))
-        .collect();
+    // One row per (publisher, writer lane), keyed `publisher | lane << 16`: a publisher is written up
+    // to its slowest lane.
+    let mut checkpoints = BTreeMap::<i64, i64>::new();
+    for row in sqlx::query("SELECT publisher_id, last_seq FROM persist_checkpoints").fetch_all(&mut *tx).await? {
+        let publisher = i64::from(row.get::<i32, _>(0)) & 0xFFFF;
+        let seq = row.get::<i64, _>(1);
+        checkpoints.entry(publisher).and_modify(|floor| *floor = (*floor).min(seq)).or_insert(seq);
+    }
 
     let mut accounts = BTreeMap::new();
     for row in sqlx::query(

@@ -40,13 +40,18 @@ async fn baseline_reads_cash_positions_mode_and_checkpoints() {
             .bind(id).bind(remainder_id).bind(remainder_qty).execute(&pg).await.unwrap();
     }
     sqlx::query("INSERT INTO isolated_margin_markets (user_id, symbol) VALUES (910002, 'BTC_USDT')").execute(&pg).await.unwrap();
-    sqlx::query("INSERT INTO persist_checkpoints (publisher_id, last_seq) VALUES (910001, 42)
-                 ON CONFLICT (publisher_id) DO UPDATE SET last_seq = 42").execute(&pg).await.unwrap();
+    // Publisher 7 has writer lanes 0 and 2 (id | lane << 16); the slower lane decides.
+    for (id, seq) in [(7i32, 100i64), (7 | (2 << 16), 50), (8, 42)] {
+        sqlx::query("INSERT INTO persist_checkpoints (publisher_id, last_seq) VALUES ($1, $2)
+                     ON CONFLICT (publisher_id) DO UPDATE SET last_seq = $2")
+            .bind(id).bind(seq).execute(&pg).await.unwrap();
+    }
 
     let symbols = [(symbol(), 1_000_000i64)];
     let baseline = read_baseline(&pg, 2, 5, &symbols).await.expect("baseline");
 
-    assert_eq!(baseline.checkpoints.get(&910_001), Some(&42));
+    assert_eq!(baseline.checkpoints.get(&7), Some(&50), "the slowest writer lane");
+    assert_eq!(baseline.checkpoints.get(&8), Some(&42));
 
     let cross = baseline.accounts.get(&910_001).expect("shard-1 user present");
     assert_eq!((cross.owner, cross.cash_atoms, cross.account_version), (1, 4000, 7));

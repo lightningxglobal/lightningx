@@ -60,20 +60,6 @@ pub struct Roster {
 }
 
 impl Roster {
-    pub fn seed_feed_marks(
-        &mut self, owner: u16, epoch: u64, prices: impl Iterator<Item = ([u8; 16], i64)>, at: Instant,
-    ) {
-        let Some(state) = self.owners.get_mut(usize::from(owner)) else { return };
-        if epoch <= state.mark_epoch || epoch < state.epoch { return; }
-        state.mark_epoch = epoch;
-        state.mark_sequence = 0;
-        state.unprocessed_marks.clear();
-        state.marks = prices.map(|(symbol, price)| {
-            let mark = MarkFrame { owner, epoch, sequence: 0, symbol, price_ticks: Some(price) };
-            (symbol, (mark, at))
-        }).collect();
-    }
-
     pub fn feed_frame(&self, owner: u16, symbol: [u8; 16], price_ticks: Option<i64>) -> Option<MarkFrame> {
         let state = self.owners.get(usize::from(owner))?;
         if state.epoch == 0 { return None; }
@@ -335,6 +321,19 @@ mod tests {
         settled.positions.push(long([1; 16], MarginMode::Cross, 10));
         roster.update(settled);
         assert_eq!(roster.ready().unwrap().1.count(), 1, "the remainder is gone, so is the source");
+    }
+
+    #[test]
+    fn a_cross_account_already_underwater_at_start_is_found_by_the_first_quote() {
+        let now = Instant::now();
+        let mut roster = Roster::new(1).with_mark_boundaries();
+        let symbol = [1; 16];
+        let mut account = frame(0, 4);
+        account.cash_atoms = 20;
+        account.positions.push(long(symbol, MarginMode::Cross, 10));
+        roster.load(0, crate::baseline::BASELINE_EPOCH, [account], now);
+        let first = roster.feed_frame(0, symbol, Some(85)).unwrap();
+        assert_eq!(roster.evaluate_mark(first, now).cross, vec![(4, RiskStatus::LiquidationPending)]);
     }
 
     #[test]

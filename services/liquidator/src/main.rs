@@ -39,6 +39,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let indexed_live = output.as_ref().is_some_and(|output| output.batched);
     let shadow = output.is_none();
     let outbound = RefCell::new(Vec::with_capacity(128));
+    // The OMS refuses a command whose sequence is not above the last one it took, so number commands
+    // as they are issued, starting above anything an earlier run could have sent.
+    let next_command_sequence = Cell::new(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map_or(1, |elapsed| elapsed.as_micros() as u64).max(1));
     lightning_domain::risk::adl_guard::require_from_env(&["LIQUIDATOR_RECORD_ADL", liquidator::adl::ADL_PLAN_ENV])?;
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
     let plan_adl = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
@@ -86,7 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        outbound.borrow_mut().push(LiquidationCommand::new(frame, position, epoch));
+        let mut command = LiquidationCommand::new(frame, position, epoch);
+        command.sequence = next_command_sequence.replace(next_command_sequence.get() + 1);
+        outbound.borrow_mut().push(command);
     };
     mark_feed::start(Arc::clone(&catalog), Arc::clone(&marks), clock)?;
     let adl_dirty = Cell::new(true);
@@ -181,6 +187,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Start from the database, then follow the OMS's persist events.
     let owner_epoch = match std::env::var("LIQUIDATOR_OWNER_EPOCH") {
         Ok(value) => value.parse::<u64>().ok().filter(|epoch| *epoch > 0).ok_or("invalid LIQUIDATOR_OWNER_EPOCH")?,
+        // The OMS drops every command whose owner epoch differs from its own, so a live liquidator
+        // must be told the value rather than guess.
+        Err(_) if output_epoch.is_some() => return Err("liquidator needs LIQUIDATOR_OWNER_EPOCH (the OMS's value)".into()),
         Err(_) => liquidator::baseline::BASELINE_EPOCH,
     };
     let count = owner_count.ok_or("liquidator needs OMS_SHARD_COUNT to know whose accounts it holds")?;
@@ -204,20 +213,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 roster.load(owner, owner_epoch, book.accounts().filter(|a| a.owner == owner).map(AccountFrame::duplicate), now);
             }
         }
-        let accounts: Vec<_> = book.accounts().map(AccountFrame::duplicate).collect();
         marks.drain_changes(|id| {
             if let Some(mark) = marks.read(id) { visible_marks.borrow_mut()[usize::from(id)] = Some(mark); }
         });
-        if let Some(roster) = roster.borrow_mut().as_mut() {
+        // The first quote of each symbol evaluates every loaded holder, like a live price move.
+        let mut roster = roster.borrow_mut();
+        if let Some(roster) = roster.as_mut() {
             let quotes = visible_marks.borrow();
-            let prices = || catalog.instruments().filter_map(|(id, symbol)| Some((symbol, quotes[usize::from(id)]?.price_ticks?)));
-            for owner in 0..count {
-                roster.seed_feed_marks(owner, owner_epoch, prices(), now);
+            for (id, symbol) in catalog.instruments() {
+                let Some(price) = quotes[usize::from(id)].and_then(|mark| mark.price_ticks) else { continue };
+                for owner in 0..count {
+                    let Some(frame) = roster.feed_frame(owner, symbol, Some(price)) else { continue };
+                    if let Some(epoch) = output_epoch {
+                        roster.liquidate_on_mark(frame, now, |account, position, status|
+                            propose_ioc(account, position, status, now, epoch));
+                    } else {
+                        let evaluated = roster.evaluate_mark(frame, now);
+                        log_mark_evaluation(frame, &evaluated);
+                    }
+                }
             }
         }
-        for account in accounts {
-            handle_account(account, now);
-        }
+        adl_dirty.set(true);
     }
     let mut last_adl_run = Instant::now();
     loop {

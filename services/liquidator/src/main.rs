@@ -8,17 +8,16 @@ use std::sync::Arc;
 use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
 use liquidator::catalog::{CATALOG_URL_ENV, MARK_CATALOG_URL_ENV, InstrumentCatalog};
 use liquidator::channel::with_term_length;
+use liquidator::persist_intake::{self, AccountBook};
 use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity_using, batch_stream, encode_batch_using};
-use liquidator::snapshot_claims::{SnapshotAssembler, claim_bytes};
+use liquidator::snapshot_claims::claim_bytes;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
-use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MarkFrame, Sweep}};
+use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MarkFrame}};
 use std::cell::{Cell, RefCell};
 use lightning_domain::risk::{RiskStatus, mark_snapshot::{MarkClock, MarkSnapshot, MarkSnapshots}};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_ansi(false).init();
-    let channel = with_term_length(&std::env::var("LIQUIDATOR_STATE_CHANNEL")
-        .unwrap_or_else(|_| "aeron:ipc".to_owned()))?;
     let compact = std::env::var(CATALOG_URL_ENV).ok();
     let catalog_url = compact.clone().or_else(|| std::env::var(MARK_CATALOG_URL_ENV).ok())
         .ok_or("liquidator needs a lightning-data instrument catalog")?;
@@ -29,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let marks = Arc::new(MarkSnapshots::new(catalog.instruments().map(|(id, _)| id)));
     let visible_marks = RefCell::new(vec![None::<MarkSnapshot>; usize::from(max_id) + 1]);
     let clock = MarkClock::new(Instant::now(), risk_feed::unix_ms(SystemTime::now()));
-    let client = AeronClient::new(&aeron_dir())?;
+    let client = Arc::new(AeronClient::new(&aeron_dir())?);
     let mut output = match std::env::var("LIQUIDATOR_COMMAND_CHANNEL") {
         Ok(channel) => Some(CommandOutput::open(&client, &with_term_length(&channel)?,
             compact.map(|_| Arc::clone(&catalog)))?),
@@ -44,8 +43,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
     let plan_adl = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
     let quote_ttl_ms = lightning_domain::risk::mark_policy::mark_stale_ms();
-    let owner_ttl = Duration::from_millis(std::env::var("LIQUIDATOR_OWNER_SWEEP_TTL_MS").ok()
-        .and_then(|value| value.parse().ok()).unwrap_or(500));
     let mut owner_count = None;
     let roster = if record_adl || shadow || indexed_live {
         match std::env::var("OMS_SHARD_COUNT") {
@@ -53,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let count = value.parse::<u16>()?;
             if !(1..=100).contains(&count) { return Err("invalid OMS_SHARD_COUNT".into()); }
             owner_count = Some(count);
-            let mut roster = Roster::new(count).with_owner_ttl(owner_ttl);
+            let mut roster = Roster::new(count);
             if shadow || indexed_live { roster = roster.with_mark_boundaries(); }
             if indexed_live && !record_adl { roster = roster.without_adl(); }
             if plan_adl { roster = roster.with_adl_plans(); }
@@ -92,118 +89,134 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         outbound.borrow_mut().push(LiquidationCommand::new(frame, position, epoch));
     };
     mark_feed::start(Arc::clone(&catalog), Arc::clone(&marks), clock)?;
-    let adl_dirty = Cell::new(false);
+    let adl_dirty = Cell::new(true);
     let last_adl_sweep_ms = Cell::new(0);
-    let mut snapshots = SnapshotAssembler::new(owner_count);
-    let state_poll_fragments = if indexed_live { MAX_BATCH_RECORDS } else { 64 };
-    let mut input = client.add_local_subscription(&channel, liquidator::wire::STATE_STREAM, state_poll_fragments, |bytes| {
-        if let Some(sweep) = Sweep::decode(bytes) {
-            snapshots.discard_through(sweep.owner, sweep.epoch, sweep.end);
-            if let Some(roster) = roster.borrow_mut().as_mut() {
-                let now = Instant::now();
-                let now_ms = clock.timestamp(now);
-                let quotes = visible_marks.borrow();
-                let adl_price = |symbol: &[u8; 16]| {
-                    quotes[usize::from(catalog.id(symbol)?)].and_then(|mark| mark.eligible_price(now_ms, quote_ttl_ms))
+    // One account changed (or was loaded): judge it against the quotes held, keep the indexes current.
+    let handle_account = |mut frame: AccountFrame, now: Instant| {
+        let quotes = visible_marks.borrow();
+        for position in &mut frame.positions {
+            position.mark_ticks = catalog.id(&position.symbol)
+                .and_then(|id| quotes[usize::from(id)]).and_then(|mark| mark.price_ticks);
+        }
+        for decision in assess(frame.cash_atoms, &frame.positions) {
+            if let Some(epoch) = output_epoch {
+                if let Decision::Liquidate { symbol, status } = decision {
+                    if let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol) {
+                        propose_ioc(&frame, p, status, now, epoch);
+                    }
+                }
+            } else {
+                let remainder = match decision {
+                    liquidator::Decision::Liquidate { symbol, .. } => frame.positions.iter()
+                        .find(|position| position.symbol == symbol)
+                        .and_then(|position| position.liquidation_remainder),
+                    _ => None,
                 };
-                let crossings = roster.complete_with_feed(sweep, now, adl_price);
-                if (recorder.is_some() || shadow) && marks.online() {
-                    let previous_ms = last_adl_sweep_ms.replace(now_ms);
-                    let expired = catalog.instruments().any(|(id, _)| {
-                        quotes[usize::from(id)].is_some_and(|quote| {
-                            quote.eligible_price(previous_ms, quote_ttl_ms).is_some()
-                                && quote.eligible_price(now_ms, quote_ttl_ms).is_none()
-                        })
-                    });
-                    if adl_dirty.replace(false) || expired {
-                        roster.refresh_adl_marks(adl_price);
-                    }
-                    let mut retry_ioc = retry_ioc.borrow_mut();
-                    retry_ioc.clear();
-                    if let Some((pairs, accounts)) = roster.ready(Instant::now(), owner_ttl) {
-                        if !roster.fresh(Instant::now(), owner_ttl) {
-                            return;
-                        }
-                        if let Some(recorder) = &recorder {
-                            {
-                                let paired: HashSet<_> = pairs.iter().map(|pair| (pair.bankrupt.owner,
-                                    pair.bankrupt.user_id, pair.symbol, pair.ioc_order_id)).collect();
-                                let mut seen = BTreeSet::new();
-                                for account in accounts {
-                                    for position in &account.positions {
-                                        if let Some(remainder) = position.liquidation_remainder {
-                                            seen.insert((account.user_id, position.symbol));
-                                            if !paired.contains(&(account.owner, account.user_id,
-                                                position.symbol, remainder.order_id)) {
-                                                retry_ioc.insert((account.user_id, position.symbol, remainder.order_id));
-                                            }
-                                        }
-                                    }
+                eprintln!("liquidator shadow owner={} user={} account={} version={} decision={decision:?} ioc_remainder={remainder:?}",
+                    frame.owner, frame.user_id, frame.trading_account_no, frame.account_version);
+            }
+        }
+        if let Some(roster) = roster.borrow_mut().as_mut() {
+            for (_, (quote, evaluated)) in roster.update(frame) {
+                if let Some(epoch) = output_epoch {
+                    roster.visit_liquidations(quote, &evaluated, |account, position, status|
+                        propose_ioc(account, position, status, now, epoch));
+                } else {
+                    log_mark_evaluation(quote, &evaluated);
+                }
+            }
+        }
+        adl_dirty.set(true);
+    };
+    // ADL pairs from the account state as currently held; run after changes and on a short timer.
+    let run_adl = |now: Instant| {
+        let mut roster = roster.borrow_mut();
+        let Some(roster) = roster.as_mut() else { return };
+        if !((recorder.is_some() || shadow) && marks.online()) { return; }
+        let now_ms = clock.timestamp(now);
+        let quotes = visible_marks.borrow();
+        let adl_price = |symbol: &[u8; 16]| {
+            quotes[usize::from(catalog.id(symbol)?)].and_then(|mark| mark.eligible_price(now_ms, quote_ttl_ms))
+        };
+        let previous_ms = last_adl_sweep_ms.replace(now_ms);
+        let expired = catalog.instruments().any(|(id, _)| {
+            quotes[usize::from(id)].is_some_and(|quote| {
+                quote.eligible_price(previous_ms, quote_ttl_ms).is_some()
+                    && quote.eligible_price(now_ms, quote_ttl_ms).is_none()
+            })
+        });
+        if adl_dirty.replace(false) || expired {
+            roster.refresh_adl_marks(adl_price);
+        }
+        let mut retry_ioc = retry_ioc.borrow_mut();
+        retry_ioc.clear();
+        if let Some((pairs, accounts)) = roster.ready() {
+            if let Some(recorder) = &recorder {
+                {
+                    let paired: HashSet<_> = pairs.iter().map(|pair| (pair.bankrupt.owner,
+                        pair.bankrupt.user_id, pair.symbol, pair.ioc_order_id)).collect();
+                    let mut seen = BTreeSet::new();
+                    for account in accounts {
+                        for position in &account.positions {
+                            if let Some(remainder) = position.liquidation_remainder {
+                                seen.insert((account.user_id, position.symbol));
+                                if !paired.contains(&(account.owner, account.user_id,
+                                    position.symbol, remainder.order_id)) {
+                                    retry_ioc.insert((account.user_id, position.symbol, remainder.order_id));
                                 }
-                                terminal_iocs.borrow_mut().retain(|key, _| seen.contains(key));
-                            }
-                            recorder.publish(pairs);
-                        } else {
-                            for pair in pairs {
-                                eprintln!("liquidator shadow ADL pair {pair:?}");
                             }
                         }
                     }
+                    terminal_iocs.borrow_mut().retain(|key, _| seen.contains(key));
                 }
-                for (_, (quote, evaluated)) in crossings {
-                    if let Some(epoch) = output_epoch {
-                        roster.visit_liquidations(quote, &evaluated, |account, position, status|
-                            propose_ioc(account, position, status, now, epoch));
-                    } else {
-                        log_mark_evaluation(quote, &evaluated);
-                    }
+                recorder.publish(pairs);
+            } else {
+                for pair in pairs {
+                    eprintln!("liquidator shadow ADL pair {pair:?}");
                 }
             }
-            return;
         }
+    };
+
+    // Start from the database, then follow the OMS's persist events.
+    let count = owner_count.ok_or("liquidator needs OMS_SHARD_COUNT to know whose accounts it holds")?;
+    let db_url = std::env::var("LIQUIDATOR_DB_URL").map_err(|_| "liquidator needs LIQUIDATOR_DB_URL")?;
+    let db_runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let pool = db_runtime.block_on(sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&db_url))?;
+    let symbols: Vec<([u8; 16], i64)> = catalog.instruments().map(|(_, symbol)| {
+        let name = String::from_utf8_lossy(&symbol).trim_end_matches('\0').to_owned();
+        (symbol, lightning_domain::symbol_rules::SymbolRules::for_symbol(&name).notional_scale)
+    }).collect();
+    let start_timeout = Duration::from_secs(std::env::var("LIQUIDATOR_START_TIMEOUT_S").ok()
+        .and_then(|value| value.parse().ok()).unwrap_or(60));
+    let (mut persist, mut book): (_, AccountBook) =
+        persist_intake::start(Arc::clone(&client), &db_runtime, &pool, count, symbols, start_timeout)?;
+    {
         let now = Instant::now();
-        match snapshots.receive(bytes) {
-            Ok(Some(mut frame)) => {
-                let quotes = visible_marks.borrow();
-                for position in &mut frame.positions {
-                    position.mark_ticks = catalog.id(&position.symbol)
-                        .and_then(|id| quotes[usize::from(id)]).and_then(|mark| mark.price_ticks);
-                }
-                if let Some(roster) = roster.borrow_mut().as_mut() {
-                    let prices = catalog.instruments().filter_map(|(id, symbol)| {
-                        Some((symbol, quotes[usize::from(id)]?.price_ticks?))
-                    });
-                    roster.seed_feed_marks(frame.owner, frame.owner_epoch, prices, now);
-                }
-                for decision in assess(frame.cash_atoms, &frame.positions) {
-                    if let Some(epoch) = output_epoch {
-                        if let Decision::Liquidate { symbol, status } = decision {
-                            if let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol) {
-                                propose_ioc(&frame, p, status, now, epoch);
-                            }
-                        }
-                    } else {
-                        let remainder = match decision {
-                            liquidator::Decision::Liquidate { symbol, .. } => frame.positions.iter()
-                                .find(|position| position.symbol == symbol)
-                                .and_then(|position| position.liquidation_remainder),
-                            _ => None,
-                        };
-                        eprintln!("liquidator shadow owner={} epoch={} seq={} user={} account={} version={} decision={decision:?} ioc_remainder={remainder:?}",
-                        frame.owner, frame.owner_epoch, frame.sequence, frame.user_id,
-                        frame.trading_account_no, frame.account_version);
-                    }
-                }
-                if let Some(roster) = roster.borrow_mut().as_mut() {
-                    roster.account(frame, Instant::now());
-                }
+        if let Some(roster) = roster.borrow_mut().as_mut() {
+            for owner in 0..count {
+                roster.load(owner, book.accounts().filter(|a| a.owner == owner).map(AccountFrame::duplicate), now);
             }
-            Ok(None) => {}
-            Err(_) => eprintln!("liquidator rejected invalid account frame"),
         }
-    })?;
+        let accounts: Vec<_> = book.accounts().map(AccountFrame::duplicate).collect();
+        marks.drain_changes(|id| {
+            if let Some(mark) = marks.read(id) { visible_marks.borrow_mut()[usize::from(id)] = Some(mark); }
+        });
+        if let Some(roster) = roster.borrow_mut().as_mut() {
+            let quotes = visible_marks.borrow();
+            let prices = || catalog.instruments().filter_map(|(id, symbol)| Some((symbol, quotes[usize::from(id)]?.price_ticks?)));
+            for owner in 0..count {
+                roster.seed_feed_marks(owner, liquidator::baseline::BASELINE_EPOCH, prices(), now);
+            }
+        }
+        for account in accounts {
+            handle_account(account, now);
+        }
+    }
+    let mut last_adl_run = Instant::now();
     loop {
         client.do_work();
+        persist.do_work();
         let mut feed_work = false;
         marks.drain_changes(|id| {
             feed_work = true;
@@ -219,35 +232,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let Some(price) = mark.price_ticks else { return };
             let mut roster = roster.borrow_mut();
-            if let (Some(roster), Some(count)) = (roster.as_mut(), owner_count) {
+            if let Some(roster) = roster.as_mut() {
                 for owner in 0..count {
                     let Some(frame) = roster.feed_frame(owner, symbol, Some(price)) else { continue };
                     if let Some(epoch) = output_epoch {
-                        roster.liquidate_on_mark(frame, now, owner_ttl, |account, position, status|
+                        roster.liquidate_on_mark(frame, now, |account, position, status|
                             propose_ioc(account, position, status, now, epoch));
                     } else {
-                        let evaluated = roster.evaluate_mark(frame, now, owner_ttl);
+                        let evaluated = roster.evaluate_mark(frame, now);
                         log_mark_evaluation(frame, &evaluated);
                     }
                 }
             }
         });
-        let account_frames = input.poll();
+        let mut events = 0usize;
+        while events < MAX_BATCH_RECORDS {
+            let Some(frame) = persist.poll() else { break };
+            events += 1;
+            if let Some(user_id) = book.apply(&frame) {
+                if let Some(account) = book.get(user_id) {
+                    handle_account(account.duplicate(), Instant::now());
+                }
+            }
+        }
+        let now = Instant::now();
+        if adl_dirty.get() || now.duration_since(last_adl_run) >= Duration::from_millis(100) {
+            run_adl(now);
+            last_adl_run = now;
+        }
         let sent = if let Some(output) = output.as_mut() {
             output.enqueue(outbound.borrow_mut().drain(..))?;
             output.flush()?
         } else {
             0
         };
-        if account_frames < 0 {
-            return Err("liquidator state subscription poll failed".into());
-        }
-        if account_frames == 0 && !feed_work && sent == 0 {
+        if events == 0 && !feed_work && sent == 0 {
             std::thread::sleep(Duration::from_micros(100));
         }
     }
 }
-
 
 fn adl_changed(previous: Option<MarkSnapshot>, mark: MarkSnapshot, indexed_at_ms: u64, now_ms: u64, ttl_ms: u64) -> bool {
     previous.and_then(|old| old.eligible_price(indexed_at_ms, ttl_ms)) != mark.eligible_price(now_ms, ttl_ms)

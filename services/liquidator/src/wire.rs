@@ -33,6 +33,14 @@ pub struct AccountFrame {
 }
 
 impl AccountFrame {
+    pub fn duplicate(&self) -> Self {
+        Self {
+            owner: self.owner, owner_epoch: self.owner_epoch, sequence: self.sequence, user_id: self.user_id,
+            trading_account_no: self.trading_account_no, account_version: self.account_version,
+            cash_atoms: self.cash_atoms, used_margin_atoms: self.used_margin_atoms, positions: self.positions.clone(),
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, InvalidAccountFrame> {
         self.encode_with_adl_inputs(false)
     }

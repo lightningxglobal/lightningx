@@ -1,7 +1,7 @@
 //! Consumes owner state and sends commands to the owning OMS.
 mod cases;
+mod mark_feed;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
@@ -29,6 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outbound = RefCell::new(Vec::with_capacity(128));
     let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
     let plan_adl = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
+    let quote_ttl = Duration::from_millis(lightning_domain::risk::mark_policy::mark_stale_ms());
+    let owner_ttl = Duration::from_millis(std::env::var("LIQUIDATOR_OWNER_SWEEP_TTL_MS").ok()
+        .and_then(|value| value.parse().ok()).unwrap_or(500));
     let mut owner_count = None;
     let roster = if record_adl || shadow || indexed_live {
         match std::env::var("OMS_SHARD_COUNT") {
@@ -36,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let count = value.parse::<u16>()?;
             if !(1..=100).contains(&count) { return Err("invalid OMS_SHARD_COUNT".into()); }
             owner_count = Some(count);
-            let mut roster = Roster::new(count);
+            let mut roster = Roster::new(count).with_owner_ttl(owner_ttl);
             if shadow || indexed_live { roster = roster.with_mark_boundaries(); }
             if indexed_live && !record_adl { roster = roster.without_adl(); }
             if plan_adl { roster = roster.with_adl_plans(); }
@@ -74,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         outbound.borrow_mut().push(LiquidationCommand::new(frame, position, epoch));
     };
-    let (feed, snapshot_needed) = start_mark_feed()?;
+    let feed = mark_feed::start()?;
     let direct = RefCell::new(DirectMarks::default());
     let mut snapshots = SnapshotAssembler::new(owner_count);
     let state_poll_fragments = if indexed_live { MAX_BATCH_RECORDS } else { 64 };
@@ -83,18 +86,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snapshots.discard_through(sweep.owner, sweep.epoch, sweep.end);
             if let Some(roster) = roster.borrow_mut().as_mut() {
                 let now = Instant::now();
-                let crossings = roster.complete_with_feed(sweep, now, &direct.borrow().prices);
-                if (recorder.is_some() || shadow) && direct.borrow().fresh(now) {
-                    let mut marks = direct.borrow_mut();
+                let mut marks = direct.borrow_mut();
+                marks.expire_adl(now, quote_ttl);
+                let crossings = roster.complete_with_feed(sweep, now, |symbol| marks.adl_price(symbol));
+                if (recorder.is_some() || shadow) && marks.online {
                     if std::mem::take(&mut marks.adl_dirty) {
-                        roster.refresh_adl_marks(&marks.prices);
+                        roster.refresh_adl_marks(|symbol| marks.adl_price(symbol));
                     }
                     drop(marks);
-                    let max_age = Duration::from_millis(500);
                     let mut retry_ioc = retry_ioc.borrow_mut();
                     retry_ioc.clear();
-                    if let Some((pairs, accounts)) = roster.ready(Instant::now(), max_age) {
-                        if !roster.fresh(Instant::now(), max_age) {
+                    if let Some((pairs, accounts)) = roster.ready(Instant::now(), owner_ttl) {
+                        if !roster.fresh(Instant::now(), owner_ttl) {
                             return;
                         }
                         if let Some(recorder) = &recorder {
@@ -139,10 +142,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(Some(mut frame)) => {
                 let quotes = direct.borrow();
                 for position in &mut frame.positions {
-                    position.mark_ticks = if quotes.fresh(now) { quotes.prices.get(&position.symbol).copied() } else { None };
+                    position.mark_ticks = quotes.last_price(&position.symbol);
                 }
-                if let Some(roster) = roster.borrow_mut().as_mut() && quotes.fresh(now) {
-                    roster.seed_feed_marks(frame.owner, frame.owner_epoch, &quotes.prices, quotes.received.unwrap());
+                if let Some(roster) = roster.borrow_mut().as_mut() {
+                    let prices = quotes.prices.iter().filter_map(|(symbol, quote)| Some((*symbol, quote.last?)));
+                    roster.seed_feed_marks(frame.owner, frame.owner_epoch, prices, now);
                 }
                 for decision in assess(frame.cash_atoms, &frame.positions) {
                     if let Some(epoch) = output_epoch {
@@ -174,73 +178,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         client.do_work();
         let mut feed_work = false;
-        while let Ok((received, response)) = feed.try_recv() {
+        while let Ok(update) = feed.try_recv() {
             feed_work = true;
             let mut quotes = direct.borrow_mut();
-            let mut roster = roster.borrow_mut();
-            let response = if received.elapsed() < risk_feed::QUOTE_LEASE {
-                response
-            } else {
-                snapshot_needed.store(true, Ordering::Release);
-                None
-            };
-            if response.as_ref().is_none_or(|response| response.snapshot) {
-                quotes.prices.clear();
-                quotes.received = None;
-                quotes.adl_dirty = true;
-                if let Some(roster) = roster.as_mut() { roster.clear_feed_marks(); }
-                outbound.borrow_mut().clear();
-                if let Some(output) = output.as_mut() { output.clear_pending(); }
+            if update.reset {
+                quotes.invalidate_adl();
             }
-            let Some(response) = response else { continue };
-            quotes.received = Some(received);
-            if let Some(roster) = roster.as_mut() { roster.refresh_feed_marks(received); }
-            for quote in response.marks {
-                let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&quote.symbol) else { continue };
-                let symbol = lightning_transport::pack_str16(&quote.symbol);
-                let price = rules.price_atoms_to_ticks(lightning_domain::money::AmountAtoms::from_atoms(quote.price_atoms)).ok();
-                if let Some(price) = price {
-                    let changed = quotes.prices.insert(symbol, price) != Some(price);
-                    quotes.adl_dirty |= changed;
-                } else {
-                    let changed = quotes.prices.remove(&symbol).is_some();
-                    quotes.adl_dirty |= changed;
-                    outbound.borrow_mut().clear();
-                    if let Some(output) = output.as_mut() { output.clear_pending(); }
-                }
+            quotes.online = update.online;
+            if update.marks.is_empty() { continue; }
+            let mut roster = roster.borrow_mut();
+            let now = Instant::now();
+            for quote in update.marks {
+                let Some(price) = quotes.update(quote.symbol, quote.price, quote.as_of, quote.at) else { continue };
+                let symbol = quote.symbol;
                 if let (Some(roster), Some(count)) = (roster.as_mut(), owner_count) {
                     for owner in 0..count {
-                        let Some(frame) = roster.feed_frame(owner, symbol, price) else { continue };
+                        let Some(frame) = roster.feed_frame(owner, symbol, Some(price)) else { continue };
                         if let Some(epoch) = output_epoch {
-                            roster.liquidate_on_mark(frame, received, risk_feed::QUOTE_LEASE, |account, position, status|
-                                propose_ioc(account, position, status, received, epoch));
+                            roster.liquidate_on_mark(frame, now, owner_ttl, |account, position, status|
+                                propose_ioc(account, position, status, now, epoch));
                         } else {
-                            let evaluated = roster.evaluate_mark(frame, received, risk_feed::QUOTE_LEASE);
+                            let evaluated = roster.evaluate_mark(frame, now, owner_ttl);
                             log_mark_evaluation(frame, &evaluated);
                         }
                     }
                 }
             }
         }
-        if !direct.borrow().fresh(Instant::now()) {
-            if direct.borrow().received.is_some() {
-                snapshot_needed.store(true, Ordering::Release);
-                *direct.borrow_mut() = DirectMarks::default();
-                if let Some(roster) = roster.borrow_mut().as_mut() { roster.clear_feed_marks(); }
-            }
-            outbound.borrow_mut().clear();
-            if let Some(output) = output.as_mut() { output.clear_pending(); }
-        }
         let account_frames = input.poll();
         let sent = if let Some(output) = output.as_mut() {
-            if direct.borrow().fresh(Instant::now()) {
-                output.enqueue(outbound.borrow_mut().drain(..))?;
-                output.flush()?
-            } else {
-                outbound.borrow_mut().clear();
-                output.clear_pending();
-                0
-            }
+            output.enqueue(outbound.borrow_mut().drain(..))?;
+            output.flush()?
         } else {
             0
         };
@@ -255,32 +223,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 
 #[derive(Default)]
+struct DirectQuote {
+    last: Option<i64>,
+    as_of: u64,
+    fresh_at: Option<Instant>,
+}
+
+#[derive(Default)]
 struct DirectMarks {
-    prices: BTreeMap<[u8; 16], i64>,
-    received: Option<Instant>,
+    prices: BTreeMap<[u8; 16], DirectQuote>,
+    online: bool,
     adl_dirty: bool,
 }
 
 impl DirectMarks {
-    fn fresh(&self, now: Instant) -> bool {
-        self.received.is_some_and(|received| now.saturating_duration_since(received) < risk_feed::QUOTE_LEASE)
+    fn last_price(&self, symbol: &[u8; 16]) -> Option<i64> {
+        self.prices.get(symbol)?.last
     }
-}
 
-type FeedRead = (Instant, Option<risk_feed::proto::GetMarkPricesResponse>);
+    fn adl_price(&self, symbol: &[u8; 16]) -> Option<i64> {
+        let quote = self.prices.get(symbol)?;
+        quote.fresh_at.and(quote.last)
+    }
 
-fn start_mark_feed() -> anyhow::Result<(crossbeam_channel::Receiver<FeedRead>, Arc<AtomicBool>)> {
-    let endpoint = risk_feed::Endpoint::from_shared(std::env::var("RISK_FEED_GRPC_URL")?)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let snapshot_needed = Arc::new(AtomicBool::new(false));
-    let task_snapshot_needed = snapshot_needed.clone();
-    let (send, receive) = crossbeam_channel::bounded(1024);
-    std::thread::Builder::new().name("liquidator-mark-feed".into()).spawn(move || {
-        runtime.block_on(risk_feed::poll_prices(endpoint, &task_snapshot_needed, |received, response| {
-            send.send((received, response)).is_ok()
-        }));
-    })?;
-    Ok((receive, snapshot_needed))
+    fn update(&mut self, symbol: [u8; 16], price: Option<i64>, as_of: u64, observed: Option<Instant>)
+        -> Option<i64> {
+        let quote = self.prices.entry(symbol).or_default();
+        let Some(observed) = observed else {
+            self.adl_dirty |= quote.fresh_at.take().is_some();
+            return None;
+        };
+        if as_of < quote.as_of { return None; }
+        quote.as_of = as_of;
+        let Some(price) = price else {
+            self.adl_dirty |= quote.fresh_at.take().is_some();
+            return None;
+        };
+        let changed = quote.last.replace(price) != Some(price);
+        self.adl_dirty |= quote.fresh_at.replace(observed).is_none() || changed;
+        changed.then_some(price)
+    }
+
+    fn invalidate_adl(&mut self) {
+        for quote in self.prices.values_mut() {
+            self.adl_dirty |= quote.fresh_at.take().is_some();
+        }
+    }
+
+    fn expire_adl(&mut self, now: Instant, ttl: Duration) {
+        for quote in self.prices.values_mut() {
+            if quote.fresh_at.is_some_and(|at| now.saturating_duration_since(at) > ttl) {
+                quote.fresh_at = None;
+                self.adl_dirty = true;
+            }
+        }
+    }
 }
 
 fn log_mark_evaluation(frame: MarkFrame, evaluated: &MarkEvaluation) {
@@ -344,13 +341,6 @@ impl CommandOutput {
             queue.push(command, self.batched);
         }
         Ok(())
-    }
-
-    fn clear_pending(&mut self) {
-        for (_, queue) in &mut self.owners {
-            queue.order.clear();
-            queue.pending.clear();
-        }
     }
 
     fn flush(&mut self) -> anyhow::Result<usize> {
@@ -470,6 +460,25 @@ fn ioc_grace_elapsed(state: &mut (u64, Instant), order_id: u64, now: Instant) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adl_quote_expiry_never_discards_the_last_force_liquidation_price() {
+        let now = Instant::now();
+        let mut quotes = DirectMarks::default();
+        let btc = [1; 16];
+        let eth = [2; 16];
+        quotes.update(btc, Some(80), 100, Some(now - Duration::from_secs(3)));
+        quotes.update(eth, Some(90), 200, Some(now));
+        quotes.expire_adl(now, Duration::from_secs(1));
+        assert_eq!(quotes.adl_price(&btc), None);
+        assert_eq!(quotes.adl_price(&eth), Some(90));
+        assert_eq!(quotes.last_price(&btc), Some(80));
+        assert_eq!(quotes.update(btc, Some(120), 99, Some(now)), None);
+        assert_eq!(quotes.last_price(&btc), Some(80));
+        quotes.invalidate_adl();
+        assert_eq!(quotes.adl_price(&eth), None);
+        assert_eq!(quotes.last_price(&eth), Some(90));
+    }
 
     #[test]
     fn a_blocked_oms_keeps_all_distinct_liquidations_and_others_can_publish() {

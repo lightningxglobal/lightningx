@@ -30,7 +30,9 @@ def run(driver, oms_test, liquidator, risk_feed):
         history = []
 
         def publish_marks(*updates):
-            history.extend({"symbol": symbol, "price_atoms": ticks * 1_000_000} for symbol, ticks in updates)
+            now_ms = time.time_ns() // 1_000_000
+            history.extend({"symbol": symbol, "price_atoms": ticks * 1_000_000, "as_of_unix_ms": now_ms}
+                           for symbol, ticks in updates)
             writing = fixture.with_suffix(".new")
             writing.write_text(json.dumps(history))
             writing.replace(fixture)

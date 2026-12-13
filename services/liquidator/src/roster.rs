@@ -17,11 +17,11 @@ pub struct MarkEvaluation {
 }
 
 fn evaluate_cross(
-    index: &mut CrossIndex, account: &AccountFrame, marks: &Marks, now: Instant, ttl: Duration,
+    index: &mut CrossIndex, account: &AccountFrame, marks: &Marks,
 ) -> Option<RiskStatus> {
     index.update(account.user_id, account.cash_atoms, &account.positions, |symbol| {
-        let &(mark, received) = marks.get(symbol)?;
-        if mark.epoch != account.owner_epoch || now.saturating_duration_since(received) >= ttl {
+        let &(mark, _) = marks.get(symbol)?;
+        if mark.epoch != account.owner_epoch {
             return None;
         }
         mark.price_ticks
@@ -78,18 +78,19 @@ pub struct Roster {
     index_mark_boundaries: bool,
     track_adl: bool,
     require_adl_plan: bool,
+    owner_ttl: Duration,
 }
 
 impl Roster {
     pub fn seed_feed_marks(
-        &mut self, owner: u16, epoch: u64, prices: &BTreeMap<[u8; 16], i64>, at: Instant,
+        &mut self, owner: u16, epoch: u64, prices: impl Iterator<Item = ([u8; 16], i64)>, at: Instant,
     ) {
         let Some(state) = self.owners.get_mut(usize::from(owner)) else { return };
         if epoch <= state.mark_epoch || epoch < state.epoch { return; }
         state.mark_epoch = epoch;
         state.mark_sequence = 0;
         state.unprocessed_marks.clear();
-        state.marks = prices.iter().map(|(&symbol, &price)| {
+        state.marks = prices.map(|(symbol, price)| {
             let mark = MarkFrame { owner, epoch, sequence: 0, symbol, price_ticks: Some(price) };
             (symbol, (mark, at))
         }).collect();
@@ -101,33 +102,18 @@ impl Roster {
         Some(MarkFrame { owner, epoch: state.epoch, sequence: state.mark_sequence + 1, symbol, price_ticks })
     }
 
-    pub fn refresh_feed_marks(&mut self, received: Instant) {
-        for state in &mut self.owners {
-            for (_, at) in state.marks.values_mut() {
-                *at = received;
-            }
-        }
-    }
-
-    pub fn clear_feed_marks(&mut self) {
-        for state in &mut self.owners {
-            state.marks.clear();
-            state.unprocessed_marks.clear();
-        }
-    }
-
     /// ADL's ranks must use the same direct quote set as liquidation, even
     /// if another owner's complete account sweep arrived before a price move.
-    pub fn refresh_adl_marks(&mut self, prices: &BTreeMap<[u8; 16], i64>) {
+    pub fn refresh_adl_marks(&mut self, price: impl Fn(&[u8; 16]) -> Option<i64>) {
         for state in &mut self.owners {
             let Some((_, accounts, index)) = state.complete.as_mut() else { continue };
             for account in accounts.values_mut() {
-                if account.positions.iter().all(|p| p.mark_ticks == prices.get(&p.symbol).copied()) {
+                if account.positions.iter().all(|p| p.mark_ticks == price(&p.symbol)) {
                     continue;
                 }
                 index.remove(account);
                 for position in &mut account.positions {
-                    position.mark_ticks = prices.get(&position.symbol).copied();
+                    position.mark_ticks = price(&position.symbol);
                 }
                 index.insert(account);
             }
@@ -136,7 +122,12 @@ impl Roster {
 
     pub fn new(count: u16) -> Self {
         Self { owners: (0..count).map(|_| Owner::default()).collect(), index_mark_boundaries: false,
-            track_adl: true, require_adl_plan: false }
+            track_adl: true, require_adl_plan: false, owner_ttl: Duration::from_millis(500) }
+    }
+
+    pub fn with_owner_ttl(mut self, ttl: Duration) -> Self {
+        self.owner_ttl = ttl;
+        self
     }
 
     pub fn with_mark_boundaries(mut self) -> Self {
@@ -166,12 +157,12 @@ impl Roster {
         owner.pending.insert(frame.user_id, frame);
     }
 
-    pub fn complete_with_feed(&mut self, sweep: Sweep, now: Instant, prices: &BTreeMap<[u8; 16], i64>)
+    pub fn complete_with_feed(&mut self, sweep: Sweep, now: Instant, price: impl Fn(&[u8; 16]) -> Option<i64>)
         -> BTreeMap<[u8; 16], (MarkFrame, MarkEvaluation)> {
         if self.track_adl && let Some(owner) = self.owners.get_mut(usize::from(sweep.owner)) {
             for account in owner.pending.values_mut() {
                 for position in &mut account.positions {
-                    position.mark_ticks = prices.get(&position.symbol).copied();
+                    position.mark_ticks = price(&position.symbol);
                 }
             }
         }
@@ -210,8 +201,8 @@ impl Roster {
                 }
                 for (uid, next) in &accounts {
                     if previous.get(uid).is_none_or(|old| !same_cross_inputs(old, next)) {
-                        if now.saturating_duration_since(first_received) < Duration::from_millis(500) {
-                            if let Some(status) = evaluate_cross(&mut owner.cross, next, &owner.marks, now, Duration::from_millis(500)) {
+                        if now.saturating_duration_since(first_received) < self.owner_ttl {
+                            if let Some(status) = evaluate_cross(&mut owner.cross, next, &owner.marks) {
                                 let quote = next.positions.iter().filter(|p| p.mode == crate::MarginMode::Cross)
                                     .filter_map(|p| owner.marks.get(&p.symbol))
                                     .max_by_key(|(_, received)| *received);
@@ -232,14 +223,13 @@ impl Roster {
                         if !owner.isolated.replace(*uid, old, Some(position)) {
                             continue;
                         }
-                        if now.saturating_duration_since(first_received) >= Duration::from_millis(500) {
+                        if now.saturating_duration_since(first_received) >= self.owner_ttl {
                             owner.unprocessed_marks.insert(position.symbol);
                             continue;
                         }
-                        if let Some(&(mark, received)) = owner.marks.get(&position.symbol) {
+                        if let Some(&(mark, _)) = owner.marks.get(&position.symbol) {
                             if !owner.unprocessed_marks.contains(&position.symbol)
                                 && mark.epoch == sweep.epoch
-                                && now.saturating_duration_since(received) < Duration::from_millis(500)
                                 && mark.price_ticks.is_some_and(|price| IsolatedIndex::breached(position, price))
                             {
                                 crossings.entry(position.symbol).or_insert_with(|| (mark, MarkEvaluation::default())).1.isolated.push(*uid);
@@ -248,14 +238,14 @@ impl Roster {
                     }
                 }
             }
-            if now.saturating_duration_since(first_received) < Duration::from_millis(500) {
+            if now.saturating_duration_since(first_received) < self.owner_ttl {
                 for symbol in std::mem::take(&mut owner.unprocessed_marks) {
-                    let Some(&(mark, received)) = owner.marks.get(&symbol) else { continue };
-                    if mark.epoch == sweep.epoch && now.saturating_duration_since(received) < Duration::from_millis(500) {
+                    let Some(&(mark, _)) = owner.marks.get(&symbol) else { continue };
+                    if mark.epoch == sweep.epoch {
                         if let Some(price) = mark.price_ticks {
                             let isolated = owner.isolated.crossed(symbol, None, price);
                             let cross = owner.cross.affected(symbol, price, true).into_iter().filter_map(|uid| {
-                                evaluate_cross(&mut owner.cross, accounts.get(&uid)?, &owner.marks, now, Duration::from_millis(500))
+                                evaluate_cross(&mut owner.cross, accounts.get(&uid)?, &owner.marks)
                                     .map(|status| (uid, status))
                             }).collect::<Vec<_>>();
                             if !isolated.is_empty() || !cross.is_empty() {
@@ -304,7 +294,7 @@ impl Roster {
             return MarkEvaluation::default();
         }
         let previous = match owner.marks.get(&frame.symbol) {
-            Some((prev, received)) if now.saturating_duration_since(*received) < ttl => prev.price_ticks,
+            Some((prev, _)) => prev.price_ticks,
             _ => None,
         };
         owner.marks.insert(frame.symbol, (frame, now));
@@ -318,7 +308,7 @@ impl Roster {
         let Some(mark) = frame.price_ticks else { return MarkEvaluation::default() };
         let Some((_, accounts, _)) = owner.complete.as_ref() else { return MarkEvaluation::default() };
         let cross = owner.cross.affected(frame.symbol, mark, previous.is_none()).into_iter().filter_map(|uid| {
-            evaluate_cross(&mut owner.cross, accounts.get(&uid)?, &owner.marks, now, ttl)
+            evaluate_cross(&mut owner.cross, accounts.get(&uid)?, &owner.marks)
                 .map(|status| (uid, status))
         }).collect();
         MarkEvaluation { isolated: owner.isolated.crossed(frame.symbol, previous, mark), cross }

@@ -15,6 +15,29 @@ pub struct MarkPolicy {
     pub confirm_max_bps: u64,
 }
 
+impl MarkPolicy {
+    pub fn from_env() -> Self {
+        Self {
+            stale_after: Duration::from_millis(mark_stale_ms()),
+            max_jump_bps: env_u64("MARK_MAX_JUMP_BPS", 1000),
+            first_jump_bps: env_u64("MARK_FIRST_JUMP_BPS", 1000),
+            confirm_min: Duration::from_millis(env_u64("MARK_CONFIRM_MIN_MS", 10_000)),
+            confirm_max_bps: env_u64("MARK_CONFIRM_MAX_BPS", 5000),
+        }
+    }
+}
+
+pub fn mark_stale_ms() -> u64 {
+    env_u64("MARK_STALE_MS", super::engine::DEFAULT_MARK_STALE_MS)
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
 #[derive(Clone, Copy)]
 pub struct Quote<'a> {
     pub source: &'a str,
@@ -65,6 +88,11 @@ pub struct MarkGuard {
 }
 
 impl MarkGuard {
+    pub fn reset_source_sequences(&mut self) {
+        self.sequences.clear();
+        self.confirmation = None;
+    }
+
     pub fn repeats_last(&self, quote: Quote<'_>) -> bool {
         self.last.as_ref().is_some_and(|last| {
             (last.source.as_str(), last.sequence, last.ticks)

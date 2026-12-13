@@ -21,7 +21,7 @@ static MGMT_PORT: common::LazyPort = common::LazyPort::new();
 static FEED_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const TOKEN: &str = "oms-mark-prices-token-0123456789abcdef0123456789";
-const STALE_MS: u64 = 3_000;
+const STALE_MS: u64 = 1_000;
 const ONE_USDT: i64 = 100_000_000;
 const CASH: i64 = 1_000 * ONE_USDT;
 /// 0.01 BTC long at 45 000.00, 10x: 45 USDT of position margin.
@@ -114,7 +114,12 @@ async fn transfer_out(http: &reqwest::Client, user: i64, amount: i64, client: &s
     response.json().await.expect("transfer json")
 }
 
-fn write_marks(fixture: &std::path::Path, history: &[Value]) {
+fn write_marks(fixture: &std::path::Path, history: &mut [Value]) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap().as_millis() as u64;
+    for mark in history.iter_mut().filter(|mark| mark.get("as_of_unix_ms").is_none()) {
+        mark["as_of_unix_ms"] = json!(now);
+    }
     let writing = fixture.with_extension("new");
     std::fs::write(&writing, serde_json::to_vec(history).unwrap()).unwrap();
     std::fs::rename(writing, fixture).unwrap();
@@ -244,7 +249,7 @@ async fn grpc_marks_gate_transfers_out() {
 
     let price_atoms = ENTRY_TICKS * 101 / 100 * 1_000_000;
     let mut history = vec![json!({"symbol": SYMBOL, "price_atoms": price_atoms})];
-    write_marks(&fixture, &history);
+    write_marks(&fixture, &mut history);
     let path = format!("/mgmt/v1/trading-account?user_id={user}");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let account = loop {
@@ -273,7 +278,7 @@ async fn grpc_marks_gate_transfers_out() {
 
     let far_price = price_atoms * 2;
     history.push(json!({"symbol": SYMBOL, "price_atoms": far_price}));
-    write_marks(&fixture, &history);
+    write_marks(&fixture, &mut history);
     wait_mark(&http, price_atoms, false).await;
     let disputed = transfer_out(&http, user, ONE_USDT, "out-disputed").await;
     assert_eq!(disputed["reject_reason"], "no_mark_price");
@@ -287,10 +292,10 @@ async fn grpc_marks_gate_transfers_out() {
     // leaves the release pending for the next valid positive quote.
     history.push(json!({"symbol": SYMBOL, "price_atoms": far_price, "source_sequence": 2}));
     history.push(json!({"symbol": SYMBOL, "price_atoms": 0}));
-    write_marks(&fixture, &history);
+    write_marks(&fixture, &mut history);
     wait_mark(&http, price_atoms, false).await;
     history.push(json!({"symbol": SYMBOL, "price_atoms": far_price}));
-    write_marks(&fixture, &history);
+    write_marks(&fixture, &mut history);
     wait_mark(&http, far_price, true).await;
 
     drop(feed);
@@ -312,6 +317,10 @@ async fn grpc_marks_gate_transfers_out() {
     );
     let _reconnected_feed = spawn("risk-feed", &aeron_dir, &control, &feed_config);
     wait_mark(&http, far_price, true).await;
+    // The provider stays responsive with empty deltas. This price must still age out.
+    wait_mark(&http, far_price, false).await;
+    let unchanged = transfer_out(&http, user, ONE_USDT, "out-unchanged-feed").await;
+    assert_eq!(unchanged["reject_reason"], "no_mark_price");
 
     for sql in [
         "DELETE FROM transfers WHERE user_id = $1",

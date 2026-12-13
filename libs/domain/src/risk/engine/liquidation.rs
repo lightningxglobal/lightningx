@@ -69,7 +69,15 @@ impl RiskEngine {
     /// Account admission remains with the OMS when a separate liquidator owns
     /// the decision to send IOC orders.
     pub fn update_external_admission(&self) {
-        for uid in self.exposed_users() {
+        let fresh: std::collections::HashSet<_> = self.mark_updated_symbols.iter()
+            .filter_map(|mark| (mark.source == MarkSource::Posted && !self.is_stale(&mark)
+                && !self.mark_disputed(mark.key())).then_some(*mark.key())).collect();
+        let mut users: Vec<_> = self.positions.iter()
+            .map(|p| (p.key().0, fresh.contains(&p.key().1))).collect();
+        // False sorts first so a user with any ineligible exposure remains guarded.
+        users.sort_unstable();
+        users.dedup_by_key(|(uid, _)| *uid);
+        for (uid, eligible) in users {
             let mut isolated_equity = 0i128;
             let mut isolated_maintenance = 0i128;
             let mut isolated_used = 0i128;
@@ -90,8 +98,11 @@ impl RiskEngine {
                 }
             }
             let Some(mut acct) = self.accounts.get_mut(&uid) else { continue };
-            if !acct.mark_price_ever_updated ||
-                !matches!(acct.status, RiskStatus::Normal | RiskStatus::MarginCall | RiskStatus::LiquidationPending) {
+            if !matches!(acct.status, RiskStatus::Normal | RiskStatus::MarginCall | RiskStatus::LiquidationPending) {
+                continue;
+            }
+            if !eligible {
+                acct.status = RiskStatus::LiquidationPending;
                 continue;
             }
             let cross_status = if i128::from(acct.used_margin) <= isolated_used {
@@ -350,6 +361,12 @@ impl RiskEngine {
             && !(mark.source == MarkSource::Posted && self.is_stale(&mark))
             && !self.mark_disputed(symbol)
             && mark.price_ticks > 0).then_some(mark.price_ticks)
+    }
+
+    /// Ordinary forced liquidation can continue from the last accepted feed quote.
+    pub fn last_posted_mark_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {
+        let mark = self.mark_updated_symbols.get(symbol)?;
+        (mark.source == MarkSource::Posted && mark.price_ticks > 0).then_some(mark.price_ticks)
     }
 
     /// Whether the symbol's last mark was posted rather than taken from depth.

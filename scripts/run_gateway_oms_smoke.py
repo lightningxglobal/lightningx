@@ -193,7 +193,8 @@ def main():
 
     def publish_mark(price):
         price_atoms = price * 100_000_000
-        history.append({"symbol": "BTC_USDT", "price_atoms": price_atoms})
+        history.append({"symbol": "BTC_USDT", "price_atoms": price_atoms,
+                        "as_of_unix_ms": time.time_ns() // 1_000_000})
         writing = feed_file.with_suffix(".new")
         writing.write_text(json.dumps(history))
         writing.replace(feed_file)

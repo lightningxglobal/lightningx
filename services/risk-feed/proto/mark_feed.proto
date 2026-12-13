@@ -9,6 +9,8 @@ service MarkFeed {
 message GetMarkPricesRequest {
   // Zero requests the current snapshot. Otherwise return subsequent changes.
   uint64 after_sequence = 1;
+  // Zero is used by bootstrap and older consumers.
+  uint64 instance_epoch = 2;
 }
 
 message GetMarkPricesResponse {
@@ -17,6 +19,7 @@ message GetMarkPricesResponse {
   // Use this cursor on the next call, including when marks is empty.
   uint64 sequence = 2;
   repeated MarkPrice marks = 3;
+  uint64 instance_epoch = 4;
 }
 
 message MarkPrice {
@@ -28,4 +31,5 @@ message MarkPrice {
   string source = 4;
   // Strictly increasing for each (source, symbol) within a provider instance.
   uint64 source_sequence = 5;
+  uint64 as_of_unix_ms = 6;
 }

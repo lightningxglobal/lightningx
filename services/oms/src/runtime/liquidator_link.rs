@@ -20,7 +20,7 @@ use std::time::Duration;
 
 fn snapshot(
     engine: &RiskEngine, symbols: &[([u8; 16], i64)], owner: u16, owner_epoch: u64,
-    sequence: u64, user_id: i64, max_age: Duration, adl_inputs: bool,
+    sequence: u64, user_id: i64, max_age: Option<Duration>, adl_inputs: bool,
 ) -> Option<AccountFrame> {
     let acct = engine.accounts.get(&user_id)?;
     let cash_atoms = acct.cash();
@@ -30,7 +30,10 @@ fn snapshot(
     let mut positions = Vec::new();
     for &(symbol, notional_scale) in symbols {
         let Some(p) = engine.positions.get(&(user_id, symbol)).map(|p| p.clone()) else { continue };
-        let mark_ticks = engine.liquidation_mark_ticks(&symbol, max_age);
+        let mark_ticks = match max_age {
+            Some(max_age) => engine.liquidation_mark_ticks(&symbol, max_age),
+            None => engine.last_posted_mark_ticks(&symbol),
+        };
         let mode = if engine.is_isolated(user_id, &symbol) {
             MarginMode::Isolated { collateral_atoms: p.initial_margin }
         } else {
@@ -98,7 +101,7 @@ pub(super) fn start_shadow(
                             complete = false;
                             continue;
                         };
-                        snapshot(&engine, &symbols, shard, epoch, sequence + 1, uid, max_age, adl_inputs)
+                        snapshot(&engine, &symbols, shard, epoch, sequence + 1, uid, Some(max_age), adl_inputs)
                     };
                     if let Some(frame) = frame {
                         let mut claims = AccountClaims::new(&frame, adl_inputs)
@@ -293,7 +296,7 @@ impl CommandInput {
             return None;
         }
         let current = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, cmd.sequence,
-            cmd.user_id, self.max_age, false)?;
+            cmd.user_id, None, false)?;
         let account_version = if after_cancel { current.account_version } else { cmd.account_version };
         let qty_lots = LiquidationCommand { account_version, ..*cmd }
             .rechecked_lots(&current, self.decision_epoch)?;
@@ -306,7 +309,7 @@ impl CommandInput {
     /// The owner checks current exposure under its state lock before unfreezing.
     pub fn release_liquidation(&self, engine: &RiskEngine, user: i64) {
         let Some(current) = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, 0,
-            user, self.max_age, false) else { return };
+            user, Some(self.max_age), false) else { return };
         let restricted = !liquidator::assess(current.cash_atoms, &current.positions).is_empty();
         if let Some(mut account) = engine.accounts.get_mut(&user) {
             if restricted {
@@ -500,7 +503,7 @@ impl AdlOwnerCase {
         if !symbols.iter().any(|(s, _)| *s == symbol) {
             return AdlCheck::Abort;
         }
-        let Some(account) = snapshot(engine, symbols, shard, epoch, 1, self.user_id, max_age,
+        let Some(account) = snapshot(engine, symbols, shard, epoch, 1, self.user_id, Some(max_age),
             plan.is_some()) else {
             return AdlCheck::Abort;
         };
@@ -1030,7 +1033,7 @@ mod tests {
         engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         engine.set_mark_price(symbol, 90, 1_000_000);
         let input = test_input(symbol);
-        let frame = snapshot(&engine, &input.symbols, 1, 3, 11, 7, input.max_age, false).unwrap();
+        let frame = snapshot(&engine, &input.symbols, 1, 3, 11, 7, Some(input.max_age), false).unwrap();
         let command = LiquidationCommand::new(&frame, &frame.positions[0], 4);
         assert!(input.recheck(&engine, &command).is_some());
 
@@ -1045,6 +1048,27 @@ mod tests {
         drop(slot);
         assert!(priority.is_empty());
         assert!(priority.try_reserve().is_some());
+    }
+
+    #[test]
+    fn expired_feed_quote_survives_cancel_first_but_does_not_restore_admission() {
+        let engine = RiskEngine::new();
+        let symbol = pack_str("BTC_USDT");
+        let input = test_input(symbol);
+        engine.initialize_account(7, 5);
+        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        let frame = snapshot(&engine, &input.symbols, 1, 3, 11, 7, None, false).unwrap();
+        let command = LiquidationCommand::new(&frame, &frame.positions[0], 4);
+        assert!(input.recheck(&engine, &command).is_none(), "fill mark is not a feed quote");
+        engine.set_mark_price(symbol, 90, 1_000_000);
+        assert!(input.recheck(&engine, &command).is_some());
+        let older = std::time::Instant::now() - Duration::from_secs(45);
+        engine.refresh_mark_observation(&symbol, older);
+        engine.dispute_mark(symbol);
+        assert!(input.recheck_after_cancel(&engine, &command).is_some());
+        input.release_liquidation(&engine, 7);
+        engine.update_external_admission();
+        assert_eq!(engine.accounts.get(&7).unwrap().status, RiskStatus::LiquidationPending);
     }
 
     #[test]
@@ -1083,7 +1107,7 @@ mod tests {
         engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         engine.set_mark_price(symbol, 90, 1_000_000);
         let symbols = [(symbol, 1_000_000)];
-        let read = |sequence| snapshot(&engine, &symbols, 1, 3, sequence, 7, Duration::from_secs(5), false).unwrap();
+        let read = |sequence| snapshot(&engine, &symbols, 1, 3, sequence, 7, Some(Duration::from_secs(5)), false).unwrap();
         let cached = read(11);
         let command = LiquidationCommand {
             sequence: 0, ..LiquidationCommand::new(&cached, &cached.positions[0], 4)
@@ -1111,7 +1135,7 @@ mod tests {
         engine.initialize_account(7, 20);
         engine.on_fill(7, symbol, Side::Buy, 100, 2, 20, scale, 10, 50, 0);
         engine.set_mark_price(symbol, 85, scale);
-        let account = snapshot(&engine, &[(symbol, scale)], 1, 3, 1, 7, Duration::from_secs(5), true).unwrap();
+        let account = snapshot(&engine, &[(symbol, scale)], 1, 3, 1, 7, Some(Duration::from_secs(5)), true).unwrap();
         let preview = engine.preview_adl_close(7, symbol, PositionSide::Long, 1, 90, true, scale, 50).unwrap();
         let projected = project_adl_account(&account, symbol, &preview).unwrap();
         assert_eq!(projected.equity_atoms, -5);
@@ -1209,10 +1233,10 @@ mod tests {
         engine.on_fill(7, btc, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         engine.on_fill(7, eth, Side::Buy, 100, 1, 0, 10_000, 10, 50, 0);
         let partial = snapshot(&engine, &[(btc, 1_000_000)], 1, 3, 1, 7,
-            Duration::from_secs(5), true).unwrap();
+            Some(Duration::from_secs(5)), true).unwrap();
         assert_eq!(partial.used_margin_atoms, None);
         let full = snapshot(&engine, &[(btc, 1_000_000), (eth, 10_000)], 1, 3, 2, 7,
-            Duration::from_secs(5), true).unwrap();
+            Some(Duration::from_secs(5)), true).unwrap();
         assert_eq!(full.used_margin_atoms, Some(10));
         assert_eq!(full.positions.len(), 2);
     }
@@ -1224,7 +1248,7 @@ mod tests {
         let symbol = pack_str("BTC_USDT");
         engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         let symbols = [(symbol, 1_000_000)];
-        let read = || snapshot(&engine, &symbols, 1, 3, 5, 7, Duration::from_secs(5), false).unwrap();
+        let read = || snapshot(&engine, &symbols, 1, 3, 5, 7, Some(Duration::from_secs(5)), false).unwrap();
         assert_eq!(read().positions[0].mark_ticks, None);
         engine.set_mark_price(symbol, 120, 1_000_000);
         let state = read();

@@ -25,6 +25,7 @@ async fn pull(client: &mut MarkFeedClient<Channel>, after: u64) -> GetMarkPrices
     client
         .get_mark_prices(GetMarkPricesRequest {
             after_sequence: after,
+            instance_epoch: 0,
         })
         .await
         .unwrap()
@@ -132,13 +133,17 @@ async fn readers_bootstrap_and_pull_independently_over_grpc() {
 
     replace_fixture(&fixture, "invalid JSON");
     let unavailable = oms
-        .get_mark_prices(GetMarkPricesRequest { after_sequence: 5 })
+        .get_mark_prices(GetMarkPricesRequest {
+            after_sequence: 5,
+            instance_epoch: fresh.instance_epoch,
+        })
         .await;
     assert_eq!(unavailable.unwrap_err().code(), Code::Unavailable);
     replace_fixture(&fixture, "[]");
     let reset = pull(&mut oms, 5).await;
     assert!(reset.snapshot && reset.marks.is_empty());
     assert_eq!(reset.sequence, 0);
+    assert_ne!(reset.instance_epoch, fresh.instance_epoch);
 
     drop((oms, liquidator));
     stop.send(()).unwrap();

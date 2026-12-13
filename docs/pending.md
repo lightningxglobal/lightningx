@@ -117,10 +117,11 @@
 - **状态：** 等 codex 修改
 - **时间：** 2026-12-13（用户口头指示 codex）
 - **内容：** 用户发现 codex 的分支在 OMS 里用 tokio 广播传标记价（费时），已要求改成 OMS 和 liquidator 各自通过 gRPC 从 risk-feed 拿 mark price。评审子代理的报告没有提到这一点（评审遗漏，广播位置见下）。
-- **背景：** 用户 2026-12-13 裁决：**不要 `POST /mgmt/v1/mark-prices`，不允许外部 POST 标记价。** 标记价只能由 OMS 和 liquidator 各自通过 gRPC 从 risk-feed 拉取。main 上这套外部 POST 子系统还在：`services/oms/src/mgmt/marks.rs`（校验、seq、争议、参照 DELETE）、`mgmt/server.rs` 的路由和测试、引擎里的 `set_mark_price`/`MarkState`/过期判断（`libs/domain/src/risk/engine`）、README "Mark prices"。拉取方式下过期阈值、首个标记价跳变校验、3 帖确认、`dispute_mark` 这些规则要不要保留，没有定。tonic 基于 tokio，OMS 工作线程不能直接用 tokio 同步原语，需要辅助运行时加无锁队列交给工作线程。
+- **背景：** 用户 2026-12-13 裁决：**不要 `POST /mgmt/v1/mark-prices`，不允许外部 POST 标记价。** 标记价只能由 OMS 和 liquidator 各自通过 gRPC 从 risk-feed 拉取。main 上这套外部 POST 子系统还在（其中校验规则要保留，见下）：`services/oms/src/mgmt/marks.rs`（校验、seq、争议、参照 DELETE）、`mgmt/server.rs` 的路由和测试、引擎里的 `set_mark_price`/`MarkState`/过期判断（`libs/domain/src/risk/engine`）、README "Mark prices"。**用户同日裁决：过期阈值、首个标记价跳变校验、争议处理（`dispute_mark`）、3 帖确认这些保护规则全部保留**，由 OMS 对 gRPC 收到的标记价照样执行；要去掉的只是外部 POST 这条入口（路由、HTTP 处理、`DELETE` 参照的 HTTP 入口要换成什么运维入口没定）。**标记价由 risk-feed 产生：用各大交易所的价格加上我们自己的价格加权计算。**
+- **未定：** 权重怎么定；某个来源价格过期或离群时怎么处理（在 risk-feed 一侧剔除还是由 OMS 校验）；gRPC 流里「一帖」和「同源序号」对应什么（原来每帖带 source 和 seq，3 帖确认和防重放依赖它）；运维手动重置参照（原来 `DELETE /mgmt/v1/mark-prices/:symbol/reference`）改走哪个入口（管理路线是 HTTP，管理端口，带 token）。tonic 基于 tokio，OMS 工作线程不能直接用 tokio 同步原语，需要辅助运行时加无锁队列交给工作线程。
 - **已找到的 tokio 广播：** 分支里 `libs/domain/src/risk/engine/mod.rs:12` 的 `mark_notices`（`tokio::sync::broadcast::Sender`）、`liquidation.rs:334` 的 `subscribe_mark_notices`、`services/oms/src/runtime/liquidator_link.rs:164` 的接收端。评审子代理没提到，是评审遗漏。
 - **相关代码版本：** feat/liquidator 337938e（改动之前）。
-- **下一步：** codex 改完后对新分支头再评审一次，重点看标记价路径、过期处理、工作线程有没有被 tokio 阻塞；gRPC 拉取就位后，删除 main 上的外部 POST 子系统（等用户确认时机）。
+- **下一步：** codex 改完后对新分支头再评审一次，重点看标记价路径、过期处理、工作线程有没有被 tokio 阻塞；gRPC 拉取就位后，删除 main 上的外部 POST 入口（保留校验逻辑并迁到 gRPC 接收处，等用户确认时机）。
 
 ## P-018 移除 OMS crate 里旧的 desk-server（单进程柜台）模式
 - **状态：** 未决（用户 2026-12-13 要求记录，没排期）

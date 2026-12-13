@@ -132,7 +132,7 @@ async def check_adl_ws_notifications(ports, tokens, post):
         await asyncio.to_thread(post)
         await asyncio.gather(
             receive(bankrupt, 5, 0, 0),
-            receive(counterparty, 6, 1, 101_100_000_000),
+            receive(counterparty, 6, 1, 100_800_000_000),
         )
 
 
@@ -263,15 +263,15 @@ def main():
     def assert_adl_plan(case_filter):
         plan = json.loads(sql("SELECT settlement_plan::text " + case_filter))
         assert plan == {
-            "price_ticks": 9900,
+            "price_ticks": 10200,
             "bankrupt": {
                 "cost_reduction_atoms": 11_000_000_000, "margin_release_atoms": 1_100_000_000,
-                "realized_pnl_atoms": -1_100_000_000, "cash_delta_atoms": -800_000_000,
-                "insurance_delta_atoms": -300_000_000,
+                "realized_pnl_atoms": -800_000_000, "cash_delta_atoms": -800_000_000,
+                "insurance_delta_atoms": 0,
             },
             "counterparty": {
                 "cost_reduction_atoms": 11_000_000_000, "margin_release_atoms": 1_100_000_000,
-                "realized_pnl_atoms": 1_100_000_000, "cash_delta_atoms": 1_100_000_000,
+                "realized_pnl_atoms": 800_000_000, "cash_delta_atoms": 800_000_000,
                 "insurance_delta_atoms": 0,
             },
         }, plan
@@ -498,7 +498,7 @@ def main():
             wait_for(lambda: sql(f"""
                 SELECT EXISTS (
                     SELECT 1 FROM adl_cases WHERE bankrupt_user_id = 5
-                      AND counterparty_user_id = 6 AND settlement_price_ticks = 9900 AND status = '{expected_status}'
+                      AND counterparty_user_id = 6 AND settlement_price_ticks = 10200 AND status = '{expected_status}'
                 )
             """) == "t", "both owners checked the common ADL settlement price", child_processes)
             if adl_prepare:
@@ -515,7 +515,7 @@ def main():
                             AND bankrupt_prepared_book->>'cash_atoms'='800000000'
                             AND counterparty_prepared_book->>'cash_atoms'='100000000000'
                             AND bankrupt_projection='{"equity_atoms":0,"status":"normal"}'::jsonb
-                            AND counterparty_projection='{"equity_atoms":101100000000,"status":"normal"}'::jsonb
+                            AND counterparty_projection='{"equity_atoms":100800000000,"status":"normal"}'::jsonb
                             AND bankrupt_prepared_book->>'qty_lots'='1000000'
                             AND counterparty_prepared_book->>'qty_lots'='1000000')
                     """) == "t", "pg-writer durably prepared both ADL legs", child_processes)
@@ -540,10 +540,10 @@ def main():
                                 and Decimal(account["used_margin"]) == 0
                                 and Decimal(account["unrealized_pnl"]) == 0)
 
-                    wait_for(lambda: live_account(5, 0) and live_account(6, 1011),
+                    wait_for(lambda: live_account(5, 0) and live_account(6, 1008),
                              "both live OMSes to adopt their durable ADL legs", child_processes)
                     assert sql("SELECT count(*) FROM positions WHERE user_id IN (5,6)") == "0"
-                    assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "-300000000"
+                    assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
                     _, previous = next(child for child in child_processes if child[0] == "oms-1")
                     previous.terminate()
                     previous.wait(timeout=5)
@@ -552,9 +552,9 @@ def main():
                           MGMT_ADDR=f"127.0.0.1:{mgmt1}", LIQUIDATOR_OWNER_EPOCH="2")
                     wait_for(lambda: "OMS ready on Aeron" in (output / "oms-1-after-adl.log").read_text(),
                              "OMS restarted after completed ADL", child_processes)
-                    wait_for(lambda: live_account(5, 0) and live_account(6, 1011),
+                    wait_for(lambda: live_account(5, 0) and live_account(6, 1008),
                              "recovered OMS to use the completed ADL balances", child_processes)
-                    assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "-300000000"
+                    assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
                     print("Both live OMSes applied committed ADL once and reloaded the same ledger at restart")
                     return
                 _, active = next(child for child in child_processes if child[0] == "liquidator")
@@ -641,7 +641,7 @@ def main():
                 return
             assert sql("SELECT count(*) FROM positions WHERE qty_lots = 1000000") == "2"
             assert sql("SELECT balance_atoms FROM insurance_fund WHERE id=1") == "0"
-            print("Bankrupt owner recorded the 9900-tick ADL settlement price")
+            print("Bankrupt owner recorded the 10200-tick ADL settlement price")
             return
 
         if burst:

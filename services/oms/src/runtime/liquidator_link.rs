@@ -504,7 +504,7 @@ impl AdlOwnerCase {
             return AdlCheck::Abort;
         }
         let Some(account) = snapshot(engine, symbols, shard, epoch, 1, self.user_id, Some(max_age),
-            plan.is_some()) else {
+            true) else {
             return AdlCheck::Abort;
         };
         if self.version.parse::<u64>() != Ok(account.account_version) {
@@ -513,6 +513,9 @@ impl AdlOwnerCase {
         let Some(position) = account.positions.iter().find(|p| p.symbol == symbol) else {
             return AdlCheck::Abort;
         };
+        if position.mode == MarginMode::Cross && account.used_margin_atoms.is_none() {
+            return AdlCheck::Retry;
+        }
         let expected_side = u8::try_from(self.side).ok().and_then(PositionSide::from_u8);
         let direction_matches = expected_side.is_some_and(|side| (position.side == side) == self.bankrupt);
         if !direction_matches || self.qty_lots <= 0 || self.qty_lots > position.qty_lots {
@@ -535,8 +538,9 @@ impl AdlOwnerCase {
             if !still_bankrupt || !remainder_matches {
                 return AdlCheck::Abort;
             }
-            let Some(price) = engine.positions.get(&(self.user_id, symbol))
-                .map(|p| p.bankruptcy_price_ticks) else { return AdlCheck::Abort };
+            let Some(price) = liquidator::adl::adl_settlement_price_ticks(&account, position) else {
+                return AdlCheck::Abort;
+            };
             if self.settlement_price_ticks.is_some_and(|agreed| agreed != price) {
                 return AdlCheck::Abort;
             }
@@ -1169,19 +1173,19 @@ mod tests {
         let validate = |case: &AdlOwnerCase| case.recheck(&engine, &symbols, 1, 3, 4, Duration::from_secs(5));
         assert_eq!(validate(&case), AdlCheck::Retry);
         engine.set_mark_price(symbol, 90, 1_000_000);
-        assert_eq!(validate(&case), AdlCheck::SetPrice(90));
+        assert_eq!(validate(&case), AdlCheck::SetPrice(95));
         case.settlement_price_ticks = Some(89);
         assert_eq!(validate(&case), AdlCheck::Abort);
-        case.settlement_price_ticks = Some(90);
+        case.settlement_price_ticks = Some(95);
         assert_eq!(validate(&case), AdlCheck::Eligible(None));
         let bankrupt_amounts = lightning_domain::risk::calc::AdlCloseAmounts {
-            cost_reduction_atoms: 100, margin_release_atoms: 10, realized_pnl_atoms: -10,
-            cash_delta_atoms: -5, insurance_delta_atoms: -5,
+            cost_reduction_atoms: 100, margin_release_atoms: 10, realized_pnl_atoms: -5,
+            cash_delta_atoms: -5, insurance_delta_atoms: 0,
         };
         let plan = liquidator::adl::SettlementPlan {
-            price_ticks: 90, bankrupt: bankrupt_amounts,
+            price_ticks: 95, bankrupt: bankrupt_amounts,
             counterparty: lightning_domain::risk::calc::AdlCloseAmounts {
-                realized_pnl_atoms: 10, cash_delta_atoms: 10, insurance_delta_atoms: 0, ..bankrupt_amounts
+                realized_pnl_atoms: 5, cash_delta_atoms: 5, insurance_delta_atoms: 0, ..bankrupt_amounts
             },
         };
         case.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
@@ -1191,7 +1195,7 @@ mod tests {
         case.settlement_plan.as_mut().unwrap().0["bankrupt"]["insurance_delta_atoms"] = (-4).into();
         assert_eq!(validate(&case), AdlCheck::Abort);
         case.settlement_plan = Some(sqlx::types::Json(serde_json::json!({
-            "price_ticks": 90, "bankrupt": {}, "counterparty": {}
+            "price_ticks": 95, "bankrupt": {}, "counterparty": {}
         })));
         assert_eq!(validate(&case), AdlCheck::Abort);
         case.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
@@ -1206,11 +1210,11 @@ mod tests {
             owner_epoch: "3".into(), version: "0".into(), side: 0, qty_lots: 1,
         };
         assert_eq!(validate(&counterparty), AdlCheck::Retry);
-        counterparty.settlement_price_ticks = Some(90);
+        counterparty.settlement_price_ticks = Some(95);
         assert_eq!(validate(&counterparty), AdlCheck::Eligible(None));
         counterparty.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
         assert_eq!(validate(&counterparty), AdlCheck::Eligible(Some(AdlProjection {
-            equity_atoms: 110, status: "normal".to_owned(),
+            equity_atoms: 105, status: "normal".to_owned(),
         })));
         counterparty.settlement_plan.as_mut().unwrap().0["counterparty"]["cash_delta_atoms"] = 9.into();
         assert_eq!(validate(&counterparty), AdlCheck::Abort);
@@ -1222,6 +1226,30 @@ mod tests {
         assert_eq!(case.recheck(&engine, &symbols, 1, 2, 4, Duration::from_secs(5)), AdlCheck::Retry);
         assert_eq!(case.recheck(&engine, &symbols, 1, 4, 3, Duration::from_secs(5)), AdlCheck::Retry);
         assert_eq!(case.recheck(&engine, &symbols, 1, 4, 5, Duration::from_secs(5)), AdlCheck::Abort);
+    }
+
+    #[test]
+    fn unplanned_isolated_adl_keeps_the_position_bankruptcy_price() {
+        use lightning_domain::risk::{LiquidationRemainder, PositionSide};
+        let engine = RiskEngine::new();
+        let symbol = pack_str("BTC_USDT");
+        engine.initialize_account(7, 20);
+        engine.set_isolated_markets([(7, symbol)]).unwrap();
+        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.record_liquidation_remainder(7, symbol, PositionSide::Long,
+            LiquidationRemainder { order_id: 88, qty_lots: 1 });
+        engine.set_mark_price(symbol, 80, 1_000_000);
+        let mut case = AdlOwnerCase {
+            symbol: "BTC_USDT".into(), ioc_order_id: "88".into(), bankrupt_user_id: 7,
+            bankrupt_epoch: "3".into(), decision_epoch: "4".into(), user_id: 7,
+            owner_epoch: "3".into(), version: engine.accounts.get(&7).unwrap().version.load(Ordering::Relaxed).to_string(),
+            side: 0, qty_lots: 1, bankrupt: true, settlement_price_ticks: None, settlement_plan: None,
+        };
+        let symbols = [(symbol, 1_000_000)];
+        let validate = |case: &AdlOwnerCase| case.recheck(&engine, &symbols, 1, 3, 4, Duration::from_secs(5));
+        assert_eq!(validate(&case), AdlCheck::SetPrice(90));
+        case.settlement_price_ticks = Some(90);
+        assert_eq!(validate(&case), AdlCheck::Eligible(None));
     }
 
     #[test]

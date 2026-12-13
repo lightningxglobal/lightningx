@@ -18,6 +18,6 @@ async fn post_prepared_smoke_case() {
     let epochs = AdlCommitEpochs { bankrupt: 1, counterparty: 1, decision: 1 };
     let mut conn = pool.acquire().await.unwrap();
     let receipt = settle_prepared_adl(&mut conn, key, epochs).await.unwrap().expect("prepared ADL receipt");
-    assert_eq!((receipt.bankrupt.cash_atoms, receipt.counterparty.cash_atoms), (0, 101_100_000_000));
+    assert_eq!((receipt.bankrupt.cash_atoms, receipt.counterparty.cash_atoms), (0, 100_800_000_000));
     assert_eq!((receipt.bankrupt.position_lots, receipt.counterparty.position_lots), (0, 0));
 }

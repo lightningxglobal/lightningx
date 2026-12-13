@@ -1,6 +1,6 @@
 use crate::{Decision, MarginMode, Position, assess, wire::AccountFrame};
 use lightning_domain::risk::{PositionSide, RiskStatus};
-use lightning_domain::risk::calc::{AdlCloseAmounts, AdlCloseInput, adl_close_amounts};
+use lightning_domain::risk::calc::{AdlCloseAmounts, AdlCloseInput, adl_close_amounts, checked_notional_atoms, cross_bankruptcy_ticks};
 pub use lightning_domain::risk::calc::SettlementPlan;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -168,6 +168,42 @@ pub struct Pair {
     pub settlement: Option<SettlementPlan>,
 }
 
+/// Calculate the same settlement price in the liquidator and in the
+/// account owner's recheck. Isolated collateral never crosses accounts.
+pub fn adl_settlement_price_ticks(account: &AccountFrame, target: &Position) -> Option<i64> {
+    target.mark_ticks.filter(|price| *price > 0)?;
+    match target.mode {
+        MarginMode::Isolated { .. } => target.bankruptcy_ticks.filter(|price| *price > 0),
+        MarginMode::Portfolio => None,
+        MarginMode::Cross => {
+            account.used_margin_atoms?;
+            let mut outside = i128::from(account.cash_atoms);
+            for position in &account.positions {
+                match position.mode {
+                    MarginMode::Isolated { collateral_atoms } => {
+                        if collateral_atoms < 0 { return None; }
+                        outside = outside.checked_sub(i128::from(collateral_atoms))?;
+                    }
+                    MarginMode::Cross if position.symbol == target.symbol => {}
+                    MarginMode::Cross => {
+                        let notional = i128::from(checked_notional_atoms(
+                            position.mark_ticks?, position.qty_lots, position.notional_scale,
+                        )?);
+                        let cost = i128::from(position.cost_atoms.filter(|cost| *cost > 0)?);
+                        let pnl = match position.side {
+                            PositionSide::Long => notional - cost,
+                            PositionSide::Short => cost - notional,
+                        };
+                        outside = outside.checked_add(pnl)?;
+                    }
+                    MarginMode::Portfolio => return None,
+                }
+            }
+            cross_bankruptcy_ticks(target.side, target.cost_atoms?, target.qty_lots, target.notional_scale, outside)
+        }
+    }
+}
+
 fn plan_leg(
     account: &AccountFrame, position: &Position, qty_lots: i64, price_ticks: i64, bankrupt: bool,
 ) -> Option<AdlCloseAmounts> {
@@ -204,7 +240,7 @@ pub(crate) fn propose(
                 let Some(position) = account.positions.iter().find(|p| p.symbol == symbol) else { continue };
                 let Some(remainder) = position.liquidation_remainder.filter(|_| position.cost_atoms.is_some()) else { continue };
                 let price = if require_settlement {
-                    let Some(price) = position.bankruptcy_ticks else { continue };
+                    let Some(price) = adl_settlement_price_ticks(account, position) else { continue };
                     if account.used_margin_atoms.is_none() { continue; }
                     Some(price)
                 } else {
@@ -289,6 +325,33 @@ mod tests {
     }
 
     #[test]
+    fn cross_price_uses_other_legs_without_spending_isolated_collateral() {
+        let target = Position {
+            symbol: [1; 16], mode: MarginMode::Cross, side: Long,
+            qty_lots: 1, entry_ticks: 100, cost_atoms: Some(100),
+            initial_margin_atoms: Some(10), notional_scale: 1_000_000,
+            mark_ticks: Some(110), maintenance_atoms: 1,
+            liquidation_remainder: None, bankruptcy_ticks: Some(90),
+        };
+        let other = Position { symbol: [2; 16], side: Short, mark_ticks: Some(140), ..target };
+        let isolated = Position {
+            symbol: [3; 16], mode: MarginMode::Isolated { collateral_atoms: 5 },
+            mark_ticks: None, ..target
+        };
+        let mut account = AccountFrame {
+            owner: 0, owner_epoch: 1, sequence: 1, user_id: 8, trading_account_no: 0,
+            account_version: 1, cash_atoms: 30, used_margin_atoms: Some(25),
+            positions: vec![target, other, isolated],
+        };
+        assert_eq!(adl_settlement_price_ticks(&account, &target), Some(115));
+        account.positions[1].mark_ticks = None;
+        assert_eq!(adl_settlement_price_ticks(&account, &target), None);
+        account.positions[1] = other;
+        account.used_margin_atoms = None;
+        assert_eq!(adl_settlement_price_ticks(&account, &target), None);
+    }
+
+    #[test]
     fn proposes_next_pair_only_for_still_bankrupt_ioc_remainder() {
         use crate::{MarginMode, Position};
         use lightning_domain::risk::LiquidationRemainder;
@@ -326,14 +389,14 @@ mod tests {
         right.get_mut(&3).unwrap().used_margin_atoms = Some(125);
         let planned = propose(&[(&left, &left_index), (&right, &right_index)], true);
         let settlement = planned[0].settlement.unwrap();
-        assert_eq!(settlement.price_ticks, 90);
+        assert_eq!(settlement.price_ticks, 95);
         assert_eq!(settlement.bankrupt, AdlCloseAmounts {
-            cost_reduction_atoms: 300, margin_release_atoms: 30, realized_pnl_atoms: -30,
-            cash_delta_atoms: -30, insurance_delta_atoms: 0,
+            cost_reduction_atoms: 300, margin_release_atoms: 30, realized_pnl_atoms: -15,
+            cash_delta_atoms: -15, insurance_delta_atoms: 0,
         });
         assert_eq!(settlement.counterparty, AdlCloseAmounts {
-            cost_reduction_atoms: 300, margin_release_atoms: 30, realized_pnl_atoms: 30,
-            cash_delta_atoms: 30, insurance_delta_atoms: 0,
+            cost_reduction_atoms: 300, margin_release_atoms: 30, realized_pnl_atoms: 15,
+            cash_delta_atoms: 15, insurance_delta_atoms: 0,
         });
         let mut right_index = right_index;
         right_index.update(&right, &BTreeMap::new());

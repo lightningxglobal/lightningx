@@ -13,6 +13,50 @@ pub fn calc_notional_atoms(price_ticks: i64, qty_lots: i64, notional_scale: i64)
     ((price_ticks as i128 * qty_lots as i128 * ATOMS_PER_CENT) / notional_scale as i128) as i64
 }
 
+/// Exact notional using the exchange's fixed-point tick and lot conversion.
+pub fn checked_notional_atoms(price_ticks: i64, qty_lots: i64, notional_scale: i64) -> Option<i64> {
+    if price_ticks <= 0 || qty_lots <= 0 || notional_scale <= 0 {
+        return None;
+    }
+    let atoms = i128::from(price_ticks).checked_mul(i128::from(qty_lots))?
+        .checked_mul(ATOMS_PER_CENT)? / i128::from(notional_scale);
+    i64::try_from(atoms).ok()
+}
+
+/// Tick at which the target cross leg makes the entire cross account break even.
+/// Other-leg PnL and cash, less isolated collateral, are already in equity_outside.
+pub fn cross_bankruptcy_ticks(
+    side: PositionSide,
+    cost_atoms: i64,
+    qty_lots: i64,
+    notional_scale: i64,
+    equity_outside: i128,
+) -> Option<i64> {
+    if cost_atoms <= 0 || qty_lots <= 0 || notional_scale <= 0 {
+        return None;
+    }
+    let cost = i128::from(cost_atoms);
+    let target = match side {
+        PositionSide::Long => cost.checked_sub(equity_outside)?,
+        PositionSide::Short => cost.checked_add(equity_outside)?,
+    };
+    if target < 0 {
+        return None;
+    }
+    let scale = i128::from(notional_scale);
+    let coefficient = i128::from(qty_lots).checked_mul(ATOMS_PER_CENT)?;
+    let price = match side {
+        PositionSide::Long => {
+            let scaled = target.checked_mul(scale)?;
+            scaled / coefficient + i128::from(scaled % coefficient != 0)
+        }
+        PositionSide::Short => target.checked_add(1)?.checked_mul(scale)?.checked_sub(1)? / coefficient,
+    };
+    let price = i64::try_from(price).ok()?;
+    checked_notional_atoms(price, qty_lots, notional_scale)?;
+    Some(price)
+}
+
 pub fn calc_initial_margin_atoms(notional_atoms: i64, leverage: u8) -> i64 {
     if leverage == 0 || notional_atoms <= 0 {
         return 0;
@@ -134,9 +178,7 @@ pub fn adl_close_amounts(input: AdlCloseInput) -> Option<AdlCloseAmounts> {
     let cost = i128::from(input.cost_atoms) * lots / position_lots;
     let collateral = i128::from(input.initial_margin_atoms);
     let mut released = collateral * lots / position_lots;
-    let notional = i128::from(input.price_ticks).checked_mul(lots)?.checked_mul(ATOMS_PER_CENT)?
-        / i128::from(input.notional_scale);
-    let notional = i128::from(i64::try_from(notional).ok()?);
+    let notional = i128::from(checked_notional_atoms(input.price_ticks, input.close_lots, input.notional_scale)?);
     let realized = match input.side {
         PositionSide::Long => notional - cost,
         PositionSide::Short => cost - notional,
@@ -164,6 +206,13 @@ pub fn adl_close_amounts(input: AdlCloseInput) -> Option<AdlCloseAmounts> {
 
 #[cfg(test)]
 mod adl_amount_tests {
+    #[test]
+    fn cross_bankruptcy_tick_inverts_the_integer_notional() {
+        use super::{cross_bankruptcy_ticks, PositionSide};
+        assert_eq!(cross_bankruptcy_ticks(PositionSide::Short, 11, 1, 2_000_000, -10), Some(3));
+        assert_eq!(cross_bankruptcy_ticks(PositionSide::Short, 11, 1, 1_000_000, -12), None);
+        assert_eq!(cross_bankruptcy_ticks(PositionSide::Long, 11, 3, 1_000_000, 1), Some(4));
+    }
     use super::*;
 
     #[test]

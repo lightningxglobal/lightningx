@@ -213,26 +213,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 roster.load(owner, owner_epoch, book.accounts().filter(|a| a.owner == owner).map(AccountFrame::duplicate), now);
             }
         }
+        let accounts: Vec<_> = book.accounts().map(AccountFrame::duplicate).collect();
         marks.drain_changes(|id| {
             if let Some(mark) = marks.read(id) { visible_marks.borrow_mut()[usize::from(id)] = Some(mark); }
         });
-        // The first quote of each symbol evaluates every loaded holder, like a live price move.
-        let mut roster = roster.borrow_mut();
-        if let Some(roster) = roster.as_mut() {
-            let quotes = visible_marks.borrow();
-            for (id, symbol) in catalog.instruments() {
-                let Some(price) = quotes[usize::from(id)].and_then(|mark| mark.price_ticks) else { continue };
-                for owner in 0..count {
-                    let Some(frame) = roster.feed_frame(owner, symbol, Some(price)) else { continue };
-                    if let Some(epoch) = output_epoch {
-                        roster.liquidate_on_mark(frame, now, |account, position, status|
-                            propose_ioc(account, position, status, now, epoch));
-                    } else {
-                        let evaluated = roster.evaluate_mark(frame, now);
-                        log_mark_evaluation(frame, &evaluated);
+        // The first quote of each symbol gives every loaded holder its price boundaries, like a live
+        // price move. Accounts already past a limit are judged by the pass over all accounts below.
+        {
+            let mut roster = roster.borrow_mut();
+            if let Some(roster) = roster.as_mut() {
+                let quotes = visible_marks.borrow();
+                for (id, symbol) in catalog.instruments() {
+                    let Some(price) = quotes[usize::from(id)].and_then(|mark| mark.price_ticks) else { continue };
+                    for owner in 0..count {
+                        let Some(frame) = roster.feed_frame(owner, symbol, Some(price)) else { continue };
+                        roster.evaluate_mark(frame, now);
                     }
                 }
             }
+        }
+        for account in accounts {
+            handle_account(account, now);
         }
         adl_dirty.set(true);
     }

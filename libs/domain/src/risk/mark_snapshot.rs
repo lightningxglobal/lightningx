@@ -97,11 +97,9 @@ pub struct MarkSnapshot {
 
 impl MarkSnapshot {
     pub fn eligible_price(self, now_ms: u64, max_age_ms: u64) -> Option<i64> {
-        if self.eligible
-            && now_ms
-                .checked_sub(self.observed_ms)
-                .is_some_and(|age| age <= max_age_ms)
-        {
+        // A reader whose clock was read just before a publication sees an observation from its
+        // future: that is age 0, not "no quote".
+        if self.eligible && now_ms.saturating_sub(self.observed_ms) <= max_age_ms {
             self.price_ticks
         } else {
             None

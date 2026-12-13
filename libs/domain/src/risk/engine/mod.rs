@@ -9,6 +9,7 @@ use super::types::{
 };
 
 pub struct RiskEngine {
+    feed_marks: std::sync::OnceLock<Arc<super::mark_snapshot::FeedMarks>>,
     // Selected by the account owner before trading starts; absent entries use cross margin.
     isolated_markets: std::sync::OnceLock<std::collections::HashMap<i64, Vec<[u8; 16]>>>,
     pub accounts: DashMap<i64, AccountRiskState>,
@@ -79,6 +80,7 @@ impl RiskEngine {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             isolated_markets: std::sync::OnceLock::new(),
+            feed_marks: std::sync::OnceLock::new(),
             accounts: DashMap::new(),
             positions: DashMap::new(),
             mark_prices: DashMap::new(),
@@ -89,6 +91,14 @@ impl RiskEngine {
             mark_stale_after_ms: AtomicU64::new(DEFAULT_MARK_STALE_MS),
             mark_disputes: DashMap::new(),
         })
+    }
+
+    pub fn attach_feed_marks(&self, marks: Arc<super::mark_snapshot::FeedMarks>) -> Result<(), &'static str> {
+        self.feed_marks.set(marks).map_err(|_| "mark feed already attached")
+    }
+
+    pub fn has_feed_marks(&self) -> bool {
+        self.feed_marks.get().is_some()
     }
 
     /// Returns the current insurance fund balance in cents.

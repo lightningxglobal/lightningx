@@ -75,6 +75,23 @@ pub(crate) use counter_forward_debug;
 mod tests {
     use super::*;
 
+    #[test]
+    fn local_adl_gates_on_the_current_projected_feed_quote() {
+        use lightning_domain::risk::mark_snapshot::{FeedMarks, MarkClock};
+        let engine = lightning_domain::risk::RiskEngine::new();
+        let btc = sym("BTC_USDT");
+        let clock = MarkClock::new(std::time::Instant::now(), 10_000);
+        let feed = Arc::new(FeedMarks::new([(1, btc)], clock));
+        engine.attach_feed_marks(feed.clone()).unwrap();
+        assert!(!adl_ready(&engine, &btc));
+        feed.snapshots.publish(1, Some(1000), 10_000, 1);
+        engine.apply_feed_projection(btc, 1_000_000);
+        assert!(adl_ready(&engine, &btc));
+        feed.snapshots.publish(1, None, 0, 1);
+        assert!(!adl_ready(&engine, &btc));
+        assert_eq!(engine.last_posted_mark_ticks(&btc), Some(1000));
+    }
+
     /// ADL settles counterparties at the bankruptcy price; it must not run
     /// on a stale posted mark. Depth marks and fresh posted marks allow it.
     /// A deferred ADL runs only at a fresh, undisputed posted mark, and
@@ -4119,9 +4136,9 @@ mod tests {
 /// never deleverages on the old verdict. Depth marks are not gated.
 fn adl_ready(engine: &lightning_domain::risk::RiskEngine, symbol: &[u8; 16]) -> bool {
     if !engine.mark_is_posted(symbol) {
-        return true;
+        return !engine.has_feed_marks();
     }
-    if engine.posted_mark_is_stale(symbol) || engine.mark_disputed(symbol) {
+    if engine.liquidation_mark_ticks(symbol, std::time::Duration::MAX).is_none() {
         return false;
     }
     engine.reprieve_solvent_bankrupts(*symbol);
@@ -4316,6 +4333,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // corresponding PersistEvent to the persist Aeron stream, so the
     // (independent) redis-writer consumer keeps Redis L1 in sync.
     let risk_engine = lightning_domain::risk::RiskEngine::new();
+    let marks = Arc::new(if oms.is_some() {
+        crate::mgmt::Marks::load(&configured, &risk_engine).await?
+    } else {
+        crate::mgmt::Marks::new(&configured)
+    });
     let persist_queue_cap: usize = std::env::var("PERSIST_QUEUE_CAP")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -5486,12 +5508,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             })?;
     }
 
-    let marks = Arc::new(crate::mgmt::Marks::new(&configured));
     if let Some((shard, count)) = oms_shard {
         anyhow::ensure!(liquidation_transport.is_none() || std::env::var("RISK_FEED_GRPC_URL").is_ok(),
             "external liquidation requires RISK_FEED_GRPC_URL");
         state.risk_engine.set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
-        crate::mgmt::start_mark_feed(state.risk_engine.clone(), marks.clone())?;
+        crate::mgmt::start_mark_feed(state.risk_engine.clone(), marks.clone(), liquidation_transport.is_some())?;
         let mark_age = std::time::Duration::from_secs(mark_freeze_threshold_secs);
         liquidator_link::start_shadow(state.risk_engine.clone(), user_locks.clone(), shard,
             count, &configured, mark_age)?;
@@ -5503,6 +5524,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // ── 10ms risk tick: mark-to-market account status check + liquidation ────
     {
         let risk_engine_tick = state.risk_engine.clone();
+        let admission_in_projection = marks.has_feed();
         let external = match (oms_shard, liquidation_transport) {
             (Some((shard, count)), Some(transport)) => Some(liquidator_link::CommandInput::start(
                 transport, shard, count, &configured, std::time::Duration::from_secs(mark_freeze_threshold_secs),
@@ -5611,7 +5633,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         );
                     }
                 }
-                if external.is_some() {
+                if external.is_some() && !admission_in_projection {
                     risk_engine_tick.update_external_admission();
                 }
             };

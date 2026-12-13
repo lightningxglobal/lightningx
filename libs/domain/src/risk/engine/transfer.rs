@@ -85,22 +85,25 @@ impl RiskEngine {
     /// is not stale. The single place that decides "this symbol has a
     /// mark". O(1): two map reads, one after the other; reads the clock
     /// only for a posted mark.
-    fn usable_mark_scale(&self, symbol: &[u8; 16]) -> Option<i64> {
+    fn usable_mark_state(&self, symbol: &[u8; 16]) -> Option<MarkState> {
         if self.mark_disputed(symbol) {
             return None;
         }
-        let mark = self.mark_updated_symbols.get(symbol)?;
+        let mark = *self.mark_updated_symbols.get(symbol)?;
         if mark.source == MarkSource::Posted && self.is_stale(&mark) {
             return None;
         }
-        Some(mark.notional_scale)
+        if !self.feed_projection_is_current(symbol, mark.price_ticks) {
+            return None;
+        }
+        Some(mark)
     }
 
     /// Whether any held symbol has no usable mark.
     fn holds_unmarked_symbol(&self, user_id: i64) -> bool {
         self.held_symbols(user_id)
             .iter()
-            .any(|symbol| self.usable_mark_scale(symbol).is_none())
+            .any(|symbol| self.usable_mark_state(symbol).is_none())
     }
 
     /// Unrealized PnL of the user's positions, each revalued at the
@@ -125,10 +128,16 @@ impl RiskEngine {
         let mut cross_upnl = 0;
         let mut unmarked = false;
         for (pos, symbol) in &held {
-            let scale = self.usable_mark_scale(symbol);
-            let mark = self.mark_prices.get(symbol).map(|v| *v);
-            let pnl = match (scale, mark) {
-                (Some(scale), Some(mark)) => calc::pnl_from_cost_atoms(
+            let valuation = self.usable_mark_state(symbol).and_then(|mark| {
+                let price = if self.has_feed_marks() {
+                    mark.price_ticks
+                } else {
+                    *self.mark_prices.get(symbol)?
+                };
+                Some((mark.notional_scale, price))
+            });
+            let pnl = match valuation {
+                Some((scale, mark)) => calc::pnl_from_cost_atoms(
                         pos.side,
                         pos.qty_lots,
                         pos.cost_atoms,
@@ -231,6 +240,7 @@ impl RiskEngine {
         acct.equity = equity;
         acct.available_margin.store(available, Ordering::Relaxed);
         emit(locked_snapshot(user_id, &acct));
+        drop(acct);
         Ok(())
     }
 
@@ -272,6 +282,7 @@ impl RiskEngine {
         acct.available_margin
             .store(available - amount, Ordering::Relaxed);
         emit(locked_snapshot(user_id, &acct));
+        drop(acct);
         Ok(())
     }
 }

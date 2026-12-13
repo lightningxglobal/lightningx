@@ -524,3 +524,44 @@ fn a_bankrupt_account_solvent_at_the_current_mark_is_reprieved() {
     );
     assert!(engine.run_adl(btc, SCALE, 10, 50, |_| ()).is_empty());
 }
+
+#[test]
+fn atomic_mark_is_available_for_force_before_projection_without_reopening_admission() {
+    use crate::risk::mark_snapshot::{FeedMarks, MarkClock};
+
+    let engine = RiskEngine::new();
+    let symbol = sym(b"BTC_USDT");
+    let clock = MarkClock::new(std::time::Instant::now(), 100_000);
+    let feed = std::sync::Arc::new(FeedMarks::new([(65535, symbol)], clock));
+    engine.attach_feed_marks(feed.clone()).unwrap();
+    engine.initialize_account(7, 200);
+    engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, SCALE, 10, 50, 0);
+    assert_eq!(engine.last_posted_mark_ticks(&symbol), None);
+
+    let fresh = clock.timestamp(std::time::Instant::now());
+    feed.snapshots.publish(65535, Some(100), fresh, 1);
+    engine.apply_feed_projection(symbol, SCALE);
+    let original_version = engine.accounts.get(&7).unwrap().version.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(engine.liquidation_mark_ticks(&symbol, std::time::Duration::from_secs(5)), Some(100));
+    // The raw mark cache can already carry the next price during projection.
+    engine.force_mark_price_for_test(symbol, 115);
+    assert_eq!(engine.account_view(7).unwrap().unrealized_pnl, 0);
+
+    feed.snapshots.publish(65535, Some(110), fresh, 1);
+    assert_eq!(engine.last_posted_mark_ticks(&symbol), Some(110));
+    assert_eq!(engine.liquidation_mark_ticks(&symbol, std::time::Duration::from_secs(5)), None);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&7).unwrap().status, RiskStatus::LiquidationPending);
+
+    // The new price can return to the previous value while the projection
+    // is marked in progress. The ineligible flag still keeps the account guarded.
+    engine.dispute_mark(symbol);
+    feed.snapshots.publish(65535, Some(100), fresh, 1);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&7).unwrap().status, RiskStatus::LiquidationPending);
+    engine.apply_feed_projection(symbol, SCALE);
+    engine.update_external_admission();
+    let account = engine.accounts.get(&7).unwrap();
+    assert_eq!(account.status, RiskStatus::Normal);
+    assert_eq!(account.version.load(std::sync::atomic::Ordering::Relaxed), original_version);
+}

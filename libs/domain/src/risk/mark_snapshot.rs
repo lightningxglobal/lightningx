@@ -1,7 +1,8 @@
 use std::time::Instant;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    time::Duration,
 };
 
 const TIME_MASK: u64 = (1 << 48) - 1;
@@ -27,6 +28,48 @@ impl MarkClock {
             self.epoch_ms
                 .saturating_sub(self.start.duration_since(observed).as_millis() as u64)
         }
+    }
+
+    pub fn instant(self, observed_ms: u64) -> Option<Instant> {
+        if observed_ms >= self.epoch_ms {
+            self.start
+                .checked_add(Duration::from_millis(observed_ms - self.epoch_ms))
+        } else {
+            self.start
+                .checked_sub(Duration::from_millis(self.epoch_ms - observed_ms))
+        }
+    }
+}
+
+/// Immutable instrument lookup shared by split OMS quote consumers.
+pub struct FeedMarks {
+    by_symbol: HashMap<[u8; 16], u16>,
+    pub snapshots: MarkSnapshots,
+    pub clock: MarkClock,
+}
+
+impl FeedMarks {
+    pub fn new(ids: impl IntoIterator<Item = (u16, [u8; 16])>, clock: MarkClock) -> Self {
+        let by_symbol: HashMap<_, _> = ids.into_iter().map(|(id, symbol)| (symbol, id)).collect();
+        let snapshots = MarkSnapshots::new(by_symbol.values().copied());
+        Self {
+            by_symbol,
+            snapshots,
+            clock,
+        }
+    }
+
+    pub fn id(&self, symbol: &[u8; 16]) -> Option<u16> {
+        self.by_symbol.get(symbol).copied()
+    }
+
+    pub fn quote(&self, symbol: &[u8; 16]) -> Option<MarkSnapshot> {
+        self.snapshots.read(self.id(symbol)?)
+    }
+
+    pub fn eligible_price(&self, symbol: &[u8; 16], max_age_ms: u64) -> Option<i64> {
+        self.quote(symbol)?
+            .eligible_price(self.clock.timestamp(Instant::now()), max_age_ms)
     }
 }
 

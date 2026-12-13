@@ -319,7 +319,7 @@ def main():
                 raise AssertionError(f"instrument catalog accepted {invalid}")
             if cancel_first:
                 sql("UPDATE symbols SET active = TRUE WHERE symbol='ETH_USDT'")
-        if liquidator_case:
+        if not legacy:
             if not compact_liquidation:
                 wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
                          "instrument migration", child_processes)

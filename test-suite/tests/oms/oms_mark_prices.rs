@@ -219,6 +219,17 @@ async fn grpc_marks_gate_transfers_out() {
         ("RISK_FEED_TEST_MARKS_FILE", fixture.display().to_string()),
     ];
     let feed = spawn("risk-feed", &aeron_dir, &control, &feed_config);
+    let catalog = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let catalog_url = format!("http://{}/api/instruments", catalog.local_addr().unwrap());
+    let (stop_catalog, stopping_catalog) = tokio::sync::oneshot::channel();
+    let catalog = tokio::spawn(async move {
+        let router = axum::Router::new().route("/api/instruments", axum::routing::get(|| async {
+            axum::Json(json!([{"instrument_id": 65535, "symbol": SYMBOL}]))
+        }));
+        axum::serve(catalog, router).with_graceful_shutdown(async {
+            let _ = stopping_catalog.await;
+        }).await.unwrap();
+    });
     let _oms = spawn(
         "oms",
         &aeron_dir,
@@ -230,6 +241,7 @@ async fn grpc_marks_gate_transfers_out() {
             ("OMS_MGMT_TOKEN", TOKEN.into()),
             ("MARK_STALE_MS", STALE_MS.to_string()),
             ("RISK_FEED_GRPC_URL", format!("http://{feed_addr}")),
+            ("MARK_INSTRUMENT_CATALOG_URL", catalog_url),
         ],
     );
     let http = reqwest::Client::builder()
@@ -334,5 +346,7 @@ async fn grpc_marks_gate_transfers_out() {
         .bind(format!("oms_marks_{run}_%"))
         .execute(&pg)
         .await;
+    stop_catalog.send(()).unwrap();
+    catalog.await.unwrap();
     println!("OMS-MARK-PRICES-TEST-RAN");
 }

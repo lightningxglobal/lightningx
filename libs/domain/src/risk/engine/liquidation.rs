@@ -71,6 +71,7 @@ impl RiskEngine {
     pub fn update_external_admission(&self) {
         let fresh: std::collections::HashSet<_> = self.mark_updated_symbols.iter()
             .filter_map(|mark| (mark.source == MarkSource::Posted && !self.is_stale(&mark)
+                && self.feed_projection_is_current(mark.key(), mark.price_ticks)
                 && !self.mark_disputed(mark.key())).then_some(*mark.key())).collect();
         let mut users: Vec<_> = self.positions.iter()
             .map(|p| (p.key().0, fresh.contains(&p.key().1))).collect();
@@ -359,18 +360,53 @@ impl RiskEngine {
         let mark = *self.mark_updated_symbols.get(symbol)?;
         (mark.at.elapsed() <= max_age
             && !(mark.source == MarkSource::Posted && self.is_stale(&mark))
+            && self.feed_projection_is_current(symbol, mark.price_ticks)
             && !self.mark_disputed(symbol)
             && mark.price_ticks > 0).then_some(mark.price_ticks)
     }
 
     /// Ordinary forced liquidation can continue from the last accepted feed quote.
     pub fn last_posted_mark_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {
+        if let Some(feed) = self.feed_marks.get() {
+            return feed.quote(symbol)?.price_ticks;
+        }
         let mark = self.mark_updated_symbols.get(symbol)?;
         (mark.source == MarkSource::Posted && mark.price_ticks > 0).then_some(mark.price_ticks)
     }
 
+    pub(super) fn feed_projection_is_current(&self, symbol: &[u8; 16], price_ticks: i64) -> bool {
+        self.feed_marks.get().is_none_or(|feed| {
+            feed.eligible_price(symbol, self.mark_stale_after_ms.load(std::sync::atomic::Ordering::Relaxed))
+                == Some(price_ticks)
+        })
+    }
+
+    /// Called by the single auxiliary projection task, before its admission pass.
+    pub fn apply_feed_projection(&self, symbol: [u8; 16], notional_scale: i64) {
+        let Some(feed) = self.feed_marks.get() else { return };
+        let Some(quote) = feed.quote(&symbol) else { return };
+        let Some(price) = quote.price_ticks else { return };
+        let Some(at) = feed.clock.instant(quote.observed_ms) else { return };
+        let projected = self.mark_updated_symbols.get(&symbol).map(|mark| *mark);
+        let current = projected.is_some_and(|mark| mark.source == MarkSource::Posted && mark.price_ticks == price);
+        let epoch = if current { self.mark_dispute_epoch(&symbol) } else { self.dispute_mark(symbol) };
+        if !current {
+            self.set_mark_price_at(symbol, price, notional_scale, Some(at));
+        } else if projected.is_some_and(|mark| mark.at < at) {
+            self.refresh_mark_observation(&symbol, at);
+        }
+        if self.feed_projection_is_current(&symbol, price) {
+            self.clear_mark_dispute(symbol, epoch);
+        } else if !self.mark_disputed(&symbol) {
+            self.dispute_mark(symbol);
+        }
+    }
+
     /// Whether the symbol's last mark was posted rather than taken from depth.
     pub fn mark_is_posted(&self, symbol: &[u8; 16]) -> bool {
+        if self.feed_marks.get().is_some() {
+            return self.last_posted_mark_ticks(symbol).is_some();
+        }
         self.mark_updated_symbols
             .get(symbol)
             .is_some_and(|m| m.source == MarkSource::Posted)

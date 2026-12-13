@@ -20,10 +20,12 @@ use lightning_domain::{
     risk::{
         RiskEngine,
         mark_policy::{MarkDecision, MarkGuard, MarkPolicy, Quote},
+        mark_snapshot::{FeedMarks, MarkClock},
     },
     symbol_rules::SymbolRules,
 };
 use lightning_transport::pack_str16;
+use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog, MARK_CATALOG_URL_ENV};
 use serde_json::{Value, json};
 
 use super::server::{Ctx, LOG_TARGET, error};
@@ -33,6 +35,7 @@ pub(crate) use lightning_domain::risk::mark_policy::mark_stale_ms;
 #[derive(Default)]
 pub(crate) struct Marks {
     releases: BTreeMap<String, AtomicU64>,
+    feed: Option<Arc<FeedMarks>>,
 }
 
 impl Marks {
@@ -44,18 +47,56 @@ impl Marks {
                 .filter(|symbol| !symbol.is_empty())
                 .map(|symbol| (symbol.to_owned(), AtomicU64::new(0)))
                 .collect(),
+            feed: None,
         }
+    }
+
+    pub(crate) async fn load(configured: &str, engine: &RiskEngine) -> anyhow::Result<Self> {
+        let mut marks = Self::new(configured);
+        if std::env::var_os("RISK_FEED_GRPC_URL").is_none() {
+            return Ok(marks);
+        }
+        let url = std::env::var(MARK_CATALOG_URL_ENV)
+            .or_else(|_| std::env::var(CATALOG_URL_ENV))
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "split OMS with a mark feed needs a lightning-data instrument catalog"
+                )
+            })?;
+        let catalog = InstrumentCatalog::load(&url).await?;
+        let ids = marks
+            .releases
+            .keys()
+            .map(|symbol| {
+                let key = pack_str16(symbol);
+                catalog.id(&key).map(|id| (id, key)).ok_or_else(|| {
+                    anyhow::anyhow!("instrument missing from mark catalog: {symbol}")
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let clock = MarkClock::new(Instant::now(), risk_feed::unix_ms(SystemTime::now()));
+        let feed = Arc::new(FeedMarks::new(ids, clock));
+        engine
+            .attach_feed_marks(Arc::clone(&feed))
+            .map_err(anyhow::Error::msg)?;
+        marks.feed = Some(feed);
+        Ok(marks)
+    }
+
+    pub(crate) fn has_feed(&self) -> bool {
+        self.feed.is_some()
     }
 
     pub(crate) fn all_fresh(&self, engine: &RiskEngine) -> bool {
         !self.releases.is_empty()
             && self.releases.keys().all(|symbol| {
-                engine
-                    .liquidation_mark_ticks(
-                        &pack_str16(symbol),
-                        Duration::from_millis(mark_stale_ms()),
-                    )
-                    .is_some()
+                let key = pack_str16(symbol);
+                match &self.feed {
+                    Some(feed) => feed.eligible_price(&key, mark_stale_ms()).is_some(),
+                    None => engine
+                        .liquidation_mark_ticks(&key, Duration::from_millis(mark_stale_ms()))
+                        .is_some(),
+                }
             })
     }
 }
@@ -73,20 +114,41 @@ pub(super) async fn release_reference(
 }
 
 pub(super) async fn get_marks(State(ctx): State<Arc<Ctx>>) -> Json<Value> {
-    let rows: Vec<_> = ctx.marks.releases.keys().filter_map(|symbol| {
-        let key = pack_str16(symbol);
-        let mark = *ctx.engine.mark_updated_symbols.get(&key)?;
-        let rules = SymbolRules::try_for_symbol(symbol)?;
-        let fresh = ctx.engine.liquidation_mark_ticks(&key, Duration::from_millis(mark_stale_ms())).is_some();
-        Some(json!({
-            "symbol": symbol,
-            "price_atoms": rules.ticks_to_price_atoms(mark.price_ticks).ok().map(AmountAtoms::atoms),
-            "ticks": mark.price_ticks,
-            "age_ms": mark.at.elapsed().as_millis() as u64,
-            "source": "risk-feed",
-            "fresh": fresh,
-        }))
-    }).collect();
+    let rows: Vec<_> = ctx
+        .marks
+        .releases
+        .keys()
+        .filter_map(|symbol| {
+            let key = pack_str16(symbol);
+            let (ticks, age_ms, fresh) = if let Some(feed) = &ctx.marks.feed {
+                let mark = feed.quote(&key)?;
+                let ticks = mark.price_ticks?;
+                let now_ms = feed.clock.timestamp(Instant::now());
+                let fresh = mark.eligible_price(now_ms, mark_stale_ms()).is_some();
+                (ticks, now_ms.saturating_sub(mark.observed_ms), fresh)
+            } else {
+                let mark = *ctx.engine.mark_updated_symbols.get(&key)?;
+                let fresh = ctx
+                    .engine
+                    .liquidation_mark_ticks(&key, Duration::from_millis(mark_stale_ms()))
+                    .is_some();
+                (
+                    mark.price_ticks,
+                    mark.at.elapsed().as_millis() as u64,
+                    fresh,
+                )
+            };
+            let rules = SymbolRules::try_for_symbol(symbol)?;
+            Some(json!({
+                "symbol": symbol,
+                "price_atoms": rules.ticks_to_price_atoms(ticks).ok().map(AmountAtoms::atoms),
+                "ticks": ticks,
+                "age_ms": age_ms,
+                "source": "risk-feed",
+                "fresh": fresh,
+            }))
+        })
+        .collect();
     Json(json!({"marks": rows, "marks_fresh": ctx.marks.all_fresh(&ctx.engine)}))
 }
 
@@ -94,74 +156,104 @@ pub(super) async fn get_marks(State(ctx): State<Arc<Ctx>>) -> Json<Value> {
 struct FeedState {
     policy: MarkGuard,
     applied_release: u64,
-    active: bool,
     disputed: bool,
     latest_as_of: u64,
+    last: Option<(i64, u64)>,
+}
+
+// The accepted observation in this result is the source time. Disputes
+// keep the retained price in the shared slot.
+enum Publication {
+    Quote(i64, u64),
+    Dispute,
 }
 
 impl FeedState {
     fn on_quote(
         &mut self,
-        engine: &RiskEngine,
-        symbol: [u8; 16],
-        rules: SymbolRules,
+        anchor: Option<i64>,
         policy: &MarkPolicy,
         release: u64,
         quote: Quote<'_>,
-    ) -> MarkDecision {
-        let reconnect = quote.snapshot && !self.disputed && self.policy.repeats_last(quote);
-        let decision = self.policy.observe(
-            policy,
-            quote,
-            engine.mark_anchor_ticks(&symbol),
-            release != self.applied_release,
-        );
-        match decision {
+        as_of: u64,
+    ) -> Option<Publication> {
+        if as_of != 0
+            && (as_of < self.latest_as_of
+                || (quote.snapshot && self.disputed && as_of == self.latest_as_of))
+        {
+            return None;
+        }
+        let reconnect = quote.snapshot
+            && !self.disputed
+            && as_of == self.latest_as_of
+            && self.policy.repeats_last(quote);
+        let anchor = self.last.map(|(price, _)| price).or(anchor);
+        match self
+            .policy
+            .observe(policy, quote, anchor, release != self.applied_release)
+        {
             MarkDecision::Accepted => {
                 self.applied_release = release;
                 self.disputed = false;
-                let epoch = engine.mark_dispute_epoch(&symbol);
-                if !engine.mark_is_posted(&symbol)
-                    || engine.mark_price_ticks(&symbol) != Some(quote.ticks)
-                {
-                    engine.set_mark_price_at(
-                        symbol,
-                        quote.ticks,
-                        rules.notional_scale,
-                        Some(quote.at),
-                    );
-                } else {
-                    engine.refresh_mark_observation(&symbol, quote.at);
-                }
-                engine.clear_mark_dispute(symbol, epoch);
-                self.active = true;
+                self.latest_as_of = as_of;
+                self.last = Some((quote.ticks, as_of));
+                Some(Publication::Quote(quote.ticks, as_of))
             }
             MarkDecision::OutOfBand | MarkDecision::Unavailable | MarkDecision::BadPrice => {
+                if as_of != 0 && quote.ticks >= 0 {
+                    self.latest_as_of = as_of;
+                }
                 self.disputed = true;
-                self.active = false;
-                engine.dispute_mark(symbol);
+                Some(Publication::Dispute)
             }
-            MarkDecision::StaleSequence if reconnect => {
-                let epoch = engine.mark_dispute_epoch(&symbol);
-                engine.clear_mark_dispute(symbol, epoch);
-                self.active = true;
-            }
-            _ => {}
+            MarkDecision::StaleSequence if reconnect => self
+                .last
+                .map(|(price, original_as_of)| Publication::Quote(price, original_as_of)),
+            _ => None,
         }
-        decision
     }
 }
 
-pub(crate) fn start_mark_feed(engine: Arc<RiskEngine>, marks: Arc<Marks>) -> anyhow::Result<()> {
-    let Ok(addr) = std::env::var("RISK_FEED_GRPC_URL") else {
+pub(crate) fn start_mark_feed(
+    engine: Arc<RiskEngine>,
+    marks: Arc<Marks>,
+    external_liquidation: bool,
+) -> anyhow::Result<()> {
+    let Some(feed) = marks.feed.clone() else {
         tracing::warn!(target: LOG_TARGET, "RISK_FEED_GRPC_URL is unset; split OMS has no mark feed");
         return Ok(());
     };
-    let policy = MarkPolicy::from_env();
-    let endpoint = risk_feed::Endpoint::from_shared(addr)?;
+    let endpoint = risk_feed::Endpoint::from_shared(std::env::var("RISK_FEED_GRPC_URL")?)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let mut projection = BTreeMap::new();
+    for symbol in marks.releases.keys() {
+        let key = pack_str16(symbol);
+        let Some(id) = feed.id(&key) else { continue };
+        if let Some(rules) = SymbolRules::try_for_symbol(symbol) {
+            projection.insert(id, (key, rules.notional_scale));
+        }
+    }
+    let projection_feed = feed.clone();
+    let projection_engine = engine.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut admission_at = Instant::now();
+        loop {
+            tick.tick().await;
+            projection_feed.snapshots.drain_changes(|id| {
+                if let Some(&(key, scale)) = projection.get(&id) {
+                    projection_engine.apply_feed_projection(key, scale);
+                }
+            });
+            if external_liquidation && admission_at.elapsed() >= Duration::from_millis(10) {
+                projection_engine.update_external_admission();
+                admission_at = Instant::now();
+            }
+        }
+    });
     std::thread::Builder::new()
         .name("oms-mark-feed".into())
         .spawn(move || {
@@ -169,10 +261,12 @@ pub(crate) fn start_mark_feed(engine: Arc<RiskEngine>, marks: Arc<Marks>) -> any
                 .releases
                 .iter()
                 .filter_map(|(symbol, release)| {
+                    let key = pack_str16(symbol);
                     Some((
                         symbol,
                         (
-                            pack_str16(symbol),
+                            feed.id(&key)?,
+                            key,
                             SymbolRules::try_for_symbol(symbol)?,
                             release,
                             FeedState::default(),
@@ -181,85 +275,79 @@ pub(crate) fn start_mark_feed(engine: Arc<RiskEngine>, marks: Arc<Marks>) -> any
                 })
                 .collect();
             let snapshot_needed = AtomicBool::new(false);
+            let policy = MarkPolicy::from_env();
             let mut epoch = 0;
             runtime.block_on(risk_feed::poll_prices(
                 endpoint,
                 &snapshot_needed,
-                |received: Instant, response| {
+                |received, response| {
                     if response.as_ref().is_none_or(|response| response.snapshot) {
-                        for (symbol, _, _, state) in instruments.values_mut() {
-                            if state.active {
-                                state.active = false;
-                                engine.dispute_mark(*symbol);
-                            }
+                        feed.snapshots.set_online(false);
+                        for (id, _, _, _, _) in instruments.values() {
+                            feed.snapshots.publish(*id, None, 0, epoch);
                         }
                     }
-                    if let Some(response) = response {
-                        if epoch != response.instance_epoch {
-                            epoch = response.instance_epoch;
-                            for (_, _, _, state) in instruments.values_mut() {
-                                state.policy.reset_source_sequences();
-                            }
-                        }
-                        let now_ms = risk_feed::unix_ms(SystemTime::now());
-                        for quote in response.marks {
-                            let Some((symbol, rules, release, state)) =
-                                instruments.get_mut(&quote.symbol)
-                            else {
-                                continue;
-                            };
-                            if quote.as_of_unix_ms != 0
-                                && (quote.as_of_unix_ms < state.latest_as_of
-                                    || (response.snapshot
-                                        && state.disputed
-                                        && quote.as_of_unix_ms == state.latest_as_of))
-                            {
-                                continue;
-                            }
-                            let observed =
-                                risk_feed::observed_at(received, now_ms, quote.as_of_unix_ms);
-                            let ticks = if observed.is_none() {
-                                -1
-                            } else if quote.price_atoms == 0 {
-                                0
-                            } else {
-                                rules
-                                    .price_atoms_to_ticks(AmountAtoms::from_atoms(
-                                        quote.price_atoms,
-                                    ))
-                                    .unwrap_or(-1)
-                            };
-                            let release = if observed.is_some_and(|at| {
-                                received.saturating_duration_since(at) <= policy.stale_after
-                            }) {
-                                release.load(Ordering::Acquire)
-                            } else {
-                                state.applied_release
-                            };
-                            let decision = state.on_quote(
-                                &engine,
-                                *symbol,
-                                *rules,
-                                &policy,
-                                release,
-                                Quote {
-                                    source: &quote.source,
-                                    sequence: quote.source_sequence,
-                                    ticks,
-                                    at: observed.unwrap_or(received),
-                                    snapshot: response.snapshot,
-                                },
-                            );
-                            if matches!(
-                                decision,
-                                MarkDecision::Accepted
-                                    | MarkDecision::OutOfBand
-                                    | MarkDecision::Unavailable
-                            ) {
-                                state.latest_as_of = quote.as_of_unix_ms;
-                            }
+                    let Some(response) = response else {
+                        return true;
+                    };
+                    if epoch != response.instance_epoch {
+                        epoch = response.instance_epoch;
+                        for (_, _, _, _, state) in instruments.values_mut() {
+                            state.policy.reset_source_sequences();
                         }
                     }
+                    let now_ms = feed.clock.timestamp(received);
+                    for mark in response.marks {
+                        let Some((id, key, rules, release, state)) =
+                            instruments.get_mut(&mark.symbol)
+                        else {
+                            continue;
+                        };
+                        let observed = risk_feed::observed_at(received, now_ms, mark.as_of_unix_ms);
+                        let ticks = if observed.is_none() {
+                            -1
+                        } else if mark.price_atoms == 0 {
+                            0
+                        } else {
+                            rules
+                                .price_atoms_to_ticks(AmountAtoms::from_atoms(mark.price_atoms))
+                                .unwrap_or(-1)
+                        };
+                        let release = if observed.is_some_and(|at| {
+                            received.saturating_duration_since(at) <= policy.stale_after
+                        }) {
+                            release.load(Ordering::Acquire)
+                        } else {
+                            state.applied_release
+                        };
+                        let anchor = if state.last.is_none() {
+                            engine.mark_anchor_ticks(key)
+                        } else {
+                            None
+                        };
+                        match state.on_quote(
+                            anchor,
+                            &policy,
+                            release,
+                            Quote {
+                                source: &mark.source,
+                                sequence: mark.source_sequence,
+                                ticks,
+                                at: observed.unwrap_or(received),
+                                snapshot: response.snapshot,
+                            },
+                            mark.as_of_unix_ms,
+                        ) {
+                            Some(Publication::Quote(price, as_of)) => {
+                                feed.snapshots.publish(*id, Some(price), as_of, epoch)
+                            }
+                            Some(Publication::Dispute) => {
+                                feed.snapshots.publish(*id, None, 0, epoch)
+                            }
+                            None => {}
+                        }
+                    }
+                    feed.snapshots.set_online(true);
                     true
                 },
             ));
@@ -273,9 +361,6 @@ mod tests {
 
     #[test]
     fn only_a_valid_quote_clears_dispute_or_consumes_a_release() {
-        let engine = RiskEngine::new();
-        let symbol = pack_str16("BTC_USDT");
-        let rules = SymbolRules::for_symbol("BTC_USDT");
         let policy = MarkPolicy {
             stale_after: Duration::from_secs(30),
             max_jump_bps: 1000,
@@ -285,55 +370,47 @@ mod tests {
         };
         let mut state = FeedState::default();
         let at = Instant::now();
-        let quote = |sequence, ticks, snapshot| Quote {
-            source: "index",
-            sequence,
-            ticks,
-            at,
-            snapshot,
+        let mut apply = |sequence, ticks, as_of, snapshot, release| {
+            state.on_quote(
+                None,
+                &policy,
+                release,
+                Quote {
+                    source: "index",
+                    sequence,
+                    ticks,
+                    at,
+                    snapshot,
+                },
+                as_of,
+            )
         };
-        state.on_quote(&engine, symbol, rules, &policy, 0, quote(1, 100, false));
-
-        engine.dispute_mark(symbol);
-        state.active = false;
-        state.on_quote(
-            &engine,
-            symbol,
-            rules,
-            &policy,
-            0,
-            Quote {
-                at: at + Duration::from_secs(1),
-                ..quote(1, 100, true)
-            },
-        );
-        assert!(!engine.mark_disputed(&symbol));
-        assert_eq!(engine.mark_updated_symbols.get(&symbol).unwrap().at, at);
-
-        state.on_quote(&engine, symbol, rules, &policy, 1, quote(2, -1, false));
-        assert!(
-            !state.active,
-            "an empty successful poll must not renew the last mark"
-        );
-        assert_eq!(state.applied_release, 0);
-        assert!(engine.mark_disputed(&symbol));
-        state.on_quote(&engine, symbol, rules, &policy, 0, quote(2, 100, false));
-        assert!(!engine.mark_disputed(&symbol));
-
-        state.on_quote(&engine, symbol, rules, &policy, 0, quote(3, 200, false));
-        assert!(engine.mark_disputed(&symbol));
-        state.on_quote(&engine, symbol, rules, &policy, 1, quote(1, 100, true));
-        state.on_quote(&engine, symbol, rules, &policy, 1, quote(3, 200, true));
-        state.on_quote(&engine, symbol, rules, &policy, 1, quote(4, 0, false));
-        assert_eq!(state.applied_release, 0);
-        assert_eq!(engine.mark_price_ticks(&symbol), Some(100));
-        assert!(engine.mark_disputed(&symbol));
-
-        state.on_quote(&engine, symbol, rules, &policy, 1, quote(5, 200, false));
+        assert!(matches!(
+            apply(1, 100, 1000, false, 0),
+            Some(Publication::Quote(100, 1000))
+        ));
+        assert!(apply(1, 100, 1001, true, 0).is_none());
+        assert!(matches!(
+            apply(1, 100, 1000, true, 0),
+            Some(Publication::Quote(100, 1000))
+        ));
+        assert!(matches!(
+            apply(2, -1, 1002, false, 1),
+            Some(Publication::Dispute)
+        ));
+        assert!(apply(1, 100, 1000, true, 1).is_none());
+        assert!(matches!(
+            apply(3, 0, 1003, false, 1),
+            Some(Publication::Dispute)
+        ));
+        assert!(matches!(
+            apply(4, 200, 1004, false, 1),
+            Some(Publication::Quote(200, 1004))
+        ));
+        assert!(matches!(
+            apply(5, 100, 1005, false, 1),
+            Some(Publication::Dispute)
+        ));
         assert_eq!(state.applied_release, 1);
-        assert_eq!(engine.mark_price_ticks(&symbol), Some(200));
-        assert!(!engine.mark_disputed(&symbol));
-        state.on_quote(&engine, symbol, rules, &policy, 1, quote(6, 100, false));
-        assert!(engine.mark_disputed(&symbol));
     }
 }

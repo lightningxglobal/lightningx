@@ -1043,8 +1043,12 @@ fn drive_pipeline_limited(queue: Consumer<Frame>, offset: u64, durable: &AtomicU
             while let Ok(batch) = submitted.recv() {
                 let _guard = gate_ref.lock().unwrap();
                 retry_disk(stalled, WRITE_ERROR, || write_ref(batch.offset, &batch.bytes));
+                // Hand the batch over before the gate opens: a failed sync takes the gate to
+                // collect every written batch, and one still on its way would be left out of
+                // the repair.
+                let sent = written.send(batch);
                 drop(_guard);
-                if written.send(batch).is_err() { break; }
+                if sent.is_err() { break; }
             }
         })?;
         let mut behind_since: Option<Instant> = None;

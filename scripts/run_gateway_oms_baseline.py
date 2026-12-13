@@ -385,6 +385,9 @@ def run_case(case, layout, args, directory, aeron_dir):
                 wait_for(mark_fresh, "risk-feed mark on the OMS", children)
             if marks_mode == "liquidator":
                 start("liquidator", args.bin_dir / "liquidator")
+                # It reads every holder from the database first; measure only once that is done.
+                wait_for(lambda: "liquidator loaded" in (directory / "liquidator.log").read_text(),
+                         "liquidator start-up", children)
             for index in range(gateways):
                 start(f"gateway-{index}", args.bin_dir / "gateway", GATEWAY_ID=str(index),
                       GATEWAY_ADDR=f"127.0.0.1:{client_ports[index]}",

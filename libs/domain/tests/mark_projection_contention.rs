@@ -31,7 +31,7 @@ impl Histogram {
     fn record(&mut self, ns: u64) { self.counts[Self::bucket(ns)] += 1; self.max = self.max.max(ns); }
     fn merge(&mut self, other: &Self) { for (a, b) in self.counts.iter_mut().zip(&other.counts) { *a += b; } self.max = self.max.max(other.max); }
     fn quantile(&self, q: f64) -> u64 {
-        let total: u64 = self.counts.iter().sum();
+    let total: u64 = self.counts.iter().sum();
         let target = (total as f64 * q).ceil() as u64;
         let mut seen = 0;
         for (i, c) in self.counts.iter().enumerate() {
@@ -66,6 +66,8 @@ fn order_path_latency_while_the_projection_revalues_holders() {
             let stop = &stop;
             scope.spawn(move || {
                 let mut passes = 0u64;
+                let mut pass_total = Duration::ZERO;
+                let mut pass_max = Duration::ZERO;
                 let mut price = 100_000;
                 while !stop.load(Ordering::Relaxed) {
                     let started = Instant::now();
@@ -73,9 +75,12 @@ fn order_path_latency_while_the_projection_revalues_holders() {
                     engine.set_mark_price(SYMBOL, price, SCALE);
                     engine.update_external_admission();
                     passes += 1;
+                    let took = started.elapsed();
+                    pass_total += took;
+                    pass_max = pass_max.max(took);
                     if let Some(rest) = Duration::from_millis(pass_ms).checked_sub(started.elapsed()) { std::thread::sleep(rest); }
                 }
-                passes
+                (passes, pass_total, pass_max)
             })
         });
         let handles: Vec<_> = (0..workers).map(|w| {
@@ -100,10 +105,11 @@ fn order_path_latency_while_the_projection_revalues_holders() {
         stop.store(true, Ordering::Relaxed);
         let mut merged = Histogram::new();
         for handle in handles { merged.merge(&handle.join().unwrap()); }
-        (projection.map_or(0, |h| h.join().unwrap()), merged)
+        (projection.map_or((0, Duration::ZERO, Duration::ZERO), |h| h.join().unwrap()), merged)
     });
+    let (passes, pass_total, pass_max) = passes;
     let total: u64 = merged.counts.iter().sum();
-    println!("holders={holders} pass_ms={pass_ms} workers={workers} cores={cores} passes={passes} ops={total} \
+    println!("holders={holders} pass_ms={pass_ms} workers={workers} cores={cores} passes={passes} pass_avg={:?} pass_max={pass_max:?} ops={total} \
         p50={}ns p99={}ns p99.9={}ns p99.99={}ns max={}ns",
-        merged.quantile(0.5), merged.quantile(0.99), merged.quantile(0.999), merged.quantile(0.9999), merged.max);
+        pass_total.checked_div(passes.max(1) as u32).unwrap_or_default(), merged.quantile(0.5), merged.quantile(0.99), merged.quantile(0.999), merged.quantile(0.9999), merged.max);
 }

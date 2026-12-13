@@ -114,9 +114,9 @@
 - 下一步：拆剩余部分（liquidator 进程/命令通道/每单读槽位各自开关）。
 - 此前的说法「行情变动让 p50 多 36 µs」已更正。
 
-- 2026-12-14 更新：去掉 liq-state 后（fix/liquidator-blockers 090289a）在 88 上与旧构建背靠背复测（100 万持仓者，seed/still 各 3 轮）：新构建 still−seed 中位 +1 µs，旧构建 −14 µs，机器噪声（同一档 94→133 µs 漂移）大于差距，结论不确定；之前的 +26 µs 两个构建现在都没复现。需要安静的机器、更多轮数再定论。详见 docs/perf/2026-12-13-liquidator-lazy-valuation-end-to-end.md 末节。
+- 2026-12-14 更新（修正）：去掉 liq-state 后（fix/liquidator-blockers 96edb0f，88，100 万持仓者，seed/still 各 3 轮，等 liquidator 读库完成后再测）：still−seed 中位 **+5 µs**（之前 +26 µs），p99 持平。剩下约 5 µs 不再追。中途两次无效数据（启动时读库不收帧造成回压；current-thread 运行时导致 liquidator 没起来）已修，详见 docs/perf/2026-12-13-liquidator-lazy-valuation-end-to-end.md 末节。
 
-## P-021 liq-state 线程全量扫描持仓再发给 liquidator，设计不合理（2026-12-14）——已按「库基线 + 持久化事件」改完（fix/liquidator-blockers 366df1a），待 88 全集与性能复测后移入已解决
+## P-021 liq-state 线程全量扫描持仓再发给 liquidator，设计不合理（2026-12-14）——已按「库基线 + 持久化事件」改完并验证（fix/liquidator-blockers 96edb0f：88 全集 1192/0，冒烟 9 场景，百万持仓者 still−seed +5 µs），待最终评审与用户决定合并
 - 状态：未决（等用户决定是否让 codex 改；对照实验结果见 P-020）。
 - 内容：`services/oms/src/runtime/liquidator_link.rs` 的 `start_shadow` 起常驻线程 `liq-state`：每轮遍历全部持仓者（取 key、排序、逐个加用户锁取快照、经 Aeron 发出），一轮结束后歇 100 ms。100 万持仓者时一轮要几秒，数据对强平判断来说太旧，且与下单线程抢表、缓存、内存带宽。
 - 背景：用户 2026-12-14 的意见：与其周期全量发布，不如 liquidator 启动时读库，之后监听 OMS 的增量。注意点：库由 PG 写入进程异步写、落后于 OMS 内存，增量要带序号从库里对应序号接上，序号断档就重新拉快照。

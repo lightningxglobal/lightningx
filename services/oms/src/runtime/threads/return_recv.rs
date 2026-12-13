@@ -1035,6 +1035,12 @@ pub(crate) fn run_return_recv(
                                             order_id: forced_id, qty_lots: ordered - filled,
                                         },
                                     );
+                                    // The liquidator learns the remainder from the persist stream.
+                                    for frame in crate::risk::risk_persist::margin_state_frames(
+                                        &risk_engine, meta.user_id, &meta.symbol,
+                                    ) {
+                                        publish_frame(&persist_pub, &frame);
+                                    }
                                 }
                             }
                             risk_engine.rearm_liquidation(meta.user_id);

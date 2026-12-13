@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 use tower_http::cors::{Any, CorsLayer};
 
 mod aeron_feed;
+mod bbo;
 mod conn;
 mod market;
 mod rest;
@@ -123,6 +124,7 @@ const LIVE_START_MARGIN_SECS: i64 = 2;
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/ws", get(ws_handler))
+        .route("/ws/bbo", get(bbo::ws_bbo_handler))
         .route("/api/tickers", get(handle_tickers))
         .route("/api/klines", get(handle_klines))
         .route(

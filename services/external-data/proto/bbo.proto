@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package externaldata.v1;
+
+service BboFeed {
+  rpc GetBbos(GetBbosRequest) returns (GetBbosResponse);
+}
+
+enum InstrumentType {
+  INSTRUMENT_TYPE_UNSPECIFIED = 0;
+  INSTRUMENT_TYPE_SPOT = 1;
+  INSTRUMENT_TYPE_LINEAR_PERPETUAL = 2;
+  INSTRUMENT_TYPE_INVERSE_PERPETUAL = 3;
+  INSTRUMENT_TYPE_LINEAR_FUTURE = 4;
+  INSTRUMENT_TYPE_INVERSE_FUTURE = 5;
+}
+
+message Market {
+  string exchange = 1;
+  // Native market symbol, e.g. BTCUSDT or BTC-USDT-SWAP.
+  string symbol = 2;
+  InstrumentType instrument_type = 3;
+}
+
+message GetBbosRequest {
+  // An empty list selects all configured markets.
+  repeated Market markets = 1;
+}
+
+message GetBbosResponse {
+  // The latest usable quote for each selected market that currently has one.
+  repeated Bbo quotes = 1;
+}
+
+message Bbo {
+  Market market = 1;
+  // Positive prices in 1e-8 quote currency per base unit.
+  int64 bid_price_atoms = 2;
+  int64 ask_price_atoms = 3;
+  // Decimal text preserves the venue's quantity precision. Spot uses base
+  // units. Derivatives use the venue's native order-size unit.
+  string bid_size = 4;
+  string ask_size = 5;
+  // When external-data received the venue snapshot. Reads do not advance it.
+  uint64 observed_at_unix_ms = 6;
+}

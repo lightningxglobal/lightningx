@@ -117,9 +117,10 @@
 - **状态：** 等 codex 修改
 - **时间：** 2026-12-13（用户口头指示 codex）
 - **内容：** 用户发现 codex 的分支在 OMS 里用 tokio 广播传标记价（费时），已要求改成 OMS 和 liquidator 各自通过 gRPC 从 risk-feed 拿 mark price。评审子代理的报告没有提到这一点；我在已提交的 `feat/liquidator` 里没有找到这处广播（搜到的 `broadcast` 都是原有的行情推送代码），可能在 codex 未提交的改动里。
-- **背景：** 与已有决定的关系需要确认：OMS 的标记价原来只来自外部 `POST /mgmt/v1/mark-prices`（管理端口，带 token，每分片各发），过期则转出拒绝但强平沿用最后标记价。改成 gRPC 拉取后这条要不要保留、过期规则怎么处理，没有定。tonic 基于 tokio，OMS 工作线程不能直接用 tokio 同步原语，需要辅助运行时加无锁队列交给工作线程。
+- **背景：** 用户 2026-12-13 裁决：**不要 `POST /mgmt/v1/mark-prices`，不允许外部 POST 标记价。** 标记价只能由 OMS 和 liquidator 各自通过 gRPC 从 risk-feed 拉取。main 上这套外部 POST 子系统还在：`services/oms/src/mgmt/marks.rs`（校验、seq、争议、参照 DELETE）、`mgmt/server.rs` 的路由和测试、引擎里的 `set_mark_price`/`MarkState`/过期判断（`libs/domain/src/risk/engine`）、README "Mark prices"。拉取方式下过期阈值、首个标记价跳变校验、3 帖确认、`dispute_mark` 这些规则要不要保留，没有定。tonic 基于 tokio，OMS 工作线程不能直接用 tokio 同步原语，需要辅助运行时加无锁队列交给工作线程。
+- **已找到的 tokio 广播：** 分支里 `libs/domain/src/risk/engine/mod.rs:12` 的 `mark_notices`（`tokio::sync::broadcast::Sender`）、`liquidation.rs:334` 的 `subscribe_mark_notices`、`services/oms/src/runtime/liquidator_link.rs:164` 的接收端。评审子代理没提到，是评审遗漏。
 - **相关代码版本：** feat/liquidator 337938e（改动之前）。
-- **下一步：** codex 改完后对新分支头再评审一次，重点看标记价路径、过期处理、工作线程有没有被 tokio 阻塞。
+- **下一步：** codex 改完后对新分支头再评审一次，重点看标记价路径、过期处理、工作线程有没有被 tokio 阻塞；gRPC 拉取就位后，删除 main 上的外部 POST 子系统（等用户确认时机）。
 
 ## 已解决
 

@@ -81,3 +81,25 @@ Not explained: why a mark change every 50 ms raises the median by ~36 µs. By de
 account re-values at most once per 50 ms bucket, which cannot cost this much per order; so some other effect is involved
 (cache line traffic on the shared mark slots, the OMS mgmt thread applying the mark, or CPU taken by the feed/liquidator
 processes when marks flow). Needs a thread-level profile (`threadtop.sh`) of the `still` vs `moving` tiers. Recorded as P-020.
+
+## Correction: the "+36 µs from mark moves" did not reproduce
+
+Re-run of the tiers (`rounds-tiers.sh lbr5 1000000 3`, now also `movingpin` = moving with risk-feed and liquidator pinned to CPU 15),
+same method, i30, 1M holders, 0 rejections:
+
+| tier | n | orders/s | ACK p50 | ACK p99 | OPEN p50 | OPEN p99 | OPEN p99.9 |
+|---|---|---|---|---|---|---|---|
+| seed | 3 | 208,137 | 101 | 1598 | 108 | 6299 | 22689 |
+| still | 3 | 199,335 | 127 | 2158 | 133 | 6599 | 22215 |
+| moving | 3 | 198,295 | 130 | 2282 | 136 | 6247 | 22466 |
+| movingpin | 2 | 198,880 | 127 | 2391 | 133 | 5928 | 22488 |
+
+- `moving` is 130 µs here against 163 µs in the lbr4 run, and only 3 µs above `still`. The earlier +36 µs was run-to-run noise
+  (or an unlucky machine state), not a cost of mark changes. Mark moves cost nothing measurable.
+- What does reproduce: running risk-feed + liquidator adds about 25 µs p50 over the seed-only tier (104 → 127 in lbr4, 101 → 127 here).
+- The fixture is not the cause: CPU time of risk-feed over the 30 s run is 0.19 s (still) / 0.27 s (moving), liquidator 0.9 s;
+  pinning them to their own CPU changes nothing.
+- Cause of the +25 µs is not isolated. Candidate (not checked): with a liquidator attached the OMS publishes its order/position
+  state to it over Aeron IPC on the order path. A run with the liquidator but without its state channel, or a look at what the OMS
+  order threads publish per order, would show it.
+- `movingpin` has n=2 (one cell is missing from the run).

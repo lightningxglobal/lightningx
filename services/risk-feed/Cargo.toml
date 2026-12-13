@@ -1,0 +1,6 @@
+[package]
+name = "risk-feed"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

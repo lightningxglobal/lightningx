@@ -288,7 +288,7 @@ pub(crate) fn publish_matching_order_event(
         OrderUpdateKind::PartialFill => MatchingEventKind::PartialFill,
         OrderUpdateKind::Canceled => MatchingEventKind::Canceled,
         OrderUpdateKind::Rejected => MatchingEventKind::Rejected,
-        OrderUpdateKind::TakerExecution => return,
+        OrderUpdateKind::TakerExecution | OrderUpdateKind::CancelRejected => return,
     };
     let event_order_id = if order_id == 0 {
         client_order_id

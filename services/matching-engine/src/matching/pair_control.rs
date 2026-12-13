@@ -14,6 +14,38 @@ impl Phase {
     }
 }
 
+/// What one attempt to read a command from the OMS did.
+pub(super) enum Step { Idle, Sequenced, Refused }
+
+/// Answers for commands refused under overload, written straight to the response streams from
+/// the sequencer thread. They carry no output sequence, so the matching thread's numbering is
+/// untouched, and an answer that Aeron cannot take at once is dropped and counted, never waited for.
+pub(super) struct Refusals {
+    publishers: Vec<AeronOrderUpdatePublisher>,
+    pub(super) count: u64,
+    pub(super) dropped: u64,
+}
+
+impl Refusals {
+    pub(super) fn new(client: &Arc<AeronClient>, symbol: &str) -> Result<Self> {
+        let publishers = (0..response_stream_count())
+            .map(|desk| AeronOrderUpdatePublisher::new(client.clone(), &order_update_channel(), order_update_stream_for_desk(desk))
+                .map(|p| p.for_symbol(symbol)).map_err(|e| anyhow::anyhow!("refusal publisher: {e}")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { publishers, count: 0, dropped: 0 })
+    }
+
+    fn send(&mut self, body: &wal::OrderBody, ts: u64) {
+        let (stream, msg) = body.refusal(ts);
+        let idx = response_stream_index(stream, self.publishers.len());
+        self.count += 1;
+        if !self.publishers[idx].try_publish(&msg) { self.dropped += 1; }
+        if self.count == 1 || self.count % 65_536 == 0 {
+            tracing::warn!("matcher is overloaded: {} commands refused so far, {} refusals not delivered", self.count, self.dropped);
+        }
+    }
+}
+
 pub(super) struct PairRuntime {
     phase: Phase,
     input: Option<PairInput>,
@@ -24,6 +56,8 @@ pub(super) struct PairRuntime {
     epoch: u64,
     cut: u64,
     boundaries: Value,
+    takeover: bool,
+    publisher: Option<wal_publisher::Handle>,
     shadow_error: Option<String>,
     close_error: Option<String>,
     client: Arc<AeronClient>,
@@ -40,12 +74,15 @@ impl PairRuntime {
     pub(super) fn new(client: Arc<AeronClient>, control: PathBuf, wal_dir: PathBuf, symbol: String,
         slot: usize, stream: i32, history: u64, core: usize) -> Self {
         Self { phase: Phase::Standby, input: None, wal: None, publication: None, writer: None,
-            id: String::new(), epoch: 0, cut: 0, boundaries: Value::Null, shadow_error: None, close_error: None,
+            id: String::new(), epoch: 0, cut: 0, boundaries: Value::Null, takeover: false, publisher: None, shadow_error: None, close_error: None,
             client, control, wal_dir, symbol, slot, stream, history, core }
     }
 
     pub(super) fn owns_writer(&self) -> bool { self.writer.is_some() }
     pub(super) fn accepting(&self) -> bool { self.phase == Phase::Active }
+    pub(super) fn has_deferred_liquidation(&self) -> bool {
+        self.input.as_ref().is_some_and(PairInput::has_deferred_liquidation)
+    }
 
     pub(super) fn shadow_work(&mut self) {
         if matches!(self.phase, Phase::Prepared | Phase::Covered | Phase::Armed) && self.shadow_error.is_none() {
@@ -60,12 +97,22 @@ impl PairRuntime {
     }
 
     pub(super) fn sequence(&mut self, last: u64, local: &mut local_feed::LocalSender,
-        failures: &std::sync::atomic::AtomicU64) -> Result<bool> {
+        failures: &std::sync::atomic::AtomicU64, refusals: &mut Refusals) -> Result<Step> {
         let writer = self.wal.as_mut().context("no active WAL writer")?;
-        if !local.ready()? || !writer.has_capacity()? { return Ok(false); }
+        writer.has_capacity()?;
+        let overloaded = local.overloaded() || writer.ring_full();
+        // A pending cut is a handoff, not overload: wait for it.
+        if !overloaded && !local.ready()? { return Ok(Step::Idle); }
         let next = last.checked_add(1).context("input sequence exhausted")?;
         let input = self.input.as_mut().unwrap();
-        let Some(body) = input.poll_active(next)? else { return Ok(false) };
+        if overloaded && !input.can_refuse() { return Ok(Step::Idle); }
+        let Some(body) = input.poll_active(next, overloaded)? else { return Ok(Step::Idle) };
+        if overloaded {
+            // The matcher or the WAL is behind: answer now instead of letting the command wait.
+            refusals.send(&body, now_ns());
+            input.refuse_admission();
+            return Ok(Step::Refused);
+        }
         let frame = body.sequenced(next, now_ns());
         writer.append_frame(next, frame)?;
         local.push(frame)?;
@@ -73,7 +120,7 @@ impl PairRuntime {
         if !replica::send(self.publication.as_ref().unwrap(), self.history, &frame) {
             failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(true)
+        Ok(Step::Sequenced)
     }
 
     fn check_shadow(&self) -> Result<()> {
@@ -81,7 +128,15 @@ impl PairRuntime {
         Ok(())
     }
 
+    fn start_publisher(&mut self) {
+        if self.publisher.is_none() {
+            self.publisher = wal_publisher::from_env(self.wal_dir.join(format!("{}.wal", self.stream)),
+                &self.symbol, self.history, self.epoch);
+        }
+    }
+
     pub(super) fn shutdown(&mut self, seq: u64) -> Result<()> {
+        if let Some(publisher) = self.publisher.take() { publisher.shutdown(); }
         if let Some(writer) = self.wal.take() {
             ensure!(writer.finish()? == seq, "shutdown WAL endpoint differs from executed input");
         }
@@ -183,6 +238,8 @@ impl PairRuntime {
                         }
                         control::store(&self.control.join(format!("{role}.{}.demoted.json",self.symbol)),
                             &json!({"id":id,"epoch":epoch,"cut":seq,"depth":*depth,"pid":std::process::id(),"history":self.history}))?;
+                        // Do not wait for Redpanda: the new primary resumes from the broker's last record.
+                        if let Some(publisher) = self.publisher.take() { publisher.stop(); }
                         self.input.take();
                         self.publication.take();
                         self.writer.take();
@@ -194,13 +251,17 @@ impl PairRuntime {
                     ensure!(grant["owner"] == role && grant["epoch"] == epoch && grant["cuts"][&self.symbol] == seq
                         && cut == Some(seq) && self.id == id, "grant differs from prepared operation and cut");
                     if self.phase != Phase::Armed {
+                        // Takeover after a crash: there is no old primary to cover the cut with.
+                        // The admin tool has verified the old writer is gone and the WAL was backfilled.
+                        let takeover = req["takeover"] == true && self.phase == Phase::Prepared;
                         ensure!(self.epoch.checked_add(1) == Some(epoch) &&
-                            (self.phase == Phase::Covered || (epoch == 1 && seq == 0 && self.phase == Phase::Prepared)), "unverified promotion");
+                            (self.phase == Phase::Covered || takeover || (epoch == 1 && seq == 0 && self.phase == Phase::Prepared)), "unverified promotion");
+                        self.takeover = takeover;
                         self.check_shadow()?;
                         let next_depth = req["depth"].as_u64().context("missing depth sequence")?;
                         let writer = control::lock(&self.control.join(format!("{}.writer.lock", self.symbol)))?;
                         let wal = wal::InputWal::resume(&self.wal_dir.join(format!("{}.wal", self.stream)),
-                            &self.symbol, self.history, 1, seq, 65_536, self.core)?;
+                            &self.symbol, self.history, seq, wal::queue_capacity(), self.core)?;
                         let target = 1 - self.slot;
                         let publisher = self.publication.as_ref().context("missing prepared replication publisher")?;
                         control::store(&replica::session_path(&self.wal_dir, self.stream, target),
@@ -217,7 +278,7 @@ impl PairRuntime {
                     ensure!(same && matches!(self.phase, Phase::Armed | Phase::Active) && cut == Some(self.cut), "stale activation");
                     if self.phase == Phase::Armed {
                         self.check_shadow()?;
-                        if epoch > 1 {
+                        if epoch > 1 && !self.takeover {
                             let input = self.input.as_mut().unwrap();
                             ensure!(input.cover(&self.boundaries)?, "input does not cover cut");
                             if let Err(error) = input.start_audit(&self.control, id, &self.symbol, self.history,
@@ -226,6 +287,7 @@ impl PairRuntime {
                             }
                         }
                         self.phase = Phase::Active;
+                        self.start_publisher();
                     }
                 }
                 _ => anyhow::bail!("unknown worker command"),
@@ -241,7 +303,8 @@ impl PairRuntime {
             "resumable":self.phase==Phase::Held && self.wal.is_some() && self.writer.is_some(),
             "history":self.history,"durable":self.wal.as_ref().map_or(self.cut,wal::InputWal::durable_through),
             "ready":ready,"input_error":self.shadow_error,"covered":self.phase==Phase::Covered && self.shadow_error.is_none(),"boundaries":self.boundaries,"images":images,
-            "orders_stream":self.stream,"id":self.id}))
+            "orders_stream":self.stream,"id":self.id,
+            "publisher":self.publisher.as_ref().map(wal_publisher::Handle::report)}))
     }
 }
 

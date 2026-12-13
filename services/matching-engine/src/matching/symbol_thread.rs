@@ -64,32 +64,41 @@ pub(crate) fn spawn_symbol_thread(
                     .parse().expect("numeric WAL history id");
                 let path = std::path::PathBuf::from(dir).join(format!("{orders_stream}.wal",
                     orders_stream = orders_stream_for_symbol(&symbol)));
-                wal::InputWal::create(&path, &symbol, history, 1, 65_536, core_index)
+                wal::InputWal::create(&path, &symbol, history, 1, wal::queue_capacity(), core_index)
                     .unwrap_or_else(|err| panic!("[{symbol}] create input WAL at {}: {err}", path.display()))
             });
             let orders_stream = orders_stream_for_symbol(&symbol);
             let history = std::env::var("MATCHER_WAL_HISTORY").ok().map(|s| s.parse().expect("numeric WAL history id"));
             let wal_dir = std::env::var_os("MATCHER_WAL_DIR").map(PathBuf::from);
+            // Unmanaged primary only; a managed pair starts it when the grant is released.
+            let mut wal_copy = if role.as_deref() == Some("primary") {
+                wal_dir.as_ref().zip(history).and_then(|(dir, h)|
+                    wal_publisher::from_env(dir.join(format!("{orders_stream}.wal")), &symbol, h, 0))
+            } else { None };
             let mut pair = slot.map(|s| pair_thread::PairThread::spawn(control_dir.clone().unwrap(), wal_dir.clone().unwrap(),
                 symbol.clone(), s, orders_stream, history.unwrap(), core_index).expect("spawn symbol sequencer"));
             pin_current_thread_to_core("ENGINE_MATCH_CORES", core_index, "matching");
             let snapshot_pool_thread = pool; // T4: PG handle for periodic save
             let client = Arc::new(AeronClient::new(&aeron_dir()).expect("AeronClient"));
-            let standby = role.as_deref() == Some("standby") || slot.is_some();
+            let secondary = role.as_deref() == Some("secondary");
+            // `MATCHER_PROMOTE=1` on a secondary: follow Redpanda to its end, then become the primary
+            // on this machine. The operator sets it only after the old primary is stopped or isolated.
+            let promote = secondary && std::env::var("MATCHER_PROMOTE").as_deref() == Ok("1");
+            let mut standby = role.as_deref() == Some("standby") || secondary || slot.is_some();
             let mut subscriber = (!standby).then(|| AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
                 .unwrap_or_else(|e| panic!("[{symbol}] subscriber: {e}")));
             let replica_session_file = wal_dir.as_ref().map(|dir| dir.join(format!("{orders_stream}.session")));
-            let replica_session = if standby && slot.is_none() { replica_session_file.as_ref().map(|path|
+            let replica_session = if standby && slot.is_none() && !secondary { replica_session_file.as_ref().map(|path|
                 std::fs::read_to_string(path).expect("read WAL source session").parse().expect("WAL source session"))
             } else { None };
-            let mut replica_rx = (standby && slot.is_none()).then(|| replica::receiver(&client, -orders_stream, history, replica_session));
-            let replica_pub = (role.as_deref() == Some("primary")).then(|| client
+            let mut replica_rx = (standby && slot.is_none() && !secondary).then(|| replica::receiver(&client, -orders_stream, history, replica_session));
+            let mut replica_pub = (role.as_deref() == Some("primary")).then(|| client
                 .add_exclusive_publication("aeron:ipc", -orders_stream).expect("replica IPC publication"));
             let mut seq = 0u64;
             let mut failed = 0u64;
             let mut proof_at = std::env::var("MATCHER_EXPERIMENT_PROOF_AT").ok().map(|n| n.parse::<u64>().expect("proof position"));
             let response_count = response_stream_count();
-            let mut ou_pubs: Vec<AeronOrderUpdatePublisher> = (0..if standby && slot.is_none() { 0 } else { response_count })
+            let mut ou_pubs: Vec<AeronOrderUpdatePublisher> = (0..if standby && slot.is_none() && !promote { 0 } else { response_count })
                 .map(|desk_id| {
                     let stream = order_update_stream_for_desk(desk_id);
                     AeronOrderUpdatePublisher::new(client.clone(), &order_update_channel(), stream)
@@ -105,10 +114,10 @@ pub(crate) fn spawn_symbol_thread(
                 .flat_map(|close| (0..ou_pubs.len()).map(move |stream| (close as u32, stream as u16)))
                 .collect();
             let boot_deadline = Instant::now() + BOOT_CLOSE_RETRY;
-            let mut trade_pub = (!standby || slot.is_some()).then(||
+            let mut trade_pub = (!standby || slot.is_some() || promote).then(||
                 AeronTradePublisher::new(client.clone(), &trade_channel(), TRADE_STREAM)
                     .unwrap_or_else(|e| panic!("[{}] trade_pub: {}", symbol, e)));
-            let mut md_pub = (!standby || slot.is_some()).then(|| AeronMarketDataPublisher::new(
+            let mut md_pub = (!standby || slot.is_some() || promote).then(|| AeronMarketDataPublisher::new(
                 client.clone(),
                 &depth_channel(),
                 DEPTH_STREAM,
@@ -237,6 +246,12 @@ pub(crate) fn spawn_symbol_thread(
             let mut last_trade_ticks: i64 = 0;
             let mut halted = halted;
             let mut dr_source = None;
+            let secondary_snapshot_every: u64 = std::env::var("MATCHER_SECONDARY_SNAPSHOT_EVERY").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(1_000_000);
+            let mut next_secondary_snapshot = 0u64;
+            // Secondary promotion: sequence the feed must reach, and when the topic was last asked.
+            let mut promote_goal: Option<u64> = None;
+            let mut secondary_feed: Option<std::rc::Rc<std::cell::RefCell<secondary_feed::RedpandaFeed>>> = None;
             let mut dr_store = None;
             if let Some(wal_dir) = std::env::var_os("MATCHER_WAL_DIR").map(PathBuf::from) {
                 let history = std::env::var("MATCHER_WAL_HISTORY").expect("WAL history id")
@@ -278,11 +293,14 @@ pub(crate) fn spawn_symbol_thread(
                     let dir = PathBuf::from(std::env::var_os("MATCHER_DR_DIR").unwrap()).join(&symbol);
                     std::fs::create_dir_all(&dir).expect("create standby snapshot directory");
                     let path = wal_dir.join(format!("{orders_stream}.wal"));
-                    let mut reader = wal::WalReader::open(&path, &symbol, history, 1).expect("open standby input WAL");
                     let initial = dr_snapshot::latest(&origin, &id).expect("read WAL origin").expect("missing WAL origin");
                     assert_eq!(initial.sequence, 0, "invalid WAL origin sequence");
                     let saved = dr_snapshot::latest(&dir, &id).expect("read standby snapshot").unwrap_or(initial);
-                    reader.advance_to(saved.sequence).expect("snapshot not covered by WAL");
+                    let mut files = (!secondary).then(|| {
+                        let mut reader = wal::WalReader::open_from(&path, &symbol, history, saved.sequence).expect("open standby input WAL");
+                        reader.advance_to(saved.sequence).expect("snapshot not covered by WAL");
+                        reader
+                    });
                     assert_eq!(saved.outputs.len(), ou_seqs.len(), "snapshot output stream count");
                     engine = MatchingEngine::from_fifo(PoolConfig::default(), &saved.book).expect("restore standby book");
                     uid_map = saved.routes;
@@ -296,12 +314,28 @@ pub(crate) fn spawn_symbol_thread(
                     breaker.window_open_ticks = saved.window_open;
                     breaker.halted_until_ns = saved.halted_until;
                     tracing::info!("[{symbol}] restored standby snapshot at {seq}");
-                    let overlap = wal::WalReader::open(&path, &symbol, history, 1).expect("open WAL overlap cursor");
-                    let receive = match slot {
-                        Some(s) => replica::managed_receiver(client.clone(), wal_dir.clone(), orders_stream, s, history),
-                        None => Box::new(replica_rx.take().unwrap()),
-                    };
-                    dr_source = Some(replica::RecoveringInput::new(receive, reader, overlap));
+                    next_secondary_snapshot = seq + secondary_snapshot_every;
+                    if secondary {
+                        // No WAL file and no Aeron here: Redpanda is the only input.
+                        let brokers = wal_publisher::brokers_from_env().expect("secondary needs MATCHER_REDPANDA_BROKERS");
+                        let start = secondary_feed::load_offset(&dir).expect("read secondary resume offset")
+                            .filter(|(at, _)| *at <= saved.sequence).map_or(0, |(_, offset)| offset);
+                        let feed = std::rc::Rc::new(std::cell::RefCell::new(secondary_feed::RedpandaFeed::open(
+                            brokers, wal_publisher::topic(history, &symbol), format!("matcher-secondary-{symbol}"), start)
+                            .expect("open secondary Redpanda input")));
+                        let reading = feed.clone();
+                        secondary_feed = Some(feed);
+                        dr_source = Some(replica::RecoveringInput::remote(Box::new(move || reading.borrow_mut().next()
+                            .unwrap_or_else(|error| panic!("secondary input failed: {error}")))
+                            as Box<dyn FnMut() -> Option<(u64, u64, InboundMsg)>>));
+                    } else {
+                        let overlap = wal::WalReader::open_from(&path, &symbol, history, saved.sequence).expect("open WAL overlap cursor");
+                        let receive = match slot {
+                            Some(s) => replica::managed_receiver(client.clone(), wal_dir.clone(), orders_stream, s, history),
+                            None => Box::new(replica_rx.take().unwrap()),
+                        };
+                        dr_source = Some(replica::RecoveringInput::new(receive, files.take().unwrap(), overlap));
+                    }
                     dr_store = Some((dir, id));
                 }
             }
@@ -382,6 +416,7 @@ pub(crate) fn spawn_symbol_thread(
             let journal_replay_stream = orders_stream
                 + lightning_transport::aeron::journal::ORDERS_REPLAY_STREAM_OFFSET;
             let mut replay_sub: Option<AeronOrderSubscriber> = None;
+            let mut deferred_liquidation = None;
 
             loop {
                 if let (Some(admin), Some(pair)) = (&endpoint, &mut pair) {
@@ -390,7 +425,21 @@ pub(crate) fn spawn_symbol_thread(
                         pair.stop_intake(seq).expect("stop sequencer intake");
                     }
                     admin.serve(|req| {
-                        use anyhow::ensure;
+                        use anyhow::{Context, ensure};
+                        let backfilled;
+                        let req = if req["cmd"] == "backfill" {
+                            // Crash takeover: the old writer is gone. Make the WAL file contain everything
+                            // this standby already executed, so promotion can resume at exactly `seq`.
+                            ensure!(!pair.owns_writer(), "backfill requires standby");
+                            let source = dr_source.as_ref().context("backfill requires a standby input source")?;
+                            let path = wal_dir.as_ref().context("missing WAL directory")?
+                                .join(format!("{}.wal", orders_stream_for_symbol(&symbol)));
+                            let report = wal::backfill(&path, &symbol, history.unwrap(), seq, |s| source.recent(s))?;
+                            tracing::warn!("[{symbol}] takeover backfill: WAL now ends at {}, appended {} frames from the standby, cut {} bytes of damaged tail",
+                                report.last, report.appended, report.discarded_bytes);
+                            backfilled = serde_json::json!({"cmd":"status"});
+                            &backfilled
+                        } else { req };
                         let drained = !pending_outputs.load(std::sync::atomic::Ordering::Relaxed);
                         if req["cmd"] == "snapshot" {
                             ensure!(!pair.owns_writer(), "snapshot requires standby");
@@ -402,6 +451,11 @@ pub(crate) fn spawn_symbol_thread(
                                 window_start: breaker.window_start_ns, window_open: breaker.window_open_ticks,
                                 halted_until: breaker.halted_until_ns,
                             })?;
+                            if let (Some(wal_dir), Some(covered)) = (&wal_dir, dr_snapshot::oldest_kept(dir, id)?) {
+                                let base = wal_dir.join(format!("{}.wal", orders_stream_for_symbol(&symbol)));
+                                let removed = wal::trim(&base, wal_publisher::trim_bound(&base, covered))?;
+                                if removed > 0 { tracing::info!("[{symbol}] removed {removed} WAL segments covered by snapshot {covered}"); }
+                            }
                         }
                         let mut state = pair.command(req, seq, drained, &mut depth_seq)?;
                         state.as_object_mut().unwrap().extend(serde_json::json!({"outputs":ou_seqs,
@@ -418,6 +472,48 @@ pub(crate) fn spawn_symbol_thread(
                     pending_outputs.store(!drained, std::sync::atomic::Ordering::Relaxed);
                     if !drained { continue; }
                 }
+                // Ask for the topic end at the start and again each time the previous end is reached;
+                // promote only when a fresh answer shows nothing beyond what is applied.
+                if promote && dr_source.is_some() && promote_goal.is_none_or(|goal| seq >= goal) {
+                    let brokers = wal_publisher::brokers_from_env().expect("promotion needs MATCHER_REDPANDA_BROKERS");
+                    let topic = wal_publisher::topic(history.unwrap(), &symbol);
+                    let end = wal_publisher::topic_end(&brokers, &topic).expect("read the end of the WAL topic").map_or(0, |e| e.1);
+                    promote_goal = Some(end);
+                    if end <= seq {
+                        // Everything the old primary published is applied. Stop reading the old topic for good.
+                        let epoch = secondary_feed.as_ref().map_or(0, |f| f.borrow().max_epoch()) + 1;
+                        let (dir, id) = dr_store.take().expect("promotion needs the snapshot directory");
+                        let snapshot = dr_snapshot::Snapshot { sequence: seq, book: engine.snapshot_fifo(), routes: uid_map.clone(),
+                            outputs: ou_seqs.clone(), depth_seq, last_trade_ticks, halted, window_start: breaker.window_start_ns,
+                            window_open: breaker.window_open_ticks, halted_until: breaker.halted_until_ns };
+                        dr_snapshot::save(&dir, &id, &snapshot).expect("save the promotion snapshot");
+                        dr_source = None;
+                        secondary_feed = None;
+                        let base = wal_dir.as_ref().expect("promotion needs MATCHER_WAL_DIR").join(format!("{orders_stream}.wal"));
+                        input_wal = Some(wal::InputWal::create(&base, &symbol, history.unwrap(), seq + 1, wal::queue_capacity(), core_index)
+                            .unwrap_or_else(|err| panic!("[{symbol}] create the promoted WAL at {}: {err}", base.display())));
+                        replica_pub = Some(client.add_exclusive_publication("aeron:ipc", -orders_stream).expect("replica IPC publication"));
+                        subscriber = Some(AeronOrderSubscriber::new(client.clone(), &orders_channel(), orders_stream)
+                            .unwrap_or_else(|e| panic!("[{symbol}] subscriber: {e}")));
+                        wal_copy = wal_publisher::from_env(base, &symbol, history.unwrap(), epoch);
+                        standby = false;
+                        promote_goal = None;
+                        tracing::warn!("[{symbol}] PROMOTED to primary at sequence {seq}, epoch {epoch}; accepting orders");
+                    }
+                }
+                // A secondary has nothing else to restart from, so it snapshots on its own schedule.
+                if let (Some(feed), Some((dir, id))) = (&secondary_feed, &dr_store) {
+                    if seq >= next_secondary_snapshot {
+                        let snapshot = dr_snapshot::Snapshot { sequence: seq, book: engine.snapshot_fifo(), routes: uid_map.clone(),
+                            outputs: ou_seqs.clone(), depth_seq, last_trade_ticks, halted, window_start: breaker.window_start_ns,
+                            window_open: breaker.window_open_ticks, halted_until: breaker.halted_until_ns };
+                        dr_snapshot::save(dir, id, &snapshot).expect("save secondary snapshot");
+                        if let Some(offset) = feed.borrow().offset_for(seq) {
+                            secondary_feed::save_offset(dir, seq, offset).expect("save secondary resume offset");
+                        }
+                        next_secondary_snapshot = seq + secondary_snapshot_every;
+                    }
+                }
                 if dr_store.is_some() && stop.load(std::sync::atomic::Ordering::Acquire)
                     && pair.as_mut().is_none_or(|p| p.finish_if_drained(seq, true).expect("finish sequencer WAL")) {
                     let (dir, id) = dr_store.as_ref().unwrap();
@@ -427,12 +523,19 @@ pub(crate) fn spawn_symbol_thread(
                         window_start: breaker.window_start_ns, window_open: breaker.window_open_ticks,
                         halted_until: breaker.halted_until_ns };
                     dr_snapshot::save(dir, id, &snapshot).expect("save standby shutdown snapshot");
+                    if let Some(feed) = &secondary_feed {
+                        if let Some(offset) = feed.borrow().offset_for(seq) {
+                            secondary_feed::save_offset(dir, seq, offset).expect("save secondary resume offset");
+                        }
+                    }
                     tracing::info!("[{symbol}] persisted standby snapshot at {seq}");
                     return;
                 }
                 if input_wal.is_some() && stop.load(std::sync::atomic::Ordering::Acquire)
+                    && deferred_liquidation.is_none()
                     && !subscriber.as_ref().is_some_and(|sub| sub.has_pending()) {
                     let last = input_wal.take().unwrap().finish().expect("drain and sync input WAL");
+                    if let Some(copy) = wal_copy.take() { copy.shutdown(); }
                     assert_eq!(last, seq, "WAL shutdown endpoint");
                     return;
                 }
@@ -590,7 +693,12 @@ pub(crate) fn spawn_symbol_thread(
                 // IPC publishers write directly to mapped memory; no do_work() needed.
                 match replay_sub.as_mut() {
                     Some(rs) => rs.do_work(),
-                    None => { client.do_work(); }
+                    None => {
+                        client.do_work();
+                        // Answers Aeron could not take wait here, in order; nothing spins for them.
+                        for stream in &mut ou_pubs { stream.flush_backlog(); }
+                        if let Some(trade) = trade_pub.as_mut() { trade.flush_backlog(); }
+                    }
                 }
 
                 let batch_start = Instant::now();
@@ -611,8 +719,9 @@ pub(crate) fn spawn_symbol_thread(
                     {
                         break;
                     }
-                    if let Some(wal) = &input_wal {
+                    if let Some(wal) = &mut input_wal {
                         if stop.load(std::sync::atomic::Ordering::Relaxed)
+                            && deferred_liquidation.is_none()
                             && !subscriber.as_ref().is_some_and(|sub| sub.has_pending()) { break; }
                         if !wal.has_capacity().expect("input WAL writer failed") { break; }
                     }
@@ -640,14 +749,26 @@ pub(crate) fn spawn_symbol_thread(
                         seq = next;
                         (msg, Some(ts))
                     } else {
-                        let msg = match replay_sub.as_mut() {
+                        let msg = deferred_liquidation.take().or_else(|| match replay_sub.as_mut() {
                             Some(rs) => rs.poll(),
                             None => subscriber.as_mut().unwrap().poll(),
-                        };
+                        });
                         let Some(msg) = msg else { break };
                         (msg, None)
                     };
                     let timestamp = recovered_time.unwrap_or_else(now_ns);
+                    // Hold a forced IOC at input head and let the WAL drain.
+                    // Other commands get the usual unsequenced overload refusal.
+                    if recovered_time.is_none() && input_wal.as_ref().is_some_and(|wal| wal.ring_full()) {
+                        if matches!(&msg, InboundMsg::NewOrder(order) if order.is_liquidation_ioc()) {
+                            deferred_liquidation = Some(msg);
+                            break;
+                        }
+                        let (stream, reply) = publish::overload_reply(&msg, timestamp);
+                        let idx = response_stream_index(stream, ou_pubs.len());
+                        if let Some(p) = ou_pubs.get_mut(idx) { p.try_publish(&reply); }
+                        continue;
+                    }
                     if let Some(p) = &replica_pub {
                         seq += 1;
                         let frame = wal::Frame::new(seq, timestamp, &msg);

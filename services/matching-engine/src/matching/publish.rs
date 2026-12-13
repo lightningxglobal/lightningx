@@ -57,6 +57,22 @@ pub(crate) fn halted_reply(msg: &InboundMsg, ts: u64) -> Option<(i32, OrderUpdat
     }
 }
 
+/// The answer to a command refused under overload (the matcher or its WAL is behind), before it
+/// is sequenced: a new order is rejected `system_busy`, a cancel is rejected without touching
+/// the order. It carries no output sequence and never enters the log.
+pub(crate) fn overload_reply(msg: &InboundMsg, ts: u64) -> (i32, OrderUpdateMsg) {
+    match msg {
+        InboundMsg::NewOrder(req) => (
+            req.response_stream_id,
+            OrderUpdateMsg::rejected(req.client_order_id, req.participant_id, OrderReason::SystemBusy, ts),
+        ),
+        InboundMsg::CancelOrder(req) => (
+            req.response_stream_id,
+            OrderUpdateMsg::cancel_rejected(req.order_id, req.participant_id, OrderReason::SystemBusy, ts),
+        ),
+    }
+}
+
 /// How long after its thread starts a symbol thread keeps retrying the
 /// boot closes Aeron refused (typically: the publication to a running OMS
 /// is not linked yet on the first loop, e.g. UDP setup). An OMS that starts

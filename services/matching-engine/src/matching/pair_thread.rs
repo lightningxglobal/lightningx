@@ -25,6 +25,29 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_waits_for_a_retained_liquidation_before_taking_the_cut() {
+        let (sender, local) = LocalSender::new(16);
+        let (requests, rx) = mpsc::channel::<Request>();
+        let worker = thread::spawn(move || -> Result<()> {
+            let _sender = sender;
+            let request = rx.recv()?;
+            ensure!(matches!(request.action, Action::Stop), "expected the intake stop");
+            request.reply.send(Ok(json!(DRAINING_LIQUIDATION))).unwrap();
+            let request = rx.recv()?;
+            ensure!(matches!(request.action, Action::Stop) && request.applied == 13, "must drain the IOC before requesting a cut");
+            request.reply.send(Ok(Value::Null)).unwrap();
+            let request = rx.recv()?;
+            ensure!(matches!(request.action, Action::Finish) && request.applied == 13);
+            request.reply.send(Ok(Value::Null)).unwrap();
+            Ok(())
+        });
+        let mut pair = PairThread { requests, local, worker: Some(worker), failed: Arc::new(AtomicU64::new(0)),
+            owner: true, accepting: true, stopping: false, shutdown_cut: None };
+        assert!(!pair.finish_if_drained(12, true).unwrap());
+        assert!(pair.finish_if_drained(13, true).unwrap());
+    }
+
+    #[test]
     fn old_writer_requires_the_current_marker_applied_cut_and_successful_outputs() {
         assert!(!drained_at_cut(11, Some((2, 12)), Some((1, 12)), true));
         assert!(!drained_at_cut(12, Some((2, 12)), Some((1, 12)), true));
@@ -37,13 +60,15 @@ mod tests {
 
 use super::*;
 use super::local_feed::{LocalReceiver, LocalSender};
-use super::pair_control::PairRuntime;
+use super::pair_control::{PairRuntime, Refusals, Step};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::sync::{atomic::{AtomicU64, Ordering}, mpsc};
 use std::thread::{self, JoinHandle};
 
 type Fence = (u64, u64); // local generation and assigned input sequence
+
+const DRAINING_LIQUIDATION: &str = "draining_liquidation";
 
 fn drained_at_cut(applied: u64, expected: Option<Fence>, observed: Option<Fence>, delivered: bool) -> bool {
     delivered && expected.is_none_or(|cut| observed == Some(cut) && applied == cut.1)
@@ -76,15 +101,17 @@ impl PairThread {
     /// housekeeping CPU mask and acquires the sequencer CPU only on activation.
     pub(super) fn spawn(control: PathBuf, wal_dir: PathBuf, symbol: String, slot: usize,
         stream: i32, history: u64, core: usize) -> Result<Self> {
-        let (tx, local) = LocalSender::new(65_536);
+        let (tx, local) = LocalSender::new(super::wal::local_queue_capacity());
         let (requests, control_rx) = mpsc::channel();
         let failed = Arc::new(AtomicU64::new(0));
         let errors = failed.clone();
+        let symbol_for_refusals = symbol.clone();
         let worker = thread::Builder::new().name(format!("seq-{symbol}")).spawn(move || {
             let client = Arc::new(AeronClient::new(&aeron_dir()).map_err(|e| anyhow::anyhow!("sequencer Aeron client: {e}"))?);
             let owner = PairRuntime::new(client.clone(), control, wal_dir, symbol, slot, stream, history, core);
-            Sequencer { owner, local: tx, assigned: 0, fence: None, stopping: false,
-                affinity: SequencerAffinity::new(core)? }.run(client, control_rx, errors)
+            let refusals = Refusals::new(&client, &symbol_for_refusals)?;
+            Sequencer { owner, local: tx, assigned: 0, fence: None, stopping: false, stop_after_liquidation: false,
+                affinity: SequencerAffinity::new(core)?, refusals }.run(client, control_rx, errors)
         })?;
         Ok(Self { requests, local, worker: Some(worker), failed, owner: false,
             accepting: false, stopping: false, shutdown_cut: None })
@@ -129,6 +156,9 @@ impl PairThread {
     pub(super) fn stop_intake(&mut self, applied: u64) -> Result<()> {
         if !self.stopping {
             let result = self.call(Action::Stop, applied, false, 0)?;
+            if result.as_str() == Some(DRAINING_LIQUIDATION) {
+                return Ok(());
+            }
             self.shutdown_cut = serde_json::from_value(result)?;
             self.stopping = true;
         }
@@ -139,7 +169,9 @@ impl PairThread {
         // A shutdown signal may arrive after the match loop last checked intake.
         // Obtain the sequencer's cut before deciding whether it can finish.
         self.stop_intake(applied)?;
-        if !drained_at_cut(applied, self.shutdown_cut, self.local.last_cut(), delivered) { return Ok(false); }
+        if !self.stopping || !drained_at_cut(applied, self.shutdown_cut, self.local.last_cut(), delivered) {
+            return Ok(false);
+        }
         self.call(Action::Finish, applied, delivered, 0)?;
         self.join()?;
         Ok(true)
@@ -152,7 +184,9 @@ struct Sequencer {
     assigned: u64,
     fence: Option<Fence>,
     stopping: bool,
+    stop_after_liquidation: bool,
     affinity: SequencerAffinity,
+    refusals: Refusals,
 }
 
 impl Sequencer {
@@ -189,9 +223,15 @@ impl Sequencer {
             }
             if self.stopping { continue; }
             if self.owner.accepting() {
-                for _ in 0..256 {
-                    if !self.owner.sequence(self.assigned, &mut self.local, &failed)? { break; }
-                    self.assigned += 1;
+                let budget = if self.stop_after_liquidation {
+                    usize::from(self.owner.has_deferred_liquidation())
+                } else { 256 };
+                for _ in 0..budget {
+                    match self.owner.sequence(self.assigned, &mut self.local, &failed, &mut self.refusals)? {
+                        Step::Idle => break,
+                        Step::Sequenced => self.assigned += 1,
+                        Step::Refused => {}
+                    }
                 }
             } else if self.owner.preparing() {
                 self.owner.shadow_work();
@@ -205,6 +245,11 @@ impl Sequencer {
             && (!self.owner.owns_writer() || applied == self.assigned);
         match &request.action {
             Action::Stop => {
+                if self.owner.accepting() && self.owner.has_deferred_liquidation() {
+                    // The caller must keep draining LOCAL while this input waits.
+                    self.stop_after_liquidation = true;
+                    return Ok(json!(DRAINING_LIQUIDATION));
+                }
                 if !self.stopping && self.owner.owns_writer() { self.mark_cut()?; }
                 self.stopping = true;
                 Ok(json!(self.fence))
@@ -215,7 +260,7 @@ impl Sequencer {
                 Ok(Value::Null)
             }
             Action::Admin(body) => {
-                ensure!(!self.stopping, "sequencer is stopping");
+                ensure!(!self.stopping && !self.stop_after_liquidation, "sequencer is stopping");
                 let command = body["cmd"].as_str().context("missing matcher command")?;
                 let was_accepting = self.owner.accepting();
                 let position = if self.owner.owns_writer() { self.assigned } else { applied };

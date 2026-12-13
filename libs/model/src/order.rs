@@ -140,6 +140,7 @@ coded_enum! {
         Canceled = 4 => "canceled",
         Rejected = 5 => "rejected",
         TakerExecution = 6 => "taker_execution",
+        CancelRejected = 7 => "cancel_rejected",
     }
 }
 
@@ -314,6 +315,7 @@ mod tests {
                 (Canceled, 4, "canceled"),
                 (Rejected, 5, "rejected"),
                 (TakerExecution, 6, "taker_execution"),
+                (CancelRejected, 7, "cancel_rejected"),
             ]
         );
         check_table!(
@@ -343,7 +345,7 @@ mod tests {
         for z in [10u8, 19, 43] {
             assert_eq!(OrderReason::from_code(z), None);
         }
-        assert_eq!(OrderUpdateKind::from_code(7), None);
+        assert_eq!(OrderUpdateKind::from_code(8), None);
         assert_eq!(MatchingEventKind::from_code(7), None);
         assert_eq!(OrderStatus::from_code(8), None);
         // names are exact, lowercase

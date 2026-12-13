@@ -2,10 +2,12 @@
 
 mod publisher;
 mod subscriber;
+mod tail;
 mod wire;
 
 pub use publisher::{Publisher, PublisherConfig, PublisherStats, Remaining, Target};
 pub use subscriber::{Message, Subscriber, SubscriberConfig, SubscriberStats};
+pub use tail::last_record;
 
 use std::io::Write;
 use thiserror::Error;
@@ -29,6 +31,14 @@ pub enum Error {
         "offset {offset} was not delivered or is behind the last commit in partition {partition}"
     )]
     InvalidCommit { partition: i32, offset: i64 },
+    #[error("timed out waiting for the broker")]
+    Timeout,
+    #[error("newest record at offset {offset} in partition {partition} is invalid: {kind}")]
+    BadRecord {
+        partition: i32,
+        offset: i64,
+        kind: PartitionErrorKind,
+    },
     #[error("worker stopped")]
     WorkerStopped,
     #[error("worker panicked")]

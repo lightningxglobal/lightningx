@@ -160,7 +160,7 @@ pub(crate) fn run_order_send(
         // Give priority orders the first turn, then let regular flow proceed.
         loop {
             let retry = pending_priority.is_some();
-            let Some(req) = pending_priority.take().or_else(|| liq_cmd_rx.pop()) else { break };
+            let Some(mut req) = pending_priority.take().or_else(|| liq_cmd_rx.pop()) else { break };
             did_work |= !retry;
             // Copy packed fields to locals before any reference (packed struct).
             let order_id: u64 = req.client_order_id;
@@ -204,6 +204,7 @@ pub(crate) fn run_order_send(
                     None, // system order
                 );
                 if liq_ticks != 0 {
+                    req = req.with_forced_liquidation();
                     if let Some(mut m) = order_meta_cache.get_mut(&order_id) {
                         m.liq_price_ticks = liq_ticks;
                     }

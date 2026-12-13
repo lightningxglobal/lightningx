@@ -148,7 +148,7 @@ fn pair_initializer(root: &Path, symbols: &[String], designated: bool) -> anyhow
     let mut existing = 0;
     for symbol in symbols {
         let stream = orders_stream_for_symbol(symbol);
-        let wal = root.join(format!("{stream}.wal")).try_exists()?;
+        let wal = matching::wal::exists(&root.join(format!("{stream}.wal")))?;
         let origin = root.join(format!("{stream}.origin")).try_exists()?;
         anyhow::ensure!(wal == origin, "incomplete history for {symbol}");
         existing += usize::from(wal);
@@ -661,10 +661,24 @@ async fn main() -> anyhow::Result<()> {
 
     if std::env::args().nth(1).as_deref() == Some("verify-input-wal") {
         let args: Vec<_> = std::env::args().skip(2).collect();
-        anyhow::ensure!(args.len() == 4, "usage: verify-input-wal PATH SYMBOL HISTORY FIRST");
-        let last = matching::wal::replay(Path::new(&args[0]), &args[1], args[2].parse()?,
-            args[3].parse()?, |_, _, _| Ok(()))?;
+        anyhow::ensure!(matches!(args.len(), 3 | 4), "usage: verify-input-wal PATH SYMBOL HISTORY [FIRST]");
+        // Without FIRST, verify from the oldest segment retention has left.
+        let first = match args.get(3) {
+            Some(first) => first.parse()?,
+            None => matching::wal::oldest_first(Path::new(&args[0]))?,
+        };
+        let last = matching::wal::replay(Path::new(&args[0]), &args[1], args[2].parse()?, first, |_, _, _| Ok(()))?;
         println!("last_sequence={last}");
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("repair-input-wal") {
+        let mut args: Vec<_> = std::env::args().skip(2).collect();
+        let apply = args.last().is_some_and(|arg| arg == "--apply");
+        if apply { args.pop(); }
+        anyhow::ensure!(args.len() == 3, "usage: repair-input-wal PATH SYMBOL HISTORY [--apply]");
+        let report = matching::wal::repair_tail(Path::new(&args[0]), &args[1], args[2].parse()?, apply)?;
+        println!("last_sequence={} durable_sequence={} kept_bytes={} discarded_bytes={} applied={}",
+            report.last, report.durable, report.kept_bytes, report.discarded_bytes, apply && report.discarded_bytes > 0);
         return Ok(());
     }
     let journal_mode = lightning_transport::aeron::journal::archive_config_from_env().is_some();
@@ -682,11 +696,11 @@ async fn main() -> anyhow::Result<()> {
             "MATCHER_WAL_DIR requires a primary or a recovering standby");
     }
     if dr_boot {
-        anyhow::ensure!((replica_role.as_deref() == Some("standby") || managed)
+        anyhow::ensure!((matches!(replica_role.as_deref(), Some("standby" | "secondary")) || managed)
             && std::env::var_os("MATCHER_WAL_DIR").is_some(), "DR standby requires a sequenced WAL");
     }
     if let Some(role) = replica_role.as_deref() {
-        anyhow::ensure!(managed || (matches!(role, "primary" | "standby") && orders_channel() == "aeron:ipc"),
+        anyhow::ensure!(managed || (matches!(role, "primary" | "standby" | "secondary") && orders_channel() == "aeron:ipc"),
             "unknown matcher role or non-IPC fixed-role experiment");
         anyhow::ensure!(!journal_mode && !leader_election && execution_dir.is_none(),
             "sequenced matcher roles use local WAL and matcher-side ownership");

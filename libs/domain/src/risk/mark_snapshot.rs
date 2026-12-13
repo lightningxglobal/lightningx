@@ -98,8 +98,14 @@ pub struct MarkSnapshot {
 impl MarkSnapshot {
     pub fn eligible_price(self, now_ms: u64, max_age_ms: u64) -> Option<i64> {
         // A reader whose clock was read just before a publication sees an observation from its
-        // future: that is age 0, not "no quote".
-        if self.eligible && now_ms.saturating_sub(self.observed_ms) <= max_age_ms {
+        // future: within this skew that is age 0, not "no quote". A larger step back is a
+        // clock that moved, and the quote does not count.
+        const CLOCK_READ_SKEW_MS: u64 = 100;
+        let fresh = match now_ms.checked_sub(self.observed_ms) {
+            Some(age) => age <= max_age_ms,
+            None => self.observed_ms - now_ms <= CLOCK_READ_SKEW_MS,
+        };
+        if self.eligible && fresh {
             self.price_ticks
         } else {
             None

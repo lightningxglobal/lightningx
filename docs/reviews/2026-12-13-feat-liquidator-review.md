@@ -134,11 +134,17 @@
 
 设计文档把 100 万仓 500µs 作为目标，同时在计划里把「集中触发压测」列为未勾选项；当前实现没有任何测量。**这些不是合并阻塞，但合并说明里不应暗示规模目标已达成。**
 
-### I6. 撮合引擎在过载时把强平 IOC 留在输入队首，改变了「过载立即拒绝」的契约
+### I6. 撮合引擎在过载时把强平 IOC 留在输入队首 —— **按设计，不是缺陷（用户 2026-12-13 确认）**
 
 依据：`services/matching-engine/src/matching/pair_input.rs`（`poll_active` 新增的 `deferred_liquidation` 逻辑）、`pair_control.rs`、`docs/ops/matcher-queues-and-overload.md`。
 
-过载时，被留下的强平 IOC 阻塞其后所有命令：既不处理，也不拒绝（`poll_active` 返回 `None`，`Step::Idle`）。后面的客户撤单、报单既得不到处理也得不到 `system_busy` 拒绝，只能在 Aeron 里堆积，由 OMS 一侧看到背压。如果过载原因是 WAL 卡死，这个状态不会自行结束。文档里写了行为，但与项目规则「热路径不等 I/O、过载立即拒绝而不是排队」直接冲突，需要明确确认；至少要加一个上限（例如留存超过 N ms 后放弃并回给 OMS 重发）。升级顺序文档已写明「先升撮合再升 OMS」，这点符合规则。
+评审子代理原先把它当成与「过载立即拒绝」冲突的问题。**用户确认这是有意的例外：** 强平单非常紧急，如果被拒绝再重新进入，就晚了，所以宁愿等着。留在队首的好处是容量恢复后它第一个被定序；拒绝后重发则排在更新的命令之后。
+
+这个例外的代价（设计如此，需要在运维文档里写明，不是要改的缺陷）：
+- 过载期间，被留下的强平 IOC 之后的所有命令既不处理，也不拒绝（`poll_active` 返回 `None`），只在 Aeron 里堆积，由 OMS 一侧看到背压。普通命令因此在这个币对上是「等待」而不是「立即 `system_busy`」。
+- 如果过载原因是 WAL 卡死，这个状态不会自行结束。
+- 子代理建议的「超过 N ms 放弃」与用户的设计相反，不采纳。
+- 撮合引擎改动评审者只看了 diff，没读 `pair_input.rs` 全文；留存的 IOC 在计划交接和停机时的处理（先为其定序）按提交说明应已覆盖，测试 `overloaded_forced_ioc_keeps_its_place_across_handoff` 是 `#[ignore]`（需要独立 Aeron driver），没有人在本评审中运行。
 
 ### I7. 网关与 OMS 之间的传输格式被改动，范围超出强平
 
@@ -198,7 +204,7 @@
 - `services/liquidator/src/command.rs`、`snapshot_claims.rs`、`channel.rs`、`catalog.rs` 的编解码和分段逻辑只看了接口，没有逐字节核对。
 - `libs/domain/src/risk/engine/tests.rs` 里新增的约 250 行测试、`libs/storage/tests/adl_decision.rs` 的完整断言，只抽读了几处。
 - ADL 事务与 pg-writer 常规批写在锁顺序上是否会死锁（`settle.rs:123-131` 与 `PgWriteBatch::flush` 的行锁顺序）：**未验证**，需要并发压测或读 `flush.rs` 全部 UPDATE 顺序。
-- 撮合引擎改动只看了 diff，没有读 `pair_input.rs` 全文，因此 I6 里关于「队首被阻塞」的描述需要人再确认一次。
+- 撮合引擎改动只看了 diff，没有读 `pair_input.rs` 全文；I6 已由用户确认为设计。
 - 工作树里未提交的改动（`libs/domain/src/risk/engine/*` 等）按要求没有评审，其中可能已经修了上面的某些问题。
 
 ---

@@ -48,6 +48,10 @@ pub fn margin_state_frames(
                 entry_price_ticks: pos.entry_price_ticks,
                 used_margin_atoms: pos.initial_margin,
                 cost_atoms: pos.cost_atoms,
+                maintenance_atoms: pos.maintenance_margin,
+                bankruptcy_price_ticks: pos.bankruptcy_price_ticks,
+                remainder_order_id: pos.liquidation_remainder.map_or(0, |r| r.order_id),
+                remainder_qty_lots: pos.liquidation_remainder.map_or(0, |r| r.qty_lots),
             }));
         }
         None => {
@@ -476,6 +480,21 @@ mod tests {
         let fund = frames[2].as_insurance_fund_set().expect("fund frame");
         let bal = fund.balance_atoms;
         assert_eq!(bal, 0);
+    }
+
+    #[test]
+    fn margin_state_frames_carries_maintenance_bankruptcy_and_remainder() {
+        let engine = engine_with_fill();
+        {
+            let mut pos = engine.positions.get_mut(&(7, SYM)).expect("position");
+            pos.maintenance_margin = 321;
+            pos.bankruptcy_price_ticks = 45_000;
+            pos.liquidation_remainder =
+                Some(lightning_domain::risk::LiquidationRemainder { order_id: 99, qty_lots: 4 });
+        }
+        let pos = margin_state_frames(&engine, 7, &SYM)[0].as_position_upsert().expect("position frame");
+        let got = (pos.maintenance_atoms, pos.bankruptcy_price_ticks, pos.remainder_order_id, pos.remainder_qty_lots);
+        assert_eq!(got, (321, 45_000, 99, 4));
     }
 
     #[test]

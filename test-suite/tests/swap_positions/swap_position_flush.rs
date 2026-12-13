@@ -64,6 +64,10 @@ fn pos_frame(user: i64, qty: i64, entry: i64, margin_atoms: i64) -> PersistFrame
         entry_price_ticks: entry,
         used_margin_atoms: margin_atoms,
         cost_atoms: margin_atoms * 10, // 10x leverage notional
+        maintenance_atoms: 0,
+        bankruptcy_price_ticks: 0,
+        remainder_order_id: 0,
+        remainder_qty_lots: 0,
     })
 }
 

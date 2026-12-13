@@ -221,7 +221,7 @@ pub struct MatchingEventPayload {
 /// Absolute swap-position state. Money in ATOMS (schema-022 convention),
 /// prices in ticks, quantities in lots. `trading_account_no` took two of
 /// the former six padding bytes, so older frames read it as 0; writers
-/// ignore it for now. 64 bytes.
+/// ignore it for now. 96 bytes (the first 64 are the original layout).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct PositionUpsertPayload {
@@ -236,6 +236,13 @@ pub struct PositionUpsertPayload {
     pub used_margin_atoms: i64,
     /// Cumulative open cost (atoms) — the PnL-bearing state (S2.4).
     pub cost_atoms: i64,
+    /// Inputs the liquidator needs and the database did not hold. Appended
+    /// after the original 64 bytes: older frames read them as 0 (absent).
+    pub maintenance_atoms: i64,
+    pub bankruptcy_price_ticks: i64,
+    /// Unfilled part of the last forced IOC (0/0 = none).
+    pub remainder_order_id: u64,
+    pub remainder_qty_lots: i64,
 }
 
 /// Position fully closed → DELETE (user_id, symbol). `trading_account_no`
@@ -347,7 +354,7 @@ const _: () = {
     assert!(size_of::<MatchingEventPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionUpsertPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionDeletePayload>() <= MAX_PAYLOAD);
-    assert!(size_of::<PositionUpsertPayload>() == 64);
+    assert!(size_of::<PositionUpsertPayload>() == 96);
     assert!(size_of::<PositionDeletePayload>() == 32);
     assert!(size_of::<RiskAccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<RiskAccountSetPayload>() == 56);
@@ -712,6 +719,37 @@ pub fn unpack_str(bytes: &[u8]) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn position_upsert_roundtrips_new_fields_and_old_frames_read_zero() {
+        let pos = PositionUpsertPayload {
+            user_id: 5,
+            symbol: pack_str("BTC_USDT"),
+            side: 0,
+            leverage: 10,
+            trading_account_no: 0,
+            _pad: [0; 4],
+            qty_lots: 3,
+            entry_price_ticks: 100,
+            used_margin_atoms: 10,
+            cost_atoms: 300,
+            maintenance_atoms: 7,
+            bankruptcy_price_ticks: 91,
+            remainder_order_id: 123_456,
+            remainder_qty_lots: 2,
+        };
+        let back = PersistFrame::from_bytes(PersistFrame::position_upsert(pos).as_bytes()).unwrap();
+        let p = back.as_position_upsert().unwrap();
+        let got = (p.maintenance_atoms, p.bankruptcy_price_ticks, p.remainder_order_id, p.remainder_qty_lots);
+        assert_eq!(got, (7, 91, 123_456, 2));
+
+        // A frame written before the fields existed has them zero-filled.
+        let mut old = PersistFrame::position_upsert(pos);
+        old.payload[64..].fill(0);
+        let p = old.as_position_upsert().unwrap();
+        let got = (p.maintenance_atoms, p.bankruptcy_price_ticks, p.remainder_order_id, p.remainder_qty_lots);
+        assert_eq!(got, (0, 0, 0, 0));
+    }
+
     /// S1.2: every swap-margin frame round-trips the wire byte-exactly,
     /// the cast helpers enforce kind, and truncation never parses.
     #[test]
@@ -727,6 +765,10 @@ mod tests {
             entry_price_ticks: 5_000_000,
             used_margin_atoms: 25_000_000_000,
             cost_atoms: 250_000_000_000,
+            maintenance_atoms: 0,
+            bankruptcy_price_ticks: 0,
+            remainder_order_id: 0,
+            remainder_qty_lots: 0,
         };
         let mut f = PersistFrame::position_upsert(pos);
         f.publisher_id = 7;
@@ -852,7 +894,7 @@ mod tests {
     fn position_payloads_reserve_the_trading_account_number() {
         use std::mem::{offset_of, size_of};
         assert_eq!(FRAME_SIZE, 152);
-        assert_eq!(size_of::<PositionUpsertPayload>(), 64);
+        assert_eq!(size_of::<PositionUpsertPayload>(), 96);
         assert_eq!(
             [
                 offset_of!(PositionUpsertPayload, user_id),
@@ -864,8 +906,12 @@ mod tests {
                 offset_of!(PositionUpsertPayload, entry_price_ticks),
                 offset_of!(PositionUpsertPayload, used_margin_atoms),
                 offset_of!(PositionUpsertPayload, cost_atoms),
+                offset_of!(PositionUpsertPayload, maintenance_atoms),
+                offset_of!(PositionUpsertPayload, bankruptcy_price_ticks),
+                offset_of!(PositionUpsertPayload, remainder_order_id),
+                offset_of!(PositionUpsertPayload, remainder_qty_lots),
             ],
-            [0, 8, 24, 25, 26, 32, 40, 48, 56],
+            [0, 8, 24, 25, 26, 32, 40, 48, 56, 64, 72, 80, 88],
         );
         assert_eq!(
             [

@@ -702,7 +702,7 @@ def main():
             active.wait(timeout=5)
             child_processes.remove(("liquidator", active))
             start("liquidator-replay", binaries / "liquidator")
-            wait_for(lambda: "liquidator ADL batch confirmed attempted=1 inserted=0"
+            wait_for(lambda: "Liquidator ADL batch confirmed attempted=1 inserted=0"
                      in (output / "liquidator-replay.log").read_text(),
                      "ADL recorder recognized the existing case after restart", child_processes)
             assert sql("SELECT ioc_order_id " + case_filter) == case_ioc

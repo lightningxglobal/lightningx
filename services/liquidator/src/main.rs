@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use lightning_domain::risk::{RiskStatus, mark_snapshot::{MarkClock, MarkSnapshot, MarkSnapshots}};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt().with_ansi(false).init();
     let channel = with_term_length(&std::env::var("LIQUIDATOR_STATE_CHANNEL")
         .unwrap_or_else(|_| "aeron:ipc".to_owned()))?;
     let compact = std::env::var(CATALOG_URL_ENV).ok();

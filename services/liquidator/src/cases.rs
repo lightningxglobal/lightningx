@@ -5,10 +5,11 @@ use sqlx::{Connection, PgConnection, QueryBuilder};
 use std::{
     sync::{Arc, atomic::{AtomicBool, Ordering}},
     thread::{self, Thread},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const CASES_PER_INSERT: usize = 65_535 / 15;
+const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Mailbox {
@@ -49,6 +50,10 @@ impl Drop for Recorder {
 pub fn start(decision_epoch: u64) -> anyhow::Result<Recorder> {
     let url = lightning_infra::db::database_url_from_env()
         .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is required for ADL recording"))?;
+    start_with_database(decision_epoch, url)
+}
+
+fn start_with_database(decision_epoch: u64, url: String) -> anyhow::Result<Recorder> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let mailbox = Arc::new(Mailbox::default());
     let pending = mailbox.clone();
@@ -56,31 +61,74 @@ pub fn start(decision_epoch: u64) -> anyhow::Result<Recorder> {
         let epoch = decision_epoch.to_string();
         let mut connection = None;
         let mut reported = false;
+        let mut expiry_warned = false;
+        let mut next_expiry = Instant::now();
         while !pending.closed.load(Ordering::Acquire) {
-            let Some(pairs) = pending.take() else { thread::park(); continue };
+            let now = Instant::now();
+            if now >= next_expiry {
+                next_expiry = now + EXPIRY_INTERVAL;
+                let result = runtime.block_on(async {
+                    expire_unprepared(connect(&mut connection, &url).await?, &epoch).await
+                });
+                match result {
+                    Ok(expired) => {
+                        expiry_warned = false;
+                        if expired > 0 {
+                            tracing::info!(expired, "Liquidator expired unprepared ADL cases");
+                        }
+                    }
+                    Err(error) if retryable(&error) => {
+                        connection = None;
+                        if !expiry_warned {
+                            expiry_warned = true;
+                            tracing::warn!(%error, "Liquidator ADL expiry could not reach the ledger");
+                        }
+                    }
+                    Err(error) => recorder_failed(&error),
+                }
+            }
+            let Some(pairs) = pending.take() else {
+                thread::park_timeout(next_expiry.saturating_duration_since(Instant::now()));
+                continue;
+            };
             if pairs.is_empty() { continue; }
             let result = runtime.block_on(record_batch(&pairs, async |chunk: &[Pair]| {
-                if connection.is_none() {
-                    connection = Some(PgConnection::connect(&url).await?);
-                }
-                let result = insert(connection.as_mut().unwrap(), chunk, &epoch).await;
+                let result = insert(connect(&mut connection, &url).await?, chunk, &epoch).await;
                 if result.is_err() { connection = None; }
                 result
             }));
             match result {
                 Ok(inserted) if !reported => {
                     reported = true;
-                    eprintln!("liquidator ADL batch confirmed attempted={} inserted={inserted}", pairs.len());
+                    tracing::info!(attempted = pairs.len(), inserted, "Liquidator ADL batch confirmed");
                 }
                 Ok(_) => {}
-                Err(error) => {
-                    eprintln!("liquidator ADL recorder stopped: {error}");
-                    break;
-                }
+                Err(error) => recorder_failed(&error),
             }
         }
     })?;
     Ok(Recorder { mailbox, worker: worker.thread().clone() })
+}
+
+async fn connect<'a>(connection: &'a mut Option<PgConnection>, url: &str) -> sqlx::Result<&'a mut PgConnection> {
+    if connection.is_none() {
+        *connection = Some(PgConnection::connect(url).await?);
+    }
+    Ok(connection.as_mut().unwrap())
+}
+
+fn recorder_failed(error: &anyhow::Error) -> ! {
+    tracing::error!(%error, "Liquidator ADL recorder stopped");
+    std::process::exit(1);
+}
+
+async fn expire_unprepared(connection: &mut PgConnection, decision_epoch: &str) -> anyhow::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE adl_cases SET status='aborted'
+         WHERE status='pending' AND decision_epoch <= $1::text::numeric
+           AND created_at <= statement_timestamp() - interval '30 seconds'
+           AND bankrupt_prepared_until IS NULL AND counterparty_prepared_until IS NULL",
+    ).bind(decision_epoch).execute(connection).await?.rows_affected())
 }
 
 async fn record_batch(
@@ -95,7 +143,7 @@ async fn record_batch(
                 Err(error) if retryable(&error) => {
                     if !warned {
                         warned = true;
-                        eprintln!("liquidator ADL write unconfirmed for {} cases: {error}", chunk.len());
+                        tracing::warn!(attempted = chunk.len(), %error, "Liquidator ADL write unconfirmed");
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -176,6 +224,52 @@ mod tests {
         assert!(mailbox.take().unwrap().is_empty());
         assert_eq!(in_flight.last().unwrap().bankrupt.user_id, 96);
         assert!(mailbox.take().is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn idle_recorder_expires_orphans_and_allows_a_new_ioc() {
+        let url = std::env::var("ADL_BATCH_TEST_DATABASE_URL").unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        lightning_infra::db::run_migrations(&pool).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let epoch = "927083";
+        let newer_epoch = "927084";
+        assert_eq!(insert(&mut conn, &(11..=14).map(pair).collect::<Vec<_>>(), epoch).await.unwrap(), 4);
+        assert_eq!(insert(&mut conn, &[pair(15)], newer_epoch).await.unwrap(), 1);
+        sqlx::query(
+            "UPDATE adl_cases SET created_at=created_at - interval '31 seconds'
+             WHERE (decision_epoch=$1::text::numeric AND bankrupt_user_id IN (11, 13, 14))
+                OR (decision_epoch=$2::text::numeric AND bankrupt_user_id=15)",
+        ).bind(epoch).bind(newer_epoch).execute(&mut *conn).await.unwrap();
+        sqlx::query("UPDATE adl_cases SET bankrupt_prepared_until=clock_timestamp() + interval '1 minute'
+                     WHERE bankrupt_user_id=13 AND decision_epoch=$1::text::numeric")
+            .bind(epoch).execute(&mut *conn).await.unwrap();
+        sqlx::query("UPDATE adl_cases SET status='completed'
+                     WHERE bankrupt_user_id=14 AND decision_epoch=$1::text::numeric")
+            .bind(epoch).execute(&mut *conn).await.unwrap();
+        let recorder = start_with_database(epoch.parse().unwrap(), url).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let status: String = sqlx::query_scalar(
+                    "SELECT status FROM adl_cases WHERE bankrupt_user_id=11 AND decision_epoch=$1::text::numeric",
+                ).bind(epoch).fetch_one(&mut *conn).await.unwrap();
+                if status == "aborted" { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("unprepared case must expire without another proposal");
+        let kept: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM adl_cases
+             WHERE (decision_epoch=$1::text::numeric AND bankrupt_user_id BETWEEN 12 AND 14)
+                OR (decision_epoch=$2::text::numeric AND bankrupt_user_id=15)
+             ORDER BY bankrupt_user_id",
+        ).bind(epoch).bind(newer_epoch).fetch_all(&mut *conn).await.unwrap();
+        assert_eq!(kept, ["pending", "pending", "completed", "pending"]);
+        assert_eq!(insert(&mut conn, &[pair(11)], epoch).await.unwrap(), 0);
+        assert_eq!(insert(&mut conn, &[Pair { ioc_order_id: 21, ..pair(11) }], epoch).await.unwrap(), 1);
+        drop(recorder);
+        sqlx::query("DELETE FROM adl_cases WHERE decision_epoch IN ($1::text::numeric, $2::text::numeric)")
+            .bind(epoch).bind(newer_epoch).execute(&mut *conn).await.unwrap();
     }
 
     #[tokio::test]

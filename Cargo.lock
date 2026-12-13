@@ -1915,6 +1915,8 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

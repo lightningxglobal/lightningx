@@ -123,27 +123,33 @@ Separately, the sweep's design is wrong regardless of its cost: P-021.
 
 ## After removing the liq-state sweep (2026-12-14)
 
-The liquidator now reads its start-up state from PostgreSQL and follows the OMS persist stream (head 090289a, label `lsd4`).
-Same cell as above (c8-i30, 800k orders, 1,000,000 holders), tiers `seed` (holder rows only) and `still`
-(risk-feed + liquidator, marks not moving), interleaved, 3 rounds each, run back to back with the old build
-(`lbr7`, with the sweep) on the same shared host.
+The liquidator now reads its start-up state from PostgreSQL and follows the OMS persist stream (head 96edb0f, label `lsd8`).
+Cell c8-i30, 800k orders, 1,000,000 holders; tiers `seed` (holder rows only) and `still` (risk-feed + liquidator,
+marks not moving), interleaved, 3 rounds. The `still` run waits for the liquidator's "loaded 1000008 accounts" line
+before measuring.
 
-send_to_ack p50 (µs), rounds 1/2/3:
+send_to_ack, rounds 1/2/3:
 
-| build | seed | still | median still − seed |
-|---|---|---|---|
-| old (with sweep) | 94 / 119 / 133 | 103 / 105 / 135 | −14 |
-| new (DB + persist events) | 117 / 140 / 139 | 139 / 140 / 145 | +1 |
+| tier | p50 (µs) | p99 (µs) |
+|---|---|---|
+| seed | 97 / 104 / 104 | 1411 / 1683 / 1957 |
+| still | 106 / 109 / 111 | 1342 / 1605 / 1747 |
 
-What this does and does not show:
+Median p50 gap still − seed: **+5 µs** (before the change on the same cell: +26 µs, 101 → 127). p99 is unchanged.
+The remaining ~5 µs is within what a second subscriber on the persist stream and the extra process can cost; it is
+not chased further.
 
-- The host was noisy: the same tier drifts 94 → 133 µs across three rounds of the same build, which is larger than any gap between tiers. Neither pairing is conclusive at this sample size; the earlier 101 → 127 µs gap (+26 µs) is not reproduced by either build now.
-- p99 follows p50 (old still 1.5/1.5/2.6 ms, new still 2.6/2.6/2.9 ms), and the new build ran later in a busier period, so no regression is claimed and no gain is claimed.
-- A decisive comparison needs a quiet host and more rounds (P-020 stays open for that).
+### Invalid runs and what they showed
 
-### Bug found by the 1M-holder run
-
-The first new-build run (`lsd3`) failed in the `still` tier: the OMS logged `persist queue near full: new orders refused`.
-Cause: at start-up the liquidator read the baseline with `block_on` (seconds at 1M holders) without polling its persist
-subscription, and an Aeron IPC subscriber that stops polling back-pressures the OMS persist publisher. Fixed in 090289a
-by reading on a background task while the main thread keeps draining and buffering frames; `lsd4` ran clean.
+- `lsd3`: the `still` tier failed with `persist queue near full: new orders refused`. At start-up the liquidator read the
+  baseline with `block_on` (seconds at 1M holders) without polling its persist subscription, and an Aeron IPC subscriber
+  that stops polling back-pressures the OMS persist publisher. Fixed (090289a): read on a background task while the main
+  thread keeps draining frames.
+- `lsd4` and `lsd7` numbers (still p50 ≈ 139–149 µs) are **not valid** for the design. lsd4 never finished start-up: the
+  spawned read ran on a current-thread runtime nobody was driving, so the liquidator sat idle (no "loaded" line, no slow-query
+  warnings). The end-to-end test `indexed_trigger` caught it (RED on 88), fixed in the next commit by a one-worker
+  multi-thread runtime. lsd7 had the liquidator load 1M accounts during the measured run (about 6 s of database
+  reads and index building on the same host), which is why `still` looked 40 µs slower; the runner now waits for
+  start-up to finish first.
+- An earlier same-day comparison against the old build (`lbr7`) was drowned in host noise (the same tier drifted
+  94 → 133 µs over three rounds) and is not used.

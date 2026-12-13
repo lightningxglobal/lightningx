@@ -16,6 +16,7 @@ if [ -n "$CROSS" ]; then
 fi
 [ -f /home/alpha/perf-bisect-tools/env/$B ] && MORE_ENV="$MORE_ENV$(cat /home/alpha/perf-bisect-tools/env/$B)"  # per-build env (ablation)
 export EXTRA_ENV="{$EXTRA$MORE_ENV}"
+mkdir -p /dev/shm/oms-split-aeron  # tmpfs: gone after a reboot
 OUT=/tmp/perf-regress/bisect/$B/$TAG; rm -rf $OUT; mkdir -p $OUT
 echo "$(date -Is) $B $TAG $* EXTRA_ENV=$EXTRA_ENV" > $OUT/cmd.txt
 uptime >> $OUT/cmd.txt

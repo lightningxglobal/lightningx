@@ -15,6 +15,8 @@ pub struct Baseline {
     /// pg-writer's applied-up-to sequence per publisher at the moment of the read.
     pub checkpoints: BTreeMap<i64, i64>,
     pub accounts: BTreeMap<i64, AccountFrame>,
+    /// (user, symbol) pairs the owner chose to trade isolated. Not carried by change events.
+    pub isolated: std::collections::HashSet<(i64, [u8; 16])>,
 }
 
 /// Cash, positions and margin mode of every account, in one REPEATABLE READ snapshot together
@@ -53,10 +55,10 @@ pub async fn read_baseline(
         });
     }
 
-    let isolated: std::collections::HashSet<(i64, String)> =
+    let isolated: std::collections::HashSet<(i64, [u8; 16])> =
         sqlx::query("SELECT user_id, symbol FROM isolated_margin_markets")
             .fetch_all(&mut *tx).await?
-            .into_iter().map(|row| (row.get(0), row.get(1))).collect();
+            .into_iter().map(|row| (row.get::<i64, _>(0), pack(&row.get::<String, _>(1)))).collect();
 
     for row in sqlx::query(
         "SELECT user_id, symbol, side, qty_lots, entry_price_ticks, used_margin_atoms, cost_atoms,
@@ -80,7 +82,7 @@ pub async fn read_baseline(
         let (remainder_id, remainder_qty): (i64, i64) = (row.get(9), row.get(10));
         account.positions.push(Position {
             symbol,
-            mode: if isolated.contains(&(user_id, name)) {
+            mode: if isolated.contains(&(user_id, symbol)) {
                 MarginMode::Isolated { collateral_atoms: used_margin }
             } else {
                 MarginMode::Cross
@@ -99,10 +101,18 @@ pub async fn read_baseline(
         });
     }
     tx.commit().await?;
-    Ok(Baseline { checkpoints, accounts })
+    Ok(Baseline { checkpoints, accounts, isolated })
 }
 
 fn symbol_name(symbol: &[u8; 16]) -> &str {
     let end = symbol.iter().position(|b| *b == 0).unwrap_or(symbol.len());
     std::str::from_utf8(&symbol[..end]).unwrap_or("")
+}
+
+fn pack(name: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(16);
+    out[..n].copy_from_slice(&bytes[..n]);
+    out
 }

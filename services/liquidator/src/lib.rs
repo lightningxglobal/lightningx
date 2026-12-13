@@ -168,6 +168,7 @@ mod tests {
 }
 pub mod adl;
 pub mod baseline;
+pub mod persist_intake;
 pub mod catalog;
 pub mod channel;
 pub mod snapshot_claims;

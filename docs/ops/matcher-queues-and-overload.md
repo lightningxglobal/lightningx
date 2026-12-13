@@ -35,6 +35,14 @@ to preserve stream order. A planned handoff includes the retained IOC in the sou
 graceful shutdown sequences it before taking the final cut. Upgrade the matcher before the OMS
 when rolling out the marker.
 
+### Exception: forced liquidation IOC waits
+
+When the matcher input is full, ordinary commands are refused at once (`system_busy`). A forced
+liquidation IOC is not: it keeps its place at the head of the matcher input and waits. This is
+deliberate (product decision): a forced order that is refused and re-enters late is worse than
+one that waits. Do not add a timeout that abandons it. Covered by the ignored test
+`overloaded_forced_ioc_keeps_its_place_across_handoff` (needs an Aeron media driver).
+
 ## The settings
 
 All are environment variables of the engine, read once at start. A value that is not a positive

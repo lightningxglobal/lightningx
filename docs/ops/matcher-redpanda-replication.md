@@ -65,7 +65,21 @@
 | 备机 | `MATCHER_ROLE=secondary`，需要本机 Aeron driver、`MATCHER_DR_DIR`、从机器 1 拷来的 `<流号>.origin` 起点快照；续读位置存本地文件 `redpanda.offset`，不向 Redpanda 提交消费组位置；`MATCHER_SECONDARY_SNAPSHOT_EVERY` 默认 100 万条 |
 | 提升 | `MATCHER_PROMOTE=1`：先读主题末尾，确认没有未应用的数据再提升，纪元加一 |
 
-### 保留期（由 devops 设置）
+### 建主题（我们的配置，建议值待用户确认）
+```
+rpk topic create matcher-wal-<历史号>-<币对> \
+  -p 1 -r 3 \
+  -c cleanup.policy=delete \
+  -c min.insync.replicas=2 \
+  -c retention.ms=<保留期毫秒> \
+  -c retention.bytes=-1
+```
+- `-p 1`：必须 1 个分区，顺序靠它保证。
+- `cleanup.policy=delete`：**不能用压缩（compact）**，压缩会丢记录。
+- `-r 3` 加 `min.insync.replicas=2`：配合发布者的 `acks=all`，一个副本挂掉仍可写，两个副本都确认才算送达。单节点开发容器用 `-r 1`，这时 `acks=all` 等于只有一份。
+- 保留期要大于备机能接受的最长离线时间（见下）。
+
+### 保留期
 代码里没有任何保留期设置，由建主题时决定。**保留期必须大于能接受的备机最长离线时间。** 备机的续读位置一旦低于主题最早位置，订阅端返回 `OffsetOutOfRange`，备机无法继续，要重新做起点快照。这类由运维配置引起的问题**不在研发的防护范围内**（用户 2026-12-13 裁决），没有自动恢复流程，也不做演练。【代码】
 
 ## 5. Redpanda 不可用时会怎样

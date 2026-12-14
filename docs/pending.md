@@ -218,7 +218,7 @@
   - 做法：先 1a（编译器带路，不改线格式），每个子步 Mac 目标测试 → 88 全集+冒烟。
 
 ## P-028 网关→OMS→撮合 分段时延打点（beacon 方案）
-- 状态：设计中（未动代码）
+- 状态：已实现于分支 feat/trace-beacon（worktree .worktrees/trace-beacon），Mac 端到端已验证；88 完整测试进行中，未合并。（原状态：设计中）
 - 时间：2026-12-14
 - 内容：现在只有客户端量的端到端总时延；中间各段没有统计。用户裁决（2026-12-14）：不用进程内计数直方图（平均值看不出尖刺），改用 beacon 客户端+服务端，按单记检查点，能看到尖刺。
 - 背景：`libs/transport/src/tracer.rs` 已有 beacon 线格式和里程碑编号，但是旧 desk-server 设计：默认关（TRACER_ENABLED），OMS 只剩 `MS_WS_ORDER_RECV` 一个调用点，其余被注释；引擎三个检查点被注释；pri-gateway 没有。旧注释记录：开启后撮合线程批耗时约 4µs→276ms（原因是 SystemTime + 无界 mpsc 发送 + 缓存行失效）。
@@ -226,3 +226,5 @@
 - 设计要点（待确认）：热路径只做「读单调时钟 + 写每线程 rtrb 环」（不用 mpsc、不用锁/分配）；独立线程排空后经 Aeron IPC 发 beacon；检查点按现在的拆分重画：网关收单/发出、OMS 收到/风控完成/发引擎、引擎收到/撮合完成/发回报、OMS 收回报/推网关、网关发客户端。跨机段需注明时钟误差。
 - 相关代码版本：3def3c4（无未提交改动）
 - 下一步：确认 beacon 服务端/客户端在本机和 88 能起；查 Aeron 帧是否有空位带 order_id 关联；出设计给用户确认后再实现；实现后在 88 对比开/关的撮合批耗时，确认不再出现 276ms 级退化。
+- 进展（2026-12-14，分支 feat/trace-beacon，HEAD 90e4dfd）：13 点全部接通（网关 3、OMS 5、引擎 3 + 网关回路 3，见 README「Per-order latency tracing」）；帧头 v3 +8 字节 trace_id（网关与 OMS 须一起升级，不可回退）；NewOrderRequest._pad[1..9] 带 id；`libs/transport/src/trace.rs` 每线程 rtrb 环 + 排空线程，每点约 22 ns（Mac release）；旧 beacon 客户端改用 LEGACY_TRACER_ENABLED。Mac 用 baseline 脚本 closed-1-spin + beacon 实测：12 段+总段都有分位数和 worst_case_ref，无负时差/丢段。
+- 遗留：①撤单与后续成交推送未追踪（CancelOrderRequest 只剩 4 字节空位）；②旧 `tracer.rs` 与 state.tracer 仍在（只供 liquidator 的 MS_LIQ_* 与旧 desk 路径），确认没人用后再删；③88 上未做开/关追踪器的撮合批耗时对比（旧坑 276ms）；基线脚本只能在 Mac 跑，需用 tools/perf/oms-order-path 的脚本接 beacon；④多网关时 TRACER_INSTANCE_ID 须各不相同；⑤`scripts/run_gateway_oms_baseline.py` 原本写死 instrument_id=65535（迁移已禁），已改为沿用迁移给的 1；⑥Mac 磁盘曾写满（cargo incremental 8.4G + docker build cache 20G，已清）。

@@ -184,9 +184,7 @@
 
 ## P-025 补充（2026-12-14）：数据库改存 instrument_id，分三批
 - 第 1 批（持仓、订单、逐仓市场）已做并在 88 验证，代码版本 fix/liquidator-blockers 的 0a219b3 之后的提交（迁移 057；全集 1197/0，冒烟 9/9）。第 2 批（trades、fills、matching_events、funding_*）、第 3 批（klines、adl_cases、engine_snapshots、exchange_config、symbols 及读取方）在做/未做。
-- 与本批相关、验证中发现但不是本批引起的失败（在改动前的 d5fbdc4 上同样失败或属环境问题）：
-  1. `fills_rows`、`oms_mgmt_transfer`、`oms_mark_prices`、`order_lifecycle_rows`、`engine_boot_as_is`：OMS/网关起不来（依赖 Java ArchivingMediaDriver 旧路线），d5fbdc4 上 fills_rows 同样失败。原因未细查。
-  2. `chaos_gate2`：在被其他测试用过的共享库（b13）上卡在 0/3000，d5fbdc4 代码同样失败；全新库上通过。疑似共享库里的残留状态，根因未查。
-  3. `oms_route`（两个）要 `OMS_TEST_AERON_DIR/OMS_TEST_WS_PROBE` 环境变量；`security_auth` 的 Redis 需要密码（NOAUTH）。
-- 下一步：第 2、3 批做完后，逐项查 1、2 的根因。
+- 更正（2026-12-14，第 2 批验证时查到根因）：第 1 批验证里「OMS 起不来」那组（fills_rows、oms_mgmt_transfer、oms_mark_prices、order_lifecycle_rows、engine_boot_as_is、chaos_gate2）在全新库上全部通过。原因是共享库里别的测试留下了没上市币种的持仓/订单，OMS 启动时拒绝（hydrate 不认未列出币种），不是代码问题。跑集成测试要用全新库（每个文件或每批一个），不要复用共享库。仍是环境问题的只有：`oms_route` 两个缺 `OMS_TEST_AERON_DIR/OMS_TEST_WS_PROBE`，`security_auth` 的 Redis 要密码。
+- 第 2 批（trades、fills、matching_events、funding_*，迁移 058，帧改 id）已完成，代码版本 fix/liquidator-blockers 的 lm-state-db20 对应提交；88 冒烟 9/9，全量在全新库上通过。
+- 下一步：第 3 批做完后，另列「内部 symbol 全部换成 instrument_id」清单（引擎消息、内存 map、内部 gRPC/HTTP），按用户优先级分批。
 

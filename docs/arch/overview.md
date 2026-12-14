@@ -1,50 +1,71 @@
 # LightningX 服务关系总览
 
-本文按 `services/` 下的分离部署绘制。先从客户端看登录、交易、查询和历史行情，再展开交易、机器人、风控、存储与撮合主备。节点使用可执行文件名，同名节点在不同图中代表同一服务。
+本文按 `services/` 下的分离部署绘制。先从客户端看登录、交易、查询和历史行情，再展开交易、机器人、风控、存储与撮合主备。后端服务节点使用可执行文件名，同名节点在不同图中代表同一服务。
 
 **读图约定**　箭头沿业务数据流向。实线表示常规路径，虚线表示按配置启用、启动恢复或管理路径。标有「拉取」的边从数据提供方指向消费方，连接由消费方发起。圆柱表示存储，菱形表示消息流。
 
-## 从客户端看服务入口
+## 两个 Web 前端分别连接哪些服务
 
-沿箭头区分请求和返回数据。客户端取得 JWT 后，分别向私有网关和查询服务出示令牌。登录服务不转发委托，查询服务也不参与撮合。
+下图展示规划中的接入方式。**`web-exchange` 面向终端交易用户，`admin-web` 面向平台管理员。** 两者是前端应用，不属于下方 Rust 可执行程序清单。
+
+```mermaid
+flowchart LR
+    U["终端用户"] --> WEB["web-exchange<br/>交易前端"]
+    WEB <-->|"REST · 注册、登录、JWT"| A["account-service"]
+    WEB <-->|"私有 WebSocket · 委托与回报<br/>REST · 资金划转"| G["gateway"]
+    WEB <-->|"REST · 账户、仓位、订单、成交"| Q["query-service"]
+    WEB <-->|"公开 WebSocket · 订阅实时行情"| P["market-data-gateway"]
+    WEB <-->|"REST · 合约目录、历史 K 线"| D["lightning-data"]
+    OP["管理员"] --> UI["admin-web<br/>管理前端"]
+    UI <-->|"管理命令与结果"| AD["admin"]
+    classDef frontend fill:#dbeafe,stroke:#2563eb,color:#172554
+    class WEB,UI frontend
+```
+
+以用户打开交易页为例，`web-exchange` 从 `lightning-data` 加载合约目录和历史 K 线，向 `market-data-gateway` 订阅实时深度、成交和 K 线。登录取得 JWT 后，前端用该令牌连接私有网关并查询本人数据。委托状态、余额与仓位变化走私有 WebSocket，重连后重新拉取快照。用户下单无需经过管理后台。
+
+## 账户、管理与分析的职责
+
+下图同时展示现有接口和目标分工。**仅在本图中，实线表示已有接口，虚线表示规划中的服务关系。** 管理员通过 `admin-web` 操作，交易用户通过 `account-service` 管理身份，通过 `query-service` 查询自己的数据。
 
 ```mermaid
 flowchart TB
-    U["Web / App / 交易客户端"]
-    U -->|"注册、登录、刷新令牌"| A["services/account<br/>account-service"]
-    A -->|"JWT"| U
-    U -->|"JWT · 下单和撤单"| G["services/pri-gateway<br/>gateway"]
-    G -->|"私有 WebSocket 回报"| U
-    U -->|"JWT · 查询本人订单和成交"| Q["services/query<br/>query-service"]
-    Q -->|"REST 查询结果"| U
-    A <-->|"身份与资料"| DB[("PostgreSQL")]
-    G <-->|"指令与回报"| O["oms"]
-    O <-->|"订单与执行结果"| E["exchange-engine"]
-    O -->|"持久化事件"| W["pg-writer"]
-    W -->|"委托、成交、账户、仓位"| DB
-    DB -->|"只读"| Q
-    subgraph data["services/market-data · 两个独立进程"]
-        K["kline-service"]
-        D["lightning-data"]
-    end
-    E -->|"Aeron 成交流"| K
-    K -->|"写入已收盘 K 线"| DB
-    DB -->|"读取历史行情"| D
-    D -->|"GET /api/klines"| V["行情客户端"]
-    subgraph placeholders["仅有占位入口 · 未接入业务"]
-        AD["services/admin"]
-        AN["services/analytics"]
-    end
-    classDef placeholder fill:#f1f5f9,stroke:#64748b,color:#334155,stroke-dasharray:4 3
-    class AD,AN placeholder
+    U["交易用户"] -->|"注册、登录、安全认证"| A["account-service<br/>用户身份与凭证"]
+    U -.->|"API Key 管理"| A
+    U -->|"查询本人账户、仓位、订单、成交"| Q["query-service<br/>个人数据查询"]
+    DB[("PostgreSQL")] -->|"只读"| Q
+    OP["管理员"] -.->|"下达命令、查看结果"| UI["admin-web"]
+    UI -.->|"管理请求"| AD["admin<br/>解析、转发、汇总结果"]
+    AD -.->|"注册、上市、下市合约"| D["lightning-data"]
+    AD -.->|"查询平台账户"| F["保险基金账户 / 佣金账户"]
+    AD -.->|"检查运行状态"| SYS["各子系统"]
+    DB -.->|"已落库的账户、仓位及交易记录"| AN["analytics<br/>对账与盈亏分析"]
+    O["各分片 OMS"] -.->|"账户与仓位状态"| AN
+    AN -.-> OUT["对账差异 / PnL 报表"]
+    classDef planned fill:#fff7ed,stroke:#c2410c,color:#7c2d12,stroke-dasharray:4 3
+    class UI,AD,AN planned
 ```
 
-| 入口文件 | 当前职责 |
+| 服务入口 | 职责与实现进度 |
 |---|---|
-| [services/account/src/main.rs](../../services/account/src/main.rs) | `account-service` 默认端口 4030。处理注册、登录、JWT 刷新、个人资料、密码和 KYC。交易保证金与仓位由 OMS 管理。 |
-| [services/query/src/main.rs](../../services/query/src/main.rs) | `query-service` 默认端口 4050。按登录身份只读查询资金账户、交易账户、仓位、订单、成交和划转。写库前，客户端可能先从私有 WebSocket 收到更新。 |
-| [services/admin/src/main.rs](../../services/admin/src/main.rs) | 目前仅打印启动示例。现有管理路由可查 [services/oms/src/entry/rest/router.rs](../../services/oms/src/entry/rest/router.rs) 和 [services/oms/src/mgmt/server.rs](../../services/oms/src/mgmt/server.rs)，不经过 `admin` 进程。 |
-| [services/analytics/src/main.rs](../../services/analytics/src/main.rs) | 目前仅打印启动示例，没有订阅成交、查询数据库或提供分析接口。 |
+| [services/account/src/main.rs](../../services/account/src/main.rs) | `account-service`（默认端口 4030）负责用户注册、凭证和安全认证。已有登录、JWT 刷新、个人资料、密码和 KYC 接口。API Key 的创建、查看和撤销归该服务负责，当前路由尚未提供这些接口。 |
+| [services/admin/src/main.rs](../../services/admin/src/main.rs) | `admin` 是 `admin-web` 的后端，负责解析管理员命令、转发给对应子系统并返回结果。当前为占位入口。 |
+| [services/analytics/src/main.rs](../../services/analytics/src/main.rs) | `analytics` 负责比对 PostgreSQL 与 OMS 的状态，列出差异，并根据历史数据分析盈亏（PnL）。当前为占位入口。 |
+| [services/query/src/main.rs](../../services/query/src/main.rs) | `query-service`（默认端口 4050）提供本人资金账户、交易账户、仓位、订单、成交和划转的只读 REST 查询。它读取已落库的数据，不执行跨系统对账。 |
+
+### 管理命令如何分发
+
+- 管理员在 `admin-web` 的**合约管理**页面注册、上市或下市合约。`admin` 解析命令并交给 `lightning-data` 执行，再把处理结果返回页面。当前 [services/market-data/src/bin/data_server/main.rs](../../services/market-data/src/bin/data_server/main.rs) 已提供合约目录查询，管理写接口尚未接入。
+- 管理员通过后台检查**平台资金**，分别查看保险基金账户和平台收取手续费的佣金账户。图中这两项是查询对象，具体由哪个子系统提供查询接口尚未指定。
+- `admin` 汇总各子系统的**运行状态**供后台查看。现有 OMS 管理接口见 [services/oms/src/entry/rest/router.rs](../../services/oms/src/entry/rest/router.rs) 和 [services/oms/src/mgmt/server.rs](../../services/oms/src/mgmt/server.rs)，目前尚未经过 `admin` 转发。
+
+### 对账和 PnL 分析看什么
+
+对账时，`analytics` 按账户找到归属 OMS，对照同一时点的交易账户余额、委托保证金和各合约仓位。OMS 异步写库，核对时需要区分尚未落库的更新和实际差异。
+
+即使用户已平仓，`analytics` 仍可从 `fills` 按用户汇总已实现盈亏和手续费。`funding_history` 只记录合约级资金费汇总，无法直接查出某位用户的资金费。要计入个人 PnL，需要结合结算时的持仓和结算规则重建，或保留个人资金费明细。计算未实现盈亏还需要相应时点的仓位和标记价。
+
+## 行情服务的两个可执行程序
 
 **为什么没有 `services/kline-service/`？** [services/market-data/Cargo.toml](../../services/market-data/Cargo.toml) 在同一个 Cargo 包 `lightning-market-data` 中声明了两个 `[[bin]]`，可分别启动。
 
@@ -205,4 +226,5 @@ flowchart TB
 | [services/market-data](../../services/market-data) | `lightning-data`、`kline-service` |
 | [services/pg-writer](../../services/pg-writer) | `pg-writer` |
 | [services/redis-writer](../../services/redis-writer) | `redis-writer` |
-| [services/admin](../../services/admin)、[services/analytics](../../services/analytics) | `admin`、`analytics` 目前只有占位入口，未接入业务链路 |
+| [services/admin](../../services/admin) | `admin`，规划为 `admin-web` 的管理后端 |
+| [services/analytics](../../services/analytics) | `analytics`，规划用于对账和 PnL 分析 |

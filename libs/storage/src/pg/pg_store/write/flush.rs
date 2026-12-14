@@ -344,7 +344,7 @@ pub(crate) async fn apply_funding_settlement(
     }
 
     let rows: Vec<(i64, String, i64)> =
-        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE instrument_id = instrument_id_of($1)")
+        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE instrument_id = (SELECT instrument_id FROM symbols WHERE symbol = $1)")
             .bind(&symbol)
             .fetch_all(&mut **tx)
             .await?;

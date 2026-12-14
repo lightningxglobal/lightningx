@@ -395,8 +395,8 @@ def main():
                 FROM generate_series(10001, 12099, 2) AS uid;
                 INSERT INTO risk_accounts (user_id, equity_atoms, cash_atoms, used_margin_atoms, order_margin_atoms)
                 SELECT uid, 8000000, 8000000, 11000000, 0 FROM generate_series(10001, 12099, 2) AS uid;
-                INSERT INTO positions(user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
-                SELECT uid, 'BTC_USDT', 'long', 10000, 11000, 10, 11000000, 110000000
+                INSERT INTO positions(user_id,instrument_id,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
+                SELECT uid, instrument_id_of('BTC_USDT'), 'long', 10000, 11000, 10, 11000000, 110000000
                 FROM generate_series(10001, 12099, 2) AS uid;
                 INSERT INTO risk_accounts (user_id, equity_atoms, cash_atoms, used_margin_atoms, order_margin_atoms)
                 VALUES (6,100000000000,100000000000,0,0);

@@ -191,7 +191,7 @@
 
 
 ## P-026（2026-12-14）：委托、成交、matching_events 按时间分区
-- 状态：用户已决定要做，未开始。
+- 状态：设计稿已出（docs/p026-time-partitioning-design.md，2026-12-15，提交 806c156），等用户回答其 §8 五个问题后再动代码。
 - 范围：`orders`、`trades`、`fills`、`matching_events` 改成按时间范围分区。主键和唯一约束必须带分区键（如 trades 的 (instrument_id, trade_id) 要加 created_at），要先理清，不能直接加；订单要按状态更新，建议按 created_at 分区并核对热点读写。
 - 背景：现在这些表都没分区；第 1–2 批已改 instrument_id，分区在其之上做。需要迁移（现有数据搬入分区表）、自动建新分区的办法（运维文档写事实，不做运维出错应对）、各写入/读取 SQL 的 ON CONFLICT 与外键核对。
 - 代码版本：main 合并 fix/liquidator-blockers 之后（`git rev-parse --short HEAD`）。
@@ -230,4 +230,6 @@
 - 遗留：①撤单与后续成交推送未追踪（CancelOrderRequest 只剩 4 字节空位）；②旧 `tracer.rs` 与 state.tracer 仍在（只供 liquidator 的 MS_LIQ_* 与旧 desk 路径），确认没人用后再删；③88 上未做开/关追踪器的撮合批耗时对比（旧坑 276ms）；基线脚本只能在 Mac 跑，需用 tools/perf/oms-order-path 的脚本接 beacon；④多网关时 TRACER_INSTANCE_ID 须各不相同；⑤`scripts/run_gateway_oms_baseline.py` 原本写死 instrument_id=65535（迁移已禁），已改为沿用迁移给的 1；⑥Mac 磁盘曾写满（cargo incremental 8.4G + docker build cache 20G，已清）。
 - 88 开关对比（2026-12-15，pre/troff/tron 交错 4 轮，beacon 绑 31 核）：追踪关与改动前延迟、吞吐差在 ±2% 内（p50）；追踪开 p50 +6%（低负载 38.7→41.0µs）到 +24%（c8-i30），吞吐 −2%~−6%；尾部噪声大（他租户占用，36 格重跑）。c8-i12 已过载不可比。未量引擎内撮合批耗时；追踪开额外成本多半来自排空线程+Aeron 发往 beacon（推断，未单独验证）。结论：默认关，开启用于抽样/排查。
 - 下一步（可选）：找吞吐拐点（c8-i16 与 c8-i12 之间加档）；量引擎撮合批耗时；压低排空线程开销。
+
+- P-027 第 1a 步（2026-12-15，分支 refactor/internal-instrument-id，工作区 .worktrees/internal-ids，提交 19a36bf、811e25a、5d38b73）：RiskEngine 的 positions/mark_prices/symbol_position_index/symbol_oi_lots/mark_updated_symbols/mark_disputes 全改 u16 instrument_id；AdlReservation、PositionRiskState、LiquidationEvent 字段改名 instrument_id；FeedMarks 只存 id 集合；OMS 在引擎边界用 `instruments::id_of`（改为二分查找）、需要符号时用 `symbol_bytes/symbol_string`；mgmt/marks.rs 启动时核对 catalog id 与 instrument 表一致，不一致拒绝启动。Mac：domain 187 测试、OMS lib 231 测试通过，整个工作区含测试/示例编译通过。**未做**：88 全集+冒烟（88 正在跑拐点测试，不能同时跑）；1b OMS 内存表、1c 引擎、1d liquidator 未开始。已知：OMS 里很多地方仍是 symbol 字节再转 id，1b 会把转换继续往外推。
 

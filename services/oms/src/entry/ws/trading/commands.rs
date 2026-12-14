@@ -1,6 +1,7 @@
 use super::*;
 
 /// Run an authenticated command received on the OMS's internal route.
+#[cfg(test)]
 pub(crate) async fn handle_oms_order(
     user_id: i64,
     packet: &[u8],

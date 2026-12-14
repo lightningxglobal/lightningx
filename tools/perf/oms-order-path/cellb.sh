@@ -8,6 +8,9 @@ case $B in
   base) export RUNNER_DIR=/home/alpha/work/rs/perf-base/scripts ;;
   *) export RUNNER_DIR=/home/alpha/perf-bisect-tools/scripts/$B ;;
 esac
+# Per-build runner env (e.g. OMS_BENCH_BEACON for a tracing build): /home/alpha/perf-bisect-tools/runenv/$B, sourced here.
+unset OMS_BENCH_BEACON OMS_BENCH_BEACON_FLUSH_SECS
+[ -f /home/alpha/perf-bisect-tools/runenv/$B ] && . /home/alpha/perf-bisect-tools/runenv/$B
 export BUILD=$B IO_MASK=16-29 IO_PINS="[]" CLIENT_CPUS=16-29 SHARED=16-29 TOP_DELAY=${TOP_DELAY:-2} PACER_CPU=30
 EXTRA='"TOKIO_WORKER_THREADS":"8","OMS_WORKER_COUNT":"4"'
 if [ -n "$CROSS" ]; then

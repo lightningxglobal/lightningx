@@ -11,6 +11,8 @@ Method (owner rule): both builds go through the same cell script with the same p
 - `cells.sh LABEL [rounds]` runs the three standard cells of one build; `waitidle.sh` waits for a quiet host first.
 - `rounds.sh A B [C]` runs the cells for two or three builds, interleaved (A B C / C B A / B A C / B C A).
 
+`runenv/LABEL` (in `/home/alpha/perf-bisect-tools`) is sourced by `cellb.sh` for that build only; use it to start beacon (`export OMS_BENCH_BEACON=.../beacon`) for a tracing build and compare it with the same commit without it.
+
 `/tmp` on the host is tmpfs and is lost on reboot; the scripts copy themselves back into `/tmp/perf-regress`. Results land in `/tmp/perf-regress/bisect/LABEL/TAG/` and the log in `/tmp/perf-regress/bisect/rounds-*.log`.
 
 ## Cells

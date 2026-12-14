@@ -1,5 +1,6 @@
 [package]
 name = "market-maker-bot"
+default-run = "market-maker-bot"
 version.workspace = true
 edition.workspace = true
 

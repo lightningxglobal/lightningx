@@ -69,3 +69,25 @@ cargo run --release --locked -p market-maker-bot
 - 两组 HDR Histogram 用纳秒记录，保留三位有效数字，日志输出样本数
   `samples` 和微秒值 `p50_us`、`p90_us`、`p99_us`、`p99_9_us`、`max_us`。
   空窗口只输出样本数。跨分钟的回报按接收时间归入对应窗口。
+
+## ioc-bot
+
+同一个包里的独立测试程序，仅连接本机隔离测试网关。使用专用测试账户，
+与 maker 分开。不要接入真实市场。将以下 JSON 保存为 ioc.json，端口按测试环境填写。
+
+```json
+{"public_port":4010,"private_port":4000,"symbol":"BTC_USDT","quantity":"0.002","interval_ms":100}
+```
+
+设置私有网关的环境变量 `IOC_BOT_TOKEN` 后运行
+`IOC_BOT_CONFIG=ioc.json cargo run --release --locked -p market-maker-bot --bin ioc-bot`。
+原有默认 binary 仍为 `market-maker-bot`。
+
+程序订阅 pub-gateway 的 `depth.<symbol>`。先按卖一买入，再按买一卖出，
+每笔至少间隔 `interval_ms` 毫秒。价格档没有对手量时跳过。
+只有私有订单流中当前 client_order_id 的 Canceled 回报才能允许下一笔。
+ACK、部分成交和其他委托的回报均不放行。丢失撤单回报会持续等待。
+全成、拒单或连接断开时程序退出，排查后再启动。Ctrl+C 停止发单。
+
+测试部分成交后撤余量时，IOC 数量应大于限价内的可成交量。例如 maker 每档
+0.001 BTC，只有一个 maker 时可用 0.002 BTC。行情变动仍可能导致全成或零成交。

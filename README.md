@@ -505,6 +505,39 @@ columns (fees and realized PnL now live on `fills`). On the wiped database of th
 `lock_timeout = '5s'` so it fails instead of queueing behind a long read; a timeout applies
 nothing (one transaction) and `pg-writer` exits at startup: rerun once the reads have finished.
 
+#### Gateway–OMS frame version 3 (gateway and OMS together)
+
+The frame header between the gateway and the OMS grew from 40 to 48 bytes (version 2 → 3): the last 8
+bytes carry the latency-trace id. A version-2 peer refuses a version-3 frame, so **upgrade every gateway
+and every OMS shard together**, and roll them back together; there is no mixed state. The OMS → engine
+order frame is unchanged in size (the id sits in reserved pad bytes), so engines upgrade on their own.
+
+### Per-order latency tracing
+
+`TRACER_ENABLED=1` on the gateway, the OMS and the engine turns on 13 checkpoints per order, from the
+gateway's WebSocket receive to the gateway's socket write:
+
+1. gateway: WS frame received · command popped · sent to OMS
+2. OMS: command received · sent to engine
+3. engine: order received · matched · reply sent
+4. OMS: reply received · reply sent to gateway
+5. gateway: reply received · queued for the writer · written to the socket
+
+The gateway mints the trace id (wall-clock nanoseconds, the gateway id in the low 6 bits, so at most 64
+gateways) and the frames carry it; the beacon tracing id is its decimal text. Each recording thread writes
+into its own lock-free ring (about 20 ns per checkpoint); one drain thread per process publishes to
+beacon over Aeron IPC (`aeron:ipc`, stream 1001). A full ring drops the checkpoint and counts it.
+
+Beacon reports, per window (`aggregation.flush_interval_secs`), for each of the 12 neighbouring segments
+and for the whole path: average, p99, p999, p9999 and the worst case with its trace id
+(`worst_case_ref`, debug log `Latency report generated`). Completed chains are not kept, so the worst
+case is found by that id in the window's report. Only the first reply to a placed order is traced;
+cancels and later fills are not. Across machines the checkpoints use each host's wall clock; beacon
+corrects clock offsets, but expect some error. The old beacon client of the OMS and the engine now needs
+`LEGACY_TRACER_ENABLED=1`.
+
+`scripts/run_gateway_oms_baseline.py` starts beacon with `OMS_BENCH_BEACON=<beacon binary>` (Mac only).
+
 ### Boot
 
 Each trading account's order margin is rebuilt from its open orders. A boot fails (on

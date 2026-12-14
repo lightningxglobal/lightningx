@@ -24,7 +24,7 @@ PINS = {
             "o1-return-recv": 15, "o1-return-0": 16, "oms-1-reply-sen": 17},
     "desk-server": {"d0-send": 6, "d0-recv": 7, "d1-send": 12, "d1-recv": 13, "tokio-rt-worker": json.loads(os.environ.get("IO_PINS", "[10, 11]"))},
 }
-PROCESS_MASK = {"gateway": os.environ.get("IO_MASK", "10"), "desk-server": os.environ.get("IO_MASK", "10")}  # Tokio workers; isolcpus does not balance, so one CPU
+PROCESS_MASK = {"beacon": os.environ.get("BEACON_CPU", "31"), "gateway": os.environ.get("IO_MASK", "10"), "desk-server": os.environ.get("IO_MASK", "10")}  # Tokio workers; isolcpus does not balance, so one CPU
 CLIENT = {"ws-w0-pacer": int(os.environ.get("PACER_CPU", "1"))}  # pacer spins on the matcher sibling; client Tokio worker on 11
 extra = {"ENGINE_MATCH_CORES": os.environ.get("MATCH_CORE", "0"), "PG_WRITER_RECV_IDLE_US": "50",
          "AERON_SHARED_IDLE_STRATEGY": "backoff", "AERON_DIR_DELETE_ON_START": "true"}

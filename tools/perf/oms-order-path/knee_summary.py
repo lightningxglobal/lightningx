@@ -1,9 +1,10 @@
 """Summarise knee.sh: python3 knee_summary.py LABEL_A LABEL_B  (run in /tmp/perf-regress/bisect).
 Per cell and build: median sent/s, send_to_ack p50/p99, engine batch time (burst stats avg of avgs, max of maxes)."""
-import glob, json, re, statistics as st, sys, collections
+import os, glob, json, re, statistics as st, sys, collections
+PREFIX = os.environ.get("KNEE_TAG", "k")
 for L in sys.argv[1:]:
     cells = collections.defaultdict(list)
-    for d in sorted(glob.glob(f"{L}/k?-c*")):
+    for d in sorted(glob.glob(f"{L}/{PREFIX}?-c*")):
         if d.endswith(".noisy"): continue
         cell = d.split("-", 1)[1]
         try:

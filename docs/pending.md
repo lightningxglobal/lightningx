@@ -189,3 +189,10 @@
 - 第 3 批（klines、adl_cases、engine_snapshots、exchange_config，迁移 059，内部读写按 id，`*_readable` 视图只留给人看）已完成：88 全集 1197/0/38，忽略的 PG/混沌测试全新库逐个通过，冒烟 9/9（分支 fix/liquidator-blockers 的 1db2922）。没改的：`AdlPreparePayload` 帧里 symbol 仍是 16 字节（它决定了持久化帧 MAX_PAYLOAD 大小，改要动帧总长，放进下面的清单一起评估）；`symbols` 表本身是字典不改。
 - 下一步：第 3 批做完后，另列「内部 symbol 全部换成 instrument_id」清单（引擎消息、内存 map、内部 gRPC/HTTP），按用户优先级分批。
 
+
+## P-026（2026-12-14）：委托、成交、matching_events 按时间分区
+- 状态：用户已决定要做，未开始。
+- 范围：`orders`、`trades`、`fills`、`matching_events` 改成按时间范围分区。主键和唯一约束必须带分区键（如 trades 的 (instrument_id, trade_id) 要加 created_at），要先理清，不能直接加；订单要按状态更新，建议按 created_at 分区并核对热点读写。
+- 背景：现在这些表都没分区；第 1–2 批已改 instrument_id，分区在其之上做。需要迁移（现有数据搬入分区表）、自动建新分区的办法（运维文档写事实，不做运维出错应对）、各写入/读取 SQL 的 ON CONFLICT 与外键核对。
+- 代码版本：main 合并 fix/liquidator-blockers 之后（`git rev-parse --short HEAD`）。
+- 下一步：先出设计（分区键、粒度、唯一约束怎么保持、外键与 ON CONFLICT 影响、迁移步骤），给用户确认后再做。

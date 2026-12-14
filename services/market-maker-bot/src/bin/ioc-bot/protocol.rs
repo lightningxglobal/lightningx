@@ -46,20 +46,18 @@ impl Gate {
                 if event.client_order_id.as_ref().map(|c| c.as_str()) != Some(id) {
                     return Ok(());
                 }
-                if event.status == OrderStatus::Canceled {
+                if matches!(event.status, OrderStatus::Filled | OrderStatus::Canceled) {
                     tracing::info!(
                         id,
                         order_id = event.order_id,
                         filled = event.filled_qty,
-                        "IOC canceled"
+                        status = ?event.status,
+                        "IOC finished"
                     );
                     self.pending = None;
                     self.sell = !self.sell;
                 } else if event.status.is_terminal() {
-                    bail!(
-                        "IOC {id} ended with {:?} without cancellation",
-                        event.status
-                    );
+                    bail!("IOC {id} ended with {:?}", event.status);
                 }
             }
             _ => {}
@@ -87,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn only_current_cancel_unlocks_next_ioc() {
+    fn partial_fill_waits_for_current_cancel() {
         let mut gate = Gate::default();
         let depth = ws_sbe::encode_depth(1, "BTC_USDT", &[(99., 1.)], &[(4683002.0 * 0.01, 1.)]);
         let id = "0000000000000001";
@@ -115,7 +113,39 @@ mod tests {
     }
 
     #[test]
-    fn empty_ask_skips_and_other_terminals_stop() {
+    fn filled_or_zero_fill_cancel_releases_exactly_one_order() {
+        let depth = ws_sbe::encode_depth(1, "BTC_USDT", &[(99., 1.)], &[(100., 1.)]);
+        let mut gate = Gate::default();
+        let id = "0000000000000001";
+        gate.place(&depth, id, "BTC_USDT", "0.001").unwrap();
+        let mut ack = vec![0; 49];
+        ack[0] = ws_sbe::ORDERS_PLACED;
+        ack[1..17].copy_from_slice(id.as_bytes());
+        ack[17] = 1;
+        ack[41] = OrderStatus::Filled.code();
+        gate.receive(&ack).unwrap();
+        assert!(gate.place(&depth, "b", "BTC_USDT", "0.001").is_none());
+
+        let filled = update(id, OrderStatus::Filled);
+        gate.receive(&filled).unwrap();
+        let sell = gate.place(&depth, "b", "BTC_USDT", "0.001").unwrap();
+        assert_eq!(sell["orders"][0]["side"], "sell");
+        gate.receive(&filled).unwrap();
+        assert!(gate.place(&depth, "c", "BTC_USDT", "0.001").is_none());
+
+        let mut canceled =
+            ws_sbe::decode_order_update(&update("b", OrderStatus::Canceled)).unwrap();
+        canceled.filled_qty = 0.0;
+        canceled.last_fill_price = 0.0;
+        canceled.trade_id = 0;
+        gate.receive(&ws_sbe::encode_order_update(&canceled))
+            .unwrap();
+        let buy = gate.place(&depth, "c", "BTC_USDT", "0.001").unwrap();
+        assert_eq!(buy["orders"][0]["side"], "buy");
+    }
+
+    #[test]
+    fn empty_ask_skips_and_rejection_stops() {
         let mut gate = Gate::default();
         assert!(
             gate.place(
@@ -128,8 +158,6 @@ mod tests {
         );
         let depth = ws_sbe::encode_depth(1, "BTC_USDT", &[], &[(4683002.0 * 0.01, 1.)]);
         gate.place(&depth, "a", "BTC_USDT", "2").unwrap();
-        for status in [OrderStatus::Filled, OrderStatus::Rejected] {
-            assert!(gate.receive(&update("a", status)).is_err());
-        }
+        assert!(gate.receive(&update("a", OrderStatus::Rejected)).is_err());
     }
 }

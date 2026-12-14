@@ -85,9 +85,9 @@ cargo run --release --locked -p market-maker-bot
 
 程序订阅 pub-gateway 的 `depth.<symbol>`。先按卖一买入，再按买一卖出，
 每笔至少间隔 `interval_ms` 毫秒。价格档没有对手量时跳过。
-只有私有订单流中当前 client_order_id 的 Canceled 回报才能允许下一笔。
-ACK、部分成交和其他委托的回报均不放行。丢失撤单回报会持续等待。
-全成、拒单或连接断开时程序退出，排查后再启动。Ctrl+C 停止发单。
+私有订单流中当前 client_order_id 收到 Filled（全成）或 Canceled（部分成交撤余量或零成交撤单）后才能发送下一笔。
+ACK、单独的 PartiallyFilled 和其他委托的回报均不放行。丢失终态回报会持续等待。
+拒单或连接断开时程序退出，排查后再启动。Ctrl+C 停止发单。
 
 测试部分成交后撤余量时，IOC 数量应大于限价内的可成交量。例如 maker 每档
 0.001 BTC，只有一个 maker 时可用 0.002 BTC。行情变动仍可能导致全成或零成交。

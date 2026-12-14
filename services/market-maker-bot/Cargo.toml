@@ -1,0 +1,17 @@
+[package]
+name = "market-maker-bot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+external-data = { path = "../external-data" }
+fastwebsockets.workspace = true
+lightning-domain.workspace = true
+lightning-model.workspace = true
+lightning-transport.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tonic.workspace = true

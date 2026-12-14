@@ -1,0 +1,203 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use lightning_model::OrderStatus;
+
+use crate::{config::Pair, ladder::Level};
+
+pub const PREFIX: &str = "mm-bot-";
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub enum Command {
+    Cancel(Vec<u64>),
+    Place {
+        batch_id: String,
+        orders: Vec<(String, Level)>,
+    },
+}
+
+struct Order {
+    level: Option<Level>,
+    id: Option<u64>,
+    canceling: bool,
+}
+
+struct Batch {
+    id: String,
+    clients: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Book {
+    orders: BTreeMap<String, Order>,
+    batch: Option<Batch>,
+    last_prices: Option<(i64, i64)>,
+    dirty: bool,
+    waiting_since: Option<Instant>,
+    retry_after: Option<Instant>,
+}
+
+impl Book {
+    pub fn is_empty(&self) -> bool {
+        self.orders.is_empty()
+    }
+
+    pub fn adopt(&mut self, client: String, id: u64, level: Level, same_size: bool) {
+        // A changed size retires the old order on the first reconciliation.
+        self.orders.insert(
+            client,
+            Order {
+                level: same_size.then_some(level),
+                id: Some(id),
+                canceling: false,
+            },
+        );
+        self.dirty = true;
+    }
+
+    // An unchanged BBO needs no work unless an order ended or a batch resolved.
+    pub fn reconcile(
+        &mut self,
+        pair: &Pair,
+        prices: Option<(i64, i64)>,
+        seq: &mut u64,
+    ) -> Result<Option<Command>> {
+        ensure!(
+            !self.timed_out(),
+            "{} order response timed out",
+            pair.symbol
+        );
+        if self.batch.is_some() {
+            return Ok(None);
+        }
+        let retry_due = self
+            .retry_after
+            .is_some_and(|until| Instant::now() >= until);
+        if !self.dirty && !retry_due && self.last_prices == prices {
+            return Ok(None);
+        }
+        if retry_due {
+            self.retry_after = None;
+        }
+        self.dirty = false;
+        self.last_prices = prices;
+        let levels = prices
+            .map(|(bid, ask)| pair.ladder(bid, ask))
+            .unwrap_or_default();
+        Ok(self.diff(&levels, seq))
+    }
+
+    fn timed_out(&self) -> bool {
+        self.waiting_since
+            .is_some_and(|t| t.elapsed() >= RESPONSE_TIMEOUT)
+    }
+
+    fn diff(&mut self, target: &[Level], seq: &mut u64) -> Option<Command> {
+        let mut missing: HashSet<_> = target.iter().copied().collect();
+        let mut cancel = Vec::new();
+        let mut pending = false;
+        for order in self.orders.values_mut() {
+            if order.canceling {
+                pending = true;
+            } else if !order.level.is_some_and(|level| missing.remove(&level)) {
+                cancel.push(order.id.expect("batch acknowledged"));
+                order.canceling = true;
+            }
+        }
+        if !cancel.is_empty() {
+            self.waiting_since.get_or_insert_with(Instant::now);
+            return Some(Command::Cancel(cancel));
+        }
+        if pending {
+            return None;
+        }
+        self.waiting_since = None;
+        if missing.is_empty() || self.retry_after.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+
+        Some(self.place_missing(target, &missing, seq))
+    }
+
+    fn place_missing(
+        &mut self,
+        target: &[Level],
+        missing: &HashSet<Level>,
+        seq: &mut u64,
+    ) -> Command {
+        let mut clients = Vec::with_capacity(missing.len());
+        let mut orders = Vec::with_capacity(missing.len());
+        let batch_id = format!("{seq:016x}");
+        for &(side, price) in target.iter().filter(|level| missing.contains(level)) {
+            let client = format!("{PREFIX}{seq:016x}");
+            *seq += 1;
+            orders.push((client.clone(), (side, price)));
+            self.orders.insert(
+                client.clone(),
+                Order {
+                    level: Some((side, price)),
+                    id: None,
+                    canceling: false,
+                },
+            );
+            clients.push(client);
+        }
+        self.batch = Some(Batch {
+            id: batch_id.clone(),
+            clients,
+        });
+        self.waiting_since = Some(Instant::now());
+        Command::Place { batch_id, orders }
+    }
+
+    pub fn pending_batch(&self) -> Option<&str> {
+        self.batch.as_ref().map(|batch| batch.id.as_str())
+    }
+
+    pub fn ack(&mut self, results: Vec<(u64, OrderStatus)>) -> Result<()> {
+        let batch = self.batch.take().context("no pending batch")?;
+        ensure!(
+            batch.clients.len() == results.len(),
+            "batch reply count mismatch"
+        );
+        self.dirty = true;
+        for (client, (id, status)) in batch.clients.iter().zip(results) {
+            self.update(Some(client), id, status);
+        }
+        self.waiting_since = None;
+        Ok(())
+    }
+
+    pub fn update(&mut self, client: Option<&str>, id: u64, status: OrderStatus) -> bool {
+        let key = match client {
+            Some(key) => key,
+            None => {
+                let Some((key, _)) = self.orders.iter().find(|(_, o)| o.id == Some(id)) else {
+                    return false;
+                };
+                &key.clone()
+            }
+        };
+        let Some(order) = self.orders.get_mut(key) else {
+            return false;
+        };
+        if status.is_terminal() {
+            self.dirty = true;
+            if status == OrderStatus::Rejected
+                || (status == OrderStatus::Canceled && !order.canceling)
+            {
+                self.retry_after = Some(Instant::now() + Duration::from_secs(1));
+            }
+            self.orders.remove(key);
+        } else {
+            order.id = Some(id);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;

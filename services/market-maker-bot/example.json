@@ -1,0 +1,20 @@
+{
+  "external_data_url": "http://127.0.0.1:50052",
+  "gateway_url": "http://127.0.0.1:4003",
+  "poll_ms": 25,
+  "max_age_ms": 2000,
+  "pairs": [
+    {
+      "external": {"exchange":"binance","symbol":"BTCUSDT","instrument_type":"linear_perpetual"},
+      "symbol": "BTC_USDT",
+      "step_ticks": 1,
+      "quantity": "0.001"
+    },
+    {
+      "external": {"exchange":"okx","symbol":"ETH-USDT-SWAP","instrument_type":"linear_perpetual"},
+      "symbol": "ETH_USDT",
+      "step_ticks": 5,
+      "quantity": "0.01"
+    }
+  ]
+}

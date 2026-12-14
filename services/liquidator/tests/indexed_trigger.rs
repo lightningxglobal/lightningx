@@ -24,6 +24,11 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let pg = db::create_pool_sized(&database_url, 2).await.unwrap();
     db::run_migrations(&pg).await.unwrap();
+    // The persist frames name an instrument by id, so the liquidator needs one for BTC_USDT.
+    sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active, instrument_id)
+                 VALUES ('BTC_USDT', 'BTC', 'USDT', TRUE, 65535)
+                 ON CONFLICT (symbol) DO UPDATE SET instrument_id = COALESCE(symbols.instrument_id, 65535)")
+        .execute(&pg).await.unwrap();
     // Users 5 and 7 belong to owner 1 of 2. User 7 has the lower trigger, so the price index emits it first.
     for (user_id, collateral_atoms) in [(5i64, 6i64), (7, 11)] {
         sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x') ON CONFLICT DO NOTHING")

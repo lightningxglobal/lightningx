@@ -302,10 +302,11 @@ def main():
             wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
                      "instrument migration", child_processes)
             sql("""
+                -- SOL_USDT takes the first free id (1); the others are given explicitly.
+                INSERT INTO symbols (symbol, base_asset, quote_asset, active)
+                VALUES ('SOL_USDT','SOL','USDT',TRUE);
                 INSERT INTO symbols (symbol, base_asset, quote_asset, active, instrument_id)
-                VALUES ('BTC_USDT','BTC','USDT',TRUE,NULL), ('ETH_USDT','ETH','USDT',FALSE,40000),
-                       ('SOL_USDT','SOL','USDT',TRUE,NULL);
-                UPDATE symbols SET instrument_id=65535 WHERE symbol='BTC_USDT';
+                VALUES ('BTC_USDT','BTC','USDT',TRUE,65535), ('ETH_USDT','ETH','USDT',FALSE,40000);
             """)
             for invalid in (
                 "UPDATE symbols SET instrument_id=2 WHERE symbol='BTC_USDT'",
@@ -347,6 +348,7 @@ def main():
             if compact_liquidation:
                 with urlopen(catalog_url, timeout=2) as response:
                     assert json.load(response) == [
+                        {"instrument_id": 1, "symbol": "SOL_USDT"},
                         {"instrument_id": 40000, "symbol": "ETH_USDT"},
                         {"instrument_id": 65535, "symbol": "BTC_USDT"},
                     ]

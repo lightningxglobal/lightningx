@@ -5,7 +5,18 @@ pub(super) struct Command {
     pub(super) kind: FrameKind,
     pub(super) route: RequestRoute,
     pub(super) payload: Vec<u8>,
+    /// Latency-trace id; 0 = untraced.
+    pub(super) trace_id: i64,
 }
+
+/// A frame queued for one WebSocket, with the trace id of the request it answers.
+pub(super) struct Reply {
+    pub(super) payload: Vec<u8>,
+    pub(super) trace_id: i64,
+}
+
+/// Source of trace ids for this gateway process.
+pub(super) static TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct RestPending {
     pub(super) route: RequestRoute,
@@ -21,7 +32,7 @@ pub(super) enum WsControl {
 
 pub(super) struct Connection {
     pub(super) user_id: i64,
-    pub(super) outgoing: mpsc::Sender<Vec<u8>>,
+    pub(super) outgoing: mpsc::Sender<Reply>,
     pub(super) _lifetime: watch::Sender<()>,
 }
 
@@ -38,6 +49,12 @@ pub(super) struct Gateway {
 
 impl Gateway {
     pub(super) fn submit(&self, kind: FrameKind, route: RequestRoute, payload: Vec<u8>) -> bool {
+        self.submit_traced(kind, route, payload, 0)
+    }
+
+    pub(super) fn submit_traced(
+        &self, kind: FrameKind, route: RequestRoute, payload: Vec<u8>, trace_id: i64,
+    ) -> bool {
         let Ok(shard) = self.shards.owner(route.user_id()) else {
             return false;
         };
@@ -47,11 +64,16 @@ impl Gateway {
                 kind,
                 route,
                 payload,
+                trace_id,
             })
             .is_ok()
     }
 
     pub(super) fn reply(&self, route: RequestRoute, payload: Vec<u8>) {
+        self.reply_traced(route, payload, 0)
+    }
+
+    pub(super) fn reply_traced(&self, route: RequestRoute, payload: Vec<u8>, trace_id: i64) {
         if route.gateway_id() != self.id || route.gateway_epoch() != self.epoch {
             return;
         }
@@ -60,8 +82,11 @@ impl Gateway {
             if connection.user_id != route.user_id() {
                 return false;
             }
-            match connection.outgoing.try_send(payload) {
-                Ok(()) => false,
+            match connection.outgoing.try_send(Reply { payload, trace_id }) {
+                Ok(()) => {
+                    trace::record(trace::MS_GW_REPLY_QUEUED, trace_id);
+                    false
+                }
                 Err(mpsc::error::TrySendError::Closed(_)) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     tracing::warn!(target: LOG_TARGET, connection = id, "Gateway reply queue full");
@@ -94,9 +119,11 @@ impl Gateway {
             let Some(command) = pending.take().or_else(|| self.commands.pop()) else {
                 break;
             };
-            let frame = Frame::new(command.kind, command.route, &command.payload)?;
+            trace::record(trace::MS_GW_CMD_POPPED, command.trace_id);
+            let frame = Frame::new(command.kind, command.route, &command.payload)?
+                .with_trace_id(command.trace_id);
             match send(command.shard, &frame) {
-                Ok(()) => {}
+                Ok(()) => trace::record(trace::MS_GW_OMS_SENT, command.trace_id),
                 Err(AeronError::BackPressured) => {
                     *pending = Some(command);
                     break;

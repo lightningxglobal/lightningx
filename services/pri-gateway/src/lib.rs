@@ -35,6 +35,7 @@ use lightning_transport::gateway_link::oms_link::{
     Frame, FrameKind, MAX_PAYLOAD, OmsShardMap, RequestRoute, gateway_reply_stream,
     oms_command_stream,
 };
+use lightning_transport::trace;
 use lightning_transport::wire::ws_sbe;
 
 const LOG_TARGET: &str = "lightning_exchange::gateway";
@@ -71,6 +72,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
         pending_rest: DashMap::new(),
         api_keys,
     });
+    trace::start(trace::Role::Gateway);
     let (sender_ready_tx, sender_ready_rx) = oneshot::channel();
     std::thread::Builder::new()
         .name("gateway-aeron-send".into())
@@ -190,5 +192,52 @@ mod tests {
         assert_eq!(attempted, [1, 1, 2]);
         assert!(pending.is_none());
         assert!(gateway.commands.is_empty());
+    }
+
+    fn bare_gateway() -> Gateway {
+        Gateway {
+            id: 1,
+            epoch: 1,
+            shards: OmsShardMap::new(1).unwrap(),
+            next_connection: AtomicU64::new(1),
+            commands: ArrayQueue::new(4),
+            connections: DashMap::new(),
+            pending_rest: DashMap::new(),
+            api_keys: None,
+        }
+    }
+
+    #[test]
+    fn the_trace_id_leaves_in_the_frame_sent_to_the_oms() {
+        let gateway = bare_gateway();
+        let route = RequestRoute::new(1, 1, 1, 1, 1).unwrap();
+        assert!(gateway.submit_traced(FrameKind::OrderCommand, route, vec![1], 77));
+        assert!(gateway.submit(FrameKind::OrderCommand, route, vec![2]));
+        let mut seen = Vec::new();
+        gateway
+            .send_commands(&mut None, |_, frame| {
+                seen.push((frame.payload()[0], frame.trace_id()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, [(1, 77), (2, 0)]);
+    }
+
+    #[test]
+    fn a_reply_reaches_its_connection_with_the_trace_id() {
+        let gateway = bare_gateway();
+        let (tx, mut rx) = mpsc::channel::<Reply>(4);
+        let (lifetime, _watch) = watch::channel(());
+        gateway.connections.insert(
+            9,
+            Connection { user_id: 5, outgoing: tx, _lifetime: lifetime },
+        );
+        let route = RequestRoute::new(1, 1, 9, 3, 5).unwrap();
+        gateway.reply_traced(route, vec![4, 5], 88);
+        gateway.reply(route, vec![6]);
+        let first = rx.try_recv().unwrap();
+        assert_eq!((first.payload, first.trace_id), (vec![4, 5], 88));
+        let second = rx.try_recv().unwrap();
+        assert_eq!((second.payload, second.trace_id), (vec![6], 0));
     }
 }

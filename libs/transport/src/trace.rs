@@ -75,14 +75,14 @@ pub fn mint_trace_id(last: &AtomicU64, gateway_id: u16) -> i64 {
 }
 
 #[derive(Clone, Copy)]
-struct Record {
+pub(crate) struct Record {
     milestone: i32,
     trace_id: i64,
     ts_ns: i64,
 }
 
 /// Rings of every recording thread plus the drop counter.
-pub struct TraceHub {
+pub(crate) struct TraceHub {
     capacity: usize,
     consumers: Mutex<Vec<Consumer<Record>>>,
     dropped: AtomicU64,
@@ -255,6 +255,17 @@ fn publish_path(publisher: &Publisher, instance_id: i32) {
     let mut buf = [0u8; 1024];
     let n = encode_path(instance_id, &mut buf);
     let _ = publisher.claim_and_write(n, |claim| claim.copy_from_slice(&buf[..n]));
+}
+
+/// `init` with the standard beacon channel and the role's instance id
+/// (`TRACER_INSTANCE_ID` overrides it, e.g. for a second gateway).
+pub fn start(role: Role) -> bool {
+    use crate::aeron::aeron_channels::{METRICS_CHANNEL, METRICS_STREAM, aeron_dir};
+    let instance = std::env::var("TRACER_INSTANCE_ID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| default_instance_id(role));
+    init(&aeron_dir(), METRICS_CHANNEL, METRICS_STREAM, instance)
 }
 
 pub fn default_instance_id(role: Role) -> i32 {

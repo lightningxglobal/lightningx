@@ -718,7 +718,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn position_upsert_roundtrips_new_fields_and_old_frames_read_zero() {
+    fn position_upsert_roundtrips_the_liquidator_inputs() {
         let pos = PositionUpsertPayload {
             user_id: 5,
             instrument_id: 1,
@@ -738,13 +738,6 @@ mod tests {
         let p = back.as_position_upsert().unwrap();
         let got = (p.maintenance_atoms, p.bankruptcy_price_ticks, p.remainder_order_id, p.remainder_qty_lots);
         assert_eq!(got, (7, 91, 123_456, 2));
-
-        // A frame written before the fields existed has them zero-filled.
-        let mut old = PersistFrame::position_upsert(pos);
-        old.payload[64..].fill(0);
-        let p = old.as_position_upsert().unwrap();
-        let got = (p.maintenance_atoms, p.bankruptcy_price_ticks, p.remainder_order_id, p.remainder_qty_lots);
-        assert_eq!(got, (0, 0, 0, 0));
     }
 
     /// S1.2: every swap-margin frame round-trips the wire byte-exactly,

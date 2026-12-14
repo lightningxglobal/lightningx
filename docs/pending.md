@@ -191,7 +191,7 @@
 
 
 ## P-026（2026-12-14）：委托、成交、matching_events 按时间分区
-- 状态：设计稿第 2 版（docs/p026-partitioning-design.md，2026-12-15）：用户定了「按 user_id 分区，目的是分散写入、缩小单表和索引」；orders/fills 按 user_id 哈希，trades/matching_events 按 instrument_id 哈希（我的建议待确认）。等用户回答其 §7 剩余问题（N=16 已定；状态帧加 user_id 已定，新增 OrderFillV3；trades/matching_events 按 instrument_id 哈希已定（M=8 默认）；还剩保留期是否本版不做）后再动代码。
+- 状态：设计稿第 3 版（docs/p026-partitioning-design.md，2026-12-15），用户已逐项定：orders 分活跃/近期(<7天)/归档三层，trades/fills/matching_events 分近期/归档两层；近期与活跃表按 user_id（orders、fills，16 个）或 instrument_id（trades、matching_events，8 个）哈希，归档表按月；状态帧新增 OrderFillV3 带 user_id；挪表与状态更新同事务同 writer 分道，插入前查近期表防复活；多连接多 writer。只剩设计稿 §8 的 5 个默认值待确认，然后动代码。
 - 范围：`orders`、`trades`、`fills`、`matching_events` 改成按时间范围分区。主键和唯一约束必须带分区键（如 trades 的 (instrument_id, trade_id) 要加 created_at），要先理清，不能直接加；订单要按状态更新，建议按 created_at 分区并核对热点读写。
 - 背景：现在这些表都没分区；第 1–2 批已改 instrument_id，分区在其之上做。需要迁移（现有数据搬入分区表）、自动建新分区的办法（运维文档写事实，不做运维出错应对）、各写入/读取 SQL 的 ON CONFLICT 与外键核对。
 - 代码版本：main 合并 fix/liquidator-blockers 之后（`git rev-parse --short HEAD`）。

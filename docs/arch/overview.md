@@ -1,8 +1,55 @@
 # LightningX 服务关系总览
 
-本文按 `services/` 下的分离部署绘制。第一张图说明一笔委托如何变成私有回报和公开行情，后续各图展开机器人、风险、数据查询和撮合主备。节点使用可执行文件名，同名节点在不同图中代表同一服务。
+本文按 `services/` 下的分离部署绘制。先从客户端看登录、交易、查询和历史行情，再展开交易、机器人、风控、存储与撮合主备。节点使用可执行文件名，同名节点在不同图中代表同一服务。
 
 **读图约定**　箭头沿业务数据流向。实线表示常规路径，虚线表示按配置启用、启动恢复或管理路径。标有「拉取」的边从数据提供方指向消费方，连接由消费方发起。圆柱表示存储，菱形表示消息流。
+
+## 从客户端看服务入口
+
+沿箭头区分请求和返回数据。客户端取得 JWT 后，分别向私有网关和查询服务出示令牌。登录服务不转发委托，查询服务也不参与撮合。
+
+```mermaid
+flowchart TB
+    U["Web / App / 交易客户端"]
+    U -->|"注册、登录、刷新令牌"| A["services/account<br/>account-service"]
+    A -->|"JWT"| U
+    U -->|"JWT · 下单和撤单"| G["services/pri-gateway<br/>gateway"]
+    G -->|"私有 WebSocket 回报"| U
+    U -->|"JWT · 查询本人订单和成交"| Q["services/query<br/>query-service"]
+    Q -->|"REST 查询结果"| U
+    A <-->|"身份与资料"| DB[("PostgreSQL")]
+    G <-->|"指令与回报"| O["oms"]
+    O <-->|"订单与执行结果"| E["exchange-engine"]
+    O -->|"持久化事件"| W["pg-writer"]
+    W -->|"委托、成交、账户、仓位"| DB
+    DB -->|"只读"| Q
+    subgraph data["services/market-data · 两个独立进程"]
+        K["kline-service"]
+        D["lightning-data"]
+    end
+    E -->|"Aeron 成交流"| K
+    K -->|"写入已收盘 K 线"| DB
+    DB -->|"读取历史行情"| D
+    D -->|"GET /api/klines"| V["行情客户端"]
+    subgraph placeholders["仅有占位入口 · 未接入业务"]
+        AD["services/admin"]
+        AN["services/analytics"]
+    end
+    classDef placeholder fill:#f1f5f9,stroke:#64748b,color:#334155,stroke-dasharray:4 3
+    class AD,AN placeholder
+```
+
+| 入口文件 | 当前职责 |
+|---|---|
+| [services/account/src/main.rs](../../services/account/src/main.rs) | `account-service` 默认端口 4030。处理注册、登录、JWT 刷新、个人资料、密码和 KYC。交易保证金与仓位由 OMS 管理。 |
+| [services/query/src/main.rs](../../services/query/src/main.rs) | `query-service` 默认端口 4050。按登录身份只读查询资金账户、交易账户、仓位、订单、成交和划转。写库前，客户端可能先从私有 WebSocket 收到更新。 |
+| [services/admin/src/main.rs](../../services/admin/src/main.rs) | 目前仅打印启动示例。现有管理路由可查 [services/oms/src/entry/rest/router.rs](../../services/oms/src/entry/rest/router.rs) 和 [services/oms/src/mgmt/server.rs](../../services/oms/src/mgmt/server.rs)，不经过 `admin` 进程。 |
+| [services/analytics/src/main.rs](../../services/analytics/src/main.rs) | 目前仅打印启动示例，没有订阅成交、查询数据库或提供分析接口。 |
+
+**为什么没有 `services/kline-service/`？** [services/market-data/Cargo.toml](../../services/market-data/Cargo.toml) 在同一个 Cargo 包 `lightning-market-data` 中声明了两个 `[[bin]]`，可分别启动。
+
+- [services/market-data/src/bin/kline_service.rs](../../services/market-data/src/bin/kline_service.rs) 编译为 `kline-service`，订阅撮合成交流，聚合 1 分钟、5 分钟、15 分钟和 1 小时的 K 线，收盘后写入 PostgreSQL 的 `klines` 表。
+- [services/market-data/src/bin/data_server/main.rs](../../services/market-data/src/bin/data_server/main.rs) 编译为 `lightning-data`，通过 HTTP 提供历史 K 线等公开查询。实时 K 线推送则由 `services/pub-gateway` 下的 `market-data-gateway` 负责。
 
 ## 1. 交易与行情
 

@@ -73,6 +73,18 @@ impl NewOrderRequest {
         self
     }
 
+    /// Latency-trace id minted by the gateway, in the last 8 reserved bytes
+    /// (`_pad[1..9]`, body bytes 40..48); 0 = untraced. Engines that predate
+    /// the field never read these bytes.
+    pub fn with_trace_id(mut self, trace_id: i64) -> Self {
+        self._pad[1..9].copy_from_slice(&trace_id.to_le_bytes());
+        self
+    }
+
+    pub fn trace_id(&self) -> i64 {
+        i64::from_le_bytes(self._pad[1..9].try_into().unwrap())
+    }
+
     fn liquidation_ioc(time_in_force: u8, source: u8) -> bool {
         source == Self::FORCED_LIQUIDATION && time_in_force == tif_to_wire(TimeInForce::IOC)
     }

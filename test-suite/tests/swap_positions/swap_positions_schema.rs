@@ -53,9 +53,9 @@ async fn insert_position(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO positions
-           (user_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms)
-         VALUES ($1, 'BTC_USDT', $2, $3, $4, $5, $6)
-         ON CONFLICT (user_id, symbol) DO UPDATE SET
+           (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms)
+         VALUES ($1, instrument_id_of('BTC_USDT'), $2, $3, $4, $5, $6)
+         ON CONFLICT (user_id, instrument_id) DO UPDATE SET
            side = EXCLUDED.side, qty_lots = EXCLUDED.qty_lots,
            entry_price_ticks = EXCLUDED.entry_price_ticks,
            leverage = EXCLUDED.leverage,

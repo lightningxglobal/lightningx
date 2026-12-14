@@ -55,9 +55,9 @@ pub(super) async fn handle_orders(
         "WHERE user_id = $1 AND ($2::text IS NULL OR symbol = $2)
            AND ($3::bigint IS NULL OR id = $3){status_clause}"
     );
-    let count_sql = capped_count_sql(&format!("SELECT 1 FROM orders {filter}"));
+    let count_sql = capped_count_sql(&format!("SELECT 1 FROM orders_readable {filter}"));
     let page_sql = format!(
-        "SELECT * FROM orders {filter} ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5"
+        "SELECT * FROM orders_readable {filter} ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5"
     );
 
     let read = async {

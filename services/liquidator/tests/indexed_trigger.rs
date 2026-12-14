@@ -38,11 +38,11 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
                      VALUES ($1, 100, $2, 0, 'normal', 100, 20)
                      ON CONFLICT (user_id) DO UPDATE SET equity_atoms=100, used_margin_atoms=$2, cash_atoms=100, version=20")
             .bind(user_id).bind(collateral_atoms).execute(&pg).await.unwrap();
-        sqlx::query("INSERT INTO positions (user_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms,
+        sqlx::query("INSERT INTO positions (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms,
                                             cost_atoms, maintenance_atoms)
-                     VALUES ($1, 'BTC_USDT', 'long', 1, 100, 10, $2, 100, 4)")
+                     VALUES ($1, instrument_id_of('BTC_USDT'), 'long', 1, 100, 10, $2, 100, 4)")
             .bind(user_id).bind(collateral_atoms).execute(&pg).await.unwrap();
-        sqlx::query("INSERT INTO isolated_margin_markets (user_id, symbol) VALUES ($1, 'BTC_USDT') ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO isolated_margin_markets (user_id, instrument_id) VALUES ($1, instrument_id_of('BTC_USDT')) ON CONFLICT DO NOTHING")
             .bind(user_id).execute(&pg).await.unwrap();
     }
     let output = RefCell::new(Vec::new());

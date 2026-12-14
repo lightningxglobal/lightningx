@@ -291,10 +291,10 @@ mod tests {
         let (trigger, live) = (base, base + 1);
         const ONE: i64 = 100_000_000;
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                                  price_atoms, quantity_atoms, trigger_price_atoms, trigger_direction, status)
-             VALUES ($1, $3, 'BTC_USDT', 1, 1, 1, 1, $4, $5, $6, 1, 7),
-                    ($2, $3, 'BTC_USDT', 1, 1, 1, 1, $4, $5, NULL, NULL, 2)",
+             VALUES ($1, $3, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, $4, $5, $6, 1, 7),
+                    ($2, $3, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, $4, $5, NULL, NULL, 2)",
         )
         .bind(trigger)
         .bind(live)

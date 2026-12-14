@@ -102,7 +102,7 @@ pub async fn check_position_invariants(pool: &PgPool) -> Result<PositionReport> 
         r#"
         SELECT symbol,
                SUM(CASE side WHEN 'long' THEN qty_lots ELSE -qty_lots END)::bigint AS net
-          FROM positions
+          FROM positions_readable
          GROUP BY symbol
         HAVING SUM(CASE side WHEN 'long' THEN qty_lots ELSE -qty_lots END) <> 0
         "#,

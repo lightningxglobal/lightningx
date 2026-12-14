@@ -37,8 +37,8 @@ fn push_decodes_upsert_into_row() {
     assert_eq!(b.upserts.len(), 1);
     let row = &b.upserts[0];
     assert_eq!(
-        (row.id, row.user_id, row.symbol.as_str()),
-        (42, 7, "BTC_USDT")
+        (row.id, row.user_id, row.instrument_id),
+        (42, 7, lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")) as i32)
     );
     assert_eq!(
         (row.side, row.order_type, row.time_in_force, row.source),

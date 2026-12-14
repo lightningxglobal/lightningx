@@ -123,7 +123,7 @@ async fn settle_in_transaction(
     // The ordinary persistence writer locks positions before risk accounts.
     // Take both users' rows in that order before applying either savepoint.
     let positions: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM positions WHERE symbol=$1 AND user_id=ANY($2)
+        "SELECT user_id FROM positions WHERE instrument_id=instrument_id_of($1) AND user_id=ANY($2)
          ORDER BY user_id FOR UPDATE",
     ).bind(key.symbol).bind(&users[..]).fetch_all(&mut *conn).await?;
     let accounts: Vec<i64> = sqlx::query_scalar(
@@ -141,7 +141,7 @@ async fn settle_in_transaction(
         "SELECT r.user_id,r.version,r.cash_atoms,r.equity_atoms,r.used_margin_atoms,r.status,
                 COALESCE(p.qty_lots,0) AS position_lots,COALESCE(p.cost_atoms,0) AS position_cost_atoms,
                 COALESCE(p.used_margin_atoms,0) AS position_margin_atoms
-         FROM risk_accounts r LEFT JOIN positions p ON p.user_id=r.user_id AND p.symbol=$1
+         FROM risk_accounts r LEFT JOIN positions p ON p.user_id=r.user_id AND p.instrument_id=instrument_id_of($1)
          WHERE r.user_id=ANY($2) ORDER BY (r.user_id=$3) DESC",
     ).bind(key.symbol).bind(&users[..]).bind(bankrupt.user_id).fetch_all(&mut *conn).await?.into_iter();
     let receipt = AdlLedgerReceipt {

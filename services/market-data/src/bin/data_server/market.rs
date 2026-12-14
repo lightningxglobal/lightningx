@@ -213,7 +213,7 @@ pub(super) async fn handle_symbols(State(s): State<AppState>) -> impl IntoRespon
         Ok(v) if !v.is_empty() => v,
         _ => {
             // Fall back to order history for older deployments.
-            sqlx::query_scalar::<_, String>("SELECT DISTINCT symbol FROM orders ORDER BY symbol")
+            sqlx::query_scalar::<_, String>("SELECT DISTINCT symbol FROM orders_readable ORDER BY symbol")
                 .fetch_all(s.db.as_ref())
                 .await
                 .unwrap_or_default()

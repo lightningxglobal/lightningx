@@ -167,8 +167,8 @@ async fn seeded_user(pg: &PgPool, run: &str) -> i64 {
         .await
         .expect("risk account");
         sqlx::query(
-            "INSERT INTO positions (user_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms)
-             VALUES ($1, $2, 'long', $3, $4, 10, $5)",
+            "INSERT INTO positions (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms)
+             VALUES ($1, instrument_id_of($2), 'long', $3, $4, 10, $5)",
         )
         .bind(id)
         .bind(SYMBOL)

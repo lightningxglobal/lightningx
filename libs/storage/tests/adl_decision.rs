@@ -22,8 +22,8 @@ async fn seed(pool: &PgPool, bankrupt: i64, winner: i64, winning_lots: i64) {
          VALUES ($1,5,-5,10,0,3), ($2,100,100+10*$3,10*$3,0,5)",
     ).bind(bankrupt).bind(winner).bind(winning_lots).execute(pool).await.unwrap();
     sqlx::query(
-        "INSERT INTO positions (user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
-         VALUES ($1,'BTC_USDT','long',1,100,10,10,100), ($2,'BTC_USDT','short',$3,100,10,10*$3,100*$3)",
+        "INSERT INTO positions (user_id,instrument_id,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
+         VALUES ($1,instrument_id_of('BTC_USDT'),'long',1,100,10,10,100), ($2,instrument_id_of('BTC_USDT'),'short',$3,100,10,10*$3,100*$3)",
     ).bind(bankrupt).bind(winner).bind(winning_lots).execute(pool).await.unwrap();
     sqlx::query(
         r#"INSERT INTO adl_cases (
@@ -193,7 +193,7 @@ async fn writer_prepares_both_legs_in_order_and_preserves_the_first_book() {
     assert_eq!(prepared_flags(&pool, 2021).await, (false, false));
 
     seed(&pool, 3001, 3004, 1).await;
-    pool.execute("UPDATE positions SET symbol='ETH_USDT' WHERE user_id IN (3001,3004)").await.unwrap();
+    pool.execute("UPDATE positions SET instrument_id=instrument_id_of('ETH_USDT') WHERE user_id IN (3001,3004)").await.unwrap();
     pool.execute("UPDATE adl_cases SET symbol='ETH_USDT' WHERE bankrupt_user_id=3001").await.unwrap();
     let eth = pack_str("ETH_USDT");
     let funding = sequenced(PersistFrame::funding_settled(FundingSettledPayload {
@@ -236,7 +236,7 @@ async fn balances(pool: &PgPool, user_id: i64) -> (i64, i64, i64) {
 
 async fn prepare_paired_case(pool: &PgPool, case: AdlCaseKey<'_>, winner: i64) {
     seed(pool, case.bankrupt_user_id, winner, 1).await;
-    sqlx::query("UPDATE positions SET symbol=$1 WHERE user_id IN ($2,$3)")
+    sqlx::query("UPDATE positions SET instrument_id=instrument_id_of($1) WHERE user_id IN ($2,$3)")
         .bind(case.symbol).bind(case.bankrupt_user_id).bind(winner).execute(pool).await.unwrap();
     sqlx::query(
         r#"UPDATE adl_cases SET symbol=$1,

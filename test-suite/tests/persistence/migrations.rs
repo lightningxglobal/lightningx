@@ -201,9 +201,9 @@ async fn insert_user(pg: &PgPool) -> i64 {
 /// A limit GTC buy from the REST API with the given status and reason.
 async fn insert_order(pg: &PgPool, id: i64, user: i64, status: i16, reason: Option<i16>) {
     sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                              price_atoms, quantity_atoms, status, reason)
-         VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 5000000000000, 1000000, $3, $4)",
+         VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, 5000000000000, 1000000, $3, $4)",
     )
     .bind(id)
     .bind(user)

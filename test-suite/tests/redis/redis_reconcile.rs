@@ -106,9 +106,9 @@ async fn reconcile_drops_orphans_keeps_pg_backed_ids() {
         .unwrap();
     // Seed PG with only the survivor.
     sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                              price_atoms, quantity_atoms, status)
-         VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 7000000000000, 10000000, 2)",
+         VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, 7000000000000, 10000000, 2)",
     )
     .bind(survivor_id)
     .bind(user_id)

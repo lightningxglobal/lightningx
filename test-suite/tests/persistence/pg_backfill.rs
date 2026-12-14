@@ -104,9 +104,9 @@ async fn backfill_inserts_missing_rows_from_redis() {
 
     // Only `id_present` exists in PG.
     sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                              price_atoms, quantity_atoms, status)
-         VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 2, 7100000000000, 5000000, 2)",
+         VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 2, 7100000000000, 5000000, 2)",
     )
     .bind(id_present)
     .bind(user_id)
@@ -143,7 +143,7 @@ async fn backfill_inserts_missing_rows_from_redis() {
     let row: (String, i16, i16, i16, i16, i16, Option<i64>, i64, i64, i16, Option<i16>) = sqlx::query_as(
         "SELECT symbol, side, order_type, time_in_force, flags, source, price_atoms, quantity_atoms,
                 filled_atoms, status, reason
-           FROM orders WHERE id=$1",
+           FROM orders_readable WHERE id=$1",
     )
     .bind(id_missing)
     .fetch_one(&pg)

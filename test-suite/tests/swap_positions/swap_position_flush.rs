@@ -122,7 +122,7 @@ async fn margin_frames_flush_exactly_once() {
 
     let (qty, entry, margin, side): (i64, i64, i64, String) = sqlx::query_as(
         "SELECT qty_lots, entry_price_ticks, used_margin_atoms, side
-           FROM positions WHERE user_id = $1 AND symbol = 'BTC_USDT'",
+           FROM positions_readable WHERE user_id = $1 AND symbol = 'BTC_USDT'",
     )
     .bind(user)
     .fetch_one(&pg)
@@ -245,7 +245,7 @@ async fn position_upsert_flush_persists_liquidation_inputs() {
     let read = || async {
         sqlx::query_as::<_, (i64, i64, i64, i64)>(
             "SELECT maintenance_atoms, bankruptcy_price_ticks, remainder_order_id, remainder_qty_lots
-               FROM positions WHERE user_id = $1 AND symbol = 'BTC_USDT'",
+               FROM positions_readable WHERE user_id = $1 AND symbol = 'BTC_USDT'",
         )
         .bind(user)
         .fetch_one(&pg)

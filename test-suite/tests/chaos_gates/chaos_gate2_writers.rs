@@ -174,7 +174,7 @@ async fn cleanup(pg: &sqlx::PgPool, users: &[i64]) {
         .bind(ORDER_ID_BASE + 20_000_000)
         .execute(pg)
         .await;
-    let _ = sqlx::query("DELETE FROM positions WHERE symbol = $1")
+    let _ = sqlx::query("DELETE FROM positions WHERE instrument_id = instrument_id_of($1)")
         .bind(POS_SYMBOL)
         .execute(pg)
         .await;
@@ -435,7 +435,7 @@ async fn both_writers_killed_pg_redis_journal_agree() {
     // ── S1.7: swap-margin tables converged to the last-written values ───
     for (&user, &expect_qty) in &last_pos {
         let got: Option<i64> =
-            sqlx::query_scalar("SELECT qty_lots FROM positions WHERE user_id = $1 AND symbol = $2")
+            sqlx::query_scalar("SELECT qty_lots FROM positions_readable WHERE user_id = $1 AND symbol = $2")
                 .bind(user)
                 .bind(POS_SYMBOL)
                 .fetch_optional(&pg)

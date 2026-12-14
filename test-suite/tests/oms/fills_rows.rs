@@ -108,7 +108,7 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
     // asserts its own). The OMS boot still restores them, which needs only
     // that their fills agree with their trades.
     sqlx::query(
-        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND symbol = $1",
+        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND instrument_id = instrument_id_of($1)",
     )
     .bind(SYMBOL)
     .execute(&pg)

@@ -182,7 +182,7 @@ async fn upsert_v2_inserts_full_row() {
     let codes: (i64, i16, String, i16, i16, i16, i16, i16, i16, Option<i16>, Option<i16>) = sqlx::query_as(
         "SELECT user_id, trading_account_no, symbol, side, order_type, time_in_force, flags, source,
                 status, reason, trigger_direction
-           FROM orders WHERE id = $1",
+           FROM orders_readable WHERE id = $1",
     )
     .bind(id)
     .fetch_one(&pg)
@@ -426,9 +426,9 @@ async fn untriggered_row_is_never_moved_by_frames() {
     };
     let id = order_id(user_id, 1);
     sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, price_atoms,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, price_atoms,
                              quantity_atoms, trigger_price_atoms, trigger_direction, status)
-         VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 7000000000000, $3, 7100000000000, 1, 7)",
+         VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, 7000000000000, $3, 7100000000000, 1, 7)",
     )
     .bind(id)
     .bind(user_id)

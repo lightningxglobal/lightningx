@@ -359,8 +359,8 @@ def run_case(case, layout, args, directory, aeron_dir):
                     SELECT id, 100000000000, 100000000, 0, 'normal', 100000000000, 1
                       FROM (SELECT generate_series({first_holder}, {first_holder + holders - 1}) id
                             {bench_users}) u;
-                    INSERT INTO positions (user_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, cost_atoms)
-                    SELECT user_id, 'BTC_USDT', 'long', 100000, 10000, 10, 100000000, 1000000000 FROM risk_accounts {only_holders};
+                    INSERT INTO positions (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, cost_atoms)
+                    SELECT user_id, instrument_id_of('BTC_USDT'), 'long', 100000, 10000, 10, 100000000, 1000000000 FROM risk_accounts {only_holders};
                 """)
         if marks_mode:
             publish_mark(10000)

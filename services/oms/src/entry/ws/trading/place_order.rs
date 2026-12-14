@@ -486,9 +486,10 @@ pub(super) async fn ws_place_order(
     // depending on a PostgreSQL sequence that doesn't exist for BIGINT PKs.
     let db_order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
     let db_result = sqlx::query_as::<_, lightning_domain::user::models::DbOrder>(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                              price_atoms, quantity_atoms, filled_atoms, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 1) RETURNING *",
+         VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, $7, $8, $9, 0, 1)
+         RETURNING *, (SELECT symbol FROM symbols WHERE instrument_id = orders.instrument_id) AS symbol",
     )
     .bind(db_order_id)
     .bind(user_id)

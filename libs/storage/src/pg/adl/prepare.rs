@@ -38,7 +38,7 @@ pub(crate) async fn record_preparations(
             FROM locked a JOIN input i ON a.symbol=i.symbol AND a.bankrupt_user_id=i.bankrupt_user_id
               AND a.bankrupt_epoch=i.bankrupt_epoch::numeric AND a.ioc_order_id=i.ioc::numeric
             JOIN risk_accounts r ON r.user_id=i.user_id
-            JOIN positions p ON p.user_id=i.user_id AND p.symbol=i.symbol
+            JOIN positions p ON p.user_id=i.user_id AND p.instrument_id=instrument_id_of(i.symbol)
             WHERE a.decision_epoch=i.decision_epoch::numeric AND a.qty_lots=i.qty_lots
               AND a.settlement_price_ticks=i.price_ticks
               AND CASE WHEN i.bankrupt THEN a.bankrupt_user_id=i.user_id AND a.bankrupt_owner=i.owner

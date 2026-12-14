@@ -55,9 +55,9 @@ pub(crate) async fn fire_trigger_row(
         return Ok(false);
     }
     let inserted = sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, flags, source,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, flags, source,
                              price_atoms, quantity_atoms, filled_atoms, parent_order_id, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, 1)
+         VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, $7, $8, $9, $10, 0, $11, 1)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(child.id)
@@ -168,7 +168,7 @@ pub(crate) async fn load_untriggered(
     )> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, price_atoms, quantity_atoms,
                 trigger_price_atoms, trigger_direction
-           FROM orders WHERE status = 7 AND mod(user_id, $1::bigint) = $2",
+           FROM orders_readable WHERE status = 7 AND mod(user_id, $1::bigint) = $2",
     )
     .bind(i64::from(count))
     .bind(i64::from(shard))
@@ -589,9 +589,9 @@ mod pg_tests {
             (1, 1, Some(50_000 * ONE_USDT))
         };
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                                  price_atoms, quantity_atoms, trigger_price_atoms, trigger_direction, status)
-             VALUES ($1, $2, $3, 1, $4, $5, 1, $6, $7, $8, 1, 7)",
+             VALUES ($1, $2, instrument_id_of($3), 1, $4, $5, 1, $6, $7, $8, 1, 7)",
         )
         .bind(id)
         .bind(user)
@@ -718,9 +718,9 @@ mod pg_tests {
         insert_trigger(&pg, trigger, user, "BTC_USDT", false).await;
         // Another order already holds the child's id (open, not a child).
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                                  price_atoms, quantity_atoms, status)
-             VALUES ($1, $2, 'BTC_USDT', 2, 1, 1, 1, $3, $4, 2)",
+             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 2, 1, 1, 1, $3, $4, 2)",
         )
         .bind(taken)
         .bind(user)

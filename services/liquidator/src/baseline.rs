@@ -60,14 +60,14 @@ pub async fn read_baseline(
     }
 
     let isolated: std::collections::HashSet<(i64, [u8; 16])> =
-        sqlx::query("SELECT user_id, symbol FROM isolated_margin_markets")
+        sqlx::query("SELECT user_id, symbol FROM isolated_margin_markets_readable")
             .fetch_all(&mut *tx).await?
             .into_iter().map(|row| (row.get::<i64, _>(0), pack(&row.get::<String, _>(1)))).collect();
 
     for row in sqlx::query(
         "SELECT user_id, symbol, side, qty_lots, entry_price_ticks, used_margin_atoms, cost_atoms,
                 maintenance_atoms, bankruptcy_price_ticks, remainder_order_id, remainder_qty_lots
-           FROM positions ORDER BY user_id, symbol")
+           FROM positions_readable ORDER BY user_id, symbol")
         .fetch_all(&mut *tx).await?
     {
         let user_id: i64 = row.get(0);

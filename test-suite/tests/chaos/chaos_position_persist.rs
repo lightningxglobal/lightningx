@@ -161,7 +161,7 @@ async fn place_limit(http: &reqwest::Client, token: &str, side: &str, qty: f64) 
 /// (side, qty_lots) of the user's position row, if any.
 async fn pg_position(pg: &sqlx::PgPool, user_email: &str) -> Option<(String, i64)> {
     sqlx::query(
-        "SELECT p.side, p.qty_lots FROM positions p
+        "SELECT p.side, p.qty_lots FROM positions_readable p
            JOIN users u ON u.id = p.user_id
           WHERE u.email = $1 AND p.symbol = $2",
     )
@@ -196,7 +196,7 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
     // our symbol) would distort funding totals and the orphan guard —
     // start clean. Other suites use isolated symbols.
     for sql in [
-        "DELETE FROM positions WHERE symbol = $1",
+        "DELETE FROM positions WHERE instrument_id = instrument_id_of($1)",
         "DELETE FROM funding_history WHERE symbol = $1",
         "DELETE FROM funding_state WHERE symbol = $1",
         "DELETE FROM trades WHERE symbol = $1",

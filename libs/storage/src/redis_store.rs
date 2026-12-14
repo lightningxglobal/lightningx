@@ -504,7 +504,7 @@ pub async fn hydrate_from_pg(
     let t_pg_orders = std::time::Instant::now();
     // 1) Live orders.
     let rows: Vec<lightning_domain::user::models::DbOrder> = sqlx::query_as(&format!(
-        "SELECT * FROM orders WHERE status IN {LIVE_STATUS_SQL}"
+        "SELECT * FROM orders_readable WHERE status IN {LIVE_STATUS_SQL}"
     ))
     .fetch_all(pg)
     .await?;

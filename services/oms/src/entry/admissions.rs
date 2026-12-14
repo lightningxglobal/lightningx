@@ -380,7 +380,7 @@ pub(crate) async fn preload(
     let mut rows = sqlx::query_as::<_, Row>(
         "SELECT id, user_id, client_order_id, symbol, side, order_type, time_in_force, flags, source,
                 price_atoms, quantity_atoms
-           FROM orders WHERE client_order_id IS NOT NULL AND mod(user_id, $1::bigint) = $2
+           FROM orders_readable WHERE client_order_id IS NOT NULL AND mod(user_id, $1::bigint) = $2
           ORDER BY id DESC",
     )
     .bind(count)
@@ -553,9 +553,9 @@ mod tests {
         // Two stored orders: "k" (0.01 at 50000) older, "k2" newer.
         for (offset, coid) in [(0, "k"), (1, "k2")] {
             sqlx::query(
-                "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                      price_atoms, quantity_atoms, client_order_id)
-                 VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 2, 2, 5000000000000, 1000000, $3)",
+                 VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 2, 2, 5000000000000, 1000000, $3)",
             )
             .bind(970_000_000_000 + 2 * user + offset)
             .bind(user)

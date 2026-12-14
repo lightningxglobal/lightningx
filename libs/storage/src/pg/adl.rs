@@ -223,7 +223,7 @@ pub async fn apply_adl_leg(
     ensure!(account == Some((Some(before.cash_atoms), before.equity_atoms, before.used_margin_atoms, 0, before.version)),
         "ADL account ledger baseline changed");
     let position = sqlx::query_as::<_, (String, i64, i64, i64)>(
-        "SELECT side,qty_lots,cost_atoms,used_margin_atoms FROM positions WHERE user_id=$1 AND symbol=$2 FOR UPDATE",
+        "SELECT side,qty_lots,cost_atoms,used_margin_atoms FROM positions WHERE user_id=$1 AND instrument_id=instrument_id_of($2) FOR UPDATE",
     ).bind(posting.user_id).bind(key.symbol).fetch_optional(&mut *tx).await?;
     ensure!(position.as_ref().is_some_and(|(side, qty, cost, margin)|
         (side.as_str(), *qty, *cost, *margin) ==
@@ -231,12 +231,12 @@ pub async fn apply_adl_leg(
         "ADL position ledger baseline changed");
 
     if remaining_lots == 0 {
-        sqlx::query("DELETE FROM positions WHERE user_id=$1 AND symbol=$2")
+        sqlx::query("DELETE FROM positions WHERE user_id=$1 AND instrument_id=instrument_id_of($2)")
             .bind(posting.user_id).bind(key.symbol).execute(&mut *tx).await?;
     } else {
         sqlx::query(
             "UPDATE positions SET qty_lots=$3,cost_atoms=$4,used_margin_atoms=$5,updated_at=NOW()
-             WHERE user_id=$1 AND symbol=$2",
+             WHERE user_id=$1 AND instrument_id=instrument_id_of($2)",
         ).bind(posting.user_id).bind(key.symbol).bind(remaining_lots).bind(remaining_cost).bind(remaining_margin)
             .execute(&mut *tx).await?;
     }

@@ -72,7 +72,7 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     // Clear every row for our symbol, including other suites' leftovers.
     // HYD_TEST is the synthetic symbol this test used before; rows it left
     // behind make the hydrate refuse the unlisted symbol.
-    let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ('BTC_USDT', 'HYD_TEST')")
+    let _ = sqlx::query("DELETE FROM positions WHERE instrument_id IN (SELECT instrument_id FROM symbols WHERE symbol IN ('BTC_USDT', 'HYD_TEST'))")
         .execute(&pg)
         .await;
 

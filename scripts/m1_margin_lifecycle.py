@@ -65,10 +65,10 @@ SELECT json_build_object(
     FROM (SELECT user_id,asset,balance_atoms,frozen_atoms FROM accounts
           WHERE user_id IN ({uids})) a),
   'positions', (SELECT COALESCE(json_agg(p ORDER BY user_id), '[]')
-    FROM (SELECT user_id,side,qty_lots,entry_price_ticks,used_margin_atoms FROM positions
+    FROM (SELECT user_id,side,qty_lots,entry_price_ticks,used_margin_atoms FROM positions_readable
           WHERE user_id IN ({uids}) AND symbol='{SYMBOL}') p),
   'orders', (SELECT COALESCE(json_agg(o ORDER BY id), '[]')
-    FROM (SELECT id,user_id,status,quantity_atoms,filled_atoms FROM orders
+    FROM (SELECT id,user_id,status,quantity_atoms,filled_atoms FROM orders_readable
           WHERE user_id IN ({uids}) AND symbol='{SYMBOL}') o),
   'risk', (SELECT COALESCE(json_agg(r ORDER BY user_id), '[]')
     FROM (SELECT user_id,equity_atoms,used_margin_atoms,order_margin_atoms,status FROM risk_accounts

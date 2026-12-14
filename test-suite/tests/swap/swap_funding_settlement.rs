@@ -45,11 +45,14 @@ async fn seed(pg: &PgPool, user: i64, side: &str, qty: i64) {
 }
 
 async fn seed_in(pg: &PgPool, user: i64, symbol: &str, side: &str, qty: i64) {
+    // Positions name the instrument by id: an unlisted test symbol still needs a `symbols` row.
+    sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ($1, 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING")
+        .bind(symbol).execute(pg).await.expect("seed symbol");
     sqlx::query(
         "INSERT INTO positions
-           (user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
+           (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage,
             used_margin_atoms, cost_atoms)
-         VALUES ($1, $2, $3, $4, 5000000, 10, 1000, 10000)",
+         VALUES ($1, instrument_id_of($2), $3, $4, 5000000, 10, 1000, 10000)",
     )
     .bind(user)
     .bind(symbol)
@@ -85,7 +88,7 @@ async fn fund(pg: &PgPool) -> i64 {
 }
 
 async fn cleanup(pg: &PgPool, users: &[i64]) {
-    let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ($1, $2)")
+    let _ = sqlx::query("DELETE FROM positions WHERE instrument_id IN (instrument_id_of($1), instrument_id_of($2))")
         .bind(SYM)
         .bind(UNLISTED)
         .execute(pg)
@@ -136,7 +139,7 @@ impl Drop for UnlistedRowsGuard {
                     .connect(&url)
                     .await
                 {
-                    let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ($1, $2)")
+                    let _ = sqlx::query("DELETE FROM positions WHERE instrument_id IN (instrument_id_of($1), instrument_id_of($2))")
                         .bind(SYM)
                         .bind(UNLISTED)
                         .execute(&pg)
@@ -337,7 +340,7 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     assert!(error.contains(UNLISTED) || error.contains(SYM), "{error}");
     // Neither FUND_TST nor ZZZ_FUND has SymbolRules; the accounts are what
     // this restart check is about.
-    let _ = sqlx::query("DELETE FROM positions WHERE symbol IN ($1, $2)")
+    let _ = sqlx::query("DELETE FROM positions WHERE instrument_id IN (instrument_id_of($1), instrument_id_of($2))")
         .bind(SYM)
         .bind(UNLISTED)
         .execute(&pg)

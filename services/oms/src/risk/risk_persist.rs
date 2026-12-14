@@ -313,7 +313,7 @@ async fn hydrate_on(
     let rows = sqlx::query(
         "SELECT user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
                 used_margin_atoms, cost_atoms
-           FROM positions",
+           FROM positions_readable",
     )
     .fetch_all(&mut *conn)
     .await?;

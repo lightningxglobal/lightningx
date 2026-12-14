@@ -64,7 +64,7 @@ pub(crate) async fn flush_upserts(
     let mut ids = Vec::with_capacity(n);
     let mut user_ids = Vec::with_capacity(n);
     let mut account_nos = Vec::with_capacity(n);
-    let mut symbols = Vec::with_capacity(n);
+    let mut instruments = Vec::with_capacity(n);
     let mut sides = Vec::with_capacity(n);
     let mut order_types = Vec::with_capacity(n);
     let mut tifs = Vec::with_capacity(n);
@@ -84,7 +84,7 @@ pub(crate) async fn flush_upserts(
         ids.push(r.id);
         user_ids.push(r.user_id);
         account_nos.push(r.trading_account_no);
-        symbols.push(r.symbol.clone());
+        instruments.push(r.instrument_id);
         sides.push(r.side);
         order_types.push(r.order_type);
         tifs.push(r.time_in_force);
@@ -103,7 +103,7 @@ pub(crate) async fn flush_upserts(
 
     let res = sqlx::query(&format!(
         r#"
-        INSERT INTO orders (id, user_id, trading_account_no, symbol, side, order_type,
+        INSERT INTO orders (id, user_id, trading_account_no, instrument_id, side, order_type,
                             time_in_force, flags, source, price_atoms, quantity_atoms,
                             filled_atoms, parent_order_id, status, reason, client_order_id,
                             created_at, updated_at)
@@ -111,7 +111,7 @@ pub(crate) async fn flush_upserts(
             $1::bigint[],
             $2::bigint[],
             $3::smallint[],
-            $4::text[],
+            $4::int[],
             $5::smallint[],
             $6::smallint[],
             $7::smallint[],
@@ -125,7 +125,7 @@ pub(crate) async fn flush_upserts(
             $15::smallint[],
             $16::varchar[],
             $17::timestamptz[]
-        ) AS t(id, user_id, trading_account_no, symbol, side, order_type, time_in_force,
+        ) AS t(id, user_id, trading_account_no, instrument_id, side, order_type, time_in_force,
                flags, source, price_atoms, quantity_atoms, filled_atoms, parent_order_id,
                status, reason, client_order_id, created_at)
         ON CONFLICT (id) DO UPDATE SET
@@ -139,7 +139,7 @@ pub(crate) async fn flush_upserts(
     .bind(&ids)
     .bind(&user_ids)
     .bind(&account_nos)
-    .bind(&symbols)
+    .bind(&instruments)
     .bind(&sides)
     .bind(&order_types)
     .bind(&tifs)
@@ -344,7 +344,7 @@ pub(crate) async fn apply_funding_settlement(
     }
 
     let rows: Vec<(i64, String, i64)> =
-        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE symbol = $1")
+        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE instrument_id = instrument_id_of($1)")
             .bind(&symbol)
             .fetch_all(&mut **tx)
             .await?;
@@ -474,7 +474,7 @@ pub(crate) async fn flush_positions(
     ops: &[PositionOp],
 ) -> anyhow::Result<usize> {
     use std::collections::HashMap;
-    let mut keep: HashMap<(i64, &str), usize> = HashMap::with_capacity(ops.len());
+    let mut keep: HashMap<(i64, i32), usize> = HashMap::with_capacity(ops.len());
     for (i, op) in ops.iter().enumerate() {
         keep.insert(op.key(), i);
     }
@@ -482,7 +482,7 @@ pub(crate) async fn flush_positions(
     keep_idx.sort_unstable();
 
     let mut up_user = Vec::new();
-    let mut up_symbol: Vec<String> = Vec::new();
+    let mut up_instrument: Vec<i32> = Vec::new();
     let mut up_side: Vec<String> = Vec::new();
     let mut up_qty = Vec::new();
     let mut up_entry = Vec::new();
@@ -494,12 +494,12 @@ pub(crate) async fn flush_positions(
     let mut up_rem_id = Vec::new();
     let mut up_rem_qty = Vec::new();
     let mut del_user = Vec::new();
-    let mut del_symbol: Vec<String> = Vec::new();
+    let mut del_instrument: Vec<i32> = Vec::new();
     for i in keep_idx {
         match &ops[i] {
             PositionOp::Upsert {
                 user_id,
-                symbol,
+                instrument_id,
                 side,
                 qty_lots,
                 entry_price_ticks,
@@ -512,7 +512,7 @@ pub(crate) async fn flush_positions(
                 remainder_qty_lots,
             } => {
                 up_user.push(*user_id);
-                up_symbol.push(symbol.clone());
+                up_instrument.push(*instrument_id);
                 up_side.push((*side).to_string());
                 up_qty.push(*qty_lots);
                 up_entry.push(*entry_price_ticks);
@@ -524,9 +524,9 @@ pub(crate) async fn flush_positions(
                 up_rem_id.push(*remainder_order_id);
                 up_rem_qty.push(*remainder_qty_lots);
             }
-            PositionOp::Delete { user_id, symbol } => {
+            PositionOp::Delete { user_id, instrument_id } => {
                 del_user.push(*user_id);
-                del_symbol.push(symbol.clone());
+                del_instrument.push(*instrument_id);
             }
         }
     }
@@ -536,17 +536,17 @@ pub(crate) async fn flush_positions(
         let res = sqlx::query(
             r#"
             INSERT INTO positions
-                (user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
+                (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage,
                  used_margin_atoms, cost_atoms, maintenance_atoms, bankruptcy_price_ticks,
                  remainder_order_id, remainder_qty_lots, updated_at)
             SELECT *, NOW() FROM UNNEST(
-                $1::bigint[], $2::text[], $3::text[], $4::bigint[],
+                $1::bigint[], $2::int[], $3::text[], $4::bigint[],
                 $5::bigint[], $6::smallint[], $7::bigint[], $8::bigint[],
                 $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[]
-            ) AS t(user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
+            ) AS t(user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage,
                    used_margin_atoms, cost_atoms, maintenance_atoms, bankruptcy_price_ticks,
                    remainder_order_id, remainder_qty_lots)
-            ON CONFLICT (user_id, symbol) DO UPDATE SET
+            ON CONFLICT (user_id, instrument_id) DO UPDATE SET
                 side = EXCLUDED.side,
                 qty_lots = EXCLUDED.qty_lots,
                 entry_price_ticks = EXCLUDED.entry_price_ticks,
@@ -561,7 +561,7 @@ pub(crate) async fn flush_positions(
             "#,
         )
         .bind(&up_user)
-        .bind(&up_symbol)
+        .bind(&up_instrument)
         .bind(&up_side)
         .bind(&up_qty)
         .bind(&up_entry)
@@ -582,12 +582,12 @@ pub(crate) async fn flush_positions(
         let res = sqlx::query(
             r#"
             DELETE FROM positions p
-            USING UNNEST($1::bigint[], $2::text[]) AS d(user_id, symbol)
-            WHERE p.user_id = d.user_id AND p.symbol = d.symbol
+            USING UNNEST($1::bigint[], $2::int[]) AS d(user_id, instrument_id)
+            WHERE p.user_id = d.user_id AND p.instrument_id = d.instrument_id
             "#,
         )
         .bind(&del_user)
-        .bind(&del_symbol)
+        .bind(&del_instrument)
         .execute(&mut *conn)
         .await?;
         total += res.rows_affected() as usize;

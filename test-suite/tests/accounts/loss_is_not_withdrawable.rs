@@ -156,7 +156,7 @@ async fn start(
     // Close the former and drop the latter; orders are never deleted.
     // Only this test's symbol (its stack's single SYMBOLS value): other
     // symbols' open orders belong to other tests.
-    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND symbol = $1")
+    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await
@@ -385,7 +385,7 @@ async fn wallet_atoms(pg: &sqlx::PgPool, user: i64) -> i64 {
 }
 
 async fn position_lots(pg: &sqlx::PgPool, user: i64) -> i64 {
-    sqlx::query_scalar("SELECT COALESCE(SUM(qty_lots), 0)::bigint FROM positions WHERE user_id = $1 AND symbol = $2")
+    sqlx::query_scalar("SELECT COALESCE(SUM(qty_lots), 0)::bigint FROM positions_readable WHERE user_id = $1 AND symbol = $2")
         .bind(user)
         .bind(SYMBOL)
         .fetch_one(pg)

@@ -141,7 +141,7 @@ async fn force_mark(http: &reqwest::Client, price: f64) {
 }
 
 async fn victim_qty(pg: &sqlx::PgPool, uid: i64) -> Option<i64> {
-    sqlx::query_scalar("SELECT qty_lots FROM positions WHERE user_id = $1 AND symbol = $2")
+    sqlx::query_scalar("SELECT qty_lots FROM positions_readable WHERE user_id = $1 AND symbol = $2")
         .bind(uid)
         .bind(SYMBOL)
         .fetch_optional(pg)
@@ -174,9 +174,9 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
     for sql in [
-        "DELETE FROM positions WHERE symbol = $1",
+        "DELETE FROM positions WHERE instrument_id = instrument_id_of($1)",
         // Close (never delete) leftover triggers on the symbol.
-        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE symbol = $1 AND status = 7",
+        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE instrument_id = instrument_id_of($1) AND status = 7",
         "DELETE FROM funding_state WHERE symbol = $1",
     ] {
         let _ = sqlx::query(sql).bind(SYMBOL).execute(&pg).await;

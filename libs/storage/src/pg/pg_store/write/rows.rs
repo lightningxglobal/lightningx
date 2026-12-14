@@ -18,7 +18,7 @@ pub(crate) struct UpsertRow {
     pub(crate) id: i64,
     pub(crate) user_id: i64,
     pub(crate) trading_account_no: i16,
-    pub(crate) symbol: String,
+    pub(crate) instrument_id: i32,
     pub(crate) side: i16,
     pub(crate) order_type: i16,
     pub(crate) time_in_force: i16,
@@ -176,7 +176,7 @@ impl SkipCounts {
 pub(crate) enum PositionOp {
     Upsert {
         user_id: i64,
-        symbol: String,
+        instrument_id: i32,
         side: &'static str,
         qty_lots: i64,
         entry_price_ticks: i64,
@@ -190,17 +190,17 @@ pub(crate) enum PositionOp {
     },
     Delete {
         user_id: i64,
-        symbol: String,
+        instrument_id: i32,
     },
 }
 
 impl PositionOp {
-    pub(crate) fn key(&self) -> (i64, &str) {
+    pub(crate) fn key(&self) -> (i64, i32) {
         match self {
             PositionOp::Upsert {
-                user_id, symbol, ..
+                user_id, instrument_id, ..
             }
-            | PositionOp::Delete { user_id, symbol } => (*user_id, symbol.as_str()),
+            | PositionOp::Delete { user_id, instrument_id } => (*user_id, *instrument_id),
         }
     }
 }

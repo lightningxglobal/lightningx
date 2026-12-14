@@ -281,9 +281,9 @@ mod tests {
         let base = 940_000_000_000 + user * 10;
         for (i, (symbol, order_type, tif, status, price)) in rows.iter().enumerate() {
             sqlx::query(
-                "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                      price_atoms, quantity_atoms, filled_atoms)
-                 VALUES ($1, $2, $6, 1, $3, $4, 1, $5, $7, 1000000,
+                 VALUES ($1, $2, instrument_id_of($6), 1, $3, $4, 1, $5, $7, 1000000,
                          CASE WHEN $5 = 4 THEN 1000000 ELSE 0 END)",
             )
             .bind(base + i as i64)
@@ -774,7 +774,7 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(dir) = &execution_dir {
         let active_symbols: Vec<String> =
-            sqlx::query_scalar("SELECT DISTINCT symbol FROM orders WHERE status IN (1, 2, 3)")
+            sqlx::query_scalar("SELECT DISTINCT symbol FROM orders_readable WHERE status IN (1, 2, 3)")
                 .fetch_all(&pool)
                 .await?;
         for symbol in active_symbols {

@@ -83,14 +83,14 @@ impl PgWriteBatch {
                             return false;
                         }
                     };
-                    let Some(symbol) = lightning_transport::wire::instruments::symbol_string(p.instrument_id) else {
+                    if lightning_transport::wire::instruments::symbol_of(p.instrument_id).is_none() {
                         self.skipped += 1;
                         self.skip_counts.payload_decode_failed += 1;
                         return false;
-                    };
+                    }
                     self.position_ops.push(PositionOp::Upsert {
                         user_id: p.user_id,
-                        symbol,
+                        instrument_id: i32::from(p.instrument_id),
                         side,
                         qty_lots: p.qty_lots,
                         entry_price_ticks: p.entry_price_ticks,
@@ -112,14 +112,14 @@ impl PgWriteBatch {
             },
             Some(PersistKind::PositionDelete) => match frame.as_position_delete() {
                 Some(p) => {
-                    let Some(symbol) = lightning_transport::wire::instruments::symbol_string(p.instrument_id) else {
+                    if lightning_transport::wire::instruments::symbol_of(p.instrument_id).is_none() {
                         self.skipped += 1;
                         self.skip_counts.payload_decode_failed += 1;
                         return false;
-                    };
+                    }
                     self.position_ops.push(PositionOp::Delete {
                         user_id: p.user_id,
-                        symbol,
+                        instrument_id: i32::from(p.instrument_id),
                     });
                     true
                 }
@@ -250,12 +250,13 @@ impl PgWriteBatch {
             self.skip_counts.upsert_bad_timestamp += 1;
             return false;
         };
-        // An id the table does not know has no symbol to store.
-        let Some(symbol) = lightning_transport::wire::instruments::symbol_string(p.instrument_id) else {
+        // An id the table does not know is not in `symbols` either: the foreign key would fail the batch.
+        let instrument_id = i32::from(p.instrument_id);
+        if lightning_transport::wire::instruments::symbol_of(p.instrument_id).is_none() {
             self.skipped += 1;
             self.skip_counts.upsert_empty_string += 1;
             return false;
-        };
+        }
         // The table's CHECKs would fail the whole batch on every retry.
         if quantity_atoms <= 0 || price_atoms < 0 || !(0..=quantity_atoms).contains(&filled_atoms) {
             self.skipped += 1;
@@ -281,7 +282,7 @@ impl PgWriteBatch {
             id,
             user_id,
             trading_account_no,
-            symbol,
+            instrument_id,
             side: i16::from(p.side),
             order_type: i16::from(p.order_type),
             time_in_force: i16::from(p.time_in_force),

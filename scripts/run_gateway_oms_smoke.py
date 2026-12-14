@@ -404,9 +404,9 @@ def main():
             sql("""
                 INSERT INTO risk_accounts (user_id, equity_atoms, cash_atoms, used_margin_atoms, order_margin_atoms)
                 VALUES (5,800000000,800000000,1100000000,0), (6,100000000000,100000000000,1100000000,0);
-                INSERT INTO positions(user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
-                VALUES (5,'BTC_USDT','long',1000000,11000,10,1100000000,11000000000),
-                       (6,'BTC_USDT','short',1000000,11000,10,1100000000,11000000000);
+                INSERT INTO positions(user_id,instrument_id,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
+                VALUES (5,instrument_id_of('BTC_USDT'),'long',1000000,11000,10,1100000000,11000000000),
+                       (6,instrument_id_of('BTC_USDT'),'short',1000000,11000,10,1100000000,11000000000);
                 INSERT INTO exchange_config(symbol,maker_fee_bps,taker_fee_bps) VALUES ('BTC_USDT',0,0);
             """)
             if adl_loss:

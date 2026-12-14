@@ -3315,9 +3315,9 @@ mod tests {
         filled_atoms: i64,
     ) {
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                  price_atoms, quantity_atoms, filled_atoms)
-             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 2, $3, $4, $5, $6)",
+             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 2, $3, $4, $5, $6)",
         )
         .bind(id)
         .bind(user)
@@ -3614,9 +3614,9 @@ mod tests {
             (gtc, 1, 1, price),
         ] {
             sqlx::query(
-                "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                      price_atoms, quantity_atoms)
-                 VALUES ($1, $2, 'BTC_USDT', 1, $3, $4, 1, 1, $5, $6)",
+                 VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, $3, $4, 1, 1, $5, $6)",
             )
             .bind(id)
             .bind(user)
@@ -3678,9 +3678,9 @@ mod tests {
         let trigger = boot_order_id();
         // The untriggered row: buy 0.01 limit 50,000, rising at 51,000.
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, price_atoms,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, price_atoms,
                                  quantity_atoms, trigger_price_atoms, trigger_direction, status)
-             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, $3, $4, $5, 1, 7)",
+             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, $3, $4, $5, 1, 7)",
         )
         .bind(trigger)
         .bind(user)
@@ -3841,7 +3841,7 @@ mod tests {
             0,
         )
         .await;
-        sqlx::query("UPDATE orders SET symbol = 'ZZZ_USDT' WHERE id = $1")
+        sqlx::query("UPDATE orders SET instrument_id = instrument_id_of('ZZZ_USDT') WHERE id = $1")
             .bind(order)
             .execute(&pg)
             .await
@@ -4796,7 +4796,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         lightning_domain::counter_shard::counter_shard_count(),
     ));
     let isolated = sqlx::query_as::<_, (i64, String)>(
-        "SELECT user_id, symbol FROM isolated_margin_markets WHERE mod(user_id, $1::bigint) = $2",
+        "SELECT user_id, symbol FROM isolated_margin_markets_readable WHERE mod(user_id, $1::bigint) = $2",
     ).bind(i64::from(transfer_owner.1)).bind(i64::from(transfer_owner.0)).fetch_all(&pool).await?;
     if !isolated.is_empty() {
         anyhow::ensure!(oms_mode && std::env::var("LIQUIDATOR_COMMAND_CHANNEL").is_ok(),

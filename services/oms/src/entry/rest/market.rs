@@ -34,9 +34,9 @@ pub(super) async fn handle_tickers(State(s): State<AppState>) -> impl IntoRespon
 
     let rows = sqlx::query(
         "SELECT s.symbol,
-                MAX(price) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') AS high_24h,
-                MIN(price) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') AS low_24h,
-                SUM(quantity) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') AS vol_24h,
+                MAX(t.price) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours') AS high_24h,
+                MIN(t.price) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours') AS low_24h,
+                SUM(t.quantity) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours') AS vol_24h,
                 (SELECT price FROM trades t2 WHERE t2.instrument_id = t.instrument_id ORDER BY created_at DESC LIMIT 1) AS last_price,
                 (SELECT price FROM trades t3 WHERE t3.instrument_id = t.instrument_id AND t3.created_at > NOW() - INTERVAL '24 hours' ORDER BY created_at ASC LIMIT 1) AS open_24h
          FROM trades t JOIN symbols s ON s.instrument_id = t.instrument_id GROUP BY s.symbol, t.instrument_id ORDER BY s.symbol",

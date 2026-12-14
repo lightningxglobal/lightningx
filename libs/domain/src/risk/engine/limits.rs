@@ -6,9 +6,9 @@ impl RiskEngine {
     /// Uses `accounts.get()` (shared shard read-lock) so concurrent
     /// `release_order_margin` calls on other users in the same shard never block.
     /// Gross open interest for a symbol in lots. O(1).
-    pub fn symbol_open_interest_lots(&self, symbol: &[u8; 16]) -> i64 {
+    pub fn symbol_open_interest_lots(&self, symbol: u16) -> i64 {
         self.symbol_oi_lots
-            .get(symbol)
+            .get(&symbol)
             .map(|v| v.load(Ordering::Relaxed).max(0))
             .unwrap_or(0)
     }
@@ -20,7 +20,7 @@ impl RiskEngine {
     pub fn check_position_limit(
         &self,
         user_id: i64,
-        symbol: &[u8; 16],
+        symbol: u16,
         additional_lots: i64,
         max_position_lots: i64,
     ) -> Result<(), OrderReason> {
@@ -29,7 +29,7 @@ impl RiskEngine {
         }
         let current = self
             .positions
-            .get(&(user_id, *symbol))
+            .get(&(user_id, symbol))
             .map(|p| p.qty_lots)
             .unwrap_or(0);
         if current.saturating_add(additional_lots) > max_position_lots {
@@ -42,7 +42,7 @@ impl RiskEngine {
     /// `max_oi_lots == 0` disables. O(1).
     pub fn check_symbol_oi_limit(
         &self,
-        symbol: &[u8; 16],
+        symbol: u16,
         additional_lots: i64,
         max_oi_lots: i64,
     ) -> Result<(), OrderReason> {
@@ -69,13 +69,13 @@ impl RiskEngine {
     pub fn check_reduce_only(
         &self,
         user_id: i64,
-        symbol: &[u8; 16],
+        symbol: u16,
         order_side: Side,
         qty_lots: i64,
     ) -> Result<i64, OrderReason> {
         let pos = self
             .positions
-            .get(&(user_id, *symbol))
+            .get(&(user_id, symbol))
             .ok_or(OrderReason::ReduceOnlyWouldIncrease)?;
         let reduces = match pos.side {
             PositionSide::Long => order_side == Side::Sell, // sell reduces a long
@@ -90,7 +90,7 @@ impl RiskEngine {
     pub fn check_leverage_tier(
         &self,
         user_id: i64,
-        symbol: &[u8; 16],
+        symbol: u16,
         add_notional_atoms: i64,
         notional_scale: i64,
         tiers: &[(i64, u8)],
@@ -101,7 +101,7 @@ impl RiskEngine {
         }
         let current = self
             .positions
-            .get(&(user_id, *symbol))
+            .get(&(user_id, symbol))
             .map(|p| calc::calc_notional_atoms(p.mark_price_ticks, p.qty_lots, notional_scale))
             .unwrap_or(0);
         let total = current.saturating_add(add_notional_atoms.max(0));

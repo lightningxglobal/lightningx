@@ -83,7 +83,7 @@ impl RiskEngine {
         {
             return None;
         }
-        let symbol = reservation.symbol;
+        let symbol = reservation.instrument_id;
         let user = receipt.user_id;
         let exposed = lots > 0 || self.held_symbols(user).into_iter().any(|held| held != symbol);
         // Marks update the same position before adding their PnL delta to the
@@ -177,10 +177,10 @@ mod tests {
     use crate::symbol_rules::SymbolRules;
     use lightning_model::Side;
 
-    const BTC: [u8; 16] = *b"BTC_USDT\0\0\0\0\0\0\0\0";
-    const ETH: [u8; 16] = *b"ETH_USDT\0\0\0\0\0\0\0\0";
+    const BTC: u16 = 1;
+    const ETH: u16 = 2;
     const HOLD: AdlReservation = AdlReservation {
-        symbol: BTC, bankrupt_user_id: 7, bankrupt_epoch: 1, ioc_order_id: 11, bankrupt: true,
+        instrument_id: BTC, bankrupt_user_id: 7, bankrupt_epoch: 1, ioc_order_id: 11, bankrupt: true,
     };
     const USER: i64 = 7;
 

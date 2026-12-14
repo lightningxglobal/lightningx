@@ -7,10 +7,12 @@ const UID: i64 = 1;
 // One lot at notional_scale 1e6: uPnL in atoms equals the mark move in ticks.
 const SCALE: i64 = 1_000_000;
 
-fn sym(name: &[u8]) -> [u8; 16] {
-    let mut s = [0u8; 16];
-    s[..name.len()].copy_from_slice(name);
-    s
+fn sym(name: &[u8]) -> u16 {
+    match name {
+        b"BTC_USDT" => 1,
+        b"ETH_USDT" => 2,
+        _ => panic!("unknown test instrument"),
+    }
 }
 
 fn engine_with(amount: i64) -> Arc<RiskEngine> {
@@ -20,7 +22,7 @@ fn engine_with(amount: i64) -> Arc<RiskEngine> {
 }
 
 /// Opens a one-lot long at `price` ticks with `margin` atoms of initial margin.
-fn open_long(engine: &RiskEngine, symbol: [u8; 16], price: i64, margin: i64) {
+fn open_long(engine: &RiskEngine, symbol: u16, price: i64, margin: i64) {
     engine.check_and_reserve_margin(UID, margin).unwrap();
     engine.on_fill(UID, symbol, Side::Buy, price, 1, margin, SCALE, 10, 50, 0);
 }
@@ -282,7 +284,7 @@ fn first_mark_ignores_a_fill_seeded_price() {
     // Off-market fill at 2000 seeds mark_prices with 2000.
     open_long(&engine, sym(b"BTC_USDT"), 2000, 100);
     engine.update_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
-    assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1000));
+    assert_eq!(engine.mark_price_ticks(sym(b"BTC_USDT")), Some(1000));
     let view = engine.account_view(UID).unwrap();
     assert_eq!(view.unrealized_pnl, -1000);
     assert_eq!(view.transferable, 4900 - 1000);
@@ -399,14 +401,14 @@ fn a_posted_mark_is_set_directly() {
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
     engine.set_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
     engine.set_mark_price(sym(b"BTC_USDT"), 1200, SCALE);
-    assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1200));
+    assert_eq!(engine.mark_price_ticks(sym(b"BTC_USDT")), Some(1200));
     assert_eq!(engine.account_view(UID).unwrap().unrealized_pnl, 200);
     assert_eq!(engine.accounts.get(&UID).unwrap().unrealized_pnl, 200);
-    assert!(engine.mark_is_posted(&sym(b"BTC_USDT")));
+    assert!(engine.mark_is_posted(sym(b"BTC_USDT")));
     // A depth update afterwards smooths from the posted value.
     engine.update_mark_price(sym(b"BTC_USDT"), 2200, SCALE);
-    assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1300));
-    assert!(!engine.mark_is_posted(&sym(b"BTC_USDT")));
+    assert_eq!(engine.mark_price_ticks(sym(b"BTC_USDT")), Some(1300));
+    assert!(!engine.mark_is_posted(sym(b"BTC_USDT")));
 }
 
 /// A posted mark older than the stale threshold counts as no mark for the
@@ -437,7 +439,7 @@ fn a_stale_posted_mark_counts_as_no_mark() {
         Err(TransferRejectReason::NoMarkPrice)
     );
     // The last mark is still the one liquidation uses.
-    assert_eq!(engine.mark_price_ticks(&sym(b"BTC_USDT")), Some(1000));
+    assert_eq!(engine.mark_price_ticks(sym(b"BTC_USDT")), Some(1000));
 
     engine.set_mark_stale_after_ms(30_000);
     engine.set_mark_price(sym(b"BTC_USDT"), 1000, SCALE);
@@ -452,7 +454,7 @@ fn a_disputed_mark_counts_as_no_mark_until_a_later_accepted_one() {
     let engine = engine_with(1000);
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
     let btc = sym(b"BTC_USDT");
-    let before = engine.mark_dispute_epoch(&btc);
+    let before = engine.mark_dispute_epoch(btc);
     engine.set_mark_price(btc, 1000, SCALE);
     let epoch = engine.dispute_mark(btc);
     for view in [
@@ -485,13 +487,13 @@ fn a_disputed_mark_counts_as_no_mark_until_a_later_accepted_one() {
 fn mark_anchor_falls_back_to_a_holders_entry_price() {
     let engine = engine_with(1000);
     let btc = sym(b"BTC_USDT");
-    assert_eq!(engine.mark_anchor_ticks(&btc), None);
+    assert_eq!(engine.mark_anchor_ticks(btc), None);
     open_long(&engine, btc, 1000, 100);
-    assert_eq!(engine.mark_anchor_ticks(&btc), Some(1000));
+    assert_eq!(engine.mark_anchor_ticks(btc), Some(1000));
     engine.mark_prices.remove(&btc); // as after a hydrate
-    assert_eq!(engine.mark_anchor_ticks(&btc), Some(1000));
+    assert_eq!(engine.mark_anchor_ticks(btc), Some(1000));
     engine.set_mark_price(btc, 1100, SCALE);
-    assert_eq!(engine.mark_anchor_ticks(&btc), Some(1100));
+    assert_eq!(engine.mark_anchor_ticks(btc), Some(1100));
 }
 
 /// Bankruptcy is sticky: the risk tick no longer re-evaluates it. When the
@@ -532,31 +534,31 @@ fn atomic_mark_is_available_for_force_before_projection_without_reopening_admiss
     let engine = RiskEngine::new();
     let symbol = sym(b"BTC_USDT");
     let clock = MarkClock::new(std::time::Instant::now(), 100_000);
-    let feed = std::sync::Arc::new(FeedMarks::new([(65535, symbol)], clock));
+    let feed = std::sync::Arc::new(FeedMarks::new([symbol], clock));
     engine.attach_feed_marks(feed.clone()).unwrap();
     engine.initialize_account(7, 200);
     engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, SCALE, 10, 50, 0);
-    assert_eq!(engine.last_posted_mark_ticks(&symbol), None);
+    assert_eq!(engine.last_posted_mark_ticks(symbol), None);
 
     let fresh = clock.timestamp(std::time::Instant::now());
-    feed.snapshots.publish(65535, Some(100), fresh, 1);
+    feed.snapshots.publish(symbol, Some(100), fresh, 1);
     engine.apply_feed_projection(symbol, SCALE);
     let original_version = engine.accounts.get(&7).unwrap().version.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(engine.liquidation_mark_ticks(&symbol, std::time::Duration::from_secs(5)), Some(100));
+    assert_eq!(engine.liquidation_mark_ticks(symbol, std::time::Duration::from_secs(5)), Some(100));
     // The raw mark cache can already carry the next price during projection.
     engine.force_mark_price_for_test(symbol, 115);
     assert_eq!(engine.account_view(7).unwrap().unrealized_pnl, 0);
 
-    feed.snapshots.publish(65535, Some(110), fresh, 1);
-    assert_eq!(engine.last_posted_mark_ticks(&symbol), Some(110));
-    assert_eq!(engine.liquidation_mark_ticks(&symbol, std::time::Duration::from_secs(5)), None);
+    feed.snapshots.publish(symbol, Some(110), fresh, 1);
+    assert_eq!(engine.last_posted_mark_ticks(symbol), Some(110));
+    assert_eq!(engine.liquidation_mark_ticks(symbol, std::time::Duration::from_secs(5)), None);
     engine.update_external_admission();
     assert_eq!(engine.accounts.get(&7).unwrap().status, RiskStatus::LiquidationPending);
 
     // The new price can return to the previous value while the projection
     // is marked in progress. The ineligible flag still keeps the account guarded.
     engine.dispute_mark(symbol);
-    feed.snapshots.publish(65535, Some(100), fresh, 1);
+    feed.snapshots.publish(symbol, Some(100), fresh, 1);
     engine.update_external_admission();
     assert_eq!(engine.accounts.get(&7).unwrap().status, RiskStatus::LiquidationPending);
     engine.apply_feed_projection(symbol, SCALE);

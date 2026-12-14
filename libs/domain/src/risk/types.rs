@@ -22,7 +22,7 @@ pub enum PositionSide {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdlReservation {
-    pub symbol: [u8; 16],
+    pub instrument_id: u16,
     pub bankrupt_user_id: i64,
     pub bankrupt_epoch: u64,
     pub ioc_order_id: u64,
@@ -190,7 +190,7 @@ impl AccountRiskState {
 #[derive(Debug, Clone)]
 pub struct PositionRiskState {
     pub user_id: i64,
-    pub symbol: [u8; 16],
+    pub instrument_id: u16,
     pub side: PositionSide,
     pub qty_lots: i64,
     /// Cumulative open cost in ATOMS (Σ fill values). PnL is computed
@@ -225,7 +225,7 @@ pub struct AdlEvent {
 #[derive(Debug, Clone)]
 pub struct LiquidationEvent {
     pub user_id: i64,
-    pub symbol: [u8; 16],
+    pub instrument_id: u16,
     pub side: PositionSide,
     pub qty_lots: i64,
     /// The price at which the user is settled (from PositionRiskState::liquidation_price_ticks).

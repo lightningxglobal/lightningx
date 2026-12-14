@@ -26,7 +26,7 @@ impl RiskEngine {
     /// Project one forced close at the agreed price while the OMS holds the
     /// account's state lock. Both legs use the same price and quantity.
     pub fn preview_adl_close(
-        &self, user_id: i64, symbol: [u8; 16], side: PositionSide, qty_lots: i64,
+        &self, user_id: i64, symbol: u16, side: PositionSide, qty_lots: i64,
         settle_ticks: i64, bankrupt: bool, notional_scale: i64, maintenance_rate_bps: i64,
     ) -> Option<AdlClose> {
         if qty_lots <= 0 || settle_ticks <= 0 || notional_scale <= 0 { return None; }
@@ -40,7 +40,7 @@ impl RiskEngine {
             Some(&position), user_id, symbol, close_side, settle_ticks, qty_lots, 0,
             notional_scale, position.leverage, maintenance_rate_bps,
         );
-        let isolated = self.is_isolated(user_id, &symbol);
+        let isolated = self.is_isolated(user_id, symbol);
         if isolated {
             consume_remaining_isolated_margin(remaining_position.as_mut(), &mut released_margin, realized_pnl_atoms);
         }
@@ -68,12 +68,12 @@ impl RiskEngine {
 
     /// After the last cross leg closes, all remaining isolated collateral
     /// stays protected. Return None if the account still has another cross leg.
-    fn other_isolated_collateral(&self, user_id: i64, closing: [u8; 16]) -> Option<i64> {
+    fn other_isolated_collateral(&self, user_id: i64, closing: u16) -> Option<i64> {
         let mut protected = 0;
         for held in self.held_symbols(user_id) {
             if held == closing { continue; }
             let Some(p) = self.positions.get(&(user_id, held)) else { continue };
-            if !self.is_isolated(user_id, &held) { return None; }
+            if !self.is_isolated(user_id, held) { return None; }
             protected += p.initial_margin;
         }
         Some(protected)
@@ -85,7 +85,7 @@ impl RiskEngine {
     pub fn on_fill(
         &self,
         user_id: i64,
-        symbol: [u8; 16],
+        symbol: u16,
         order_side: Side,
         fill_price_ticks: i64,
         fill_qty_lots: i64,
@@ -126,7 +126,7 @@ impl RiskEngine {
     pub fn on_fill_reserved(
         &self,
         user_id: i64,
-        symbol: [u8; 16],
+        symbol: u16,
         order_side: Side,
         fill_price_ticks: i64,
         fill_qty_lots: i64,
@@ -177,7 +177,7 @@ impl RiskEngine {
                 maintenance_rate_bps,
             )
         };
-        let isolated_close = closing && self.is_isolated(user_id, &symbol);
+        let isolated_close = closing && self.is_isolated(user_id, symbol);
         if isolated_close {
             // A flipped leg has its own collateral. A partial reduction
             // consumes the original leg's remaining collateral before insurance.

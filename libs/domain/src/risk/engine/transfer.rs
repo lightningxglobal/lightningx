@@ -71,7 +71,7 @@ impl RiskEngine {
     /// holder index (kept with the positions map by `on_fill` and the
     /// hydrate): O(symbols), not a walk over every user's positions. Only
     /// the index's guards are held while it runs.
-    pub(super) fn held_symbols(&self, user_id: i64) -> SmallVec<[[u8; 16]; 8]> {
+    pub(super) fn held_symbols(&self, user_id: i64) -> SmallVec<[u16; 8]> {
         self.symbol_position_index
             .iter()
             .filter(|holders| holders.value().contains(&user_id))
@@ -85,11 +85,11 @@ impl RiskEngine {
     /// is not stale. The single place that decides "this symbol has a
     /// mark". O(1): two map reads, one after the other; reads the clock
     /// only for a posted mark.
-    fn usable_mark_state(&self, symbol: &[u8; 16]) -> Option<MarkState> {
+    fn usable_mark_state(&self, symbol: u16) -> Option<MarkState> {
         if self.mark_disputed(symbol) {
             return None;
         }
-        let mark = *self.mark_updated_symbols.get(symbol)?;
+        let mark = *self.mark_updated_symbols.get(&symbol)?;
         if mark.source == MarkSource::Posted && self.is_stale(&mark) {
             return None;
         }
@@ -102,7 +102,7 @@ impl RiskEngine {
     /// A position's mark and unrealized PnL from the live mark: what the stored fields hold when
     /// valuation is eager, and the only current value when it is lazy.
     pub fn position_at_mark(&self, position: &PositionRiskState) -> (i64, i64) {
-        match self.mark_updated_symbols.get(&position.symbol).map(|m| *m) {
+        match self.mark_updated_symbols.get(&position.instrument_id).map(|m| *m) {
             Some(mark) => (mark.price_ticks, calc::pnl_from_cost_atoms(position.side, position.qty_lots,
                 position.cost_atoms, mark.price_ticks, mark.notional_scale)),
             None => (position.mark_price_ticks, position.unrealized_pnl),
@@ -113,7 +113,7 @@ impl RiskEngine {
     fn holds_unmarked_symbol(&self, user_id: i64) -> bool {
         self.held_symbols(user_id)
             .iter()
-            .any(|symbol| self.usable_mark_state(symbol).is_none())
+            .any(|symbol| self.usable_mark_state(*symbol).is_none())
     }
 
     /// Unrealized PnL of the user's positions, each revalued at the
@@ -126,7 +126,7 @@ impl RiskEngine {
     /// an account guard; positions are copied out before the mark maps
     /// are read, so no two guards are ever held at once.
     fn positions_upnl(&self, user_id: i64) -> (i64, i64, bool) {
-        let held: SmallVec<[(PositionRiskState, [u8; 16]); 8]> = self
+        let held: SmallVec<[(PositionRiskState, u16); 8]> = self
             .held_symbols(user_id)
             .into_iter()
             .filter_map(|symbol| {
@@ -138,11 +138,11 @@ impl RiskEngine {
         let mut cross_upnl = 0;
         let mut unmarked = false;
         for (pos, symbol) in &held {
-            let valuation = self.usable_mark_state(symbol).and_then(|mark| {
+            let valuation = self.usable_mark_state(*symbol).and_then(|mark| {
                 let price = if self.has_feed_marks() {
                     mark.price_ticks
                 } else {
-                    *self.mark_prices.get(symbol)?
+                    *self.mark_prices.get(&symbol)?
                 };
                 Some((mark.notional_scale, price))
             });
@@ -160,7 +160,7 @@ impl RiskEngine {
                 }
             };
             upnl += pnl;
-            if !self.is_isolated(user_id, symbol) { cross_upnl += pnl; }
+            if !self.is_isolated(user_id, *symbol) { cross_upnl += pnl; }
         }
         (upnl, cross_upnl, unmarked)
     }

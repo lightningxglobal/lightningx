@@ -1,6 +1,6 @@
 use std::time::Instant;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     time::Duration,
 };
@@ -41,34 +41,24 @@ impl MarkClock {
     }
 }
 
-/// Immutable instrument lookup shared by split OMS quote consumers.
+/// Immutable set of instruments with a posted-mark slot, shared by split OMS quote consumers.
 pub struct FeedMarks {
-    by_symbol: HashMap<[u8; 16], u16>,
     pub snapshots: MarkSnapshots,
     pub clock: MarkClock,
 }
 
 impl FeedMarks {
-    pub fn new(ids: impl IntoIterator<Item = (u16, [u8; 16])>, clock: MarkClock) -> Self {
-        let by_symbol: HashMap<_, _> = ids.into_iter().map(|(id, symbol)| (symbol, id)).collect();
-        let snapshots = MarkSnapshots::new(by_symbol.values().copied());
-        Self {
-            by_symbol,
-            snapshots,
-            clock,
-        }
+    pub fn new(ids: impl IntoIterator<Item = u16>, clock: MarkClock) -> Self {
+        let snapshots = MarkSnapshots::new(ids);
+        Self { snapshots, clock }
     }
 
-    pub fn id(&self, symbol: &[u8; 16]) -> Option<u16> {
-        self.by_symbol.get(symbol).copied()
+    pub fn quote(&self, instrument_id: u16) -> Option<MarkSnapshot> {
+        self.snapshots.read(instrument_id)
     }
 
-    pub fn quote(&self, symbol: &[u8; 16]) -> Option<MarkSnapshot> {
-        self.snapshots.read(self.id(symbol)?)
-    }
-
-    pub fn eligible_price(&self, symbol: &[u8; 16], max_age_ms: u64) -> Option<i64> {
-        self.quote(symbol)?
+    pub fn eligible_price(&self, instrument_id: u16, max_age_ms: u64) -> Option<i64> {
+        self.quote(instrument_id)?
             .eligible_price(self.clock.timestamp(Instant::now()), max_age_ms)
     }
 }

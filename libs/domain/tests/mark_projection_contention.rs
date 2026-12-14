@@ -12,7 +12,7 @@ use lightning_model::Side;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const SYMBOL: [u8; 16] = *b"BTC_USDT\0\0\0\0\0\0\0\0";
+const SYMBOL: u16 = 9;
 const SCALE: i64 = 1_000_000;
 
 fn env(name: &str, default: u64) -> u64 {
@@ -55,11 +55,11 @@ fn order_path_latency_while_the_projection_revalues_holders() {
     let lazy = env("LAZY", 0) == 1;
     let engine = RiskEngine::new();
     let clock = lightning_domain::risk::mark_snapshot::MarkClock::new(Instant::now(), 100_000);
-    let feed = std::sync::Arc::new(lightning_domain::risk::mark_snapshot::FeedMarks::new([(9, SYMBOL)], clock));
+    let feed = std::sync::Arc::new(lightning_domain::risk::mark_snapshot::FeedMarks::new([SYMBOL], clock));
     if lazy {
         engine.attach_feed_marks(feed.clone()).unwrap();
         engine.enable_lazy_valuation(vec![(SYMBOL, SCALE)]);
-        feed.snapshots.publish(9, Some(100_000), clock.timestamp(Instant::now()), 1);
+        feed.snapshots.publish(SYMBOL, Some(100_000), clock.timestamp(Instant::now()), 1);
     }
     // Users 1..=holders hold a long position; the workers place orders as the same users, so they
     // read the same shards the projection writes.
@@ -85,7 +85,7 @@ fn order_path_latency_while_the_projection_revalues_holders() {
                     price = if price == 100_000 { 100_010 } else { 100_000 };
                     if lazy {
                         // What the OMS's projection does for a lazy engine: record the mark; workers read the feed's slot.
-                        feed.snapshots.publish(9, Some(price), clock.timestamp(Instant::now()), 1);
+                        feed.snapshots.publish(SYMBOL, Some(price), clock.timestamp(Instant::now()), 1);
                         engine.set_mark_price(SYMBOL, price, SCALE);
                     } else {
                         engine.set_mark_price(SYMBOL, price, SCALE);

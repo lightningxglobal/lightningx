@@ -37,7 +37,7 @@ impl RiskEngine {
     pub fn record_liquidation_remainder(
         &self,
         user_id: i64,
-        symbol: [u8; 16],
+        symbol: u16,
         side: PositionSide,
         remainder: crate::risk::LiquidationRemainder,
     ) {
@@ -87,7 +87,7 @@ impl RiskEngine {
         let lazy_feed = self.feed_marks.get().filter(|_| self.lazy_valuation())
             .zip(self.lazy_symbols.get());
         let now_ms = lazy_feed.map(|(feed, _)| feed.clock.timestamp(Instant::now()));
-        let held: SmallVec<[([u8; 16], i64); 8]> = match lazy_feed {
+        let held: SmallVec<[(u16, i64); 8]> = match lazy_feed {
             Some((_, symbols)) => symbols.iter().copied().collect(),
             None => self.held_symbols(uid).into_iter().map(|symbol| (symbol, 0)).collect(),
         };
@@ -96,7 +96,7 @@ impl RiskEngine {
             held_any = true;
             let mark = match lazy_feed {
                 Some((feed, _)) => {
-                    let quote = feed.quote(&symbol);
+                    let quote = feed.quote(symbol);
                     eligible &= quote.zip(now_ms).is_some_and(|(q, now)| q.eligible_price(now, stale_ms).is_some());
                     quote.and_then(|q| q.price_ticks).map(|price| MarkState {
                         price_ticks: price, notional_scale: scale, at: Instant::now(), source: MarkSource::Posted })
@@ -105,8 +105,8 @@ impl RiskEngine {
                     let mark = self.mark_updated_symbols.get(&symbol).map(|m| *m);
                     eligible &= mark.is_some_and(|mark| mark.source == MarkSource::Posted
                         && mark.at.elapsed().as_millis() <= u128::from(stale_ms)
-                        && self.feed_projection_is_current(&symbol, mark.price_ticks)
-                        && !self.mark_disputed(&symbol));
+                        && self.feed_projection_is_current(symbol, mark.price_ticks)
+                        && !self.mark_disputed(symbol));
                     mark
                 }
             };
@@ -115,7 +115,7 @@ impl RiskEngine {
                 None => p.unrealized_pnl,
             };
             upnl += i128::from(pnl);
-            if self.is_isolated(uid, &symbol) {
+            if self.is_isolated(uid, symbol) {
                 let equity = i128::from(p.initial_margin) + i128::from(pnl);
                 let maint = i128::from(p.maintenance_margin);
                 isolated_equity += equity;
@@ -215,7 +215,7 @@ impl RiskEngine {
     /// without such locks pass `|_| ()`.
     pub fn run_adl<G>(
         &self,
-        symbol: [u8; 16],
+        symbol: u16,
         notional_scale: i64,
         leverage: u8,
         maintenance_rate_bps: i64,
@@ -350,7 +350,7 @@ impl RiskEngine {
     /// transfers out and re-evaluated by the next tick. Returns how many.
     /// O(holders of the symbol) shared reads, like `run_adl`'s own scan
     /// on every tick; a write only for an account it moves.
-    pub fn reprieve_solvent_bankrupts(&self, symbol: [u8; 16]) -> usize {
+    pub fn reprieve_solvent_bankrupts(&self, symbol: u16) -> usize {
         let holders: SmallVec<[i64; 16]> = match self.symbol_position_index.get(&symbol) {
             Some(set) => set.iter().copied().collect(),
             None => return 0,
@@ -382,7 +382,7 @@ impl RiskEngine {
     /// every time a depth snapshot arrives (~10ms cadence).
     ///
     /// EWMA: mark = 0.1 × new_price + 0.9 × old_mark  (α=0.1)
-    pub fn update_mark_price(&self, symbol: [u8; 16], new_price_ticks: i64, notional_scale: i64) {
+    pub fn update_mark_price(&self, symbol: u16, new_price_ticks: i64, notional_scale: i64) {
         if new_price_ticks <= 0 {
             return;
         }
@@ -408,11 +408,11 @@ impl RiskEngine {
 
     /// Sets a posted mark as given, without smoothing: the poster sends an
     /// already-aggregated index. Otherwise as [`Self::update_mark_price`].
-    pub fn set_mark_price(&self, symbol: [u8; 16], price_ticks: i64, notional_scale: i64) {
+    pub fn set_mark_price(&self, symbol: u16, price_ticks: i64, notional_scale: i64) {
         self.set_mark_price_at(symbol, price_ticks, notional_scale, None);
     }
 
-    pub fn set_mark_price_at(&self, symbol: [u8; 16], price_ticks: i64, notional_scale: i64,
+    pub fn set_mark_price_at(&self, symbol: u16, price_ticks: i64, notional_scale: i64,
         observed: Option<std::time::Instant>) {
         if price_ticks <= 0 {
             return;
@@ -421,15 +421,15 @@ impl RiskEngine {
     }
 
     /// Refresh the timestamp of an unchanged authoritative risk-feed quote.
-    pub fn refresh_mark_observation(&self, symbol: &[u8; 16], received: std::time::Instant) {
-        if let Some(mut mark) = self.mark_updated_symbols.get_mut(symbol) {
+    pub fn refresh_mark_observation(&self, symbol: u16, received: std::time::Instant) {
+        if let Some(mut mark) = self.mark_updated_symbols.get_mut(&symbol) {
             mark.at = received;
         }
     }
 
     /// Only observations supplied by the mark feed are eligible for liquidation.
-    pub fn liquidation_mark_ticks(&self, symbol: &[u8; 16], max_age: std::time::Duration) -> Option<i64> {
-        let mark = *self.mark_updated_symbols.get(symbol)?;
+    pub fn liquidation_mark_ticks(&self, symbol: u16, max_age: std::time::Duration) -> Option<i64> {
+        let mark = *self.mark_updated_symbols.get(&symbol)?;
         (mark.at.elapsed() <= max_age
             && !(mark.source == MarkSource::Posted && self.is_stale(&mark))
             && self.feed_projection_is_current(symbol, mark.price_ticks)
@@ -438,15 +438,15 @@ impl RiskEngine {
     }
 
     /// Ordinary forced liquidation can continue from the last accepted feed quote.
-    pub fn last_posted_mark_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {
+    pub fn last_posted_mark_ticks(&self, symbol: u16) -> Option<i64> {
         if let Some(feed) = self.feed_marks.get() {
             return feed.quote(symbol)?.price_ticks;
         }
-        let mark = self.mark_updated_symbols.get(symbol)?;
+        let mark = self.mark_updated_symbols.get(&symbol)?;
         (mark.source == MarkSource::Posted && mark.price_ticks > 0).then_some(mark.price_ticks)
     }
 
-    pub(super) fn feed_projection_is_current(&self, symbol: &[u8; 16], price_ticks: i64) -> bool {
+    pub(super) fn feed_projection_is_current(&self, symbol: u16, price_ticks: i64) -> bool {
         self.feed_marks.get().is_none_or(|feed| {
             feed.eligible_price(symbol, self.mark_stale_after_ms.load(std::sync::atomic::Ordering::Relaxed))
                 == Some(price_ticks)
@@ -454,63 +454,63 @@ impl RiskEngine {
     }
 
     /// Called by the single auxiliary projection task, before its admission pass.
-    pub fn apply_feed_projection(&self, symbol: [u8; 16], notional_scale: i64) {
+    pub fn apply_feed_projection(&self, symbol: u16, notional_scale: i64) {
         let Some(feed) = self.feed_marks.get() else { return };
-        let Some(quote) = feed.quote(&symbol) else { return };
+        let Some(quote) = feed.quote(symbol) else { return };
         let Some(price) = quote.price_ticks else { return };
         let Some(at) = feed.clock.instant(quote.observed_ms) else { return };
         let projected = self.mark_updated_symbols.get(&symbol).map(|mark| *mark);
         let current = projected.is_some_and(|mark| mark.source == MarkSource::Posted && mark.price_ticks == price);
-        let epoch = if current { self.mark_dispute_epoch(&symbol) } else { self.dispute_mark(symbol) };
+        let epoch = if current { self.mark_dispute_epoch(symbol) } else { self.dispute_mark(symbol) };
         if !current {
             self.set_mark_price_at(symbol, price, notional_scale, Some(at));
         } else if projected.is_some_and(|mark| mark.at < at) {
-            self.refresh_mark_observation(&symbol, at);
+            self.refresh_mark_observation(symbol, at);
         }
-        if self.feed_projection_is_current(&symbol, price) {
+        if self.feed_projection_is_current(symbol, price) {
             self.clear_mark_dispute(symbol, epoch);
-        } else if !self.mark_disputed(&symbol) {
+        } else if !self.mark_disputed(symbol) {
             self.dispute_mark(symbol);
         }
     }
 
     /// Whether the symbol's last mark was posted rather than taken from depth.
-    pub fn mark_is_posted(&self, symbol: &[u8; 16]) -> bool {
+    pub fn mark_is_posted(&self, symbol: u16) -> bool {
         if self.feed_marks.get().is_some() {
             return self.last_posted_mark_ticks(symbol).is_some();
         }
         self.mark_updated_symbols
-            .get(symbol)
+            .get(&symbol)
             .is_some_and(|m| m.source == MarkSource::Posted)
     }
 
     /// Whether the symbol's last mark was posted and is older than the
     /// stale threshold.
-    pub fn posted_mark_is_stale(&self, symbol: &[u8; 16]) -> bool {
+    pub fn posted_mark_is_stale(&self, symbol: u16) -> bool {
         self.mark_updated_symbols
-            .get(symbol)
+            .get(&symbol)
             .is_some_and(|m| m.source == MarkSource::Posted && self.is_stale(&m))
     }
 
     /// The price a first posted mark is checked against: the current mark
     /// (a fill seeds it), else the entry price of one holder of the symbol
     /// (hydrated positions seed no mark). None when nobody holds it.
-    pub fn mark_anchor_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {
-        if let Some(mark) = self.mark_prices.get(symbol).map(|v| *v) {
+    pub fn mark_anchor_ticks(&self, symbol: u16) -> Option<i64> {
+        if let Some(mark) = self.mark_prices.get(&symbol).map(|v| *v) {
             return Some(mark);
         }
         // No guard nested: the index guard is dropped before positions.
         let holder = {
-            let holders = self.symbol_position_index.get(symbol)?;
+            let holders = self.symbol_position_index.get(&symbol)?;
             holders.iter().next().copied()?
         };
         self.positions
-            .get(&(holder, *symbol))
+            .get(&(holder, symbol))
             .map(|p| p.entry_price_ticks)
     }
 
     /// Marks the symbol disputed and returns the new dispute epoch.
-    pub fn dispute_mark(&self, symbol: [u8; 16]) -> u64 {
+    pub fn dispute_mark(&self, symbol: u16) -> u64 {
         let mut dispute = self.mark_disputes.entry(symbol).or_insert((0, false));
         dispute.0 += 1;
         dispute.1 = true;
@@ -520,13 +520,13 @@ impl RiskEngine {
     }
 
     /// The current dispute epoch; a mark accepted now carries it.
-    pub fn mark_dispute_epoch(&self, symbol: &[u8; 16]) -> u64 {
-        self.mark_disputes.get(symbol).map_or(0, |d| d.0)
+    pub fn mark_dispute_epoch(&self, symbol: u16) -> u64 {
+        self.mark_disputes.get(&symbol).map_or(0, |d| d.0)
     }
 
     /// Ends the dispute if no new one was raised since the mark carrying
     /// `epoch` was accepted.
-    pub fn clear_mark_dispute(&self, symbol: [u8; 16], epoch: u64) {
+    pub fn clear_mark_dispute(&self, symbol: u16, epoch: u64) {
         if let Some(mut dispute) = self.mark_disputes.get_mut(&symbol)
             && dispute.0 == epoch
         {
@@ -537,8 +537,8 @@ impl RiskEngine {
         }
     }
 
-    pub fn mark_disputed(&self, symbol: &[u8; 16]) -> bool {
-        self.mark_disputes.get(symbol).is_some_and(|d| d.1)
+    pub fn mark_disputed(&self, symbol: u16) -> bool {
+        self.mark_disputes.get(&symbol).is_some_and(|d| d.1)
     }
 
     pub fn set_mark_stale_after_ms(&self, ms: u64) {
@@ -552,7 +552,7 @@ impl RiskEngine {
     /// Records the mark and revalues every holder of the symbol.
     fn apply_mark(
         &self,
-        symbol: [u8; 16],
+        symbol: u16,
         mark_ticks: i64,
         notional_scale: i64,
         source: MarkSource,
@@ -699,7 +699,7 @@ impl RiskEngine {
                 .filter(|e| liq_uids.binary_search(&e.key().0).is_ok())
                 .map(|e| super::super::types::LiquidationEvent {
                     user_id: e.key().0,
-                    symbol: e.key().1,
+                    instrument_id: e.key().1,
                     side: e.value().side,
                     qty_lots: e.value().qty_lots,
                     liq_price_ticks: e.value().liquidation_price_ticks,

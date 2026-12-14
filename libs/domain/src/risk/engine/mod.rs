@@ -11,17 +11,17 @@ use super::types::{
 pub struct RiskEngine {
     feed_marks: std::sync::OnceLock<Arc<super::mark_snapshot::FeedMarks>>,
     // Selected by the account owner before trading starts; absent entries use cross margin.
-    isolated_markets: std::sync::OnceLock<std::collections::HashMap<i64, Vec<[u8; 16]>>>,
+    isolated_markets: std::sync::OnceLock<std::collections::HashMap<i64, Vec<u16>>>,
     pub accounts: DashMap<i64, AccountRiskState>,
-    pub positions: DashMap<(i64, [u8; 16]), PositionRiskState>,
-    pub mark_prices: DashMap<[u8; 16], i64>,
+    pub positions: DashMap<(i64, u16), PositionRiskState>,
+    pub mark_prices: DashMap<u16, i64>,
     // symbol → user_ids with open positions (for mark-price scan in Phase 3).
     // HashSet for O(1) insert/remove in on_fill (hot recv-spin path).
-    pub symbol_position_index: DashMap<[u8; 16], std::collections::HashSet<i64>>,
+    pub symbol_position_index: DashMap<u16, std::collections::HashSet<i64>>,
     /// Gross open interest per symbol in lots: Σ qty_lots over every open
     /// position. Maintained incrementally by on_fill (O(1)); read by the
     /// order-entry OI cap check.
-    pub symbol_oi_lots: DashMap<[u8; 16], AtomicI64>,
+    pub symbol_oi_lots: DashMap<u16, AtomicI64>,
     /// Insurance fund balance in cents.  Positive = surplus absorbed from profitable
     /// liquidations; negative = fund debt from socialised losses. The OMS
     /// runtime keeps only the changes not yet published here and posts them
@@ -32,7 +32,7 @@ pub struct RiskEngine {
     /// with its own price, so presence there proves nothing; transfers out
     /// need every held symbol to be here (and a posted mark to be fresh),
     /// and revalue positions with its scale.
-    pub mark_updated_symbols: DashMap<[u8; 16], MarkState>,
+    pub mark_updated_symbols: DashMap<u16, MarkState>,
     /// Age in ms after which a posted mark no longer counts as a mark for
     /// transfers out and the account view (`MARK_STALE_MS`). Liquidation
     /// keeps using the last mark regardless.
@@ -41,7 +41,7 @@ pub struct RiskEngine {
     /// while it refuses posts as out of band; until a mark accepted after
     /// the latest dispute is applied, the symbol counts as having no mark
     /// for transfers out and the account view. Liquidation ignores it.
-    mark_disputes: DashMap<[u8; 16], (u64, bool)>,
+    mark_disputes: DashMap<u16, (u64, bool)>,
     /// OMS with an external liquidator: a mark change only records the mark. Positions are
     /// valued from the marks when read (`refresh_admission`, `account_view`), so a price
     /// change costs O(1) however many accounts hold the symbol.
@@ -50,7 +50,7 @@ pub struct RiskEngine {
     mark_generation: AtomicU64,
     /// The symbols a lazy-mode account can hold with their notional scale, so admission probes
     /// them instead of walking the holder index, and reads their prices from the feed's atomics.
-    lazy_symbols: std::sync::OnceLock<Vec<([u8; 16], i64)>>,
+    lazy_symbols: std::sync::OnceLock<Vec<(u16, i64)>>,
     /// Origin of the 16 ms buckets in the admission cache key.
     started: Instant,
 }
@@ -75,17 +75,17 @@ pub struct MarkState {
 pub const DEFAULT_MARK_STALE_MS: u64 = 30_000;
 
 impl RiskEngine {
-    pub fn set_isolated_markets(&self, markets: impl IntoIterator<Item = (i64, [u8; 16])>)
+    pub fn set_isolated_markets(&self, markets: impl IntoIterator<Item = (i64, u16)>)
         -> Result<(), &'static str> {
-        let mut by_user = std::collections::HashMap::<i64, Vec<[u8; 16]>>::new();
+        let mut by_user = std::collections::HashMap::<i64, Vec<u16>>::new();
         for (user, symbol) in markets {
             by_user.entry(user).or_default().push(symbol);
         }
         self.isolated_markets.set(by_user).map_err(|_| "margin modes already loaded")
     }
 
-    pub fn is_isolated(&self, user: i64, symbol: &[u8; 16]) -> bool {
-        self.isolated_markets.get().and_then(|m| m.get(&user)).is_some_and(|symbols| symbols.contains(symbol))
+    pub fn is_isolated(&self, user: i64, symbol: u16) -> bool {
+        self.isolated_markets.get().and_then(|m| m.get(&user)).is_some_and(|symbols| symbols.contains(&symbol))
     }
 
     pub fn new() -> Arc<Self> {
@@ -115,7 +115,7 @@ impl RiskEngine {
     /// Switch to valuing positions from the marks when read. Call once at start-up, before
     /// any mark arrives; the stored per-position and per-account uPnL then stay as the last
     /// fill left them (consistent with each other, not current).
-    pub fn enable_lazy_valuation(&self, symbols: Vec<([u8; 16], i64)>) {
+    pub fn enable_lazy_valuation(&self, symbols: Vec<(u16, i64)>) {
         let _ = self.lazy_symbols.set(symbols);
         self.lazy_valuation.store(true, Ordering::Relaxed);
     }
@@ -176,11 +176,11 @@ impl RiskEngine {
         })
     }
 
-    pub fn mark_price_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {
-        self.mark_prices.get(symbol).map(|v| *v)
+    pub fn mark_price_ticks(&self, symbol: u16) -> Option<i64> {
+        self.mark_prices.get(&symbol).map(|v| *v)
     }
 
-    pub fn force_mark_price_for_test(&self, symbol: [u8; 16], price_ticks: i64) {
+    pub fn force_mark_price_for_test(&self, symbol: u16, price_ticks: i64) {
         self.mark_prices.insert(symbol, price_ticks);
     }
 
@@ -224,7 +224,7 @@ impl RiskEngine {
 fn compute_position_update(
     existing: Option<&PositionRiskState>,
     user_id: i64,
-    symbol: [u8; 16],
+    symbol: u16,
     fill_side: PositionSide,
     fill_price_ticks: i64,
     fill_qty_lots: i64,
@@ -247,7 +247,7 @@ fn compute_position_update(
         return (
             Some(PositionRiskState {
                 user_id,
-                symbol,
+                instrument_id: symbol,
                 side: fill_side,
                 qty_lots: fill_qty_lots,
                 cost_atoms: notional, // open cost = fill value
@@ -326,7 +326,7 @@ fn compute_position_update(
         (
             Some(PositionRiskState {
                 user_id,
-                symbol,
+                instrument_id: symbol,
                 side: fill_side,
                 qty_lots: remaining_qty,
                 cost_atoms: notional, // fresh side opens at the fill value

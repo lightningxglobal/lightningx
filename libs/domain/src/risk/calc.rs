@@ -252,7 +252,7 @@ mod adl_amount_tests {
 
         let engine = RiskEngine::new();
         let user = 7;
-        let symbol = [1; 16];
+        let symbol = 1u16;
         let input = AdlCloseInput {
             side: PositionSide::Long, position_lots: 100_000_000, cost_atoms: 100_000_000_000,
             initial_margin_atoms: 1_000_000_000_000, close_lots: 10_000_000,

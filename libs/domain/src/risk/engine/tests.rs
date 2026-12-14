@@ -8,18 +8,12 @@ fn make_engine_with_account(balance_cents: i64) -> (Arc<RiskEngine>, i64) {
     (engine, user_id)
 }
 
-fn btc_sym() -> [u8; 16] {
-    let mut s = [0u8; 16];
-    s[..7].copy_from_slice(b"BTC_USD");
-    s[7] = b'T';
-    s
+fn btc_sym() -> u16 {
+    1
 }
 
-fn eth_sym() -> [u8; 16] {
-    let mut s = [0u8; 16];
-    s[..7].copy_from_slice(b"ETH_USD");
-    s[7] = b'T';
-    s
+fn eth_sym() -> u16 {
+    2
 }
 
 // BTC_USDT notional_scale=1_000_000, default_leverage=10, maintenance_rate_bps=50
@@ -177,7 +171,7 @@ fn setup_with_reserved(balance_atoms: i64) -> (Arc<RiskEngine>, i64) {
 fn open_interest_tracks_position_lifecycle() {
     let (engine, uid) = setup_with_reserved(10_000_000 * A);
     let sym = btc_sym();
-    assert_eq!(engine.symbol_open_interest_lots(&sym), 0);
+    assert_eq!(engine.symbol_open_interest_lots(sym), 0);
 
     // Open long 100k lots → OI 100k.
     engine.on_fill(
@@ -192,7 +186,7 @@ fn open_interest_tracks_position_lifecycle() {
         MAINT_BPS,
         0,
     );
-    assert_eq!(engine.symbol_open_interest_lots(&sym), QTY_LOTS);
+    assert_eq!(engine.symbol_open_interest_lots(sym), QTY_LOTS);
 
     // Add 50k → OI 150k.
     engine
@@ -211,7 +205,7 @@ fn open_interest_tracks_position_lifecycle() {
         0,
     );
     assert_eq!(
-        engine.symbol_open_interest_lots(&sym),
+        engine.symbol_open_interest_lots(sym),
         QTY_LOTS + QTY_LOTS / 2
     );
 
@@ -228,7 +222,7 @@ fn open_interest_tracks_position_lifecycle() {
         MAINT_BPS,
         0,
     );
-    assert_eq!(engine.symbol_open_interest_lots(&sym), QTY_LOTS);
+    assert_eq!(engine.symbol_open_interest_lots(sym), QTY_LOTS);
 
     // Close fully → OI 0.
     engine.on_fill(
@@ -243,7 +237,7 @@ fn open_interest_tracks_position_lifecycle() {
         MAINT_BPS,
         0,
     );
-    assert_eq!(engine.symbol_open_interest_lots(&sym), 0);
+    assert_eq!(engine.symbol_open_interest_lots(sym), 0);
 }
 
 #[test]
@@ -254,15 +248,15 @@ fn position_and_oi_limits_enforced_o1() {
     // Disabled limits always pass.
     assert!(
         engine
-            .check_position_limit(uid, &sym, i64::MAX / 2, 0)
+            .check_position_limit(uid, sym, i64::MAX / 2, 0)
             .is_ok()
     );
-    assert!(engine.check_symbol_oi_limit(&sym, i64::MAX / 2, 0).is_ok());
+    assert!(engine.check_symbol_oi_limit(sym, i64::MAX / 2, 0).is_ok());
 
     // No position yet: order up to the cap passes, beyond fails.
-    assert!(engine.check_position_limit(uid, &sym, 100, 100).is_ok());
+    assert!(engine.check_position_limit(uid, sym, 100, 100).is_ok());
     assert_eq!(
-        engine.check_position_limit(uid, &sym, 101, 100),
+        engine.check_position_limit(uid, sym, 101, 100),
         Err(lightning_model::OrderReason::PositionLimit)
     );
 
@@ -281,28 +275,28 @@ fn position_and_oi_limits_enforced_o1() {
     );
     assert!(
         engine
-            .check_position_limit(uid, &sym, QTY_LOTS / 2, QTY_LOTS + QTY_LOTS / 2)
+            .check_position_limit(uid, sym, QTY_LOTS / 2, QTY_LOTS + QTY_LOTS / 2)
             .is_ok()
     );
     assert!(
         engine
-            .check_position_limit(uid, &sym, QTY_LOTS / 2 + 1, QTY_LOTS + QTY_LOTS / 2)
+            .check_position_limit(uid, sym, QTY_LOTS / 2 + 1, QTY_LOTS + QTY_LOTS / 2)
             .is_err()
     );
 
     // Market-wide OI cap counts everyone's positions.
     assert!(
         engine
-            .check_symbol_oi_limit(&sym, QTY_LOTS, 2 * QTY_LOTS)
+            .check_symbol_oi_limit(sym, QTY_LOTS, 2 * QTY_LOTS)
             .is_ok()
     );
     assert_eq!(
-        engine.check_symbol_oi_limit(&sym, QTY_LOTS + 1, 2 * QTY_LOTS),
+        engine.check_symbol_oi_limit(sym, QTY_LOTS + 1, 2 * QTY_LOTS),
         Err(lightning_model::OrderReason::OpenInterestLimit)
     );
 
     // Saturating add: no overflow panic at extreme values.
-    assert!(engine.check_position_limit(uid, &sym, i64::MAX, 1).is_err());
+    assert!(engine.check_position_limit(uid, sym, i64::MAX, 1).is_err());
 }
 
 #[test]
@@ -801,7 +795,7 @@ fn reduce_only_gate() {
     let (engine, uid) = setup_with_reserved(10_000_000 * A);
     // No position: reduce-only is rejected.
     assert_eq!(
-        engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 10),
+        engine.check_reduce_only(uid, btc_sym(), Side::Sell, 10),
         Err(lightning_model::OrderReason::ReduceOnlyWouldIncrease)
     );
     // Open a LONG 100k.
@@ -819,17 +813,17 @@ fn reduce_only_gate() {
     );
     // A SELL reduces the long → allowed, capped to position size.
     assert_eq!(
-        engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 30_000),
+        engine.check_reduce_only(uid, btc_sym(), Side::Sell, 30_000),
         Ok(30_000)
     );
     assert_eq!(
-        engine.check_reduce_only(uid, &btc_sym(), Side::Sell, 999_999),
+        engine.check_reduce_only(uid, btc_sym(), Side::Sell, 999_999),
         Ok(QTY_LOTS),
         "over-size reduce-only caps to the position"
     );
     // A BUY would INCREASE the long → rejected.
     assert_eq!(
-        engine.check_reduce_only(uid, &btc_sym(), Side::Buy, 10),
+        engine.check_reduce_only(uid, btc_sym(), Side::Buy, 10),
         Err(lightning_model::OrderReason::ReduceOnlyWouldIncrease)
     );
 }
@@ -842,18 +836,18 @@ fn leverage_tier_gate_counts_existing_exposure() {
     let small = 500 * 100_000_000; // $500 notional
     assert!(
         engine
-            .check_leverage_tier(uid, &btc_sym(), small, NOTIONAL_SCALE, &tiers, 10)
+            .check_leverage_tier(uid, btc_sym(), small, NOTIONAL_SCALE, &tiers, 10)
             .is_ok()
     );
     // A $6000 order at 10x exceeds the 5_000-USDT/10x tier → only 5x.
     let big = 6_000 * 100_000_000;
     assert_eq!(
-        engine.check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 10),
+        engine.check_leverage_tier(uid, btc_sym(), big, NOTIONAL_SCALE, &tiers, 10),
         Err(lightning_model::OrderReason::PositionLimit)
     );
     assert!(
         engine
-            .check_leverage_tier(uid, &btc_sym(), big, NOTIONAL_SCALE, &tiers, 5)
+            .check_leverage_tier(uid, btc_sym(), big, NOTIONAL_SCALE, &tiers, 5)
             .is_ok()
     );
     // Existing exposure counts: open $5,000, then even $1 more at 10x trips.
@@ -871,14 +865,14 @@ fn leverage_tier_gate_counts_existing_exposure() {
     );
     assert!(
         engine
-            .check_leverage_tier(uid, &btc_sym(), 100_000_000, NOTIONAL_SCALE, &tiers, 10)
+            .check_leverage_tier(uid, btc_sym(), 100_000_000, NOTIONAL_SCALE, &tiers, 10)
             .is_err(),
         "tier must include current position notional"
     );
     // Disabled tiers always pass.
     assert!(
         engine
-            .check_leverage_tier(uid, &btc_sym(), i64::MAX / 2, NOTIONAL_SCALE, &[], 125)
+            .check_leverage_tier(uid, btc_sym(), i64::MAX / 2, NOTIONAL_SCALE, &[], 125)
             .is_ok()
     );
 }
@@ -1456,7 +1450,7 @@ fn end_to_end_open_hold_liquidate() {
     assert_eq!(events.len(), 1, "should emit exactly one liquidation event");
     let evt = &events[0];
     assert_eq!(evt.user_id, TAKER_ID, "event user_id");
-    assert_eq!(evt.symbol, btc_sym(), "event symbol");
+    assert_eq!(evt.instrument_id, btc_sym(), "event instrument");
     assert_eq!(evt.side, PositionSide::Long, "event side");
     assert_eq!(evt.qty_lots, QTY_LOTS, "event qty");
     // The liq_price_ticks in the event is what the system computed at open
@@ -2397,7 +2391,7 @@ fn adl_reservation_blocks_mutations_and_only_its_own_resolution_releases_it() {
     let (engine, uid) = make_engine_with_account(1_000);
     engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
     engine.set_mark_price(btc_sym(), 100, NOTIONAL_SCALE);
-    let first = AdlReservation { symbol: btc_sym(), ioc_order_id: 3, bankrupt_epoch: 2,
+    let first = AdlReservation { instrument_id: btc_sym(), ioc_order_id: 3, bankrupt_epoch: 2,
         bankrupt_user_id: uid, bankrupt: true };
     let next = AdlReservation { ioc_order_id: 4, ..first };
     assert!(engine.try_reserve_adl_account(uid, first));
@@ -2479,7 +2473,7 @@ mod lazy_valuation {
         use crate::risk::mark_snapshot::{FeedMarks, MarkClock};
         let engine = RiskEngine::new();
         let clock = MarkClock::new(std::time::Instant::now(), 100_000);
-        let feed = Arc::new(FeedMarks::new([(9, btc_sym())], clock));
+        let feed = Arc::new(FeedMarks::new([btc_sym()], clock));
         engine.attach_feed_marks(feed.clone()).unwrap();
         engine.enable_lazy_valuation(vec![(btc_sym(), NOTIONAL_SCALE)]);
         engine.initialize_account(7, 100_000 * A);
@@ -2489,17 +2483,17 @@ mod lazy_valuation {
         // No quote yet: the account is guarded.
         assert_eq!(engine.check_and_reserve_margin(7, 1), Err(lightning_model::OrderReason::AccountRestricted));
         // A healthy quote, published to the slot only; the projection never ran.
-        feed.snapshots.publish(9, Some(5_000_000), now(), 1);
+        feed.snapshots.publish(btc_sym(), Some(5_000_000), now(), 1);
         assert_eq!(engine.mark_updated_symbols.len(), 0);
         assert!(engine.check_and_reserve_margin(7, 1).is_ok());
         engine.release_order_margin(7, 1);
         // The price falls below maintenance: refused with no projection and no sweep.
-        feed.snapshots.publish(9, Some(4_000_000), now(), 1);
+        feed.snapshots.publish(btc_sym(), Some(4_000_000), now(), 1);
         assert_eq!(engine.check_and_reserve_margin(7, 1), Err(lightning_model::OrderReason::AccountRestricted));
         // The feed withdraws the quote (dispute / upstream down): still guarded after recovery of the price only if eligible again.
-        feed.snapshots.publish(9, None, now(), 2);
+        feed.snapshots.publish(btc_sym(), None, now(), 2);
         assert_eq!(engine.check_and_reserve_margin(7, 1), Err(lightning_model::OrderReason::AccountRestricted));
-        feed.snapshots.publish(9, Some(5_000_000), now(), 2);
+        feed.snapshots.publish(btc_sym(), Some(5_000_000), now(), 2);
         assert!(engine.check_and_reserve_margin(7, 1).is_ok());
     }
 }

@@ -32,7 +32,7 @@ pub const RATE_SCALE_E9: i128 = 1_000_000_000;
 pub trait IndexPriceSource: Send + Sync {
     /// Index price in ticks for the symbol, `None` when unavailable
     /// (samples are skipped — never guessed).
-    fn index_price_ticks(&self, symbol: &[u8; 16]) -> Option<i64>;
+    fn index_price_ticks(&self, symbol: u16) -> Option<i64>;
 }
 
 #[derive(Clone, Copy, Debug)]

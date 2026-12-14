@@ -334,7 +334,7 @@ def run_case(case, layout, args, directory, aeron_dir):
                 config = re.sub(pattern, value, config)
             (directory / "beacon.yaml").write_text(config)
             env["TRACER_ENABLED"] = "1"
-            start("beacon", beacon, ["run", "--config", str(directory / "beacon.yaml")])
+            start("beacon", beacon, ["run", "--config", str(directory / "beacon.yaml")], RUST_LOG="info,beacon=debug")
         start("pg-writer")
         wait_for(lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
                  "PG schema", children)

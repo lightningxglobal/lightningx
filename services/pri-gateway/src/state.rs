@@ -82,11 +82,11 @@ impl Gateway {
             if connection.user_id != route.user_id() {
                 return false;
             }
+            // Before the hand-off: the writer task may write the reply before this thread
+            // returns from `try_send`.
+            trace::record(trace::MS_GW_REPLY_QUEUED, trace_id);
             match connection.outgoing.try_send(Reply { payload, trace_id }) {
-                Ok(()) => {
-                    trace::record(trace::MS_GW_REPLY_QUEUED, trace_id);
-                    false
-                }
+                Ok(()) => false,
                 Err(mpsc::error::TrySendError::Closed(_)) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     tracing::warn!(target: LOG_TARGET, connection = id, "Gateway reply queue full");

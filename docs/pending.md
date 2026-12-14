@@ -181,3 +181,12 @@
   3. pg-writer/redis-writer 每 2 秒重载 id 表；新币种上线到重载之间到达的帧会被跳过并计数（skip 计数 payload_decode_failed / upsert_empty_string）。OMS 要求启动时已有 id，通常不会撞上，但没有专门测。
   4. 本次改动后没有重跑 100 万持仓者的性能对比（帧变小、OMS 发帧多一次小表查找，预期不增加延迟，未量化）。
 - 下一步：等用户决定是否把其余帧也改成 id、以及谁来分配 id。
+
+## P-025 补充（2026-12-14）：数据库改存 instrument_id，分三批
+- 第 1 批（持仓、订单、逐仓市场）已做并在 88 验证，代码版本 fix/liquidator-blockers 的 0a219b3 之后的提交（迁移 057；全集 1197/0，冒烟 9/9）。第 2 批（trades、fills、matching_events、funding_*）、第 3 批（klines、adl_cases、engine_snapshots、exchange_config、symbols 及读取方）在做/未做。
+- 与本批相关、验证中发现但不是本批引起的失败（在改动前的 d5fbdc4 上同样失败或属环境问题）：
+  1. `fills_rows`、`oms_mgmt_transfer`、`oms_mark_prices`、`order_lifecycle_rows`、`engine_boot_as_is`：OMS/网关起不来（依赖 Java ArchivingMediaDriver 旧路线），d5fbdc4 上 fills_rows 同样失败。原因未细查。
+  2. `chaos_gate2`：在被其他测试用过的共享库（b13）上卡在 0/3000，d5fbdc4 代码同样失败；全新库上通过。疑似共享库里的残留状态，根因未查。
+  3. `oms_route`（两个）要 `OMS_TEST_AERON_DIR/OMS_TEST_WS_PROBE` 环境变量；`security_auth` 的 Redis 需要密码（NOAUTH）。
+- 下一步：第 2、3 批做完后，逐项查 1、2 的根因。
+

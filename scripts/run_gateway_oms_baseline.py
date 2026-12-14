@@ -283,9 +283,9 @@ def run_case(case, layout, args, directory, aeron_dir):
     else:
         env.pop("WS_PROBE_INTERVAL_US", None)
 
-    def start(name, executable=None, **kwargs):
+    def start(name, executable=None, argv=(), **kwargs):
         with (directory / f"{name}.log").open("w") as log:
-            command = [str(executable or args.bin_dir / name)]
+            command = [str(executable or args.bin_dir / name), *argv]
             pin = os.environ.get("OMS_BENCH_FEED_CPU")
             if pin and name in ("risk-feed", "liquidator"):
                 command = ["taskset", "-c", pin] + command
@@ -318,6 +318,23 @@ def run_case(case, layout, args, directory, aeron_dir):
         wait_for(lambda: sql("SELECT 1") == "1", "PG ready", children)
         start("aeronmd", args.aeronmd)
         wait_for(lambda: (aeron_dir / "cnc.dat").exists(), "Aeron ready", children)
+        # OMS_BENCH_BEACON=<beacon binary>: per-order path tracing (13 checkpoints, gateway to gateway).
+        # Segment percentiles and max per window land in beacon.log (window = OMS_BENCH_BEACON_FLUSH_SECS).
+        if os.environ.get("OMS_BENCH_BEACON"):
+            beacon = Path(os.environ["OMS_BENCH_BEACON"]).resolve()
+            template = Path(os.environ.get("OMS_BENCH_BEACON_CONFIG", beacon.parents[2] / "config/config.yaml"))
+            config = template.read_text()
+            for pattern, value in (
+                (r'(?m)^(\s*media_driver_dir:).*$', f'\\1 "{aeron_dir}"'),
+                (r'(?m)^(\s*flush_interval_secs:).*$', f'\\1 {os.environ.get("OMS_BENCH_BEACON_FLUSH_SECS", "1")}'),
+                (r'(?m)^(\s*bind_address:).*$', f'\\1 "127.0.0.1:{free_ports(1)[0]}"'),
+                (r'(?m)^(\s*level:).*$', '\\1 "info"'),
+                (r'(?m)^(\s*format:).*$', '\\1 "text"'),
+            ):
+                config = re.sub(pattern, value, config)
+            (directory / "beacon.yaml").write_text(config)
+            env["TRACER_ENABLED"] = "1"
+            start("beacon", beacon, ["run", "--config", str(directory / "beacon.yaml")])
         start("pg-writer")
         wait_for(lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
                  "PG schema", children)

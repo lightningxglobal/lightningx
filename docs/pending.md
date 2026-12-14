@@ -207,3 +207,11 @@
   5. 工具与测试客户端（tools/clients 等）最后跟进。
 - 每步开始前先出该步的文件清单和涉及进程，再动手。
 - 代码版本：main ed698d1 之后。
+- P-027 第 1 步清单（2026-12-14 扫描，分支 refactor/internal-instrument-id，工作区 .worktrees/internal-ids，基于 main ed698d1/8c200ae 之后）：
+  - 涉及 `[u8;16]`/pack_str/unpack_str 的文件共 88 个（libs、services、tools、test-suite）。
+  - 1a RiskEngine 内存键（libs/domain/src/risk/engine/mod.rs）：`positions: (i64,[u8;16])`（26 个文件用）、`mark_prices`（7）、`symbol_position_index`（8）、`symbol_oi_lots`（5）、`mark_updated_symbols`（4）、`mark_disputes`（1）、mark_snapshot.rs 的 `by_symbol`。改为 u16 instrument_id；AdlReservation.symbol 同改（进程内）。
+  - 1b OMS 内存表：exchange_config `DashMap<String,_>`、last_depth/last_ticker/last_trade_price/funding_view/trigger_books、live_market `by_symbol`、order_send publishers、market_recv last_mark_update_pub。其中对外 WS/REST 输出处再换回 symbol。
+  - 1c 撮合引擎 `engines: HashMap<String,MatchingEngine>`、uid_maps、boot closes（services/matching-engine main.rs/boot.rs）。
+  - 1d liquidator 内存键与 libs/storage 批处理去重键 `(i64,String)`。
+  - 1 之外保持不动：redis_store 的 hash 字段、metrics 标签、速率限制桶（本就是字符串键）。
+  - 做法：先 1a（编译器带路，不改线格式），每个子步 Mac 目标测试 → 88 全集+冒烟。

@@ -21,6 +21,12 @@ struct Order {
     level: Option<Level>,
     id: Option<u64>,
     canceling: bool,
+    sent_at: Option<Instant>,
+}
+
+struct Batch {
+    clients: Vec<String>,
+    sent_at: Option<Instant>,
 }
 
 // Use the first client ID suffix as the 16-byte gateway batch ID.
@@ -31,7 +37,7 @@ pub fn batch_id(orders: &[(String, Level)]) -> &str {
 #[derive(Default)]
 pub struct Book {
     orders: BTreeMap<String, Order>,
-    batches: BTreeMap<String, Vec<String>>,
+    batches: BTreeMap<String, Batch>,
     last_prices: Option<(i64, i64)>,
     dirty: bool,
     waiting_since: Option<Instant>,
@@ -51,6 +57,7 @@ impl Book {
                 level: same_size.then_some(level),
                 id: Some(id),
                 canceling: false,
+                sent_at: None,
             },
         );
         self.dirty = true;
@@ -136,23 +143,47 @@ impl Book {
                     level: Some((side, price)),
                     id: None,
                     canceling: false,
+                    sent_at: None,
                 },
             );
         }
         for chunk in orders.chunks(BATCH_SIZE) {
             let clients = chunk.iter().map(|(client, _)| client.clone()).collect();
-            self.batches.insert(batch_id(chunk).to_owned(), clients);
+            self.batches.insert(
+                batch_id(chunk).to_owned(),
+                Batch {
+                    clients,
+                    sent_at: None,
+                },
+            );
         }
         self.waiting_since = Some(Instant::now());
         Command::Place { orders }
+    }
+
+    // The reader runs on the same task. Attach the timestamp after the write
+    // so that per-order correlation work stays out of the send path.
+    pub fn sent(&mut self, id: &str, at: Instant) {
+        let batch = self.batches.get_mut(id).expect("outgoing batch");
+        batch.sent_at = Some(at);
+        for client in &batch.clients {
+            if let Some(order) = self.orders.get_mut(client) {
+                order.sent_at = Some(at);
+            }
+        }
     }
 
     pub fn pending_batch(&self, id: &str) -> bool {
         self.batches.contains_key(id)
     }
 
-    pub fn ack(&mut self, batch_id: &str, results: Vec<(u64, OrderStatus)>) -> Result<()> {
-        let clients = self.batches.remove(batch_id).context("no pending batch")?;
+    pub fn ack(
+        &mut self,
+        batch_id: &str,
+        results: Vec<(u64, OrderStatus)>,
+    ) -> Result<Option<Instant>> {
+        let Batch { clients, sent_at } =
+            self.batches.remove(batch_id).context("no pending batch")?;
         ensure!(clients.len() == results.len(), "batch reply count mismatch");
         self.dirty = true;
         for (client, (id, status)) in clients.iter().zip(results) {
@@ -161,22 +192,23 @@ impl Book {
         if self.batches.is_empty() && !self.orders.values().any(|o| o.canceling) {
             self.waiting_since = None;
         }
-        Ok(())
+        Ok(sent_at)
     }
 
-    pub fn update(&mut self, client: Option<&str>, id: u64, status: OrderStatus) -> bool {
+    pub fn update(
+        &mut self,
+        client: Option<&str>,
+        id: u64,
+        status: OrderStatus,
+    ) -> Option<Instant> {
         let key = match client {
             Some(key) => key,
             None => {
-                let Some((key, _)) = self.orders.iter().find(|(_, o)| o.id == Some(id)) else {
-                    return false;
-                };
+                let (key, _) = self.orders.iter().find(|(_, o)| o.id == Some(id))?;
                 &key.clone()
             }
         };
-        let Some(order) = self.orders.get_mut(key) else {
-            return false;
-        };
+        let order = self.orders.get_mut(key)?;
         if status.is_terminal() {
             self.dirty = true;
             if status == OrderStatus::Rejected
@@ -193,8 +225,11 @@ impl Book {
             if self.last_prices.is_none() {
                 self.dirty = true;
             }
+            if status == OrderStatus::Open {
+                return order.sent_at.take();
+            }
         }
-        true
+        None
     }
 }
 

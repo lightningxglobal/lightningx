@@ -55,3 +55,17 @@ cargo run --release --locked -p market-maker-bot
   全成后补足该档。拒单或被动撤销后该合约等待一秒再补单，期间继续撤出过时报价。
 
 运行 `cargo test --locked -p market-maker-bot` 检查报价和委托状态转换。
+
+## 委托时延
+
+机器人每 60 秒通过 tracing 输出上一分钟收到的回报，所有交易对合计。
+每个 `place_orders` 帧在序列化完成、调用 WebSocket 写入前读取单调时钟，
+收到二进制帧时取结束时间。一个批次的委托共用发送时间。
+
+- `event="ack"` 统计 `ORDERS_PLACED` 中成功受理的每笔委托。批量拒单条数
+  通过 `placement refusals` 的 `rejected` 字段单独输出。
+- `event="order_new"` 统计每笔委托首次收到的 `ORDER_UPDATE(Open)`。
+  这段时间从原始发送开始计算。已恢复的挂单、撤单和重复回报均不计入。
+- 两组 HDR Histogram 用纳秒记录，保留三位有效数字，日志输出样本数
+  `samples` 和微秒值 `p50_us`、`p90_us`、`p99_us`、`p99_9_us`、`max_us`。
+  空窗口只输出样本数。跨分钟的回报按接收时间归入对应窗口。

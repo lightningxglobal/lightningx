@@ -27,6 +27,7 @@ async fn shutdown() -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt().with_ansi(false).init();
     let path = env::var("MARKET_MAKER_BOT_CONFIG")?;
     let cfg = Config::parse(&std::fs::read_to_string(path)?)?;
     let token = env::var("MARKET_MAKER_BOT_TOKEN")?;

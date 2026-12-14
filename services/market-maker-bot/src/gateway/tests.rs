@@ -227,3 +227,55 @@ fn below_minimum_bbo_withdraws_both_early_and_late_batches() {
         );
     }
 }
+
+#[test]
+fn measures_first_open_and_each_accepted_entry_even_when_ack_arrives_last() {
+    use super::latency::Receipt;
+    let cfg = config();
+    let pair = &cfg.pairs[0];
+    let mut books = [Book::default()];
+    let mut seq = 1;
+    let req = encode(
+        pair,
+        books[0]
+            .reconcile(pair, Some((BID, BID + TICK)), &mut seq)
+            .unwrap()
+            .unwrap(),
+    );
+    let sent = std::time::Instant::now();
+    let batch = req["batch_id"].as_str().unwrap();
+    books[0].sent(batch, sent);
+    let open = ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+        order_id: 1,
+        client_order_id: Some(
+            lightning_model::ClientOrderId::parse(
+                req["orders"][0]["client_order_id"].as_str().unwrap(),
+            )
+            .unwrap(),
+        ),
+        status: Open,
+        reason: None,
+        filled_qty: 0.0,
+        last_fill_price: 0.0,
+        ts_ms: 1,
+        trade_id: 0,
+    });
+    assert_eq!(
+        handle(&mut books, &open).unwrap(),
+        Some(Receipt::OrderNew(sent))
+    );
+    assert!(handle(&mut books, &open).unwrap().is_none());
+    let mut entries: Vec<_> = (1..40).map(|i| (0, i, Pending, None)).collect();
+    entries.push((0, 0, Rejected, None));
+    let reply = ws_sbe::encode_orders_placed(batch, &entries);
+    assert_eq!(
+        handle(&mut books, &reply).unwrap(),
+        Some(Receipt::Ack {
+            sent,
+            accepted: 39,
+            rejected: 1
+        })
+    );
+    assert!(handle(&mut books, &reply).unwrap().is_none());
+    assert!(handle(&mut books, &open).unwrap().is_none());
+}

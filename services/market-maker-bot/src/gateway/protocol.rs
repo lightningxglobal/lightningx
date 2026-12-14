@@ -1,3 +1,4 @@
+use super::latency::Receipt;
 use crate::{
     book::{BATCH_SIZE, Book, Command, PREFIX, batch_id},
     config::Pair,
@@ -73,7 +74,7 @@ fn place_frame(pair: &Pair, chunk: &[(String, crate::ladder::Level)]) -> Value {
 
 // ORDERS_PLACED has a fixed 16-byte batch ID. Text client IDs have a zero
 // numeric slot, so OMS preserves request order even for partial rejections.
-fn batch_reply(books: &mut [Book], frame: &[u8]) -> Result<()> {
+fn batch_reply(books: &mut [Book], frame: &[u8]) -> Result<Option<Receipt>> {
     const HEADER: usize = 25;
     const ENTRY: usize = 24;
     ensure!(frame.len() >= HEADER, "short ORDERS_PLACED");
@@ -84,42 +85,44 @@ fn batch_reply(books: &mut [Book], frame: &[u8]) -> Result<()> {
         "invalid ORDERS_PLACED"
     );
     let Some(book) = books.iter_mut().find(|book| book.pending_batch(batch_id)) else {
-        return Ok(());
+        return Ok(None);
     };
     let mut results = Vec::with_capacity(count);
+    let mut rejected = 0;
     for row in frame[HEADER..].chunks_exact(ENTRY) {
         let id = u64::from_le_bytes(row[8..16].try_into()?);
         let status = OrderStatus::from_code(row[16]).context("invalid batch status")?;
         ensure!(status.is_terminal() || id > 0, "missing order id");
         if status == OrderStatus::Rejected {
-            eprintln!(
-                "batch {batch_id} entry {} rejected, reason {}",
-                results.len(),
-                row[17]
-            );
+            rejected += 1;
         }
         results.push((id, status));
     }
-    book.ack(batch_id, results)
+    let sent = book.ack(batch_id, results)?;
+    Ok(sent.map(|sent| Receipt::Ack {
+        sent,
+        accepted: count as u64 - rejected,
+        rejected,
+    }))
 }
 
-pub fn handle(books: &mut [Book], frame: &[u8]) -> Result<()> {
+pub fn handle(books: &mut [Book], frame: &[u8]) -> Result<Option<Receipt>> {
     match ws_sbe::decode_msg_type(frame) {
         Some(ws_sbe::ORDER_UPDATE) => {
             let event = ws_sbe::decode_order_update(frame).context("invalid ORDER_UPDATE")?;
             let client = event.client_order_id.as_ref().map(|c| c.as_str());
             for book in books {
-                if book.update(client, event.order_id, event.status) {
-                    break;
+                if let Some(sent) = book.update(client, event.order_id, event.status) {
+                    return Ok(Some(Receipt::OrderNew(sent)));
                 }
             }
         }
-        Some(ws_sbe::ORDERS_PLACED) => batch_reply(books, frame)?,
+        Some(ws_sbe::ORDERS_PLACED) => return batch_reply(books, frame),
         Some(ws_sbe::ERROR_MSG | ws_sbe::AUTH_ERROR) => bail!(
             "gateway error: {}",
             String::from_utf8_lossy(frame.get(2..).unwrap_or_default())
         ),
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }

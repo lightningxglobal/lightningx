@@ -10,6 +10,7 @@ use tokio::{
     time::{self, Instant, timeout},
 };
 
+mod latency;
 mod protocol;
 mod schedule;
 mod startup;
@@ -75,7 +76,8 @@ async fn login(cfg: &Config, token: &str) -> Result<websocket::Socket> {
     Ok(socket)
 }
 
-struct SessionState {
+struct SessionState<'a> {
+    window: &'a std::cell::RefCell<latency::Window>,
     starting: bool,
     seq: u64,
     schedule: Schedule,
@@ -87,18 +89,31 @@ pub async fn run(
     feed: &mut watch::Receiver<Snapshot>,
     mut stopping: watch::Receiver<bool>,
 ) -> Result<()> {
+    let window = std::cell::RefCell::new(latency::Window::new()?);
+    let mut timer = time::interval_at(Instant::now() + latency::PERIOD, latency::PERIOD);
+    timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut state = SessionState {
+        window: &window,
         starting: true,
         seq: u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?,
         schedule: Schedule::new(cfg.pairs.len()),
     };
-    loop {
-        match session(cfg, token, feed, &mut stopping, &mut state).await {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                eprintln!("gateway session: {error:#}");
-                time::sleep(Duration::from_secs(1)).await;
+    let sessions = async {
+        loop {
+            match session(cfg, token, feed, &mut stopping, &mut state).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(%error,"gateway session failed");
+                    time::sleep(Duration::from_secs(1)).await;
+                }
             }
+        }
+    };
+    tokio::pin!(sessions);
+    loop {
+        tokio::select! {
+            result=&mut sessions=>return result,
+            _=timer.tick()=>window.borrow_mut().report(),
         }
     }
 }
@@ -108,7 +123,7 @@ async fn send_changes<W: tokio::io::AsyncWrite + Unpin>(
     books: &mut [Book],
     feed: &watch::Receiver<Snapshot>,
     stopping: &watch::Receiver<bool>,
-    state: &mut SessionState,
+    state: &mut SessionState<'_>,
     writer: &mut fastwebsockets::WebSocketWrite<W>,
 ) -> Result<()> {
     for (index, (pair, book)) in cfg.pairs.iter().zip(books).enumerate() {
@@ -132,7 +147,11 @@ async fn send_changes<W: tokio::io::AsyncWrite + Unpin>(
             let placing = matches!(request, crate::book::Command::Place { .. });
             for payload in protocol::frames(pair, request) {
                 let frame = Frame::text(serde_json::to_vec(&payload)?.into());
+                let sent = std::time::Instant::now();
                 timeout(Duration::from_secs(2), writer.write_frame(frame)).await??;
+                if let Some(batch) = payload["batch_id"].as_str() {
+                    book.sent(batch, sent);
+                }
             }
             if placing {
                 state
@@ -149,7 +168,7 @@ async fn session(
     token: &str,
     feed: &mut watch::Receiver<Snapshot>,
     stopping: &mut watch::Receiver<bool>,
-    state: &mut SessionState,
+    state: &mut SessionState<'_>,
 ) -> Result<()> {
     let mut socket = login(cfg, token).await?;
     let http = reqwest::Client::builder()
@@ -184,10 +203,14 @@ async fn session(
         loop {
             let received = tokio::select! {
                 frame = &mut read => {
-                    let frame = frame?;
                     last_received = Instant::now();
+                    let frame = frame?;
                     match frame.opcode {
-                        OpCode::Binary => handle(&mut books, &frame.payload)?,
+                        OpCode::Binary => {
+                            if let Some(receipt)=handle(&mut books,&frame.payload)? {
+                                state.window.borrow_mut().record(receipt,last_received.into_std());
+                            }
+                        }
                         OpCode::Close => bail!("gateway closed"),
                         OpCode::Ping => {
                             let pong = Frame::pong(frame.payload);

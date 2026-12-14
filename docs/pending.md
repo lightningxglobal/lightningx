@@ -228,3 +228,6 @@
 - 下一步：确认 beacon 服务端/客户端在本机和 88 能起；查 Aeron 帧是否有空位带 order_id 关联；出设计给用户确认后再实现；实现后在 88 对比开/关的撮合批耗时，确认不再出现 276ms 级退化。
 - 进展（2026-12-14，分支 feat/trace-beacon，HEAD 90e4dfd）：13 点全部接通（网关 3、OMS 5、引擎 3 + 网关回路 3，见 README「Per-order latency tracing」）；帧头 v3 +8 字节 trace_id（网关与 OMS 须一起升级，不可回退）；NewOrderRequest._pad[1..9] 带 id；`libs/transport/src/trace.rs` 每线程 rtrb 环 + 排空线程，每点约 22 ns（Mac release）；旧 beacon 客户端改用 LEGACY_TRACER_ENABLED。Mac 用 baseline 脚本 closed-1-spin + beacon 实测：12 段+总段都有分位数和 worst_case_ref，无负时差/丢段。
 - 遗留：①撤单与后续成交推送未追踪（CancelOrderRequest 只剩 4 字节空位）；②旧 `tracer.rs` 与 state.tracer 仍在（只供 liquidator 的 MS_LIQ_* 与旧 desk 路径），确认没人用后再删；③88 上未做开/关追踪器的撮合批耗时对比（旧坑 276ms）；基线脚本只能在 Mac 跑，需用 tools/perf/oms-order-path 的脚本接 beacon；④多网关时 TRACER_INSTANCE_ID 须各不相同；⑤`scripts/run_gateway_oms_baseline.py` 原本写死 instrument_id=65535（迁移已禁），已改为沿用迁移给的 1；⑥Mac 磁盘曾写满（cargo incremental 8.4G + docker build cache 20G，已清）。
+- 88 开关对比（2026-12-15，pre/troff/tron 交错 4 轮，beacon 绑 31 核）：追踪关与改动前延迟、吞吐差在 ±2% 内（p50）；追踪开 p50 +6%（低负载 38.7→41.0µs）到 +24%（c8-i30），吞吐 −2%~−6%；尾部噪声大（他租户占用，36 格重跑）。c8-i12 已过载不可比。未量引擎内撮合批耗时；追踪开额外成本多半来自排空线程+Aeron 发往 beacon（推断，未单独验证）。结论：默认关，开启用于抽样/排查。
+- 下一步（可选）：找吞吐拐点（c8-i16 与 c8-i12 之间加档）；量引擎撮合批耗时；压低排空线程开销。
+

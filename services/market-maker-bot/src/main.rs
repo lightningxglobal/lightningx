@@ -1,12 +1,6 @@
 use anyhow::{Context, Result};
-use std::{
-    env,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-use tokio::{
-    sync::watch,
-    time::{self, timeout},
-};
+use std::{env, time::Duration};
+use tokio::{sync::watch, time::timeout};
 
 mod book;
 mod config;
@@ -37,19 +31,8 @@ async fn main() -> Result<()> {
     let cfg = Config::parse(&std::fs::read_to_string(path)?)?;
     let token = env::var("MARKET_MAKER_BOT_TOKEN")?;
     let mut feed = feed::subscribe(&cfg)?;
-    let mut seq = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
-    let (stop, mut stopping) = watch::channel(false);
-    let run = async {
-        loop {
-            match gateway::session(&cfg, &token, &mut feed, &mut stopping, &mut seq).await {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    eprintln!("gateway session: {error:#}");
-                    time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
-    };
+    let (stop, stopping) = watch::channel(false);
+    let run = gateway::run(&cfg, &token, &mut feed, stopping);
     tokio::pin!(run);
     tokio::select! {
         result = &mut run => result,

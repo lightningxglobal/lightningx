@@ -7,12 +7,16 @@
     {
       "external": {"exchange":"binance","symbol":"BTCUSDT","instrument_type":"linear_perpetual"},
       "symbol": "BTC_USDT",
+      "levels_per_side": 20,
+      "quote_interval_ms": 0,
       "step_ticks": 1,
       "quantity": "0.001"
     },
     {
       "external": {"exchange":"okx","symbol":"ETH-USDT-SWAP","instrument_type":"linear_perpetual"},
       "symbol": "ETH_USDT",
+      "levels_per_side": 20,
+      "quote_interval_ms": 0,
       "step_ticks": 5,
       "quantity": "0.01"
     }

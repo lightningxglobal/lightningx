@@ -6,22 +6,24 @@ use lightning_domain::{
 use lightning_model::Side;
 
 pub type Level = (Side, i64);
-pub const DEPTH: i64 = 20;
 
 impl Pair {
-    pub fn ladder(&self, bid: i64, ask: i64) -> Vec<Level> {
+    pub fn quotable(&self, prices: Option<(i64, i64)>) -> Option<(i64, i64)> {
+        prices.filter(|&(bid, ask)| self.quote_grid(bid, ask).is_some())
+    }
+
+    fn quote_grid(&self, bid: i64, ask: i64) -> Option<(i64, i64, i64)> {
         if bid <= 0 || ask <= bid {
-            return vec![];
+            return None;
         }
         let tick = SymbolRules::for_symbol(&self.symbol).price_tick_atoms;
         let step = self.step_ticks * tick;
         let bid = bid / tick * tick;
-        let Some(ask) = ((ask - 1) / tick + 1).checked_mul(tick) else {
-            return vec![];
-        };
-        let span = (DEPTH - 1) * step;
+        let ask = ((ask - 1) / tick + 1).checked_mul(tick)?;
+        let depth = i64::from(self.levels_per_side);
+        let span = (depth - 1) * step;
         if bid <= span || ask.checked_add(span).is_none() {
-            return vec![];
+            return None;
         }
 
         if validate_order_shape(
@@ -32,9 +34,16 @@ impl Pair {
         )
         .is_err()
         {
-            return vec![];
+            return None;
         }
-        (0..DEPTH)
+        Some((bid, ask, step))
+    }
+
+    pub fn ladder(&self, bid: i64, ask: i64) -> Vec<Level> {
+        let Some((bid, ask, step)) = self.quote_grid(bid, ask) else {
+            return vec![];
+        };
+        (0..i64::from(self.levels_per_side))
             .flat_map(|i| [(Side::Buy, bid - i * step), (Side::Sell, ask + i * step)])
             .collect()
     }

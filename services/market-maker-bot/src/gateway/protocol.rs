@@ -1,5 +1,5 @@
 use crate::{
-    book::{Book, Command, PREFIX},
+    book::{BATCH_SIZE, Book, Command, PREFIX, batch_id},
     config::Pair,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -18,42 +18,57 @@ pub struct RestOrder {
     quantity: String,
 }
 
+impl RestOrder {
+    pub fn owned(&self) -> bool {
+        self.client_order_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(PREFIX))
+    }
+
+    pub fn id(&self) -> Result<u64> {
+        self.order_id.parse().context("invalid order ID")
+    }
+}
+
+pub fn cancel(ids: &[u64]) -> Value {
+    json!({"type":"batch_cancel","order_ids":ids})
+}
+
 pub fn restore(book: &mut Book, pair: &Pair, rows: Vec<RestOrder>) -> Result<()> {
-    for row in rows {
-        let Some(client) = row.client_order_id.filter(|id| id.starts_with(PREFIX)) else {
-            continue;
-        };
+    for row in rows.into_iter().filter(RestOrder::owned) {
+        let id = row.id()?;
+        let client = row.client_order_id.context("missing client ID")?;
         let side = Side::from_name(&row.side).context("invalid side")?;
         let price = AmountAtoms::from_decimal_str(row.price.as_deref().context("missing price")?)?;
         let quantity = AmountAtoms::from_decimal_str(&row.quantity)?;
-        book.adopt(
-            client,
-            row.order_id.parse()?,
-            (side, price.atoms()),
-            quantity == pair.quantity,
-        );
+        book.adopt(client, id, (side, price.atoms()), quantity == pair.quantity);
     }
     Ok(())
 }
 
-pub fn encode(pair: &Pair, command: Command) -> Value {
+pub fn frames(pair: &Pair, command: Command) -> Vec<Value> {
     match command {
-        Command::Cancel(ids) => json!({"type":"batch_cancel","order_ids":ids}),
-        Command::Place { batch_id, orders } => {
-            let quantity = pair.quantity.to_decimal_string();
-            let entries: Vec<_> = orders
-                .into_iter()
-                .map(|(client, (side, price))| {
-                    json!({
-                        "symbol":pair.symbol, "side":side.name(), "client_order_id":client,
-                        "order_type":"limit", "time_in_force":"post_only",
-                        "price":AmountAtoms::from_atoms(price).to_decimal_string(), "qty":quantity,
-                    })
-                })
-                .collect();
-            json!({"type":"place_orders","batch_id":batch_id,"orders":entries})
-        }
+        Command::Cancel(ids) => ids.chunks(BATCH_SIZE).map(cancel).collect(),
+        Command::Place { orders } => orders
+            .chunks(BATCH_SIZE)
+            .map(|chunk| place_frame(pair, chunk))
+            .collect(),
     }
+}
+
+fn place_frame(pair: &Pair, chunk: &[(String, crate::ladder::Level)]) -> Value {
+    let quantity = pair.quantity.to_decimal_string();
+    let entries: Vec<_> = chunk
+        .iter()
+        .map(|(client, (side, price))| {
+            json!({
+                "symbol": pair.symbol, "side": side.name(), "client_order_id": client,
+                "order_type": "limit", "time_in_force": "post_only",
+                "price": AmountAtoms::from_atoms(*price).to_decimal_string(), "qty": quantity,
+            })
+        })
+        .collect();
+    json!({"type":"place_orders","batch_id":batch_id(chunk),"orders":entries})
 }
 
 // ORDERS_PLACED has a fixed 16-byte batch ID. Text client IDs have a zero
@@ -68,10 +83,7 @@ fn batch_reply(books: &mut [Book], frame: &[u8]) -> Result<()> {
         frame.len() == HEADER + ENTRY * count,
         "invalid ORDERS_PLACED"
     );
-    let Some(book) = books
-        .iter_mut()
-        .find(|book| book.pending_batch() == Some(batch_id))
-    else {
+    let Some(book) = books.iter_mut().find(|book| book.pending_batch(batch_id)) else {
         return Ok(());
     };
     let mut results = Vec::with_capacity(count);
@@ -88,7 +100,7 @@ fn batch_reply(books: &mut [Book], frame: &[u8]) -> Result<()> {
         }
         results.push((id, status));
     }
-    book.ack(results)
+    book.ack(batch_id, results)
 }
 
 pub fn handle(books: &mut [Book], frame: &[u8]) -> Result<()> {

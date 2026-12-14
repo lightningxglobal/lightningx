@@ -9,14 +9,12 @@ use lightning_model::OrderStatus;
 use crate::{config::Pair, ladder::Level};
 
 pub const PREFIX: &str = "mm-bot-";
+pub const BATCH_SIZE: usize = 40;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum Command {
     Cancel(Vec<u64>),
-    Place {
-        batch_id: String,
-        orders: Vec<(String, Level)>,
-    },
+    Place { orders: Vec<(String, Level)> },
 }
 
 struct Order {
@@ -25,15 +23,15 @@ struct Order {
     canceling: bool,
 }
 
-struct Batch {
-    id: String,
-    clients: Vec<String>,
+// Use the first client ID suffix as the 16-byte gateway batch ID.
+pub fn batch_id(orders: &[(String, Level)]) -> &str {
+    &orders[0].0[PREFIX.len()..]
 }
 
 #[derive(Default)]
 pub struct Book {
     orders: BTreeMap<String, Order>,
-    batch: Option<Batch>,
+    batches: BTreeMap<String, Vec<String>>,
     last_prices: Option<(i64, i64)>,
     dirty: bool,
     waiting_since: Option<Instant>,
@@ -65,12 +63,7 @@ impl Book {
         prices: Option<(i64, i64)>,
         seq: &mut u64,
     ) -> Result<Option<Command>> {
-        ensure!(
-            !self.timed_out(),
-            "{} order response timed out",
-            pair.symbol
-        );
-        if self.batch.is_some() {
+        if !self.batches.is_empty() && prices.is_some() {
             return Ok(None);
         }
         let retry_due = self
@@ -90,7 +83,7 @@ impl Book {
         Ok(self.diff(&levels, seq))
     }
 
-    fn timed_out(&self) -> bool {
+    pub fn timed_out(&self) -> bool {
         self.waiting_since
             .is_some_and(|t| t.elapsed() >= RESPONSE_TIMEOUT)
     }
@@ -103,7 +96,11 @@ impl Book {
             if order.canceling {
                 pending = true;
             } else if !order.level.is_some_and(|level| missing.remove(&level)) {
-                cancel.push(order.id.expect("batch acknowledged"));
+                let Some(id) = order.id else {
+                    pending = true;
+                    continue;
+                };
+                cancel.push(id);
                 order.canceling = true;
             }
         }
@@ -111,7 +108,7 @@ impl Book {
             self.waiting_since.get_or_insert_with(Instant::now);
             return Some(Command::Cancel(cancel));
         }
-        if pending {
+        if pending || !self.batches.is_empty() {
             return None;
         }
         self.waiting_since = None;
@@ -128,46 +125,42 @@ impl Book {
         missing: &HashSet<Level>,
         seq: &mut u64,
     ) -> Command {
-        let mut clients = Vec::with_capacity(missing.len());
         let mut orders = Vec::with_capacity(missing.len());
-        let batch_id = format!("{seq:016x}");
         for &(side, price) in target.iter().filter(|level| missing.contains(level)) {
             let client = format!("{PREFIX}{seq:016x}");
             *seq += 1;
             orders.push((client.clone(), (side, price)));
             self.orders.insert(
-                client.clone(),
+                client,
                 Order {
                     level: Some((side, price)),
                     id: None,
                     canceling: false,
                 },
             );
-            clients.push(client);
         }
-        self.batch = Some(Batch {
-            id: batch_id.clone(),
-            clients,
-        });
+        for chunk in orders.chunks(BATCH_SIZE) {
+            let clients = chunk.iter().map(|(client, _)| client.clone()).collect();
+            self.batches.insert(batch_id(chunk).to_owned(), clients);
+        }
         self.waiting_since = Some(Instant::now());
-        Command::Place { batch_id, orders }
+        Command::Place { orders }
     }
 
-    pub fn pending_batch(&self) -> Option<&str> {
-        self.batch.as_ref().map(|batch| batch.id.as_str())
+    pub fn pending_batch(&self, id: &str) -> bool {
+        self.batches.contains_key(id)
     }
 
-    pub fn ack(&mut self, results: Vec<(u64, OrderStatus)>) -> Result<()> {
-        let batch = self.batch.take().context("no pending batch")?;
-        ensure!(
-            batch.clients.len() == results.len(),
-            "batch reply count mismatch"
-        );
+    pub fn ack(&mut self, batch_id: &str, results: Vec<(u64, OrderStatus)>) -> Result<()> {
+        let clients = self.batches.remove(batch_id).context("no pending batch")?;
+        ensure!(clients.len() == results.len(), "batch reply count mismatch");
         self.dirty = true;
-        for (client, (id, status)) in batch.clients.iter().zip(results) {
+        for (client, (id, status)) in clients.iter().zip(results) {
             self.update(Some(client), id, status);
         }
-        self.waiting_since = None;
+        if self.batches.is_empty() && !self.orders.values().any(|o| o.canceling) {
+            self.waiting_since = None;
+        }
         Ok(())
     }
 
@@ -192,8 +185,14 @@ impl Book {
                 self.retry_after = Some(Instant::now() + Duration::from_secs(1));
             }
             self.orders.remove(key);
+            if self.orders.is_empty() && self.batches.is_empty() {
+                self.waiting_since = None;
+            }
         } else {
             order.id = Some(id);
+            if self.last_prices.is_none() {
+                self.dirty = true;
+            }
         }
         true
     }

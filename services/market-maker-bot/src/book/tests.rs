@@ -22,7 +22,7 @@ fn shift_keeps_38_ids_and_waits_for_terminals() {
     };
     assert_eq!(orders.len(), 40);
     assert!(book.reconcile(pair, shift, &mut seq).unwrap().is_none());
-    book.ack(placed(40)).unwrap();
+    book.ack("0000000000000001", placed(40)).unwrap();
     assert!(book.reconcile(pair, first, &mut seq).unwrap().is_none());
     let Some(Command::Cancel(ids)) = book.reconcile(pair, shift, &mut seq).unwrap() else {
         panic!()
@@ -50,7 +50,7 @@ fn early_fill_does_not_revive_and_partial_keeps_priority() {
         panic!()
     };
     book.update(Some(&orders[0].0), 1, Filled);
-    book.ack(placed(2)).unwrap();
+    book.ack("0000000000000001", placed(2)).unwrap();
     book.update(None, 2, PartiallyFilled);
     let Some(Command::Place { orders, .. }) = book.diff(&levels, &mut seq) else {
         panic!()
@@ -65,7 +65,8 @@ fn reject_does_not_block_cancelling_other_side() {
     let mut seq = 1;
     let levels = [(Buy, BID), (Sell, BID + TICK)];
     book.diff(&levels, &mut seq).unwrap();
-    book.ack(vec![(0, Rejected), (42, Pending)]).unwrap();
+    book.ack("0000000000000001", vec![(0, Rejected), (42, Pending)])
+        .unwrap();
     assert!(book.diff(&levels, &mut seq).is_none());
     let Some(Command::Cancel(ids)) = book.diff(&[], &mut seq) else {
         panic!()
@@ -78,7 +79,7 @@ fn newer_bbo_supersedes_intermediate_levels_while_canceling() {
     let mut book = Book::default();
     let mut seq = 1;
     book.diff(&[(Buy, BID)], &mut seq).unwrap();
-    book.ack(placed(1)).unwrap();
+    book.ack("0000000000000001", placed(1)).unwrap();
     assert!(book.diff(&[(Buy, BID + TICK)], &mut seq).is_some());
     let latest = [(Buy, BID + 2 * TICK)];
     assert!(book.diff(&latest, &mut seq).is_none());

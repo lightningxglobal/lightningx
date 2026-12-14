@@ -5,6 +5,12 @@ use serde_json::Value;
 const BID: i64 = 5_000_000_000_000;
 const TICK: i64 = 1_000_000;
 
+fn encode(pair: &crate::config::Pair, command: crate::book::Command) -> Value {
+    let mut frames = protocol::frames(pair, command);
+    assert_eq!(frames.len(), 1);
+    frames.pop().unwrap()
+}
+
 fn placed(request: &Value) -> Vec<u8> {
     let results = request["orders"]
         .as_array()
@@ -106,4 +112,118 @@ fn independent_pairs_ignore_repeats_and_replenish_only_filled_side() {
         .unwrap();
     let cancel = encode(&cfg.pairs[1], cancel);
     assert_eq!(cancel["order_ids"].as_array().unwrap().len(), 40);
+}
+
+#[test]
+fn startup_cancels_owned_orders_across_symbols_even_if_prices_overlap() {
+    let rows = [
+        ("BTC_USDT", Some("mm-bot-123")),
+        ("ETH_USDT", Some("mm-bot-124")),
+        ("SOL_USDT", Some("manual")),
+        ("BTC_USDT", None),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (symbol, client))| {
+        serde_json::from_value(json!({
+            "order_id":(index+1).to_string(),"client_order_id":client,"symbol":symbol,
+            "side":"buy","price":"50000","quantity":"0.001"
+        }))
+        .unwrap()
+    })
+    .collect();
+    let ids = startup::owned_ids(rows).unwrap();
+    assert_eq!(ids, [1, 2]);
+}
+
+#[test]
+fn startup_waits_for_every_terminal_and_ignores_batch_acceptance() {
+    let mut pending = std::collections::HashSet::from([1, 2]);
+    startup::on_reply(&mut pending, &ws_sbe::encode_batch_cancel_ok(2)).unwrap();
+    for (id, status, left) in [
+        (1, PartiallyFilled, 2),
+        (1, Canceled, 1),
+        (3, Filled, 1),
+        (2, Filled, 0),
+    ] {
+        let reply = ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+            order_id: id,
+            status,
+            reason: None,
+            client_order_id: None,
+            filled_qty: 0.0,
+            last_fill_price: 0.0,
+            ts_ms: 1,
+            trade_id: 1,
+        });
+        startup::on_reply(&mut pending, &reply).unwrap();
+        assert_eq!(pending.len(), left);
+    }
+}
+
+#[test]
+fn twenty_one_levels_split_and_ack_in_reverse_order() {
+    let mut cfg = config();
+    let p = &mut cfg.pairs[0];
+    p.levels_per_side = 21;
+    let mut book = Book::default();
+    let mut seq = 1;
+    let prices = Some((BID, BID + TICK));
+    let request = book.reconcile(p, prices, &mut seq).unwrap().unwrap();
+    let frames = protocol::frames(p, request);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["orders"].as_array().unwrap().len(), 40);
+    assert_eq!(frames[1]["orders"].as_array().unwrap().len(), 2);
+    for frame in frames.iter().rev() {
+        handle(std::slice::from_mut(&mut book), &placed(frame)).unwrap();
+        assert!(book.reconcile(p, prices, &mut seq).unwrap().is_none());
+    }
+    let cancel = book.reconcile(p, None, &mut seq).unwrap().unwrap();
+    let canceled: usize = protocol::frames(p, cancel)
+        .iter()
+        .map(|v| v["order_ids"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(canceled, 42);
+}
+
+#[test]
+fn quote_interval_waits_for_latest_bbo_but_does_not_hold_stale_cancels() {
+    let start = Instant::now();
+    let due = start + Duration::from_millis(100);
+    let mut schedule = Schedule::new(2);
+    schedule.record(0, start, 100);
+    assert_eq!(schedule.next_deadline(start), Some(due));
+    assert!(schedule.waiting(0, start, true));
+    assert!(!schedule.waiting(1, start, true));
+    assert!(!schedule.waiting(0, start, false));
+    assert!(!schedule.waiting(0, due, true));
+    assert_eq!(schedule.next_deadline(due), None);
+}
+
+#[test]
+fn below_minimum_bbo_withdraws_both_early_and_late_batches() {
+    let mut cfg = config();
+    let pair = &mut cfg.pairs[0];
+    pair.levels_per_side = 21;
+    let mut book = Book::default();
+    let mut seq = 1;
+    let request = book
+        .reconcile(pair, Some((BID, BID + TICK)), &mut seq)
+        .unwrap()
+        .unwrap();
+    let frames = protocol::frames(pair, request);
+    let now = Instant::now();
+    let mut schedule = Schedule::new(1);
+    schedule.record(0, now, 60000);
+    let prices = pair.quotable(Some((100 * TICK, 101 * TICK)));
+    assert_eq!(prices, None);
+    assert!(!schedule.waiting(0, now, prices.is_some()));
+    for (frame, count) in frames.iter().zip([40, 2]) {
+        handle(std::slice::from_mut(&mut book), &placed(frame)).unwrap();
+        let cancel = book.reconcile(pair, prices, &mut seq).unwrap().unwrap();
+        assert_eq!(
+            encode(pair, cancel)["order_ids"].as_array().unwrap().len(),
+            count
+        );
+    }
 }

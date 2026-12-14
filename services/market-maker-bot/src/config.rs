@@ -1,4 +1,3 @@
-use crate::ladder::DEPTH;
 use anyhow::{Context, Result, ensure};
 use external_data::Market;
 use lightning_domain::{money::AmountAtoms, symbol_rules::SymbolRules};
@@ -21,8 +20,16 @@ pub struct Pair {
     pub external: Market,
     pub symbol: String,
     pub step_ticks: i64,
+    #[serde(default = "default_levels")]
+    pub levels_per_side: u32,
+    #[serde(default)]
+    pub quote_interval_ms: u64,
     #[serde(deserialize_with = "parse_quantity")]
     pub quantity: AmountAtoms,
+}
+
+fn default_levels() -> u32 {
+    20
 }
 
 fn parse_quantity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AmountAtoms, D::Error> {
@@ -58,7 +65,14 @@ impl Config {
             let rules = SymbolRules::try_for_symbol(&p.symbol)
                 .with_context(|| format!("unknown symbol {}", p.symbol))?;
             ensure!(
-                p.step_ticks > 0 && p.step_ticks <= i64::MAX / rules.price_tick_atoms / DEPTH,
+                p.levels_per_side > 0,
+                "levels_per_side must be positive for {}",
+                p.symbol
+            );
+            ensure!(
+                p.step_ticks > 0
+                    && p.step_ticks
+                        <= i64::MAX / rules.price_tick_atoms / i64::from(p.levels_per_side),
                 "invalid step_ticks for {}",
                 p.symbol
             );
@@ -84,6 +98,7 @@ fn invalid_settings_fail_before_trading() {
         ("BTC_USDT", "UNKNOWN"),
         ("0.001", "0.00000001"),
         ("step_ticks\": 1", "step_ticks\": 0"),
+        ("levels_per_side\": 20", "levels_per_side\": 0"),
         ("poll_ms\": 25", "poll_ms\": 0"),
     ] {
         assert!(Config::parse(&sample.replace(from, to)).is_err());

@@ -50,14 +50,13 @@ const POS_SYMBOL: &str = "W3CHAOS"; // isolated from other suites
 
 fn trade_frame(seq: u64) -> PersistFrame {
     let mut f = PersistFrame::trade_insert_v2(TradeInsertV2Payload {
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trade_id: (ORDER_ID_BASE + seq as i64) as u64,
         buy_order_id: ORDER_ID_BASE + seq as i64,
         sell_order_id: ORDER_ID_BASE + seq as i64 + 10_000_000,
         price_atoms: 10_000_000_000,
         quantity_atoms: 100_000,
         taker_side: 1,
-        _pad: [0; 7],
         ts_ms: 1_700_000_000_000 + seq as i64,
     });
     f.publisher_id = PUBLISHER_ID;

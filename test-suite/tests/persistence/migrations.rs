@@ -322,9 +322,9 @@ async fn migration_041_drops_trigger_orders_and_refuses_existing_rows() {
 
 async fn insert_trade(pg: &PgPool, trade_id: i64, taker_side: i16) {
     sqlx::query(
-        "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
+        "INSERT INTO trades (instrument_id, trade_id, buy_order_id, sell_order_id, taker_side,
                              price_atoms, quantity_atoms)
-         VALUES ('BTC_USDT', $1, 11, 12, $2, 5000000000000, 1000000)",
+         VALUES (instrument_id_of('BTC_USDT'), $1, 11, 12, $2, 5000000000000, 1000000)",
     )
     .bind(trade_id)
     .bind(taker_side)
@@ -353,7 +353,7 @@ async fn migration_042_refuses_existing_trades() {
         .to_string();
     assert!(error.contains("wipe the database before 042"), "{error}");
 
-    let kept: Vec<(String, i64)> = sqlx::query_as("SELECT symbol, trade_id FROM trades")
+    let kept: Vec<(String, i64)> = sqlx::query_as("SELECT symbol, trade_id FROM trades_readable")
         .fetch_all(&pg)
         .await
         .unwrap();
@@ -403,9 +403,9 @@ async fn fills_readable_names() {
         for liquidity in &liquidities {
             trade_id += 1;
             sqlx::query(
-                "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side,
+                "INSERT INTO fills (instrument_id, trade_id, liquidity, order_id, user_id, side,
                                     price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
-                 VALUES ('BTC_USDT', $1, $2, 11, 7, $3, 5000000000000, 1000000, -5, 0, NOW())",
+                 VALUES (instrument_id_of('BTC_USDT'), $1, $2, 11, 7, $3, 5000000000000, 1000000, -5, 0, NOW())",
             )
             .bind(trade_id)
             .bind(i16::from(liquidity.code()))
@@ -435,7 +435,7 @@ async fn fills_readable_names() {
         assert_eq!(name, side.name());
     }
     let rows: Vec<lightning_domain::user::models::DbFill> =
-        sqlx::query_as("SELECT * FROM fills ORDER BY trade_id")
+        sqlx::query_as("SELECT * FROM fills_readable ORDER BY trade_id")
             .fetch_all(&pg)
             .await
             .unwrap();
@@ -451,9 +451,9 @@ async fn fills_readable_names() {
     assert_eq!(got, (1, 1, 1, -5, 0));
     // The same (symbol, trade_id, liquidity) cannot be stored twice.
     let duplicate = sqlx::query(
-        "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side,
+        "INSERT INTO fills (instrument_id, trade_id, liquidity, order_id, user_id, side,
                             price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
-         VALUES ('BTC_USDT', 1, 1, 99, 7, 1, 5000000000000, 1000000, 0, 0, NOW())",
+         VALUES (instrument_id_of('BTC_USDT'), 1, 1, 99, 7, 1, 5000000000000, 1000000, 0, 0, NOW())",
     )
     .execute(&pg)
     .await;

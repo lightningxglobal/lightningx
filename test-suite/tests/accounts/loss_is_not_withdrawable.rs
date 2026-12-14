@@ -161,7 +161,7 @@ async fn start(
         .execute(&pg)
         .await
         .expect("close leftover open orders");
-    sqlx::query("DELETE FROM funding_state WHERE symbol = $1")
+    sqlx::query("DELETE FROM funding_state WHERE instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await

@@ -120,8 +120,8 @@ async fn prerequisites(control_port: u16) -> Option<(PgPool, DriverGuard, DrillG
     // the symbol's trades and fills so this run's ids are free: test-DB-only
     // action, under the drill lock.
     for sql in [
-        "DELETE FROM fills WHERE symbol = $1",
-        "DELETE FROM trades WHERE symbol = $1",
+        "DELETE FROM fills WHERE instrument_id = instrument_id_of($1)",
+        "DELETE FROM trades WHERE instrument_id = instrument_id_of($1)",
     ] {
         sqlx::query(sql)
             .bind(SYMBOL)
@@ -286,7 +286,7 @@ async fn fills_of(pg: &PgPool, trade_id: i64) -> [Fill; 2] {
     loop {
         let rows: Vec<(i16, i64, i64, i16, i64, i64, i64, i64)> = sqlx::query_as(
             "SELECT liquidity, order_id, user_id, side, price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms
-               FROM fills WHERE symbol = $1 AND trade_id = $2 ORDER BY liquidity",
+               FROM fills_readable WHERE symbol = $1 AND trade_id = $2 ORDER BY liquidity",
         )
         .bind(SYMBOL)
         .bind(trade_id)
@@ -323,7 +323,7 @@ async fn trade_row(pg: &PgPool, trade_id: i64) -> (i64, i64, i16, i64, i64) {
     loop {
         let row: Option<(i64, i64, i16, i64, i64)> = sqlx::query_as(
             "SELECT buy_order_id, sell_order_id, taker_side, price_atoms, quantity_atoms
-               FROM trades WHERE symbol = $1 AND trade_id = $2",
+               FROM trades_readable WHERE symbol = $1 AND trade_id = $2",
         )
         .bind(SYMBOL)
         .bind(trade_id)
@@ -533,7 +533,7 @@ async fn scenario(
     fees += m.fee_atoms + t.fee_atoms;
     expect_fund(pg, fund_before, fees, "trade 3").await;
 
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills WHERE symbol = $1")
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills_readable WHERE symbol = $1")
         .bind(SYMBOL)
         .fetch_one(pg)
         .await

@@ -34,6 +34,22 @@ pub async fn load_instrument_rows(pool: &PgPool) -> Result<Vec<(i32, String)>, s
         .await
 }
 
+/// Tests and tools: the id of `symbol`, adding an inactive `symbols` row (the
+/// next free id) when it has none. Callers then reload the id table.
+pub async fn register_instrument(pool: &PgPool, symbol: &str) -> Result<i32, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ($1, 'X', 'USDT', FALSE)
+         ON CONFLICT (symbol) DO NOTHING",
+    )
+    .bind(symbol)
+    .execute(pool)
+    .await?;
+    sqlx::query_scalar("SELECT instrument_id FROM symbols WHERE symbol = $1")
+        .bind(symbol)
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn create_pool_sized(database_url: &str, max_conns: u32) -> Result<PgPool, sqlx::Error> {
     let pool = PgPoolOptions::new()
         .max_connections(max_conns)

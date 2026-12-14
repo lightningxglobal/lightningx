@@ -24,14 +24,13 @@ async fn try_pg() -> Option<PgPool> {
 
 fn trade_frame(publisher_id: u16, seq: u64, buy_order_id: i64) -> PersistFrame {
     let mut f = PersistFrame::trade_insert_v2(TradeInsertV2Payload {
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trade_id: buy_order_id as u64,
         buy_order_id,
         sell_order_id: buy_order_id + 1,
         price_atoms: 10_000_000_000,
         quantity_atoms: 100_000,
         taker_side: 1,
-        _pad: [0; 7],
         ts_ms: 1_700_000_000_000,
     });
     f.publisher_id = publisher_id;

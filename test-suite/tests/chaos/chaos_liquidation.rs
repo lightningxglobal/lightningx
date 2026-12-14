@@ -177,7 +177,7 @@ async fn tiered_liquidation_survives_kill9_between_rounds() {
         "DELETE FROM positions WHERE instrument_id = instrument_id_of($1)",
         // Close (never delete) leftover triggers on the symbol.
         "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE instrument_id = instrument_id_of($1) AND status = 7",
-        "DELETE FROM funding_state WHERE symbol = $1",
+        "DELETE FROM funding_state WHERE instrument_id = instrument_id_of($1)",
     ] {
         let _ = sqlx::query(sql).bind(SYMBOL).execute(&pg).await;
     }

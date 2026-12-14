@@ -28,7 +28,19 @@ async fn try_pg() -> Option<PgPool> {
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
     let pg = db::create_pool_sized(&url, 2).await.ok()?;
     db::run_migrations(&pg).await.ok()?;
+    register_symbol(&pg, SYM).await;
+    register_symbol(&pg, UNLISTED).await;
     Some(pg)
+}
+
+/// The symbol's `symbols` row exists and the process id table equals the database's,
+/// so frames built with `instruments::ensure` carry ids the foreign keys accept.
+async fn register_symbol(pg: &PgPool, symbol: &str) {
+    lightning_infra::db::register_instrument(pg, symbol).await.expect("register symbol");
+    lightning_transport::wire::instruments::install_rows(
+        lightning_infra::db::load_instrument_rows(pg).await.expect("instrument rows"),
+    )
+    .expect("install instruments");
 }
 
 async fn make_user(pg: &PgPool) -> i64 {
@@ -46,8 +58,7 @@ async fn seed(pg: &PgPool, user: i64, side: &str, qty: i64) {
 
 async fn seed_in(pg: &PgPool, user: i64, symbol: &str, side: &str, qty: i64) {
     // Positions name the instrument by id: an unlisted test symbol still needs a `symbols` row.
-    sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ($1, 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING")
-        .bind(symbol).execute(pg).await.expect("seed symbol");
+    register_symbol(pg, symbol).await;
     sqlx::query(
         "INSERT INTO positions
            (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage,
@@ -93,11 +104,11 @@ async fn cleanup(pg: &PgPool, users: &[i64]) {
         .bind(UNLISTED)
         .execute(pg)
         .await;
-    let _ = sqlx::query("DELETE FROM funding_history WHERE symbol = $1")
+    let _ = sqlx::query("DELETE FROM funding_history WHERE instrument_id = instrument_id_of($1)")
         .bind(SYM)
         .execute(pg)
         .await;
-    let _ = sqlx::query("DELETE FROM funding_state WHERE symbol = $1")
+    let _ = sqlx::query("DELETE FROM funding_state WHERE instrument_id = instrument_id_of($1)")
         .bind(SYM)
         .execute(pg)
         .await;
@@ -153,7 +164,7 @@ impl Drop for UnlistedRowsGuard {
 
 fn frame(seq: u64, rate_e9: i64, settled_at_ms: i64) -> PersistFrame {
     let mut f = PersistFrame::funding_settled(FundingSettledPayload {
-        symbol: pack_str(SYM),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(SYM)),
         rate_e9,
         mark_price_ticks: MARK,
         notional_scale: SCALE,
@@ -252,7 +263,7 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         "SELECT COUNT(*)::bigint, COALESCE(SUM(long_paid_atoms),0)::bigint,
                 COALESCE(SUM(short_received_atoms),0)::bigint,
                 COALESCE(SUM(fund_residue_atoms),0)::bigint
-           FROM funding_history WHERE symbol = $1",
+           FROM funding_history_readable WHERE symbol = $1",
     )
     .bind(SYM)
     .fetch_one(&pg)
@@ -264,7 +275,7 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     assert_eq!(residue, expected.residue_atoms);
     let next_ms: i64 = sqlx::query_scalar(
         "SELECT (EXTRACT(EPOCH FROM next_settlement_at) * 1000)::bigint
-           FROM funding_state WHERE symbol = $1",
+           FROM funding_state_readable WHERE symbol = $1",
     )
     .bind(SYM)
     .fetch_one(&pg)

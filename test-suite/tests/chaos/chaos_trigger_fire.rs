@@ -228,8 +228,8 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     for sql in [
         "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE instrument_id = instrument_id_of($1) AND status = 7",
         "DELETE FROM positions WHERE instrument_id = instrument_id_of($1)",
-        "DELETE FROM funding_state WHERE symbol = $1",
-        "DELETE FROM funding_history WHERE symbol = $1",
+        "DELETE FROM funding_state WHERE instrument_id = instrument_id_of($1)",
+        "DELETE FROM funding_history WHERE instrument_id = instrument_id_of($1)",
     ] {
         let _ = sqlx::query(sql).bind(SYMBOL).execute(&pg).await;
     }

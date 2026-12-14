@@ -752,7 +752,7 @@ def main():
             order_events = f"""
                 SELECT min(sequence) FILTER (WHERE event_kind=4 AND order_id={btc_bid}) <
                        min(sequence) FILTER (WHERE event_kind=2 AND order_id<>{btc_bid})
-                FROM matching_events
+                FROM matching_events_readable
                 WHERE participant_id=5 AND symbol='BTC_USDT' AND response_stream_id=201
             """
             wait_for(lambda: sql(order_events) == "t", "BTC cancel ahead of the IOC on the OMS order stream", child_processes)
@@ -960,17 +960,17 @@ def main():
                      "two persisted positions", child_processes)
             call("/api/debug/mark-price", {"symbol": "BTC_USDT", "price": 100})
             wait_for(lambda: sql("""
-                SELECT count(*) > 0 FROM funding_history
+                SELECT count(*) > 0 FROM funding_history_readable
                 WHERE symbol='BTC_USDT' AND long_paid_atoms > 0 AND short_received_atoms > 0
             """) == "t", "nonzero funding on both OMS shards", child_processes)
             assert sql("""
                 SELECT count(*) FROM (
-                    SELECT settled_at FROM funding_history WHERE symbol='BTC_USDT'
+                    SELECT settled_at FROM funding_history_readable WHERE symbol='BTC_USDT'
                     GROUP BY settled_at HAVING count(*) > 1
                 ) duplicate_boundaries
             """) == "0"
             assert sql("""
-                SELECT count(*) FROM funding_history WHERE symbol='BTC_USDT'
+                SELECT count(*) FROM funding_history_readable WHERE symbol='BTC_USDT'
                 AND long_paid_atoms <> short_received_atoms + fund_residue_atoms
             """) == "0"
             print("cross-shard funding posted one conserved settlement per symbol boundary")

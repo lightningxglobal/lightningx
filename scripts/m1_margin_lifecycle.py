@@ -73,7 +73,7 @@ SELECT json_build_object(
   'risk', (SELECT COALESCE(json_agg(r ORDER BY user_id), '[]')
     FROM (SELECT user_id,equity_atoms,used_margin_atoms,order_margin_atoms,status FROM risk_accounts
           WHERE user_id IN ({uids})) r),
-  'trades', (SELECT count(*) FROM trades WHERE symbol='{SYMBOL}'),
+  'trades', (SELECT count(*) FROM trades_readable WHERE symbol='{SYMBOL}'),
   'deposits', (SELECT count(*) FROM chain_deposits WHERE user_id={seller_id}));
 COMMIT;
 """

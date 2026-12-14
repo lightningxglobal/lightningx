@@ -157,9 +157,9 @@ async fn fill(
     at_ms: i64,
 ) {
     sqlx::query(
-        "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side, price_atoms,
+        "INSERT INTO fills (instrument_id, trade_id, liquidity, order_id, user_id, side, price_atoms,
                             quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 5000000000000, 1000000, -2500, 150000000,
+         VALUES (instrument_id_of($1), $2, $3, $4, $5, $6, 5000000000000, 1000000, -2500, 150000000,
                  to_timestamp($7::double precision / 1000))",
     )
     .bind(symbol)

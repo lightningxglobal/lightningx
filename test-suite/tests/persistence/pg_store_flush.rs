@@ -27,7 +27,18 @@ async fn try_pg() -> Option<PgPool> {
         .await
         .ok()?;
     lightning_infra::db::run_migrations(&pg).await.ok()?;
+    register_symbol(&pg, "BTC_USDT").await;
     Some(pg)
+}
+
+/// The symbol's `symbols` row exists and the process id table equals the database's,
+/// so frames built with `instruments::ensure` carry ids the foreign keys accept.
+async fn register_symbol(pg: &PgPool, symbol: &str) {
+    lightning_infra::db::register_instrument(pg, symbol).await.expect("register symbol");
+    lightning_transport::wire::instruments::install_rows(
+        lightning_infra::db::load_instrument_rows(pg).await.expect("instrument rows"),
+    )
+    .expect("install instruments");
 }
 
 async fn make_user(pg: &PgPool) -> Option<i64> {
@@ -824,14 +835,13 @@ async fn failed_flush_retains_batch_for_retry() {
 
 fn trade_v2(symbol: &str, trade_id: u64, buy: i64, sell: i64) -> PersistFrame {
     PersistFrame::trade_insert_v2(TradeInsertV2Payload {
-        symbol: pack_str(symbol),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(symbol)),
         trade_id,
         buy_order_id: buy,
         sell_order_id: sell,
         price_atoms: 7_000_000_000_000,
         quantity_atoms: 1_000_000,
         taker_side: Side::Sell.code(),
-        _pad: [0; 7],
         ts_ms: 1_700_000_001_000,
     })
 }
@@ -847,14 +857,13 @@ fn fill_frame(
     liquidity: Liquidity,
 ) -> PersistFrame {
     PersistFrame::fill_insert(FillInsertPayload {
-        symbol: pack_str(symbol),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(symbol)),
         trade_id,
         order_id,
         user_id,
         trading_account_no: 2,
         side: side.code(),
         liquidity: liquidity.code(),
-        _pad: [0; 4],
         price_atoms: 7_000_000_000_000,
         quantity_atoms: 1_000_000,
         fee_atoms: if liquidity == Liquidity::Taker {
@@ -869,8 +878,9 @@ fn fill_frame(
 
 /// Removes every trade and fill row of a test's own symbol.
 async fn clear_symbol(pg: &PgPool, symbol: &str) {
+    register_symbol(pg, symbol).await;
     for table in ["trades", "fills"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE symbol = $1"))
+        sqlx::query(&format!("DELETE FROM {table} WHERE instrument_id = instrument_id_of($1)"))
             .bind(symbol)
             .execute(pg)
             .await
@@ -888,7 +898,7 @@ async fn fill_rows(
     sqlx::query_as(
         "SELECT trade_id, liquidity, order_id, user_id, trading_account_no, side,
                 price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms
-           FROM fills WHERE symbol = $1 ORDER BY trade_id, liquidity",
+           FROM fills_readable WHERE symbol = $1 ORDER BY trade_id, liquidity",
     )
     .bind(symbol)
     .fetch_all(pg)
@@ -933,7 +943,7 @@ async fn fill_insert_rows_and_idempotent_replay() {
     ];
     assert_eq!(fill_rows(&pg, SYMBOL).await, expected);
     let created: Vec<i64> = sqlx::query_scalar(
-        "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::bigint FROM fills WHERE symbol = $1",
+        "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::bigint FROM fills_readable WHERE symbol = $1",
     )
     .bind(SYMBOL)
     .fetch_all(&pg)
@@ -974,7 +984,7 @@ async fn self_trade_keeps_both_fills() {
     assert_eq!(rows.len(), 2);
     let sides: Vec<(i16, i64, i64, i16)> = rows.iter().map(|r| (r.1, r.2, r.3, r.5)).collect();
     assert_eq!(sides, vec![(1, 201, 7, 1), (2, 202, 7, 2)]);
-    let trades: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades WHERE symbol = $1")
+    let trades: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades_readable WHERE symbol = $1")
         .bind(SYMBOL)
         .fetch_one(&pg)
         .await
@@ -1000,7 +1010,7 @@ async fn trade_v2_insert_and_collision_is_counted() {
         async move {
             sqlx::query_as::<_, (i64, i64, i16, i64, i64, f64, f64)>(
                 "SELECT buy_order_id, sell_order_id, taker_side, price_atoms, quantity_atoms, price, quantity
-                   FROM trades WHERE symbol = $1 AND trade_id = $2",
+                   FROM trades_readable WHERE symbol = $1 AND trade_id = $2",
             )
             .bind(SYMBOL)
             .bind(trade_id)
@@ -1018,7 +1028,7 @@ async fn trade_v2_insert_and_collision_is_counted() {
         vec![(11, 12, 2, 7_000_000_000_000, 1_000_000, 70_000.0, 0.01)]
     );
     let created: i64 = sqlx::query_scalar(
-        "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::bigint FROM trades WHERE symbol = $1",
+        "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::bigint FROM trades_readable WHERE symbol = $1",
     )
     .bind(SYMBOL)
     .fetch_one(&pg)
@@ -1096,7 +1106,7 @@ fn invalid_trade_frames_are_skipped() {
         |p| p.liquidity = 3,
         |p| p.side = 0,
         |p| p.trading_account_no = u16::MAX,
-        |p| p.symbol = [0; 16],
+        |p| p.instrument_id = 0,
     ];
     for mutate in mutate_fill {
         let mut p = fill_frame("BTC_USDT", 1, 1, 7, Side::Buy, Liquidity::Maker)
@@ -1144,12 +1154,11 @@ async fn matching_event_lands_idempotently() {
         sequence: sequence as u64,
         response_stream_id,
         event_kind: MatchingEventKind::Accepted.code(),
-        _pad: [0; 3],
         order_id: 980_000_300_001,
         client_order_id: 980_000_300_000,
         participant_id: user_id,
         counterparty_order_id: 0,
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         price_ticks: 7_000_000,
         quantity_lots: 12_345,
         remaining_lots: 12_345,
@@ -1163,7 +1172,7 @@ async fn matching_event_lands_idempotently() {
 
     let row: (i16, i64, i64, i64, String) = sqlx::query_as(
         "SELECT event_kind, order_id, participant_id, price_ticks, symbol
-         FROM matching_events WHERE response_stream_id=$1 AND sequence=$2",
+         FROM matching_events_readable WHERE response_stream_id=$1 AND sequence=$2",
     )
     .bind(response_stream_id)
     .bind(sequence)
@@ -1195,9 +1204,9 @@ async fn matching_events_with_equal_sequences_survive_per_symbol_and_stream() {
     for symbol in ["BTC_USDT", "ETH_USDT"] {
         for (stream, kind) in [(200, MatchingEventKind::Rejected), (3, MatchingEventKind::Trade)] {
             let frame = PersistFrame::matching_event(MatchingEventPayload {
-                sequence, response_stream_id: stream, event_kind: kind.code(), _pad: [0; 3],
+                sequence, response_stream_id: stream, event_kind: kind.code(),
                 order_id: 8, client_order_id: 8, participant_id: 1, counterparty_order_id: 0,
-                symbol: pack_str(symbol), price_ticks: 0, quantity_lots: 0, remaining_lots: 0,
+                instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(symbol)), price_ticks: 0, quantity_lots: 0, remaining_lots: 0,
                 ts_ns: 10,
             });
             assert!(batch.push(&frame));
@@ -1206,7 +1215,7 @@ async fn matching_events_with_equal_sequences_survive_per_symbol_and_stream() {
     }
     let inserted = batch.flush(&pg).await.unwrap();
     let stored: Vec<(String, i32)> = sqlx::query_as(
-        "DELETE FROM matching_events WHERE sequence=$1 AND response_stream_id IN (200,3) RETURNING symbol,response_stream_id")
+        "DELETE FROM matching_events WHERE sequence=$1 AND response_stream_id IN (200,3) RETURNING (SELECT symbol FROM symbols WHERE instrument_id = matching_events.instrument_id), response_stream_id")
         .bind(sequence as i64).fetch_all(&pg).await.unwrap();
     assert_eq!(inserted, 4);
     assert_eq!(stored.into_iter().collect::<std::collections::BTreeSet<_>>(), [
@@ -1237,12 +1246,11 @@ async fn failed_flush_rolls_back_matching_event() {
             sequence: sequence as u64,
             response_stream_id,
             event_kind: MatchingEventKind::Accepted.code(),
-            _pad: [0; 3],
             order_id: 980_000_300_002,
             client_order_id: 980_000_300_000,
             participant_id: -1,
             counterparty_order_id: 0,
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             price_ticks: 7_000_000,
             quantity_lots: 12_345,
             remaining_lots: 12_345,
@@ -1275,10 +1283,11 @@ async fn repeated_funding_boundary_is_applied_once() {
     assert!(std::env::var_os("DATABASE_URL").is_some());
     let pg = try_pg().await.expect("isolated PostgreSQL");
     let symbol = format!("FUND_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    register_symbol(&pg, &symbol).await;
     let boundary = 1_800_000_100_000_i64;
     let frame = PersistFrame::funding_settled(
         lightning_transport::wire::persist_event::FundingSettledPayload {
-            symbol: pack_str(&symbol),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(&symbol)),
             rate_e9: 10_000,
             mark_price_ticks: 100_000,
             notional_scale: 100,
@@ -1292,7 +1301,7 @@ async fn repeated_funding_boundary_is_applied_once() {
         batch.flush(&pg).await.unwrap();
     }
     let settlements: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM funding_history WHERE symbol=$1")
+        sqlx::query_scalar("SELECT count(*) FROM funding_history_readable WHERE symbol=$1")
             .bind(symbol)
             .fetch_one(&pg)
             .await

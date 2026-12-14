@@ -197,10 +197,10 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
     // start clean. Other suites use isolated symbols.
     for sql in [
         "DELETE FROM positions WHERE instrument_id = instrument_id_of($1)",
-        "DELETE FROM funding_history WHERE symbol = $1",
-        "DELETE FROM funding_state WHERE symbol = $1",
-        "DELETE FROM trades WHERE symbol = $1",
-        "DELETE FROM fills WHERE symbol = $1",
+        "DELETE FROM funding_history WHERE instrument_id = instrument_id_of($1)",
+        "DELETE FROM funding_state WHERE instrument_id = instrument_id_of($1)",
+        "DELETE FROM trades WHERE instrument_id = instrument_id_of($1)",
+        "DELETE FROM fills WHERE instrument_id = instrument_id_of($1)",
     ] {
         let _ = sqlx::query(sql).bind(SYMBOL).execute(&pg).await;
     }
@@ -269,7 +269,7 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
     // T3: the fill that opened these positions must also leave a trades
     // history row (the split-topology gap — trades were silently dropped
     // when the recv-public consumer couldn't resolve the taker uid).
-    let trade_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades WHERE symbol = $1")
+    let trade_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades_readable WHERE symbol = $1")
         .bind(SYMBOL)
         .fetch_one(&pg)
         .await
@@ -287,7 +287,7 @@ async fn positions_survive_desk_kill9_and_remain_closable() {
     loop {
         let row: Option<(i64, i64, i64)> = sqlx::query_as(
             "SELECT long_paid_atoms, short_received_atoms, fund_residue_atoms
-               FROM funding_history
+               FROM funding_history_readable
               WHERE symbol = $1 AND long_paid_atoms > 0
               ORDER BY id DESC LIMIT 1",
         )

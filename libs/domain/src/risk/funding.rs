@@ -272,7 +272,7 @@ pub async fn load_funding_schedule(
     use sqlx::Row;
     let rows = sqlx::query(
         "SELECT symbol, (EXTRACT(EPOCH FROM next_settlement_at) * 1000)::bigint AS ms
-           FROM funding_state",
+           FROM funding_state_readable",
     )
     .fetch_all(pool)
     .await?;

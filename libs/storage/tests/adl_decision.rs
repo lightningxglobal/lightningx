@@ -237,7 +237,7 @@ async fn balances(pool: &PgPool, user_id: i64) -> (i64, i64, i64) {
 async fn prepare_paired_case(pool: &PgPool, case: AdlCaseKey<'_>, winner: i64) {
     seed(pool, case.bankrupt_user_id, winner, 1).await;
     sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ($1, 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING").bind(case.symbol).execute(pool).await.unwrap();
-    lightning_transport::wire::instruments::install_rows(lightning_infra::db::load_instrument_rows(pool).await.unwrap()).unwrap();
+    lightning_transport::wire::instruments::install_rows(sqlx::query_as::<_, (i32, String)>("SELECT instrument_id, symbol FROM symbols").fetch_all(pool).await.unwrap()).unwrap();
     sqlx::query("UPDATE positions SET instrument_id=instrument_id_of($1) WHERE user_id IN ($2,$3)")
         .bind(case.symbol).bind(case.bankrupt_user_id).bind(winner).execute(pool).await.unwrap();
     sqlx::query(

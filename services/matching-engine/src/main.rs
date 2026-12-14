@@ -871,7 +871,10 @@ async fn main() -> anyhow::Result<()> {
     // calls + unbounded mpsc sends + cache-line invalidation crushed the
     // hot path. Cheap `if let Some` guards remain on every call site so
     // turning it back on with `TRACER_ENABLED=1` requires no code changes.
-    let tracer = if std::env::var("TRACER_ENABLED")
+    lightning_transport::trace::start(lightning_transport::trace::Role::Engine);
+    // Old beacon client: its own switch, so it never shares an instance id with
+    // the per-order path tracing (`TRACER_ENABLED`).
+    let tracer = if std::env::var("LEGACY_TRACER_ENABLED")
         .map(|v| v == "1")
         .unwrap_or(false)
     {

@@ -65,6 +65,27 @@ fn versioned_command_keeps_the_exact_request_route() {
 }
 
 #[test]
+fn frame_carries_the_trace_id_and_defaults_to_none() {
+    let route = RequestRoute::new(7, 123, 8, 9, 5).unwrap();
+    let plain = Frame::new(FrameKind::OrderCommand, route, b"x").unwrap();
+    assert_eq!(plain.trace_id(), 0);
+    assert_eq!(Frame::decode(&plain.encode()).unwrap().trace_id(), 0);
+
+    let traced = Frame::new(FrameKind::OrderCommand, route, b"x").unwrap().with_trace_id(1_765_000_000_123_456_789);
+    let packet = traced.encode();
+    let decoded = Frame::decode(&packet).unwrap();
+    assert_eq!(decoded.trace_id(), 1_765_000_000_123_456_789);
+    assert_eq!(decoded.route(), route);
+    assert_eq!(decoded.payload(), b"x");
+    // The trace id sits in the header: payload length is unchanged.
+    assert_eq!(packet.len(), traced.encoded_len());
+    // A version-2 frame (no trace id) is refused rather than misread.
+    let mut old = packet;
+    old[0] = 2;
+    assert!(Frame::decode(&old).is_err());
+}
+
+#[test]
 #[ignore = "requires a native Aeron driver with an isolated directory"]
 fn split_transport_crosses_process_boundaries() {
     use aeron_wrapper::AeronClient;

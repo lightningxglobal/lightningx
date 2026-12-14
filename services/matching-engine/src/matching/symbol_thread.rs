@@ -754,6 +754,12 @@ pub(crate) fn spawn_symbol_thread(
                             None => subscriber.as_mut().unwrap().poll(),
                         });
                         let Some(msg) = msg else { break };
+                        if let InboundMsg::NewOrder(req) = &msg {
+                            lightning_transport::trace::record(
+                                lightning_transport::trace::MS_ENG_ORDER_RECV,
+                                req.trace_id(),
+                            );
+                        }
                         (msg, None)
                     };
                     let timestamp = recovered_time.unwrap_or_else(now_ns);
@@ -813,6 +819,11 @@ pub(crate) fn spawn_symbol_thread(
                     if batch_count & 0xff == 0 {
                         client.do_work();
                     }
+                    // Trace id of a live new order (0 for replays and cancels).
+                    let command_trace = match &msg {
+                        InboundMsg::NewOrder(req) if recovered_time.is_none() => req.trace_id(),
+                        _ => 0,
+                    };
                     'command: {
                     if halted {
                         // Crossed book at boot: no input touches the book.
@@ -1018,7 +1029,12 @@ pub(crate) fn spawn_symbol_thread(
                                 )
                             };
 
-                            match engine.place_order(order) {
+                            let placed = engine.place_order(order);
+                            lightning_transport::trace::record(
+                                lightning_transport::trace::MS_ENG_MATCHED,
+                                command_trace,
+                            );
+                            match placed {
                                 Err(e) => {
                                     tracing::warn!("[{}] place_order failed: {:?}", symbol, e);
                                     // if let Some(ref t) = tracer {
@@ -1319,6 +1335,10 @@ pub(crate) fn spawn_symbol_thread(
                         }
                         events.clear();
                     }
+                    lightning_transport::trace::record(
+                        lightning_transport::trace::MS_ENG_UPDATE_SENT,
+                        command_trace,
+                    );
 
                     if pending_outputs.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 }

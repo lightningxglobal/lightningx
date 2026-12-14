@@ -896,6 +896,36 @@ mod tests {
         assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 2);
     }
 
+    /// A traced order that reached the engine hands its trace id to the engine
+    /// reply: the immediate reply must not carry it too, or one chain would end
+    /// twice. A refusal never reaches the engine, so its reply keeps the id.
+    #[tokio::test]
+    async fn only_an_order_that_reached_the_engine_takes_the_trace_id() {
+        let locks = crate::gateway_link::new_user_locks();
+        let handle = |state: AppState, json: &'static str| {
+            let locks = locks.clone();
+            async move {
+                let mut packet = vec![1u8];
+                packet.extend_from_slice(json.as_bytes());
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let reply = lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(tx);
+                let mut taken = false;
+                let lock = crate::gateway_link::user_state_lock(&locks, 7);
+                crate::entry::ws::handle_oms_order_traced(
+                    7, &packet, &state, &reply, |_| true, lock, None, 42, &mut taken,
+                )
+                .await;
+                taken
+            }
+        };
+        assert!(handle(margin_state(7, 1_000), BUY).await, "admitted order");
+        assert!(
+            !handle(margin_state(7, 1_000), r#"{"type":"nonsense"}"#).await,
+            "unsupported command"
+        );
+        assert!(!handle(margin_state(7, 10), BUY).await, "refused for margin");
+    }
+
     /// Split worker dedupe (WS binary): the client order id is the frame's
     /// number.
     #[tokio::test]
@@ -4632,7 +4662,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // At 400K conns the live tracer drove desk-server recv-spin into a
     // 300×-slower regime (see exchange_engine.rs comment); leaving it off
     // by default and flipping on for diagnosis.
-    let tracer = if std::env::var("TRACER_ENABLED")
+    lightning_transport::trace::start(lightning_transport::trace::Role::Oms);
+    // The per-order path tracing above (`TRACER_ENABLED`) replaces this beacon
+    // client; the old one now needs its own switch so the two never share an
+    // instance id.
+    let tracer = if std::env::var("LEGACY_TRACER_ENABLED")
         .map(|v| v == "1")
         .unwrap_or(false)
     {

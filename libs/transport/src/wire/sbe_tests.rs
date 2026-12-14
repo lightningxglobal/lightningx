@@ -238,6 +238,25 @@ mod sbe_encoding_tests {
     }
 
     #[test]
+    fn new_order_carries_a_trace_id_beside_the_liquidation_flag() {
+        let base = NewOrderRequest {
+            client_order_id: 1, participant_id: 2, price_ticks: 3, quantity_lots: 4,
+            side: 0, time_in_force: 1, response_stream_id: 5, reduce_only: 0,
+            _pad: [0; 9], symbol: [0; 16],
+        };
+        assert_eq!(base.trace_id(), 0);
+        let traced = base.with_forced_liquidation().with_trace_id(-1_765_000_000_123_456_789);
+        assert_eq!(traced.trace_id(), -1_765_000_000_123_456_789);
+        // The flag byte is untouched and the struct keeps its size.
+        assert!(traced.is_liquidation_ioc());
+        assert_eq!(std::mem::size_of::<NewOrderRequest>(), 64);
+        // An engine that predates the field reads the same body bytes as before.
+        let bytes: [u8; 64] = unsafe { std::mem::transmute(traced) };
+        assert_eq!(i64::from_le_bytes(bytes[40..48].try_into().unwrap()), -1_765_000_000_123_456_789);
+        assert_eq!(bytes[39], 1);
+    }
+
+    #[test]
     fn test_order_request_response_stream_layout() {
         assert_eq!(
             std::mem::offset_of!(NewOrderRequest, response_stream_id),

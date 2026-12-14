@@ -1,6 +1,24 @@
 use super::*;
 
 /// Appends one unmasked server frame to a write batch.
+impl From<Vec<u8>> for Reply {
+    fn from(payload: Vec<u8>) -> Self {
+        Self { payload, trace_id: 0 }
+    }
+}
+
+fn note_trace(ids: &mut [i64; 64], len: &mut usize, id: i64) {
+    if id != 0 && *len < ids.len() {
+        ids[*len] = id;
+        *len += 1;
+    }
+}
+
+/// 0 (untraced) unless tracing is on.
+fn new_trace_id(gateway_id: u16) -> i64 {
+    if trace::enabled() { trace::mint_trace_id(&TRACE_SEQ, gateway_id) } else { 0 }
+}
+
 pub(super) fn push_frame(batch: &mut Vec<u8>, mut frame: WsFrame<'_>) {
     let mut head = [0; 10];
     let head_len = frame.fmt_head(&mut head);
@@ -76,7 +94,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
         let connection = gateway.next_connection.fetch_add(1, Ordering::Relaxed);
         let mut request = 1;
         let mut user = None;
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(REPLY_CAPACITY);
+        let (tx, mut rx) = mpsc::channel::<Reply>(REPLY_CAPACITY);
         let (control, mut controls) = mpsc::channel(4);
         let (lifetime, mut disconnected) = watch::channel(());
         let connection_lifetime = disconnected.clone();
@@ -94,8 +112,11 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
             reader.set_auto_close(false);
             let mut write_replies = tokio::spawn(async move {
                 let mut batch = Vec::with_capacity(REPLY_BATCH_BYTES);
+                // Trace ids of the replies in this write; extras beyond the array go unrecorded.
+                let mut traced = [0i64; 64];
                 loop {
                     batch.clear();
+                    let mut traced_len = 0;
                     tokio::select! {
                         biased;
                         message = controls.recv() => match message {
@@ -114,15 +135,20 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             None => break,
                         },
                         message = rx.recv() => {
-                            let Some(payload) = message else { break };
-                            push_frame(&mut batch, WsFrame::binary(payload.into()));
+                            let Some(reply) = message else { break };
+                            note_trace(&mut traced, &mut traced_len, reply.trace_id);
+                            push_frame(&mut batch, WsFrame::binary(reply.payload.into()));
                             while batch.len() < REPLY_BATCH_BYTES {
-                                let Ok(payload) = rx.try_recv() else { break };
-                                push_frame(&mut batch, WsFrame::binary(payload.into()));
+                                let Ok(reply) = rx.try_recv() else { break };
+                                note_trace(&mut traced, &mut traced_len, reply.trace_id);
+                                push_frame(&mut batch, WsFrame::binary(reply.payload.into()));
                             }
                         }
                     }
                     writer.write_all(&batch).await?;
+                    for &id in &traced[..traced_len] {
+                        trace::record(trace::MS_GW_WS_WRITTEN, id);
+                    }
                 }
                 Ok::<(), anyhow::Error>(())
             });
@@ -143,7 +169,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                         }
                         OpCode::Text if user.is_none() => {
                             let Some(uid) = authenticate_ws(&gateway, &frame.payload).await else {
-                                tx.send(ws_sbe::encode_auth_error("invalid credentials"))
+                                tx.send(ws_sbe::encode_auth_error("invalid credentials").into())
                                     .await?;
                                 continue;
                             };
@@ -173,6 +199,8 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                     return finish_websocket(&control, "token revoked").await;
                                 }
                                 request += 1;
+                                let trace_id = new_trace_id(gateway.id);
+                                trace::record(trace::MS_GW_WS_RECV, trace_id);
                                 let route = RequestRoute::new(
                                     gateway.id,
                                     gateway.epoch,
@@ -184,16 +212,16 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                     let mut payload = Vec::with_capacity(frame.payload.len() + 1);
                                     payload.push(u8::from(frame.opcode == OpCode::Text));
                                     payload.extend_from_slice(&frame.payload);
-                                    if gateway.submit(FrameKind::OrderCommand, route, payload) {
+                                    if gateway.submit_traced(FrameKind::OrderCommand, route, payload, trace_id) {
                                         continue;
                                     }
                                 }
                                 tx.send(ws_sbe::encode_error(
                                     "OMS command queue full or frame too large",
-                                ))
+                                ).into())
                                 .await?;
                             } else {
-                                tx.send(ws_sbe::encode_auth_error("authentication required"))
+                                tx.send(ws_sbe::encode_auth_error("authentication required").into())
                                     .await?;
                             }
                         }

@@ -301,6 +301,8 @@ pub(super) async fn ws_place_order(
         let Some(first_reply_slot) = personal_tx.clone().reserve_owned().await else {
             return reject(OrderReason::SystemBusy);
         };
+        let trace_id = session.trace_id;
+        let first_reply_slot = first_reply_slot.with_trace_id(trace_id);
         // D12: refuse before the id and the reservation while the persist
         // queue is near full (no id, no row). Checked after the last
         // `.await` before the enqueue, as the headroom proof requires.
@@ -351,7 +353,8 @@ pub(super) async fn ws_place_order(
                 reduce_only: 0,
                 _pad: [0; 9],
                 symbol: sym_bytes,
-            };
+            }
+            .with_trace_id(trace_id);
 
             state.pending_meta.insert(
                 order_id,
@@ -452,6 +455,10 @@ pub(super) async fn ws_place_order(
             (admissions.as_deref_mut(), client_order_id, admitted.get())
         {
             admissions.admit(user_id, coid, content, order_id);
+        }
+        if admitted.get().is_some() {
+            // The engine's reply answers this request from here on.
+            session.trace_id = 0;
         }
         crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
         return reply;

@@ -351,6 +351,12 @@ pub(crate) fn run_return_recv(
                 let mut first_reply_slot = ws_meta
                     .as_mut()
                     .and_then(|meta| meta.first_reply_slot.take());
+                if let Some(slot) = &first_reply_slot {
+                    lightning_transport::trace::record(
+                        lightning_transport::trace::MS_OMS_UPDATE_RECV,
+                        slot.trace_id(),
+                    );
+                }
                 if let Some(meta_ref) = ws_meta.as_ref() {
                     if kind != OrderUpdateKind::Rejected {
                         // Pending_meta has the authoritative freeze_price:

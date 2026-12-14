@@ -39,6 +39,8 @@ pub struct QueuedReply {
     pub target: ReplyTarget,
     pub kind: FrameKind,
     pub payload: Vec<u8>,
+    /// Latency-trace id of the request this answers; 0 = untraced.
+    pub trace_id: i64,
 }
 
 #[derive(Clone)]
@@ -52,6 +54,12 @@ pub enum WsReplySender {
 
 impl WsReplySender {
     pub fn try_send(&self, message: Message) -> Result<(), mpsc::error::TrySendError<Message>> {
+        self.try_send_traced(message, 0)
+    }
+
+    pub fn try_send_traced(
+        &self, message: Message, trace_id: i64,
+    ) -> Result<(), mpsc::error::TrySendError<Message>> {
         match self {
             Self::Tokio(tx) => tx.try_send(message),
             Self::Oms { target, queue } => {
@@ -60,6 +68,7 @@ impl WsReplySender {
                     target: *target,
                     kind: FrameKind::PrivateEvent,
                     payload,
+                    trace_id,
                 };
                 OVERFLOW.with(|overflow| {
                     let mut overflow = overflow.borrow_mut();
@@ -99,6 +108,7 @@ impl WsReplySender {
                             target: *target,
                             kind: FrameKind::PrivateEvent,
                             payload: message.0,
+                            trace_id: 0,
                         })
                         .is_ok()
             }
@@ -127,24 +137,39 @@ impl WsReplySender {
         match self {
             Self::Tokio(tx) => tx.reserve_owned().await.ok().map(WsReplySlot::Tokio),
             Self::Oms { ref queue, .. } if queue.is_full() => None,
-            Self::Oms { .. } => Some(WsReplySlot::Oms(self)),
+            Self::Oms { .. } => Some(WsReplySlot::Oms(self, 0)),
         }
     }
 }
 
 pub enum WsReplySlot {
     Tokio(mpsc::OwnedPermit<Message>),
-    Oms(WsReplySender),
+    /// The sender and the trace id of the request that reserved the slot.
+    Oms(WsReplySender, i64),
 }
 
 impl WsReplySlot {
+    pub fn with_trace_id(self, trace_id: i64) -> Self {
+        match self {
+            Self::Oms(sender, _) => Self::Oms(sender, trace_id),
+            tokio => tokio,
+        }
+    }
+
+    pub fn trace_id(&self) -> i64 {
+        match self {
+            Self::Oms(_, trace_id) => *trace_id,
+            Self::Tokio(_) => 0,
+        }
+    }
+
     pub fn send(self, mut message: Message) {
         match self {
             Self::Tokio(permit) => {
                 permit.send(message);
             }
-            Self::Oms(tx) => loop {
-                match tx.try_send(message) {
+            Self::Oms(tx, trace_id) => loop {
+                match tx.try_send_traced(message, trace_id) {
                     Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => break,
                     Err(mpsc::error::TrySendError::Full(pending)) => {
                         message = pending;
@@ -159,6 +184,23 @@ impl WsReplySlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_carries_its_trace_id_to_the_queued_reply() {
+        let queue = Arc::new(ArrayQueue::new(4));
+        let route = RequestRoute::new(1, 1, 2, 3, 4).unwrap();
+        let sender = WsReplySender::Oms { target: ReplyTarget::Session(route), queue: queue.clone() };
+        let slot = futures_lite_block(sender.clone().reserve_owned()).unwrap().with_trace_id(99);
+        assert_eq!(slot.trace_id(), 99);
+        slot.send((vec![1], 7));
+        sender.try_send((vec![2], 8)).unwrap();
+        assert_eq!(queue.pop().unwrap().trace_id, 99);
+        assert_eq!(queue.pop().unwrap().trace_id, 0);
+    }
+
+    fn futures_lite_block<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+    }
 
     fn overflow_len() -> usize {
         OVERFLOW.with(|overflow| overflow.borrow().as_ref().map_or(0, Vec::len))

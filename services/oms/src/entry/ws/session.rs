@@ -41,6 +41,8 @@ pub(super) fn now_ms() -> u64 {
 pub(crate) struct WsSession {
     pub(super) user_id: Option<i64>,
     pub(super) subscribed: HashSet<String>,
+    /// Latency-trace id of the command being handled (0 = untraced).
+    pub(super) trace_id: i64,
 }
 
 impl WsSession {
@@ -48,6 +50,7 @@ impl WsSession {
         Self {
             user_id: None,
             subscribed: HashSet::new(),
+            trace_id: 0,
         }
     }
 }

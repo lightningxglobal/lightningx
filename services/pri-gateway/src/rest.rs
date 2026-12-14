@@ -89,6 +89,7 @@ impl RestRouter {
                 kind: FrameKind::RestRequest,
                 route,
                 payload,
+                trace_id: 0,
             })
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let packet = tokio::time::timeout(Duration::from_secs(12), response)

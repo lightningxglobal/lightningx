@@ -29,7 +29,7 @@ fn engine_with_thin_long() -> std::sync::Arc<RiskEngine> {
         .expect("reserve");
     engine.on_fill(
         7,
-        SYM,
+        lightning_transport::wire::instruments::ensure(&SYM),
         Side::Buy,
         INDEX,
         100_000,
@@ -71,7 +71,7 @@ fn book_sweep_does_not_liquidate_when_index_holds() {
             mark >= INDEX * (10_000 - CLAMP_BPS) / 10_000,
             "mark must never leave the index band (got {mark})"
         );
-        engine.update_mark_price(SYM, mark, SCALE);
+        engine.update_mark_price(lightning_transport::wire::instruments::ensure(&SYM), mark, SCALE);
     }
     let events = engine.run_risk_tick();
     assert!(
@@ -103,12 +103,12 @@ fn real_index_crash_still_liquidates() {
     );
     // The first mark update takes the price as is; mark the pre-crash
     // index first so the crash is a move, not the opening mark.
-    engine.update_mark_price(SYM, INDEX, SCALE);
+    engine.update_mark_price(lightning_transport::wire::instruments::ensure(&SYM), INDEX, SCALE);
     let mut fired = Vec::new();
     for _ in 0..200 {
         // Honest mid tracks the crash; clamp is a no-op inside the band.
         let mark = clamped_mark(crashed, index, CLAMP_BPS);
-        engine.update_mark_price(SYM, mark, SCALE);
+        engine.update_mark_price(lightning_transport::wire::instruments::ensure(&SYM), mark, SCALE);
         fired = engine.run_risk_tick();
         if !fired.is_empty() {
             break;
@@ -124,14 +124,14 @@ fn real_index_crash_still_liquidates() {
 fn quorum_loss_freezes_mark_instead_of_trusting_mid() {
     let engine = engine_with_thin_long();
     let agg = three_sources_at(INDEX, 1_000);
-    let mark_before = engine.mark_price_ticks(&SYM).expect("mark seeded by fill");
+    let mark_before = engine.mark_price_ticks(lightning_transport::wire::instruments::ensure(&SYM)).expect("mark seeded by fill");
 
     // All sources go stale → aggregator returns None → the desk's rule
     // is "do not call update_mark_price at all".
     assert_eq!(agg.index_at(&SYM, 120_000), None, "stale sources → freeze");
     // Simulate the desk loop honoring the freeze (no update call), then
     // verify the manipulated mid alone cannot move the engine's mark.
-    let mark_after = engine.mark_price_ticks(&SYM).expect("mark still present");
+    let mark_after = engine.mark_price_ticks(lightning_transport::wire::instruments::ensure(&SYM)).expect("mark still present");
     assert_eq!(mark_before, mark_after, "frozen mark holds its last value");
     assert!(
         engine.run_risk_tick().is_empty(),

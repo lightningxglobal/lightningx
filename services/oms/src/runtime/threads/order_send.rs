@@ -344,7 +344,7 @@ pub(crate) fn run_order_send(
                     let fwd_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     if let Err(reason) = risk_engine_send.check_position_limit(
                         user_id,
-                        &symbol,
+                        lightning_transport::wire::instruments::id_of(&symbol),
                         req.quantity_lots,
                         fwd_rules.max_position_lots,
                     ) {
@@ -353,7 +353,7 @@ pub(crate) fn run_order_send(
                         continue;
                     }
                     if let Err(reason) = risk_engine_send.check_symbol_oi_limit(
-                        &symbol,
+                        lightning_transport::wire::instruments::id_of(&symbol),
                         req.quantity_lots,
                         fwd_rules.max_symbol_oi_lots,
                     ) {
@@ -376,7 +376,7 @@ pub(crate) fn run_order_send(
                     if req.reduce_only != 0 {
                         match risk_engine_send.check_reduce_only(
                             user_id,
-                            &symbol,
+                            lightning_transport::wire::instruments::id_of(&symbol),
                             side,
                             req.quantity_lots,
                         ) {
@@ -397,7 +397,7 @@ pub(crate) fn run_order_send(
                     );
                     if let Err(reason) = risk_engine_send.check_leverage_tier(
                         user_id,
-                        &symbol,
+                        lightning_transport::wire::instruments::id_of(&symbol),
                         order_notional,
                         fwd_rules.notional_scale,
                         risk_tiers_send.as_slice(),

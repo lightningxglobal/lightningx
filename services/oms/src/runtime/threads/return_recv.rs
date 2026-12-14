@@ -915,7 +915,7 @@ pub(crate) fn run_return_recv(
                             };
                             let realized = risk_engine.on_fill_reserved(
                                 meta.user_id,
-                                meta.symbol,
+                                lightning_transport::wire::instruments::id_of(&meta.symbol),
                                 meta.side,
                                 fp_ticks,
                                 fq_lots,
@@ -1036,7 +1036,7 @@ pub(crate) fn run_return_recv(
                                 };
                                 if let (Ok(ordered), Ok(filled)) = (rules.quantity_to_lots(meta.quantity), filled) {
                                     risk_engine.record_liquidation_remainder(
-                                        meta.user_id, meta.symbol, side,
+                                        meta.user_id, lightning_transport::wire::instruments::id_of(&meta.symbol), side,
                                         lightning_domain::risk::LiquidationRemainder {
                                             order_id: forced_id, qty_lots: ordered - filled,
                                         },

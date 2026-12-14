@@ -131,12 +131,13 @@ impl IndexAggregator {
 }
 
 impl lightning_domain::risk::funding::IndexPriceSource for IndexAggregator {
-    fn index_price_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {
+    fn index_price_ticks(&self, instrument_id: u16) -> Option<i64> {
+        let symbol = lightning_transport::wire::instruments::symbol_of(instrument_id)?;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        self.index_at(symbol, now_ms)
+        self.index_at(&symbol, now_ms)
     }
 }
 

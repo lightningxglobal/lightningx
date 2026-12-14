@@ -542,7 +542,7 @@ async fn apply_funding(
             .risk_engine
             .positions
             .iter()
-            .filter(|position| position.key().1 == symbol)
+            .filter(|position| position.key().1 == lightning_transport::wire::instruments::id_of(&symbol))
             .map(|position| (position.key().0, position.side, position.qty_lots));
         let settlement = compute_settlement(
             positions,
@@ -750,7 +750,7 @@ mod tests {
             .unwrap();
         engine.on_fill(
             uid,
-            symbol,
+            lightning_transport::wire::instruments::ensure(&symbol),
             lightning_model::Side::Buy,
             5_000_000,
             100_000,
@@ -800,11 +800,11 @@ mod tests {
         let symbol = pack_str("BTC_USDT");
         for user in [701, 703] {
             engine.initialize_account(user, 10_000);
-            engine.on_fill(user, symbol, lightning_model::Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+            engine.on_fill(user, lightning_transport::wire::instruments::ensure(&symbol), lightning_model::Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         }
         let users: Vec<_> = engine.positions.iter().map(|position| position.user_id).collect();
         let [first, held] = users[..] else { panic!("two funding positions expected") };
-        let reservation = AdlReservation { symbol, bankrupt_user_id: held, bankrupt_epoch: 1,
+        let reservation = AdlReservation { instrument_id: lightning_transport::wire::instruments::ensure(&symbol), bankrupt_user_id: held, bankrupt_epoch: 1,
             ioc_order_id: 500, bankrupt: true };
         assert!(engine.try_reserve_adl_account(held, reservation));
         sqlx::query(

@@ -28,7 +28,7 @@ pub(super) async fn restore_committed(
     for (user_id, symbol, bankrupt_user_id, epoch, ioc, bankrupt) in legs {
         anyhow::ensure!(user_id > 0 && user_id % i64::from(shard_count) == i64::from(shard)
             && !symbol.is_empty() && symbol.len() <= 16, "invalid owner or symbol for recovered ADL leg");
-        let reservation = AdlReservation { symbol: pack_str(&symbol), bankrupt_user_id,
+        let reservation = AdlReservation { instrument_id: lightning_transport::wire::instruments::id_of(&pack_str(&symbol)), bankrupt_user_id,
             bankrupt_epoch: epoch.parse()?, ioc_order_id: ioc.parse()?, bankrupt };
         anyhow::ensure!(engine.try_reserve_adl_account(user_id, reservation),
             "cannot restore committed ADL reservation for account {user_id}");
@@ -48,7 +48,7 @@ pub(crate) async fn abort(
          WHERE instrument_id=instrument_id_of($1) AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
            AND ioc_order_id=$4::text::numeric AND status IN ('pending', 'aborted')
            AND CASE WHEN $6 THEN bankrupt_user_id=$5 ELSE counterparty_user_id=$5 END",
-    ).bind(unpack_str(&reservation.symbol)).bind(reservation.bankrupt_user_id)
+    ).bind(unpack_str(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))).bind(reservation.bankrupt_user_id)
         .bind(reservation.bankrupt_epoch.to_string()).bind(reservation.ioc_order_id.to_string())
         .bind(user_id).bind(reservation.bankrupt).execute(pool).await?;
     Ok(result.rows_affected() == 1)
@@ -75,7 +75,7 @@ pub(crate) async fn preparation_results(
     for (&user_id, hold) in held {
         let reservation = &hold.reservation;
         users.push(user_id);
-        symbols.push(unpack_str(&reservation.symbol));
+        symbols.push(lightning_transport::wire::instruments::symbol_string(reservation.instrument_id).unwrap_or_default());
         bankrupt_users.push(reservation.bankrupt_user_id);
         epochs.push(reservation.bankrupt_epoch.to_string());
         iocs.push(reservation.ioc_order_id.to_string());

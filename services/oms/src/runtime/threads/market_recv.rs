@@ -229,7 +229,7 @@ pub(crate) fn run_market_recv(
                             // a manipulable book (counted in metrics).
                             match index_agg_pub.as_ref().map(|a| {
                                 use lightning_domain::risk::funding::IndexPriceSource;
-                                a.index_price_ticks(&sym_key)
+                                a.index_price_ticks(lightning_transport::wire::instruments::id_of(&sym_key))
                             }) {
                                 Some(Some(index_ticks)) => {
                                     let mark = crate::risk::index_price::clamped_mark(
@@ -238,7 +238,7 @@ pub(crate) fn run_market_recv(
                                         mark_clamp_bps,
                                     );
                                     risk_engine_pub.update_mark_price(
-                                        sym_key,
+                                        lightning_transport::wire::instruments::id_of(&sym_key),
                                         mark,
                                         rules.notional_scale,
                                     );
@@ -254,7 +254,7 @@ pub(crate) fn run_market_recv(
                                 // dev/test setups without external feeds.
                                 None => {
                                     risk_engine_pub.update_mark_price(
-                                        sym_key,
+                                        lightning_transport::wire::instruments::id_of(&sym_key),
                                         mid_ticks,
                                         rules.notional_scale,
                                     );

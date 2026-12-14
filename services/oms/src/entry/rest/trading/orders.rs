@@ -476,14 +476,14 @@ pub(crate) async fn handle_place_order(
     let sym16 = lightning_transport::pack_str16(&req.symbol);
     if let Err(reason) = s.risk_engine.check_position_limit(
         user_id,
-        &sym16,
+        lightning_transport::wire::instruments::id_of(&sym16),
         fixed_shape.quantity_lots,
         rules.max_position_lots,
     ) {
         return order_refused(reason);
     }
     if let Err(reason) = s.risk_engine.check_symbol_oi_limit(
-        &sym16,
+        lightning_transport::wire::instruments::id_of(&sym16),
         fixed_shape.quantity_lots,
         rules.max_symbol_oi_lots,
     ) {
@@ -492,14 +492,14 @@ pub(crate) async fn handle_place_order(
     if req.reduce_only {
         if let Err(reason) =
             s.risk_engine
-                .check_reduce_only(user_id, &sym16, engine_side, fixed_shape.quantity_lots)
+                .check_reduce_only(user_id, lightning_transport::wire::instruments::id_of(&sym16), engine_side, fixed_shape.quantity_lots)
         {
             return order_refused(reason);
         }
     }
     if let Err(reason) = s.risk_engine.check_leverage_tier(
         user_id,
-        &sym16,
+        lightning_transport::wire::instruments::id_of(&sym16),
         notional_atoms,
         rules.notional_scale,
         s.risk_tiers.as_slice(),
@@ -713,7 +713,7 @@ pub(crate) async fn handle_place_order(
             consumed_margin_atoms += consumed;
             s.risk_engine.on_fill_reserved(
                 user_id,
-                sym16,
+                lightning_transport::wire::instruments::id_of(&sym16),
                 engine_side,
                 fp_ticks,
                 fq_lots,

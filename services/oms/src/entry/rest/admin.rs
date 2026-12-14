@@ -124,7 +124,7 @@ pub(super) async fn handle_admin_force_close(
         return error.into_response();
     }
     let sym16 = lightning_transport::wire::persist_event::pack_str(&req.symbol);
-    let Some(pos) = s.risk_engine.positions.get(&(req.user_id, sym16)) else {
+    let Some(pos) = s.risk_engine.positions.get(&(req.user_id, lightning_transport::wire::instruments::id_of(&sym16))) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "no open position"})),
@@ -153,7 +153,7 @@ pub(super) async fn handle_admin_force_close(
         )
             .into_response();
     };
-    let mark = s.risk_engine.mark_price_ticks(&sym16).unwrap_or(0);
+    let mark = s.risk_engine.mark_price_ticks(lightning_transport::wire::instruments::id_of(&sym16)).unwrap_or(0);
     if mark <= 0 {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -369,13 +369,13 @@ pub(super) async fn handle_debug_mark_price(
     // Test-only path: force the base mark, then run one EWMA update so
     // unrealized PnL and equity are recomputed deterministically.
     s.risk_engine
-        .force_mark_price_for_test(sym_bytes, price_ticks);
+        .force_mark_price_for_test(lightning_transport::wire::instruments::id_of(&sym_bytes), price_ticks);
     // Converge the EWMA to the target in ONE call so tests are
     // deterministic (otherwise each call moves the mark only ~10% toward
     // the target and the test must spin, which flakes under load).
     for _ in 0..40 {
         s.risk_engine
-            .update_mark_price(sym_bytes, price_ticks, rules.notional_scale);
+            .update_mark_price(lightning_transport::wire::instruments::id_of(&sym_bytes), price_ticks, rules.notional_scale);
     }
 
     let events = s.risk_engine.run_risk_tick();
@@ -409,8 +409,9 @@ pub(super) async fn handle_debug_mark_price(
             continue;
         };
 
-        let sym_str_end = evt.symbol.iter().position(|&b| b == 0).unwrap_or(16);
-        let sym_str = std::str::from_utf8(&evt.symbol[..sym_str_end]).unwrap_or("BTC_USDT");
+        let evt_symbol = lightning_transport::wire::instruments::symbol_bytes(evt.instrument_id);
+        let sym_str_end = evt_symbol.iter().position(|&b| b == 0).unwrap_or(16);
+        let sym_str = std::str::from_utf8(&evt_symbol[..sym_str_end]).unwrap_or("BTC_USDT");
         // Listed: a position's symbol (entry rejects unlisted symbols and
         // the boot hydrate refuses stored ones).
         let liq_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
@@ -432,14 +433,14 @@ pub(super) async fn handle_debug_mark_price(
             response_stream_id: s.response_stream_id,
             reduce_only: 0,
             _pad: [0; 9],
-            symbol: evt.symbol,
+            symbol: evt_symbol,
         };
         // A liquidation order reserves no order margin.
         s.pending_meta.insert(
             order_id,
             crate::runtime::liquidation_order_meta(
                 evt.user_id,
-                evt.symbol,
+                evt_symbol,
                 liq_side,
                 evt.liq_price_ticks,
                 liq_rules.lots_to_quantity(evt.qty_lots),

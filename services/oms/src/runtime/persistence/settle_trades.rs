@@ -142,7 +142,7 @@ fn settle_staged(
 
         let realized = risk_engine.on_fill_reserved(
             e.maker_uid,
-            e.symbol,
+            lightning_transport::wire::instruments::id_of(&e.symbol),
             maker_side,
             fp_ticks,
             fq_lots,

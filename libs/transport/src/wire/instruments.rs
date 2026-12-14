@@ -100,6 +100,12 @@ pub fn ensure(symbol: &[u8; 16]) -> u16 {
     id
 }
 
+/// The symbol bytes of an id for an edge that needs the symbol back (wire frames, SQL): all
+/// zero when the id is not in the table, which every reader refuses as unlisted.
+pub fn symbol_bytes(id: u16) -> [u8; 16] {
+    symbol_of(id).unwrap_or([0; 16])
+}
+
 /// The symbol text of an id, `None` when the id is not in the table.
 pub fn symbol_string(id: u16) -> Option<String> {
     symbol_of(id).map(|s| crate::wire::persist_event::unpack_str(&s).to_owned())

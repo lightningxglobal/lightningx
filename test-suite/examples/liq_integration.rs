@@ -41,7 +41,7 @@ fn print_account(label: &str, engine: &RiskEngine, user_id: i64) {
 }
 
 fn print_position(label: &str, engine: &RiskEngine, user_id: i64, symbol: [u8; 16]) {
-    if let Some(p) = engine.positions.get(&(user_id, symbol)) {
+    if let Some(p) = engine.positions.get(&(user_id, lightning_transport::wire::instruments::ensure(&symbol))) {
         let rules = SymbolRules::for_symbol("BTC_USDT");
         println!(
             "  [{}] side={:?} qty={} entry=${:.2} mark=${:.2} liq_price=${:.2}",
@@ -94,7 +94,7 @@ fn scenario_long_liquidation() {
         .unwrap();
     engine.on_fill(
         user_id,
-        btc,
+        lightning_transport::wire::instruments::ensure(&btc),
         Side::Buy,
         entry_ticks,
         qty_lots,
@@ -118,7 +118,7 @@ fn scenario_long_liquidation() {
 
     let t_mark = Instant::now();
     loop {
-        engine.update_mark_price(btc, target_price_ticks, rules.notional_scale);
+        engine.update_mark_price(lightning_transport::wire::instruments::ensure(&btc), target_price_ticks, rules.notional_scale);
         iters += 1;
         let acct = engine.accounts.get(&user_id).unwrap();
         if acct.equity <= acct.maintenance_margin || iters > 200 {
@@ -126,7 +126,7 @@ fn scenario_long_liquidation() {
         }
     }
     let mark_ns = t_mark.elapsed().as_nanos();
-    let mark_ticks = engine.mark_prices.get(&btc).map(|v| *v).unwrap_or(0);
+    let mark_ticks = engine.mark_prices.get(&lightning_transport::wire::instruments::ensure(&btc)).map(|v| *v).unwrap_or(0);
     println!(
         "\n▶ Mark price driven to ${:.2} after {} EWMA iterations",
         mark_ticks as f64 * rules.price_tick,
@@ -175,7 +175,7 @@ fn scenario_long_liquidation() {
     let t_fill = Instant::now();
     engine.on_fill(
         user_id,
-        btc,
+        lightning_transport::wire::instruments::ensure(&btc),
         Side::Sell,
         fill_ticks,
         evt.qty_lots,
@@ -256,7 +256,7 @@ fn scenario_multi_symbol_upnl() {
         .unwrap();
     engine.on_fill(
         user_id,
-        btc,
+        lightning_transport::wire::instruments::ensure(&btc),
         Side::Buy,
         btc_ticks,
         btc_qty,
@@ -277,7 +277,7 @@ fn scenario_multi_symbol_upnl() {
         .unwrap();
     engine.on_fill(
         user_id,
-        eth,
+        lightning_transport::wire::instruments::ensure(&eth),
         Side::Buy,
         eth_ticks,
         eth_qty,
@@ -290,11 +290,11 @@ fn scenario_multi_symbol_upnl() {
 
     // Move BTC up +$1,000
     let btc_new = (51_000.0 / btc_rules.price_tick).round() as i64;
-    engine.update_mark_price(btc, btc_new, btc_rules.notional_scale);
+    engine.update_mark_price(lightning_transport::wire::instruments::ensure(&btc), btc_new, btc_rules.notional_scale);
 
     // Move ETH up +$100
     let eth_new = (3_100.0 / eth_rules.price_tick).round() as i64;
-    engine.update_mark_price(eth, eth_new, eth_rules.notional_scale);
+    engine.update_mark_price(lightning_transport::wire::instruments::ensure(&eth), eth_new, eth_rules.notional_scale);
 
     let acct = engine.accounts.get(&user_id).unwrap();
     // BTC upnl = (51000 - 50000) × 0.1 = $100
@@ -337,7 +337,7 @@ fn scenario_flip_accounting() {
     engine.check_and_reserve_margin(user_id, margin).unwrap();
     engine.on_fill(
         user_id,
-        btc,
+        lightning_transport::wire::instruments::ensure(&btc),
         Side::Buy,
         price_ticks,
         qty_lots,
@@ -357,7 +357,7 @@ fn scenario_flip_accounting() {
         .unwrap();
     engine.on_fill(
         user_id,
-        btc,
+        lightning_transport::wire::instruments::ensure(&btc),
         Side::Sell,
         price_ticks,
         flip_qty,
@@ -369,7 +369,7 @@ fn scenario_flip_accounting() {
     );
 
     let acct = engine.accounts.get(&user_id).unwrap();
-    let pos = engine.positions.get(&(user_id, btc)).unwrap();
+    let pos = engine.positions.get(&(user_id, lightning_transport::wire::instruments::ensure(&btc))).unwrap();
 
     println!(
         "\n  After flip: pos.side={:?} qty={} used_margin={}",
@@ -494,7 +494,7 @@ fn scenario_pass3_cas() {
     engine.check_and_reserve_margin(user_id, margin).unwrap();
     engine.on_fill(
         user_id,
-        btc,
+        lightning_transport::wire::instruments::ensure(&btc),
         Side::Buy,
         price_ticks,
         qty_lots,

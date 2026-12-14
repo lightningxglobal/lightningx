@@ -283,13 +283,13 @@ pub(super) async fn ws_place_orders(
                     .risk_engine
                     .check_position_limit(
                         user_id,
-                        &v.meta.symbol,
+                        lightning_transport::wire::instruments::id_of(&v.meta.symbol),
                         v.sbe_req.quantity_lots,
                         rules.max_position_lots,
                     )
                     .and_then(|()| {
                         state.risk_engine.check_symbol_oi_limit(
-                            &v.meta.symbol,
+                            lightning_transport::wire::instruments::id_of(&v.meta.symbol),
                             v.sbe_req.quantity_lots,
                             rules.max_symbol_oi_lots,
                         )
@@ -297,7 +297,7 @@ pub(super) async fn ws_place_orders(
                     .and_then(|()| {
                         state.risk_engine.check_leverage_tier(
                             user_id,
-                            &v.meta.symbol,
+                            lightning_transport::wire::instruments::id_of(&v.meta.symbol),
                             v.notional_atoms,
                             rules.notional_scale,
                             state.risk_tiers.as_slice(),

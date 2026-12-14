@@ -69,9 +69,16 @@ impl Marks {
             .keys()
             .map(|symbol| {
                 let key = pack_str16(symbol);
-                catalog.id(&key).map(|id| (id, key)).ok_or_else(|| {
+                let id = catalog.id(&key).ok_or_else(|| {
                     anyhow::anyhow!("instrument missing from mark catalog: {symbol}")
-                })
+                })?;
+                // The risk engine is keyed by the process instrument table; the mark slots by the
+                // catalog. They are the same `symbols.instrument_id`; refuse to start if not.
+                anyhow::ensure!(
+                    lightning_transport::wire::instruments::id_of(&key) == id,
+                    "instrument id of {symbol} differs between the mark catalog and the instrument table"
+                );
+                Ok(id)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let clock = MarkClock::new(Instant::now(), risk_feed::unix_ms(SystemTime::now()));
@@ -92,9 +99,9 @@ impl Marks {
             && self.releases.keys().all(|symbol| {
                 let key = pack_str16(symbol);
                 match &self.feed {
-                    Some(feed) => feed.eligible_price(&key, mark_stale_ms()).is_some(),
+                    Some(feed) => feed.eligible_price(lightning_transport::wire::instruments::id_of(&key), mark_stale_ms()).is_some(),
                     None => engine
-                        .liquidation_mark_ticks(&key, Duration::from_millis(mark_stale_ms()))
+                        .liquidation_mark_ticks(lightning_transport::wire::instruments::id_of(&key), Duration::from_millis(mark_stale_ms()))
                         .is_some(),
                 }
             })
@@ -121,16 +128,16 @@ pub(super) async fn get_marks(State(ctx): State<Arc<Ctx>>) -> Json<Value> {
         .filter_map(|symbol| {
             let key = pack_str16(symbol);
             let (ticks, age_ms, fresh) = if let Some(feed) = &ctx.marks.feed {
-                let mark = feed.quote(&key)?;
+                let mark = feed.quote(lightning_transport::wire::instruments::id_of(&key))?;
                 let ticks = mark.price_ticks?;
                 let now_ms = feed.clock.timestamp(Instant::now());
                 let fresh = mark.eligible_price(now_ms, mark_stale_ms()).is_some();
                 (ticks, now_ms.saturating_sub(mark.observed_ms), fresh)
             } else {
-                let mark = *ctx.engine.mark_updated_symbols.get(&key)?;
+                let mark = *ctx.engine.mark_updated_symbols.get(&lightning_transport::wire::instruments::id_of(&key))?;
                 let fresh = ctx
                     .engine
-                    .liquidation_mark_ticks(&key, Duration::from_millis(mark_stale_ms()))
+                    .liquidation_mark_ticks(lightning_transport::wire::instruments::id_of(&key), Duration::from_millis(mark_stale_ms()))
                     .is_some();
                 (
                     mark.price_ticks,
@@ -230,7 +237,10 @@ pub(crate) fn start_mark_feed(
     let mut projection = BTreeMap::new();
     for symbol in marks.releases.keys() {
         let key = pack_str16(symbol);
-        let Some(id) = feed.id(&key) else { continue };
+        let id = lightning_transport::wire::instruments::id_of(&key);
+        if id == 0 {
+            continue;
+        }
         if let Some(rules) = SymbolRules::try_for_symbol(symbol) {
             projection.insert(id, (key, rules.notional_scale));
         }
@@ -239,7 +249,7 @@ pub(crate) fn start_mark_feed(
         // A mark change then only records the mark; each account is valued and its admission
         // decided where it is read, so nothing here walks the holders.
         tracing::info!(target: LOG_TARGET, "external liquidation: positions are valued when read");
-        engine.enable_lazy_valuation(projection.values().copied().collect());
+        engine.enable_lazy_valuation(projection.iter().map(|(id, (_, scale))| (*id, *scale)).collect());
     }
     let projection_feed = feed.clone();
     let projection_engine = engine.clone();
@@ -250,7 +260,7 @@ pub(crate) fn start_mark_feed(
             tick.tick().await;
             projection_feed.snapshots.drain_changes(|id| {
                 if let Some(&(key, scale)) = projection.get(&id) {
-                    projection_engine.apply_feed_projection(key, scale);
+                    projection_engine.apply_feed_projection(lightning_transport::wire::instruments::id_of(&key), scale);
                 }
             });
         }
@@ -266,7 +276,7 @@ pub(crate) fn start_mark_feed(
                     Some((
                         symbol,
                         (
-                            feed.id(&key)?,
+                            Some(lightning_transport::wire::instruments::id_of(&key)).filter(|id| *id != 0)?,
                             key,
                             SymbolRules::try_for_symbol(symbol)?,
                             release,
@@ -322,7 +332,7 @@ pub(crate) fn start_mark_feed(
                             state.applied_release
                         };
                         let anchor = if state.last.is_none() {
-                            engine.mark_anchor_ticks(key)
+                            engine.mark_anchor_ticks(lightning_transport::wire::instruments::id_of(key))
                         } else {
                             None
                         };

@@ -354,7 +354,7 @@ mod tests {
         let service = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let frames = Frames::default();
         let hold = lightning_domain::risk::AdlReservation {
-            symbol: lightning_transport::wire::persist_event::pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&lightning_transport::wire::persist_event::pack_str("BTC_USDT")),
             bankrupt_user_id: 7, bankrupt_epoch: 2, ioc_order_id: 3, bankrupt: true,
         };
         assert!(engine.try_reserve_adl_account(7, hold));
@@ -582,7 +582,7 @@ mod tests {
         engine.check_and_reserve_margin(1, margin).unwrap();
         engine.on_fill(
             1,
-            sym,
+            lightning_transport::wire::instruments::ensure(&sym),
             lightning_model::Side::Buy,
             price,
             qty,
@@ -596,7 +596,7 @@ mod tests {
         engine.check_and_reserve_margin(2, margin).unwrap();
         engine.on_fill(
             2,
-            sym,
+            lightning_transport::wire::instruments::ensure(&sym),
             lightning_model::Side::Sell,
             price,
             qty,
@@ -607,10 +607,10 @@ mod tests {
             0,
         );
         for _ in 0..400 {
-            engine.update_mark_price(sym, 4_000_000, SCALE);
+            engine.update_mark_price(lightning_transport::wire::instruments::ensure(&sym), 4_000_000, SCALE);
         }
         let _ = engine.run_risk_tick();
-        assert!(engine.positions.get(&(2, sym)).is_some());
+        assert!(engine.positions.get(&(2, lightning_transport::wire::instruments::ensure(&sym))).is_some());
 
         let locks = crate::gateway_link::new_user_locks();
         let service = TransferService::new(locks.clone(), Default::default());
@@ -629,7 +629,7 @@ mod tests {
                     .used_margin_atoms;
                 (outcome, used)
             });
-            let events = engine.run_adl(sym, SCALE, 10, 50, |uid| {
+            let events = engine.run_adl(lightning_transport::wire::instruments::ensure(&sym), SCALE, 10, 50, |uid| {
                 let guard = user_state_lock(&locks, uid).state.lock().unwrap();
                 if uid == 2 {
                     started.send(()).unwrap();

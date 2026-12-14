@@ -72,7 +72,7 @@ fn matched_trade(
         }
         engine.on_fill(
             user,
-            SYM,
+            lightning_transport::wire::instruments::ensure(&SYM),
             side,
             price,
             qty,
@@ -123,7 +123,7 @@ fn equity_plus_insurance_fund_is_conserved_exactly() {
         matched_trade(&engine, buyer, seller, price, qty, 0, 0);
         // Occasionally move the mark so uPnL/equity churn too.
         if rng.range(0, 4) == 0 {
-            engine.update_mark_price(SYM, price, SCALE);
+            engine.update_mark_price(lightning_transport::wire::instruments::ensure(&SYM), price, SCALE);
         }
     }
 
@@ -139,7 +139,7 @@ fn equity_plus_insurance_fund_is_conserved_exactly() {
     // Crash the mark until the tick demands liquidation.
     let mut events = Vec::new();
     for _ in 0..200 {
-        engine.update_mark_price(SYM, 4_400_000, SCALE);
+        engine.update_mark_price(lightning_transport::wire::instruments::ensure(&SYM), 4_400_000, SCALE);
         events = engine.run_risk_tick();
         if !events.is_empty() {
             break;
@@ -180,7 +180,7 @@ fn equity_plus_insurance_fund_is_conserved_exactly() {
         .collect();
     for (user, side, qty) in open {
         // The whale takes the other side at the current mark.
-        let price = engine.mark_price_ticks(&SYM).unwrap_or(5_000_000);
+        let price = engine.mark_price_ticks(lightning_transport::wire::instruments::ensure(&SYM)).unwrap_or(5_000_000);
         match side {
             PositionSide::Long => matched_trade(&engine, WHALE, user, price, qty, 0, 0),
             PositionSide::Short => matched_trade(&engine, user, WHALE, price, qty, 0, 0),
@@ -189,7 +189,7 @@ fn equity_plus_insurance_fund_is_conserved_exactly() {
     // (The whale may end up with offsetting longs+shorts that net flat
     // through its own position; whatever残 remains, equity already
     // includes its uPnL at the current mark, which is what we sum.)
-    engine.update_mark_price(SYM, engine.mark_price_ticks(&SYM).unwrap(), SCALE);
+    engine.update_mark_price(lightning_transport::wire::instruments::ensure(&SYM), engine.mark_price_ticks(lightning_transport::wire::instruments::ensure(&SYM)).unwrap(), SCALE);
 
     // ── The law ─────────────────────────────────────────────────────────
     let e_final = total_equity(&engine);
@@ -252,7 +252,7 @@ fn marathon_trades_fees_funding_liquidations_conserve_exactly() {
 
         // Every ~20 rounds: a funding settlement at the current mark.
         if round % 20 == 19 {
-            engine.update_mark_price(SYM, price, SCALE);
+            engine.update_mark_price(lightning_transport::wire::instruments::ensure(&SYM), price, SCALE);
             let positions: Vec<_> = engine
                 .positions
                 .iter()
@@ -281,7 +281,7 @@ fn marathon_trades_fees_funding_liquidations_conserve_exactly() {
         if round % 50 == 49 {
             let crash = rng.range(2_500_000, 3_500_000);
             for _ in 0..50 {
-                engine.update_mark_price(SYM, crash, SCALE);
+                engine.update_mark_price(lightning_transport::wire::instruments::ensure(&SYM), crash, SCALE);
                 let events = engine.run_risk_tick();
                 for ev in events {
                     // Forced close against the whale at liq price.
@@ -302,13 +302,13 @@ fn marathon_trades_fees_funding_liquidations_conserve_exactly() {
                     );
                 }
                 // ADL any bankrupt remainder.
-                let _ = engine.run_adl(SYM, SCALE, LEV, MBPS, |_| ());
+                let _ = engine.run_adl(lightning_transport::wire::instruments::ensure(&SYM), SCALE, LEV, MBPS, |_| ());
             }
         }
     }
 
     // Final: flatten everyone against the whale at the last mark.
-    let mark = engine.mark_price_ticks(&SYM).unwrap_or(5_000_000);
+    let mark = engine.mark_price_ticks(lightning_transport::wire::instruments::ensure(&SYM)).unwrap_or(5_000_000);
     let open: Vec<_> = engine
         .positions
         .iter()

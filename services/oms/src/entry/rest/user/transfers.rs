@@ -268,7 +268,7 @@ mod tests {
         engine.transfer_in(7, 1_000, |_| {}).unwrap();
         engine.check_and_reserve_margin(7, 100).unwrap();
         let symbol = lightning_transport::pack_str16("BTC_USDT");
-        engine.on_fill(7, symbol, Side::Buy, 1_000, 1, 100, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 1_000, 1, 100, 1_000_000, 10, 50, 0);
         let json = trading_account_json(&engine, 7);
         assert_eq!(
             (&json["transferable"], &json["mark_available"]),
@@ -276,7 +276,7 @@ mod tests {
         );
         assert_eq!(json["available"], "0.000009");
 
-        engine.update_mark_price(symbol, 1_000, 1_000_000);
+        engine.update_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 1_000, 1_000_000);
         let json = trading_account_json(&engine, 7);
         assert_eq!(
             (&json["transferable"], &json["mark_available"]),

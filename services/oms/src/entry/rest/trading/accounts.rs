@@ -92,7 +92,7 @@ pub(crate) async fn handle_positions(
     let mut views: Vec<Value> = Vec::new();
     for symbol in s.valid_symbols.iter() {
         let key = pack_str16(symbol);
-        let Some(position) = s.risk_engine.positions.get(&(user_id, key)) else {
+        let Some(position) = s.risk_engine.positions.get(&(user_id, lightning_transport::wire::instruments::id_of(&key))) else {
             continue;
         };
         let (mark_ticks, upnl) = s.risk_engine.position_at_mark(&position);
@@ -138,7 +138,7 @@ mod tests {
         state.risk_engine.initialize_account(uid, 100_000_000_000);
         state.risk_engine.on_fill(
             uid,
-            pack_str16("BTC_USDT"),
+            lightning_transport::wire::instruments::ensure(&pack_str16("BTC_USDT")),
             Side::Buy,
             (50_000.0 / rules.price_tick) as i64,
             rules.quantity_to_lots(0.01).unwrap(),

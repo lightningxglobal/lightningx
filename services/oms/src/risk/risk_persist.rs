@@ -36,7 +36,7 @@ pub fn margin_state_frames(
     let mut frames = Vec::with_capacity(3);
     let instrument_id = lightning_transport::wire::instruments::id_of(symbol);
 
-    match engine.positions.get(&(user_id, *symbol)) {
+    match engine.positions.get(&(user_id, lightning_transport::wire::instruments::id_of(&*symbol))) {
         Some(pos) => {
             frames.push(PersistFrame::position_upsert(PositionUpsertPayload {
                 user_id,
@@ -360,10 +360,10 @@ async fn hydrate_on(
         let bkrpt = calc::calc_bankruptcy_price_ticks(entry, leverage, side);
 
         engine.positions.insert(
-            (user_id, symbol),
+            (user_id, lightning_transport::wire::instruments::id_of(&symbol)),
             PositionRiskState {
                 user_id,
-                symbol,
+                instrument_id: lightning_transport::wire::instruments::id_of(&symbol),
                 side,
                 qty_lots,
                 cost_atoms,
@@ -380,12 +380,12 @@ async fn hydrate_on(
         );
         engine
             .symbol_position_index
-            .entry(symbol)
+            .entry(lightning_transport::wire::instruments::id_of(&symbol))
             .or_default()
             .insert(user_id);
         engine
             .symbol_oi_lots
-            .entry(symbol)
+            .entry(lightning_transport::wire::instruments::id_of(&symbol))
             .or_insert_with(|| std::sync::atomic::AtomicI64::new(0))
             .fetch_add(qty_lots, Ordering::Relaxed);
         *maint_by_user.entry(user_id).or_insert(0) += maint;
@@ -430,7 +430,7 @@ mod tests {
         // Open a long: 10 lots @ 50_000 ticks, margin 10_000 atoms.
         engine.on_fill(
             7,
-            SYM,
+            lightning_transport::wire::instruments::ensure(&SYM),
             lightning_model::Side::Buy,
             50_000,
             10,
@@ -486,7 +486,7 @@ mod tests {
     fn margin_state_frames_carries_maintenance_bankruptcy_and_remainder() {
         let engine = engine_with_fill();
         {
-            let mut pos = engine.positions.get_mut(&(7, SYM)).expect("position");
+            let mut pos = engine.positions.get_mut(&(7, lightning_transport::wire::instruments::ensure(&SYM))).expect("position");
             pos.maintenance_margin = 321;
             pos.bankruptcy_price_ticks = 45_000;
             pos.liquidation_remainder =

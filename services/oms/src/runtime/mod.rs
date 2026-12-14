@@ -81,15 +81,15 @@ mod tests {
         let engine = lightning_domain::risk::RiskEngine::new();
         let btc = sym("BTC_USDT");
         let clock = MarkClock::new(std::time::Instant::now(), 10_000);
-        let feed = Arc::new(FeedMarks::new([(1, btc)], clock));
+        let feed = Arc::new(FeedMarks::new([lightning_transport::wire::instruments::ensure(&btc)], clock));
         engine.attach_feed_marks(feed.clone()).unwrap();
         assert!(!adl_ready(&engine, &btc));
         feed.snapshots.publish(1, Some(1000), 10_000, 1);
-        engine.apply_feed_projection(btc, 1_000_000);
+        engine.apply_feed_projection(lightning_transport::wire::instruments::ensure(&btc), 1_000_000);
         assert!(adl_ready(&engine, &btc));
         feed.snapshots.publish(1, None, 0, 1);
         assert!(!adl_ready(&engine, &btc));
-        assert_eq!(engine.last_posted_mark_ticks(&btc), Some(1000));
+        assert_eq!(engine.last_posted_mark_ticks(lightning_transport::wire::instruments::ensure(&btc)), Some(1000));
     }
 
     /// ADL settles counterparties at the bankruptcy price; it must not run
@@ -104,8 +104,8 @@ mod tests {
         let btc = sym("BTC_USDT");
         engine.transfer_in(1, 1000, |_| {}).unwrap();
         engine.check_and_reserve_margin(1, 100).unwrap();
-        engine.on_fill(1, btc, Side::Buy, 1000, 10, 100, 1_000_000, 10, 50, 0);
-        engine.set_mark_price(btc, 800, 1_000_000);
+        engine.on_fill(1, lightning_transport::wire::instruments::ensure(&btc), Side::Buy, 1000, 10, 100, 1_000_000, 10, 50, 0);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&btc), 800, 1_000_000);
         let _ = engine.run_risk_tick();
         let status = || engine.accounts.get(&1).unwrap().status;
         assert_eq!(status(), RiskStatus::Bankruptcy);
@@ -114,15 +114,15 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         assert!(!adl_ready(&engine, &btc), "stale posted mark");
         engine.set_mark_stale_after_ms(30_000);
-        engine.dispute_mark(btc);
-        engine.set_mark_price(btc, 1000, 1_000_000);
+        engine.dispute_mark(lightning_transport::wire::instruments::ensure(&btc));
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&btc), 1000, 1_000_000);
         assert!(!adl_ready(&engine, &btc), "disputed");
         assert_eq!(
             status(),
             RiskStatus::Bankruptcy,
             "nothing decided while gated"
         );
-        engine.clear_mark_dispute(btc, engine.mark_dispute_epoch(&btc));
+        engine.clear_mark_dispute(lightning_transport::wire::instruments::ensure(&btc), engine.mark_dispute_epoch(lightning_transport::wire::instruments::ensure(&btc)));
         assert!(adl_ready(&engine, &btc));
         assert_eq!(
             status(),
@@ -139,9 +139,9 @@ mod tests {
             adl_ready(&engine, &btc),
             "no mark: run_adl finds nothing to do anyway"
         );
-        engine.update_mark_price(btc, 1000, 1_000_000);
+        engine.update_mark_price(lightning_transport::wire::instruments::ensure(&btc), 1000, 1_000_000);
         assert!(adl_ready(&engine, &btc));
-        engine.set_mark_price(btc, 1000, 1_000_000);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&btc), 1000, 1_000_000);
         assert!(adl_ready(&engine, &btc));
         engine.set_mark_stale_after_ms(0);
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -653,7 +653,7 @@ mod tests {
             &config,
             &cache,
         );
-        let side = risk.positions.get(&(1, symbol)).map(|p| p.side);
+        let side = risk.positions.get(&(1, lightning_transport::wire::instruments::ensure(&symbol))).map(|p| p.side);
         assert_eq!(side, Some(PositionSide::Long));
     }
 
@@ -715,13 +715,13 @@ mod tests {
             });
             std::thread::sleep(std::time::Duration::from_millis(100));
             assert!(
-                risk.positions.get(&(1, symbol)).is_none(),
+                risk.positions.get(&(1, lightning_transport::wire::instruments::ensure(&symbol))).is_none(),
                 "settled while the lock was held"
             );
             drop(held);
             settled.join().unwrap();
         });
-        assert!(risk.positions.get(&(1, symbol)).is_some());
+        assert!(risk.positions.get(&(1, lightning_transport::wire::instruments::ensure(&symbol))).is_some());
     }
 
     // ── Orders reserve margin in the trading account only ────────────────
@@ -2010,7 +2010,7 @@ mod tests {
             .unwrap();
         state.risk_engine.on_fill(
             user,
-            sym("BTC_USDT"),
+            lightning_transport::wire::instruments::ensure(&sym("BTC_USDT")),
             Side::Buy,
             rules.price_to_ticks(FILL_PRICE).unwrap(),
             lots,
@@ -2070,7 +2070,7 @@ mod tests {
             state
                 .risk_engine
                 .positions
-                .get(&(user, sym("BTC_USDT")))
+                .get(&(user, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                 .is_none()
                 && !cache.contains_key(&order_id)
         });
@@ -2197,7 +2197,7 @@ mod tests {
                 state
                     .risk_engine
                     .positions
-                    .get(&(uid, sym("BTC_USDT")))
+                    .get(&(uid, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                     .is_some()
             );
         }
@@ -2686,7 +2686,7 @@ mod tests {
             state
                 .risk_engine
                 .positions
-                .get(&(TAKER, sym("BTC_USDT")))
+                .get(&(TAKER, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                 .is_some(),
             "the fill settled"
         );
@@ -2915,7 +2915,7 @@ mod tests {
             [fill; 64], 1, &users, &persist, &risk, &config, &cache, None,
         );
 
-        assert!(risk.positions.get(&(1, symbol)).is_some());
+        assert!(risk.positions.get(&(1, lightning_transport::wire::instruments::ensure(&symbol))).is_some());
         assert_eq!(pushed(&mut rx), vec![]);
     }
 
@@ -2960,7 +2960,7 @@ mod tests {
                 state
                     .risk_engine
                     .positions
-                    .get(&(MAKER, sym("BTC_USDT")))
+                    .get(&(MAKER, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                     .is_some()
             );
             assert_eq!(order_margin(&state, MAKER), 0);
@@ -3062,7 +3062,7 @@ mod tests {
             state
                 .risk_engine
                 .positions
-                .get(&(user, sym("BTC_USDT")))
+                .get(&(user, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                 .is_some()
                 && !cache.contains_key(&order_id)
         });
@@ -3145,7 +3145,7 @@ mod tests {
             state
                 .risk_engine
                 .positions
-                .get(&(user, sym("BTC_USDT")))
+                .get(&(user, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                 .is_some()
                 && !cache.contains_key(&order_id)
         });
@@ -4166,13 +4166,13 @@ mod tests {
 /// current posted mark are first moved back to MarginCall, so a deferral
 /// never deleverages on the old verdict. Depth marks are not gated.
 fn adl_ready(engine: &lightning_domain::risk::RiskEngine, symbol: &[u8; 16]) -> bool {
-    if !engine.mark_is_posted(symbol) {
+    if !engine.mark_is_posted(lightning_transport::wire::instruments::ensure(&symbol)) {
         return !engine.has_feed_marks();
     }
-    if engine.liquidation_mark_ticks(symbol, std::time::Duration::MAX).is_none() {
+    if engine.liquidation_mark_ticks(lightning_transport::wire::instruments::ensure(&symbol), std::time::Duration::MAX).is_none() {
         return false;
     }
-    engine.reprieve_solvent_bankrupts(*symbol);
+    engine.reprieve_solvent_bankrupts(lightning_transport::wire::instruments::ensure(&*symbol));
     true
 }
 
@@ -4304,7 +4304,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         .map_err(|e| anyhow::anyhow!("instrument ids: {e}"))?;
     for symbol in configured.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         anyhow::ensure!(
-            lightning_transport::wire::instruments::id_of(&lightning_transport::wire::persist_event::pack_str(symbol)) != 0,
+            lightning_transport::wire::instruments::ensure(&lightning_transport::wire::persist_event::pack_str(symbol)) != 0,
             "SYMBOLS lists {symbol:?}, which has no symbols.instrument_id"
         );
     }
@@ -4840,7 +4840,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         for (uid, symbol) in isolated {
             anyhow::ensure!(configured.split(',').any(|s| s.trim() == symbol),
                 "isolated margin market {symbol} is not configured");
-            markets.push((uid, pack_str(&symbol)));
+            markets.push((uid, lightning_transport::wire::instruments::ensure(&pack_str(&symbol))));
         }
         risk_engine.set_isolated_markets(markets).map_err(anyhow::Error::msg)?;
     }
@@ -5083,9 +5083,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 }
                 for (sym, sym16, sched, tracker) in books.iter_mut() {
                     let mark = if oms_mode {
-                        engine_f.liquidation_mark_ticks(sym16, max_funding_mark_age)
+                        engine_f.liquidation_mark_ticks(lightning_transport::wire::instruments::ensure(sym16), max_funding_mark_age)
                     } else {
-                        engine_f.mark_price_ticks(sym16)
+                        engine_f.mark_price_ticks(lightning_transport::wire::instruments::ensure(sym16))
                     };
                     let Some(mark) = mark else {
                         continue; // no market yet — nothing to sample/settle
@@ -5097,7 +5097,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         let index = match index_agg_f.as_ref() {
                             Some(agg) => {
                                 use lightning_domain::risk::funding::IndexPriceSource;
-                                match agg.index_price_ticks(sym16) {
+                                match agg.index_price_ticks(lightning_transport::wire::instruments::ensure(sym16)) {
                                     Some(i) => i,
                                     None => continue, // frozen — never guess
                                 }
@@ -5127,7 +5127,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         let positions: Vec<_> = engine_f
                             .positions
                             .iter()
-                            .filter(|e| &e.key().1 == sym16)
+                            .filter(|e| e.key().1 == lightning_transport::wire::instruments::ensure(sym16))
                             .map(|e| (e.key().0, e.value().side, e.value().qty_lots))
                             .collect();
                         let settlement = compute_settlement(
@@ -5142,7 +5142,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         let frame =
                             lightning_transport::wire::persist_event::PersistFrame::funding_settled(
                                 lightning_transport::wire::persist_event::FundingSettledPayload {
-                                    instrument_id: lightning_transport::wire::instruments::id_of(&*sym16),
+                                    instrument_id: lightning_transport::wire::instruments::ensure(&*sym16),
                                     rate_e9,
                                     mark_price_ticks: mark,
                                     notional_scale: rules.notional_scale,
@@ -5625,7 +5625,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     // Listed: SYMBOLS, checked at boot.
                     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                     let adl = risk_engine_tick.run_adl(
-                        sym16,
+                        lightning_transport::wire::instruments::ensure(&sym16),
                         rules.notional_scale,
                         rules.default_leverage,
                         rules.maintenance_rate_bps,
@@ -5665,7 +5665,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 // most once a minute per symbol.
                 for sym in symbols_tick.iter() {
                     let sym16 = lightning_transport::wire::persist_event::pack_str(sym);
-                    if risk_engine_tick.posted_mark_is_stale(&sym16)
+                    if risk_engine_tick.posted_mark_is_stale(lightning_transport::wire::instruments::ensure(&sym16))
                         && stale_logged
                             .get(&sym16)
                             .is_none_or(|at: &std::time::Instant| {
@@ -5796,14 +5796,15 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
 
                     // B4 / B5, for depth-fed marks only (see liquidation_gate).
                     {
-                        let sym_str_end = evt.symbol.iter().position(|&b| b == 0).unwrap_or(16);
+                        let evt_symbol = lightning_transport::wire::instruments::symbol_bytes(evt.instrument_id);
+                        let sym_str_end = evt_symbol.iter().position(|&b| b == 0).unwrap_or(16);
                         let sym_str_b5 =
-                            std::str::from_utf8(&evt.symbol[..sym_str_end]).unwrap_or("?");
-                        let is_stale = match last_mark_update_tick.get(&evt.symbol) {
+                            std::str::from_utf8(&evt_symbol[..sym_str_end]).unwrap_or("?");
+                        let is_stale = match last_mark_update_tick.get(&evt_symbol) {
                             Some(last) => last.elapsed() > mark_freeze_threshold_tick,
                             None => true,
                         };
-                        let posted = risk_engine_tick.mark_is_posted(&evt.symbol);
+                        let posted = risk_engine_tick.mark_is_posted(lightning_transport::wire::instruments::ensure(&evt_symbol));
                         if let Some(reason) =
                             liquidation_gate(posted, index_sources_empty_tick, is_stale)
                         {
@@ -5828,7 +5829,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         continue;
                     }
                     if let Some(ref t) = tracer_liq {
-                        t.record_sym(MS_LIQ_TICK_EMIT, evt.user_id as u64, &evt.symbol);
+                        t.record_sym(MS_LIQ_TICK_EMIT, evt.user_id as u64, &lightning_transport::wire::instruments::symbol_bytes(evt.instrument_id));
                     }
 
                     // Mark account as Liquidating immediately so no new orders can be placed.
@@ -5836,9 +5837,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         acct.status = lightning_domain::risk::RiskStatus::Liquidating;
                     }
 
-                    let sym_str_end = evt.symbol.iter().position(|&b| b == 0).unwrap_or(16);
+                    let evt_symbol = lightning_transport::wire::instruments::symbol_bytes(evt.instrument_id);
+                    let sym_str_end = evt_symbol.iter().position(|&b| b == 0).unwrap_or(16);
                     let sym_str =
-                        std::str::from_utf8(&evt.symbol[..sym_str_end]).unwrap_or("BTC_USDT");
+                        std::str::from_utf8(&evt_symbol[..sym_str_end]).unwrap_or("BTC_USDT");
                     // Listed: a position's symbol (see for_symbol).
                     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym_str);
 
@@ -5867,7 +5869,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         response_stream_id,
                         reduce_only: 0,
                         _pad: [0; 9],
-                        symbol: evt.symbol,
+                        symbol: evt_symbol,
                     };
 
                     // Register metadata so on_fill can settle user at liq_price_ticks
@@ -5878,7 +5880,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         order_id,
                         liquidation_order_meta(
                             evt.user_id,
-                            evt.symbol,
+                            evt_symbol,
                             liq_side,
                             evt.liq_price_ticks,
                             rules.lots_to_quantity(tranche_lots),
@@ -5915,7 +5917,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         );
                     } else {
                         if let Some(ref t) = tracer_liq {
-                            t.record_sym(MS_LIQ_ORDER_SENT, order_id, &evt.symbol);
+                            t.record_sym(MS_LIQ_ORDER_SENT, order_id, &evt_symbol);
                         }
                         if external.is_none() {
                             tracing::warn!(
@@ -6000,9 +6002,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         let symbol = entry.key().clone();
                         let sym16 = lightning_transport::wire::persist_event::pack_str(&symbol);
                         let mark = if oms_mode {
-                            engine_t.liquidation_mark_ticks(&sym16, max_mark_age)
+                            engine_t.liquidation_mark_ticks(lightning_transport::wire::instruments::ensure(&sym16), max_mark_age)
                         } else {
-                            engine_t.mark_price_ticks(&sym16)
+                            engine_t.mark_price_ticks(lightning_transport::wire::instruments::ensure(&sym16))
                         };
                         let Some(mark) = mark else {
                             continue;

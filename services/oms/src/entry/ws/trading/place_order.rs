@@ -268,14 +268,14 @@ pub(super) async fn ws_place_order(
         let sym16 = lightning_transport::pack_str16(&symbol);
         if let Err(reason) = state.risk_engine.check_position_limit(
             user_id,
-            &sym16,
+            lightning_transport::wire::instruments::id_of(&sym16),
             fixed_shape.quantity_lots,
             rules.max_position_lots,
         ) {
             return reject(reason);
         }
         if let Err(reason) = state.risk_engine.check_symbol_oi_limit(
-            &sym16,
+            lightning_transport::wire::instruments::id_of(&sym16),
             fixed_shape.quantity_lots,
             rules.max_symbol_oi_lots,
         ) {
@@ -288,7 +288,7 @@ pub(super) async fn ws_place_order(
         );
         if let Err(reason) = state.risk_engine.check_leverage_tier(
             user_id,
-            &sym16,
+            lightning_transport::wire::instruments::id_of(&sym16),
             order_notional,
             rules.notional_scale,
             state.risk_tiers.as_slice(),

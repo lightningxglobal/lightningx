@@ -88,7 +88,7 @@ async fn crashed_engine_state_roundtrips_through_pg() {
         .expect("reserve long");
     a.on_fill(
         long_user,
-        SYM,
+        lightning_transport::wire::instruments::ensure(&SYM),
         Side::Buy,
         5_000_000,
         100_000,
@@ -102,7 +102,7 @@ async fn crashed_engine_state_roundtrips_through_pg() {
         .expect("reserve short");
     a.on_fill(
         short_user,
-        SYM,
+        lightning_transport::wire::instruments::ensure(&SYM),
         Side::Sell,
         5_000_000,
         150_000,
@@ -146,8 +146,8 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     // Position equivalence (the essentials persisted, the rest recomputed
     // through the SAME calc path on_fill uses).
     for user in [long_user, short_user] {
-        let pa = a.positions.get(&(user, SYM)).expect("A position");
-        let pb = b.positions.get(&(user, SYM)).expect("B position");
+        let pa = a.positions.get(&(user, lightning_transport::wire::instruments::ensure(&SYM))).expect("A position");
+        let pb = b.positions.get(&(user, lightning_transport::wire::instruments::ensure(&SYM))).expect("B position");
         assert_eq!(pa.side, pb.side, "side");
         assert_eq!(pa.qty_lots, pb.qty_lots, "qty");
         assert_eq!(pa.entry_price_ticks, pb.entry_price_ticks, "entry");
@@ -171,11 +171,11 @@ async fn crashed_engine_state_roundtrips_through_pg() {
         );
     }
     assert_eq!(
-        b.positions.get(&(long_user, SYM)).unwrap().side,
+        b.positions.get(&(long_user, lightning_transport::wire::instruments::ensure(&SYM))).unwrap().side,
         PositionSide::Long
     );
     assert_eq!(
-        b.positions.get(&(short_user, SYM)).unwrap().side,
+        b.positions.get(&(short_user, lightning_transport::wire::instruments::ensure(&SYM))).unwrap().side,
         PositionSide::Short
     );
 
@@ -201,10 +201,10 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     }
 
     // Index structures rebuilt: the risk tick and OI cap see the world.
-    let idx = b.symbol_position_index.get(&SYM).expect("index");
+    let idx = b.symbol_position_index.get(&lightning_transport::wire::instruments::ensure(&SYM)).expect("index");
     assert!(idx.contains(&long_user) && idx.contains(&short_user));
     assert_eq!(
-        b.symbol_oi_lots.get(&SYM).unwrap().load(Ordering::Relaxed),
+        b.symbol_oi_lots.get(&lightning_transport::wire::instruments::ensure(&SYM)).unwrap().load(Ordering::Relaxed),
         100_000 + 150_000,
         "gross open interest restored"
     );
@@ -215,7 +215,7 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     // equity 2_400·A atoms, inside (0, maintenance=2_500·A] — the
     // LiquidationPending branch (deeper and it would be Bankruptcy,
     // which is a different, fund-absorbing path).
-    b.update_mark_price(SYM, 4_424_000, 1_000_000);
+    b.update_mark_price(lightning_transport::wire::instruments::ensure(&SYM), 4_424_000, 1_000_000);
     let events = b.run_risk_tick();
     assert!(
         events.iter().any(|e| e.user_id == long_user),

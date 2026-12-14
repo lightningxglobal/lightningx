@@ -28,12 +28,12 @@ fn snapshot(
     drop(acct);
     let mut positions = Vec::new();
     for &(symbol, notional_scale) in symbols {
-        let Some(p) = engine.positions.get(&(user_id, symbol)).map(|p| p.clone()) else { continue };
+        let Some(p) = engine.positions.get(&(user_id, lightning_transport::wire::instruments::id_of(&symbol))).map(|p| p.clone()) else { continue };
         let mark_ticks = match max_age {
-            Some(max_age) => engine.liquidation_mark_ticks(&symbol, max_age),
-            None => engine.last_posted_mark_ticks(&symbol),
+            Some(max_age) => engine.liquidation_mark_ticks(lightning_transport::wire::instruments::id_of(&symbol), max_age),
+            None => engine.last_posted_mark_ticks(lightning_transport::wire::instruments::id_of(&symbol)),
         };
-        let mode = if engine.is_isolated(user_id, &symbol) {
+        let mode = if engine.is_isolated(user_id, lightning_transport::wire::instruments::id_of(&symbol)) {
             MarginMode::Isolated { collateral_atoms: p.initial_margin }
         } else {
             MarginMode::Cross
@@ -47,7 +47,7 @@ fn snapshot(
     }
     // A zero-margin position can be missing without changing the margin total.
     let complete_for_adl = adl_inputs && engine.symbol_position_index.iter().all(|holders|
-        !holders.contains(&user_id) || positions.iter().any(|position| &position.symbol == holders.key()));
+        !holders.contains(&user_id) || positions.iter().any(|position| lightning_transport::wire::instruments::id_of(&position.symbol) == *holders.key()));
     Some(AccountFrame { owner, owner_epoch, sequence, user_id, trading_account_no: 0,
         account_version, cash_atoms, used_margin_atoms: complete_for_adl.then_some(used_margin), positions })
 }
@@ -211,8 +211,8 @@ impl CommandInput {
         let account_version = if after_cancel { current.account_version } else { cmd.account_version };
         let qty_lots = LiquidationCommand { account_version, ..*cmd }
             .rechecked_lots(&current, self.decision_epoch)?;
-        let position = engine.positions.get(&(cmd.user_id, cmd.symbol))?;
-        Some(lightning_domain::risk::LiquidationEvent { user_id: cmd.user_id, symbol: cmd.symbol,
+        let position = engine.positions.get(&(cmd.user_id, lightning_transport::wire::instruments::id_of(&cmd.symbol)))?;
+        Some(lightning_domain::risk::LiquidationEvent { user_id: cmd.user_id, instrument_id: lightning_transport::wire::instruments::id_of(&cmd.symbol),
             side: position.side, qty_lots, liq_price_ticks: position.liquidation_price_ticks })
     }
 
@@ -344,7 +344,7 @@ fn project_adl_account(account: &AccountFrame, symbol: [u8; 16], close: &AdlClos
 
 impl AdlOwnerCase {
     fn reservation(&self) -> Option<AdlReservation> {
-        Some(AdlReservation { symbol: pack_str(&self.symbol), bankrupt_user_id: self.bankrupt_user_id,
+        Some(AdlReservation { instrument_id: lightning_transport::wire::instruments::id_of(&pack_str(&self.symbol)), bankrupt_user_id: self.bankrupt_user_id,
             bankrupt_epoch: self.bankrupt_epoch.parse().ok()?, ioc_order_id: self.ioc_order_id.parse().ok()?,
             bankrupt: self.bankrupt })
     }
@@ -356,12 +356,12 @@ impl AdlOwnerCase {
             let account = engine.accounts.get(&self.user_id)?;
             (account.version.load(Ordering::Relaxed), account.cash(), account.used_margin)
         };
-        let position = engine.positions.get(&(self.user_id, reservation.symbol))?;
+        let position = engine.positions.get(&(self.user_id, lightning_transport::wire::instruments::id_of(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
         if self.version.parse::<u64>() != Ok(account_version) {
             return None;
         }
         Some(PersistFrame::adl_prepare(AdlPreparePayload {
-            symbol: reservation.symbol,
+            symbol: lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id),
             user_id: self.user_id,
             bankrupt_user_id: reservation.bankrupt_user_id,
             ioc_order_id: reservation.ioc_order_id,
@@ -466,7 +466,7 @@ impl AdlOwnerCase {
             price
         };
         let rules = SymbolRules::for_symbol(&self.symbol);
-        let Some(preview) = engine.preview_adl_close(self.user_id, symbol, position.side, self.qty_lots,
+        let Some(preview) = engine.preview_adl_close(self.user_id, lightning_transport::wire::instruments::id_of(&symbol), position.side, self.qty_lots,
             settle_ticks, self.bankrupt, rules.notional_scale, rules.maintenance_rate_bps) else {
             return AdlCheck::Abort;
         };
@@ -761,7 +761,7 @@ fn install_receipt(
 ) -> Option<PerpPositionUpdate> {
     if user != leg.user_id { return None; }
     let (side, entry_price_ticks) = {
-        let before = engine.positions.get(&(user, reservation.symbol))?;
+        let before = engine.positions.get(&(user, lightning_transport::wire::instruments::id_of(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
         (before.side, before.entry_price_ticks)
     };
     let account = AccountSnapshot {
@@ -769,9 +769,9 @@ fn install_receipt(
         order_margin: 0, version: u64::try_from(leg.version).ok()?, status: RiskStatus::from_db_str(&leg.status)?,
     };
     let position = (leg.position_lots, leg.position_cost_atoms, leg.position_margin_atoms);
-    engine.install_adl_receipt(reservation, account, position, SymbolRules::for_symbol(unpack_str(&reservation.symbol)))?;
+    engine.install_adl_receipt(reservation, account, position, SymbolRules::for_symbol(unpack_str(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
     Some(PerpPositionUpdate {
-        symbol: reservation.symbol,
+        symbol: lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id),
         side: side.to_u8(),
         quantity_lots: leg.position_lots,
         entry_price_ticks: if leg.position_lots == 0 { 0 } else { entry_price_ticks },
@@ -793,9 +793,9 @@ mod tests {
         let user = 7;
         let rules = SymbolRules::for_symbol("BTC_USDT");
         engine.initialize_account(user, 30);
-        engine.on_fill(user, symbol, Side::Buy, 100, 2, 20, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
-        engine.force_mark_price_for_test(symbol, 70);
-        engine.set_mark_price(symbol, 70, rules.notional_scale);
+        engine.on_fill(user, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 100, 2, 20, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+        engine.force_mark_price_for_test(lightning_transport::wire::instruments::ensure(&symbol), 70);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 70, rules.notional_scale);
         let command = LiquidationCommand {
             owner: 1, owner_epoch: 3, liquidator_epoch: 4, sequence: 0, user_id: user,
             trading_account_no: 0, account_version: engine.account_snapshot(user).unwrap().version,
@@ -805,7 +805,7 @@ mod tests {
         engine.set_liquidation_blocked(user, true);
         assert_eq!(engine.check_and_reserve_margin(user, 1), Err(lightning_model::OrderReason::AccountRestricted));
 
-        engine.on_fill(user, symbol, Side::Sell, 70, 1, 0, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+        engine.on_fill(user, lightning_transport::wire::instruments::ensure(&symbol), Side::Sell, 70, 1, 0, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
         engine.account_snapshot(user).unwrap();
         assert_eq!(engine.insurance_fund_atoms.load(Ordering::Relaxed), 0);
         assert!(input.recheck(&engine, &command).is_none());
@@ -827,10 +827,10 @@ mod tests {
         let rules = SymbolRules::for_symbol("BTC_USDT");
         for (user, side) in [(7, Side::Buy), (8, Side::Sell), (9, Side::Sell)] {
             engine.initialize_account(user, 30);
-            engine.on_fill(user, symbol, side, 100, 1, 10, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+            engine.on_fill(user, lightning_transport::wire::instruments::ensure(&symbol), side, 100, 1, 10, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
         }
         engine.set_account_status(7, RiskStatus::Bankruptcy);
-        let run = || engine.run_adl(symbol, rules.notional_scale, 10, rules.maintenance_rate_bps, |_| ());
+        let run = || engine.run_adl(lightning_transport::wire::instruments::ensure(&symbol), rules.notional_scale, 10, rules.maintenance_rate_bps, |_| ());
         engine.set_liquidation_blocked(7, true);
         assert!(run().is_empty());
         engine.set_liquidation_blocked(7, false);
@@ -838,7 +838,7 @@ mod tests {
         let events = run();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].counterparty_user_id, 9);
-        assert_eq!(engine.positions.get(&(8, symbol)).unwrap().qty_lots, 1);
+        assert_eq!(engine.positions.get(&(8, lightning_transport::wire::instruments::ensure(&symbol))).unwrap().qty_lots, 1);
     }
 
     #[tokio::test]
@@ -851,8 +851,8 @@ mod tests {
         let rules = SymbolRules::for_symbol("BTC_USDT");
         let engine = RiskEngine::new();
         engine.initialize_account(user, 30);
-        engine.on_fill(user, symbol, Side::Sell, 100, 2, 20, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
-        let reservation = AdlReservation { symbol, bankrupt_user_id: 5, bankrupt_epoch: 1, ioc_order_id: 11, bankrupt: false };
+        engine.on_fill(user, lightning_transport::wire::instruments::ensure(&symbol), Side::Sell, 100, 2, 20, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+        let reservation = AdlReservation { instrument_id: lightning_transport::wire::instruments::ensure(&symbol), bankrupt_user_id: 5, bankrupt_epoch: 1, ioc_order_id: 11, bankrupt: false };
         assert!(engine.try_reserve_adl_account(user, reservation));
         let version = engine.account_snapshot(user).unwrap().version + 1;
         let leg = AdlPostedLeg {
@@ -945,8 +945,8 @@ mod tests {
         let engine = RiskEngine::new();
         let symbol = pack_str("BTC_USDT");
         engine.initialize_account(7, 5);
-        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
-        engine.set_mark_price(symbol, 90, 1_000_000);
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 90, 1_000_000);
         let input = test_input(symbol);
         let frame = snapshot(&engine, &input.symbols, 1, 3, 11, 7, Some(input.max_age), false).unwrap();
         let command = LiquidationCommand::new(&frame, &frame.positions[0], 4);
@@ -971,15 +971,15 @@ mod tests {
         let symbol = pack_str("BTC_USDT");
         let input = test_input(symbol);
         engine.initialize_account(7, 5);
-        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         let frame = snapshot(&engine, &input.symbols, 1, 3, 11, 7, None, false).unwrap();
         let command = LiquidationCommand::new(&frame, &frame.positions[0], 4);
         assert!(input.recheck(&engine, &command).is_none(), "fill mark is not a feed quote");
-        engine.set_mark_price(symbol, 90, 1_000_000);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 90, 1_000_000);
         assert!(input.recheck(&engine, &command).is_some());
         let older = std::time::Instant::now() - Duration::from_secs(45);
-        engine.refresh_mark_observation(&symbol, older);
-        engine.dispute_mark(symbol);
+        engine.refresh_mark_observation(lightning_transport::wire::instruments::ensure(&symbol), older);
+        engine.dispute_mark(lightning_transport::wire::instruments::ensure(&symbol));
         assert!(input.recheck_after_cancel(&engine, &command).is_some());
         input.release_liquidation(&engine, 7);
         engine.update_external_admission();
@@ -1019,8 +1019,8 @@ mod tests {
         let engine = RiskEngine::new();
         let symbol = pack_str("BTC_USDT");
         engine.initialize_account(7, 5);
-        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
-        engine.set_mark_price(symbol, 90, 1_000_000);
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 90, 1_000_000);
         let symbols = [(symbol, 1_000_000)];
         let read = |sequence| snapshot(&engine, &symbols, 1, 3, sequence, 7, Some(Duration::from_secs(5)), false).unwrap();
         let cached = read(11);
@@ -1029,14 +1029,14 @@ mod tests {
         };
         assert_eq!(command.rechecked_lots(&cached, 4), Some(1));
         let remainder = LiquidationRemainder { order_id: 88, qty_lots: 1 };
-        engine.record_liquidation_remainder(7, symbol, PositionSide::Long, remainder);
+        engine.record_liquidation_remainder(7, lightning_transport::wire::instruments::ensure(&symbol), PositionSide::Long, remainder);
         let updated = read(12);
         assert_eq!(updated.positions[0].liquidation_remainder, Some(remainder));
         assert_eq!(command.rechecked_lots(&updated, 4), None);
         let retry = LiquidationCommand {
             sequence: 0, ..LiquidationCommand::new(&updated, &updated.positions[0], 4)
         };
-        engine.record_liquidation_remainder(7, symbol, PositionSide::Long, remainder);
+        engine.record_liquidation_remainder(7, lightning_transport::wire::instruments::ensure(&symbol), PositionSide::Long, remainder);
         assert_eq!(retry.rechecked_lots(&read(13), 4), Some(1), "duplicate terminal reports keep the version");
     }
 
@@ -1048,16 +1048,16 @@ mod tests {
         let symbol = pack_str("BTC_USDT");
         let scale = 1_000_000;
         engine.initialize_account(7, 20);
-        engine.on_fill(7, symbol, Side::Buy, 100, 2, 20, scale, 10, 50, 0);
-        engine.set_mark_price(symbol, 85, scale);
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 100, 2, 20, scale, 10, 50, 0);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 85, scale);
         let account = snapshot(&engine, &[(symbol, scale)], 1, 3, 1, 7, Some(Duration::from_secs(5)), true).unwrap();
-        let preview = engine.preview_adl_close(7, symbol, PositionSide::Long, 1, 90, true, scale, 50).unwrap();
+        let preview = engine.preview_adl_close(7, lightning_transport::wire::instruments::ensure(&symbol), PositionSide::Long, 1, 90, true, scale, 50).unwrap();
         let projected = project_adl_account(&account, symbol, &preview).unwrap();
         assert_eq!(projected.equity_atoms, -5);
         assert_eq!(projected.status, RiskStatus::LiquidationPending.as_db_str());
 
-        engine.on_fill(7, symbol, Side::Sell, 90, 1, 0, scale, 10, 50, 0);
-        engine.set_mark_price(symbol, 85, scale);
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Sell, 90, 1, 0, scale, 10, 50, 0);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 85, scale);
         engine.set_account_status(7, RiskStatus::from_db_str(&projected.status).unwrap());
         engine.transfer_in(7, 20, |_| {}).unwrap();
         engine.update_external_admission();
@@ -1070,8 +1070,8 @@ mod tests {
         let engine = RiskEngine::new();
         let symbol = pack_str("BTC_USDT");
         engine.initialize_account(7, 5);
-        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
-        engine.record_liquidation_remainder(7, symbol, PositionSide::Long,
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.record_liquidation_remainder(7, lightning_transport::wire::instruments::ensure(&symbol), PositionSide::Long,
             LiquidationRemainder { order_id: 88, qty_lots: 1 });
         let mut case = AdlOwnerCase { symbol: "BTC_USDT".into(), ioc_order_id: "88".into(),
             settlement_price_ticks: None, settlement_plan: None,
@@ -1083,7 +1083,7 @@ mod tests {
         let symbols = [(symbol, 1_000_000)];
         let validate = |case: &AdlOwnerCase| case.recheck(&engine, &symbols, 1, 3, 4, Duration::from_secs(5));
         assert_eq!(validate(&case), AdlCheck::Retry);
-        engine.set_mark_price(symbol, 90, 1_000_000);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 90, 1_000_000);
         assert_eq!(validate(&case), AdlCheck::SetPrice(95));
         case.settlement_price_ticks = Some(89);
         assert_eq!(validate(&case), AdlCheck::Abort);
@@ -1112,8 +1112,8 @@ mod tests {
         case.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
 
         engine.initialize_account(9, 100);
-        engine.on_fill(9, symbol, Side::Sell, 100, 1, 10, 1_000_000, 10, 50, 0);
-        engine.set_mark_price(symbol, 90, 1_000_000);
+        engine.on_fill(9, lightning_transport::wire::instruments::ensure(&symbol), Side::Sell, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 90, 1_000_000);
         let mut counterparty = AdlOwnerCase {
             user_id: 9, bankrupt: false, settlement_price_ticks: None, settlement_plan: None,
             symbol: case.symbol.clone(), ioc_order_id: case.ioc_order_id.clone(),
@@ -1132,7 +1132,7 @@ mod tests {
         counterparty.settlement_plan = Some(sqlx::types::Json(serde_json::to_value(plan).unwrap()));
         counterparty.settlement_price_ticks = Some(101);
         assert_eq!(validate(&counterparty), AdlCheck::Abort);
-        engine.set_mark_price(symbol, 100, 1_000_000);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 100, 1_000_000);
         assert_eq!(validate(&case), AdlCheck::Abort);
         assert_eq!(case.recheck(&engine, &symbols, 1, 2, 4, Duration::from_secs(5)), AdlCheck::Retry);
         assert_eq!(case.recheck(&engine, &symbols, 1, 4, 3, Duration::from_secs(5)), AdlCheck::Retry);
@@ -1145,11 +1145,11 @@ mod tests {
         let engine = RiskEngine::new();
         let symbol = pack_str("BTC_USDT");
         engine.initialize_account(7, 20);
-        engine.set_isolated_markets([(7, symbol)]).unwrap();
-        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
-        engine.record_liquidation_remainder(7, symbol, PositionSide::Long,
+        engine.set_isolated_markets([(7, lightning_transport::wire::instruments::ensure(&symbol))]).unwrap();
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.record_liquidation_remainder(7, lightning_transport::wire::instruments::ensure(&symbol), PositionSide::Long,
             LiquidationRemainder { order_id: 88, qty_lots: 1 });
-        engine.set_mark_price(symbol, 80, 1_000_000);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 80, 1_000_000);
         let mut case = AdlOwnerCase {
             symbol: "BTC_USDT".into(), ioc_order_id: "88".into(), bankrupt_user_id: 7,
             bankrupt_epoch: "3".into(), decision_epoch: "4".into(), user_id: 7,
@@ -1169,8 +1169,8 @@ mod tests {
         let btc = pack_str("BTC_USDT");
         let eth = pack_str("ETH_USDT");
         engine.initialize_account(7, 200);
-        engine.on_fill(7, btc, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
-        engine.on_fill(7, eth, Side::Buy, 100, 1, 0, 10_000, 10, 50, 0);
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&btc), Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&eth), Side::Buy, 100, 1, 0, 10_000, 10, 50, 0);
         let partial = snapshot(&engine, &[(btc, 1_000_000)], 1, 3, 1, 7,
             Some(Duration::from_secs(5)), true).unwrap();
         assert_eq!(partial.used_margin_atoms, None);
@@ -1185,15 +1185,15 @@ mod tests {
         let engine = RiskEngine::new();
         engine.initialize_account(7, 200);
         let symbol = pack_str("BTC_USDT");
-        engine.on_fill(7, symbol, Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         let symbols = [(symbol, 1_000_000)];
         let read = || snapshot(&engine, &symbols, 1, 3, 5, 7, Some(Duration::from_secs(5)), false).unwrap();
         assert_eq!(read().positions[0].mark_ticks, None);
-        engine.set_mark_price(symbol, 120, 1_000_000);
+        engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 120, 1_000_000);
         let state = read();
         assert_eq!(state.cash_atoms, 200);
         assert_eq!(state.positions[0].mark_ticks, Some(120));
-        engine.dispute_mark(symbol);
+        engine.dispute_mark(lightning_transport::wire::instruments::ensure(&symbol));
         assert_eq!(read().positions[0].mark_ticks, None);
     }
 

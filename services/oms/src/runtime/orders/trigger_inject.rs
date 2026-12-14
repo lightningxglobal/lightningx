@@ -320,7 +320,7 @@ pub(crate) async fn inject_trigger_order(
         return false;
     };
     let sym16 = lightning_transport::wire::persist_event::pack_str(symbol);
-    let mark = engine.mark_price_ticks(&sym16).unwrap_or(0);
+    let mark = engine.mark_price_ticks(lightning_transport::wire::instruments::id_of(&sym16)).unwrap_or(0);
     // Market triggers convert to an aggressive IOC limit 5% through the
     // mark (same shape as liquidation orders — fills at market, the cap
     // only guards against an empty far side).

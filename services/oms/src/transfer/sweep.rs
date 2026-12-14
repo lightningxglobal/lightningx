@@ -278,13 +278,13 @@ mod tests {
         let (other, _) = setup(&pg, "adl_other", 500, 2, TransferStatus::Done).await;
         let owner = ((user % 2) as u16, 2);
         sqlx::query(
-            "INSERT INTO adl_cases (symbol, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+            "INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
                 bankrupt_epoch, bankrupt_side, bankrupt_version, counterparty_user_id,
                 counterparty_owner, counterparty_epoch, counterparty_version, decision_epoch,
                 qty_lots, status, settlement_price_ticks, settlement_plan, committed_at,
                 bankrupt_prepared_until, counterparty_prepared_until, bankrupt_commit_safe,
                 counterparty_commit_safe, counterparty_applied_at)
-             VALUES ('BTC_USDT', 41, $1, ($1 % 2)::smallint, 4, 0, 3,
+             VALUES (instrument_id_of('BTC_USDT'), 41, $1, ($1 % 2)::smallint, 4, 0, 3,
                 $2, ($2 % 2)::smallint, 7, 2, 9, 1, 'committed', 90,
                 '{\"price_ticks\":90,\"bankrupt\":{\"cost_reduction_atoms\":10,\"margin_release_atoms\":0,
                     \"realized_pnl_atoms\":-1,\"cash_delta_atoms\":-1,\"insurance_delta_atoms\":0},

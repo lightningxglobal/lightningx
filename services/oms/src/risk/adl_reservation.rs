@@ -16,7 +16,7 @@ pub(super) async fn restore_committed(
     let legs: Vec<(i64, String, i64, String, String, bool)> = sqlx::query_as(
         "SELECT leg.user_id, a.symbol, a.bankrupt_user_id, a.bankrupt_epoch::text,
                 a.ioc_order_id::text, leg.bankrupt
-         FROM adl_cases a CROSS JOIN LATERAL (VALUES
+         FROM adl_cases_readable a CROSS JOIN LATERAL (VALUES
              (a.bankrupt_owner, a.bankrupt_user_id, a.bankrupt_applied_at, TRUE),
              (a.counterparty_owner, a.counterparty_user_id, a.counterparty_applied_at, FALSE)
          ) AS leg(owner, user_id, applied_at, bankrupt)
@@ -45,7 +45,7 @@ pub(crate) async fn abort(
 ) -> sqlx::Result<bool> {
     let result = sqlx::query(
         "UPDATE adl_cases SET status='aborted'
-         WHERE symbol=$1 AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
+         WHERE instrument_id=instrument_id_of($1) AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
            AND ioc_order_id=$4::text::numeric AND status IN ('pending', 'aborted')
            AND CASE WHEN $6 THEN bankrupt_user_id=$5 ELSE counterparty_user_id=$5 END",
     ).bind(unpack_str(&reservation.symbol)).bind(reservation.bankrupt_user_id)
@@ -86,7 +86,7 @@ pub(crate) async fn preparation_results(
                 a.ledger_receipt->(CASE WHEN held.bankrupt THEN 'bankrupt' ELSE 'counterparty' END)
          FROM UNNEST($1::bigint[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::boolean[])
              AS held(user_id, symbol, bankrupt_user_id, epoch, ioc, bankrupt)
-         JOIN adl_cases a ON a.symbol=held.symbol AND a.bankrupt_user_id=held.bankrupt_user_id
+         JOIN adl_cases a ON a.instrument_id=instrument_id_of(held.symbol) AND a.bankrupt_user_id=held.bankrupt_user_id
            AND a.bankrupt_epoch=held.epoch::numeric AND a.ioc_order_id=held.ioc::numeric
          WHERE (CASE WHEN held.bankrupt THEN a.bankrupt_user_id ELSE a.counterparty_user_id END)=held.user_id
            AND (CASE WHEN held.bankrupt THEN a.bankrupt_owner ELSE a.counterparty_owner END)=$7

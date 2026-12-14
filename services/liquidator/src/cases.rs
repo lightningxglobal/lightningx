@@ -171,13 +171,13 @@ async fn insert(connection: &mut PgConnection, pairs: &[Pair], decision_epoch: &
         Ok((symbol, i16::try_from(pair.bankrupt.owner)?, i16::try_from(pair.counterparty.owner)?, pair))
     }).collect::<anyhow::Result<Vec<_>>>()?;
     let mut query = QueryBuilder::new(
-        "INSERT INTO adl_cases (symbol, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+        "INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
            bankrupt_epoch, bankrupt_version, counterparty_user_id, counterparty_owner,
            counterparty_epoch, counterparty_version, decision_epoch, qty_lots, bankrupt_side,
            settlement_price_ticks, settlement_plan) ",
     );
     query.push_values(rows, |mut row, (symbol, bankrupt_owner, counterparty_owner, pair)| {
-        row.push_bind(symbol)
+        row.push("instrument_id_of(").push_bind_unseparated(symbol).push_unseparated(")")
             .push_bind(pair.ioc_order_id.to_string()).push_unseparated("::text::numeric")
             .push_bind(pair.bankrupt.user_id)
             .push_bind(bankrupt_owner)

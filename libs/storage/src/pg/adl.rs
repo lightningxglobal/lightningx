@@ -41,7 +41,7 @@ pub async fn commit_ready_adl(
     let ioc = key.ioc_order_id.to_string();
     let locked = sqlx::query_as::<_, (bool, Option<Json<serde_json::Value>>)>(
         "SELECT committed_at IS NOT NULL, settlement_plan FROM adl_cases
-         WHERE symbol=$1 AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
+         WHERE instrument_id=instrument_id_of($1) AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
            AND ioc_order_id=$4::text::numeric AND bankrupt_epoch=$5::text::numeric
            AND counterparty_epoch=$6::text::numeric AND decision_epoch=$7::text::numeric FOR UPDATE",
     ).bind(key.symbol).bind(key.bankrupt_user_id).bind(&bankrupt_epoch).bind(&ioc)
@@ -57,7 +57,7 @@ pub async fn commit_ready_adl(
     }
     let ready = sqlx::query(
         "UPDATE adl_cases SET status='committed', committed_at=clock_timestamp()
-         WHERE symbol=$1 AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
+         WHERE instrument_id=instrument_id_of($1) AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
            AND ioc_order_id=$4::text::numeric AND status='pending'
            AND bankrupt_commit_safe AND counterparty_commit_safe
            AND bankrupt_prepared_until > clock_timestamp() AND counterparty_prepared_until > clock_timestamp()",
@@ -102,13 +102,13 @@ pub async fn pending_adl_legs(
         "SELECT a.symbol, a.bankrupt_user_id, a.bankrupt_epoch::text, a.ioc_order_id::text,
                 leg.user_id, leg.owner_epoch::text, a.decision_epoch::text, a.qty_lots,
                 a.bankrupt_side, a.settlement_plan, leg.is_bankrupt AS leg
-         FROM adl_cases a
+         FROM adl_cases_readable a
          CROSS JOIN LATERAL (VALUES
              (a.bankrupt_owner, a.bankrupt_user_id, a.bankrupt_epoch, a.bankrupt_applied_at, TRUE),
              (a.counterparty_owner, a.counterparty_user_id, a.counterparty_epoch, a.counterparty_applied_at, FALSE)
          ) AS leg(owner, user_id, owner_epoch, applied_at, is_bankrupt)
          WHERE a.status='committed' AND leg.owner=$1 AND leg.applied_at IS NULL
-         ORDER BY a.committed_at, a.symbol, a.bankrupt_user_id, a.bankrupt_epoch, a.ioc_order_id,
+         ORDER BY a.committed_at, a.instrument_id, a.bankrupt_user_id, a.bankrupt_epoch, a.ioc_order_id,
                   leg.is_bankrupt DESC LIMIT $2",
     ).bind(i16::try_from(owner)?).bind(i64::from(limit)).fetch_all(conn).await?;
     Ok(legs)
@@ -182,7 +182,7 @@ pub async fn apply_adl_leg(
                 (CASE WHEN $5 THEN bankrupt_version ELSE counterparty_version END)::text AS version,
                 (CASE WHEN $5 THEN bankrupt_applied_at ELSE counterparty_applied_at END) IS NOT NULL AS applied,
                 status, qty_lots, bankrupt_side, settlement_plan
-         FROM adl_cases WHERE symbol=$1 AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
+         FROM adl_cases WHERE instrument_id=instrument_id_of($1) AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
            AND ioc_order_id=$4::text::numeric FOR UPDATE",
     ).bind(key.symbol).bind(key.bankrupt_user_id).bind(&bankrupt_epoch).bind(&ioc).bind(bankrupt)
         .fetch_optional(&mut *tx).await?.context("no such ADL case")?;
@@ -258,7 +258,7 @@ pub async fn apply_adl_leg(
              counterparty_applied_at=CASE WHEN $5 THEN counterparty_applied_at ELSE clock_timestamp() END,
              status=CASE WHEN (CASE WHEN $5 THEN counterparty_applied_at ELSE bankrupt_applied_at END)
                          IS NOT NULL THEN 'completed' ELSE 'committed' END
-         WHERE symbol=$1 AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric AND ioc_order_id=$4::text::numeric",
+         WHERE instrument_id=instrument_id_of($1) AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric AND ioc_order_id=$4::text::numeric",
     ).bind(key.symbol).bind(key.bankrupt_user_id).bind(&bankrupt_epoch).bind(&ioc).bind(bankrupt).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(AdlPostResult::Applied)

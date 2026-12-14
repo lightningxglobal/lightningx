@@ -88,7 +88,7 @@ pub(super) async fn handle_klines(
          FROM (
            SELECT open_time, open, high, low, close, volume
            FROM klines
-           WHERE symbol = $1 AND interval = $2
+           WHERE instrument_id = (SELECT instrument_id FROM symbols WHERE symbol = $1) AND interval = $2
            ORDER BY open_time DESC
            LIMIT $3
          ) sub

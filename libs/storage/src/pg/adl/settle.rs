@@ -94,7 +94,7 @@ async fn settle_in_transaction(
         "SELECT status,bankrupt_owner,counterparty_owner,counterparty_user_id,
                 bankrupt_version::text,counterparty_version::text,bankrupt_prepared_book,
                 counterparty_prepared_book,bankrupt_projection,counterparty_projection,ledger_receipt
-         FROM adl_cases WHERE symbol=$1 AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
+         FROM adl_cases WHERE instrument_id=instrument_id_of($1) AND bankrupt_user_id=$2 AND bankrupt_epoch=$3::text::numeric
            AND ioc_order_id=$4::text::numeric AND counterparty_epoch=$5::text::numeric
            AND decision_epoch=$6::text::numeric FOR UPDATE",
     ).bind(key.symbol).bind(key.bankrupt_user_id).bind(&bankrupt_epoch).bind(&ioc)
@@ -149,7 +149,7 @@ async fn settle_in_transaction(
         counterparty: posted.next().context("missing posted counterparty account")?,
     };
     let recorded = sqlx::query(
-        "UPDATE adl_cases SET ledger_receipt=$5 WHERE symbol=$1 AND bankrupt_user_id=$2
+        "UPDATE adl_cases SET ledger_receipt=$5 WHERE instrument_id=instrument_id_of($1) AND bankrupt_user_id=$2
            AND bankrupt_epoch=$3::text::numeric AND ioc_order_id=$4::text::numeric AND status='completed'",
     ).bind(key.symbol).bind(key.bankrupt_user_id).bind(&bankrupt_epoch).bind(&ioc)
         .bind(Json(&receipt)).execute(&mut *conn).await?;

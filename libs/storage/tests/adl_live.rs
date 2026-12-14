@@ -8,7 +8,7 @@ async fn post_prepared_smoke_case() {
     let database_url = std::env::var("ADL_STORAGE_TEST_DATABASE_URL").unwrap();
     let pool = PgPool::connect(&database_url).await.unwrap();
     let ioc: String = sqlx::query_scalar(
-        "SELECT ioc_order_id::text FROM adl_cases
+        "SELECT ioc_order_id::text FROM adl_cases_readable
          WHERE status='pending' AND symbol='BTC_USDT' AND bankrupt_user_id=5 AND counterparty_user_id=6
            AND bankrupt_epoch=1 AND counterparty_epoch=1 AND decision_epoch=1
            AND bankrupt_commit_safe AND counterparty_commit_safe",

@@ -38,7 +38,8 @@ async fn data_klines_reads_the_klines_table() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
-    sqlx::query("DELETE FROM klines WHERE symbol = $1")
+    lightning_infra::db::register_instrument(&pg, SYMBOL).await.expect("register symbol");
+    sqlx::query("DELETE FROM klines WHERE instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await
@@ -46,8 +47,8 @@ async fn data_klines_reads_the_klines_table() {
     for (i, open_time) in [600i64, 660, 720, 780, 840].into_iter().enumerate() {
         let close = (i + 1) as f64;
         sqlx::query(
-            "INSERT INTO klines (symbol, interval, open_time, open, high, low, close, volume, close_time, trade_count)
-             VALUES ($1, '1m', $2, $3, $3, $3, $3, 1.0, $4, 1)",
+            "INSERT INTO klines (instrument_id, interval, open_time, open, high, low, close, volume, close_time, trade_count)
+             VALUES (instrument_id_of($1), '1m', $2, $3, $3, $3, $3, 1.0, $4, 1)",
         )
         .bind(SYMBOL)
         .bind(open_time)
@@ -58,8 +59,8 @@ async fn data_klines_reads_the_klines_table() {
         .unwrap();
     }
     sqlx::query(
-        "INSERT INTO klines (symbol, interval, open_time, open, high, low, close, volume, close_time, trade_count)
-         VALUES ($1, '5m', 600, 1.0, 5.0, 1.0, 5.0, 5.0, 899, 5)",
+        "INSERT INTO klines (instrument_id, interval, open_time, open, high, low, close, volume, close_time, trade_count)
+         VALUES (instrument_id_of($1), '5m', 600, 1.0, 5.0, 1.0, 5.0, 5.0, 899, 5)",
     )
     .bind(SYMBOL)
     .execute(&pg)
@@ -133,7 +134,7 @@ async fn data_klines_reads_the_klines_table() {
     // (f) unknown symbol
     assert!(klines(&http, "symbol=NOPE_USDT").await.is_empty());
 
-    sqlx::query("DELETE FROM klines WHERE symbol = $1")
+    sqlx::query("DELETE FROM klines WHERE instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await

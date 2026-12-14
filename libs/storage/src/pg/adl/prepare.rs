@@ -13,7 +13,7 @@ pub(crate) async fn record_preparations(
     let column = |field: fn(&AdlPreparePayload) -> i64| frames.iter().map(field).collect::<Vec<_>>();
     let rows = sqlx::query(
         "WITH input AS (
-            SELECT u.* FROM UNNEST(
+            SELECT u.*, (SELECT s.instrument_id FROM symbols s WHERE s.symbol=u.symbol) AS instrument_id FROM UNNEST(
                 $1::text[], $2::bigint[], $3::bigint[], $4::text[], $5::text[], $6::text[],
                 $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::bigint[],
                 $12::bigint[], $13::bigint[], $14::bigint[], $15::bigint[], $16::int[],
@@ -24,21 +24,21 @@ pub(crate) async fn record_preparations(
                 owner, side, bankrupt)
         ), locked AS MATERIALIZED (
             SELECT a.* FROM adl_cases a
-            JOIN (SELECT DISTINCT symbol, bankrupt_user_id, bankrupt_epoch, ioc FROM input) i
-              ON a.symbol=i.symbol AND a.bankrupt_user_id=i.bankrupt_user_id
+            JOIN (SELECT DISTINCT instrument_id, bankrupt_user_id, bankrupt_epoch, ioc FROM input) i
+              ON a.instrument_id=i.instrument_id AND a.bankrupt_user_id=i.bankrupt_user_id
              AND a.bankrupt_epoch=i.bankrupt_epoch::numeric AND a.ioc_order_id=i.ioc::numeric
             WHERE a.status='pending' AND a.settlement_plan IS NOT NULL
-            ORDER BY a.symbol, a.bankrupt_user_id, a.bankrupt_epoch, a.ioc_order_id
+            ORDER BY a.instrument_id, a.bankrupt_user_id, a.bankrupt_epoch, a.ioc_order_id
             FOR UPDATE OF a
         ), legs AS (
-            SELECT DISTINCT a.symbol, a.bankrupt_user_id, a.bankrupt_epoch, a.ioc_order_id, i.bankrupt,
+            SELECT DISTINCT a.instrument_id, a.bankrupt_user_id, a.bankrupt_epoch, a.ioc_order_id, i.bankrupt,
                 jsonb_build_object('version',r.version,'cash_atoms',r.cash_atoms,'equity_atoms',r.equity_atoms,
                     'used_margin_atoms',r.used_margin_atoms,'side',p.side,'qty_lots',p.qty_lots,
                     'cost_atoms',p.cost_atoms,'position_margin_atoms',p.used_margin_atoms) AS book
-            FROM locked a JOIN input i ON a.symbol=i.symbol AND a.bankrupt_user_id=i.bankrupt_user_id
+            FROM locked a JOIN input i ON a.instrument_id=i.instrument_id AND a.bankrupt_user_id=i.bankrupt_user_id
               AND a.bankrupt_epoch=i.bankrupt_epoch::numeric AND a.ioc_order_id=i.ioc::numeric
             JOIN risk_accounts r ON r.user_id=i.user_id
-            JOIN positions p ON p.user_id=i.user_id AND p.instrument_id=instrument_id_of(i.symbol)
+            JOIN positions p ON p.user_id=i.user_id AND p.instrument_id=i.instrument_id
             WHERE a.decision_epoch=i.decision_epoch::numeric AND a.qty_lots=i.qty_lots
               AND a.settlement_price_ticks=i.price_ticks
               AND CASE WHEN i.bankrupt THEN a.bankrupt_user_id=i.user_id AND a.bankrupt_owner=i.owner
@@ -54,17 +54,17 @@ pub(crate) async fn record_preparations(
               AND p.qty_lots=i.position_lots AND p.qty_lots>=i.qty_lots
               AND p.cost_atoms=i.cost_atoms AND p.used_margin_atoms=i.position_margin_atoms
         ), prepared AS (
-            SELECT symbol, bankrupt_user_id, bankrupt_epoch, ioc_order_id,
+            SELECT instrument_id, bankrupt_user_id, bankrupt_epoch, ioc_order_id,
                 (jsonb_agg(book) FILTER (WHERE bankrupt))->0 AS bankrupt_book,
                 (jsonb_agg(book) FILTER (WHERE NOT bankrupt))->0 AS counterparty_book
-            FROM legs GROUP BY symbol, bankrupt_user_id, bankrupt_epoch, ioc_order_id
+            FROM legs GROUP BY instrument_id, bankrupt_user_id, bankrupt_epoch, ioc_order_id
         )
         UPDATE adl_cases a
         SET bankrupt_commit_safe=a.bankrupt_commit_safe OR prep.bankrupt_book IS NOT NULL,
             counterparty_commit_safe=a.counterparty_commit_safe OR prep.counterparty_book IS NOT NULL,
             bankrupt_prepared_book=COALESCE(a.bankrupt_prepared_book,prep.bankrupt_book),
             counterparty_prepared_book=COALESCE(a.counterparty_prepared_book,prep.counterparty_book)
-        FROM prepared prep WHERE a.symbol=prep.symbol AND a.bankrupt_user_id=prep.bankrupt_user_id
+        FROM prepared prep WHERE a.instrument_id=prep.instrument_id AND a.bankrupt_user_id=prep.bankrupt_user_id
             AND a.bankrupt_epoch=prep.bankrupt_epoch AND a.ioc_order_id=prep.ioc_order_id",
     )
     .bind(symbols)

@@ -27,10 +27,10 @@ async fn seed(pool: &PgPool, bankrupt: i64, winner: i64, winning_lots: i64) {
     ).bind(bankrupt).bind(winner).bind(winning_lots).execute(pool).await.unwrap();
     sqlx::query(
         r#"INSERT INTO adl_cases (
-            symbol,ioc_order_id,bankrupt_user_id,bankrupt_owner,bankrupt_epoch,bankrupt_side,bankrupt_version,
+            instrument_id,ioc_order_id,bankrupt_user_id,bankrupt_owner,bankrupt_epoch,bankrupt_side,bankrupt_version,
             counterparty_user_id,counterparty_owner,counterparty_epoch,counterparty_version,decision_epoch,
             qty_lots,settlement_price_ticks,settlement_plan,bankrupt_prepared_until,counterparty_prepared_until
-         ) VALUES ('BTC_USDT',11,$1,1,7,0,4,$2,0,9,5,12,1,90,
+         ) VALUES (instrument_id_of('BTC_USDT'),11,$1,1,7,0,4,$2,0,9,5,12,1,90,
             '{"price_ticks":90,
               "bankrupt":{"cost_reduction_atoms":100,"margin_release_atoms":10,"realized_pnl_atoms":-10,
                            "cash_delta_atoms":-5,"insurance_delta_atoms":-5},
@@ -194,7 +194,7 @@ async fn writer_prepares_both_legs_in_order_and_preserves_the_first_book() {
 
     seed(&pool, 3001, 3004, 1).await;
     pool.execute("UPDATE positions SET instrument_id=instrument_id_of('ETH_USDT') WHERE user_id IN (3001,3004)").await.unwrap();
-    pool.execute("UPDATE adl_cases SET symbol='ETH_USDT' WHERE bankrupt_user_id=3001").await.unwrap();
+    pool.execute("UPDATE adl_cases SET instrument_id=instrument_id_of('ETH_USDT') WHERE bankrupt_user_id=3001").await.unwrap();
     let eth = pack_str("ETH_USDT");
     let funding = sequenced(PersistFrame::funding_settled(FundingSettledPayload {
         instrument_id: lightning_transport::wire::instruments::ensure(&eth), rate_e9: 10_000_000, mark_price_ticks: 100, notional_scale: 1_000_000,
@@ -241,7 +241,7 @@ async fn prepare_paired_case(pool: &PgPool, case: AdlCaseKey<'_>, winner: i64) {
     sqlx::query("UPDATE positions SET instrument_id=instrument_id_of($1) WHERE user_id IN ($2,$3)")
         .bind(case.symbol).bind(case.bankrupt_user_id).bind(winner).execute(pool).await.unwrap();
     sqlx::query(
-        r#"UPDATE adl_cases SET symbol=$1,
+        r#"UPDATE adl_cases SET instrument_id=instrument_id_of($1),
             bankrupt_projection='{"equity_atoms":0,"status":"normal"}',
             counterparty_projection='{"equity_atoms":110,"status":"normal"}'
            WHERE bankrupt_user_id=$2"#,

@@ -790,10 +790,10 @@ mod tests {
             ioc_order_id: 500, bankrupt: true };
         assert!(engine.try_reserve_adl_account(held, reservation));
         sqlx::query(
-            "INSERT INTO adl_cases (symbol,ioc_order_id,bankrupt_user_id,bankrupt_owner,
+            "INSERT INTO adl_cases (instrument_id,ioc_order_id,bankrupt_user_id,bankrupt_owner,
                 bankrupt_epoch,bankrupt_side,bankrupt_version,counterparty_user_id,
                 counterparty_owner,counterparty_epoch,counterparty_version,decision_epoch,qty_lots)
-             VALUES ('BTC_USDT',500,$1,1,1,0,0,$2,1,1,0,1,1)",
+             VALUES (instrument_id_of('BTC_USDT'),500,$1,1,1,0,0,$2,1,1,0,1,1)",
         ).bind(held).bind(first).execute(&pg).await.unwrap();
         let mut locked = pg.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM adl_cases WHERE bankrupt_user_id=$1 AND ioc_order_id=500 FOR UPDATE")

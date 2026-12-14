@@ -40,9 +40,9 @@ pub(super) async fn handle_admin_set_config(
         },
     };
     if let Err(e) = sqlx::query(
-        "INSERT INTO exchange_config (symbol, trading_halted, maker_fee_bps, taker_fee_bps, updated_by)
-         VALUES ($1, $2, $3, $4, 'admin')
-         ON CONFLICT (symbol) DO UPDATE SET
+        "INSERT INTO exchange_config (instrument_id, trading_halted, maker_fee_bps, taker_fee_bps, updated_by)
+         VALUES (instrument_id_of($1), $2, $3, $4, 'admin')
+         ON CONFLICT (instrument_id) DO UPDATE SET
             trading_halted = EXCLUDED.trading_halted,
             maker_fee_bps = EXCLUDED.maker_fee_bps,
             taker_fee_bps = EXCLUDED.taker_fee_bps,

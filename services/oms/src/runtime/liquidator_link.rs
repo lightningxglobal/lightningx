@@ -625,12 +625,12 @@ pub(super) fn start_adl_revalidation(
                         decision_epoch::text, bankrupt_user_id AS user_id,
                         bankrupt_epoch::text AS owner_epoch, bankrupt_version::text AS version,
                         bankrupt_side AS side, qty_lots, true AS bankrupt, settlement_price_ticks, settlement_plan
-                 FROM adl_cases WHERE status = 'pending' AND bankrupt_owner = $1
+                 FROM adl_cases_readable WHERE status = 'pending' AND bankrupt_owner = $1
                  UNION ALL
                  SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
                         decision_epoch::text, counterparty_user_id, counterparty_epoch::text,
                         counterparty_version::text, bankrupt_side, qty_lots, false, settlement_price_ticks, settlement_plan
-                 FROM adl_cases WHERE status = 'pending' AND counterparty_owner = $1
+                 FROM adl_cases_readable WHERE status = 'pending' AND counterparty_owner = $1
                  ORDER BY ioc_order_id",
             ).bind(shard as i16).fetch_all(&*pool).await;
             let rows = match rows {
@@ -678,7 +678,7 @@ pub(super) fn start_adl_revalidation(
                              counterparty_prepared_until = CASE WHEN $6 THEN counterparty_prepared_until ELSE $7 END,
                              bankrupt_projection = CASE WHEN $6 THEN $8 ELSE bankrupt_projection END,
                              counterparty_projection = CASE WHEN $6 THEN counterparty_projection ELSE $8 END
-                         WHERE symbol = $1 AND ioc_order_id = $2::text::numeric
+                         WHERE instrument_id = instrument_id_of($1) AND ioc_order_id = $2::text::numeric
                            AND bankrupt_user_id = $3 AND bankrupt_epoch = $4::text::numeric
                            AND decision_epoch = $5::text::numeric AND status = 'pending'
                            AND clock_timestamp() < $7
@@ -701,13 +701,13 @@ pub(super) fn start_adl_revalidation(
                 let query = match result {
                     AdlCheck::Abort => sqlx::query(
                         "UPDATE adl_cases SET status = 'aborted'
-                         WHERE symbol = $1 AND ioc_order_id = $2::text::numeric
+                         WHERE instrument_id = instrument_id_of($1) AND ioc_order_id = $2::text::numeric
                            AND bankrupt_user_id = $3 AND bankrupt_epoch = $4::text::numeric
                            AND decision_epoch = $5::text::numeric AND status = 'pending'",
                     ),
                     AdlCheck::SetPrice(_) => sqlx::query(
                         "UPDATE adl_cases SET settlement_price_ticks = $6
-                         WHERE symbol = $1 AND ioc_order_id = $2::text::numeric
+                         WHERE instrument_id = instrument_id_of($1) AND ioc_order_id = $2::text::numeric
                            AND bankrupt_user_id = $3 AND bankrupt_epoch = $4::text::numeric
                            AND decision_epoch = $5::text::numeric AND status = 'pending'
                            AND settlement_price_ticks IS NULL",

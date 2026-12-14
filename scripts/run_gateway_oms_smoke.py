@@ -366,8 +366,8 @@ def main():
                 INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
                 VALUES (5, 'USDT', 100000000000, 0), (5, 'BTC', 0, 0),
                        (6, 'USDT', 0, 0), (6, 'BTC', 1000000000, 0);
-                INSERT INTO exchange_config(symbol, maker_fee_bps, taker_fee_bps)
-                VALUES ('BTC_USDT', 0, 0);
+                INSERT INTO exchange_config(instrument_id, maker_fee_bps, taker_fee_bps)
+                VALUES (instrument_id_of('BTC_USDT'), 0, 0);
             """)
         else:
             sql("""
@@ -394,7 +394,7 @@ def main():
                 FROM generate_series(10001, 12099, 2) AS uid;
                 INSERT INTO risk_accounts (user_id, equity_atoms, cash_atoms, used_margin_atoms, order_margin_atoms)
                 VALUES (6,100000000000,100000000000,0,0);
-                INSERT INTO exchange_config(symbol, maker_fee_bps, taker_fee_bps) VALUES ('BTC_USDT',0,0);
+                INSERT INTO exchange_config(instrument_id, maker_fee_bps, taker_fee_bps) VALUES (instrument_id_of('BTC_USDT'),0,0);
             """)
         elif liquidator_case:
             # One BTC long and short at 110. The long has 8 USDT of cash left.
@@ -404,7 +404,7 @@ def main():
                 INSERT INTO positions(user_id,instrument_id,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
                 VALUES (5,instrument_id_of('BTC_USDT'),'long',1000000,11000,10,1100000000,11000000000),
                        (6,instrument_id_of('BTC_USDT'),'short',1000000,11000,10,1100000000,11000000000);
-                INSERT INTO exchange_config(symbol,maker_fee_bps,taker_fee_bps) VALUES ('BTC_USDT',0,0);
+                INSERT INTO exchange_config(instrument_id,maker_fee_bps,taker_fee_bps) VALUES (instrument_id_of('BTC_USDT'),0,0);
             """)
             if adl_loss:
                 sql("UPDATE positions SET entry_price_ticks=9500, cost_atoms=9500000000 WHERE user_id=6")
@@ -419,11 +419,11 @@ def main():
                 """)
             if planned_adl and adl_prepare:
                 sql("""
-                    INSERT INTO adl_cases (symbol, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                    INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
                         bankrupt_epoch, bankrupt_version, bankrupt_side, counterparty_user_id, counterparty_owner,
                         counterparty_epoch, counterparty_version, decision_epoch, qty_lots,
                         settlement_price_ticks, settlement_plan)
-                    VALUES ('BTC_USDT', 11, 7, 1, 1, 0, 0, 8, 0, 1, 0, 1, 1000000, 9900,
+                    VALUES (instrument_id_of('BTC_USDT'), 11, 7, 1, 1, 0, 0, 8, 0, 1, 0, 1, 1000000, 9900,
                         '{"price_ticks":9900,"bankrupt":{},"counterparty":{}}');
                 """)
         start("engine", binaries / "exchange-engine")
@@ -471,19 +471,19 @@ def main():
 
         if stale_adl_owner:
             sql("""
-                INSERT INTO adl_cases (symbol, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
                     bankrupt_epoch, bankrupt_version, bankrupt_side, counterparty_user_id, counterparty_owner,
                     counterparty_epoch, counterparty_version, decision_epoch, qty_lots)
-                VALUES ('BTC_USDT', 12, 5, 1, 1, 0, 0, 6, 0, 2, 0, 1, 1000000)
+                VALUES (instrument_id_of('BTC_USDT'), 12, 5, 1, 1, 0, 0, 6, 0, 2, 0, 1, 1000000)
             """)
             wait_for(lambda: sql("SELECT status FROM adl_cases WHERE ioc_order_id = 12") == "aborted",
                      "OMS rejected a case from the previous owner epoch", child_processes)
             sql("""
-                INSERT INTO adl_cases (symbol, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
                     bankrupt_epoch, bankrupt_version, bankrupt_side, counterparty_user_id, counterparty_owner,
                     counterparty_epoch, counterparty_version, decision_epoch, qty_lots)
-                VALUES ('BTC_USDT', 13, 5, 1, 3, 0, 0, 6, 0, 2, 0, 2, 1000000),
-                       ('BTC_USDT', 14, 6, 0, 1, 0, 1, 5, 1, 1, 0, 1, 1000000)
+                VALUES (instrument_id_of('BTC_USDT'), 13, 5, 1, 3, 0, 0, 6, 0, 2, 0, 2, 1000000),
+                       (instrument_id_of('BTC_USDT'), 14, 6, 0, 1, 0, 1, 5, 1, 1, 0, 1, 1000000)
             """)
             wait_for(lambda: sql("SELECT status FROM adl_cases WHERE ioc_order_id = 14") == "aborted",
                      "OMS advanced past the newer case without changing it", child_processes)
@@ -701,7 +701,7 @@ def main():
                                  "counterparty: Leg { owner: 0, user_id: 6," in line
                                  for line in (output / "liquidator-shadow.log").read_text().splitlines()),
                      "cross-owner ADL pair selected by liquidator", child_processes)
-            case_filter = ("FROM adl_cases WHERE symbol = 'BTC_USDT' AND bankrupt_user_id = 5 "
+            case_filter = ("FROM adl_cases WHERE instrument_id = instrument_id_of('BTC_USDT') AND bankrupt_user_id = 5 "
                            "AND counterparty_user_id = 6 AND bankrupt_side = 0 AND qty_lots = 1000000 AND status = 'pending'")
             wait_for(lambda: sql("SELECT count(*) " + case_filter) == "1",
                      "durable ADL case", child_processes)

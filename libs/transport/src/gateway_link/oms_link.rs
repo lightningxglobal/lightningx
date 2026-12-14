@@ -1,8 +1,10 @@
 use crate::aeron::aeron_channels::order_update_stream_for_desk;
 use thiserror::Error;
 
-const VERSION: u8 = 2;
-pub(super) const HEADER_LEN: usize = 40;
+// Version 3 adds the 8-byte trace id after the payload length. Gateway and OMS
+// must be upgraded together; a version-2 peer refuses these frames.
+const VERSION: u8 = 3;
+pub(super) const HEADER_LEN: usize = 48;
 pub const MAX_PAYLOAD: usize = 64 * 1024;
 pub const MAX_REST_PAYLOAD: usize = 1024 * 1024;
 
@@ -152,6 +154,8 @@ pub struct Frame<'a> {
     kind: FrameKind,
     route: RequestRoute,
     payload: &'a [u8],
+    /// Latency-trace id minted by the gateway; 0 = untraced.
+    trace_id: i64,
 }
 
 impl<'a> Frame<'a> {
@@ -172,7 +176,17 @@ impl<'a> Frame<'a> {
             kind,
             route,
             payload,
+            trace_id: 0,
         })
+    }
+
+    pub fn with_trace_id(mut self, trace_id: i64) -> Self {
+        self.trace_id = trace_id;
+        self
+    }
+
+    pub fn trace_id(&self) -> i64 {
+        self.trace_id
     }
 
     pub fn kind(&self) -> FrameKind {
@@ -213,6 +227,7 @@ impl<'a> Frame<'a> {
         bytes[20..28].copy_from_slice(&route.request_id.to_le_bytes());
         bytes[28..36].copy_from_slice(&route.user_id.to_le_bytes());
         bytes[36..40].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        bytes[40..48].copy_from_slice(&self.trace_id.to_le_bytes());
     }
 
     pub(super) fn length_from_header(bytes: &[u8]) -> Option<usize> {
@@ -252,6 +267,7 @@ impl<'a> Frame<'a> {
         } else {
             RequestRoute::new(gateway, epoch, connection, request, user)?
         };
-        Self::new(kind, route, payload)
+        let trace_id = i64::from_le_bytes(header[40..48].try_into().unwrap());
+        Ok(Self::new(kind, route, payload)?.with_trace_id(trace_id))
     }
 }

@@ -51,7 +51,7 @@ fn resting_price_atoms(order: &DbOrder) -> Option<i64> {
 
 /// Every stored live order (pending, open, partially filled), as stored.
 async fn load_live_orders(pool: &sqlx::PgPool) -> sqlx::Result<Vec<DbOrder>> {
-    sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE status IN (1, 2, 3) ORDER BY id ASC")
+    sqlx::query_as::<_, DbOrder>("SELECT * FROM orders_readable WHERE status IN (1, 2, 3) ORDER BY id ASC")
         .fetch_all(pool)
         .await
 }
@@ -89,8 +89,8 @@ async fn stored_last_trade_ids(
     for symbol in symbols {
         let last: i64 = sqlx::query_scalar(
             "SELECT GREATEST(
-                 (SELECT COALESCE(MAX(trade_id), 0) FROM trades WHERE symbol = $1),
-                 (SELECT COALESCE(MAX(trade_id), 0) FROM fills WHERE symbol = $1))",
+                 (SELECT COALESCE(MAX(trade_id), 0) FROM trades_readable WHERE symbol = $1),
+                 (SELECT COALESCE(MAX(trade_id), 0) FROM fills_readable WHERE symbol = $1))",
         )
         .bind(symbol.as_str())
         .fetch_one(pool)
@@ -281,9 +281,9 @@ mod tests {
         let base = 940_000_000_000 + user * 10;
         for (i, (symbol, order_type, tif, status, price)) in rows.iter().enumerate() {
             sqlx::query(
-                "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                      price_atoms, quantity_atoms, filled_atoms)
-                 VALUES ($1, $2, $6, 1, $3, $4, 1, $5, $7, 1000000,
+                 VALUES ($1, $2, instrument_id_of($6), 1, $3, $4, 1, $5, $7, 1000000,
                          CASE WHEN $5 = 4 THEN 1000000 ELSE 0 END)",
             )
             .bind(base + i as i64)
@@ -404,11 +404,15 @@ mod tests {
             format!("TO{nanos}"),
             format!("TE{nanos}"),
         );
+        for symbol in [&mine, &other] {
+            sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ($1, 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING")
+                .bind(symbol).execute(&pool).await.unwrap();
+        }
         for (symbol, trade_id) in [(&mine, 5_i64), (&mine, 9), (&other, 100)] {
             sqlx::query(
-                "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
+                "INSERT INTO trades (instrument_id, trade_id, buy_order_id, sell_order_id, taker_side,
                                      price_atoms, quantity_atoms)
-                 VALUES ($1, $2, 1, 2, 1, 100000000, 100000000)",
+                 VALUES (instrument_id_of($1), $2, 1, 2, 1, 100000000, 100000000)",
             )
             .bind(symbol.as_str())
             .bind(trade_id)
@@ -418,9 +422,9 @@ mod tests {
         }
         // A fill whose trade row is missing, above every stored trade.
         sqlx::query(
-            "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side,
+            "INSERT INTO fills (instrument_id, trade_id, liquidity, order_id, user_id, side,
                                 price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
-             VALUES ($1, 12, 2, 1, 1, 1, 100000000, 100000000, 0, 0, NOW())",
+             VALUES (instrument_id_of($1), 12, 2, 1, 1, 1, 100000000, 100000000, 0, 0, NOW())",
         )
         .bind(mine.as_str())
         .execute(&pool)
@@ -774,7 +778,7 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(dir) = &execution_dir {
         let active_symbols: Vec<String> =
-            sqlx::query_scalar("SELECT DISTINCT symbol FROM orders WHERE status IN (1, 2, 3)")
+            sqlx::query_scalar("SELECT DISTINCT symbol FROM orders_readable WHERE status IN (1, 2, 3)")
                 .fetch_all(&pool)
                 .await?;
         for symbol in active_symbols {

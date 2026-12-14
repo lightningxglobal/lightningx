@@ -13,6 +13,50 @@ pub fn calc_notional_atoms(price_ticks: i64, qty_lots: i64, notional_scale: i64)
     ((price_ticks as i128 * qty_lots as i128 * ATOMS_PER_CENT) / notional_scale as i128) as i64
 }
 
+/// Exact notional using the exchange's fixed-point tick and lot conversion.
+pub fn checked_notional_atoms(price_ticks: i64, qty_lots: i64, notional_scale: i64) -> Option<i64> {
+    if price_ticks <= 0 || qty_lots <= 0 || notional_scale <= 0 {
+        return None;
+    }
+    let atoms = i128::from(price_ticks).checked_mul(i128::from(qty_lots))?
+        .checked_mul(ATOMS_PER_CENT)? / i128::from(notional_scale);
+    i64::try_from(atoms).ok()
+}
+
+/// Tick at which the target cross leg makes the entire cross account break even.
+/// Other-leg PnL and cash, less isolated collateral, are already in equity_outside.
+pub fn cross_bankruptcy_ticks(
+    side: PositionSide,
+    cost_atoms: i64,
+    qty_lots: i64,
+    notional_scale: i64,
+    equity_outside: i128,
+) -> Option<i64> {
+    if cost_atoms <= 0 || qty_lots <= 0 || notional_scale <= 0 {
+        return None;
+    }
+    let cost = i128::from(cost_atoms);
+    let target = match side {
+        PositionSide::Long => cost.checked_sub(equity_outside)?,
+        PositionSide::Short => cost.checked_add(equity_outside)?,
+    };
+    if target < 0 {
+        return None;
+    }
+    let scale = i128::from(notional_scale);
+    let coefficient = i128::from(qty_lots).checked_mul(ATOMS_PER_CENT)?;
+    let price = match side {
+        PositionSide::Long => {
+            let scaled = target.checked_mul(scale)?;
+            scaled / coefficient + i128::from(scaled % coefficient != 0)
+        }
+        PositionSide::Short => target.checked_add(1)?.checked_mul(scale)?.checked_sub(1)? / coefficient,
+    };
+    let price = i64::try_from(price).ok()?;
+    checked_notional_atoms(price, qty_lots, notional_scale)?;
+    Some(price)
+}
+
 pub fn calc_initial_margin_atoms(notional_atoms: i64, leverage: u8) -> i64 {
     if leverage == 0 || notional_atoms <= 0 {
         return 0;
@@ -71,6 +115,160 @@ pub fn calc_unrealized_pnl_atoms(
         PositionSide::Short => entry_price_ticks - mark_price_ticks,
     };
     ((diff as i128 * qty_lots as i128 * ATOMS_PER_CENT) / notional_scale as i128) as i64
+}
+
+/// Value an open position against the exact cost carried by the ledger.
+pub fn pnl_from_cost_atoms(
+    side: PositionSide,
+    qty_lots: i64,
+    cost_atoms: i64,
+    mark_ticks: i64,
+    notional_scale: i64,
+) -> i64 {
+    let marked = calc_notional_atoms(mark_ticks, qty_lots, notional_scale);
+    match side {
+        PositionSide::Long => marked - cost_atoms,
+        PositionSide::Short => cost_atoms - marked,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct AdlCloseInput {
+    pub side: PositionSide,
+    pub position_lots: i64,
+    pub cost_atoms: i64,
+    pub initial_margin_atoms: i64,
+    pub close_lots: i64,
+    pub price_ticks: i64,
+    pub notional_scale: i64,
+    pub cash_atoms: i64,
+    pub used_margin_atoms: i64,
+    pub isolated: bool,
+    /// Collateral that stays protected after closing a bankrupt account's final cross leg.
+    pub protected_cash_on_final_cross: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct AdlCloseAmounts {
+    pub cost_reduction_atoms: i64,
+    pub margin_release_atoms: i64,
+    pub realized_pnl_atoms: i64,
+    pub cash_delta_atoms: i64,
+    pub insurance_delta_atoms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct SettlementPlan {
+    pub price_ticks: i64,
+    pub bankrupt: AdlCloseAmounts,
+    pub counterparty: AdlCloseAmounts,
+}
+
+/// Prepare the exact accounting changes for a single ADL leg without updating an account.
+pub fn adl_close_amounts(input: AdlCloseInput) -> Option<AdlCloseAmounts> {
+    if input.close_lots <= 0 || input.close_lots > input.position_lots
+        || input.price_ticks <= 0 || input.notional_scale <= 0 || input.cost_atoms < 0
+        || !(0..=input.used_margin_atoms).contains(&input.initial_margin_atoms)
+        || input.protected_cash_on_final_cross.is_some_and(|protected| protected < 0)
+    {
+        return None;
+    }
+    let lots = i128::from(input.close_lots);
+    let position_lots = i128::from(input.position_lots);
+    let cost = i128::from(input.cost_atoms) * lots / position_lots;
+    let collateral = i128::from(input.initial_margin_atoms);
+    let mut released = collateral * lots / position_lots;
+    let notional = i128::from(checked_notional_atoms(input.price_ticks, input.close_lots, input.notional_scale)?);
+    let realized = match input.side {
+        PositionSide::Long => notional - cost,
+        PositionSide::Short => cost - notional,
+    };
+    let insurance = if input.isolated {
+        // A partial close can use the remaining collateral on this leg.
+        released += (-realized - released).clamp(0, collateral - released);
+        (released + realized).min(0)
+    } else if input.close_lots == input.position_lots {
+        input.protected_cash_on_final_cross.map_or(0, |protected|
+            (i128::from(input.cash_atoms) + realized - i128::from(protected)).min(0))
+    } else {
+        0
+    };
+    let cash_delta = i64::try_from(realized - insurance).ok()?;
+    input.cash_atoms.checked_add(cash_delta)?;
+    Some(AdlCloseAmounts {
+        cost_reduction_atoms: i64::try_from(cost).ok()?,
+        margin_release_atoms: i64::try_from(released).ok()?,
+        realized_pnl_atoms: i64::try_from(realized).ok()?,
+        cash_delta_atoms: cash_delta,
+        insurance_delta_atoms: i64::try_from(insurance).ok()?,
+    })
+}
+
+#[cfg(test)]
+mod adl_amount_tests {
+    #[test]
+    fn cross_bankruptcy_tick_inverts_the_integer_notional() {
+        use super::{cross_bankruptcy_ticks, PositionSide};
+        assert_eq!(cross_bankruptcy_ticks(PositionSide::Short, 11, 1, 2_000_000, -10), Some(3));
+        assert_eq!(cross_bankruptcy_ticks(PositionSide::Short, 11, 1, 1_000_000, -12), None);
+        assert_eq!(cross_bankruptcy_ticks(PositionSide::Long, 11, 3, 1_000_000, 1), Some(4));
+    }
+    use super::*;
+
+    #[test]
+    fn adl_apportions_cost_and_margin_and_only_pays_the_eligible_deficit() {
+        let cross = AdlCloseInput {
+            side: PositionSide::Long, position_lots: 3, cost_atoms: 301,
+            initial_margin_atoms: 31, close_lots: 2, price_ticks: 90, notional_scale: 1_000_000,
+            cash_atoms: 2, used_margin_atoms: 41, isolated: false, protected_cash_on_final_cross: Some(10),
+        };
+        assert_eq!(adl_close_amounts(cross), Some(AdlCloseAmounts {
+            cost_reduction_atoms: 200, margin_release_atoms: 20, realized_pnl_atoms: -20,
+            cash_delta_atoms: -20, insurance_delta_atoms: 0,
+        }));
+        let full = AdlCloseInput { close_lots: 3, ..cross };
+        assert_eq!(adl_close_amounts(full), Some(AdlCloseAmounts {
+            cost_reduction_atoms: 301, margin_release_atoms: 31, realized_pnl_atoms: -31,
+            cash_delta_atoms: 8, insurance_delta_atoms: -39,
+        }));
+        assert_eq!(adl_close_amounts(AdlCloseInput { protected_cash_on_final_cross: None, ..full })
+            .unwrap().insurance_delta_atoms, 0);
+
+        let isolated = AdlCloseInput {
+            position_lots: 4, cost_atoms: 400, initial_margin_atoms: 20, close_lots: 1, price_ticks: 75,
+            cash_atoms: 1_000, isolated: true, protected_cash_on_final_cross: None, ..cross
+        };
+        assert_eq!(adl_close_amounts(isolated), Some(AdlCloseAmounts {
+            cost_reduction_atoms: 100, margin_release_atoms: 20, realized_pnl_atoms: -25,
+            cash_delta_atoms: -20, insurance_delta_atoms: -5,
+        }));
+        assert!(adl_close_amounts(AdlCloseInput { price_ticks: i64::MAX, notional_scale: 1, ..isolated }).is_none());
+    }
+
+    #[test]
+    fn adl_plan_matches_oms_preview_when_margin_times_lots_exceeds_i64() {
+        use crate::risk::RiskEngine;
+        use lightning_model::Side;
+
+        let engine = RiskEngine::new();
+        let user = 7;
+        let symbol = [1; 16];
+        let input = AdlCloseInput {
+            side: PositionSide::Long, position_lots: 100_000_000, cost_atoms: 100_000_000_000,
+            initial_margin_atoms: 1_000_000_000_000, close_lots: 10_000_000,
+            price_ticks: 1_000, notional_scale: 1_000_000, cash_atoms: 5_000_000_000_000,
+            used_margin_atoms: 1_000_000_000_000, isolated: false, protected_cash_on_final_cross: None,
+        };
+        engine.initialize_account(user, input.cash_atoms);
+        engine.on_fill(user, symbol, Side::Buy, input.price_ticks, input.position_lots,
+            input.initial_margin_atoms, input.notional_scale, 10, 50, 0);
+        let planned = adl_close_amounts(input).unwrap();
+        assert_eq!(planned.margin_release_atoms, 100_000_000_000);
+        let preview = engine.preview_adl_close(user, symbol, input.side, input.close_lots,
+            input.price_ticks, false, input.notional_scale, 50).unwrap();
+        assert_eq!(input.used_margin_atoms - preview.used_margin_atoms, planned.margin_release_atoms);
+        assert_eq!(preview.cash_atoms - input.cash_atoms, planned.cash_delta_atoms);
+    }
 }
 
 /// S7.1 — fee on a fill: notional × rate_e6 / 1_000_000, atoms (D6: the

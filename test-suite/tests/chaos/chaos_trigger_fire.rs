@@ -226,10 +226,10 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     // Clean residue on our symbol.
     // Close (never delete) leftover triggers on our symbol, so they do not fire here.
     for sql in [
-        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE symbol = $1 AND status = 7",
-        "DELETE FROM positions WHERE symbol = $1",
-        "DELETE FROM funding_state WHERE symbol = $1",
-        "DELETE FROM funding_history WHERE symbol = $1",
+        "UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE instrument_id = instrument_id_of($1) AND status = 7",
+        "DELETE FROM positions WHERE instrument_id = instrument_id_of($1)",
+        "DELETE FROM funding_state WHERE instrument_id = instrument_id_of($1)",
+        "DELETE FROM funding_history WHERE instrument_id = instrument_id_of($1)",
     ] {
         let _ = sqlx::query(sql).bind(SYMBOL).execute(&pg).await;
     }
@@ -313,7 +313,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let pos: Option<(String, i64)> = sqlx::query_as(
-            "SELECT side, qty_lots FROM positions WHERE user_id = $1 AND symbol = $2",
+            "SELECT side, qty_lots FROM positions_readable WHERE user_id = $1 AND symbol = $2",
         )
         .bind(owner_uid)
         .bind(SYMBOL)
@@ -386,7 +386,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let pos: Option<(String, i64)> = sqlx::query_as(
-            "SELECT side, qty_lots FROM positions WHERE user_id = $1 AND symbol = $2",
+            "SELECT side, qty_lots FROM positions_readable WHERE user_id = $1 AND symbol = $2",
         )
         .bind(owner_uid)
         .bind(SYMBOL)
@@ -406,7 +406,7 @@ async fn triggers_fire_on_mark_cross_and_survive_kill9() {
     assert_ne!(t2_child, injected);
     // The owner ends with a SHORT position from the two fired stops.
     let pos: Option<(String, i64)> =
-        sqlx::query_as("SELECT side, qty_lots FROM positions WHERE user_id = $1 AND symbol = $2")
+        sqlx::query_as("SELECT side, qty_lots FROM positions_readable WHERE user_id = $1 AND symbol = $2")
             .bind(owner_uid)
             .bind(SYMBOL)
             .fetch_optional(&pg)

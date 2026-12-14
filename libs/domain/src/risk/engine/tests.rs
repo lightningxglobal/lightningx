@@ -2186,3 +2186,320 @@ fn restored_liquidation_states_are_rearmed() {
     let acct = restore_account(1, 100, 0, 0, Some(100), 1, RiskStatus::Bankruptcy);
     assert_eq!(acct.status, RiskStatus::Bankruptcy);
 }
+
+#[test]
+fn final_forced_close_pays_flat_account_deficit_from_fund() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (engine, uid) = make_engine_with_account(10);
+    let sym = btc_sym();
+    engine.check_and_reserve_margin(uid, 10).unwrap();
+    engine.on_fill(uid, sym, Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    // Actual loss 30, user can pay 10. The fund pays 5 of execution
+    // spread and the remaining 15 deficit at the settlement price.
+    engine.on_fill(uid, sym, Side::Sell, 70, 1, 0, NOTIONAL_SCALE, 10, 50, 75);
+    let account = engine.accounts.get(&uid).unwrap();
+    assert_eq!(account.equity, 0);
+    assert_eq!(account.available_margin.load(Relaxed), 0);
+    assert_eq!(engine.insurance_fund(), -20);
+}
+
+#[test]
+fn external_liquidation_keeps_margin_call_admission_and_releases_recovered_account() {
+    let (engine, uid) = make_engine_with_account(100);
+    engine.on_fill(uid, btc_sym(), Side::Buy, 1_000, 1, 100, NOTIONAL_SCALE, 10, 100, 0);
+    engine.set_mark_price(btc_sym(), 913, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::MarginCall);
+    engine.set_mark_price(btc_sym(), 920, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::Normal);
+
+    engine.set_account_status(uid, RiskStatus::Liquidating);
+    assert!(engine.rearm_liquidation(uid));
+    engine.transfer_in(uid, 100, |_| {}).unwrap();
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::Normal);
+}
+
+#[test]
+fn external_admission_refuses_new_exposure_before_liquidation_command_arrives() {
+    let (engine, uid) = make_engine_with_account(100);
+    engine.on_fill(uid, btc_sym(), Side::Buy, 1_000, 1, 100, NOTIONAL_SCALE, 10, 100, 0);
+    for mark in [910, 895] {
+        engine.set_mark_price(btc_sym(), mark, NOTIONAL_SCALE);
+        engine.update_external_admission();
+        assert_eq!(engine.check_and_reserve_margin(uid, 1), Err(lightning_model::OrderReason::AccountRestricted));
+    }
+    engine.transfer_in(uid, 150, |_| {}).unwrap();
+    engine.update_external_admission();
+    assert_eq!(engine.check_and_reserve_margin(uid, 1), Ok(1));
+}
+
+#[test]
+fn isolated_forced_close_protects_free_cash_and_charges_only_the_shortfall() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.set_isolated_markets([(uid, btc_sym())]).unwrap();
+    engine.check_and_reserve_margin(uid, 10).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    // Loss 30; the BTC collateral bears 10, and 990 cross cash stays intact.
+    engine.on_fill(uid, btc_sym(), Side::Sell, 70, 1, 0, NOTIONAL_SCALE, 10, 50, 75);
+    let acct = engine.accounts.get(&uid).unwrap();
+    assert_eq!(acct.equity, 990);
+    assert_eq!(acct.available_margin.load(Relaxed), 990);
+    assert_eq!(engine.insurance_fund(), -20);
+}
+
+#[test]
+fn final_cross_deficit_cannot_spend_a_remaining_isolated_positions_collateral() {
+    let (engine, uid) = make_engine_with_account(110);
+    engine.set_isolated_markets([(uid, eth_sym())]).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(uid, eth_sym(), Side::Buy, 1_000, 1, 100, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(uid, btc_sym(), Side::Sell, 70, 1, 0, NOTIONAL_SCALE, 10, 50, 75);
+    assert_eq!(engine.accounts.get(&uid).unwrap().cash(), 100);
+    assert_eq!(engine.insurance_fund(), -20);
+}
+
+#[test]
+fn isolated_maintenance_breach_restricts_admission_with_healthy_total_equity() {
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.set_isolated_markets([(uid, btc_sym())]).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 100, 0);
+    engine.set_mark_price(btc_sym(), 91, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::LiquidationPending);
+    engine.set_mark_price(btc_sym(), 95, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    assert_eq!(engine.accounts.get(&uid).unwrap().status, RiskStatus::Normal);
+}
+
+#[test]
+fn isolated_profit_cannot_increase_transferable_cross_cash() {
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.set_isolated_markets([(uid, eth_sym())]).unwrap();
+    for symbol in [btc_sym(), eth_sym()] {
+        engine.on_fill(uid, symbol, Side::Buy, 500, 1, 50, NOTIONAL_SCALE, 10, 50, 0);
+    }
+    engine.set_mark_price(btc_sym(), 480, NOTIONAL_SCALE);
+    engine.set_mark_price(eth_sym(), 550, NOTIONAL_SCALE);
+    assert_eq!(engine.account_view(uid).unwrap().transferable, 880);
+    assert_eq!(engine.stored_account_view(uid).unwrap().transferable, 880);
+    assert!(engine.transfer_out(uid, 881, |_| {}).is_err());
+}
+
+#[test]
+fn isolated_partial_close_uses_remaining_collateral_before_the_fund() {
+    let (engine, uid) = make_engine_with_account(100);
+    engine.set_isolated_markets([(uid, btc_sym())]).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 2, 10, NOTIONAL_SCALE, 20, 50, 0);
+    engine.on_fill(uid, btc_sym(), Side::Sell, 92, 1, 0, NOTIONAL_SCALE, 20, 50, 0);
+    assert_eq!(engine.insurance_fund(), 0);
+    assert_eq!(engine.positions.get(&(uid, btc_sym())).unwrap().initial_margin, 2);
+    assert_eq!(engine.accounts.get(&uid).unwrap().cash(), 92);
+    engine.on_fill(uid, btc_sym(), Side::Sell, 95, 1, 0, NOTIONAL_SCALE, 20, 50, 0);
+    assert_eq!(engine.insurance_fund(), -3);
+    assert_eq!(engine.accounts.get(&uid).unwrap().cash(), 90);
+}
+
+#[test]
+fn isolated_flip_preserves_the_new_legs_margin() {
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.set_isolated_markets([(uid, btc_sym())]).unwrap();
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(uid, btc_sym(), Side::Sell, 70, 2, 14, NOTIONAL_SCALE, 10, 50, 0);
+    assert_eq!(engine.insurance_fund(), -20);
+    assert_eq!(engine.accounts.get(&uid).unwrap().cash(), 990);
+    let new_leg = engine.positions.get(&(uid, btc_sym())).unwrap();
+    assert_eq!((new_leg.side, new_leg.qty_lots, new_leg.initial_margin), (PositionSide::Short, 1, 7));
+}
+
+#[test]
+fn terminal_ioc_remainder_tracks_only_the_surviving_leg() {
+    let (engine, uid) = make_engine_with_account(100);
+    let sym = btc_sym();
+    engine.on_fill(uid, sym, Side::Buy, 100, 3, 30, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(uid, sym, Side::Sell, 91, 1, 0, NOTIONAL_SCALE, 10, 50, 91);
+    engine.record_liquidation_remainder(uid, sym, PositionSide::Long, crate::risk::LiquidationRemainder { order_id: 42, qty_lots: 1 });
+    let remainder = || engine.positions.get(&(uid, sym)).unwrap().liquidation_remainder;
+    assert_eq!(remainder(), Some(crate::risk::LiquidationRemainder { order_id: 42, qty_lots: 1 }));
+    engine.record_liquidation_remainder(uid, sym, PositionSide::Short, crate::risk::LiquidationRemainder { order_id: 43, qty_lots: 1 });
+    assert_eq!(remainder(), Some(crate::risk::LiquidationRemainder { order_id: 42, qty_lots: 1 }));
+    engine.on_fill(uid, sym, Side::Buy, 95, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    assert_eq!(remainder(), None);
+}
+
+#[test]
+fn external_admission_uses_exact_cost_after_averaging_fills() {
+    let (engine, uid) = make_engine_with_account(1);
+    let symbol = btc_sym();
+    for price in [100, 101] {
+        engine.on_fill(uid, symbol, Side::Buy, price, 1, 1, NOTIONAL_SCALE, 10, 0, 0);
+    }
+    engine.set_mark_price(symbol, 100, NOTIONAL_SCALE);
+    engine.update_external_admission();
+    let account = engine.accounts.get(&uid).unwrap();
+    assert_eq!(account.equity, 0);
+    assert_eq!(account.status, RiskStatus::LiquidationPending);
+}
+
+#[test]
+fn adl_preview_matches_the_booked_isolated_and_cross_closes() {
+    for isolated in [false, true] {
+        let (engine, uid) = make_engine_with_account(if isolated { 1_000 } else { 10 });
+        let sym = btc_sym();
+        if isolated {
+            engine.set_isolated_markets([(uid, sym)]).unwrap();
+        }
+        engine.on_fill(uid, sym, Side::Buy, 100, 2, 10, NOTIONAL_SCALE, 10, 50, 0);
+        for (price, qty) in [(93, 1), (80, 1)] {
+            let before_fund = engine.insurance_fund();
+            let preview = engine.preview_adl_close(uid, sym, PositionSide::Long, qty, price, true,
+                NOTIONAL_SCALE, 50).unwrap();
+            assert!(engine.preview_adl_close(uid, sym, PositionSide::Short, qty, price, true,
+                NOTIONAL_SCALE, 50).is_none());
+            let realized = engine.on_fill(uid, sym, Side::Sell, price, qty, 0, NOTIONAL_SCALE, 10, 50, price);
+            let account = engine.accounts.get(&uid).unwrap();
+            assert_eq!(preview.realized_pnl_atoms, realized);
+            assert_eq!(preview.cash_atoms, account.cash());
+            assert_eq!(preview.used_margin_atoms, account.used_margin);
+            assert_eq!(preview.insurance_delta_atoms, engine.insurance_fund() - before_fund);
+            assert_eq!(preview.remaining_position.map(|p| (p.qty_lots, p.initial_margin, p.cost_atoms)),
+                engine.positions.get(&(uid, sym)).map(|p| (p.qty_lots, p.initial_margin, p.cost_atoms)));
+        }
+    }
+}
+
+#[test]
+fn adl_pair_preview_conserves_cash_with_the_fund() {
+    let (engine, bankrupt) = make_engine_with_account(10);
+    let winner = bankrupt + 1;
+    let symbol = btc_sym();
+    engine.initialize_account(winner, 1_000);
+    engine.on_fill(bankrupt, symbol, Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    engine.on_fill(winner, symbol, Side::Sell, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    let long = engine.preview_adl_close(bankrupt, symbol, PositionSide::Long, 1, 75, true,
+        NOTIONAL_SCALE, 50).unwrap();
+    let short = engine.preview_adl_close(winner, symbol, PositionSide::Short, 1, 75, false,
+        NOTIONAL_SCALE, 50).unwrap();
+    assert_eq!((long.cash_atoms, short.cash_atoms), (0, 1_025));
+    assert_eq!((long.insurance_delta_atoms, short.insurance_delta_atoms), (-15, 0));
+    assert_eq!(long.cash_atoms + short.cash_atoms + long.insurance_delta_atoms + short.insurance_delta_atoms, 1_010);
+    assert!(long.remaining_position.is_none() && short.remaining_position.is_none());
+    assert_eq!(engine.accounts.get(&bankrupt).unwrap().cash(), 10);
+    assert_eq!(engine.accounts.get(&winner).unwrap().cash(), 1_000);
+    assert_eq!(engine.insurance_fund(), 0);
+}
+
+#[test]
+fn adl_reservation_blocks_mutations_and_only_its_own_resolution_releases_it() {
+    use crate::risk::AdlReservation;
+    let (engine, uid) = make_engine_with_account(1_000);
+    engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
+    engine.set_mark_price(btc_sym(), 100, NOTIONAL_SCALE);
+    let first = AdlReservation { symbol: btc_sym(), ioc_order_id: 3, bankrupt_epoch: 2,
+        bankrupt_user_id: uid, bankrupt: true };
+    let next = AdlReservation { ioc_order_id: 4, ..first };
+    assert!(engine.try_reserve_adl_account(uid, first));
+    assert!(!engine.try_reserve_adl_account(uid, next));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(engine.check_and_reserve_margin(uid, 1), Err(lightning_model::OrderReason::AccountRestricted));
+    assert!(engine.transfer_in(uid, 1, |_| panic!("a held deposit emitted a snapshot")).is_err());
+    assert!(engine.transfer_out(uid, 1, |_| {}).is_err());
+    assert!(engine.release_adl_account(uid, first));
+    assert!(engine.try_reserve_adl_account(uid, next));
+    assert!(!engine.release_adl_account(uid, first));
+    assert_eq!(engine.adl_reservation(uid), Some(next));
+    assert!(engine.release_adl_account(uid, next));
+    assert_eq!(engine.check_and_reserve_margin(uid, 1), Ok(1));
+}
+
+mod lazy_valuation {
+    use super::*;
+
+    /// Two engines with the same long position; one values eagerly, the other when read.
+    fn pair() -> (Arc<RiskEngine>, Arc<RiskEngine>, i64) {
+        let engines = [RiskEngine::new(), RiskEngine::new()];
+        for engine in &engines {
+            engine.initialize_account(7, 100_000 * A);
+            engine.check_and_reserve_margin(7, 20_000 * A).unwrap();
+            engine.on_fill(7, btc_sym(), Side::Buy, 5_000_000, 100_000, 20_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+        }
+        engines[1].enable_lazy_valuation(vec![(btc_sym(), NOTIONAL_SCALE)]);
+        let [eager, lazy] = engines;
+        (eager, lazy, 7)
+    }
+
+    #[test]
+    fn a_mark_change_leaves_the_stored_values_and_the_view_still_follows_the_mark() {
+        let (eager, lazy, uid) = pair();
+        for engine in [&eager, &lazy] {
+            engine.set_mark_price(btc_sym(), 4_900_000, NOTIONAL_SCALE);
+        }
+        assert_ne!(eager.accounts.get(&uid).unwrap().unrealized_pnl, 0);
+        assert_eq!(lazy.accounts.get(&uid).unwrap().unrealized_pnl, 0, "lazy mode must not revalue on a mark change");
+        let (e, l) = (eager.account_view(uid).unwrap(), lazy.account_view(uid).unwrap());
+        assert_eq!((l.equity, l.unrealized_pnl, l.transferable), (e.equity, e.unrealized_pnl, e.transferable));
+        let position = lazy.positions.get(&(uid, btc_sym())).unwrap().clone();
+        assert_eq!(lazy.position_at_mark(&position), (4_900_000, e.unrealized_pnl));
+    }
+
+    #[test]
+    fn admission_follows_the_mark_at_order_entry_without_any_sweep() {
+        let (_, lazy, uid) = pair();
+        lazy.set_mark_price(btc_sym(), 5_000_000, NOTIONAL_SCALE);
+        assert!(lazy.check_and_reserve_margin(uid, 1).is_ok());
+        lazy.release_order_margin(uid, 1);
+        // Down far enough that equity is below maintenance.
+        lazy.set_mark_price(btc_sym(), 4_000_000, NOTIONAL_SCALE);
+        assert_eq!(lazy.check_and_reserve_margin(uid, 1), Err(lightning_model::OrderReason::AccountRestricted));
+        // The price recovers: the same user is admitted again, nothing else ran.
+        lazy.set_mark_price(btc_sym(), 5_000_000, NOTIONAL_SCALE);
+        assert!(lazy.check_and_reserve_margin(uid, 1).is_ok());
+    }
+
+    #[test]
+    fn lazy_admission_equals_the_eager_sweep_over_a_price_walk() {
+        let (eager, lazy, uid) = pair();
+        let mut state = 99u64;
+        for _ in 0..300 {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            let price = 3_800_000 + (state % 1_400_000) as i64;
+            for engine in [&eager, &lazy] {
+                engine.set_mark_price(btc_sym(), price, NOTIONAL_SCALE);
+            }
+            eager.update_external_admission();
+            lazy.refresh_admission(uid);
+            assert_eq!(eager.accounts.get(&uid).unwrap().status, lazy.accounts.get(&uid).unwrap().status, "price {price}");
+        }
+    }
+
+    #[test]
+    fn with_a_feed_admission_reads_the_atomic_slot_and_never_the_mark_maps() {
+        use crate::risk::mark_snapshot::{FeedMarks, MarkClock};
+        let engine = RiskEngine::new();
+        let clock = MarkClock::new(std::time::Instant::now(), 100_000);
+        let feed = Arc::new(FeedMarks::new([(9, btc_sym())], clock));
+        engine.attach_feed_marks(feed.clone()).unwrap();
+        engine.enable_lazy_valuation(vec![(btc_sym(), NOTIONAL_SCALE)]);
+        engine.initialize_account(7, 100_000 * A);
+        engine.check_and_reserve_margin(7, 20_000 * A).unwrap();
+        engine.on_fill(7, btc_sym(), Side::Buy, 5_000_000, 100_000, 20_000 * A, NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, 0);
+        let now = || clock.timestamp(std::time::Instant::now());
+        // No quote yet: the account is guarded.
+        assert_eq!(engine.check_and_reserve_margin(7, 1), Err(lightning_model::OrderReason::AccountRestricted));
+        // A healthy quote, published to the slot only; the projection never ran.
+        feed.snapshots.publish(9, Some(5_000_000), now(), 1);
+        assert_eq!(engine.mark_updated_symbols.len(), 0);
+        assert!(engine.check_and_reserve_margin(7, 1).is_ok());
+        engine.release_order_margin(7, 1);
+        // The price falls below maintenance: refused with no projection and no sweep.
+        feed.snapshots.publish(9, Some(4_000_000), now(), 1);
+        assert_eq!(engine.check_and_reserve_margin(7, 1), Err(lightning_model::OrderReason::AccountRestricted));
+        // The feed withdraws the quote (dispute / upstream down): still guarded after recovery of the price only if eligible again.
+        feed.snapshots.publish(9, None, now(), 2);
+        assert_eq!(engine.check_and_reserve_margin(7, 1), Err(lightning_model::OrderReason::AccountRestricted));
+        feed.snapshots.publish(9, Some(5_000_000), now(), 2);
+        assert!(engine.check_and_reserve_margin(7, 1).is_ok());
+    }
+}

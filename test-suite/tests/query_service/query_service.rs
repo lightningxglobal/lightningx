@@ -46,58 +46,59 @@ const SEED: &[&str] = &[
     // pending 1 / partially_filled 3 / filled 4 / canceled 5 / rejected 6.
     // 990450102 has filled 0.06, the sum of trades 302 and 303: an OMS
     // boot restores the open orders it finds and checks fills against trades.
-    r#"INSERT INTO orders (id,user_id,symbol,side,order_type,time_in_force,source,status,reason,created_at,updated_at,client_order_id,price_atoms,quantity_atoms,filled_atoms) VALUES
- (990450101,990450001,'BTC_USDT',1,1,1,1,1,NULL,'2026-01-03T00:00:01Z','2026-01-03T00:00:01Z','qs-1',6000000000000,10000000,0),
- (990450102,990450001,'BTC_USDT',2,1,1,1,3,NULL,'2026-01-03T00:00:02Z','2026-01-03T00:00:02Z',NULL,6100000000000,20000000,6000000),
- (990450103,990450001,'BTC_USDT',1,1,1,1,4,NULL,'2026-01-03T00:00:03Z','2026-01-03T00:00:03Z',NULL,6050000000000,30000000,30000000),
- (990450104,990450001,'ETH_USDT',2,1,1,1,5,1,'2026-01-03T00:00:04Z','2026-01-03T00:00:04Z',NULL,300000000000,100000000,0),
- (990450105,990450001,'ETH_USDT',1,2,2,1,6,31,'2026-01-03T00:00:05Z','2026-01-03T00:00:05Z',NULL,NULL,100000000,0),
- (990450201,990450002,'BTC_USDT',2,1,1,1,4,NULL,'2026-01-03T00:00:06Z','2026-01-03T00:00:06Z',NULL,6050000000000,30000000,30000000)
- ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id, symbol = EXCLUDED.symbol, side = EXCLUDED.side,
+    r#"INSERT INTO orders (id,user_id,instrument_id,side,order_type,time_in_force,source,status,reason,created_at,updated_at,client_order_id,price_atoms,quantity_atoms,filled_atoms) VALUES
+ (990450101,990450001,instrument_id_of('BTC_USDT'),1,1,1,1,1,NULL,'2026-01-03T00:00:01Z','2026-01-03T00:00:01Z','qs-1',6000000000000,10000000,0),
+ (990450102,990450001,instrument_id_of('BTC_USDT'),2,1,1,1,3,NULL,'2026-01-03T00:00:02Z','2026-01-03T00:00:02Z',NULL,6100000000000,20000000,6000000),
+ (990450103,990450001,instrument_id_of('BTC_USDT'),1,1,1,1,4,NULL,'2026-01-03T00:00:03Z','2026-01-03T00:00:03Z',NULL,6050000000000,30000000,30000000),
+ (990450104,990450001,instrument_id_of('ETH_USDT'),2,1,1,1,5,1,'2026-01-03T00:00:04Z','2026-01-03T00:00:04Z',NULL,300000000000,100000000,0),
+ (990450105,990450001,instrument_id_of('ETH_USDT'),1,2,2,1,6,31,'2026-01-03T00:00:05Z','2026-01-03T00:00:05Z',NULL,NULL,100000000,0),
+ (990450201,990450002,instrument_id_of('BTC_USDT'),2,1,1,1,4,NULL,'2026-01-03T00:00:06Z','2026-01-03T00:00:06Z',NULL,6050000000000,30000000,30000000)
+ ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id, instrument_id = EXCLUDED.instrument_id, side = EXCLUDED.side,
    order_type = EXCLUDED.order_type, time_in_force = EXCLUDED.time_in_force, source = EXCLUDED.source,
    status = EXCLUDED.status, reason = EXCLUDED.reason, created_at = EXCLUDED.created_at,
    updated_at = EXCLUDED.updated_at, client_order_id = EXCLUDED.client_order_id,
    price_atoms = EXCLUDED.price_atoms, quantity_atoms = EXCLUDED.quantity_atoms, filled_atoms = EXCLUDED.filled_atoms"#,
-    r#"INSERT INTO trades (trade_id,symbol,buy_order_id,sell_order_id,taker_side,created_at,price_atoms,quantity_atoms) VALUES
- (990450301,'BTC_USDT',990450103,990450201,1,'2026-01-03T00:01:00Z',6050000000000,30000000),
- (990450302,'BTC_USDT',990450201,990450102,2,'2026-01-03T00:02:00Z',6100000000000,5000000),
- (990450303,'BTC_USDT',990450103,990450102,1,'2026-01-03T00:03:00Z',6050000000000,1000000)
- ON CONFLICT (symbol, trade_id) DO UPDATE SET buy_order_id = EXCLUDED.buy_order_id,
+    r#"INSERT INTO trades (trade_id,instrument_id,buy_order_id,sell_order_id,taker_side,created_at,price_atoms,quantity_atoms) VALUES
+ (990450301,instrument_id_of('BTC_USDT'),990450103,990450201,1,'2026-01-03T00:01:00Z',6050000000000,30000000),
+ (990450302,instrument_id_of('BTC_USDT'),990450201,990450102,2,'2026-01-03T00:02:00Z',6100000000000,5000000),
+ (990450303,instrument_id_of('BTC_USDT'),990450103,990450102,1,'2026-01-03T00:03:00Z',6050000000000,1000000)
+ ON CONFLICT (instrument_id, trade_id) DO UPDATE SET buy_order_id = EXCLUDED.buy_order_id,
    sell_order_id = EXCLUDED.sell_order_id, taker_side = EXCLUDED.taker_side, created_at = EXCLUDED.created_at,
    price_atoms = EXCLUDED.price_atoms, quantity_atoms = EXCLUDED.quantity_atoms"#,
     // The fills of those trades: one per side, the taker side by trade
     // (liquidity maker 1 / taker 2); 303 is a self-trade of user A.
-    r#"INSERT INTO fills (symbol,trade_id,liquidity,order_id,user_id,side,price_atoms,quantity_atoms,fee_atoms,realized_pnl_atoms,created_at) VALUES
- ('BTC_USDT',990450301,2,990450103,990450001,1,6050000000000,30000000,907500000,0,'2026-01-03T00:01:00Z'),
- ('BTC_USDT',990450301,1,990450201,990450002,2,6050000000000,30000000,-363000000,150000000,'2026-01-03T00:01:00Z'),
- ('BTC_USDT',990450302,2,990450102,990450001,2,6100000000000,5000000,152500000,0,'2026-01-03T00:02:00Z'),
- ('BTC_USDT',990450302,1,990450201,990450002,1,6100000000000,5000000,0,-250000000,'2026-01-03T00:02:00Z'),
- ('BTC_USDT',990450303,2,990450103,990450001,1,6050000000000,1000000,30250000,0,'2026-01-03T00:03:00Z'),
- ('BTC_USDT',990450303,1,990450102,990450001,2,6050000000000,1000000,12100000,0,'2026-01-03T00:03:00Z')
- ON CONFLICT (symbol, trade_id, liquidity) DO UPDATE SET order_id = EXCLUDED.order_id, user_id = EXCLUDED.user_id,
+    r#"INSERT INTO fills (instrument_id,trade_id,liquidity,order_id,user_id,side,price_atoms,quantity_atoms,fee_atoms,realized_pnl_atoms,created_at) VALUES
+ (instrument_id_of('BTC_USDT'),990450301,2,990450103,990450001,1,6050000000000,30000000,907500000,0,'2026-01-03T00:01:00Z'),
+ (instrument_id_of('BTC_USDT'),990450301,1,990450201,990450002,2,6050000000000,30000000,-363000000,150000000,'2026-01-03T00:01:00Z'),
+ (instrument_id_of('BTC_USDT'),990450302,2,990450102,990450001,2,6100000000000,5000000,152500000,0,'2026-01-03T00:02:00Z'),
+ (instrument_id_of('BTC_USDT'),990450302,1,990450201,990450002,1,6100000000000,5000000,0,-250000000,'2026-01-03T00:02:00Z'),
+ (instrument_id_of('BTC_USDT'),990450303,2,990450103,990450001,1,6050000000000,1000000,30250000,0,'2026-01-03T00:03:00Z'),
+ (instrument_id_of('BTC_USDT'),990450303,1,990450102,990450001,2,6050000000000,1000000,12100000,0,'2026-01-03T00:03:00Z')
+ ON CONFLICT (instrument_id, trade_id, liquidity) DO UPDATE SET order_id = EXCLUDED.order_id, user_id = EXCLUDED.user_id,
    side = EXCLUDED.side, price_atoms = EXCLUDED.price_atoms, quantity_atoms = EXCLUDED.quantity_atoms,
    fee_atoms = EXCLUDED.fee_atoms, realized_pnl_atoms = EXCLUDED.realized_pnl_atoms, created_at = EXCLUDED.created_at"#,
     // User C: 45 orders; every two share a created_at so the id breaks
     // the tie; every third is canceled, the rest open (30 open, 15
     // history).
-    r#"INSERT INTO orders (id,user_id,symbol,side,order_type,time_in_force,source,status,reason,created_at,updated_at,price_atoms,quantity_atoms,filled_atoms)
- SELECT 990451000 + i, 990450003, 'BTC_USDT', 1, 1, 1, 1,
+    r#"INSERT INTO orders (id,user_id,instrument_id,side,order_type,time_in_force,source,status,reason,created_at,updated_at,price_atoms,quantity_atoms,filled_atoms)
+ SELECT 990451000 + i, 990450003, instrument_id_of('BTC_USDT'), 1, 1, 1, 1,
         CASE WHEN i % 3 = 0 THEN 5 ELSE 2 END,
         CASE WHEN i % 3 = 0 THEN 1 END,
         TIMESTAMPTZ '2026-01-04T00:00:00Z' + (i / 2) * INTERVAL '1 second',
         TIMESTAMPTZ '2026-01-04T00:00:00Z', 6000000000000, 10000000, 0
  FROM generate_series(1, 45) AS i
- ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id, symbol = EXCLUDED.symbol, side = EXCLUDED.side,
+ ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id, instrument_id = EXCLUDED.instrument_id, side = EXCLUDED.side,
    order_type = EXCLUDED.order_type, time_in_force = EXCLUDED.time_in_force, source = EXCLUDED.source,
    status = EXCLUDED.status, reason = EXCLUDED.reason, created_at = EXCLUDED.created_at,
    updated_at = EXCLUDED.updated_at, price_atoms = EXCLUDED.price_atoms, quantity_atoms = EXCLUDED.quantity_atoms, filled_atoms = EXCLUDED.filled_atoms"#,
-    r#"INSERT INTO positions (user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,updated_at) VALUES
- (990450001,'BTC_USDT','long',2500,6000000,10,1500000000,'2026-01-05T00:00:00Z'),
- (990450001,'ETH_USDT','short',30,300000,5,180000000,'2026-01-05T00:00:00Z'),
- (990450002,'BTC_USDT','short',1000,6100000,20,305000000,'2026-01-05T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    r#"INSERT INTO positions (user_id,instrument_id,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,updated_at) VALUES
+ (990450001,instrument_id_of('BTC_USDT'),'long',2500,6000000,10,1500000000,'2026-01-05T00:00:00Z'),
+ (990450001,instrument_id_of('ETH_USDT'),'short',30,300000,5,180000000,'2026-01-05T00:00:00Z'),
+ (990450002,instrument_id_of('BTC_USDT'),'short',1000,6100000,20,305000000,'2026-01-05T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    "INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ('ZZZ_USDT', 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING",
     // A position in a symbol this build does not list.
-    r#"INSERT INTO positions (user_id,symbol,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,updated_at) VALUES
- (990450003,'ZZZ_USDT','long',7,100,3,50000000,'2026-01-05T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    r#"INSERT INTO positions (user_id,instrument_id,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,updated_at) VALUES
+ (990450003,instrument_id_of('ZZZ_USDT'),'long',7,100,3,50000000,'2026-01-05T00:00:00Z') ON CONFLICT DO NOTHING"#,
     // More transfers than lists count: 10001.
     r#"INSERT INTO transfers (id,user_id,trading_account_no,asset,direction,amount_atoms,status,reject_reason,client_transfer_id,created_at,finished_at)
  SELECT 990460000 + i, 990450003, 0, 'USDT', 1, 100, 2, NULL, 'qs-c-' || i, TIMESTAMPTZ '2026-01-07T00:00:00Z', TIMESTAMPTZ '2026-01-07T00:00:00Z'

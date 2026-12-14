@@ -109,9 +109,9 @@ pub(crate) async fn handle_place_trigger(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
     if let Err(e) = sqlx::query(
         "INSERT INTO orders
-            (id, user_id, symbol, side, order_type, time_in_force, source, price_atoms,
+            (id, user_id, instrument_id, side, order_type, time_in_force, source, price_atoms,
              quantity_atoms, trigger_price_atoms, trigger_direction, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 7)",
+         VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, $7, $8, $9, $10, $11, 7)",
     )
     .bind(id)
     .bind(user_id)
@@ -177,7 +177,7 @@ pub(crate) async fn cancel_trigger_order(
     };
     let row: Option<(String, i16, i64)> = match sqlx::query_as(
         "SELECT symbol, trigger_direction, trigger_price_atoms
-           FROM orders WHERE id = $1 AND user_id = $2 AND status = 7",
+           FROM orders_readable WHERE id = $1 AND user_id = $2 AND status = 7",
     )
     .bind(id)
     .bind(user_id)

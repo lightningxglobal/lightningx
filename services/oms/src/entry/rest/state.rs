@@ -195,9 +195,8 @@ pub struct AppState {
         >,
     >,
     /// Priority ring for system-generated liquidation orders.
-    /// The spin thread drains this BEFORE aeron_cmd_tx so forced-liquidation
-    /// orders are always submitted to the matching engine ahead of normal flow.
-    pub liq_cmd_tx: Option<std::sync::Arc<crossbeam_queue::ArrayQueue<AeronCmd>>>,
+    /// The spin thread gives these orders a publication turn ahead of normal flow.
+    pub liq_cmd_tx: Option<Arc<crate::runtime::PriorityOrders>>,
     /// Pending order metadata stored by WS fast path until Aeron event loop handles DB+freeze.
     pub pending_meta: Arc<DashMap<u64, OrderMeta>>,
     /// Pending REST order responses: order_id → oneshot sender (desk_server mode only).

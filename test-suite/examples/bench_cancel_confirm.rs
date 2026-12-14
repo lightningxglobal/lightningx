@@ -96,7 +96,7 @@ async fn run_single_path(pool: &PgPool, ids: &[i64]) -> anyhow::Result<()> {
         let row: Option<(i64, String, String, f64, f64, f64)> = sqlx::query_as(
             "SELECT user_id, symbol, side, quantity, filled,
                     COALESCE(freeze_price, COALESCE(price, 0.0))
-             FROM orders
+             FROM orders_readable
              WHERE id=$1 AND status IN ('PENDING','TRADING')",
         )
         .bind(id)
@@ -236,7 +236,7 @@ async fn seed_pending_orders(pool: &PgPool, user_id: i64, n: usize) -> anyhow::R
     let next_id = start;
     let mut ids = Vec::with_capacity(n);
     let mut sql = String::from(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type,
                              price, quantity, filled, status, freeze_price)
          VALUES ",
     );

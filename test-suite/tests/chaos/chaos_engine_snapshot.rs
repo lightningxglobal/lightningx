@@ -88,7 +88,7 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _ = sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
+    let _ = sqlx::query("DELETE FROM engine_snapshots WHERE instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await;
@@ -385,7 +385,7 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
     .expect("drill");
 
     // A snapshot row was persisted.
-    let snaps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engine_snapshots WHERE symbol = $1")
+    let snaps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engine_snapshots_readable WHERE symbol = $1")
         .bind(SYMBOL)
         .fetch_one(&pg)
         .await
@@ -395,7 +395,7 @@ async fn snapshot_restore_reproduces_book_after_kill9() {
         "CHAOS-SNAPSHOT PASS: restored book from snapshot ({snaps} rows), order {result} survived"
     );
     println!("CHAOS-ENGINE-SNAPSHOT-TEST-RAN");
-    let _ = sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
+    let _ = sqlx::query("DELETE FROM engine_snapshots WHERE instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await;

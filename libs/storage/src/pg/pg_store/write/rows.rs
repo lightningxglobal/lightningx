@@ -18,7 +18,7 @@ pub(crate) struct UpsertRow {
     pub(crate) id: i64,
     pub(crate) user_id: i64,
     pub(crate) trading_account_no: i16,
-    pub(crate) symbol: String,
+    pub(crate) instrument_id: i32,
     pub(crate) side: i16,
     pub(crate) order_type: i16,
     pub(crate) time_in_force: i16,
@@ -51,7 +51,7 @@ pub(crate) struct AccountRow {
 
 /// Decoded `TradeInsertV2` row. `taker_side` is a model code.
 pub(crate) struct TradeRow {
-    pub(crate) symbol: String,
+    pub(crate) instrument_id: i32,
     pub(crate) trade_id: i64,
     pub(crate) buy_order_id: i64,
     pub(crate) sell_order_id: i64,
@@ -64,7 +64,7 @@ pub(crate) struct TradeRow {
 /// Decoded `FillInsert` row: one side of one trade. `side` and
 /// `liquidity` are model codes.
 pub(crate) struct TradeFillRow {
-    pub(crate) symbol: String,
+    pub(crate) instrument_id: i32,
     pub(crate) trade_id: i64,
     pub(crate) liquidity: i16,
     pub(crate) order_id: i64,
@@ -86,7 +86,7 @@ pub(crate) struct MatchingEventRow {
     pub(crate) client_order_id: i64,
     pub(crate) participant_id: i64,
     pub(crate) counterparty_order_id: i64,
-    pub(crate) symbol: String,
+    pub(crate) instrument_id: i32,
     pub(crate) price_ticks: i64,
     pub(crate) quantity_lots: i64,
     pub(crate) remaining_lots: i64,
@@ -110,7 +110,7 @@ pub struct SkipCounts {
     pub upsert_empty_string: u64,
     pub fill_bad_status: u64,
     pub account_empty_asset: u64,
-    /// Trade or fill frame with an empty symbol.
+    /// Trade or fill frame naming an instrument the id table does not know.
     pub trade_empty_symbol: u64,
     pub trade_bad_timestamp: u64,
     /// Trade or fill frame with trade id 0 or beyond `i64`, an unknown
@@ -176,27 +176,31 @@ impl SkipCounts {
 pub(crate) enum PositionOp {
     Upsert {
         user_id: i64,
-        symbol: String,
+        instrument_id: i32,
         side: &'static str,
         qty_lots: i64,
         entry_price_ticks: i64,
         leverage: i16,
         used_margin_atoms: i64,
         cost_atoms: i64,
+        maintenance_atoms: i64,
+        bankruptcy_price_ticks: i64,
+        remainder_order_id: i64,
+        remainder_qty_lots: i64,
     },
     Delete {
         user_id: i64,
-        symbol: String,
+        instrument_id: i32,
     },
 }
 
 impl PositionOp {
-    pub(crate) fn key(&self) -> (i64, &str) {
+    pub(crate) fn key(&self) -> (i64, i32) {
         match self {
             PositionOp::Upsert {
-                user_id, symbol, ..
+                user_id, instrument_id, ..
             }
-            | PositionOp::Delete { user_id, symbol } => (*user_id, symbol.as_str()),
+            | PositionOp::Delete { user_id, instrument_id } => (*user_id, *instrument_id),
         }
     }
 }

@@ -96,7 +96,7 @@ pub(crate) fn order_upsert_frame(
     PersistFrame::order_upsert_v2(OrderUpsertV2Payload {
         id: order_id as i64,
         user_id: meta.user_id,
-        symbol: meta.symbol,
+        instrument_id: lightning_transport::wire::instruments::id_of(&meta.symbol),
         trading_account_no: 0,
         side: meta.side.code(),
         order_type: meta.terms.order_type.code(),
@@ -106,7 +106,6 @@ pub(crate) fn order_upsert_frame(
         status: status.code(),
         reason: reason.map_or(0, |r| r.code()),
         client_order_id_len,
-        _pad: [0; 6],
         price_atoms: meta.price.map_or(0, atoms),
         quantity_atoms: atoms(meta.qty),
         filled_atoms: atoms(filled_qty),

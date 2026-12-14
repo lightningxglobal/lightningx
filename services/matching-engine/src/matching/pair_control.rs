@@ -80,6 +80,9 @@ impl PairRuntime {
 
     pub(super) fn owns_writer(&self) -> bool { self.writer.is_some() }
     pub(super) fn accepting(&self) -> bool { self.phase == Phase::Active }
+    pub(super) fn has_deferred_liquidation(&self) -> bool {
+        self.input.as_ref().is_some_and(PairInput::has_deferred_liquidation)
+    }
 
     pub(super) fn shadow_work(&mut self) {
         if matches!(self.phase, Phase::Prepared | Phase::Covered | Phase::Armed) && self.shadow_error.is_none() {
@@ -103,7 +106,7 @@ impl PairRuntime {
         let next = last.checked_add(1).context("input sequence exhausted")?;
         let input = self.input.as_mut().unwrap();
         if overloaded && !input.can_refuse() { return Ok(Step::Idle); }
-        let Some(body) = input.poll_active(next)? else { return Ok(Step::Idle) };
+        let Some(body) = input.poll_active(next, overloaded)? else { return Ok(Step::Idle) };
         if overloaded {
             // The matcher or the WAL is behind: answer now instead of letting the command wait.
             refusals.send(&body, now_ns());

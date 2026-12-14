@@ -288,7 +288,8 @@ fn run_order_receiver(
 ) -> Result<()> {
     let client = AeronClient::new(&aeron_dir())?;
     let shards = OmsShardMap::new(config.shard_count)?;
-    let mut sub = subscribe(&client, oms_command_stream(config.shard), |bytes| {
+    let worker_commands = commands.clone();
+    let mut sub = subscribe(&client, oms_command_stream(config.shard), move |bytes| {
         let Ok(frame) = Frame::decode(bytes) else {
             return;
         };
@@ -317,7 +318,7 @@ fn run_order_receiver(
         let accepted = if request {
             management.try_send(packet).is_ok()
         } else {
-            commands[config.worker_index(route.user_id())]
+            worker_commands[config.worker_index(route.user_id())]
                 .push(packet)
                 .is_ok()
         };
@@ -328,7 +329,8 @@ fn run_order_receiver(
             );
         }
     })?;
-    let mut funding_sub = subscribe(&client, OMS_FUNDING_STREAM, |bytes| {
+    let funding_channel = lightning_transport::gateway_link::oms_aeron::channel();
+    let mut funding_sub = client.add_local_subscription(&funding_channel, OMS_FUNDING_STREAM, FRAGMENT_LIMIT, |bytes| {
         if let Some(decision) =
             PersistFrame::from_bytes(bytes).and_then(|frame| frame.as_funding_settled())
         {
@@ -394,7 +396,7 @@ fn run_reply_sender(
                     break;
                 };
                 let frame = Frame::new(packet.kind, packet.route, &packet.payload)?;
-                match output.publication.send(&frame) {
+                match output.publication.publish(&frame) {
                     Ok(()) => {
                         output.disconnected_since = None;
                         output.pending.pop_front();
@@ -519,7 +521,7 @@ async fn apply_funding(
     use lightning_domain::risk::funding::{apply_delta_in_memory, compute_settlement};
     let mut applied = BTreeMap::<[u8; 16], i64>::new();
     while let Some(decision) = decisions.recv().await {
-        let symbol = decision.symbol;
+        let Some(symbol) = lightning_transport::wire::instruments::symbol_of(decision.instrument_id) else { continue };
         let boundary = decision.settled_at_ms;
         if applied.get(&symbol).is_some_and(|last| *last >= boundary) {
             continue;
@@ -538,16 +540,25 @@ async fn apply_funding(
         );
         // The aggregate residual is posted by pg-writer once for the symbol.
         for delta in &settlement.deltas {
-            let _guard = user_state_lock(&locks, delta.user_id)
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            apply_delta_in_memory(&state.risk_engine, delta);
-            crate::risk::account_push::push_stored(
-                &state.user_tx,
-                &state.risk_engine,
-                delta.user_id,
-            );
+            let lock = &user_state_lock(&locks, delta.user_id).state;
+            loop {
+                let reservation = {
+                    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                    let Some(reservation) = state.risk_engine.adl_reservation(delta.user_id) else {
+                        apply_delta_in_memory(&state.risk_engine, delta);
+                        crate::risk::account_push::push_stored(&state.user_tx, &state.risk_engine, delta.user_id);
+                        break;
+                    };
+                    reservation
+                };
+                if let Ok(true) = crate::risk::adl_reservation::abort(&state.db, delta.user_id, reservation).await {
+                    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                    state.risk_engine.release_adl_account(delta.user_id, reservation);
+                } else {
+                    // Keep the current user's settlement and the boundary pending.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
         }
         applied.insert(symbol, boundary);
         state.funding_view.insert(
@@ -737,7 +748,7 @@ mod tests {
         let (decisions, decisions_rx) = mpsc::channel(1);
         decisions
             .send(FundingSettledPayload {
-                symbol,
+                instrument_id: lightning_transport::wire::instruments::ensure(&symbol),
                 rate_e9: 1_000_000,
                 mark_price_ticks: 5_000_000,
                 notional_scale: SCALE,
@@ -752,5 +763,70 @@ mod tests {
         let after = engine.stored_account_view(uid).unwrap();
         assert!(after.equity < before.equity, "the long paid no funding");
         assert_eq!(pushed(&mut rx), vec![as_pushed(after)]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn funding_resumes_the_held_account_without_replaying_an_earlier_delta() {
+        use lightning_domain::risk::AdlReservation;
+        use lightning_transport::wire::persist_event::pack_str;
+        use sqlx::postgres::PgPoolOptions;
+
+        let pg = PgPoolOptions::new().after_connect(|conn, _| Box::pin(async move {
+            sqlx::query("SET lock_timeout = '40ms'").execute(conn).await?;
+            Ok(())
+        })).connect(&std::env::var("ADL_OMS_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        lightning_infra::db::run_migrations(&pg).await.unwrap();
+        let state = AppState { db: Arc::new(pg.clone()), ..crate::entry::rest::test_state(7) };
+        let engine = &state.risk_engine;
+        let symbol = pack_str("BTC_USDT");
+        for user in [701, 703] {
+            engine.initialize_account(user, 10_000);
+            engine.on_fill(user, symbol, lightning_model::Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
+        }
+        let users: Vec<_> = engine.positions.iter().map(|position| position.user_id).collect();
+        let [first, held] = users[..] else { panic!("two funding positions expected") };
+        let reservation = AdlReservation { symbol, bankrupt_user_id: held, bankrupt_epoch: 1,
+            ioc_order_id: 500, bankrupt: true };
+        assert!(engine.try_reserve_adl_account(held, reservation));
+        sqlx::query(
+            "INSERT INTO adl_cases (instrument_id,ioc_order_id,bankrupt_user_id,bankrupt_owner,
+                bankrupt_epoch,bankrupt_side,bankrupt_version,counterparty_user_id,
+                counterparty_owner,counterparty_epoch,counterparty_version,decision_epoch,qty_lots)
+             VALUES (instrument_id_of('BTC_USDT'),500,$1,1,1,0,0,$2,1,1,0,1,1)",
+        ).bind(held).bind(first).execute(&pg).await.unwrap();
+        let mut locked = pg.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM adl_cases WHERE bankrupt_user_id=$1 AND ioc_order_id=500 FOR UPDATE")
+            .bind(held).execute(&mut *locked).await.unwrap();
+
+        let request = FundingSettledPayload { instrument_id: lightning_transport::wire::instruments::ensure(&symbol), rate_e9: 100_000_000, mark_price_ticks: 100,
+            notional_scale: 1_000_000, settled_at_ms: 1, next_settlement_at_ms: 2 };
+        let (decisions, channel) = mpsc::channel(2);
+        decisions.send(request).await.unwrap();
+        decisions.send(request).await.unwrap();
+        drop(decisions);
+        let worker = tokio::spawn(apply_funding(state.clone(), channel, new_user_locks()));
+        let cash = |user| engine.accounts.get(&user).unwrap().cash();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while cash(first) == 10_000 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        assert_eq!((cash(first), cash(held)), (9_990, 10_000));
+        assert!(state.funding_view.is_empty());
+        assert_eq!(engine.adl_reservation(held), Some(reservation));
+        // The DB already canceled by the time the retry runs. The next
+        // response must converge on the same cancellation.
+        sqlx::query("UPDATE adl_cases SET status='aborted' WHERE bankrupt_user_id=$1 AND ioc_order_id=500")
+            .bind(held).execute(&mut *locked).await.unwrap();
+        locked.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), worker).await.unwrap().unwrap();
+        assert_eq!((cash(first), cash(held)), (9_990, 9_990));
+        assert!(!engine.adl_account_reserved(held));
+        assert_eq!(state.funding_view.get("BTC_USDT").unwrap().0, 2);
+
+        sqlx::query("DELETE FROM adl_cases WHERE bankrupt_user_id=$1 AND ioc_order_id=500")
+            .bind(held).execute(&pg).await.unwrap();
     }
 }

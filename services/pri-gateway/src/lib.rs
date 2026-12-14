@@ -89,7 +89,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
         .spawn({
             let gateway = Arc::clone(&gateway);
             move || {
-                if let Err(error) = run_receiver(&gateway, receiver_ready_tx) {
+                if let Err(error) = run_receiver(gateway, receiver_ready_tx) {
                     tracing::error!(target: LOG_TARGET, %error, "gateway Aeron receiver stopped");
                     std::process::exit(1);
                 }

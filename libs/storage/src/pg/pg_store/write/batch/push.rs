@@ -83,16 +83,24 @@ impl PgWriteBatch {
                             return false;
                         }
                     };
+                    if lightning_transport::wire::instruments::symbol_of(p.instrument_id).is_none() {
+                        self.skipped += 1;
+                        self.skip_counts.payload_decode_failed += 1;
+                        return false;
+                    }
                     self.position_ops.push(PositionOp::Upsert {
                         user_id: p.user_id,
-                        symbol: lightning_transport::wire::persist_event::unpack_str(&p.symbol)
-                            .to_string(),
+                        instrument_id: i32::from(p.instrument_id),
                         side,
                         qty_lots: p.qty_lots,
                         entry_price_ticks: p.entry_price_ticks,
                         leverage: p.leverage as i16,
                         used_margin_atoms: p.used_margin_atoms,
                         cost_atoms: p.cost_atoms,
+                        maintenance_atoms: p.maintenance_atoms,
+                        bankruptcy_price_ticks: p.bankruptcy_price_ticks,
+                        remainder_order_id: p.remainder_order_id as i64,
+                        remainder_qty_lots: p.remainder_qty_lots,
                     });
                     true
                 }
@@ -104,10 +112,14 @@ impl PgWriteBatch {
             },
             Some(PersistKind::PositionDelete) => match frame.as_position_delete() {
                 Some(p) => {
+                    if lightning_transport::wire::instruments::symbol_of(p.instrument_id).is_none() {
+                        self.skipped += 1;
+                        self.skip_counts.payload_decode_failed += 1;
+                        return false;
+                    }
                     self.position_ops.push(PositionOp::Delete {
                         user_id: p.user_id,
-                        symbol: lightning_transport::wire::persist_event::unpack_str(&p.symbol)
-                            .to_string(),
+                        instrument_id: i32::from(p.instrument_id),
                     });
                     true
                 }
@@ -171,6 +183,18 @@ impl PgWriteBatch {
                     false
                 }
             },
+            Some(PersistKind::AdlPrepare) => match frame.as_adl_prepare() {
+                Some(p) if p.bankrupt <= 1 && p.position_side <= 1 && p.user_id > 0
+                    && p.qty_lots > 0 && p.price_ticks > 0 && p.symbol[0] != 0 => {
+                    self.adl_preparations.push(p);
+                    true
+                }
+                _ => {
+                    self.skipped += 1;
+                    self.skip_counts.payload_decode_failed += 1;
+                    false
+                }
+            },
             // The fund is maintained by deltas; an absolute value would
             // overwrite it.
             Some(PersistKind::InsuranceFundSet) => self.refuse_absolute("InsuranceFundSet"),
@@ -226,8 +250,9 @@ impl PgWriteBatch {
             self.skip_counts.upsert_bad_timestamp += 1;
             return false;
         };
-        let symbol = unpack_str(&p.symbol).to_owned();
-        if symbol.is_empty() {
+        // An id the table does not know is not in `symbols` either: the foreign key would fail the batch.
+        let instrument_id = i32::from(p.instrument_id);
+        if lightning_transport::wire::instruments::symbol_of(p.instrument_id).is_none() {
             self.skipped += 1;
             self.skip_counts.upsert_empty_string += 1;
             return false;
@@ -257,7 +282,7 @@ impl PgWriteBatch {
             id,
             user_id,
             trading_account_no,
-            symbol,
+            instrument_id,
             side: i16::from(p.side),
             order_type: i16::from(p.order_type),
             time_in_force: i16::from(p.time_in_force),
@@ -314,17 +339,17 @@ impl PgWriteBatch {
         Some(i16::from(reason))
     }
 
-    /// The symbol, trade id and time shared by trade and fill frames,
+    /// The instrument, trade id and time shared by trade and fill frames,
     /// checked the way the tables' CHECKs would (a refused row would fail
     /// every retry of the flush). None: skipped and counted.
     fn trade_key(
         &mut self,
-        symbol: &[u8; 16],
+        instrument_id: u16,
         trade_id: u64,
         ts_ms: i64,
-    ) -> Option<(String, i64, DateTime<Utc>)> {
-        let symbol = unpack_str(symbol).to_owned();
-        if symbol.is_empty() {
+    ) -> Option<(i32, i64, DateTime<Utc>)> {
+        // An id the table does not know is not in `symbols` either: the foreign key would fail the batch.
+        if lightning_transport::wire::instruments::symbol_of(instrument_id).is_none() {
             self.skipped += 1;
             self.skip_counts.trade_empty_symbol += 1;
             return None;
@@ -339,12 +364,12 @@ impl PgWriteBatch {
             self.skip_counts.trade_bad_timestamp += 1;
             return None;
         };
-        Some((symbol, trade_id, created_at))
+        Some((i32::from(instrument_id), trade_id, created_at))
     }
 
     pub(crate) fn push_trade(&mut self, p: &TradeInsertV2Payload) -> bool {
         let (price_atoms, quantity_atoms) = (p.price_atoms, p.quantity_atoms);
-        let Some((symbol, trade_id, created_at)) = self.trade_key(&p.symbol, p.trade_id, p.ts_ms)
+        let Some((instrument_id, trade_id, created_at)) = self.trade_key(p.instrument_id, p.trade_id, p.ts_ms)
         else {
             return false;
         };
@@ -359,7 +384,7 @@ impl PgWriteBatch {
             return false;
         }
         self.trades.push(TradeRow {
-            symbol,
+            instrument_id,
             trade_id,
             buy_order_id: p.buy_order_id,
             sell_order_id: p.sell_order_id,
@@ -373,7 +398,7 @@ impl PgWriteBatch {
 
     pub(crate) fn push_trade_fill(&mut self, p: &FillInsertPayload) -> bool {
         let (price_atoms, quantity_atoms) = (p.price_atoms, p.quantity_atoms);
-        let Some((symbol, trade_id, created_at)) = self.trade_key(&p.symbol, p.trade_id, p.ts_ms)
+        let Some((instrument_id, trade_id, created_at)) = self.trade_key(p.instrument_id, p.trade_id, p.ts_ms)
         else {
             return false;
         };
@@ -391,7 +416,7 @@ impl PgWriteBatch {
             return false;
         }
         self.trade_fills.push(TradeFillRow {
-            symbol,
+            instrument_id,
             trade_id,
             liquidity: i16::from(p.liquidity),
             order_id: p.order_id,
@@ -419,8 +444,8 @@ impl PgWriteBatch {
         let quantity_lots = p.quantity_lots;
         let remaining_lots = p.remaining_lots;
         let ts_ns = p.ts_ns;
-        let symbol = unpack_str(&p.symbol).to_owned();
-        if symbol.is_empty() {
+        let instrument_id = i32::from(p.instrument_id);
+        if lightning_transport::wire::instruments::symbol_of(p.instrument_id).is_none() {
             self.skipped += 1;
             self.skip_counts.matching_empty_symbol += 1;
             return false;
@@ -438,7 +463,7 @@ impl PgWriteBatch {
             client_order_id,
             participant_id,
             counterparty_order_id,
-            symbol,
+            instrument_id,
             price_ticks,
             quantity_lots,
             remaining_lots,

@@ -47,7 +47,7 @@ pub async fn position_for_user_asset(pool: &PgPool, user_id: i64, asset: &str) -
     let available = balance - frozen;
 
     let current_price: Option<f64> = sqlx::query_scalar(
-        "SELECT price FROM trades WHERE symbol=$1 ORDER BY created_at DESC LIMIT 1",
+        "SELECT price FROM trades_readable WHERE symbol=$1 ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&symbol)
     .fetch_optional(pool)
@@ -57,7 +57,7 @@ pub async fn position_for_user_asset(pool: &PgPool, user_id: i64, asset: &str) -
 
     let entry_price: f64 = sqlx::query_scalar::<_, Option<f64>>(
         "SELECT SUM(t.price * t.quantity) / NULLIF(SUM(t.quantity), 0)
-         FROM trades t JOIN orders o ON o.id = t.buy_order_id
+         FROM trades_readable t JOIN orders o ON o.id = t.buy_order_id
          WHERE o.user_id = $1 AND t.symbol = $2",
     )
     .bind(user_id)

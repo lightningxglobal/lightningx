@@ -77,7 +77,7 @@ async fn seed_orders(
     );
     let mut active_ids = Vec::with_capacity(n_active);
     let mut sql = String::from(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                              price_atoms, quantity_atoms, filled_atoms, status, reason, client_order_id)
          VALUES ",
     );

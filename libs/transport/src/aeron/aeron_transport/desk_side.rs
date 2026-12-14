@@ -87,6 +87,32 @@ impl DeskOrderPublisher {
         })
     }
 
+    /// Try one claim so the caller can keep a backpressured order and service
+    /// its other queues before retrying the same request.
+    pub fn try_publish_new_order(&mut self, req: &NewOrderRequest) -> Result<(), TransportError> {
+        self.try_publish_frame(72, |buf| {
+            let _ = sbe::encode_new_order(req, buf);
+        })
+    }
+
+    pub fn try_publish_cancel(&mut self, req: &sbe::CancelOrderRequest) -> Result<(), TransportError> {
+        self.try_publish_frame(32, |buf| {
+            let _ = sbe::encode_cancel_order(req, buf);
+        })
+    }
+
+    fn try_publish_frame(&self, len: usize, encode: impl FnOnce(&mut [u8])) -> Result<(), TransportError> {
+        let result = match &self.publisher {
+            DeskOrderPublication::Shared(publisher) => publisher.claim_and_write(len, encode),
+            DeskOrderPublication::Separate(publisher) => publisher.claim_and_write(len, encode),
+        };
+        result.map_err(|error| match error {
+            AeronError::NotConnected => TransportError::Disconnected,
+            AeronError::BackPressured => TransportError::BackPressured,
+            _ => TransportError::Closed,
+        })
+    }
+
     pub fn publish_cancel(
         &mut self,
         req: &crate::wire::sbe::CancelOrderRequest,

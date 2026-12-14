@@ -416,6 +416,7 @@ pub(crate) fn spawn_symbol_thread(
             let journal_replay_stream = orders_stream
                 + lightning_transport::aeron::journal::ORDERS_REPLAY_STREAM_OFFSET;
             let mut replay_sub: Option<AeronOrderSubscriber> = None;
+            let mut deferred_liquidation = None;
 
             loop {
                 if let (Some(admin), Some(pair)) = (&endpoint, &mut pair) {
@@ -531,6 +532,7 @@ pub(crate) fn spawn_symbol_thread(
                     return;
                 }
                 if input_wal.is_some() && stop.load(std::sync::atomic::Ordering::Acquire)
+                    && deferred_liquidation.is_none()
                     && !subscriber.as_ref().is_some_and(|sub| sub.has_pending()) {
                     let last = input_wal.take().unwrap().finish().expect("drain and sync input WAL");
                     if let Some(copy) = wal_copy.take() { copy.shutdown(); }
@@ -719,6 +721,7 @@ pub(crate) fn spawn_symbol_thread(
                     }
                     if let Some(wal) = &mut input_wal {
                         if stop.load(std::sync::atomic::Ordering::Relaxed)
+                            && deferred_liquidation.is_none()
                             && !subscriber.as_ref().is_some_and(|sub| sub.has_pending()) { break; }
                         if !wal.has_capacity().expect("input WAL writer failed") { break; }
                     }
@@ -746,16 +749,21 @@ pub(crate) fn spawn_symbol_thread(
                         seq = next;
                         (msg, Some(ts))
                     } else {
-                        let msg = match replay_sub.as_mut() {
+                        let msg = deferred_liquidation.take().or_else(|| match replay_sub.as_mut() {
                             Some(rs) => rs.poll(),
                             None => subscriber.as_mut().unwrap().poll(),
-                        };
+                        });
                         let Some(msg) = msg else { break };
                         (msg, None)
                     };
                     let timestamp = recovered_time.unwrap_or_else(now_ns);
-                    // The WAL ring is full: refuse the command now rather than wait for the disk.
+                    // Hold a forced IOC at input head and let the WAL drain.
+                    // Other commands get the usual unsequenced overload refusal.
                     if recovered_time.is_none() && input_wal.as_ref().is_some_and(|wal| wal.ring_full()) {
+                        if matches!(&msg, InboundMsg::NewOrder(order) if order.is_liquidation_ioc()) {
+                            deferred_liquidation = Some(msg);
+                            break;
+                        }
                         let (stream, reply) = publish::overload_reply(&msg, timestamp);
                         let idx = response_stream_index(stream, ou_pubs.len());
                         if let Some(p) = ou_pubs.get_mut(idx) { p.try_publish(&reply); }

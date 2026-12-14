@@ -59,11 +59,14 @@ pub enum PersistKind {
     /// Fill / status / reason change of a known order (`OrderFillV2Payload`).
     /// Never dropped.
     OrderFillV2 = 16,
-    /// One trade keyed by `(symbol, trade_id)` (`TradeInsertV2Payload`).
+    /// One trade keyed by `(instrument_id, trade_id)` (`TradeInsertV2Payload`).
     /// Never dropped.
     TradeInsertV2 = 17,
     /// One side of one trade (`FillInsertPayload`). Never dropped.
     FillInsert = 18,
+    /// An OMS has held this ADL leg. The PG writer checks the account after
+    /// flushing earlier ledger records, then records the leg's preparation.
+    AdlPrepare = 19,
 }
 
 impl PersistKind {
@@ -82,6 +85,7 @@ impl PersistKind {
             16 => Some(Self::OrderFillV2),
             17 => Some(Self::TradeInsertV2),
             18 => Some(Self::FillInsert),
+            19 => Some(Self::AdlPrepare),
             _ => None,
         }
     }
@@ -96,18 +100,20 @@ impl PersistKind {
                 | Self::OrderFillV2
                 | Self::TradeInsertV2
                 | Self::FillInsert
+                | Self::AdlPrepare
         )
     }
 }
 
 /// One order row, every enum a `lightning_model` code (0 = none only where
-/// noted), every amount in atoms. 120 bytes.
+/// noted), every amount in atoms. 100 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct OrderUpsertV2Payload {
     pub id: i64,
     pub user_id: i64,
-    pub symbol: [u8; 16], // null-padded
+    /// `symbols.instrument_id` (see `wire::instruments`).
+    pub instrument_id: u16,
     pub trading_account_no: u16,
     pub side: u8,
     pub order_type: u8,
@@ -118,7 +124,6 @@ pub struct OrderUpsertV2Payload {
     /// `OrderReason` code; 0 = none.
     pub reason: u8,
     pub client_order_id_len: u8,
-    pub _pad: [u8; 6],
     /// 0 = none (a market order sent without a cap).
     pub price_atoms: i64,
     pub quantity_atoms: i64,
@@ -143,34 +148,36 @@ pub struct OrderFillV2Payload {
 }
 
 /// One trade: the engine's per-symbol `trade_sequence` is `trade_id`.
-/// `taker_side` is a `lightning_model::Side` code. 72 bytes.
+/// `taker_side` is a `lightning_model::Side` code. The instrument is its
+/// 2-byte id, not the symbol text. 51 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct TradeInsertV2Payload {
-    pub symbol: [u8; 16], // null-padded
+    /// `symbols.instrument_id` (see `wire::instruments`).
+    pub instrument_id: u16,
     pub trade_id: u64,
     pub buy_order_id: i64,
     pub sell_order_id: i64,
     pub price_atoms: i64,
     pub quantity_atoms: i64,
     pub taker_side: u8,
-    pub _pad: [u8; 7],
     pub ts_ms: i64,
 }
 
 /// One side of one trade. `side` is a `lightning_model::Side` code,
-/// `liquidity` a `lightning_model::Liquidity` code. 88 bytes.
+/// `liquidity` a `lightning_model::Liquidity` code. The instrument is its
+/// 2-byte id, not the symbol text. 70 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct FillInsertPayload {
-    pub symbol: [u8; 16], // null-padded
+    /// `symbols.instrument_id` (see `wire::instruments`).
+    pub instrument_id: u16,
     pub trade_id: u64,
     pub order_id: i64,
     pub user_id: i64,
     pub trading_account_no: u16,
     pub side: u8,
     pub liquidity: u8,
-    pub _pad: [u8; 4],
     pub price_atoms: i64,
     pub quantity_atoms: i64,
     /// Signed; negative = rebate.
@@ -179,10 +186,10 @@ pub struct FillInsertPayload {
     pub ts_ms: i64,
 }
 
-static_assertions::const_assert_eq!(size_of::<OrderUpsertV2Payload>(), 120);
+static_assertions::const_assert_eq!(size_of::<OrderUpsertV2Payload>(), 100);
 static_assertions::const_assert_eq!(size_of::<OrderFillV2Payload>(), 24);
-static_assertions::const_assert_eq!(size_of::<TradeInsertV2Payload>(), 72);
-static_assertions::const_assert_eq!(size_of::<FillInsertPayload>(), 88);
+static_assertions::const_assert_eq!(size_of::<TradeInsertV2Payload>(), 51);
+static_assertions::const_assert_eq!(size_of::<FillInsertPayload>(), 70);
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -201,12 +208,12 @@ pub struct MatchingEventPayload {
     pub sequence: u64,
     pub response_stream_id: i32,
     pub event_kind: u8, // lightning_model::MatchingEventKind code
-    pub _pad: [u8; 3],
     pub order_id: i64,
     pub client_order_id: i64,
     pub participant_id: i64,
     pub counterparty_order_id: i64,
-    pub symbol: [u8; 16], // null-padded
+    /// `symbols.instrument_id` (see `wire::instruments`).
+    pub instrument_id: u16,
     pub price_ticks: i64,
     pub quantity_lots: i64,
     pub remaining_lots: i64,
@@ -214,36 +221,41 @@ pub struct MatchingEventPayload {
 }
 
 /// Absolute swap-position state. Money in ATOMS (schema-022 convention),
-/// prices in ticks, quantities in lots. `trading_account_no` took two of
-/// the former six padding bytes, so older frames read it as 0; writers
-/// ignore it for now. 64 bytes.
+/// prices in ticks, quantities in lots. The instrument is its 2-byte id,
+/// not the symbol text. 78 bytes. Wire change: OMS, pg-writer and the
+/// liquidator upgrade and roll back together.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct PositionUpsertPayload {
     pub user_id: i64,
-    pub symbol: [u8; 16], // null-padded
-    pub side: u8,         // 0 = long, 1 = short
+    /// `symbols.instrument_id` (see `wire::instruments`).
+    pub instrument_id: u16,
+    pub side: u8, // 0 = long, 1 = short
     pub leverage: u8,
     pub trading_account_no: u16,
-    pub _pad: [u8; 4],
     pub qty_lots: i64,
     pub entry_price_ticks: i64,
     pub used_margin_atoms: i64,
     /// Cumulative open cost (atoms) — the PnL-bearing state (S2.4).
     pub cost_atoms: i64,
+    /// Inputs the liquidator needs and the database did not hold. Appended
+    /// after the original 64 bytes: older frames read them as 0 (absent).
+    pub maintenance_atoms: i64,
+    pub bankruptcy_price_ticks: i64,
+    /// Unfilled part of the last forced IOC (0/0 = none).
+    pub remainder_order_id: u64,
+    pub remainder_qty_lots: i64,
 }
 
-/// Position fully closed → DELETE (user_id, symbol). `trading_account_no`
-/// was appended after the original 24 bytes; the frame's payload area is
-/// zero-filled, so older frames read it as 0. Writers ignore it for now.
-/// 32 bytes.
+/// Position fully closed → DELETE (user_id, instrument). Writers ignore
+/// `trading_account_no` for now. 12 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct PositionDeletePayload {
     pub user_id: i64,
-    pub symbol: [u8; 16], // null-padded
+    /// `symbols.instrument_id` (see `wire::instruments`).
+    pub instrument_id: u16,
     pub trading_account_no: u16,
-    pub _pad: [u8; 6],
 }
 
 /// Absolute margin-account state. equity may be NEGATIVE (transient
@@ -293,11 +305,12 @@ pub struct InsuranceFundSetPayload {
 /// One funding settlement (S3.3). The desk's in-memory apply and
 /// pg-writer's durable apply both derive every account delta from this
 /// frame + the position set at this frame's sequence point, through the
-/// SAME funding::compute_settlement function. 48 bytes.
+/// SAME funding::compute_settlement function. 42 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct FundingSettledPayload {
-    pub symbol: [u8; 16], // null-padded
+    /// `symbols.instrument_id` (see `wire::instruments`).
+    pub instrument_id: u16,
     pub rate_e9: i64,
     pub mark_price_ticks: i64,
     pub notional_scale: i64,
@@ -310,14 +323,40 @@ pub struct FundingSettledPayload {
 /// Largest payload size. Anything new must fit here or the union grows.
 pub const MAX_PAYLOAD: usize = 136;
 
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct AdlPreparePayload {
+    pub symbol: [u8; 16],
+    pub user_id: i64,
+    pub bankrupt_user_id: i64,
+    pub ioc_order_id: u64,
+    pub bankrupt_epoch: u64,
+    pub owner_epoch: u64,
+    pub decision_epoch: u64,
+    pub account_version: u64,
+    pub price_ticks: i64,
+    pub qty_lots: i64,
+    pub cash_atoms: i64,
+    pub used_margin_atoms: i64,
+    pub position_lots: i64,
+    pub cost_atoms: i64,
+    pub position_margin_atoms: i64,
+    pub owner: u16,
+    pub position_side: u8,
+    /// 1 for the bankrupt leg, 0 for the counterparty.
+    pub bankrupt: u8,
+    pub _pad: [u8; 4],
+}
+
 const _: () = {
+    assert!(size_of::<AdlPreparePayload>() == MAX_PAYLOAD);
     // Compile-time check that every payload fits in the union.
     assert!(size_of::<AccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<MatchingEventPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionUpsertPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionDeletePayload>() <= MAX_PAYLOAD);
-    assert!(size_of::<PositionUpsertPayload>() == 64);
-    assert!(size_of::<PositionDeletePayload>() == 32);
+    assert!(size_of::<PositionUpsertPayload>() == 78);
+    assert!(size_of::<PositionDeletePayload>() == 12);
     assert!(size_of::<RiskAccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<RiskAccountSetPayload>() == 56);
     assert!(size_of::<TransferAppliedPayload>() == 88);
@@ -624,6 +663,20 @@ impl PersistFrame {
         })
     }
 
+    pub fn adl_prepare(payload: AdlPreparePayload) -> Self {
+        let mut frame = Self::zero();
+        frame.kind = PersistKind::AdlPrepare as u8;
+        frame.payload = unsafe { std::mem::transmute::<AdlPreparePayload, [u8; MAX_PAYLOAD]>(payload) };
+        frame
+    }
+
+    pub fn as_adl_prepare(&self) -> Option<AdlPreparePayload> {
+        if self.kind() != Some(PersistKind::AdlPrepare) {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(self.payload.as_ptr() as *const AdlPreparePayload) })
+    }
+
     pub fn insurance_fund_delta(atoms: i64) -> Self {
         let mut frame = Self::zero();
         frame.kind = PersistKind::InsuranceFundDelta as u8;
@@ -667,21 +720,47 @@ pub fn unpack_str(bytes: &[u8]) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn position_upsert_roundtrips_the_liquidator_inputs() {
+        let pos = PositionUpsertPayload {
+            user_id: 5,
+            instrument_id: 1,
+            side: 0,
+            leverage: 10,
+            trading_account_no: 0,
+            qty_lots: 3,
+            entry_price_ticks: 100,
+            used_margin_atoms: 10,
+            cost_atoms: 300,
+            maintenance_atoms: 7,
+            bankruptcy_price_ticks: 91,
+            remainder_order_id: 123_456,
+            remainder_qty_lots: 2,
+        };
+        let back = PersistFrame::from_bytes(PersistFrame::position_upsert(pos).as_bytes()).unwrap();
+        let p = back.as_position_upsert().unwrap();
+        let got = (p.maintenance_atoms, p.bankruptcy_price_ticks, p.remainder_order_id, p.remainder_qty_lots);
+        assert_eq!(got, (7, 91, 123_456, 2));
+    }
+
     /// S1.2: every swap-margin frame round-trips the wire byte-exactly,
     /// the cast helpers enforce kind, and truncation never parses.
     #[test]
     fn swap_margin_frames_roundtrip() {
         let pos = PositionUpsertPayload {
             user_id: 42,
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: 1,
             side: 1, // short
             leverage: 20,
             trading_account_no: 0,
-            _pad: [0; 4],
             qty_lots: 1_000_000,
             entry_price_ticks: 5_000_000,
             used_margin_atoms: 25_000_000_000,
             cost_atoms: 250_000_000_000,
+            maintenance_atoms: 0,
+            bankruptcy_price_ticks: 0,
+            remainder_order_id: 0,
+            remainder_qty_lots: 0,
         };
         let mut f = PersistFrame::position_upsert(pos);
         f.publisher_id = 7;
@@ -702,7 +781,7 @@ mod tests {
             (uid, side, lev, qty, entry, margin),
             (42, 1, 20, 1_000_000, 5_000_000, 25_000_000_000)
         );
-        assert_eq!(unpack_str(&p.symbol), "BTC_USDT");
+        assert_eq!({ p.instrument_id }, 1);
         // kind enforcement: a position frame is NOT an account frame.
         assert!(back.as_account_set().is_none());
         assert!(back.as_position_delete().is_none());
@@ -712,9 +791,8 @@ mod tests {
 
         let del = PositionDeletePayload {
             user_id: 42,
-            symbol: pack_str("ETH_USDT"),
+            instrument_id: 2,
             trading_account_no: 0,
-            _pad: [0; 6],
         };
         let f = PersistFrame::position_delete(del);
         let p = PersistFrame::from_bytes(f.as_bytes())
@@ -722,7 +800,7 @@ mod tests {
             .expect("delete roundtrip");
         let uid = p.user_id;
         assert_eq!(uid, 42);
-        assert_eq!(unpack_str(&p.symbol), "ETH_USDT");
+        assert_eq!({ p.instrument_id }, 2);
 
         let acct = RiskAccountSetPayload {
             user_id: 9,
@@ -800,18 +878,18 @@ mod tests {
         assert!(back.as_risk_account_set().is_none());
     }
 
-    /// The trading account number sits in former padding (upsert) or after
-    /// the last field (delete): the frame and every older field keep their
-    /// place, and a frame written before the field existed reads 0.
+    /// Byte layout of the position frames: the instrument is its 2-byte id,
+    /// there is no padding.
     #[test]
-    fn position_payloads_reserve_the_trading_account_number() {
+    fn position_payload_layout() {
         use std::mem::{offset_of, size_of};
         assert_eq!(FRAME_SIZE, 152);
-        assert_eq!(size_of::<PositionUpsertPayload>(), 64);
+        assert_eq!(size_of::<PositionUpsertPayload>(), 78);
+        assert_eq!(size_of::<PositionDeletePayload>(), 12);
         assert_eq!(
             [
                 offset_of!(PositionUpsertPayload, user_id),
-                offset_of!(PositionUpsertPayload, symbol),
+                offset_of!(PositionUpsertPayload, instrument_id),
                 offset_of!(PositionUpsertPayload, side),
                 offset_of!(PositionUpsertPayload, leverage),
                 offset_of!(PositionUpsertPayload, trading_account_no),
@@ -819,52 +897,21 @@ mod tests {
                 offset_of!(PositionUpsertPayload, entry_price_ticks),
                 offset_of!(PositionUpsertPayload, used_margin_atoms),
                 offset_of!(PositionUpsertPayload, cost_atoms),
+                offset_of!(PositionUpsertPayload, maintenance_atoms),
+                offset_of!(PositionUpsertPayload, bankruptcy_price_ticks),
+                offset_of!(PositionUpsertPayload, remainder_order_id),
+                offset_of!(PositionUpsertPayload, remainder_qty_lots),
             ],
-            [0, 8, 24, 25, 26, 32, 40, 48, 56],
+            [0, 8, 10, 11, 12, 14, 22, 30, 38, 46, 54, 62, 70],
         );
         assert_eq!(
             [
                 offset_of!(PositionDeletePayload, user_id),
-                offset_of!(PositionDeletePayload, symbol),
+                offset_of!(PositionDeletePayload, instrument_id),
                 offset_of!(PositionDeletePayload, trading_account_no),
             ],
-            [0, 8, 24],
+            [0, 8, 10],
         );
-
-        // Old layouts, written by hand: upsert with six zero pad bytes at
-        // 26, delete ending at 24. The rest of the payload is zero.
-        let old_frame = |kind: PersistKind, payload: &[u8]| {
-            let mut bytes = [0u8; FRAME_SIZE];
-            bytes[0] = kind as u8;
-            bytes[16..16 + payload.len()].copy_from_slice(payload);
-            PersistFrame::from_bytes(&bytes).expect("old frame parses")
-        };
-        let mut upsert = [0u8; 64];
-        upsert[..8].copy_from_slice(&42i64.to_le_bytes());
-        upsert[8..16].copy_from_slice(b"BTC_USDT");
-        upsert[24] = 1;
-        upsert[25] = 20;
-        upsert[32..40].copy_from_slice(&7i64.to_le_bytes());
-        let p = old_frame(PersistKind::PositionUpsert, &upsert)
-            .as_position_upsert()
-            .unwrap();
-        let (uid, side, lev, qty, no) = (
-            p.user_id,
-            p.side,
-            p.leverage,
-            p.qty_lots,
-            p.trading_account_no,
-        );
-        assert_eq!((uid, side, lev, qty, no), (42, 1, 20, 7, 0));
-
-        let mut delete = [0u8; 24];
-        delete[..8].copy_from_slice(&42i64.to_le_bytes());
-        delete[8..16].copy_from_slice(b"ETH_USDT");
-        let p = old_frame(PersistKind::PositionDelete, &delete)
-            .as_position_delete()
-            .unwrap();
-        let (uid, no) = (p.user_id, p.trading_account_no);
-        assert_eq!((uid, unpack_str(&p.symbol), no), (42, "ETH_USDT", 0));
     }
 
     #[test]
@@ -926,12 +973,11 @@ mod tests {
             sequence: 9,
             response_stream_id: 200,
             event_kind: lightning_model::MatchingEventKind::Accepted.code(),
-            _pad: [0; 3],
             order_id: 1001,
             client_order_id: 1000,
             participant_id: 77,
             counterparty_order_id: 0,
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: 1,
             price_ticks: 7_000_000,
             quantity_lots: 12_345,
             remaining_lots: 12_345,
@@ -948,7 +994,7 @@ mod tests {
             lightning_model::MatchingEventKind::Accepted.code()
         );
         assert_eq!({ q.order_id }, 1001);
-        assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
+        assert_eq!({ q.instrument_id }, 1);
         assert_eq!({ q.price_ticks }, 7_000_000);
         assert_eq!({ q.quantity_lots }, 12_345);
     }
@@ -956,13 +1002,13 @@ mod tests {
     #[test]
     fn v2_payload_sizes() {
         use std::mem::offset_of;
-        assert_eq!(size_of::<OrderUpsertV2Payload>(), 120);
+        assert_eq!(size_of::<OrderUpsertV2Payload>(), 100);
         assert_eq!(size_of::<OrderFillV2Payload>(), 24);
         assert_eq!(
             [
                 offset_of!(OrderUpsertV2Payload, id),
                 offset_of!(OrderUpsertV2Payload, user_id),
-                offset_of!(OrderUpsertV2Payload, symbol),
+                offset_of!(OrderUpsertV2Payload, instrument_id),
                 offset_of!(OrderUpsertV2Payload, trading_account_no),
                 offset_of!(OrderUpsertV2Payload, side),
                 offset_of!(OrderUpsertV2Payload, order_type),
@@ -980,7 +1026,7 @@ mod tests {
                 offset_of!(OrderUpsertV2Payload, created_at_ms),
             ],
             [
-                0, 8, 16, 32, 34, 35, 36, 37, 38, 39, 40, 41, 48, 56, 64, 72, 80, 112
+                0, 8, 16, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 36, 44, 52, 60, 92
             ],
         );
         assert_eq!(
@@ -1002,6 +1048,7 @@ mod tests {
             (16, true),
             (17, true),
             (18, true),
+            (19, true),
             (3, false),
             (6, false),
             (9, false),
@@ -1012,7 +1059,7 @@ mod tests {
         }
         assert_eq!(PersistKind::from_u8(15), Some(PersistKind::OrderUpsertV2));
         assert_eq!(PersistKind::from_u8(16), Some(PersistKind::OrderFillV2));
-        assert_eq!(PersistKind::from_u8(19), None);
+        assert_eq!(PersistKind::from_u8(20), None);
     }
 
     #[test]
@@ -1020,7 +1067,7 @@ mod tests {
         let p = OrderUpsertV2Payload {
             id: 42,
             user_id: 7,
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: 1,
             trading_account_no: 3,
             side: 2,
             order_type: 1,
@@ -1030,7 +1077,6 @@ mod tests {
             status: 3,
             reason: 0,
             client_order_id_len: 8,
-            _pad: [0; 6],
             price_atoms: 7_300_050_000_000,
             quantity_atoms: 12_300_000,
             filled_atoms: 4_500_000,
@@ -1064,7 +1110,7 @@ mod tests {
         assert_eq!(codes, (2, 1, 4, 1, 2, 3, 0));
         let amounts = (q.price_atoms, q.quantity_atoms, q.filled_atoms);
         assert_eq!(amounts, (7_300_050_000_000, 12_300_000, 4_500_000));
-        assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
+        assert_eq!({ q.instrument_id }, 1);
         assert_eq!(q.client_order_id_len, 8);
         assert_eq!(&q.client_order_id[..8], b"mm-abc-7");
         assert!(back.as_order_fill_v2().is_none());
@@ -1088,11 +1134,13 @@ mod tests {
     #[test]
     fn trade_payload_sizes() {
         use std::mem::offset_of;
-        assert_eq!(size_of::<TradeInsertV2Payload>(), 72);
-        assert_eq!(size_of::<FillInsertPayload>(), 88);
+        assert_eq!(size_of::<TradeInsertV2Payload>(), 51);
+        assert_eq!(size_of::<FillInsertPayload>(), 70);
+        assert_eq!(size_of::<MatchingEventPayload>(), 79);
+        assert_eq!(size_of::<FundingSettledPayload>(), 42);
         assert_eq!(
             [
-                offset_of!(TradeInsertV2Payload, symbol),
+                offset_of!(TradeInsertV2Payload, instrument_id),
                 offset_of!(TradeInsertV2Payload, trade_id),
                 offset_of!(TradeInsertV2Payload, buy_order_id),
                 offset_of!(TradeInsertV2Payload, sell_order_id),
@@ -1101,11 +1149,11 @@ mod tests {
                 offset_of!(TradeInsertV2Payload, taker_side),
                 offset_of!(TradeInsertV2Payload, ts_ms),
             ],
-            [0, 16, 24, 32, 40, 48, 56, 64],
+            [0, 2, 10, 18, 26, 34, 42, 43],
         );
         assert_eq!(
             [
-                offset_of!(FillInsertPayload, symbol),
+                offset_of!(FillInsertPayload, instrument_id),
                 offset_of!(FillInsertPayload, trade_id),
                 offset_of!(FillInsertPayload, order_id),
                 offset_of!(FillInsertPayload, user_id),
@@ -1118,7 +1166,7 @@ mod tests {
                 offset_of!(FillInsertPayload, realized_pnl_atoms),
                 offset_of!(FillInsertPayload, ts_ms),
             ],
-            [0, 16, 24, 32, 40, 42, 43, 48, 56, 64, 72, 80],
+            [0, 2, 10, 18, 26, 28, 29, 30, 38, 46, 54, 62],
         );
     }
 
@@ -1132,14 +1180,13 @@ mod tests {
         assert!(PersistKind::FillInsert.is_lossless());
 
         let trade = TradeInsertV2Payload {
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: 1,
             trade_id: 9_000_000_001,
             buy_order_id: 11,
             sell_order_id: 12,
             price_atoms: 7_000_000_000_000,
             quantity_atoms: 1_000_000,
             taker_side: 2,
-            _pad: [0; 7],
             ts_ms: 1_700_000_000_123,
         };
         let mut f = PersistFrame::trade_insert_v2(trade);
@@ -1169,18 +1216,17 @@ mod tests {
                 1_700_000_000_123
             )
         );
-        assert_eq!(unpack_str(&q.symbol), "BTC_USDT");
+        assert_eq!({ q.instrument_id }, 1);
         assert!(back.as_fill_insert().is_none());
 
         let fill = FillInsertPayload {
-            symbol: pack_str("ETH_USDT"),
+            instrument_id: 2,
             trade_id: 3,
             order_id: 11,
             user_id: 7,
             trading_account_no: 2,
             side: 1,
             liquidity: 2,
-            _pad: [0; 4],
             price_atoms: 350_000_000_000,
             quantity_atoms: 20_000_000,
             fee_atoms: -1_750,
@@ -1211,7 +1257,7 @@ mod tests {
             amounts,
             (350_000_000_000, 20_000_000, -1_750, -42, 1_700_000_000_456)
         );
-        assert_eq!(unpack_str(&q.symbol), "ETH_USDT");
+        assert_eq!({ q.instrument_id }, 2);
         assert!(back.as_trade_insert_v2().is_none());
     }
 

@@ -16,15 +16,15 @@ pub(super) fn run_sender(
     loop {
         client.do_work();
         let did_work = gateway.send_commands(&mut pending, |shard, frame| {
-            publications[usize::from(shard)].send(frame)
+            publications[usize::from(shard)].publish(frame)
         })?;
         idle.idle(did_work);
     }
 }
 
-pub(super) fn run_receiver(gateway: &Gateway, ready: oneshot::Sender<()>) -> Result<()> {
+pub(super) fn run_receiver(gateway: Arc<Gateway>, ready: oneshot::Sender<()>) -> Result<()> {
     let client = AeronClient::new(&aeron_dir())?;
-    let mut replies = subscribe(&client, gateway_reply_stream(gateway.id), |bytes| {
+    let mut replies = subscribe(&client, gateway_reply_stream(gateway.id), move |bytes| {
         if let Ok(frame) = Frame::decode(bytes) {
             match frame.kind() {
                 FrameKind::RestReply => {

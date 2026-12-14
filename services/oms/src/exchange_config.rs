@@ -85,7 +85,7 @@ impl ExchangeConfig {
     pub async fn hydrate(&self, pool: &sqlx::PgPool) -> anyhow::Result<usize> {
         use sqlx::Row;
         let rows = sqlx::query(
-            "SELECT symbol, trading_halted, maker_fee_bps, taker_fee_bps FROM exchange_config",
+            "SELECT symbol, trading_halted, maker_fee_bps, taker_fee_bps FROM exchange_config_readable",
         )
         .fetch_all(pool)
         .await?;

@@ -213,8 +213,8 @@ Each user has a **funding account** (the wallet) and a **trading account** (marg
   `unknown_account`, `no_mark_price`). A transfer out is `done` once the wallet is credited.
 - Only free margin can leave the trading account: `transferable = max(0, available +
   min(0, unrealized PnL))`. Floating profit never counts; floating loss does. With an open
-  position and no mark price since the process started, or a posted mark older than
-  `MARK_STALE_MS` (see Mark prices), every transfer out is refused (`no_mark_price`); `GET /api/trading-account` then reports `transferable: "0"` and
+  position and no eligible mark (see Mark prices), every transfer out is refused
+  (`no_mark_price`). `GET /api/trading-account` then reports `transferable: "0"` and
   `mark_available: false`, and `TRADING_ACCOUNT_UPDATE` reports `transferable` 0.
 - Transfers and `GET /api/trading-account` accept a JWT or an API key (`X-API-KEY`, plus
   `X-API-TIMESTAMP` and `X-API-SIGNATURE` for keys with a secret). The market maker, trade bot
@@ -537,82 +537,41 @@ management command goes the same way: the route validates it and puts a fixed-si
 on a bounded queue, one per order worker; the worker takes at most one command per loop and
 applies it; a command that needs an answer (a transfer) puts its result on a result queue,
 which the `oms-mgmt` thread drains every millisecond. Transfers go to the user's worker and
-answer 503 when its queue is full; marks go to worker 0. Later control commands (snapshots,
-pausing the OMS or a symbol) take the same route.
+answer 503 when its queue is full.
 
 ### Mark prices
 
-A split OMS does not derive marks from market data. An external index service posts them to
-EVERY OMS shard's management port (the gateway does not forward them):
+Split OMSes and liquidator independently pull marks with the unary gRPC
+`riskfeed.v1.MarkFeed/GetMarkPrices` method. Set `RISK_FEED_GRPC_URL` on each
+consumer. OMS applies marks on its mark-feed thread. Aeron carries account
+snapshots to liquidator, which uses its own gRPC prices for risk decisions.
+When a feed is unavailable or its quote expires, ordinary forced liquidation
+continues using the last accepted price. Transfer out, admission for positions
+with an unavailable mark, and new ADL checks require eligible quotes. The OMS
+exposes read-only status at `GET /mgmt/v1/mark-prices` and `GET /mgmt/v1/health`.
 
-```
-POST /mgmt/v1/mark-prices        Authorization: Bearer $OMS_MGMT_TOKEN
-{"source": "index-svc-1", "seq": 123456,
- "marks": [{"symbol": "BTC_USDT", "price_atoms": 4496685000000}]}
--> 200 {"accepted": 1, "ignored": [{"symbol": "...", "reason": "..."}]}
-```
+The OMS and liquidator apply first-mark and ordinary jump bands to gRPC quotes. A disputed quote
+keeps the last accepted price and blocks mark-dependent withdrawals. A large move
+requires three agreeing updates across at least `MARK_CONFIRM_MIN_MS`. Per-source
+sequence checks prevent replay from counting toward confirmation. The management
+bearer token authorizes `DELETE /mgmt/v1/mark-prices/:symbol/reference` to release
+the band for the next valid fresh quote of that symbol. For a move beyond the
+confirmation limit, release the symbol on the live OMS consumers and on the
+liquidator before publishing the next quote. Liquidator serves the same route on
+its optional management port, on the existing feed thread.
 
-- `source` is 1 to 64 bytes, `marks` 1 to 64 entries, prices in atoms (1e8) on the symbol's
-  tick grid; a malformed body is a 400, a bad token a 401.
-- Ignored, per mark: `unknown_symbol` (not in `SYMBOLS`), `bad_price` (not positive or off
-  the tick grid; the symbol rules have no price ceiling), `stale_seq` (`seq` not above the
-  last accepted one of this source for this symbol; replays are harmless), `bad_seq` (`seq`
-  above 2^53 or more than 10^12 above that last one; a poster that lost its seq starts over
-  under a new `source`), `duplicate_symbol` (the symbol already appeared earlier in the same
-  body; only the first is evaluated), `out_of_band` (see below), `queue_full` (worker 0's
-  management queue is full: the mark is dropped and a warning logged at most once a second;
-  post again).
-- Band: a mark more than `MARK_MAX_JUMP_BPS` from the symbol's last accepted posted value is
-  `out_of_band`. With no such value, or one older than `MARK_STALE_MS`, the mark is checked
-  instead against the engine's anchor (its current mark, else a holder's entry price) within
-  `MARK_FIRST_JUMP_BPS` (default 10%, the same as the steady band; at 10x leverage
-  maintenance and bankruptcy are about 9.5% apart, so raise it only knowingly); with no anchor
-  at all (nobody holds the symbol) it is accepted. A refused mark never becomes the reference.
-  While posts are refused as `out_of_band` the symbol counts as having no mark for transfers
-  out (`no_mark_price`, `mark_available: false`) until an accepted mark is applied.
-- Following a real large move: an out-of-band post is accepted when it is the 3rd consecutive
-  out-of-band post of the symbol that agrees with the first of them within
-  `MARK_MAX_JUMP_BPS`, each with a higher `seq` than the last counted one of its source (a
-  replay of a refused post is `stale_seq`), at least `MARK_CONFIRM_MIN_MS` after the first,
-  and no more than `MARK_CONFIRM_MAX_BPS` from the reference. A run whose first post is older
-  than `MARK_STALE_MS` starts over. A move beyond `MARK_CONFIRM_MAX_BPS` needs an operator:
-  after checking the price, `DELETE /mgmt/v1/mark-prices/{symbol}/reference` (same token) lets
-  the next valid post of that symbol through with no band; restarting the poster or using a
-  new `source` does not. Transfers out of its holders stay refused until then.
-- `accepted` marks are applied by worker 0 right after the answer: set as given (no
-  smoothing), unrealised PnL recomputed for the symbol's holders; the 10 ms risk tick then
-  liquidates as needed. Marks are not persisted.
-- Cost: applying one mark walks every holder of the symbol on worker 0 (a list of their ids,
-  then a position and an account write per holder), while that worker's orders wait. With
-  tens of thousands of holders that is milliseconds per mark: size the posting rate and the
-  number of symbols against it.
-- Known behaviour: the risk tick sends a liquidation order only when an account first falls
-  to maintenance margin. A single posted step that takes an account straight past it to zero
-  equity skips the market liquidation order and goes to bankruptcy and ADL (auto-deleveraging
-  of profitable opposite positions). To keep liquidations in the market, post often (well
-  under `MARK_STALE_MS / 3` when prices move fast) and in steps smaller than the gap between
-  maintenance margin and bankruptcy.
-- `GET /mgmt/v1/mark-prices` lists per symbol `price_atoms`, `ticks`, `age_ms`, `source`,
-  `seq`, `fresh`, and `marks_fresh` (every configured symbol fresh), which
-  `GET /mgmt/v1/health` also reports.
-- Stale: a posted mark older than `MARK_STALE_MS` counts as no mark for transfers out of its
-  holders (`no_mark_price`, `transferable_atoms: 0`, `mark_available: false`). Liquidation
-  deliberately keeps using the last posted mark, however old, and the risk tick logs an error
-  per stale symbol once a minute: a stale mark is a risk the operator must watch through
-  `marks_fresh`. ADL does not run for a symbol while its posted mark is stale or disputed;
-  when it may run again, bankrupt holders that are solvent at the current mark go back to
-  margin call first instead of being deleveraged. For symbols whose mark was posted the `INDEX_SOURCES` and
-  `MARK_FREEZE_THRESHOLD_SECS` liquidation gates do not apply; they still guard depth marks.
-- After an OMS restart there are no marks until the first post: transfers out with a position
-  are refused and accounts are not liquidated. Someone must post: at least every
-  `MARK_STALE_MS / 3`, and at once when an OMS shows `marks_fresh: false` or drops the
-  connection. `tools/mark_poster/mark_poster.py` posts fixed prices (`MARK_POST_TARGETS`,
-  `OMS_MGMT_TOKEN`, `MARK_PRICES=BTC_USDT=4500000000000`) and is for tests only: in production
-  a fixed price never moves, so marks look fresh while liquidation keeps using a wrong price.
-  The real index service is separate.
-- A single desk has no management port and keeps its depth feed (`DESK_PUBLIC_MARKET_DATA=1`).
-  A split OMS with that flag set takes marks from both and the later write wins; the GET
-  route lists posted marks only, so it does not show a depth mark that replaced one.
+OMS and liquidator resolve instrument IDs from the lightning-data catalog at
+startup. Their feed threads publish accepted ticks and quote metadata to atomic
+slots for those IDs. Liquidator polls changed slots and sees the latest accepted
+price visible at that poll. Multiple quotes between polls can coalesce. Commands
+that already entered the outbound queue continue through the ordinary OMS recheck.
+OMS also uses the slots for force-order rechecks and mark diagnostics. A separate
+OMS task consumes changes and updates existing holder PnL and equity caches.
+Transfers and admission that depend on those caches require a current projection.
+
+The included [test risk-feed](services/risk-feed/README.md) serves an ordered
+fixture. Configure a real price source before using the direct feed for live trading.
+Standalone desk mode continues to use its existing depth-derived marks.
 
 `legacy/exchange-server` still builds but is unsupported pending a decision: all order entry
 goes through the trading-account margin gate and it has no transfers, so its users cannot
@@ -626,18 +585,30 @@ Account- and transfer-related settings (not a complete list).
 
 | Variable | Process | Meaning |
 |---|---|---|
-| `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). Its mid is the single desk's mark-price feed; a split OMS takes marks from `POST /mgmt/v1/mark-prices` and does not need it |
-| `MARK_STALE_MS` | `oms` | A posted mark older than this blocks transfers out of its holders; default `30000` |
-| `MARK_MAX_JUMP_BPS` | `oms` | A posted mark further than this from the last fresh one is ignored (`out_of_band`); default `1000` (10%) |
-| `MARK_FIRST_JUMP_BPS` | `oms` | Band for a first posted mark (or one after the last went stale) around the engine's anchor; default `1000` (10%) |
-| `MARK_CONFIRM_MIN_MS` | `oms` | Least time between the first and the confirming post of a large move; default `10000` |
-| `MARK_CONFIRM_MAX_BPS` | `oms` | Largest move from the reference that posts can confirm; beyond it the operator releases the reference; default `5000` (50%) |
+| `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). Its mid is the single desk's mark-price feed; split OMS marks come from `RISK_FEED_GRPC_URL` |
+| `RISK_FEED_GRPC_URL` | `oms`, `liquidator` | Direct gRPC mark feed endpoint |
+| `MARK_INSTRUMENT_CATALOG_URL` | `oms`, `liquidator` | lightning-data `/api/instruments` URL for mark slots. The existing compact-command catalog setting also supplies it |
+| `MARK_STALE_MS` | `oms`, `liquidator` | Maximum eligible mark age measured from the provider's observation. Default `30000` |
+| `RISK_FEED_RPC_TIMEOUT_MS` | `oms`, `liquidator` | Feed connection and request timeout. Default `500` |
+| `LIQUIDATOR_DB_URL` | `liquidator` | PostgreSQL URL the liquidator reads its start-up state from (cash, positions, margin mode, pg-writer checkpoints). After that it follows the OMS's persist events (stream 30) and applies whatever it receives |
+| `LIQUIDATOR_START_TIMEOUT_S` | `liquidator` | How long start-up waits for pg-writer to catch up with the persist stream before reading the baseline. Default `60` |
+| `LIQUIDATOR_OWNER_EPOCH` | `oms`, `liquidator` | The same value on both; the OMS checks it on every liquidation command |
+| `MARK_MAX_JUMP_BPS` | `oms`, `liquidator` | Ordinary jump band and agreement band for confirmations. Default `1000` |
+| `MARK_FIRST_JUMP_BPS` | `oms`, `liquidator` | Jump band against the last known anchor at startup or after a quote ages out. Default `1000` |
+| `MARK_CONFIRM_MIN_MS` | `oms`, `liquidator` | Minimum elapsed time for a large-move confirmation. Default `10000` |
+| `MARK_CONFIRM_MAX_BPS` | `oms`, `liquidator` | Largest move that confirmation can accept. Default `5000` |
+| `LIQUIDATOR_MGMT_ADDR` | `liquidator` | Optional HTTP listen address for reference release |
+| `LIQUIDATOR_MGMT_TOKEN` | `liquidator` | Bearer token for its management route, at least 32 bytes |
 | `TEST_ENDPOINTS` | `desk-server`, `oms`, `gateway` | `1`: enable `POST /api/debug/mark-price` |
 | `WITHDRAW_FEE_ATOMS` | `desk-server`, `oms` | Flat withdrawal fee added to the amount and frozen with it; default `100000000` (1 USDT) |
 | `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`, `/mgmt/v1/mark-prices`); unset = not served; set but unusable (short token, bind failure) = the OMS exits |
 | `OMS_MGMT_TOKEN` | `oms`, `gateway` | Bearer token of the management port, at least 32 characters |
 | `GATEWAY_OMS_MGMT_TARGETS` | `gateway` | Management `host:port` of each OMS shard, in shard order; unset = transfer routes answer 503 |
 | `MM_TRANSFER_ATOMS` | `market-maker` | Amount moved into trading at start; default `1000000000000` (10,000 USDT) |
+
+**Liquidator state source (wire change, upgrade together).** The liquidator no longer receives periodic full account snapshots from the OMS. It reads cash, positions and margin mode from PostgreSQL when it starts, then applies the OMS's persist events as it receives them (no gap, freshness or heartbeat check). For this the position persist frame gained the maintenance margin, bankruptcy price and liquidation remainder, and migration `055_position_liquidation_inputs` adds the columns. The position upsert, position delete and order upsert frames also name the instrument by its 2-byte `symbols.instrument_id` instead of the 16-byte symbol text, and lost their padding (upsert 78 bytes, delete 12, order 100). Every configured symbol therefore needs an `instrument_id` before the OMS starts (it refuses to start otherwise); pg-writer and redis-writer load the id table at start and reload it every 2 s, the liquidator reads it at start. Frames with an id the writers do not know are skipped and counted. Upgrade the OMS, pg-writer, redis-writer and liquidator together, and roll them back together: the old and new layouts are not readable by each other. `LIQUIDATOR_STATE_CHANNEL` and `LIQUIDATOR_OWNER_SWEEP_TTL_MS` no longer exist.
+
+**Database stores instruments by id (wire and schema change, upgrade together, no rollback past it).** Migrations `057` (positions, orders, isolated_margin_markets) and `058` (trades, fills, matching_events, funding_history, funding_state) replace the `symbol` column by `instrument_id` (foreign key to `symbols.instrument_id`, allocated in creation order; BTC/ETH/SOL are 1, 2, 3). Each table has a `*_readable` view that adds `symbol` back for people and reports; code that wants the text reads the view, code that has only the text writes with `instrument_id_of('SYM')`. The trade, fill, matching-event and funding-settled persist frames also carry the 2-byte id instead of the symbol text (trade 51 bytes, fill 70, matching event 79, funding settled 42, no padding). Upgrade the OMS, gateway, pg-writer, redis-writer, liquidator and matching-engine tools together; once the migrations ran, the old binaries cannot read the tables.
 
 ---
 
@@ -689,6 +660,8 @@ npm run dev          # http://localhost:5173
 
 Connect to `wss://<host>/ws`.
 
+For a web client, call `POST /api/auth/login` with the user's email and password to obtain a JWT. Send `{"type":"auth","token":"<jwt>"}` on the private WebSocket and wait for `AUTH_OK` before loading `GET /api/trading-account` and `GET /api/positions` with `Authorization: Bearer <jwt>`. In the gateway/OMS deployment, the authenticated user's sockets receive private updates automatically. Load both snapshots again after reconnecting. If an update arrives while a snapshot request is in flight, refresh the affected snapshot so an older response does not replace it.
+
 **Production private order flow is SBE binary both ways.** Every binary WebSocket frame begins with a 1-byte `msg_type`, followed by a fixed-layout little-endian payload. Legacy JSON/text parsing may still exist for compatibility and non-hot-path local tools, but production clients should use the binary frames below.
 
 Public market data is served by `market-data-gateway`, not by `desk-server`.
@@ -729,7 +702,7 @@ liquidations) carry no client order id; a fired trigger's child links to it by
 
 All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs` for exact byte layouts.
 
-**Unicast (sent to the requesting client only):**
+**Private messages:**
 
 | `msg_type` | Name | Key fields |
 |---|---|---|
@@ -745,6 +718,9 @@ All frames: `[msg_type: u8][payload...]`. See `libs/transport/src/wire/ws_sbe.rs
 | 9 | `POSITION_UPDATE` | `symbol: [u8;8]`, `qty: f64`, `avg_price: f64` |
 | 13 | `ERROR_MSG` | `message: str` |
 | 16 | `TRADING_ACCOUNT_UPDATE` | `equity`, `available`, `used_margin`, `order_margin`, `unrealized_pnl`, `transferable: i64` (atoms), `status: u8` |
+| 17 | `PERP_POSITION_UPDATE` | `symbol: [u8;16]` (zero-padded), `side: u8` (0 long, 1 short), `quantity_lots: i64`, `entry_price_ticks: i64`, `used_margin_atoms: i64`, `account_version: u64` (50 B including type) |
+
+After an ADL is committed and applied by the owning OMS, frame 16 refreshes the trading balance and frame 17 updates the named perpetual position. A zero `quantity_lots` removes that position. Convert lots and ticks with the instrument's quantity step and price tick. `account_version` is the committed version for the position update.
 
 **Public market-data broadcast (`market-data-gateway`):**
 

@@ -1,8 +1,8 @@
 # Matcher queues and overload: what to set and why
 
-Policy: **the matching hot path never waits for I/O, and when the matcher cannot keep up it refuses
-new commands at once instead of queueing them.** Queue sizes decide how much a short stall is
-absorbed before refusing, so they are configuration, never constants.
+Policy: **the matching hot path never waits for I/O. During overload it refuses ordinary commands
+and retains an OMS forced-liquidation IOC at the input head until it can be admitted.** Queue sizes
+remain configurable.
 
 ## Path of a command
 
@@ -20,13 +20,28 @@ a command. They decide how much acknowledged-but-not-yet-durable data can exist.
 
 | Full queue | Meaning | Result |
 |---|---|---|
-| LOCAL ring | matching thread is behind (or stuck on a slow OMS reader) | sequencer answers at once: new order `Rejected(system_busy)`, cancel `CancelRejected(system_busy)`; output sequence 0; the command gets no input sequence and is not logged or replicated |
-| WAL ring | disk is behind and the backlog hit its cap | same refusal |
+| LOCAL ring | matching thread is behind (or stuck on a slow OMS reader) | ordinary new order `Rejected(system_busy)`, cancel `CancelRejected(system_busy)`; output sequence 0 and no WAL or replication. An OMS forced-liquidation IOC stays at the input head |
+| WAL ring | disk is behind and the backlog hit its cap | same policy |
 | Standby shadow buffer | a preparing standby is behind | the standby reports `shadow OMS buffer full` and fails preparation |
 
 A refused order never reached the book. A refused cancel leaves the order live; the user may retry.
 The OMS logs `cancel of order .. refused by the engine` and changes no state. If Aeron cannot take
 the refusal itself it is dropped and counted (`refusals not delivered` in the log line below).
+
+Only the OMS risk engine sets the forced-liquidation marker. A retained IOC keeps its existing
+order ID, takes its sequence when capacity returns, and uses the normal WAL and matching path.
+The sequencer continues servicing its driver and controls. Intake behind the retained head waits
+to preserve stream order. A planned handoff includes the retained IOC in the source horizon, and
+graceful shutdown sequences it before taking the final cut. Upgrade the matcher before the OMS
+when rolling out the marker.
+
+### Exception: forced liquidation IOC waits
+
+When the matcher input is full, ordinary commands are refused at once (`system_busy`). A forced
+liquidation IOC is not: it keeps its place at the head of the matcher input and waits. This is
+deliberate (product decision): a forced order that is refused and re-enters late is worse than
+one that waits. Do not add a timeout that abandons it. Covered by the ignored test
+`overloaded_forced_ioc_keeps_its_place_across_handoff` (needs an Aeron media driver).
 
 ## The settings
 

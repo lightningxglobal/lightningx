@@ -229,9 +229,10 @@ async def run_with_idle(probe, env, sensors, log, client_timeout):
 
 def run_case(case, layout, args, directory, aeron_dir):
     gateways = case.gateways or case.shards
-    ports = free_ports(1 + max(gateways, case.shards) + case.shards)
+    ports = free_ports(1 + max(gateways, case.shards) + case.shards + 2)
     pg_port, client_ports = ports[0], ports[1:1 + max(gateways, case.shards)]
-    mgmt_ports = ports[1 + max(gateways, case.shards):]
+    mgmt_ports = ports[1 + max(gateways, case.shards):-2]
+    data_port, feed_port = ports[-2:]
     secret, password = secrets.token_hex(32), secrets.token_hex(20)
     db = f"oms-bench-{secrets.token_hex(5)}"
     children = []
@@ -254,6 +255,22 @@ def run_case(case, layout, args, directory, aeron_dir):
         RUST_LOG=os.environ.get("OMS_BENCH_RUST_LOG",
                                 "warn,lightning_exchange::gateway=info,lightning_exchange::oms=info"),
     )
+    # OMS_BENCH_MARKS=feed: OMS with a risk-feed, no liquidator (eager valuation); =liquidator: feed plus the
+    # liquidator process (lazy valuation). OMS_BENCH_HOLDERS=N seeds N extra accounts holding a position.
+    marks_mode = os.environ.get("OMS_BENCH_MARKS", "")
+    holders = int(os.environ.get("OMS_BENCH_HOLDERS", "0"))
+    # =seed: only the holder rows, no feed, no liquidator, no mark moves (isolates the cost of the data size).
+    seed_only = marks_mode == "seed"
+    if seed_only:
+        marks_mode = ""
+    feed_file = directory / "marks.json"
+    if marks_mode:
+        env.update(RISK_FEED_GRPC_ADDR=f"127.0.0.1:{feed_port}", RISK_FEED_GRPC_URL=f"http://127.0.0.1:{feed_port}",
+                   RISK_FEED_TEST_MARKS_FILE=str(feed_file), MARK_STALE_MS="3600000",
+                   MARK_INSTRUMENT_CATALOG_URL=f"http://127.0.0.1:{data_port}/api/instruments")
+    if marks_mode == "liquidator":
+        env.update(LIQUIDATOR_DB_URL=env["DATABASE_URL"], LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
+                   LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1")
     if case.name.startswith("pipeline-"):
         env["OMS_WORKER_COUNT"] = "1"
     # All measured runs use the same asynchronous acceptance boundary.
@@ -268,8 +285,13 @@ def run_case(case, layout, args, directory, aeron_dir):
 
     def start(name, executable=None, **kwargs):
         with (directory / f"{name}.log").open("w") as log:
-            process = sp.Popen([str(executable or args.bin_dir / name)], cwd=directory,
-                               env=dict(env, **kwargs), stdout=log, stderr=sp.STDOUT)
+            command = [str(executable or args.bin_dir / name)]
+            pin = os.environ.get("OMS_BENCH_FEED_CPU")
+            if pin and name in ("risk-feed", "liquidator"):
+                command = ["taskset", "-c", pin] + command
+            child_env = dict(env, **kwargs)
+            process = sp.Popen(command, cwd=directory,
+                               env=child_env, stdout=log, stderr=sp.STDOUT)
         children.append((name, process))
 
     def sql(query, copy_input=None):
@@ -306,6 +328,46 @@ def run_case(case, layout, args, directory, aeron_dir):
             INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
             SELECT id, 'USDT', {available}, 0 FROM users WHERE id >= {first_uid};
         """)
+        mark_history = []
+
+        def publish_mark(ticks):
+            # BTC_USDT: one tick = 1_000_000 price atoms (SymbolRules)
+            mark_history.append({"symbol": "BTC_USDT", "price_atoms": ticks * 1_000_000,
+                                 "as_of_unix_ms": time.time_ns() // 1_000_000})
+            writing = feed_file.with_suffix(".new")
+            writing.write_text(json.dumps(mark_history))
+            writing.replace(feed_file)
+
+        # The OMS names instruments by id in its persist frames, so every run needs one.
+        wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='057_instrument_id_batch1')") == "t",
+                 "instrument migration", children)
+        sql("INSERT INTO symbols(symbol, base_asset, quote_asset, active, instrument_id) "
+            "VALUES ('BTC_USDT','BTC','USDT',TRUE,65535) "
+            "ON CONFLICT (symbol) DO UPDATE SET active=TRUE, instrument_id=65535")
+        if marks_mode or seed_only:
+            if holders:
+                # Every holder owns a healthy long: 0.1 BTC at 10000 ticks (100.00), margin 10x, cash 1000 USDT.
+                # The bench's own trading users hold one too, so every order of the run passes admission.
+                first_holder = 10_000_000
+                bench_users = "" if seed_only else f"UNION ALL SELECT generate_series({first_uid}, {first_uid + case.sockets - 1})"
+                only_holders = f"WHERE user_id >= {first_holder}" if seed_only else ""
+                sql(f"""
+                    INSERT INTO users (id, email, password_hash)
+                    SELECT id, 'holder-' || id || '@test.invalid', 'bench'
+                      FROM generate_series({first_holder}, {first_holder + holders - 1}) id;
+                    INSERT INTO risk_accounts (user_id, equity_atoms, used_margin_atoms, order_margin_atoms, status, cash_atoms, version)
+                    SELECT id, 100000000000, 100000000, 0, 'normal', 100000000000, 1
+                      FROM (SELECT generate_series({first_holder}, {first_holder + holders - 1}) id
+                            {bench_users}) u;
+                    INSERT INTO positions (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, cost_atoms)
+                    SELECT user_id, instrument_id_of('BTC_USDT'), 'long', 100000, 10000, 10, 100000000, 1000000000 FROM risk_accounts {only_holders};
+                """)
+        if marks_mode:
+            publish_mark(10000)
+            start("lightning-data", args.bin_dir / "lightning-data", DATA_PORT=str(data_port))
+            wait_for(lambda: ready(data_port), "instrument catalog", children)
+            start("risk-feed", args.bin_dir / "risk-feed")
+            wait_for(lambda: ready(feed_port), "risk-feed", children)
         start("exchange-engine")
         if layout == "split":
             for shard in range(case.shards):
@@ -314,6 +376,19 @@ def run_case(case, layout, args, directory, aeron_dir):
                       MGMT_ADDR=f"127.0.0.1:{mgmt_ports[shard]}")
                 wait_for(lambda: "OMS ready on Aeron" in (directory / f"{name}.log").read_text(),
                          name, children)
+            if marks_mode:
+                # The OMS must have the feed's mark before the run, or every holder is guarded.
+                def mark_fresh(port=mgmt_ports[0]):
+                    request = Request(f"http://127.0.0.1:{port}/mgmt/v1/mark-prices",
+                                      headers={"Authorization": f"Bearer {env['OMS_MGMT_TOKEN']}"})
+                    with urlopen(request, timeout=0.5) as response:
+                        return any(m["symbol"] == "BTC_USDT" and m["fresh"] for m in json.load(response)["marks"])
+                wait_for(mark_fresh, "risk-feed mark on the OMS", children)
+            if marks_mode == "liquidator":
+                start("liquidator", args.bin_dir / "liquidator")
+                # It reads every holder from the database first; measure only once that is done.
+                wait_for(lambda: "liquidator loaded" in (directory / "liquidator.log").read_text(),
+                         "liquidator start-up", children)
             for index in range(gateways):
                 start(f"gateway-{index}", args.bin_dir / "gateway", GATEWAY_ID=str(index),
                       GATEWAY_ADDR=f"127.0.0.1:{client_ports[index]}",
@@ -342,9 +417,28 @@ def run_case(case, layout, args, directory, aeron_dir):
                           WS_PROBE_PORTS=json.dumps([port for port, _ in credentials]),
                           WS_PROBE_TOKENS=json.dumps([key for _, key in credentials]))
         path = directory / "client.log"
+        import threading
+        stop_marks = threading.Event()
+
+        def move_marks():
+            # The mark moves a few ticks every 50 ms for the whole run, as a live feed does.
+            tick = 0
+            while not stop_marks.wait(0.05):
+                tick += 1
+                publish_mark(10000 + (tick % 4))
+
+        mover = threading.Thread(target=move_marks, daemon=True)
+        if marks_mode and os.environ.get("OMS_BENCH_MARK_MOVE", "1") != "0":
+            mover.start()
         with path.open("w") as log:
             code, alive = asyncio.run(run_with_idle(args.bin_dir / "examples/ws_ack_latency", actual_env, idle_sessions, log, args.client_timeout))
+        stop_marks.set()
         stats = summarize(path.read_text(), case)
+        stats["marks_mode"], stats["holders"] = marks_mode, holders
+        for name, process in children:
+            if name in ("risk-feed", "liquidator"):
+                fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
+                stats[f"{name}_cpu_s"] = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
         stats["exit_code"], stats["extra_pongs"] = code, alive
         expected_orders = warm + case.samples
         expected_events = expected_orders * (1 if case.interval else 2)

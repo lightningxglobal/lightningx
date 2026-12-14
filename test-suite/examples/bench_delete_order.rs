@@ -111,7 +111,7 @@ async fn seed(pool: &PgPool, user_id: i64, n: usize) -> anyhow::Result<Vec<i64>>
     let start = SEQ.fetch_add(n as i64, std::sync::atomic::Ordering::Relaxed);
     let mut ids = Vec::with_capacity(n);
     let mut sql = String::from(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, price, quantity, filled, status, freeze_price) VALUES ",
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, price, quantity, filled, status, freeze_price) VALUES ",
     );
     for i in 0..n {
         let id = start + i as i64;

@@ -53,7 +53,7 @@ fn upsert_payload(
     OrderUpsertV2Payload {
         id,
         user_id,
-        symbol: pack_str(symbol),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(symbol)),
         trading_account_no: 0,
         side: 1,          // buy
         order_type: 1,    // limit
@@ -63,7 +63,6 @@ fn upsert_payload(
         status: 2, // open
         reason: 0,
         client_order_id_len: 0,
-        _pad: [0; 6],
         price_atoms: AmountAtoms::from_f64_round(price).unwrap().atoms(),
         quantity_atoms: AmountAtoms::from_f64_round(qty).unwrap().atoms(),
         filled_atoms: 0,

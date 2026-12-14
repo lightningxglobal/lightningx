@@ -4,7 +4,7 @@ mod common;
 mod service_bin;
 
 use lightning_transport::gateway_link::oms_link::{
-    Frame, FrameKind, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
+    Frame, FrameKind, MAX_PAYLOAD, MAX_REST_PAYLOAD, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
     oms_matching_reply_stream,
 };
 
@@ -69,24 +69,29 @@ fn versioned_command_keeps_the_exact_request_route() {
 fn split_transport_crosses_process_boundaries() {
     use aeron_wrapper::AeronClient;
     use lightning_transport::gateway_link::oms_aeron::{OmsPublication, subscribe};
-    use std::{cell::RefCell, process::Command};
+    use std::{process::Command, sync::{Arc, Mutex}};
 
     let dir = common::workspace_root().join(std::env::var("OMS_TEST_AERON_DIR").unwrap());
     let dir = dir.to_string_lossy();
     let client = AeronClient::new(&dir).unwrap();
-    let inboxes = [RefCell::new(Vec::new()), RefCell::new(Vec::new())];
+    let inboxes = [Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new()))];
     let mut subscriptions = [7, 8].map(|gateway| {
-        let inbox = &inboxes[(gateway - 7) as usize];
+        let inbox = Arc::clone(&inboxes[(gateway - 7) as usize]);
         subscribe(&client, gateway_reply_stream(gateway), move |packet| {
             let frame = Frame::decode(packet).unwrap();
-            assert_eq!(frame.kind(), FrameKind::RequestReply);
+            let (kind, length) = response_shape(gateway);
+            assert_eq!(frame.kind(), kind);
             assert_eq!(frame.route().gateway_id(), gateway);
-            inbox.borrow_mut().push((frame.route(), frame.payload()[0]));
+            assert_eq!(frame.payload().len(), length);
+            let shard = frame.payload()[0];
+            assert!(frame.payload().iter().all(|&byte| byte == shard));
+            inbox.lock().unwrap().push((frame.route(), shard));
         })
         .unwrap()
     });
-    let publications =
-        [0, 1].map(|shard| OmsPublication::new(&client, oms_command_stream(shard)).unwrap());
+    let publications = [7, 8].map(|_| {
+        [0, 1].map(|shard| OmsPublication::new(&client, oms_command_stream(shard)).unwrap())
+    });
     let mut workers = [0, 1].map(|shard| {
         Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "run_oms_transport_child"])
@@ -101,16 +106,18 @@ fn split_transport_crosses_process_boundaries() {
     let run = (|| {
         until(|| {
             client.do_work();
-            publications.iter().all(OmsPublication::is_connected)
+            publications.iter().flatten().all(OmsPublication::is_connected)
         })?;
         let shards = OmsShardMap::new(2).unwrap();
-        for gateway in requests {
-            for route in gateway {
+        for (index, routes) in requests.into_iter().enumerate() {
+            for route in routes {
                 let shard = shards.owner(route.user_id()).unwrap();
-                let frame = Frame::new(FrameKind::OrderCommand, route, b"test").unwrap();
+                let (kind, length) = command_shape(route.gateway_id());
+                let payload = vec![route.gateway_id() as u8; length];
+                let frame = Frame::new(kind, route, &payload).unwrap();
                 until(|| {
                     client.do_work();
-                    publications[usize::from(shard)].send(&frame).is_ok()
+                    publications[index][usize::from(shard)].publish(&frame).is_ok()
                 })?;
             }
         }
@@ -119,7 +126,7 @@ fn split_transport_crosses_process_boundaries() {
             for sub in &mut subscriptions {
                 sub.poll();
             }
-            inboxes.iter().all(|inbox| inbox.borrow().len() == 2)
+            inboxes.iter().all(|inbox| inbox.lock().unwrap().len() == 2)
         })?;
         Ok::<_, &'static str>(())
     })();
@@ -135,9 +142,9 @@ fn split_transport_crosses_process_boundaries() {
     run.unwrap();
     drop(subscriptions);
     for (expected, inbox) in requests.into_iter().zip(inboxes) {
-        let mut replies = inbox.into_inner();
+        let mut replies = inbox.lock().unwrap();
         replies.sort_by_key(|(route, _)| route.user_id());
-        assert_eq!(replies, vec![(expected[0], 1), (expected[1], 0)]);
+        assert_eq!(*replies, vec![(expected[0], 1), (expected[1], 0)]);
     }
 }
 
@@ -146,7 +153,7 @@ fn split_transport_crosses_process_boundaries() {
 fn run_oms_transport_child() {
     use aeron_wrapper::AeronClient;
     use lightning_transport::gateway_link::oms_aeron::{OmsPublication, subscribe};
-    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
 
     let Ok(shard) = std::env::var("OMS_TEST_CHILD_SHARD") else {
         return;
@@ -157,29 +164,34 @@ fn run_oms_transport_child() {
     let client = AeronClient::new(&dir).unwrap();
     let replies =
         [7, 8].map(|gateway| OmsPublication::new(&client, gateway_reply_stream(gateway)).unwrap());
-    let inbox = RefCell::new(Vec::new());
-    let mut requests = subscribe(&client, oms_command_stream(shard), |packet| {
+    let inbox = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&inbox);
+    let mut requests = subscribe(&client, oms_command_stream(shard), move |packet| {
         let frame = Frame::decode(packet).unwrap();
-        assert_eq!(frame.kind(), FrameKind::OrderCommand);
-        assert_eq!(frame.payload(), b"test");
-        inbox.borrow_mut().push(frame.route());
+        let gateway = frame.route().gateway_id();
+        let (kind, length) = command_shape(gateway);
+        assert_eq!(frame.kind(), kind);
+        assert_eq!(frame.payload().len(), length);
+        assert!(frame.payload().iter().all(|&byte| byte == gateway as u8));
+        received.lock().unwrap().push(frame.route());
     })
     .unwrap();
     let shards = OmsShardMap::new(2).unwrap();
     until(|| {
         client.do_work();
         requests.poll();
-        inbox.borrow().len() == 2 && replies.iter().all(OmsPublication::is_connected)
+        inbox.lock().unwrap().len() == 2 && replies.iter().all(OmsPublication::is_connected)
     })
     .unwrap();
-    for route in inbox.borrow().iter().copied() {
+    for route in inbox.lock().unwrap().iter().copied() {
         assert_eq!(shards.owner(route.user_id()).unwrap(), shard);
-        let payload = [shard as u8];
-        let response = Frame::new(FrameKind::RequestReply, route, &payload).unwrap();
+        let (kind, length) = response_shape(route.gateway_id());
+        let payload = vec![shard as u8; length];
+        let response = Frame::new(kind, route, &payload).unwrap();
         until(|| {
             client.do_work();
             replies[usize::from(route.gateway_id() - 7)]
-                .send(&response)
+                .publish(&response)
                 .is_ok()
         })
         .unwrap();
@@ -189,6 +201,20 @@ fn run_oms_transport_child() {
     while std::time::Instant::now() < deadline {
         client.do_work();
         std::thread::yield_now();
+    }
+}
+
+fn command_shape(gateway: u16) -> (FrameKind, usize) {
+    match gateway {
+        7 => (FrameKind::RestRequest, MAX_REST_PAYLOAD),
+        _ => (FrameKind::OrderCommand, MAX_PAYLOAD),
+    }
+}
+
+fn response_shape(gateway: u16) -> (FrameKind, usize) {
+    match gateway {
+        7 => (FrameKind::RestReply, MAX_REST_PAYLOAD),
+        _ => (FrameKind::RequestReply, MAX_PAYLOAD),
     }
 }
 

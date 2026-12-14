@@ -232,7 +232,7 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
     // PG-seeded engine loads every live row of it). Test-DB-only action,
     // under the drill lock; orders are never deleted.
     let close_leftovers = "UPDATE orders SET status = 5, reason = 2, updated_at = NOW()
-                            WHERE status IN (1, 2, 3) AND symbol = $1";
+                            WHERE status IN (1, 2, 3) AND instrument_id = instrument_id_of($1)";
     sqlx::query(close_leftovers)
         .bind(SYMBOL)
         .execute(&pg)
@@ -282,9 +282,9 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
     ];
     for (i, (side, order_type, tif, status, price)) in rows.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                  price_atoms, quantity_atoms, filled_atoms)
-             VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9, 0)",
+             VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, 1, $7, $8, $9, 0)",
         )
         .bind(base + i as i64)
         .bind(user)

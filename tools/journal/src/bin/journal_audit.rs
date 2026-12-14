@@ -62,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
         println!("journal-audit: {} recording(s)", recordings.len());
 
         let mut stats: HashMap<u16, PubStats> = HashMap::new();
-        let mut distinct_trades: HashSet<([u8; 16], u64)> = HashSet::new();
+        let mut distinct_trades: HashSet<(u16, u64)> = HashSet::new();
         for rec in &recordings {
             let Some(_r) = replayer
                 .replay_bounded(rec, PERSIST_CHANNEL, AUDIT_REPLAY_STREAM)
@@ -85,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
                     e.frames += 1;
                     if let Some(trade) = frame.as_trade_insert_v2() {
                         e.trade_frames += 1;
-                        distinct_trades.insert((trade.symbol, trade.trade_id));
+                        distinct_trades.insert((trade.instrument_id, trade.trade_id));
                     }
                     if seq != 0 {
                         if e.min_seq == 0 || seq < e.min_seq {

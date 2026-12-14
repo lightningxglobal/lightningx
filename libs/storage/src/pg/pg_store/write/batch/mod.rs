@@ -23,6 +23,7 @@ pub struct PgWriteBatch {
     /// Transfers to mark Done; a transfer's account snapshot is written
     /// only when its row moves.
     pub(crate) transfers: Vec<TransferAppliedRow>,
+    pub(crate) adl_preparations: Vec<lightning_transport::wire::persist_event::AdlPreparePayload>,
     pub(crate) insurance_fund_delta_atoms: i128,
     pub(crate) skipped: u64,
     pub(crate) skip_counts: SkipCounts,
@@ -113,6 +114,7 @@ impl PgWriteBatch {
             + self.position_ops.len()
             + self.risk_accounts.len()
             + self.transfers.len()
+            + self.adl_preparations.len()
             + usize::from(self.insurance_fund_delta_atoms != 0)
             + usize::from(self.pending_funding.is_some())
     }
@@ -134,6 +136,10 @@ impl PgWriteBatch {
     /// only after the transaction commits, so a failed flush can be retried
     /// without losing accepted frames or landing half a settlement.
     pub async fn flush(&mut self, pool: &PgPool) -> anyhow::Result<usize> {
+        anyhow::ensure!(self.adl_preparations.is_empty() || self.len() == self.adl_preparations.len(),
+            "ADL preparations require their own writer batch");
+        anyhow::ensure!(self.pending_funding.is_none() || self.len() == 1,
+            "funding settlement requires its own writer batch");
         let mut tx = pool.begin().await?;
         let mut total = 0;
 
@@ -194,6 +200,9 @@ impl PgWriteBatch {
         if let Some(f) = self.pending_funding {
             total += apply_funding_settlement(&mut tx, &f).await?;
         }
+        if !self.adl_preparations.is_empty() {
+            total += crate::pg::adl::record_preparations(&mut tx, &self.adl_preparations).await?;
+        }
         if !self.pending_max_seq.is_empty() {
             flush_checkpoints(&mut tx, &self.pending_max_seq, self.lane).await?;
         }
@@ -236,6 +245,7 @@ impl PgWriteBatch {
         self.position_ops.clear();
         self.risk_accounts.clear();
         self.transfers.clear();
+        self.adl_preparations.clear();
         self.insurance_fund_delta_atoms = 0;
         self.pending_funding = None;
 

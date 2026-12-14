@@ -1,4 +1,5 @@
 use super::*;
+use lightning_transport::TransportError;
 
 pub(crate) fn run_order_send(
     thread_name_send: String,
@@ -17,7 +18,7 @@ pub(crate) fn run_order_send(
     order_client: Arc<aeron_wrapper::AeronClient>,
     queue_metrics: bool,
     aeron_cmd_rx: Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>,
-    liq_cmd_rx: Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>,
+    liq_cmd_rx: Arc<PriorityOrders>,
     mut order_pubs: std::collections::HashMap<
         String,
         lightning_transport::aeron::aeron_transport::DeskOrderPublisher,
@@ -143,6 +144,8 @@ pub(crate) fn run_order_send(
                 }
             }
         };
+    let mut pending_priority = None;
+    let mut reported_priority_backpressure = false;
     loop {
         let mut did_work = false;
         if let Some(sub) = &mut counter_forward_cmd_sub {
@@ -154,92 +157,106 @@ pub(crate) fn run_order_send(
         if queue_metrics {
             metric_max_len = metric_max_len.max(aeron_cmd_rx.len());
         }
-        // Priority: drain liquidation orders before normal orders.
-        while let Some(cmd) = liq_cmd_rx.pop() {
-            did_work = true;
-            match cmd {
-                AeronCmd::NewOrder(req) => {
-                    // Copy packed fields to locals before any reference (packed struct).
-                    let order_id: u64 = req.client_order_id;
-                    let participant_id: u64 = req.participant_id;
-                    let quantity_lots: i64 = req.quantity_lots;
-                    let symbol: [u8; 16] = req.symbol;
-                    // The liquidation tick task builds `req.side` from a `Side`.
-                    let Some(side) = lightning_transport::side_from_wire(req.side) else {
-                        tracing::error!(
-                            "liq-ring: order {order_id} with unknown side code {} dropped",
-                            { req.side }
-                        );
-                        refuse_unpublished_order(
-                            order_id,
-                            &pending_meta,
-                            &order_meta_cache,
-                            &risk_engine_send,
-                            &persist_local_rejection,
-                            OrderReason::InvalidSide,
-                        );
-                        continue;
-                    };
-                    let sym = std::str::from_utf8(&symbol)
-                        .unwrap_or("")
-                        .trim_end_matches('\0');
-                    // Listed: a liquidation closes a position, and positions
-                    // exist only in listed symbols (see for_symbol).
-                    let sym_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
-                    // Retrieve liq_price_ticks from pending_meta (set by tick task).
-                    let liq_ticks = pending_meta
-                        .get(&order_id)
-                        .map(|m| m.liq_price_ticks)
-                        .unwrap_or(0);
-                    remember_runtime_order(
-                        &order_meta_cache,
-                        order_id,
-                        participant_id as i64,
-                        0.0, // liq orders: no quote-asset freeze
-                        sym_rules.lots_to_quantity(quantity_lots),
-                        side,
-                        symbol,
-                        0, // liq close side has no margin reservation
-                        lightning_model::TimeInForce::IOC,
-                        None, // system order
-                    );
-                    if liq_ticks != 0 {
-                        if let Some(mut m) = order_meta_cache.get_mut(&order_id) {
-                            m.liq_price_ticks = liq_ticks;
-                        }
-                    }
-                    let refused = match order_pubs.get_mut(sym) {
-                        Some(pub_) => match publish_matching_command(oms_mode, pub_, |publisher| {
-                            publisher.publish_new_order(&req)
-                        }) {
-                            Ok(()) => None,
-                            Err(e) => {
-                                tracing::error!(
-                                    "liq-ring publish failed for order {order_id} ({sym}): {e:?}"
-                                );
-                                Some(OrderReason::SystemBusy)
-                            }
-                        },
-                        None => {
-                            tracing::error!(
-                                "liq-ring: no order publisher for symbol '{sym}' (order {order_id})"
-                            );
-                            Some(OrderReason::InvalidSymbol)
-                        }
-                    };
-                    if let Some(reason) = refused {
-                        refuse_unpublished_order(
-                            order_id,
-                            &pending_meta,
-                            &order_meta_cache,
-                            &risk_engine_send,
-                            &persist_local_rejection,
-                            reason,
-                        );
+        // Give priority orders the first turn, then let regular flow proceed.
+        loop {
+            let retry = pending_priority.is_some();
+            let Some(mut req) = pending_priority.take().or_else(|| liq_cmd_rx.pop()) else { break };
+            did_work |= !retry;
+            // Copy packed fields to locals before any reference (packed struct).
+            let order_id: u64 = req.client_order_id;
+            let participant_id: u64 = req.participant_id;
+            let quantity_lots: i64 = req.quantity_lots;
+            let symbol: [u8; 16] = req.symbol;
+            // The liquidation tick task builds `req.side` from a `Side`.
+            let Some(side) = lightning_transport::side_from_wire(req.side) else {
+                tracing::error!(
+                    "liq-ring: order {order_id} with unknown side code {} dropped",
+                    { req.side }
+                );
+                refuse_unpublished_order(
+                    order_id,
+                    &pending_meta,
+                    &order_meta_cache,
+                    &risk_engine_send,
+                    &persist_local_rejection,
+                    OrderReason::InvalidSide,
+                );
+                continue;
+            };
+            let sym = std::str::from_utf8(&symbol)
+                .unwrap_or("")
+                .trim_end_matches('\0');
+            if !retry {
+                // A position always belongs to a listed symbol. The admission
+                // task registers its liquidation price before publishing the request.
+                let sym_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
+                let liq_ticks = pending_meta.get(&order_id).map_or(0, |m| m.liq_price_ticks);
+                remember_runtime_order(
+                    &order_meta_cache,
+                    order_id,
+                    participant_id as i64,
+                    0.0, // liq orders: no quote-asset freeze
+                    sym_rules.lots_to_quantity(quantity_lots),
+                    side,
+                    symbol,
+                    0, // liq close side has no margin reservation
+                    lightning_model::TimeInForce::IOC,
+                    None, // system order
+                );
+                if liq_ticks != 0 {
+                    req = req.with_forced_liquidation();
+                    if let Some(mut m) = order_meta_cache.get_mut(&order_id) {
+                        m.liq_price_ticks = liq_ticks;
                     }
                 }
-                _ => {} // liquidation ring carries only NewOrder
             }
+            let refused = match order_pubs.get_mut(sym) {
+                Some(pub_) => match if oms_mode {
+                    pub_.try_publish_new_order(&req)
+                } else {
+                    pub_.publish_new_order(&req)
+                } {
+                    Ok(()) => {
+                        did_work = true;
+                        None
+                    }
+                    Err(error @ (TransportError::BackPressured | TransportError::Disconnected)) if oms_mode => {
+                        pending_priority = Some(req);
+                        if !reported_priority_backpressure && matches!(error, TransportError::BackPressured) {
+                            tracing::warn!(order_id, sym, "OMS priority publication backpressured; keeping order for retry");
+                            reported_priority_backpressure = true;
+                        }
+                        break;
+                    }
+                    Err(TransportError::Closed) if oms_mode => {
+                        tracing::error!(order_id, sym, "OMS priority publication to matching closed");
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "liq-ring publish failed for order {order_id} ({sym}): {e:?}"
+                        );
+                        Some(OrderReason::SystemBusy)
+                    }
+                },
+                None => {
+                    tracing::error!(
+                        "liq-ring: no order publisher for symbol '{sym}' (order {order_id})"
+                    );
+                    Some(OrderReason::InvalidSymbol)
+                }
+            };
+            if let Some(reason) = refused {
+                refuse_unpublished_order(
+                    order_id,
+                    &pending_meta,
+                    &order_meta_cache,
+                    &risk_engine_send,
+                    &persist_local_rejection,
+                    reason,
+                );
+            }
+            if oms_mode && !aeron_cmd_rx.is_empty() { break; }
         }
         for _ in 0..counter_forward_drain_budget {
             let Some(msg) = counter_forward_cmd_sub.as_mut().and_then(|sub| sub.poll()) else {
@@ -590,11 +607,26 @@ pub(crate) fn run_order_send(
                         }
                     }
                 }
+                AeronCmd::LiquidationCancel(reqs) => {
+                    for req in &reqs {
+                        let id = req.order_id;
+                        let Some(order) = runtime_meta(&order_meta_cache, id) else { continue };
+                        let Some(publisher) = unpack_str16(&order.symbol)
+                            .and_then(|symbol| order_pubs.get_mut(symbol)) else { continue };
+                        if let Err(TransportError::Closed) = publisher.try_publish_cancel(req) {
+                            tracing::error!(id, "OMS liquidation cancel publication closed");
+                            std::process::exit(1);
+                        }
+                    }
+                }
                 AeronCmd::BatchNewOrder(reqs) => {
                     for req in &reqs {
                         submit_local(req, &mut order_pubs);
                     }
                 }
+            }
+            if oms_mode && (pending_priority.is_some() || !liq_cmd_rx.is_empty()) {
+                break;
             }
         }
         idle.idle(did_work);

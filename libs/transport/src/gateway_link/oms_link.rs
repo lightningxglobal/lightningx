@@ -2,7 +2,7 @@ use crate::aeron::aeron_channels::order_update_stream_for_desk;
 use thiserror::Error;
 
 const VERSION: u8 = 2;
-const HEADER_LEN: usize = 40;
+pub(super) const HEADER_LEN: usize = 40;
 pub const MAX_PAYLOAD: usize = 64 * 1024;
 pub const MAX_REST_PAYLOAD: usize = 1024 * 1024;
 
@@ -198,6 +198,12 @@ impl<'a> Frame<'a> {
     }
 
     pub(super) fn encode_into(&self, bytes: &mut [u8]) {
+        let (header, payload) = bytes.split_at_mut(HEADER_LEN);
+        self.encode_header(header);
+        payload.copy_from_slice(self.payload);
+    }
+
+    pub(super) fn encode_header(&self, bytes: &mut [u8]) {
         let route = self.route;
         bytes[0] = VERSION;
         bytes[1] = self.kind as u8;
@@ -207,7 +213,20 @@ impl<'a> Frame<'a> {
         bytes[20..28].copy_from_slice(&route.request_id.to_le_bytes());
         bytes[28..36].copy_from_slice(&route.user_id.to_le_bytes());
         bytes[36..40].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
-        bytes[HEADER_LEN..].copy_from_slice(self.payload);
+    }
+
+    pub(super) fn length_from_header(bytes: &[u8]) -> Option<usize> {
+        let header = bytes.first_chunk::<HEADER_LEN>()?;
+        if header[0] != VERSION {
+            return None;
+        }
+        let kind = FrameKind::try_from(header[1]).ok()?;
+        let len = u32::from_le_bytes(header[36..40].try_into().unwrap()) as usize;
+        let limit = match kind {
+            FrameKind::RestRequest | FrameKind::RestReply => MAX_REST_PAYLOAD,
+            _ => MAX_PAYLOAD,
+        };
+        (len <= limit).then_some(HEADER_LEN + len)
     }
 
     pub fn decode(bytes: &'a [u8]) -> Result<Self, RouteError> {

@@ -40,9 +40,9 @@ pub(super) async fn handle_admin_set_config(
         },
     };
     if let Err(e) = sqlx::query(
-        "INSERT INTO exchange_config (symbol, trading_halted, maker_fee_bps, taker_fee_bps, updated_by)
-         VALUES ($1, $2, $3, $4, 'admin')
-         ON CONFLICT (symbol) DO UPDATE SET
+        "INSERT INTO exchange_config (instrument_id, trading_halted, maker_fee_bps, taker_fee_bps, updated_by)
+         VALUES (instrument_id_of($1), $2, $3, $4, 'admin')
+         ON CONFLICT (instrument_id) DO UPDATE SET
             trading_halted = EXCLUDED.trading_halted,
             maker_fee_bps = EXCLUDED.maker_fee_bps,
             taker_fee_bps = EXCLUDED.taker_fee_bps,
@@ -214,10 +214,7 @@ pub(super) async fn handle_admin_force_close(
             liq_price_ticks: 0,
         },
     );
-    if cmd_tx
-        .push(lightning_transport::AeronCmd::NewOrder(req_sbe))
-        .is_err()
-    {
+    if cmd_tx.push(req_sbe).is_err() {
         if let Some((_, meta)) = s.pending_meta.remove(&order_id) {
             let staged = crate::runtime::StagedPersistFrames::default();
             crate::runtime::release_rejected_reservation(
@@ -394,7 +391,6 @@ pub(super) async fn handle_debug_mark_price(
         evt.qty_lots =
             lightning_domain::risk::calc::liquidation_tranche_lots(evt.qty_lots, tranche_bps);
         use lightning_domain::risk::PositionSide;
-        use lightning_transport::AeronCmd;
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
         use std::sync::atomic::Ordering;
 
@@ -449,7 +445,7 @@ pub(super) async fn handle_debug_mark_price(
                 liq_rules.lots_to_quantity(evt.qty_lots),
             ),
         );
-        if cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
+        if cmd_tx.push(sbe_req).is_err() {
             if let Some((_, meta)) = s.pending_meta.remove(&order_id) {
                 let staged = crate::runtime::StagedPersistFrames::default();
                 crate::runtime::release_rejected_reservation(

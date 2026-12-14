@@ -9,6 +9,9 @@ use super::types::{
 };
 
 pub struct RiskEngine {
+    feed_marks: std::sync::OnceLock<Arc<super::mark_snapshot::FeedMarks>>,
+    // Selected by the account owner before trading starts; absent entries use cross margin.
+    isolated_markets: std::sync::OnceLock<std::collections::HashMap<i64, Vec<[u8; 16]>>>,
     pub accounts: DashMap<i64, AccountRiskState>,
     pub positions: DashMap<(i64, [u8; 16]), PositionRiskState>,
     pub mark_prices: DashMap<[u8; 16], i64>,
@@ -39,6 +42,17 @@ pub struct RiskEngine {
     /// the latest dispute is applied, the symbol counts as having no mark
     /// for transfers out and the account view. Liquidation ignores it.
     mark_disputes: DashMap<[u8; 16], (u64, bool)>,
+    /// OMS with an external liquidator: a mark change only records the mark. Positions are
+    /// valued from the marks when read (`refresh_admission`, `account_view`), so a price
+    /// change costs O(1) however many accounts hold the symbol.
+    lazy_valuation: std::sync::atomic::AtomicBool,
+    /// Bumped by every mark change in lazy mode; part of the per-account admission cache key.
+    mark_generation: AtomicU64,
+    /// The symbols a lazy-mode account can hold with their notional scale, so admission probes
+    /// them instead of walking the holder index, and reads their prices from the feed's atomics.
+    lazy_symbols: std::sync::OnceLock<Vec<([u8; 16], i64)>>,
+    /// Origin of the 16 ms buckets in the admission cache key.
+    started: Instant,
 }
 
 /// Where a symbol's mark last came from.
@@ -52,6 +66,7 @@ pub enum MarkSource {
 
 #[derive(Debug, Clone, Copy)]
 pub struct MarkState {
+    pub price_ticks: i64,
     pub notional_scale: i64,
     pub at: Instant,
     pub source: MarkSource,
@@ -60,8 +75,23 @@ pub struct MarkState {
 pub const DEFAULT_MARK_STALE_MS: u64 = 30_000;
 
 impl RiskEngine {
+    pub fn set_isolated_markets(&self, markets: impl IntoIterator<Item = (i64, [u8; 16])>)
+        -> Result<(), &'static str> {
+        let mut by_user = std::collections::HashMap::<i64, Vec<[u8; 16]>>::new();
+        for (user, symbol) in markets {
+            by_user.entry(user).or_default().push(symbol);
+        }
+        self.isolated_markets.set(by_user).map_err(|_| "margin modes already loaded")
+    }
+
+    pub fn is_isolated(&self, user: i64, symbol: &[u8; 16]) -> bool {
+        self.isolated_markets.get().and_then(|m| m.get(&user)).is_some_and(|symbols| symbols.contains(symbol))
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            isolated_markets: std::sync::OnceLock::new(),
+            feed_marks: std::sync::OnceLock::new(),
             accounts: DashMap::new(),
             positions: DashMap::new(),
             mark_prices: DashMap::new(),
@@ -71,7 +101,31 @@ impl RiskEngine {
             mark_updated_symbols: DashMap::new(),
             mark_stale_after_ms: AtomicU64::new(DEFAULT_MARK_STALE_MS),
             mark_disputes: DashMap::new(),
+            lazy_valuation: std::sync::atomic::AtomicBool::new(false),
+            mark_generation: AtomicU64::new(0),
+            lazy_symbols: std::sync::OnceLock::new(),
+            started: Instant::now(),
         })
+    }
+
+    pub fn attach_feed_marks(&self, marks: Arc<super::mark_snapshot::FeedMarks>) -> Result<(), &'static str> {
+        self.feed_marks.set(marks).map_err(|_| "mark feed already attached")
+    }
+
+    /// Switch to valuing positions from the marks when read. Call once at start-up, before
+    /// any mark arrives; the stored per-position and per-account uPnL then stay as the last
+    /// fill left them (consistent with each other, not current).
+    pub fn enable_lazy_valuation(&self, symbols: Vec<([u8; 16], i64)>) {
+        let _ = self.lazy_symbols.set(symbols);
+        self.lazy_valuation.store(true, Ordering::Relaxed);
+    }
+
+    pub fn lazy_valuation(&self) -> bool {
+        self.lazy_valuation.load(Ordering::Relaxed)
+    }
+
+    pub fn has_feed_marks(&self) -> bool {
+        self.feed_marks.get().is_some()
     }
 
     /// Returns the current insurance fund balance in cents.
@@ -204,6 +258,7 @@ fn compute_position_update(
                 maintenance_margin: maint,
                 liquidation_price_ticks: liq,
                 bankruptcy_price_ticks: bkrpt,
+                liquidation_remainder: None,
                 leverage,
             }),
             0,
@@ -213,6 +268,7 @@ fn compute_position_update(
 
     let mut updated = pos.clone();
     updated.mark_price_ticks = fill_price_ticks;
+    updated.liquidation_remainder = None;
 
     if pos.side == fill_side {
         // Adding to same-side position — weighted-average entry price for
@@ -281,6 +337,7 @@ fn compute_position_update(
                 maintenance_margin: maint,
                 liquidation_price_ticks: liq,
                 bankruptcy_price_ticks: bkrpt,
+                liquidation_remainder: None,
                 leverage,
             }),
             released_margin,
@@ -296,7 +353,8 @@ fn compute_position_update(
         let exit_value =
             calc::calc_notional_atoms(fill_price_ticks, close_qty, notional_scale) as i128;
         let realized_pnl = sign * (exit_value - released_cost as i128);
-        let released_margin = pos.initial_margin * close_qty / pos.qty_lots;
+        let released_margin =
+            (i128::from(pos.initial_margin) * i128::from(close_qty) / i128::from(pos.qty_lots)) as i64;
 
         updated.qty_lots = pos.qty_lots - close_qty;
         updated.cost_atoms = pos.cost_atoms - released_cost;
@@ -326,15 +384,16 @@ fn refresh_risk_fields(
 }
 
 fn refresh_unrealized_pnl(pos: &mut PositionRiskState, notional_scale: i64) {
-    pos.unrealized_pnl = calc::calc_unrealized_pnl_atoms(
+    pos.unrealized_pnl = calc::pnl_from_cost_atoms(
         pos.side,
         pos.qty_lots,
-        pos.entry_price_ticks,
+        pos.cost_atoms,
         pos.mark_price_ticks,
         notional_scale,
     );
 }
 
+pub use fills::AdlClose;
 pub use restore::{hydrate_values, restore_account};
 pub use transfer::AccountView;
 

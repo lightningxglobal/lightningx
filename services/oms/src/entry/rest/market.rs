@@ -33,13 +33,13 @@ pub(super) async fn handle_tickers(State(s): State<AppState>) -> impl IntoRespon
     }
 
     let rows = sqlx::query(
-        "SELECT symbol,
-                MAX(price) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') AS high_24h,
-                MIN(price) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') AS low_24h,
-                SUM(quantity) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') AS vol_24h,
-                (SELECT price FROM trades t2 WHERE t2.symbol = t.symbol ORDER BY created_at DESC LIMIT 1) AS last_price,
-                (SELECT price FROM trades t3 WHERE t3.symbol = t.symbol AND t3.created_at > NOW() - INTERVAL '24 hours' ORDER BY created_at ASC LIMIT 1) AS open_24h
-         FROM trades t GROUP BY symbol ORDER BY symbol",
+        "SELECT s.symbol,
+                MAX(t.price) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours') AS high_24h,
+                MIN(t.price) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours') AS low_24h,
+                SUM(t.quantity) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours') AS vol_24h,
+                (SELECT price FROM trades t2 WHERE t2.instrument_id = t.instrument_id ORDER BY created_at DESC LIMIT 1) AS last_price,
+                (SELECT price FROM trades t3 WHERE t3.instrument_id = t.instrument_id AND t3.created_at > NOW() - INTERVAL '24 hours' ORDER BY created_at ASC LIMIT 1) AS open_24h
+         FROM trades t JOIN symbols s ON s.instrument_id = t.instrument_id GROUP BY s.symbol, t.instrument_id ORDER BY s.symbol",
     )
     .fetch_all(s.db.as_ref()).await;
 
@@ -97,7 +97,7 @@ pub(super) async fn handle_klines(
          FROM (
            SELECT open_time, open, high, low, close, volume
            FROM klines
-           WHERE symbol = $1 AND interval = $2
+           WHERE instrument_id = (SELECT instrument_id FROM symbols WHERE symbol = $1) AND interval = $2
            ORDER BY open_time DESC
            LIMIT $3
          ) sub

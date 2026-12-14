@@ -47,7 +47,7 @@ fn payload(
     OrderUpsertV2Payload {
         id,
         user_id: user,
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trading_account_no: 0,
         side,
         order_type: 1,
@@ -57,7 +57,6 @@ fn payload(
         status,
         reason,
         client_order_id_len: 0,
-        _pad: [0; 6],
         price_atoms: 5_000_000_000_000,
         quantity_atoms: 1_000_000,
         filled_atoms,
@@ -158,9 +157,9 @@ async fn fill(
     at_ms: i64,
 ) {
     sqlx::query(
-        "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side, price_atoms,
+        "INSERT INTO fills (instrument_id, trade_id, liquidity, order_id, user_id, side, price_atoms,
                             quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 5000000000000, 1000000, -2500, 150000000,
+         VALUES (instrument_id_of($1), $2, $3, $4, $5, $6, 5000000000000, 1000000, -2500, 150000000,
                  to_timestamp($7::double precision / 1000))",
     )
     .bind(symbol)

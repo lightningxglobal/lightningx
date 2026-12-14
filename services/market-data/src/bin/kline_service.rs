@@ -180,9 +180,9 @@ async fn db_writer(pool: PgPool, mut rx: mpsc::UnboundedReceiver<Bar>) {
     while let Some(bar) = rx.recv().await {
         let result = sqlx::query(
             "INSERT INTO klines
-               (symbol, interval, open_time, open, high, low, close, volume, close_time, trade_count)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (symbol, interval, open_time) DO UPDATE
+               (instrument_id, interval, open_time, open, high, low, close, volume, close_time, trade_count)
+             VALUES (instrument_id_of($1), $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (instrument_id, interval, open_time) DO UPDATE
              SET high        = GREATEST(klines.high, EXCLUDED.high),
                  low         = LEAST(klines.low, EXCLUDED.low),
                  close       = EXCLUDED.close,

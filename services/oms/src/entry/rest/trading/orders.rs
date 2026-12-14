@@ -129,7 +129,7 @@ pub(crate) async fn handle_orders(
 
     let statuses: Option<Vec<i16>> = statuses.map(|codes| codes.to_vec());
     let orders = sqlx::query_as::<_, DbOrder>(
-        "SELECT * FROM orders WHERE user_id = $1 AND ($2::text IS NULL OR symbol = $2)
+        "SELECT * FROM orders_readable WHERE user_id = $1 AND ($2::text IS NULL OR symbol = $2)
            AND ($3::bigint IS NULL OR id = $3) AND ($4::smallint[] IS NULL OR status = ANY($4))
          ORDER BY created_at DESC LIMIT $5",
     )
@@ -373,7 +373,7 @@ pub(crate) async fn handle_place_order(
         };
         let known = match live {
             Ok(None) => sqlx::query_as::<_, DbOrder>(
-                "SELECT * FROM orders WHERE user_id=$1 AND client_order_id=$2",
+                "SELECT * FROM orders_readable WHERE user_id=$1 AND client_order_id=$2",
             )
             .bind(user_id)
             .bind(client_order_id)
@@ -877,7 +877,7 @@ pub(crate) async fn handle_place_order(
                 .await;
         }
 
-        return match sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE id=$1")
+        return match sqlx::query_as::<_, DbOrder>("SELECT * FROM orders_readable WHERE id=$1")
             .bind(db_order_id)
             .fetch_one(s.db.as_ref())
             .await
@@ -1063,7 +1063,7 @@ async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::r
     let order_row = sqlx::query(
         "SELECT symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
                 price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
-                filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+                filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
          WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
     )
     .bind(order_id)
@@ -1243,12 +1243,12 @@ async fn cancel_all_orders(
         let query_str = if symbol_filter.is_some() {
             "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
                 price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
-                filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+                filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
              WHERE user_id = $1 AND symbol = $2 AND status IN (1, 2, 3)"
         } else {
             "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
                 price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
-                filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+                filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
              WHERE user_id = $1 AND status IN (1, 2, 3)"
         };
         let mut q = sqlx::query_as::<_, OpenOrder>(query_str).bind(user_id);
@@ -1443,9 +1443,9 @@ mod client_order_id_tests {
         .unwrap();
         let order_id = 960_000_000_000 + uid;
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                  price_atoms, quantity_atoms, filled_atoms, client_order_id)
-             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 4, $3, 1000000, 1000000, 'K')",
+             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, 4, $3, 1000000, 1000000, 'K')",
         )
         .bind(order_id)
         .bind(uid)
@@ -2054,9 +2054,9 @@ mod fills_tests {
         let (uid, other) = (users[0], users[1]);
         let base = 962_000_000_000 + uid * 10;
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                  price_atoms, quantity_atoms, filled_atoms, client_order_id)
-             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 4, 5000000000000, 1000000, 1000000, 'F1')",
+             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, 4, 5000000000000, 1000000, 1000000, 'F1')",
         )
         .bind(base)
         .bind(uid)
@@ -2070,9 +2070,9 @@ mod fills_tests {
             (base + 2, 2, base + 8, other, 1, 1_700_000_005),
         ] {
             sqlx::query(
-                "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side, price_atoms,
+                "INSERT INTO fills (instrument_id, trade_id, liquidity, order_id, user_id, side, price_atoms,
                                     quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
-                 VALUES ('BTC_USDT', $1, $2, $3, $4, $5, 5000000000000, 1000000, -2500, 150000000, to_timestamp($6))",
+                 VALUES (instrument_id_of('BTC_USDT'), $1, $2, $3, $4, $5, 5000000000000, 1000000, -2500, 150000000, to_timestamp($6))",
             )
             .bind(trade)
             .bind(liquidity)

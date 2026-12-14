@@ -58,9 +58,9 @@ async fn seed_account_atoms(
 async fn seed_open_order(pg: &PgPool, user_id: i64) -> i64 {
     let id = (Uuid::new_v4().as_u128() % i64::MAX as u128) as i64;
     sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                              price_atoms, quantity_atoms, status)
-         VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, 10000000000, 100000000, 3)",
+         VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, 10000000000, 100000000, 3)",
     )
     .bind(id)
     .bind(user_id)

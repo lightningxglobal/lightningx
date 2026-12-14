@@ -119,14 +119,13 @@ fn wait_for<T>(what: &str, timeout: Duration, mut probe: impl FnMut() -> Option<
 
 fn frame(seq: u64) -> PersistFrame {
     let mut f = PersistFrame::trade_insert_v2(TradeInsertV2Payload {
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trade_id: (ORDER_ID_BASE + seq as i64) as u64,
         buy_order_id: ORDER_ID_BASE + seq as i64,
         sell_order_id: ORDER_ID_BASE + seq as i64 + 1_000_000,
         price_atoms: (100 + seq as i64) * 100_000_000,
         quantity_atoms: 100_000,
         taker_side: 1,
-        _pad: [0; 7],
         ts_ms: 1_700_000_000_000 + seq as i64,
     });
     f.publisher_id = PUBLISHER_ID;

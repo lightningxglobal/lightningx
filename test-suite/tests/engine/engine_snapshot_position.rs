@@ -139,14 +139,14 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
+    sqlx::query("DELETE FROM engine_snapshots WHERE instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await
         .expect("clear snapshots");
     let last_seq = |pg: sqlx::PgPool| async move {
         sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT MAX(snapshot_seq) FROM engine_snapshots WHERE symbol = $1",
+            "SELECT MAX(snapshot_seq) FROM engine_snapshots_readable WHERE symbol = $1",
         )
         .bind(SYMBOL)
         .fetch_one(&pg)
@@ -416,7 +416,7 @@ async fn restart_after_snapshots_under_load_applies_every_order_once() {
             "too few: buys ran twice"
         },
     );
-    sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
+    sqlx::query("DELETE FROM engine_snapshots WHERE instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await
@@ -432,8 +432,9 @@ async fn a_snapshot_tagged_with_the_archive_position_is_never_loaded() {
     lightning_infra::db::run_migrations(&pg)
         .await
         .expect("migrations");
-    const SYM: &str = "SNAPPOS_KIND_TEST";
-    sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
+    const SYM: &str = "SNAPPOSKIND_USDT";
+    lightning_infra::db::register_instrument(&pg, SYM).await.expect("register symbol");
+    sqlx::query("DELETE FROM engine_snapshots WHERE instrument_id = instrument_id_of($1)")
         .bind(SYM)
         .execute(&pg)
         .await
@@ -455,8 +456,8 @@ async fn a_snapshot_tagged_with_the_archive_position_is_never_loaded() {
     // takes its default, 0 (archive recorded position).
     sqlx::query(
         "INSERT INTO engine_snapshots
-            (symbol, snapshot_seq, journal_recording_id, journal_position, order_count, payload)
-         VALUES ($1, 99, 4, 2000, 0, $2)",
+            (instrument_id, snapshot_seq, journal_recording_id, journal_position, order_count, payload)
+         VALUES (instrument_id_of($1), 99, 4, 2000, 0, $2)",
     )
     .bind(SYM)
     .bind(lightning_matching_core::recovery::engine_snapshot::serialize(&snap))
@@ -473,7 +474,7 @@ async fn a_snapshot_tagged_with_the_archive_position_is_never_loaded() {
         "the archive-position row must be skipped"
     );
 
-    sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1")
+    sqlx::query("DELETE FROM engine_snapshots WHERE instrument_id = instrument_id_of($1)")
         .bind(SYM)
         .execute(&pg)
         .await

@@ -173,3 +173,11 @@
 - 异常：约 1/3 的运行里工作线程和投影线程几乎停摆（ops 仅数千），原因未查清；88 当时负载 ≈3.5（桌面进程 localsearch）。需在安静机器上重测。
 - 下一步：等用户定方案——(a) 工作线程读取时按原子价格槽位现算（深改风险引擎）；(b) 记作批准的例外，配上限与监控。
 - 相关：ADL 护栏已修（e0ef038），资金守恒测试已加（4a735fe）。
+
+## P-025 持久化帧用 instrument_id 之后的遗留（2026-12-14，分支 fix/liquidator-blockers）
+- 状态：持仓 upsert/delete 和订单 upsert 三种帧已改用 2 字节 instrument_id（代码版本 d5fbdc4，88 全集 1196/0，被忽略的 PG/Redis/Aeron 测试、indexed_trigger 端到端、冒烟 9/9 均过）。以下未做：
+  1. 成交、成交明细、撮合事件、资金费结算等其他帧仍带 16 字节 symbol 文本，没有改。
+  2. 没有任何程序自动分配 `symbols.instrument_id`（迁移 050 只加列和保护触发器）；新币种要人工写入，OMS 在 SYMBOLS 里有币种没 id 时拒绝启动。需要决定谁来分配（admin 服务或迁移）。
+  3. pg-writer/redis-writer 每 2 秒重载 id 表；新币种上线到重载之间到达的帧会被跳过并计数（skip 计数 payload_decode_failed / upsert_empty_string）。OMS 要求启动时已有 id，通常不会撞上，但没有专门测。
+  4. 本次改动后没有重跑 100 万持仓者的性能对比（帧变小、OMS 发帧多一次小表查找，预期不增加延迟，未量化）。
+- 下一步：等用户决定是否把其余帧也改成 id、以及谁来分配 id。

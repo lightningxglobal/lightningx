@@ -1,5 +1,6 @@
 pub mod aeron;
 pub mod gateway_link;
+pub mod trace;
 pub mod tracer;
 pub mod wire;
 

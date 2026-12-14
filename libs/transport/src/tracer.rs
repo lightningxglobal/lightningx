@@ -51,9 +51,9 @@ pub const MS_LIQ_FILL_RECV: i32 = (8_i32 << 16) | 52; // liq fill received by on
 
 // Wire format constants (same as marketlink).
 const MSG_TYPE_CHECKPOINT: i32 = 6;
-const MSG_TYPE_SCENARIO: i32 = 8;
+pub(crate) const MSG_TYPE_SCENARIO: i32 = 8;
 const MSG_TYPE_GROUP: i32 = 11;
-const PLACE_HOLDER: u8 = 25;
+pub(crate) const PLACE_HOLDER: u8 = 25;
 const TAG_ID_SYMBOL: i16 = 47; // LPS MetSymbol tag
 
 /// Shared tag used for all exchange checkpoints — the order symbol could be added
@@ -144,14 +144,14 @@ pub fn spawn_tracer(
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
-fn now_ns() -> i64 {
+pub(crate) fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
 }
 
-fn wait_for_pub(client: &AeronClient, channel: &str, stream_id: i32) -> Option<Publisher> {
+pub(crate) fn wait_for_pub(client: &AeronClient, channel: &str, stream_id: i32) -> Option<Publisher> {
     let pub_ = client.add_publication(channel, stream_id).ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
     loop {
@@ -203,7 +203,7 @@ fn drain_loop(
 }
 
 #[inline]
-fn serialize_checkpoint(
+pub(crate) fn serialize_checkpoint(
     buf: &mut [u8; 600],
     instance_id: i32,
     milestone_id: i32,
@@ -356,7 +356,7 @@ fn publish_scenario(pub_: &Publisher, instance_id: i32) {
     let _ = pub_.claim_and_write(p, |claim| claim.copy_from_slice(&buf[..p]));
 }
 
-fn publish_group(pub_: &Publisher, instance_id: i32) {
+pub(crate) fn publish_group(pub_: &Publisher, instance_id: i32) {
     let mut buf = [0u8; 128];
     let mut p = 0usize;
 

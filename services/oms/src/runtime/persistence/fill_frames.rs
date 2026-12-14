@@ -56,14 +56,13 @@ pub(crate) fn fill_payload(
     ts_ms: i64,
 ) -> FillInsertPayload {
     FillInsertPayload {
-        symbol,
+        instrument_id: lightning_transport::wire::instruments::id_of(&symbol),
         trade_id,
         order_id,
         user_id,
         trading_account_no: 0,
         side: side.code(),
         liquidity: liquidity.code(),
-        _pad: [0; 4],
         price_atoms: atoms(price),
         quantity_atoms: atoms(qty),
         fee_atoms,
@@ -83,14 +82,13 @@ pub(crate) fn trade_payload(e: &SettleTradeEntry, ts_ms: i64) -> TradeInsertV2Pa
         Side::Sell => (e.maker_id, e.taker_id),
     };
     TradeInsertV2Payload {
-        symbol: e.symbol,
+        instrument_id: lightning_transport::wire::instruments::id_of(&e.symbol),
         trade_id: e.sequence,
         buy_order_id,
         sell_order_id,
         price_atoms: atoms(e.price),
         quantity_atoms: atoms(e.qty),
         taker_side: e.side.code(),
-        _pad: [0; 7],
         ts_ms,
     }
 }
@@ -146,7 +144,7 @@ mod tests {
             1_700_000_000_123,
         );
         let (symbol, trade_id, order_id, user_id, account) = (
-            p.symbol,
+            lightning_transport::wire::instruments::symbol_of(p.instrument_id).unwrap(),
             p.trade_id,
             p.order_id,
             p.user_id,
@@ -193,7 +191,7 @@ mod tests {
             buy.ts_ms,
         );
         assert_eq!((id, buy_id, sell_id, side, ts), (17, 600, 500, 1, 5));
-        let (price, qty, symbol) = (buy.price_atoms, buy.quantity_atoms, buy.symbol);
+        let (price, qty, symbol) = (buy.price_atoms, buy.quantity_atoms, lightning_transport::wire::instruments::symbol_of(buy.instrument_id).unwrap());
         assert_eq!((price, qty, symbol), (5_000_000_000_000, 1_000_000, btc()));
         let sell = trade_payload(
             &SettleTradeEntry {

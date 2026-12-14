@@ -1,8 +1,197 @@
 use super::*;
+use crate::risk::AdlReservation;
 use lightning_model::Side;
 use smallvec::SmallVec;
 
 impl RiskEngine {
+    /// Called under the owner's user lock after checking that the account
+    /// has no outstanding matching orders.
+    pub fn try_reserve_adl_account(&self, user_id: i64, reservation: AdlReservation) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(mut account) = self.accounts.get_mut(&user_id) else { return false };
+        if account.adl_reserved() || account.order_margin.load(Relaxed) != 0 {
+            return false;
+        }
+        account.adl_reservation = Some(Box::new(reservation));
+        true
+    }
+
+    /// The caller holds the user's lock and has resolved this exact leg.
+    pub fn release_adl_account(&self, user_id: i64, reservation: AdlReservation) -> bool {
+        let Some(mut account) = self.accounts.get_mut(&user_id) else { return false };
+        if account.adl_reservation.as_deref() != Some(&reservation) {
+            return false;
+        }
+        account.adl_reservation = None;
+        true
+    }
+
+    pub fn adl_reservation(&self, user_id: i64) -> Option<AdlReservation> {
+        self.accounts.get(&user_id)?.adl_reservation.as_deref().copied()
+    }
+
+    pub fn adl_account_reserved(&self, user_id: i64) -> bool {
+        self.accounts.get(&user_id).is_some_and(|account| account.adl_reserved())
+    }
+
+    pub fn record_liquidation_remainder(
+        &self,
+        user_id: i64,
+        symbol: [u8; 16],
+        side: PositionSide,
+        remainder: crate::risk::LiquidationRemainder,
+    ) {
+        if let Some(mut position) = self.positions.get_mut(&(user_id, symbol)) {
+            if position.side == side && remainder.qty_lots > 0 && remainder.order_id != 0 {
+                let remainder = Some(crate::risk::LiquidationRemainder {
+                    qty_lots: remainder.qty_lots.min(position.qty_lots),
+                    ..remainder
+                });
+                if position.liquidation_remainder == remainder { return; }
+                position.liquidation_remainder = remainder;
+                drop(position);
+                // The OMS serializes this with account snapshots and IOC admission.
+                // A price update using an older snapshot must not replace this ADL source.
+                if let Some(account) = self.accounts.get(&user_id) {
+                    account.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    fn exposed_users(&self) -> Vec<i64> {
+        let mut users: Vec<_> = self.positions.iter().map(|p| p.key().0).collect();
+        users.sort_unstable();
+        users.dedup();
+        users
+    }
+
+    /// The status admission assigns the user from the live marks, or None when the account is
+    /// absent or in a status admission leaves alone (Liquidating, Liquidated, Bankruptcy).
+    /// Cost: O(symbols + the user's positions); no lock is held across reads.
+    fn admission_status(&self, uid: i64) -> Option<RiskStatus> {
+        let (cash, used, maintenance) = {
+            let acct = self.accounts.get(&uid)?;
+            if !matches!(acct.status, RiskStatus::Normal | RiskStatus::MarginCall | RiskStatus::LiquidationPending) {
+                return None;
+            }
+            (acct.cash(), acct.used_margin, acct.maintenance_margin)
+        };
+        let mut eligible = true;
+        let (mut upnl, mut isolated_equity, mut isolated_maintenance, mut isolated_used) = (0i128, 0i128, 0i128, 0i128);
+        let mut isolated_status = RiskStatus::Normal;
+        let mut held_any = false;
+        let stale_ms = self.mark_stale_after_ms.load(Ordering::Relaxed);
+        // Lazy mode with a feed reads prices from the feed's atomic slots only: no map lock,
+        // no allocation, nothing the projection thread could hold.
+        let lazy_feed = self.feed_marks.get().filter(|_| self.lazy_valuation())
+            .zip(self.lazy_symbols.get());
+        let now_ms = lazy_feed.map(|(feed, _)| feed.clock.timestamp(Instant::now()));
+        let held: SmallVec<[([u8; 16], i64); 8]> = match lazy_feed {
+            Some((_, symbols)) => symbols.iter().copied().collect(),
+            None => self.held_symbols(uid).into_iter().map(|symbol| (symbol, 0)).collect(),
+        };
+        for (symbol, scale) in held {
+            let Some(p) = self.positions.get(&(uid, symbol)).map(|p| p.clone()) else { continue };
+            held_any = true;
+            let mark = match lazy_feed {
+                Some((feed, _)) => {
+                    let quote = feed.quote(&symbol);
+                    eligible &= quote.zip(now_ms).is_some_and(|(q, now)| q.eligible_price(now, stale_ms).is_some());
+                    quote.and_then(|q| q.price_ticks).map(|price| MarkState {
+                        price_ticks: price, notional_scale: scale, at: Instant::now(), source: MarkSource::Posted })
+                }
+                None => {
+                    let mark = self.mark_updated_symbols.get(&symbol).map(|m| *m);
+                    eligible &= mark.is_some_and(|mark| mark.source == MarkSource::Posted
+                        && mark.at.elapsed().as_millis() <= u128::from(stale_ms)
+                        && self.feed_projection_is_current(&symbol, mark.price_ticks)
+                        && !self.mark_disputed(&symbol));
+                    mark
+                }
+            };
+            let pnl = match mark {
+                Some(mark) => calc::pnl_from_cost_atoms(p.side, p.qty_lots, p.cost_atoms, mark.price_ticks, mark.notional_scale),
+                None => p.unrealized_pnl,
+            };
+            upnl += i128::from(pnl);
+            if self.is_isolated(uid, &symbol) {
+                let equity = i128::from(p.initial_margin) + i128::from(pnl);
+                let maint = i128::from(p.maintenance_margin);
+                isolated_equity += equity;
+                isolated_maintenance += maint;
+                isolated_used += i128::from(p.initial_margin);
+                let status = crate::risk::assessment::margin_status(equity, maint);
+                if status.to_u8() > isolated_status.to_u8() {
+                    isolated_status = status;
+                }
+            }
+        }
+        if !held_any {
+            return None;
+        }
+        if !eligible {
+            return Some(RiskStatus::LiquidationPending);
+        }
+        let cross_status = if i128::from(used) <= isolated_used {
+            RiskStatus::Normal
+        } else {
+            crate::risk::assessment::margin_status(i128::from(cash) + upnl - isolated_equity,
+                i128::from(maintenance) - isolated_maintenance)
+        };
+        let status = if isolated_status.to_u8() > cross_status.to_u8() { isolated_status } else { cross_status };
+        Some(match status {
+            RiskStatus::Bankruptcy => RiskStatus::LiquidationPending,
+            other => other,
+        })
+    }
+
+    /// Brings one user's stored status to what admission assigns from the live marks. Called
+    /// where the status is read (order entry, transfers, account views) in lazy mode, and for
+    /// every holder by [`Self::update_external_admission`] otherwise.
+    pub fn refresh_admission(&self, uid: i64) {
+        self.refresh_admission_with(uid, true);
+    }
+
+    fn refresh_admission_with(&self, uid: i64, cached: bool) {
+        // Evaluated again when a mark changed or 16 ms passed (the old sweep ran every 10 ms),
+        // and whenever the status moved. One shared-lock read and one clock read otherwise.
+        let bucket = (self.started.elapsed().as_millis() >> 4) as u64 & 0xFFFF;
+        let moved = self.mark_generation.load(Ordering::Relaxed)
+            .wrapping_add(self.feed_marks.get().map_or(0, |feed| feed.snapshots.version()));
+        let key = |status: RiskStatus| 1 | (moved & 0xFF_FFFF) << 8
+            | bucket << 32 | u64::from(status.to_u8()) << 48;
+        if cached && let Some(acct) = self.accounts.get(&uid)
+            && acct.admission_key.load(Ordering::Relaxed) == key(acct.status)
+        {
+            return;
+        }
+        let Some(status) = self.admission_status(uid) else { return };
+        // No change takes only the shared lock.
+        if let Some(acct) = self.accounts.get(&uid)
+            && acct.status == status
+        {
+            acct.admission_key.store(key(status), Ordering::Relaxed);
+            return;
+        }
+        let Some(mut acct) = self.accounts.get_mut(&uid) else { return };
+        if matches!(acct.status, RiskStatus::Normal | RiskStatus::MarginCall | RiskStatus::LiquidationPending) {
+            acct.status = status;
+        }
+    }
+
+    /// Account admission remains with the OMS when a separate liquidator owns
+    /// the decision to send IOC orders. Walks every holder, so the OMS uses it only
+    /// without lazy valuation; with it each user is refreshed where the status is read.
+    pub fn update_external_admission(&self) {
+        let mut users: Vec<i64> = self.positions.iter().map(|p| p.key().0).collect();
+        users.sort_unstable();
+        users.dedup();
+        for uid in users {
+            self.refresh_admission_with(uid, false);
+        }
+    }
+
     /// S6.3 — leverage risk tiers: bigger total notional ⇒ less leverage
     /// allowed. `add_notional_atoms` is the incoming order's notional;
     /// the user's CURRENT position notional (at its mark) counts toward
@@ -46,7 +235,7 @@ impl RiskEngine {
             .filter(|uid| {
                 self.accounts
                     .get(uid)
-                    .map(|a| a.status == RiskStatus::Bankruptcy)
+                    .map(|a| a.status == RiskStatus::Bankruptcy && !a.liquidation_blocked)
                     .unwrap_or(false)
             })
             .filter_map(|uid| {
@@ -64,6 +253,7 @@ impl RiskEngine {
             let mut candidates: Vec<(i64, i64, i128)> = holders
                 .iter()
                 .filter(|uid| **uid != bankrupt_uid)
+                .filter(|uid| self.accounts.get(uid).is_none_or(|account| !account.liquidation_blocked))
                 .filter_map(|uid| {
                     let p = self.positions.get(&(*uid, symbol))?;
                     if p.side == b_side {
@@ -213,20 +403,82 @@ impl RiskEngine {
             // α=0.1 in integer: (1*new + 9*old) / 10
             (new_price_ticks + 9 * old) / 10
         };
-        self.apply_mark(symbol, mark_ticks, notional_scale, MarkSource::Depth);
+        self.apply_mark(symbol, mark_ticks, notional_scale, MarkSource::Depth, None);
     }
 
     /// Sets a posted mark as given, without smoothing: the poster sends an
     /// already-aggregated index. Otherwise as [`Self::update_mark_price`].
     pub fn set_mark_price(&self, symbol: [u8; 16], price_ticks: i64, notional_scale: i64) {
+        self.set_mark_price_at(symbol, price_ticks, notional_scale, None);
+    }
+
+    pub fn set_mark_price_at(&self, symbol: [u8; 16], price_ticks: i64, notional_scale: i64,
+        observed: Option<std::time::Instant>) {
         if price_ticks <= 0 {
             return;
         }
-        self.apply_mark(symbol, price_ticks, notional_scale, MarkSource::Posted);
+        self.apply_mark(symbol, price_ticks, notional_scale, MarkSource::Posted, observed);
+    }
+
+    /// Refresh the timestamp of an unchanged authoritative risk-feed quote.
+    pub fn refresh_mark_observation(&self, symbol: &[u8; 16], received: std::time::Instant) {
+        if let Some(mut mark) = self.mark_updated_symbols.get_mut(symbol) {
+            mark.at = received;
+        }
+    }
+
+    /// Only observations supplied by the mark feed are eligible for liquidation.
+    pub fn liquidation_mark_ticks(&self, symbol: &[u8; 16], max_age: std::time::Duration) -> Option<i64> {
+        let mark = *self.mark_updated_symbols.get(symbol)?;
+        (mark.at.elapsed() <= max_age
+            && !(mark.source == MarkSource::Posted && self.is_stale(&mark))
+            && self.feed_projection_is_current(symbol, mark.price_ticks)
+            && !self.mark_disputed(symbol)
+            && mark.price_ticks > 0).then_some(mark.price_ticks)
+    }
+
+    /// Ordinary forced liquidation can continue from the last accepted feed quote.
+    pub fn last_posted_mark_ticks(&self, symbol: &[u8; 16]) -> Option<i64> {
+        if let Some(feed) = self.feed_marks.get() {
+            return feed.quote(symbol)?.price_ticks;
+        }
+        let mark = self.mark_updated_symbols.get(symbol)?;
+        (mark.source == MarkSource::Posted && mark.price_ticks > 0).then_some(mark.price_ticks)
+    }
+
+    pub(super) fn feed_projection_is_current(&self, symbol: &[u8; 16], price_ticks: i64) -> bool {
+        self.feed_marks.get().is_none_or(|feed| {
+            feed.eligible_price(symbol, self.mark_stale_after_ms.load(std::sync::atomic::Ordering::Relaxed))
+                == Some(price_ticks)
+        })
+    }
+
+    /// Called by the single auxiliary projection task, before its admission pass.
+    pub fn apply_feed_projection(&self, symbol: [u8; 16], notional_scale: i64) {
+        let Some(feed) = self.feed_marks.get() else { return };
+        let Some(quote) = feed.quote(&symbol) else { return };
+        let Some(price) = quote.price_ticks else { return };
+        let Some(at) = feed.clock.instant(quote.observed_ms) else { return };
+        let projected = self.mark_updated_symbols.get(&symbol).map(|mark| *mark);
+        let current = projected.is_some_and(|mark| mark.source == MarkSource::Posted && mark.price_ticks == price);
+        let epoch = if current { self.mark_dispute_epoch(&symbol) } else { self.dispute_mark(symbol) };
+        if !current {
+            self.set_mark_price_at(symbol, price, notional_scale, Some(at));
+        } else if projected.is_some_and(|mark| mark.at < at) {
+            self.refresh_mark_observation(&symbol, at);
+        }
+        if self.feed_projection_is_current(&symbol, price) {
+            self.clear_mark_dispute(symbol, epoch);
+        } else if !self.mark_disputed(&symbol) {
+            self.dispute_mark(symbol);
+        }
     }
 
     /// Whether the symbol's last mark was posted rather than taken from depth.
     pub fn mark_is_posted(&self, symbol: &[u8; 16]) -> bool {
+        if self.feed_marks.get().is_some() {
+            return self.last_posted_mark_ticks(symbol).is_some();
+        }
         self.mark_updated_symbols
             .get(symbol)
             .is_some_and(|m| m.source == MarkSource::Posted)
@@ -262,7 +514,9 @@ impl RiskEngine {
         let mut dispute = self.mark_disputes.entry(symbol).or_insert((0, false));
         dispute.0 += 1;
         dispute.1 = true;
-        dispute.0
+        self.mark_generation.fetch_add(1, Ordering::Relaxed);
+        let epoch = dispute.0;
+        epoch
     }
 
     /// The current dispute epoch; a mark accepted now carries it.
@@ -276,7 +530,10 @@ impl RiskEngine {
         if let Some(mut dispute) = self.mark_disputes.get_mut(&symbol)
             && dispute.0 == epoch
         {
-            dispute.1 = false;
+            if dispute.1 {
+                dispute.1 = false;
+                self.mark_generation.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -299,8 +556,21 @@ impl RiskEngine {
         mark_ticks: i64,
         notional_scale: i64,
         source: MarkSource,
+        observed: Option<std::time::Instant>,
     ) {
         self.mark_prices.insert(symbol, mark_ticks);
+        self.mark_generation.fetch_add(1, Ordering::Relaxed);
+
+        if self.lazy_valuation() {
+            // Holders are valued where they are read; recording the mark is the whole change.
+            self.mark_updated_symbols.insert(symbol, MarkState {
+                price_ticks: mark_ticks,
+                notional_scale,
+                at: observed.unwrap_or_else(std::time::Instant::now),
+                source,
+            });
+            return;
+        }
 
         // Update unrealized PnL for every user with a position in this symbol.
         let user_ids: Vec<i64> = self
@@ -316,10 +586,10 @@ impl RiskEngine {
                     continue;
                 };
                 let old_upnl = pos.unrealized_pnl;
-                let new_upnl = calc::calc_unrealized_pnl_atoms(
+                let new_upnl = calc::pnl_from_cost_atoms(
                     pos.side,
                     pos.qty_lots,
-                    pos.entry_price_ticks,
+                    pos.cost_atoms,
                     mark_ticks,
                     notional_scale,
                 );
@@ -343,8 +613,9 @@ impl RiskEngine {
         self.mark_updated_symbols.insert(
             symbol,
             MarkState {
+                price_ticks: mark_ticks,
                 notional_scale,
-                at: std::time::Instant::now(),
+                at: observed.unwrap_or_else(std::time::Instant::now),
                 source,
             },
         );
@@ -364,17 +635,7 @@ impl RiskEngine {
         // Only accounts with open positions can breach maintenance margin.
         // Scanning every cached account every 10ms regresses 40K/100K WS tests even
         // when the test only places resting orders and no position exists.
-        let mut risk_user_ids: Vec<i64> = self.positions.iter().map(|e| e.key().0).collect();
-        if risk_user_ids.is_empty() {
-            return Vec::new();
-        }
-        // Keep sort+dedup for the current pressure-test shape. Benchmarked in
-        // benches/risk_dedup_bench.rs on 2026-06-05: with 40K users and 1-2
-        // positions/user, sort+dedup is ~7-9x faster than HashSet. HashSet only
-        // wins in high-duplicate shapes such as 10K users x 4 symbols. Revisit
-        // if the typical account position fanout grows beyond ~3 positions/user.
-        risk_user_ids.sort_unstable();
-        risk_user_ids.dedup();
+        let risk_user_ids = self.exposed_users();
 
         // Pass 1: read exposed accounts, compute new status for each.
         struct Update {
@@ -406,14 +667,8 @@ impl RiskEngine {
 
                 let new_status = if used_margin == 0 {
                     RiskStatus::Normal
-                } else if equity <= 0 {
-                    RiskStatus::Bankruptcy
-                } else if equity <= maintenance_margin {
-                    RiskStatus::LiquidationPending
-                } else if equity * 2 < 3 * maintenance_margin {
-                    RiskStatus::MarginCall
                 } else {
-                    RiskStatus::Normal
+                    crate::risk::assessment::margin_status(i128::from(equity), i128::from(maintenance_margin))
                 };
 
                 Some(Update {

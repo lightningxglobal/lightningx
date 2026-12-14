@@ -353,7 +353,7 @@ fn publish_scenario(pub_: &Publisher, instance_id: i32) {
         p += 4;
     }
 
-    let _ = pub_.send(&buf[..p]);
+    let _ = pub_.claim_and_write(p, |claim| claim.copy_from_slice(&buf[..p]));
 }
 
 fn publish_group(pub_: &Publisher, instance_id: i32) {
@@ -394,5 +394,5 @@ fn publish_group(pub_: &Publisher, instance_id: i32) {
     buf[p] = b'*';
     p += 1;
 
-    let _ = pub_.send(&buf[..p]);
+    let _ = pub_.claim_and_write(p, |claim| claim.copy_from_slice(&buf[..p]));
 }

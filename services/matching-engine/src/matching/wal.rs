@@ -465,6 +465,11 @@ impl lightning_transport::aeron::aeron_transport::InboundOrderFrame for OrderBod
 }
 
 impl OrderBody {
+    pub(super) fn is_liquidation_ioc(&self) -> bool {
+        use lightning_transport::wire::sbe::NewOrderRequest;
+        matches!(self, Self::New(body) if NewOrderRequest::body_is_liquidation_ioc(body))
+    }
+
     /// The answer to a command refused before sequencing, on its response stream: a new order
     /// is rejected and a cancel is rejected without touching the order. Neither carries an
     /// output sequence.
@@ -878,15 +883,14 @@ impl InputWal {
         self.append_frame(seq, Frame::new(seq, ts, msg))
     }
 
-    /// True when the in-memory ring cannot take another frame. The sequencer then refuses the
-    /// command instead of waiting for the disk.
+    /// True when the in-memory ring cannot take another frame.
     pub(super) fn ring_full(&self) -> bool { self.queue.as_ref().is_some_and(|queue| queue.is_full()) }
 
     pub(super) fn append_frame(&mut self, seq: u64, frame: Frame) -> io::Result<()> {
         if seq != self.next { return Err(invalid("WAL input sequence is not contiguous")); }
         let next = seq.checked_add(1).ok_or_else(|| invalid("WAL sequence exhausted"))?;
         let queue = self.queue.as_mut().unwrap();
-        // The caller refuses input while `ring_full()`; the matcher never waits for the WAL threads.
+        // The caller checks the ring first; the matcher never waits for the WAL threads.
         queue.push(frame).map_err(|_| io::Error::other("WAL ring is full"))?;
         self.next = next;
         self.segment_bytes += u64::from(frame.len) + 5;

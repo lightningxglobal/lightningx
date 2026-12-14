@@ -102,7 +102,7 @@ pub async fn check_position_invariants(pool: &PgPool) -> Result<PositionReport> 
         r#"
         SELECT symbol,
                SUM(CASE side WHEN 'long' THEN qty_lots ELSE -qty_lots END)::bigint AS net
-          FROM positions
+          FROM positions_readable
          GROUP BY symbol
         HAVING SUM(CASE side WHEN 'long' THEN qty_lots ELSE -qty_lots END) <> 0
         "#,
@@ -215,7 +215,7 @@ pub async fn check_account_invariants(pool: &PgPool) -> Result<ReconcileReport> 
     .await?;
     if report.trades_drift_total > 0 {
         report.trades_drift_keys = sqlx::query_scalar(&format!(
-            "SELECT symbol || ':' || trade_id FROM trades WHERE {trades_drift_filter}
+            "SELECT symbol || ':' || trade_id FROM trades_readable WHERE {trades_drift_filter}
               ORDER BY symbol, trade_id LIMIT {REPORT_ROW_LIMIT}"
         ))
         .fetch_all(pool)

@@ -34,8 +34,10 @@ Use public market-data endpoints for the corresponding region and product.
 list returns all markets that have a usable BBO. Prices use eight decimal
 places. Sizes are decimal strings in venue-native units. Disconnects and
 one-sided snapshots remove affected quotes. Each quote retains its actual
-WebSocket receipt time so consumers can expire a quiet symbol. The service
-keeps one current BBO per market in memory.
+WebSocket receipt time. The response also carries the quote age measured on
+the service's monotonic clock, so consumers can expire a quiet symbol across
+hosts. The service keeps one current BBO per market in memory. Failed
+connections retry with jitter and back off to at most 30 seconds.
 
 The adapter defines the WebSocket subscription, decoding and application
 heartbeat. Connection setup, reconnects and publication of current quotes are

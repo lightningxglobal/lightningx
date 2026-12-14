@@ -55,9 +55,9 @@ pub(crate) async fn fire_trigger_row(
         return Ok(false);
     }
     let inserted = sqlx::query(
-        "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, flags, source,
+        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, flags, source,
                              price_atoms, quantity_atoms, filled_atoms, parent_order_id, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, 1)
+         VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, $7, $8, $9, $10, 0, $11, 1)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(child.id)
@@ -168,7 +168,7 @@ pub(crate) async fn load_untriggered(
     )> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, price_atoms, quantity_atoms,
                 trigger_price_atoms, trigger_direction
-           FROM orders WHERE status = 7 AND mod(user_id, $1::bigint) = $2",
+           FROM orders_readable WHERE status = 7 AND mod(user_id, $1::bigint) = $2",
     )
     .bind(i64::from(count))
     .bind(i64::from(shard))
@@ -294,7 +294,7 @@ pub(crate) async fn note_interrupted_children(
 pub(crate) async fn inject_trigger_order(
     pool: &std::sync::Arc<sqlx::PgPool>,
     engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
-    cmd_tx: &Option<std::sync::Arc<crossbeam_queue::ArrayQueue<lightning_transport::AeronCmd>>>,
+    cmd_tx: &Option<std::sync::Arc<crate::runtime::PriorityOrders>>,
     pending_meta: &std::sync::Arc<DashMap<u64, lightning_transport::OrderMeta>>,
     runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
     response_stream_id: i32,
@@ -308,7 +308,7 @@ pub(crate) async fn inject_trigger_order(
     qty_lots: i64,
 ) -> bool {
     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
-    use lightning_transport::{AeronCmd, OrderMeta};
+    use lightning_transport::OrderMeta;
     // The child order's created_at: when the OMS fired the trigger.
     let fired_ms = crate::runtime::now_ms();
     // Recovered rows can be in a symbol this build does not list: such a
@@ -352,14 +352,24 @@ pub(crate) async fn inject_trigger_order(
         rules.notional_scale,
         rules.default_leverage,
     );
-    engine.ensure_account(user_id);
-    if engine.check_and_reserve_margin(user_id, margin).is_err() {
-        tracing::warn!(
-            "trigger {trigger_id}: margin reserve {margin} failed for user {user_id} — rejected"
-        );
-        close_unsent(pool, trigger_id, OrderReason::InsufficientMargin).await;
+    if margin <= 0 {
+        close_unsent(pool, trigger_id, OrderReason::BelowMinNotional).await;
         return false;
     }
+    engine.ensure_account(user_id);
+    match engine.check_and_reserve_margin(user_id, margin) {
+        Ok(_) => {}
+        Err(OrderReason::AccountRestricted) => return true,
+        Err(reason) => {
+            tracing::warn!(trigger_id, user_id, margin, ?reason, "trigger margin reservation rejected");
+            close_unsent(pool, trigger_id, reason).await;
+            return false;
+        }
+    }
+    let Some(slot) = cmd_tx.as_deref().and_then(crate::runtime::PriorityOrders::try_reserve) else {
+        engine.release_order_margin(user_id, margin);
+        return true;
+    };
 
     let price_f = exec_ticks as f64 * rules.price_tick;
     let qty_f = rules.lots_to_quantity(qty_lots);
@@ -451,19 +461,12 @@ pub(crate) async fn inject_trigger_order(
         _pad: [0; 9],
         symbol: sym16,
     };
-    let Some(cmd_tx) = cmd_tx else {
-        tracing::error!("trigger {trigger_id}: no engine command queue — order stranded");
-        return false;
-    };
-    if cmd_tx.push(AeronCmd::NewOrder(req)).is_err() {
-        tracing::error!("trigger {trigger_id}: engine queue full — recovery will re-inject");
-    } else {
-        tracing::info!(
-            "trigger {trigger_id} FIRED → order {order_id} ({symbol} {} {} @ {exec_ticks})",
-            side.name(),
-            qty_lots
-        );
-    }
+    slot.commit(req);
+    tracing::info!(
+        "trigger {trigger_id} FIRED → order {order_id} ({symbol} {} {} @ {exec_ticks})",
+        side.name(),
+        qty_lots
+    );
     false
 }
 
@@ -586,9 +589,9 @@ mod pg_tests {
             (1, 1, Some(50_000 * ONE_USDT))
         };
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                                  price_atoms, quantity_atoms, trigger_price_atoms, trigger_direction, status)
-             VALUES ($1, $2, $3, 1, $4, $5, 1, $6, $7, $8, 1, 7)",
+             VALUES ($1, $2, instrument_id_of($3), 1, $4, $5, 1, $6, $7, $8, 1, 7)",
         )
         .bind(id)
         .bind(user)
@@ -715,9 +718,9 @@ mod pg_tests {
         insert_trigger(&pg, trigger, user, "BTC_USDT", false).await;
         // Another order already holds the child's id (open, not a child).
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
                                  price_atoms, quantity_atoms, status)
-             VALUES ($1, $2, 'BTC_USDT', 2, 1, 1, 1, $3, $4, 2)",
+             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 2, 1, 1, 1, $3, $4, 2)",
         )
         .bind(taken)
         .bind(user)
@@ -738,7 +741,7 @@ mod pg_tests {
         let back_to_book = inject_trigger_order(
             &Arc::new(pg.clone()),
             &engine,
-            &None,
+            &Some(Arc::new(crate::runtime::PriorityOrders::new(1))),
             &pending,
             &DashMap::new(),
             0,
@@ -848,8 +851,8 @@ mod pg_tests {
         insert_trigger(&pg, armed, user, "BTC_USDT", false).await;
         // The engine accepted `seen_c`: its event reached matching_events.
         sqlx::query(
-            "INSERT INTO matching_events (sequence, response_stream_id, event_kind, order_id, symbol, ts_ns)
-             VALUES ($1, -7, 1, $2, 'BTC_USDT', 0)",
+            "INSERT INTO matching_events (sequence, response_stream_id, event_kind, order_id, instrument_id, ts_ns)
+             VALUES ($1, -7, 1, $2, instrument_id_of('BTC_USDT'), 0)",
         )
         .bind(seen_c)
         .bind(seen_c)
@@ -882,6 +885,11 @@ mod pg_tests {
                 t.id
             })
             .collect();
+        let restored = DashMap::new();
+        {
+            let mut conn = pg.acquire().await.unwrap();
+            super::super::preload_open_orders(&mut conn, None, &restored).await.unwrap();
+        }
         let _ = sqlx::query(
             "DELETE FROM matching_events WHERE response_stream_id = -7 AND order_id = $1",
         )
@@ -889,6 +897,8 @@ mod pg_tests {
         .execute(&pg)
         .await;
         cleanup(&pg, user).await;
+        assert!(restored.get(&(lost_c as u64)).unwrap().recovered_pending_trigger);
+        assert!(!restored.get(&(seen_c as u64)).unwrap().recovered_pending_trigger);
 
         assert_eq!(
             found,

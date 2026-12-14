@@ -1,7 +1,84 @@
 use super::*;
 use lightning_model::Side;
 
+pub struct AdlClose {
+    pub realized_pnl_atoms: i64,
+    pub cash_atoms: i64,
+    pub used_margin_atoms: i64,
+    pub insurance_delta_atoms: i64,
+    pub remaining_position: Option<PositionRiskState>,
+}
+
+fn consume_remaining_isolated_margin(
+    remaining: Option<&mut PositionRiskState>,
+    released_margin: &mut i64,
+    realized_pnl: i64,
+) {
+    if let Some(remaining) = remaining {
+        let shortage = (-i128::from(realized_pnl) - i128::from(*released_margin)).max(0);
+        let from_remaining = shortage.min(i128::from(remaining.initial_margin)) as i64;
+        remaining.initial_margin -= from_remaining;
+        *released_margin += from_remaining;
+    }
+}
+
 impl RiskEngine {
+    /// Project one forced close at the agreed price while the OMS holds the
+    /// account's state lock. Both legs use the same price and quantity.
+    pub fn preview_adl_close(
+        &self, user_id: i64, symbol: [u8; 16], side: PositionSide, qty_lots: i64,
+        settle_ticks: i64, bankrupt: bool, notional_scale: i64, maintenance_rate_bps: i64,
+    ) -> Option<AdlClose> {
+        if qty_lots <= 0 || settle_ticks <= 0 || notional_scale <= 0 { return None; }
+        let position = self.positions.get(&(user_id, symbol))?.clone();
+        if position.side != side || qty_lots > position.qty_lots { return None; }
+        let close_side = match side {
+            PositionSide::Long => PositionSide::Short,
+            PositionSide::Short => PositionSide::Long,
+        };
+        let (mut remaining_position, mut released_margin, realized_pnl_atoms) = compute_position_update(
+            Some(&position), user_id, symbol, close_side, settle_ticks, qty_lots, 0,
+            notional_scale, position.leverage, maintenance_rate_bps,
+        );
+        let isolated = self.is_isolated(user_id, &symbol);
+        if isolated {
+            consume_remaining_isolated_margin(remaining_position.as_mut(), &mut released_margin, realized_pnl_atoms);
+        }
+        let account = self.accounts.get(&user_id)?;
+        let cash = account.cash().checked_add(realized_pnl_atoms)?;
+        let used_margin_atoms = (account.used_margin - released_margin).max(0);
+        drop(account);
+        let insurance_delta_atoms = if isolated {
+            (i128::from(released_margin) + i128::from(realized_pnl_atoms)).min(0) as i64
+        } else if bankrupt && remaining_position.is_none() && cash < used_margin_atoms {
+            let deficit = self.other_isolated_collateral(user_id, symbol)
+                .map_or(0, |protected| (i128::from(cash) - i128::from(protected)).min(0));
+            i64::try_from(deficit).ok()?
+        } else {
+            0
+        };
+        Some(AdlClose {
+            realized_pnl_atoms,
+            cash_atoms: cash.checked_sub(insurance_delta_atoms)?,
+            used_margin_atoms,
+            insurance_delta_atoms,
+            remaining_position,
+        })
+    }
+
+    /// After the last cross leg closes, all remaining isolated collateral
+    /// stays protected. Return None if the account still has another cross leg.
+    fn other_isolated_collateral(&self, user_id: i64, closing: [u8; 16]) -> Option<i64> {
+        let mut protected = 0;
+        for held in self.held_symbols(user_id) {
+            if held == closing { continue; }
+            let Some(p) = self.positions.get(&(user_id, held)) else { continue };
+            if !self.is_isolated(user_id, &held) { return None; }
+            protected += p.initial_margin;
+        }
+        Some(protected)
+    }
+
     /// [`Self::on_fill_reserved`] for callers that track no per-order
     /// reservation: the fill consumes whatever order margin the account
     /// holds, up to `fill_margin_atoms` (none for a liquidation fill).
@@ -79,13 +156,13 @@ impl RiskEngine {
         };
 
         // Compute new position state without holding shard locks.
-        let (old_unrealized_pnl, old_maintenance_margin, old_qty_lots) = self
+        let (old_unrealized_pnl, old_maintenance_margin, old_qty_lots, closing) = self
             .positions
             .get(&key)
-            .map(|p| (p.unrealized_pnl, p.maintenance_margin, p.qty_lots))
-            .unwrap_or((0, 0, 0));
+            .map(|p| (p.unrealized_pnl, p.maintenance_margin, p.qty_lots, p.side != fill_side))
+            .unwrap_or((0, 0, 0, false));
 
-        let (new_pos, released_used_margin, realized_pnl_cents) = {
+        let (mut new_pos, mut released_used_margin, realized_pnl_cents) = {
             let existing = self.positions.get(&key);
             compute_position_update(
                 existing.as_deref(),
@@ -100,6 +177,16 @@ impl RiskEngine {
                 maintenance_rate_bps,
             )
         };
+        let isolated_close = closing && self.is_isolated(user_id, &symbol);
+        if isolated_close {
+            // A flipped leg has its own collateral. A partial reduction
+            // consumes the original leg's remaining collateral before insurance.
+            consume_remaining_isolated_margin(
+                new_pos.as_mut().filter(|p| p.side != fill_side),
+                &mut released_used_margin,
+                realized_pnl_cents,
+            );
+        }
         let new_unrealized_pnl = new_pos.as_ref().map(|p| p.unrealized_pnl).unwrap_or(0);
         let unrealized_pnl_delta = new_unrealized_pnl - old_unrealized_pnl;
         let new_maintenance_margin = new_pos.as_ref().map(|p| p.maintenance_margin).unwrap_or(0);
@@ -130,7 +217,7 @@ impl RiskEngine {
         // When liq_price_ticks is set: exchange revenue = |fill - liq| × qty / scale.
         // When the account is Liquidating without liq_price: fund absorbs the full realized_pnl
         // (legacy path, should not occur in normal operation).
-        let insurance_delta: i64 = if released_used_margin > 0 {
+        let insurance_delta: i64 = if closing {
             if liq_price_ticks != 0 {
                 // Exchange pockets the spread between actual fill and liquidation price.
                 // sell close (long liq): fill > liq → (fill - liq) * qty / scale > 0
@@ -152,7 +239,7 @@ impl RiskEngine {
                     .get(&user_id)
                     .map(|a| a.status == RiskStatus::Liquidating)
                     .unwrap_or(false);
-                if is_liquidating {
+                if is_liquidating && !isolated_close {
                     realized_pnl_cents
                 } else {
                     0
@@ -179,6 +266,7 @@ impl RiskEngine {
             Some(p) if p.side == fill_side => p.initial_margin,
             _ => 0,
         };
+        let mut check_final_deficit = false;
         if let Some(mut acct) = self.accounts.get_mut(&user_id) {
             use std::sync::atomic::Ordering::Relaxed;
             // Invariant: a fill moves margin between buckets and never
@@ -190,7 +278,7 @@ impl RiskEngine {
                 .min(fill_margin_atoms)
                 .clamp(0, old_om.max(0));
             acct.order_margin.store(old_om - consumed, Relaxed);
-            if released_used_margin > 0 {
+            if closing {
                 // Closing (or closing+flipping): release old position's used_margin and credit pnl.
                 acct.used_margin = (acct.used_margin - released_used_margin).max(0);
                 // For flip: flip_margin portion stays in used_margin, not available.
@@ -215,12 +303,33 @@ impl RiskEngine {
                 acct.available_margin
                     .fetch_sub(fill_margin_atoms - consumed, Relaxed);
             }
+            if isolated_close {
+                // Credit only the loss beyond the released share of the isolated
+                // collateral. The execution-price spread is already booked above.
+                let deficit = (i128::from(released_used_margin) + i128::from(realized_pnl_cents)).min(0) as i64;
+                if deficit < 0 {
+                    acct.available_margin.fetch_sub(deficit, Relaxed);
+                    self.insurance_fund_atoms.fetch_add(deficit, Relaxed);
+                }
+            }
             acct.unrealized_pnl += unrealized_pnl_delta;
             acct.maintenance_margin = (acct.maintenance_margin + maintenance_margin_delta).max(0);
             acct.equity = acct.available_margin.load(Relaxed)
                 + acct.order_margin.load(Relaxed)
                 + acct.used_margin
                 + acct.unrealized_pnl;
+            check_final_deficit = liq_price_ticks != 0 && !isolated_close && new_pos.is_none() && acct.cash() < acct.used_margin;
+        }
+        if check_final_deficit {
+            if let Some(protected) = self.other_isolated_collateral(user_id, symbol) {
+                use std::sync::atomic::Ordering::Relaxed;
+                if let Some(mut acct) = self.accounts.get_mut(&user_id) {
+                    let deficit = (acct.cash() - protected).min(0);
+                    acct.equity -= deficit;
+                    acct.available_margin.fetch_sub(deficit, Relaxed);
+                    self.insurance_fund_atoms.fetch_add(deficit, Relaxed);
+                }
+            }
         }
 
         // Seed mark_prices with entry price the first time any position opens.

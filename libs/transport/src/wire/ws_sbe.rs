@@ -20,6 +20,7 @@ pub const ERROR_MSG: u8 = 13;
 pub const ORDERS_PLACED: u8 = 14;
 pub const ORDER_DEPTH_RESP: u8 = 15;
 pub const TRADING_ACCOUNT_UPDATE: u8 = 16;
+pub const PERP_POSITION_UPDATE: u8 = 17;
 
 // ── Broadcast message type constants ─────────────────────────────────────────
 pub const TRADE_MSG: u8 = 20;
@@ -29,6 +30,31 @@ pub const KLINE_MSG: u8 = 23;
 pub const AGG_TRADE_MSG: u8 = 24;
 
 use lightning_model::{ClientOrderId, OrderReason, OrderStatus};
+
+/// PERP_POSITION_UPDATE = 17. A zero quantity removes the position.
+/// Side uses the position codes: 0 = long, 1 = short.
+pub struct PerpPositionUpdate {
+    pub symbol: [u8; 16],
+    pub side: u8,
+    pub quantity_lots: i64,
+    pub entry_price_ticks: i64,
+    pub used_margin_atoms: i64,
+    pub account_version: u64,
+}
+
+impl PerpPositionUpdate {
+    pub fn encode(self) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(50);
+        frame.push(PERP_POSITION_UPDATE);
+        frame.extend_from_slice(&self.symbol);
+        frame.push(self.side);
+        frame.extend_from_slice(&self.quantity_lots.to_le_bytes());
+        frame.extend_from_slice(&self.entry_price_ticks.to_le_bytes());
+        frame.extend_from_slice(&self.used_margin_atoms.to_le_bytes());
+        frame.extend_from_slice(&self.account_version.to_le_bytes());
+        frame
+    }
+}
 
 // ── Helper ───────────────────────────────────────────────────────────────────
 

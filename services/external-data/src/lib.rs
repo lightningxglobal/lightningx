@@ -64,7 +64,20 @@ pub struct Config {
 }
 
 #[derive(Default, Clone)]
-struct Quotes(Arc<RwLock<HashMap<Market, Bbo>>>);
+struct Quotes(Arc<RwLock<HashMap<Market, Observation>>>);
+
+struct Observation {
+    bbo: Bbo,
+    received: Instant,
+}
+
+impl Observation {
+    fn snapshot(&self, now: Instant) -> Bbo {
+        let mut bbo = self.bbo.clone();
+        bbo.age_ms = Some(now.duration_since(self.received).as_millis() as u64);
+        bbo
+    }
+}
 
 #[tonic::async_trait]
 impl BboFeed for Quotes {
@@ -74,15 +87,16 @@ impl BboFeed for Quotes {
     ) -> Result<Response<GetBbosResponse>, Status> {
         let quotes = self.0.read().unwrap();
         let selected = request.into_inner().markets;
+        let now = Instant::now();
         let quotes = if selected.is_empty() {
-            quotes.values().cloned().collect()
+            quotes.values().map(|quote| quote.snapshot(now)).collect()
         } else {
             selected
                 .into_iter()
                 .filter_map(Market::from_proto)
                 .collect::<HashSet<_>>()
                 .iter()
-                .filter_map(|market| quotes.get(market).cloned())
+                .filter_map(|market| quotes.get(market).map(|quote| quote.snapshot(now)))
                 .collect()
         };
         Ok(Response::new(GetBbosResponse { quotes }))
@@ -170,7 +184,9 @@ async fn run_connection(route: Route, url: String, markets: Vec<Market>, quotes:
         .map(|market| market.symbol.as_str())
         .collect();
     let subscription = route.adapter.subscription(&symbols);
+    let mut retry_ms = 1_000;
     loop {
+        let started = Instant::now();
         let result = receive_connection(&route, &url, &subscription, &by_symbol, &quotes).await;
         {
             let mut current = quotes.0.write().unwrap();
@@ -181,7 +197,12 @@ async fn run_connection(route: Route, url: String, markets: Vec<Market>, quotes:
         if let Err(error) = result {
             tracing::warn!(endpoint = route.name, %error, "exchange WebSocket disconnected");
         }
-        sleep(Duration::from_secs(1)).await;
+        if started.elapsed() >= Duration::from_secs(30) {
+            retry_ms = 1_000;
+        }
+        let jitter_ms = rand::random::<u64>() % (retry_ms / 4 + 1);
+        sleep(Duration::from_millis(retry_ms - jitter_ms)).await;
+        retry_ms = (retry_ms * 2).min(30_000);
     }
 }
 
@@ -207,10 +228,11 @@ async fn receive_connection(
                 let Some(market) = by_symbol.get(symbol) else {
                     return;
                 };
+                let received = Instant::now();
                 let bbo = levels.and_then(|levels| normalize(market, levels));
                 let mut current = quotes.0.write().unwrap();
                 if let Some(bbo) = bbo {
-                    current.insert((*market).clone(), bbo);
+                    current.insert((*market).clone(), Observation { bbo, received });
                 } else {
                     current.remove(*market);
                 }
@@ -239,6 +261,7 @@ fn normalize(market: &Market, levels: Levels<'_>) -> Option<Bbo> {
         bid_size: levels.bid.1.to_owned(),
         ask_size: levels.ask.1.to_owned(),
         observed_at_unix_ms: unix_ms(),
+        age_ms: None,
     })
 }
 

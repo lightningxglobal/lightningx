@@ -7,7 +7,7 @@ fn upsert_payload(id: i64) -> OrderUpsertV2Payload {
     OrderUpsertV2Payload {
         id,
         user_id: 7,
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trading_account_no: 0,
         side: Side::Buy.code(),
         order_type: OrderType::Limit.code(),
@@ -17,7 +17,6 @@ fn upsert_payload(id: i64) -> OrderUpsertV2Payload {
         status: OrderStatus::Pending.code(),
         reason: 0,
         client_order_id_len: 0,
-        _pad: [0; 6],
         price_atoms: 7_000_000_000_000,
         quantity_atoms: 10_000_000,
         filled_atoms: 0,
@@ -38,8 +37,8 @@ fn push_decodes_upsert_into_row() {
     assert_eq!(b.upserts.len(), 1);
     let row = &b.upserts[0];
     assert_eq!(
-        (row.id, row.user_id, row.symbol.as_str()),
-        (42, 7, "BTC_USDT")
+        (row.id, row.user_id, row.instrument_id),
+        (42, 7, lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")) as i32)
     );
     assert_eq!(
         (row.side, row.order_type, row.time_in_force, row.source),
@@ -93,7 +92,7 @@ fn upsert_with_impossible_amounts_is_skipped() {
     }
     assert_eq!((b.skipped(), b.skip_counts().amount_atoms_invalid), (4, 4));
     let mut p = upsert_payload(1);
-    p.symbol = [0; 16];
+    p.instrument_id = 0;
     assert!(!b.push(&PersistFrame::order_upsert_v2(p)));
     assert_eq!(b.skip_counts().upsert_empty_string, 1);
     assert!(b.is_empty());
@@ -283,27 +282,25 @@ fn order_frames_route_by_order_id() {
 fn trade_frames_route_by_trade_id() {
     let trade = |trade_id: u64| {
         PersistFrame::trade_insert_v2(TradeInsertV2Payload {
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trade_id,
             buy_order_id: 8,
             sell_order_id: 13,
             price_atoms: 1,
             quantity_atoms: 1,
             taker_side: 1,
-            _pad: [0; 7],
             ts_ms: 0,
         })
     };
     let fill = |trade_id: u64, order_id: i64| {
         PersistFrame::fill_insert(FillInsertPayload {
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trade_id,
             order_id,
             user_id: 5,
             trading_account_no: 0,
             side: 1,
             liquidity: 1,
-            _pad: [0; 4],
             price_atoms: 1,
             quantity_atoms: 1,
             fee_atoms: 0,

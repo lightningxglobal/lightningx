@@ -18,13 +18,13 @@ pub(super) async fn handle_tickers(State(s): State<AppState>) -> impl IntoRespon
                   SUM(t.quantity) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours'),
                   SUM(t.quantity)
                 ) AS vol_24h,
-                (SELECT price FROM trades t2 WHERE t2.symbol = s.symbol ORDER BY created_at DESC LIMIT 1) AS last_price,
+                (SELECT price FROM trades t2 WHERE t2.instrument_id = s.instrument_id ORDER BY created_at DESC LIMIT 1) AS last_price,
                 COALESCE(
-                  (SELECT price FROM trades t3 WHERE t3.symbol = s.symbol AND t3.created_at > NOW() - INTERVAL '24 hours' ORDER BY created_at ASC LIMIT 1),
-                  (SELECT price FROM trades t4 WHERE t4.symbol = s.symbol ORDER BY created_at ASC LIMIT 1)
+                  (SELECT price FROM trades t3 WHERE t3.instrument_id = s.instrument_id AND t3.created_at > NOW() - INTERVAL '24 hours' ORDER BY created_at ASC LIMIT 1),
+                  (SELECT price FROM trades t4 WHERE t4.instrument_id = s.instrument_id ORDER BY created_at ASC LIMIT 1)
                 ) AS open_24h
          FROM symbols s
-         LEFT JOIN trades t ON t.symbol = s.symbol
+         LEFT JOIN trades t ON t.instrument_id = s.instrument_id
          WHERE s.active = TRUE
          GROUP BY s.symbol ORDER BY s.symbol",
     )
@@ -88,7 +88,7 @@ pub(super) async fn handle_klines(
          FROM (
            SELECT open_time, open, high, low, close, volume
            FROM klines
-           WHERE symbol = $1 AND interval = $2
+           WHERE instrument_id = (SELECT instrument_id FROM symbols WHERE symbol = $1) AND interval = $2
            ORDER BY open_time DESC
            LIMIT $3
          ) sub
@@ -157,7 +157,7 @@ pub(super) async fn handle_agg_trades(
            sum(quantity)                                   AS volume,
            count(*)::bigint                                AS trade_count
          FROM trades
-         WHERE symbol = $1
+         WHERE instrument_id = (SELECT instrument_id FROM symbols WHERE symbol = $1)
          GROUP BY date_bin('{bin}', created_at, TIMESTAMPTZ '2000-01-01')
          ORDER BY time DESC
          LIMIT $2",
@@ -213,7 +213,7 @@ pub(super) async fn handle_symbols(State(s): State<AppState>) -> impl IntoRespon
         Ok(v) if !v.is_empty() => v,
         _ => {
             // Fall back to order history for older deployments.
-            sqlx::query_scalar::<_, String>("SELECT DISTINCT symbol FROM orders ORDER BY symbol")
+            sqlx::query_scalar::<_, String>("SELECT DISTINCT symbol FROM orders_readable ORDER BY symbol")
                 .fetch_all(s.db.as_ref())
                 .await
                 .unwrap_or_default()
@@ -221,6 +221,23 @@ pub(super) async fn handle_symbols(State(s): State<AppState>) -> impl IntoRespon
     };
 
     (StatusCode::OK, Json(json!(symbols))).into_response()
+}
+
+pub(super) async fn handle_instruments(State(s): State<AppState>) -> impl IntoResponse {
+    let instruments = sqlx::query_as::<_, (i32, String)>(
+        "SELECT instrument_id, symbol FROM symbols WHERE instrument_id IS NOT NULL ORDER BY instrument_id",
+    ).fetch_all(s.db.as_ref()).await;
+    match instruments {
+        Ok(instruments) => {
+            let instruments: Vec<_> = instruments.into_iter().map(|(instrument_id, symbol)|
+                json!({ "instrument_id": instrument_id, "symbol": symbol })).collect();
+            (StatusCode::OK, Json(json!(instruments))).into_response()
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not read the instrument catalog");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "instrument catalog unavailable"}))).into_response()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -260,10 +277,10 @@ pub(super) async fn handle_market_trades(
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(50).min(200);
     let rows = sqlx::query(
-        "SELECT t.trade_id, t.symbol, t.price_atoms, t.quantity_atoms, t.taker_side,
+        "SELECT t.trade_id, s.symbol, t.price_atoms, t.quantity_atoms, t.taker_side,
                 (EXTRACT(EPOCH FROM t.created_at) * 1000)::bigint AS time_ms
-         FROM trades t
-         WHERE ($1::text IS NULL OR t.symbol = $1)
+         FROM trades t JOIN symbols s ON s.instrument_id = t.instrument_id
+         WHERE ($1::text IS NULL OR s.symbol = $1)
          ORDER BY t.created_at DESC, t.trade_id DESC
          LIMIT $2",
     )

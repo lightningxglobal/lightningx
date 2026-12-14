@@ -155,7 +155,7 @@ async fn engine_does_not_degrade_under_sustained_load() {
         .expect("migrations");
     let last_snapshot_seq = |pg: sqlx::PgPool| async move {
         sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT MAX(snapshot_seq) FROM engine_snapshots WHERE symbol = $1",
+            "SELECT MAX(snapshot_seq) FROM engine_snapshots_readable WHERE symbol = $1",
         )
         .bind(SYMBOL)
         .fetch_one(&pg)

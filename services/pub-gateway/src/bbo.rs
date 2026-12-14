@@ -1,10 +1,16 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
+    Router,
     body::Body,
     extract::{Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
+    routing::get,
 };
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, WebSocketError, upgrade};
 use lightning_transport::wire::ws_sbe;
@@ -12,15 +18,27 @@ use serde::Serialize;
 
 use super::{AppState, PublicClientMsg};
 
+pub(super) struct CachedDepth {
+    pub bytes: Arc<[u8]>,
+    pub received: Instant,
+}
+
+pub(super) fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/ws/bbo", get(ws_bbo_handler))
+        .with_state(state)
+}
+
 #[derive(Serialize)]
 struct Quote<'a> {
     symbol: &'a str,
     bid: Option<f64>,
     ask: Option<f64>,
     observed_at_unix_us: u64,
+    age_ms: u64,
 }
 
-pub(super) async fn ws_bbo_handler(State(state): State<AppState>, mut req: Request) -> Response {
+async fn ws_bbo_handler(State(state): State<AppState>, mut req: Request) -> Response {
     let Ok((response, upgraded)) = upgrade::upgrade(&mut req) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -33,7 +51,7 @@ pub(super) async fn ws_bbo_handler(State(state): State<AppState>, mut req: Reque
         let (reader, mut writer) = socket.split(tokio::io::split);
         let mut reader = FragmentCollectorRead::new(reader);
         let mut no_auto_send = |_: Frame<'_>| std::future::ready(Ok::<(), WebSocketError>(()));
-        let mut subscriptions = HashMap::<String, u64>::new();
+        let mut subscriptions = HashMap::<String, Option<Instant>>::new();
         let mut poll = tokio::time::interval(Duration::from_millis(25));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -49,11 +67,11 @@ pub(super) async fn ws_bbo_handler(State(state): State<AppState>, mut req: Reque
                     _ = poll.tick(), if !subscriptions.is_empty() => {
                         let quotes: Vec<_> = subscriptions.iter_mut().filter_map(|(symbol, sent)| {
                             let entry = state.last_depth.get(symbol)?;
-                            let quote = from_depth(symbol, entry.value())?;
-                            if quote.observed_at_unix_us <= *sent {
+                            if *sent == Some(entry.received) {
                                 return None;
                             }
-                            *sent = quote.observed_at_unix_us;
+                            let quote = from_depth(symbol, &entry.bytes, entry.received.elapsed())?;
+                            *sent = Some(entry.received);
                             Some(quote)
                         }).collect();
                         if !quotes.is_empty() {
@@ -106,7 +124,7 @@ pub(super) async fn ws_bbo_handler(State(state): State<AppState>, mut req: Reque
     response.map(|_| Body::empty())
 }
 
-fn from_depth<'a>(symbol: &'a str, depth: &[u8]) -> Option<Quote<'a>> {
+fn from_depth<'a>(symbol: &'a str, depth: &[u8], age: Duration) -> Option<Quote<'a>> {
     if depth.first().copied()? != ws_sbe::DEPTH_MSG {
         return None;
     }
@@ -117,6 +135,7 @@ fn from_depth<'a>(symbol: &'a str, depth: &[u8]) -> Option<Quote<'a>> {
         bid: best(false),
         ask: best(true),
         observed_at_unix_us,
+        age_ms: age.as_millis() as u64,
     })
 }
 
@@ -132,7 +151,7 @@ mod tests {
             &[(1.0, 2.0), (0.9, 4.0)],
             &[(1.1, 5.0)],
         );
-        let quote = from_depth("DOGE_USDT", &frame).unwrap();
+        let quote = from_depth("DOGE_USDT", &frame, Duration::from_millis(27)).unwrap();
         assert_eq!(
             (
                 quote.symbol,
@@ -142,7 +161,13 @@ mod tests {
             ),
             ("DOGE_USDT", Some(1.0), Some(1.1), 123456)
         );
+        assert_eq!(quote.age_ms, 27);
         let empty_ask = ws_sbe::encode_depth(123457, "DOGE_USDT", &[(1.0, 2.0)], &[]);
-        assert_eq!(from_depth("DOGE_USDT", &empty_ask).unwrap().ask, None);
+        assert_eq!(
+            from_depth("DOGE_USDT", &empty_ask, Duration::ZERO)
+                .unwrap()
+                .ask,
+            None
+        );
     }
 }

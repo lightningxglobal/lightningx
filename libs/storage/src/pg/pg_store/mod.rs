@@ -33,7 +33,7 @@ use lightning_model::{
 use lightning_transport::aeron::journal::JOURNAL_RESTART_JUMP;
 use lightning_transport::wire::persist_event::{
     FillInsertPayload, MatchingEventPayload, OrderFillV2Payload, OrderUpsertV2Payload,
-    PersistFrame, PersistKind, TradeInsertV2Payload, unpack_str,
+    PersistFrame, PersistKind, TradeInsertV2Payload,
 };
 use sqlx::{PgConnection, PgPool};
 

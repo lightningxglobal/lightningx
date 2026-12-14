@@ -1,8 +1,5 @@
-//! Task 12 — mark prices posted to a split-mode OMS (shard 0 of 2) over its
-//! management port, with no depth feed (`DESK_PUBLIC_MARKET_DATA` unset).
-//! A position seeded in PostgreSQL before boot has no mark: transfer out is
-//! refused `no_mark_price`. A posted mark makes the transferable part
-//! movable; once the mark is older than `MARK_STALE_MS` the refusal returns.
+//! A split OMS pulls marks from a fixture risk-feed over gRPC. Transfers
+//! require a current mark and are refused after the feed goes away.
 
 #[path = "../service_bin/mod.rs"]
 mod service_bin;
@@ -21,9 +18,10 @@ use sqlx::PgPool;
 
 static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 static MGMT_PORT: common::LazyPort = common::LazyPort::new();
+static FEED_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
 const TOKEN: &str = "oms-mark-prices-token-0123456789abcdef0123456789";
-const STALE_MS: u64 = 3_000;
+const STALE_MS: u64 = 1_000;
 const ONE_USDT: i64 = 100_000_000;
 const CASH: i64 = 1_000 * ONE_USDT;
 /// 0.01 BTC long at 45 000.00, 10x: 45 USDT of position margin.
@@ -116,21 +114,27 @@ async fn transfer_out(http: &reqwest::Client, user: i64, amount: i64, client: &s
     response.json().await.expect("transfer json")
 }
 
-async fn post_mark(http: &reqwest::Client, seq: u64, price_atoms: i64) -> Value {
-    let body = json!({"source": "e2e", "seq": seq, "marks": [{"symbol": SYMBOL, "price_atoms": price_atoms}]});
-    let response = http
-        .post(url("/mgmt/v1/mark-prices"))
-        .bearer_auth(TOKEN)
-        .json(&body)
-        .send()
-        .await
-        .expect("post");
-    assert!(
-        response.status().is_success(),
-        "mark: {}",
-        response.status()
-    );
-    response.json().await.expect("mark json")
+fn write_marks(fixture: &std::path::Path, history: &mut [Value]) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap().as_millis() as u64;
+    for mark in history.iter_mut().filter(|mark| mark.get("as_of_unix_ms").is_none()) {
+        mark["as_of_unix_ms"] = json!(now);
+    }
+    let writing = fixture.with_extension("new");
+    std::fs::write(&writing, serde_json::to_vec(history).unwrap()).unwrap();
+    std::fs::rename(writing, fixture).unwrap();
+}
+
+async fn wait_mark(http: &reqwest::Client, atoms: i64, fresh: bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let marks = get(http, "/mgmt/v1/mark-prices").await;
+        if marks["marks"][0]["price_atoms"] == atoms && marks["marks"][0]["fresh"] == fresh {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "expected mark {atoms} ({fresh}): {marks}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// A shard-0 user (even id) with an empty wallet, a trading account and
@@ -163,8 +167,8 @@ async fn seeded_user(pg: &PgPool, run: &str) -> i64 {
         .await
         .expect("risk account");
         sqlx::query(
-            "INSERT INTO positions (user_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms)
-             VALUES ($1, $2, 'long', $3, $4, 10, $5)",
+            "INSERT INTO positions (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms)
+             VALUES ($1, instrument_id_of($2), 'long', $3, $4, 10, $5)",
         )
         .bind(id)
         .bind(SYMBOL)
@@ -180,7 +184,7 @@ async fn seeded_user(pg: &PgPool, run: &str) -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn posted_marks_gate_transfers_out() {
+async fn grpc_marks_gate_transfers_out() {
     let Some(jar) = jar_path() else {
         eprintln!("skip: aeron-all jar not found");
         return;
@@ -196,14 +200,6 @@ async fn posted_marks_gate_transfers_out() {
         return;
     };
     let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
-    // See oms_mgmt_transfer: leftover open orders would stop the boot.
-    // Only this test's symbol (its stack's single SYMBOLS value): other
-    // symbols' open orders belong to other tests.
-    sqlx::query("UPDATE orders SET status = 5, reason = 2, updated_at = NOW() WHERE status IN (1, 2, 3) AND symbol = $1")
-        .bind(SYMBOL)
-        .execute(&pg)
-        .await
-        .expect("close leftover open orders");
     let run = uuid::Uuid::new_v4().simple().to_string();
     let user = seeded_user(&pg, &run).await;
 
@@ -214,6 +210,26 @@ async fn posted_marks_gate_transfers_out() {
         &[("ENGINE_IDLE_SPINS", "1000".into())],
     );
     let _pg_writer = spawn("pg-writer", &aeron_dir, &control, &[]);
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("marks.json");
+    std::fs::write(&fixture, "[]").unwrap();
+    let feed_addr = format!("127.0.0.1:{FEED_PORT}");
+    let feed_config = [
+        ("RISK_FEED_GRPC_ADDR", feed_addr.clone()),
+        ("RISK_FEED_TEST_MARKS_FILE", fixture.display().to_string()),
+    ];
+    let feed = spawn("risk-feed", &aeron_dir, &control, &feed_config);
+    let catalog = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let catalog_url = format!("http://{}/api/instruments", catalog.local_addr().unwrap());
+    let (stop_catalog, stopping_catalog) = tokio::sync::oneshot::channel();
+    let catalog = tokio::spawn(async move {
+        let router = axum::Router::new().route("/api/instruments", axum::routing::get(|| async {
+            axum::Json(json!([{"instrument_id": 65535, "symbol": SYMBOL}]))
+        }));
+        axum::serve(catalog, router).with_graceful_shutdown(async {
+            let _ = stopping_catalog.await;
+        }).await.unwrap();
+    });
     let _oms = spawn(
         "oms",
         &aeron_dir,
@@ -224,6 +240,8 @@ async fn posted_marks_gate_transfers_out() {
             ("MGMT_ADDR", format!("127.0.0.1:{MGMT_PORT}")),
             ("OMS_MGMT_TOKEN", TOKEN.into()),
             ("MARK_STALE_MS", STALE_MS.to_string()),
+            ("RISK_FEED_GRPC_URL", format!("http://{feed_addr}")),
+            ("MARK_INSTRUMENT_CATALOG_URL", catalog_url),
         ],
     );
     let http = reqwest::Client::builder()
@@ -241,12 +259,9 @@ async fn posted_marks_gate_transfers_out() {
         (&json!("rejected"), &json!("no_mark_price"))
     );
 
-    // A mark 1% up: applied on the worker shortly after the answer.
     let price_atoms = ENTRY_TICKS * 101 / 100 * 1_000_000;
-    assert_eq!(
-        post_mark(&http, 1, price_atoms).await,
-        json!({"accepted": 1, "ignored": []})
-    );
+    let mut history = vec![json!({"symbol": SYMBOL, "price_atoms": price_atoms})];
+    write_marks(&fixture, &mut history);
     let path = format!("/mgmt/v1/trading-account?user_id={user}");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let account = loop {
@@ -264,7 +279,7 @@ async fn posted_marks_gate_transfers_out() {
     let marks = get(&http, "/mgmt/v1/mark-prices").await;
     assert_eq!(
         (&marks["marks"][0]["source"], &marks["marks"][0]["fresh"]),
-        (&json!("e2e"), &json!(true))
+        (&json!("risk-feed"), &json!(true))
     );
     // Profit is not transferable: only free cash is.
     assert_eq!(transferable(&account), CASH - MARGIN, "{account}");
@@ -273,8 +288,34 @@ async fn posted_marks_gate_transfers_out() {
     let out = transfer_out(&http, user, 10 * ONE_USDT, "out-marked").await;
     assert_ne!(out["status"], "rejected", "{out}");
 
-    // Never posted again: stale after MARK_STALE_MS.
-    tokio::time::sleep(Duration::from_millis(STALE_MS + 500)).await;
+    let far_price = price_atoms * 2;
+    history.push(json!({"symbol": SYMBOL, "price_atoms": far_price}));
+    write_marks(&fixture, &mut history);
+    wait_mark(&http, price_atoms, false).await;
+    let disputed = transfer_out(&http, user, ONE_USDT, "out-disputed").await;
+    assert_eq!(disputed["reject_reason"], "no_mark_price");
+
+    let reference = url(&format!("/mgmt/v1/mark-prices/{SYMBOL}/reference"));
+    let reset = http.delete(&reference).send().await.unwrap();
+    assert_eq!(reset.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let reset = http.delete(reference).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(reset.status(), reqwest::StatusCode::OK);
+    // Replaying the rejected seq and then publishing an unavailable quote
+    // leaves the release pending for the next valid positive quote.
+    history.push(json!({"symbol": SYMBOL, "price_atoms": far_price, "source_sequence": 2}));
+    history.push(json!({"symbol": SYMBOL, "price_atoms": 0}));
+    write_marks(&fixture, &mut history);
+    wait_mark(&http, price_atoms, false).await;
+    history.push(json!({"symbol": SYMBOL, "price_atoms": far_price}));
+    write_marks(&fixture, &mut history);
+    wait_mark(&http, far_price, true).await;
+
+    drop(feed);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while get(&http, "/mgmt/v1/health").await["marks_fresh"] == true {
+        assert!(std::time::Instant::now() < deadline, "lost feed did not invalidate the mark");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(get(&http, "/mgmt/v1/health").await["marks_fresh"], false);
     let account = get(&http, &path).await;
     assert_eq!(
@@ -286,6 +327,12 @@ async fn posted_marks_gate_transfers_out() {
         (&stale["status"], &stale["reject_reason"]),
         (&json!("rejected"), &json!("no_mark_price"))
     );
+    let _reconnected_feed = spawn("risk-feed", &aeron_dir, &control, &feed_config);
+    wait_mark(&http, far_price, true).await;
+    // The provider stays responsive with empty deltas. This price must still age out.
+    wait_mark(&http, far_price, false).await;
+    let unchanged = transfer_out(&http, user, ONE_USDT, "out-unchanged-feed").await;
+    assert_eq!(unchanged["reject_reason"], "no_mark_price");
 
     for sql in [
         "DELETE FROM transfers WHERE user_id = $1",
@@ -299,5 +346,7 @@ async fn posted_marks_gate_transfers_out() {
         .bind(format!("oms_marks_{run}_%"))
         .execute(&pg)
         .await;
+    stop_catalog.send(()).unwrap();
+    catalog.await.unwrap();
     println!("OMS-MARK-PRICES-TEST-RAN");
 }

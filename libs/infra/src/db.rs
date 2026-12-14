@@ -27,6 +27,29 @@ pub async fn create_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
 /// acknowledged settle must never lose it. The setting is then verified
 /// once so a misconfigured server fails fast at startup instead of
 /// silently running with reduced durability.
+/// `(instrument_id, symbol)` of every symbol that has an allocated id.
+pub async fn load_instrument_rows(pool: &PgPool) -> Result<Vec<(i32, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT instrument_id, symbol FROM symbols WHERE instrument_id IS NOT NULL ORDER BY instrument_id")
+        .fetch_all(pool)
+        .await
+}
+
+/// Tests and tools: the id of `symbol`, adding an inactive `symbols` row (the
+/// next free id) when it has none. Callers then reload the id table.
+pub async fn register_instrument(pool: &PgPool, symbol: &str) -> Result<i32, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ($1, 'X', 'USDT', FALSE)
+         ON CONFLICT (symbol) DO NOTHING",
+    )
+    .bind(symbol)
+    .execute(pool)
+    .await?;
+    sqlx::query_scalar("SELECT instrument_id FROM symbols WHERE symbol = $1")
+        .bind(symbol)
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn create_pool_sized(database_url: &str, max_conns: u32) -> Result<PgPool, sqlx::Error> {
     let pool = PgPoolOptions::new()
         .max_connections(max_conns)
@@ -407,6 +430,90 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         conn,
         "045_matching_events_symbol_identity",
         include_str!("../../../migrations/045_matching_events_symbol_identity.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "046_isolated_margin_markets",
+        include_str!("../../../migrations/046_isolated_margin_markets.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "047_adl_cases",
+        include_str!("../../../migrations/047_adl_cases.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "048_adl_settlement_price",
+        include_str!("../../../migrations/048_adl_settlement_price.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "049_adl_preparation",
+        include_str!("../../../migrations/049_adl_preparation.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "050_instrument_ids",
+        include_str!("../../../migrations/050_instrument_ids.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "051_adl_settlement_plan",
+        include_str!("../../../migrations/051_adl_settlement_plan.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "052_adl_commit",
+        include_str!("../../../migrations/052_adl_commit.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "053_adl_prepared_books",
+        include_str!("../../../migrations/053_adl_prepared_books.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "054_adl_ledger_receipts",
+        include_str!("../../../migrations/054_adl_ledger_receipts.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "055_position_liquidation_inputs",
+        include_str!("../../../migrations/055_position_liquidation_inputs.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "056_instrument_id_sequential",
+        include_str!("../../../migrations/056_instrument_id_sequential.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "057_instrument_id_batch1",
+        include_str!("../../../migrations/057_instrument_id_batch1.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "058_instrument_id_batch2",
+        include_str!("../../../migrations/058_instrument_id_batch2.sql"),
+    )
+    .await?;
+    apply_migration(
+        conn,
+        "059_instrument_id_batch3",
+        include_str!("../../../migrations/059_instrument_id_batch3.sql"),
     )
     .await?;
     Ok(())

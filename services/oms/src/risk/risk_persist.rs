@@ -34,20 +34,24 @@ pub fn margin_state_frames(
     symbol: &[u8; 16],
 ) -> Vec<PersistFrame> {
     let mut frames = Vec::with_capacity(3);
+    let instrument_id = lightning_transport::wire::instruments::id_of(symbol);
 
     match engine.positions.get(&(user_id, *symbol)) {
         Some(pos) => {
             frames.push(PersistFrame::position_upsert(PositionUpsertPayload {
                 user_id,
-                symbol: *symbol,
+                instrument_id,
                 side: pos.side.to_u8(),
                 leverage: pos.leverage,
                 trading_account_no: 0,
-                _pad: [0; 4],
                 qty_lots: pos.qty_lots,
                 entry_price_ticks: pos.entry_price_ticks,
                 used_margin_atoms: pos.initial_margin,
                 cost_atoms: pos.cost_atoms,
+                maintenance_atoms: pos.maintenance_margin,
+                bankruptcy_price_ticks: pos.bankruptcy_price_ticks,
+                remainder_order_id: pos.liquidation_remainder.map_or(0, |r| r.order_id),
+                remainder_qty_lots: pos.liquidation_remainder.map_or(0, |r| r.qty_lots),
             }));
         }
         None => {
@@ -55,9 +59,8 @@ pub fn margin_state_frames(
             // an idempotent DELETE — removing an absent row is a no-op.
             frames.push(PersistFrame::position_delete(PositionDeletePayload {
                 user_id,
-                symbol: *symbol,
+                instrument_id,
                 trading_account_no: 0,
-                _pad: [0; 6],
             }));
         }
     }
@@ -237,6 +240,7 @@ pub(crate) async fn hydrate_with_pending_transfers(
     shard: Option<(u16, u16)>,
     owner: (u16, u16),
     open_orders: &dashmap::DashMap<u64, crate::runtime::OrderRuntimeMeta>,
+    external_adl: bool,
 ) -> anyhow::Result<(
     HydrateStats,
     Vec<lightning_storage::pg::transfer_repository::TransferRow>,
@@ -248,6 +252,7 @@ pub(crate) async fn hydrate_with_pending_transfers(
         .await?;
     let stats = hydrate_on(engine, &mut tx, shard).await?;
     crate::runtime::preload_open_orders(&mut tx, shard, open_orders).await?;
+    super::adl_reservation::restore_committed(&mut tx, engine, shard, external_adl, open_orders).await?;
     let pending = TransferRepository::pending_for_shard_on(
         &mut *tx,
         u32::from(owner.0),
@@ -308,7 +313,7 @@ async fn hydrate_on(
     let rows = sqlx::query(
         "SELECT user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
                 used_margin_atoms, cost_atoms
-           FROM positions",
+           FROM positions_readable",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -369,6 +374,7 @@ async fn hydrate_on(
                 maintenance_margin: maint,
                 liquidation_price_ticks: liq,
                 bankruptcy_price_ticks: bkrpt,
+                liquidation_remainder: None,
                 leverage,
             },
         );
@@ -439,6 +445,7 @@ mod tests {
 
     #[test]
     fn open_position_emits_upsert_account_and_fund() {
+        lightning_transport::wire::instruments::ensure(&SYM);
         let engine = engine_with_fill();
         let frames = margin_state_frames(&engine, 7, &SYM);
         assert_eq!(frames.len(), 3);
@@ -457,7 +464,7 @@ mod tests {
         assert_eq!(entry, 50_000);
         // verbatim copy (S2): the engine value IS the wire value.
         assert_eq!(margin, 10_000);
-        assert_eq!(unpack_sym(&pos.symbol), "BTC_USDT");
+        assert_eq!(lightning_transport::wire::instruments::symbol_of(pos.instrument_id), Some(SYM));
 
         let acct = frames[1].as_risk_account_set().expect("account frame");
         let (uid, status) = (acct.user_id, acct.status);
@@ -473,6 +480,21 @@ mod tests {
         let fund = frames[2].as_insurance_fund_set().expect("fund frame");
         let bal = fund.balance_atoms;
         assert_eq!(bal, 0);
+    }
+
+    #[test]
+    fn margin_state_frames_carries_maintenance_bankruptcy_and_remainder() {
+        let engine = engine_with_fill();
+        {
+            let mut pos = engine.positions.get_mut(&(7, SYM)).expect("position");
+            pos.maintenance_margin = 321;
+            pos.bankruptcy_price_ticks = 45_000;
+            pos.liquidation_remainder =
+                Some(lightning_domain::risk::LiquidationRemainder { order_id: 99, qty_lots: 4 });
+        }
+        let pos = margin_state_frames(&engine, 7, &SYM)[0].as_position_upsert().expect("position frame");
+        let got = (pos.maintenance_atoms, pos.bankruptcy_price_ticks, pos.remainder_order_id, pos.remainder_qty_lots);
+        assert_eq!(got, (321, 45_000, 99, 4));
     }
 
     #[test]

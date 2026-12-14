@@ -64,6 +64,32 @@ pub struct NewOrderRequest {
 
 static_assertions::const_assert_eq!(std::mem::size_of::<NewOrderRequest>(), 64);
 
+impl NewOrderRequest {
+    const FORCED_LIQUIDATION: u8 = 1;
+
+    /// Reserved for the OMS risk engine. A customer reduce-only IOC has no mark.
+    pub fn with_forced_liquidation(mut self) -> Self {
+        self._pad[0] = Self::FORCED_LIQUIDATION;
+        self
+    }
+
+    fn liquidation_ioc(time_in_force: u8, source: u8) -> bool {
+        source == Self::FORCED_LIQUIDATION && time_in_force == tif_to_wire(TimeInForce::IOC)
+    }
+
+    pub fn is_liquidation_ioc(&self) -> bool {
+        Self::liquidation_ioc(self.time_in_force, self._pad[0])
+    }
+
+    /// The paired sequencer receives the canonical SBE body without decoding it.
+    pub fn body_is_liquidation_ioc(body: &[u8; 64]) -> bool {
+        Self::liquidation_ioc(
+            body[std::mem::offset_of!(Self, time_in_force)],
+            body[std::mem::offset_of!(Self, _pad)],
+        )
+    }
+}
+
 // Wire codes of the order side and time in force. They are the bytes every
 // OMS and engine version exchanges (`NewOrderRequest`, `TradeNotification`,
 // counter-forwarded orders): never renumbered, so processes upgrade
@@ -416,6 +442,22 @@ mod tests {
         let _decoded = decode_new_order(&buf).expect("decode failed");
         // 确认编码成功
         assert!(encoded_len > 0);
+
+        let ioc = NewOrderRequest {
+            time_in_force: tif_to_wire(TimeInForce::IOC), reduce_only: 1, ..req
+        };
+        let mut ordinary = [0; 72];
+        encode_new_order(&ioc, &mut ordinary).unwrap();
+        assert!(!ioc.is_liquidation_ioc());
+        assert!(!NewOrderRequest::body_is_liquidation_ioc(ordinary[8..].try_into().unwrap()));
+        assert!(!req.with_forced_liquidation().is_liquidation_ioc());
+
+        let mut forced = [0; 72];
+        encode_new_order(&ioc.with_forced_liquidation(), &mut forced).unwrap();
+        assert!(decode_new_order(&forced).unwrap().is_liquidation_ioc());
+        assert!(NewOrderRequest::body_is_liquidation_ioc(forced[8..].try_into().unwrap()));
+        ordinary[47] = 1;
+        assert_eq!(forced, ordinary);
     }
 
     #[test]

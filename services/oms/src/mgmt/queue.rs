@@ -16,7 +16,7 @@ const COMMANDS_PER_WORKER: usize = 1024;
 const RESULTS: usize = 4096;
 
 /// A command for an order worker. This channel is the permanent route for
-/// every management command (transfers, marks, later snapshots, pausing
+/// every management command (transfers, later snapshots, pausing
 /// the OMS or a symbol). A new kind is a new variant here, one arm in the
 /// match in [`drain_one_mgmt`] and one HTTP route, and must keep to this
 /// contract: fixed size with no heap data (symbols are `[u8; 16]`);
@@ -33,20 +33,7 @@ pub enum MgmtCommand {
         /// `TransferDirection` code.
         direction: u8,
     },
-    /// A posted mark price, already validated by the management side.
-    /// Fire and forget: no result. NOT cheap: O(holders of the symbol) —
-    /// one heap `Vec` of their ids, then per holder a `get_mut` on the
-    /// position and one on the account (shard write locks). With tens of
-    /// thousands of holders that is milliseconds of worker 0's time per
-    /// mark, during which its orders wait; size the posting rate and the
-    /// number of symbols against it. Ends the symbol's dispute if
-    /// `dispute_epoch` is still current.
-    MarkPrice {
-        symbol: [u8; 16],
-        price_ticks: i64,
-        notional_scale: i64,
-        dispute_epoch: u64,
-    },
+
 }
 
 /// A worker's answer to a command; the variant is the kind, the id
@@ -55,7 +42,7 @@ pub enum MgmtCommand {
 pub enum MgmtResult {
     Transfer {
         transfer_id: i64,
-        /// 0 = applied, otherwise the `TransferRejectReason` code.
+        /// 0 = applied, 255 = still pending, otherwise the `TransferRejectReason` code.
         outcome: u8,
     },
 }
@@ -110,6 +97,7 @@ pub(crate) fn drain_one_mgmt(
             let outcome = match outcome {
                 Outcome::Applied => 0,
                 Outcome::Rejected(reason) => reason.code(),
+                Outcome::Deferred => u8::MAX,
             };
             push_result(
                 results,
@@ -118,17 +106,6 @@ pub(crate) fn drain_one_mgmt(
                     outcome,
                 },
             );
-        }
-        // Revalues the symbol's holders (O(holders)); the 10 ms risk tick
-        // picks up any liquidation.
-        MgmtCommand::MarkPrice {
-            symbol,
-            price_ticks,
-            notional_scale,
-            dispute_epoch,
-        } => {
-            engine.set_mark_price(symbol, price_ticks, notional_scale);
-            engine.clear_mark_dispute(symbol, dispute_epoch);
         }
     }
     true
@@ -240,47 +217,4 @@ mod tests {
         assert!(engine.account_view(7).is_none(), "nothing applied");
     }
 
-    /// A posted mark is applied on the worker as given: the holder's
-    /// unrealised PnL follows it, and it answers nothing.
-    #[test]
-    fn a_posted_mark_revalues_holders_on_the_worker() {
-        const SCALE: i64 = 1_000_000;
-        let symbol = *b"BTC_USDT\0\0\0\0\0\0\0\0";
-        let engine = RiskEngine::new();
-        engine.transfer_in(7, 1000, |_| {}).unwrap();
-        engine.check_and_reserve_margin(7, 100).unwrap();
-        engine.on_fill(
-            7,
-            symbol,
-            lightning_model::Side::Buy,
-            1000,
-            1,
-            100,
-            SCALE,
-            10,
-            50,
-            0,
-        );
-        let transfers =
-            TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
-        let queues = MgmtQueues::new(1);
-        let mark = MgmtCommand::MarkPrice {
-            symbol,
-            price_ticks: 1250,
-            notional_scale: SCALE,
-            dispute_epoch: 0,
-        };
-        queues.commands[0].push(mark).ok().unwrap();
-        assert!(drain_one_mgmt(
-            &queues.commands[0],
-            &queues.results,
-            &transfers,
-            &engine,
-            &Discard
-        ));
-        assert_eq!(engine.mark_price_ticks(&symbol), Some(1250));
-        let view = engine.account_view(7).unwrap();
-        assert_eq!((view.unrealized_pnl, view.mark_available), (250, true));
-        assert!(queues.results.is_empty());
-    }
 }

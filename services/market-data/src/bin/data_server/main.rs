@@ -30,6 +30,7 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/tickers", get(handle_tickers))
         .route("/api/symbols", get(handle_symbols))
+        .route("/api/instruments", get(handle_instruments))
         .route("/api/klines", get(handle_klines))
         .route("/api/agg-trades", get(handle_agg_trades))
         .route("/api/market-trades", get(handle_market_trades))

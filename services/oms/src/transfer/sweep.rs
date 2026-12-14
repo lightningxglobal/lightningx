@@ -71,9 +71,10 @@ pub(crate) async fn hydrate_and_redeliver(
     transfers: &TransferService,
     queue: &ArrayQueue<PersistFrame>,
     open_orders: &DashMap<u64, OrderRuntimeMeta>,
+    external_adl: bool,
 ) -> anyhow::Result<HydrateStats> {
     let (stats, pending) =
-        hydrate_with_pending_transfers(engine, db, shard, owner, open_orders).await?;
+        hydrate_with_pending_transfers(engine, db, shard, owner, open_orders, external_adl).await?;
     rebuild_order_margins(engine, &order_margin_by_user(open_orders), owner, queue);
     redeliver(engine, db, transfers, queue, &pending).await?;
     Ok(stats)
@@ -242,6 +243,7 @@ mod tests {
             &transfers,
             &queue,
             &DashMap::new(),
+            false,
         )
         .await
         .unwrap();
@@ -265,6 +267,56 @@ mod tests {
         ] {
             let _ = sqlx::query(sql).bind(user).execute(pg).await;
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn boot_reserves_an_unposted_adl_leg_before_pending_transfers() {
+        let pg = PgPool::connect(&std::env::var("ADL_OMS_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        lightning_infra::db::run_migrations(&pg).await.unwrap();
+        let (user, transfer_id) = setup(&pg, "adl", 500, 3, TransferStatus::Pending).await;
+        let (other, _) = setup(&pg, "adl_other", 500, 2, TransferStatus::Done).await;
+        let owner = ((user % 2) as u16, 2);
+        sqlx::query(
+            "INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                bankrupt_epoch, bankrupt_side, bankrupt_version, counterparty_user_id,
+                counterparty_owner, counterparty_epoch, counterparty_version, decision_epoch,
+                qty_lots, status, settlement_price_ticks, settlement_plan, committed_at,
+                bankrupt_prepared_until, counterparty_prepared_until, bankrupt_commit_safe,
+                counterparty_commit_safe, counterparty_applied_at)
+             VALUES (instrument_id_of('BTC_USDT'), 41, $1, ($1 % 2)::smallint, 4, 0, 3,
+                $2, ($2 % 2)::smallint, 7, 2, 9, 1, 'committed', 90,
+                '{\"price_ticks\":90,\"bankrupt\":{\"cost_reduction_atoms\":10,\"margin_release_atoms\":0,
+                    \"realized_pnl_atoms\":-1,\"cash_delta_atoms\":-1,\"insurance_delta_atoms\":0},
+                    \"counterparty\":{\"cost_reduction_atoms\":10,\"margin_release_atoms\":0,
+                    \"realized_pnl_atoms\":1,\"cash_delta_atoms\":1,\"insurance_delta_atoms\":0}}',
+                now()-interval '1 minute', now()-interval '1 minute',
+                now()-interval '1 minute', TRUE, TRUE, now())",
+        ).bind(user).bind(other).execute(&pg).await.unwrap();
+
+        let engine = RiskEngine::new();
+        let queue = ArrayQueue::new(16);
+        let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let refused = hydrate_and_redeliver(&RiskEngine::new(), &pg, Some(owner), owner,
+            &transfers, &queue, &DashMap::new(), false).await.unwrap_err();
+        assert!(refused.to_string().contains("unposted committed ADL legs require external ADL"));
+        assert!(queue.is_empty(), "a mode that could apply local ADL must stop before transfers");
+        hydrate_and_redeliver(&engine, &pg, Some(owner), owner, &transfers, &queue, &DashMap::new(), true)
+            .await.unwrap();
+        let hold = engine.adl_reservation(user).expect("the next shard owner must protect the unposted leg");
+        assert_eq!((hold.ioc_order_id, hold.bankrupt_epoch, hold.bankrupt), (41, 4, true));
+        assert!(queue.is_empty());
+        assert_eq!(transfers.outcome(transfer_id), None);
+        let row = TransferRepository::new(&pg).get(transfer_id).await.unwrap().unwrap();
+        assert_eq!(row.status, i16::from(TransferStatus::Pending.code()));
+        assert_eq!(engine.accounts.get(&user).unwrap().cash(), 500);
+        assert!(!crate::risk::adl_reservation::abort(&pg, user, hold).await.unwrap());
+        assert!(engine.adl_account_reserved(user));
+
+        sqlx::query("DELETE FROM adl_cases WHERE bankrupt_user_id=$1 AND ioc_order_id=41")
+            .bind(user).execute(&pg).await.unwrap();
+        cleanup(&pg, user).await;
+        cleanup(&pg, other).await;
     }
 
     #[tokio::test]
@@ -371,7 +423,7 @@ mod tests {
         let transfers =
             TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let (_, pending) =
-            hydrate_with_pending_transfers(&engine, &pg, shard, shard.unwrap(), &DashMap::new())
+            hydrate_with_pending_transfers(&engine, &pg, shard, shard.unwrap(), &DashMap::new(), false)
                 .await
                 .unwrap();
         assert_eq!(

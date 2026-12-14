@@ -75,6 +75,8 @@ The repository defaults to PostgreSQL at `postgres://user:password@localhost:543
 
 ## Aeron Gotchas
 
+- Publish with `try_claim` or `claim_and_write`. Encode directly into the claimed buffer and commit it. Split messages that exceed `max_payload_length()` at the application layer and reassemble them on the receiver. Do not use `offer` or a publish helper that falls back to `offer`.
+- When deploying Gateway–OMS claim segmentation for the first time, update both services before reopening traffic. Existing single-claim frames keep their wire format. Older consumers cannot decode the new segments.
 - Aeron subscribers must be polled explicitly. Calling only `client.do_work()` is not enough to trigger receive callbacks.
 - Keep subscription handles alive for the entire receive loop. Do not bind them to throwaway names that drop before polling.
 - Allow publisher/subscriber registration time before sending messages. Existing docs and scripts use warm-up loops or sleeps because early messages can be lost before registration completes.

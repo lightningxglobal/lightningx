@@ -137,6 +137,7 @@ pub fn key_user_coid(user_id: i64) -> String {
 /// `client_order_id` is empty for none.
 pub fn order_hash_fields(
     p: &lightning_transport::wire::persist_event::OrderUpsertV2Payload,
+    symbol: &str,
     updated_at_ms: i64,
 ) -> [(&'static str, String); 17] {
     let (user_id, price, qty, filled, parent, created) = (
@@ -151,7 +152,7 @@ pub fn order_hash_fields(
     [
         ("user_id", user_id.to_string()),
         ("trading_account_no", account_no.to_string()),
-        ("symbol", unpack_str(&p.symbol).to_owned()),
+        ("symbol", symbol.to_owned()),
         ("side", p.side.to_string()),
         ("order_type", p.order_type.to_string()),
         ("time_in_force", p.time_in_force.to_string()),
@@ -192,6 +193,25 @@ pub fn order_payload_from_hash(
     id: i64,
     h: &std::collections::HashMap<String, String>,
 ) -> Option<lightning_transport::wire::persist_event::OrderUpsertV2Payload> {
+    let symbol = h.get("symbol")?;
+    if symbol.is_empty() || symbol.len() > 16 {
+        return None;
+    }
+    let instrument_id = lightning_transport::wire::instruments::id_of(
+        &lightning_transport::wire::persist_event::pack_str(symbol),
+    );
+    (instrument_id != 0).then_some(())?;
+    order_payload_with_instrument(id, h, instrument_id)
+}
+
+/// The payload of a hash, with the instrument id the caller resolved.
+/// Readers that only need the row (not a frame) pass 0 and take the
+/// symbol text from the hash.
+fn order_payload_with_instrument(
+    id: i64,
+    h: &std::collections::HashMap<String, String>,
+    instrument_id: u16,
+) -> Option<lightning_transport::wire::persist_event::OrderUpsertV2Payload> {
     fn field<T: std::str::FromStr>(
         h: &std::collections::HashMap<String, String>,
         name: &str,
@@ -207,15 +227,11 @@ pub fn order_payload_from_hash(
         client_order_id[..parsed.as_bytes().len()].copy_from_slice(parsed.as_bytes());
         parsed.as_bytes().len() as u8
     };
-    let symbol = h.get("symbol")?;
-    if symbol.is_empty() || symbol.len() > 16 {
-        return None;
-    }
     Some(
         lightning_transport::wire::persist_event::OrderUpsertV2Payload {
             id,
             user_id: field(h, "user_id")?,
-            symbol: lightning_transport::wire::persist_event::pack_str(symbol),
+            instrument_id,
             trading_account_no: field(h, "trading_account_no")?,
             side: field(h, "side")?,
             order_type: field(h, "order_type")?,
@@ -225,7 +241,6 @@ pub fn order_payload_from_hash(
             status: field(h, "status")?,
             reason: field(h, "reason")?,
             client_order_id_len,
-            _pad: [0; 6],
             price_atoms: field(h, "price_atoms")?,
             quantity_atoms: field(h, "quantity_atoms")?,
             filled_atoms: field(h, "filled_atoms")?,
@@ -306,7 +321,8 @@ pub async fn apply_frame(
         | Some(PersistKind::RiskAccountSet)
         | Some(PersistKind::InsuranceFundSet)
         | Some(PersistKind::InsuranceFundDelta)
-        | Some(PersistKind::FundingSettled) => {
+        | Some(PersistKind::FundingSettled)
+        | Some(PersistKind::AdlPrepare) => {
             // Swap margin state lives in PG only (S1): the desk hydrates it
             // straight from PG on startup, so an L1 copy would just be a
             // second thing to reconcile. pg-writer owns these frames.
@@ -339,6 +355,11 @@ async fn apply_order_upsert_v2(
         return Ok(());
     };
     let coid = payload_client_order_id(p);
+    let instrument_id = p.instrument_id;
+    let Some(symbol) = lightning_transport::wire::instruments::symbol_string(instrument_id) else {
+        tracing::warn!("apply_order_upsert_v2: unknown instrument id {instrument_id} for id {id} — dropping");
+        return Ok(());
+    };
     // Redis holds live orders only. A terminal insert (the first frame of
     // an order that filled, closed or was rejected on arrival) drops
     // whatever is there.
@@ -365,7 +386,7 @@ async fn apply_order_upsert_v2(
         .key(key_user_coid(user_id))
         .arg(id)
         .arg(coid.unwrap_or(""));
-    for (field, value) in order_hash_fields(p, created_at_ms) {
+    for (field, value) in order_hash_fields(p, &symbol, created_at_ms) {
         invocation.arg(field).arg(value);
     }
     invocation.invoke_async::<()>(conn).await?;
@@ -483,7 +504,7 @@ pub async fn hydrate_from_pg(
     let t_pg_orders = std::time::Instant::now();
     // 1) Live orders.
     let rows: Vec<lightning_domain::user::models::DbOrder> = sqlx::query_as(&format!(
-        "SELECT * FROM orders WHERE status IN {LIVE_STATUS_SQL}"
+        "SELECT * FROM orders_readable WHERE status IN {LIVE_STATUS_SQL}"
     ))
     .fetch_all(pg)
     .await?;
@@ -504,7 +525,7 @@ pub async fn hydrate_from_pg(
             let coid = payload_client_order_id(&payload);
             pipe.hset_multiple(
                 key_order(row.id),
-                &order_hash_fields(&payload, row.updated_at.timestamp_millis()),
+                &order_hash_fields(&payload, &row.symbol, row.updated_at.timestamp_millis()),
             )
             .ignore();
             pipe.sadd(KEY_ACTIVE_ORDERS, row.id).ignore();
@@ -782,7 +803,8 @@ use std::collections::HashMap;
 /// Does NOT invent missing fields — incomplete HASH ⇒ None ⇒ caller falls back
 /// to PG (avoids silently serving truncated rows).
 pub fn decode_hash(id: i64, fields: &HashMap<String, String>) -> Option<DbOrder> {
-    let p = order_payload_from_hash(id, fields)?;
+    let symbol = fields.get("symbol").filter(|s| !s.is_empty() && s.len() <= 16)?.clone();
+    let p = order_payload_with_instrument(id, fields, 0)?;
     let created_at_ms = p.created_at_ms;
     let updated_at_ms: i64 = match fields.get("updated_at_ms").and_then(|s| s.parse().ok()) {
         Some(v) => v,
@@ -795,7 +817,7 @@ pub fn decode_hash(id: i64, fields: &HashMap<String, String>) -> Option<DbOrder>
         id,
         user_id: p.user_id,
         trading_account_no: i16::try_from(p.trading_account_no).ok()?,
-        symbol: unpack_str(&p.symbol).to_owned(),
+        symbol,
         side: i16::from(p.side),
         order_type: i16::from(p.order_type),
         time_in_force: i16::from(p.time_in_force),
@@ -825,7 +847,8 @@ fn order_payload_from_row(row: &DbOrder) -> Option<OrderUpsertV2Payload> {
     Some(OrderUpsertV2Payload {
         id: row.id,
         user_id: row.user_id,
-        symbol: lightning_transport::wire::persist_event::pack_str(&row.symbol),
+        // Not read: the hash takes the row's own symbol text.
+        instrument_id: 0,
         trading_account_no: u16::try_from(row.trading_account_no).ok()?,
         side: code(row.side)?,
         order_type: code(row.order_type)?,
@@ -835,7 +858,6 @@ fn order_payload_from_row(row: &DbOrder) -> Option<OrderUpsertV2Payload> {
         status: code(row.status)?,
         reason: code(row.reason.unwrap_or(0))?,
         client_order_id_len: coid.len() as u8,
-        _pad: [0; 6],
         price_atoms: row.price_atoms.unwrap_or(0),
         quantity_atoms: row.quantity_atoms,
         filled_atoms: row.filled_atoms,
@@ -1015,8 +1037,9 @@ mod tests {
     /// Writing a payload's fields and decoding them gives the payload back.
     #[test]
     fn order_hash_fields_roundtrip() {
+        lightning_transport::wire::instruments::ensure(&lightning_transport::wire::persist_event::pack_str("BTC_USDT"));
         let p = order_payload_from_hash(7, &full_hash()).expect("payload");
-        let written: HashMap<String, String> = order_hash_fields(&p, 1_700_000_001_000)
+        let written: HashMap<String, String> = order_hash_fields(&p, "BTC_USDT", 1_700_000_001_000)
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect();

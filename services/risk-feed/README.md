@@ -8,10 +8,11 @@ external-data with the exact external market keys used here.
 ```json
 {
   "external_data_grpc_url": "http://127.0.0.1:50052",
-  "pub_gateway_bbo_url": "ws://127.0.0.1:4010/ws/bbo",
+  "pub_gateway_bbo_url": "ws://127.0.0.1:4011/ws/bbo",
   "marks": [{
     "symbol": "BTC_USDT",
-    "min_weight_bps": 6000,
+    "min_weight_bps": 5000,
+    "max_source_deviation_bps": 500,
     "sources": [
       {"source": "internal", "weight_bps": 4000, "max_age_ms": 1000},
       {"source": "external", "base_asset": "BTC", "quote_asset": "USDT", "weight_bps": 4000, "max_age_ms": 70000,
@@ -24,26 +25,71 @@ external-data with the exact external market keys used here.
 ```
 
 Use a listed internal symbol. Declare the base and quote assets for each
-external source using the venue's listing. They must match the internal symbol. Each mark's source weights must add to 10,000 basis points.
-A URL is required when at least one mark uses its transport. Expiry is based
-on quote observation time. The services should use synchronized clocks.
-The gateway keeps the timestamp already attached to each depth frame. If the
-matcher stops publishing two-sided depth, the internal source ages out under
-its configured `max_age_ms`.
+external source using the venue's listing. They must match the internal symbol.
+Each mark's source weights must add to 10,000 basis points.
+A URL is required when at least one mark uses its transport. To enable BBO
+on pub-gateway, set `MARKET_BBO_ADDR=127.0.0.1:4011` for same-host deployment
+or bind an explicit private-network IP for a remote risk-feed. The public
+listener has no `/ws/bbo` route. Leave `MARKET_BBO_ADDR` unset if the gateway
+has no internal BBO consumer.
 
-Risk-feed averages each usable source's best bid and ask, weights the midpoints
-and divides by the sum of the usable weights. It rounds the result once to the
-listed instrument's price grid. For the example above, loss of the internal
-quote leaves weights of two thirds Binance and one third OKX. If the usable
-weights add to less than the mark's `min_weight_bps`, the mark is unavailable
-(price 0) so a few survivors, such as this exchange's own book alone, never set it.
+The engine sends two-sided depth about every 10 ms while the book is live,
+including when its best prices are unchanged. When either side is empty or
+the engine stops publishing, the last gateway quote expires after
+`max_age_ms`. Start with 1000 ms for the internal source and adjust based on
+actual deployment delay.
+
+Both BBO providers compute quote age using their own monotonic clocks.
+risk-feed uses these ages instead of comparing remote wall clocks. The
+gateway's age is measured when it sends the quote. It excludes network
+transit. Keep NTP enabled on risk-feed, OMS and liquidator for the Unix
+timestamp in the published mark-price protocol.
+
+Risk-feed collects fresh quotes and uses the external midpoints as its
+reference. Two external prices farther apart than
+`max_source_deviation_bps` give an unavailable mark. For three or more
+external prices the reference is their median. A quote outside the same
+deviation band around the external reference is excluded, including the
+internal quote. Deviation is measured in basis points relative to the mean
+of each pair compared.
+
+At least one eligible external source and the configured `min_weight_bps`
+are required. In the example, if the internal source is lost and both
+external quotes agree, their respective weights become two thirds and one
+third. If only the internal source remains, the mark is unavailable. The
+weighted midpoint is rounded once to the listed instrument's price grid.
+With a contributing quote update, an unchanged mark refreshes at most once
+per 250 ms. Price and contributing-source changes publish promptly.
 
 `riskfeed.v1.MarkFeed/GetMarkPrices` returns the current marks on bootstrap
 or provider restart. Incremental reads return the latest changed value per
 symbol. Passing back the response's sequence and instance epoch avoids
-receiving unchanged marks. If all sources disappear, an incremental read
+receiving unchanged marks. If too little eligible weight remains, an incremental read
 carries a one-time zero for that symbol to invalidate the previous mark.
 Bootstrapping clients see only symbols with an available mark. The service
 keeps current quotes and marks in memory.
 
 See [external-data/README.md](../external-data/README.md) for venue subscriptions.
+
+## Test fixtures
+
+`RISK_FEED_TEST_MARKS_FILE` starts the deterministic mark-price fixture over unary gRPC. Split OMSes and liquidator each start their own connection and pull the feed. Configure `RISK_FEED_GRPC_URL=http://127.0.0.1:50051` on each consumer. The `http://` prefix selects plaintext gRPC over HTTP/2.
+
+Create `marks.json` with an ordered list of updates in integer price atoms, where one unit is 10⁻⁸ of the quote currency. A zero price invalidates the symbol.
+
+```json
+[
+  {"symbol":"BTC_USDT","price_atoms":11000000000},
+  {"symbol":"ETH_USDT","price_atoms":2000000000}
+]
+```
+
+```sh
+RISK_FEED_TEST_MARKS_FILE="$PWD/marks.json" cargo run --locked --bin risk-feed
+```
+
+`RISK_FEED_GRPC_ADDR` defaults to `127.0.0.1:50051`. Build prerequisites include `protoc`. To simulate changes, append entries in order and atomically replace the file. An optional `as_of_unix_ms` gives the original quotation timestamp. Otherwise the fixture records the file modification time when an entry is first seen. Include explicit timestamps when testing preserved observation times across process restarts. Empty deltas never renew a price. To simulate an unavailable mark, append a zero-price update or stop the feed.
+
+Call `riskfeed.v1.MarkFeed/GetMarkPrices` with `after_sequence=0` to bootstrap. Later calls pass the previous response's `sequence` and `instance_epoch` and receive intervening updates in order. A snapshot bootstraps the current generation after an epoch change. The fixture changes epoch when it restarts or its history is replaced. Consumers retain last known positive prices for ordinary forced liquidation while revalidating fresh quotes for other uses.
+
+Each fixture entry may specify `source` and `source_sequence`. The defaults are `risk-feed` and the entry's one-based position. The OMS validates source sequences per symbol independently of the transport cursor. Upgrade `risk-feed` first, then roll the OMS and liquidator consumers independently. To roll back a feed that supplies timestamps and epochs, roll consumers back before the feed. No persisted format changes are required.

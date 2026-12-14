@@ -1,7 +1,7 @@
 use risk_feed::weighted_mark;
 
 #[test]
-fn missing_inputs_are_renormalized() {
+fn arithmetic_renormalizes_eligible_inputs() {
     let internal = (40, 9_900_000_000, 10_100_000_000);
     let binance = (40, 10_200_000_000, 10_400_000_000);
     let okx = (20, 11_300_000_000, 11_500_000_000);

@@ -50,14 +50,13 @@ const POS_SYMBOL: &str = "W3CHAOS"; // isolated from other suites
 
 fn trade_frame(seq: u64) -> PersistFrame {
     let mut f = PersistFrame::trade_insert_v2(TradeInsertV2Payload {
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trade_id: (ORDER_ID_BASE + seq as i64) as u64,
         buy_order_id: ORDER_ID_BASE + seq as i64,
         sell_order_id: ORDER_ID_BASE + seq as i64 + 10_000_000,
         price_atoms: 10_000_000_000,
         quantity_atoms: 100_000,
         taker_side: 1,
-        _pad: [0; 7],
         ts_ms: 1_700_000_000_000 + seq as i64,
     });
     f.publisher_id = PUBLISHER_ID;
@@ -83,15 +82,18 @@ fn account_frame(seq: u64, user_id: i64) -> PersistFrame {
 fn position_frame(seq: u64, user_id: i64) -> PersistFrame {
     let mut f = PersistFrame::position_upsert(PositionUpsertPayload {
         user_id,
-        symbol: pack_str(POS_SYMBOL),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(POS_SYMBOL)),
         side: 0,
         leverage: 10,
         trading_account_no: 0,
-        _pad: [0; 4],
         qty_lots: seq as i64, // strictly increasing → last wins
         entry_price_ticks: 5_000_000,
         used_margin_atoms: seq as i64 * 100,
         cost_atoms: seq as i64 * 1_000,
+        maintenance_atoms: 0,
+        bankruptcy_price_ticks: 0,
+        remainder_order_id: 0,
+        remainder_qty_lots: 0,
     });
     f.publisher_id = PUBLISHER_ID;
     f.seq = seq;
@@ -171,7 +173,7 @@ async fn cleanup(pg: &sqlx::PgPool, users: &[i64]) {
         .bind(ORDER_ID_BASE + 20_000_000)
         .execute(pg)
         .await;
-    let _ = sqlx::query("DELETE FROM positions WHERE symbol = $1")
+    let _ = sqlx::query("DELETE FROM positions WHERE instrument_id = instrument_id_of($1)")
         .bind(POS_SYMBOL)
         .execute(pg)
         .await;
@@ -432,7 +434,7 @@ async fn both_writers_killed_pg_redis_journal_agree() {
     // ── S1.7: swap-margin tables converged to the last-written values ───
     for (&user, &expect_qty) in &last_pos {
         let got: Option<i64> =
-            sqlx::query_scalar("SELECT qty_lots FROM positions WHERE user_id = $1 AND symbol = $2")
+            sqlx::query_scalar("SELECT qty_lots FROM positions_readable WHERE user_id = $1 AND symbol = $2")
                 .bind(user)
                 .bind(POS_SYMBOL)
                 .fetch_optional(&pg)

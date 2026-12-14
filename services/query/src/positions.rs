@@ -73,7 +73,7 @@ pub(super) async fn handle_positions(
         .await?;
         let rows = sqlx::query_as::<_, PositionRow>(
             "SELECT symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, updated_at
-             FROM positions WHERE user_id = $1 ORDER BY symbol LIMIT $2 OFFSET $3",
+             FROM positions_readable WHERE user_id = $1 ORDER BY symbol LIMIT $2 OFFSET $3",
         )
         .bind(user_id)
         .bind(paging.read_limit())

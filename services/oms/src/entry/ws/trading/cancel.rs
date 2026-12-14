@@ -56,7 +56,7 @@ pub(crate) async fn batch_cancel_by_ids(
     let rows: Vec<OpenOrder> = sqlx::query_as(
         "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
                 COALESCE(price_atoms, 0)::float8 / 1e8::float8 AS freeze_price,
-                quantity_atoms::float8 / 1e8::float8 AS quantity, filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+                quantity_atoms::float8 / 1e8::float8 AS quantity, filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
          WHERE id = ANY($1) AND user_id = $2 AND status IN (1, 2, 3)",
     )
     .bind(order_ids)
@@ -137,7 +137,7 @@ pub(crate) async fn bulk_cancel(
         Some(sym) => sqlx::query_as(
             "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
                     COALESCE(price_atoms, 0)::float8 / 1e8::float8 AS freeze_price,
-                    quantity_atoms::float8 / 1e8::float8 AS quantity, filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+                    quantity_atoms::float8 / 1e8::float8 AS quantity, filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
              WHERE user_id=$1 AND symbol=$2 AND status IN (1, 2, 3)",
         )
         .bind(user_id)
@@ -145,7 +145,7 @@ pub(crate) async fn bulk_cancel(
         None => sqlx::query_as(
             "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
                     COALESCE(price_atoms, 0)::float8 / 1e8::float8 AS freeze_price,
-                    quantity_atoms::float8 / 1e8::float8 AS quantity, filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+                    quantity_atoms::float8 / 1e8::float8 AS quantity, filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
              WHERE user_id=$1 AND status IN (1, 2, 3)",
         )
         .bind(user_id),
@@ -351,7 +351,7 @@ pub(super) async fn ws_cancel_order(
     let order_row = sqlx::query(
         "SELECT symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
                 price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
-                filled_atoms::float8 / 1e8::float8 AS filled FROM orders
+                filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
          WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
     )
     .bind(order_id)

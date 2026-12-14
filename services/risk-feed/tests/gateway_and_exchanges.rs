@@ -180,10 +180,10 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
     let risk_config = serde_json::from_value(json!({
         "external_data_grpc_url":external_url,
         "pub_gateway_bbo_url":format!("ws://{addr}/internal"),
-        "marks":[{"symbol":"BTC_USDT","min_weight_bps":2000,"sources":[
+        "marks":[{"symbol":"BTC_USDT","min_weight_bps":5000,"max_source_deviation_bps":1500,"sources":[
             {"source":"internal","weight_bps":4000,"max_age_ms":450},
-            {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":usdm,"weight_bps":4000,"max_age_ms":10_000},
-            {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":okx_swap,"weight_bps":2000,"max_age_ms":10_000}
+            {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":usdm,"weight_bps":4000,"max_age_ms":1500},
+            {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":okx_swap,"weight_bps":2000,"max_age_ms":1500}
         ]}]
     })).unwrap();
     let (risk_stop, risk_shutdown) = oneshot::channel();
@@ -291,7 +291,7 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
     fixture.senders["internal"]
         .send(Some(
             json!([{"symbol":"BTC_USDT","bid":99.0,"ask":101.0,
-        "observed_at_unix_us": unix_ms() * 1000}])
+        "observed_at_unix_us": (unix_ms() + 60_000) * 1000, "age_ms": 0}])
             .to_string(),
         ))
         .unwrap();
@@ -314,21 +314,7 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
     fixture.senders["okx"]
         .send(Some(okx("BTC-USDT-SWAP", None, "115")))
         .unwrap();
-    let just_binance = wait_price(
-        &mut client,
-        10_300_000_000,
-        expired.sequence,
-        expired.instance_epoch,
-    )
-    .await;
-    fixture.senders["usdm"].send(None).unwrap();
-    let missing = wait_price(
-        &mut client,
-        0,
-        just_binance.sequence,
-        just_binance.instance_epoch,
-    )
-    .await;
+    let missing = wait_price(&mut client, 0, expired.sequence, expired.instance_epoch).await;
     assert!(marks(&mut client, 0, 0).await.marks.is_empty());
 
     fixture.senders["okx"]
@@ -336,13 +322,16 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
         .unwrap();
     let resumed = wait_price(
         &mut client,
-        11_100_000_000,
+        10_567_000_000,
         missing.sequence,
         missing.instance_epoch,
     )
     .await;
     assert!(!resumed.snapshot);
     assert!(resumed.marks[0].as_of_unix_ms >= missing.marks[0].as_of_unix_ms);
+
+    // Both upstream connections stay open while risk-feed repeatedly pulls old snapshots.
+    wait_price(&mut client, 0, resumed.sequence, resumed.instance_epoch).await;
 
     drop(client);
     drop(external_client);

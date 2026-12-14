@@ -753,6 +753,7 @@ dependencies = [
  "hyper-util",
  "lightning-domain",
  "prost",
+ "rand 0.8.6",
  "rustls-native-certs",
  "serde",
  "serde_json",
@@ -1743,9 +1744,11 @@ dependencies = [
  "lightning-model",
  "lightning-storage",
  "lightning-transport",
+ "liquidator",
  "parking_lot",
  "redis",
  "reqwest",
+ "risk-feed",
  "rtrb",
  "serde",
  "serde_json",
@@ -1885,6 +1888,7 @@ dependencies = [
  "serial_test",
  "smallvec",
  "sqlx",
+ "tempfile",
  "tokio",
  "uuid",
 ]
@@ -1894,6 +1898,7 @@ name = "lightning-transport"
 version = "0.1.0"
 dependencies = [
  "aeron-wrapper",
+ "arc-swap",
  "axum",
  "crossbeam-queue",
  "lightning-domain",
@@ -1916,6 +1921,28 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "liquidator"
+version = "0.1.0"
+dependencies = [
+ "aeron-wrapper",
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "lightning-domain",
+ "lightning-infra",
+ "lightning-transport",
+ "reqwest",
+ "risk-feed",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "litemap"
@@ -2700,6 +2727,7 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",

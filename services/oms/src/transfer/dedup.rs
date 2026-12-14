@@ -6,6 +6,8 @@ use lightning_model::TransferRejectReason;
 pub enum Outcome {
     Applied,
     Rejected(TransferRejectReason),
+    /// No attempt was made. The transfer remains Pending and gets no dedup entry.
+    Deferred,
 }
 
 /// The first outcome of every transfer id this process has run through

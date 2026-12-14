@@ -159,7 +159,10 @@ pub(crate) fn run_return_recv(
                 user_lock.map(|lock| lock.state.lock().expect("OMS user state lock poisoned"));
             let mut private = match event {
                 Some(OmsReturnEvent::Order(msg)) => {
-                    if oms_cancel_waits_for_fill(&order_meta_cache, &msg) {
+                    if oms_ignores_unconfirmed_cancel(&order_meta_cache, &risk_engine, &msg) {
+                        did_work = true;
+                        None
+                    } else if oms_cancel_waits_for_fill(&order_meta_cache, &msg) {
                         deferred_cancels.insert(msg.order_id, msg);
                         did_work = true;
                         None
@@ -467,6 +470,7 @@ pub(crate) fn run_return_recv(
                         remaining_margin_atoms: m.initial_margin_atoms,
                         liq_price_ticks: m.liq_price_ticks,
                         cancel_reason: None,
+                        recovered_pending_trigger: false,
                         time_in_force: m.terms.time_in_force,
                         client_order_id: m.client_order_id,
                     })
@@ -1010,6 +1014,38 @@ pub(crate) fn run_return_recv(
                 });
 
                 if status.is_terminal() {
+                    if reason == Some(OrderReason::IocRemainder) {
+                        if let Some(meta) = audit_meta.filter(|m| m.liq_price_ticks != 0) {
+                            let side = match meta.side {
+                                Side::Buy => lightning_domain::risk::PositionSide::Short,
+                                Side::Sell => lightning_domain::risk::PositionSide::Long,
+                            };
+                            let forced_id = if order_id != 0 { order_id } else { client_order_id };
+                            if let Some(symbol) = lightning_transport::unpack_str16(&meta.symbol) {
+                                let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
+                                let filled = if ws_update.filled_qty == 0.0 {
+                                    Ok(0)
+                                } else {
+                                    rules.quantity_to_lots(ws_update.filled_qty)
+                                };
+                                if let (Ok(ordered), Ok(filled)) = (rules.quantity_to_lots(meta.quantity), filled) {
+                                    risk_engine.record_liquidation_remainder(
+                                        meta.user_id, meta.symbol, side,
+                                        lightning_domain::risk::LiquidationRemainder {
+                                            order_id: forced_id, qty_lots: ordered - filled,
+                                        },
+                                    );
+                                    // The liquidator learns the remainder from the persist stream.
+                                    for frame in crate::risk::risk_persist::margin_state_frames(
+                                        &risk_engine, meta.user_id, &meta.symbol,
+                                    ) {
+                                        publish_frame(&persist_pub, &frame);
+                                    }
+                                }
+                            }
+                            risk_engine.rearm_liquidation(meta.user_id);
+                        }
+                    }
                     if kind == OrderUpdateKind::Filled || ioc_closed {
                         if let Some(meta) = runtime_meta(&order_meta_cache, order_id) {
                             // Liquidation orders reserved nothing; their fills

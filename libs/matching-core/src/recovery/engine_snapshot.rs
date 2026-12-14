@@ -116,10 +116,10 @@ pub async fn save(
     // both try to INSERT the same snapshot_seq.
     let seq: i64 = sqlx::query_scalar(
         "INSERT INTO engine_snapshots
-            (symbol, snapshot_seq, journal_recording_id, journal_position,
+            (instrument_id, snapshot_seq, journal_recording_id, journal_position,
              order_count, payload, position_kind)
-         SELECT $1, COALESCE(MAX(snapshot_seq), 0) + 1, $2, $3, $4, $5, $6
-           FROM engine_snapshots WHERE symbol = $1
+         SELECT instrument_id_of($1), COALESCE(MAX(snapshot_seq), 0) + 1, $2, $3, $4, $5, $6
+           FROM engine_snapshots WHERE instrument_id = instrument_id_of($1)
          RETURNING snapshot_seq",
     )
     .bind(symbol)
@@ -130,7 +130,7 @@ pub async fn save(
     .bind(APPLIED_FRAME_END)
     .fetch_one(pool)
     .await?;
-    sqlx::query("DELETE FROM engine_snapshots WHERE symbol = $1 AND snapshot_seq <= $2 - 3")
+    sqlx::query("DELETE FROM engine_snapshots WHERE instrument_id = instrument_id_of($1) AND snapshot_seq <= $2 - 3")
         .bind(symbol)
         .bind(seq)
         .execute(pool)
@@ -147,7 +147,7 @@ pub async fn load_latest(
     let row: Option<(Vec<u8>, i64, i64)> = sqlx::query_as(
         "SELECT payload, journal_recording_id, journal_position
            FROM engine_snapshots
-          WHERE symbol = $1 AND position_kind = $2
+          WHERE instrument_id = instrument_id_of($1) AND position_kind = $2
           ORDER BY snapshot_seq DESC LIMIT 1",
     )
     .bind(symbol)

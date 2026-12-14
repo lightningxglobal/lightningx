@@ -164,6 +164,9 @@ impl TransferService {
             // Every call for this user holds the lock, so no other call can
             // record this id between the check and the apply.
             let first = self.dedup.get(row_id).is_none();
+            if first && engine.adl_account_reserved(user) {
+                return Outcome::Deferred;
+            }
             let outcome = apply_in_memory(
                 engine,
                 &self.dedup,
@@ -235,6 +238,9 @@ impl TransferService {
                     direction,
                     row.amount_atoms,
                 );
+                if outcome == Outcome::Deferred {
+                    return Ok(false);
+                }
                 crate::runtime::publish_owed(Some(queue), staged).await;
                 // Any error leaves the row Pending; a retry converges on
                 // the recorded outcome.
@@ -339,6 +345,31 @@ mod tests {
 
     fn equity(engine: &RiskEngine, user: i64) -> i64 {
         engine.account_view(user).expect("account").equity
+    }
+
+    #[test]
+    fn adl_hold_leaves_new_transfers_pending_until_the_same_id_can_run() {
+        let engine = RiskEngine::new();
+        engine.initialize_account(7, 1_000);
+        let service = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
+        let frames = Frames::default();
+        let hold = lightning_domain::risk::AdlReservation {
+            symbol: lightning_transport::wire::persist_event::pack_str("BTC_USDT"),
+            bankrupt_user_id: 7, bankrupt_epoch: 2, ioc_order_id: 3, bankrupt: true,
+        };
+        assert!(engine.try_reserve_adl_account(7, hold));
+        for (id, direction) in [(1, TransferDirection::ToTrading), (2, TransferDirection::ToFunding)] {
+            assert_eq!(service.apply_locked(&engine, &frames, id, 7, direction, 100), Outcome::Deferred);
+            assert_eq!(service.outcome(id), None);
+        }
+        assert_eq!(equity(&engine, 7), 1_000);
+        assert!(frames.transfer_ids().is_empty());
+        assert!(engine.release_adl_account(7, hold));
+        for _ in 0..2 {
+            assert_eq!(service.apply_locked(&engine, &frames, 1, 7, TransferDirection::ToTrading, 100), Outcome::Applied);
+        }
+        assert_eq!(frames.transfer_ids(), [1]);
+        assert_eq!(equity(&engine, 7), 1_100);
     }
 
     /// D12: a transfer frame that waits for queue room waits after the

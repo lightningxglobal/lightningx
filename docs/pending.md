@@ -114,12 +114,35 @@
 - 下一步：拆剩余部分（liquidator 进程/命令通道/每单读槽位各自开关）。
 - 此前的说法「行情变动让 p50 多 36 µs」已更正。
 
-## P-021 liq-state 线程全量扫描持仓再发给 liquidator，设计不合理（2026-12-14）
+- 2026-12-14 更新（修正）：去掉 liq-state 后（fix/liquidator-blockers 96edb0f，88，100 万持仓者，seed/still 各 3 轮，等 liquidator 读库完成后再测）：still−seed 中位 **+5 µs**（之前 +26 µs），p99 持平。剩下约 5 µs 不再追。中途两次无效数据（启动时读库不收帧造成回压；current-thread 运行时导致 liquidator 没起来）已修，详见 docs/perf/2026-12-13-liquidator-lazy-valuation-end-to-end.md 末节。
+
+## P-021 liq-state 线程全量扫描持仓再发给 liquidator，设计不合理（2026-12-14）——已按「库基线 + 持久化事件」改完并验证（fix/liquidator-blockers 96edb0f：88 全集 1192/0，冒烟 9 场景，百万持仓者 still−seed +5 µs），待最终评审与用户决定合并
 - 状态：未决（等用户决定是否让 codex 改；对照实验结果见 P-020）。
 - 内容：`services/oms/src/runtime/liquidator_link.rs` 的 `start_shadow` 起常驻线程 `liq-state`：每轮遍历全部持仓者（取 key、排序、逐个加用户锁取快照、经 Aeron 发出），一轮结束后歇 100 ms。100 万持仓者时一轮要几秒，数据对强平判断来说太旧，且与下单线程抢表、缓存、内存带宽。
 - 背景：用户 2026-12-14 的意见：与其周期全量发布，不如 liquidator 启动时读库，之后监听 OMS 的增量。注意点：库由 PG 写入进程异步写、落后于 OMS 内存，增量要带序号从库里对应序号接上，序号断档就重新拉快照。
 - 相关代码版本：分支 fix/liquidator-blockers（来自 codex 的 feat/liquidator）。
 - 下一步：用户决定；若改，设计增量事件格式、序号与补快照流程，再与现有 shadow 比对期的用法合并考虑。
+
+## P-022 liquidator 读不到逐仓/全仓模式的变更（2026-12-14）
+- 状态：未决（设计取舍，等用户定）。
+- 内容：liquidator 启动时从库读 `isolated_margin_markets`，之后模式切换不是持久化事件，不会更新；运行中切换要重启 liquidator 才生效。
+- 背景：旧的全量扫描会带上模式；改成「库基线 + 持久化事件」后事件里没有模式字段。
+- 代码版本：fix/liquidator-blockers 307c835。
+- 下一步：要么模式切换也发持久化事件（OMS+pg-writer 都要改），要么写进运维文档「切模式后重启 liquidator」。
+
+## P-023 冒烟场景 adl-loss 超时：risk-feed 标记价没到 OMS 1（2026-12-14）
+- 状态：未决，旧问题。
+- 内容：`OMS_SMOKE_LIQUIDATOR=adl-loss` 在 `wait_for(mark_applied…)` 超时；改动前的构建（lbr7）同样失败，所以与去掉 liq-state 无关。其余场景（1、isolated、no-liquidity、partial、cancel-first、burst、adl-stale-owner、adl-price、adl-prepare）在 88 上通过。
+- 背景：该场景首个标记价是 90（其余 100/110），OMS 1 日志无任何标记价相关输出。
+- 代码版本：307c835（旧构建 621dccad 也失败）。
+- 下一步：查 OMS 1 为何不接受 90 的首个标记价（怀疑首跳带宽或 risk-feed 对 OMS 1 的推送）。
+
+## P-024 liquidator 看不到的 OMS 状态变化（最终评审发现，2026-12-14）
+- 状态：未决（需改 OMS 管理面/ADL 任务拿到持久化发布句柄，等用户定是否现在做）。
+- 内容：(1) 资金费率结算（gateway_link apply_delta_in_memory）改了 OMS 内存里的现金，不发持久化帧，闲置持仓者的现金在 liquidator 里滞后，直到该账户下次变动或重启读库（库里 pg-writer 会写）。(2) ADL 结算（liquidator_link install_receipt）改了现金/数量/版本并清掉余量，不发帧；liquidator 里这两个账户版本过期，OMS 要求版本精确匹配，之后对它们的命令会被拒，直到账户下次变动。库里 apply_adl_leg 也没更新 maintenance/bankruptcy/remainder 列。(3) OMS 重启后 risk_persist 恢复不读 remainder_* 列，库和 liquidator 仍保留旧余量，会继续对已不存在的订单提 ADL/IOC 重试。(4) 启动时只发一次静默发布者的检查（baseline_covers 只看订阅后见到过的发布者）。
+- 背景：旧的全量扫描每 100 ms 重发全部账户，掩盖了这些缺口。用户裁决「liquidator 收到什么用什么」，所以没加补偿；但这几处是 OMS 根本不发。
+- 代码版本：fix/liquidator-blockers（最终评审时 090289a 之后，见分支末端）。
+- 下一步：给资金费率和 ADL 结算路径补发 risk_account/position 帧（需把持久化发布句柄传进 ADL 任务和 funding 路径，要遵守「热路径无 tokio 同步原语」规则）；apply_adl_leg 同步写新列；OMS 恢复读 remainder 列。
 
 ## 已解决
 
@@ -150,3 +173,46 @@
 - 异常：约 1/3 的运行里工作线程和投影线程几乎停摆（ops 仅数千），原因未查清；88 当时负载 ≈3.5（桌面进程 localsearch）。需在安静机器上重测。
 - 下一步：等用户定方案——(a) 工作线程读取时按原子价格槽位现算（深改风险引擎）；(b) 记作批准的例外，配上限与监控。
 - 相关：ADL 护栏已修（e0ef038），资金守恒测试已加（4a735fe）。
+
+## P-025 持久化帧用 instrument_id 之后的遗留（2026-12-14，分支 fix/liquidator-blockers）
+- 状态：持仓 upsert/delete 和订单 upsert 三种帧已改用 2 字节 instrument_id（代码版本 d5fbdc4，88 全集 1196/0，被忽略的 PG/Redis/Aeron 测试、indexed_trigger 端到端、冒烟 9/9 均过）。以下未做：
+  1. 成交、成交明细、撮合事件、资金费结算等其他帧仍带 16 字节 symbol 文本，没有改。
+  2. 没有任何程序自动分配 `symbols.instrument_id`（迁移 050 只加列和保护触发器）；新币种要人工写入，OMS 在 SYMBOLS 里有币种没 id 时拒绝启动。需要决定谁来分配（admin 服务或迁移）。
+  3. pg-writer/redis-writer 每 2 秒重载 id 表；新币种上线到重载之间到达的帧会被跳过并计数（skip 计数 payload_decode_failed / upsert_empty_string）。OMS 要求启动时已有 id，通常不会撞上，但没有专门测。
+  4. 本次改动后没有重跑 100 万持仓者的性能对比（帧变小、OMS 发帧多一次小表查找，预期不增加延迟，未量化）。
+- 下一步：等用户决定是否把其余帧也改成 id、以及谁来分配 id。
+
+## P-025 补充（2026-12-14）：数据库改存 instrument_id，分三批
+- 第 1 批（持仓、订单、逐仓市场）已做并在 88 验证，代码版本 fix/liquidator-blockers 的 0a219b3 之后的提交（迁移 057；全集 1197/0，冒烟 9/9）。第 2 批（trades、fills、matching_events、funding_*）、第 3 批（klines、adl_cases、engine_snapshots、exchange_config、symbols 及读取方）在做/未做。
+- 更正（2026-12-14，第 2 批验证时查到根因）：第 1 批验证里「OMS 起不来」那组（fills_rows、oms_mgmt_transfer、oms_mark_prices、order_lifecycle_rows、engine_boot_as_is、chaos_gate2）在全新库上全部通过。原因是共享库里别的测试留下了没上市币种的持仓/订单，OMS 启动时拒绝（hydrate 不认未列出币种），不是代码问题。跑集成测试要用全新库（每个文件或每批一个），不要复用共享库。仍是环境问题的只有：`oms_route` 两个缺 `OMS_TEST_AERON_DIR/OMS_TEST_WS_PROBE`，`security_auth` 的 Redis 要密码。
+- 第 2 批（trades、fills、matching_events、funding_*，迁移 058，帧改 id）已完成，代码版本 fix/liquidator-blockers 的 lm-state-db20 对应提交；88 冒烟 9/9，全量在全新库上通过。
+- 第 3 批（klines、adl_cases、engine_snapshots、exchange_config，迁移 059，内部读写按 id，`*_readable` 视图只留给人看）已完成：88 全集 1197/0/38，忽略的 PG/混沌测试全新库逐个通过，冒烟 9/9（分支 fix/liquidator-blockers 的 1db2922）。没改的：`AdlPreparePayload` 帧里 symbol 仍是 16 字节（它决定了持久化帧 MAX_PAYLOAD 大小，改要动帧总长，放进下面的清单一起评估）；`symbols` 表本身是字典不改。
+- 下一步：第 3 批做完后，另列「内部 symbol 全部换成 instrument_id」清单（引擎消息、内存 map、内部 gRPC/HTTP），按用户优先级分批。
+
+
+## P-026（2026-12-14）：委托、成交、matching_events 按时间分区
+- 状态：用户已决定要做，未开始。
+- 范围：`orders`、`trades`、`fills`、`matching_events` 改成按时间范围分区。主键和唯一约束必须带分区键（如 trades 的 (instrument_id, trade_id) 要加 created_at），要先理清，不能直接加；订单要按状态更新，建议按 created_at 分区并核对热点读写。
+- 背景：现在这些表都没分区；第 1–2 批已改 instrument_id，分区在其之上做。需要迁移（现有数据搬入分区表）、自动建新分区的办法（运维文档写事实，不做运维出错应对）、各写入/读取 SQL 的 ON CONFLICT 与外键核对。
+- 代码版本：main 合并 fix/liquidator-blockers 之后（`git rev-parse --short HEAD`）。
+- 下一步：先出设计（分区键、粒度、唯一约束怎么保持、外键与 ON CONFLICT 影响、迁移步骤），给用户确认后再做。
+
+## P-027（2026-12-14）：内部 symbol 全部换成 instrument_id，顺序由我安排（用户已授权）
+- 状态：已排序，未开始。规则：内部一律 instrument_id，symbol 只在对外出口换。
+- 顺序（风险从低到高，每步单独分支/提交，各步跑 88 全集+冒烟再进下一步）：
+  1. 纯内存键与内部函数签名（`(user,symbol)` map、SymbolRules 查表、风控/标记价缓存等）。不改任何线上格式，可独立升级。
+  2. 进程内/同机内部 HTTP、gRPC（risk-feed 标记价、管理指令）里的 symbol 字段：改前先查是否对外，对外的保留 symbol。需写明哪些进程一起升级。
+  3. liquidator↔OMS、OMS↔引擎的 Aeron 帧（AdlPreparePayload 的 16 字节 symbol、强平/ADL 命令）。改帧长度，所有进程一起升级，不可回退，README 写清。
+  4. 引擎订单回报/行情帧里的 symbol：热路径，先做性能对比（同机同脚本交错）再定。
+  5. 工具与测试客户端（tools/clients 等）最后跟进。
+- 每步开始前先出该步的文件清单和涉及进程，再动手。
+- 代码版本：main ed698d1 之后。
+- P-027 第 1 步清单（2026-12-14 扫描，分支 refactor/internal-instrument-id，工作区 .worktrees/internal-ids，基于 main ed698d1/8c200ae 之后）：
+  - 涉及 `[u8;16]`/pack_str/unpack_str 的文件共 88 个（libs、services、tools、test-suite）。
+  - 1a RiskEngine 内存键（libs/domain/src/risk/engine/mod.rs）：`positions: (i64,[u8;16])`（26 个文件用）、`mark_prices`（7）、`symbol_position_index`（8）、`symbol_oi_lots`（5）、`mark_updated_symbols`（4）、`mark_disputes`（1）、mark_snapshot.rs 的 `by_symbol`。改为 u16 instrument_id；AdlReservation.symbol 同改（进程内）。
+  - 1b OMS 内存表：exchange_config `DashMap<String,_>`、last_depth/last_ticker/last_trade_price/funding_view/trigger_books、live_market `by_symbol`、order_send publishers、market_recv last_mark_update_pub。其中对外 WS/REST 输出处再换回 symbol。
+  - 1c 撮合引擎 `engines: HashMap<String,MatchingEngine>`、uid_maps、boot closes（services/matching-engine main.rs/boot.rs）。
+  - 1d liquidator 内存键与 libs/storage 批处理去重键 `(i64,String)`。
+  - risk-feed 当前从 `SymbolRules::try_for_symbol` 查目标合约的价格档位。P-027 第 1 步把配置解析后的内部键和规则查询切到 instrument_id，保留配置和交易所订阅的 symbol。第 2 步另行评审 `riskfeed.v1` 内部接口。
+  - 1 之外保持不动：redis_store 的 hash 字段、metrics 标签、速率限制桶（本就是字符串键）。
+  - 做法：先 1a（编译器带路，不改线格式），每个子步 Mac 目标测试 → 88 全集+冒烟。

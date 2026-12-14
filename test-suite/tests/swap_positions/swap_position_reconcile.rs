@@ -33,10 +33,11 @@ async fn make_user(pg: &PgPool) -> i64 {
 }
 
 async fn seed_position(pg: &PgPool, user: i64, side: &str, qty: i64, margin: i64) {
+    sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ($1, 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING").bind(SYM).execute(pg).await.expect("seed symbol");
     sqlx::query(
         "INSERT INTO positions
-           (user_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms)
-         VALUES ($1, $2, $3, $4, 5000000, 10, $5)",
+           (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms)
+         VALUES ($1, instrument_id_of($2), $3, $4, 5000000, 10, $5)",
     )
     .bind(user)
     .bind(SYM)
@@ -62,7 +63,7 @@ async fn seed_risk_account(pg: &PgPool, user: i64, used_margin: i64) {
 }
 
 async fn cleanup(pg: &PgPool, users: &[i64]) {
-    let _ = sqlx::query("DELETE FROM positions WHERE symbol = $1")
+    let _ = sqlx::query("DELETE FROM positions WHERE instrument_id = instrument_id_of($1)")
         .bind(SYM)
         .execute(pg)
         .await;
@@ -117,7 +118,7 @@ async fn detects_net_exposure_and_margin_drift_then_clean() {
 
     // ── Repair both: report must come back clean for OUR rows ──────────
     // One row per (user, symbol): repair by bumping the short's qty/margin.
-    sqlx::query("UPDATE positions SET qty_lots = 100, used_margin_atoms = 5_000_000 WHERE user_id = $1 AND symbol = $2")
+    sqlx::query("UPDATE positions SET qty_lots = 100, used_margin_atoms = 5_000_000 WHERE user_id = $1 AND instrument_id = instrument_id_of($2)")
         .bind(short_u)
         .bind(SYM)
         .execute(&pg)

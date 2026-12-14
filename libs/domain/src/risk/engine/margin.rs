@@ -25,6 +25,10 @@ impl RiskEngine {
     ) -> Result<i64, lightning_model::OrderReason> {
         use lightning_model::OrderReason;
         use std::sync::atomic::Ordering;
+        if self.lazy_valuation() {
+            // Positions are valued from the live marks here, before the account guard.
+            self.refresh_admission(user_id);
+        }
         // An account the engine does not hold has no margin to reserve.
         let entry = self
             .accounts

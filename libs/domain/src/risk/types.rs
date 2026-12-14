@@ -20,6 +20,15 @@ pub enum PositionSide {
     Short,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdlReservation {
+    pub symbol: [u8; 16],
+    pub bankrupt_user_id: i64,
+    pub bankrupt_epoch: u64,
+    pub ioc_order_id: u64,
+    pub bankrupt: bool,
+}
+
 /// Hot-path fields (`available_margin`, `order_margin`) are `AtomicI64` so
 /// `check_and_reserve_margin` and `release_order_margin` can use a shared
 /// DashMap read-lock (`get`) instead of an exclusive write-lock (`get_mut`).
@@ -33,10 +42,16 @@ pub struct AccountRiskState {
     pub maintenance_margin: i64,
     pub unrealized_pnl: i64,
     pub status: RiskStatus,
+    /// OMS freezes admission while it drains ordinary orders and settles the forced IOC.
+    pub liquidation_blocked: bool,
     /// B2: guard against stale-equity false liquidation after hydration.
     /// Set to true by update_mark_price() the first time mark is updated for
     /// any of this account's symbols. run_risk_tick() skips unhydrated accounts.
     pub mark_price_ever_updated: bool,
+    pub(super) adl_reservation: Option<Box<AdlReservation>>,
+    /// Lazy valuation: (mark generation, 16 ms bucket, status) at which admission was last found
+    /// unchanged; equal now means nothing it depends on moved. 0 = never.
+    pub(super) admission_key: AtomicU64,
     /// Bumped once per persisted snapshot (funding settlement leaves it
     /// alone: it is a relative delta). pg-writer only applies a
     /// snapshot whose version is newer than the row's, so a stale frame
@@ -149,7 +164,10 @@ impl AccountRiskState {
             maintenance_margin: 0,
             unrealized_pnl: 0,
             status: RiskStatus::Normal,
+            liquidation_blocked: false,
             mark_price_ever_updated: false,
+            adl_reservation: None,
+            admission_key: AtomicU64::new(0),
             version: AtomicU64::new(0),
         }
     }
@@ -159,8 +177,13 @@ impl AccountRiskState {
         self.equity - self.unrealized_pnl
     }
 
+    pub(super) fn adl_reserved(&self) -> bool {
+        self.adl_reservation.is_some()
+    }
+
     pub fn can_place_order(&self) -> bool {
-        matches!(self.status, RiskStatus::Normal | RiskStatus::MarginCall)
+        !self.liquidation_blocked && !self.adl_reserved()
+            && matches!(self.status, RiskStatus::Normal | RiskStatus::MarginCall)
     }
 }
 
@@ -183,6 +206,8 @@ pub struct PositionRiskState {
     pub maintenance_margin: i64,
     pub liquidation_price_ticks: i64,
     pub bankruptcy_price_ticks: i64,
+    /// Terminal forced IOC that could not close this leg. A subsequent fill invalidates it.
+    pub liquidation_remainder: Option<LiquidationRemainder>,
     pub leverage: u8,
 }
 
@@ -206,4 +231,10 @@ pub struct LiquidationEvent {
     /// The price at which the user is settled (from PositionRiskState::liquidation_price_ticks).
     /// Exchange revenue = |actual_fill_price - liq_price| * qty / notional_scale.
     pub liq_price_ticks: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiquidationRemainder {
+    pub order_id: u64,
+    pub qty_lots: i64,
 }

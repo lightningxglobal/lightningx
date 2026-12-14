@@ -111,9 +111,9 @@ async fn run_single_path(pool: &PgPool, orders: &[OrderRow]) -> anyhow::Result<(
         // 1) INSERT INTO orders ... ON CONFLICT DO UPDATE
         sqlx::query(
             "INSERT INTO orders
-               (id, user_id, symbol, side, order_type, price, quantity,
+               (id, user_id, instrument_id, side, order_type, price, quantity,
                 filled, status, freeze_price)
-             VALUES ($1, $2, $3, $4, 'limit', $5, $6, 0, 'PENDING', $7)
+             VALUES ($1, $2, instrument_id_of($3), $4, 'limit', $5, $6, 0, 'PENDING', $7)
              ON CONFLICT (id) DO UPDATE SET status='PENDING', filled=0, updated_at=NOW()",
         )
         .bind(o.id)
@@ -153,7 +153,7 @@ async fn run_batch_path(pool: &PgPool, orders: &[OrderRow]) -> anyhow::Result<()
     // 1) Single multi-row INSERT.
     let mut sql = String::from(
         "INSERT INTO orders
-           (id, user_id, symbol, side, order_type, price, quantity, filled, status, freeze_price)
+           (id, user_id, instrument_id, side, order_type, price, quantity, filled, status, freeze_price)
          VALUES ",
     );
     let mut binds: Vec<String> = Vec::with_capacity(orders.len());

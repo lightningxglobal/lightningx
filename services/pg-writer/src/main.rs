@@ -85,6 +85,28 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("connect PG")?;
     db::run_migrations(&pg).await.context("run migrations")?;
+    // Frames carry the instrument id; the `symbols` table maps it to the symbol text. An id is never
+    // reassigned, so the table is only ever extended: reload it every few seconds to see a symbol
+    // listed after this process started (the OMS refuses to start without an id for its symbols).
+    {
+        let rows = db::load_instrument_rows(&pg).await.context("load instrument ids")?;
+        match lightning_transport::wire::instruments::install_rows(rows) {
+            Ok(count) => tracing::info!(count, "instrument ids loaded"),
+            Err(e) => tracing::warn!("no instrument ids yet ({e}); frames are skipped until symbols.instrument_id is set"),
+        }
+        let pool = pg.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                match db::load_instrument_rows(&pool).await {
+                    Ok(rows) => {
+                        let _ = lightning_transport::wire::instruments::install_rows(rows);
+                    }
+                    Err(e) => tracing::warn!("instrument id reload failed: {e}"),
+                }
+            }
+        });
+    }
 
     // Optional one-shot backfill: any id present in Redis active_orders
     // but missing from PG is rebuilt from the Redis HASH and INSERTed
@@ -261,28 +283,31 @@ async fn main() -> anyhow::Result<()> {
     let mut last_log = Instant::now();
     let mut last_parked_log = Instant::now();
     let mut last_reconcile = Instant::now();
+    let mut deferred = None;
 
     loop {
         let mut did_work = false;
         // Drain frames from the bridge queue.
-        while let Some(frame) = queue.pop() {
+        while let Some(frame) = deferred.take().or_else(|| queue.pop()) {
             did_work = true;
-            // S3.3 ordering: a funding settlement must see exactly the
-            // positions as of its sequence point — flush everything
-            // before it, give it its own batch/transaction, then flush
-            // immediately so later fills can't slip underneath it.
-            let is_funding = frame.kind()
-                == Some(lightning_transport::wire::persist_event::PersistKind::FundingSettled);
-            if is_funding && batch.len() > 0 {
+            if batch.requires_flush_before(&frame) {
                 match flush_now(&pg, &mut batch).await {
                     Ok(n) => {
                         total_applied += n as u64;
                         total_flushes += 1;
                         last_flush = Instant::now();
                     }
-                    Err(e) => tracing::error!("flush before funding failed: {e}"),
+                    Err(error) => {
+                        error!(%error, "flush before crossing writer group failed");
+                        deferred = Some(frame);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        break;
+                    }
                 }
             }
+            // Funding settles at this sequence point and flushes immediately.
+            let is_funding = frame.kind()
+                == Some(lightning_transport::wire::persist_event::PersistKind::FundingSettled);
             let _ = batch.push(&frame);
             if is_funding {
                 match flush_now(&pg, &mut batch).await {
@@ -291,7 +316,10 @@ async fn main() -> anyhow::Result<()> {
                         total_flushes += 1;
                         last_flush = Instant::now();
                     }
-                    Err(e) => tracing::error!("funding settlement flush failed: {e}"),
+                    Err(e) => {
+                        tracing::error!("funding settlement flush failed: {e}");
+                        break;
+                    }
                 }
             }
             if batch.len() >= max_batch {

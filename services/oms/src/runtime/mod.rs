@@ -38,11 +38,14 @@ use tower_http::cors::{Any, CorsLayer};
 
 mod hot_maps;
 mod live_market;
+mod liquidator_link;
 mod orders;
 mod os;
 mod persistence;
+mod priority_orders;
 mod threads;
 
+pub use priority_orders::PriorityOrders;
 use live_market::*;
 use orders::*;
 pub(crate) use orders::{
@@ -71,6 +74,23 @@ pub(crate) use counter_forward_debug;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_adl_gates_on_the_current_projected_feed_quote() {
+        use lightning_domain::risk::mark_snapshot::{FeedMarks, MarkClock};
+        let engine = lightning_domain::risk::RiskEngine::new();
+        let btc = sym("BTC_USDT");
+        let clock = MarkClock::new(std::time::Instant::now(), 10_000);
+        let feed = Arc::new(FeedMarks::new([(1, btc)], clock));
+        engine.attach_feed_marks(feed.clone()).unwrap();
+        assert!(!adl_ready(&engine, &btc));
+        feed.snapshots.publish(1, Some(1000), 10_000, 1);
+        engine.apply_feed_projection(btc, 1_000_000);
+        assert!(adl_ready(&engine, &btc));
+        feed.snapshots.publish(1, None, 0, 1);
+        assert!(!adl_ready(&engine, &btc));
+        assert_eq!(engine.last_posted_mark_ticks(&btc), Some(1000));
+    }
 
     /// ADL settles counterparties at the bankruptcy price; it must not run
     /// on a stale posted mark. Depth marks and fresh posted marks allow it.
@@ -378,8 +398,54 @@ mod tests {
         );
         let cancel = OrderUpdateMsg::cancelled(10, 0, 7, 2.0, 1);
         assert!(oms_cancel_waits_for_fill(&cache, &cancel));
+        let duplicate = OrderUpdateMsg::cancelled(10, 0, 7, 0.0, 2);
+        let engine = lightning_domain::risk::RiskEngine::new();
+        engine.initialize_account(7, 100);
+        assert!(oms_ignores_unconfirmed_cancel(&cache, &engine, &duplicate));
+        cache.get_mut(&10).unwrap().recovered_pending_trigger = true;
+        assert!(!oms_ignores_unconfirmed_cancel(&cache, &engine, &duplicate));
+        engine.set_liquidation_blocked(7, true);
+        assert!(oms_ignores_unconfirmed_cancel(&cache, &engine, &duplicate));
+        note_cancel_reason(&cache, 10, OrderReason::LiquidationCanceled);
+        assert!(oms_ignores_unconfirmed_cancel(&cache, &engine, &duplicate));
+        assert!(!oms_ignores_unconfirmed_cancel(&cache, &engine, &cancel));
         runtime_bump_filled(&cache, 10, 3.0);
         assert!(!oms_cancel_waits_for_fill(&cache, &cancel));
+    }
+
+    #[test]
+    fn liquidation_waits_for_both_an_unregistered_reservation_and_a_resting_order() {
+        let user = 7;
+        let engine = lightning_domain::risk::RiskEngine::new();
+        engine.initialize_account(user, 100);
+        engine.check_and_reserve_margin(user, 20).unwrap();
+        engine.set_liquidation_blocked(user, true);
+        let pending = DashMap::new();
+        let live = DashMap::new();
+        let commands = crossbeam_queue::ArrayQueue::new(2);
+        let drained = || liquidation_orders_drained(user, &engine, &pending, &live, &commands, 7, true);
+        assert!(!drained(), "reservation may be held before the order is registered");
+        assert!(commands.is_empty());
+
+        remember_runtime_order(&live, 40, user, 100.0, 1.0, Side::Sell, sym("ETH_USDT"), 20, TimeInForce::GTC, None);
+        pending.insert(40, lightning_transport::OrderMeta {
+            liq_price_ticks: 0,
+            ..liquidation_order_meta(user, sym("ETH_USDT"), Side::Sell, 100, 1.0)
+        });
+        assert!(!drained());
+        assert!(commands.is_empty(), "a cancel must follow the order's acceptance");
+
+        pending.remove(&40);
+        assert!(!drained());
+        let Some(AeronCmd::LiquidationCancel(batch)) = commands.pop() else { panic!("expected a liquidation cancel") };
+        assert_eq!(batch.iter().map(|req| req.order_id).collect::<Vec<_>>(), vec![40]);
+        assert_eq!(runtime_meta(&live, 40).unwrap().cancel_reason, Some(OrderReason::LiquidationCanceled));
+        assert_eq!(engine.stored_account_view(user).unwrap().order_margin, 20);
+        assert!(!drained(), "enqueue is not a terminal response");
+        remove_runtime_order(&live, 40, 40);
+        assert!(!drained(), "the reserve still has to be released");
+        engine.release_order_margin(user, 20);
+        assert!(drained());
     }
 
     #[test]
@@ -1444,6 +1510,7 @@ mod tests {
             None,
         );
         // The child's margin plus another live order's, as rebuilt at boot.
+        cache.get_mut(&child).unwrap().recovered_pending_trigger = true;
         state
             .risk_engine
             .check_and_reserve_margin(user, 2 * BUY_MARGIN)
@@ -2369,7 +2436,7 @@ mod tests {
             (31, MAKER_ORDER as i64, MAKER, Side::Sell.code())
         );
         for fill in [taker, maker] {
-            let (symbol, price, qty) = (fill.symbol, fill.price_atoms, fill.quantity_atoms);
+            let (symbol, price, qty) = (lightning_transport::wire::instruments::symbol_of(fill.instrument_id).unwrap(), fill.price_atoms, fill.quantity_atoms);
             assert_eq!(
                 (symbol, price, qty),
                 (sym("BTC_USDT"), 5_000_000_000_000, 1_000_000)
@@ -2396,7 +2463,7 @@ mod tests {
         );
         let content = |p: &lightning_transport::wire::persist_event::TradeInsertV2Payload| {
             (
-                p.symbol,
+                lightning_transport::wire::instruments::symbol_of(p.instrument_id),
                 p.trade_id,
                 p.buy_order_id,
                 p.sell_order_id,
@@ -2409,7 +2476,7 @@ mod tests {
         assert_eq!(
             content(&trades[0]),
             (
-                sym("BTC_USDT"),
+                Some(sym("BTC_USDT")),
                 31,
                 order_id as i64,
                 MAKER_ORDER as i64,
@@ -3248,9 +3315,9 @@ mod tests {
         filled_atoms: i64,
     ) {
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                  price_atoms, quantity_atoms, filled_atoms)
-             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 2, $3, $4, $5, $6)",
+             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 2, $3, $4, $5, $6)",
         )
         .bind(id)
         .bind(user)
@@ -3265,9 +3332,9 @@ mod tests {
 
     async fn insert_buy_trade(pg: &sqlx::PgPool, order: i64, price_atoms: i64, qty_atoms: i64) {
         sqlx::query(
-            "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
+            "INSERT INTO trades (instrument_id, trade_id, buy_order_id, sell_order_id, taker_side,
                                  price_atoms, quantity_atoms)
-             VALUES ('BTC_USDT', $1, $1, 0, 1, $2, $3)",
+             VALUES (instrument_id_of('BTC_USDT'), $1, $1, 0, 1, $2, $3)",
         )
         .bind(order)
         .bind(price_atoms)
@@ -3453,6 +3520,7 @@ mod tests {
             shard,
             shard.unwrap(),
             &restored,
+            false,
         )
         .await
         .expect("closed rows must not refuse the boot");
@@ -3546,9 +3614,9 @@ mod tests {
             (gtc, 1, 1, price),
         ] {
             sqlx::query(
-                "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, status,
+                "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
                                      price_atoms, quantity_atoms)
-                 VALUES ($1, $2, 'BTC_USDT', 1, $3, $4, 1, 1, $5, $6)",
+                 VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, $3, $4, 1, 1, $5, $6)",
             )
             .bind(id)
             .bind(user)
@@ -3610,9 +3678,9 @@ mod tests {
         let trigger = boot_order_id();
         // The untriggered row: buy 0.01 limit 50,000, rising at 51,000.
         sqlx::query(
-            "INSERT INTO orders (id, user_id, symbol, side, order_type, time_in_force, source, price_atoms,
+            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, price_atoms,
                                  quantity_atoms, trigger_price_atoms, trigger_direction, status)
-             VALUES ($1, $2, 'BTC_USDT', 1, 1, 1, 1, $3, $4, $5, 1, 7)",
+             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, $3, $4, $5, 1, 7)",
         )
         .bind(trigger)
         .bind(user)
@@ -3625,7 +3693,7 @@ mod tests {
         inject_trigger_order(
             &Arc::new(pg.clone()),
             &engine,
-            &None,
+            &Some(Arc::new(PriorityOrders::new(1))),
             &pending,
             &live,
             0,
@@ -3773,7 +3841,8 @@ mod tests {
             0,
         )
         .await;
-        sqlx::query("UPDATE orders SET symbol = 'ZZZ_USDT' WHERE id = $1")
+        sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ('ZZZ_USDT', 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING").execute(&pg).await.unwrap();
+        sqlx::query("UPDATE orders SET instrument_id = instrument_id_of('ZZZ_USDT') WHERE id = $1")
             .bind(order)
             .execute(&pg)
             .await
@@ -3841,6 +3910,7 @@ mod tests {
             &transfers,
             &queue,
             &DashMap::new(),
+            false,
         )
         .await
         .unwrap();
@@ -4006,6 +4076,7 @@ mod tests {
             &transfers,
             &queue,
             &DashMap::new(),
+            false,
         )
         .await
         .unwrap();
@@ -4066,9 +4137,9 @@ mod tests {
 /// never deleverages on the old verdict. Depth marks are not gated.
 fn adl_ready(engine: &lightning_domain::risk::RiskEngine, symbol: &[u8; 16]) -> bool {
     if !engine.mark_is_posted(symbol) {
-        return true;
+        return !engine.has_feed_marks();
     }
-    if engine.posted_mark_is_stale(symbol) || engine.mark_disputed(symbol) {
+    if engine.liquidation_mark_ticks(symbol, std::time::Duration::MAX).is_none() {
         return false;
     }
     engine.reprieve_solvent_bankrupts(*symbol);
@@ -4161,6 +4232,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("DESK_PORT").unwrap_or_else(|_| "4003".to_owned());
     let oms_mode = oms.is_some();
+    if oms_mode {
+        lightning_domain::risk::adl_guard::require_from_env(&["LIQUIDATOR_VALIDATE_ADL", "LIQUIDATOR_PREPARE_ADL"])
+            .map_err(|message| anyhow::anyhow!(message))?;
+    }
+    let external_adl = oms_mode
+        && std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() == Ok("1")
+        && std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");
+    anyhow::ensure!(!external_adl || (
+        std::env::var("LIQUIDATOR_COMMAND_CHANNEL").is_ok_and(|channel| !channel.trim().is_empty())),
+        "ADL preparation requires external liquidation");
     let oms_shard = oms
         .as_ref()
         .map(|config| (config.shard, config.shard_count));
@@ -4187,6 +4268,19 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     tracing::info!("Connecting to database…");
     let pool = db::create_pool(&database_url).await?;
     db::run_migrations(&pool).await?;
+    // The persist frames name an instrument by id: every configured symbol needs one.
+    let instrument_rows = db::load_instrument_rows(&pool).await?;
+    lightning_transport::wire::instruments::install_rows(instrument_rows)
+        .map_err(|e| anyhow::anyhow!("instrument ids: {e}"))?;
+    for symbol in configured.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        anyhow::ensure!(
+            lightning_transport::wire::instruments::id_of(&lightning_transport::wire::persist_event::pack_str(symbol)) != 0,
+            "SYMBOLS lists {symbol:?}, which has no symbols.instrument_id"
+        );
+    }
+    if let Some((shard, _)) = oms_shard {
+        liquidator_link::invalidate_old_adl_preparations(&pool, shard).await?;
+    }
     tracing::info!("Migrations applied");
 
     // Ensure the market-maker robot account and its API key exist.
@@ -4253,6 +4347,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // corresponding PersistEvent to the persist Aeron stream, so the
     // (independent) redis-writer consumer keeps Redis L1 in sync.
     let risk_engine = lightning_domain::risk::RiskEngine::new();
+    let marks = Arc::new(if oms.is_some() {
+        crate::mgmt::Marks::load(&configured, &risk_engine).await?
+    } else {
+        crate::mgmt::Marks::new(&configured)
+    });
     let persist_queue_cap: usize = std::env::var("PERSIST_QUEUE_CAP")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -4395,7 +4494,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         {
                             let deadline =
                                 std::time::Instant::now() + std::time::Duration::from_secs(2);
-                            while let Err(error) = publisher.send(sequenced.as_bytes()) {
+                            let frame_bytes = sequenced.as_bytes();
+                            while let Err(error) = publisher.claim_and_write(frame_bytes.len(), |claim| {
+                                claim.copy_from_slice(frame_bytes);
+                            }) {
                                 if std::time::Instant::now() >= deadline {
                                     panic!(
                                         "funding decision could not reach OMS subscribers: {error}"
@@ -4567,11 +4669,17 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // Clone for DB worker so it can cancel orders when fund freeze fails post-ACCEPTED.
     let db_worker_aeron_tx = aeron_cmd_tx.clone();
 
-    // Priority ring for system-generated liquidation orders.
-    // Small (1024) — the risk tick fires at most a handful of liquidation orders per 10 ms.
-    // Drained by the spin thread BEFORE aeron_cmd_rx so liq orders always go first.
-    let liq_cmd_ring: std::sync::Arc<crossbeam_queue::ArrayQueue<AeronCmd>> =
-        std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(1024));
+    let liquidation_transport = if oms_shard.is_some() {
+        liquidator_link::CommandTransport::configured()?
+    } else {
+        None
+    };
+    // Keep enough room for the burst carried by one incoming command term.
+    let priority_slots = liquidation_transport.as_ref().map_or(aeron_cmd_cap, |input| input.slots);
+    let liq_cmd_ring = Arc::new(PriorityOrders::new(priority_slots));
+    tracing::info!(slots = priority_slots,
+        payload_bytes = priority_slots * size_of::<lightning_transport::NewOrderRequest>(),
+        "OMS priority order backlog allocated");
     let liq_cmd_tx = liq_cmd_ring.clone();
     let liq_cmd_rx = liq_cmd_ring;
 
@@ -4688,6 +4796,20 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         lightning_domain::counter_shard::counter_shard_for_desk_id(desk_id as u16),
         lightning_domain::counter_shard::counter_shard_count(),
     ));
+    let isolated = sqlx::query_as::<_, (i64, String)>(
+        "SELECT user_id, symbol FROM isolated_margin_markets_readable WHERE mod(user_id, $1::bigint) = $2",
+    ).bind(i64::from(transfer_owner.1)).bind(i64::from(transfer_owner.0)).fetch_all(&pool).await?;
+    if !isolated.is_empty() {
+        anyhow::ensure!(oms_mode && std::env::var("LIQUIDATOR_COMMAND_CHANNEL").is_ok(),
+            "isolated margin requires the external liquidator");
+        let mut markets = Vec::with_capacity(isolated.len());
+        for (uid, symbol) in isolated {
+            anyhow::ensure!(configured.split(',').any(|s| s.trim() == symbol),
+                "isolated margin market {symbol} is not configured");
+            markets.push((uid, pack_str(&symbol)));
+        }
+        risk_engine.set_isolated_markets(markets).map_err(anyhow::Error::msg)?;
+    }
     // Hydrate, restore the open orders and re-deliver the Pending transfers
     // of the same snapshot, before anything is served (see
     // transfer::sweep::hydrate_and_redeliver).
@@ -4699,6 +4821,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         &transfers,
         &persist_pub,
         &open_order_meta,
+        external_adl,
     )
     .await
     {
@@ -4909,6 +5032,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let engine_f = risk_engine.clone();
         let persist_f = persist_pub.clone();
         let user_tx_f = user_tx.clone();
+        let max_funding_mark_age = std::time::Duration::from_millis(crate::mgmt::mark_stale_ms());
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4924,7 +5048,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     last_sample = std::time::Instant::now();
                 }
                 for (sym, sym16, sched, tracker) in books.iter_mut() {
-                    let Some(mark) = engine_f.mark_price_ticks(sym16) else {
+                    let mark = if oms_mode {
+                        engine_f.liquidation_mark_ticks(sym16, max_funding_mark_age)
+                    } else {
+                        engine_f.mark_price_ticks(sym16)
+                    };
+                    let Some(mark) = mark else {
                         continue; // no market yet — nothing to sample/settle
                     };
                     if do_sample {
@@ -4979,7 +5108,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         let frame =
                             lightning_transport::wire::persist_event::PersistFrame::funding_settled(
                                 lightning_transport::wire::persist_event::FundingSettledPayload {
-                                    symbol: *sym16,
+                                    instrument_id: lightning_transport::wire::instruments::id_of(&*sym16),
                                     rate_e9,
                                     mark_price_ticks: mark,
                                     notional_scale: rules.notional_scale,
@@ -5393,12 +5522,32 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             })?;
     }
 
+    if let Some((shard, count)) = oms_shard {
+        anyhow::ensure!(liquidation_transport.is_none() || std::env::var("RISK_FEED_GRPC_URL").is_ok(),
+            "external liquidation requires RISK_FEED_GRPC_URL");
+        state.risk_engine.set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
+        crate::mgmt::start_mark_feed(state.risk_engine.clone(), marks.clone(), liquidation_transport.is_some())?;
+        let mark_age = std::time::Duration::from_secs(mark_freeze_threshold_secs);
+        liquidator_link::start_adl_revalidation(state.db.clone(), state.risk_engine.clone(),
+            user_locks.clone(), state.user_tx.clone(), shard, count, &configured, mark_age,
+            state.pending_meta.clone(), open_order_meta.clone(), persist_pub.clone())?;
+    }
+
     // ── 10ms risk tick: mark-to-market account status check + liquidation ────
     {
         let risk_engine_tick = state.risk_engine.clone();
+        let admission_in_projection = marks.has_feed();
+        let external = match (oms_shard, liquidation_transport) {
+            (Some((shard, count)), Some(transport)) => Some(liquidator_link::CommandInput::start(
+                transport, shard, count, &configured, std::time::Duration::from_secs(mark_freeze_threshold_secs),
+            ).await?),
+            _ => None,
+        };
+        let open_orders_tick = open_order_meta.clone();
         let next_order_id_tick = state.next_order_id.clone();
         let pending_meta_tick = state.pending_meta.clone();
-        let liq_cmd_tick = state.liq_cmd_tx.clone();
+        let liq_cmd_tick = Arc::clone(&liq_cmd_rx);
+        let order_cmd_tick = aeron_cmd_rx.clone();
         let persist_pub_tick = persist_pub.clone();
         let user_tx_tick = state.user_tx.clone();
         let user_locks_tick = user_locks.clone();
@@ -5415,14 +5564,26 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let last_mark_update_tick = last_mark_update.clone();
         let mark_freeze_threshold_tick = std::time::Duration::from_secs(mark_freeze_threshold_secs);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(10));
+            let maintenance_period = std::time::Duration::from_millis(10);
+            let mut interval = tokio::time::interval(maintenance_period);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut maintenance_at = tokio::time::Instant::now();
+            let mut liquidation_sequences = liquidator_link::LiquidationSequences::new(
+                external.as_ref().is_some_and(|input| input.batched),
+            );
             let mut stale_logged = std::collections::HashMap::<[u8; 16], std::time::Instant>::new();
-            loop {
-                interval.tick().await;
+            let mut canceling = HashMap::<i64, (liquidator::command::LiquidationCommand, tokio::time::Instant)>::new();
+            let mut forced = HashMap::<i64, u64>::new();
+            let mut resume_cancels = VecDeque::new();
+            // A partial close is re-evaluated before submitting the next tranche.
+            let tranche_bps = std::env::var("LIQ_TRANCHE_BPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10_000);
+            let mut maintain = || {
                 // S6.2 — ADL sweep: clear any bankrupt position whose
                 // liquidation IOC couldn't fill (rare; cold path).
-                for sym in symbols_tick.iter() {
+                for sym in symbols_tick.iter().filter(|_| !external_adl) {
                     let sym16 = lightning_transport::wire::persist_event::pack_str(sym);
                     if !adl_ready(&risk_engine_tick, &sym16) {
                         continue;
@@ -5484,24 +5645,103 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         );
                     }
                 }
-                let to_liquidate = risk_engine_tick.run_risk_tick();
-                // S6.1 — tiered liquidation: close LIQ_TRANCHE_BPS of the
-                // position per round (default 10_000 = full, pre-S6
-                // behavior). The partial close resets the account to
-                // Normal; the next tick re-evaluates and emits the next
-                // tranche until the account is healthy or flat.
-                let tranche_bps: i64 = std::env::var("LIQ_TRANCHE_BPS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(10_000);
-                for evt in &to_liquidate {
-                    if let Some(ref t) = tracer_liq {
-                        t.record_sym(MS_LIQ_TICK_EMIT, evt.user_id as u64, &evt.symbol);
+                if external.is_some() && !admission_in_projection {
+                    risk_engine_tick.update_external_admission();
+                }
+            };
+
+            loop {
+                let maintenance = if let Some(input) = &external {
+                    tokio::select! {
+                        biased;
+                        _ = interval.tick() => true,
+                        _ = input.ready.notified() => false,
+                    }
+                } else {
+                    interval.tick().await;
+                    true
+                };
+                if maintenance {
+                    maintain();
+                    if let Some(ext) = &external {
+                        forced.retain(|&user, id| {
+                            if pending_meta_tick.contains_key(id) || open_orders_tick.contains_key(id) {
+                                return true;
+                            }
+                            let lock = crate::gateway_link::user_state_lock(&user_locks_tick, user);
+                            let _guard = lock.state.lock().unwrap_or_else(|poison| poison.into_inner());
+                            if pending_meta_tick.contains_key(id) || open_orders_tick.contains_key(id) {
+                                return true;
+                            }
+                            ext.release_liquidation(&risk_engine_tick, user);
+                            false
+                        });
+                        if resume_cancels.is_empty() {
+                            resume_cancels.extend(canceling.values().map(|(cmd, _)| *cmd));
+                        }
+                        maintenance_at = tokio::time::Instant::now() + maintenance_period;
+                        interval.reset_at(maintenance_at);
                     }
                 }
-                for evt in to_liquidate {
+                enum Input {
+                    Local(lightning_domain::risk::LiquidationEvent),
+                    External(liquidator::command::LiquidationCommand, bool),
+                }
+                let mut local_events = if external.is_none() {
+                    risk_engine_tick.run_risk_tick()
+                } else {
+                    Vec::new()
+                }.into_iter();
+                loop {
+                    let next = if let Some(input) = &external {
+                        tokio::task::consume_budget().await;
+                        let now = tokio::time::Instant::now();
+                        if now >= maintenance_at { break; }
+                        let mut waiting = resume_cancels.pop_front();
+                        let resuming = waiting.is_some();
+                        input.next_before_maintenance(&mut waiting, now, maintenance_at)
+                            .map(|cmd| Input::External(cmd, resuming))
+                    } else {
+                        local_events.next().map(Input::Local)
+                    };
+                    let Some(input) = next else { break };
+                    let mut refused_frames = None;
+                    {
+                    let _owner_guard;
+                    let (evt, submission) = match input {
+                        Input::Local(evt) => (evt, None),
+                        Input::External(cmd, resuming) => {
+                            let user = cmd.user_id;
+                            if !resuming && (!liquidation_sequences.accept(cmd)
+                                || canceling.contains_key(&user) || forced.contains_key(&user)) { continue; }
+                            _owner_guard = crate::gateway_link::user_state_lock(&user_locks_tick, cmd.user_id)
+                                .state.lock().unwrap_or_else(|poison| poison.into_inner());
+                            let ext = external.as_ref().expect("external liquidation input");
+                            let now = tokio::time::Instant::now();
+                            if !resuming {
+                                if ext.recheck(&risk_engine_tick, &cmd).is_none() { continue; }
+                                risk_engine_tick.set_liquidation_blocked(user, true);
+                                canceling.insert(user, (cmd, now));
+                            }
+                            let Some((_, retry_at)) = canceling.get_mut(&user) else { continue };
+                            let send_cancels = now >= *retry_at;
+                            if !liquidation_orders_drained(
+                                user, &risk_engine_tick, &pending_meta_tick, &open_orders_tick,
+                                &order_cmd_tick, response_stream_id, send_cancels,
+                            ) {
+                                if send_cancels { *retry_at = now + std::time::Duration::from_millis(50); }
+                                continue;
+                            }
+                            let Some(evt) = ext.recheck_after_cancel(&risk_engine_tick, &cmd) else {
+                                canceling.remove(&user);
+                                ext.release_liquidation(&risk_engine_tick, user);
+                                continue;
+                            };
+                            let Some(slot) = liq_cmd_tick.try_reserve() else { continue };
+                            (evt, Some((cmd, slot)))
+                        }
+                    };
                     use lightning_domain::risk::PositionSide;
-                    use lightning_transport::AeronCmd;
                     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
                     use std::sync::atomic::Ordering;
 
@@ -5509,6 +5749,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     // rather than sending a zero-price order that would be rejected and
                     // leave the account permanently stuck in Liquidating.
                     if evt.liq_price_ticks == 0 {
+                        if submission.is_some() {
+                            canceling.remove(&evt.user_id);
+                            external.as_ref().unwrap().release_liquidation(&risk_engine_tick, evt.user_id);
+                        }
                         tracing::warn!(
                             user_id = evt.user_id,
                             "liquidation skipped: zero liq_price_ticks"
@@ -5529,6 +5773,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         if let Some(reason) =
                             liquidation_gate(posted, index_sources_empty_tick, is_stale)
                         {
+                            if submission.is_some() {
+                                canceling.remove(&evt.user_id);
+                                external.as_ref().unwrap().release_liquidation(&risk_engine_tick, evt.user_id);
+                            }
                             tracing::warn!(user_id = evt.user_id, symbol = sym_str_b5, "{reason}");
                             continue;
                         }
@@ -5537,18 +5785,22 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     // D12: no liquidation order (no id) while the persist
                     // queue is near full; the account is not marked, so a
                     // later tick retries.
-                    if !persist_admits(Some(&persist_pub_tick)) {
+                    let persist_ready = if submission.is_some() {
+                        persist_has_headroom(&persist_pub_tick)
+                    } else {
+                        persist_admits(Some(&persist_pub_tick))
+                    };
+                    if !persist_ready {
                         continue;
+                    }
+                    if let Some(ref t) = tracer_liq {
+                        t.record_sym(MS_LIQ_TICK_EMIT, evt.user_id as u64, &evt.symbol);
                     }
 
                     // Mark account as Liquidating immediately so no new orders can be placed.
                     if let Some(mut acct) = risk_engine_tick.accounts.get_mut(&evt.user_id) {
                         acct.status = lightning_domain::risk::RiskStatus::Liquidating;
                     }
-
-                    let Some(ref cmd_tx) = liq_cmd_tick else {
-                        continue;
-                    };
 
                     let sym_str_end = evt.symbol.iter().position(|&b| b == 0).unwrap_or(16);
                     let sym_str =
@@ -5599,7 +5851,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         ),
                     );
 
-                    if cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
+                    let queued = if let Some((command, slot)) = submission {
+                        slot.commit(sbe_req);
+                        liquidation_sequences.record_submitted(command);
+                        canceling.remove(&evt.user_id);
+                        forced.insert(evt.user_id, order_id);
+                        true
+                    } else {
+                        liq_cmd_tick.push(sbe_req).is_ok()
+                    };
+                    if !queued {
                         // The order has an id: its row records the refusal,
                         // and the account is re-armed (set Liquidating
                         // above) so the next tick retries.
@@ -5612,7 +5873,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                 &staged,
                                 OrderReason::SystemBusy,
                             );
-                            publish_owed(Some(&persist_pub_tick), staged).await;
+                            refused_frames = Some(staged);
                         }
                         tracing::warn!(
                             user_id = evt.user_id,
@@ -5622,13 +5883,19 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         if let Some(ref t) = tracer_liq {
                             t.record_sym(MS_LIQ_ORDER_SENT, order_id, &evt.symbol);
                         }
-                        tracing::warn!(
-                            user_id = evt.user_id,
-                            order_id,
-                            qty_lots = evt.qty_lots,
-                            sym = sym_str,
-                            "liquidation order sent"
-                        );
+                        if external.is_none() {
+                            tracing::warn!(
+                                user_id = evt.user_id,
+                                order_id,
+                                qty_lots = evt.qty_lots,
+                                sym = sym_str,
+                                "liquidation order queued"
+                            );
+                        }
+                    }
+                    }
+                    if let Some(staged) = refused_frames {
+                        publish_owed(Some(&persist_pub_tick), staged).await;
                     }
                 }
             }
@@ -5685,6 +5952,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             // The book that starts the sweep moves one place per tick, so
             // one symbol cannot take the persist headroom (D12) every tick.
             let mut first_book: usize = 0;
+            let max_mark_age = std::time::Duration::from_millis(crate::mgmt::mark_stale_ms());
             loop {
                 tick.tick().await;
                 first_book = first_book.wrapping_add(1);
@@ -5697,7 +5965,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         }
                         let symbol = entry.key().clone();
                         let sym16 = lightning_transport::wire::persist_event::pack_str(&symbol);
-                        let Some(mark) = engine_t.mark_price_ticks(&sym16) else {
+                        let mark = if oms_mode {
+                            engine_t.liquidation_mark_ticks(&sym16, max_mark_age)
+                        } else {
+                            engine_t.mark_price_ticks(&sym16)
+                        };
+                        let Some(mark) = mark else {
                             continue;
                         };
                         let fired = {
@@ -5760,14 +6033,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         );
         let order_meta = open_order_meta.clone();
         let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
-        // Transfers and posted marks reach the workers through their
-        // management queues.
+        // Transfers reach the workers through their management queues.
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
-        state
-            .risk_engine
-            .set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
         crate::gateway_link::start(config.clone(), state.clone(), is_owner, mgmt.clone()).await?;
-        crate::mgmt::start(config, state, mgmt, database_url)?;
+        crate::mgmt::start(config, state, mgmt, database_url, marks)?;
         tokio::signal::ctrl_c().await?;
         return Ok(());
     }

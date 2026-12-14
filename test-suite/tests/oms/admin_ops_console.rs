@@ -155,7 +155,7 @@ async fn halt_resume_and_fee_override_persist() {
     };
     let aeron_dir = driver.aeron_dir.clone();
     let control = driver.control_channel.clone();
-    let _ = sqlx::query("DELETE FROM exchange_config WHERE symbol = $1")
+    let _ = sqlx::query("DELETE FROM exchange_config WHERE instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await;
@@ -242,7 +242,7 @@ async fn halt_resume_and_fee_override_persist() {
 
     // Override persisted to PG.
     let taker: Option<i64> =
-        sqlx::query_scalar("SELECT taker_fee_bps FROM exchange_config WHERE symbol = $1")
+        sqlx::query_scalar("SELECT taker_fee_bps FROM exchange_config_readable WHERE symbol = $1")
             .bind(SYMBOL)
             .fetch_optional(&pg)
             .await
@@ -273,7 +273,7 @@ async fn halt_resume_and_fee_override_persist() {
     eprintln!(
         "ADMIN-OPS PASS: halt/resume gates orders, fee override durable, halt survives restart"
     );
-    let _ = sqlx::query("DELETE FROM exchange_config WHERE symbol = $1")
+    let _ = sqlx::query("DELETE FROM exchange_config WHERE instrument_id = instrument_id_of($1)")
         .bind(SYMBOL)
         .execute(&pg)
         .await;

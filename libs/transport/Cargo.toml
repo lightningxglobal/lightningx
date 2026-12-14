@@ -20,3 +20,4 @@ serde_json.workspace = true
 redis.workspace = true
 thiserror.workspace = true
 crossbeam-queue.workspace = true
+arc-swap.workspace = true

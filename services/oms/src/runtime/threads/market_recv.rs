@@ -201,8 +201,8 @@ pub(crate) fn run_market_recv(
                         continue;
                     }
 
-                    // Update EWMA mark price from mid = (best_bid + best_ask) / 2.
-                    {
+                    // Only the standalone desk derives marks from book depth.
+                    if !oms_mode {
                         let sym_key = evt.symbol;
                         let best_bid = bids_raw[..nb]
                             .iter()

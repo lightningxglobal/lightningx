@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -29,7 +29,8 @@ pub(crate) async fn receive_external(
     let mut failed = false;
     loop {
         tick.tick().await;
-        let next = match client
+        let requested_at = Instant::now();
+        let mut next = match client
             .get_bbos(GetBbosRequest {
                 markets: requested.clone(),
             })
@@ -37,16 +38,20 @@ pub(crate) async fn receive_external(
         {
             Ok(response) => {
                 failed = false;
+                let received = Instant::now();
+                let round_trip_ms = received.duration_since(requested_at).as_millis() as u64;
                 response
                     .into_inner()
                     .quotes
                     .into_iter()
                     .filter_map(|bbo| {
                         let market = Market::from_proto(bbo.market?)?;
+                        let age = Duration::from_millis(bbo.age_ms?.saturating_add(round_trip_ms));
                         let quote = Quote::new(
                             bbo.bid_price_atoms,
                             bbo.ask_price_atoms,
                             bbo.observed_at_unix_ms,
+                            received.checked_sub(age)?,
                         )?;
                         markets.contains(&market).then_some((market, quote))
                     })
@@ -60,7 +65,16 @@ pub(crate) async fn receive_external(
                 HashMap::new()
             }
         };
-        *latest.lock().unwrap() = next;
+        let mut latest = latest.lock().unwrap();
+        for (market, quote) in &mut next {
+            if let Some(previous) = latest
+                .get(market)
+                .filter(|previous| previous.same_observation(*quote))
+            {
+                *quote = *previous;
+            }
+        }
+        *latest = next;
     }
 }
 
@@ -70,6 +84,7 @@ struct GatewayQuote {
     bid: Option<f64>,
     ask: Option<f64>,
     observed_at_unix_us: u64,
+    age_ms: u64,
 }
 
 pub(crate) async fn receive_internal(
@@ -107,12 +122,13 @@ async fn receive_gateway(
             let Ok(quotes) = serde_json::from_slice::<Vec<GatewayQuote>>(payload) else {
                 return;
             };
+            let received = Instant::now();
             let mut book = latest.lock().unwrap();
             for quote in quotes
                 .into_iter()
                 .filter(|quote| symbols.contains(&quote.symbol))
             {
-                if let Some(bbo) = to_quote(&quote) {
+                if let Some(bbo) = to_quote(&quote, received) {
                     book.insert(quote.symbol, bbo);
                 } else {
                     book.remove(&quote.symbol);
@@ -123,8 +139,13 @@ async fn receive_gateway(
     .await
 }
 
-fn to_quote(quote: &GatewayQuote) -> Option<Quote> {
+fn to_quote(quote: &GatewayQuote, received: Instant) -> Option<Quote> {
     let bid = AmountAtoms::from_f64_round(quote.bid?).ok()?.atoms();
     let ask = AmountAtoms::from_f64_round(quote.ask?).ok()?.atoms();
-    Quote::new(bid, ask, quote.observed_at_unix_us / 1000)
+    Quote::new(
+        bid,
+        ask,
+        quote.observed_at_unix_us,
+        received.checked_sub(Duration::from_millis(quote.age_ms))?,
+    )
 }

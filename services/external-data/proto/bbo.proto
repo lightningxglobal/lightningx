@@ -43,4 +43,6 @@ message Bbo {
   string ask_size = 5;
   // When external-data received the venue snapshot. Reads do not advance it.
   uint64 observed_at_unix_ms = 6;
+  // Age on external-data's monotonic clock when this response was built.
+  optional uint64 age_ms = 7;
 }

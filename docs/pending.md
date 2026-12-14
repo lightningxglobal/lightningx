@@ -191,7 +191,7 @@
 
 
 ## P-026（2026-12-14）：委托、成交、matching_events 按时间分区
-- 状态：设计稿已出（docs/p026-time-partitioning-design.md，2026-12-15，提交 806c156），等用户回答其 §8 五个问题后再动代码。
+- 状态：设计稿第 2 版（docs/p026-partitioning-design.md，2026-12-15）：用户定了「按 user_id 分区，目的是分散写入、缩小单表和索引」；orders/fills 按 user_id 哈希，trades/matching_events 按 instrument_id 哈希（我的建议待确认）。等用户回答其 §7 的 4 个问题（分区个数 N、按订单号更新变慢是否可接受、trades/matching_events 怎么分、保留期不在本版）后再动代码。
 - 范围：`orders`、`trades`、`fills`、`matching_events` 改成按时间范围分区。主键和唯一约束必须带分区键（如 trades 的 (instrument_id, trade_id) 要加 created_at），要先理清，不能直接加；订单要按状态更新，建议按 created_at 分区并核对热点读写。
 - 背景：现在这些表都没分区；第 1–2 批已改 instrument_id，分区在其之上做。需要迁移（现有数据搬入分区表）、自动建新分区的办法（运维文档写事实，不做运维出错应对）、各写入/读取 SQL 的 ON CONFLICT 与外键核对。
 - 代码版本：main 合并 fix/liquidator-blockers 之后（`git rev-parse --short HEAD`）。

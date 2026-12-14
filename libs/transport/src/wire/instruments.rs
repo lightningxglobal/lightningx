@@ -42,6 +42,32 @@ pub fn symbol_of(id: u16) -> Option<[u8; 16]> {
     table.binary_search_by_key(&id, |e| e.0).ok().map(|i| table[i].1)
 }
 
+/// The id of a symbol, allocating the next free id when it is new. For
+/// tests and tools that have no `symbols` table; safe to call from many
+/// threads, and an id once handed out stays.
+pub fn ensure(symbol: &[u8; 16]) -> u16 {
+    let mut id = 0;
+    TABLE.rcu(|table| {
+        let mut table = table.as_ref().clone();
+        id = match table.iter().find(|e| &e.1 == symbol) {
+            Some(e) => e.0,
+            None => {
+                let next = table.iter().map(|e| e.0).max().unwrap_or(0) + 1;
+                table.push((next, *symbol));
+                table.sort_unstable();
+                next
+            }
+        };
+        table
+    });
+    id
+}
+
+/// The symbol text of an id, `None` when the id is not in the table.
+pub fn symbol_string(id: u16) -> Option<String> {
+    symbol_of(id).map(|s| crate::wire::persist_event::unpack_str(&s).to_owned())
+}
+
 /// `(id, symbol)` of every installed instrument.
 pub fn all() -> Vec<(u16, [u8; 16])> {
     TABLE.load().as_ref().clone()
@@ -63,5 +89,8 @@ mod tests {
         assert!(install([(1, pack_str("A")), (1, pack_str("B"))]).is_err());
         assert!(install([(1, pack_str("A")), (2, pack_str("A"))]).is_err());
         assert_eq!(id_of(&pack_str("BTC_USDT")), 7, "a rejected table changes nothing");
+        assert_eq!(ensure(&pack_str("BTC_USDT")), 7);
+        let new = ensure(&pack_str("SOL_USDT"));
+        assert_eq!((new, ensure(&pack_str("SOL_USDT"))), (8, 8));
     }
 }

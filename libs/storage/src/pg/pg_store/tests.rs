@@ -7,7 +7,7 @@ fn upsert_payload(id: i64) -> OrderUpsertV2Payload {
     OrderUpsertV2Payload {
         id,
         user_id: 7,
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trading_account_no: 0,
         side: Side::Buy.code(),
         order_type: OrderType::Limit.code(),
@@ -17,7 +17,6 @@ fn upsert_payload(id: i64) -> OrderUpsertV2Payload {
         status: OrderStatus::Pending.code(),
         reason: 0,
         client_order_id_len: 0,
-        _pad: [0; 6],
         price_atoms: 7_000_000_000_000,
         quantity_atoms: 10_000_000,
         filled_atoms: 0,
@@ -93,7 +92,7 @@ fn upsert_with_impossible_amounts_is_skipped() {
     }
     assert_eq!((b.skipped(), b.skip_counts().amount_atoms_invalid), (4, 4));
     let mut p = upsert_payload(1);
-    p.symbol = [0; 16];
+    p.instrument_id = 0;
     assert!(!b.push(&PersistFrame::order_upsert_v2(p)));
     assert_eq!(b.skip_counts().upsert_empty_string, 1);
     assert!(b.is_empty());

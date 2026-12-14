@@ -83,10 +83,14 @@ impl PgWriteBatch {
                             return false;
                         }
                     };
+                    let Some(symbol) = lightning_transport::wire::instruments::symbol_string(p.instrument_id) else {
+                        self.skipped += 1;
+                        self.skip_counts.payload_decode_failed += 1;
+                        return false;
+                    };
                     self.position_ops.push(PositionOp::Upsert {
                         user_id: p.user_id,
-                        symbol: lightning_transport::wire::persist_event::unpack_str(&p.symbol)
-                            .to_string(),
+                        symbol,
                         side,
                         qty_lots: p.qty_lots,
                         entry_price_ticks: p.entry_price_ticks,
@@ -108,10 +112,14 @@ impl PgWriteBatch {
             },
             Some(PersistKind::PositionDelete) => match frame.as_position_delete() {
                 Some(p) => {
+                    let Some(symbol) = lightning_transport::wire::instruments::symbol_string(p.instrument_id) else {
+                        self.skipped += 1;
+                        self.skip_counts.payload_decode_failed += 1;
+                        return false;
+                    };
                     self.position_ops.push(PositionOp::Delete {
                         user_id: p.user_id,
-                        symbol: lightning_transport::wire::persist_event::unpack_str(&p.symbol)
-                            .to_string(),
+                        symbol,
                     });
                     true
                 }
@@ -242,12 +250,12 @@ impl PgWriteBatch {
             self.skip_counts.upsert_bad_timestamp += 1;
             return false;
         };
-        let symbol = unpack_str(&p.symbol).to_owned();
-        if symbol.is_empty() {
+        // An id the table does not know has no symbol to store.
+        let Some(symbol) = lightning_transport::wire::instruments::symbol_string(p.instrument_id) else {
             self.skipped += 1;
             self.skip_counts.upsert_empty_string += 1;
             return false;
-        }
+        };
         // The table's CHECKs would fail the whole batch on every retry.
         if quantity_atoms <= 0 || price_atoms < 0 || !(0..=quantity_atoms).contains(&filled_atoms) {
             self.skipped += 1;

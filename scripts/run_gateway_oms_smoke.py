@@ -299,14 +299,15 @@ def main():
                      "ADL settlement plan migration", child_processes)
         if compact_liquidation:
             assert liquidator_case and not legacy
-            wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
+            wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='057_instrument_id_batch1')") == "t",
                      "instrument migration", child_processes)
             sql("""
-                -- SOL_USDT takes the first free id (1); the others are given explicitly.
+                -- Migration 057 gave BTC/ETH/SOL ids 1..3; XRP takes the next free id (4), DOGE is given one.
                 INSERT INTO symbols (symbol, base_asset, quote_asset, active)
-                VALUES ('SOL_USDT','SOL','USDT',TRUE);
+                VALUES ('XRP_USDT','XRP','USDT',TRUE);
                 INSERT INTO symbols (symbol, base_asset, quote_asset, active, instrument_id)
-                VALUES ('BTC_USDT','BTC','USDT',TRUE,65535), ('ETH_USDT','ETH','USDT',FALSE,40000);
+                VALUES ('DOGE_USDT','DOGE','USDT',FALSE,65535);
+                UPDATE symbols SET active = FALSE WHERE symbol='ETH_USDT';
             """)
             for invalid in (
                 "UPDATE symbols SET instrument_id=2 WHERE symbol='BTC_USDT'",
@@ -324,7 +325,7 @@ def main():
                 sql("UPDATE symbols SET active = TRUE WHERE symbol='ETH_USDT'")
         if legacy:
             # The OMS names instruments by id in its persist frames: every configured symbol needs one.
-            wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
+            wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='057_instrument_id_batch1')") == "t",
                      "instrument migration", child_processes)
             sql("""
                 INSERT INTO symbols(symbol, base_asset, quote_asset, active, instrument_id)
@@ -333,7 +334,7 @@ def main():
             """)
         if not legacy:
             if not compact_liquidation:
-                wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
+                wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='057_instrument_id_batch1')") == "t",
                          "instrument migration", child_processes)
                 sql("""
                     INSERT INTO symbols(symbol, base_asset, quote_asset, active, instrument_id)
@@ -348,9 +349,11 @@ def main():
             if compact_liquidation:
                 with urlopen(catalog_url, timeout=2) as response:
                     assert json.load(response) == [
-                        {"instrument_id": 1, "symbol": "SOL_USDT"},
-                        {"instrument_id": 40000, "symbol": "ETH_USDT"},
-                        {"instrument_id": 65535, "symbol": "BTC_USDT"},
+                        {"instrument_id": 1, "symbol": "BTC_USDT"},
+                        {"instrument_id": 2, "symbol": "ETH_USDT"},
+                        {"instrument_id": 3, "symbol": "SOL_USDT"},
+                        {"instrument_id": 4, "symbol": "XRP_USDT"},
+                        {"instrument_id": 65535, "symbol": "DOGE_USDT"},
                     ]
                 env.update(LIQUIDATOR_BATCH_COMMANDS="1", LIQUIDATOR_INSTRUMENT_CATALOG_URL=catalog_url)
         if os.environ.get("OMS_SMOKE_FUNDING_TEST") == "1":
@@ -415,7 +418,7 @@ def main():
                 sql("UPDATE risk_accounts SET equity_atoms=1500000000, cash_atoms=1500000000 WHERE user_id=5")
             if isolated_case:
                 sql("""
-                    INSERT INTO isolated_margin_markets VALUES (5,'BTC_USDT');
+                    INSERT INTO isolated_margin_markets (user_id, instrument_id) VALUES (5, instrument_id_of('BTC_USDT'));
                     UPDATE positions SET used_margin_atoms=800000000 WHERE user_id=5;
                     UPDATE risk_accounts SET equity_atoms=50000000000, cash_atoms=50000000000,
                         used_margin_atoms=800000000 WHERE user_id=5;

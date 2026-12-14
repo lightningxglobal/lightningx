@@ -33,6 +33,7 @@ async fn make_user(pg: &PgPool) -> i64 {
 }
 
 async fn seed_position(pg: &PgPool, user: i64, side: &str, qty: i64, margin: i64) {
+    sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ($1, 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING").bind(SYM).execute(pg).await.expect("seed symbol");
     sqlx::query(
         "INSERT INTO positions
            (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms)

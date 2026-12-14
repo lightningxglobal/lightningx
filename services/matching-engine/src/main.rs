@@ -51,7 +51,7 @@ fn resting_price_atoms(order: &DbOrder) -> Option<i64> {
 
 /// Every stored live order (pending, open, partially filled), as stored.
 async fn load_live_orders(pool: &sqlx::PgPool) -> sqlx::Result<Vec<DbOrder>> {
-    sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE status IN (1, 2, 3) ORDER BY id ASC")
+    sqlx::query_as::<_, DbOrder>("SELECT * FROM orders_readable WHERE status IN (1, 2, 3) ORDER BY id ASC")
         .fetch_all(pool)
         .await
 }

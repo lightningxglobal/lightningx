@@ -95,6 +95,7 @@ const SEED: &[&str] = &[
  (990450001,instrument_id_of('BTC_USDT'),'long',2500,6000000,10,1500000000,'2026-01-05T00:00:00Z'),
  (990450001,instrument_id_of('ETH_USDT'),'short',30,300000,5,180000000,'2026-01-05T00:00:00Z'),
  (990450002,instrument_id_of('BTC_USDT'),'short',1000,6100000,20,305000000,'2026-01-05T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    "INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ('ZZZ_USDT', 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING",
     // A position in a symbol this build does not list.
     r#"INSERT INTO positions (user_id,instrument_id,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,updated_at) VALUES
  (990450003,instrument_id_of('ZZZ_USDT'),'long',7,100,3,50000000,'2026-01-05T00:00:00Z') ON CONFLICT DO NOTHING"#,

@@ -3841,6 +3841,7 @@ mod tests {
             0,
         )
         .await;
+        sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ('ZZZ_USDT', 'X', 'USDT', FALSE) ON CONFLICT (symbol) DO NOTHING").execute(&pg).await.unwrap();
         sqlx::query("UPDATE orders SET instrument_id = instrument_id_of('ZZZ_USDT') WHERE id = $1")
             .bind(order)
             .execute(&pg)

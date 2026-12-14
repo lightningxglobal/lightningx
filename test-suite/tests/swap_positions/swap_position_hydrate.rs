@@ -116,6 +116,7 @@ async fn crashed_engine_state_roundtrips_through_pg() {
     a.insurance_fund_atoms.store(-12_345, Ordering::Relaxed);
 
     // ── Crash boundary: frames → PG (what the desk publishes on fills) ─
+    lightning_transport::wire::instruments::ensure(&SYM); // the writer only admits listed instruments
     let mut batch = PgWriteBatch::new();
     let mut seq = 0u64;
     // The OMS publishes the fund as the delta since the last frame (the

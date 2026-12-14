@@ -373,7 +373,7 @@ pub(crate) async fn handle_place_order(
         };
         let known = match live {
             Ok(None) => sqlx::query_as::<_, DbOrder>(
-                "SELECT * FROM orders WHERE user_id=$1 AND client_order_id=$2",
+                "SELECT * FROM orders_readable WHERE user_id=$1 AND client_order_id=$2",
             )
             .bind(user_id)
             .bind(client_order_id)
@@ -877,7 +877,7 @@ pub(crate) async fn handle_place_order(
                 .await;
         }
 
-        return match sqlx::query_as::<_, DbOrder>("SELECT * FROM orders WHERE id=$1")
+        return match sqlx::query_as::<_, DbOrder>("SELECT * FROM orders_readable WHERE id=$1")
             .bind(db_order_id)
             .fetch_one(s.db.as_ref())
             .await

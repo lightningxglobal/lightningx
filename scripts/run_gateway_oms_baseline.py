@@ -339,7 +339,7 @@ def run_case(case, layout, args, directory, aeron_dir):
             writing.replace(feed_file)
 
         # The OMS names instruments by id in its persist frames, so every run needs one.
-        wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
+        wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='057_instrument_id_batch1')") == "t",
                  "instrument migration", children)
         sql("INSERT INTO symbols(symbol, base_asset, quote_asset, active, instrument_id) "
             "VALUES ('BTC_USDT','BTC','USDT',TRUE,65535) "

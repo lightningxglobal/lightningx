@@ -10,6 +10,20 @@ pub(crate) async fn handle_oms_order(
     user_lock: &crate::gateway_link::UserLock,
     admissions: Option<&mut crate::entry::admissions::Admissions>,
 ) -> Option<Vec<u8>> {
+    handle_oms_order_traced(user_id, packet, state, personal_tx, owns_order, user_lock, admissions, 0).await
+}
+
+/// `handle_oms_order` for a command that carries a latency-trace id.
+pub(crate) async fn handle_oms_order_traced(
+    user_id: i64,
+    packet: &[u8],
+    state: &AppState,
+    personal_tx: &WsReplySender,
+    owns_order: impl Fn(u64) -> bool,
+    user_lock: &crate::gateway_link::UserLock,
+    admissions: Option<&mut crate::entry::admissions::Admissions>,
+    trace_id: i64,
+) -> Option<Vec<u8>> {
     if !is_user_owned_by_this_desk(state, user_id) {
         return Some(ws_sbe::encode_error("wrong OMS shard"));
     }
@@ -39,6 +53,7 @@ pub(crate) async fn handle_oms_order(
         ) => {
             let mut session = WsSession::new();
             session.user_id = Some(user_id);
+            session.trace_id = trace_id;
             handle_client_message(
                 message,
                 &mut session,

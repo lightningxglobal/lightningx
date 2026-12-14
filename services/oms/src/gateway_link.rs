@@ -21,6 +21,7 @@ use lightning_transport::gateway_link::oms_aeron::{FRAGMENT_LIMIT, OmsPublicatio
 use lightning_transport::gateway_link::oms_link::{
     Frame, FrameKind, OmsShardMap, RequestRoute, gateway_reply_stream, oms_command_stream,
 };
+use lightning_transport::trace;
 use lightning_transport::gateway_link::ws_reply::{QueuedReply, ReplyTarget, WsReplySender};
 use lightning_transport::wire::persist_event::{FundingSettledPayload, PersistFrame};
 
@@ -113,6 +114,8 @@ struct Packet {
     kind: FrameKind,
     route: RequestRoute,
     payload: Vec<u8>,
+    /// Latency-trace id from the gateway; 0 = untraced.
+    trace_id: i64,
 }
 
 type SessionKey = (u16, u64, u64);
@@ -166,6 +169,7 @@ pub async fn start(
                 kind: FrameKind::RestReply,
                 target: ReplyTarget::Session(route),
                 payload,
+                trace_id: 0,
             };
             while let Err(full) = management_replies.push(reply) {
                 reply = full;
@@ -271,6 +275,7 @@ fn enqueue_reply(replies: &ArrayQueue<QueuedReply>, packet: Packet) {
         target: ReplyTarget::Session(packet.route),
         kind: packet.kind,
         payload: packet.payload,
+        trace_id: packet.trace_id,
     };
     while let Err(full) = replies.push(reply) {
         reply = full;
@@ -293,6 +298,7 @@ fn run_order_receiver(
         let Ok(frame) = Frame::decode(bytes) else {
             return;
         };
+        trace::record(trace::MS_OMS_CMD_RECV, frame.trace_id());
         let route = frame.route();
         if !config.gateways.contains(&route.gateway_id()) {
             return;
@@ -314,6 +320,7 @@ fn run_order_receiver(
             kind: frame.kind(),
             route,
             payload: frame.payload().to_vec(),
+            trace_id: frame.trace_id(),
         };
         let accepted = if request {
             management.try_send(packet).is_ok()
@@ -395,9 +402,11 @@ fn run_reply_sender(
                 let Some(packet) = output.pending.front() else {
                     break;
                 };
-                let frame = Frame::new(packet.kind, packet.route, &packet.payload)?;
+                let frame = Frame::new(packet.kind, packet.route, &packet.payload)?
+                    .with_trace_id(packet.trace_id);
                 match output.publication.publish(&frame) {
                     Ok(()) => {
+                        trace::record(trace::MS_OMS_REPLY_SENT, packet.trace_id);
                         output.disconnected_since = None;
                         output.pending.pop_front();
                         did_work = true;
@@ -480,6 +489,7 @@ fn run_reply_sender(
                 output.pending.push_back(Packet {
                     kind: reply.kind,
                     route,
+                    trace_id: reply.trace_id,
                     payload: if routes.is_empty() {
                         std::mem::take(&mut reply.payload)
                     } else {
@@ -503,12 +513,14 @@ fn rejection(route: RequestRoute, rest: bool, status: StatusCode, reason: &str) 
             kind: FrameKind::RestReply,
             route,
             payload: status_packet(status),
+            trace_id: 0,
         }
     } else {
         Packet {
             kind: FrameKind::RequestReply,
             route,
             payload: lightning_transport::wire::ws_sbe::encode_error(reason),
+            trace_id: 0,
         }
     }
 }
@@ -639,6 +651,7 @@ async fn run_worker(
                         kind: FrameKind::RequestReply,
                         route,
                         payload: lightning_transport::wire::ws_sbe::encode_auth_ok(user),
+                        trace_id: 0,
                     },
                 );
             }
@@ -663,7 +676,7 @@ async fn run_worker(
                     .filter(|session| session.user == user);
                 let payload = match session {
                     Some(session) => {
-                        crate::entry::ws::handle_oms_order(
+                        crate::entry::ws::handle_oms_order_traced(
                             user,
                             &packet.payload,
                             &state,
@@ -671,6 +684,7 @@ async fn run_worker(
                             |order| is_owner(user, order),
                             user_state_lock(&locks, user),
                             Some(&mut admissions),
+                            packet.trace_id,
                         )
                         .await
                     }
@@ -685,6 +699,7 @@ async fn run_worker(
                             kind: FrameKind::RequestReply,
                             route,
                             payload,
+                            trace_id: packet.trace_id,
                         },
                     );
                 }

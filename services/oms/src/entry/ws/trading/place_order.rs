@@ -301,6 +301,8 @@ pub(super) async fn ws_place_order(
         let Some(first_reply_slot) = personal_tx.clone().reserve_owned().await else {
             return reject(OrderReason::SystemBusy);
         };
+        let trace_id = session.trace_id;
+        let first_reply_slot = first_reply_slot.with_trace_id(trace_id);
         // D12: refuse before the id and the reservation while the persist
         // queue is near full (no id, no row). Checked after the last
         // `.await` before the enqueue, as the headroom proof requires.
@@ -351,7 +353,8 @@ pub(super) async fn ws_place_order(
                 reduce_only: 0,
                 _pad: [0; 9],
                 symbol: sym_bytes,
-            };
+            }
+            .with_trace_id(trace_id);
 
             state.pending_meta.insert(
                 order_id,

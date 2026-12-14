@@ -98,7 +98,13 @@ pub(crate) fn run_order_send(
                     match publish_matching_command(oms_mode, publisher, |publisher| {
                         publisher.publish_new_order(req)
                     }) {
-                        Ok(()) => return,
+                        Ok(()) => {
+                            lightning_transport::trace::record(
+                                lightning_transport::trace::MS_OMS_ENGINE_SENT,
+                                req.trace_id(),
+                            );
+                            return;
+                        }
                         Err(error) => {
                             let n = local_publish_failures.fetch_add(1, Ordering::Relaxed) + 1;
                             if n == 1 || n % 10_000 == 0 {

@@ -4632,7 +4632,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // At 400K conns the live tracer drove desk-server recv-spin into a
     // 300×-slower regime (see exchange_engine.rs comment); leaving it off
     // by default and flipping on for diagnosis.
-    let tracer = if std::env::var("TRACER_ENABLED")
+    lightning_transport::trace::start(lightning_transport::trace::Role::Oms);
+    // The per-order path tracing above (`TRACER_ENABLED`) replaces this beacon
+    // client; the old one now needs its own switch so the two never share an
+    // instance id.
+    let tracer = if std::env::var("LEGACY_TRACER_ENABLED")
         .map(|v| v == "1")
         .unwrap_or(false)
     {

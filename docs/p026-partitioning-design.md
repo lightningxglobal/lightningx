@@ -42,7 +42,11 @@
 
 写入（`flush.rs`）：
 1. `orders` 插入：`ON CONFLICT (id)` → `(user_id, id)`；插入帧有 `user_id`，不用改帧。
-2. 状态/成交更新（`flush_order_fills`）：SQL 不变（`WHERE o.id = v.id`），靠每分区 `(id)` 索引，N 次索引探测。`order_parked_updates` 不变。
+2. 状态/成交更新（`flush_order_fills`）：**帧里加 `user_id`（用户 2026-12-15 选 B）**，SQL 改为 `WHERE o.user_id = v.user_id AND o.id = v.id`，只落一个分区、走主键。`order_parked_updates` 加 `user_id` 列并按 `(user_id, id)` 找（它是按订单号暂存状态、等插入帧到的表；同样会被分区键影响，需要同步改）。
+   - 帧：新增 `PersistKind::OrderFillV3 = 20`，载荷 32 字节：`id i64, user_id i64, filled_atoms i64, status u8, reason u8, 6 字节空位`；无损类（`is_lossless`）。**不改 `OrderFillV2` 的含义和长度**（现有 24 字节，空位只有 6 字节放不下 `user_id`）。
+   - 生产者 OMS 改发 V3；消费者 pg-writer、redis-writer（`redis_store.rs`）、`lanes.rs`（按订单号分道，保持按 `id` 不变）、`write/batch/push.rs`、OMS 自己读回 `as_order_fill_v2()` 的 6 处（`runtime/mod.rs`）都要认 V3。
+   - **仍然认 V2**：pg-writer 收到 V2 时没有 `user_id`，退化为"对 16 个分区各探一次 `(id)` 索引"的老办法，所以升级过程中新旧混发也不丢数据。
+   - 升级顺序：先升 pg-writer、redis-writer（能读 V2 和 V3），最后升 OMS（才开始发 V3）。回退顺序相反：先回退 OMS，再回退写入进程。**老的写入进程不认识 kind 20，若 OMS 先升，状态更新会丢**，README 要写清，部署流程负责保证顺序，代码不做双写。
 3. `fills`：冲突目标加 `user_id`，帧里已有。
 4. `trades`、`matching_events`：不用改。
 5. `clear_taken_client_ids`：不变。
@@ -50,14 +54,14 @@
 
 读取（约 54 处 `orders` 查询）：带 `user_id` 的只扫一个分区（`idx_orders_user_created`、`idx_fills_user_created` 的场景）；只带订单号的（约 34 处 `WHERE id`）会对 N 个分区各探一次索引，N 取 16 时多 15 次索引查找，每次是内存里的 B 树，量级几十微秒到毫秒；性能要在 88 上实测（见第 6 节）。
 
-不改任何外部协议和帧格式，各进程可以分别升级；只有 pg-writer 与库结构要配套（见第 5 节）。
+外部协议不变；OMS→写入进程的持久化帧新增一个 kind（`OrderFillV3`），升级回退顺序见上，其余进程不受影响。
 
 ## 5. 迁移步骤（开发期无线上用户、库可清空；有数据的库另走搬迁）
 
 1. 迁移 059：建分区表 `orders_p / fills_p / trades_p / matching_events_p`（含每个分区的 `(id)` 索引和现有局部索引）。
 2. 停写入进程；`INSERT INTO …_p SELECT …`；核对行数、主键重复数、`client_order_id` 唯一冲突数。
 3. 同一事务内改名：旧表 → `_old`，新表 → 原名，重建 `*_readable` 视图。
-4. 升级顺序：库结构 → pg-writer（新的冲突目标要求新表）→ 其余进程。回退：改回旧表名（`_old` 保留到验证完）。
+4. 升级顺序：库结构 → pg-writer、redis-writer（新冲突目标要求新表；同时认 `OrderFillV2/V3`）→ OMS（开始发 V3）→ 其余。回退：先回退 OMS，再回退写入进程，最后改回旧表名（`_old` 保留到验证完）。
 
 ## 6. 测试
 
@@ -67,12 +71,12 @@
 ## 7. 还需要你定的事
 
 1. 分区个数 N（orders、fills）：**已定 16**（用户 2026-12-15）。
-2. 按订单号的更新慢一些是否可接受？不接受的话，要在状态/成交帧里加 `user_id`（`OrderFillV2Payload` 空位只有 6 字节，放不下 8 字节的 `user_id`，要改帧长度，OMS 与 pg-writer 一起升级、不可回退）。
+2. 状态/成交帧加 `user_id`：**已定 B**（用户 2026-12-15），做法见 §4 第 2 条。
 3. `trades`、`matching_events` 按 `instrument_id` 分区（我的建议，因为它们没有用户字段、也本来按合约查），个数 M 取多少？还是这两张先不分区？
 4. 以后要不要按保留期丢旧数据？这版不支持；若要，需要另做（按时间分区或归档到别处），属于后续事项。
 
 ## 8. 不在范围内
 
-- 不改任何外部协议和帧格式（第 7 条问题 2 选"加 `user_id`"除外）。
+- 不改外部协议；持久化帧只新增 `OrderFillV3`，不改已有帧的含义。
 - 不做分区的保留/归档/删除（运维范畴）。
 - 不动 `order_parked_updates`、`positions`、`accounts` 等其它表。

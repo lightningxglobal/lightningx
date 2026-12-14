@@ -186,5 +186,6 @@
 - 第 1 批（持仓、订单、逐仓市场）已做并在 88 验证，代码版本 fix/liquidator-blockers 的 0a219b3 之后的提交（迁移 057；全集 1197/0，冒烟 9/9）。第 2 批（trades、fills、matching_events、funding_*）、第 3 批（klines、adl_cases、engine_snapshots、exchange_config、symbols 及读取方）在做/未做。
 - 更正（2026-12-14，第 2 批验证时查到根因）：第 1 批验证里「OMS 起不来」那组（fills_rows、oms_mgmt_transfer、oms_mark_prices、order_lifecycle_rows、engine_boot_as_is、chaos_gate2）在全新库上全部通过。原因是共享库里别的测试留下了没上市币种的持仓/订单，OMS 启动时拒绝（hydrate 不认未列出币种），不是代码问题。跑集成测试要用全新库（每个文件或每批一个），不要复用共享库。仍是环境问题的只有：`oms_route` 两个缺 `OMS_TEST_AERON_DIR/OMS_TEST_WS_PROBE`，`security_auth` 的 Redis 要密码。
 - 第 2 批（trades、fills、matching_events、funding_*，迁移 058，帧改 id）已完成，代码版本 fix/liquidator-blockers 的 lm-state-db20 对应提交；88 冒烟 9/9，全量在全新库上通过。
+- 第 3 批（klines、adl_cases、engine_snapshots、exchange_config，迁移 059，内部读写按 id，`*_readable` 视图只留给人看）已完成：88 全集 1197/0/38，忽略的 PG/混沌测试全新库逐个通过，冒烟 9/9（分支 fix/liquidator-blockers 的 1db2922）。没改的：`AdlPreparePayload` 帧里 symbol 仍是 16 字节（它决定了持久化帧 MAX_PAYLOAD 大小，改要动帧总长，放进下面的清单一起评估）；`symbols` 表本身是字典不改。
 - 下一步：第 3 批做完后，另列「内部 symbol 全部换成 instrument_id」清单（引擎消息、内存 map、内部 gRPC/HTTP），按用户优先级分批。
 

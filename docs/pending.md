@@ -196,3 +196,14 @@
 - 背景：现在这些表都没分区；第 1–2 批已改 instrument_id，分区在其之上做。需要迁移（现有数据搬入分区表）、自动建新分区的办法（运维文档写事实，不做运维出错应对）、各写入/读取 SQL 的 ON CONFLICT 与外键核对。
 - 代码版本：main 合并 fix/liquidator-blockers 之后（`git rev-parse --short HEAD`）。
 - 下一步：先出设计（分区键、粒度、唯一约束怎么保持、外键与 ON CONFLICT 影响、迁移步骤），给用户确认后再做。
+
+## P-027（2026-12-14）：内部 symbol 全部换成 instrument_id，顺序由我安排（用户已授权）
+- 状态：已排序，未开始。规则：内部一律 instrument_id，symbol 只在对外出口换。
+- 顺序（风险从低到高，每步单独分支/提交，各步跑 88 全集+冒烟再进下一步）：
+  1. 纯内存键与内部函数签名（`(user,symbol)` map、SymbolRules 查表、风控/标记价缓存等）。不改任何线上格式，可独立升级。
+  2. 进程内/同机内部 HTTP、gRPC（risk-feed 标记价、管理指令）里的 symbol 字段：改前先查是否对外，对外的保留 symbol。需写明哪些进程一起升级。
+  3. liquidator↔OMS、OMS↔引擎的 Aeron 帧（AdlPreparePayload 的 16 字节 symbol、强平/ADL 命令）。改帧长度，所有进程一起升级，不可回退，README 写清。
+  4. 引擎订单回报/行情帧里的 symbol：热路径，先做性能对比（同机同脚本交错）再定。
+  5. 工具与测试客户端（tools/clients 等）最后跟进。
+- 每步开始前先出该步的文件清单和涉及进程，再动手。
+- 代码版本：main ed698d1 之后。

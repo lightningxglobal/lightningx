@@ -60,7 +60,7 @@ pub(super) fn handle_public_msg(
             }
             for sym in depth_symbols {
                 if let Some(depth_bytes) = state.last_depth.get(&sym) {
-                    let _ = personal_tx.try_send((depth_bytes.to_vec(), 0));
+                    let _ = personal_tx.try_send((depth_bytes.bytes.to_vec(), 0));
                 }
             }
             for sym in ticker_symbols {

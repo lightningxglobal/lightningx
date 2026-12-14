@@ -743,6 +743,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "external-data"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fastwebsockets",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "lightning-domain",
+ "prost",
+ "rand 0.8.6",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2695,6 +2719,11 @@ dependencies = [
 name = "risk-feed"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "axum",
+ "external-data",
+ "fastwebsockets",
+ "lightning-domain",
  "prost",
  "serde",
  "serde_json",
@@ -2703,6 +2732,8 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-build",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

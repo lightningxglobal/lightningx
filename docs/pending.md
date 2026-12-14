@@ -213,5 +213,6 @@
   - 1b OMS 内存表：exchange_config `DashMap<String,_>`、last_depth/last_ticker/last_trade_price/funding_view/trigger_books、live_market `by_symbol`、order_send publishers、market_recv last_mark_update_pub。其中对外 WS/REST 输出处再换回 symbol。
   - 1c 撮合引擎 `engines: HashMap<String,MatchingEngine>`、uid_maps、boot closes（services/matching-engine main.rs/boot.rs）。
   - 1d liquidator 内存键与 libs/storage 批处理去重键 `(i64,String)`。
+  - risk-feed 当前从 `SymbolRules::try_for_symbol` 查目标合约的价格档位。P-027 第 1 步把配置解析后的内部键和规则查询切到 instrument_id，保留配置和交易所订阅的 symbol。第 2 步另行评审 `riskfeed.v1` 内部接口。
   - 1 之外保持不动：redis_store 的 hash 字段、metrics 标签、速率限制桶（本就是字符串键）。
   - 做法：先 1a（编译器带路，不改线格式），每个子步 Mac 目标测试 → 88 全集+冒烟。

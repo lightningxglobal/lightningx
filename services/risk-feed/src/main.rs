@@ -1,19 +1,29 @@
-use std::{env, path::PathBuf};
-
+use anyhow::{Context, Result, ensure};
 use tokio::net::TcpListener;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = PathBuf::from(env::var("RISK_FEED_TEST_MARKS_FILE")?);
-    let addr = env::var("RISK_FEED_GRPC_ADDR").unwrap_or_else(|_| "127.0.0.1:50051".to_string());
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt::init();
+    let addr = std::env::var("RISK_FEED_GRPC_ADDR").unwrap_or_else(|_| "127.0.0.1:50051".into());
     let listener = TcpListener::bind(&addr).await?;
-    eprintln!(
-        "test risk-feed gRPC listening on {}",
-        listener.local_addr()?
-    );
-    risk_feed::serve_fixture(listener, path, async {
+    let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
-    })
-    .await?;
-    Ok(())
+    };
+    if let Some(path) = std::env::var_os("RISK_FEED_TEST_MARKS_FILE") {
+        ensure!(
+            std::env::var_os("RISK_FEED_CONFIG").is_none(),
+            "choose risk-feed config or test fixture mode"
+        );
+        eprintln!(
+            "test risk-feed gRPC listening on {}",
+            listener.local_addr()?
+        );
+        risk_feed::serve_fixture(listener, path.into(), shutdown).await?;
+        return Ok(());
+    }
+    let path = std::env::var("RISK_FEED_CONFIG").context("set RISK_FEED_CONFIG to a JSON file")?;
+    let config = serde_json::from_slice(&std::fs::read(&path)?)
+        .with_context(|| format!("invalid config {path}"))?;
+    tracing::info!(addr = %listener.local_addr()?, "risk-feed gRPC listening");
+    risk_feed::serve(listener, config, shutdown).await
 }

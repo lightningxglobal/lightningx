@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 use tower_http::cors::{Any, CorsLayer};
 
 mod aeron_feed;
+mod bbo;
 mod conn;
 mod market;
 mod rest;
@@ -43,7 +44,7 @@ use subscribe::*;
 #[derive(Clone)]
 struct AppState {
     market_fanout: Arc<MarketFanout>,
-    last_depth: Arc<DashMap<String, Arc<[u8]>>>,
+    last_depth: Arc<DashMap<String, bbo::CachedDepth>>,
     last_ticker: Arc<DashMap<String, Arc<[u8]>>>,
     write_pool: Arc<WriteActorPool>,
     read_pool: Arc<PublicReadActorPool>,
@@ -168,11 +169,27 @@ async fn main() -> anyhow::Result<()> {
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
-    let app = router(state).layer(cors);
+    let internal_bbo = std::env::var("MARKET_BBO_ADDR")
+        .ok()
+        .filter(|addr| !addr.is_empty());
+    let app = router(state.clone()).layer(cors);
     let addr = format!("0.0.0.0:{port}");
     tracing::info!("Market Data Gateway listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
+    if let Some(address) = internal_bbo {
+        let address: std::net::SocketAddr = address.parse()?;
+        anyhow::ensure!(
+            !address.ip().is_unspecified(),
+            "MARKET_BBO_ADDR requires an explicit internal IP"
+        );
+        let internal = tokio::net::TcpListener::bind(address).await?;
+        tracing::info!(addr = %internal.local_addr()?, "Internal BBO listening");
+        tokio::try_join!(async { axum::serve(listener, app).await }, async {
+            axum::serve(internal, bbo::router(state)).await
+        },)?;
+    } else {
+        axum::serve(listener, app).await?;
+    }
     Ok(())
 }
 

@@ -21,7 +21,9 @@ members = [
     "tools/clients",
     "tools/journal",
     "legacy/exchange-server",
-    "test-suite", "services/analytics", "services/admin", "services/risk-feed",
+    "services/risk-feed",
+    "services/external-data",
+    "test-suite", "services/analytics", "services/admin",
 ]
 # Root commands use the trading stack; --workspace also selects Redpanda.
 default-members = [
@@ -71,6 +73,10 @@ smallvec = "1.13"
 libc = "0.2"
 static_assertions = "1.1"
 tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.12"
+tonic-build = "0.12"
+prost = "0.13"
 axum = { version = "0.7" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

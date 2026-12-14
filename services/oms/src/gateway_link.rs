@@ -674,6 +674,7 @@ async fn run_worker(
                 let session = sessions
                     .get(&session_key)
                     .filter(|session| session.user == user);
+                let mut trace_taken = false;
                 let payload = match session {
                     Some(session) => {
                         crate::entry::ws::handle_oms_order_traced(
@@ -685,6 +686,7 @@ async fn run_worker(
                             user_state_lock(&locks, user),
                             Some(&mut admissions),
                             packet.trace_id,
+                            &mut trace_taken,
                         )
                         .await
                     }
@@ -699,7 +701,8 @@ async fn run_worker(
                             kind: FrameKind::RequestReply,
                             route,
                             payload,
-                            trace_id: packet.trace_id,
+                            // An order in the engine's hands is answered by the engine's reply.
+                            trace_id: if trace_taken { 0 } else { packet.trace_id },
                         },
                     );
                 }

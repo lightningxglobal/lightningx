@@ -456,6 +456,10 @@ pub(super) async fn ws_place_order(
         {
             admissions.admit(user_id, coid, content, order_id);
         }
+        if admitted.get().is_some() {
+            // The engine's reply answers this request from here on.
+            session.trace_id = 0;
+        }
         crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
         return reply;
     }

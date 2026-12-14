@@ -222,7 +222,7 @@
 - 时间：2026-12-14
 - 内容：现在只有客户端量的端到端总时延；中间各段没有统计。用户裁决（2026-12-14）：不用进程内计数直方图（平均值看不出尖刺），改用 beacon 客户端+服务端，按单记检查点，能看到尖刺。
 - 背景：`libs/transport/src/tracer.rs` 已有 beacon 线格式和里程碑编号，但是旧 desk-server 设计：默认关（TRACER_ENABLED），OMS 只剩 `MS_WS_ORDER_RECV` 一个调用点，其余被注释；引擎三个检查点被注释；pri-gateway 没有。旧注释记录：开启后撮合线程批耗时约 4µs→276ms（原因是 SystemTime + 无界 mpsc 发送 + 缓存行失效）。
-- 2026-12-14 用户裁决：链路必须是「进入网关 → 网关写完」完整一条，不能只量 OMS↔撮合。检查点 13 点：网关 WS 收到/命令出队/Aeron 发完；OMS 收到命令/风控通过发引擎；引擎收到/撮合完成/回报发出；OMS 收回报/回复发网关完；网关收回复/交写线程/socket 写完；总段 1→13。关联方式：帧头 RequestRoute(connection_id,request_id) 暂存网关时间戳，回复带 order_id 时用暂存时间补发，所有进程以 order_id 为 tracing_id，不改帧。beacon 不保留完成的链路，只给每窗口每段的分位数/max（flush_interval_secs 可调），查具体慢单需第二阶段本地原始记录。88 beacon 在 /home/alpha/work/rs/beacon，未编译未运行。
+- 2026-12-14 用户裁决：链路必须是「进入网关 → 网关写完」完整一条，不能只量 OMS↔撮合。检查点 13 点：网关 WS 收到/命令出队/Aeron 发完；OMS 收到命令/风控通过发引擎；引擎收到/撮合完成/回报发出；OMS 收回报/回复发网关完；网关收回复/交写线程/socket 写完；总段 1→13。关联方式（2026-12-14 改定）：网关收单取 REALTIME 纳秒作 trace_id（网关内 max(上一个+1,当前)），随帧带到各进程：网关↔OMS 帧头 +8 字节（VERSION 2→3，网关和 OMS 须一起升级，不可回退）；OMS→引擎放 NewOrderRequest._pad（8 字节 id + 1 字节 gateway_id，大小不变，引擎可单独升级）；引擎回报不带，OMS 内存按 order_id 取。beacon tracing_id=`网关号-id`。撤单第二阶段（CancelOrderRequest 只剩 4 字节空位）。beacon 不保留完成的链路，只给每窗口每段的分位数/max（flush_interval_secs 可调），查具体慢单需第二阶段本地原始记录。88 beacon 在 /home/alpha/work/rs/beacon，未编译未运行。
 - 设计要点（待确认）：热路径只做「读单调时钟 + 写每线程 rtrb 环」（不用 mpsc、不用锁/分配）；独立线程排空后经 Aeron IPC 发 beacon；检查点按现在的拆分重画：网关收单/发出、OMS 收到/风控完成/发引擎、引擎收到/撮合完成/发回报、OMS 收回报/推网关、网关发客户端。跨机段需注明时钟误差。
 - 相关代码版本：3def3c4（无未提交改动）
 - 下一步：确认 beacon 服务端/客户端在本机和 88 能起；查 Aeron 帧是否有空位带 order_id 关联；出设计给用户确认后再实现；实现后在 88 对比开/关的撮合批耗时，确认不再出现 276ms 级退化。

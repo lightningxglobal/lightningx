@@ -58,6 +58,11 @@ are required. In the example, if the internal source is lost and both
 external quotes agree, their respective weights become two thirds and one
 third. If only the internal source remains, the mark is unavailable. The
 weighted midpoint is rounded once to the listed instrument's price grid.
+
+Production marks should configure at least two external sources. With a single
+external source there is no cross-check: a wrong or compromised venue feed is
+its own reference and sets the mark, with only the internal quote compared
+against it. Two or more agreeing venues are what detect a bad one.
 With a contributing quote update, an unchanged mark refreshes at most once
 per 250 ms. Price and contributing-source changes publish promptly.
 

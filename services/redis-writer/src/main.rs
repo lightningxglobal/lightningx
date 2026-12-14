@@ -60,6 +60,28 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("connect PG")?;
     db::run_migrations(&pg).await.context("run migrations")?;
+    // Frames carry the instrument id; the `symbols` table maps it to the symbol text. An id is never
+    // reassigned, so the table is only ever extended: reload it every few seconds to see a symbol
+    // listed after this process started (the OMS refuses to start without an id for its symbols).
+    {
+        let rows = db::load_instrument_rows(&pg).await.context("load instrument ids")?;
+        match lightning_transport::wire::instruments::install_rows(rows) {
+            Ok(count) => tracing::info!(count, "instrument ids loaded"),
+            Err(e) => tracing::warn!("no instrument ids yet ({e}); frames are skipped until symbols.instrument_id is set"),
+        }
+        let pool = pg.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                match db::load_instrument_rows(&pool).await {
+                    Ok(rows) => {
+                        let _ = lightning_transport::wire::instruments::install_rows(rows);
+                    }
+                    Err(e) => tracing::warn!("instrument id reload failed: {e}"),
+                }
+            }
+        });
+    }
 
     let client = redis::Client::open(redis_url.as_str()).context("open Redis client")?;
     let mut conn = client

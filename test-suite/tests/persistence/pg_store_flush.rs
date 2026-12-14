@@ -76,7 +76,7 @@ fn upsert_payload(id: i64, user_id: i64, status: u8) -> OrderUpsertV2Payload {
     OrderUpsertV2Payload {
         id,
         user_id,
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trading_account_no: 0,
         side: Side::Buy.code(),
         order_type: OrderType::Limit.code(),
@@ -86,7 +86,6 @@ fn upsert_payload(id: i64, user_id: i64, status: u8) -> OrderUpsertV2Payload {
         status,
         reason: 0,
         client_order_id_len: 0,
-        _pad: [0; 6],
         price_atoms: 7_000_000_000_000,
         quantity_atoms: QTY,
         filled_atoms: 0,

@@ -46,7 +46,7 @@ impl AccountBook {
         match frame.kind()? {
             PersistKind::PositionUpsert => {
                 let p = frame.as_position_upsert()?;
-                let symbol = p.symbol;
+                let symbol = lightning_transport::wire::instruments::symbol_of(p.instrument_id)?;
                 let &(_, notional_scale) = self.symbols.iter().find(|(s, _)| *s == symbol)?;
                 let side = PositionSide::from_u8(p.side)?;
                 let (user_id, used_margin) = (p.user_id, p.used_margin_atoms);
@@ -74,7 +74,8 @@ impl AccountBook {
             }
             PersistKind::PositionDelete => {
                 let p = frame.as_position_delete()?;
-                let (user_id, symbol) = (p.user_id, p.symbol);
+                let user_id = p.user_id;
+                let symbol = lightning_transport::wire::instruments::symbol_of(p.instrument_id)?;
                 if let Some(account) = self.accounts.get_mut(&user_id) {
                     account.positions.retain(|held| held.symbol != symbol);
                 }
@@ -209,7 +210,7 @@ mod tests {
 
     fn upsert(user_id: i64, qty: i64, maintenance: i64) -> PersistFrame {
         PersistFrame::position_upsert(PositionUpsertPayload {
-            user_id, symbol: sym(), side: 0, leverage: 10, trading_account_no: 0, _pad: [0; 4],
+            user_id, instrument_id: lightning_transport::wire::instruments::ensure(&sym()), side: 0, leverage: 10, trading_account_no: 0,
             qty_lots: qty, entry_price_ticks: 100, used_margin_atoms: 50, cost_atoms: qty * 100,
             maintenance_atoms: maintenance, bankruptcy_price_ticks: 90, remainder_order_id: 7, remainder_qty_lots: 1,
         })
@@ -277,7 +278,7 @@ mod tests {
         let mut book = book();
         book.apply(&upsert(11, 3, 12));
         let delete = |user_id| PersistFrame::position_delete(PositionDeletePayload {
-            user_id, symbol: sym(), trading_account_no: 0, _pad: [0; 6],
+            user_id, instrument_id: lightning_transport::wire::instruments::ensure(&sym()), trading_account_no: 0,
         });
         assert_eq!(book.apply(&delete(11)), None);
         assert!(book.get(11).unwrap().positions.is_empty());

@@ -55,11 +55,10 @@ fn seq(mut f: PersistFrame, n: u64) -> PersistFrame {
 fn pos_frame(user: i64, qty: i64, entry: i64, margin_atoms: i64) -> PersistFrame {
     PersistFrame::position_upsert(PositionUpsertPayload {
         user_id: user,
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         side: 0, // long
         leverage: 10,
         trading_account_no: 0,
-        _pad: [0; 4],
         qty_lots: qty,
         entry_price_ticks: entry,
         used_margin_atoms: margin_atoms,
@@ -175,9 +174,8 @@ async fn margin_frames_flush_exactly_once() {
     assert!(batch2.push(&seq(
         PersistFrame::position_delete(PositionDeletePayload {
             user_id: user,
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trading_account_no: 0,
-            _pad: [0; 6],
         }),
         5
     )));
@@ -201,9 +199,8 @@ async fn margin_frames_flush_exactly_once() {
     assert!(batch3.push(&seq(
         PersistFrame::position_delete(PositionDeletePayload {
             user_id: user,
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trading_account_no: 0,
-            _pad: [0; 6],
         }),
         7
     )));
@@ -228,11 +225,10 @@ async fn position_upsert_flush_persists_liquidation_inputs() {
 
     let mut with_inputs = PositionUpsertPayload {
         user_id: user,
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         side: 0,
         leverage: 10,
         trading_account_no: 0,
-        _pad: [0; 4],
         qty_lots: 5,
         entry_price_ticks: 50_000,
         used_margin_atoms: 1_000,

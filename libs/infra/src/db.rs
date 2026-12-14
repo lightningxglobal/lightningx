@@ -27,6 +27,13 @@ pub async fn create_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
 /// acknowledged settle must never lose it. The setting is then verified
 /// once so a misconfigured server fails fast at startup instead of
 /// silently running with reduced durability.
+/// `(instrument_id, symbol)` of every symbol that has an allocated id.
+pub async fn load_instrument_rows(pool: &PgPool) -> Result<Vec<(i32, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT instrument_id, symbol FROM symbols WHERE instrument_id IS NOT NULL ORDER BY instrument_id")
+        .fetch_all(pool)
+        .await
+}
+
 pub async fn create_pool_sized(database_url: &str, max_conns: u32) -> Result<PgPool, sqlx::Error> {
     let pool = PgPoolOptions::new()
         .max_connections(max_conns)

@@ -47,7 +47,7 @@ fn payload(
     OrderUpsertV2Payload {
         id,
         user_id: user,
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trading_account_no: 0,
         side,
         order_type: 1,
@@ -57,7 +57,6 @@ fn payload(
         status,
         reason,
         client_order_id_len: 0,
-        _pad: [0; 6],
         price_atoms: 5_000_000_000_000,
         quantity_atoms: 1_000_000,
         filled_atoms,

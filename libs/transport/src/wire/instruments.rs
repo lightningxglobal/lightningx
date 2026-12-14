@@ -31,6 +31,25 @@ pub fn install(entries: impl IntoIterator<Item = (u16, [u8; 16])>) -> Result<(),
     Ok(())
 }
 
+/// Replace the table with the rows of `symbols` (`instrument_id`, `symbol`);
+/// an empty set is refused, because every frame would then fail to resolve.
+pub fn install_rows(rows: impl IntoIterator<Item = (i32, String)>) -> Result<usize, String> {
+    let mut entries = Vec::new();
+    for (id, symbol) in rows {
+        let id = u16::try_from(id).map_err(|_| format!("instrument id {id} out of range"))?;
+        if symbol.is_empty() || symbol.len() > 16 {
+            return Err(format!("instrument symbol {symbol:?} does not fit 16 bytes"));
+        }
+        entries.push((id, crate::wire::persist_event::pack_str(&symbol)));
+    }
+    if entries.is_empty() {
+        return Err("no symbol has an instrument id (symbols.instrument_id)".into());
+    }
+    let count = entries.len();
+    install(entries)?;
+    Ok(count)
+}
+
 /// The id of a symbol, `0` (never allocated) when it is not in the table.
 pub fn id_of(symbol: &[u8; 16]) -> u16 {
     TABLE.load().iter().find(|e| &e.1 == symbol).map_or(0, |e| e.0)

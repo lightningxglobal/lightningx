@@ -34,16 +34,16 @@ pub fn margin_state_frames(
     symbol: &[u8; 16],
 ) -> Vec<PersistFrame> {
     let mut frames = Vec::with_capacity(3);
+    let instrument_id = lightning_transport::wire::instruments::id_of(symbol);
 
     match engine.positions.get(&(user_id, *symbol)) {
         Some(pos) => {
             frames.push(PersistFrame::position_upsert(PositionUpsertPayload {
                 user_id,
-                symbol: *symbol,
+                instrument_id,
                 side: pos.side.to_u8(),
                 leverage: pos.leverage,
                 trading_account_no: 0,
-                _pad: [0; 4],
                 qty_lots: pos.qty_lots,
                 entry_price_ticks: pos.entry_price_ticks,
                 used_margin_atoms: pos.initial_margin,
@@ -59,9 +59,8 @@ pub fn margin_state_frames(
             // an idempotent DELETE — removing an absent row is a no-op.
             frames.push(PersistFrame::position_delete(PositionDeletePayload {
                 user_id,
-                symbol: *symbol,
+                instrument_id,
                 trading_account_no: 0,
-                _pad: [0; 6],
             }));
         }
     }
@@ -446,6 +445,7 @@ mod tests {
 
     #[test]
     fn open_position_emits_upsert_account_and_fund() {
+        lightning_transport::wire::instruments::ensure(&SYM);
         let engine = engine_with_fill();
         let frames = margin_state_frames(&engine, 7, &SYM);
         assert_eq!(frames.len(), 3);
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(entry, 50_000);
         // verbatim copy (S2): the engine value IS the wire value.
         assert_eq!(margin, 10_000);
-        assert_eq!(unpack_sym(&pos.symbol), "BTC_USDT");
+        assert_eq!(lightning_transport::wire::instruments::symbol_of(pos.instrument_id), Some(SYM));
 
         let acct = frames[1].as_risk_account_set().expect("account frame");
         let (uid, status) = (acct.user_id, acct.status);

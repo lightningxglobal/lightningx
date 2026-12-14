@@ -4267,6 +4267,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     tracing::info!("Connecting to database…");
     let pool = db::create_pool(&database_url).await?;
     db::run_migrations(&pool).await?;
+    // The persist frames name an instrument by id: every configured symbol needs one.
+    let instrument_rows = db::load_instrument_rows(&pool).await?;
+    lightning_transport::wire::instruments::install_rows(instrument_rows)
+        .map_err(|e| anyhow::anyhow!("instrument ids: {e}"))?;
+    for symbol in configured.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        anyhow::ensure!(
+            lightning_transport::wire::instruments::id_of(&lightning_transport::wire::persist_event::pack_str(symbol)) != 0,
+            "SYMBOLS lists {symbol:?}, which has no symbols.instrument_id"
+        );
+    }
     if let Some((shard, _)) = oms_shard {
         liquidator_link::invalidate_old_adl_preparations(&pool, shard).await?;
     }

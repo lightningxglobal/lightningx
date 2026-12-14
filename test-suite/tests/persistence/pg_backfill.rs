@@ -78,7 +78,7 @@ async fn backfill_inserts_missing_rows_from_redis() {
         let f = PersistFrame::order_upsert_v2(OrderUpsertV2Payload {
             id,
             user_id,
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trading_account_no: 0,
             side: 1,          // buy
             order_type: 1,    // limit
@@ -88,7 +88,6 @@ async fn backfill_inserts_missing_rows_from_redis() {
             status: 3,        // partially_filled
             reason: 0,
             client_order_id_len: if id == id_missing { 4 } else { 0 },
-            _pad: [0; 6],
             price_atoms: 7_100_000_000_000,
             quantity_atoms: 5_000_000,
             filled_atoms: 1_000_000,

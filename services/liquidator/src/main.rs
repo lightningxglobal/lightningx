@@ -197,6 +197,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One worker: start-up reads the baseline on a spawned task while this thread keeps draining the stream.
     let db_runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let pool = db_runtime.block_on(sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&db_url))?;
+    // The persist frames name an instrument by id; the `symbols` table maps it back.
+    let instruments = db_runtime.block_on(lightning_infra::db::load_instrument_rows(&pool))?;
+    let instrument_count = lightning_transport::wire::instruments::install_rows(instruments)
+        .map_err(|e| anyhow::anyhow!("instrument ids: {e}"))?;
+    tracing::info!(instrument_count, "liquidator instrument ids loaded from the database");
     let symbols: Vec<([u8; 16], i64)> = catalog.instruments().map(|(_, symbol)| {
         let name = String::from_utf8_lossy(&symbol).trim_end_matches('\0').to_owned();
         (symbol, lightning_domain::symbol_rules::SymbolRules::for_symbol(&name).notional_scale)

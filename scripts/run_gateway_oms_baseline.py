@@ -338,12 +338,13 @@ def run_case(case, layout, args, directory, aeron_dir):
             writing.write_text(json.dumps(mark_history))
             writing.replace(feed_file)
 
+        # The OMS names instruments by id in its persist frames, so every run needs one.
+        wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
+                 "instrument migration", children)
+        sql("INSERT INTO symbols(symbol, base_asset, quote_asset, active, instrument_id) "
+            "VALUES ('BTC_USDT','BTC','USDT',TRUE,65535) "
+            "ON CONFLICT (symbol) DO UPDATE SET active=TRUE, instrument_id=65535")
         if marks_mode or seed_only:
-            wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
-                     "instrument migration", children)
-            sql("INSERT INTO symbols(symbol, base_asset, quote_asset, active, instrument_id) "
-                "VALUES ('BTC_USDT','BTC','USDT',TRUE,65535) "
-                "ON CONFLICT (symbol) DO UPDATE SET active=TRUE, instrument_id=65535")
             if holders:
                 # Every holder owns a healthy long: 0.1 BTC at 10000 ticks (100.00), margin 10x, cash 1000 USDT.
                 # The bench's own trading users hold one too, so every order of the run passes admission.

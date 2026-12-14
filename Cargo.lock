@@ -1874,6 +1874,7 @@ name = "lightning-transport"
 version = "0.1.0"
 dependencies = [
  "aeron-wrapper",
+ "arc-swap",
  "axum",
  "crossbeam-queue",
  "lightning-domain",

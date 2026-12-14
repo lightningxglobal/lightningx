@@ -57,7 +57,7 @@ fn upsert_frame(id: i64, user_id: i64) -> PersistFrame {
     PersistFrame::order_upsert_v2(OrderUpsertV2Payload {
         id,
         user_id,
-        symbol: pack_str("BTC_USDT"),
+        instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         trading_account_no: 0,
         side: 1,          // buy
         order_type: 1,    // limit
@@ -67,7 +67,6 @@ fn upsert_frame(id: i64, user_id: i64) -> PersistFrame {
         status: 2, // open
         reason: 0,
         client_order_id_len: 0,
-        _pad: [0; 6],
         price_atoms: 7_000_000_000_000,
         quantity_atoms: 10_000_000,
         filled_atoms: 0,

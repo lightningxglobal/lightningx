@@ -321,6 +321,15 @@ def main():
                 raise AssertionError(f"instrument catalog accepted {invalid}")
             if cancel_first:
                 sql("UPDATE symbols SET active = TRUE WHERE symbol='ETH_USDT'")
+        if legacy:
+            # The OMS names instruments by id in its persist frames: every configured symbol needs one.
+            wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",
+                     "instrument migration", child_processes)
+            sql("""
+                INSERT INTO symbols(symbol, base_asset, quote_asset, active, instrument_id)
+                VALUES ('BTC_USDT', 'BTC', 'USDT', TRUE, 1), ('ETH_USDT', 'ETH', 'USDT', TRUE, 2)
+                ON CONFLICT (symbol) DO UPDATE SET active=TRUE, instrument_id=EXCLUDED.instrument_id
+            """)
         if not legacy:
             if not compact_liquidation:
                 wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='050_instrument_ids')") == "t",

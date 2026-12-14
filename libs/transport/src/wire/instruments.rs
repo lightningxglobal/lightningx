@@ -9,6 +9,16 @@ use std::sync::{Arc, LazyLock};
 
 static TABLE: LazyLock<ArcSwap<Vec<(u16, [u8; 16])>>> =
     LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
+/// The same entries ordered by symbol, so `id_of` is a binary search.
+static BY_SYMBOL: LazyLock<ArcSwap<Vec<([u8; 16], u16)>>> =
+    LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
+
+fn store(table: Vec<(u16, [u8; 16])>) {
+    let mut by_symbol: Vec<_> = table.iter().map(|e| (e.1, e.0)).collect();
+    by_symbol.sort_unstable();
+    BY_SYMBOL.store(Arc::new(by_symbol));
+    TABLE.store(Arc::new(table));
+}
 
 /// Replace the table. Ids are 1..=65535 and unique, symbols unique and non-empty.
 pub fn install(entries: impl IntoIterator<Item = (u16, [u8; 16])>) -> Result<(), String> {
@@ -27,7 +37,7 @@ pub fn install(entries: impl IntoIterator<Item = (u16, [u8; 16])>) -> Result<(),
     if symbols.windows(2).any(|w| w[0] == w[1]) {
         return Err("duplicate instrument symbol".into());
     }
-    TABLE.store(Arc::new(table));
+    store(table);
     Ok(())
 }
 
@@ -52,7 +62,8 @@ pub fn install_rows(rows: impl IntoIterator<Item = (i32, String)>) -> Result<usi
 
 /// The id of a symbol, `0` (never allocated) when it is not in the table.
 pub fn id_of(symbol: &[u8; 16]) -> u16 {
-    TABLE.load().iter().find(|e| &e.1 == symbol).map_or(0, |e| e.0)
+    let table = BY_SYMBOL.load();
+    table.binary_search_by(|e| e.0.cmp(symbol)).map_or(0, |i| table[i].1)
 }
 
 /// The symbol of an id, `None` when it is not in the table.
@@ -65,6 +76,9 @@ pub fn symbol_of(id: u16) -> Option<[u8; 16]> {
 /// tests and tools that have no `symbols` table; safe to call from many
 /// threads, and an id once handed out stays.
 pub fn ensure(symbol: &[u8; 16]) -> u16 {
+    // One writer at a time, so the two tables are never rebuilt out of order.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let mut id = 0;
     TABLE.rcu(|table| {
         let mut table = table.as_ref().clone();
@@ -79,6 +93,10 @@ pub fn ensure(symbol: &[u8; 16]) -> u16 {
         };
         table
     });
+    let table = TABLE.load();
+    let mut by_symbol: Vec<_> = table.iter().map(|e| (e.1, e.0)).collect();
+    by_symbol.sort_unstable();
+    BY_SYMBOL.store(Arc::new(by_symbol));
     id
 }
 

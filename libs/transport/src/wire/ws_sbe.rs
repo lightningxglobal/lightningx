@@ -275,12 +275,21 @@ pub fn encode_cancel_all_ok(cancelled: u32) -> Vec<u8> {
     v
 }
 
-/// BATCH_CANCEL_OK = 11  [cancelled:u32]  → 5 B
+/// BATCH_CANCEL_OK = 11. The five-byte prefix counts submitted cancels, not final outcomes.
 #[inline]
-pub fn encode_batch_cancel_ok(cancelled: u32) -> Vec<u8> {
-    let mut v = Vec::with_capacity(5);
+pub fn encode_batch_cancel_ok(submitted: u32) -> Vec<u8> {
+    encode_batch_cancel_result(submitted, &[])
+}
+
+/// Append zero-based u16 request indices rejected by the OMS ownership check.
+/// The frame length determines the count. No order status or owner is disclosed.
+pub fn encode_batch_cancel_result(submitted: u32, rejected: &[u16]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(5 + 2 * rejected.len());
     v.push(BATCH_CANCEL_OK);
-    v.extend_from_slice(&cancelled.to_le_bytes());
+    v.extend_from_slice(&submitted.to_le_bytes());
+    for index in rejected {
+        v.extend_from_slice(&index.to_le_bytes());
+    }
     v
 }
 

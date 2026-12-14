@@ -22,6 +22,7 @@ members = [
     "tools/journal",
     "legacy/exchange-server",
     "services/risk-feed",
+    "services/market-maker-bot",
     "services/external-data",
     "test-suite", "services/analytics", "services/admin",
 ]
@@ -40,6 +41,7 @@ default-members = [
     "services/oms",
     "services/liquidator",
     "services/risk-feed",
+    "services/market-maker-bot",
     "services/pg-writer",
     "services/pri-gateway",
     "services/pub-gateway",

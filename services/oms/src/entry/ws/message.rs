@@ -111,8 +111,8 @@ impl ClientMsg {
                     .get("order_ids")?
                     .as_array()?
                     .iter()
-                    .filter_map(|x| x.as_i64())
-                    .collect();
+                    .map(Value::as_i64)
+                    .collect::<Option<Vec<_>>>()?;
                 Some(ClientMsg::BatchCancel { order_ids: ids })
             }
             "cancel_symbol" => Some(ClientMsg::CancelSymbol {

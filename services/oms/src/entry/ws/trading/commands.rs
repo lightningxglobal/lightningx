@@ -19,20 +19,33 @@ pub(crate) async fn handle_oms_order(
         _ => None,
     };
     let owned = |id: i64| u64::try_from(id).is_ok_and(&owns_order);
-    let invalid_cancel = match &message {
-        Some(ClientMsg::CancelOrder { order_id }) => !owned(*order_id),
-        Some(ClientMsg::BatchCancel { order_ids }) => !order_ids.iter().copied().all(owned),
-        _ => false,
-    };
-    if invalid_cancel {
-        return Some(ws_sbe::encode_error("order not found"));
-    }
     match message {
+        Some(ClientMsg::CancelOrder { order_id }) if !owned(order_id) => {
+            Some(ws_sbe::encode_error("order not found"))
+        }
+        Some(ClientMsg::BatchCancel { mut order_ids }) => {
+            // A fill can race a cancel. Keep the other orders in their original order.
+            // Each JSON integer plus separator takes at least two bytes in a 64 KiB packet.
+            let mut rejected = Vec::new();
+            let mut index = 0u16;
+            order_ids.retain(|&id| {
+                let valid = owned(id);
+                if !valid {
+                    rejected.push(index);
+                }
+                index += 1;
+                valid
+            });
+            let submitted = batch_cancel_by_ids(user_id, &order_ids, state, personal_tx).await;
+            Some(ws_sbe::encode_batch_cancel_result(
+                submitted as u32,
+                &rejected,
+            ))
+        }
         Some(
             message @ (ClientMsg::PlaceOrder { .. }
             | ClientMsg::CancelOrder { .. }
             | ClientMsg::PlaceOrders { .. }
-            | ClientMsg::BatchCancel { .. }
             | ClientMsg::CancelAll
             | ClientMsg::CancelSymbol { .. }
             | ClientMsg::Ping),
@@ -180,5 +193,86 @@ pub(crate) async fn handle_client_message(
         ClientMsg::BatchCancel { order_ids } => {
             ws_batch_cancel(order_ids, session, state, personal_tx).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightning_transport::AeronCmd;
+
+    async fn command(state: &AppState, json: &str) -> Vec<u8> {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let locks = crate::gateway_link::new_user_locks();
+        let mut packet = vec![1];
+        packet.extend_from_slice(json.as_bytes());
+        handle_oms_order(
+            7,
+            &packet,
+            state,
+            &WsReplySender::Tokio(tx),
+            |id| matches!(id, 10 | 20),
+            crate::gateway_link::user_state_lock(&locks, 7),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn batch_cancel_forwards_only_active_owned_orders_in_input_order() {
+        let state = crate::entry::rest::test_state(7);
+        let queue = state.aeron_cmd_tx.as_ref().unwrap();
+        let reply = command(
+            &state,
+            r#"{"type":"batch_cancel","order_ids":[20,11,10,11,-1]}"#,
+        )
+        .await;
+        assert_eq!(
+            reply,
+            [ws_sbe::BATCH_CANCEL_OK, 2, 0, 0, 0, 1, 0, 3, 0, 4, 0]
+        );
+        let Some(AeronCmd::BatchCancel(batch)) = queue.pop() else {
+            panic!("missing valid cancellations");
+        };
+        assert_eq!(batch.len(), 2);
+        assert_eq!([batch[0].order_id, batch[1].order_id], [20, 10]);
+        assert!(batch.iter().all(|r| r.participant_id == 7));
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_cancel_rejections_fit_the_gateway_packet() {
+        let state = crate::entry::rest::test_state(7);
+        let json =
+            serde_json::json!({"type":"batch_cancel", "order_ids":vec![1; 32_740]}).to_string();
+        let reply = command(&state, &json).await;
+        assert_eq!(reply.len(), 5 + 2 * 32_740);
+        assert!(reply.len() < json.len());
+        assert_eq!(&reply[reply.len() - 2..], &32_739u16.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn batch_cancel_preserves_valid_ack_and_never_queues_invalid_input() {
+        let state = crate::entry::rest::test_state(7);
+        let queue = state.aeron_cmd_tx.as_ref().unwrap();
+        let reply = command(&state, r#"{"type":"batch_cancel","order_ids":[11,12]}"#).await;
+        assert_eq!(reply, [ws_sbe::BATCH_CANCEL_OK, 0, 0, 0, 0, 0, 0, 1, 0]);
+        for json in [
+            r#"{"type":"cancel_order","order_id":11}"#,
+            r#"{"type":"batch_cancel","order_ids":[10,"bad",20]}"#,
+        ] {
+            assert_eq!(command(&state, json).await[0], ws_sbe::ERROR_MSG);
+        }
+        assert!(queue.is_empty());
+        let valid = r#"{"type":"batch_cancel","order_ids":[10,20]}"#;
+        for _ in 0..queue.capacity() {
+            assert_eq!(
+                command(&state, valid).await,
+                ws_sbe::encode_batch_cancel_ok(2)
+            );
+        }
+        let reply = command(&state, r#"{"type":"batch_cancel","order_ids":[11,10]}"#).await;
+        assert_eq!(reply, [ws_sbe::BATCH_CANCEL_OK, 0, 0, 0, 0, 0, 0]);
     }
 }

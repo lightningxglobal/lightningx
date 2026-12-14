@@ -180,7 +180,7 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
     let risk_config = serde_json::from_value(json!({
         "external_data_grpc_url":external_url,
         "pub_gateway_bbo_url":format!("ws://{addr}/internal"),
-        "marks":[{"symbol":"BTC_USDT","sources":[
+        "marks":[{"symbol":"BTC_USDT","min_weight_bps":2000,"sources":[
             {"source":"internal","weight_bps":4000,"max_age_ms":450},
             {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":usdm,"weight_bps":4000,"max_age_ms":10_000},
             {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":okx_swap,"weight_bps":2000,"max_age_ms":10_000}

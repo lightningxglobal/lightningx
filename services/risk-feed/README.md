@@ -11,6 +11,7 @@ external-data with the exact external market keys used here.
   "pub_gateway_bbo_url": "ws://127.0.0.1:4010/ws/bbo",
   "marks": [{
     "symbol": "BTC_USDT",
+    "min_weight_bps": 6000,
     "sources": [
       {"source": "internal", "weight_bps": 4000, "max_age_ms": 1000},
       {"source": "external", "base_asset": "BTC", "quote_asset": "USDT", "weight_bps": 4000, "max_age_ms": 70000,
@@ -33,8 +34,9 @@ its configured `max_age_ms`.
 Risk-feed averages each usable source's best bid and ask, weights the midpoints
 and divides by the sum of the usable weights. It rounds the result once to the
 listed instrument's price grid. For the example above, loss of the internal
-quote leaves weights of two thirds Binance and one third OKX. A sole usable
-source has full weight.
+quote leaves weights of two thirds Binance and one third OKX. If the usable
+weights add to less than the mark's `min_weight_bps`, the mark is unavailable
+(price 0) so a few survivors, such as this exchange's own book alone, never set it.
 
 `riskfeed.v1.MarkFeed/GetMarkPrices` returns the current marks on bootstrap
 or provider restart. Incremental reads return the latest changed value per

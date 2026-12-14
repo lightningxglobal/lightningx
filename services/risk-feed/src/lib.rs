@@ -38,6 +38,10 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct MarkConfig {
     pub symbol: String,
+    /// Fresh sources must carry at least this much of the configured weight,
+    /// otherwise the mark is unavailable (price 0) instead of resting on a
+    /// few survivors, such as this exchange's own book alone.
+    pub min_weight_bps: u16,
     pub sources: Vec<SourceConfig>,
 }
 
@@ -85,6 +89,7 @@ struct Source {
 
 struct Target {
     symbol: String,
+    min_weight: u32,
     tick_atoms: i64,
     sources: Vec<Source>,
     mark: Option<MarkPrice>,
@@ -209,7 +214,11 @@ fn prepare(
     let mut seen_targets = HashSet::new();
     let mut external = HashSet::new();
     let mut internal = HashSet::new();
-    for MarkConfig { symbol, sources } in mark_configs {
+    for MarkConfig { symbol, min_weight_bps, sources } in mark_configs {
+        ensure!(
+            min_weight_bps > 0 && u32::from(min_weight_bps) <= WEIGHT_TOTAL,
+            "{symbol} min_weight_bps must be within 1..={WEIGHT_TOTAL}"
+        );
         ensure!(
             seen_targets.insert(symbol.clone()),
             "duplicate mark target {symbol}"
@@ -268,6 +277,7 @@ fn prepare(
         );
         targets.push(Target {
             symbol,
+            min_weight: u32::from(min_weight_bps),
             tick_atoms,
             sources: selection,
             mark: None,
@@ -319,7 +329,13 @@ impl Marks {
                 let quote = source.applied?;
                 Some((source.weight, quote.bid, quote.ask))
             });
-            let price_atoms = weighted_mark(eligible, target.tick_atoms).unwrap_or_default();
+            let eligible: Vec<_> = eligible.collect();
+            let available: u32 = eligible.iter().map(|(weight, ..)| u32::from(*weight)).sum();
+            let price_atoms = if available < target.min_weight {
+                0
+            } else {
+                weighted_mark(eligible, target.tick_atoms).unwrap_or_default()
+            };
             self.sequence += 1;
             target.mark = Some(MarkPrice {
                 sequence: self.sequence,
@@ -385,6 +401,7 @@ mod tests {
             assert!(
                 prepare(vec![MarkConfig {
                     symbol: symbol.into(),
+                    min_weight_bps: 5_000,
                     sources
                 }])
                 .is_err()
@@ -395,7 +412,7 @@ mod tests {
     #[test]
     fn rejects_mixing_different_assets() {
         let config: MarkConfig = serde_json::from_str(r#"{
-            "symbol":"BTC_USDT","sources":[
+            "symbol":"BTC_USDT","min_weight_bps":5000,"sources":[
                 {"source":"external","weight_bps":10000,"max_age_ms":5000,"base_asset":"BTC","quote_asset":"USD",
                  "market":{"exchange":"binance","symbol":"BTCUSD_PERP","instrument_type":"inverse_perpetual"}}
             ]
@@ -408,6 +425,7 @@ mod tests {
     fn same_observation_is_stable_and_all_missing_invalidates_once() {
         let (targets, _, _) = prepare(vec![MarkConfig {
             symbol: "BTC_USDT".into(),
+            min_weight_bps: 10_000,
             sources: vec![SourceConfig::Internal {
                 weight_bps: 10_000,
                 max_age_ms: 1_000,
@@ -438,5 +456,38 @@ mod tests {
             (mark.sequence, mark.price_atoms, mark.as_of_unix_ms),
             (2, 0, 11_001)
         );
+    }
+
+    #[test]
+    fn too_little_fresh_weight_makes_the_mark_unavailable() {
+        let source = |market: Option<Market>, weight| Source {
+            market,
+            weight,
+            max_age: 1_000,
+            applied: None,
+        };
+        let okx = Market {
+            exchange: "okx".into(),
+            symbol: "BTC-USDT-SWAP".into(),
+            instrument_type: external_data::proto::InstrumentType::LinearPerpetual,
+        };
+        let mut state = Marks {
+            targets: vec![Target {
+                symbol: "BTC_USDT".into(),
+                min_weight: 5_000,
+                tick_atoms: 1,
+                sources: vec![source(None, 4_000), source(Some(okx.clone()), 6_000)],
+                mark: None,
+            }],
+            sequence: 0,
+            epoch: 1,
+        };
+        let internal = HashMap::from([("BTC_USDT".into(), Quote::new(100, 102, 10_000).unwrap())]);
+        let mut external = HashMap::new();
+        state.refresh(&external, &internal, 10_000);
+        assert_eq!(state.targets[0].mark.as_ref().unwrap().price_atoms, 0);
+        external.insert(okx, Quote::new(200, 202, 10_000).unwrap());
+        state.refresh(&external, &internal, 10_000);
+        assert_eq!(state.targets[0].mark.as_ref().unwrap().price_atoms, 161);
     }
 }

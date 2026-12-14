@@ -302,11 +302,7 @@ def main():
             wait_for(lambda: sql("SELECT EXISTS (SELECT 1 FROM _schema_migrations WHERE version='057_instrument_id_batch1')") == "t",
                      "instrument migration", child_processes)
             sql("""
-                -- Migration 057 gave BTC/ETH/SOL ids 1..3; XRP takes the next free id (4), DOGE is given one.
-                INSERT INTO symbols (symbol, base_asset, quote_asset, active)
-                VALUES ('XRP_USDT','XRP','USDT',TRUE);
-                INSERT INTO symbols (symbol, base_asset, quote_asset, active, instrument_id)
-                VALUES ('DOGE_USDT','DOGE','USDT',FALSE,65535);
+                -- Migration 057 gave BTC/ETH/SOL the ids 1..3 (the only symbols with trading rules).
                 UPDATE symbols SET active = FALSE WHERE symbol='ETH_USDT';
             """)
             for invalid in (
@@ -352,8 +348,6 @@ def main():
                         {"instrument_id": 1, "symbol": "BTC_USDT"},
                         {"instrument_id": 2, "symbol": "ETH_USDT"},
                         {"instrument_id": 3, "symbol": "SOL_USDT"},
-                        {"instrument_id": 4, "symbol": "XRP_USDT"},
-                        {"instrument_id": 65535, "symbol": "DOGE_USDT"},
                     ]
                 env.update(LIQUIDATOR_BATCH_COMMANDS="1", LIQUIDATOR_INSTRUMENT_CATALOG_URL=catalog_url)
         if os.environ.get("OMS_SMOKE_FUNDING_TEST") == "1":

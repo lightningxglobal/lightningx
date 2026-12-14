@@ -353,3 +353,29 @@ mod tests {
         assert_eq!(i32::from_le_bytes(buf[first + 4..first + 8].try_into().unwrap()), MS_GW_CMD_POPPED);
     }
 }
+
+#[cfg(test)]
+mod cost {
+    use super::*;
+
+    /// Prints the hot-path cost of one checkpoint (clock + ring write). Run with
+    /// `cargo test -p lightning-transport --release trace::cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement, not a check"]
+    fn one_checkpoint_costs() {
+        let hub = TraceHub::new(1 << 16);
+        let mut producer = hub.register();
+        let n = 4_000_000u64;
+        let mut sink = 0usize;
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            hub.push(&mut producer, Record { milestone: 1, trace_id: i as i64 + 1, ts_ns: now_ns() });
+            if i % 60_000 == 59_999 {
+                sink += hub.drain(|_| {});
+            }
+        }
+        sink += hub.drain(|_| {});
+        let per = start.elapsed().as_nanos() as f64 / n as f64;
+        println!("checkpoint: {per:.1} ns each (drained {sink}, dropped {})", hub.dropped());
+    }
+}

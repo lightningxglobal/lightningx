@@ -22,7 +22,7 @@
 |---|---|---|---|---|
 | `orders` | `user_id` | HASH，N 个分区 | PK `(user_id, id)`；`(user_id, client_order_id)` 唯一照旧；每个分区另建非唯一 `(id)` 索引 | `(user_id, id)` |
 | `fills` | `user_id` | HASH，N 个分区 | PK `(user_id, instrument_id, trade_id, liquidity)` | 同样加 `user_id` |
-| `trades` | `instrument_id` | HASH，M 个分区（我的建议，见第 7 节问题 3） | 不变 `(instrument_id, trade_id)` | 不变 |
+| `trades` | `instrument_id` | HASH，M=8 个分区（用户已定按 instrument_id；M=8 为默认） | 不变 `(instrument_id, trade_id)` | 不变 |
 | `matching_events` | `instrument_id` | HASH，M 个分区 | 不变 `(instrument_id, response_stream_id, sequence)` | 不变 |
 
 - 哈希分区不用预建、不会"漏建"：分区数固定，新用户/新合约自动落入。
@@ -72,7 +72,7 @@
 
 1. 分区个数 N（orders、fills）：**已定 16**（用户 2026-12-15）。
 2. 状态/成交帧加 `user_id`：**已定 B**（用户 2026-12-15），做法见 §4 第 2 条。
-3. `trades`、`matching_events` 按 `instrument_id` 分区（我的建议，因为它们没有用户字段、也本来按合约查），个数 M 取多少？还是这两张先不分区？
+3. `trades`、`matching_events` 按 `instrument_id` 哈希分区：**已定 A**（用户 2026-12-15）；个数 M=8 是我的默认（你没反对即用，合约少，多了没意义）。
 4. 以后要不要按保留期丢旧数据？这版不支持；若要，需要另做（按时间分区或归档到别处），属于后续事项。
 
 ## 8. 不在范围内

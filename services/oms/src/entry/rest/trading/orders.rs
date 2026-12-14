@@ -2070,9 +2070,9 @@ mod fills_tests {
             (base + 2, 2, base + 8, other, 1, 1_700_000_005),
         ] {
             sqlx::query(
-                "INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, side, price_atoms,
+                "INSERT INTO fills (instrument_id, trade_id, liquidity, order_id, user_id, side, price_atoms,
                                     quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
-                 VALUES ('BTC_USDT', $1, $2, $3, $4, $5, 5000000000000, 1000000, -2500, 150000000, to_timestamp($6))",
+                 VALUES (instrument_id_of('BTC_USDT'), $1, $2, $3, $4, $5, 5000000000000, 1000000, -2500, 150000000, to_timestamp($6))",
             )
             .bind(trade)
             .bind(liquidity)

@@ -215,7 +215,7 @@ pub async fn check_account_invariants(pool: &PgPool) -> Result<ReconcileReport> 
     .await?;
     if report.trades_drift_total > 0 {
         report.trades_drift_keys = sqlx::query_scalar(&format!(
-            "SELECT symbol || ':' || trade_id FROM trades WHERE {trades_drift_filter}
+            "SELECT symbol || ':' || trade_id FROM trades_readable WHERE {trades_drift_filter}
               ORDER BY symbol, trade_id LIMIT {REPORT_ROW_LIMIT}"
         ))
         .fetch_all(pool)

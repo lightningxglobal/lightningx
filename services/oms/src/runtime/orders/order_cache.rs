@@ -224,7 +224,7 @@ pub(crate) async fn preload_open_orders(
                 client_order_id, status = 1 AND source = 3
                     AND EXISTS (SELECT 1 FROM orders p WHERE p.id = o.parent_order_id
                                 AND p.status = 5 AND p.reason = 9)
-                    AND NOT EXISTS (SELECT 1 FROM matching_events m WHERE m.order_id = o.id)
+                    AND NOT EXISTS (SELECT 1 FROM matching_events_readable m WHERE m.order_id = o.id)
          FROM orders_readable o WHERE status IN (1, 2, 3)",
     )
     .fetch_all(&mut *conn)

@@ -282,27 +282,25 @@ fn order_frames_route_by_order_id() {
 fn trade_frames_route_by_trade_id() {
     let trade = |trade_id: u64| {
         PersistFrame::trade_insert_v2(TradeInsertV2Payload {
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trade_id,
             buy_order_id: 8,
             sell_order_id: 13,
             price_atoms: 1,
             quantity_atoms: 1,
             taker_side: 1,
-            _pad: [0; 7],
             ts_ms: 0,
         })
     };
     let fill = |trade_id: u64, order_id: i64| {
         PersistFrame::fill_insert(FillInsertPayload {
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trade_id,
             order_id,
             user_id: 5,
             trading_account_no: 0,
             side: 1,
             liquidity: 1,
-            _pad: [0; 4],
             price_atoms: 1,
             quantity_atoms: 1,
             fee_atoms: 0,

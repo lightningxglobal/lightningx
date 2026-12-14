@@ -851,8 +851,8 @@ mod pg_tests {
         insert_trigger(&pg, armed, user, "BTC_USDT", false).await;
         // The engine accepted `seen_c`: its event reached matching_events.
         sqlx::query(
-            "INSERT INTO matching_events (sequence, response_stream_id, event_kind, order_id, symbol, ts_ns)
-             VALUES ($1, -7, 1, $2, 'BTC_USDT', 0)",
+            "INSERT INTO matching_events (sequence, response_stream_id, event_kind, order_id, instrument_id, ts_ns)
+             VALUES ($1, -7, 1, $2, instrument_id_of('BTC_USDT'), 0)",
         )
         .bind(seen_c)
         .bind(seen_c)

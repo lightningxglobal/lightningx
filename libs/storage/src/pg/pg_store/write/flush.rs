@@ -328,14 +328,14 @@ pub(crate) async fn apply_funding_settlement(
 ) -> anyhow::Result<usize> {
     use lightning_domain::risk::PositionSide;
     use lightning_domain::risk::funding::compute_settlement;
-    let symbol = lightning_transport::wire::persist_event::unpack_str(&f.symbol).to_string();
+    let instrument_id = i32::from(f.instrument_id);
 
     crate::pg::adl::lock_funding_and_adl(tx).await?;
     let already_applied: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM funding_history
-            WHERE symbol=$1 AND settled_at=to_timestamp($2::double precision / 1000.0))",
+            WHERE instrument_id=$1 AND settled_at=to_timestamp($2::double precision / 1000.0))",
     )
-    .bind(&symbol)
+    .bind(instrument_id)
     .bind(f.settled_at_ms)
     .fetch_one(&mut **tx)
     .await?;
@@ -344,8 +344,8 @@ pub(crate) async fn apply_funding_settlement(
     }
 
     let rows: Vec<(i64, String, i64)> =
-        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE instrument_id = (SELECT instrument_id FROM symbols WHERE symbol = $1)")
-            .bind(&symbol)
+        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE instrument_id = $1")
+            .bind(instrument_id)
             .fetch_all(&mut **tx)
             .await?;
     let positions = rows.iter().filter_map(|(uid, side, qty)| {
@@ -432,12 +432,12 @@ pub(crate) async fn apply_funding_settlement(
     sqlx::query(
         r#"
         INSERT INTO funding_history
-            (symbol, rate_e9, mark_price_ticks, settled_at,
+            (instrument_id, rate_e9, mark_price_ticks, settled_at,
              long_paid_atoms, short_received_atoms, fund_residue_atoms)
         VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000.0), $5, $6, $7)
         "#,
     )
-    .bind(&symbol)
+    .bind(instrument_id)
     .bind(f.rate_e9)
     .bind(f.mark_price_ticks)
     .bind(f.settled_at_ms)
@@ -448,15 +448,15 @@ pub(crate) async fn apply_funding_settlement(
     .await?;
     sqlx::query(
         r#"
-        INSERT INTO funding_state (symbol, next_settlement_at, last_rate_e9, updated_at)
+        INSERT INTO funding_state (instrument_id, next_settlement_at, last_rate_e9, updated_at)
         VALUES ($1, to_timestamp($2::double precision / 1000.0), $3, NOW())
-        ON CONFLICT (symbol) DO UPDATE SET
+        ON CONFLICT (instrument_id) DO UPDATE SET
             next_settlement_at = EXCLUDED.next_settlement_at,
             last_rate_e9 = EXCLUDED.last_rate_e9,
             updated_at = NOW()
         "#,
     )
-    .bind(&symbol)
+    .bind(instrument_id)
     .bind(f.next_settlement_at_ms)
     .bind(f.rate_e9)
     .execute(&mut **tx)
@@ -819,7 +819,7 @@ pub(crate) async fn flush_accounts(
     Ok(res.rows_affected() as usize)
 }
 
-/// Insert trades keyed by (symbol, trade_id); a key already stored keeps
+/// Insert trades keyed by (instrument_id, trade_id); a key already stored keeps
 /// its row. Returns (rows inserted, collisions): frames whose key holds a
 /// trade with other orders, price or quantity, in PG or earlier in this
 /// batch. An identical frame (a replay) is not a collision.
@@ -828,20 +828,20 @@ pub(crate) async fn flush_trades(
     rows: &[TradeRow],
 ) -> anyhow::Result<(usize, u64)> {
     use std::collections::HashMap;
-    let mut first: HashMap<(&str, i64), &TradeRow> = HashMap::with_capacity(rows.len());
+    let mut first: HashMap<(i32, i64), &TradeRow> = HashMap::with_capacity(rows.len());
     let mut collisions = 0u64;
     let mut keep = Vec::with_capacity(rows.len());
     for r in rows {
-        match first.get(&(r.symbol.as_str(), r.trade_id)) {
+        match first.get(&(r.instrument_id, r.trade_id)) {
             None => {
-                first.insert((r.symbol.as_str(), r.trade_id), r);
+                first.insert((r.instrument_id, r.trade_id), r);
                 keep.push(r);
             }
             Some(earlier) if same_trade(earlier, r) => {}
             Some(_) => collisions += 1,
         }
     }
-    let mut syms = Vec::with_capacity(keep.len());
+    let mut instruments = Vec::with_capacity(keep.len());
     let mut ids = Vec::with_capacity(keep.len());
     let mut buys = Vec::with_capacity(keep.len());
     let mut sells = Vec::with_capacity(keep.len());
@@ -850,7 +850,7 @@ pub(crate) async fn flush_trades(
     let mut qty_atoms = Vec::with_capacity(keep.len());
     let mut createds = Vec::with_capacity(keep.len());
     for r in keep {
-        syms.push(r.symbol.clone());
+        instruments.push(r.instrument_id);
         ids.push(r.trade_id);
         buys.push(r.buy_order_id);
         sells.push(r.sell_order_id);
@@ -865,26 +865,26 @@ pub(crate) async fn flush_trades(
         r#"
         WITH incoming AS (
             SELECT * FROM UNNEST(
-                $1::text[], $2::bigint[], $3::bigint[], $4::bigint[],
+                $1::integer[], $2::bigint[], $3::bigint[], $4::bigint[],
                 $5::smallint[], $6::bigint[], $7::bigint[], $8::timestamptz[]
-            ) AS t(symbol, trade_id, buy_order_id, sell_order_id,
+            ) AS t(instrument_id, trade_id, buy_order_id, sell_order_id,
                    taker_side, price_atoms, quantity_atoms, created_at)
         ), inserted AS (
-            INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id,
+            INSERT INTO trades (instrument_id, trade_id, buy_order_id, sell_order_id,
                                 taker_side, price_atoms, quantity_atoms, created_at)
             SELECT * FROM incoming
-            ON CONFLICT (symbol, trade_id) DO NOTHING
+            ON CONFLICT (instrument_id, trade_id) DO NOTHING
             RETURNING 1
         )
         SELECT (SELECT COUNT(*) FROM inserted),
                (SELECT COUNT(*) FROM incoming i
-                  JOIN trades t ON t.symbol = i.symbol AND t.trade_id = i.trade_id
+                  JOIN trades t ON t.instrument_id = i.instrument_id AND t.trade_id = i.trade_id
                  WHERE (t.buy_order_id, t.sell_order_id, t.price_atoms, t.quantity_atoms)
                        IS DISTINCT FROM
                        (i.buy_order_id, i.sell_order_id, i.price_atoms, i.quantity_atoms))
         "#,
     )
-    .bind(&syms)
+    .bind(&instruments)
     .bind(&ids)
     .bind(&buys)
     .bind(&sells)
@@ -912,13 +912,13 @@ fn same_trade(a: &TradeRow, b: &TradeRow) -> bool {
     )
 }
 
-/// Insert one row per side of a trade; a (symbol, trade_id, liquidity)
+/// Insert one row per side of a trade; a (instrument_id, trade_id, liquidity)
 /// already stored keeps its row (a replay writes nothing).
 pub(crate) async fn flush_trade_fills(
     conn: &mut PgConnection,
     rows: &[TradeFillRow],
 ) -> anyhow::Result<usize> {
-    let mut syms = Vec::with_capacity(rows.len());
+    let mut instruments = Vec::with_capacity(rows.len());
     let mut ids = Vec::with_capacity(rows.len());
     let mut liquidity = Vec::with_capacity(rows.len());
     let mut orders = Vec::with_capacity(rows.len());
@@ -931,7 +931,7 @@ pub(crate) async fn flush_trade_fills(
     let mut pnl = Vec::with_capacity(rows.len());
     let mut createds = Vec::with_capacity(rows.len());
     for r in rows {
-        syms.push(r.symbol.clone());
+        instruments.push(r.instrument_id);
         ids.push(r.trade_id);
         liquidity.push(r.liquidity);
         orders.push(r.order_id);
@@ -946,16 +946,16 @@ pub(crate) async fn flush_trade_fills(
     }
     let res = sqlx::query(
         r#"
-        INSERT INTO fills (symbol, trade_id, liquidity, order_id, user_id, trading_account_no,
+        INSERT INTO fills (instrument_id, trade_id, liquidity, order_id, user_id, trading_account_no,
                            side, price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
         SELECT * FROM UNNEST(
-            $1::text[], $2::bigint[], $3::smallint[], $4::bigint[], $5::bigint[], $6::smallint[],
+            $1::integer[], $2::bigint[], $3::smallint[], $4::bigint[], $5::bigint[], $6::smallint[],
             $7::smallint[], $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::timestamptz[]
         )
-        ON CONFLICT (symbol, trade_id, liquidity) DO NOTHING
+        ON CONFLICT (instrument_id, trade_id, liquidity) DO NOTHING
         "#,
     )
-    .bind(&syms)
+    .bind(&instruments)
     .bind(&ids)
     .bind(&liquidity)
     .bind(&orders)
@@ -1013,7 +1013,7 @@ pub(crate) async fn flush_matching_events(
     let mut client_order_ids = Vec::with_capacity(rows.len());
     let mut participant_ids = Vec::with_capacity(rows.len());
     let mut counterparty_order_ids = Vec::with_capacity(rows.len());
-    let mut symbols = Vec::with_capacity(rows.len());
+    let mut instruments = Vec::with_capacity(rows.len());
     let mut price_ticks = Vec::with_capacity(rows.len());
     let mut quantity_lots = Vec::with_capacity(rows.len());
     let mut remaining_lots = Vec::with_capacity(rows.len());
@@ -1026,7 +1026,7 @@ pub(crate) async fn flush_matching_events(
         client_order_ids.push(r.client_order_id);
         participant_ids.push(r.participant_id);
         counterparty_order_ids.push(r.counterparty_order_id);
-        symbols.push(r.symbol.clone());
+        instruments.push(r.instrument_id);
         price_ticks.push(r.price_ticks);
         quantity_lots.push(r.quantity_lots);
         remaining_lots.push(r.remaining_lots);
@@ -1036,7 +1036,7 @@ pub(crate) async fn flush_matching_events(
         r#"
         INSERT INTO matching_events (
             sequence, response_stream_id, event_kind, order_id, client_order_id,
-            participant_id, counterparty_order_id, symbol, price_ticks,
+            participant_id, counterparty_order_id, instrument_id, price_ticks,
             quantity_lots, remaining_lots, ts_ns
         )
         SELECT * FROM UNNEST(
@@ -1047,14 +1047,14 @@ pub(crate) async fn flush_matching_events(
             $5::bigint[],
             $6::bigint[],
             $7::bigint[],
-            $8::varchar[],
+            $8::integer[],
             $9::bigint[],
             $10::bigint[],
             $11::bigint[],
             $12::bigint[]
         ) AS t(
             sequence, response_stream_id, event_kind, order_id, client_order_id,
-            participant_id, counterparty_order_id, symbol, price_ticks,
+            participant_id, counterparty_order_id, instrument_id, price_ticks,
             quantity_lots, remaining_lots, ts_ns
         )
         ON CONFLICT DO NOTHING
@@ -1067,7 +1067,7 @@ pub(crate) async fn flush_matching_events(
     .bind(&client_order_ids)
     .bind(&participant_ids)
     .bind(&counterparty_order_ids)
-    .bind(&symbols)
+    .bind(&instruments)
     .bind(&price_ticks)
     .bind(&quantity_lots)
     .bind(&remaining_lots)

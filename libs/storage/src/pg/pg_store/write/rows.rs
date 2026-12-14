@@ -51,7 +51,7 @@ pub(crate) struct AccountRow {
 
 /// Decoded `TradeInsertV2` row. `taker_side` is a model code.
 pub(crate) struct TradeRow {
-    pub(crate) symbol: String,
+    pub(crate) instrument_id: i32,
     pub(crate) trade_id: i64,
     pub(crate) buy_order_id: i64,
     pub(crate) sell_order_id: i64,
@@ -64,7 +64,7 @@ pub(crate) struct TradeRow {
 /// Decoded `FillInsert` row: one side of one trade. `side` and
 /// `liquidity` are model codes.
 pub(crate) struct TradeFillRow {
-    pub(crate) symbol: String,
+    pub(crate) instrument_id: i32,
     pub(crate) trade_id: i64,
     pub(crate) liquidity: i16,
     pub(crate) order_id: i64,
@@ -86,7 +86,7 @@ pub(crate) struct MatchingEventRow {
     pub(crate) client_order_id: i64,
     pub(crate) participant_id: i64,
     pub(crate) counterparty_order_id: i64,
-    pub(crate) symbol: String,
+    pub(crate) instrument_id: i32,
     pub(crate) price_ticks: i64,
     pub(crate) quantity_lots: i64,
     pub(crate) remaining_lots: i64,
@@ -110,7 +110,7 @@ pub struct SkipCounts {
     pub upsert_empty_string: u64,
     pub fill_bad_status: u64,
     pub account_empty_asset: u64,
-    /// Trade or fill frame with an empty symbol.
+    /// Trade or fill frame naming an instrument the id table does not know.
     pub trade_empty_symbol: u64,
     pub trade_bad_timestamp: u64,
     /// Trade or fill frame with trade id 0 or beyond `i64`, an unknown

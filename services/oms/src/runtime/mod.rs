@@ -2436,7 +2436,7 @@ mod tests {
             (31, MAKER_ORDER as i64, MAKER, Side::Sell.code())
         );
         for fill in [taker, maker] {
-            let (symbol, price, qty) = (fill.symbol, fill.price_atoms, fill.quantity_atoms);
+            let (symbol, price, qty) = (lightning_transport::wire::instruments::symbol_of(fill.instrument_id).unwrap(), fill.price_atoms, fill.quantity_atoms);
             assert_eq!(
                 (symbol, price, qty),
                 (sym("BTC_USDT"), 5_000_000_000_000, 1_000_000)
@@ -2463,7 +2463,7 @@ mod tests {
         );
         let content = |p: &lightning_transport::wire::persist_event::TradeInsertV2Payload| {
             (
-                p.symbol,
+                lightning_transport::wire::instruments::symbol_of(p.instrument_id),
                 p.trade_id,
                 p.buy_order_id,
                 p.sell_order_id,
@@ -2476,7 +2476,7 @@ mod tests {
         assert_eq!(
             content(&trades[0]),
             (
-                sym("BTC_USDT"),
+                Some(sym("BTC_USDT")),
                 31,
                 order_id as i64,
                 MAKER_ORDER as i64,
@@ -3332,9 +3332,9 @@ mod tests {
 
     async fn insert_buy_trade(pg: &sqlx::PgPool, order: i64, price_atoms: i64, qty_atoms: i64) {
         sqlx::query(
-            "INSERT INTO trades (symbol, trade_id, buy_order_id, sell_order_id, taker_side,
+            "INSERT INTO trades (instrument_id, trade_id, buy_order_id, sell_order_id, taker_side,
                                  price_atoms, quantity_atoms)
-             VALUES ('BTC_USDT', $1, $1, 0, 1, $2, $3)",
+             VALUES (instrument_id_of('BTC_USDT'), $1, $1, 0, 1, $2, $3)",
         )
         .bind(order)
         .bind(price_atoms)
@@ -5108,7 +5108,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         let frame =
                             lightning_transport::wire::persist_event::PersistFrame::funding_settled(
                                 lightning_transport::wire::persist_event::FundingSettledPayload {
-                                    symbol: *sym16,
+                                    instrument_id: lightning_transport::wire::instruments::id_of(&*sym16),
                                     rate_e9,
                                     mark_price_ticks: mark,
                                     notional_scale: rules.notional_scale,

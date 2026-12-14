@@ -33,11 +33,11 @@ macro_rules! fill_filter {
 /// `liquidity`, only orders the two fills of one trade, e.g. a self-trade).
 pub const LIST_SQL: &str = concat!(
     "SELECT f.*, o.client_order_id
-     FROM fills f LEFT JOIN orders o ON o.id = f.order_id
+     FROM fills_readable f LEFT JOIN orders o ON o.id = f.order_id
      WHERE ",
     fill_filter!(),
     "
-     ORDER BY f.created_at DESC, f.symbol, f.trade_id DESC, f.liquidity
+     ORDER BY f.created_at DESC, f.instrument_id, f.trade_id DESC, f.liquidity
      LIMIT $4 OFFSET $5"
 );
 
@@ -68,7 +68,7 @@ pub async fn count_user_fills(
     max: i64,
 ) -> sqlx::Result<i64> {
     sqlx::query_scalar(concat!(
-        "SELECT COUNT(*) FROM (SELECT 1 FROM fills f WHERE ",
+        "SELECT COUNT(*) FROM (SELECT 1 FROM fills_readable f WHERE ",
         fill_filter!(),
         " LIMIT $4) capped"
     ))

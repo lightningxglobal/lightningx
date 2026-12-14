@@ -331,12 +331,11 @@ pub(crate) fn publish_matching_order_event(
             sequence,
             response_stream_id,
             event_kind: event_kind.code(),
-            _pad: [0; 3],
             order_id: event_order_id as i64,
             client_order_id: client_order_id as i64,
             participant_id: participant_id as i64,
             counterparty_order_id: 0,
-            symbol: pack_str(symbol),
+            instrument_id: lightning_transport::wire::instruments::id_of(&pack_str(symbol)),
             price_ticks,
             quantity_lots,
             remaining_lots,
@@ -376,12 +375,11 @@ pub(crate) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &S
             sequence: trade.sequence,
             response_stream_id: TRADE_STREAM,
             event_kind: MatchingEventKind::Trade.code(),
-            _pad: [0; 3],
             order_id: trade.taker_id,
             client_order_id: 0,
             participant_id: trade.taker_uid,
             counterparty_order_id: trade.maker_id,
-            symbol: pack_str(symbol),
+            instrument_id: lightning_transport::wire::instruments::id_of(&pack_str(symbol)),
             price_ticks,
             quantity_lots,
             remaining_lots: 0,
@@ -431,12 +429,11 @@ mod tests {
             sequence: 1,
             response_stream_id: 0,
             event_kind: MatchingEventKind::Accepted.code(),
-            _pad: [0; 3],
             order_id: 1,
             client_order_id: 1,
             participant_id: 1,
             counterparty_order_id: 0,
-            symbol: pack_str("BTC_USDT"),
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             price_ticks: 1,
             quantity_lots: 1,
             remaining_lots: 1,
@@ -581,6 +578,7 @@ mod tests {
 
     #[test]
     fn rejected_matching_event_uses_source_even_without_order_metadata() {
+        lightning_transport::wire::instruments::ensure(&pack_str("ETH_USDT"));
         let queue = Arc::new(crossbeam_queue::ArrayQueue::new(1));
         let msg = OrderUpdateMsg::rejected(51, 9, OrderReason::InvalidSide, 1)
             .with_sequence(7).with_source(lightning_transport::order_update_source("ETH_USDT").unwrap());
@@ -588,7 +586,7 @@ mod tests {
         assert!(queue.is_empty());
         audit_untracked_rejection(&queue, true, 201, &msg);
         let event = queue.pop().unwrap().as_matching_event().unwrap();
-        assert_eq!(unpack_str16(&event.symbol), Some("ETH_USDT"));
+        assert_eq!(lightning_transport::wire::instruments::symbol_of(event.instrument_id).as_ref().and_then(unpack_str16), Some("ETH_USDT"));
         assert_eq!(({ event.order_id }, { event.sequence }), (51, 7));
     }
 

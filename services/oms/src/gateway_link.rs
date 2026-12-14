@@ -521,7 +521,7 @@ async fn apply_funding(
     use lightning_domain::risk::funding::{apply_delta_in_memory, compute_settlement};
     let mut applied = BTreeMap::<[u8; 16], i64>::new();
     while let Some(decision) = decisions.recv().await {
-        let symbol = decision.symbol;
+        let Some(symbol) = lightning_transport::wire::instruments::symbol_of(decision.instrument_id) else { continue };
         let boundary = decision.settled_at_ms;
         if applied.get(&symbol).is_some_and(|last| *last >= boundary) {
             continue;
@@ -748,7 +748,7 @@ mod tests {
         let (decisions, decisions_rx) = mpsc::channel(1);
         decisions
             .send(FundingSettledPayload {
-                symbol,
+                instrument_id: lightning_transport::wire::instruments::ensure(&symbol),
                 rate_e9: 1_000_000,
                 mark_price_ticks: 5_000_000,
                 notional_scale: SCALE,
@@ -799,7 +799,7 @@ mod tests {
         sqlx::query("SELECT 1 FROM adl_cases WHERE bankrupt_user_id=$1 AND ioc_order_id=500 FOR UPDATE")
             .bind(held).execute(&mut *locked).await.unwrap();
 
-        let request = FundingSettledPayload { symbol, rate_e9: 100_000_000, mark_price_ticks: 100,
+        let request = FundingSettledPayload { instrument_id: lightning_transport::wire::instruments::ensure(&symbol), rate_e9: 100_000_000, mark_price_ticks: 100,
             notional_scale: 1_000_000, settled_at_ms: 1, next_settlement_at_ms: 2 };
         let (decisions, channel) = mpsc::channel(2);
         decisions.send(request).await.unwrap();

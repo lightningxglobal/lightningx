@@ -197,7 +197,7 @@ async fn writer_prepares_both_legs_in_order_and_preserves_the_first_book() {
     pool.execute("UPDATE adl_cases SET symbol='ETH_USDT' WHERE bankrupt_user_id=3001").await.unwrap();
     let eth = pack_str("ETH_USDT");
     let funding = sequenced(PersistFrame::funding_settled(FundingSettledPayload {
-        symbol: eth, rate_e9: 10_000_000, mark_price_ticks: 100, notional_scale: 1_000_000,
+        instrument_id: lightning_transport::wire::instruments::ensure(&eth), rate_e9: 10_000_000, mark_price_ticks: 100, notional_scale: 1_000_000,
         settled_at_ms: 1_800_001_000_000, next_settlement_at_ms: 1_800_001_001_000,
     }), 14);
     let close = sequenced(PersistFrame::position_delete(PositionDeletePayload {
@@ -224,7 +224,7 @@ async fn writer_prepares_both_legs_in_order_and_preserves_the_first_book() {
     assert_eq!(balances(&pool, 3001).await, (4, -6, 10));
     assert_eq!(balances(&pool, 3004).await, (101, 111, 10));
     let funding_rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT long_paid_atoms,short_received_atoms FROM funding_history WHERE symbol='ETH_USDT'",
+        "SELECT long_paid_atoms,short_received_atoms FROM funding_history_readable WHERE symbol='ETH_USDT'",
     ).fetch_all(&pool).await.unwrap();
     assert_eq!(funding_rows, [(1, 1)]);
 }
@@ -333,7 +333,7 @@ async fn funding_and_paired_adl_use_one_position_boundary() {
         let balance_before = insurance_balance(&pool).await;
         let mut writer = PgWriteLanes::load(&pool, 3).await.unwrap();
         assert!(writer.push(&PersistFrame::funding_settled(FundingSettledPayload {
-            symbol: pack_str(symbol), rate_e9: 10_000_000, mark_price_ticks: 100, notional_scale: 1_000_000,
+            instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(symbol)), rate_e9: 10_000_000, mark_price_ticks: 100, notional_scale: 1_000_000,
             settled_at_ms: 1_800_001_000_000, next_settlement_at_ms: 1_800_001_001_000,
         })));
         let mut adl = pool.acquire().await.unwrap();
@@ -357,7 +357,7 @@ async fn funding_and_paired_adl_use_one_position_boundary() {
         );
         funding.unwrap();
         let amounts: (i64, i64) = sqlx::query_as(
-            "SELECT long_paid_atoms,short_received_atoms FROM funding_history WHERE symbol=$1",
+            "SELECT long_paid_atoms,short_received_atoms FROM funding_history_readable WHERE symbol=$1",
         ).bind(symbol).fetch_one(&pool).await.unwrap();
         if funding_first {
             assert!(settlement.unwrap_err().to_string().contains("ADL account ledger baseline changed"));

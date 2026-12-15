@@ -259,7 +259,7 @@ pub struct InstrumentRules {
 | `GetCatalog` | 整体下载资产、合约、规则、分档、资金费参数和路由 |
 | `GetCatalogVersion` | 读取当前目录版本 |
 
-后续的 `WatchCatalog` 只负责通知版本变化。非热线程下载并校验新目录，跨服务的生效边界另行实现。
+增量分发采用 Redpanda 单分区事件流，gRPC 用于全量下载、历史补发和版本检查，不再规划第二条 `WatchCatalog` 订阅链路。SDK、热线程交付和业务生效边界见 [catalog_design.md](catalog_design.md)。
 
 ### 6.3 公开查询
 

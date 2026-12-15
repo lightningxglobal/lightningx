@@ -163,6 +163,26 @@ async fn make_users(pg: &sqlx::PgPool, n: usize) -> Vec<i64> {
     out
 }
 
+/// The frames carry instrument ids and the writers resolve them from `symbols`:
+/// list the test symbol there, then take the whole table as this process's
+/// instrument table, so the ids it publishes mean the same to the writers.
+async fn sync_instruments(pg: &sqlx::PgPool) {
+    sqlx::query(
+        "INSERT INTO symbols (symbol, base_asset, quote_asset, active) VALUES ($1, 'W3', 'USDT', FALSE)
+         ON CONFLICT (symbol) DO NOTHING",
+    )
+    .bind(POS_SYMBOL)
+    .execute(pg)
+    .await
+    .expect("list the test symbol");
+    let rows: Vec<(i32, String)> =
+        sqlx::query_as("SELECT instrument_id, symbol FROM symbols WHERE instrument_id IS NOT NULL")
+            .fetch_all(pg)
+            .await
+            .expect("symbols");
+    lightning_transport::wire::instruments::install_rows(rows).expect("install instruments");
+}
+
 async fn cleanup(pg: &sqlx::PgPool, users: &[i64]) {
     let _ = sqlx::query("DELETE FROM persist_checkpoints WHERE publisher_id = $1")
         .bind(PUBLISHER_ID as i32)
@@ -204,6 +224,7 @@ async fn both_writers_killed_pg_redis_journal_agree() {
         return;
     };
     db::run_migrations(&pg).await.expect("migrations");
+    sync_instruments(&pg).await;
     // DB 7: isolated from every other suite (they use db 0 and some of
     // them purge it mid-run — a shared-fixture race, not a system property).
     let redis_url =

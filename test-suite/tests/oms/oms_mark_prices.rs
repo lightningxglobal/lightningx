@@ -219,12 +219,18 @@ async fn grpc_marks_gate_transfers_out() {
         ("RISK_FEED_TEST_MARKS_FILE", fixture.display().to_string()),
     ];
     let feed = spawn("risk-feed", &aeron_dir, &control, &feed_config);
+    // The catalog must give the id the database gives (the OMS refuses to start otherwise).
+    let instrument_id: i32 = sqlx::query_scalar("SELECT instrument_id_of($1)")
+        .bind(SYMBOL)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
     let catalog = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let catalog_url = format!("http://{}/api/instruments", catalog.local_addr().unwrap());
     let (stop_catalog, stopping_catalog) = tokio::sync::oneshot::channel();
     let catalog = tokio::spawn(async move {
-        let router = axum::Router::new().route("/api/instruments", axum::routing::get(|| async {
-            axum::Json(json!([{"instrument_id": 65535, "symbol": SYMBOL}]))
+        let router = axum::Router::new().route("/api/instruments", axum::routing::get(move || async move {
+            axum::Json(json!([{"instrument_id": instrument_id, "symbol": SYMBOL}]))
         }));
         axum::serve(catalog, router).with_graceful_shutdown(async {
             let _ = stopping_catalog.await;

@@ -27,6 +27,13 @@ async fn try_connect() -> Option<(sqlx::PgPool, redis::aio::MultiplexedConnectio
         .await
         .ok()?;
     db::run_migrations(&pg).await.ok()?;
+    // Orders carry instrument ids; the hydrate turns them back into symbols with this table.
+    let rows: Vec<(i32, String)> =
+        sqlx::query_as("SELECT instrument_id, symbol FROM symbols WHERE instrument_id IS NOT NULL")
+            .fetch_all(&pg)
+            .await
+            .ok()?;
+    lightning_transport::wire::instruments::install_rows(rows).ok()?;
 
     let client = redis::Client::open(redis_url.as_str()).ok()?;
     let mut conn = client.get_multiplexed_async_connection().await.ok()?;
@@ -75,6 +82,7 @@ async fn seed_orders(
         (n_active + n_terminal) as i64,
         std::sync::atomic::Ordering::Relaxed,
     );
+    let btc: i32 = sqlx::query_scalar("SELECT instrument_id_of('BTC_USDT')").fetch_one(pg).await?;
     let mut active_ids = Vec::with_capacity(n_active);
     let mut sql = String::from(
         "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
@@ -94,7 +102,7 @@ async fn seed_orders(
         }
         first = false;
         sql.push_str(&format!(
-            "({id}, {user_id}, 'BTC_USDT', {side}, 1, 1, 2, {price_atoms}, 1000000, 0, {status}, NULL, 'rht-{id}')"
+            "({id}, {user_id}, {btc}, {side}, 1, 1, 2, {price_atoms}, 1000000, 0, {status}, NULL, 'rht-{id}')"
         ));
     }
     for i in 0..n_terminal {
@@ -108,7 +116,7 @@ async fn seed_orders(
         }
         first = false;
         sql.push_str(&format!(
-            "({id}, {user_id}, 'BTC_USDT', {side}, 2, 2, 1, {price_atoms}, 1000000, 0, {status}, {reason}, 'rht-{id}')"
+            "({id}, {user_id}, {btc}, {side}, 2, 2, 1, {price_atoms}, 1000000, 0, {status}, {reason}, 'rht-{id}')"
         ));
     }
     sqlx::query(&sql).execute(pg).await?;

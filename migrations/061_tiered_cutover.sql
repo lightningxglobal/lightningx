@@ -124,6 +124,9 @@ BEGIN
   FOR i IN 1..array_length(names, 1) LOOP
     EXECUTE format('CREATE VIEW %I AS %s', names[i], defs[i]);
   END LOOP;
+  -- Readers that want live orders only read the active tier.
+  EXECUTE format('CREATE VIEW orders_active_readable AS %s',
+                 replace(defs[1], 'FROM orders o', 'FROM orders_active o'));
 END $$;
 
 -- 4. Writes by the old names. Orders land in the tier their status says and

@@ -189,13 +189,17 @@ pub async fn check_account_invariants(pool: &PgPool) -> Result<ReconcileReport> 
 
     // -- Check 3: orders over-fill (orders keep atoms only since 040) -------
     report.orders_overfill_total = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM orders WHERE filled_atoms > quantity_atoms",
+        "SELECT COUNT(*) FROM (SELECT id, filled_atoms, quantity_atoms FROM orders_active
+             UNION ALL SELECT id, filled_atoms, quantity_atoms FROM orders_recent) o
+          WHERE filled_atoms > quantity_atoms",
     )
     .fetch_one(pool)
     .await?;
     if report.orders_overfill_total > 0 {
         report.orders_overfill_ids = sqlx::query_scalar(&format!(
-            "SELECT id FROM orders WHERE filled_atoms > quantity_atoms ORDER BY id LIMIT {REPORT_ROW_LIMIT}"
+            "SELECT id FROM (SELECT id, filled_atoms, quantity_atoms FROM orders_active
+             UNION ALL SELECT id, filled_atoms, quantity_atoms FROM orders_recent) o
+          WHERE filled_atoms > quantity_atoms ORDER BY id LIMIT {REPORT_ROW_LIMIT}"
         ))
         .fetch_all(pool)
         .await?;

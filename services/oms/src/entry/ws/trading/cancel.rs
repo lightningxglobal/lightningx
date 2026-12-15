@@ -50,13 +50,13 @@ pub(crate) async fn bulk_cancel(
 ) -> usize {
     let rows: Vec<i64> = match symbol {
         Some(sym) => sqlx::query_scalar(
-            "SELECT id FROM orders_readable
+            "SELECT id FROM orders_active_readable
              WHERE user_id=$1 AND symbol=$2 AND status IN (1, 2, 3)",
         )
         .bind(user_id)
         .bind(sym),
         None => sqlx::query_scalar(
-            "SELECT id FROM orders_readable
+            "SELECT id FROM orders_active_readable
              WHERE user_id=$1 AND status IN (1, 2, 3)",
         )
         .bind(user_id),

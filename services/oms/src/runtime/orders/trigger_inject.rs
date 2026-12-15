@@ -185,7 +185,7 @@ pub(crate) async fn load_untriggered(
     )> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, price_atoms, quantity_atoms,
                 trigger_price_atoms, trigger_direction
-           FROM orders_readable WHERE status = 7 AND mod(user_id, $1::bigint) = $2",
+           FROM orders_active_readable WHERE status = 7 AND mod(user_id, $1::bigint) = $2",
     )
     .bind(i64::from(count))
     .bind(i64::from(shard))

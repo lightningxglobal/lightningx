@@ -737,7 +737,7 @@ pub(crate) async fn handle_delete_orders(
 async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::response::Response {
     // 404 unless the caller has this order and it is still live.
     let live: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT id FROM orders WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
+        "SELECT id FROM orders_active WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
     )
     .bind(order_id)
     .bind(user_id)
@@ -800,10 +800,10 @@ async fn cancel_all_orders(
 
     let order_ids: Vec<i64> = {
         let query_str = if symbol_filter.is_some() {
-            "SELECT id FROM orders_readable
+            "SELECT id FROM orders_active_readable
              WHERE user_id = $1 AND symbol = $2 AND status IN (1, 2, 3)"
         } else {
-            "SELECT id FROM orders_readable
+            "SELECT id FROM orders_active_readable
              WHERE user_id = $1 AND status IN (1, 2, 3)"
         };
         let mut q = sqlx::query_scalar::<_, i64>(query_str).bind(user_id);

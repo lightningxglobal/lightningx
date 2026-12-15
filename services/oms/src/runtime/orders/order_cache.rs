@@ -225,7 +225,7 @@ pub(crate) async fn preload_open_orders(
                     AND EXISTS (SELECT 1 FROM orders p WHERE p.id = o.parent_order_id
                                 AND p.status = 5 AND p.reason = 9)
                     AND NOT EXISTS (SELECT 1 FROM matching_events_readable m WHERE m.order_id = o.id)
-         FROM orders_readable o WHERE status IN (1, 2, 3)",
+         FROM orders_active_readable o WHERE status IN (1, 2, 3)",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -235,7 +235,7 @@ pub(crate) async fn preload_open_orders(
         let (shard, count) = oms_shard.unwrap_or((0, 1));
         let fills: Vec<(i64, i64, i64)> = sqlx::query_as(
             "WITH active AS (
-                 SELECT id FROM orders
+                 SELECT id FROM orders_active
                  WHERE status IN (1, 2, 3) AND mod(user_id, $1::bigint) = $2
              )
              SELECT a.id, t.price_atoms, t.quantity_atoms FROM active a

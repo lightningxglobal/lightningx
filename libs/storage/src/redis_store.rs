@@ -520,7 +520,7 @@ pub async fn hydrate_from_pg(
     let t_pg_orders = std::time::Instant::now();
     // 1) Live orders.
     let rows: Vec<lightning_domain::user::models::DbOrder> = sqlx::query_as(&format!(
-        "SELECT * FROM orders_readable WHERE status IN {LIVE_STATUS_SQL}"
+        "SELECT * FROM orders_active_readable WHERE status IN {LIVE_STATUS_SQL}"
     ))
     .fetch_all(pg)
     .await?;
@@ -617,7 +617,7 @@ pub struct ReconcileStats {
 
 /// Which of the given order ids are live in PG.
 const OPEN_ORDER_IDS_SQL: &str =
-    "SELECT id FROM orders WHERE id = ANY($1::bigint[]) AND status IN (1, 2, 3)";
+    "SELECT id FROM orders_active WHERE id = ANY($1::bigint[]) AND status IN (1, 2, 3)";
 
 /// Reconcile Redis L1 with PG: drop any `order:{id}` HASH and SREM the id
 /// from `active_orders` / `user_orders:{uid}` when PG has no open row for

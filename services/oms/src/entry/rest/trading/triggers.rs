@@ -177,7 +177,7 @@ pub(crate) async fn cancel_trigger_order(
     };
     let row: Option<(String, i16, i64)> = match sqlx::query_as(
         "SELECT symbol, trigger_direction, trigger_price_atoms
-           FROM orders_readable WHERE id = $1 AND user_id = $2 AND status = 7",
+           FROM orders_active_readable WHERE id = $1 AND user_id = $2 AND status = 7",
     )
     .bind(id)
     .bind(user_id)

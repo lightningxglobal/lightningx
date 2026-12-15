@@ -264,3 +264,6 @@
 - 2026-12-15 用户批准，步骤 1a 已快进合并到 main（HEAD 1988eef，未推送）；工作树和分支已删除。下一步：步骤 1b（OMS 内存表）。
 
 - 2026-12-15 P-026：设计稿 §8 的 5 个默认值（归档表按月、挪表每分钟每批几千行、活跃表也 16 个哈希分区、closed_at 取 pg-writer 应用终态时的 NOW()、成交类 7 天按 created_at）用户已确认。设计全部定稿，未动代码；下一步：用户说开工后开分支实施（迁移 059、写入、读取约 54 处、OrderFillV3）。
+
+- 2026-12-15 P-026 实施（分支 feat/p026-tiered-tables，代码版本 d33c00d，未合并）：已完成——删除 OMS 独立引擎/直写 PG 路径（8d7e33c，同时删 legacy/exchange-server 与 Dockerfile）；迁移 060 建分层表、061 搬数据+旧名改视图+INSTEAD OF 触发器（919c4de、1bf9d4d）；OrderFillV3（d2ebedd、a17fd14）；pg-writer 写分层表+挪表+防复活+停放（1bf9d4d）；归档任务 PG_ARCHIVE_*（704c8a7）；读取侧活跃订单读 orders_active_readable；OMS 发 V3（d33c00d）；README 写了升级/回退顺序。验证：Mac 自起 PG 容器上 OMS lib 228 过、相关集成测试过；88 全集运行中（见下条）。
+  - 待办/未验证：①88 全集结果；②88 写入压测（PG_WRITER_PARALLEL 4/8/16，分层前后对比）**尚未做**，不能声称性能无回退；③`*_old` 旧表保留未删，何时删由运维定；④归档表不在防复活检查范围（假设重放窗口≪7 天，见设计稿 §4）；⑤orders 视图上的 INSTEAD OF 触发器只覆盖 insert/update/delete 的常见用法，视图不支持 `ON CONFLICT`（query_service 夹具已改）；⑥admissions 启动加载去重 client_order_id 读全部三层（`orders_readable`），历史多时偏慢，未测。

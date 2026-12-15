@@ -1062,3 +1062,45 @@ async fn orders_order_id_selects_one_and_hides_others() {
 
     cleanup(&pg, &[a, b]).await;
 }
+
+#[tokio::test]
+async fn funding_payments_require_auth_and_filter_by_owner_and_symbol() {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    // Session-local fixtures disappear even if the assertions panic.
+    let pg = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    db::run_migrations(&pg).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE funding_history (LIKE public.funding_history);
+         CREATE TEMP TABLE funding_payments (LIKE public.funding_payments);
+         INSERT INTO funding_history
+           (id,instrument_id,settled_at,rate_e9,mark_price_ticks,long_paid_atoms,short_received_atoms,fund_residue_atoms)
+         VALUES (1,instrument_id_of('BTC_USDT'),to_timestamp(123),100000,123,7,7,0);
+         INSERT INTO funding_payments (user_id,instrument_id,settled_at,side,qty_lots,amount_atoms)
+         VALUES (11,instrument_id_of('BTC_USDT'),to_timestamp(123),'long',2,-7),
+                (12,instrument_id_of('BTC_USDT'),to_timestamp(123),'short',2,7)",
+    )
+    .execute(&pg)
+    .await
+    .unwrap();
+    let state = AppState { db: Arc::new(pg.clone()), revocations: None };
+    let get = async |headers: HeaderMap, path: &str| {
+        activity::payments(
+            State(state.clone()), headers, Query::try_from_uri(&path.parse().unwrap()),
+        ).await
+    };
+    let denied = get(HeaderMap::new(), "/api/funding-payments").await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let page = body_of(get(bearer(11), "/api/funding-payments?page_size=1").await).await;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["amount_atoms"], "-7");
+    assert_eq!(page["items"][0]["side"], "long");
+    let empty = body_of(get(bearer(11), "/api/funding-payments?symbol=ETH_USDT").await).await;
+    assert_eq!(empty["total"], 0);
+    pg.close().await;
+}

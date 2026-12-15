@@ -60,6 +60,12 @@ pub(super) fn handle_public_msg(
                                     .try_send((prices::encode(symbol, pair.0, pair.1), 0));
                             }
                         }
+                        if let Some(symbol) = ch.strip_prefix("funding.") {
+                            if let Some(pair) = state.prices.get(symbol) {
+                                let _ = personal_tx
+                                    .try_send((prices::encode_funding(symbol, &pair.2), 0));
+                            }
+                        }
                         subs.insert(ch);
                     }
                 }
@@ -104,13 +110,14 @@ pub(super) fn is_public_channel(ch: &str) -> bool {
         || ch.starts_with("trades.")
         || ch.starts_with("ticker.")
         || ch.starts_with("prices.")
+        || ch.starts_with("funding.")
         || ch.starts_with("kline.")
         || ch.starts_with("agg_trades.")
 }
 
 pub(super) fn market_channel(msg: &[u8]) -> Option<String> {
     let prefix = match msg.first().copied()? {
-        prices::TAG => return prices::channel(msg),
+        prices::TAG | prices::FUNDING_TAG => return prices::channel(msg),
         ws_sbe::DEPTH_MSG => "depth",
         ws_sbe::TRADE_MSG => "trades",
         ws_sbe::TICKER_MSG => "ticker",

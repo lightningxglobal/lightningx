@@ -130,7 +130,8 @@ fn router(state: AppState) -> Router {
         .route("/market-trades", get(handle_trade_history))
         .route("/agg-trades", get(handle_trade_history))
         .route("/funding-history", get(handle_trade_history))
-        .route("/funding", get(handle_trade_history))
+        .route("/funding-samples", get(handle_trade_history))
+        .route("/funding", get(prices::funding))
         .route("/prices", get(prices::snapshot))
         .route("/tickers", get(handle_tickers))
         .route("/klines", get(handle_klines));

@@ -113,3 +113,24 @@ describe('FundingHistoryDialog', () => {
     expect(calls).toBe(0)
   })
 })
+
+it('reloads an open history on settlement, without refetching every heartbeat', async () => {
+  let reads = 0
+  const fetchPage: FetchFundingHistory = async () => {
+    reads++
+    return page([r(9n, 10000n)])
+  }
+  const dialog = (settledAtNs: bigint) => (
+    <TooltipProvider>
+      <FundingHistoryDialog symbol="BTC_USDT" open onOpenChange={() => undefined} fetchPage={fetchPage} settledAtNs={settledAtNs} />
+    </TooltipProvider>
+  )
+  const { rerender } = render(dialog(10n))
+  await screen.findByRole('table')
+  expect(reads).toBe(2)
+  rerender(dialog(10n))
+  expect(reads).toBe(2)
+  rerender(dialog(11n))
+  await screen.findByRole('table')
+  expect(reads).toBe(4)
+})

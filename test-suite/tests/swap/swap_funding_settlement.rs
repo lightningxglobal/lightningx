@@ -104,6 +104,10 @@ async fn cleanup(pg: &PgPool, users: &[i64]) {
         .bind(UNLISTED)
         .execute(pg)
         .await;
+    let _ = sqlx::query("DELETE FROM funding_decisions WHERE instrument_id = instrument_id_of($1)")
+        .bind(SYM)
+        .execute(pg)
+        .await;
     let _ = sqlx::query("DELETE FROM funding_history WHERE instrument_id = instrument_id_of($1)")
         .bind(SYM)
         .execute(pg)
@@ -197,6 +201,14 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     seed(&pg, l2, "long", 66_667).await;
     seed(&pg, s1, "short", 99_999).await;
     seed(&pg, s2, "short", 1).await;
+    // An orphan position must not generate a payment or change history totals.
+    let orphan = make_user(&pg).await;
+    seed(&pg, orphan, "long", 100).await;
+    sqlx::query("DELETE FROM risk_accounts WHERE user_id=$1")
+        .bind(orphan)
+        .execute(&pg)
+        .await
+        .unwrap();
     // A position in a symbol the build does not list: settlement of SYM
     // must leave it alone and settle the others.
     let stray = make_user(&pg).await;
@@ -212,9 +224,41 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     };
 
     // ── Apply via the frame path ────────────────────────────────────────
+    sqlx::query(
+        "INSERT INTO funding_decisions
+           (instrument_id, settled_at_ms, next_settlement_at_ms, rate_e9, mark_price_ticks,
+            index_price_atoms, premium_avg_e9, interest_rate_e9, interval_secs, sample_count)
+         VALUES (instrument_id_of($1), 1700000000000, 1700028800000, $2, $3,
+                 5000000000000, 123, 100000, 28800, 480)",
+    )
+    .bind(SYM)
+    .bind(RATE)
+    .bind(MARK)
+    .execute(&pg)
+    .await
+    .unwrap();
+    let mut conflict = PgWriteBatch::new();
+    assert!(conflict.push(&frame(1, -RATE, 1_700_000_000_000)));
+    assert!(conflict.flush(&pg).await.is_err());
+    assert_eq!(equity(&pg, l1).await, before[0]);
+
     let mut batch = PgWriteBatch::new();
     assert!(batch.push(&frame(1, RATE, 1_700_000_000_000)));
     batch.flush(&pg).await.expect("settlement flush");
+
+    // Re-delivery without a checkpoint floor exercises the history guard.
+    let mut redelivery = PgWriteBatch::new();
+    assert!(redelivery.push(&frame(1, RATE, 1_700_000_000_000)));
+    redelivery.flush(&pg).await.unwrap();
+    let meta: (i64, i64, i64, i32, i32) = sqlx::query_as(
+        "SELECT index_price_atoms, premium_avg_e9, interest_rate_e9, interval_secs, sample_count
+         FROM funding_history_readable WHERE symbol=$1",
+    )
+    .bind(SYM)
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(meta, (5_000_000_000_000, 123, 100_000, 28_800, 480));
 
     // Expected deltas straight from the shared function.
     let expected = compute_settlement(
@@ -243,8 +287,24 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
             got, want,
             "user {u} delta must match the shared math exactly"
         );
+        let receipts: Vec<i64> = sqlx::query_scalar(
+            "SELECT amount_atoms FROM funding_payments WHERE user_id=$1",
+        )
+        .bind(u)
+        .fetch_all(&pg)
+        .await
+        .unwrap();
+        assert_eq!(receipts, [got]);
         sum_deltas += got;
     }
+    let orphan_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM funding_payments WHERE user_id=$1",
+    )
+    .bind(orphan)
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(orphan_count, 0);
     let fund_now = fund(&pg).await;
     assert_eq!(
         sum_deltas + fund_now,
@@ -373,6 +433,6 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         );
     }
 
-    cleanup(&pg, &[l1, l2, s1, s2, stray]).await;
+    cleanup(&pg, &[l1, l2, s1, s2, stray, orphan]).await;
     println!("DONE settlement_is_atomic_exact_and_replay_safe");
 }

@@ -28,6 +28,7 @@ fn router(state: AppState) -> Router {
         .route("/api/symbols", get(handle_symbols))
         .route("/api/instruments", get(handle_instruments))
         .route("/api/funding-history", get(funding::history))
+        .route("/api/funding-samples", get(funding::samples))
         .route("/api/klines", get(handle_klines))
         .route("/api/agg-trades", get(handle_agg_trades))
         .route("/api/market-trades", get(handle_market_trades))

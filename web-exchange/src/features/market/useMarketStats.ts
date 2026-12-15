@@ -97,13 +97,21 @@ export function useRealMarketStats(symbol: string, enabled: boolean): MarketStat
   const retried = useRef<Set<MarketKind>>(new Set())
   const timers = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
   const expiry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const fundingExpiry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const armFundingExpiry = () => {
+    clearTimeout(fundingExpiry.current)
+    fundingExpiry.current = setTimeout(() => put('funding', NOT_OK.stale), 3000)
+  }
   const armExpiry = () => {
     clearTimeout(expiry.current)
     expiry.current = setTimeout(() => {
       setHeld(h => h.symbol !== symbol ? h : { symbol, stats: { ...h.stats, index: NOT_OK.stale, mark: NOT_OK.stale } })
     }, 3000)
   }
-  useEffect(() => () => clearTimeout(expiry.current), [symbol, enabled])
+  useEffect(() => () => {
+    clearTimeout(expiry.current)
+    clearTimeout(fundingExpiry.current)
+  }, [symbol, enabled])
   const stream = usePublicStream()
   const publicMarket = useCapability('public-market')
 
@@ -144,7 +152,11 @@ export function useRealMarketStats(symbol: string, enabled: boolean): MarketStat
     } else {
       fetchOne('index', () => getIndex(symbol))
     }
-    fetchOne('funding', () => getFunding(symbol))
+    fetchOne('funding', async () => {
+      const quote = await getFunding(symbol)
+      if (rust && alive && pushed.current.funding === seen.funding) armFundingExpiry()
+      return quote
+    })
     return () => { alive = false }
   }, [symbol, enabled, reload])
 
@@ -158,6 +170,7 @@ export function useRealMarketStats(symbol: string, enabled: boolean): MarketStat
       try { f = marketFrameFromWire(v) } catch { return } // 解不开的帧：忽略（下一帧或重连快照会纠正）
       if (f === null || f.symbol !== symbol) return
       if (rust && f.kind === 'index') armExpiry()
+      if (rust && f.kind === 'funding') armFundingExpiry()
       pushed.current[f.kind]++
       if (!f.stale) retried.current.delete(f.kind)
       put(f.kind, f.stale ? NOT_OK.stale : part(f.value))

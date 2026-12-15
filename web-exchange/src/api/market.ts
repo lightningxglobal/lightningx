@@ -91,6 +91,8 @@ export function markFromWire(v: unknown): MarkPrice | null {
 }
 
 export interface FundingRates {
+  settledAtNs?: bigint
+  partial?: boolean
   /** 最近一轮已结算的费率（8 位小数，小数形式：0.0001 即 0.01%）；不可用为 null。 */
   settled: Dec | null
   /** 当前一轮的预测费率；不可用为 null。 */
@@ -133,6 +135,7 @@ export function marketFrameFromWire(v: unknown): MarketFrame | null {
   const symbol = channel.slice(dot + 1)
   const k = kind as MarketKind
   if (rust && kind === 'ticker' && 'rustTicker' in o) return {kind, symbol, stale:false, value:o['rustTicker'] as Ticker24h|null}
+  if (rust && kind === 'funding' && 'rustFunding' in o) return { kind, symbol, stale: false, value: o['rustFunding'] as FundingRates }
   if (o['type'] === 'stale') return { kind: k, symbol, stale: true }
   if (o['type'] !== kind) return null
   const data = o['data']

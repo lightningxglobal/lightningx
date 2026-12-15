@@ -93,3 +93,61 @@ pub(super) async fn ledger(
         Err(e) => db_error(e),
     }
 }
+
+#[derive(Deserialize)]
+pub(super) struct Payments {
+    symbol: Option<String>,
+    #[serde(flatten)]
+    paging: PageParams,
+}
+
+pub(super) async fn payments(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    params: Result<Query<Payments>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let uid = match auth_user(&s, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let Query(q) = match params {
+        Ok(q) => q,
+        Err(e) => return bad_request(e.body_text()),
+    };
+    let p = match Paging::parse(&q.paging) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let read = async {
+        let mut tx = snapshot(&s.db).await?;
+        let counted = sqlx::query_scalar::<_, i64>(&capped_count_sql(
+            "SELECT 1 FROM funding_payments p JOIN symbols s USING (instrument_id)
+             WHERE p.user_id=$1 AND ($2::text IS NULL OR s.symbol=$2)",
+        ))
+        .bind(uid)
+        .bind(&q.symbol)
+        .fetch_one(&mut *tx)
+        .await?;
+        let items = sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_build_object(
+               'symbol', s.symbol, 'settled_at', p.settled_at, 'side', p.side,
+               'qty_lots', p.qty_lots::text, 'amount_atoms', p.amount_atoms::text,
+               'rate_e9', h.rate_e9::text, 'mark_price_ticks', h.mark_price_ticks::text)
+             FROM funding_payments p JOIN symbols s USING (instrument_id)
+             JOIN funding_history h USING (instrument_id, settled_at)
+             WHERE p.user_id=$1 AND ($2::text IS NULL OR s.symbol=$2)
+             ORDER BY p.settled_at DESC, p.instrument_id DESC LIMIT $3 OFFSET $4",
+        )
+        .bind(uid)
+        .bind(&q.symbol)
+        .bind(p.read_limit())
+        .bind(p.offset())
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok::<_, sqlx::Error>(page_body(items, p, counted))
+    };
+    match read.await {
+        Ok(body) => Json(body).into_response(),
+        Err(e) => db_error(e),
+    }
+}

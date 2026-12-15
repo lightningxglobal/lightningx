@@ -99,6 +99,34 @@ keeps current quotes and marks in memory.
 
 See [external-data/README.md](../external-data/README.md) for venue subscriptions.
 
+## Perpetual funding
+
+For a listed linear perpetual, set catalog `funding.enabled` and configure both
+the internal book and external spot index. Use a whole-minute interval and an
+RFC 3339 anchor. Each minute relative to the anchor contributes at most one
+sample. Both sides must fill the catalog quote-currency impact notional.
+Missing, stale or insufficient depth leaves the minute unsampled. A missing
+index also prevents sampling.
+
+The rolling premium average weights samples from oldest to newest by 1, 2,
+…, N. Add the difference between the eight-hour interest rate and the average,
+bounded by the symmetric premium clamp. Multiply by the interval divided by
+eight hours, then apply the catalog floor and cap. Rates use signed integers
+scaled by 10⁹. `ReferencePrices.GetPrices` reports the prediction during
+warmup with its sample count. A missing current sample clears the prediction.
+Only committed `funding_history` rows supply the latest settled rate.
+
+Without `DATABASE_URL`, sampling is in memory only. With PostgreSQL migrated
+through `064_funding`, the service stores samples and reloads the rolling
+window on startup. To enable settlement, also set `FUNDING_CONFIG` to a JSON
+file such as `{"brokers":["127.0.0.1:9092"],"topic":"lightning.funding"}`.
+Use a dedicated single-partition topic on every OMS and on risk-feed.
+All decisions go to partition zero. Each OMS shard consumes independently
+so pg-writer sees the same cross-instrument boundary order on every shard. A durable decision
+requires every minute of the preceding window and a valid current mark in
+the boundary minute. Missing minutes are never reconstructed from later
+prices. A decision alone does not confirm account settlement.
+
 ## Catalog and readiness
 
 Normal startup needs the gRPC catalog and its single-partition Redpanda topic.

@@ -23,9 +23,9 @@ function weightedAverage(ticker: Ticker24h | null, priceScale: number): string |
   return formatFixed(numerator / denominator, priceScale)
 }
 
-/** 资金费率：线上是 8 位小数的小数形式（0.0001 = 0.01%），显示成百分数，保留 4 位。 */
+/** 资金费率显示为百分数。保留四位，十亿分之一精度的费率必要时显示七位。 */
 export function formatRate(d: Dec): string {
-  return formatPercent(d.value, d.scale, 4)
+  return formatPercent(d.value, d.scale, d.scale === 9 && d.value % 1000n !== 0n ? 7 : 4)
 }
 
 /** 离结算还有多久：HH:MM:SS（超过 99 小时也照写）。已到点显示 00:00:00。 */
@@ -177,7 +177,7 @@ export function TickerBar({ sym, symbols, onSelect, livePrice, tob, stats, previ
         </Stat>
         <Stat label={t('ticker.mark')}><Num value={mark === null ? null : formatReferencePrice(mark.mark, sym.priceScale)} /></Stat>
         <Stat label={t('ticker.index')}><Num value={index === null ? null : formatReferencePrice(index, sym.priceScale)} /></Stat>
-        <Stat label={t('ticker.funding')}>
+        <Stat label={funding?.partial ? t('ticker.partialFunding', { label: t('ticker.funding') }) : t('ticker.funding')}>
           {historyButton !== null && settledRate !== null ? (
             <span className="num">{historyButton}{` / ${predictedRate ?? dash}`}</span>
           ) : (
@@ -198,7 +198,7 @@ export function TickerBar({ sym, symbols, onSelect, livePrice, tob, stats, previ
           )}
         </Stat>
       </div>
-      {fundingHistory !== undefined && <FundingHistoryDialog symbol={sym.symbol} open={historyOpen} onOpenChange={setHistoryOpen} fetchPage={fundingHistory} />}
+      {fundingHistory !== undefined && <FundingHistoryDialog settledAtNs={funding?.settledAtNs} symbol={sym.symbol} open={historyOpen} onOpenChange={setHistoryOpen} fetchPage={fundingHistory} />}
       {note !== null && (
         <div className="tk-notes">
           {note !== null && (

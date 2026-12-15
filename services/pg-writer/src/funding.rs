@@ -52,14 +52,8 @@ impl Boundary {
 // A crash after SQL commit can leave only some Kafka offsets committed.
 pub async fn settled(pg: &sqlx::PgPool, frame: &PersistFrame) -> Result<bool> {
     let f = frame.as_funding_settled().unwrap();
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM funding_history
-        WHERE instrument_id=$1 AND settled_at=to_timestamp($2::double precision / 1000.0))",
-    )
-    .bind(i32::from(f.instrument_id))
-    .bind(f.settled_at_ms)
-    .fetch_one(pg)
-    .await?)
+    let mut conn = pg.acquire().await?;
+    lightning_storage::pg::pg_store::funding_applied(&mut conn, &f).await
 }
 
 #[cfg(test)]

@@ -15,7 +15,10 @@ use serde_json::json;
 use tokio::time::{MissedTickBehavior, sleep};
 use tonic::transport::Endpoint;
 
-use crate::{Latest, Quote};
+use crate::{
+    Latest, Quote,
+    funding::{Book, Books},
+};
 
 pub(crate) async fn receive_external(
     endpoint: Endpoint,
@@ -83,6 +86,10 @@ struct GatewayQuote {
     symbol: String,
     bid: Option<f64>,
     ask: Option<f64>,
+    #[serde(default)]
+    bids: Vec<(f64, f64)>,
+    #[serde(default)]
+    asks: Vec<(f64, f64)>,
     observed_at_unix_us: u64,
     age_ms: u64,
 }
@@ -91,6 +98,7 @@ pub(crate) async fn receive_internal(
     url: String,
     symbols: HashSet<String>,
     latest: Latest<String>,
+    depth: Books,
 ) {
     let channels: Vec<_> = symbols
         .iter()
@@ -98,10 +106,11 @@ pub(crate) async fn receive_internal(
         .collect();
     let subscribe = json!({"type":"subscribe","channels":channels}).to_string();
     loop {
-        if let Err(error) = receive_gateway(&url, &subscribe, &symbols, &latest).await {
+        if let Err(error) = receive_gateway(&url, &subscribe, &symbols, &latest, &depth).await {
             tracing::warn!(%error, "public gateway BBO WebSocket disconnected");
         }
         latest.lock().unwrap().clear();
+        depth.lock().unwrap().clear();
         sleep(Duration::from_secs(1)).await;
     }
 }
@@ -111,6 +120,7 @@ async fn receive_gateway(
     subscribe: &str,
     symbols: &HashSet<String>,
     latest: &Latest<String>,
+    depth: &Books,
 ) -> Result<()> {
     let mut socket = websocket::connect(url).await?;
     websocket::send_text(&mut socket, subscribe).await?;
@@ -124,14 +134,24 @@ async fn receive_gateway(
             };
             let received = Instant::now();
             let mut book = latest.lock().unwrap();
+            let mut depth = depth.lock().unwrap();
             for quote in quotes
                 .into_iter()
                 .filter(|quote| symbols.contains(&quote.symbol))
             {
                 if let Some(bbo) = to_quote(&quote, received) {
+                    depth.insert(
+                        quote.symbol.clone(),
+                        Book {
+                            observed: bbo.observed_at,
+                            bids: quote.bids,
+                            asks: quote.asks,
+                        },
+                    );
                     book.insert(quote.symbol, bbo);
                 } else {
                     book.remove(&quote.symbol);
+                    depth.remove(&quote.symbol);
                 }
             }
         },

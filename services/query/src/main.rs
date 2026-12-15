@@ -47,6 +47,7 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/orders", get(handle_orders))
         .route("/api/ledger", get(activity::ledger))
+        .route("/api/funding-payments", get(activity::payments))
         .route("/api/futures-pnl", get(activity::pnl))
         .route("/api/funding-account", get(handle_funding_account))
         .route("/api/accounts", get(handle_funding_account))

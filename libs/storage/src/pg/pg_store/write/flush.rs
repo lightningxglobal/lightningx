@@ -441,20 +441,12 @@ pub(crate) async fn apply_funding_settlement(
     let instrument_id = i32::from(f.instrument_id);
 
     crate::pg::adl::lock_funding_and_adl(tx).await?;
-    let already_applied: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM funding_history
-            WHERE instrument_id=$1 AND settled_at=to_timestamp($2::double precision / 1000.0))",
-    )
-    .bind(instrument_id)
-    .bind(f.settled_at_ms)
-    .fetch_one(&mut **tx)
-    .await?;
-    if already_applied {
+    if funding_applied(tx, f).await? {
         return Ok(0);
     }
 
     let rows: Vec<(i64, String, i64)> =
-        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE instrument_id = $1")
+        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE instrument_id = $1 FOR SHARE")
             .bind(instrument_id)
             .fetch_all(&mut **tx)
             .await?;
@@ -467,7 +459,7 @@ pub(crate) async fn apply_funding_settlement(
         Some((*uid, side, *qty))
     });
     let (rate, mark, scale) = (f.rate_e9, f.mark_price_ticks, f.notional_scale);
-    let settlement = compute_settlement(positions, mark, scale, rate);
+    let mut settlement = compute_settlement(positions, mark, scale, rate);
 
     let mut total = 0usize;
     let mut residue = settlement.residue_atoms;
@@ -487,17 +479,27 @@ pub(crate) async fn apply_funding_settlement(
         // and scream — the reconcile sweep flags the orphan separately.
         let applied: Vec<i64> = sqlx::query_scalar(
             r#"
+            WITH applied AS (
             UPDATE risk_accounts r
                SET equity_atoms = r.equity_atoms + d.delta,
                    cash_atoms = r.cash_atoms + d.delta,
                    updated_at = NOW()
               FROM UNNEST($1::bigint[], $2::bigint[]) AS d(user_id, delta)
              WHERE r.user_id = d.user_id
-             RETURNING r.user_id
+             RETURNING r.user_id, d.delta
+            )
+            INSERT INTO funding_payments
+                (user_id, instrument_id, settled_at, side, qty_lots, amount_atoms)
+            SELECT a.user_id, $3, to_timestamp($4::double precision / 1000.0),
+                   p.side, p.qty_lots, a.delta
+              FROM applied a JOIN positions p ON p.user_id=a.user_id AND p.instrument_id=$3
+            RETURNING user_id
             "#,
         )
         .bind(&users)
         .bind(&deltas)
+        .bind(instrument_id)
+        .bind(f.settled_at_ms)
         .fetch_all(&mut **tx)
         .await?;
         if applied.len() != settlement.deltas.len() {
@@ -519,6 +521,11 @@ pub(crate) async fn apply_funding_settlement(
                         d.equity_delta_atoms
                     );
                     residue += d.equity_delta_atoms;
+                    if d.equity_delta_atoms < 0 {
+                        settlement.long_paid_atoms += d.equity_delta_atoms;
+                    } else {
+                        settlement.short_received_atoms -= d.equity_delta_atoms;
+                    }
                 }
             }
         }
@@ -543,8 +550,12 @@ pub(crate) async fn apply_funding_settlement(
         r#"
         INSERT INTO funding_history
             (instrument_id, rate_e9, mark_price_ticks, settled_at,
-             long_paid_atoms, short_received_atoms, fund_residue_atoms)
-        VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000.0), $5, $6, $7)
+             long_paid_atoms, short_received_atoms, fund_residue_atoms,
+             index_price_atoms, premium_avg_e9, interest_rate_e9, interval_secs, sample_count)
+        SELECT $1, $2, $3, to_timestamp(b.ms::double precision / 1000.0), $5, $6, $7,
+               d.index_price_atoms, d.premium_avg_e9, d.interest_rate_e9, d.interval_secs, d.sample_count
+        FROM (SELECT $4::bigint AS ms) b
+        LEFT JOIN funding_decisions d ON d.instrument_id=$1 AND d.settled_at_ms=b.ms
         "#,
     )
     .bind(instrument_id)

@@ -167,6 +167,16 @@ describe('useFundingHistory', () => {
       return (s, q) => inner(s, { ...q, limit: 25 })
     }
 
+    it('can page through more than one day of per-minute settlements', async () => {
+      render(<Probe fetchPage={backend(1n, 3000n, [], HOUR / 60n)} />)
+      await waitFor(() => expect(latest.v.status).toBe('ready'))
+      const first = latest.v.rounds.length
+      expect(first).toBeGreaterThan(0)
+      act(() => latest.v.loadEarlier())
+      await waitFor(() => expect(latest.v.rounds.length).toBeGreaterThan(first))
+      expect(latest.v.rounds.every((r, i) => r.roundId === 3000n - BigInt(i))).toBe(true)
+    })
+
     it('shrinks the window by halves until it fits, keeping every round: contiguous, no gap, no duplicate, newest first', async () => {
       const calls: FundingHistoryQuery[] = []
       render(<Probe fetchPage={crowded(calls)} />)
@@ -199,14 +209,14 @@ describe('useFundingHistory', () => {
     })
 
     it('when even the shortest window does not fit it is an error (initial load) or a "try again" flag (load earlier) — never a silent cut, and the window does not advance', async () => {
-      // 每页 1 轮、每小时一轮：MAX_PAGES 页只装 4 轮，最短窗口（约 1.9 天）也装不下
+      // 每页 1 轮、每小时一轮：MAX_PAGES 页只装 4 轮，最短窗口（约 11 小时）也装不下
       const calls: FundingHistoryQuery[] = []
       const inner = backend(0n, 5000n, calls, HOUR)
       const tiny: FetchFundingHistory = (s, q) => inner(s, { ...q, limit: 1 })
       render(<Probe fetchPage={tiny} />)
       await waitFor(() => expect(out()).toMatch(/^error\|/))
       expect(latest.v.rounds).toHaveLength(0)
-      expect(WINDOW_NS / 2n ** 4n).toBeLessThan(MIN_WINDOW_NS * 2n) // 缩短的下限与常量一致
+      expect(WINDOW_NS / 2n ** 6n).toBeLessThan(MIN_WINDOW_NS * 2n) // 缩短的下限与常量一致
     })
 
     it('a "load earlier" whose window cannot fit is flagged "try again": rounds unchanged, the window does not advance (the same end is asked again)', async () => {

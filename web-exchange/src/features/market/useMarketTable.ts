@@ -63,19 +63,37 @@ export function useRealMarketTable(symbols: readonly SymbolInfo[], enabled: bool
   useEffect(() => () => {
     for (const id of expiries.current.values()) clearTimeout(id)
     expiries.current.clear()
-  }, [enabled, names])
+  }, [])
   const channels = enabled ? channelsForTable(symbols, publicMarket !== 'unavailable', markAndFunding) : []
+  useEffect(() => {
+    const visible = new Set(symbols.map((s) => s.symbol))
+    const subscribed = new Set(channels)
+    for (const [key, timer] of expiries.current) {
+      if (!subscribed.has(key)) {
+        clearTimeout(timer)
+        expiries.current.delete(key)
+      }
+    }
+    setTable((previous) => {
+      const next = new Map<string, MarketStats>()
+      for (const [symbol, stats] of previous) {
+        if (visible.has(symbol)) next.set(symbol, subscribed.has('funding.' + symbol) ? stats : { ...initialStats(), ticker: stats.ticker })
+      }
+      return next
+    })
+  }, [enabled, names, markAndFunding])
   useChannels(stream, channels, {
     onRaw: (v) => {
       let f
       try { f = marketFrameFromWire(v) } catch { return }
       if (f === null || !symbols.some((s) => s.symbol === f.symbol)) return
-      if (rust && f.kind === 'mark') {
-        const symbol = f.symbol
-        clearTimeout(expiries.current.get(symbol))
-        expiries.current.set(symbol, setTimeout(() => {
-          put(symbol, 'index', STALE)
-          put(symbol, 'mark', STALE)
+      if (rust && (f.kind === 'mark' || f.kind === 'funding')) {
+        const { symbol, kind } = f
+        const key = kind + '.' + symbol
+        clearTimeout(expiries.current.get(key))
+        expiries.current.set(key, setTimeout(() => {
+          if (kind === 'mark') put(symbol, 'index', STALE)
+          put(symbol, kind, STALE)
         }, 3000))
       }
       if (f.kind === 'ticker') pushed.current.set(f.symbol, (pushed.current.get(f.symbol) ?? 0) + 1)

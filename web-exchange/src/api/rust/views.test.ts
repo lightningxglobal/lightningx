@@ -74,33 +74,22 @@ it('shows normal OMS risk when a valid mark exists', async () => {
   )
   expect((await accountBalance('token')).assets[0]?.trading.riskState).toBe('healthy')
 })
-it('reads Rust funding timestamps and settled rates without inventing forecasts', async () => {
+it.each([null, '0', '-150000'])('loads settled rate %s and prediction from one in-memory quote', async (last_rate_e9) => {
   const { getFunding } = await import('../market')
-  vi.stubGlobal('fetch', async (path: string) =>
-    Response.json(
-      path.startsWith('/api/pub/v1/funding-history')
-        ? { items: [{ id: '1', rate_e9: '-150000', time_ns: '100' }], first: '100', last: '100', next: null }
-        : {
-            funding: [{ symbol: 'BTC_USDT', next_settlement_at_ms: 123456, last_rate_e9: -150000, premium_twap_e9: 2 }],
-          },
-    ),
-  )
+  const get = vi.fn(async () => Response.json({
+    funding: [{ symbol: 'BTC_USDT', next_settlement_at_ms: 123456, last_rate_e9, settled_at_ms: last_rate_e9 ? 100 : 0,
+      predicted_rate_e9: '12000', interval_secs: 3600, sample_count: 60 }],
+  }))
+  vi.stubGlobal('fetch', get)
   expect(await getFunding('BTC_USDT')).toEqual({
-    settled: { value: -150000n, scale: 9 },
-    predicted: null,
+    settled: last_rate_e9 === null ? null : { value: BigInt(last_rate_e9), scale: 9 },
+    predicted: { value: 12000n, scale: 9 },
+    partial: false,
     nextSettlementNs: 123456000000n,
+    settledAtNs: last_rate_e9 ? 100000000n : 0n,
   })
-})
-it.each([false, true])('distinguishes a boot placeholder from a settled zero (has history=%s)', async (hasHistory) => {
-  const { getFunding } = await import('../market')
-  vi.stubGlobal('fetch', async (path: string) =>
-    Response.json(
-      path.startsWith('/api/pub/v1/funding-history')
-        ? { items: hasHistory ? [{ id: '1', rate_e9: '0', time_ns: '100' }] : [], first: '100', last: '100', next: null }
-        : { funding: [{ symbol: 'BTC_USDT', last_rate_e9: 0, next_settlement_at_ms: 234 }] },
-    ),
-  )
-  expect((await getFunding('BTC_USDT')).settled).toEqual(hasHistory ? { value: 0n, scale: 9 } : null)
+  expect(get).toHaveBeenCalledTimes(1)
+  expect(get).toHaveBeenCalledWith('/api/pub/v1/funding?symbol=BTC_USDT', expect.anything())
 })
 
 it('loads public instrument rules without opening halted, restricted or ambiguous books', async () => {

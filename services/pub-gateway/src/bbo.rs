@@ -34,6 +34,8 @@ struct Quote<'a> {
     symbol: &'a str,
     bid: Option<f64>,
     ask: Option<f64>,
+    bids: serde_json::Value,
+    asks: serde_json::Value,
     observed_at_unix_us: u64,
     age_ms: u64,
 }
@@ -130,7 +132,10 @@ fn from_depth<'a>(symbol: &'a str, depth: &[u8], age: Duration) -> Option<Quote<
     }
     let observed_at_unix_us = u64::from_le_bytes(depth.get(1..9)?.try_into().ok()?);
     let best = |ask| ws_sbe::decode_best_price(depth, ask).filter(|p| p.is_finite() && *p > 0.0);
+    let mut book = ws_sbe::decode_depth_for_rest(depth)?;
     Some(Quote {
+        bids: book["bids"].take(),
+        asks: book["asks"].take(),
         symbol,
         bid: best(false),
         ask: best(true),
@@ -162,6 +167,8 @@ mod tests {
             ("DOGE_USDT", Some(1.0), Some(1.1), 123456)
         );
         assert_eq!(quote.age_ms, 27);
+        assert_eq!(quote.bids, serde_json::json!([[1.0, 2.0], [0.9, 4.0]]));
+        assert_eq!(quote.asks, serde_json::json!([[1.1, 5.0]]));
         let empty_ask = ws_sbe::encode_depth(123457, "DOGE_USDT", &[(1.0, 2.0)], &[]);
         assert_eq!(
             from_depth("DOGE_USDT", &empty_ask, Duration::ZERO)

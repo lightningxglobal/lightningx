@@ -4247,6 +4247,7 @@ pub fn run(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<()> {
 
 async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<()> {
     let persist_config = redpandalink::persist::Config::load()?;
+    let external_funding = oms.is_some() && std::env::var_os("FUNDING_CONFIG").is_some();
     // Order, funding, ADL, mark and depth paths look up every configured
     // symbol with SymbolRules::for_symbol: refuse to start without rules.
     let configured =
@@ -4425,7 +4426,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             None
         };
         tracing::info!(aeron = aeron_publisher.is_some(), redpanda = redpanda.is_some(), "OMS persistence outputs");
-        let funding_pub = if oms_shard.is_some_and(|(id, _)| id == 0) {
+        let funding_pub = if oms_shard.is_some_and(|(id, _)| id == 0) && !external_funding {
             let funding_client = AeronClient::new(&aeron_dir())?;
             let publisher = funding_client.add_exclusive_publication(
                 "aeron:ipc",
@@ -5089,7 +5090,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // Durable schedule anchor = funding_state (advanced by pg-writer in
     // the settlement transaction); the desk resumes from it on startup.
     let funding_view: Arc<DashMap<String, (i64, i64, i64)>> = Arc::new(DashMap::new());
-    if oms_shard.is_none_or(|(id, _)| id == 0) {
+    if !external_funding && oms_shard.is_none_or(|(id, _)| id == 0) {
         use lightning_domain::risk::funding::{
             FundingConfig, FundingScheduler, PremiumTracker, compute_settlement,
             load_funding_schedule,

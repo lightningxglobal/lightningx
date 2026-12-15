@@ -52,6 +52,7 @@ export default {
     mark: '標記價格',
     index: '指數價格',
     funding: '資金費率 / 預測',
+    partialFunding: '{{label}}（部分）',
     fundingHistory: '歷史',
     fundingHistoryAria: '查看 {{symbol}} 的資金費率歷史',
     fundingValue: '{{settled}} / {{predicted}}',
@@ -119,6 +120,8 @@ export default {
     apply: '套用',
   },
   funding: {
+    payments: '我的近期收付款（{{asset}}）',
+    paymentsFailed: '收付款列表不可用',
     title: '{{symbol}} 資金費率歷史',
     description: '已結算輪次的費率（每個結算間隔），最近的在前。',
     helpTitle: '如何閱讀資金費率歷史',

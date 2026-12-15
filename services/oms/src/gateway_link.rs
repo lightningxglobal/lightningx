@@ -1,3 +1,5 @@
+mod external;
+use external::external_funding;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -251,8 +253,22 @@ pub async fn start(
             })?;
     }
 
-    let (funding, decisions) = mpsc::channel(64);
-    tokio::spawn(apply_funding(state, decisions, config.user_locks(), multi_partition && shard != 0));
+    let funding = if let Some(bus) = risk_feed::settlements::Config::load()? {
+        let stream = bus.subscribe(shard)?;
+        let locks = config.user_locks();
+        let mark_partition = shard == 0 || multi_partition;
+        tokio::spawn(async move {
+            if let Err(error) = external_funding(state, stream, locks, mark_partition).await {
+                tracing::error!(%error, shard, "funding consumer stopped");
+                std::process::exit(1);
+            }
+        });
+        None
+    } else {
+        let (funding, decisions) = mpsc::channel(64);
+        tokio::spawn(apply_funding(state, decisions, config.user_locks(), multi_partition && shard != 0));
+        Some(funding)
+    };
     let (send_ready, send_completion) = oneshot::channel();
     let gateway_ids = config.gateways.clone();
     std::thread::Builder::new()
@@ -307,7 +323,7 @@ fn run_order_receiver(
     commands: Vec<Arc<ArrayQueue<Packet>>>,
     replies: Arc<ArrayQueue<QueuedReply>>,
     management: mpsc::Sender<Packet>,
-    funding: mpsc::Sender<FundingSettledPayload>,
+    funding: Option<mpsc::Sender<FundingSettledPayload>>,
     ready: oneshot::Sender<()>,
 ) -> Result<()> {
     let client = AeronClient::new(&aeron_dir())?;
@@ -356,16 +372,18 @@ fn run_order_receiver(
         }
     })?;
     let funding_channel = lightning_transport::gateway_link::oms_aeron::channel();
-    let mut funding_sub = client.add_local_subscription(&funding_channel, OMS_FUNDING_STREAM, FRAGMENT_LIMIT, |bytes| {
-        if let Some(decision) =
-            PersistFrame::from_bytes(bytes).and_then(|frame| frame.as_funding_settled())
-        {
-            if let Err(error) = funding.try_send(decision) {
-                tracing::error!(target: LOG_TARGET, %error, "OMS funding worker queue failed");
-                std::process::exit(1);
+    let mut funding_sub = if let Some(funding) = funding {
+        Some(client.add_local_subscription(&funding_channel, OMS_FUNDING_STREAM, FRAGMENT_LIMIT, move |bytes| {
+            if let Some(decision) =
+                PersistFrame::from_bytes(bytes).and_then(|frame| frame.as_funding_settled())
+            {
+                if let Err(error) = funding.try_send(decision) {
+                    tracing::error!(target: LOG_TARGET, %error, "OMS funding worker queue failed");
+                    std::process::exit(1);
+                }
             }
-        }
-    })?;
+        })?)
+    } else { None };
     let _ = ready.send(());
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
     loop {
@@ -376,7 +394,7 @@ fn run_order_receiver(
             .iter()
             .all(|q| q.capacity() - q.len() >= FRAGMENT_LIMIT)
             && sub.poll() > 0;
-        idle.idle((funding_sub.poll() > 0) | received);
+        idle.idle(funding_sub.as_mut().is_some_and(|s| s.poll() > 0) | received);
     }
 }
 
@@ -554,7 +572,6 @@ async fn apply_funding(
     locks: Arc<[UserLock]>,
     mark_partition: bool,
 ) {
-    use lightning_domain::risk::funding::{apply_delta_in_memory, compute_settlement};
     let mut applied = BTreeMap::<[u8; 16], i64>::new();
     while let Some(decision) = decisions.recv().await {
         let Some(symbol) = lightning_transport::wire::instruments::symbol_of(decision.instrument_id) else { continue };
@@ -562,59 +579,69 @@ async fn apply_funding(
         if applied.get(&symbol).is_some_and(|last| *last >= boundary) {
             continue;
         }
-        // Shard zero already published this boundary before broadcasting it.
-        if mark_partition {
-            let queue = state.persist_pub.as_ref().expect("OMS persistence queue");
-            let marker = PersistFrame::funding_settled(decision);
-            while queue.push(marker).is_err() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-        let positions = state
-            .risk_engine
-            .positions
-            .iter()
-            .filter(|position| position.key().1 == lightning_transport::wire::instruments::id_of(&symbol))
-            .map(|position| (position.key().0, position.side, position.qty_lots));
-        let settlement = compute_settlement(
-            positions,
-            decision.mark_price_ticks,
-            decision.notional_scale,
-            decision.rate_e9,
-        );
-        // The aggregate residual is posted by pg-writer once for the symbol.
-        for delta in &settlement.deltas {
-            let lock = &user_state_lock(&locks, delta.user_id).state;
-            loop {
-                let reservation = {
-                    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-                    let Some(reservation) = state.risk_engine.adl_reservation(delta.user_id) else {
-                        apply_delta_in_memory(&state.risk_engine, delta);
-                        crate::risk::account_push::push_stored(&state.user_tx, &state.risk_engine, delta.user_id);
-                        break;
-                    };
-                    reservation
-                };
-                if let Ok(true) = crate::risk::adl_reservation::abort(&state.db, delta.user_id, reservation).await {
-                    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-                    state.risk_engine.release_adl_account(delta.user_id, reservation);
-                } else {
-                    // Keep the current user's settlement and the boundary pending.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
-            if let Some(queue) = &state.persist_pub {
-                crate::risk::risk_persist::refresh_liquidator(
-                    &state.risk_engine, queue, lock, delta.user_id, None,
-                ).await;
-            }
-        }
+        settle(&state, &locks, decision, symbol, mark_partition).await;
         applied.insert(symbol, boundary);
-        state.funding_view.insert(
-            lightning_transport::wire::persist_event::unpack_str(&symbol).to_owned(),
-            (decision.next_settlement_at_ms, decision.rate_e9, 0),
-        );
     }
+}
+
+async fn settle(
+    state: &AppState,
+    locks: &[UserLock],
+    decision: FundingSettledPayload,
+    symbol: [u8; 16],
+    mark_partition: bool,
+) {
+    use lightning_domain::risk::funding::{apply_delta_in_memory, compute_settlement};
+    if mark_partition {
+        let queue = state.persist_pub.as_ref().expect("OMS persistence queue");
+        let marker = PersistFrame::funding_settled(decision);
+        while queue.push(marker).is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    let positions = state
+        .risk_engine
+        .positions
+        .iter()
+        .filter(|position| position.key().1 == lightning_transport::wire::instruments::id_of(&symbol))
+        .map(|position| (position.key().0, position.side, position.qty_lots));
+    let settlement = compute_settlement(
+        positions,
+        decision.mark_price_ticks,
+        decision.notional_scale,
+        decision.rate_e9,
+    );
+    // The aggregate residual is posted by pg-writer once for the symbol.
+    for delta in &settlement.deltas {
+        let lock = &user_state_lock(locks, delta.user_id).state;
+        loop {
+            let reservation = {
+                let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                let Some(reservation) = state.risk_engine.adl_reservation(delta.user_id) else {
+                    apply_delta_in_memory(&state.risk_engine, delta);
+                    crate::risk::account_push::push_stored(&state.user_tx, &state.risk_engine, delta.user_id);
+                    break;
+                };
+                reservation
+            };
+            if let Ok(true) = crate::risk::adl_reservation::abort(&state.db, delta.user_id, reservation).await {
+                let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                state.risk_engine.release_adl_account(delta.user_id, reservation);
+            } else {
+                // Keep the current user's settlement and the boundary pending.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        if let Some(queue) = &state.persist_pub {
+            crate::risk::risk_persist::refresh_liquidator(
+                &state.risk_engine, queue, lock, delta.user_id, None,
+            ).await;
+        }
+    }
+    state.funding_view.insert(
+        lightning_transport::wire::persist_event::unpack_str(&symbol).to_owned(),
+        (decision.next_settlement_at_ms, decision.rate_e9, 0),
+    );
 }
 
 async fn run_worker(

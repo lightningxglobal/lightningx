@@ -96,3 +96,19 @@ describe('useRealMarketTable', () => {
     expect(out()).toContain('ETH_USDT=ok')
   })
 })
+
+it('drops cached funding when the symbol count exceeds the subscription budget', async () => {
+  handler = () => new Response(JSON.stringify([]))
+  const all = Array.from({ length: 17 }, (_, i) => mk('C' + i))
+  function List({ count }: { count: number }) {
+    const table = useRealMarketTable(all.slice(0, count), true)
+    return <p data-testid="o">{table.get('C0')?.funding.status}</p>
+  }
+  const show = (count: number) => <StreamsProvider token={null} onAuthLost={() => undefined}><List count={count} /></StreamsProvider>
+  const { rerender } = render(show(16))
+  await waitFor(() => expect(Socket.all[0]).toBeDefined())
+  await act(async () => Socket.all[0]?.push({ channel: 'funding.C0', type: 'funding', data: { next_settlement_ns: '0', available: true, settled_rate: '0.01000000' } }))
+  expect(out()).toBe('ok')
+  rerender(show(17))
+  expect(out()).not.toBe('ok')
+})

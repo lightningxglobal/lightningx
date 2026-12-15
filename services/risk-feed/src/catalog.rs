@@ -12,6 +12,7 @@ pub(super) struct Listing {
     pub id: u32,
     pub pair: (String, String),
     pub tick_atoms: i64,
+    pub funding: Option<super::funding::Policy>,
 }
 
 #[derive(Default)]
@@ -42,6 +43,14 @@ impl Directory {
                         asset(i.quote_asset_id as u16)?,
                     ),
                     tick_atoms,
+                    funding: i
+                        .funding
+                        .as_ref()
+                        .filter(|f| f.enabled)
+                        .map(|f| super::funding::Policy::parse(f).with_context(|| {
+                            format!("{} needs whole-minute funding intervals and rates representable at scale 9", i.symbol)
+                        }))
+                        .transpose()?,
                 },
             );
         }
@@ -91,6 +100,7 @@ impl Marks {
                 target.record(self.sequence, 0, now_ms);
             }
         }
+        self.funding.clear();
         self.directory = directory;
     }
 

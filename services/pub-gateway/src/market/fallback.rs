@@ -3,7 +3,6 @@ use super::*;
 /// HTTP client for the data service (PostgreSQL-backed history).
 pub(crate) struct Fallback {
     base_url: String,
-    funding_base: String,
     client: reqwest::Client,
 }
 
@@ -20,8 +19,6 @@ impl Fallback {
     pub(crate) fn new(base_url: &str) -> Self {
         Self {
             base_url: base_url.to_string(),
-            funding_base: std::env::var("PRIVATE_GATEWAY_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:4003".to_owned()),
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(3))
                 .no_proxy()
@@ -61,14 +58,7 @@ impl Fallback {
         path: &str,
         query: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let endpoint = if path == "funding" {
-            format!(
-                "{}/internal/v1/funding",
-                self.funding_base.trim_end_matches('/')
-            )
-        } else {
-            format!("{}/api/{path}", self.base_url)
-        };
+        let endpoint = format!("{}/api/{path}", self.base_url);
         let mut url = reqwest::Url::parse(&endpoint)?;
         url.set_query(Some(query));
         Ok(self

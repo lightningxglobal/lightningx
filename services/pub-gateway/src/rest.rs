@@ -27,7 +27,7 @@ pub(super) async fn handle_trade_history(
     let endpoint = match uri.path() {
         "/agg-trades" => "agg-trades",
         "/funding-history" => "funding-history",
-        "/funding" => "funding",
+        "/funding-samples" => "funding-samples",
         "/market-trades" => "market-trades",
         _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
     };
@@ -163,6 +163,28 @@ mod tests {
         let frame = ws_sbe::encode_ticker(symbol, last, 0.0, last, last, 1.0);
         s.last_ticker
             .insert(symbol.to_string(), Arc::from(frame.as_slice()));
+    }
+
+    #[tokio::test]
+    async fn funding_uses_only_the_selected_cached_quote() {
+        let s = state(None);
+        let quote = risk_feed::proto::FundingQuote {
+            predicted_rate_e9: Some(-25),
+            sample_count: 3,
+            ..Default::default()
+        };
+        s.prices.insert("ETH_USDT".into(), (1, 1, quote));
+        s.prices.insert("BTC_USDT".into(), Default::default());
+        let q = prices::FundingQuery {
+            symbol: Some("ETH_USDT".into()),
+        };
+        let (status, v) = body(prices::funding(State(s), Query(q)).await).await;
+        assert_eq!(status, 200);
+        let rows = v["funding"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["predicted_rate_e9"], "-25");
+        assert_eq!(rows[0]["sample_count"], 3);
+        assert!(rows[0]["last_rate_e9"].is_null());
     }
 
     #[tokio::test]

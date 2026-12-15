@@ -49,3 +49,30 @@ pub use write::*;
 
 #[cfg(test)]
 mod tests;
+
+/// Both partial Kafka offset recovery and the transactional writer must
+/// reject a conflicting replay, even when history already exists.
+pub async fn funding_applied(
+    conn: &mut PgConnection,
+    f: &lightning_transport::wire::persist_event::FundingSettledPayload,
+) -> anyhow::Result<bool> {
+    let (applied, matches): (bool, bool) = sqlx::query_as(
+        "SELECT h.id IS NOT NULL,
+                (h.id IS NULL OR (h.rate_e9=$3 AND h.mark_price_ticks=$4))
+                AND (d.instrument_id IS NULL OR
+                     (d.rate_e9=$3 AND d.mark_price_ticks=$4 AND d.next_settlement_at_ms=$5))
+         FROM (SELECT $1::integer AS instrument_id, $2::bigint AS ms) b
+         LEFT JOIN funding_history h ON h.instrument_id=b.instrument_id
+             AND h.settled_at=to_timestamp(b.ms::double precision / 1000.0)
+         LEFT JOIN funding_decisions d ON d.instrument_id=b.instrument_id AND d.settled_at_ms=b.ms",
+    )
+    .bind(i32::from(f.instrument_id))
+    .bind(f.settled_at_ms)
+    .bind(f.rate_e9)
+    .bind(f.mark_price_ticks)
+    .bind(f.next_settlement_at_ms)
+    .fetch_one(conn)
+    .await?;
+    anyhow::ensure!(matches, "funding boundary conflicts with stored decision or settlement");
+    Ok(applied)
+}

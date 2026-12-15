@@ -14,11 +14,13 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
 
 mod pricing;
+pub mod settlements;
 pub use pricing::spot_index;
 mod catalog;
 pub use catalog::Directory;
 mod client;
 mod fixture;
+mod funding;
 mod inputs;
 
 pub use client::{Endpoint, observed_at, poll_prices, unix_ms};
@@ -142,6 +144,7 @@ struct Target {
 type Latest<T> = Arc<Mutex<HashMap<T, Quote>>>;
 
 struct Marks {
+    funding: Vec<proto::FundingQuote>,
     directory: Arc<Directory>,
     targets: Vec<Target>,
     sequence: u64,
@@ -204,7 +207,10 @@ impl proto::reference_prices_server::ReferencePrices for Service {
                 mark_atoms: t.mark.as_ref().map_or(0, |m| m.price_atoms),
             })
             .collect();
-        Ok(Response::new(proto::GetPricesResponse { prices }))
+        let now = mark_time_ms() as i64;
+        let mut funding = state.funding.clone();
+        funding.retain_mut(|quote| funding::fresh(quote, now));
+        Ok(Response::new(proto::GetPricesResponse { prices, funding }))
     }
 }
 
@@ -241,6 +247,7 @@ pub async fn serve(
     let mut tasks = JoinSet::new();
     let external = Latest::default();
     let internal = Latest::default();
+    let depth = funding::Books::default();
     if let Some(endpoint) = external_endpoint {
         tasks.spawn(inputs::receive_external(
             endpoint,
@@ -249,7 +256,12 @@ pub async fn serve(
         ));
     }
     if let Some(url) = gateway {
-        tasks.spawn(inputs::receive_internal(url, symbols, internal.clone()));
+        tasks.spawn(inputs::receive_internal(
+            url,
+            symbols,
+            internal.clone(),
+            depth.clone(),
+        ));
     }
     let epoch = (SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -257,6 +269,7 @@ pub async fn serve(
         .as_nanos() as u64)
         .max(1);
     let mut marks = Marks {
+        funding: Vec::new(),
         directory: Arc::default(),
         targets,
         sequence: 0,
@@ -264,6 +277,23 @@ pub async fn serve(
     };
     marks.install(directory.borrow_and_update().clone(), mark_time_ms());
     let state = Arc::new(Mutex::new(marks));
+    let pool = std::env::var("DATABASE_URL")
+        .ok()
+        .map(|url| {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect_lazy(&url)
+        })
+        .transpose()?;
+    let settlement = settlements::Config::load()?;
+    let settle = settlement.is_some();
+    if let Some(config) = settlement {
+        let db = pool
+            .clone()
+            .context("FUNDING_CONFIG requires DATABASE_URL")?;
+        tasks.spawn(settlements::publisher(config, db)?);
+    }
+    tasks.spawn(funding::run(state.clone(), depth, pool, settle));
     tasks.spawn(publish(state.clone(), external, internal, directory));
 
     Server::builder()
@@ -519,6 +549,7 @@ mod tests {
 
     fn state(sources: Vec<Source>, min_weight: u32) -> Marks {
         Marks {
+            funding: Vec::new(),
             directory: Arc::default(),
             targets: vec![Target {
                 pair: ("BTC".into(), "USDT".into()),
@@ -575,6 +606,7 @@ mod tests {
                         id: 77,
                         pair: ("BTC".into(), "USDT".into()),
                         tick_atoms: tick,
+                        funding: None,
                     },
                 );
             }
@@ -609,6 +641,7 @@ mod tests {
                 id: 77,
                 pair: ("BTC".into(), "USDT".into()),
                 tick_atoms: 10,
+                funding: None,
             },
         );
         s.install(Arc::new(directory), 0);

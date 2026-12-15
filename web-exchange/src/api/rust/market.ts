@@ -167,6 +167,20 @@ export function priceData(pair: PricePair) {
 export function dispatchMarket(b: ArrayBuffer, sink: WsClientOptions) {
   const v = new DataView(b),
     type = v.getUint8(0)
+  if (type === 26 && b.byteLength === 65) {
+    const symbol = new TextDecoder().decode(new Uint8Array(b, 1, 16)).replace(/\0+$/, '')
+    const rate = (offset: number) => {
+      const n = v.getBigInt64(offset, true)
+      return n === -(1n << 63n) ? null : String(n)
+    }
+    const rustFunding = fundingData({
+      predicted_rate_e9: rate(17), last_rate_e9: rate(25),
+      next_settlement_at_ms: v.getBigInt64(33, true), settled_at_ms: v.getBigInt64(41, true),
+      interval_secs: v.getUint32(57, true), sample_count: v.getUint32(61, true),
+    })
+    sink.onRaw?.({ channel: 'funding.' + symbol, rustFunding })
+    return
+  }
   if (type === 25 && b.byteLength === 33) {
     const symbol = new TextDecoder().decode(new Uint8Array(b, 1, 16)).replace(/\0+$/, '')
     const data = priceData({
@@ -196,17 +210,31 @@ export function dispatchMarket(b: ArrayBuffer, sink: WsClientOptions) {
   }
 }
 
-export async function funding(symbol: string) {
-  const data = await read<{ funding: { symbol: string; last_rate_e9: number; next_settlement_at_ms: number }[] }>(
-    'funding?' + new URLSearchParams({ symbol }),
-  )
-  const { rounds } = await fundingHistory(symbol, { limit: 1 })
-  const row = data.funding.find((r) => r.symbol === symbol)
+interface FundingQuote {
+  last_rate_e9: string | null
+  predicted_rate_e9: string | null
+  next_settlement_at_ms: number | bigint
+  settled_at_ms: number | bigint
+  sample_count: number
+  interval_secs: number
+}
+
+function fundingData(row: FundingQuote) {
+  const rate = (n: string | null) => n == null ? null : { value: BigInt(n), scale: 9 }
   return {
-    settled: rounds[0]?.settledRate ?? null,
-    predicted: null,
-    nextSettlementNs: row && row.next_settlement_at_ms > 0 ? BigInt(row.next_settlement_at_ms) * 1000000n : null,
+    settled: rate(row.last_rate_e9),
+    predicted: rate(row.predicted_rate_e9),
+    partial: row.predicted_rate_e9 != null && row.sample_count * 60 < row.interval_secs,
+    nextSettlementNs: row.next_settlement_at_ms > 0 ? BigInt(row.next_settlement_at_ms) * 1000000n : null,
+    settledAtNs: BigInt(row.settled_at_ms) * 1000000n,
   }
+}
+
+export async function funding(symbol: string) {
+  const data = await read<{ funding: (FundingQuote & { symbol: string })[] }>('funding?' + new URLSearchParams({ symbol }))
+  const quote = data.funding.find((r) => r.symbol === symbol)
+  if (!quote) throw new Error('Missing funding quote')
+  return fundingData(quote)
 }
 
 export async function fundingHistory(symbol: string, q: import('../market').FundingHistoryQuery) {
@@ -219,7 +247,7 @@ export async function fundingHistory(symbol: string, q: import('../market').Fund
     first: string
     last: string
     next: number | null
-    items: { id: string; rate_e9: string; time_ns: string }[]
+    items: { id: string; rate_e9: string; time_ns: string; sample_count: string | null; interval_secs: string | null }[]
   }>('funding-history?' + params)
   if (page.next !== null) params.set('offset', String(page.next))
   return {
@@ -227,7 +255,8 @@ export async function fundingHistory(symbol: string, q: import('../market').Fund
       roundId: BigInt(r.id),
       settledAtNs: BigInt(r.time_ns),
       settledRate: { value: BigInt(r.rate_e9), scale: 9 },
-      coverage: null,
+      coverage: r.sample_count != null && r.interval_secs && BigInt(r.interval_secs) > 0n
+        ? BigInt(r.sample_count) * 60000n / BigInt(r.interval_secs) : null,
       degraded: false,
       unpriced: false,
       fallback: false,

@@ -540,6 +540,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/063_catalog_events.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "064_funding",
+        include_str!("../../../migrations/064_funding.sql"),
+    )
+    .await?;
     Ok(())
 }
 

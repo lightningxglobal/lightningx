@@ -63,7 +63,34 @@ flowchart TB
 
 对账时，`analytics` 按账户找到归属 OMS，对照同一时点的交易账户余额、委托保证金和各合约仓位。OMS 异步写库，核对时需要区分尚未落库的更新和实际差异。
 
-即使用户已平仓，`analytics` 仍可从 `fills` 按用户汇总已实现盈亏和手续费。`funding_history` 只记录合约级资金费汇总，无法直接查出某位用户的资金费。要计入个人 PnL，需要结合结算时的持仓和结算规则重建，或保留个人资金费明细。计算未实现盈亏还需要相应时点的仓位和标记价。
+即使用户已平仓，`analytics` 仍可从 `fills` 按用户汇总已实现盈亏和手续费。`funding_history` 只记录合约级资金费汇总，无法直接查出某位用户的资金费。从迁移 `064_funding` 起，`funding_payments` 按用户保存实际入账的收付明细，正值为收入、负值为支出。旧结算没有回填个人账单。计算未实现盈亏还需要相应时点的仓位和标记价。
+
+## 永续资金费
+
+```mermaid
+flowchart LR
+    ME[exchange-engine] -->|Aeron 深度| PUB[pub-gateway]
+    PUB -->|内部 WebSocket 盘口| RF[risk-feed]
+    EX[external-data] -->|外部现货 BBO| RF
+    LD[lightning-data] -->|Catalog 费率参数| RF
+    RF -->|gRPC 最新价格和费率| PUB
+    PUB -->|快照和二进制推送| WEB[web-exchange]
+    RF -->|分钟采样及结算决定| PG[(PostgreSQL)]
+    RF -->|已持久化的决定| RP[Redpanda 专用单分区]
+    RP -->|按分片独立消费| OMS[OMS]
+    OMS -->|原有持久化通路| PW[pg-writer]
+    PW -->|账户、收付明细及结算历史| PG
+    PG -->|公共历史和采样| LD
+    LD -->|历史查询| PUB
+    PG -->|个人收付明细| Q[query-service]
+    Q -->|经 Nginx 认证请求| WEB
+```
+
+- 交易页先读 `GET /api/pub/v1/funding?symbol=BTC_USDT`，随后通过 `/api/pub/v1/ws` 订阅 `funding.BTC_USDT`。网关从内存提供快照。费率按十亿分之一传输，空值表示不可用，零是有效费率。
+- 公共历史和分钟采样分别用 `GET /api/pub/v1/funding-history` 和 `GET /api/pub/v1/funding-samples`。传入 `symbol`，时间范围为 `(from_ns, until_ns]`，按 `limit` 和 `offset` 分页。
+- 登录后通过 `GET /api/pri/v1/history/funding-payments` 查询本人明细，可指定 `symbol`、`page`、`page_size`。用户身份来自令牌。确认结算后，已打开的历史弹窗会刷新。
+- 启用前先应用 [migrations/064_funding.sql](../../migrations/064_funding.sql)，升级 pg-writer 和历史查询服务，再在结算边界之外为全部 OMS 和 risk-feed 指定相同的 `FUNDING_CONFIG` 文件。未配置的 OMS 仍使用原定时器，不能混用。合约参数和采样条件见 [services/risk-feed/README.md](../../services/risk-feed/README.md)。
+- 每个 OMS 在处理决定时使用本地持仓。单分区统一了各合约的决定顺序，但它和成交通道没有共享序号。上线前仍需验证结算瞬间并发成交的持仓归属，以及分片在内存扣费和落库之间重启的恢复行为。过期的未结决定需要核对历史持仓，不能直接向新持仓补扣。
 
 ## 行情服务的两个可执行程序
 

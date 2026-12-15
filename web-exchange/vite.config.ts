@@ -13,9 +13,9 @@ const internal = (target: string): ProxyOptions => ({
   target, rewrite: (path) => path.replace(/^\/api\/pri\/v1\/(history\/)?/, '/api/'),
 })
 const proxy: Record<string, ProxyOptions> = {
-  '^/api/pub/v1/(assets|instruments(/[A-Za-z0-9_-]+)?|market-trades|agg-trades|funding-history|funding|prices|tickers|klines|ws)([?]|$)': { target: pub, ws: true },
+  '^/api/pub/v1/(assets|instruments(/[A-Za-z0-9_-]+)?|market-trades|agg-trades|funding-samples|funding-history|funding|prices|tickers|klines|ws)([?]|$)': { target: pub, ws: true },
   '^/api/pri/v1/(user/(profile|password)|kyc|auth/(login|refresh|register))$': internal(account),
-  '^/api/pri/v1/history/(ledger|futures-pnl|orders|fills|funding-account|transfers)([?]|$)': internal(query),
+  '^/api/pri/v1/history/(ledger|futures-pnl|orders|fills|funding-account|funding-payments|transfers)([?]|$)': internal(query),
   '^/api/pri/v1/(positions|trading-account|transfers|ws)([?]|$)': { target: pri, ws: true },
 }
 

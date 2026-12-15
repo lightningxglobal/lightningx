@@ -56,7 +56,20 @@ service ReferencePrices {
   rpc GetPrices(GetPricesRequest) returns (GetPricesResponse);
 }
 message GetPricesRequest {}
-message GetPricesResponse { repeated PricePair prices = 1; }
+message GetPricesResponse {
+  repeated PricePair prices = 1;
+  repeated FundingQuote funding = 2;
+}
+message FundingQuote {
+  string symbol = 1;
+  optional int64 predicted_rate_e9 = 2;
+  int64 next_settlement_at_ms = 3;
+  uint32 interval_secs = 4;
+  optional int64 last_rate_e9 = 5;
+  int64 settled_at_ms = 6;
+  int64 sampled_at_ms = 7;
+  uint32 sample_count = 8;
+}
 message PricePair {
   string symbol = 1;
   int64 index_atoms = 2;

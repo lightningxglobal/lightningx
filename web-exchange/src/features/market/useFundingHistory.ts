@@ -13,7 +13,8 @@ export const WINDOW_NS = 30n * 86_400n * 1_000_000_000n
 /** 一个窗口里最多顺着游标翻几页（每页 256 轮）。 */
 export const MAX_PAGES = 4
 /** 窗口里的轮次多到 MAX_PAGES 页装不下时，把窗口对半缩短重取，最短这么长（纳秒）；再短还装不下就报错。 */
-export const MIN_WINDOW_NS = 86_400_000_000_000n
+// Six hours still fits four 256-row pages at one settlement per minute.
+export const MIN_WINDOW_NS = 6n * 3600n * 1_000_000_000n
 
 /** 一个窗口翻满 MAX_PAGES 页后还有下一页：装不下，不能静默丢掉余下的轮次。 */
 export class WindowTooBig extends Error {}

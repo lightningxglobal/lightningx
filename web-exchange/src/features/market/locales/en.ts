@@ -54,6 +54,7 @@ const en: typeof zhHant = {
     mark: 'Mark price',
     index: 'Index price',
     funding: 'Funding / predicted',
+    partialFunding: '{{label}} (partial)',
     fundingHistory: 'History',
     fundingHistoryAria: 'View the funding rate history of {{symbol}}',
     fundingValue: '{{settled}} / {{predicted}}',
@@ -121,6 +122,8 @@ const en: typeof zhHant = {
     apply: 'Apply',
   },
   funding: {
+    payments: 'My latest payments ({{asset}})',
+    paymentsFailed: 'Could not load funding payments',
     title: '{{symbol}} funding rate history',
     description: 'Rates of settled rounds (per settlement interval), newest first.',
     helpTitle: 'How to read funding rate history',

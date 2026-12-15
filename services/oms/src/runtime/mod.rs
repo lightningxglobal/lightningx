@@ -1269,7 +1269,7 @@ mod tests {
 
         let events = spawn_return(&state, Arc::new(DashMap::new()));
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+            .send(OmsReturnEvent::order(OrderUpdateMsg {
                 kind: OrderUpdateKind::Rejected.code(),
                 reject_reason: lightning_transport::reject_wire::NOT_FILLED,
                 exact_reason: 0,
@@ -1446,12 +1446,12 @@ mod tests {
             timestamp: 0,
         };
         events
-            .send(OmsReturnEvent::Order(update(
+            .send(OmsReturnEvent::order(update(
                 OrderUpdateKind::Accepted.code(),
             )))
             .unwrap();
         events
-            .send(OmsReturnEvent::Order(update(
+            .send(OmsReturnEvent::order(update(
                 OrderUpdateKind::Canceled.code(),
             )))
             .unwrap();
@@ -1547,7 +1547,7 @@ mod tests {
             .unwrap();
         let events = spawn_return(&state, cache.clone());
         let unknown_id_cancel =
-            || OmsReturnEvent::Order(OrderUpdateMsg::cancelled(child, 0, user as u64, 0.0, 1));
+            || OmsReturnEvent::order(OrderUpdateMsg::cancelled(child, 0, user as u64, 0.0, 1));
         events.send(unknown_id_cancel()).unwrap();
         events.send(unknown_id_cancel()).unwrap();
 
@@ -1649,7 +1649,7 @@ mod tests {
             // As the engine sends it: the stored remaining quantity.
             let close = OrderUpdateMsg::cancelled(id, 0, user as u64, 0.01, 1)
                 .with_cancel_reason(OrderReason::AdminCanceled);
-            events.send(OmsReturnEvent::Order(close)).unwrap();
+            events.send(OmsReturnEvent::order(close)).unwrap();
         }
 
         let frames = std::cell::RefCell::new(Vec::new());
@@ -1695,7 +1695,7 @@ mod tests {
         let events = spawn_return(&state, cache.clone());
         let engine_order_id = 1_002;
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg::accepted(
+            .send(OmsReturnEvent::order(OrderUpdateMsg::accepted(
                 engine_order_id,
                 order_id,
                 uid as u64,
@@ -1707,7 +1707,7 @@ mod tests {
         });
         let close = OrderUpdateMsg::cancelled(engine_order_id, 0, uid as u64, 0.01, 1)
             .with_cancel_reason(OrderReason::AdminCanceled);
-        events.send(OmsReturnEvent::Order(close)).unwrap();
+        events.send(OmsReturnEvent::order(close)).unwrap();
 
         let frames = std::cell::RefCell::new(Vec::new());
         wait_for("the row is closed", || {
@@ -1794,7 +1794,7 @@ mod tests {
             }
             let close = OrderUpdateMsg::cancelled(order, 0, user as u64, 0.01, 1)
                 .with_cancel_reason(OrderReason::AdminCanceled);
-            events.send(OmsReturnEvent::Order(close)).unwrap();
+            events.send(OmsReturnEvent::order(close)).unwrap();
             desks.push((state, cache, events));
         }
 
@@ -1853,7 +1853,7 @@ mod tests {
         fill_qty: f64,
         remaining_qty: f64,
     ) -> OmsReturnEvent {
-        OmsReturnEvent::Order(OrderUpdateMsg {
+        OmsReturnEvent::order(OrderUpdateMsg {
             kind,
             reject_reason: 0,
             exact_reason: 0,
@@ -1892,7 +1892,7 @@ mod tests {
         );
         let events = spawn_return(&state, cache.clone());
         let rejected = |id: u64| {
-            OmsReturnEvent::Order(OrderUpdateMsg {
+            OmsReturnEvent::order(OrderUpdateMsg {
                 kind: OrderUpdateKind::Rejected.code(),
                 reject_reason: lightning_transport::reject_wire::NOT_FILLED,
                 exact_reason: 0,
@@ -2285,7 +2285,7 @@ mod tests {
                 timestamp: 0,
             };
             events
-                .send(OmsReturnEvent::Order(update(
+                .send(OmsReturnEvent::order(update(
                     OrderUpdateKind::Accepted.code(),
                     0.0,
                     FILL_QTY,
@@ -2306,7 +2306,7 @@ mod tests {
                 .unwrap();
             public.send(trade_notification()).unwrap();
             events
-                .send(OmsReturnEvent::Order(update(
+                .send(OmsReturnEvent::order(update(
                     OrderUpdateKind::Filled.code(),
                     FILL_QTY,
                     0.0,
@@ -2376,7 +2376,7 @@ mod tests {
         // maker (trade 31), then its terminal update, both under the OMS
         // order id.
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
+            .send(OmsReturnEvent::order(OrderUpdateMsg::taker_execution(
                 order_id,
                 MAKER_ORDER,
                 TAKER as u64,
@@ -2400,7 +2400,7 @@ mod tests {
             }))
             .unwrap();
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+            .send(OmsReturnEvent::order(OrderUpdateMsg {
                 kind: OrderUpdateKind::Filled.code(),
                 reject_reason: 0,
                 exact_reason: 0,
@@ -2548,7 +2548,7 @@ mod tests {
         ];
         for (maker, price, qty, trade_id) in sweep {
             events
-                .send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
+                .send(OmsReturnEvent::order(OrderUpdateMsg::taker_execution(
                     order_id,
                     maker,
                     TAKER as u64,
@@ -2560,7 +2560,7 @@ mod tests {
                 .unwrap();
         }
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+            .send(OmsReturnEvent::order(OrderUpdateMsg {
                 kind: OrderUpdateKind::Filled.code(),
                 reject_reason: 0,
                 exact_reason: 0,
@@ -2650,7 +2650,7 @@ mod tests {
         let missing_before = fill_missing_trade_id_count();
         let events = spawn_return(&state, Arc::new(DashMap::new()));
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg::taker_execution(
+            .send(OmsReturnEvent::order(OrderUpdateMsg::taker_execution(
                 order_id,
                 MAKER_ORDER,
                 TAKER as u64,
@@ -2661,7 +2661,7 @@ mod tests {
             )))
             .unwrap();
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+            .send(OmsReturnEvent::order(OrderUpdateMsg {
                 kind: OrderUpdateKind::Filled.code(),
                 reject_reason: 0,
                 exact_reason: 0,
@@ -3043,7 +3043,7 @@ mod tests {
         let before = state.risk_engine.stored_account_view(user).unwrap();
         let events = spawn_return(&state, cache.clone());
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+            .send(OmsReturnEvent::order(OrderUpdateMsg {
                 kind: OrderUpdateKind::Filled.code(),
                 reject_reason: 0,
                 exact_reason: 0,
@@ -3126,7 +3126,7 @@ mod tests {
         let before = state.risk_engine.stored_account_view(user).unwrap();
         let events = spawn_return(&state, cache.clone());
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+            .send(OmsReturnEvent::order(OrderUpdateMsg {
                 kind: OrderUpdateKind::Filled.code(),
                 reject_reason: 0,
                 exact_reason: 0,
@@ -3457,7 +3457,7 @@ mod tests {
         }
         // The engine cancels the restored order.
         events
-            .send(OmsReturnEvent::Order(OrderUpdateMsg {
+            .send(OmsReturnEvent::order(OrderUpdateMsg {
                 kind: OrderUpdateKind::Canceled.code(),
                 reject_reason: 0,
                 exact_reason: 0,
@@ -5430,6 +5430,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         continue;
                     }
                     let order = orders.poll();
+                    let received = if order.is_some() && lightning_transport::trace::order_timings() {
+                        lightning_transport::trace::timestamp()
+                    } else { 0 };
                     // A fill can arrive on the trade stream before a private cancel
                     // for the maker. Poll that source before dispatching the cancel.
                     let mut did_work = order.is_some();
@@ -5480,7 +5483,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         if fence.observe(order.source(), order.sequence, desk_id) && owns_user(user_id) {
                             send_oms_return(
                                 &senders[routing.worker_index(user_id)],
-                                OmsReturnEvent::Order(order),
+                                OmsReturnEvent::Order(order, received),
                             );
                         }
                     }

@@ -7,11 +7,20 @@ impl From<Vec<u8>> for Reply {
     }
 }
 
-fn note_trace(ids: &mut [i64; 64], len: &mut usize, id: i64) {
-    if id != 0 && *len < ids.len() {
-        ids[*len] = id;
-        *len += 1;
+fn note_trace(ids: &mut Vec<(i32, i64)>, reply: &Reply, timings: bool) {
+    if reply.trace_id != 0 {
+        let ack = timings && reply.payload.first() == Some(&ws_sbe::ORDER_SUBMITTED);
+        ids.push((if ack { trace::MS_GW_ACK_WRITTEN } else { trace::MS_GW_WS_WRITTEN }, reply.trace_id));
     }
+}
+
+#[test]
+fn replies_in_one_write_keep_distinct_endpoints_in_either_order() {
+    let mut ids = Vec::new();
+    for ty in [ws_sbe::ORDER_UPDATE, ws_sbe::ORDER_SUBMITTED] {
+        note_trace(&mut ids, &Reply { payload: vec![ty], trace_id: 42 }, true);
+    }
+    assert_eq!(ids, [(trace::MS_GW_WS_WRITTEN, 42), (trace::MS_GW_ACK_WRITTEN, 42)]);
 }
 
 static TRACE_SAMPLE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -118,11 +127,10 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
             reader.set_auto_close(false);
             let mut write_replies = tokio::spawn(async move {
                 let mut batch = Vec::with_capacity(REPLY_BATCH_BYTES);
-                // Trace ids of the replies in this write; extras beyond the array go unrecorded.
-                let mut traced = [0i64; 64];
+                let mut traced = Vec::new();
                 loop {
                     batch.clear();
-                    let mut traced_len = 0;
+                    traced.clear();
                     tokio::select! {
                         biased;
                         message = controls.recv() => match message {
@@ -142,18 +150,21 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                         },
                         message = rx.recv() => {
                             let Some(reply) = message else { break };
-                            note_trace(&mut traced, &mut traced_len, reply.trace_id);
+                            note_trace(&mut traced, &reply, trace::order_timings());
                             push_frame(&mut batch, WsFrame::binary(reply.payload.into()));
                             while batch.len() < REPLY_BATCH_BYTES {
                                 let Ok(reply) = rx.try_recv() else { break };
-                                note_trace(&mut traced, &mut traced_len, reply.trace_id);
+                                note_trace(&mut traced, &reply, trace::order_timings());
                                 push_frame(&mut batch, WsFrame::binary(reply.payload.into()));
                             }
                         }
                     }
                     writer.write_all(&batch).await?;
-                    for &id in &traced[..traced_len] {
-                        trace::record(trace::MS_GW_WS_WRITTEN, id);
+                    if !traced.is_empty() {
+                        let written = trace::timestamp();
+                        for &(point, id) in &traced {
+                            trace::record_at(point, id, written);
+                        }
                     }
                 }
                 Ok::<(), anyhow::Error>(())

@@ -824,6 +824,8 @@ pub(crate) fn spawn_symbol_thread(
                         InboundMsg::NewOrder(req) if recovered_time.is_none() => req.trace_id(),
                         _ => 0,
                     };
+                    let detailed = command_trace != 0 && lightning_transport::trace::order_timings();
+                    let mut update_trace = UpdateTrace::new(if detailed { command_trace } else { 0 });
                     'command: {
                     if halted {
                         // Crossed book at boot: no input touches the book.
@@ -847,6 +849,7 @@ pub(crate) fn spawn_symbol_thread(
                                 live,
                                 leader_epoch.unwrap_or(0),
                                 &mut captured,
+                                &mut update_trace,
                             );
                         }
                         break 'command;
@@ -880,6 +883,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                 break 'command;
                             }
@@ -904,6 +908,7 @@ pub(crate) fn spawn_symbol_thread(
                                         live,
                                         leader_epoch.unwrap_or(0),
                                         &mut captured,
+                                        &mut update_trace,
                                     );
                                     break 'command;
                                 }
@@ -923,6 +928,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                 break 'command;
                             }
@@ -942,6 +948,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                 break 'command;
                             }
@@ -965,6 +972,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                 break 'command;
                             }
@@ -990,6 +998,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                 break 'command;
                             }
@@ -1013,6 +1022,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                 break 'command;
                             }
@@ -1057,6 +1067,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                     // if let Some(ref t) = tracer {
                                     //     t.record_sym(
@@ -1213,6 +1224,7 @@ pub(crate) fn spawn_symbol_thread(
                                                 fill_price, fill_qty, ts, trade_id,
                                             ), live, leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                         );
                                         if let Some(events) = &mut captured {
                                             events.push(ExecutionEvent::Trade(trade));
@@ -1237,6 +1249,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                     // if let Some(ref t) = tracer {
                                     //     t.record_sym(
@@ -1283,6 +1296,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                 }
                                 Err(_) => {
@@ -1305,6 +1319,7 @@ pub(crate) fn spawn_symbol_thread(
                                     live,
                                     leader_epoch.unwrap_or(0),
                                     &mut captured,
+                                    &mut update_trace,
                                 );
                                     }
                                 }
@@ -1329,16 +1344,18 @@ pub(crate) fn spawn_symbol_thread(
                             execution_log.as_mut().unwrap().commit(id, &command, &buffer)
                                 .unwrap_or_else(|error| panic!("[{symbol}] execution commit: {error}"));
                             for output in events.iter() {
-                                output.publish(&mut ou_pubs, trade_pub.as_mut().unwrap())
+                                output.publish(&mut ou_pubs, trade_pub.as_mut().unwrap(), &mut update_trace)
                                     .unwrap_or_else(|error| panic!("[{symbol}] committed execution publication: {error:?}"));
                             }
                         }
                         events.clear();
                     }
-                    lightning_transport::trace::record(
-                        lightning_transport::trace::MS_ENG_UPDATE_SENT,
-                        command_trace,
-                    );
+                    if !detailed {
+                        lightning_transport::trace::record(
+                            lightning_transport::trace::MS_ENG_UPDATE_SENT,
+                            command_trace,
+                        );
+                    }
 
                     if pending_outputs.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 }

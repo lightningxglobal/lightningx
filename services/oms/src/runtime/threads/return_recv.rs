@@ -149,6 +149,10 @@ pub(crate) fn run_return_recv(
                 continue;
             }
         }
+        let received = match &event {
+            Some(OmsReturnEvent::Order(_, ts)) => *ts,
+            _ => 0,
+        };
         let user_lock = event
             .as_ref()
             .zip(oms_user_locks.as_ref())
@@ -160,7 +164,7 @@ pub(crate) fn run_return_recv(
             let _guard =
                 user_lock.map(|lock| lock.state.lock().expect("OMS user state lock poisoned"));
             let mut private = match event {
-                Some(OmsReturnEvent::Order(msg)) => {
+                Some(OmsReturnEvent::Order(msg, _)) => {
                     if oms_ignores_unconfirmed_cancel(&order_meta_cache, &risk_engine, &msg) {
                         did_work = true;
                         None
@@ -354,10 +358,12 @@ pub(crate) fn run_return_recv(
                     .as_mut()
                     .and_then(|meta| meta.first_reply_slot.take());
                 if let Some(slot) = &first_reply_slot {
-                    lightning_transport::trace::record(
-                        lightning_transport::trace::MS_OMS_UPDATE_RECV,
-                        slot.trace_id(),
-                    );
+                    use lightning_transport::trace;
+                    if received != 0 {
+                        trace::record_at(trace::MS_OMS_UPDATE_RECV, slot.trace_id(), received);
+                    } else {
+                        trace::record(trace::MS_OMS_UPDATE_RECV, slot.trace_id());
+                    }
                 }
                 if let Some(meta_ref) = ws_meta.as_ref() {
                     if kind != OrderUpdateKind::Rejected {

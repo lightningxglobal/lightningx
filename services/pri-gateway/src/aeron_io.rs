@@ -31,7 +31,10 @@ pub(super) fn run_receiver(gateway: Arc<Gateway>, ready: oneshot::Sender<()>) ->
                     gateway.complete_rest(frame.route(), frame.payload().to_vec())
                 }
                 FrameKind::RequestReply | FrameKind::PrivateEvent => {
-                    trace::record(trace::MS_GW_REPLY_RECV, frame.trace_id());
+                    if frame.trace_id() != 0 {
+                        let ack = trace::order_timings() && frame.payload().first() == Some(&ws_sbe::ORDER_SUBMITTED);
+                        trace::record(if ack { trace::MS_GW_ACK_RECV } else { trace::MS_GW_REPLY_RECV }, frame.trace_id());
+                    }
                     gateway.reply_traced(frame.route(), frame.payload().to_vec(), frame.trace_id())
                 }
                 _ => {}

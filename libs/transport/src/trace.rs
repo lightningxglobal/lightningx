@@ -36,6 +36,46 @@ pub const MS_GW_REPLY_RECV: i32 = (10 << 16) | 11;
 pub const MS_GW_REPLY_QUEUED: i32 = (10 << 16) | 12;
 pub const MS_GW_WS_WRITTEN: i32 = (10 << 16) | 13;
 
+pub const MS_OMS_ACK_SENT: i32 = (8 << 16) | 44;
+pub const MS_GW_ACK_RECV: i32 = (10 << 16) | 14;
+pub const MS_GW_ACK_WRITTEN: i32 = (10 << 16) | 15;
+pub const MS_ENG_FIRST_SENT: i32 = (9 << 16) | 32;
+
+const EXTRA: [(i32, &str, &str); 4] = [
+    (MS_OMS_ACK_SENT, "ExchangeOms", "OnAckSent"),
+    (MS_GW_ACK_RECV, "ExchangeGateway", "OnAckRecv"),
+    (MS_GW_ACK_WRITTEN, "ExchangeGateway", "OnAckWritten"),
+    (MS_ENG_FIRST_SENT, "ExchangeEngine", "OnFirstUpdateSent"),
+];
+
+// ACK and matching run concurrently. Neither is the other's start time.
+const TIMING_GAPS: &[(i32, i32)] = &[
+    (MS_GW_WS_RECV, MS_GW_ACK_WRITTEN),
+    (MS_GW_WS_RECV, MS_GW_WS_WRITTEN),
+    (MS_GW_WS_RECV, MS_GW_OMS_SENT),
+    (MS_OMS_CMD_RECV, MS_OMS_ACK_SENT),
+    (MS_OMS_CMD_RECV, MS_OMS_ENGINE_SENT),
+    (MS_GW_ACK_RECV, MS_GW_ACK_WRITTEN),
+    (MS_ENG_ORDER_RECV, MS_ENG_FIRST_SENT),
+    (MS_ENG_ORDER_RECV, MS_ENG_UPDATE_SENT),
+    (MS_OMS_UPDATE_RECV, MS_OMS_REPLY_SENT),
+    (MS_GW_REPLY_RECV, MS_GW_WS_WRITTEN),
+    (MS_GW_OMS_SENT, MS_OMS_CMD_RECV),
+    (MS_OMS_ENGINE_SENT, MS_ENG_ORDER_RECV),
+    (MS_ENG_UPDATE_SENT, MS_OMS_UPDATE_RECV),
+    (MS_OMS_REPLY_SENT, MS_GW_REPLY_RECV),
+    (MS_OMS_ACK_SENT, MS_GW_ACK_RECV),
+    (MS_ENG_ORDER_RECV, MS_ENG_MATCHED),
+    (MS_GW_WS_RECV, MS_GW_CMD_POPPED),
+    (MS_GW_REPLY_QUEUED, MS_GW_WS_WRITTEN),
+];
+
+static ORDER_TIMINGS: AtomicBool = AtomicBool::new(false);
+
+pub fn order_timings() -> bool {
+    ORDER_TIMINGS.load(Ordering::Relaxed)
+}
+
 /// The 13 checkpoints in path order; every neighbouring pair is a segment and the
 /// first-to-last pair is the end-to-end segment.
 pub const PATH: [(i32, &str, &str); 13] = [
@@ -92,6 +132,45 @@ pub(crate) struct Record {
     milestone: i32,
     trace_id: i64,
     ts_ns: i64,
+}
+
+/// One command can produce several internal fills before its status.
+/// Assign the two endpoints once, even when the publications are retried.
+pub struct UpdateTrace {
+    id: i64,
+    first: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UpdateStamp {
+    id: i64,
+    first: bool,
+    status: bool,
+}
+
+impl UpdateTrace {
+    pub fn new(id: i64) -> Self {
+        Self { id, first: true }
+    }
+
+    pub(crate) fn take(&mut self, msg: &crate::OrderUpdateMsg) -> UpdateStamp {
+        if self.id == 0 { return UpdateStamp::default(); }
+        let status = msg.kind() != Some(lightning_model::OrderUpdateKind::TakerExecution);
+        let stamp = UpdateStamp { id: self.id, first: self.first, status };
+        self.first = false;
+        if status { self.id = 0; }
+        stamp
+    }
+}
+
+impl UpdateStamp {
+    #[inline]
+    pub(crate) fn committed(&self) {
+        if self.id == 0 || !(self.first || self.status) { return; }
+        let at = timestamp();
+        if self.first { record_at(MS_ENG_FIRST_SENT, self.id, at); }
+        if self.status { record_at(MS_ENG_UPDATE_SENT, self.id, at); }
+    }
 }
 
 /// Rings of every recording thread plus the drop counter.
@@ -158,7 +237,18 @@ pub fn record(milestone: i32, trace_id: i64) {
     if trace_id == 0 || !ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let ts_ns = now_ns();
+    record_at(milestone, trace_id, now_ns());
+}
+
+/// Preserve receive/write time when the correlation id is resolved later.
+#[inline]
+pub fn timestamp() -> i64 {
+    if enabled() { now_ns() } else { 0 }
+}
+
+#[inline]
+pub fn record_at(milestone: i32, trace_id: i64, ts_ns: i64) {
+    if trace_id == 0 || ts_ns == 0 { return; }
     let Some(hub) = HUB.get() else { return };
     let _ = RING.try_with(|ring| {
         let mut ring = ring.borrow_mut();
@@ -193,6 +283,7 @@ pub fn init(aeron_dir: &str, channel: &str, stream_id: i32, instance_id: i32) ->
             tracing::warn!("trace: beacon publication not connected, checkpoints disabled");
             return;
         };
+        ORDER_TIMINGS.store(std::env::var("TRACE_ORDER_TIMINGS").as_deref() == Ok("1"), Ordering::Relaxed);
         publish_path(&publisher, instance_id);
         publish_group(&publisher, instance_id);
         ENABLED.store(true, Ordering::Relaxed);
@@ -229,6 +320,10 @@ fn drain_loop(hub: &TraceHub, client: &AeronClient, publisher: &Publisher, insta
 /// Scenario definition: all 13 checkpoints, the 12 neighbouring segments and the
 /// end-to-end segment. Every process publishes the same definition.
 pub fn encode_path(instance_id: i32, buf: &mut [u8; 1024]) -> usize {
+    encode_scenario(instance_id, buf, false)
+}
+
+fn encode_scenario(instance_id: i32, buf: &mut [u8; 1024], timings: bool) -> usize {
     let mut p = 0usize;
     buf[p..p + 4].copy_from_slice(&MSG_TYPE_SCENARIO.to_le_bytes());
     p += 4;
@@ -240,14 +335,15 @@ pub fn encode_path(instance_id: i32, buf: &mut [u8; 1024]) -> usize {
     p += 8;
     buf[p..p + 2].copy_from_slice(&0i16.to_le_bytes());
     p += 2;
-    let name = b"ExchangeOrderPath";
+    let name: &[u8] = if timings { b"ExchangeOrderTimings" } else { b"ExchangeOrderPath" };
     buf[p] = name.len() as u8;
     p += 1;
     buf[p..p + name.len()].copy_from_slice(name);
     p += name.len();
-    buf[p] = PATH.len() as u8;
+    let extra = if timings { EXTRA.as_slice() } else { &[] };
+    buf[p] = (PATH.len() + extra.len()) as u8;
     p += 1;
-    for (id, site, action) in PATH {
+    for (id, site, action) in PATH.into_iter().chain(extra.iter().copied()) {
         buf[p..p + 2].copy_from_slice(&((id >> 16) as i16).to_le_bytes());
         p += 2;
         buf[p] = site.len() as u8;
@@ -261,21 +357,22 @@ pub fn encode_path(instance_id: i32, buf: &mut [u8; 1024]) -> usize {
         buf[p..p + action.len()].copy_from_slice(action.as_bytes());
         p += action.len();
     }
-    buf[p] = PATH.len() as u8; // 12 neighbouring segments + 1 end-to-end
+    buf[p] = if timings { TIMING_GAPS.len() } else { PATH.len() } as u8;
     p += 1;
     let pairs = PATH.windows(2).map(|w| (w[0].0, w[1].0)).chain([(PATH[0].0, PATH[12].0)]);
-    for (from, to) in pairs {
+    let mut add_gap = |(from, to): (i32, i32)| {
         buf[p..p + 4].copy_from_slice(&from.to_le_bytes());
         p += 4;
         buf[p..p + 4].copy_from_slice(&to.to_le_bytes());
         p += 4;
-    }
+    };
+    if timings { TIMING_GAPS.iter().copied().for_each(&mut add_gap); } else { pairs.for_each(&mut add_gap); }
     p
 }
 
 fn publish_path(publisher: &Publisher, instance_id: i32) {
     let mut buf = [0u8; 1024];
-    let n = encode_path(instance_id, &mut buf);
+    let n = encode_scenario(instance_id, &mut buf, order_timings());
     let _ = publisher.claim_and_write(n, |claim| claim.copy_from_slice(&buf[..n]));
 }
 
@@ -356,6 +453,47 @@ mod tests {
         record(MS_GW_WS_RECV, 0);
         assert!(!enabled());
         assert_eq!(dropped_records(), 0);
+    }
+
+    #[test]
+    fn delayed_first_fill_keeps_its_marker_until_delivery() {
+        use crate::OrderUpdateMsg;
+        let mut trace = UpdateTrace::new(7);
+        let fill = OrderUpdateMsg::taker_execution(10, 20, 4, 100.0, 1.0, 1, 1);
+        let ack = OrderUpdateMsg::accepted(10, 10, 4, 1);
+        let pending = [trace.take(&fill), trace.take(&fill), trace.take(&ack)];
+        assert_eq!(pending.map(|s| (s.id, s.first, s.status)), [
+            (7, true, false), (7, false, false), (7, false, true),
+        ]);
+        assert_eq!(trace.take(&ack).id, 0);
+        let only = UpdateTrace::new(8).take(&ack);
+        assert!(only.first && only.status);
+    }
+
+    #[test]
+    fn timings_keep_ack_and_update_independent() {
+        let mut buf = [0; 1024];
+        let n = encode_scenario(2003, &mut buf, true);
+        let start = n - TIMING_GAPS.len() * 8;
+        assert_eq!(buf[start - 1] as usize, TIMING_GAPS.len());
+        let pairs: Vec<_> = buf[start..n].chunks_exact(8).map(|p| (
+            i32::from_le_bytes(p[..4].try_into().unwrap()),
+            i32::from_le_bytes(p[4..].try_into().unwrap()),
+        )).collect();
+        for gap in [
+            (MS_GW_WS_RECV, MS_GW_ACK_WRITTEN),
+            (MS_GW_WS_RECV, MS_GW_WS_WRITTEN),
+            (MS_OMS_CMD_RECV, MS_OMS_ACK_SENT),
+            (MS_OMS_CMD_RECV, MS_OMS_ENGINE_SENT),
+            (MS_ENG_ORDER_RECV, MS_ENG_FIRST_SENT),
+            (MS_OMS_UPDATE_RECV, MS_OMS_REPLY_SENT),
+            (MS_GW_REPLY_RECV, MS_GW_WS_WRITTEN),
+            (MS_GW_ACK_RECV, MS_GW_ACK_WRITTEN),
+            (MS_GW_WS_RECV, MS_GW_OMS_SENT),
+        ] {
+            assert!(pairs.contains(&gap));
+        }
+        assert!(!pairs.contains(&(MS_OMS_ACK_SENT, MS_OMS_ENGINE_SENT)));
     }
 
     #[test]

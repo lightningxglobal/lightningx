@@ -433,7 +433,8 @@ def main():
         else:
             initial_mark = publish_mark(110 if burst or cancel_first else 90 if adl_loss else 100)
             start("risk-feed", binaries / "risk-feed")
-            for shard, (port, mgmt) in enumerate(((admin0, mgmt0), (admin1, mgmt1))):
+            # Subscribe the other owner before shard zero starts broadcasting funding.
+            for shard, port, mgmt in ((1, admin1, mgmt1), (0, admin0, mgmt0)):
                 start(f"oms-{shard}", binaries / "oms", OMS_SHARD_ID=str(shard), OMS_ADMIN_PORT=str(port),
                       MGMT_ADDR=f"127.0.0.1:{mgmt}")
                 wait_for(

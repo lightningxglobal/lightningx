@@ -1,5 +1,6 @@
 //! Redpanda backup link with a Go-compatible Kafka record format.
 
+pub mod persist;
 mod publisher;
 mod subscriber;
 mod tail;

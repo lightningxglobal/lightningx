@@ -1757,6 +1757,7 @@ dependencies = [
  "liquidator",
  "parking_lot",
  "redis",
+ "redpandalink",
  "reqwest",
  "risk-feed",
  "rtrb",
@@ -1779,9 +1780,11 @@ dependencies = [
  "anyhow",
  "crossbeam-queue",
  "lightning-infra",
+ "lightning-model",
  "lightning-storage",
  "lightning-transport",
  "redis",
+ "redpandalink",
  "sqlx",
  "tokio",
  "tracing",
@@ -2658,9 +2661,13 @@ dependencies = [
 name = "redpandalink"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "crc32c",
  "crossbeam-queue",
+ "lightning-model",
  "rdkafka",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 

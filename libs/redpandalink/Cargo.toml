@@ -9,3 +9,8 @@ crc32c = "0.6"
 crossbeam-queue = "0.3"
 rdkafka = { version = "0.39", default-features = false, features = ["cmake-build"] }
 thiserror = "1"
+
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+lightning-model.workspace = true

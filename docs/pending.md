@@ -267,3 +267,5 @@
 
 - 2026-12-15 P-026 实施（分支 feat/p026-tiered-tables，代码版本 d33c00d，未合并）：已完成——删除 OMS 独立引擎/直写 PG 路径（8d7e33c，同时删 legacy/exchange-server 与 Dockerfile）；迁移 060 建分层表、061 搬数据+旧名改视图+INSTEAD OF 触发器（919c4de、1bf9d4d）；OrderFillV3（d2ebedd、a17fd14）；pg-writer 写分层表+挪表+防复活+停放（1bf9d4d）；归档任务 PG_ARCHIVE_*（704c8a7）；读取侧活跃订单读 orders_active_readable；OMS 发 V3（d33c00d）；README 写了升级/回退顺序。验证：Mac 自起 PG 容器上 OMS lib 228 过、相关集成测试过；88 全集运行中（见下条）。
   - 待办/未验证：①88 全集结果；②88 写入压测（PG_WRITER_PARALLEL 4/8/16，分层前后对比）**尚未做**，不能声称性能无回退；③`*_old` 旧表保留未删，何时删由运维定；④归档表不在防复活检查范围（假设重放窗口≪7 天，见设计稿 §4）；⑤orders 视图上的 INSTEAD OF 触发器只覆盖 insert/update/delete 的常见用法，视图不支持 `ON CONFLICT`（query_service 夹具已改）；⑥admissions 启动加载去重 client_order_id 读全部三层（`orders_readable`），历史多时偏慢，未测。
+
+- 2026-12-15 P-026 88 全集（TPAR -j 8，分支 252586c）：第一次 d33c00d 1243 过/1 败（query-service 的执行计划断言写死旧索引名，已修）；第二次 252586c 1243 过/1 败（soak_engine：发布端 BackPressured 超时，0 跳过）。soak_engine 单独连跑 4 次全过，只在整套 -j 8 负载下出现一次；第一次整套里它是过的。**根因未查清**（记忆里它在 main 上整套下也出现过同类失败），不能说已解决。下一步：①查 soak_engine 在并行负载下发布端被反压的原因；②88 写入压测（分层前后）未做。

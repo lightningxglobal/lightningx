@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 external-data = { path = "../external-data" }
+lightning-catalog = { workspace = true, features = ["live"] }
 lightning-domain.workspace = true
 prost.workspace = true
 serde.workspace = true
@@ -20,6 +21,7 @@ tracing-subscriber.workspace = true
 tonic-build.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
 axum.workspace = true
 fastwebsockets.workspace = true
 tempfile = "3"

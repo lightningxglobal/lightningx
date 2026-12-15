@@ -145,6 +145,28 @@ async fn wait_price(
     .unwrap_or_else(|_| panic!("did not observe mark price atoms {expected}"))
 }
 
+fn btc_directory() -> std::sync::Arc<risk_feed::Directory> {
+    let data = serde_json::from_value(json!({
+        "version":1,
+        "assets":[
+            {"asset_id":1,"code":"BTC","name":"Bitcoin","active":true,"scale":8},
+            {"asset_id":2,"code":"USDT","name":"Tether","active":true,"scale":8}
+        ],
+        "instruments":[{
+            "instrument_id":41,"symbol":"BTC_USDT","display_name":"BTC perpetual",
+            "current_revision":1,"product_type":"PERPETUAL","payoff_type":"LINEAR",
+            "qty_unit":"BASE_ASSET","price_scale":2,"qty_scale":3,
+            "underlying_asset_id":1,"multiplier_asset_id":1,"multiplier":"1",
+            "quote_asset_id":2,"settlement_asset_id":2,"margin_asset_id":2,
+            "lifecycle":"LISTED","trading_mode":"OPEN",
+            "rules":{"tick_size":"0.01","min_price":"0.01","limit_qty_step":"0.001",
+                "limit_min_qty":"0.001","market_qty_step":"0.001","market_min_qty":"0.001"}
+        }]
+    }))
+    .unwrap();
+    risk_feed::Directory::build(&lightning_catalog::Snapshot::new(data).unwrap()).unwrap()
+}
+
 #[tokio::test]
 async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
     let mut tasks = JoinSet::new();
@@ -186,9 +208,10 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
             {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":okx_swap,"weight_bps":2000,"max_age_ms":1500}
         ]}]
     })).unwrap();
+    let (_catalog, directory) = watch::channel(btc_directory());
     let (risk_stop, risk_shutdown) = oneshot::channel();
     tasks.spawn(async move {
-        risk_feed::serve(risk_listener, risk_config, async {
+        risk_feed::serve(risk_listener, risk_config, directory, async {
             let _ = risk_shutdown.await;
         })
         .await

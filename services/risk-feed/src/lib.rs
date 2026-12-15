@@ -7,12 +7,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use external_data::{Market, unix_ms as mark_time_ms, websocket};
-use lightning_domain::symbol_rules::SymbolRules;
 use serde::Deserialize;
+use tokio::sync::watch;
 use tokio::{net::TcpListener, task::JoinSet, time::MissedTickBehavior};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
 
+mod catalog;
+pub use catalog::Directory;
 mod client;
 mod fixture;
 mod inputs;
@@ -101,11 +103,26 @@ struct Source {
     applied: Option<Quote>,
 }
 
+impl Target {
+    fn record(&mut self, sequence: u64, price_atoms: i64, as_of_unix_ms: u64) {
+        self.mark = Some(MarkPrice {
+            sequence,
+            symbol: self.symbol.clone(),
+            price_atoms,
+            source: "risk-feed".into(),
+            source_sequence: sequence,
+            as_of_unix_ms,
+        });
+    }
+}
+
 struct Target {
+    pair: (String, String),
     symbol: String,
     min_weight: u32,
     max_deviation: u16,
     tick_atoms: i64,
+    reprice: bool,
     sources: Vec<Source>,
     mark: Option<MarkPrice>,
 }
@@ -113,6 +130,7 @@ struct Target {
 type Latest<T> = Arc<Mutex<HashMap<T, Quote>>>;
 
 struct Marks {
+    directory: Arc<Directory>,
     targets: Vec<Target>,
     sequence: u64,
     epoch: u64,
@@ -160,6 +178,7 @@ impl MarkFeed for Service {
 pub async fn serve(
     listener: TcpListener,
     config: Config,
+    mut directory: watch::Receiver<Arc<Directory>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let (targets, markets, symbols) = prepare(config.marks)?;
@@ -204,14 +223,20 @@ pub async fn serve(
         .unwrap_or_default()
         .as_nanos() as u64)
         .max(1);
-    let state = Arc::new(Mutex::new(Marks {
+    let mut marks = Marks {
+        directory: Arc::default(),
         targets,
         sequence: 0,
         epoch,
-    }));
-    tasks.spawn(publish(state.clone(), external, internal));
+    };
+    marks.install(directory.borrow_and_update().clone(), mark_time_ms());
+    let state = Arc::new(Mutex::new(marks));
+    tasks.spawn(publish(state.clone(), external, internal, directory));
 
     Server::builder()
+        .add_service(proto::mark_status_server::MarkStatusServer::new(Service(
+            state.clone(),
+        )))
         .add_service(MarkFeedServer::new(Service(state)))
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
         .await?;
@@ -221,10 +246,6 @@ pub async fn serve(
 fn prepare(
     mark_configs: Vec<MarkConfig>,
 ) -> Result<(Vec<Target>, HashSet<Market>, HashSet<String>)> {
-    ensure!(
-        !mark_configs.is_empty(),
-        "configure at least one mark price"
-    );
     let mut targets = Vec::new();
     let mut seen_targets = HashSet::new();
     let mut external = HashSet::new();
@@ -248,9 +269,8 @@ fn prepare(
             seen_targets.insert(symbol.clone()),
             "duplicate mark target {symbol}"
         );
-        let tick_atoms = SymbolRules::try_for_symbol(&symbol)
-            .with_context(|| format!("unknown internal symbol {symbol}"))?
-            .price_tick_atoms;
+        ensure!(!symbol.trim().is_empty(), "empty target symbol");
+        let mut pair = None;
         let mut seen_sources = HashSet::new();
         let mut weight_total = 0u32;
         let mut selection = Vec::with_capacity(sources.len());
@@ -271,11 +291,16 @@ fn prepare(
                     max_age_ms,
                 } => {
                     ensure!(
-                        symbol.split_once('_') == Some((base_asset.as_str(), quote_asset.as_str())),
+                        !base_asset.is_empty()
+                            && !quote_asset.is_empty()
+                            && pair.as_ref().is_none_or(
+                                |(base, quote)| base == &base_asset && quote == &quote_asset
+                            ),
                         "{} {} uses {base_asset}/{quote_asset}, which does not match {symbol}",
                         market.exchange,
                         market.symbol
                     );
+                    pair = Some((base_asset, quote_asset));
                     external.insert(market.clone());
                     (Some(market), weight_bps, max_age_ms)
                 }
@@ -300,15 +325,14 @@ fn prepare(
             weight_total == WEIGHT_TOTAL,
             "{symbol} source weights must sum to {WEIGHT_TOTAL} bps"
         );
-        ensure!(
-            selection.iter().any(|source| source.market.is_some()),
-            "{symbol} requires at least one external price source"
-        );
         targets.push(Target {
+            pair: pair
+                .with_context(|| format!("{symbol} requires at least one external price source"))?,
             symbol,
             min_weight: u32::from(min_weight_bps),
             max_deviation: max_source_deviation_bps,
-            tick_atoms,
+            tick_atoms: 0,
+            reprice: false,
             sources: selection,
             mark: None,
         });
@@ -316,17 +340,28 @@ fn prepare(
     Ok((targets, external, internal))
 }
 
-async fn publish(state: SharedMarks, external: Latest<Market>, internal: Latest<String>) {
+async fn publish(
+    state: SharedMarks,
+    external: Latest<Market>,
+    internal: Latest<String>,
+    mut directory: watch::Receiver<Arc<Directory>>,
+) {
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
+        let update = directory
+            .has_changed()
+            .unwrap_or(false)
+            .then(|| directory.borrow_and_update().clone());
         let external = external.lock().unwrap();
         let internal = internal.lock().unwrap();
-        state
-            .lock()
-            .unwrap()
-            .refresh(&external, &internal, Instant::now(), mark_time_ms());
+        let mut marks = state.lock().unwrap();
+        let now = mark_time_ms();
+        if let Some(next) = update {
+            marks.install(next, now);
+        }
+        marks.refresh(&external, &internal, Instant::now(), now);
     }
 }
 
@@ -340,6 +375,9 @@ impl Marks {
     ) {
         let mut external_mids = Vec::new();
         for target in &mut self.targets {
+            if target.tick_atoms == 0 {
+                continue;
+            }
             let lookup = |source: &Source| {
                 match &source.market {
                     Some(market) => external.get(market),
@@ -379,7 +417,7 @@ impl Marks {
                     has_external |= source.market.is_some();
                 }
             }
-            if !changed {
+            if !std::mem::take(&mut target.reprice) && !changed {
                 continue;
             }
             let price_atoms = if !has_external || available < target.min_weight {
@@ -396,7 +434,7 @@ impl Marks {
             };
             let previous_price = target.mark.as_ref().map_or(0, |mark| mark.price_atoms);
             if price_atoms == previous_price {
-                if price_atoms == 0 {
+                if price_atoms == 0 || !changed {
                     continue;
                 }
                 if !membership_changed
@@ -408,14 +446,16 @@ impl Marks {
                 }
             }
             self.sequence += 1;
-            target.mark = Some(MarkPrice {
-                sequence: self.sequence,
-                symbol: target.symbol.clone(),
-                price_atoms,
-                source: "risk-feed".into(),
-                source_sequence: self.sequence,
-                as_of_unix_ms,
-            });
+            // Re-rounding an existing observation must not renew its freshness.
+            let stamp = if !changed && price_atoms > 0 {
+                target
+                    .mark
+                    .as_ref()
+                    .map_or(as_of_unix_ms, |mark| mark.as_of_unix_ms)
+            } else {
+                as_of_unix_ms
+            };
+            target.record(self.sequence, price_atoms, stamp);
         }
     }
 }
@@ -480,11 +520,14 @@ mod tests {
 
     fn state(sources: Vec<Source>, min_weight: u32) -> Marks {
         Marks {
+            directory: Arc::default(),
             targets: vec![Target {
+                pair: ("BTC".into(), "USDT".into()),
                 symbol: "BTC_USDT".into(),
                 min_weight,
                 max_deviation: 500,
                 tick_atoms: 1,
+                reprice: false,
                 sources,
                 mark: None,
             }],
@@ -498,6 +541,39 @@ mod tests {
     }
 
     #[test]
+    fn catalog_grid_and_removal_apply_without_new_observations() {
+        let now = Instant::now();
+        let venue = market("venue");
+        let mut s = state(vec![source(Some(venue.clone()), 10_000)], 5000);
+        let quotes = HashMap::from([(venue, quote(103, 1, now))]);
+        let update = |s: &mut Marks, tick, version| {
+            let mut directory = Directory::default();
+            directory.version = version;
+            if tick > 0 {
+                directory.listed.insert(
+                    "BTC_USDT".into(),
+                    catalog::Listing {
+                        id: 77,
+                        pair: ("BTC".into(), "USDT".into()),
+                        tick_atoms: tick,
+                    },
+                );
+            }
+            s.install(Arc::new(directory), 1000);
+            s.refresh(&quotes, &HashMap::new(), now, 1000 + version);
+        };
+        update(&mut s, 5, 1);
+        assert_eq!(s.targets[0].mark.as_ref().unwrap().price_atoms, 105);
+        update(&mut s, 10, 2);
+        assert_eq!(s.targets[0].mark.as_ref().unwrap().price_atoms, 100);
+        assert_eq!(s.targets[0].mark.as_ref().unwrap().as_of_unix_ms, 1001);
+        update(&mut s, 0, 3);
+        update(&mut s, 0, 4);
+        assert_eq!(s.targets[0].mark.as_ref().unwrap().price_atoms, 0);
+        assert_eq!(s.sequence, 3);
+    }
+
+    #[test]
     fn rejects_mixing_different_assets() {
         let config: MarkConfig = serde_json::from_str(r#"{
             "symbol":"BTC_USDT","min_weight_bps":5000,"max_source_deviation_bps":500,"sources":[
@@ -505,13 +581,19 @@ mod tests {
                  "market":{"exchange":"binance","symbol":"BTCUSD_PERP","instrument_type":"inverse_perpetual"}}
             ]
         }"#).unwrap();
-        assert!(
-            prepare(vec![config])
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("which does not match BTC_USDT")
+        let mut s = state(vec![], 0);
+        s.targets = prepare(vec![config]).unwrap().0;
+        let mut directory = Directory::default();
+        directory.listed.insert(
+            "BTC_USDT".into(),
+            catalog::Listing {
+                id: 77,
+                pair: ("BTC".into(), "USDT".into()),
+                tick_atoms: 10,
+            },
         );
+        s.install(Arc::new(directory), 0);
+        assert_eq!(s.status().instruments[0].reason, "ASSET_MISMATCH");
     }
 
     #[test]
@@ -527,7 +609,7 @@ mod tests {
         for (field, bad) in [
             ("min_weight_bps", serde_json::json!(0)),
             ("max_source_deviation_bps", serde_json::json!(0)),
-            ("symbol", serde_json::json!("UNKNOWN")),
+            ("symbol", serde_json::json!("")),
         ] {
             let mut config = valid.clone();
             config[field] = bad;

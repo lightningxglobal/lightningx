@@ -1,6 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use tokio::net::TcpListener;
 
+#[derive(serde::Deserialize)]
+struct Settings {
+    catalog: lightning_catalog::CatalogConfig,
+    #[serde(flatten)]
+    feed: risk_feed::Config,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -22,8 +29,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let path = std::env::var("RISK_FEED_CONFIG").context("set RISK_FEED_CONFIG to a JSON file")?;
-    let config = serde_json::from_slice(&std::fs::read(&path)?)
+    let config: Settings = serde_json::from_slice(&std::fs::read(&path)?)
         .with_context(|| format!("invalid config {path}"))?;
+    let (_client, directory) = risk_feed::Directory::subscribe(config.catalog).await?;
     tracing::info!(addr = %listener.local_addr()?, "risk-feed gRPC listening");
-    risk_feed::serve(listener, config, shutdown).await
+    risk_feed::serve(listener, config.feed, directory, shutdown).await
 }

@@ -33,3 +33,20 @@ message MarkPrice {
   uint64 source_sequence = 5;
   uint64 as_of_unix_ms = 6;
 }
+
+// Internal diagnostics, separate from the polling path.
+service MarkStatus {
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+}
+
+message GetStatusRequest {}
+message GetStatusResponse {
+  uint64 catalog_version = 1;
+  repeated InstrumentStatus instruments = 2;
+}
+message InstrumentStatus {
+  uint32 instrument_id = 1;
+  string symbol = 2;
+  bool ready = 3;
+  string reason = 4;
+}

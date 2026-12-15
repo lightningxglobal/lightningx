@@ -7,6 +7,10 @@ external-data with the exact external market keys used here.
 
 ```json
 {
+  "catalog": {
+    "grpc_endpoints": ["http://127.0.0.1:45002"],
+    "redpanda": {"brokers": ["127.0.0.1:9092"], "topic": "lightning.catalog.events"}
+  },
   "external_data_grpc_url": "http://127.0.0.1:50052",
   "pub_gateway_bbo_url": "ws://127.0.0.1:4011/ws/bbo",
   "marks": [{
@@ -24,8 +28,12 @@ external-data with the exact external market keys used here.
 }
 ```
 
-Use a listed internal symbol. Declare the base and quote assets for each
-external source using the venue's listing. They must match the internal symbol.
+Use `marks[].symbol` to map source feeds to a catalog symbol. Declare the venue's
+base and quote asset codes. They must match the assets referenced by the
+instrument's IDs. The catalog supplies the price grid and validates its precision.
+The weighted BBO shown here is the current calculation. See
+[docs/risk_feed_pricing_review.md](../../docs/risk_feed_pricing_review.md)
+for the proposed separation of the spot index and the perpetual basis.
 Each mark's source weights must add to 10,000 basis points.
 A URL is required when at least one mark uses its transport. To enable BBO
 on pub-gateway, set `MARKET_BBO_ADDR=127.0.0.1:4011` for same-host deployment
@@ -75,6 +83,36 @@ Bootstrapping clients see only symbols with an available mark. The service
 keeps current quotes and marks in memory.
 
 See [external-data/README.md](../external-data/README.md) for venue subscriptions.
+
+## Catalog and readiness
+
+Normal startup needs the gRPC catalog and its single-partition Redpanda topic.
+The SDK retains the latest valid directory during interruptions and repairs gaps
+through gRPC. The 25 ms pricing task takes the latest complete directory at a
+calculation boundary. It can skip intermediate versions. A status request to
+`riskfeed.v1.MarkStatus/GetStatus` on the same private listener returns the
+installed catalog version and each listed instrument's ID, symbol and readiness.
+
+| Reason | Meaning |
+| --- | --- |
+| MISSING_MAPPING | No source configuration for this listing |
+| ASSET_MISMATCH | Venue asset pair disagrees with the catalog |
+| NO_VALID_PRICE | Awaiting valid BBO or insufficient eligible weight |
+
+Configure sources ahead of listing. Source subscriptions stay fixed until restart.
+HALTED and CLOSE_ONLY instruments still require valuations. Complete position
+settlement before committing a delisting. Removal invalidates a positive mark
+with one zero update. This service follows catalog commits independently of
+pub-gateway's display version. OMS and liquidator must also support a new
+instrument before enabling it for trading.
+
+Run `cargo test --locked -p risk-feed` for offline coverage. To run
+`cargo test --locked -p risk-feed --test catalog_live -- --ignored --nocapture`,
+supply `RISK_TEST_DATABASE_URL` for a **fresh disposable database**, `LIGHTNING_DATA_BIN`
+for the lightning-data executable and `CATALOG_TEST_CONFIG` for JSON containing
+`catalog.redpanda` with an empty disposable single-partition topic. The test
+creates catalog records and stops its child processes. Destroy the disposable
+database and topic after the run.
 
 ## Test fixtures
 

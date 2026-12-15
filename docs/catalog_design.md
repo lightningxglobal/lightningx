@@ -1,6 +1,6 @@
 # Catalog SDK 与 Instrument、Asset 变更分发
 
-**状态**　已实现 SDK、lightning-data 事件发布、历史补发和 pub-gateway 接入。交易服务的具体接入、主备定序和业务生效流程仍为设计。
+**状态**　已实现 SDK、lightning-data 事件发布、历史补发以及 pub-gateway 和 risk-feed 接入。交易服务的具体接入、主备定序和业务生效流程仍为设计。
 
 合约字段、管理操作和网络边界见 [instrument_design.md](instrument_design.md)。本文约定数据如何到达每个实例、每个工作线程，以及何时可以开始使用新规则。
 
@@ -287,7 +287,7 @@ SDK 后台任务使用辅助 Tokio Runtime，可以与已有管理任务共用�
 | OMS | 分别给用到规则的下单、回报和风控线程投递。处理跨版本成交时按订单或成交绑定的规则计算，不能只看当前最新费率 |
 | matcherd | 主定序线程接入控制命令，撮合线程只从已定序输入执行关键变化，详见第 7 节 |
 | liquidator | 后台准备风险分档，按受影响合约分批重估并追平期间发生的账户变化。重估未完成前不得按不一致规则发出强平或 ADL |
-| risk-feed | 更新需要计算的合约集合，保留行情源映射职责。缺少必需行情时报告未就绪 |
+| risk-feed | 已接入。按 LISTED 集合更新估值，保留行情源映射。通过 MarkStatus/GetStatus 查询应用版本和逐合约就绪情况。详见 [services/risk-feed/README.md](../services/risk-feed/README.md) |
 | pg-writer、redis-writer、kline-service | 更新 ID、精度及展示映射。历史数据按原始版本解释，禁止把当前定义套到历史金额 |
 
 代码接入时核对实际循环，尤其是 OMS 的 [order_send.rs](../services/oms/src/runtime/threads/order_send.rs) 和 [return_recv.rs](../services/oms/src/runtime/threads/return_recv.rs)、撮合的 [symbol_thread.rs](../services/matching-engine/src/matching/symbol_thread.rs)、liquidator 的 [main.rs](../services/liquidator/src/main.rs)。这些文件是现有接入位置，尚未实现上述更新队列。

@@ -67,6 +67,9 @@ pub enum PersistKind {
     /// An OMS has held this ADL leg. The PG writer checks the account after
     /// flushing earlier ledger records, then records the leg's preparation.
     AdlPrepare = 19,
+    /// `OrderFillV2` plus the order's user (`OrderFillV3Payload`): the
+    /// tiered order tables are keyed by `(user_id, id)`. Never dropped.
+    OrderFillV3 = 20,
 }
 
 impl PersistKind {
@@ -86,6 +89,7 @@ impl PersistKind {
             17 => Some(Self::TradeInsertV2),
             18 => Some(Self::FillInsert),
             19 => Some(Self::AdlPrepare),
+            20 => Some(Self::OrderFillV3),
             _ => None,
         }
     }
@@ -101,6 +105,7 @@ impl PersistKind {
                 | Self::TradeInsertV2
                 | Self::FillInsert
                 | Self::AdlPrepare
+                | Self::OrderFillV3
         )
     }
 }
@@ -140,6 +145,19 @@ pub struct OrderUpsertV2Payload {
 #[derive(Clone, Copy)]
 pub struct OrderFillV2Payload {
     pub id: i64,
+    pub filled_atoms: i64,
+    pub status: u8,
+    /// `OrderReason` code; 0 = none.
+    pub reason: u8,
+    pub _pad: [u8; 6],
+}
+
+/// Fill / status / reason of a known order, with its user. 32 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct OrderFillV3Payload {
+    pub id: i64,
+    pub user_id: i64,
     pub filled_atoms: i64,
     pub status: u8,
     /// `OrderReason` code; 0 = none.
@@ -188,6 +206,7 @@ pub struct FillInsertPayload {
 
 static_assertions::const_assert_eq!(size_of::<OrderUpsertV2Payload>(), 100);
 static_assertions::const_assert_eq!(size_of::<OrderFillV2Payload>(), 24);
+static_assertions::const_assert_eq!(size_of::<OrderFillV3Payload>(), 32);
 static_assertions::const_assert_eq!(size_of::<TradeInsertV2Payload>(), 51);
 static_assertions::const_assert_eq!(size_of::<FillInsertPayload>(), 70);
 
@@ -364,6 +383,7 @@ const _: () = {
     assert!(size_of::<FundingSettledPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<OrderUpsertV2Payload>() <= MAX_PAYLOAD);
     assert!(size_of::<OrderFillV2Payload>() <= MAX_PAYLOAD);
+    assert!(size_of::<OrderFillV3Payload>() <= MAX_PAYLOAD);
     assert!(size_of::<TradeInsertV2Payload>() <= MAX_PAYLOAD);
     assert!(size_of::<FillInsertPayload>() <= MAX_PAYLOAD);
 };
@@ -530,6 +550,25 @@ impl PersistFrame {
         };
         f.payload[..bytes.len()].copy_from_slice(bytes);
         f
+    }
+
+    pub fn order_fill_v3(p: OrderFillV3Payload) -> Self {
+        let mut f = Self::zero();
+        f.kind = PersistKind::OrderFillV3 as u8;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<OrderFillV3Payload>())
+        };
+        f.payload[..bytes.len()].copy_from_slice(bytes);
+        f
+    }
+
+    pub fn as_order_fill_v3(&self) -> Option<OrderFillV3Payload> {
+        if self.kind() != Some(PersistKind::OrderFillV3) {
+            return None;
+        }
+        Some(unsafe {
+            std::ptr::read_unaligned(self.payload.as_ptr() as *const OrderFillV3Payload)
+        })
     }
 
     pub fn as_order_upsert_v2(&self) -> Option<OrderUpsertV2Payload> {
@@ -1041,6 +1080,47 @@ mod tests {
     }
 
     #[test]
+    fn order_fill_v3_carries_the_user_and_is_32_bytes() {
+        use std::mem::offset_of;
+        assert_eq!(size_of::<OrderFillV3Payload>(), 32);
+        assert_eq!(
+            [
+                offset_of!(OrderFillV3Payload, id),
+                offset_of!(OrderFillV3Payload, user_id),
+                offset_of!(OrderFillV3Payload, filled_atoms),
+                offset_of!(OrderFillV3Payload, status),
+                offset_of!(OrderFillV3Payload, reason),
+            ],
+            [0, 8, 16, 24, 25],
+        );
+        let frame = PersistFrame::order_fill_v3(OrderFillV3Payload {
+            id: 9,
+            user_id: 77,
+            filled_atoms: 5,
+            status: 4,
+            reason: 3,
+            _pad: [0; 6],
+        });
+        let back = PersistFrame::from_bytes(frame.as_bytes()).expect("parse");
+        assert_eq!(back.kind(), Some(PersistKind::OrderFillV3));
+        let p = back.as_order_fill_v3().expect("v3");
+        assert_eq!(
+            ({ p.id }, { p.user_id }, { p.filled_atoms }, p.status, p.reason),
+            (9, 77, 5, 4, 3)
+        );
+        // A V3 frame is not a V2 frame and vice versa.
+        assert!(back.as_order_fill_v2().is_none());
+        let v2 = PersistFrame::order_fill_v2(OrderFillV2Payload {
+            id: 9,
+            filled_atoms: 0,
+            status: 6,
+            reason: 0,
+            _pad: [0; 6],
+        });
+        assert!(v2.as_order_fill_v3().is_none());
+    }
+
+    #[test]
     fn lossless_kinds() {
         for (code, lossless) in [
             (14, true),
@@ -1059,7 +1139,9 @@ mod tests {
         }
         assert_eq!(PersistKind::from_u8(15), Some(PersistKind::OrderUpsertV2));
         assert_eq!(PersistKind::from_u8(16), Some(PersistKind::OrderFillV2));
-        assert_eq!(PersistKind::from_u8(20), None);
+        assert_eq!(PersistKind::from_u8(20), Some(PersistKind::OrderFillV3));
+        assert!(PersistKind::OrderFillV3.is_lossless());
+        assert_eq!(PersistKind::from_u8(21), None);
     }
 
     #[test]

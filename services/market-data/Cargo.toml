@@ -4,8 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-lightning-catalog.workspace = true
+lightning-catalog = { workspace = true, features = ["live"] }
 tonic.workspace = true
+prost.workspace = true
+rdkafka = { version = "0.39", default-features = false, features = ["cmake-build", "tokio"] }
 chrono.workspace = true
 lightning-transport.workspace = true
 lightning-domain.workspace = true

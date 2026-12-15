@@ -1,6 +1,6 @@
 # Catalog SDK 与 Instrument、Asset 变更分发
 
-**状态**　目标设计，供后续实现。基于 `feat/instrument-api` 的 `e3958b68`。本文不改变线上交易行为。
+**状态**　已实现 SDK、lightning-data 事件发布和历史补发。交易服务的具体接入、主备定序和业务生效流程仍为设计。
 
 合约字段、管理操作和网络边界见 [instrument_design.md](instrument_design.md)。本文约定数据如何到达每个实例、每个工作线程，以及何时可以开始使用新规则。
 
@@ -10,7 +10,7 @@
 - **交易线程只读自己的生效规则。** 下载、解码、校验、预计算、补发和内存回收由后台执行。正常委托路径不查版本、不请求授权、不等待配置服务。撮合主备使用同一个定序位置切换规则。
 - **目录提交、事件送达、业务生效分开记录。** 管理接口返回版本说明数据已提交。停牌是否完成，取决于交易服务实际应用的状态。读到最新目录不能单独证明交易已经切换。
 
-目前 [catalog.proto](../libs/catalog/proto/catalog.proto) 已定义五个查询 RPC，[lib.rs](../libs/catalog/src/lib.rs) 提供一次性下载，[062_instrument_catalog.sql](../migrations/062_instrument_catalog.sql) 已保存对象版本。[pub-gateway 的 catalog.rs](../services/pub-gateway/src/catalog.rs) 在启动时构建公开快照。下文的事件表、发布任务、历史事件 RPC、自动订阅和工作线程更新均待实现。
+[catalog.proto](../libs/catalog/proto/catalog.proto) 定义查询和补发 RPC。[063_catalog_events.sql](../migrations/063_catalog_events.sql) 保存事件，[outbox.rs](../services/market-data/src/bin/data_server/catalog/outbox.rs) 顺序发布。[catalog.rs](../services/pub-gateway/src/catalog.rs) 仍在启动时构建公开快照，避免未完成交易侧切换的目标状态直接对外显示。
 
 ```mermaid
 flowchart LR
@@ -60,7 +60,7 @@ flowchart LR
 
 ### 2.2 事件合同
 
-以下为拟加入 `catalog.v1` 的协议。每个普通版本对应一条事件，负载是更新后的完整对象。合约包含该版本的规则、档位、资金费和路由。一次新增资产并上市合约时，先发布资产，再创建、配置和上市合约。
+以下为已加入 `catalog.v1` 的协议。每个普通版本对应一条事件，负载是更新后的完整对象。合约包含该版本的规则、档位、资金费和路由。一次新增资产并上市合约时，先发布资产，再创建、配置和上市合约。
 
 ```protobuf
 message CatalogEvent {
@@ -140,15 +140,18 @@ CREATE INDEX catalog_events_pending
 
 正常在线实例默认持续订阅。离线回放用指定版本下载接口，不自动追随当前目录。客户端凭据通过部署密钥提供。生产者只授予 lightning-data 写权限，业务服务只读。
 
-| 建议模块 | 职责 |
-|---|---|
-| `config.rs`、`client.rs` | JSON 配置、端点切换、全量及历史下载 |
-| `subscriber.rs` | 分区消费、重连、去重、缺口补发 |
-| `snapshot.rs` | 不可变快照，按 ID、代码、撮合实例建立索引 |
-| `event.rs`、`handler.rs` | 统一事件和有序回调，处理交付失败 |
-| `status.rs` | 上报连接、版本、待处理事件及错误 |
+### 4.1 启用和接入
 
-接口示意。现有 Protobuf 消息已占用 `Catalog` 名称，运行时句柄建议叫 `CatalogClient`。
+先创建单分区 Topic。启动 lightning-data 时设置内部 gRPC 地址 `DATA_CATALOG_GRPC_ADDR`，将 `CATALOG_CONFIG` 指向上述 JSON 文件。发布端只读取 `catalog.redpanda`，未配置文件时仍在管理事务内保存事件，后续启用发布时从最早未确认版本开始发送。未启用期间要监测表增长。当前使用内网明文连接，尚未提供 TLS 和 SASL 配置。
+
+业务服务在 Cargo.toml 启用 `lightning-catalog = { workspace = true, features = ["live"] }`。在自己的 JSON 配置结构中声明 `catalog: lightning_catalog::CatalogConfig`，使用辅助 Tokio runtime 启动，保留句柄直到服务退出。未启用 live 的调用方可继续用原来的 `download`。
+
+| 文件 | 职责 |
+|---|---|
+| [mod.rs](../libs/catalog/src/live/mod.rs) 和 [client.rs](../libs/catalog/src/live/client.rs) | 配置、gRPC 端点切换、版本检查、历史下载和状态 |
+| [stream.rs](../libs/catalog/src/live/stream.rs) | 分区检查、offset 定位和消费 |
+| [snapshot.rs](../libs/catalog/src/live/snapshot.rs) | 不可变快照和索引 |
+| [workers.rs](../libs/catalog/src/live/workers.rs) | Handler、工作线程交接和后台回收 |
 
 ```rust
 let catalog = CatalogClient::start(config.catalog).await?;
@@ -157,6 +160,19 @@ let instrument = snapshot.instrument(instrument_id);
 let asset = snapshot.asset(asset_id);
 let assigned = snapshot.instruments_for_matcher(instance_id);
 ```
+
+需要独立工作线程的服务通过工厂函数生成本地表。下面的 `compile_table` 由业务服务实现，参数分别为完整快照和工作线程编号。
+
+```rust
+let (catalog, workers) = CatalogClient::start_with(
+    config.catalog, restored_version,
+    |s| WorkerGroup::new(s, worker_count, ring_capacity, compile_table),
+).await?;
+```
+
+- `restored_version = 0` 下载最新目录。指定历史版本时，返回初始句柄后后台才逐条补发。先启动工作线程消费更新，管理侧检查 `status().applied_version` 追到 `target_version` 并满足业务恢复要求后再报告就绪。仅下载历史快照使用 `CatalogClient::download_version(&config.catalog, version)`。
+- 将每个 `Worker` 移交对应工作线程。每轮批次之间调用一次 `poll()`，用 `current()` 借用当前表。需要定序的规则只能在业务指令指定的位置调用 `poll_at(version)`，返回 false 时不得用旧规则越过该指令。SDK 不生成定序指令。
+- 当前实现每版在后台构建完整快照和每线程所需的表。内存预算要包含双向队列中尚未使用或回收的表。慢线程会让该组下一版交付暂停，已有规则仍可读取。先停工作线程再调用 `catalog.shutdown().await`。
 
 普通服务通过 `ArcSwap` 发布不可变快照，一次请求只取一次快照，避免拼接不同版本。另提供 `instrument_by_symbol`、`asset_by_code`、`listed_instruments`、`status`、`download_version`。需要业务动作的服务在启动时注册初始化和变更处理器，先安装初始数据，再按序交付变化。回调运行在后台，可返回成功、稍后重试或拒绝并报告原因。SDK 不依赖 OMS、Aeron、撮合、强平或 WAL 实现。
 
@@ -187,8 +203,8 @@ sequenceDiagram
 
 - 令 V 为已经连续接收并成功交给本地处理器的目录版本。收到版本 ≤ V 时忽略重复，等于 V + 1 时校验并交付。大于 V + 1 时先补缺口，再处理这条消息。回调失败不得越过该事件。
 - 断线期间保留生效数据。从最后成功交付的下一 offset 续读。消费位点只代表 SDK 交付进度，关键业务重启还要依据自己的恢复位置补齐尚未生效的动作。
-- 新增内部 `GetCatalogEvents(after_version, through_version)`，按升序分页读取 PostgreSQL 事件，区间为左开右闭。现有 `GetCatalog(version)` 只能还原某一时刻的状态。需要执行每一条业务动作时必须使用事件历史或业务日志。
-- offset 过期、目录版本跳跃或切换数据源时，普通快照服务可重新执行“取 P → 全量下载 → 从 P 消费”。关键服务从最后已执行版本逐条恢复，历史缺失时暂停对应合约启用并报警，不直接跳到最新。
+- 新增内部 `GetCatalogEvents(after_version, through_version)`，按升序每页最多 128 条读取 PostgreSQL 事件，区间为左开右闭。现有 `GetCatalog(version)` 只能还原某一时刻的状态。需要执行每一条业务动作时必须使用事件历史或业务日志。
+- offset 过期、目录版本跳跃或切换数据源时，SDK 从已交付版本逐条恢复，offset 越界时先取新末尾再补历史并续读，历史缺失时暂停对应合约启用并报警，不直接跳到最新。
 - 每 30 秒由后台调用 `GetCatalogVersion`。即使最后一条事件丢失、之后无消息，也能发现落后。版本相同无需全量下载。发现落后时查发布延迟与消费进度，必要时走同一补发逻辑。
 - 首次启动无法取得可信快照或建立增量续读位置时，后台重试，实例暂不就绪。运行中 gRPC 断开仍可消费 Redpanda。Redpanda 断开时重连并用 gRPC 查缺补漏。两者同时断开时继续使用已生效版本，管理侧不得把未确认的关键更新标成完成。
 
@@ -305,17 +321,37 @@ SDK 提供 `snapshot()`、`version()`、`status()`。由服务管理接口暴露
 {
   "grpc_connected": true,
   "redpanda_connected": true,
+  "target_version": 105,
   "downloaded_version": 105,
   "delivered_version": 105,
   "applied_version": 104,
   "pending_updates": 1,
-  "last_update_time": "2026-12-15T10:30:00Z"
+  "last_update_time": {"secs_since_epoch": 1797330600, "nanos_since_epoch": 0},
+  "last_error": null
 }
 ```
 
-`downloaded_version` 表示已连续下载并校验的位置，`delivered_version` 表示已交付到全部相关目标的位置，`applied_version` 表示全部相关目标均已完成的连续位置。与本服务无关的事件可直接计为完成。另按需展示阻塞的合约、线程和错误原因。gRPC 使用短请求，连接状态按最近一次请求结果解释。发布端监控未发布事件数及最早未发布时间。
+`target_version` 是已观察到的最高版本，`pending_updates` 为它与 `applied_version` 的差。`downloaded_version` 表示已连续下载并校验的位置，`delivered_version` 表示已交付到全部相关目标的位置，`applied_version` 表示全部相关目标均已完成的连续位置。与本服务无关的事件可直接计为完成。另按需展示阻塞的合约、线程和错误原因。gRPC 使用短请求，连接状态按最近一次请求结果解释。发布端监控未发布事件数及最早未发布时间。
 
-### 实现及验收顺序
+### 复现 SDK 测试
+
+```sh
+cargo test --locked -p lightning-catalog --features live --lib
+cargo test --locked -p lightning-market-data --test catalog_api -- --ignored --nocapture
+```
+
+第二条使用有建库权限的测试 `DATABASE_URL`。指定 `CATALOG_TEST_CONFIG` 为测试 JSON 路径才能同时验证 Redpanda，测试会覆盖 gRPC 地址并启动独立 lightning-data。必须使用一次性独占 Topic，测试会主动注入重复及跳号事件。用完销毁测试 Topic。未指定时只测 PostgreSQL、管理 API 和 gRPC。
+
+### Linux 88 故障验证记录
+
+2026-12-15，独立 PostgreSQL 16、单节点 Redpanda v24.3.7。常规集成测试主动跳过版本 2、重复投递版本 3，两个订阅者都按顺序应用到版本 4。另用临时测试程序执行以下停启演练，常规测试不会操作 Docker。
+
+1. 两个实例将版本检查间隔设为 60 秒，另一个实例设为 100 毫秒。等到版本 4 全部生效，停止专用测试 broker。
+2. 通过管理接口新增测试资产并禁用。等待 6 秒，覆盖发布端 5 秒交付超时。检查数据库仍有两条未确认事件，短周期实例已通过 gRPC 追到版本 6，长周期实例仍在版本 4。
+3. 重启同一个 broker。首次排查发现重复处理连接错误并重设消费位置会拖延恢复。修复后，普通断线保留分区位置，后台等待水位时仍运行版本检查。此次从 Docker 启动命令返回到第一个工作线程应用版本 6 约 1.13 秒。两个实例均依次应用版本 5、6，与短周期实例的完整目录相同，未确认事件清零。
+4. 新增一条停牌事件，两个工作线程均应用版本 7。销毁测试容器与数据。以上为单次目录恢复观察值，不代表交易系统切换时延。
+
+### 后续验收清单
 
 1. **事件来源。** 增加事件表、历史补发 RPC 和发布任务。验证写入回滚、数据库提交后发布前退出、发布后标记前退出及发布者切换。无丢失，重复事件只应用一次。
 2. **统一 SDK。** 验证初次下载并发写入、两实例独立消费、断线、重复、跳号、保留期过期和最后一条事件未送达。恢复后比较目录版本与对象内容。

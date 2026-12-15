@@ -1551,10 +1551,17 @@ name = "lightning-catalog"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
+ "chrono",
+ "lightning-domain",
  "prost",
+ "rdkafka",
+ "rtrb",
  "serde",
+ "tokio",
  "tonic",
  "tonic-build",
+ "tracing",
 ]
 
 [[package]]
@@ -1677,6 +1684,8 @@ dependencies = [
  "lightning-model",
  "lightning-transport",
  "parking_lot",
+ "prost",
+ "rdkafka",
  "reqwest",
  "serde",
  "serde_json",
@@ -2605,6 +2614,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "slab",
+ "tokio",
 ]
 
 [[package]]

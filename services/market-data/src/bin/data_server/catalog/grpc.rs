@@ -16,6 +16,31 @@ fn status(e: Error) -> Status {
 
 #[tonic::async_trait]
 impl CatalogService for Service {
+    async fn get_catalog_events(
+        &self,
+        req: Request<EventRange>,
+    ) -> Result<Response<EventPage>, Status> {
+        use prost::Message;
+        let r = req.into_inner();
+        if r.after_version >= r.through_version || r.through_version > i64::MAX as u64 {
+            return Err(Status::invalid_argument("invalid event range"));
+        }
+        let rows=sqlx::query_as::<_,(i64,Vec<u8>)>("SELECT version,payload FROM catalog_events WHERE version > $1 AND version <= $2 ORDER BY version LIMIT 128")
+            .bind(r.after_version as i64).bind(r.through_version as i64).fetch_all(&self.0).await.map_err(|_|Status::internal("cannot load history"))?;
+        let mut events = Vec::new();
+        for (v, bytes) in rows {
+            let event = CatalogEvent::decode(bytes.as_slice())
+                .map_err(|_| Status::data_loss("invalid catalog event"))?;
+            if v as u64 != r.after_version + events.len() as u64 + 1 || event.version != v as u64 {
+                return Err(Status::data_loss("catalog history gap"));
+            }
+            events.push(event);
+        }
+        if events.is_empty() {
+            return Err(Status::not_found("catalog history unavailable"));
+        }
+        Ok(Response::new(EventPage { events }))
+    }
     async fn get_catalog_version(&self, _: Request<Empty>) -> Result<Response<Version>, Status> {
         Ok(Response::new(Version {
             version: store::head(&self.0).await.map_err(status)? as u64,

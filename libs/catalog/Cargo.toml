@@ -8,6 +8,21 @@ tonic.workspace = true
 prost.workspace = true
 serde.workspace = true
 anyhow.workspace = true
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
+rtrb = { workspace = true, optional = true }
+lightning-domain = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+
+[features]
+live = ["dep:tokio", "dep:tracing", "dep:arc-swap", "dep:rtrb", "dep:rdkafka", "dep:lightning-domain", "dep:chrono"]
+
+[dependencies.rdkafka]
+version = "0.39"
+default-features = false
+features = ["cmake-build", "tokio"]
+optional = true
 
 [build-dependencies]
 tonic-build.workspace = true

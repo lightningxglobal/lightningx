@@ -1,8 +1,11 @@
+mod outbox;
+use lightning_catalog::{CatalogEventType as Kind, catalog_event::Payload};
+pub(super) use outbox::{Config, publish};
 mod grpc;
 mod store;
 #[cfg(test)]
 mod tests;
-mod validate;
+use lightning_catalog::validate;
 
 use axum::{
     Json, Router,
@@ -113,6 +116,7 @@ async fn create_asset(State(db): State<PgPool>, Json(mut a): Json<Asset>) -> Res
     }
     a.created_at = now();
     store::save_asset(&mut tx, v, &a).await?;
+    outbox::append(&mut tx, v, Kind::AssetCreated, Payload::Asset(a.clone())).await?;
     tx.commit().await?;
     Ok(Json(json!({"version":v,"asset":a})))
 }
@@ -149,6 +153,17 @@ async fn update_asset(
     a.active = edit.active;
     validate::asset(&a)?;
     store::save_asset(&mut tx, v, &a).await?;
+    outbox::append(
+        &mut tx,
+        v,
+        if a.active {
+            Kind::AssetUpdated
+        } else {
+            Kind::AssetDisabled
+        },
+        Payload::Asset(a.clone()),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(json!({"version":v,"asset":a})))
 }
@@ -185,13 +200,14 @@ async fn create(State(db): State<PgPool>, Json(mut i): Json<Instrument>) -> Resu
     i.lifecycle = "PRELISTED".into();
     i.trading_mode = "HALTED".into();
     i.created_at = now();
-    persist(tx, v, i).await
+    persist(tx, v, i, Kind::InstrumentCreated).await
 }
 
 async fn persist(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     v: i64,
     mut i: Instrument,
+    kind: Kind,
 ) -> Result<Json<Value>> {
     i.current_revision = i
         .current_revision
@@ -199,6 +215,7 @@ async fn persist(
         .ok_or(Error::Conflict("revision exhausted"))?;
     i.effective_at = now();
     store::save(&mut tx, v, &i).await?;
+    outbox::append(&mut tx, v, kind, Payload::Instrument(i.clone())).await?;
     tx.commit().await?;
     Ok(Json(json!({"version":v,"instrument":i})))
 }
@@ -261,6 +278,20 @@ async fn change(db: PgPool, id: u16, edit: Change) -> Result<Json<Value>> {
     if i.lifecycle == "DELISTED" {
         return Err(Error::Conflict("delisted instrument"));
     }
+    let kind = match &edit {
+        Change::Edit(_) => Kind::InstrumentUpdated,
+        Change::Rules(_) => Kind::RulesUpdated,
+        Change::Tiers(_) => Kind::RiskTiersUpdated,
+        Change::Funding(_) => Kind::FundingUpdated,
+        Change::Action(op) => match op.as_str() {
+            "list" => Kind::InstrumentListed,
+            "halt" => Kind::InstrumentHalted,
+            "resume" => Kind::InstrumentResumed,
+            "close-only" => Kind::InstrumentCloseOnly,
+            "delist" => Kind::InstrumentDelisted,
+            _ => return Err(Error::Missing),
+        },
+    };
     match edit {
         Change::Edit(e) => {
             i.display_name = e.display_name;
@@ -303,7 +334,7 @@ async fn change(db: PgPool, id: u16, edit: Change) -> Result<Json<Value>> {
     {
         validate::rules(&i)?;
     }
-    persist(tx, v, i).await
+    persist(tx, v, i, kind).await
 }
 
 fn transition(i: &mut Instrument, op: &str) -> Result<()> {

@@ -7,6 +7,7 @@ service CatalogService {
   rpc GetInstruments(Version) returns (Instruments);
   rpc GetInstrument(Lookup) returns (Instrument);
   rpc GetCatalog(Version) returns (Catalog);
+  rpc GetCatalogEvents(EventRange) returns (EventPage);
   rpc GetCatalogVersion(Empty) returns (Version);
 }
 
@@ -114,3 +115,36 @@ message Funding {
   string impact_notional = 7;
   bool enabled = 8;
 }
+
+message CatalogEvent {
+  uint64 version = 1;
+  CatalogEventType event_type = 2;
+  oneof payload {
+    Instrument instrument = 3;
+    Asset asset = 4;
+  }
+}
+
+enum CatalogEventType {
+  CATALOG_EVENT_UNSPECIFIED = 0;
+  ASSET_CREATED = 1;
+  ASSET_UPDATED = 2;
+  ASSET_DISABLED = 3;
+  INSTRUMENT_CREATED = 10;
+  INSTRUMENT_UPDATED = 11;
+  INSTRUMENT_LISTED = 12;
+  INSTRUMENT_HALTED = 13;
+  INSTRUMENT_RESUMED = 14;
+  INSTRUMENT_CLOSE_ONLY = 15;
+  INSTRUMENT_DELISTED = 16;
+  RULES_UPDATED = 20;
+  RISK_TIERS_UPDATED = 21;
+  FUNDING_UPDATED = 22;
+}
+
+// Ascending page starting immediately after after_version, inclusive upper bound.
+message EventRange {
+  uint64 after_version = 1;
+  uint64 through_version = 2;
+}
+message EventPage { repeated CatalogEvent events = 1; }

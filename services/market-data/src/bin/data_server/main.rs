@@ -52,7 +52,8 @@ async fn main() -> anyhow::Result<()> {
         .map(|v| internal_addr(&v))
         .transpose()?;
     let pool = db::create_pool(&url).await?;
-    if grpc.is_some() || mgmt.is_some() {
+    let config = std::env::var_os("CATALOG_CONFIG");
+    if grpc.is_some() || mgmt.is_some() || config.is_some() {
         db::run_migrations(&pool).await?;
         catalog::init(&pool).await?;
     }
@@ -60,6 +61,10 @@ async fn main() -> anyhow::Result<()> {
         db: Arc::new(pool.clone()),
     };
     let mut servers = tokio::task::JoinSet::<anyhow::Result<()>>::new();
+    if let Some(path) = config {
+        let file: catalog::Config = serde_json::from_slice(&std::fs::read(path)?)?;
+        servers.spawn(catalog::publish(pool.clone(), file.catalog.redpanda));
+    }
     if let Some(addr) = mgmt {
         let token = std::env::var("DATA_MGMT_TOKEN")?;
         anyhow::ensure!(!token.trim().is_empty(), "empty management token");

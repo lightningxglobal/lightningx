@@ -1,5 +1,5 @@
+use crate::{Asset, Instrument};
 use anyhow::{Context, Result, ensure};
-use lightning_catalog::{Asset, Instrument};
 use lightning_domain::money::AmountAtoms;
 
 fn decimal(value: &str) -> Result<i64> {
@@ -47,6 +47,13 @@ pub fn asset(a: &Asset) -> Result<()> {
 }
 
 pub fn definition(i: &Instrument, assets: &[Asset]) -> Result<()> {
+    definition_with(i, |id| assets.iter().find(|a| a.asset_id == id && a.active))
+}
+
+pub(crate) fn definition_with<'a>(
+    i: &Instrument,
+    find: impl Fn(u32) -> Option<&'a Asset>,
+) -> Result<()> {
     ensure!(
         code(&i.symbol, 16) && !i.display_name.trim().is_empty(),
         "invalid symbol or display_name"
@@ -65,14 +72,9 @@ pub fn definition(i: &Instrument, assets: &[Asset]) -> Result<()> {
             && i.margin_asset_id == i.quote_asset_id,
         "invalid settlement or margin asset"
     );
-    let base = assets
-        .iter()
-        .find(|a| a.asset_id == i.underlying_asset_id && a.active)
-        .context("unknown or disabled underlying")?;
+    let base = find(i.underlying_asset_id).context("unknown or disabled underlying")?;
     ensure!(
-        assets
-            .iter()
-            .any(|a| a.asset_id == i.quote_asset_id && a.active && a.code == "USDT"),
+        find(i.quote_asset_id).is_some_and(|a| a.code == "USDT"),
         "active USDT required"
     );
     ensure!(

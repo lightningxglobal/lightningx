@@ -516,6 +516,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/059_instrument_id_batch3.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "060_tiered_tables",
+        include_str!("../../../migrations/060_tiered_tables.sql"),
+    )
+    .await?;
     Ok(())
 }
 

@@ -15,6 +15,7 @@ use std::{
 const OPEN: u8 = 0;
 const CLOSE_ONLY: u8 = 1;
 const HALTED: u8 = 2;
+const BLOCKED: u8 = 3;
 // Invalid wire TIF, preserving the original two bits. An old decoder also
 // rejects it, but reports a different reason. Do not mix protocols in a pair.
 const REJECTED: u8 = 0x80;
@@ -59,8 +60,13 @@ impl Gate {
     }
 
     #[inline]
-    fn mark(mode: u8, tif: &mut u8, reducing: bool) {
-        if *tif <= 3 && (mode != CLOSE_ONLY || !reducing) {
+    fn mark(mode: u8, tif: &mut u8, forced: bool, reducing: bool) {
+        let allowed = match mode {
+            CLOSE_ONLY => forced || reducing,
+            HALTED => forced,
+            _ => false,
+        };
+        if *tif <= 3 && !allowed {
             *tif |= REJECTED;
         }
     }
@@ -72,10 +78,10 @@ impl Gate {
             return;
         }
         const PRICE: usize = std::mem::offset_of!(NewOrderRequest, price_ticks);
-        let reducing = NewOrderRequest::body_is_liquidation_ioc(body)
-            || (body[REDUCE] == 1
-                && i64::from_le_bytes(body[PRICE..PRICE + 8].try_into().unwrap()) > 0);
-        Self::mark(mode, &mut body[TIF], reducing);
+        let forced = NewOrderRequest::body_is_liquidation_ioc(body);
+        let reducing =
+            body[REDUCE] == 1 && i64::from_le_bytes(body[PRICE..PRICE + 8].try_into().unwrap()) > 0;
+        Self::mark(mode, &mut body[TIF], forced, reducing);
     }
 
     #[inline]
@@ -84,8 +90,9 @@ impl Gate {
         if mode == OPEN {
             return;
         }
-        let reducing = req.is_liquidation_ioc() || (req.reduce_only == 1 && req.price_ticks > 0);
-        Self::mark(mode, &mut req.time_in_force, reducing);
+        let reducing = req.reduce_only == 1 && req.price_ticks > 0;
+        let forced = req.is_liquidation_ioc();
+        Self::mark(mode, &mut req.time_in_force, forced, reducing);
     }
 }
 
@@ -136,10 +143,11 @@ pub async fn start(
                     match i.trading_mode.as_str() {
                         "OPEN" => OPEN,
                         "CLOSE_ONLY" => CLOSE_ONLY,
-                        _ => HALTED,
+                        "HALTED" => HALTED,
+                        _ => BLOCKED,
                     }
                 }
-                _ => HALTED,
+                _ => BLOCKED,
             };
             gate.mode.store(mode, Ordering::Release);
             gate.version.store(snapshot.version(), Ordering::Release);
@@ -214,6 +222,30 @@ mod tests {
         let mut forced = req.with_forced_liquidation();
         gate.mark_order(&mut forced);
         assert_eq!(forced.time_in_force, 1);
+        for (mode, order, reject) in [
+            (HALTED, forced, false),
+            (HALTED, req, true),
+            (
+                HALTED,
+                NewOrderRequest {
+                    time_in_force: 0,
+                    ..forced
+                },
+                true,
+            ),
+            (BLOCKED, forced, true),
+        ] {
+            gate.mode.store(mode, Ordering::Release);
+            let mut order = order;
+            let mut bytes = [0; 72];
+            lightning_transport::wire::sbe::encode_new_order(&order, &mut bytes).unwrap();
+            let mut raw: [u8; 64] = bytes[8..].try_into().unwrap();
+            gate.mark_raw(&mut raw);
+            gate.mark_order(&mut order);
+            assert_eq!(raw[TIF], order.time_in_force);
+            assert_eq!(denied(raw[TIF]), reject);
+        }
+        gate.mode.store(CLOSE_ONLY, Ordering::Release);
         let mut wire = [0; 72];
         lightning_transport::wire::sbe::encode_new_order(&req, &mut wire).unwrap();
         let mut body: [u8; 64] = wire[8..].try_into().unwrap();

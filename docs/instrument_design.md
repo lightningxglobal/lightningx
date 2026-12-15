@@ -86,7 +86,7 @@ erDiagram
 |---|---|
 | OPEN | 按交易规则下单、撤单 |
 | CLOSE_ONLY | 只允许减少已有仓位的限价单及撤单，OMS 校验可平数量 |
-| HALTED | 暂停新单，允许撤单 |
+| HALTED | 暂停客户新单，允许撤单。交易版本兼容时仍允许 OMS 专用强平 IOC |
 
 下市前处理存量委托、持仓和结算。状态切换由管理流程明确执行，撮合状态机不读取本机挂钟自行切换。合约原有 `active` 在迁移完成后退出使用。
 
@@ -339,7 +339,7 @@ flowchart LR
 - [062_instrument_catalog.sql](../migrations/062_instrument_catalog.sql) 在过渡期保留 symbols 分配器、存量 ID 和外键。assets 和 instruments 按对象与目录版本追加，规则、风险分档、资金费、路由按 [catalog.proto](../libs/catalog/proto/catalog.proto) 类型共同存入单个合约版本的 JSONB。第 2 节为逻辑模型。回读历史目录时按对象取不晚于目标版本的最后记录。
 - 首次启动按现有 BTC、ETH、SOL 规则导入，保留可取得的状态和费率，不猜测未配置的撮合实例、风险档位和资金费规则。其他旧 ID 仍保留在兼容字典中。核对部署覆盖项并补齐配置后再使用。
 - pub-gateway 持续接收变更。交易侧确认后，通过 JSON 中的 `public_catalog_version` 在线发布整版，逐台核对响应 version。详见 [docs/catalog_design.md](catalog_design.md) 第 4.2 节。
-- **目录状态只表达管理目标。** 当前 OMS、撮合、私有网关、liquidator 等尚未统一改为执行目录规则。运营人员仍需单独完成交易侧停牌、撤单、清仓、结算和版本切换。仅调用 halt 或 delist 不会停止交易进程，调用 list 也不会自动开通新合约。安全操作顺序是先协调交易侧，再切换客户可见目录。动态通知、全链路规则执行和恢复包接入按第 5 节后续实施。
+- **交易准入与公开展示分别生效。** 分拆部署的私有网关、OMS、撮合和 liquidator 各自跟踪目录，生效时间可能不同。停牌不会自动清理挂单、持仓和在途结算。已批准且规则兼容的停牌合约保留专用强平 IOC。新上市合约需要先确认交易版本和路由，再切换公开版本。详见 [catalog_design.md](catalog_design.md)。
 
 ### 6.7 构建与验收
 

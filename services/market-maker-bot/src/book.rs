@@ -38,6 +38,7 @@ pub fn batch_id(orders: &[(String, Level)]) -> &str {
 pub struct Book {
     orders: BTreeMap<String, Order>,
     batches: BTreeMap<String, Batch>,
+    last_grid: Option<crate::catalog::Grid>,
     last_prices: Option<(i64, i64)>,
     dirty: bool,
     waiting_since: Option<Instant>,
@@ -76,18 +77,37 @@ impl Book {
         let retry_due = self
             .retry_after
             .is_some_and(|until| Instant::now() >= until);
-        if !self.dirty && !retry_due && self.last_prices == prices {
+        let grid = pair.market.grid();
+        if !self.dirty && !retry_due && self.last_prices == prices && self.last_grid == grid {
             return Ok(None);
         }
         if retry_due {
             self.retry_after = None;
         }
         self.dirty = false;
+        self.last_grid = grid;
         self.last_prices = prices;
         let levels = prices
             .map(|(bid, ask)| pair.ladder(bid, ask))
             .unwrap_or_default();
         Ok(self.diff(&levels, seq))
+    }
+
+    pub fn can_continue_placing(&mut self, pair: &Pair) -> bool {
+        if self.last_grid == pair.market.grid() {
+            return true;
+        }
+        self.batches.retain(|_, batch| {
+            if batch.sent_at.is_some() {
+                return true;
+            }
+            for client in &batch.clients {
+                self.orders.remove(client);
+            }
+            false
+        });
+        self.dirty = true;
+        false
     }
 
     pub fn timed_out(&self) -> bool {

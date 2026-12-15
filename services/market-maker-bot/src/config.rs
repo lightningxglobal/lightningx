@@ -1,6 +1,6 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use external_data::Market;
-use lightning_domain::{money::AmountAtoms, symbol_rules::SymbolRules};
+use lightning_domain::money::AmountAtoms;
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -10,6 +10,7 @@ pub struct Config {
     #[serde(default)]
     pub auth_mode: market_maker_bot::AuthMode,
     pub external_data_url: String,
+    pub public_gateway_url: String,
     pub gateway_url: String,
     pub poll_ms: u64,
     pub max_age_ms: u64,
@@ -19,6 +20,8 @@ pub struct Config {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pair {
+    #[serde(skip)]
+    pub market: crate::catalog::Market,
     pub external: Market,
     pub symbol: String,
     pub step_ticks: i64,
@@ -64,24 +67,12 @@ impl Config {
                 "invalid source for {}",
                 p.symbol
             );
-            let rules = SymbolRules::try_for_symbol(&p.symbol)
-                .with_context(|| format!("unknown symbol {}", p.symbol))?;
+            ensure!(!p.symbol.trim().is_empty(), "empty target");
             ensure!(
-                p.levels_per_side > 0,
-                "levels_per_side must be positive for {}",
+                p.levels_per_side > 0 && p.step_ticks > 0 && p.quantity.atoms() > 0,
+                "invalid ladder for {}",
                 p.symbol
             );
-            ensure!(
-                p.step_ticks > 0
-                    && p.step_ticks
-                        <= i64::MAX / rules.price_tick_atoms / i64::from(p.levels_per_side),
-                "invalid step_ticks for {}",
-                p.symbol
-            );
-            rules
-                .quantity_atoms_to_lots(p.quantity)
-                .map_err(anyhow::Error::msg)
-                .with_context(|| format!("invalid quantity for {}", p.symbol))?;
         }
         Ok(cfg)
     }
@@ -89,7 +80,11 @@ impl Config {
 
 #[cfg(test)]
 pub fn example() -> Config {
-    Config::parse(include_str!("../example.json")).unwrap()
+    let mut cfg = Config::parse(include_str!("../example.json")).unwrap();
+    for pair in &mut cfg.pairs {
+        pair.market = crate::catalog::test_market();
+    }
+    cfg
 }
 
 #[test]
@@ -97,8 +92,8 @@ fn invalid_settings_fail_before_trading() {
     let sample = include_str!("../example.json");
     for (from, to) in [
         ("ETH_USDT", "BTC_USDT"),
-        ("BTC_USDT", "UNKNOWN"),
-        ("0.001", "0.00000001"),
+        ("BTC_USDT", ""),
+        ("0.001", "0"),
         ("step_ticks\": 1", "step_ticks\": 0"),
         ("levels_per_side\": 20", "levels_per_side\": 0"),
         ("poll_ms\": 25", "poll_ms\": 0"),

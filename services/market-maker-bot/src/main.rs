@@ -1,3 +1,4 @@
+mod catalog;
 use anyhow::{Context, Result};
 use std::{env, time::Duration};
 use tokio::{sync::watch, time::timeout};
@@ -31,6 +32,13 @@ async fn main() -> Result<()> {
     let path = env::var("MARKET_MAKER_BOT_CONFIG")?;
     let cfg = Config::parse(&std::fs::read_to_string(path)?)?;
     let credentials = cfg.auth_mode.from_env("MARKET_MAKER_BOT")?;
+    crate::catalog::subscribe(
+        &cfg.public_gateway_url,
+        cfg.pairs
+            .iter()
+            .map(|p| (p.symbol.clone(), p.market.clone()))
+            .collect(),
+    )?;
     let mut feed = feed::subscribe(&cfg)?;
     let (stop, stopping) = watch::channel(false);
     let run = gateway::run(&cfg, &credentials, &mut feed, stopping);

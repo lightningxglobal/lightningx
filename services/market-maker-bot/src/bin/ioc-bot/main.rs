@@ -1,9 +1,11 @@
+#[path = "../../catalog.rs"]
+mod catalog;
 mod protocol;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use external_data::websocket::{connect, send_text};
 use fastwebsockets::OpCode;
-use lightning_domain::{money::AmountAtoms, symbol_rules::SymbolRules};
+use lightning_domain::money::AmountAtoms;
 use lightning_transport::wire::ws_sbe;
 use serde::Deserialize;
 use serde_json::json;
@@ -28,12 +30,21 @@ struct Config {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cfg: Config = serde_json::from_str(&fs::read_to_string(env::var("IOC_BOT_CONFIG")?)?)?;
-    let rules = SymbolRules::try_for_symbol(&cfg.symbol).context("unknown symbol")?;
-    rules
-        .quantity_atoms_to_lots(AmountAtoms::from_decimal_str(&cfg.quantity)?)
-        .map_err(anyhow::Error::msg)?;
+    ensure!(
+        AmountAtoms::from_decimal_str(&cfg.quantity)?.atoms() > 0 && !cfg.symbol.trim().is_empty(),
+        "invalid IOC target"
+    );
+    let mut gate = protocol::Gate::default();
+    crate::catalog::subscribe(
+        &format!("http://127.0.0.1:{}", cfg.public_port),
+        vec![(cfg.symbol.clone(), gate.market.clone())],
+    )?;
     let credentials = cfg.auth_mode.from_env("IOC_BOT")?;
-    let mut private = connect(&format!("ws://127.0.0.1:{}/api/pri/v1/ws", cfg.private_port)).await?;
+    let mut private = connect(&format!(
+        "ws://127.0.0.1:{}/api/pri/v1/ws",
+        cfg.private_port
+    ))
+    .await?;
     send_text(&mut private, &credentials.ws()?.to_string()).await?;
     let auth = private.read_frame().await?;
     ensure!(
@@ -46,7 +57,6 @@ async fn main() -> Result<()> {
         &json!({"type":"subscribe","channels":[format!("depth.{}",cfg.symbol)]}).to_string(),
     )
     .await?;
-    let mut gate = protocol::Gate::default();
     let mut seq = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
     let mut next = Instant::now();
     loop {

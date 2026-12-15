@@ -1,8 +1,8 @@
-use serde_json::json;
 use super::*;
 use crate::config::example as config;
 use lightning_model::OrderStatus::*;
 use serde_json::Value;
+use serde_json::json;
 const BID: i64 = 5_000_000_000_000;
 const TICK: i64 = 1_000_000;
 
@@ -279,4 +279,31 @@ fn measures_first_open_and_each_accepted_entry_even_when_ack_arrives_last() {
     );
     assert!(handle(&mut books, &reply).unwrap().is_none());
     assert!(handle(&mut books, &open).unwrap().is_none());
+}
+
+#[test]
+fn halt_between_batches_preserves_only_sent_orders() {
+    let mut cfg = config();
+    let pair = &mut cfg.pairs[0];
+    pair.levels_per_side = 21;
+    let mut book = Book::default();
+    let mut seq = 1;
+    let request = book
+        .reconcile(pair, Some((BID, BID + TICK)), &mut seq)
+        .unwrap()
+        .unwrap();
+    let frames = protocol::frames(pair, request);
+    book.sent(
+        frames[0]["batch_id"].as_str().unwrap(),
+        std::time::Instant::now(),
+    );
+    pair.market = Default::default();
+    assert!(!book.can_continue_placing(pair));
+    assert!(!book.pending_batch(frames[1]["batch_id"].as_str().unwrap()));
+    handle(std::slice::from_mut(&mut book), &placed(&frames[0])).unwrap();
+    let cancel = book.reconcile(pair, None, &mut seq).unwrap().unwrap();
+    assert_eq!(
+        encode(pair, cancel)["order_ids"].as_array().unwrap().len(),
+        40
+    );
 }

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 #[derive(Default)]
 pub struct Gate {
+    pub market: crate::catalog::Market,
     pending: Option<String>,
     sell: bool,
 }
@@ -16,10 +17,15 @@ impl Gate {
         }
         let price =
             ws_sbe::decode_best_price(depth, !self.sell).filter(|p| p.is_finite() && *p > 0.0)?;
-        let rules = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(symbol)?;
-        let price = rules
-            .ticks_to_price_atoms(rules.price_to_ticks(price).ok()?)
-            .ok()?;
+        use lightning_domain::money::AmountAtoms;
+        let grid = self.market.grid()?;
+        let price = AmountAtoms::from_f64_round(price).ok()?;
+        if !grid.allows(
+            price.atoms(),
+            AmountAtoms::from_decimal_str(qty).ok()?.atoms(),
+        ) {
+            return None;
+        }
         let side = if self.sell { "sell" } else { "buy" };
         self.pending = Some(id.to_owned());
         Some(json!({"type":"place_orders","batch_id":id,"orders":[{
@@ -86,7 +92,10 @@ mod tests {
 
     #[test]
     fn partial_fill_waits_for_current_cancel() {
-        let mut gate = Gate::default();
+        let mut gate = Gate {
+            market: crate::catalog::test_market(),
+            ..Default::default()
+        };
         let depth = ws_sbe::encode_depth(1, "BTC_USDT", &[(99., 1.)], &[(4683002.0 * 0.01, 1.)]);
         let id = "0000000000000001";
         let first = gate.place(&depth, id, "BTC_USDT", "2").unwrap();
@@ -115,7 +124,10 @@ mod tests {
     #[test]
     fn filled_or_zero_fill_cancel_releases_exactly_one_order() {
         let depth = ws_sbe::encode_depth(1, "BTC_USDT", &[(99., 1.)], &[(100., 1.)]);
-        let mut gate = Gate::default();
+        let mut gate = Gate {
+            market: crate::catalog::test_market(),
+            ..Default::default()
+        };
         let id = "0000000000000001";
         gate.place(&depth, id, "BTC_USDT", "0.001").unwrap();
         let mut ack = vec![0; 49];
@@ -146,7 +158,10 @@ mod tests {
 
     #[test]
     fn empty_ask_skips_and_rejection_stops() {
-        let mut gate = Gate::default();
+        let mut gate = Gate {
+            market: crate::catalog::test_market(),
+            ..Default::default()
+        };
         assert!(
             gate.place(
                 &ws_sbe::encode_depth(1, "BTC_USDT", &[], &[]),
@@ -160,4 +175,12 @@ mod tests {
         gate.place(&depth, "a", "BTC_USDT", "2").unwrap();
         assert!(gate.receive(&update("a", OrderStatus::Rejected)).is_err());
     }
+}
+
+#[test]
+fn missing_rules_do_not_start_an_ioc() {
+    let depth = ws_sbe::encode_depth(1, "BTC_USDT", &[], &[(50000., 1.)]);
+    let mut gate = Gate::default();
+    assert!(gate.place(&depth, "a", "BTC_USDT", "0.001").is_none());
+    assert!(gate.pending.is_none());
 }

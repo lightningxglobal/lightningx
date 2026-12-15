@@ -1,8 +1,4 @@
 use crate::config::Pair;
-use lightning_domain::{
-    money::AmountAtoms,
-    symbol_rules::{SymbolRules, validate_order_shape},
-};
 use lightning_model::Side;
 
 pub type Level = (Side, i64);
@@ -16,23 +12,15 @@ impl Pair {
         if bid <= 0 || ask <= bid {
             return None;
         }
-        let tick = SymbolRules::for_symbol(&self.symbol).price_tick_atoms;
-        let step = self.step_ticks * tick;
+        let grid = self.market.grid()?;
+        let tick = grid.tick;
+        let step = self.step_ticks.checked_mul(tick)?;
         let bid = bid / tick * tick;
         let ask = ((ask - 1) / tick + 1).checked_mul(tick)?;
         let depth = i64::from(self.levels_per_side);
-        let span = (depth - 1) * step;
-        if bid <= span || ask.checked_add(span).is_none() {
-            return None;
-        }
-
-        if validate_order_shape(
-            &self.symbol,
-            "limit",
-            Some(AmountAtoms::from_atoms(bid - span)),
-            self.quantity,
-        )
-        .is_err()
+        let span = (depth - 1).checked_mul(step)?;
+        let qty = self.quantity.atoms();
+        if bid <= span || !grid.allows(bid - span, qty) || !grid.allows(ask.checked_add(span)?, qty)
         {
             return None;
         }
@@ -64,4 +52,14 @@ fn outward_rounding_and_configured_spacing() {
     for (bid, ask) in [(0, 1), (BID, BID), (TICK, 2 * TICK), (BID, i64::MAX)] {
         assert!(cfg.pairs[0].ladder(bid, ask).is_empty());
     }
+}
+
+#[test]
+fn no_quotes_until_public_rules_arrive() {
+    let cfg = crate::config::Config::parse(include_str!("../example.json")).unwrap();
+    assert!(
+        cfg.pairs[0]
+            .ladder(5_000_000_000_000, 5_001_000_000_000)
+            .is_empty()
+    );
 }

@@ -151,6 +151,9 @@ async fn send_changes<W: tokio::io::AsyncWrite + Unpin>(
         if let Some(request) = book.reconcile(pair, prices, &mut state.seq)? {
             let placing = matches!(request, crate::book::Command::Place { .. });
             for payload in protocol::frames(pair, request) {
+                if placing && !book.can_continue_placing(pair) {
+                    break;
+                }
                 let frame = Frame::text(serde_json::to_vec(&payload)?.into());
                 let sent = std::time::Instant::now();
                 timeout(Duration::from_secs(2), writer.write_frame(frame)).await??;

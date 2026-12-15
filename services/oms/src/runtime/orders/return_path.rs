@@ -87,14 +87,19 @@ impl OrderUpdateFence {
 }
 
 pub(crate) enum OmsReturnEvent {
-    Order(OrderUpdateMsg),
+    Order(OrderUpdateMsg, i64),
     Trade(SettleTradeEntry),
 }
 
 impl OmsReturnEvent {
+    #[cfg(test)]
+    pub(crate) fn order(msg: OrderUpdateMsg) -> Self {
+        Self::Order(msg, 0)
+    }
+
     pub(crate) fn user_id(&self) -> i64 {
         match self {
-            Self::Order(msg) => msg.participant_id as i64,
+            Self::Order(msg, _) => msg.participant_id as i64,
             Self::Trade(trade) => trade.maker_uid,
         }
     }

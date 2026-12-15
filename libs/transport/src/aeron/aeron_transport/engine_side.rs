@@ -380,7 +380,7 @@ pub struct AeronOrderUpdatePublisher {
     pub(super) client: Arc<AeronClient>,
     required: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     source: u8,
-    pending: std::collections::VecDeque<OrderUpdateMsg>,
+    pending: std::collections::VecDeque<(OrderUpdateMsg, crate::trace::UpdateStamp)>,
     pub(super) publisher: aeron_wrapper::Publisher,
 }
 
@@ -391,8 +391,9 @@ impl AeronOrderUpdatePublisher {
     }
     pub fn require_delivery(&mut self, pending: std::sync::Arc<std::sync::atomic::AtomicBool>) { self.required = Some(pending); }
     pub fn flush_pending(&mut self) -> bool {
-        while let Some(msg) = self.pending.front() {
+        while let Some((msg, stamp)) = self.pending.front() {
             if !try_required(&self.publisher, 80, |buf| { sbe::encode_order_update(msg, buf).unwrap(); }) { return false; }
+            stamp.committed();
             self.pending.pop_front();
         }
         true
@@ -400,8 +401,9 @@ impl AeronOrderUpdatePublisher {
     pub fn delivery_required(&self) -> bool { self.required.is_some() }
     /// Retry the answers that Aeron could not take, oldest first, without waiting.
     pub fn flush_backlog(&mut self) {
-        while let Some(msg) = self.pending.front() {
+        while let Some((msg, stamp)) = self.pending.front() {
             if !try_required_soft(&self.publisher, 80, |buf| { sbe::encode_order_update(msg, buf).unwrap(); }) { return; }
+            stamp.committed();
             self.pending.pop_front();
         }
     }
@@ -431,23 +433,34 @@ impl OrderUpdatePublisher for AeronOrderUpdatePublisher {
     }
 
     fn publish(&mut self, msg: &OrderUpdateMsg) -> Result<(), TransportError> {
+        self.publish_traced(msg, &mut crate::trace::UpdateTrace::new(0))
+    }
+}
+
+impl AeronOrderUpdatePublisher {
+    pub fn publish_traced(&mut self, msg: &OrderUpdateMsg, trace: &mut crate::trace::UpdateTrace) -> Result<(), TransportError> {
         use tracing::info;
         // Stamp at delivery so captures and deterministic journal replay retain
         // the same bytes as historical logs. Buffered retries keep this source.
+        let stamp = trace.take(msg);
         let tagged = msg.with_source(self.source);
         let msg = &tagged;
         if let Some(blocked) = &self.required {
             if !self.pending.is_empty() || !try_required(&self.publisher, 80, |buf| { sbe::encode_order_update(msg, buf).unwrap(); }) {
-                self.pending.push_back(*msg);
+                self.pending.push_back((*msg, stamp));
                 blocked.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                stamp.committed();
             }
             return Ok(());
         }
         // Never spin on back-pressure: keep the answer, in order, and retry on the next call.
         self.flush_backlog();
         if !self.pending.is_empty() || !try_required_soft(&self.publisher, 80, |buf| { sbe::encode_order_update(msg, buf).unwrap(); }) {
-            self.pending.push_back(*msg);
+            self.pending.push_back((*msg, stamp));
             if self.pending.len() == 65_536 { info!("[AeronOrderUpdatePublisher] {} answers are waiting for the consumer", self.pending.len()); }
+        } else {
+            stamp.committed();
         }
         Ok(())
     }

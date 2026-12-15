@@ -130,6 +130,24 @@ fn key(route: RequestRoute) -> SessionKey {
     )
 }
 
+// Only the submitting connection owns the first reply's timing.
+fn delivery_trace(target: &ReplyTarget, route: RequestRoute, id: i64) -> i64 {
+    match target {
+        ReplyTarget::Session(origin) if key(*origin) == key(route) => id,
+        _ => 0,
+    }
+}
+
+fn reply_trace(id: i64, taken: bool, payload: &[u8], timings: bool) -> i64 {
+    if timings {
+        if taken && payload.first() == Some(&lightning_transport::wire::ws_sbe::ORDER_SUBMITTED) {
+            return id;
+        }
+        return 0;
+    }
+    if taken { 0 } else { id }
+}
+
 struct Session {
     user: i64,
     direct: WsReplySender,
@@ -407,7 +425,11 @@ fn run_reply_sender(
                     .with_trace_id(packet.trace_id);
                 match output.publication.publish(&frame) {
                     Ok(()) => {
-                        trace::record(trace::MS_OMS_REPLY_SENT, packet.trace_id);
+                        if packet.trace_id != 0 {
+                            let ack = trace::order_timings()
+                                && packet.payload.first() == Some(&lightning_transport::wire::ws_sbe::ORDER_SUBMITTED);
+                            trace::record(if ack { trace::MS_OMS_ACK_SENT } else { trace::MS_OMS_REPLY_SENT }, packet.trace_id);
+                        }
                         output.disconnected_since = None;
                         output.pending.pop_front();
                         did_work = true;
@@ -490,7 +512,7 @@ fn run_reply_sender(
                 output.pending.push_back(Packet {
                     kind: reply.kind,
                     route,
-                    trace_id: reply.trace_id,
+                    trace_id: delivery_trace(&reply.target, route, reply.trace_id),
                     payload: if routes.is_empty() {
                         std::mem::take(&mut reply.payload)
                     } else {
@@ -715,9 +737,8 @@ async fn run_worker(
                         Packet {
                             kind: FrameKind::RequestReply,
                             route,
+                            trace_id: reply_trace(packet.trace_id, trace_taken, &payload, trace::order_timings()),
                             payload,
-                            // An order in the engine's hands is answered by the engine's reply.
-                            trace_id: if trace_taken { 0 } else { packet.trace_id },
                         },
                     );
                 }
@@ -730,6 +751,19 @@ async fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_admitted_single_orders_link_their_ack_and_origin() {
+        use lightning_transport::wire::ws_sbe::{ORDER_SUBMITTED, ORDERS_PLACED};
+        assert_eq!(reply_trace(42, true, &[ORDER_SUBMITTED], true), 42);
+        assert_eq!(reply_trace(42, false, &[ORDER_SUBMITTED], true), 0);
+        assert_eq!(reply_trace(42, false, &[ORDERS_PLACED], true), 0);
+        assert_eq!(reply_trace(42, true, &[ORDER_SUBMITTED], false), 0);
+        let origin = RequestRoute::new(1, 1, 9, 1, 5).unwrap();
+        let second = RequestRoute::new(1, 1, 10, 1, 5).unwrap();
+        assert_eq!(delivery_trace(&ReplyTarget::Session(origin), origin, 42), 42);
+        assert_eq!(delivery_trace(&ReplyTarget::Session(origin), second, 42), 0);
+    }
 
     #[test]
     fn shard_lanes_cover_all_workers() {

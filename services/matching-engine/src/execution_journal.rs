@@ -3,7 +3,7 @@ use lightning_transport::aeron::aeron_channels::TRADE_STREAM;
 use lightning_transport::aeron::aeron_transport::{AeronOrderUpdatePublisher, AeronTradePublisher};
 use lightning_transport::wire::sbe::{self, TradeNotification};
 use lightning_transport::{
-    InboundMsg, OrderUpdateMsg, OrderUpdatePublisher, TradePublisher, TransportError,
+    InboundMsg, OrderUpdateMsg, TradePublisher, TransportError,
 };
 
 pub enum Event {
@@ -31,11 +31,12 @@ impl Event {
         &self,
         order_publishers: &mut [AeronOrderUpdatePublisher],
         trade_publisher: &mut AeronTradePublisher,
+        trace: &mut lightning_transport::trace::UpdateTrace,
     ) -> Result<(), TransportError> {
         match self {
             Self::OrderUpdate(stream, message) => {
                 let index = super::response_stream_index(*stream, order_publishers.len());
-                order_publishers[index].publish(message)
+                order_publishers[index].publish_traced(message, trace)
             }
             Self::Trade(trade) => trade_publisher.publish(trade),
         }

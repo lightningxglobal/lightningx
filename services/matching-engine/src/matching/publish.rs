@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) use lightning_transport::trace::UpdateTrace;
 
 pub(crate) fn publish_order_update(
     publishers: &mut [AeronOrderUpdatePublisher],
@@ -8,6 +9,7 @@ pub(crate) fn publish_order_update(
     live: bool,
     epoch: i64,
     capture: &mut Option<Vec<ExecutionEvent>>,
+    trace: &mut UpdateTrace,
 ) {
     // Journal-replay / standby mode: state is being rebuilt or shadowed,
     // nothing leaves the process — and the per-stream sequence must not
@@ -26,7 +28,7 @@ pub(crate) fn publish_order_update(
     if let Some(events) = capture {
         events.push(ExecutionEvent::OrderUpdate(stream_id, sequenced));
     } else if live {
-        let _ = publishers[idx].publish(&sequenced);
+        let _ = publishers[idx].publish_traced(&sequenced, trace);
     }
 }
 

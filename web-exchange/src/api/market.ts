@@ -157,6 +157,7 @@ export async function getIndex(symbol: string): Promise<Dec | null> {
 }
 
 export async function getFunding(symbol: string): Promise<FundingRates> {
+  if (rust) return native.funding(symbol)
   return fundingFromWire(await request('GET', `${MARKET}/funding?${sym(symbol)}`))
 }
 
@@ -271,7 +272,7 @@ export interface FundingRound {
   settledRate: Dec
   settledAtNs: bigint
   /** 覆盖率，千分比（0–1000，1000 即 100%）。 */
-  coverage: bigint
+  coverage: bigint | null
   /** 降级轮次：按零溢价结算。 */
   degraded: boolean
   /** 在定价期限内没有等到可用的标记价，没有结算价。 */
@@ -334,6 +335,7 @@ export type FetchFundingHistory = (symbol: string, q?: FundingHistoryQuery) => P
 
 export const getFundingHistory: FetchFundingHistory = async (symbol, q = {}) => {
   if (q.cursor !== undefined && (q.fromNs !== undefined || q.untilNs !== undefined)) throw new Error('cursor cannot be combined with from_ns/until_ns')
+  if (rust) return native.fundingHistory(symbol,q)
   let query = sym(symbol)
   if (q.cursor !== undefined) query += `&cursor=${encodeURIComponent(q.cursor)}`
   if (q.fromNs !== undefined) query += `&from_ns=${q.fromNs.toString()}`

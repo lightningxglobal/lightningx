@@ -1,3 +1,4 @@
+import {defaultLeverages} from '../../api/rust/market'
 // 本合约在交易页里的「账户视角」：结算资产、可用、仓位行、杠杆、风险参数。下单区、底部页签、风险条共用。
 import type { Dec, Position, RiskRow } from '../../api/accountRead'
 import type { RiskParamsItem } from '../../api/riskParams'
@@ -39,6 +40,7 @@ export function useSymbolAccount(sym: SymbolInfo): SymbolAccountView {
   const riskRow = data.balance.data?.risk.find((r) => r.asset === asset) ?? null
   const position = data.positions.data?.positions.find((p) => p.symbol === sym.symbol) ?? null
   const positionsKnown = data.positions.data !== null
-  const leverage = position !== null ? BigInt(position.leverage) : positionsKnown && risk !== null ? BigInt(risk.defaultLeverage) : null
+  const fallback = defaultLeverages.get(sym.symbol)
+  const leverage = position !== null ? BigInt(position.leverage) : positionsKnown && risk !== null ? BigInt(risk.defaultLeverage) : positionsKnown && fallback ? BigInt(fallback) : null
   return { base, quote, asset, risk, riskRow, position, positionsKnown, leverage, holding: position !== null && position.net.value !== 0n, money: moneyOf(risk?.assetScale ?? DEFAULT_ASSET_SCALE) }
 }

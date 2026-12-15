@@ -1,3 +1,4 @@
+import {rust} from '../../api/rust/http'
 // 右下账户风险条（规划 5.2）：权益、已用保证金、可用、保证金率与风险状态；单进程后端没有账户读口时按 7.4 降级显示「—」。
 // 保证金率 = 维持保证金 ÷ 权益（越高越危险，≥100% 即强平，account.md）。
 import { useTranslation } from 'react-i18next'
@@ -56,6 +57,7 @@ export function RiskBar({ sym }: { sym: SymbolInfo }) {
   const data = useTradeData()
   const acct = useSymbolAccount(sym)
   const view = data.balance.data
+  const trading=rust?view?.assets.find(a=>a.asset===acct.asset)?.trading:undefined
   const row = acct.riskRow
   const money = (d: Dec | null): string | null => (d === null ? null : acct.money(d))
   const liquidating = view?.liquidating === true
@@ -79,14 +81,14 @@ export function RiskBar({ sym }: { sym: SymbolInfo }) {
       {liquidating && <Notice kind="danger">{t('risk.liquidating')}</Notice>}
       {row?.riskState === 'unknown' && <Notice kind="warn">{t('risk.unknown')}</Notice>}
       <dl className="trade-risk-grid">
-        <div><dt>{t('risk.equity')}</dt><dd><Num value={money(row?.crossEquity ?? null)} /></dd></div>
-        <div><dt>{t('risk.available')}</dt><dd><Num value={money(row?.free ?? null)} /></dd></div>
-        <div><dt>{t('risk.used')}</dt><dd><Num value={money(used?.used ?? null)} /></dd></div>
-        <div><dt>{t('risk.upl')}</dt><dd><Num signed value={money(row?.crossUpl ?? null)} /></dd></div>
+        <div><dt>{t('risk.equity')}</dt><dd><Num value={money(row?.crossEquity ?? trading?.marginBalance ?? null)} /></dd></div>
+        <div><dt>{t('risk.available')}</dt><dd><Num value={money(row?.free ?? trading?.available ?? null)} /></dd></div>
+        <div><dt>{t('risk.used')}</dt><dd><Num value={money(used?.used ?? trading?.positionMargin ?? null)} /></dd></div>
+        <div><dt>{t('risk.upl')}</dt><dd><Num signed value={money(row?.crossUpl ?? trading?.unrealizedPnl ?? null)} /></dd></div>
       </dl>
       {used !== null && <p className="trade-hint" data-testid="risk-used-split">{t(used.isolated.value === 0n ? 'risk.usedSplit' : 'risk.usedSplitIsolated', { positions: money(used.positions), orders: money(used.orders), isolated: money(used.isolated) })}</p>}
       {unavailable && <p className="trade-hint">{t('risk.unavailable')}</p>}
-      {!unavailable && view !== null && row === null && <p className="trade-hint">{t('risk.noRow', { asset: acct.asset })}</p>}
+      {!unavailable && view !== null && !trading && row === null && <p className="trade-hint">{t('risk.noRow', { asset: acct.asset })}</p>}
       {!unavailable && (
         <div className="trade-ratio">
           <div className="trade-ratio-head">

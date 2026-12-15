@@ -2,7 +2,7 @@
 // 这是文案键的类型来源：其余语言的同名文件按 `typeof` 这份对象声明，缺键、多键都编译不过。
 // 词表（同一个概念全站一个词，繁体地区的交易用语，不是简体逐字转换）见 web/README-features.md。
 export default {
-  rust: {"readFailed": "Unable to refresh account", "rejected": "Rejected", "unknown": "Status unknown. Check orders and balances before retrying.", "pending": "Submitted · awaiting confirmation", "transfer": "Transfer USDT", "trading": "Trading account · USDT", "funding": "Funding account", "available": "Available", "used_margin": "Position margin", "order_margin": "Order margin", "equity": "Equity", "activity": "Account activity", "orders": "Open orders", "history": "Last 20 closed orders", "fills": "Last 20 fills", "positions": "Positions", "refresh": "Refresh", "empty": "No records", "fee": "Fee", "direction": "Direction", "to_trading": "Funding → Trading", "to_funding": "Trading → Funding", "missing": "This feature is unavailable on the Rust server."},
+  rust: { missing: 'This feature is unavailable on the Rust server.' },
   previewNotice: 'Preview only. Trading is unavailable. Use test credentials only.',
   nav: {
     futuresPnl: 'Futures PnL analysis',

@@ -5,11 +5,14 @@ use lightning_storage::pg::fills::{FillFilter, count_user_fills, list_user_fills
 
 #[derive(Deserialize)]
 pub(super) struct OrderQuery {
+    pub(super) client_order_id: Option<String>,
     pub(super) symbol: Option<String>,
     pub(super) status: Option<String>,
     /// One order by id; another user's id gives an empty page, like an
     /// id that does not exist.
     pub(super) order_id: Option<String>,
+    pub(super) start_ms: Option<i64>,
+    pub(super) end_ms: Option<i64>,
     #[serde(flatten)]
     pub(super) paging: PageParams,
 }
@@ -32,6 +35,9 @@ pub(super) async fn handle_orders(
         Ok(q) => q,
         Err(rejection) => return bad_request(rejection.body_text()),
     };
+    if time_window(q.start_ms, q.end_ms).is_err() {
+        return bad_request("invalid time range");
+    }
     let paging = match Paging::parse(&q.paging) {
         Ok(p) => p,
         Err(e) => return e,
@@ -53,11 +59,14 @@ pub(super) async fn handle_orders(
     };
     let filter = format!(
         "WHERE user_id = $1 AND ($2::text IS NULL OR symbol = $2)
-           AND ($3::bigint IS NULL OR id = $3){status_clause}"
+           AND ($3::bigint IS NULL OR id = $3)
+           AND ($4::text IS NULL OR client_order_id = $4)
+           AND ($5::bigint IS NULL OR created_at >= to_timestamp($5/1000.0))
+           AND ($6::bigint IS NULL OR created_at < to_timestamp($6/1000.0)){status_clause}"
     );
     let count_sql = capped_count_sql(&format!("SELECT 1 FROM orders_readable {filter}"));
     let page_sql = format!(
-        "SELECT * FROM orders_readable {filter} ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5"
+        "SELECT * FROM orders_readable {filter} ORDER BY created_at DESC, id DESC LIMIT $7 OFFSET $8"
     );
 
     let read = async {
@@ -66,12 +75,18 @@ pub(super) async fn handle_orders(
             .bind(user_id)
             .bind(&q.symbol)
             .bind(order_id)
+            .bind(&q.client_order_id)
+            .bind(q.start_ms)
+            .bind(q.end_ms)
             .fetch_one(&mut *tx)
             .await?;
         let rows = sqlx::query_as::<_, DbOrder>(&page_sql)
             .bind(user_id)
             .bind(&q.symbol)
             .bind(order_id)
+            .bind(&q.client_order_id)
+            .bind(q.start_ms)
+            .bind(q.end_ms)
             .bind(paging.read_limit())
             .bind(paging.offset())
             .fetch_all(&mut *tx)
@@ -92,9 +107,12 @@ pub(super) async fn handle_orders(
 
 #[derive(Deserialize)]
 pub(super) struct FillQuery {
+    pub(super) side: Option<String>,
     pub(super) symbol: Option<String>,
     /// Only the fills of one order; another user's order gives an empty page.
     pub(super) order_id: Option<String>,
+    pub(super) start_ms: Option<i64>,
+    pub(super) end_ms: Option<i64>,
     #[serde(flatten)]
     pub(super) paging: PageParams,
 }
@@ -115,6 +133,9 @@ pub(super) async fn handle_fills(
         Ok(q) => q,
         Err(rejection) => return bad_request(rejection.body_text()),
     };
+    if time_window(q.start_ms, q.end_ms).is_err() {
+        return bad_request("invalid time range");
+    }
     let paging = match Paging::parse(&q.paging) {
         Ok(p) => p,
         Err(e) => return e,
@@ -125,6 +146,12 @@ pub(super) async fn handle_fills(
         Some(_) => return bad_request("order_id must be a positive integer"),
     };
     let filter = FillFilter {
+        start_ms: q.start_ms,
+        end_ms: q.end_ms,
+        side: match fill_side(q.side.as_deref()) {
+            Ok(side) => side,
+            Err(()) => return bad_request("side must be buy or sell"),
+        },
         user_id,
         symbol: q.symbol,
         order_id,
@@ -147,5 +174,35 @@ pub(super) async fn handle_fills(
             (StatusCode::OK, Json(page_body(items, paging, counted))).into_response()
         }
         Err(e) => db_error(e),
+    }
+}
+
+fn time_window(start: Option<i64>, end: Option<i64>) -> Result<(), ()> {
+    if start.zip(end).is_some_and(|(a,b)| a >= b)
+        || [start,end].into_iter().flatten().any(|t| !(0..=253402300799999).contains(&t)) {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn fill_side(raw: Option<&str>) -> Result<Option<i16>, ()> {
+    match raw {
+        None => Ok(None),
+        Some("buy") => Ok(Some(1)),
+        Some("sell") => Ok(Some(2)),
+        _ => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    #[test]
+    fn validates_time_range_and_side() {
+        assert!(time_window(Some(-1), None).is_err());
+        assert!(time_window(Some(100), Some(99)).is_err());
+        assert!(time_window(Some(100), Some(101)).is_ok());
+        assert!(fill_side(Some("both")).is_err());
+        assert_eq!(fill_side(Some("buy")).unwrap(), Some(1));
     }
 }

@@ -1,3 +1,4 @@
+import {read,rust} from './rust/http'
 import { V1 } from '../apiPaths'
 import type { Dec } from './accountRead'
 import { ApiError, request } from './client'
@@ -257,6 +258,13 @@ async function getPnlPage(token: string, query: URLSearchParams, signal: AbortSi
 }
 
 export async function getFuturesPnl(token: string, asset: string, bounds: AnalyticsBounds, cancellation?: AbortSignal): Promise<FuturesPnl> {
+  if(rust){
+    if(asset!=='USDT')throw new Error('Unsupported settlement asset')
+    const query=new URLSearchParams({start:bounds.start,end:bounds.end})
+    const rows=await read<WireObject[]>('futures-pnl?'+query,token,undefined,cancellation)
+    const missing:AnalyticsCoverage={state:'unavailable',from:null,through:null}
+    return summarizePnl(asset,{booked:{state:'partial',from:bounds.start,through:bounds.end},cashFlows:missing,equity:missing},rows.map(settlement))
+  }
   const timeout = AbortSignal.timeout(PNL_TIMEOUT_MS)
   const signal = cancellation === undefined ? timeout : AbortSignal.any([cancellation, timeout])
   const query = new URLSearchParams({ asset, start_time: bounds.start, end_time: bounds.end, limit: String(MAX_PAGE_ROWS) })

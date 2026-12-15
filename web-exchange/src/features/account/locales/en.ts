@@ -2,6 +2,7 @@
 import type zhHant from './zh-Hant'
 
 const en: typeof zhHant = {
+  securityAvailable: 'Only password changes are available on this deployment.',
   title: {
     verifyEmail: 'Verify email',
     resetPassword: 'Reset password',

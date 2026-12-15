@@ -73,7 +73,7 @@ function Body({ symbol, fetchPage }: { symbol: string; fetchPage: FetchFundingHi
             <tr key={r.roundId.toString()}>
               <td><LocalTime tsNs={r.settledAtNs} /></td>
               <td className="r"><Num value={formatRate(r.settledRate)} direction={r.settledRate.value > 0n ? 'up' : r.settledRate.value < 0n ? 'down' : 'flat'} /></td>
-              <td className="r num">{formatCoverage(r.coverage)}</td>
+              <td className="r num">{r.coverage === null ? '—' : formatCoverage(r.coverage)}</td>
               <td><Notes r={r} /></td>
             </tr>
           ))}

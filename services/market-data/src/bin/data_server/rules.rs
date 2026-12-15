@@ -32,6 +32,7 @@ fn catalog(rows: Vec<(i32, String)>) -> Vec<Value> {
             "instrument_id": id, "symbol": name, "price_scale": scale(&tick),
             "qty_scale": scale(&step), "tick_size": tick, "step_size": step,
             "min_qty": step, "min_notional": rules.min_notional.to_string(),
+            "default_leverage": rules.default_leverage, "price_band_bps": rules.price_band_bps,
             "trading_state": "LISTED"
         }))
     }).collect()

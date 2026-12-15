@@ -17,6 +17,7 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 mod accounts;
+mod activity;
 mod auth;
 mod orders;
 mod page;
@@ -45,6 +46,8 @@ struct AppState {
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/orders", get(handle_orders))
+        .route("/api/ledger", get(activity::ledger))
+        .route("/api/futures-pnl", get(activity::pnl))
         .route("/api/funding-account", get(handle_funding_account))
         .route("/api/accounts", get(handle_funding_account))
         .route("/api/trading-account", get(handle_trading_account))

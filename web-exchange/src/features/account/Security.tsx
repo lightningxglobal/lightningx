@@ -1,3 +1,4 @@
+import {rust} from '../../api/rust/http'
 // /account/security：专业交易所式的安全中心。页首是标题与「安全等级」概览；主体是设置行（图标、名称、说明、状态、操作）；
 // 下面单独一块危险操作。所有表单与确认都在点操作按钮后弹出的对话框里，页面本身没有输入框。
 // 今天没有读口告诉页面「邮箱是否已验证」「验证器是否已启用」，所以这两项显示「未知」，只记这次页面里亲眼见到的结果。
@@ -107,24 +108,25 @@ export function SecurityPage() {
         </div>
       </header>
 
+      {rust&&<p className="muted">{t('securityAvailable')}</p>}
       <ul className="acct-card" aria-label={tc('nav.security')}>
         <Row icon="lock" name={t('rows.password.name')} description={t('rows.password.desc')} status="enabled" statusText={t('status.set')}>
           <Button onClick={() => setOpen('password')}>{t('rows.password.action')}</Button>
         </Row>
         <Row icon="mail" name={t('rows.email.name')} description={t('rows.email.desc')} status={status(emailVerified)} statusText={emailVerified === true ? t('status.verified') : label(status(emailVerified))}>
-          <Button onClick={() => setOpen('verify')}>{t('rows.email.action')}</Button>
+          <Button disabled={rust} onClick={() => setOpen('verify')}>{t('rows.email.action')}</Button>
         </Row>
         <Row icon="shield" name={t('rows.totp.name')} description={t('rows.totp.desc')} status={status(totp)} statusText={label(status(totp))}>
-          <Button onClick={() => setOpen('totp')}>{t('rows.totp.manage')}</Button>
+          <Button disabled={rust} onClick={() => setOpen('totp')}>{t('rows.totp.manage')}</Button>
         </Row>
         <Row icon="recovery" name={t('rows.recovery.name')} description={t('rows.recovery.desc')} status={recovery === undefined ? 'unknown' : recovery > 0 ? 'enabled' : 'disabled'} statusText={recovery === undefined ? label('unknown') : t('rows.recovery.count', { count: recovery })}>
-          <Button onClick={() => setOpen('recovery')}>{t('rows.recovery.action')}</Button>
+          <Button disabled={rust} onClick={() => setOpen('recovery')}>{t('rows.recovery.action')}</Button>
         </Row>
         <Row icon="laptop" name={t('devices.row.name')} description={t('devices.row.desc')}>
-          <Button onClick={() => setOpen('devices')}>{t('devices.row.action')}</Button>
+          <Button disabled={rust} onClick={() => setOpen('devices')}>{t('devices.row.action')}</Button>
         </Row>
         <Row icon="at" name={t('rows.changeEmail.name')} description={t('rows.changeEmail.desc')}>
-          <Button onClick={() => setOpen('email')}>{t('rows.changeEmail.action')}</Button>
+          <Button disabled={rust} onClick={() => setOpen('email')}>{t('rows.changeEmail.action')}</Button>
         </Row>
         <Row icon="key" name={t('rows.apiKeys.name')} description={t('rows.apiKeys.desc')}>
           <Link className="ui-btn ui-btn-default ui-btn-md" to={PATHS.apiKeys}>{t('rows.apiKeys.action')}</Link>
@@ -137,10 +139,10 @@ export function SecurityPage() {
         <h2 id="acct-danger-title">{t('danger.title')}</h2>
         <ul>
           <Row icon="devices" name={t('logoutAll.title')} description={t('logoutAll.description')}>
-            <Button className="acct-danger-btn" onClick={() => setOpen('logoutAll')}>{t('logoutAll.submit')}</Button>
+            <Button disabled={rust} className="acct-danger-btn" onClick={() => setOpen('logoutAll')}>{t('logoutAll.submit')}</Button>
           </Row>
           <Row icon="freeze" name={t('freeze.title')} description={t('freeze.description')}>
-            <Button className="acct-danger-btn" onClick={() => setOpen('freeze')}>{t('freeze.submit')}</Button>
+            <Button disabled={rust} className="acct-danger-btn" onClick={() => setOpen('freeze')}>{t('freeze.submit')}</Button>
           </Row>
         </ul>
       </section>

@@ -1,3 +1,5 @@
+import { Refused } from '../../api/rust/private'
+import {rust} from '../../api/rust/http'
 // 底部「仓位与委托」面板（规划 5.2、6.3）：仓位、当前委托、历史委托、成交，可按当前合约筛选。
 // 数据原则（7.2）：推送只用来触发，列表以查询为准；仓位帧自带完整视图直接替换。手机宽度表格改卡片。
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
@@ -170,7 +172,7 @@ export function BottomPanel({ sym }: { sym: SymbolInfo }) {
       toast({ kind: 'cancel', title: t('feedback.cancelAccepted'), description: t('feedback.cancelAcceptedDetail', { id }) })
     } catch (e) {
       if (!alive.current) return
-      if (codeOf(e) === CODE.degraded || hasUnknownWriteOutcome(e)) {
+      if (!(e instanceof Refused) && (codeOf(e) === CODE.degraded || hasUnknownWriteOutcome(e))) {
         setUnconfirmedCancels((ids) => new Map(ids).set(o.exchOrderId, o.symbol))
         toast({ kind: 'info', title: t('feedback.cancelPending', { id }), description: t('feedback.cancelCheck') })
       } else {
@@ -205,7 +207,7 @@ export function BottomPanel({ sym }: { sym: SymbolInfo }) {
       }
     } catch (e) {
       if (!alive.current) return
-      if (codeOf(e) === CODE.degraded || hasUnknownWriteOutcome(e)) {
+      if (!(e instanceof Refused) && (codeOf(e) === CODE.degraded || hasUnknownWriteOutcome(e))) {
         toast({ kind: 'info', title: t('feedback.cancelAllUnconfirmed'), description: t('feedback.cancelCheck') })
       } else {
         toast({ kind: 'error', title: t('feedback.cancelAllFailed'), description: describeError(e).message })
@@ -304,7 +306,7 @@ export function BottomPanel({ sym }: { sym: SymbolInfo }) {
   const contractCols = currentOnly ? [] : [{ key: 'symbol', header: t('col.symbol'), render: (row: { symbol: string }) => row.symbol }]
   const orderCols: Column<OrderView>[] = [
     ...contractCols,
-    { key: 'time', header: timeHeader, align: 'left', render: (o) => <LocalTime ms tsNs={o.tsNs} /> },
+    { key: 'time', header: timeHeader, align: 'left', render: (o) => o.tsNs===0n ? "—" : <LocalTime ms tsNs={o.tsNs} /> },
     { key: 'side', header: t('col.side'), render: (o) => <SideTag side={o.side} /> },
     { key: 'price', header: t('col.price'), numeric: true, render: (o) => o.type === 'ORDER_TYPE_MARKET' ? t('form.market') : px(o.price, o.symbol) },
     { key: 'qty', header: t('col.qty'), numeric: true, render: (o) => qx(o.qty, o.symbol) },
@@ -366,7 +368,7 @@ export function BottomPanel({ sym }: { sym: SymbolInfo }) {
         return <Num value={m === null ? null : positionMoney(p, m)} />
       },
     },
-    { key: 'mode', header: t('col.mode'), align: 'left', render: (p) => `${p.mode === 'isolated' ? t('mode.isolated') : t('mode.cross')} ${p.leverage}x` },
+    { key: 'mode', header: t('col.mode'), align: 'left', render: (p) => `${p.mode === 'unknown' ? '—' : p.mode === 'isolated' ? t('mode.isolated') : t('mode.cross')} ${p.leverage}x` },
     {
       key: 'actions',
       header: <span className="sr-only">{t('col.actions')}</span>,
@@ -374,7 +376,7 @@ export function BottomPanel({ sym }: { sym: SymbolInfo }) {
       render: (p) => {
         const target = symbolOf(p.symbol)
         if (!target) return null
-        const inactive = positionBusy || positionsState.kind !== 'ready' || data.positions.data?.stale === true
+        const inactive = rust || positionBusy || positionsState.kind !== 'ready' || data.positions.data?.stale === true
         return (
           <span className="trade-actions">
             {p.mode === 'isolated' && <Button size="sm" variant="ghost" disabled={paused || commandOff || positionBusy} onClick={() => setMarginFor(p)}>{t('positions.margin')}</Button>}
@@ -388,6 +390,7 @@ export function BottomPanel({ sym }: { sym: SymbolInfo }) {
 
   return (
     <section className="trade-sheet" aria-label={t('sheet.title')} data-testid="bottom-panel">
+      {rust&&tab==='positions'&&<p className="trade-hint">{t('closeUnavailable')}</p>}
       <Tabs<TabId>
         label={t('sheet.title')}
         value={tab}

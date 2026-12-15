@@ -269,7 +269,7 @@ describe('mockFundingHistory (same semantics as GET market/funding/history)', ()
     expect(w1.rounds.at(-1)?.settledAtNs).toBe(until) // 上界含
     expect(w1.rounds[0]?.settledAtNs).toBe(until - 89n * ROUND) // 下界不含
     expect(w2.rounds.at(-1)?.settledAtNs).toBe(w1.rounds[0]!.settledAtNs - ROUND) // 首尾相接，不重叠不留缝
-    for (const r of w1.rounds) { expect(r.settledRate.scale).toBe(8); expect(r.coverage >= 0n && r.coverage <= 1000n).toBe(true) }
+    for (const r of w1.rounds) { expect(r.settledRate.scale).toBe(8); expect(r.coverage !== null && r.coverage >= 0n && r.coverage <= 1000n).toBe(true) }
     for (let i = 1; i < w1.rounds.length; i++) expect(w1.rounds[i]!.settledAtNs > w1.rounds[i - 1]!.settledAtNs).toBe(true)
     expect((await get({ fromNs: until - 30n * 3n * ROUND, untilNs: until, limit: 256 })).rounds).toEqual(w1.rounds)
   })

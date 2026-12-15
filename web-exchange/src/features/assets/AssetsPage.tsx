@@ -1,3 +1,5 @@
+import {rust} from '../../api/rust/http'
+import {useAccountUpdates} from '../../app/rust/Account'
 // /assets：资产总览。顶部是所选币种的总权益、可用、已用保证金、未实现盈亏与资金分布；下面是各币种余额表（手机是卡片）。
 // 数字都来自 GET balance（金额不经过 number）；有 account 频道的帧就整体替换（7.2：帧自带完整视图）。
 // 今天没有能把各币种折成同一计价币的价格读口，所以总览按币种分别算、不跨币种求和（页面上明说）。
@@ -65,6 +67,7 @@ export function AssetsPage() {
     { capability: 'accounts' },
   )
   const { setData, reload } = balance
+  useAccountUpdates(balance.reload)
   const view = balance.data
   viewRef.current = view
   const [picked, setPicked] = useState<string | null>(null)
@@ -94,7 +97,7 @@ export function AssetsPage() {
   const traded = rows.filter((r) => r.a.total.value !== 0n || r.a.funding.total.value !== 0n)
   const selected = rows.find((r) => r.a.asset === picked) ?? traded.find((r) => r.a.asset === 'USDT') ?? traded[0] ?? rows[0]
   const listed = hideSmall ? traded : rows
-  const transferAssets: TransferAsset[] = rows.map((r) => ({ asset: r.a.asset, fundingAvailable: r.a.funding.available, tradingFree: r.tradingFree }))
+  const transferAssets: TransferAsset[] = rows.map((r) => ({ asset: r.a.asset, fundingAvailable: r.a.funding.available, tradingFree: r.a.trading.transferable ?? r.tradingFree }))
 
   /** 金额文字；隐藏金额时是圆点，读屏读作「已隐藏」，不把圆点一个个念出来。 */
   const money = (d: Dec | null, signed = false): ReactNode => {
@@ -162,7 +165,7 @@ export function AssetsPage() {
                 />
                 <div className="as-risk">
                   <span className="muted">{t('assets.risk.label')}</span>
-                  <Tag tone={RISK_TONE[sel.a.trading.riskState] ?? 'neutral'}>{t(`assets.risk.${sel.a.trading.riskState}`)}</Tag>
+                  <Tag tone={RISK_TONE[sel.a.trading.riskState] ?? 'neutral'}>{view?.status[0] && rust && sel.a.trading.riskState === 'unknown' && !view.stale ? view.status[0] : t(`assets.risk.${sel.a.trading.riskState}`)}</Tag>
                 </div>
               </div>
               <div className="as-hero-main">

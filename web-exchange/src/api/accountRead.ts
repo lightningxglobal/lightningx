@@ -1,3 +1,5 @@
+import {rust} from './rust/http'
+import * as views from './rust/views'
 // 账户读口：GET /api/v1/balance、GET /api/v1/positions，以及私有 WS 的 account / positions 频道帧。
 // 契约：docs/web-api/openapi.yaml（AccountHead、Balance、Risk、AssetBalance、Position、BalanceView、
 // PositionsView、AccountFrameData）与 docs/web-api/websocket-private.md（account channel、positions channel）。
@@ -156,6 +158,7 @@ export interface AssetFunding {
 }
 
 export interface AssetTrading {
+  transferable?: Dec
   walletBalance: Dec
   reserved: Dec
   positionMargin: Dec
@@ -393,6 +396,7 @@ export function positionsFrameFromWire(raw: unknown): PositionsFrame | null {
 
 /** min：读后写下界（写操作应答的 acct_seq 与当前视图的 incarnation）；到不了时服务端回当前视图并置 stale。 */
 export async function getBalance(token: string, min?: { acctSeq: bigint; incarnation: bigint }): Promise<BalanceView> {
+  if(rust) return views.accountBalance(token)
   const q = min === undefined ? '' : `?min_acct_seq=${min.acctSeq.toString()}&min_acct_incarnation=${min.incarnation.toString()}`
   return balanceFromWire(await request('GET', `${V1}/balance${q}`, { token }))
 }
@@ -403,5 +407,6 @@ export function isOlderView(a: { incarnation: bigint; acctSeq: bigint }, than: {
 }
 
 export async function getPositions(token: string, signal?: AbortSignal): Promise<PositionsView> {
+  if(rust) return views.positions(token,signal)
   return positionsFromWire(await request('GET', `${V1}/positions`, { token, signal }))
 }

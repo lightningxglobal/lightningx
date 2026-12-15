@@ -6,14 +6,24 @@ import { read } from './http'
 import { fixed, publicEvent, symbolOf } from './protocol'
 import type { WsClientOptions } from '../ws'
 
+export const defaultLeverages = new Map<string, number>()
+export const instrumentIds = new Map<string, number>()
 const instruments = new Map<string, SymbolInfo>()
 export async function catalog() {
-  const rows = symbolsFromWire(await read('trading-rules'))
+  const wire =
+    await read<{ instrument_id: number; default_leverage?: number; symbol: string; trading_state: string }[]>('trading-rules')
+  for (const s of wire) {
+    instrumentIds.set(s.symbol, s.instrument_id)
+    if (s.default_leverage) defaultLeverages.set(s.symbol, s.default_leverage)
+  }
+  const rows = symbolsFromWire(
+    wire.map((s) => ({ ...s, trading_state: s.trading_state === 'LISTED' ? 'TRADING' : s.trading_state })),
+  )
   instruments.clear()
   for (const s of rows) instruments.set(s.symbol, s)
   return rows
 }
-async function rules(symbol: string) {
+export async function rules(symbol: string) {
   if (!instruments.has(symbol)) await catalog()
   const s = instruments.get(symbol)
   if (!s) throw new Error('Unknown instrument')
@@ -118,5 +128,47 @@ export function dispatchMarket(b: ArrayBuffer, sink: WsClientOptions) {
   } else {
     const event = publicEvent(b, s, BigInt(Date.now()) * 1000n)
     if (event) sink.onFrame(event)
+  }
+}
+
+export async function funding(symbol: string) {
+  const data = await read<{ funding: { symbol: string; last_rate_e9: number; next_settlement_at_ms: number }[] }>(
+    'funding?' + new URLSearchParams({ symbol }),
+  )
+  const { rounds } = await fundingHistory(symbol, { limit: 1 })
+  const row = data.funding.find((r) => r.symbol === symbol)
+  return {
+    settled: rounds[0]?.settledRate ?? null,
+    predicted: null,
+    nextSettlementNs: row && row.next_settlement_at_ms > 0 ? BigInt(row.next_settlement_at_ms) * 1000000n : null,
+  }
+}
+
+export async function fundingHistory(symbol: string, q: import('../market').FundingHistoryQuery) {
+  const params = new URLSearchParams(q.cursor)
+  params.set('symbol', symbol)
+  if (q.limit !== undefined) params.set('limit', String(q.limit))
+  if (q.fromNs !== undefined) params.set('from_ns', String(q.fromNs))
+  if (q.untilNs !== undefined) params.set('until_ns', String(q.untilNs))
+  const page = await read<{
+    first: string
+    last: string
+    next: number | null
+    items: { id: string; rate_e9: string; time_ns: string }[]
+  }>('funding-history?' + params)
+  if (page.next !== null) params.set('offset', String(page.next))
+  return {
+    rounds: page.items.map((r) => ({
+      roundId: BigInt(r.id),
+      settledAtNs: BigInt(r.time_ns),
+      settledRate: { value: BigInt(r.rate_e9), scale: 9 },
+      coverage: null,
+      degraded: false,
+      unpriced: false,
+      fallback: false,
+    })),
+    retainedFromNs: BigInt(page.first),
+    loggedThroughNs: BigInt(page.last),
+    nextCursor: page.next === null ? null : params.toString(),
   }
 }

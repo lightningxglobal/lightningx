@@ -1,4 +1,0 @@
-.lx-assets { width: min(100%, 48rem); margin: var(--sp-5) auto; padding: var(--sp-3); display: grid; gap: var(--sp-3); }
-.lx-line { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; justify-content: space-between; padding: var(--sp-2) var(--sp-4); border-bottom: var(--bw) solid var(--line); }
-.lx-list { overflow: auto; font-size: var(--fs-data); }
-.lx-list p { padding: var(--sp-4); color: var(--text-3); }

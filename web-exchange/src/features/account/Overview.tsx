@@ -1,3 +1,5 @@
+import {useAccountUpdates} from '../../app/rust/Account'
+import {read,rust} from '../../api/rust/http'
 // /account/overview：账户总览。身份卡（头像占位、用户名、账户编号、当前交易账户）、资产卡（当前账户的权益、可用、已用保证金、
 // 未实现盈亏）、安全概况卡（只显示已知项）、快捷入口。数据只来自现有的读口；没有读口的项显示「—」而不是编一个值：
 //   - 账户等级：今天没有读口，所以不显示等级徽章；
@@ -44,17 +46,19 @@ export function OverviewPage() {
   const { session } = useSession()
   const ta = useTradingAccounts()
   const nameOf = useAccountName()
-  const user = session?.username ?? ''
+  const profile=useRemote(rust && token ? ()=>read<{id:number;email:string;full_name:string|null;kyc_status:string}>('user/profile',token):null,[token])
+  const user = profile.data?.email ?? session?.username ?? ''
   const known = useSecurityKnown(user)
   const [copied, setCopied] = useState(false)
   usePageTitle(tc('nav.overview'))
 
   const balance = useRemote(token === null ? null : () => getBalance(token), [token], { capability: 'accounts' })
+  useAccountUpdates(balance.reload)
   const keys = useRemote(token === null ? null : () => listApiKeys(token), [token], { capability: 'api-keys' })
   const active = ta.state === 'available' ? ta.list.find((a) => a.id === ta.currentId) : undefined
   // 所选账户存在而列表没读到（读失败、超时、不含它）：令牌属于它，按编号显示，不能写成主账户（与顶栏同一条规矩）
   const accountName = active !== undefined ? nameOf(active) : ta.selectedId !== null ? t('trading.accountById', { id: ta.selectedId }) : tc('nav.mainAccount')
-  const accountId = active?.id ?? ta.selectedId
+  const accountId = active?.id ?? ta.selectedId ?? profile.data?.id.toString() ?? null
   const asset = balance.data === null ? undefined : pickAsset(balance.data.assets)
 
   const status = (v: boolean | undefined, yes: string, no: string): { tone: Tone; text: string } =>
@@ -105,6 +109,7 @@ export function OverviewPage() {
         <span className="acct-avatar" aria-hidden="true">{(user.charAt(0) || '?').toUpperCase()}</span>
         <div className="acct-ov-id-text">
           <strong className="acct-ov-name">{user === '' ? tc('session.signedIn') : user}</strong>
+          {profile.data?.full_name && <p>{profile.data.full_name}</p>}
           <span className="muted">
             {t('overview.accountId')}{' '}
             <span className="num" data-testid="overview-account-id">{accountId ?? tc('state.dash')}</span>

@@ -14,11 +14,13 @@ const ws = (target: string) => ({ target, ws: true, rewrite: () => '/ws' })
 const proxy: Record<string, ProxyOptions> = {
   '^/ws/public$': ws(pub),
   '^/ws/private$': ws(pri),
-  '^/api/(trading-rules|market-trades)([?]|$)': { target: data },
+  '^/api/(trading-rules|market-trades|funding-history)([?]|$)': { target: data },
   '^/api/(tickers|klines)([?]|$)': { target: pub },
+  '^/api/(user/(profile|password)|kyc)$': {target:account},
   '^/api/auth/(login|refresh|register)$': { target: account },
+  '^/api/funding([?]|$)': { target: pri },
   '^/api/(positions|trading-account)$': { target: pri },
-  '^/api/(orders|fills|funding-account)([?]|$)': { target: query },
+  '^/api/(ledger|futures-pnl|orders|fills|funding-account)([?]|$)': { target: query },
   '^/api/transfers[?]page=[0-9]+$': { target: query },
   '^/api/transfers$': { target: pri },
 }

@@ -52,8 +52,8 @@ const decimalError = (field: 'price' | 'qty', scale: number, e: DecimalError): F
 }
 
 /** 按所选委托类型的合约价格和数量档位校验；全部在整数域内比较，不碰浮点。 */
-export function validateOrder(form: OrderForm, sym: SymbolInfo, marketRules?: MarketOrderRules): ValidationResult {
-  if (form.type === 'ORDER_TYPE_MARKET' && marketRules === undefined) {
+export function validateOrder(form: OrderForm, sym: SymbolInfo, marketRules?: MarketOrderRules, depthProtected = false): ValidationResult {
+  if (form.type === 'ORDER_TYPE_MARKET' && marketRules === undefined && !depthProtected) {
     return { ok: false, errors: { qty: { key: 'validate.marketUnavailable' } } }
   }
   const errors: FormErrors = {}

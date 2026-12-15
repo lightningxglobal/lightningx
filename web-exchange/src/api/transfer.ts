@@ -1,3 +1,5 @@
+import {rust} from './rust/http'
+import {move} from './rust/transfers'
 // 资金账户与交易账户互转（契约：openapi 的 transfer／transfer-out，需要 user-command 能力）。
 // amount 是十进制字符串，不经过 number；幂等键由调用方给（同一次提交的重试用同一个键）。
 import { V1 } from '../apiPaths'
@@ -21,6 +23,7 @@ export interface TransferResult {
 
 /** in：资金账户 → 交易账户；out：交易账户 → 资金账户。 */
 export async function transfer(token: string, direction: TransferDirection, asset: string, amount: string, idempotencyKey: string): Promise<TransferResult> {
+  if(rust) return move(token,direction,asset,amount,idempotencyKey)
   const opts = { token, body: { asset, amount }, idempotencyKey }
   const raw = direction === 'in' ? await request('POST', `${V1}/transfer`, opts) : await request('POST', `${V1}/transfer-out`, opts)
   const o = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}

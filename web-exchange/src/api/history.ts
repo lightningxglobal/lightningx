@@ -1,3 +1,5 @@
+import {rust} from './rust/http'
+import * as views from './rust/views'
 // 记录页的读取：历史委托、历史成交、账本流水（契约：docs/web-api/openapi.yaml 的 listOrders／listFills／listLedger）。
 // 与基座的 api/orders.ts 分开：那边是「一次取最近 500 条」给交易页用，这里要带筛选与游标，成交与委托还要带手续费、均价。
 // 价格、数量、金额一律解成 Dec（缩放整数 + 线上的小数位数），不经过 number；显示按 Dec 自带的位数，不需要合约表。
@@ -237,6 +239,7 @@ export interface OrderFilter { symbol: string; status: string; range: TimeRange 
 
 /** 历史委托：新的在前；游标是上一页最后一行的 exch_order_id（编号为 0 的行没法这样续翻，到那里就当到底）。 */
 export async function listOrderHistory(token: string, f: OrderFilter, cursor: string | null): Promise<Paged<HistoryOrder> & { blocked: boolean }> {
+  if(rust) return views.historyOrders(token,f,cursor)
   const qs = query({ limit: String(HISTORY_PAGE + 1), status: f.status === 'all' ? null : f.status, symbol: f.symbol === 'all' ? null : f.symbol, start_time: startTimeOf(f.range), before_id: cursor })
   const all = array(await request('GET', `${V1}/orders?${qs}`, { token }), 'orders').map((o, i) => orderFromWire(o, `orders[${i}]`))
   const rows = all.slice(0, HISTORY_PAGE)
@@ -254,6 +257,7 @@ export interface FillFilter { symbol: string; side: 'all' | Side; range: TimeRan
 
 /** 历史成交：接口页内升序、游标是上一页第一行的 trade_id；这里翻成新的在前。方向在服务端没有筛选，只筛已取到的这一页。 */
 export async function listFillHistory(token: string, f: FillFilter, cursor: string | null): Promise<Paged<HistoryFill>> {
+  if(rust) return views.historyFills(token,f,cursor)
   const qs = query({ limit: String(HISTORY_PAGE + 1), symbol: f.symbol === 'all' ? null : f.symbol, start_time: startTimeOf(f.range), before_id: cursor })
   const asc = array(await request('GET', `${V1}/fills?${qs}`, { token }), 'fills').map((o, i) => fillFromWire(o, `fills[${i}]`))
   const more = asc.length > HISTORY_PAGE
@@ -266,6 +270,7 @@ export async function listFillHistory(token: string, f: FillFilter, cursor: stri
 export interface LedgerFilter { asset: string; range: TimeRange }
 
 export async function listLedger(token: string, f: LedgerFilter, cursor: string | null): Promise<Paged<LedgerEntry> & { complete: boolean; gapCount: number; breakCount: number }> {
+  if(rust)return views.ledger(token,f,cursor)
   const qs = query({ limit: String(HISTORY_PAGE), asset: f.asset === 'all' ? null : f.asset, start_time: startTimeOf(f.range), cursor })
   const p = ledgerPageFromWire(await request('GET', `${V1}/ledger?${qs}`, { token }))
   return { rows: p.entries, next: p.nextCursor, complete: p.complete, gapCount: p.gapCount, breakCount: p.breakCount }

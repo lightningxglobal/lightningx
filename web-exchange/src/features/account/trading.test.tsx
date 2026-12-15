@@ -192,15 +192,27 @@ describe('switching replaces the whole account (the core acceptance)', () => {
   })
 
   it('while switching the slot says so and is disabled, so a second click cannot start another switch', async () => {
-    enableTradingMock({ delayMs: 120 })
+    enableTradingMock({ delayMs: 0 })
     start('/login?next=%2Faccount%2Fsecurity')
     await logIn()
     const menu = await openMenu()
-    fireEvent.click(within(menu).getByRole('menuitemradio', { name: /^Swing/ }))
-    fireEvent.click(within(menu).getByRole('menuitemradio', { name: /^Scalp/ }))
-    const busy = await screen.findByRole('button', { name: 'Current account: switch trading account', hidden: true })
-    expect(busy.textContent).toContain('Switching…')
-    expect((busy as HTMLButtonElement).disabled).toBe(true)
+    const original = window.fetch
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    window.fetch = async (input, init) => {
+      if (String(input).includes('/auth/refresh')) await gate
+      return original(input, init)
+    }
+    try {
+      fireEvent.click(within(menu).getByRole('menuitemradio', { name: /^Swing/ }))
+      fireEvent.click(within(menu).getByRole('menuitemradio', { name: /^Scalp/ }))
+      const busy = await screen.findByRole('button', { name: 'Current account: switch trading account', hidden: true })
+      expect(busy.textContent).toContain('Switching…')
+      expect((busy as HTMLButtonElement).disabled).toBe(true)
+    } finally {
+      window.fetch = original
+      release()
+    }
     await waitFor(() => expect(within(screen.getByTestId('account-slot')).getByTestId('account-name').textContent).toBe('Swing'))
     expect(getSelectedAccount()).toBe(SWING) // the second click was ignored
   })

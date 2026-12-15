@@ -1,3 +1,6 @@
+import {openRows} from './rust/private'
+import {rust} from './rust/http'
+import * as views from './rust/views'
 // 委托与成交的读取：多个包都要读，基座提供（规划 7.1）。
 import { V1 } from '../apiPaths'
 import { request } from './client'
@@ -8,20 +11,24 @@ import type { Fill, OrderView } from './types'
 export const PAGE_LIMIT = 500
 
 export async function lookupOrder(token: string, clientOrderId: string): Promise<OrderView> {
+  if(rust) return views.findOrder(token,{client_order_id:clientOrderId})
   const params = new URLSearchParams({ client_order_id: clientOrderId })
   return orderViewFromWire(await request('GET', `${V1}/order?${params}`, { token }))
 }
 
 export async function lookupOrderById(token: string, exchOrderId: bigint, signal?: AbortSignal): Promise<OrderView> {
+  if(rust) return views.findOrder(token,{order_id:exchOrderId.toString()},signal)
   const params = new URLSearchParams({ order_id: exchOrderId.toString() })
   return orderViewFromWire(await request('GET', `${V1}/order?${params}`, { token, signal }))
 }
 
 export async function listOrders(token: string): Promise<OrderView[]> {
+  if(rust) return (await views.orders(token,{})).rows
   return ordersFromWire(await request('GET', `${V1}/orders?limit=${PAGE_LIMIT}`, { token }))
 }
 
 export async function listFills(token: string): Promise<Fill[]> {
+  if(rust) return views.fills(token,{})
   return fillsFromWire(await request('GET', `${V1}/fills?limit=${PAGE_LIMIT}`, { token }))
 }
 
@@ -34,6 +41,10 @@ export interface OrderQuery {
 }
 
 export async function queryOrders(token: string, q: OrderQuery = {}, signal?: AbortSignal): Promise<OrderView[]> {
+  if(rust){
+    const rows=(await views.orders(token,{symbol:q.symbol,status:q.status},q.limit,signal)).rows
+    return q.status==='open'?openRows(token,rows,q.symbol):rows
+  }
   const p = new URLSearchParams()
   if (q.status !== undefined) p.set('status', q.status)
   if (q.symbol !== undefined) p.set('symbol', q.symbol)
@@ -43,6 +54,7 @@ export async function queryOrders(token: string, q: OrderQuery = {}, signal?: Ab
 }
 
 export async function queryClosedOrdersPage(token: string, symbol: string | undefined, limit: number, cursor: string | null, signal?: AbortSignal): Promise<{ rows: OrderView[]; next: string | null }> {
+  if(rust) return views.orders(token,{symbol,status:'history'},limit,signal,cursor,true)
   const params = new URLSearchParams({ status: 'closed', limit: String(limit) })
   if (symbol !== undefined) params.set('symbol', symbol)
   if (cursor !== null) params.set('cursor', cursor)
@@ -56,6 +68,7 @@ export async function queryClosedOrdersPage(token: string, symbol: string | unde
 
 /** 按条件取本账户的成交（页内升序，调用方自己倒过来显示）。 */
 export async function queryFills(token: string, q: { symbol?: string; limit?: number; startTime?: string; endTime?: string } = {}, signal?: AbortSignal): Promise<Fill[]> {
+  if(rust) return views.fills(token,q,signal)
   const p = new URLSearchParams()
   if (q.symbol !== undefined) p.set('symbol', q.symbol)
   p.set('limit', String(q.limit ?? PAGE_LIMIT))

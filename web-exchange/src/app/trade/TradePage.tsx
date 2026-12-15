@@ -1,5 +1,3 @@
-import { rust } from '../../api/rust/http'
-import { Activity, Funds, Ticket } from '../rust/Panels'
 // /trade/:symbol。基座写好格子与交易页上下文；格子里的内容来自 features/market/slots 与 features/trade/slots。
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -104,12 +102,6 @@ function Board({ sym, symbols }: { sym: SymbolInfo; symbols: SymbolInfo[] }) {
     setPref('lastSymbol', sym.symbol)
   }, [sym.symbol])
 
-  if(rust) return <LegacyLiveContext.Provider value={live}>
-    <TradePageProvider key={sym.symbol} sym={sym} symbols={symbols}>
-      <TradeLayout ticker={<TickerSlot/>} chart={<ChartSlot/>} book={<BookSlot/>}
-        orderForm={account?<Ticket/>:<OrderFormSlot/>} bottom={account?<Activity/>:<BottomSlot/>} risk={account?<Funds/>:<RiskSlot/>}/>
-    </TradePageProvider>
-  </LegacyLiveContext.Provider>
   return (
     <LegacyLiveContext.Provider value={live}>
       <TradeBoundary sym={sym} symbols={symbols}>

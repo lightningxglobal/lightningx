@@ -1,3 +1,5 @@
+import {onChange} from '../../api/rust/private'
+import {rust} from '../../api/rust/http'
 // 交易包的共享数据：余额、仓位、风险参数、当前委托，加上私有流的事件反馈（轻提示）。
 // 下单区、底部页签、风险条是交易页里三个互不嵌套的格子，它们读同一份数据，所以由交易页在格子外面包一层（TradeBoundary）。
 // 原则（规划 7.2）：orders／fills 的帧只用来触发重拉，列表以查询为准；account／positions 的帧自带完整视图，直接替换。
@@ -137,10 +139,15 @@ export function TradeDataProvider({ sym, symbols, children }: { sym: SymbolInfo;
       // 退出已开始：令牌随时被服务端作废，这时再取只会得 401
       if (isLogoutPending()) return
       reloadOrders()
+      if(rust){reloadBalance();reloadPositions()}
       setActivity((n) => n + 1)
     }, wait)
-  }, [reloadOrders])
+  }, [reloadOrders,reloadBalance,reloadPositions])
 
+  useEffect(()=>{
+    if(!rust||!token)return
+    return onChange(touch)
+  },[token,touch])
   const onOrderFrame = (f: WsFrame) => {
     if (f.kind === 'error') {
       // 这个部署没有的可选频道（订阅得 1004）是「能力不在」，不是错误；别的错误是真错误，显示本站文案加错误码与频道

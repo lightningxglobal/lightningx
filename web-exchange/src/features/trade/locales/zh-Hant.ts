@@ -1,6 +1,10 @@
 // 繁體中文：交易包的文案。键是文案键的类型来源，en.ts 按 `typeof` 这份对象声明。
 // 枚举标签的键是 proto 枚举名（线上契约），漏写一个会在 labels.ts 编译失败。
 export default {
+  closeUnavailable: 'Close and reverse require reduce-only support from OMS.',
+  privateConnecting: 'Connecting to the private order stream…',
+  marketIoc: 'Market orders use IOC with protection based on available depth.',
+  orderCapabilities: 'Leverage changes and reduce-only orders are unavailable.',
   side: {
     SIDE_BUY: '買入',
     SIDE_SELL: '賣出',

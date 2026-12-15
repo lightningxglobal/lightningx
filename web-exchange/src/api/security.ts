@@ -1,3 +1,5 @@
+import {rust} from './rust/http'
+import {read} from './rust/http'
 // 账户安全（账户包的领域文件）：改密、退出所有设备、冻结、验证器、恢复码、更换邮箱。
 // 这些路径都只认会话令牌；改密、退出所有设备、冻结、更换邮箱成功后当前令牌失效（调用方清会话）。
 import { V1 } from '../apiPaths'
@@ -21,6 +23,7 @@ function withTotp(body: Record<string, string>, totp: string | undefined): Recor
 }
 
 export async function changePassword(token: string, p: { currentPassword: string; newPassword: string; totp?: string }): Promise<void> {
+  if(rust) return read<void>('user/password',token,{current_password:p.currentPassword,new_password:p.newPassword},undefined,'PATCH')
   await request('POST', `${V1}/auth/password/change`, { token, body: withTotp({ current_password: p.currentPassword, new_password: p.newPassword }, p.totp) })
 }
 

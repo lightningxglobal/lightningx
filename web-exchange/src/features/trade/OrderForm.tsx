@@ -1,3 +1,6 @@
+import {useSyncExternalStore} from 'react'
+import {connected,onChange,Refused} from '../../api/rust/private'
+import {rust} from '../../api/rust/http'
 // 下单区：限价单与当前账户可用的保护市价单。
 // 价格、数量、金额从输入到提交都是 bigint 定点，不经过 number；本地校验只拦步长与最小量，
 // 限价带、名义额上限、可用余额只作警告——是否被拒以服务端为准。
@@ -35,7 +38,7 @@ interface Values {
   reduceOnly: boolean
 }
 
-const clientOrderIdOf = (key: string) => `web-${key}`
+const clientOrderIdOf = (key: string) => rust ? 'web-'+key.replaceAll('-','').slice(0,28) : `web-${key}`
 
 /** 一次提交的完整内容（含 client_order_id）。失败后重试只原样重发这一份，不读当前表单。 */
 type OrderScope = { token: string | null; symbol: string }
@@ -63,7 +66,7 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
   const confirmPref = usePref('confirmOrder')
   const marketCapability = data.token !== null && data.riskParams.state.kind === 'ready' ? acct.risk?.marketOrder : undefined
   const marketRules = marketCapability?.qtyStep.scale === sym.qtyScale ? marketCapability : undefined
-  const marketAvailable = marketRules !== undefined
+  const marketAvailable = marketRules !== undefined || (rust && data.token !== null)
 
   const closeOnly = sym.tradingState === 'CLOSE_ONLY'
   const [values, setValues] = useState<Values>({ type: 'ORDER_TYPE_LIMIT', side: 'SIDE_BUY', price: picked.price, qty: '', tif: 'TIME_IN_FORCE_GTC', reduceOnly: false })
@@ -132,7 +135,7 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
   const quantityRules = isMarket ? marketRules : undefined
   const minQty = quantityRules?.minQty.value ?? sym.minQty
   const qtyStep = quantityRules?.qtyStep.value ?? sym.stepSize
-  const result = validateOrder(values, sym, quantityRules)
+  const result = validateOrder(values, sym, quantityRules, rust)
   const errors = result.ok ? {} : result.errors
   const say = (e: FieldError | undefined, raw: string) => (e === undefined || (raw.trim() === '' && !submitted) ? undefined : t(e.key, e))
 
@@ -141,7 +144,8 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
   const halted = sym.tradingState !== 'TRADING' && !closeOnly
   const paused = platform === 'PAUSED'
   const stale = conn === 'reconnecting'
-  const blocked = halted || paused || stale
+  const online=useSyncExternalStore(onChange,connected)
+  const blocked = halted || paused || stale || (rust && (!online || closeOnly))
   const buy = values.side === 'SIDE_BUY'
   const reduceOnly = values.reduceOnly || closeOnly
 
@@ -150,7 +154,7 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
   const spec = result.ok ? result.spec : null
   const value = spec?.price == null ? null : orderValue(spec.price, spec.qty, sym.qtyScale)
   const margin = value !== null && acct.leverage !== null && !reduceOnly ? estimateMargin(value, acct.leverage) : null
-  const free = acct.riskRow?.free ?? null
+  const free = acct.riskRow?.free ?? (rust ? data.balance.data?.assets.find(a=>a.asset===acct.asset)?.trading.available : null) ?? null
   const warnings: string[] = []
   if (value !== null) {
     const cap = acct.risk?.maxOrderNotional ?? null
@@ -243,6 +247,14 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
       setToConfirm(null)
     } catch (e) {
       if (!sameScope(sub)) return
+      if(e instanceof Refused){
+        toast({kind:'reject',title:t('feedback.rejected'),description:e.message})
+        key.current=null
+        setFailure(null)
+        setFailed(null)
+        setToConfirm(null)
+        return
+      }
       if (codeOf(e) === 3001) {
         toast({ kind: 'reject', title: t('feedback.rejected'), description: describeError(e).message })
         data.reportRejection(sub.clientOrderId)
@@ -279,7 +291,7 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
   // 杠杆控件始终显示（7.4：不隐藏，让用户知道有这个功能）；读口不在、或这个部署没有杠杆设置命令时禁用并说明
   const whyOffId = useId()
   const userCommand = useCapability('user-command')
-  const leverageOn = acct.leverage !== null && userCommand !== 'unavailable'
+  const leverageOn = !rust && acct.leverage !== null && userCommand !== 'unavailable'
   const modeLabel = acct.position?.mode === 'isolated' ? t('mode.isolated') : t('mode.cross')
 
   return (
@@ -298,9 +310,9 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
               : { 'aria-describedby': whyOffId })}
             onClick={() => { if (leverageOn) setLeverageOpen(true) }}
           >
-            {leverageOn ? (
+            {leverageOn || (rust && acct.leverage !== null) ? (
               <>
-                <span>{modeLabel}</span>
+                {!rust && <span>{modeLabel}</span>}
                 <span className="num">{t('leverage.times', { n: (acct.leverage ?? 0n).toString() })}</span>
               </>
             ) : (
@@ -311,8 +323,9 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
             )}
           </button>
         </Tooltip>
-        {!leverageOn && <span id={whyOffId} className="sr-only">{t('leverage.unavailable')}</span>}
+        {!leverageOn && !rust && <span id={whyOffId} className="sr-only">{t('leverage.unavailable')}</span>}
       </header>
+      {rust&&<p id={whyOffId} className="trade-hint">{online?t('orderCapabilities'):t('privateConnecting')}</p>}
 
       <form className="trade-form-body" onSubmit={onSubmit} noValidate>
         {(marketAvailable || isMarket) && (
@@ -386,9 +399,10 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
             disabled={blocked}
             size="sm"
           />}
+          {rust && isMarket && <p className="trade-hint">{t('marketIoc')}</p>}
           {quantityRules !== undefined && <p className="trade-hint">{t('form.marketProtection', { band: formatBasisPoints(BigInt(quantityRules.protectionBandBps)) })}</p>}
           {marketBlocked && <p className="trade-hint">{t('validate.marketUnavailable')}</p>}
-          <Checkbox label={t('form.reduceOnly')} checked={reduceOnly} onChange={(reduceOnlyNext) => set({ reduceOnly: reduceOnlyNext })} disabled={blocked || closeOnly || marketBlocked} />
+          <Checkbox label={t('form.reduceOnly')} checked={reduceOnly} onChange={(reduceOnlyNext) => set({ reduceOnly: reduceOnlyNext })} disabled={rust || blocked || closeOnly || marketBlocked} />
         </div>
 
         {!isMarket && <dl className="trade-kv">

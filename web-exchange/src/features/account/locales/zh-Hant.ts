@@ -1,5 +1,6 @@
 // 繁體中文：登录注册与账户中心包的文案。
 export default {
+  securityAvailable: 'Only password changes are available on this deployment.',
   title: {
     verifyEmail: '驗證電子郵件',
     resetPassword: '重設密碼',

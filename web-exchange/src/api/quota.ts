@@ -1,3 +1,5 @@
+import {rust} from './rust/http'
+import {checkTransfer} from './rust/transfers'
 // 额度与划转状态的读口（契约：openapi 的 getOrderQuota、getTransferQuota、getTransferStatus）。
 // 金额是十进制字符串，解成 Dec（缩放整数＋线上位数），不经过 number；笔数、毫秒是 JSON 整数，只当整数比较。
 // 读不到（任何失败）由调用方显示「读取失败」，绝不当成 0 或「没有限制」；网关不自动重发这几个读，页面也不自动重发。
@@ -134,5 +136,6 @@ export function transferStatusFromWire(raw: unknown, path = 'transferStatus'): T
 
 /** 按划入时用的幂等键读结果。只读；处理中（pending）不是失败，按 pollAfterMs 间隔再读。 */
 export async function getTransferStatus(token: string, requestId: string): Promise<TransferStatus> {
+  if(rust) return checkTransfer(token,requestId)
   return transferStatusFromWire(await request('GET', `${V1}/transfer/status?request_id=${encodeURIComponent(requestId)}`, { token }))
 }

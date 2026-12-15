@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+analytics = { path = "../analytics" }
 lightning-infra.workspace = true
 lightning-domain.workspace = true
 lightning-storage.workspace = true

@@ -1,3 +1,5 @@
+import {rust} from './rust/http'
+import {feed} from './rust/private'
 // 交易包的领域文件（下单、撤单、全撤、杠杆、模式、逐仓保证金）。基座只把现有的下单、撤单原样搬来。
 import { V1 } from '../apiPaths'
 import { formatFixed, parseFixed } from '../shared/format/fixed'
@@ -21,6 +23,7 @@ export interface PlaceOrderInput {
 }
 
 export async function placeOrder(token: string, o: PlaceOrderInput, signal?: AbortSignal): Promise<{ exchOrderId: bigint; clientOrderId: string }> {
+  if(rust) return feed(token).place(o)
   const body: Record<string, string> = {
     client_order_id: o.clientOrderId,
     symbol: o.symbol,
@@ -38,6 +41,7 @@ export async function placeOrder(token: string, o: PlaceOrderInput, signal?: Abo
 }
 
 export async function cancelOrder(token: string, exchOrderId: bigint): Promise<{ exchOrderId: bigint; clientOrderId: string }> {
+  if(rust) return feed(token).cancel(exchOrderId)
   const r = await request('DELETE', `${V1}/order?order_id=${exchOrderId.toString()}`, { token })
   return { exchOrderId: parseFixed(strField(r, 'exch_order_id')), clientOrderId: strField(r, 'client_order_id') }
 }
@@ -55,6 +59,7 @@ export interface CancelAllResult {
 
 /** 全撤：只撤一个合约（symbol）。有上限与时间预算，不保证一次撤完，看 more。 */
 export async function cancelAllOrders(token: string, symbol: string): Promise<CancelAllResult> {
+  if(rust) return feed(token).cancelAll(symbol)
   const r = await request('DELETE', `${V1}/orders?symbol=${encodeURIComponent(symbol)}`, { token })
   const receipt = r as Record<string, unknown>
   const { more, unconfirmed } = receipt

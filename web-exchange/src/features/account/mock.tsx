@@ -62,6 +62,6 @@ if (import.meta.env.DEV && requested()) enableMock()
 /** 后端没开这项能力时的开发提示：告诉开发者怎么看模拟界面。 */
 export function MockHint({ trading = false }: { trading?: boolean }) {
   const { t } = useTranslation('account')
-  if (!import.meta.env.DEV || (on && !trading)) return null
+  if (import.meta.env['VITE_BACKEND'] !== 'reference' || !import.meta.env.DEV || (on && !trading)) return null
   return <p className="muted">{trading ? t('mock.hintTrading') : t('mock.hint')}</p>
 }

@@ -17,6 +17,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 mod market;
 mod rules;
+mod funding;
 
 use market::*;
 
@@ -33,6 +34,7 @@ fn router(state: AppState) -> Router {
         .route("/api/symbols", get(handle_symbols))
         .route("/api/instruments", get(handle_instruments))
         .route("/api/trading-rules", get(rules::trading_rules))
+        .route("/api/funding-history", get(funding::history))
         .route("/api/klines", get(handle_klines))
         .route("/api/agg-trades", get(handle_agg_trades))
         .route("/api/market-trades", get(handle_market_trades))

@@ -99,6 +99,9 @@ async fn orders(
         revocations: None,
     });
     let query = OrderQuery {
+        client_order_id: None,
+        start_ms: None,
+        end_ms: None,
         symbol: None,
         status: status.map(str::to_string),
         order_id: order_id.map(str::to_string),
@@ -121,6 +124,9 @@ async fn fills(
         revocations: None,
     });
     let query = FillQuery {
+        side: None,
+        start_ms: None,
+        end_ms: None,
         symbol: symbol.map(str::to_string),
         order_id: order_id.map(str::to_string),
         paging: PageParams::default(),
@@ -576,6 +582,9 @@ async fn user_fills_plan_uses_user_index() {
     ))
     .bind(1_i64)
     .bind(None::<String>)
+    .bind(None::<i64>)
+    .bind(None::<i16>)
+    .bind(None::<i64>)
     .bind(None::<i64>)
     .bind(20_i64)
     .bind(0_i64)

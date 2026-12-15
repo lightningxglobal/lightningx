@@ -190,6 +190,9 @@ pub(crate) async fn handle_fills(
         Some(_) => return bad_request("limit must be a positive integer"),
     };
     let filter = lightning_storage::pg::fills::FillFilter {
+        side: None,
+        start_ms: None,
+        end_ms: None,
         user_id,
         symbol: q.symbol,
         order_id,

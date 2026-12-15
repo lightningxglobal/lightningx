@@ -6,11 +6,11 @@
 
 | 环境变量 | 默认本机端口 | 用途 |
 |---|---:|---|
-| LIGHTNING_DATA_URL | 4002 | 合约规则、近期成交 |
+| LIGHTNING_DATA_URL | 4002 | 合约规则、近期成交、历史资金费率 |
 | PUBLIC_GATEWAY_URL | 4010 | 行情、K 线、/ws/public |
-| PRIVATE_GATEWAY_URL | 4003 | 交易账户、持仓、划转写入、/ws/private |
-| ACCOUNT_URL | 4030 | 邮箱注册和登录 |
-| QUERY_URL | 4050 | 委托、成交、资金账户、划转历史 |
+| PRIVATE_GATEWAY_URL | 4003 | 交易账户、持仓、下一次资金费结算时间、划转写入、/ws/private |
+| ACCOUNT_URL | 4030 | 邮箱注册、登录、资料、密码 |
+| QUERY_URL | 4050 | 委托、成交、资金账户、划转历史、交易流水、已实现盈亏 |
 
 令牌只在内存保存，刷新页面需重新登录。划转结果未确认时按原 ID 查历史。若仍查不到，请保留当前标签页，点刷新按钮重新查询，联系运维核对原 ID，避免重复转账。
 

@@ -260,3 +260,5 @@
 - 过程：第一次全集因 88 根盘写满（global-target 堆到 71G）作废；第二次 4 个失败，根因：oms_mark_prices 的伪造标记价目录把 BTC_USDT 写成 65535（与库里的 1 不一致，被新加的启动检查拒绝）、redis_hydrate 的种子 SQL 仍写币对名（早于本分支就坏）、chaos_gate2_writers 的 W3CHAOS 编号与库里的 symbols 表对不上。均为测试夹具问题，已在 5cb7f37 修复。
 - 教训见 docs/mistakes.md M-012、M-015（磁盘、共用 cargo 输出目录的对照无效）。
 - 下一步：用户批准后合并到 main（本地，不推送）；之后做步骤 1b（OMS 内存表）。
+
+- 2026-12-15 用户批准，步骤 1a 已快进合并到 main（HEAD 1988eef，未推送）；工作树和分支已删除。下一步：步骤 1b（OMS 内存表）。

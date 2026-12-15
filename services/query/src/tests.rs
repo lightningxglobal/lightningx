@@ -95,6 +95,7 @@ async fn orders(
     order_id: Option<&str>,
 ) -> (StatusCode, Value) {
     let state = State(AppState {
+        units: Default::default(),
         db: Arc::new(pg.clone()),
         revocations: None,
     });
@@ -120,6 +121,7 @@ async fn fills(
     order_id: Option<&str>,
 ) -> (StatusCode, Value) {
     let state = State(AppState {
+        units: Default::default(),
         db: Arc::new(pg.clone()),
         revocations: None,
     });
@@ -540,6 +542,7 @@ async fn trades_route_serves_fills() {
     fill(&pg, "BTC_USDT", base, 1, base, trader, 2, 1_700_000_000_000).await;
 
     let mut app = router(AppState {
+        units: Default::default(),
         db: Arc::new(pg.clone()),
         revocations: None,
     });
@@ -607,6 +610,7 @@ async fn refused_query_string_is_a_json_400() {
         .connect_lazy("postgres://unused@127.0.0.1:1/unused")
         .unwrap();
     let state = AppState {
+        units: Default::default(),
         db: Arc::new(lazy),
         revocations: None,
     };
@@ -1088,7 +1092,7 @@ async fn funding_payments_require_auth_and_filter_by_owner_and_symbol() {
     .execute(&pg)
     .await
     .unwrap();
-    let state = AppState { db: Arc::new(pg.clone()), revocations: None };
+    let state = AppState { units: Default::default(), db: Arc::new(pg.clone()), revocations: None };
     let get = async |headers: HeaderMap, path: &str| {
         activity::payments(
             State(state.clone()), headers, Query::try_from_uri(&path.parse().unwrap()),

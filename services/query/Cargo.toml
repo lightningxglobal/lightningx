@@ -7,6 +7,8 @@ edition.workspace = true
 analytics = { path = "../analytics" }
 lightning-infra.workspace = true
 lightning-domain.workspace = true
+lightning-catalog = { workspace = true, features = ["live"] }
+arc-swap.workspace = true
 lightning-storage.workspace = true
 lightning-model.workspace = true
 redis.workspace = true

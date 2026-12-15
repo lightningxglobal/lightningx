@@ -1,19 +1,8 @@
 use super::*;
 use lightning_domain::money::AmountAtoms;
-use lightning_domain::symbol_rules::SymbolRules;
 
 const MARK_BASED_FIELDS: &str = "mark_price, unrealized_pnl and liquidation_price need a live \
     mark price and are not stored; read them from the OMS GET /api/positions";
-
-/// Rules of a listed symbol; `None` for a symbol the build does not know,
-/// with at most one warning per symbol per minute.
-fn rules(symbol: &str) -> Option<SymbolRules> {
-    let rules = SymbolRules::try_for_symbol(symbol);
-    if rules.is_none() && should_warn(symbol, std::time::Instant::now()) {
-        tracing::warn!("position in unknown symbol {symbol:?}: price fields left null");
-    }
-    rules
-}
 
 /// True at most once per symbol per minute.
 pub(super) fn should_warn(symbol: &str, now: std::time::Instant) -> bool {
@@ -34,6 +23,7 @@ pub(super) fn should_warn(symbol: &str, now: std::time::Instant) -> bool {
 
 #[derive(sqlx::FromRow)]
 struct PositionRow {
+    instrument_id: i32,
     symbol: String,
     side: String,
     qty_lots: i64,
@@ -72,7 +62,7 @@ pub(super) async fn handle_positions(
         .fetch_one(&mut *tx)
         .await?;
         let rows = sqlx::query_as::<_, PositionRow>(
-            "SELECT symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, updated_at
+            "SELECT instrument_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, updated_at
              FROM positions_readable WHERE user_id = $1 ORDER BY symbol LIMIT $2 OFFSET $3",
         )
         .bind(user_id)
@@ -84,25 +74,30 @@ pub(super) async fn handle_positions(
     };
     match read.await {
         Ok((counted, rows)) => {
+            let table = s.units.load();
             let items = rows
                 .iter()
                 .map(|p| {
-                    let rules = rules(&p.symbol);
+                    let rules = table.units.get(&p.instrument_id).filter(|u| u.symbol == p.symbol);
+                    if rules.is_none() && should_warn(&p.symbol, std::time::Instant::now()) {
+                        tracing::warn!(symbol = %p.symbol, "missing or incompatible position units");
+                    }
                     json!({
                         "symbol": p.symbol,
                         "side": p.side,
                         "qty_lots": p.qty_lots,
                         "entry_price_ticks": p.entry_price_ticks,
                         "leverage": p.leverage,
-                        // Decimal strings (D2); null for an unlisted symbol.
-                        "quantity": rules.and_then(|r| r.lots_to_quantity_atoms(p.qty_lots).ok()).map(AmountAtoms::to_decimal_string),
-                        "entry_price": rules.and_then(|r| r.ticks_to_price_atoms(p.entry_price_ticks).ok()).map(AmountAtoms::to_decimal_string),
+                        // Decimal strings (D2); null when units are unavailable.
+                        "quantity": rules.and_then(|r| r.quantity(p.qty_lots)),
+                        "entry_price": rules.and_then(|r| r.price(p.entry_price_ticks)),
                         "used_margin": AmountAtoms::from_atoms(p.used_margin_atoms).to_decimal_string(),
                         "updated_at": p.updated_at,
                     })
                 })
                 .collect();
             let mut body = page_body(items, paging, counted);
+            body["catalog_version"] = json!(table.version);
             body["margin_asset"] = json!(MARGIN_ASSET);
             body["mark_based_fields"] = json!(MARK_BASED_FIELDS);
             (StatusCode::OK, Json(body)).into_response()

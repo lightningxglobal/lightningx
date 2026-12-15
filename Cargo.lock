@@ -1839,8 +1839,10 @@ version = "0.1.0"
 dependencies = [
  "analytics",
  "anyhow",
+ "arc-swap",
  "axum",
  "chrono",
+ "lightning-catalog",
  "lightning-domain",
  "lightning-infra",
  "lightning-model",

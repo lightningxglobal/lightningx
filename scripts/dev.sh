@@ -27,8 +27,9 @@ tmux new-window   -t "$SESSION" -n desk \
 # 账户服务 (register / login / profile; PostgreSQL only, no Aeron)
 tmux new-window   -t "$SESSION" -n account \
   "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb ACCOUNT_PORT=4030 cargo watch -q -w services -w libs -x 'run --bin account-service'; read"
+# Set CATALOG_CONFIG to the absolute path of the OMS trading JSON before launch.
 tmux new-window   -t "$SESSION" -n query \
-  "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb QUERY_PORT=4050 cargo watch -q -w services -w libs -x 'run --bin query-service'; read"
+  "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb CATALOG_CONFIG=$(printf %q "$CATALOG_CONFIG") QUERY_PORT=4050 cargo watch -q -w services -w libs -x 'run --bin query-service'; read"
 
 # K 线聚合 (writes the klines table; the market gateway warms up from it)
 tmux new-window   -t "$SESSION" -n kline \

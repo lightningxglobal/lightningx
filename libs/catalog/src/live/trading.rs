@@ -160,9 +160,13 @@ impl TradingGrid {
         })
     }
 
-    /// Compile only on the control path. A book has one lot unit even when
-    /// market and limit orders have different quantity increments.
-    pub fn compile(r: &Rules) -> Result<Self> {
+    /// Decode stored positions independently of fees and order limits.
+    pub fn position_units(r: &Rules) -> Result<(i64, i64)> {
+        let (tick, lot, _, _) = Self::increments(r)?;
+        Ok((tick, lot))
+    }
+
+    fn increments(r: &Rules) -> Result<(i64, i64, i64, i64)> {
         let tick_atoms = atoms(&r.tick_size)?;
         let limit = atoms(&r.limit_qty_step)?;
         let market = atoms(&r.market_qty_step)?;
@@ -174,6 +178,13 @@ impl TradingGrid {
         while rest != 0 {
             (lot_atoms, rest) = (rest, lot_atoms % rest);
         }
+        Ok((tick_atoms, lot_atoms, limit, market))
+    }
+
+    /// Compile only on the control path. A book has one lot unit even when
+    /// market and limit orders have different quantity increments.
+    pub fn compile(r: &Rules) -> Result<Self> {
+        let (tick_atoms, lot_atoms, limit, market) = Self::increments(r)?;
         // Ledger notional is ticks * lots * 1e6 / scale, in settlement atoms.
         let numerator = i128::from(AMOUNT_SCALE) * 1_000_000;
         let product = i128::from(tick_atoms) * i128::from(lot_atoms);

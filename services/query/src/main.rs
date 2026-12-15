@@ -17,6 +17,7 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 mod accounts;
+mod catalog;
 mod activity;
 mod auth;
 mod orders;
@@ -38,6 +39,7 @@ use transfers::*;
 
 #[derive(Clone)]
 struct AppState {
+    units: catalog::Positions,
     db: Arc<PgPool>,
     /// `None`: REDIS_URL set to empty, no revocation check.
     revocations: Option<Arc<revocation::Revocations>>,
@@ -129,7 +131,9 @@ async fn main() -> anyhow::Result<()> {
         millis_env("QUERY_STATEMENT_TIMEOUT_MS", DEFAULT_STATEMENT_TIMEOUT_MS)?;
     let acquire_timeout_ms = millis_env("QUERY_ACQUIRE_TIMEOUT_MS", DEFAULT_ACQUIRE_TIMEOUT_MS)?;
     let pool = connect(&database_url, statement_timeout_ms, acquire_timeout_ms).await?;
+    let (_catalog, units) = catalog::start().await?;
     let state = AppState {
+        units,
         db: Arc::new(pool),
         revocations: revocation::Revocations::from_env().await?.map(Arc::new),
     };

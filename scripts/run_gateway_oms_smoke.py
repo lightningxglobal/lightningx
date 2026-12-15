@@ -1019,6 +1019,11 @@ def main():
                    AND (SELECT count(*) FROM risk_accounts WHERE user_id IN (5,6)
                        AND used_margin_atoms = 0 AND order_margin_atoms = 0) = 2
             """) == "t", "filled orders, trades, both legs and released margins", child_processes)
+            # Tiered tables: every finished order moved to the recent tier, none left active.
+            assert sql(f"""
+                SELECT (SELECT count(*) FROM orders_recent WHERE status = 4) = {2*total}
+                   AND NOT EXISTS (SELECT 1 FROM orders_active WHERE status IN (4, 5, 6))
+            """) == "t", "finished orders moved from the active tier to the recent tier"
             assert sql(f"""
                 SELECT count(*) = {total} FROM trades t
                 JOIN fills b ON b.instrument_id=t.instrument_id AND b.trade_id=t.trade_id AND b.order_id=t.buy_order_id

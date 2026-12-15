@@ -191,3 +191,12 @@ describe('window volume-weighted average price', () => {
     expect(stat('24h VWAP (USDT)').getByText('—')).toBeTruthy()
   })
 })
+
+it('rounds eight-decimal reference prices to the instrument display scale', () => {
+  const index = d(4542522750000n, 8)
+  bar({ sym: { ...sym, priceScale: 2 }, stats: {
+    ...initialStats(), mark: ok({ mark: d(4540626000000n, 8), index }), index: ok(index),
+  } })
+  expect(screen.getByText('45406.26')).toBeTruthy()
+  expect(screen.getByText('45425.23')).toBeTruthy()
+})

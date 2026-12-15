@@ -24,6 +24,14 @@ export function truncateScale(value: bigint, from: number, to: number): bigint {
   return value / 10n ** BigInt(from - to)
 }
 
+/** 正数参考价只在显示时按合约价格精度四舍五入。 */
+export function formatReferencePrice(price: { value: bigint; scale: number }, priceScale: number): string {
+  const { value, scale } = price
+  if (scale <= priceScale) return formatFixed(truncateScale(value, scale, priceScale), priceScale)
+  const divisor = 10n ** BigInt(scale - priceScale)
+  return formatFixed((value + divisor / 2n) / divisor, priceScale)
+}
+
 interface CompactUnit { power: bigint; suffix: string }
 
 /** 语言包里的缩写单位：`10 的几次方:后缀`，从大到小（中文「8:億,4:萬」，英文「9:B,6:M,3:K」）。 */

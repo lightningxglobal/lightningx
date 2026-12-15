@@ -8,7 +8,7 @@ import type { Dec } from '../../api/market'
 import type { SymbolInfo } from '../../api/types'
 import { tradePath } from '../../app/paths'
 import { formatFixed } from '../../shared/format/fixed'
-import { formatAmount, formatCompact, truncateScale } from '../../shared/format/number'
+import { formatAmount, formatCompact, formatReferencePrice, truncateScale } from '../../shared/format/number'
 import { cx, directionOf, EmptyState, Icon, Num, Select, TextInput, Tooltip } from '../../shared/ui'
 import { inAssetScale, quoteOf } from './symbolNames'
 import { formatRate } from './TickerBar'
@@ -183,7 +183,7 @@ export function MarketsTable({ rows, assetScale }: { rows: readonly MarketRow[];
                     return <Tooltip content={formatAmount(q.value, q.scale)}><span tabIndex={0}>{formatCompact(q.value, q.scale)}</span></Tooltip>
                   })()}
                 </td>
-                {hasMark && <td data-label={t('markets.mark')} className="r num">{mark === null ? dash : formatFixed(mark.mark.value, mark.mark.scale)}</td>}
+                {hasMark && <td data-label={t('markets.mark')} className="r num">{mark === null ? dash : formatReferencePrice(mark.mark, r.sym.priceScale)}</td>}
                 {hasFunding && <td data-label={t('markets.funding')} className="r num">{f?.settled == null ? dash : formatRate(f.settled)}</td>}
               </tr>
             )

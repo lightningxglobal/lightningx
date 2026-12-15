@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import type { Dec, FetchFundingHistory, Ticker24h } from '../../api/market'
 import type { SymbolInfo, TopOfBook } from '../../api/types'
 import { formatFixed } from '../../shared/format/fixed'
-import { formatAmount, formatCompact, formatPercent, truncateScale } from '../../shared/format/number'
+import { formatAmount, formatCompact, formatPercent, formatReferencePrice, truncateScale } from '../../shared/format/number'
 import { cx, directionOf, Icon, Num, Tooltip, type Direction } from '../../shared/ui'
 import { FundingHistoryDialog } from './FundingHistoryDialog'
 import { inAssetScale } from './symbolNames'
@@ -175,8 +175,8 @@ export function TickerBar({ sym, symbols, onSelect, livePrice, tob, stats, previ
             )
           })()}
         </Stat>
-        <Stat label={t('ticker.mark')}><Num value={dec(mark?.mark ?? null)} /></Stat>
-        <Stat label={t('ticker.index')}><Num value={dec(index)} /></Stat>
+        <Stat label={t('ticker.mark')}><Num value={mark === null ? null : formatReferencePrice(mark.mark, sym.priceScale)} /></Stat>
+        <Stat label={t('ticker.index')}><Num value={index === null ? null : formatReferencePrice(index, sym.priceScale)} /></Stat>
         <Stat label={t('ticker.funding')}>
           {historyButton !== null && settledRate !== null ? (
             <span className="num">{historyButton}{` / ${predictedRate ?? dash}`}</span>

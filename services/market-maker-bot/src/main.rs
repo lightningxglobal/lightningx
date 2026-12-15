@@ -30,10 +30,10 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_ansi(false).init();
     let path = env::var("MARKET_MAKER_BOT_CONFIG")?;
     let cfg = Config::parse(&std::fs::read_to_string(path)?)?;
-    let token = env::var("MARKET_MAKER_BOT_TOKEN")?;
+    let credentials = cfg.auth_mode.from_env("MARKET_MAKER_BOT")?;
     let mut feed = feed::subscribe(&cfg)?;
     let (stop, stopping) = watch::channel(false);
-    let run = gateway::run(&cfg, &token, &mut feed, stopping);
+    let run = gateway::run(&cfg, &credentials, &mut feed, stopping);
     tokio::pin!(run);
     tokio::select! {
         result = &mut run => result,

@@ -1,4 +1,5 @@
 {
+  "auth_mode": "jwt",
   "external_data_url": "http://127.0.0.1:50052",
   "gateway_url": "http://127.0.0.1:4003",
   "poll_ms": 25,

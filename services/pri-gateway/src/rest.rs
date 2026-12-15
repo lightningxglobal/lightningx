@@ -115,6 +115,19 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
+const API_HEADERS: [&str; 3] = ["x-api-key", "x-api-timestamp", "x-api-signature"];
+
+fn signed_order_read(method: &axum::http::Method, headers: &HeaderMap) -> bool {
+    method == axum::http::Method::GET
+        && !headers.contains_key(header::AUTHORIZATION)
+        && API_HEADERS.iter().all(|name| {
+            headers
+                .get(*name)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| !v.is_empty())
+        })
+}
+
 // Translate customer paths before passing the unchanged query to the OMS.
 fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
     let path = uri
@@ -167,7 +180,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         .ok_or(StatusCode::BAD_REQUEST)?
         .as_str()
         .to_owned();
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let service_token = bearer(&parts.headers);
     let (shard, uid, principal, body) = match path.as_str() {
         "/api/deposit/credit" | "/api/admin/force-close" => {
@@ -249,6 +262,19 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
                 Principal::DepositWatcher,
                 body,
             )
+        }
+        "/api/orders" if signed_order_read(&parts.method, &parts.headers) => {
+            let sub = customer(&router.gateway, &parts.headers).await?;
+            for name in API_HEADERS {
+                parts.headers.remove(name);
+            }
+            // Only the verified user ID is used by the OMS for this request.
+            let claims = user_service::Claims {
+                sub,
+                email: String::new(),
+                exp: 0,
+            };
+            (router.owner(sub)?, Some(sub), Principal::User(claims), body)
         }
         "/api/accounts"
         | "/api/balances"
@@ -379,6 +405,34 @@ mod tests {
         ] {
             assert!(customer_uri(&format!("/api/pri/{path}").parse().unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn signed_order_reads_require_all_headers_and_never_override_authorization() {
+        let mut req = Request::builder()
+            .uri("/api/orders")
+            .header("x-api-key", "id")
+            .header("x-api-timestamp", "123")
+            .header("x-api-signature", "signed")
+            .body(Body::empty())
+            .unwrap();
+        assert!(signed_order_read(req.method(), req.headers()));
+        assert!(!signed_order_read(
+            &axum::http::Method::DELETE,
+            req.headers()
+        ));
+        for key in ["x-api-key", "x-api-timestamp", "x-api-signature"] {
+            let mut headers = req.headers().clone();
+            headers.remove(key);
+            assert!(!signed_order_read(req.method(), &headers));
+            headers.insert(key, header::HeaderValue::from_static(""));
+            assert!(!signed_order_read(req.method(), &headers));
+        }
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("invalid"),
+        );
+        assert!(!signed_order_read(req.method(), req.headers()));
     }
 
     /// The old path-parameter order routes are not forwarded to any OMS.

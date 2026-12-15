@@ -1,3 +1,5 @@
+import { rust } from './rust/http'
+import * as native from './rust/market'
 // 行情包的领域文件（本包独有的读取：行情统计、指数、资金费率及历史、最近成交、K 线）。
 // 基座只把现有的 K 线读取原样搬来。
 import { MARKET } from '../apiPaths'
@@ -15,6 +17,7 @@ export interface KlineRange {
 }
 
 export async function getKlines(symbol: string, interval = '1m', range: KlineRange = {}): Promise<Kline[]> {
+  if (rust) return native.candles(symbol, interval, range)
   let q = `symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}`
   if (range.startMs !== undefined) q += `&start_time=${range.startMs.toString()}`
   if (range.endMs !== undefined) q += `&end_time=${range.endMs.toString()}`
@@ -49,17 +52,17 @@ function nsFrom(v: unknown, what: string): bigint {
 
 /** 24 小时统计（GET market/ticker 的一行、ticker.{symbol} 的数据帧）。 */
 export interface Ticker24h {
-  open: Dec
+  open: Dec | null
   high: Dec
   low: Dec
   last: Dec
-  change: Dec
+  change: Dec | null
   /** 百分号单位，固定 6 位小数：-1.250000 即 -1.25%。 */
   changePct: Dec
   /** 基础币。 */
   volume: Dec
   /** 计价币。 */
-  quoteVolume: Dec
+  quoteVolume: Dec | null
 }
 
 /** available: false（没有可信数据）返回 null；缺字段、格式不对抛错。 */
@@ -129,6 +132,7 @@ export function marketFrameFromWire(v: unknown): MarketFrame | null {
   if (dot < 0 || !KINDS.includes(kind)) return null
   const symbol = channel.slice(dot + 1)
   const k = kind as MarketKind
+  if (rust && kind === 'ticker' && 'rustTicker' in o) return {kind, symbol, stale:false, value:o['rustTicker'] as Ticker24h|null}
   if (o['type'] === 'stale') return { kind: k, symbol, stale: true }
   if (o['type'] !== kind) return null
   const data = o['data']
@@ -144,6 +148,7 @@ const sym = (symbol: string) => `symbol=${encodeURIComponent(symbol)}`
 
 /** 仅公共行情网关有；别处得 404/1017（按 7.4 处理）。 */
 export async function getTicker(symbol: string): Promise<Ticker24h | null> {
+  if (rust) return (await native.tickers()).find(row => row.symbol === symbol)?.ticker ?? null
   return tickerFromWire(await request('GET', `${MARKET}/ticker?${sym(symbol)}`))
 }
 
@@ -205,6 +210,7 @@ export function klineFrameFromWire(v: unknown): KlineFrame | null {
   if (m === null) return null
   const symbol = m[1] as string
   if (o['type'] === 'stale') return { symbol, stale: true }
+  if (rust && o['rustCandle']) return {symbol,stale:false,snapshot:true,candle:o['rustCandle'] as Kline,closed:false,last:null}
   if (o['type'] !== 'kline') return null
   const d = obj(o['data'], 'kline.data')
   const raw = d['candle']
@@ -238,6 +244,7 @@ export function publicTradesFromWire(v: unknown): PublicTrade[] {
 
 /** 仅公共行情网关有；别处得 404/1017（按 7.4 处理）。最新在前。 */
 export async function getTrades(symbol: string, limit = 100): Promise<PublicTrade[]> {
+  if (rust) return native.trades(symbol,limit)
   return publicTradesFromWire(await request('GET', `${MARKET}/trades?${sym(symbol)}&limit=${limit.toString()}`))
 }
 
@@ -252,6 +259,7 @@ export function tickerListFromWire(v: unknown): { symbol: string; ticker: Ticker
 }
 
 export async function getAllTickers(): Promise<{ symbol: string; ticker: Ticker24h | null }[]> {
+  if (rust) return native.tickers()
   return tickerListFromWire(await request('GET', `${MARKET}/ticker`))
 }
 

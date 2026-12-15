@@ -15,7 +15,7 @@ const okValue = <T,>(p: Part<T>): T | null => (p.status === 'ok' ? p.value : nul
 const dec = (d: Dec | null): string | null => (d === null ? null : formatFixed(d.value, d.scale))
 
 function weightedAverage(ticker: Ticker24h | null, priceScale: number): string | null {
-  if (ticker === null || ticker.volume.value <= 0n || ticker.quoteVolume.value < 0n) return null
+  if (ticker === null || ticker.quoteVolume === null || ticker.volume.value <= 0n || ticker.quoteVolume.value < 0n) return null
   const { volume, quoteVolume } = ticker
   const shift = priceScale + volume.scale - quoteVolume.scale
   const numerator = truncateScale(quoteVolume.value, 0, Math.max(shift, 0))
@@ -166,6 +166,7 @@ export function TickerBar({ sym, symbols, onSelect, livePrice, tob, stats, previ
         </Stat>
         <Stat label={t('ticker.quoteVolume', { quote })}>
           {tk === null ? <Num value={null} /> : (() => {
+            if (tk.quoteVolume === null) return <Num value={null} />
             const q = inAssetScale(tk.quoteVolume, quoteScale)
             return (
               <Tooltip content={formatAmount(q.value, q.scale)}>

@@ -1,3 +1,5 @@
+import { rust } from './rust/http'
+import { dispatchMarket } from './rust/market'
 // WS 客户端：订阅/退订、指数退避重连、按 (channel, type) 解帧并分发、连接状态回调。
 // 解帧（含「确认帧不是数据帧」）在 fromWire.ts 的 wsFrameFromWire 里，这里只管连接生命周期。
 import { MARKET, V1 } from '../apiPaths'
@@ -101,6 +103,12 @@ export class WsClient {
   setChannels(channels: string[]): void {
     const next = new Set(channels)
     const drop = [...this.wanted].filter((c) => !next.has(c))
+    if (rust) {
+      const mapped = channels.filter(c => /^(depth|ticker|trades|kline)\./.test(c)).map(c => c.replace(/^(kline\.[^.]+)\.1m$/, '$1'))
+      next.clear()
+      for (const name of mapped) next.add(name)
+      drop.splice(0, drop.length, ...[...this.wanted].filter(c => !next.has(c)))
+    }
     this.wanted = next
     if (this.isOpen()) {
       const gone = drop.filter((c) => this.sent.has(c))
@@ -119,6 +127,7 @@ export class WsClient {
     const create = this.opts.createSocket ?? ((u: string) => new WebSocket(u) as unknown as SocketLike)
     const s = create(this.opts.url())
     this.socket = s
+    if (rust && s instanceof WebSocket) s.binaryType = 'arraybuffer'
     this.opened = false
     let transportOpen = false
     s.onopen = () => {
@@ -140,7 +149,11 @@ export class WsClient {
       }
       this.connected()
     }
-    s.onmessage = (ev) => { if (s === this.socket && !this.stopped) this.handle(ev.data) }
+    s.onmessage = (ev) => { if (s === this.socket && !this.stopped) {
+      if (!rust) this.handle(ev.data)
+      else try { dispatchMarket(ev.data as ArrayBuffer,this.opts) }
+      catch (e) { this.opts.onBadFrame?.(e as Error,ev.data) }
+    } }
     s.onclose = () => {
       if (s !== this.socket || this.stopped) return
       const failed = !transportOpen
@@ -227,7 +240,7 @@ export class WsClient {
   }
 
   private sendOp(op: 'subscribe' | 'unsubscribe', channels: string[]): void {
-    this.socket?.send(JSON.stringify({ op, channels }))
+    this.socket?.send(JSON.stringify(rust ? { type:op, channels } : { op, channels }))
   }
 }
 
@@ -247,5 +260,5 @@ export function wsUrl(loc: { protocol: string; host: string }, token: string | n
  */
 export function marketWsUrl(loc: { protocol: string; host: string }): string {
   const scheme = loc.protocol === 'https:' ? 'wss' : 'ws'
-  return `${scheme}://${loc.host}${MARKET}/ws`
+  return rust ? `${scheme}://${loc.host}/ws/public` : `${scheme}://${loc.host}${MARKET}/ws`
 }

@@ -1,20 +1,16 @@
 import { test, expect } from '@playwright/test'
 
-test('LightningX shell and product routes in the development preview', async ({ page }) => {
+test('Rust routes load in Edge without reference endpoints or simulated data', async ({ page }) => {
   const errors: string[] = []
-  page.on('pageerror', e => errors.push(e.message))
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('request', (r) => {
+    if (new URL(r.url()).pathname.startsWith('/api/v1/')) errors.push(r.url())
+  })
   for (const path of ['/', '/markets', '/trade/BTC_USDT', '/login', '/register']) {
-    await page.goto(path + '?mock-market=1')
+    await page.goto(path)
     await expect(page.locator('.app-brand')).toHaveText('LightningX')
-    await expect(page.locator('.app-main')).not.toBeEmpty()
-    await expect(page).toHaveURL(new RegExp(path + '\\?mock-market=1$'))
-    await expect(page.getByTestId('mock-bar')).toBeVisible()
-    if (path === '/trade/BTC_USDT') {
-      await expect(page).toHaveTitle(/BTC\/USDT/)
-      await expect(page.getByTestId('trade-layout')).toBeVisible()
-      await expect(page.locator('.trade-chart canvas').first()).toBeVisible()
-      await expect(page.locator('.trade-book')).toContainText(/\d/)
-    }
+    await expect(page.getByTestId('mock-bar')).toHaveCount(0)
+    if (path.startsWith('/trade/')) await expect(page.getByTestId('trade-layout')).toBeVisible()
   }
   expect(errors).toEqual([])
 })

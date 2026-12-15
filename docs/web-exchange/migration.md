@@ -6,12 +6,17 @@
 
 | 范围 | 源码 | Rust 业务接口 | 验收 |
 |---|---|---|---|
-| P1 首页、行情、交易、资产、账户五个模块 | 已迁入全部 304 个 src 文件，保留历史测试与页面 | 仅独立预览，未切换业务请求 | 构建、静态检查、单测与五条页面路由通过 |
-| P2 行情与目录 | 已保留 Go 版实现 | 待适配 | 仅看过模拟图表和盘口 |
-| P3～P5 认证、交易、资金及账户 | 已保留 Go 版实现 | 待适配或新增 | 未做 Rust 联调 |
-| P6 真机验收 | 原 Go 测试供移植 | 待接通 | 未执行 |
+| P1 首页、行情、交易、资产、账户 | 保留导入源码及历史测试 | 默认走 Rust，同源开发代理见 web-exchange/vite.config.ts | 构建、静态检查、单测及浏览器页面检查 |
+| P2 行情与目录 | src/api/rust/market.ts、protocol.ts | lightning-data 新增 /api/trading-rules，公共网关提供行情与二进制推送 | 本地 BTC_USDT，未覆盖全部合约 |
+| P3～P5 认证、交易、资金及账户 | src/app/rust/Account.tsx、Panels.tsx | 邮箱、USDT 划转、限价委托、撤单、持仓、成交 | 见下方验收范围 |
 
-Linux 88 用 Git 暂存树导出 web-exchange 和 docs/api/openapi.yaml，独立 npm ci、npm run build、npm run check、npm run e2e。基线 87 文件、1787 项通过，迁移后 88 文件、1788 项通过。两次均有 1 项语言条件跳过。BottomPanel.test.tsx 的 500 行批撤模拟测试耗时从 4.416 秒到 4.061 秒，主要操作为渲染和查询大量 DOM，未等待真实回报。Vite 提示主包约 977 kB，发布前评估按路由拆包。Edge 检查 /、/markets、/trade/BTC_USDT、/login、/register 的导航、模拟标识、图表和盘口，单场景用时 1.9 秒。无真实身份或资金参与。运行方法见 [web-exchange/README.md](../../web-exchange/README.md)。
+启动和测试步骤见 [web-exchange/README.md](../../web-exchange/README.md)。以下接口清单包含后续目标。当前只在内存保存 JWT，整页刷新需重新登录。交易资金、仓位用私有网关快照和推送，委托回报走私有 WS，历史委托与成交显示 query-service 最近 20 条，异步入库可能延迟。若划转未确认，按原 client_transfer_id 查历史，保留标签页，不自动重发。
+
+当前不支持完整账户安全中心、只减仓、无限向前翻 K 线和全部历史筛选。撮合单边簿可能没有新深度帧，前端在两秒后清掉过期盘口。交易页空盘口不代表没有挂单，应查本人活跃委托。
+
+本机 Rust 验收（2026-12-15）。lightning-data 两项单测通过，前端 1794 项通过、原有 1 项跳过。Edge 访问五个页面，两个标签页分别注册、登录，各转入 1000 USDT。卖方挂 2 @ 100，买方挂 1 @ 99 后再买 1 @ 100，检查深度、部分成交，双方撤掉余单。卖方空仓方向、买方多仓方向，手续费分别为 0.01 和 0.05 USDT，权益为 999.99 和 999.95 USDT。两个场景共 46.4 秒，主要耗时在 Edge 初始化页面，不能当作交易时延。未模拟划转断网，未做生产验收。
+
+P1 历史基线。Linux 88 用 Git 暂存树导出 web-exchange 和 docs/api/openapi.yaml，独立 npm ci、npm run build、npm run check、npm run e2e。基线 87 文件、1787 项通过，迁移后 88 文件、1788 项通过。两次均有 1 项语言条件跳过。BottomPanel.test.tsx 的 500 行批撤模拟测试耗时从 4.416 秒到 4.061 秒，主要操作为渲染和查询大量 DOM，未等待真实回报。Vite 提示主包约 977 kB，发布前评估按路由拆包。Edge 检查 /、/markets、/trade/BTC_USDT、/login、/register 的导航、模拟标识、图表和盘口，单场景用时 1.9 秒。无真实身份或资金参与。运行方法见 [web-exchange/README.md](../../web-exchange/README.md)。
 
 ## 服务与代码分工
 

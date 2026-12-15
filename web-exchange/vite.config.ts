@@ -2,13 +2,26 @@ import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 import { BRAND, faviconDataUri } from './src/shared/brand.ts'
 
+import type { ProxyOptions } from 'vite'
 
-// Only an explicitly selected reference backend can serve the old contract.
-const reference = process.env['MATCHING_API']
-const proxy: Record<string, import('vite').ProxyOptions> = reference ? {
-  '/api/v1/market': { target: process.env['MATCHING_PUBLIC_API'] ?? reference, ws: true },
-  '/api/v1': { target: reference, ws: true },
-} : {}
+const target = (key: string, port: number) => process.env[key] ?? 'http://127.0.0.1:' + port
+const data = target('LIGHTNING_DATA_URL', 4002)
+const pub = target('PUBLIC_GATEWAY_URL', 4010)
+const pri = target('PRIVATE_GATEWAY_URL', 4003)
+const account = target('ACCOUNT_URL', 4030)
+const query = target('QUERY_URL', 4050)
+const ws = (target: string) => ({ target, ws: true, rewrite: () => '/ws' })
+const proxy: Record<string, ProxyOptions> = {
+  '^/ws/public$': ws(pub),
+  '^/ws/private$': ws(pri),
+  '^/api/(trading-rules|market-trades)([?]|$)': { target: data },
+  '^/api/(tickers|klines)([?]|$)': { target: pub },
+  '^/api/auth/(login|refresh|register)$': { target: account },
+  '^/api/(positions|trading-account)$': { target: pri },
+  '^/api/(orders|fills|funding-account)([?]|$)': { target: query },
+  '^/api/transfers[?]page=[0-9]+$': { target: query },
+  '^/api/transfers$': { target: pri },
+}
 
 export default defineConfig({
   plugins: [
@@ -17,7 +30,10 @@ export default defineConfig({
     {
       name: 'brand-html',
       // order: 'pre'——在 Vite 自己解析 index.html 里的地址之前换掉占位符
-      transformIndexHtml: { order: 'pre' as const, handler: (html: string) => html.replaceAll('%BRAND_NAME%', BRAND.name).replaceAll('%BRAND_ICON%', faviconDataUri()) },
+      transformIndexHtml: {
+        order: 'pre' as const,
+        handler: (html: string) => html.replaceAll('%BRAND_NAME%', BRAND.name).replaceAll('%BRAND_ICON%', faviconDataUri()),
+      },
     },
   ],
   server: {
@@ -29,6 +45,7 @@ export default defineConfig({
   },
   preview: { port: 4173, strictPort: true, proxy },
   test: {
+    env: { VITE_BACKEND: 'reference' },
     include: ['src/**/*.test.{ts,tsx}'],
     setupFiles: ['src/test/setup.ts'],
   },

@@ -25,6 +25,7 @@ import { initialStats, type MarketStats } from './useMarketStats'
 import type { TradesView } from './useTrades'
 
 function requested(): boolean {
+  if (import.meta.env['VITE_BACKEND'] !== 'reference') return false
   if (!import.meta.env.DEV || typeof window === 'undefined') return false
   return import.meta.env['VITE_MOCK_MARKET'] === '1' || new URLSearchParams(window.location.search).get('mock-market') === '1'
 }

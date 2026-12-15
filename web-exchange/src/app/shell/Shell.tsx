@@ -1,3 +1,4 @@
+import { rust } from '../../api/rust/http'
 // 全站外壳（规划 6.2）：顶栏每页相同，下面是全站提示条，再下面是页面。
 import { forwardRef, type ButtonHTMLAttributes } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -164,9 +165,9 @@ export function Shell() {
   return (
     <div className="app-shell">
       <TopBar />
-      <div className="app-banner app-banner-warn" role="status">
+      {!rust && <div className="app-banner app-banner-warn" role="status">
         {t('previewNotice')}
-      </div>
+      </div>}
       <GlobalBanner />
       <MockBar />
       <div className="app-main">

@@ -1,3 +1,4 @@
+import { grant, read, rust } from '../../api/rust/http'
 import { useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useLocation, useNavigate } from 'react-router'
@@ -23,7 +24,7 @@ export function validateLogin(username: string, password: string): LoginErrors {
   const errors: LoginErrors = {}
   const u = username.trim()
   if (u === '') errors.username = 'validate.usernameRequired'
-  else if (!/^[A-Za-z0-9_]{3,32}$/.test(u)) errors.username = 'validate.usernameFormat'
+  else if (rust ? !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(u) : !/^[A-Za-z0-9_]{3,32}$/.test(u)) errors.username = 'validate.usernameFormat'
   if (password === '') errors.password = 'validate.passwordRequired'
   else if (passwordBytes(password) < 8 || passwordBytes(password) > 128) errors.password = 'validate.passwordLength'
   return errors
@@ -66,7 +67,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
   const [restarted, setRestarted] = useState(false)
   const registerKey = useRef<string | null>(null)
   const errors = validateLogin(username, password)
-  const contactErrors = mode === 'register' ? validateContact(email, phone) : {}
+  const contactErrors = !rust && mode === 'register' ? validateContact(email, phone) : {}
   const codeError = ticket !== null && submitted ? validateMfaCode(mfaCode, mfaMode) : undefined
   const bothCodes = factor === 'totp_email'
   const emailCodeError = ticket !== null && bothCodes && submitted ? validateMfaCode(emailCode, 'code') : undefined
@@ -107,6 +108,10 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
     if (Object.keys(errors).length > 0 || Object.keys(contactErrors).length > 0) return
     setPending(true)
     try {
+      if (rust) {
+        finish(grant(await read('auth/'+mode,undefined,{email:name,password})),name)
+        return
+      }
       if (mode === 'register') {
         registerKey.current ??= crypto.randomUUID()
         await api.register(name, password, registerKey.current, { email, phone })
@@ -186,11 +191,11 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
           ) : (
             <>
               <TextInput
-                label={t('login.username')}
+                label={t(rust?'login.email':'login.username')}
                 value={username}
                 onChange={(e) => { registerKey.current = null; setUsername(e.target.value) }}
                 autoComplete="username"
-                error={submitted && errors.username ? t(errors.username) : undefined}
+                error={submitted && errors.username ? t(rust?'login.email':errors.username) : undefined}
                 autoFocus
               />
               <TextInput
@@ -201,7 +206,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
                 autoComplete={register ? 'new-password' : 'current-password'}
                 error={submitted && errors.password ? t(errors.password) : undefined}
               />
-              {register && (
+              {register && !rust && (
                 <>
                   <TextInput
                     label={t('login.email')}

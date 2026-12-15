@@ -1,3 +1,4 @@
+export const bearer = () => active?.token
 // 会话：访问令牌只放内存（模块变量），不写任何存储。刷新靠网关写的 HttpOnly cookie（脚本读不到），
 // 页面加载时用它换一个新的访问令牌（api.ts 的 restoreSession）。
 // sessionStorage 里只有非凭据信息：用户名（显示用）和「正在退出」标记（刷新页面后继续退出，不去刷新令牌）。

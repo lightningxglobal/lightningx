@@ -1,3 +1,5 @@
+import { rust } from '../../api/rust/http'
+import { maxBookAgeUs } from '../../api/rust/protocol'
 // 交易页里盘口、最新价、最优买卖价的活状态，建在公共行情流（Streams.tsx）之上；经 trade/LegacyLive.tsx 交给行情包的格子。
 // 只管公共行情连接上的数据（盘口、成交、最优档）。K 线图与最近成交有各自的取数（features/market/useKlines.ts、useTrades.ts）。委托、成交、账户、仓位与它们的推送反馈归交易包
 // （features/trade/tradeData.tsx）；私有连接由 Streams.tsx 持有，这里只读它的状态，用来给出「较差的那个连接状态」。
@@ -87,9 +89,20 @@ export function useLive(token: string | null, symbol: string, onAuthLost: () => 
       }
       if (step.fetch) run(fetchDepth(symbolRef.current))
     }
+    let expire: ReturnType<typeof setTimeout> | undefined
     const applyDepth = (f: Extract<WsFrame, { kind: 'depth' }>) => {
       if (f.symbol !== symbolRef.current) return
       commit(applyDepthFrame(depthRef.current, f))
+      if (rust) {
+        clearTimeout(expire)
+        const bid=f.delta.bids[0],ask=f.delta.asks[0]
+        setTob({symbol:f.symbol,bidPrice:bid?.price??0n,bidQty:bid?.qty??0n,askPrice:ask?.price??0n,askQty:ask?.qty??0n,depthSeq:f.depthSeq,tsNs:f.event.tsNs})
+        expire=setTimeout(()=>{
+          setTob(null)
+          depthRef.current=initialDepth()
+          setDepth(depthRef.current)
+        },Math.max(0, globalThis.Number((f.depthSeq+maxBookAgeUs)/1000n)-Date.now()))
+      }
     }
     const fetchDepth = async (sym: string) => {
       try {
@@ -152,6 +165,7 @@ export function useLive(token: string | null, symbol: string, onAuthLost: () => 
 
     return () => {
       alive = false
+      clearTimeout(expire)
       market.close()
       marketSub.current = null
     }

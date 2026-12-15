@@ -178,6 +178,7 @@ export function MarketsTable({ rows, assetScale }: { rows: readonly MarketRow[];
                 </td>
                 <td data-label={labels.turnover} className="r num">
                   {tk === null ? dash : (() => {
+                    if (tk.quoteVolume === null) return dash
                     const q = inAssetScale(tk.quoteVolume, assetScale?.(quoteOf(r.sym)))
                     return <Tooltip content={formatAmount(q.value, q.scale)}><span tabIndex={0}>{formatCompact(q.value, q.scale)}</span></Tooltip>
                   })()}

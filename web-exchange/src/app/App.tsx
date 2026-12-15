@@ -1,3 +1,5 @@
+import { RustAccount } from './rust/Account'
+import { rust } from '../api/rust/http'
 import type { ReactNode } from 'react'
 import { BrowserRouter, Route, Routes } from 'react-router'
 import { ToastProvider, TooltipProvider } from '../shared/ui'
@@ -28,6 +30,7 @@ function toRoute(r: RouteDef): ReactNode {
 function AccountStreams({ children }: { children: ReactNode }) {
   const account = useCurrentAccount()
   const { authLost } = useSession()
+  if (rust) return <StreamsProvider token={null} onAuthLost={authLost}><RustAccount>{children}</RustAccount></StreamsProvider>
   return (
     <StreamsProvider token={account?.token ?? null} onAuthLost={authLost}>
       <PlatformProvider>{children}</PlatformProvider>

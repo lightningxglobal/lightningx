@@ -2,6 +2,7 @@
 import type zhHant from '../zh-Hant/common'
 
 const en: typeof zhHant = {
+  rust: {"readFailed": "Unable to refresh account", "rejected": "Rejected", "unknown": "Status unknown. Check orders and balances before retrying.", "pending": "Submitted · awaiting confirmation", "transfer": "Transfer USDT", "trading": "Trading account · USDT", "funding": "Funding account", "available": "Available", "used_margin": "Position margin", "order_margin": "Order margin", "equity": "Equity", "activity": "Account activity", "orders": "Open orders", "history": "Last 20 closed orders", "fills": "Last 20 fills", "positions": "Positions", "refresh": "Refresh", "empty": "No records", "fee": "Fee", "direction": "Direction", "to_trading": "Funding → Trading", "to_funding": "Trading → Funding", "missing": "This feature is unavailable on the Rust server."},
   previewNotice: 'Preview only. Trading is unavailable. Use test credentials only.',
   nav: {
     futuresPnl: 'Futures PnL analysis',

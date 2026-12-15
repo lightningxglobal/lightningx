@@ -10,6 +10,7 @@ import { registerMockBadge } from '../../app/shell/mockRegistry'
 import { i18n } from '../../shared/i18n'
 
 function requested(): boolean {
+  if (import.meta.env['VITE_BACKEND'] !== 'reference') return false
   if (!import.meta.env.DEV || typeof window === 'undefined') return false
   return import.meta.env['VITE_MOCK_TRADE'] === '1' || new URLSearchParams(window.location.search).get('mock-trade') === '1'
 }

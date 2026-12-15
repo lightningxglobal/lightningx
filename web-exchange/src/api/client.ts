@@ -1,3 +1,5 @@
+import { rust, grant, read, RustError } from './rust/http'
+import { bearer } from './session'
 // REST 客户端的请求内核：一个函数一个端点，返回解码后的本地类型；各领域的端点在同目录的领域文件里（index.ts 汇总基座的那些）。
 // 一律用相对路径 /api/v1/...（dev 由 Vite 代理到服务端），代码里不出现 host 和端口。
 import { V1 } from '../apiPaths'
@@ -79,6 +81,7 @@ export async function request(method: string, path: string, opts: RequestOptions
 }
 
 async function send(method: string, path: string, opts: RequestOptions): Promise<unknown> {
+  if (rust) throw new ApiError(404, {errCode:1017,errMsg:'Unavailable',retry:'RETRY_NEVER',retryAfterMs:0n,requestId:''}, 'Unavailable on Rust')
   opts.signal?.throwIfAborted()
   const headers: Record<string, string> = {}
   // 调用方传的是登录时的令牌；发出去的是它最新的续期。
@@ -160,6 +163,7 @@ export function granted(r: unknown): Granted {
  * 只有 200（或两种凭据都无效的 2009）才算退出；9001、网络错误都抛出，调用方保留状态重试。
  */
 export async function logout(token?: string): Promise<void> {
+  if (rust) return
   await request('POST', `${V1}/auth/logout`, { ...(token === undefined ? {} : { token }), noRefresh: true })
 }
 
@@ -215,7 +219,7 @@ export function refreshNow(): Promise<RefreshResult> {
       const account = accountSwitch?.enabled() === true ? getSelectedAccount() : null
       let g: Granted
       try {
-        g = granted(await send('POST', REFRESH_PATH, account === null ? {} : { body: { account_id: account } }))
+        g = rust ? grant(await read('auth/refresh',bearer(),{})) : granted(await send('POST', REFRESH_PATH, account === null ? {} : { body: { account_id: account } }))
       } catch (e) {
         if (account === null || !isTargetRejected(e)) throw e
         setSelectedAccount(null)
@@ -231,7 +235,7 @@ export function refreshNow(): Promise<RefreshResult> {
       return { ok: true, ...g }
     } catch (e) {
       const error = e instanceof ApiError ? e : new ApiError(0, null, e instanceof Error ? e.message : String(e))
-      return { ok: false, denied: errCodeOf(error) === AUTH_LOST, error }
+      return { ok: false, denied: e instanceof RustError ? e.status===401 : errCodeOf(error) === AUTH_LOST, error }
     }
   })().finally(() => { inflight = null })
   return inflight
@@ -247,6 +251,7 @@ setRefresher(async (): Promise<RefreshOutcome> => {
  * 暂时不可知（9003、网络）就退避重试，直到 cancelled() 为真（返回 null 且不当成登出的结论，调用方应已不再关心）。
  */
 export async function restoreSession(cancelled: () => boolean): Promise<Granted | null> {
+  if (rust) return null
   for (let attempt = 0; !cancelled(); attempt++) {
     const r = await refreshNow()
     if (r.ok) return r

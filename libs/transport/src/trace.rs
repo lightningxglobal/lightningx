@@ -74,6 +74,19 @@ pub fn mint_trace_id(last: &AtomicU64, gateway_id: u16) -> i64 {
     }
 }
 
+/// Share of orders that get traced, in percent (`TRACE_SAMPLE_PERCENT`, default 10, capped at 100).
+pub fn sample_percent() -> u64 {
+    static PERCENT: OnceLock<u64> = OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("TRACE_SAMPLE_PERCENT").ok().and_then(|v| v.parse().ok()).unwrap_or(10).min(100)
+    })
+}
+
+/// Whether the order counted by `counter` is traced: the first `percent` of every 100 orders.
+pub fn sampled(counter: &AtomicU64, percent: u64) -> bool {
+    counter.fetch_add(1, Ordering::Relaxed) % 100 < percent
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Record {
     milestone: i32,
@@ -122,6 +135,13 @@ impl TraceHub {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Checkpoints the beacon channel refused (back pressure); they are lost.
+static PUBLISH_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn publish_refused() -> u64 {
+    PUBLISH_REFUSED.load(Ordering::Relaxed)
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -192,6 +212,8 @@ fn drain_loop(hub: &TraceHub, client: &AeronClient, publisher: &Publisher, insta
             if let Ok(mut claim) = publisher.try_claim(n) {
                 claim.as_mut_slice().copy_from_slice(&buf[..n]);
                 let _ = claim.commit();
+            } else {
+                PUBLISH_REFUSED.fetch_add(1, Ordering::Relaxed);
             }
         });
         client.do_work();
@@ -360,6 +382,16 @@ mod cost {
 
     /// Prints the hot-path cost of one checkpoint (clock + ring write). Run with
     /// `cargo test -p lightning-transport --release trace::cost -- --ignored --nocapture`.
+    #[test]
+    fn sampling_takes_the_first_percent_of_each_hundred() {
+        let counter = AtomicU64::new(0);
+        let hits = (0..1000).filter(|_| sampled(&counter, 10)).count();
+        assert_eq!(hits, 100);
+        let counter = AtomicU64::new(0);
+        assert_eq!((0..300).filter(|_| sampled(&counter, 100)).count(), 300);
+        assert_eq!((0..300).filter(|_| sampled(&counter, 0)).count(), 0);
+    }
+
     #[test]
     #[ignore = "measurement, not a check"]
     fn one_checkpoint_costs() {

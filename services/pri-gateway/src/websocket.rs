@@ -14,9 +14,15 @@ fn note_trace(ids: &mut [i64; 64], len: &mut usize, id: i64) {
     }
 }
 
-/// 0 (untraced) unless tracing is on.
+static TRACE_SAMPLE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 0 (untraced) unless tracing is on and this order is in the sample (`TRACE_SAMPLE_PERCENT`, default 10).
 fn new_trace_id(gateway_id: u16) -> i64 {
-    if trace::enabled() { trace::mint_trace_id(&TRACE_SEQ, gateway_id) } else { 0 }
+    if trace::enabled() && trace::sampled(&TRACE_SAMPLE_COUNTER, trace::sample_percent()) {
+        trace::mint_trace_id(&TRACE_SEQ, gateway_id)
+    } else {
+        0
+    }
 }
 
 pub(super) fn push_frame(batch: &mut Vec<u8>, mut frame: WsFrame<'_>) {

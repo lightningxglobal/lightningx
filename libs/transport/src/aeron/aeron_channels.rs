@@ -150,7 +150,8 @@ pub const LEVEL2_STREAM: i32 = 6;
 
 /// Tracing checkpoint publisher → Beacon (GSL metrics)
 /// Always IPC: the beacon runs co-located with the publisher.
-pub const METRICS_CHANNEL: &str = "aeron:ipc";
+/// 128 MiB terms: the tracing publisher is refused (and drops the checkpoint) once the beacon lags half a term.
+pub const METRICS_CHANNEL: &str = "aeron:ipc?term-length=128m";
 pub const METRICS_STREAM: i32 = 1001;
 
 /// Desk → persistence consumers: `PersistEvent` (orders / accounts / trades

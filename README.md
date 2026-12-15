@@ -523,6 +523,8 @@ gateway's WebSocket receive to the gateway's socket write:
 4. OMS: reply received · reply sent to gateway
 5. gateway: reply received · queued for the writer · written to the socket
 
+Only 10% of orders are traced (`TRACE_SAMPLE_PERCENT` on the gateway, default 10, 0 to 100; the first N of every 100 orders). The beacon channel uses 128 MiB terms (`aeron:ipc?term-length=128m`, three terms of shared memory in the Aeron directory); a checkpoint the channel refuses is dropped and counted by `trace::publish_refused()`.
+
 The gateway mints the trace id (wall-clock nanoseconds, the gateway id in the low 6 bits, so at most 64
 gateways) and the frames carry it; the beacon tracing id is its decimal text. Each recording thread writes
 into its own lock-free ring (about 20 ns per checkpoint); one drain thread per process publishes to

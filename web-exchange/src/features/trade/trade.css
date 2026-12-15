@@ -1,0 +1,110 @@
+/* 交易包的样式：下单区、底部「仓位与委托」、账户风险条。只用语义变量（stylelint 守卫拦色值、字号、间距字面量）。 */
+
+/* ---- 下单区 ---- */
+.trade-form-panel { display: flex; flex-direction: column; min-height: 0; background: var(--bg-1); }
+.trade-form-head { display: flex; align-items: center; gap: var(--sp-2); flex: none; min-height: var(--h-ctl-lg); padding: var(--sp-0) var(--sp-4); border-bottom: var(--bw) solid var(--line); }
+.trade-form-head h2 { font-size: var(--fs-sm); font-weight: var(--fw-bold); }
+.trade-form-kind { color: var(--text-3); font-size: var(--fs-data); }
+.trade-chip {
+  display: inline-flex; align-items: center; gap: var(--sp-1); height: var(--h-ctl-sm); margin-left: auto; padding: var(--sp-0) var(--sp-2);
+  border: var(--bw) solid var(--line-strong); border-radius: var(--r-full); background: var(--bg-2); color: var(--text-1);
+  font-size: var(--fs-data); font-weight: var(--fw-medium); cursor: pointer;
+}
+.trade-chip:hover { background: var(--bg-3); }
+.trade-form-body { display: flex; flex: 1; flex-direction: column; gap: var(--sp-3); min-height: 0; padding: var(--sp-4); overflow-y: auto; }
+
+.trade-side { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-h); flex: none; padding: var(--sp-h); border-radius: var(--r-2); background: var(--bg-0); }
+.trade-side button {
+  height: var(--h-ctl-lg); border: 0; border-radius: var(--r-1); background: transparent; color: var(--text-2);
+  font-size: var(--fs-body); font-weight: var(--fw-bold); cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast);
+}
+.trade-side button:hover { color: var(--text-1); }
+.trade-side-buy[aria-pressed='true'] { background: var(--buy-fill); color: var(--on-buy); }
+.trade-side-sell[aria-pressed='true'] { background: var(--sell-fill); color: var(--on-sell); }
+
+.trade-kv { display: grid; grid-template-columns: 1fr auto; gap: var(--sp-1) var(--sp-3); margin: var(--sp-0); font-size: var(--fs-data); line-height: var(--lh-data); }
+.trade-kv dt { color: var(--text-3); }
+.trade-kv dd { margin: var(--sp-0); color: var(--text-1); text-align: right; }
+.trade-kv-avail { padding: var(--sp-2) var(--sp-3); border-radius: var(--r-2); background: var(--bg-0); }
+.trade-kv-avail dd { font-size: var(--fs-sm); font-weight: var(--fw-medium); }
+
+.trade-quick { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--sp-2); }
+.trade-quick-btn {
+  height: var(--h-ctl-sm); border: 0; border-radius: var(--r-1); background: var(--bg-2); color: var(--text-2);
+  font-size: var(--fs-data); font-weight: var(--fw-medium); cursor: pointer;
+}
+.trade-quick-btn:hover:not(:disabled) { background: var(--bg-3); color: var(--text-1); }
+.trade-quick-btn:disabled { color: var(--text-3); cursor: not-allowed; }
+.trade-hint { margin: var(--sp-0); color: var(--text-3); font-size: var(--fs-data); line-height: var(--lh-data); }
+.trade-opts { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: var(--sp-3); }
+.trade-warn ul { margin: var(--sp-0); padding-left: var(--sp-4); }
+.trade-summary { margin: var(--sp-0); color: var(--text-3); font-size: var(--fs-data); text-align: center; }
+.trade-failure { display: flex; flex-direction: column; gap: var(--sp-2); }
+.trade-link { color: var(--accent); font-size: var(--fs-data); }
+.trade-confirm-line { margin: var(--sp-0) var(--sp-0) var(--sp-2); color: var(--text-1); font-size: var(--fs-lg); font-weight: var(--fw-bold); }
+.trade-lev { display: flex; flex-direction: column; gap: var(--sp-3); }
+
+/* ---- 底部：仓位与委托 ---- */
+.trade-sheet { display: flex; flex-direction: column; min-height: 0; background: var(--bg-1); }
+.trade-sheet-body { flex: 1; min-height: 0; overflow: auto; }
+.trade-table { min-height: 0; }
+.trade-table .ui-table td, .trade-table .ui-table th { padding-right: var(--sp-3); padding-left: var(--sp-3); }
+.trade-size { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.trade-note { color: var(--text-3); font-size: var(--fs-data); }
+.trade-note-foot { margin: var(--sp-0); padding: var(--sp-2) var(--sp-4); }
+.trade-pager { display: flex; justify-content: flex-end; padding: var(--sp-1) var(--sp-3); }
+
+/* 手机：表格改卡片 */
+.trade-cards { margin: var(--sp-0); padding: var(--sp-0); list-style: none; }
+.trade-card { padding: var(--sp-3) var(--sp-4); border-bottom: var(--bw) solid var(--line); }
+.trade-card dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--sp-2) var(--sp-3); margin: var(--sp-0); }
+.trade-card dt { color: var(--text-3); font-size: var(--fs-data); }
+.trade-card dd { margin: var(--sp-0); color: var(--text-1); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.trade-card-actions { display: flex; justify-content: flex-end; margin-top: var(--sp-2); }
+
+/* ---- 账户风险条 ---- */
+.trade-risk-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3) var(--sp-4); margin: var(--sp-0) var(--sp-0) var(--sp-3); }
+.trade-risk-grid dt { color: var(--text-3); font-size: var(--fs-data); line-height: var(--lh-data); }
+.trade-risk-grid dd { margin: var(--sp-0); color: var(--text-1); font-size: var(--fs-body); font-weight: var(--fw-medium); }
+.trade-ratio-head { display: flex; justify-content: space-between; margin-bottom: var(--sp-1); color: var(--text-2); font-size: var(--fs-data); }
+.trade-ratio-bar { width: 100%; height: var(--sp-1); border: 0; border-radius: var(--r-full); background: var(--bg-3); appearance: none; overflow: hidden; }
+.trade-ratio-bar::-webkit-progress-bar { background: var(--bg-3); }
+.trade-ratio-bar::-webkit-progress-value { background: var(--accent); }
+.trade-ratio-bar::-moz-progress-bar { background: var(--accent); }
+.trade-risk-warn .trade-ratio-bar::-webkit-progress-value { background: var(--warn); }
+.trade-risk-warn .trade-ratio-bar::-moz-progress-bar { background: var(--warn); }
+.trade-risk-danger .trade-ratio-bar::-webkit-progress-value { background: var(--danger); }
+.trade-risk-danger .trade-ratio-bar::-moz-progress-bar { background: var(--danger); }
+.trade-risk-danger .ui-panel-head { background: var(--danger-soft); }
+.trade-risk-warn .ui-panel-head { background: var(--warn-soft); }
+
+.trade-extra { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+.trade-note-warn { display: inline-flex; align-items: center; gap: var(--sp-1); color: var(--warn); }
+
+/* 窄于 1280（底部页签只占一列）：页签条放不下「全部撤单」等附加内容，附加内容另起一行 */
+@media (max-width: 1279px) {
+  .trade-sheet .ui-tabs-bar { flex-wrap: wrap; }
+  .trade-sheet .ui-tabs-extra { width: 100%; margin-left: var(--sp-0); padding: var(--sp-1) var(--sp-3); border-top: var(--bw) solid var(--line); }
+  .trade-extra { justify-content: space-between; width: 100%; }
+}
+
+/* 手机：卡片里的操作按钮要像按钮 */
+@media (max-width: 767px) {
+  .trade-card-actions .ui-btn-ghost { background: var(--bg-2); }
+}
+
+.trade-chip-off { color: var(--text-3); cursor: not-allowed; }
+.trade-chip-off:hover { background: var(--bg-2); }
+.trade-presets { display: grid; grid-template-columns: repeat(6, 1fr); gap: var(--sp-1); }
+.trade-preset { height: var(--h-ctl); border: 0; border-radius: var(--r-1); background: var(--bg-2); color: var(--text-2); font-size: var(--fs-data); font-weight: var(--fw-medium); cursor: pointer; }
+.trade-preset:hover { background: var(--bg-3); color: var(--text-1); }
+.trade-preset[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent); }
+.trade-slider { width: 100%; accent-color: var(--accent); }
+
+.trade-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); }
+
+/* 下单额度行：两个窗口各一小格，用完的那个变警告色（颜色之外还有文字标签） */
+.trade-quota { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-2); color: var(--text-3); font-size: var(--fs-data); }
+.trade-quota-list { display: flex; gap: var(--sp-3); margin: var(--sp-0); padding: var(--sp-0); list-style: none; }
+.trade-quota-list li { display: inline-flex; gap: var(--sp-1); }
+.trade-quota-out { color: var(--warn); }

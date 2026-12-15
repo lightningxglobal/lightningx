@@ -1,0 +1,15 @@
+/* 组件样例页自己的排版（只在开发环境加载）。 */
+.samples { display: flex; flex-direction: column; gap: var(--sp-5); width: 100%; max-width: var(--w-content); margin: var(--sp-0) auto; padding: var(--sp-5) var(--sp-4); }
+.samples-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-3); }
+.sample-toolbar { display: flex; flex-wrap: wrap; gap: var(--sp-3); }
+.sample-section { display: flex; flex-direction: column; gap: var(--sp-3); }
+.sample-section > h2 { padding-bottom: var(--sp-1); border-bottom: var(--bw) solid var(--line); color: var(--text-2); }
+.sample-body { display: flex; flex-direction: column; gap: var(--sp-3); }
+.sample-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+.sample-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--sp-4); align-items: start; }
+.sample-box { border: var(--bw) solid var(--line); border-radius: var(--r-2); background: var(--bg-1); }
+.sample-swatch { display: inline-flex; align-items: flex-end; width: 88px; height: var(--sp-7); padding: var(--sp-1); border: var(--bw) solid var(--line-strong); border-radius: var(--r-1); }
+.sample-swatch code { padding: var(--sp-0) var(--sp-1); border-radius: var(--r-1); background: var(--bg-1); color: var(--text-1); font-size: var(--fs-data); }
+.sample-frame { border: var(--bw) dashed var(--line-strong); border-radius: var(--r-2); background: var(--bg-0); }
+.sample-panels { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); grid-auto-rows: 200px; gap: var(--bw); background: var(--line); border: var(--bw) solid var(--line); }
+.sample-panels > .ui-panel:first-child { grid-column: 1 / -1; }

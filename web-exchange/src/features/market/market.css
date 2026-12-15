@@ -1,0 +1,190 @@
+/* 行情包的样式：行情条、K 线、盘口。只用语义变量（stylelint 守卫拦色值、字号、间距字面量）。 */
+.ticker-bar { display: flex; align-items: center; gap: var(--sp-3); height: 100%; padding: var(--sp-0) var(--sp-3); overflow-x: auto; scrollbar-width: none; }
+.symbols { display: flex; gap: var(--sp-1); flex: none; }
+.symbols button {
+  height: var(--h-ctl); padding: var(--sp-0) var(--sp-2); border: 0; border-radius: var(--r-2);
+  background: none; color: var(--text-2); cursor: pointer; font-weight: var(--fw-bold); white-space: nowrap;
+}
+.symbols button:hover { color: var(--text-1); }
+.symbols button.on { background: var(--accent-soft); color: var(--accent); }
+.ticker { display: flex; align-items: baseline; flex: none; gap: var(--sp-2); white-space: nowrap; font-size: var(--fs-sm); }
+.ticker strong { font-size: var(--fs-2xl); line-height: var(--lh-2xl); font-weight: var(--fw-bold); }
+.ticker .tob { color: var(--text-2); margin-inline-start: var(--sp-2); }
+.ticker > .tk-label { display: none; }
+.tk-label { color: var(--text-3); font-size: var(--fs-data); white-space: nowrap; }
+.tk-arrow { font-size: var(--fs-data); }
+.tk-chg { display: inline-flex; gap: var(--sp-2); }
+.tk-stats { display: flex; align-items: center; flex: none; gap: var(--sp-3); }
+.tk-stat { display: flex; flex-direction: column; gap: var(--sp-0); white-space: nowrap; }
+.tk-val { font-size: var(--fs-sm); }
+.tk-notes { position: sticky; right: 0; display: flex; align-items: center; flex: none; gap: var(--sp-1); margin-inline-start: auto; padding-inline-start: var(--sp-2); background: var(--bg-1); }
+.tk-mock { display: inline-flex; cursor: help; }
+.tk-note { display: inline-flex; padding: var(--sp-1); border: 0; background: none; color: var(--text-3); cursor: help; }
+.tk-note:hover { color: var(--text-1); }
+
+/* 放不下就先收起最优买卖价（它在盘口里也有） */
+@media (max-width: 1599px) {
+  .ticker .tob { display: none; }
+}
+
+/* 手机：第一行合约、最新价与涨跌；第二行 24 小时高低量排最前，其余横向滚动（优先级：最新价、涨跌幅、24h 高低量） */
+@media (max-width: 767px) {
+  .ticker-bar { flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); height: auto; padding: var(--sp-1) var(--sp-2); overflow-x: visible; }
+  .symbols { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .ticker .tob { display: none; }
+  .tk-chg { display: grid; grid-template-columns: auto auto; row-gap: var(--sp-0); }
+  .tk-chg .tk-label { grid-column: 1 / -1; }
+  /* 右缘渐隐：提示还能横向滑 */
+  .tk-stats {
+    flex: 1 1 100%; gap: var(--sp-4); overflow-x: auto; scrollbar-width: none; padding-inline-end: var(--sp-5);
+    mask-image: linear-gradient(to right, var(--bg-1) calc(100% - var(--sp-6)), transparent);
+  }
+  .tk-stat[data-pri='1'] { order: -1; }
+  .tk-notes { flex: 1 1 100%; }
+}
+
+.chart-empty { flex: none; margin: var(--sp-0); padding: var(--sp-2) var(--sp-3); color: var(--text-2); border-bottom: var(--bw) solid var(--line); font-size: var(--fs-sm); }
+.chart-wrap { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.chart-canvas { flex: 1; min-height: 0; }
+/* 向左翻历史时左缘的轻量指示 */
+.chart-older {
+  position: absolute; top: 50%; left: var(--sp-2); z-index: var(--z-sticky); padding: var(--sp-1) var(--sp-2); border-radius: var(--r-1);
+  background: var(--bg-2); color: var(--text-2); font-size: var(--fs-data); pointer-events: none;
+}
+/* 十字光标读数：浮在图上方左侧，不占布局 */
+.chart-legend {
+  position: absolute; top: var(--sp-1); left: var(--sp-2); z-index: var(--z-sticky); display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3);
+  padding: var(--sp-0) var(--sp-1); border-radius: var(--r-1); background: var(--bg-1); font-size: var(--fs-data); color: var(--text-2); pointer-events: none;
+}
+.chart .panel-head { flex-wrap: wrap; height: auto; min-height: var(--h-ctl); gap: var(--sp-1) var(--sp-3); padding-block: var(--sp-h); }
+.chart-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); }
+.chart-fill-detail {
+  position: absolute; inset-block-start: var(--sp-2); inset-inline-end: var(--sp-2); z-index: var(--z-sticky);
+  max-inline-size: calc(100% - var(--sp-4)); max-block-size: calc(100% - var(--sp-4)); overflow: auto;
+  padding: var(--sp-2); border: var(--bw) solid var(--line); border-radius: var(--r-1);
+  background: var(--bg-2); color: var(--text-1); font-size: var(--fs-data); pointer-events: none;
+}
+.chart-fill-detail[data-left='true'] { inset-inline: var(--sp-2) auto; }
+.chart-fill-detail[data-pinned='true'] { pointer-events: auto; }
+.chart-fill-detail header { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-2); }
+.chart-fill-detail table { border-collapse: collapse; white-space: nowrap; }
+.chart-fill-detail th, .chart-fill-detail td { padding: var(--sp-h) var(--sp-1); text-align: start; }
+.chart-fill-detail th { color: var(--text-2); }
+.chart-intervals { display: inline-flex; align-items: center; gap: var(--sp-1); }
+.chart-intervals .ui-tabs-list { flex: none; }
+.chart-intervals .ui-tab { flex: none; padding-inline: var(--sp-2); }
+.chart-indicator-legend { display: flex; flex: 1 0 100%; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); }
+.indicator-form { display: grid; gap: var(--sp-3); }
+.indicator-setting { display: grid; gap: var(--sp-1); }
+.indicator-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); }
+
+.book-slot { display: flex; flex-direction: column; min-height: 0; }
+.book-slot > .panel, .book-slot > .ui-state { flex: 1; min-height: 0; }
+.book-cols, .book-row, .trade-row { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: var(--sp-2); padding: var(--sp-0) var(--sp-3); }
+.book-cols { flex: none; height: var(--h-row-dense); align-items: center; color: var(--text-3); font-size: var(--fs-data); }
+.book-cols span:not(:first-child), .book-row .qty, .book-row .tot, .trade-row .qty, .trade-row .tm { text-align: right; }
+.book-side { display: flex; flex-direction: column; justify-content: flex-end; flex: 1; min-height: 0; overflow: hidden; }
+.book-side + .book-mid + .book-side { justify-content: flex-start; }
+.book-row {
+  position: relative; flex: none; height: var(--h-row-dense); align-items: center;
+  background: none; border: 0; cursor: pointer;
+  font-family: var(--font-num); font-variant-numeric: tabular-nums; font-size: var(--fs-data);
+}
+.book-row .depth { position: absolute; right: 0; top: var(--sp-px); bottom: var(--sp-px); }
+.book-row.ask .depth { background: var(--sell-soft); }
+.book-row.bid .depth { background: var(--buy-soft); }
+.book-row.ask .px { color: var(--sell); }
+.book-row.bid .px { color: var(--buy); }
+.book-row > span:not(.depth) { position: relative; }
+.book-row .px { text-align: left; }
+.book-row:hover { background: var(--bg-3); }
+.book-mid {
+  display: flex; align-items: baseline; justify-content: space-between; flex: none;
+  height: var(--h-ctl); padding: var(--sp-1) var(--sp-3);
+  border-block: var(--bw) solid var(--line); background: var(--bg-2); font-size: var(--fs-data);
+}
+.book-mid strong { font-size: var(--fs-lg); }
+.book-mid .tk-arrow { margin-inline-start: var(--sp-1); }
+
+/* 最近成交 */
+.trades { display: flex; flex-direction: column; min-height: 0; }
+.trade-list { flex: 1; min-height: 0; margin: var(--sp-0); padding: var(--sp-0); list-style: none; overflow-y: auto; }
+.trade-row { height: var(--h-row-dense); align-items: center; font-family: var(--font-num); font-variant-numeric: tabular-nums; font-size: var(--fs-data); }
+.trade-row .tm { color: var(--text-3); }
+.trades-note { flex: none; margin: var(--sp-0); padding: var(--sp-1) var(--sp-3); color: var(--text-3); font-size: var(--fs-data); border-bottom: var(--bw) solid var(--line); }
+
+/* ---- /markets ---- */
+.mk-movers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-4); }
+.mk-movers:empty { display: none; }
+.mk-mover-card { padding: var(--sp-4); background: radial-gradient(ellipse at 0% 0%, var(--accent-soft), transparent 75%), var(--bg-1); }
+.mk-mover-card h2 { margin: var(--sp-0) var(--sp-0) var(--sp-2); font-size: var(--fs-lg); line-height: var(--lh-lg); }
+.mk-mover-card ul { margin: var(--sp-0); padding: var(--sp-0); list-style: none; }
+.mk-mover-card a {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.8fr); align-items: center;
+  min-height: var(--h-touch); gap: var(--sp-2); padding: var(--sp-1) var(--sp-2); border-radius: var(--r-2);
+  color: var(--text-1); overflow-wrap: anywhere;
+}
+.mk-mover-card a:hover { background: var(--bg-2); text-decoration: none; }
+.mk-mover-card .num { text-align: end; }
+
+.mk-filters { align-items: flex-end; }
+.mk-sort { padding: var(--sp-0); border: 0; background: none; color: inherit; font-size: inherit; font-weight: inherit; cursor: pointer; white-space: nowrap; }
+.mk-sort:hover { color: var(--text-1); }
+.mk-row { cursor: pointer; }
+.mk-row:hover { background: var(--bg-3); }
+.mk-symbol a { color: var(--text-1); font-weight: var(--fw-bold); }
+.mk-sortsel { display: none; }
+
+/* 手机：每个合约一张卡片（合约名一行，其余字段两列、左标签右数值） */
+@media (max-width: 767px) {
+  .mk-movers { grid-template-columns: minmax(0, 1fr); }
+  .mk-sortsel { display: block; }
+  .mk-table, .mk-table tbody { display: block; }
+  .mk-table thead { display: none; }
+  .mk-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-1) var(--sp-4); padding: var(--sp-3); border-bottom: var(--bw) solid var(--line); }
+  .mk-table .mk-row td { display: flex; justify-content: space-between; gap: var(--sp-2); min-width: 0; padding: var(--sp-0); border: 0; font-size: var(--fs-data); }
+  .mk-row td::before { content: attr(data-label); color: var(--text-3); }
+  .mk-row td.mk-symbol { grid-column: 1 / -1; font-size: var(--fs-body); }
+  .mk-row td.mk-symbol::before { content: none; }
+}
+
+.trade-row .pxwrap { display: inline-flex; align-items: baseline; gap: var(--sp-1); }
+.trade-row .side { font-size: var(--fs-data); }
+
+/* 768–1279（平板）：整排放不下，横向滚动；说明图标不再浮在右侧盖住数据，改排在最前面；右缘渐隐提示还能滑 */
+@media (max-width: 1279px) {
+  .ticker-bar { mask-image: linear-gradient(to right, var(--bg-1) calc(100% - var(--sp-6)), transparent); padding-inline-end: var(--sp-6); }
+  .tk-notes { position: static; order: -1; margin-inline-start: 0; padding-inline-start: 0; background: none; }
+}
+
+/* 触摸设备（手机、平板）：K 线周期按钮的点击区域不小于 44 像素 */
+@media (max-width: 1279px) {
+  .chart-intervals .ui-tab { min-width: var(--h-touch); min-height: var(--h-touch); padding-inline: var(--sp-1); }
+}
+
+/* 手机：读数排在图的上方、不再浮在图上盖住价格轴最上面的刻度 */
+@media (max-width: 767px) {
+  .chart-legend { position: static; padding-block: var(--sp-1); }
+}
+
+/* 手机：可点击区域不小于 44 像素（规划 6.6）：行情条的合约切换与说明图标 */
+@media (max-width: 767px) {
+  .symbols button, .tk-note { min-height: var(--h-touch); }
+  .tk-note { min-width: var(--h-touch); align-items: center; justify-content: center; }
+}
+
+/* 资金费率历史（行情条上的入口与弹窗里的表） */
+.tk-hist { margin-inline-end: var(--sp-1); padding: var(--sp-0); border: 0; background: none; color: var(--accent); font-size: var(--fs-data); cursor: pointer; text-decoration: underline; }
+.tk-hist:hover { color: var(--text-1); }
+.tk-hist-rate { margin-inline-end: var(--sp-0); font-size: var(--fs-sm); }
+.tk-val { display: inline-flex; align-items: baseline; }
+.fh { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.fh-table { width: 100%; }
+.fh-notes { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); }
+.fh-note { margin: var(--sp-0); color: var(--text-2); font-size: var(--fs-sm); }
+.fh-foot { display: flex; justify-content: center; padding-top: var(--sp-1); font-size: var(--fs-data); }
+
+.fh-help, .fh-help dd { margin: 0; }
+.fh-help dt { margin-top: var(--sp-2); font-weight: var(--fw-bold); }
+.fh-help dd { color: var(--text-2); }
+.fh-help ul { margin: 0; padding-inline-start: var(--sp-4); }

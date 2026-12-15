@@ -1,0 +1,147 @@
+/* 登录注册与账户中心包的样式。只用语义变量（stylelint 守卫拦色值、字号、间距字面量）。 */
+.login-page { flex: 1; display: grid; place-items: center; padding: var(--sp-5) var(--sp-3); }
+.login-card {
+  width: 100%; max-width: var(--w-form); padding: var(--sp-6);
+  border-radius: var(--r-3); background: var(--bg-1);
+}
+.login-card .brand { font-size: var(--fs-xl); margin-bottom: var(--sp-1); }
+.login-card p.muted { margin: var(--sp-0) var(--sp-0) var(--sp-5); }
+.login-stack { width: 100%; max-width: var(--w-form); display: flex; flex-direction: column; gap: var(--sp-3); }
+.login-card .hint { margin: var(--sp-3) var(--sp-0) var(--sp-0); }
+.login-card .ui-field + .ui-field, .login-card .ui-notice + .ui-field { margin-top: var(--sp-3); }
+.login-card .ui-btn-wide { margin-top: var(--sp-4); }
+.acct-page { gap: var(--sp-5); }
+.acct-section { gap: var(--sp-3); }
+.acct-section h2 { font-size: var(--fs-lg); font-weight: var(--fw-bold); }
+.acct-form { display: flex; flex-direction: column; gap: var(--sp-3); }
+.acct-actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.acct-group { display: flex; flex-direction: column; gap: var(--sp-5); }
+.acct-secret { display: flex; flex-direction: column; gap: var(--sp-3); }
+.acct-secret-text {
+  margin: var(--sp-0); padding: var(--sp-3); border-radius: var(--r-2); background: var(--bg-2);
+  font-size: var(--fs-data); line-height: var(--lh-data); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+/* 二维码：固定白底近黑码点（两套主题取值相同），留静区，深色主题下也能扫 */
+.acct-qr { align-self: center; width: calc(var(--sp-7) * 4); height: calc(var(--sp-7) * 4); border-radius: var(--r-2); }
+.acct-qr-bg { fill: var(--on-accent); }
+.acct-qr-fg { fill: var(--on-warn); }
+
+/* ---- 账户中心：安全中心与 API 金鑰页的版式 ---- */
+.acct-main { display: flex; flex-direction: column; gap: var(--sp-5); min-width: 0; }
+.acct-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--sp-5); flex-wrap: wrap; }
+.acct-head h1 { margin: var(--sp-0); }
+.acct-head p { max-width: 56ch; margin: var(--sp-1) var(--sp-0) var(--sp-0); }
+
+.acct-level { display: flex; flex-direction: column; gap: var(--sp-1); min-width: calc(var(--sp-7) * 4); }
+.acct-level-top { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-3); font-size: var(--fs-sm); }
+.acct-level-bar { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: var(--sp-1); }
+.acct-seg { height: var(--sp-2); border-radius: var(--r-full); background: var(--bg-3); }
+.acct-seg-enabled { background: var(--accent); }
+.acct-seg-unknown { background: transparent; border: var(--bw) dashed var(--text-3); }
+.acct-level-note { font-size: var(--fs-data); }
+
+.acct-card { margin: var(--sp-0); padding: var(--sp-0); list-style: none; border: var(--bw) solid var(--line); border-radius: var(--r-3); background: var(--bg-1); overflow: hidden; }
+.acct-card > li + li, .acct-card ul > li + li { border-top: var(--bw) solid var(--line); }
+.acct-card ul { margin: var(--sp-0); padding: var(--sp-0); list-style: none; }
+.acct-row { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); }
+.acct-row-badge { flex: none; display: inline-flex; align-items: center; justify-content: center; width: var(--h-ctl-lg); height: var(--h-ctl-lg); border-radius: var(--r-2); background: var(--bg-2); color: var(--text-2); }
+.acct-row-icon { width: var(--sp-4); height: var(--sp-4); }
+.acct-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--sp-h); }
+.acct-row-text .muted { font-size: var(--fs-sm); }
+.acct-row-actions { flex: none; display: flex; align-items: center; gap: var(--sp-2); }
+.acct-row-actions a:hover { text-decoration: none; }
+
+.acct-card-title { margin: var(--sp-0); padding: var(--sp-3) var(--sp-4) var(--sp-0); font-size: var(--fs-body); font-weight: var(--fw-bold); }
+.acct-card-note { margin: var(--sp-0); padding: var(--sp-1) var(--sp-4) var(--sp-2); }
+.acct-danger { border-color: var(--danger); }
+.acct-danger h2 { margin: var(--sp-0); padding: var(--sp-3) var(--sp-4); font-size: var(--fs-body); font-weight: var(--fw-bold); color: var(--danger); border-bottom: var(--bw) solid var(--danger); }
+.acct-danger > ul > li + li { border-top-color: var(--line); }
+.acct-danger .ui-btn.acct-danger-btn { color: var(--danger); border-color: var(--danger); }
+
+.acct-mock-mails { margin: var(--sp-0); padding-left: var(--sp-4); }
+
+.acct-confirm { display: flex; flex-direction: column; gap: var(--sp-3); }
+.acct-confirm h3, .acct-form h3 { margin: var(--sp-0); font-size: var(--fs-body); color: var(--text-1); }
+.acct-confirm-body { display: flex; flex-direction: column; gap: var(--sp-2); }
+.acct-confirm-body p { margin: var(--sp-0); }
+.acct-actions-end { justify-content: flex-end; }
+.acct-step { display: flex; flex-direction: column; gap: var(--sp-3); }
+.acct-step p { margin: var(--sp-0); }
+
+.acct-keys { padding: var(--sp-0); }
+.acct-key-name { display: flex; flex-direction: column; }
+.acct-tags { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); }
+.acct-empty { display: flex; flex-direction: column; align-items: center; gap: var(--sp-2); padding: var(--sp-7) var(--sp-4); text-align: center; }
+.acct-empty p { max-width: 44ch; margin: var(--sp-0) var(--sp-0) var(--sp-2); }
+.acct-empty-badge { display: inline-flex; align-items: center; justify-content: center; width: calc(var(--h-touch) * 1.5); height: calc(var(--h-touch) * 1.5); border-radius: var(--r-full); background: var(--bg-2); color: var(--text-3); }
+.acct-key-cards { margin: var(--sp-0); padding: var(--sp-0); list-style: none; }
+.acct-key-card { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-4); }
+.acct-key-card + .acct-key-card { border-top: var(--bw) solid var(--line); }
+.acct-key-card-top { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.acct-key-card dl { display: flex; flex-direction: column; gap: var(--sp-1); margin: var(--sp-0); font-size: var(--fs-sm); }
+.acct-key-card dl div { display: flex; justify-content: space-between; gap: var(--sp-3); }
+.acct-key-card dt { color: var(--text-3); }
+.acct-key-card dd { margin: var(--sp-0); text-align: right; overflow-wrap: anywhere; }
+
+.auth-title { margin: var(--sp-0) var(--sp-0) var(--sp-1); font-size: var(--fs-xl); }
+.login-below { text-align: center; }
+
+@media (max-width: 767px) {
+  .acct-head { align-items: stretch; flex-direction: column; gap: var(--sp-3); }
+  .acct-level { min-width: 0; }
+  .acct-row { flex-wrap: wrap; padding: var(--sp-3); }
+  .acct-row-text { flex-basis: calc(100% - var(--h-ctl-lg) - var(--sp-3)); }
+  .acct-row-actions { margin-left: auto; }
+  .acct-row-actions .ui-btn { min-height: var(--h-touch); }
+  .acct-row > .ui-tag { margin-left: calc(var(--h-ctl-lg) + var(--sp-3)); }
+  }
+.acct-form, .acct-group, .acct-confirm { padding-bottom: var(--sp-1); }
+
+/* ---- 交易账户切换位与管理页 ---- */
+.acct-switch-opt { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.acct-switch-name { font-weight: var(--fw-medium); }
+.app-account-trigger { max-width: calc(var(--sp-7) * 5); }
+.app-account-trigger .app-user-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- 總覽 ---- */
+.acct-ov-id { display: flex; align-items: center; gap: var(--sp-4); padding: var(--sp-5); }
+.acct-avatar { flex: none; display: inline-flex; align-items: center; justify-content: center; width: calc(var(--h-touch) * 1.5); height: calc(var(--h-touch) * 1.5); border-radius: var(--r-full); background: var(--accent-soft); color: var(--accent); font-size: var(--fs-xl); font-weight: var(--fw-bold); }
+.acct-ov-id-text { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.acct-ov-name { font-size: var(--fs-xl); overflow-wrap: anywhere; }
+.acct-ov-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-4); }
+.acct-ov-card { display: flex; flex-direction: column; gap: var(--sp-3); padding: var(--sp-5); }
+.acct-ov-card h2 { margin: var(--sp-0); font-size: var(--fs-lg); font-weight: var(--fw-bold); }
+.acct-ov-card p { margin: var(--sp-0); }
+.acct-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
+.acct-stat { display: flex; flex-direction: column; gap: var(--sp-h); min-width: 0; }
+.acct-stat-value { font-size: var(--fs-lg); overflow-wrap: anywhere; }
+.acct-ov-list { display: flex; flex-direction: column; gap: var(--sp-2); margin: var(--sp-0); padding: var(--sp-0); list-style: none; }
+.acct-ov-list li { display: flex; align-items: center; gap: var(--sp-2); }
+.acct-ov-list li > span:not(.ui-tag) { flex: 1; }
+.acct-quick { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.acct-quick-link { display: inline-flex; align-items: center; min-height: var(--h-ctl-lg); padding: var(--sp-0) var(--sp-4); border: var(--bw) solid var(--line); border-radius: var(--r-3); background: var(--bg-1); color: var(--text-1); }
+.acct-quick-link:hover { background: var(--bg-2); text-decoration: none; }
+@media (max-width: 767px) {
+  .acct-ov-grid { grid-template-columns: minmax(0, 1fr); }
+  .acct-ov-id, .acct-ov-card { padding: var(--sp-4); }
+  .acct-quick-link { flex: 1 1 calc(50% - var(--sp-2)); justify-content: center; min-height: var(--h-touch); }
+}
+
+/* ---- 绑定验证器的引导式三步 ---- */
+.acct-steps { display: flex; flex-direction: column; gap: var(--sp-5); margin: var(--sp-0); padding: var(--sp-0); list-style: none; }
+.acct-step-item { display: flex; gap: var(--sp-3); align-items: flex-start; }
+.acct-step-no { flex: none; display: inline-flex; align-items: center; justify-content: center; width: var(--h-ctl); height: var(--h-ctl); border-radius: var(--r-full); background: var(--accent-soft); color: var(--accent); font-weight: var(--fw-bold); }
+.acct-step-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+.acct-step-body h3 { margin: var(--sp-0); font-size: var(--fs-body); color: var(--text-1); }
+.acct-step-body p { margin: var(--sp-0); }
+.acct-apps { margin: var(--sp-0); padding-left: var(--sp-4); color: var(--text-2); }
+.acct-seed { display: flex; flex-direction: column; gap: var(--sp-3); }
+.acct-manual { display: grid; grid-template-columns: auto 1fr; gap: var(--sp-1) var(--sp-3); margin: var(--sp-0); }
+.acct-manual dt { color: var(--text-3); }
+.acct-manual dd { margin: var(--sp-0); display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.acct-manual[hidden] { display: none; }
+
+/* ---- 登入中的裝置 ---- */
+.acct-devices { display: flex; flex-direction: column; gap: var(--sp-2); margin: var(--sp-0); padding: var(--sp-0); list-style: none; }
+.acct-device { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3); border: var(--bw) solid var(--line); border-radius: var(--r-2); }

@@ -1,0 +1,187 @@
+/*
+ * 全站语义变量（规划 6.4、6.5）。组件与功能包只引用这里的变量，不写色值、字号、间距字面量
+ * （features/ 下由 stylelint 与 eslint 守卫拦）。
+ *
+ * 三组互相独立的颜色：
+ *   涨、跌（--up / --down）　　　　行情数字
+ *   买、卖（--buy / --sell）　　　　下单与委托方向；买入始终与「涨」同色
+ *   危险、警告、强调（--danger / --warn / --accent）　不随涨跌配色切换
+ *   成功、正常（--ok）　　　　　　　固定绿色，不随涨跌配色切换（「已连接」「已启用」不能因为红涨绿跌变红）
+ * 涨跌配色切换（data-updown='red-up'）只对调前两组。
+ *
+ * 观感（用户 2026-11-14 定：大气、现代、专业）：中性的分层底色，靠明度台阶而不是粗边线分区；
+ *   全站只有一个品牌强调色（靛蓝，--accent），只用在主操作、当前导航、焦点上；涨跌色只表达行情含义。
+ *   浅色主题单独调过，不是深色的反相。
+ * 对比度由 tokens.test.ts 量：正文与数据 ≥ 4.5:1，次要说明（--text-3）≥ 3:1，两套主题都量。
+ */
+:root {
+  /* 字体 */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang TC', 'Microsoft JhengHei', 'Noto Sans TC', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; /* 只给编号、请求号这类标识 */
+  /* 数字用界面字体的等宽数字（tabular），不换等宽字体：价格是主角，要和周围文字是同一副字 */
+  --font-num: var(--font-sans);
+
+  /* 字号分级：数据区最小 12，正文 14 */
+  --fs-data: 12px;
+  --fs-sm: 13px;
+  --fs-body: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --fs-2xl: 28px;
+  --fs-display: 48px;
+  --fs-hero: clamp(3rem, 5vw, 4.75rem); /* 首页主视觉标题 */
+  --lh-data: 16px;
+  --lh-body: 20px;
+  --lh-lg: 24px;
+  --lh-xl: 28px;
+  --lh-2xl: 36px;
+  --lh-display: 56px;
+  --lh-hero: 1.07;
+  --fw-normal: 400;
+  --fw-medium: 500;
+  --fw-bold: 600;
+
+  /* 间距刻度（4 的倍数，另有 2） */
+  --sp-0: 0px;
+  --sp-px: 1px;
+  --sp-h: 2px;
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --sp-7: 48px;
+
+  /* 尺寸 */
+  --h-row: 24px; /* 数据行高：固定，实时刷新不跳 */
+  --h-row-dense: 20px; /* 盘口、最近成交这类高密度行 */
+  --h-ctl-sm: 24px;
+  --h-ctl: 32px;
+  --h-ctl-lg: 40px;
+  --h-touch: 44px; /* 手机上可点击区域的下限 */
+  --h-topbar: 52px;
+  --w-form: 420px; /* 常规密度页：表单单列的宽度 */
+  --w-content: 1120px; /* 常规密度页：内容区最大宽度 */
+  --w-dialog: 420px;
+  --w-book: 300px; /* 交易页：盘口列宽 */
+  --w-order: 320px; /* 交易页：下单列宽 */
+  --h-ticker: 48px; /* 交易页：行情条高 */
+  --h-trade-mid: 440px; /* 交易页中等宽度：K 线与盘口那一行的高度 */
+  --h-trade-bottom: 208px; /* 交易页：底部页签那一行的高度 */
+  --h-chart-mobile: 360px;
+  --r-1: 3px; /* 标签、行内小件 */
+  --r-2: 6px; /* 控件 */
+  --r-3: 10px; /* 卡片、弹窗 */
+  --r-full: 999px;
+  --bw: 1px;
+  --focus-ring: 2px;
+  --dur-fast: 120ms;
+  --dur: 200ms;
+  --z-sticky: 10;
+  --z-overlay: 100;
+  --z-toast: 200;
+}
+
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-0: #0d0f13; /* 页面 */
+  --bg-1: #14171c; /* 面板 */
+  --bg-2: #1b1f26; /* 输入框、表头、凸起 */
+  --bg-3: #252a33; /* 悬停、按下 */
+  --text-1: #e8ebf0;
+  --text-2: #a9b1bd;
+  --text-3: #808998;
+  --line: #1f232b;
+  --line-strong: #353b47;
+  --overlay: rgb(0 0 0 / 60%);
+  --shadow: 0 8px 28px rgb(0 0 0 / 50%);
+
+  --green: #31c48d;
+  --green-fill: #27b07c;
+  --on-green: #03140d;
+  --red: #f6566a;
+  --red-fill: #d63a50;
+  --on-red: #ffffff;
+
+  --accent: #97a3ff;
+  --accent-fill: #5560e0;
+  --on-accent: #ffffff;
+  --warn: #e8b339;
+  --warn-fill: #e8b339;
+  --on-warn: #1a1300;
+  --danger: #ff7385;
+  --danger-fill: #c4324a;
+  --on-danger: #ffffff;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg-0: #f2f3f5;
+  --bg-1: #ffffff;
+  --bg-2: #eceef1;
+  --bg-3: #e1e4e9;
+  --text-1: #14171c;
+  --text-2: #474e59;
+  --text-3: #677080;
+  --line: #e6e8ec;
+  --line-strong: #cdd2d9;
+  --overlay: rgb(16 21 28 / 45%);
+  --shadow: 0 8px 28px rgb(16 21 28 / 18%);
+
+  --green: #0a7650;
+  --green-fill: #0a7650;
+  --on-green: #ffffff;
+  --red: #c4273d;
+  --red-fill: #c4273d;
+  --on-red: #ffffff;
+
+  --accent: #3d47c4;
+  --accent-fill: #3d47c4;
+  --on-accent: #ffffff;
+  --warn: #855600;
+  --warn-fill: #e8b339;
+  --on-warn: #1a1300;
+  --danger: #b31d35;
+  --danger-fill: #b31d35;
+  --on-danger: #ffffff;
+}
+
+/* 涨跌与买卖：默认绿涨红跌 */
+:root {
+  --up: var(--green);
+  --up-fill: var(--green-fill);
+  --on-up: var(--on-green);
+  --down: var(--red);
+  --down-fill: var(--red-fill);
+  --on-down: var(--on-red);
+  --buy: var(--up);
+  --buy-fill: var(--up-fill);
+  --on-buy: var(--on-up);
+  --sell: var(--down);
+  --sell-fill: var(--down-fill);
+  --on-sell: var(--on-down);
+}
+:root[data-updown='red-up'] {
+  --up: var(--red);
+  --up-fill: var(--red-fill);
+  --on-up: var(--on-red);
+  --down: var(--green);
+  --down-fill: var(--green-fill);
+  --on-down: var(--on-green);
+}
+
+/* 由上面派生的淡色底（深度条、提示条、闪动） */
+:root {
+  /* 「成功／正常」不是行情方向：固定绿色，不跟涨跌配色走（红涨绿跌时「已连接」「已启用」不能变红） */
+  --ok: var(--green);
+  --ok-soft: color-mix(in srgb, var(--green) 16%, transparent);
+  --up-soft: color-mix(in srgb, var(--up) 16%, transparent);
+  --down-soft: color-mix(in srgb, var(--down) 16%, transparent);
+  --buy-soft: color-mix(in srgb, var(--buy) 16%, transparent);
+  --sell-soft: color-mix(in srgb, var(--sell) 16%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --warn-soft: color-mix(in srgb, var(--warn) 14%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 14%, transparent);
+}

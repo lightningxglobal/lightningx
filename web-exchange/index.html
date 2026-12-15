@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>%BRAND_NAME%</title>
+    <!-- 站名与图标来自 src/shared/brand.ts（vite.config.ts 的 brand-html 插件填进来），改品牌只改那一处。
+         内联 favicon：没有它浏览器会去要 /favicon.ico 并拿到 404，
+         于是 e2e 里「console 零错误」这条断言只能放宽。修根因而不是放宽断言。 -->
+    <link rel="icon" href="%BRAND_ICON%" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

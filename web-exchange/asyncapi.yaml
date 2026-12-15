@@ -1,0 +1,30 @@
+asyncapi: 2.6.0
+info:
+  title: LightningX public and private WebSocket handshake
+  version: '1.0.0'
+  description: |
+    Client requests only. Both gateways listen on /ws on separate hosts.
+    Responses are little-endian binary frames defined by libs/transport/src/wire/ws_sbe.rs.
+channels:
+  /ws:
+    publish:
+      message:
+        oneOf:
+          - name: publicSubscription
+            contentType: application/json
+            payload:
+              type: object
+              required: [type, channels]
+              properties:
+                type: { type: string, enum: [subscribe, unsubscribe] }
+                channels:
+                  type: array
+                  items: { type: string, example: depth.BTC_USDT }
+          - name: privateAuthentication
+            contentType: application/json
+            payload:
+              type: object
+              required: [type, token]
+              properties:
+                type: { type: string, enum: [auth] }
+                token: { type: string }

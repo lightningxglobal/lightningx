@@ -1,0 +1,8 @@
+{
+  "data": null,
+  "err_code": 1013,
+  "err_msg": "价格不符最小变动价位",
+  "request_id": "req-7f3a9c",
+  "retry": "RETRY_NEVER",
+  "retry_after_ms": "0"
+}

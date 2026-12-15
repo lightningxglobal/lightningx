@@ -1,0 +1,40 @@
+/*
+ * 现有界面（登录、下单、委托列表、盘口）沿用的通用类：从原 styles.css 搬来，色值、字号、间距全部换成语义变量。
+ * 功能包改用基础件（shared/ui）之后这些类就没人用了，由收尾包删掉这个文件。新代码不要用它们。
+ */
+.btn {
+  border: var(--bw) solid var(--line-strong); background: var(--bg-2); border-radius: var(--r-2);
+  padding: var(--sp-1) var(--sp-3); cursor: pointer; font-size: var(--fs-sm);
+}
+.btn:hover { background: var(--bg-3); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn.small { padding: var(--sp-h) var(--sp-2); font-size: var(--fs-data); }
+.btn.wide { width: 100%; height: var(--h-ctl-lg); font-size: var(--fs-body); font-weight: var(--fw-bold); }
+.btn.primary { background: var(--accent-fill); border-color: var(--accent-fill); color: var(--on-accent); }
+.btn.buy { background: var(--buy-fill); border-color: var(--buy-fill); color: var(--on-buy); }
+.btn.sell { background: var(--sell-fill); border-color: var(--sell-fill); color: var(--on-sell); }
+
+.field { display: flex; flex-direction: column; gap: var(--sp-1); margin-bottom: var(--sp-3); }
+.field > span { color: var(--text-2); font-size: var(--fs-data); }
+.field input, .field select {
+  height: var(--h-ctl); padding: var(--sp-0) var(--sp-2); width: 100%;
+  background: var(--bg-0); border: var(--bw) solid var(--line-strong); border-radius: var(--r-2); font-size: var(--fs-sm);
+}
+.field input:focus, .field select:focus { border-color: var(--accent); }
+.field input::placeholder { color: var(--text-3); }
+.field input:disabled { opacity: 0.5; }
+.field input[aria-invalid='true'] { border-color: var(--danger); }
+.field small { font-size: var(--fs-data); color: var(--text-3); }
+.err { color: var(--danger); font-style: normal; font-size: var(--fs-data); }
+.hint { color: var(--text-2); font-size: var(--fs-data); margin: var(--sp-3) var(--sp-0) var(--sp-0); }
+.link { background: none; border: 0; color: var(--accent); cursor: pointer; padding: var(--sp-0) var(--sp-1); }
+.empty { color: var(--text-2); padding: var(--sp-5); text-align: center; margin: var(--sp-0); font-size: var(--fs-sm); }
+.brand { display: flex; align-items: center; gap: var(--sp-2); font-weight: var(--fw-bold); }
+
+.panel { background: var(--bg-1); min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.panel-head {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex: none;
+  height: var(--h-ctl); padding: var(--sp-0) var(--sp-3); border-bottom: var(--bw) solid var(--line);
+}
+.panel-head h2 { font-size: var(--fs-sm); white-space: nowrap; }
+.panel-head .muted { font-size: var(--fs-data); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

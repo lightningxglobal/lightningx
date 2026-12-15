@@ -76,7 +76,7 @@ impl PersistKind {
     pub fn group(self) -> lightning_model::PersistGroup {
         use lightning_model::PersistGroup;
         match self {
-            Self::OrderUpsertV2 | Self::OrderFillV2 => PersistGroup::Orders,
+            Self::OrderUpsertV2 | Self::OrderFillV2 | Self::OrderFillV3 => PersistGroup::Orders,
             Self::TradeInsertV2 | Self::FillInsert => PersistGroup::Trades,
             Self::MatchingEvent => PersistGroup::MatchingEvents,
             Self::PositionUpsert | Self::PositionDelete | Self::RiskAccountSet
@@ -1103,6 +1103,15 @@ mod tests {
             ],
             [0, 8, 16, 17],
         );
+    }
+
+    /// The Redpanda channel routes by group: a status frame of either
+    /// version goes with its order's topic.
+    #[test]
+    fn both_order_fill_versions_belong_to_the_orders_group() {
+        use lightning_model::PersistGroup;
+        assert_eq!(PersistKind::OrderFillV2.group(), PersistGroup::Orders);
+        assert_eq!(PersistKind::OrderFillV3.group(), PersistGroup::Orders);
     }
 
     #[test]

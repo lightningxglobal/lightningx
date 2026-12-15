@@ -5,7 +5,9 @@ use super::*;
 use lightning_domain::money::AmountAtoms;
 use lightning_model::{OrderStatus, OrderTerms, OrderType};
 use lightning_transport::OrderMeta;
-use lightning_transport::wire::persist_event::{OrderFillV2Payload, OrderUpsertV2Payload};
+use lightning_transport::wire::persist_event::{
+    OrderFillV2Payload, OrderFillV3Payload, OrderUpsertV2Payload,
+};
 
 /// Status and reason an engine update gives its order; `None` for an update
 /// that is not a status change (`TakerExecution`).
@@ -115,20 +117,40 @@ pub(crate) fn order_upsert_frame(
     })
 }
 
-/// Fill / status / reason change of an order whose row was published.
+/// Fill / status / reason change of an order whose row was published. The
+/// frame carries the order's user (the order tables are keyed by it); when
+/// the user is not known (`user_id <= 0`) it goes out as the older frame
+/// without one, which the writer looks up by order id alone.
 pub(crate) fn order_fill_frame(
     order_id: u64,
+    user_id: i64,
     filled_qty: f64,
     status: OrderStatus,
     reason: Option<OrderReason>,
 ) -> PersistFrame {
-    PersistFrame::order_fill_v2(OrderFillV2Payload {
-        id: order_id as i64,
-        filled_atoms: atoms(filled_qty),
-        status: status.code(),
-        reason: reason.map_or(0, |r| r.code()),
-        _pad: [0; 6],
-    })
+    let (filled_atoms, status, reason) = (
+        atoms(filled_qty),
+        status.code(),
+        reason.map_or(0, |r| r.code()),
+    );
+    if user_id > 0 {
+        PersistFrame::order_fill_v3(OrderFillV3Payload {
+            id: order_id as i64,
+            user_id,
+            filled_atoms,
+            status,
+            reason,
+            _pad: [0; 6],
+        })
+    } else {
+        PersistFrame::order_fill_v2(OrderFillV2Payload {
+            id: order_id as i64,
+            filled_atoms,
+            status,
+            reason,
+            _pad: [0; 6],
+        })
+    }
 }
 
 /// Unix milliseconds now: an order's `created_at`, taken when the OMS
@@ -440,6 +462,23 @@ mod tests {
         );
     }
 
+    /// A status frame names the order's user (the tiered order tables are
+    /// keyed by it); one for an order whose user is unknown goes out
+    /// without it, for the writer to find by id.
+    #[test]
+    fn fill_frame_carries_the_user_when_known() {
+        use lightning_transport::wire::persist_event::PersistKind;
+        let known = order_fill_frame(9, 77, 0.5, OrderStatus::Filled, None);
+        assert_eq!(known.kind(), Some(PersistKind::OrderFillV3));
+        let p = known.as_order_fill_v3().expect("v3");
+        assert_eq!(({ p.id }, { p.user_id }, p.status), (9, 77, OrderStatus::Filled.code()));
+        assert_eq!({ known.as_order_fill().unwrap().id }, 9);
+
+        let unknown = order_fill_frame(9, 0, 0.5, OrderStatus::Filled, None);
+        assert_eq!(unknown.kind(), Some(PersistKind::OrderFillV2));
+        assert_eq!({ unknown.as_order_fill().unwrap().id }, 9);
+    }
+
     /// A cancel the OMS sent for its own reason closes the order with it.
     #[test]
     fn cancel_uses_requested_reason() {
@@ -488,7 +527,7 @@ mod tests {
         let fill = queue
             .pop()
             .unwrap()
-            .as_order_fill_v2()
+            .as_order_fill()
             .expect("a fill frame");
         let got = (fill.id, fill.status, fill.reason, fill.filled_atoms);
         assert_eq!(got, (5, 5, 6, 25_000_000));

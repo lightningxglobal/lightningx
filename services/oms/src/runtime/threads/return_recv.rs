@@ -83,6 +83,7 @@ pub(crate) fn run_return_recv(
         HashMap::new();
     let mut cancel_batch: [CancelReleaseEntry; 64] = [CancelReleaseEntry {
         id: 0,
+        user_id: 0,
         filled: 0.0,
         reason: OrderReason::UserCanceled,
     }; 64];
@@ -103,6 +104,7 @@ pub(crate) fn run_return_recv(
     // published once per burst.
     let mut reject_batch: [RejectEntry; 64] = [RejectEntry {
         id: 0,
+        user_id: 0,
         reason: OrderReason::EngineUnavailable,
     }; 64];
     let mut reject_count: usize = 0;
@@ -629,6 +631,7 @@ pub(crate) fn run_return_recv(
                             publish_frame(&persist_pub, &frame);
                         }
                         let entry = CancelReleaseEntry {
+                            user_id: participant_id as i64,
                             reason: reason.unwrap_or(OrderReason::UserCanceled),
                             ..cancel_release_entry(&order_meta_cache, order_id)
                         };
@@ -704,6 +707,7 @@ pub(crate) fn run_return_recv(
                         }
                         reject_batch[reject_count] = RejectEntry {
                             id: client_order_id as i64,
+                            user_id: participant_id as i64,
                             reason: reason.unwrap_or(OrderReason::EngineUnavailable),
                         };
                         reject_count += 1;
@@ -728,6 +732,7 @@ pub(crate) fn run_return_recv(
                         process_db_cmd(
                             DbCmd::UpdateStatus {
                                 id: order_id as i64,
+                                user_id: participant_id as i64,
                                 filled: previous + fill_qty,
                                 status,
                                 reason,
@@ -1230,7 +1235,7 @@ mod tests {
         }; 64];
         for (slot, &id) in batch.iter_mut().zip(ids) {
             slot.id = id;
-            slot.frame = order_fill_frame(id as u64, 0.0, OrderStatus::Open, None);
+            slot.frame = order_fill_frame(id as u64, 0, 0.0, OrderStatus::Open, None);
             // The row frame of an accepted order.
             slot.frame.kind = PersistKind::OrderUpsertV2 as u8;
         }
@@ -1256,6 +1261,7 @@ mod tests {
         process_db_cmd_for_test(
             DbCmd::UpdateStatus {
                 id: 12,
+                user_id: 7,
                 filled: 0.01,
                 status: OrderStatus::PartiallyFilled,
                 reason: None,
@@ -1277,7 +1283,7 @@ mod tests {
             .collect();
         let (upsert, fill) = (
             PersistKind::OrderUpsertV2 as u8,
-            PersistKind::OrderFillV2 as u8,
+            PersistKind::OrderFillV3 as u8,
         );
         assert_eq!(order, vec![(upsert, 11), (upsert, 12), (fill, 12)]);
     }
@@ -1290,14 +1296,17 @@ mod tests {
         let risk = std::sync::Arc::new(lightning_domain::risk::RiskEngine::new());
         let mut entries = [RejectEntry {
             id: 0,
+            user_id: 0,
             reason: OrderReason::EngineUnavailable,
         }; 64];
         entries[0] = RejectEntry {
             id: 21,
+            user_id: 0,
             reason: OrderReason::PriceOutOfBand,
         };
         entries[1] = RejectEntry {
             id: 22,
+            user_id: 0,
             reason: OrderReason::FokNotFilled,
         };
         process_db_cmd_for_test(
@@ -1306,7 +1315,7 @@ mod tests {
             &risk,
         );
         let got: Vec<(i64, u8, u8)> = std::iter::from_fn(|| persist.pop())
-            .map(|f| f.as_order_fill_v2().expect("a fill frame"))
+            .map(|f| f.as_order_fill().expect("a fill frame"))
             .map(|p| (p.id, p.status, p.reason))
             .collect();
         assert_eq!(got, vec![(21, 6, 28), (22, 5, 4)]);

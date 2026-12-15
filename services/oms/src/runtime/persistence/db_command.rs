@@ -23,6 +23,8 @@ pub(crate) struct SettleTradeEntry {
 #[derive(Clone, Copy)]
 pub(crate) struct CancelReleaseEntry {
     pub(crate) id: i64,
+    /// 0 = not known.
+    pub(crate) user_id: i64,
     pub(crate) filled: f64,
     pub(crate) reason: OrderReason,
 }
@@ -36,6 +38,7 @@ pub(crate) fn cancel_release_entry(
     let meta = runtime_meta(cache, order_id);
     CancelReleaseEntry {
         id: order_id as i64,
+        user_id: meta.map_or(0, |m| m.user_id),
         filled: meta.map_or(0.0, |m| m.filled),
         reason: meta
             .and_then(|m| m.cancel_reason)
@@ -57,6 +60,8 @@ pub(crate) struct OrderInsertEntry {
 #[derive(Clone, Copy)]
 pub(crate) struct RejectEntry {
     pub(crate) id: i64,
+    /// 0 = not known.
+    pub(crate) user_id: i64,
     pub(crate) reason: OrderReason,
 }
 
@@ -71,6 +76,8 @@ pub(crate) enum DbCmd {
     /// Fill / status change of an order whose row was published.
     UpdateStatus {
         id: i64,
+        /// 0 = not known.
+        user_id: i64,
         filled: f64,
         status: OrderStatus,
         reason: Option<OrderReason>,
@@ -112,12 +119,13 @@ pub(crate) fn process_db_cmd(
 
         DbCmd::UpdateStatus {
             id,
+            user_id,
             filled,
             status,
             reason,
         } => publish_frame(
             persist_pub,
-            &order_fill_frame(id as u64, filled, status, reason),
+            &order_fill_frame(id as u64, user_id, filled, status, reason),
         ),
 
         DbCmd::BatchCancelConfirmed { entries, count } => {
@@ -128,7 +136,13 @@ pub(crate) fn process_db_cmd(
             for e in &entries[..usize::from(count)] {
                 publish_frame(
                     persist_pub,
-                    &order_fill_frame(e.id as u64, 0.0, e.reason.status(), Some(e.reason)),
+                    &order_fill_frame(
+                        e.id as u64,
+                        e.user_id,
+                        0.0,
+                        e.reason.status(),
+                        Some(e.reason),
+                    ),
                 );
             }
         }

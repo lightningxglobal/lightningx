@@ -325,6 +325,27 @@ OMS back without rolling back `pri-gateway`, the query service and the customer 
 customer protocol in both directions, so roll these four back together: the OMS (all shards),
 `pri-gateway`, the query service and the customer clients.
 
+### Tiered order, trade, fill and event tables (migrations 060–061, `OrderFillV3`)
+
+Orders live in `orders_active` (not finished) and `orders_recent` (finished less than 7 days
+ago), both HASH-partitioned by `user_id` (16); older finished orders are in `orders_archive`
+(monthly). Trades, fills and matching events have `*_recent` (HASH, 8 / 16 / 8) and monthly
+`*_archive` tables. The old names `orders`, `trades`, `fills` and `matching_events` are
+`UNION ALL` views with INSTEAD OF triggers for insert / update / delete (no `ON CONFLICT`
+through a view); the `*_old` tables hold the pre-migration rows until dropped. pg-writer moves
+finished orders active -> recent in the transaction that applies the status frame, and an archive
+job (`PG_ARCHIVE_SECS` 60, `PG_ARCHIVE_KEEP_DAYS` 7, `PG_ARCHIVE_BATCH` 5000) moves old rows to
+the archive. History queries must read the views (all tiers); only live-order readers use
+`orders_active` / `orders_active_readable`.
+
+Persist frame kind 20 `OrderFillV3` is `OrderFillV2` plus the order's `user_id`. Deploy order:
+database migrations (the first pg-writer start applies them) -> pg-writer and redis-writer (they
+read kinds 16 and 20) -> OMS (all shards, emits kind 20) -> everything else. An older pg-writer or
+redis-writer does not know kind 20 and loses those status updates, so never start a new OMS
+against old writers. Rollback: OMS first, then the writers. Migrations 060 and 061 are not
+reversible in place: the old tables are kept as `*_old` (rows written after the cutover are only in
+the tiers), so rolling back to a build without them needs a restore.
+
 Earlier changes in this version that set the deploy order (all one wipe deploy):
 
 - Persist frames V2 and migration 040 (order/side/status code columns): pg-writer, redis-writer,

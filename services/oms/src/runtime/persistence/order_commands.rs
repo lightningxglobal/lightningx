@@ -47,6 +47,7 @@ pub(super) fn db_batch_cancel_confirmed(
             persist_pub,
             &order_fill_frame(
                 entry.id as u64,
+                entry.user_id,
                 entry.filled,
                 OrderStatus::Canceled,
                 Some(entry.reason),

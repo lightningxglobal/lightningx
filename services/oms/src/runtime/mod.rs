@@ -185,6 +185,7 @@ mod tests {
                 &staged,
                 &order_fill_frame(
                     id,
+                    0,
                     0.0,
                     OrderStatus::Rejected,
                     Some(OrderReason::SystemBusy),
@@ -198,7 +199,7 @@ mod tests {
         let mut observed = Vec::new();
         while observed.len() != 3 {
             if let Some(frame) = queue.pop() {
-                let id = frame.as_order_fill_v2().unwrap().id;
+                let id = frame.as_order_fill().unwrap().id;
                 observed.push(id);
             } else {
                 std::thread::yield_now();
@@ -582,7 +583,7 @@ mod tests {
             &cache,
         );
         let fills: Vec<_> = std::iter::from_fn(|| persist.pop())
-            .filter_map(|frame| frame.as_order_fill_v2())
+            .filter_map(|frame| frame.as_order_fill())
             .map(|payload| {
                 (
                     payload.id,
@@ -1458,7 +1459,7 @@ mod tests {
         let mut frames = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !frames.iter().any(|f: &PersistFrame| {
-            f.as_order_fill_v2().is_some_and(|u| {
+            f.as_order_fill().is_some_and(|u| {
                 let (id, status, reason) = (u.id, u.status, u.reason);
                 id == engine_order_id as i64
                     && status == OrderStatus::Canceled.code()
@@ -1554,7 +1555,7 @@ mod tests {
             frames
                 .iter()
                 .filter(|f| {
-                    f.as_order_fill_v2().is_some_and(|u| {
+                    f.as_order_fill().is_some_and(|u| {
                         let (id, status, reason) = (u.id, u.status, u.reason);
                         id == child as i64
                             && status == OrderStatus::Canceled.code()
@@ -1589,7 +1590,7 @@ mod tests {
         frames
             .iter()
             .filter(|f| {
-                f.as_order_fill_v2().is_some_and(|u| {
+                f.as_order_fill().is_some_and(|u| {
                     let (id, status, code) = (u.id, u.status, u.reason);
                     id == order_id as i64
                         && status == OrderStatus::Canceled.code()
@@ -1915,12 +1916,12 @@ mod tests {
             frames
                 .borrow()
                 .iter()
-                .any(|f| f.as_order_fill_v2().is_some_and(|p| p.id == 77))
+                .any(|f| f.as_order_fill().is_some_and(|p| p.id == 77))
         });
         let frames = frames.into_inner();
         let rows: Vec<(i64, u8, u8)> = frames
             .iter()
-            .filter_map(|f| f.as_order_fill_v2().map(|p| (p.id, p.status, p.reason)))
+            .filter_map(|f| f.as_order_fill().map(|p| (p.id, p.status, p.reason)))
             .chain(
                 frames
                     .iter()

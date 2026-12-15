@@ -117,7 +117,7 @@ fn settle_staged(
         };
         publish_frame(
             persist_pub,
-            &order_fill_frame(e.maker_id as u64, cumulative, status, None),
+            &order_fill_frame(e.maker_id as u64, e.maker_uid, cumulative, status, None),
         );
         if let Some(tx) = user_tx.get(e.maker_uid) {
             use lightning_transport::wire::ws_sbe;

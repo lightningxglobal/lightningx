@@ -571,6 +571,20 @@ impl PersistFrame {
         })
     }
 
+    /// A status / fill change of either kind, as the V2 payload (the user of
+    /// a V3 frame is read with [`Self::as_order_fill_v3`]).
+    pub fn as_order_fill(&self) -> Option<OrderFillV2Payload> {
+        self.as_order_fill_v2().or_else(|| {
+            self.as_order_fill_v3().map(|p| OrderFillV2Payload {
+                id: p.id,
+                filled_atoms: p.filled_atoms,
+                status: p.status,
+                reason: p.reason,
+                _pad: [0; 6],
+            })
+        })
+    }
+
     pub fn as_order_upsert_v2(&self) -> Option<OrderUpsertV2Payload> {
         if self.kind() != Some(PersistKind::OrderUpsertV2) {
             return None;

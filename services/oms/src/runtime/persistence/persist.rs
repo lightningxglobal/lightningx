@@ -465,7 +465,7 @@ mod tests {
                 assert!(queue.pop().is_some());
                 publisher.await.unwrap();
             });
-            let _ = done_tx.send(queue.pop().and_then(|f| f.as_order_fill_v2()).map(|p| p.id));
+            let _ = done_tx.send(queue.pop().and_then(|f| f.as_order_fill()).map(|p| p.id));
         });
         let published = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         assert_eq!(published, Ok(Some(2)), "the publisher must sleep, not spin");
@@ -506,9 +506,9 @@ mod tests {
             publisher.await.unwrap();
             popped
         });
-        assert_eq!(popped.as_order_fill_v2().map(|p| p.id), Some(1));
+        assert_eq!(popped.as_order_fill().map(|p| p.id), Some(1));
         assert_eq!(
-            queue.pop().and_then(|f| f.as_order_fill_v2()).map(|p| p.id),
+            queue.pop().and_then(|f| f.as_order_fill()).map(|p| p.id),
             Some(2)
         );
         assert!(
@@ -551,12 +551,12 @@ mod tests {
             !publisher.is_finished(),
             "the publisher waits while the queue is full"
         );
-        let first = queue.pop().unwrap().as_order_fill_v2().unwrap();
+        let first = queue.pop().unwrap().as_order_fill().unwrap();
         publisher.join().unwrap();
         let second = queue
             .pop()
             .expect("the waiting frame landed")
-            .as_order_fill_v2()
+            .as_order_fill()
             .unwrap();
         assert_eq!(({ first.id }, { second.id }), (1, 2));
         assert!(
@@ -572,7 +572,7 @@ mod tests {
         let dropped = persist_frames_dropped().get();
         queue.enqueue(lossy_frame());
         assert!(persist_frames_dropped().get() > dropped, "drop counted");
-        assert_eq!({ queue.pop().unwrap().as_order_fill_v2().unwrap().id }, 1);
+        assert_eq!({ queue.pop().unwrap().as_order_fill().unwrap().id }, 1);
         assert!(queue.pop().is_none(), "the lossy frame was dropped");
     }
 
@@ -602,7 +602,7 @@ mod tests {
                     .unwrap()
                     .pop()
                     .unwrap()
-                    .as_order_fill_v2()
+                    .as_order_fill()
                     .unwrap()
                     .id
             },

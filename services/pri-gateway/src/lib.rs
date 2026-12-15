@@ -1,6 +1,7 @@
 //! Public trading gateway runtime.
 
 mod aeron_io;
+mod catalog;
 mod mgmt_client;
 mod rest;
 mod revocation;
@@ -60,6 +61,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
                 .connect_lazy(&url)
         })
         .transpose()?;
+    let (_catalog, admission) = catalog::start().await?;
     refresh_revocations().await;
     let epoch = uuid::Uuid::new_v4().as_u128() as u64;
     let gateway = Arc::new(Gateway {
@@ -71,6 +73,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
         connections: DashMap::new(),
         pending_rest: DashMap::new(),
         api_keys,
+        admission,
     });
     trace::start(trace::Role::Gateway);
     let (sender_ready_tx, sender_ready_rx) = oneshot::channel();
@@ -167,6 +170,7 @@ mod tests {
             connections: DashMap::new(),
             pending_rest: DashMap::new(),
             api_keys: None,
+            admission: Default::default(),
         };
         let route = RequestRoute::new(1, 1, 1, 1, 1).unwrap();
         assert!(gateway.submit(FrameKind::OrderCommand, route, vec![1]));
@@ -204,6 +208,7 @@ mod tests {
             connections: DashMap::new(),
             pending_rest: DashMap::new(),
             api_keys: None,
+            admission: Default::default(),
         }
     }
 

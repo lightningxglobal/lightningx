@@ -375,10 +375,14 @@ impl<F: std::future::Future<Output = ()> + Send + 'static> hyper::rt::Executor<F
 
 /// Opens `ws://127.0.0.1:<port>/ws` and authenticates with a JWT.
 pub async fn ws_connect(port: u16, token: &str) -> WsSocket {
+    ws_connect_path(port, token, "/ws").await
+}
+
+pub async fn ws_connect_path(port: u16, token: &str, path: &str) -> WsSocket {
     use fastwebsockets::{Frame, handshake};
     let address = format!("127.0.0.1:{port}");
     let request = hyper::Request::builder()
-        .uri(format!("http://{address}/ws"))
+        .uri(format!("http://{address}{path}"))
         .header("Host", &address)
         .header("Upgrade", "websocket")
         .header("Connection", "upgrade")

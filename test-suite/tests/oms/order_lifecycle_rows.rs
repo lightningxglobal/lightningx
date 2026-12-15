@@ -16,6 +16,7 @@
 
 #[path = "../service_bin/mod.rs"]
 mod service_bin;
+mod catalog_fixture;
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -293,7 +294,7 @@ async fn rest_place(
     price: f64,
 ) -> i64 {
     let response = http
-        .post(format!("{rest}/api/orders"))
+        .post(format!("{rest}/orders"))
         .bearer_auth(token)
         .json(&json!({
             "symbol": SYMBOL, "side": side, "order_type": "limit", "price": price.to_string(), "quantity": "0.01",
@@ -354,7 +355,7 @@ async fn scenario(
     )
     .await;
     let cancel = http
-        .delete(format!("{rest}/api/orders?order_id={resting}"))
+        .delete(format!("{rest}/orders?order_id={resting}"))
         .bearer_auth(&maker.1)
         .send()
         .await
@@ -372,7 +373,8 @@ async fn scenario(
     .await;
 
     // 2. WS IOC with no ask in the book.
-    let mut socket = ws_connect(ws_port, &taker.1).await;
+    let path = if rest.ends_with("/api") { "/ws" } else { "/api/pri/v1/ws" };
+    let mut socket = ws_connect_path(ws_port, &taker.1, path).await;
     let ioc = format!("ioc-{run}");
     ws_place(&mut socket, &ioc, "ioc", 50_000.0).await;
     expect_row(
@@ -470,32 +472,31 @@ async fn single_desk_rows() {
     }
     assert_eq!(users.len(), 2, "need two shard-0 users");
 
-    scenario(&pg, &rest, desk_port, &users[0], &users[1]).await;
+    scenario(&pg, &format!("{rest}/api"), desk_port, &users[0], &users[1]).await;
     println!("ORDER-LIFECYCLE-ROWS-TEST-RAN single_desk_rows");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_rows() {
-    let control_port = free_port();
+    let mut stack = catalog_fixture::Fixture::start();
+    let pg = db::create_pool_sized(&stack.env["DATABASE_URL"], 4).await.unwrap();
+    for (key, value) in [
+        ("SYMBOLS", SYMBOL), ("EXCHANGE_JWT_SECRET", JWT), ("PG_WRITER_FLUSH_MS", "20"),
+        ("ENGINE_IDLE_SPINS", "1000"), ("ENGINE_PRICE_BAND_BPS", "1000"),
+    ] {
+        stack.env.insert(key.to_owned(), value.to_owned());
+    }
     let gateway_port = free_port();
     let mgmt_port = free_port();
-    let Some((pg, driver, _guard)) = prerequisites(control_port).await else {
-        return;
-    };
-    let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
     // One OMS shard owns every user.
     let one_shard = ("OMS_SHARD_COUNT", "1".to_string());
-    let _engine = spawn(
+    let _engine = stack.spawn(
         "exchange-engine",
-        &aeron_dir,
-        &control,
         &[one_shard.clone()],
     );
-    let _pg_writer = spawn("pg-writer", &aeron_dir, &control, &[one_shard.clone()]);
-    let _oms = spawn(
+    let _pg_writer = stack.spawn("pg-writer", &[one_shard.clone()]);
+    let _oms = stack.spawn(
         "oms",
-        &aeron_dir,
-        &control,
         &[
             one_shard.clone(),
             ("OMS_SHARD_ID", "0".into()),
@@ -507,10 +508,8 @@ async fn split_rows() {
     let http = http_client();
     let mgmt = format!("http://127.0.0.1:{mgmt_port}");
     wait_ok(&http, &format!("{mgmt}/mgmt/v1/health"), Some(MGMT_TOKEN)).await;
-    let _gateway = spawn(
+    let _gateway = stack.spawn(
         "gateway",
-        &aeron_dir,
-        &control,
         &[
             one_shard,
             ("GATEWAY_ID", "7".into()),
@@ -560,6 +559,6 @@ async fn split_rows() {
         users.push(user);
     }
 
-    scenario(&pg, &rest, gateway_port, &users[0], &users[1]).await;
+    scenario(&pg, &format!("{rest}/api/pri/v1"), gateway_port, &users[0], &users[1]).await;
     println!("ORDER-LIFECYCLE-ROWS-TEST-RAN split_rows");
 }

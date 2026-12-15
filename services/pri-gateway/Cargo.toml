@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-lightning-catalog.workspace = true
+lightning-catalog = { workspace = true, features = ["live"] }
+arc-swap.workspace = true
+serde.workspace = true
 lightning-infra.workspace = true
 lightning-domain.workspace = true
 lightning-transport.workspace = true

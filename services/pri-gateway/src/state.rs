@@ -44,6 +44,7 @@ pub(super) struct Gateway {
     pub(super) commands: ArrayQueue<Command>,
     pub(super) connections: DashMap<u64, Connection>,
     pub(super) pending_rest: DashMap<u64, RestPending>,
+    pub(super) admission: catalog::Admission,
     pub(super) api_keys: Option<sqlx::PgPool>,
 }
 

@@ -4,6 +4,7 @@ import os
 from contextlib import ExitStack
 import secrets
 import socket
+import sys
 import subprocess
 from types import SimpleNamespace
 import time
@@ -12,6 +13,18 @@ from urllib.request import build_opener, ProxyHandler, Request
 
 
 http = build_opener(ProxyHandler({}))
+
+
+def isolated_env():
+    env = os.environ.copy()
+    for name in ("DATABASE_URL_FILE", "DATABASE_URL", "GATEWAY_AUTH_DATABASE_URL",
+                 "PERSIST_CONFIG", "FUNDING_CONFIG", "CATALOG_CONFIG", "RISK_FEED_GRPC_URL",
+                 "LIQUIDATOR_DB_URL", "LIQUIDATOR_COMMAND_CHANNEL", "GATEWAY_OMS_MGMT_TARGETS",
+                 "DATA_MGMT_ADDR", "DATA_CATALOG_GRPC_ADDR", "MATCHER_EXECUTION_DIR",
+                 "EXCHANGE_ARCHIVE_CONTROL"):
+        env.pop(name, None)
+    env["REDIS_URL"] = "redis://127.0.0.1:1/0"
+    return env
 
 
 def request(url, body=None, token=None, method="GET", expected=200):
@@ -71,7 +84,7 @@ def setup(stack, root):
         return cid
 
     def launch(binary, **env):
-        process = subprocess.Popen([binary], env={**os.environ, **env})
+        process = subprocess.Popen([binary], env={**isolated_env(), **env}, stdin=subprocess.DEVNULL, stdout=sys.stderr)
         stack.callback(stop, process)
         return process
 
@@ -99,7 +112,6 @@ def setup(stack, root):
         tmp.replace(config)
 
     release(1)
-    os.environ.pop("DATABASE_URL_FILE", None)
     token = secrets.token_hex(16)
     database = f"postgres://postgres:{password}@{pg_addr}/postgres"
     server = launch("lightning-data", DATA_ADDR=data, DATA_MGMT_ADDR=mgmt,
@@ -114,3 +126,19 @@ def setup(stack, root):
         data=data, public=public, internal=internal, ipc=ipc, server=server, rp=rp, pg=pg,
         admin="http://" + mgmt + "/api/pri/v1/admin",
     )
+
+
+if __name__ == "__main__":
+    # Rust integration tests own the child stdin. EOF releases every service.
+    from pathlib import Path
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        root = Path(tmp)
+        env = setup(stack, root)
+        cfg = root / "trading.json"
+        cfg.write_text(json.dumps(dict(catalog=json.loads(env.config.read_text())["catalog"],
+                                       trading_catalog_version=1, catalog_worker_capacity=8)))
+        print(json.dumps(dict(DATABASE_URL=env.database, AERON_DIR=env.ipc,
+                              CATALOG_CONFIG=str(cfg), TMPDIR=tmp)), flush=True)
+        sys.stdin.read()

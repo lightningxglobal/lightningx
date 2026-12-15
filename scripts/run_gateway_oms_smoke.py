@@ -22,6 +22,7 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from catalog_fixture import isolated_env
 
 
 def free_ports(count):
@@ -194,7 +195,7 @@ def main():
     container = f"oms-smoke-{secrets.token_hex(5)}"
     catalog_stack = ExitStack()
     child_processes = []
-    env = dict(os.environ,
+    env = dict(isolated_env(),
         DATABASE_URL=f"postgres://oms:{password}@127.0.0.1:{db_port}/matching",
         AERON_DIR=str(output / "ipc"),
         AERON_DIR_DELETE_ON_START="false", AERON_DIR_DELETE_ON_SHUTDOWN="false",

@@ -218,6 +218,18 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                 request += 1;
                                 let trace_id = new_trace_id(gateway.id);
                                 trace::record(trace::MS_GW_WS_RECV, trace_id);
+                                if frame.payload.len() < MAX_PAYLOAD && gateway.admission.load().as_ref().is_some_and(|gate| {
+                                    if frame.opcode == OpCode::Text {
+                                        gate.json(&frame.payload, true)
+                                    } else {
+                                        gate.binary(&frame.payload)
+                                    }
+                                }) {
+                                    tx.send(ws_sbe::encode_order_rejected(
+                                        lightning_model::OrderReason::InstrumentNotTrading, None,
+                                    ).into()).await?;
+                                    continue;
+                                }
                                 let route = RequestRoute::new(
                                     gateway.id,
                                     gateway.epoch,

@@ -16,4 +16,4 @@ python3 services/liquidator/tests/catalog_risk.py --indexed-trigger
 
 第一项检查双方共同更新、鉴权、断开 Redpanda 后通过 gRPC 补齐和恢复订阅。第二项用两个逐仓账户检查标记价越界后 V4 批次的目标分片、账户版本和顺序，由测试订阅者接收指令。
 
-用 `python3 services/liquidator/tests/catalog_risk.py --oms-marks` 运行 `test-suite/tests/oms/oms_mark_prices.rs`。这项测试还需要 exchange-engine。它检查标记价缺失、异常、恢复和失效时交易账户能否转出资金。SDK 启动时需要 Redpanda 可读取主题偏移。运行中断开后能通过 gRPC 追赶。
+用 `cargo test --locked -p lightning-test-suite --test oms_mark_prices` 运行 `test-suite/tests/oms/oms_mark_prices.rs`。这项测试还需要 exchange-engine。它检查标记价缺失、异常、恢复和失效时交易账户能否转出资金。SDK 启动时需要 Redpanda 可读取主题偏移。运行中断开后能通过 gRPC 追赶。

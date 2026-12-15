@@ -1,7 +1,6 @@
 """Isolated OMS and liquidator catalog test. Requires release binaries, Docker and aeronmd."""
 from contextlib import ExitStack
 import json
-import os
 import subprocess
 from pathlib import Path
 import secrets
@@ -10,7 +9,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
-from catalog_fixture import docker, request, setup, wait
+from catalog_fixture import docker, isolated_env, request, setup, wait
 
 
 def run(stack, root):
@@ -19,15 +18,11 @@ def run(stack, root):
     config = root / "trading.json"
     config.write_text(json.dumps(dict(catalog=json.loads(env.config.read_text())["catalog"],
                                       trading_catalog_version=1, catalog_worker_capacity=8)))
-    tests = {"--indexed-trigger": ("liquidator", "indexed_trigger"),
-             "--oms-marks": ("lightning-test-suite", "oms_mark_prices")}
-    if sys.argv[1:]:
-        package, target = tests[sys.argv[1]]
-        subprocess.run(["cargo", "test", "--locked", "-p", package, "--test", target,
+    if sys.argv[1:] == ["--indexed-trigger"]:
+        subprocess.run(["cargo", "test", "--locked", "-p", "liquidator", "--test", "indexed_trigger",
                         "--", "--ignored", "--nocapture"], check=True,
-                       env=dict(os.environ, DATABASE_URL=env.database, AERON_DIR=env.ipc,
-                                CATALOG_CONFIG=str(config), CATALOG_TEST_CONFIG=str(config),
-                                REDIS_URL="redis://127.0.0.1:1/0", AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY="true"))
+                       env=dict(isolated_env(), DATABASE_URL=env.database, AERON_DIR=env.ipc,
+                                CATALOG_CONFIG=str(config), AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY="true"))
         return
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

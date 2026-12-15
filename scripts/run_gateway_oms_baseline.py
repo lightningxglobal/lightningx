@@ -19,6 +19,7 @@ import subprocess as sp
 import tempfile
 import time
 from urllib.request import Request, urlopen
+from catalog_fixture import isolated_env
 
 from run_gateway_oms_smoke import free_ports, start_trading_catalog, token, wait_for
 
@@ -239,7 +240,7 @@ def run_case(case, layout, args, directory, aeron_dir):
     catalog_stack = ExitStack()
     children = []
     spin = "true" if case.spin else "false"
-    env = dict(os.environ,
+    env = dict(isolated_env(),
         DATABASE_URL=f"postgres://bench:{password}@127.0.0.1:{pg_port}/matching",
         EXCHANGE_JWT_SECRET=secret, SYMBOLS="BTC_USDT", ORDER_UPDATE_STREAM_COUNT=str(case.shards),
         OMS_SHARD_COUNT=str(case.shards), OMS_GATEWAY_IDS=",".join(map(str, range(gateways))),
@@ -306,7 +307,7 @@ def run_case(case, layout, args, directory, aeron_dir):
         with socket.create_connection(("127.0.0.1", port), .2):
             return True
 
-    sp.run(["docker", "run", "-d", "--pull", "never", "--name", db,
+    sp.run(["docker", "run", "--rm", "-d", "--pull", "never", "--name", db,
             "-p", f"127.0.0.1:{pg_port}:5432", "-e", "POSTGRES_USER=bench", "-e", "POSTGRES_DB=matching",
             "-e", f"POSTGRES_PASSWORD={password}", "--shm-size", "512m",
             "--tmpfs", "/var/lib/postgresql/data:rw,size=4g", "postgres:16"],
@@ -380,10 +381,11 @@ def run_case(case, layout, args, directory, aeron_dir):
                     INSERT INTO positions (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, cost_atoms)
                     SELECT user_id, instrument_id_of('BTC_USDT'), 'long', 100000, 10000, 10, 100000000, 1000000000 FROM risk_accounts {only_holders};
                 """)
-        if marks_mode:
-            publish_mark(10000)
+        if layout == "split" or marks_mode:
             start_trading_catalog(catalog_stack, start, args.bin_dir / "lightning-data", directory, env, data_port, grpc_port, children)
             wait_for(lambda: ready(data_port), "instrument catalog", children)
+        if marks_mode:
+            publish_mark(10000)
             start("risk-feed", args.bin_dir / "risk-feed")
             wait_for(lambda: ready(feed_port), "risk-feed", children)
         start("exchange-engine")

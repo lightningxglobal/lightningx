@@ -1619,6 +1619,7 @@ version = "0.1.0"
 dependencies = [
  "aeron-wrapper",
  "anyhow",
+ "arc-swap",
  "axum",
  "crossbeam-queue",
  "dashmap",
@@ -1632,6 +1633,7 @@ dependencies = [
  "lightning-transport",
  "redis",
  "reqwest",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",

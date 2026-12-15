@@ -3,14 +3,13 @@
 
 #[path = "../service_bin/mod.rs"]
 mod service_bin;
+mod catalog_fixture;
 
 #[path = "../common/mod.rs"]
 mod common;
 
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use common::*;
 use lightning_domain::money::AmountAtoms;
 use lightning_infra::db;
 use serde_json::{Value, json};
@@ -27,31 +26,6 @@ const CASH: i64 = 1_000 * ONE_USDT;
 const ENTRY_TICKS: i64 = 4_500_000;
 const QTY_LOTS: i64 = 10_000;
 const MARGIN: i64 = 45 * ONE_USDT;
-
-fn spawn(
-    name: &'static str,
-    aeron_dir: &str,
-    extra: &[(&str, String)],
-) -> ProcGuard {
-    let mut cmd = Command::new(service_bin::path(name));
-    cmd.env("DATABASE_URL", pg_url())
-        .env("AERON_DIR", aeron_dir)
-        .env("AERON_TRANSPORT", "ipc")
-        .env("PG_WRITER_QUEUE", "16384")
-        .env("PERSIST_QUEUE_CAP", "16384")
-        .env("SYMBOLS", SYMBOL)
-        .env("OMS_SHARD_COUNT", "2")
-        .env("PG_RECONCILE_SECS", "0")
-        .env("RUST_LOG", "warn")
-        .env_remove("CATALOG_CONFIG")
-        .env_remove("DESK_PUBLIC_MARKET_DATA")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for (key, value) in extra {
-        cmd.env(key, value);
-    }
-    ProcGuard::spawn(name, &mut cmd).expect(name)
-}
 
 fn url(path: &str) -> String {
     format!("http://127.0.0.1:{MGMT_PORT}{path}")
@@ -185,21 +159,19 @@ async fn seeded_user(pg: &PgPool, run: &str) -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "run services/liquidator/tests/catalog_risk.py --oms-marks with isolated services"]
 async fn grpc_marks_gate_transfers_out() {
-    let config = std::env::var("CATALOG_TEST_CONFIG").expect("run services/liquidator/tests/catalog_risk.py --oms-marks");
-    let aeron_dir = std::env::var("AERON_DIR").expect("dedicated Aeron IPC directory");
-    let pg = db::create_pool_sized(&std::env::var("DATABASE_URL").unwrap(), 4).await.unwrap();
-    db::run_migrations(&pg).await.expect("migrations");
+    let mut stack = catalog_fixture::Fixture::start();
+    stack.env.insert("SYMBOLS".into(), SYMBOL.into());
+    stack.env.insert("OMS_SHARD_COUNT".into(), "2".into());
+    let pg = db::create_pool_sized(&stack.env["DATABASE_URL"], 4).await.unwrap();
     let run = uuid::Uuid::new_v4().simple().to_string();
     let user = seeded_user(&pg, &run).await;
 
-    let _engine = spawn(
+    let _engine = stack.spawn(
         "exchange-engine",
-        &aeron_dir,
         &[("ENGINE_IDLE_SPINS", "1000".into())],
     );
-    let _pg_writer = spawn("pg-writer", &aeron_dir, &[]);
+    let _pg_writer = stack.spawn("pg-writer", &[]);
     let temp = tempfile::tempdir().unwrap();
     let fixture = temp.path().join("marks.json");
     std::fs::write(&fixture, "[]").unwrap();
@@ -208,10 +180,9 @@ async fn grpc_marks_gate_transfers_out() {
         ("RISK_FEED_GRPC_ADDR", feed_addr.clone()),
         ("RISK_FEED_TEST_MARKS_FILE", fixture.display().to_string()),
     ];
-    let feed = spawn("risk-feed", &aeron_dir, &feed_config);
-    let _oms = spawn(
+    let feed = stack.spawn("risk-feed", &feed_config);
+    let _oms = stack.spawn(
         "oms",
-        &aeron_dir,
         &[
             ("OMS_SHARD_ID", "0".into()),
             ("OMS_GATEWAY_IDS", "7".into()),
@@ -219,7 +190,6 @@ async fn grpc_marks_gate_transfers_out() {
             ("OMS_MGMT_TOKEN", TOKEN.into()),
             ("MARK_STALE_MS", STALE_MS.to_string()),
             ("RISK_FEED_GRPC_URL", format!("http://{feed_addr}")),
-            ("CATALOG_CONFIG", config),
         ],
     );
     let http = reqwest::Client::builder()
@@ -310,7 +280,7 @@ async fn grpc_marks_gate_transfers_out() {
         (&stale["status"], &stale["reject_reason"]),
         (&json!("rejected"), &json!("no_mark_price"))
     );
-    let _reconnected_feed = spawn("risk-feed", &aeron_dir, &feed_config);
+    let _reconnected_feed = stack.spawn("risk-feed", &feed_config);
     wait_mark(&http, far_price, true).await;
     // The provider stays responsive with empty deltas. This price must still age out.
     wait_mark(&http, far_price, false).await;

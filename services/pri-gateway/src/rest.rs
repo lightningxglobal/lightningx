@@ -313,6 +313,16 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         }
         _ => return Err(StatusCode::NOT_FOUND),
     };
+    let body = if parts.method == axum::http::Method::POST && path == "/api/orders" {
+        let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        if router.gateway.admission.load().as_ref().is_some_and(|gate| gate.json(&bytes, false)) {
+            let reason = lightning_model::OrderReason::InstrumentNotTrading.name();
+            return Ok((StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({
+                "error": reason, "reason": reason
+            }))).into_response());
+        }
+        Body::from(bytes)
+    } else { body };
     router
         .send(
             shard,
@@ -383,6 +393,7 @@ mod tests {
             connections: DashMap::new(),
             pending_rest: DashMap::new(),
             api_keys: None,
+            admission: Default::default(),
         });
         RestRouter::new(gateway, SHARDS, None)
     }

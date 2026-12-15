@@ -246,6 +246,7 @@ mod tests {
             connections: DashMap::new(),
             pending_rest: DashMap::new(),
             api_keys: None,
+            admission: Default::default(),
         }
     }
 

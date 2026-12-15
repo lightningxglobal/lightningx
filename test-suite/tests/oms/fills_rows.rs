@@ -27,6 +27,7 @@
 
 #[path = "../service_bin/mod.rs"]
 mod service_bin;
+mod catalog_fixture;
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -226,7 +227,7 @@ async fn rest_place(
     price: &str,
 ) -> i64 {
     let response = http
-        .post(format!("{rest}/api/orders"))
+        .post(format!("{rest}/orders"))
         .bearer_auth(token)
         .json(&json!({
             "symbol": SYMBOL, "side": side, "order_type": "limit", "price": price, "quantity": "1",
@@ -421,7 +422,8 @@ async fn scenario(
     let (buy, sell) = (i16::from(Side::Buy.code()), i16::from(Side::Sell.code()));
 
     // 1. A rests a sell, B takes it: both open a position.
-    let mut socket = ws_connect(ws_port, &a.1).await;
+    let path = if rest.ends_with("/api") { "/ws" } else { "/api/pri/v1/ws" };
+    let mut socket = ws_connect_path(ws_port, &a.1, path).await;
     if public {
         let subscribe =
             json!({"type": "subscribe", "channels": [format!("trades.{SYMBOL}")]}).to_string();
@@ -581,34 +583,34 @@ async fn single_desk_fills() {
     }
     assert_eq!(users.len(), 2, "need two shard-0 users");
 
-    scenario(&pg, &rest, desk_port, true, &users[0], &users[1]).await;
+    scenario(&pg, &format!("{rest}/api"), desk_port, true, &users[0], &users[1]).await;
     println!("FILLS-ROWS-TEST-RAN single_desk_fills");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_fills() {
-    let (control_port, gateway_port) = (free_port(), free_port());
+    let mut stack = catalog_fixture::Fixture::start();
+    let pg = db::create_pool_sized(&stack.env["DATABASE_URL"], 4).await.unwrap();
+    for (key, value) in [
+        ("SYMBOLS", SYMBOL), ("EXCHANGE_JWT_SECRET", JWT), ("PG_WRITER_FLUSH_MS", "20"),
+        ("ENGINE_IDLE_SPINS", "1000"), ("ENGINE_PRICE_BAND_BPS", "1000"),
+    ] {
+        stack.env.insert(key.to_owned(), value.to_owned());
+    }
+    let gateway_port = free_port();
     let mgmt_ports = [free_port(), free_port()];
-    let Some((pg, driver, _guard)) = prerequisites(control_port).await else {
-        return;
-    };
-    let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
     // Two OMS shards: even user ids on shard 0, odd ones on shard 1.
     let two_shards = ("OMS_SHARD_COUNT", "2".to_string());
-    let _engine = spawn(
+    let _engine = stack.spawn(
         "exchange-engine",
-        &aeron_dir,
-        &control,
         &[two_shards.clone()],
     );
-    let _pg_writer = spawn("pg-writer", &aeron_dir, &control, &[two_shards.clone()]);
+    let _pg_writer = stack.spawn("pg-writer", &[two_shards.clone()]);
     let http = http_client();
     let mut shards = Vec::new();
     for (shard, port) in mgmt_ports.iter().enumerate() {
-        shards.push(spawn(
+        shards.push(stack.spawn(
             "oms",
-            &aeron_dir,
-            &control,
             &[
                 two_shards.clone(),
                 ("OMS_SHARD_ID", shard.to_string()),
@@ -624,10 +626,8 @@ async fn split_fills() {
         )
         .await;
     }
-    let _gateway = spawn(
+    let _gateway = stack.spawn(
         "gateway",
-        &aeron_dir,
-        &control,
         &[
             two_shards,
             ("GATEWAY_ID", "7".into()),
@@ -655,6 +655,6 @@ async fn split_fills() {
     }
     let (a, b) = (a.expect("a shard-0 user"), b.expect("a shard-1 user"));
 
-    scenario(&pg, &rest, gateway_port, false, &a, &b).await;
+    scenario(&pg, &format!("{rest}/api/pri/v1"), gateway_port, false, &a, &b).await;
     println!("FILLS-ROWS-TEST-RAN split_fills");
 }

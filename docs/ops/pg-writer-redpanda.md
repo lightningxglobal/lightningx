@@ -6,6 +6,14 @@
 - `services/pg-writer/persist.redpanda.example.json` 使用四个 topic、两个 OMS 分区。部署时修改 brokers、topics、partitions 和 group。
 - **依赖 stream 30 的 redis-writer、liquidator 不能在此配置下获得实时增量。** 先确认部署是否依赖这些订阅。网关、撮合、OMS 间的资金费广播继续使用原有通道。
 
+## 出口选择建议
+
+**建议继续默认使用 Aeron。** 如果 pg-writer 在流量高峰来不及写库，需要用持久化队列消化积压，且部署不依赖 stream 30 的实时增量，再考虑启用 Redpanda 批量模式。切换前用目标机器上的成交负载复测吞吐和回报 P99。
+
+Linux 88 上，批量模式在每秒 100 万持久化帧的两轮测试中均未填满 OMS 队列，入队 P99 为 161–190 ns，与 Aeron 的 150–180 ns 接近。双 OMS、双 WebSocket 闭环实测中，即使将 rdkafka 后台线程另绑逻辑核，Redpanda 仍为每秒 3,105 笔成交，低于 Aeron 的 3,907 笔约 21%。从发送 IOC 到收到吃单方成交回报的 P99 分别为 358 µs 和 277 µs。绑核仅用于测试，部署时不会自动生效。
+
+测试条件和完整结果见 [docs/perf/2026-12-15-oms-persistence.md](../perf/2026-12-15-oms-persistence.md)。
+
 ## 数据流
 
 ```mermaid

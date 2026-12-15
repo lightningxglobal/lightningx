@@ -23,9 +23,10 @@ function weightedAverage(ticker: Ticker24h | null, priceScale: number): string |
   return formatFixed(numerator / denominator, priceScale)
 }
 
-/** 资金费率显示为百分数。保留四位，十亿分之一精度的费率必要时显示七位。 */
+/** 资金费率四舍五入到百万分之一，换成百分比显示四位小数。 */
 export function formatRate(d: Dec): string {
-  return formatPercent(d.value, d.scale, d.scale === 9 && d.value % 1000n !== 0n ? 7 : 4)
+  const half = 10n ** BigInt(Math.max(0, d.scale - 6)) / 2n
+  return formatPercent(d.value + (d.value < 0n ? -half : half), d.scale, 4)
 }
 
 /** 离结算还有多久：HH:MM:SS（超过 99 小时也照写）。已到点显示 00:00:00。 */

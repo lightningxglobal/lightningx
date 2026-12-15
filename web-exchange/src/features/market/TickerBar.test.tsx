@@ -33,8 +33,10 @@ describe('formatting', () => {
   it('shows funding as a percentage and the countdown as HH:MM:SS', () => {
     expect(formatRate(d(10000n, 8))).toBe('0.0100%')
     expect(formatRate(d(-12000n, 8))).toBe('-0.0120%')
-    expect(formatRate(d(-1n, 9))).toBe('-0.0000001%')
-    expect(formatRate(d(120001n, 9))).toBe('0.0120001%')
+    expect(formatRate(d(-1n, 9))).toBe('0.0000%')
+    expect(formatRate(d(88265n, 9))).toBe('0.0088%')
+    expect(formatRate(d(88500n, 9))).toBe('0.0089%')
+    expect(formatRate(d(-88500n, 9))).toBe('-0.0089%')
     expect(formatRate(d(120000n, 9))).toBe('0.0120%')
     expect(formatCountdown(3_725_000n)).toBe('01:02:05')
     expect(formatCountdown(-5n)).toBe('00:00:00')

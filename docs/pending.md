@@ -233,3 +233,11 @@
 
 - P-027 第 1a 步（2026-12-15，分支 refactor/internal-instrument-id，工作区 .worktrees/internal-ids，提交 19a36bf、811e25a、5d38b73）：RiskEngine 的 positions/mark_prices/symbol_position_index/symbol_oi_lots/mark_updated_symbols/mark_disputes 全改 u16 instrument_id；AdlReservation、PositionRiskState、LiquidationEvent 字段改名 instrument_id；FeedMarks 只存 id 集合；OMS 在引擎边界用 `instruments::id_of`（改为二分查找）、需要符号时用 `symbol_bytes/symbol_string`；mgmt/marks.rs 启动时核对 catalog id 与 instrument 表一致，不一致拒绝启动。Mac：domain 187 测试、OMS lib 231 测试通过，整个工作区含测试/示例编译通过。**未做**：88 全集+冒烟（88 正在跑拐点测试，不能同时跑）；1b OMS 内存表、1c 引擎、1d liquidator 未开始。已知：OMS 里很多地方仍是 symbol 字节再转 id，1b 会把转换继续往外推。
 
+
+## P-028 追加（2026-12-15）：成交场景压测未得到干净数据
+- 状态：未决
+- 现象：88 上 CROSS=1（成交）扫 20/14/10µs，追踪关/开各 3 轮，18 格全部 passed=False；20µs 档已拒单 5%（约 4 万/80 万），14µs 档 22%，10µs 档约 35%；14µs 起 ack p50 达 50–90ms（饱和）。
+- 未查清：拒单原因（疑过载或保证金/排队，未看日志）；passed=False 是否只因 pg-writer 未排空（脚本需 CROSS_DRAIN，未设）；追踪全量时 beacon 过载（Trace evicted 15.9 万）。
+- 背景：构建 = 追踪全量（抽样 10% 和 128M term 的 aa6004e 之前），head=关、headon=开。
+- 代码版本：main aa6004e（压测用的是此前的构建）。
+- 下一步：成交场景改用更低压力档（40/30/25µs）+ 设 CROSS_DRAIN，用 aa6004e 构建重测追踪开/关；先看拒单日志。

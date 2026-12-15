@@ -108,6 +108,32 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Archive job: rows older than the retention move from the recent tables
+    // to the archive tables. Own connection, so it never takes one from the
+    // writer lanes. 0 seconds disables it.
+    let archive_secs = parse_env_u32("PG_ARCHIVE_SECS", 60) as u64;
+    if archive_secs > 0 {
+        let keep_secs = i64::from(parse_env_u32("PG_ARCHIVE_KEEP_DAYS", 7)) * 86_400;
+        let batch = i64::from(parse_env_u32("PG_ARCHIVE_BATCH", 5_000));
+        let archive_pool = db::create_pool_sized(&pg_url, 1)
+            .await
+            .context("connect PG for the archive job")?;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(archive_secs)).await;
+                match lightning_storage::pg::archive::archive_once(&archive_pool, keep_secs, batch)
+                    .await
+                {
+                    Ok(moved) if moved != Default::default() => {
+                        info!(?moved, "archived rows older than the retention")
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!("archive job failed: {e}"),
+                }
+            }
+        });
+    }
+
     // Optional one-shot backfill: any id present in Redis active_orders
     // but missing from PG is rebuilt from the Redis HASH and INSERTed
     // into PG. Closes the startup gap when pg-writer is brought up after

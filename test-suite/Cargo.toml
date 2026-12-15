@@ -132,6 +132,10 @@ name = "pg_store_flush"
 path = "tests/persistence/pg_store_flush.rs"
 
 [[test]]
+name = "pg_archive"
+path = "tests/persistence/pg_archive.rs"
+
+[[test]]
 name = "migrations"
 path = "tests/persistence/migrations.rs"
 

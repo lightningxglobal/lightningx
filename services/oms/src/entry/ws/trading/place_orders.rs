@@ -56,342 +56,46 @@ pub(super) async fn ws_place_orders(
     // ── Aeron fast path: parse all → reserve margin → batch-publish ──────────────
     // All N SBE requests are published in one Aeron write so the engine sees the
     // full batch before the next 10ms depth snapshot.
-    if state.aeron_cmd_tx.is_some() {
-        // D12: refuse the whole batch before any id or reservation while
-        // the persist queue is near full (no ids, no rows).
-        if !crate::runtime::persist_admits(state.persist_pub.as_deref()) {
-            return refuse_all(OrderReason::SystemBusy);
-        }
-        use lightning_transport::OrderMeta;
-        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
+    // D12: refuse the whole batch before any id or reservation while
+    // the persist queue is near full (no ids, no rows).
+    if !crate::runtime::persist_admits(state.persist_pub.as_deref()) {
+        return refuse_all(OrderReason::SystemBusy);
+    }
+    use lightning_transport::OrderMeta;
+    use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
 
-        struct V {
-            // Where this order's entry goes among the results.
-            index: usize,
-            coid_slot: u64,
-            initial_margin_atoms: i64,
-            notional_atoms: i64,
-            sbe_req: SbeNewOrder,
-            meta: OrderMeta, // used for pending_meta.insert once margin is reserved
-        }
-
-        // (client_order_id slot, order_id, status, reason), one per order
-        // in request order, for encode_orders_placed.
-        let mut sbe_results: Vec<(u64, u64, OrderStatus, Option<OrderReason>)> =
-            Vec::with_capacity(orders.len());
-        let mut validated: Vec<V> = Vec::with_capacity(orders.len());
-        // (entry index, id, content) of the orders to remember once admitted
-        // (split worker dedupe only).
-        let dedupe = admissions.is_some();
-        let mut to_admit: smallvec::SmallVec<
-            [(
-                usize,
-                lightning_model::ClientOrderId,
-                crate::entry::admissions::OrderContent,
-            ); 8],
-        > = smallvec::SmallVec::new();
-
-        for order_val in orders.iter() {
-            let input = PlaceOrderInput::from_json(order_val);
-            let coid_slot = coid_number(&input);
-            macro_rules! rej {
-                ($r:expr) => {{
-                    sbe_results.push((coid_slot, 0, OrderStatus::Rejected, Some($r)));
-                    continue;
-                }};
-            }
-            let order = match crate::entry::order_input::check_order(
-                &input,
-                lightning_model::OrderSource::ApiWs,
-            ) {
-                Ok(order) => order,
-                Err((reason, _)) => rej!(reason),
-            };
-            let content = crate::entry::admissions::OrderContent::of(&input.symbol, &order);
-            if let (Some(admissions), Some(coid)) = (admissions.as_deref(), order.client_order_id) {
-                use crate::entry::admissions::Seen;
-                match admissions.seen(user_id, coid, &content) {
-                    Seen::New => {}
-                    // The same order again: its entry names the original.
-                    Seen::Same(order_id) => {
-                        sbe_results.push((coid_slot, order_id, OrderStatus::Pending, None));
-                        continue;
-                    }
-                    Seen::Different => rej!(OrderReason::DuplicateClientOrderId),
-                }
-            }
-            let symbol = input.symbol.clone();
-            let side = input.side.clone();
-            let engine_side = order.side;
-            let terms = order.terms;
-            let tif = terms.time_in_force;
-            let qty = order.qty.to_f64();
-
-            if !state.valid_symbols.is_empty() && !state.valid_symbols.contains(&symbol) {
-                rej!(OrderReason::InvalidSymbol);
-            }
-            if state.exchange_config.is_halted(&symbol) {
-                rej!(OrderReason::InstrumentNotTrading);
-            }
-
-            // Listed: check_order rejected unlisted symbols.
-            let batch_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
-            let batch_fixed_shape = order.shape;
-
-            let (batch_order_price_ticks, batch_price_ticks) = match batch_fixed_shape.price_ticks {
-                Some(limit_ticks) => {
-                    let best_bid = if engine_side == Side::Sell {
-                        best_opposing_from_depth(state, &symbol, &side)
-                            .and_then(|p| batch_rules.price_to_ticks(p).ok())
-                    } else {
-                        None
-                    };
-                    (limit_ticks, limit_ticks.max(best_bid.unwrap_or(0)))
-                }
-                None => {
-                    let Some((best_ticks, protection_ticks)) = market_price_band_ticks(
-                        state,
-                        None,
-                        &symbol,
-                        engine_side,
-                        batch_fixed_shape.quantity_lots,
-                        batch_rules,
-                    ) else {
-                        rej!(OrderReason::PriceOutOfBand);
-                    };
-                    let margin_ticks = if engine_side == Side::Buy {
-                        protection_ticks
-                    } else {
-                        best_ticks
-                    };
-                    (protection_ticks, margin_ticks)
-                }
-            };
-            let freeze_price_val = batch_rules.ticks_to_price(batch_price_ticks);
-
-            let batch_notional_atoms = if batch_price_ticks > 0 {
-                lightning_domain::risk::calc::calc_notional_atoms(
-                    batch_price_ticks,
-                    batch_fixed_shape.quantity_lots,
-                    batch_rules.notional_scale,
-                )
-            } else {
-                0
-            };
-            let batch_initial_margin_atoms = if batch_notional_atoms > 0 {
-                lightning_domain::risk::calc::calc_initial_margin_atoms(
-                    batch_notional_atoms,
-                    batch_rules.default_leverage,
-                )
-            } else {
-                0
-            };
-
-            if batch_initial_margin_atoms <= 0 {
-                rej!(OrderReason::BelowMinNotional);
-            }
-
-            // The id is allocated once the order is admitted (below): an
-            // order refused before then has no id and no row (D7).
-            let mut sym_bytes = [0u8; 16];
-            let sb = symbol.as_bytes();
-            sym_bytes[..sb.len().min(16)].copy_from_slice(&sb[..sb.len().min(16)]);
-
-            let meta = OrderMeta {
-                user_id,
-                symbol: sym_bytes,
-                side: engine_side,
-                terms,
-                created_at_ms: received_ms,
-                parent_order_id: None,
-                // The price sent to the engine: the limit, or a market
-                // order's cap.
-                price: Some(batch_rules.ticks_to_price(batch_order_price_ticks)),
-                qty,
-                client_order_id: order.client_order_id,
-                freeze_price: freeze_price_val,
-                initial_margin_atoms: batch_initial_margin_atoms,
-                first_reply_slot: None,
-                liq_price_ticks: 0,
-            };
-            let sbe_req = SbeNewOrder {
-                client_order_id: 0,
-                participant_id: user_id as u64,
-                price_ticks: batch_order_price_ticks,
-                quantity_lots: batch_fixed_shape.quantity_lots,
-                side: lightning_transport::side_to_wire(engine_side),
-                time_in_force: lightning_transport::tif_to_wire(tif),
-                response_stream_id: state.response_stream_id,
-                reduce_only: 0,
-                _pad: [0; 9],
-                symbol: sym_bytes,
-            };
-            sbe_results.push((
-                coid_slot,
-                0,
-                OrderStatus::Rejected,
-                Some(OrderReason::SystemBusy),
-            ));
-            if let (Some(_), Some(coid)) = (admissions.as_deref(), order.client_order_id) {
-                to_admit.push((sbe_results.len() - 1, coid, content));
-            }
-            validated.push(V {
-                index: sbe_results.len() - 1,
-                coid_slot,
-                initial_margin_atoms: batch_initial_margin_atoms,
-                notional_atoms: batch_notional_atoms,
-                sbe_req,
-                meta,
-            });
-        }
-
-        // Frames owed by this admission are staged under the locks and
-        // published after they are released (D12).
-        let staged = crate::runtime::StagedPersistFrames::default();
-        let admit_batch = || {
-            let _guard = user_lock.map(|lock| {
-                lock.state
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-            });
-            // Phase 2 + 3: margin reservation + build aeron_batch (no DB on hot path).
-            let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> = smallvec::SmallVec::new();
-            // Entries of the orders given an id here (a repeat's entry names
-            // an earlier order and is never rolled back).
-            let mut fresh: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
-            // Client order ids of the orders admitted so far in this batch:
-            // a later order with one of them is a duplicate. An order
-            // refused before admission leaves its id free.
-            let mut batch_coids: smallvec::SmallVec<[lightning_model::ClientOrderId; 8]> =
-                smallvec::SmallVec::new();
-            for mut v in validated {
-                let coid = v.meta.client_order_id.filter(|_| dedupe);
-                if coid.is_some_and(|c| batch_coids.contains(&c)) {
-                    sbe_results[v.index] = (
-                        v.coid_slot,
-                        0,
-                        OrderStatus::Rejected,
-                        Some(OrderReason::DuplicateClientOrderId),
-                    );
-                    continue;
-                }
-                // Listed: only orders whose symbol passed try_for_symbol above.
-                let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(
-                    lightning_transport::unpack_str16(&v.meta.symbol).unwrap_or("BTC_USDT"),
-                );
-                let limits = state
-                    .risk_engine
-                    .check_position_limit(
-                        user_id,
-                        lightning_transport::wire::instruments::id_of(&v.meta.symbol),
-                        v.sbe_req.quantity_lots,
-                        rules.max_position_lots,
-                    )
-                    .and_then(|()| {
-                        state.risk_engine.check_symbol_oi_limit(
-                            lightning_transport::wire::instruments::id_of(&v.meta.symbol),
-                            v.sbe_req.quantity_lots,
-                            rules.max_symbol_oi_lots,
-                        )
-                    })
-                    .and_then(|()| {
-                        state.risk_engine.check_leverage_tier(
-                            user_id,
-                            lightning_transport::wire::instruments::id_of(&v.meta.symbol),
-                            v.notional_atoms,
-                            rules.notional_scale,
-                            state.risk_tiers.as_slice(),
-                            rules.default_leverage,
-                        )
-                    })
-                    .and_then(|()| {
-                        state
-                            .risk_engine
-                            .check_and_reserve_margin(user_id, v.initial_margin_atoms)
-                    });
-                if let Err(reason) = limits {
-                    sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(reason));
-                    continue;
-                }
-                let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
-                v.sbe_req.client_order_id = order_id;
-                // Submitted: the engine's answer arrives as ORDER_UPDATE.
-                sbe_results[v.index] = (v.coid_slot, order_id, OrderStatus::Pending, None);
-                fresh.push(v.index);
-                batch_coids.extend(coid);
-                state.pending_meta.insert(order_id, v.meta);
-                aeron_batch.push(v.sbe_req);
-            }
-
-            if !aeron_batch.is_empty() {
-                if let Some(ref tx) = state.aeron_cmd_tx {
-                    if tx
-                        .push(lightning_transport::AeronCmd::BatchNewOrder(aeron_batch))
-                        .is_err()
-                    {
-                        // Nothing reached the engine: roll back every
-                        // reservation made while assembling this batch and
-                        // record each refusal in the order's row (D7).
-                        for &index in &fresh {
-                            let order_id = sbe_results[index].1;
-                            if let Some((_, meta)) = state.pending_meta.remove(&order_id) {
-                                crate::runtime::release_rejected_reservation(
-                                    order_id,
-                                    &meta,
-                                    &state.risk_engine,
-                                    &staged,
-                                    lightning_model::OrderReason::SystemBusy,
-                                );
-                            }
-                        }
-                        // Every admitted order was closed rejected / system_busy.
-                        for &index in &fresh {
-                            let entry = &mut sbe_results[index];
-                            *entry = (
-                                entry.0,
-                                entry.1,
-                                OrderStatus::Rejected,
-                                Some(OrderReason::SystemBusy),
-                            );
-                        }
-                    }
-                }
-            }
-
-            Some(ws_sbe::encode_orders_placed(&batch_id, &sbe_results))
-        };
-        let reply = if let Some(lock) = user_lock {
-            let _output = lock
-                .replies
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            lightning_transport::gateway_link::ws_reply::with_reply_backpressure(admit_batch)
-        } else {
-            admit_batch()
-        };
-        // Remember the orders that reached the engine queue.
-        if let Some(admissions) = admissions.as_deref_mut() {
-            for (index, coid, content) in to_admit {
-                let (_, order_id, status, _) = sbe_results[index];
-                if order_id != 0 && status == OrderStatus::Pending {
-                    admissions.admit(user_id, coid, content, order_id);
-                }
-            }
-        }
-        crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
-        return reply;
+    struct V {
+        // Where this order's entry goes among the results.
+        index: usize,
+        coid_slot: u64,
+        initial_margin_atoms: i64,
+        notional_atoms: i64,
+        sbe_req: SbeNewOrder,
+        meta: OrderMeta, // used for pending_meta.insert once margin is reserved
     }
 
-    // ── Standalone engine path ─────────────────────────────────────────────────────
-    let mut sa_results: Vec<(u64, u64, OrderStatus, Option<OrderReason>)> =
+    // (client_order_id slot, order_id, status, reason), one per order
+    // in request order, for encode_orders_placed.
+    let mut sbe_results: Vec<(u64, u64, OrderStatus, Option<OrderReason>)> =
         Vec::with_capacity(orders.len());
+    let mut validated: Vec<V> = Vec::with_capacity(orders.len());
+    // (entry index, id, content) of the orders to remember once admitted
+    // (split worker dedupe only).
+    let dedupe = admissions.is_some();
+    let mut to_admit: smallvec::SmallVec<
+        [(
+            usize,
+            lightning_model::ClientOrderId,
+            crate::entry::admissions::OrderContent,
+        ); 8],
+    > = smallvec::SmallVec::new();
 
-    for order_val in orders {
+    for order_val in orders.iter() {
         let input = PlaceOrderInput::from_json(order_val);
         let coid_slot = coid_number(&input);
-        macro_rules! sa_rej {
+        macro_rules! rej {
             ($r:expr) => {{
-                sa_results.push((coid_slot, 0, OrderStatus::Rejected, Some($r)));
+                sbe_results.push((coid_slot, 0, OrderStatus::Rejected, Some($r)));
                 continue;
             }};
         }
@@ -400,231 +104,278 @@ pub(super) async fn ws_place_orders(
             lightning_model::OrderSource::ApiWs,
         ) {
             Ok(order) => order,
-            Err((reason, _)) => sa_rej!(reason),
+            Err((reason, _)) => rej!(reason),
         };
+        let content = crate::entry::admissions::OrderContent::of(&input.symbol, &order);
+        if let (Some(admissions), Some(coid)) = (admissions.as_deref(), order.client_order_id) {
+            use crate::entry::admissions::Seen;
+            match admissions.seen(user_id, coid, &content) {
+                Seen::New => {}
+                // The same order again: its entry names the original.
+                Seen::Same(order_id) => {
+                    sbe_results.push((coid_slot, order_id, OrderStatus::Pending, None));
+                    continue;
+                }
+                Seen::Different => rej!(OrderReason::DuplicateClientOrderId),
+            }
+        }
         let symbol = input.symbol.clone();
         let side = input.side.clone();
         let engine_side = order.side;
-        let tif = order.terms.time_in_force;
-        let price = order.price.map(|p| p.to_f64());
+        let terms = order.terms;
+        let tif = terms.time_in_force;
         let qty = order.qty.to_f64();
 
-        // ── Standalone engine path ───────────────────────────────────
-        let engine_opt: Option<Arc<Mutex<MatchingEngine>>> = state
-            .engines
-            .as_ref()
-            .and_then(|m| m.get(&symbol).map(|e| e.value().clone()));
-        if state.engines.is_some() && engine_opt.is_none() {
-            sa_rej!(OrderReason::InvalidSymbol);
+        if !state.valid_symbols.is_empty() && !state.valid_symbols.contains(&symbol) {
+            rej!(OrderReason::InvalidSymbol);
         }
-        let engine = match engine_opt {
-            Some(e) => e,
-            None => sa_rej!(OrderReason::EngineUnavailable),
-        };
-
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-
-        let (base_asset, quote_asset) = symbol.split_once('_').unwrap_or(("BTC", "USDT"));
-        // Listed: a standalone engine exists for it, and engines are built
-        // only for SYMBOLS, which the OMS checks at boot.
-        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
-
-        let best_opposing_price: Option<f64> = {
-            let eng = engine.lock().unwrap();
-            let levels = eng.get_top_levels(1, engine_side == Side::Sell);
-            levels.first().map(|(p, _)| rules.ticks_to_price(*p))
-        };
-
-        let freeze_price_val: f64 = if side == "buy" {
-            price.or(best_opposing_price).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-
-        let db_order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
-        let db_result = sqlx::query_as::<_, lightning_domain::user::models::DbOrder>(
-            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
-                                 price_atoms, quantity_atoms, filled_atoms, status)
-             VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, $7, $8, $9, 0, 1)
-         RETURNING *, (SELECT symbol FROM symbols WHERE instrument_id = orders.instrument_id) AS symbol",
-        )
-        .bind(db_order_id)
-        .bind(user_id)
-        .bind(&symbol)
-        .bind(i16::from(engine_side.code()))
-        .bind(i16::from(order.terms.order_type.code()))
-        .bind(i16::from(tif.code()))
-        .bind(i16::from(lightning_model::OrderSource::ApiWs.code()))
-        .bind(
-            price
-                .and_then(|x| lightning_domain::money::AmountAtoms::from_f64_round(x).ok())
-                .map(|a| a.atoms()),
-        )
-        .bind(
-            lightning_domain::money::AmountAtoms::from_f64_round(qty)
-                .map(|a| a.atoms())
-                .unwrap_or(0),
-        )
-        .fetch_one(state.db.as_ref())
-        .await;
-
-        if db_result.is_err() {
-            sa_rej!(OrderReason::SystemBusy);
+        if state.exchange_config.is_halted(&symbol) {
+            rej!(OrderReason::InstrumentNotTrading);
         }
 
-        let fixed_order = match lightning_domain::symbol_rules::FixedOrderInput::from_order_fields(
-            db_order_id as u64,
-            &symbol,
-            engine_side,
-            &input.order_type,
-            order.price,
-            order.qty,
-            tif,
-            now_ns,
-        ) {
-            Ok(o) => o,
-            Err(reason) => {
-                sa_results.push((
-                    coid_slot,
-                    db_order_id as u64,
-                    OrderStatus::Rejected,
-                    Some(reason),
-                ));
-                continue;
-            }
-        };
+        // Listed: check_order rejected unlisted symbols.
+        let batch_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
+        let batch_fixed_shape = order.shape;
 
-        let engine_order = if fixed_order.is_market {
-            Order::new_market(
-                fixed_order.id,
-                fixed_order.side,
-                fixed_order.quantity_lots,
-                fixed_order.timestamp,
-            )
-        } else {
-            Order::new(
-                fixed_order.id,
-                fixed_order.side,
-                fixed_order.price_ticks,
-                fixed_order.quantity_lots,
-                fixed_order.time_in_force,
-                fixed_order.timestamp,
-            )
-        };
-
-        // Freeze funds.
-        let repo = AccountRepository::new(state.db.as_ref());
-        let freeze_result = if side == "buy" {
-            let freeze_amount = freeze_price_val * qty;
-            if freeze_amount > 0.0 {
-                repo.freeze_for_buy(user_id, quote_asset, freeze_amount)
-                    .await
-            } else {
-                Ok(AccountBalance::default())
-            }
-        } else {
-            repo.freeze_for_sell(user_id, base_asset, qty).await
-        };
-
-        let frozen_asset = if side == "buy" {
-            quote_asset
-        } else {
-            base_asset
-        };
-        match freeze_result {
-            Err(_e) => {
-                let _ = sqlx::query(
-                    "UPDATE orders SET status = 6, reason = 39, updated_at = NOW() WHERE id = $1",
-                )
-                .bind(db_order_id)
-                .execute(state.db.as_ref())
-                .await;
-                sa_results.push((
-                    coid_slot,
-                    db_order_id as u64,
-                    OrderStatus::Rejected,
-                    Some(OrderReason::SystemBusy),
-                ));
-                continue;
-            }
-            Ok(snapshot) if snapshot.balance_atoms > 0 || snapshot.frozen_atoms >= 0 => {
-                if let Some(tx) = state.user_tx.get(user_id) {
-                    let _ = tx.try_send((
-                        ws_sbe::encode_balance_update(
-                            frozen_asset,
-                            snapshot.balance(),
-                            snapshot.available(),
-                            snapshot.frozen(),
-                        ),
-                        0,
-                    ));
-                }
-            }
-            Ok(_) => {}
-        }
-
-        let engine_result = {
-            let mut eng = engine.lock().unwrap();
-            eng.place_order(engine_order)
-        };
-        let result = match engine_result {
-            Ok(r) => r,
-            Err(_e) => {
-                let _ = sqlx::query(
-                    "UPDATE orders SET status = 6, reason = 39, updated_at = NOW() WHERE id = $1",
-                )
-                .bind(db_order_id)
-                .execute(state.db.as_ref())
-                .await;
-                if side == "buy" {
-                    let p = price.or(best_opposing_price).unwrap_or(0.0);
-                    if p > 0.0 {
-                        let _ = repo.release_frozen(user_id, quote_asset, p * qty).await;
-                    }
+        let (batch_order_price_ticks, batch_price_ticks) = match batch_fixed_shape.price_ticks {
+            Some(limit_ticks) => {
+                let best_bid = if engine_side == Side::Sell {
+                    best_opposing_from_depth(state, &symbol, &side)
+                        .and_then(|p| batch_rules.price_to_ticks(p).ok())
                 } else {
-                    let _ = repo.release_frozen(user_id, base_asset, qty).await;
-                }
-                sa_results.push((
-                    coid_slot,
-                    db_order_id as u64,
-                    OrderStatus::Rejected,
-                    Some(OrderReason::SystemBusy),
-                ));
-                continue;
+                    None
+                };
+                (limit_ticks, limit_ticks.max(best_bid.unwrap_or(0)))
+            }
+            None => {
+                let Some((best_ticks, protection_ticks)) = market_price_band_ticks(
+                    state,
+                    &symbol,
+                    engine_side,
+                    batch_fixed_shape.quantity_lots,
+                    batch_rules,
+                ) else {
+                    rej!(OrderReason::PriceOutOfBand);
+                };
+                let margin_ticks = if engine_side == Side::Buy {
+                    protection_ticks
+                } else {
+                    best_ticks
+                };
+                (protection_ticks, margin_ticks)
             }
         };
+        let freeze_price_val = batch_rules.ticks_to_price(batch_price_ticks);
 
-        let db_status = i16::from(result.status.code());
-        let filled_qty = rules.lots_to_quantity(result.filled_lots);
-        let _ = sqlx::query(
-            "UPDATE orders SET status = $1, filled_atoms = $2, reason = $4, updated_at = NOW() WHERE id = $3",
-        )
-        .bind(db_status)
-        .bind(filled_qty)
-        .bind(db_order_id)
-        .bind(result.reason.map(|r| i16::from(r.code())))
-        .execute(state.db.as_ref())
-        .await;
+        let batch_notional_atoms = if batch_price_ticks > 0 {
+            lightning_domain::risk::calc::calc_notional_atoms(
+                batch_price_ticks,
+                batch_fixed_shape.quantity_lots,
+                batch_rules.notional_scale,
+            )
+        } else {
+            0
+        };
+        let batch_initial_margin_atoms = if batch_notional_atoms > 0 {
+            lightning_domain::risk::calc::calc_initial_margin_atoms(
+                batch_notional_atoms,
+                batch_rules.default_leverage,
+            )
+        } else {
+            0
+        };
 
-        // Zero-fill IOC / market / FOK / PostOnly (formerly `Rejected`).
-        if result.status == OrderStatus::Canceled && result.filled_lots == 0 {
-            if side == "buy" {
-                let p = price.or(best_opposing_price).unwrap_or(0.0);
-                if p > 0.0 {
-                    let _ = repo.release_frozen(user_id, quote_asset, p * qty).await;
-                }
-            } else {
-                let _ = repo.release_frozen(user_id, base_asset, qty).await;
-            }
+        if batch_initial_margin_atoms <= 0 {
+            rej!(OrderReason::BelowMinNotional);
         }
-        // The engine's status and reason (a terminal IOC partial included).
-        sa_results.push((coid_slot, db_order_id as u64, result.status, result.reason));
+
+        // The id is allocated once the order is admitted (below): an
+        // order refused before then has no id and no row (D7).
+        let mut sym_bytes = [0u8; 16];
+        let sb = symbol.as_bytes();
+        sym_bytes[..sb.len().min(16)].copy_from_slice(&sb[..sb.len().min(16)]);
+
+        let meta = OrderMeta {
+            user_id,
+            symbol: sym_bytes,
+            side: engine_side,
+            terms,
+            created_at_ms: received_ms,
+            parent_order_id: None,
+            // The price sent to the engine: the limit, or a market
+            // order's cap.
+            price: Some(batch_rules.ticks_to_price(batch_order_price_ticks)),
+            qty,
+            client_order_id: order.client_order_id,
+            freeze_price: freeze_price_val,
+            initial_margin_atoms: batch_initial_margin_atoms,
+            first_reply_slot: None,
+            liq_price_ticks: 0,
+        };
+        let sbe_req = SbeNewOrder {
+            client_order_id: 0,
+            participant_id: user_id as u64,
+            price_ticks: batch_order_price_ticks,
+            quantity_lots: batch_fixed_shape.quantity_lots,
+            side: lightning_transport::side_to_wire(engine_side),
+            time_in_force: lightning_transport::tif_to_wire(tif),
+            response_stream_id: state.response_stream_id,
+            reduce_only: 0,
+            _pad: [0; 9],
+            symbol: sym_bytes,
+        };
+        sbe_results.push((
+            coid_slot,
+            0,
+            OrderStatus::Rejected,
+            Some(OrderReason::SystemBusy),
+        ));
+        if let (Some(_), Some(coid)) = (admissions.as_deref(), order.client_order_id) {
+            to_admit.push((sbe_results.len() - 1, coid, content));
+        }
+        validated.push(V {
+            index: sbe_results.len() - 1,
+            coid_slot,
+            initial_margin_atoms: batch_initial_margin_atoms,
+            notional_atoms: batch_notional_atoms,
+            sbe_req,
+            meta,
+        });
     }
 
-    Some(ws_sbe::encode_orders_placed(&batch_id, &sa_results))
+    // Frames owed by this admission are staged under the locks and
+    // published after they are released (D12).
+    let staged = crate::runtime::StagedPersistFrames::default();
+    let admit_batch = || {
+        let _guard = user_lock.map(|lock| {
+            lock.state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+        });
+        // Phase 2 + 3: margin reservation + build aeron_batch (no DB on hot path).
+        let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> = smallvec::SmallVec::new();
+        // Entries of the orders given an id here (a repeat's entry names
+        // an earlier order and is never rolled back).
+        let mut fresh: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
+        // Client order ids of the orders admitted so far in this batch:
+        // a later order with one of them is a duplicate. An order
+        // refused before admission leaves its id free.
+        let mut batch_coids: smallvec::SmallVec<[lightning_model::ClientOrderId; 8]> =
+            smallvec::SmallVec::new();
+        for mut v in validated {
+            let coid = v.meta.client_order_id.filter(|_| dedupe);
+            if coid.is_some_and(|c| batch_coids.contains(&c)) {
+                sbe_results[v.index] = (
+                    v.coid_slot,
+                    0,
+                    OrderStatus::Rejected,
+                    Some(OrderReason::DuplicateClientOrderId),
+                );
+                continue;
+            }
+            // Listed: only orders whose symbol passed try_for_symbol above.
+            let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(
+                lightning_transport::unpack_str16(&v.meta.symbol).unwrap_or("BTC_USDT"),
+            );
+            let limits = state
+                .risk_engine
+                .check_position_limit(
+                    user_id,
+                    lightning_transport::wire::instruments::id_of(&v.meta.symbol),
+                    v.sbe_req.quantity_lots,
+                    rules.max_position_lots,
+                )
+                .and_then(|()| {
+                    state.risk_engine.check_symbol_oi_limit(
+                        lightning_transport::wire::instruments::id_of(&v.meta.symbol),
+                        v.sbe_req.quantity_lots,
+                        rules.max_symbol_oi_lots,
+                    )
+                })
+                .and_then(|()| {
+                    state.risk_engine.check_leverage_tier(
+                        user_id,
+                        lightning_transport::wire::instruments::id_of(&v.meta.symbol),
+                        v.notional_atoms,
+                        rules.notional_scale,
+                        state.risk_tiers.as_slice(),
+                        rules.default_leverage,
+                    )
+                })
+                .and_then(|()| {
+                    state
+                        .risk_engine
+                        .check_and_reserve_margin(user_id, v.initial_margin_atoms)
+                });
+            if let Err(reason) = limits {
+                sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(reason));
+                continue;
+            }
+            let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
+            v.sbe_req.client_order_id = order_id;
+            // Submitted: the engine's answer arrives as ORDER_UPDATE.
+            sbe_results[v.index] = (v.coid_slot, order_id, OrderStatus::Pending, None);
+            fresh.push(v.index);
+            batch_coids.extend(coid);
+            state.pending_meta.insert(order_id, v.meta);
+            aeron_batch.push(v.sbe_req);
+        }
+
+        if !aeron_batch.is_empty() {
+            if state.aeron_cmd_tx
+                .push(lightning_transport::AeronCmd::BatchNewOrder(aeron_batch))
+                .is_err()
+            {
+                // Nothing reached the engine: roll back every
+                // reservation made while assembling this batch and
+                // record each refusal in the order's row (D7).
+                for &index in &fresh {
+                    let order_id = sbe_results[index].1;
+                    if let Some((_, meta)) = state.pending_meta.remove(&order_id) {
+                        crate::runtime::release_rejected_reservation(
+                            order_id,
+                            &meta,
+                            &state.risk_engine,
+                            &staged,
+                            lightning_model::OrderReason::SystemBusy,
+                        );
+                    }
+                }
+                // Every admitted order was closed rejected / system_busy.
+                for &index in &fresh {
+                    let entry = &mut sbe_results[index];
+                    *entry = (
+                        entry.0,
+                        entry.1,
+                        OrderStatus::Rejected,
+                        Some(OrderReason::SystemBusy),
+                    );
+                }
+            }
+        }
+
+        Some(ws_sbe::encode_orders_placed(&batch_id, &sbe_results))
+    };
+    let reply = if let Some(lock) = user_lock {
+        let _output = lock
+            .replies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        lightning_transport::gateway_link::ws_reply::with_reply_backpressure(admit_batch)
+    } else {
+        admit_batch()
+    };
+    // Remember the orders that reached the engine queue.
+    if let Some(admissions) = admissions.as_deref_mut() {
+        for (index, coid, content) in to_admit {
+            let (_, order_id, status, _) = sbe_results[index];
+            if order_id != 0 && status == OrderStatus::Pending {
+                admissions.admit(user_id, coid, content, order_id);
+            }
+        }
+    }
+    crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
+    reply
 }
 
 /// The client order id slot of an ORDERS_PLACED entry: the id when it is a
@@ -731,7 +482,7 @@ mod tests {
         const ORDERS: usize = 10;
         let state = AppState {
             // A full engine queue: the batch is refused after its ids.
-            aeron_cmd_tx: Some(Arc::new(crossbeam_queue::ArrayQueue::new(1))),
+            aeron_cmd_tx: Arc::new(crossbeam_queue::ArrayQueue::new(1)),
             persist_pub: Some(Arc::new(crossbeam_queue::ArrayQueue::new(16))),
             ..crate::entry::rest::test_state(USER)
         };
@@ -747,8 +498,6 @@ mod tests {
         assert!(
             state
                 .aeron_cmd_tx
-                .as_ref()
-                .unwrap()
                 .push(lightning_transport::AeronCmd::Cancel(busy))
                 .is_ok()
         );

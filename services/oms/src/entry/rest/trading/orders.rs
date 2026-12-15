@@ -399,19 +399,6 @@ pub(crate) async fn handle_place_order(
     let terms = order.terms;
     let tif = terms.time_in_force;
 
-    // In Aeron mode we don't have a local engine; in standalone mode we do.
-    let engine_opt: Option<Arc<Mutex<MatchingEngine>>> = s
-        .engines
-        .as_ref()
-        .and_then(|m| m.get(&req.symbol).map(|e| e.value().clone()));
-
-    if s.engines.is_some() && engine_opt.is_none() {
-        return order_refused(OrderReason::InvalidSymbol);
-    }
-
-    let sym_parts: Vec<&str> = req.symbol.splitn(2, '_').collect();
-    let base_asset = sym_parts.first().copied().unwrap_or("BTC");
-    let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
     // Listed: check_order above rejected unlisted symbols.
     let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&req.symbol);
 
@@ -419,21 +406,12 @@ pub(crate) async fn handle_place_order(
     let (order_price_ticks, margin_price_ticks) = match fixed_shape.price_ticks {
         Some(limit_ticks) => {
             let best_bid = if engine_side == Side::Sell {
-                if let Some(ref engine) = engine_opt {
-                    engine
-                        .lock()
-                        .unwrap()
-                        .get_top_levels(1, true)
-                        .first()
-                        .map(|(p, _)| *p)
-                } else {
-                    s.last_depth
-                        .get(&req.symbol)
-                        .and_then(|buf| {
-                            lightning_transport::wire::ws_sbe::decode_best_price(&buf, false)
-                        })
-                        .and_then(|p| rules.price_to_ticks(p).ok())
-                }
+                s.last_depth
+                    .get(&req.symbol)
+                    .and_then(|buf| {
+                        lightning_transport::wire::ws_sbe::decode_best_price(&buf, false)
+                    })
+                    .and_then(|p| rules.price_to_ticks(p).ok())
             } else {
                 None
             };
@@ -442,7 +420,6 @@ pub(crate) async fn handle_place_order(
         None => {
             let Some((best_ticks, protection_ticks)) = crate::entry::ws::market_price_band_ticks(
                 &s,
-                engine_opt.as_ref(),
                 &req.symbol,
                 engine_side,
                 fixed_shape.quantity_lots,
@@ -519,12 +496,6 @@ pub(crate) async fn handle_place_order(
         return order_refused(reason);
     }
 
-    let repo = AccountRepository::new(s.db.as_ref());
-
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
 
     // Same shared AtomicU64 counter as the WS path so REST and WS IDs never
     // collide regardless of the Postgres sequence value.
@@ -602,388 +573,93 @@ pub(crate) async fn handle_place_order(
     // in sync without waiting for the DB worker's batch path.
     publish_rest_order_row(&s, db_order_id as u64, &meta).await;
 
-    // ── Route to engine: local (standalone) vs Aeron (desk) ──────────────────
-    if let Some(engine) = engine_opt {
-        // Standalone mode: run through local matching engine.
-        let fixed_order = match lightning_domain::symbol_rules::FixedOrderInput::from_order_fields(
-            db_order_id as u64,
-            &req.symbol,
-            engine_side,
-            &req.order_type,
-            order.price,
-            order.qty,
-            tif,
-            now_ns,
-        ) {
-            Ok(order) => order,
-            Err(reason) => {
-                s.risk_engine
-                    .release_order_margin(user_id, initial_margin_atoms);
-                return order_refused(reason);
-            }
-        };
-        let engine_order = Order::new(
-            fixed_order.id,
-            fixed_order.side,
-            order_price_ticks,
-            fixed_order.quantity_lots,
-            fixed_order.time_in_force,
-            fixed_order.timestamp,
-        );
-
-        let engine_result = {
-            let mut eng = engine.lock().unwrap();
-            eng.place_order(engine_order)
-        };
-
-        let result = match engine_result {
-            Ok(r) => r,
-            Err(e) => {
-                // Order rows are never deleted. This path writes no row
-                // (persist_pub is None in standalone mode); close one if a
-                // caller ever did.
-                let _ = sqlx::query(
-                    "UPDATE orders SET status = 6, reason = $2, updated_at = NOW()
-                     WHERE id = $1 AND status IN (1, 2, 3)",
-                )
-                .bind(db_order_id)
-                .bind(i16::from(lightning_model::OrderReason::SystemBusy.code()))
-                .execute(s.db.as_ref())
-                .await;
-                s.risk_engine
-                    .release_order_margin(user_id, initial_margin_atoms);
-                tracing::warn!("standalone engine refused order {db_order_id}: {e}");
-                return order_refused(OrderReason::SystemBusy);
-            }
-        };
-
-        let db_status = i16::from(result.status.code());
-        let filled_qty = rules.lots_to_quantity(result.filled_lots);
-
-        let _ = sqlx::query(
-            "UPDATE orders SET status=$1, filled_atoms=$2, reason=$4, updated_at=NOW() WHERE id=$3",
-        )
-        .bind(db_status)
-        .bind(
-            lightning_domain::money::AmountAtoms::from_f64_round(filled_qty)
-                .map(|a| a.atoms())
-                .unwrap_or(0),
-        )
-        .bind(db_order_id)
-        .bind(result.reason.map(|r| i16::from(r.code())))
-        .execute(s.db.as_ref())
-        .await;
-
-        let engine_view = DbOrder {
-            status: i16::from(result.status.code()),
-            reason: result.reason.map(|r| i16::from(r.code())),
-            filled_atoms: AmountAtoms::from_f64_round(filled_qty).map_or(0, |a| a.atoms()),
-            ..db_order.clone()
-        };
-        // Zero-fill IOC / market / FOK / PostOnly: canceled with its reason.
-        if result.status == OrderStatus::Canceled && result.filled_lots == 0 {
-            s.risk_engine
-                .release_order_margin(user_id, initial_margin_atoms);
-            return order_body(&engine_view);
-        }
-
-        // ── Settle fills (standalone path) ────────────────────────────────────
-        let mut notified_maker_uids: std::collections::HashSet<i64> =
-            std::collections::HashSet::new();
-        let mut consumed_margin_atoms = 0i64;
-        for &(maker_order_id, fp_ticks, fq_lots) in &result.fills {
-            if fp_ticks <= 0 || fq_lots <= 0 {
-                continue;
-            }
-            let fp = rules.ticks_to_price(fp_ticks);
-            let fq = rules.lots_to_quantity(fq_lots);
-            let fill_notional = lightning_domain::risk::calc::calc_notional_atoms(
-                fp_ticks,
-                fq_lots,
-                rules.notional_scale,
-            );
-            let fill_margin = lightning_domain::risk::calc::calc_initial_margin_atoms(
-                fill_notional,
-                rules.default_leverage,
-            );
-            // Only what this order still had reserved leaves order margin.
-            let consumed = fill_margin
-                .min(initial_margin_atoms - consumed_margin_atoms)
-                .max(0);
-            consumed_margin_atoms += consumed;
-            s.risk_engine.on_fill_reserved(
-                user_id,
-                lightning_transport::wire::instruments::id_of(&sym16),
-                engine_side,
-                fp_ticks,
-                fq_lots,
-                fill_margin,
-                consumed,
-                rules.notional_scale,
-                rules.default_leverage,
-                rules.maintenance_rate_bps,
-                0,
-            );
-
-            let maker_uid: Option<i64> =
-                sqlx::query_scalar("SELECT user_id FROM orders WHERE id=$1")
-                    .bind(maker_order_id as i64)
-                    .fetch_optional(s.db.as_ref())
-                    .await
-                    .unwrap_or(None);
-
-            let (buyer_id, seller_id) = if req.side == "buy" {
-                (user_id, maker_uid.unwrap_or(0))
-            } else {
-                (maker_uid.unwrap_or(0), user_id)
-            };
-
-            if buyer_id > 0 && seller_id > 0 {
-                // Four account legs + fund audit in one transaction. No trade
-                // row: pg-writer is the single writer of trades, and the
-                // standalone engine (legacy only) assigns no trade ids.
-                let _ = repo
-                    .settle_trade_atoms(
-                        buyer_id,
-                        seller_id,
-                        base_asset,
-                        quote_asset,
-                        lightning_domain::money::AmountAtoms::from_f64_round(fp)
-                            .unwrap_or(lightning_domain::money::AmountAtoms::ZERO),
-                        lightning_domain::money::AmountAtoms::from_f64_round(fq)
-                            .unwrap_or(lightning_domain::money::AmountAtoms::ZERO),
-                        lightning_domain::money::AmountAtoms::ZERO,
-                        lightning_domain::money::AmountAtoms::ZERO,
-                    )
-                    .await;
-            }
-
-            let _ = sqlx::query(
-                "UPDATE orders SET filled_atoms = filled_atoms + $1,
-                 status = CASE WHEN filled_atoms + $1 >= quantity_atoms THEN 4 ELSE 3 END,
-                 updated_at = NOW() WHERE id = $2",
-            )
-            .bind(
-                lightning_domain::money::AmountAtoms::from_f64_round(fq)
-                    .map(|a| a.atoms())
-                    .unwrap_or(0),
-            )
-            .bind(maker_order_id as i64)
-            .execute(s.db.as_ref())
-            .await;
-
-            if let Some(uid) = maker_uid {
-                notified_maker_uids.insert(uid);
-            }
-        }
-
-        // An IOC partial now ends `Canceled` with a fill (zero-fill returned above).
-        let terminal_ioc_partial =
-            fixed_order.time_in_force == TimeInForce::IOC && result.status == OrderStatus::Canceled;
-        if result.status == OrderStatus::Filled || terminal_ioc_partial {
-            let remaining_margin = initial_margin_atoms.saturating_sub(consumed_margin_atoms);
-            if remaining_margin > 0 {
-                s.risk_engine
-                    .release_order_margin(user_id, remaining_margin);
-            }
-        }
-
-        let all_notify: Vec<i64> = std::iter::once(user_id)
-            .chain(notified_maker_uids.into_iter())
-            .collect();
-        for uid in all_notify {
-            if let Some(tx) = s.user_tx.get(uid) {
-                let repo2 = AccountRepository::new(s.db.as_ref());
-                if let Ok(accounts) = repo2.get_all_accounts(uid).await {
-                    for acc in accounts {
-                        let _ = tx
-                            .send((
-                                lightning_transport::wire::ws_sbe::encode_balance_update(
-                                    &acc.asset,
-                                    AmountAtoms::from_atoms(acc.balance_atoms).to_f64(),
-                                    AmountAtoms::from_atoms(acc.balance_atoms - acc.frozen_atoms)
-                                        .to_f64(),
-                                    AmountAtoms::from_atoms(acc.frozen_atoms).to_f64(),
-                                ),
-                                0,
-                            ))
-                            .await;
-                    }
-                }
-                if let Some(pos) =
-                    crate::positions::position_for_user_asset(s.db.as_ref(), uid, base_asset).await
-                {
-                    let _ = tx
-                        .send((
-                            lightning_transport::wire::ws_sbe::encode_position_update(
-                                base_asset,
-                                pos.quantity,
-                                pos.entry_price,
-                            ),
-                            0,
-                        ))
-                        .await;
-                }
-            }
-        }
-
-        if filled_qty > 0.0 {
-            let avg_fill_price = if !result.fills.is_empty() {
-                let cost: f64 = result
-                    .fills
-                    .iter()
-                    .map(|&(_, p, q)| rules.ticks_to_price(p) * rules.lots_to_quantity(q))
-                    .sum();
-                cost / filled_qty
-            } else {
-                rules.ticks_to_price(order_price_ticks)
-            };
-            let now_us = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros() as u64)
-                .unwrap_or(0);
-            let _ = s
-                .market_fanout
-                .send_owned(lightning_transport::wire::ws_sbe::encode_trade(
-                    avg_fill_price,
-                    filled_qty,
-                    engine_side.code(),
-                    now_us,
-                    &req.symbol,
-                    // One frame sums the fills of this order: no single trade id.
-                    0,
-                ));
-        }
-
-        crate::entry::ws::broadcast_depth_pub(&s, &req.symbol);
-
-        if let Some(tx) = s.user_tx.get(user_id) {
-            // The engine's status and reason: an IOC partial is terminal.
-            let update = lightning_transport::wire::ws_sbe::WsOrderUpdate {
-                order_id: db_order_id as u64,
-                status: result.status,
-                reason: result.reason,
-                client_order_id: order.client_order_id,
-                filled_qty,
-                last_fill_price: 0.0,
-                ts_ms: crate::runtime::now_ms() as u64,
-                trade_id: 0,
-            };
-            let _ = tx
-                .send((
-                    lightning_transport::wire::ws_sbe::encode_order_update(&update),
-                    0,
-                ))
-                .await;
-        }
-
-        return match sqlx::query_as::<_, DbOrder>("SELECT * FROM orders_readable WHERE id=$1")
-            .bind(db_order_id)
-            .fetch_one(s.db.as_ref())
-            .await
-        {
-            Ok(o) => order_body(&o),
-            Err(_) => order_body(&engine_view),
-        };
-    }
-
     // ── Aeron mode: publish order to exchange_engine, await OrderUpdate ───────
-    if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
-        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
+    let aeron_cmd_tx = &s.aeron_cmd_tx;
+    use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
 
-        let sym_bytes = sym16;
+    let sym_bytes = sym16;
 
-        let sbe_req = SbeNewOrder {
-            client_order_id: db_order_id as u64,
-            participant_id: user_id as u64,
-            price_ticks: order_price_ticks,
-            quantity_lots: fixed_shape.quantity_lots,
-            side: lightning_transport::side_to_wire(engine_side),
-            time_in_force: lightning_transport::tif_to_wire(tif),
-            response_stream_id: s.response_stream_id,
-            reduce_only: u8::from(req.reduce_only),
-            _pad: [0; 9],
-            symbol: sym_bytes,
-        };
+    let sbe_req = SbeNewOrder {
+        client_order_id: db_order_id as u64,
+        participant_id: user_id as u64,
+        price_ticks: order_price_ticks,
+        quantity_lots: fixed_shape.quantity_lots,
+        side: lightning_transport::side_to_wire(engine_side),
+        time_in_force: lightning_transport::tif_to_wire(tif),
+        response_stream_id: s.response_stream_id,
+        reduce_only: u8::from(req.reduce_only),
+        _pad: [0; 9],
+        symbol: sym_bytes,
+    };
 
-        // Insert pending_meta so the spin thread's ACCEPTED handler triggers
-        // BatchUpsertOrder (PG INSERT). Same pattern as WS PlaceOrders —
-        // REST POST no longer does its own synchronous INSERT, the spin
-        // thread is the sole writer to PG for these rows.
-        s.pending_meta.insert(db_order_id as u64, meta);
+    // Insert pending_meta so the spin thread's ACCEPTED handler triggers
+    // BatchUpsertOrder (PG INSERT). Same pattern as WS PlaceOrders —
+    // REST POST no longer does its own synchronous INSERT, the spin
+    // thread is the sole writer to PG for these rows.
+    s.pending_meta.insert(db_order_id as u64, meta);
 
-        let (tx, rx) = oneshot::channel::<OrderUpdateMsg>();
-        s.pending_orders.insert(db_order_id as u64, tx);
+    let (tx, rx) = oneshot::channel::<OrderUpdateMsg>();
+    s.pending_orders.insert(db_order_id as u64, tx);
 
-        if aeron_cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
-            s.pending_orders.remove(&(db_order_id as u64));
-            // The row went out on the persist stream above: close it as
-            // rejected through the same stream (pg-writer writes PG, and
-            // Redis drops it). Order rows are never deleted.
-            if let Some((_, meta)) = s.pending_meta.remove(&(db_order_id as u64)) {
-                let staged = crate::runtime::StagedPersistFrames::default();
-                crate::runtime::release_rejected_reservation(
-                    db_order_id as u64,
-                    &meta,
-                    &s.risk_engine,
-                    &staged,
-                    lightning_model::OrderReason::SystemBusy,
-                );
-                crate::runtime::publish_owed(s.persist_pub.as_deref(), staged).await;
-            }
-            // The order has an id and its row is closed: answer with it.
-            return order_body(&DbOrder {
-                status: i16::from(OrderStatus::Rejected.code()),
-                reason: Some(i16::from(OrderReason::SystemBusy.code())),
-                updated_at: chrono::Utc::now(),
-                ..db_order
-            });
+    if aeron_cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
+        s.pending_orders.remove(&(db_order_id as u64));
+        // The row went out on the persist stream above: close it as
+        // rejected through the same stream (pg-writer writes PG, and
+        // Redis drops it). Order rows are never deleted.
+        if let Some((_, meta)) = s.pending_meta.remove(&(db_order_id as u64)) {
+            let staged = crate::runtime::StagedPersistFrames::default();
+            crate::runtime::release_rejected_reservation(
+                db_order_id as u64,
+                &meta,
+                &s.risk_engine,
+                &staged,
+                lightning_model::OrderReason::SystemBusy,
+            );
+            crate::runtime::publish_owed(s.persist_pub.as_deref(), staged).await;
         }
-
-        let update = match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
-            Ok(Ok(msg)) => msg,
-            // No engine answer in time: the order is still pending; its
-            // outcome arrives on the WS stream and in GET /api/orders.
-            Ok(Err(_)) | Err(_) => {
-                s.pending_orders.remove(&(db_order_id as u64));
-                return order_body(&db_order);
-            }
-        };
-
-        // An unknown kind reads as rejected by an unavailable engine.
-        let (status, reason) = crate::runtime::update_outcome(&update, tif, None).unwrap_or((
-            OrderStatus::Rejected,
-            Some(lightning_model::OrderReason::EngineUnavailable),
-        ));
-
-        // Copy packed struct fields to locals before use (avoids misaligned ref).
-        let fill_qty: f64 = update.fill_qty;
-
-        // Persist frames go out from the spin thread (BatchUpsertOrder /
-        // BatchRejectOrder) after the engine event; this REST handler no
-        // longer waits for that. Build the response from in-memory state
-        // (db_order assembled before Aeron send) + the engine ACK fields.
-        // Redis already mirrors the row via publish_rest_order_row above
-        // for subsequent GET /api/orders?order_id= reads.
-        let mut response_order = db_order.clone();
-        response_order.status = i16::from(status.code());
-        response_order.reason = reason.map(|r| i16::from(r.code()));
-        response_order.filled_atoms = AmountAtoms::from_f64_round(fill_qty)
-            .map(|a| a.atoms())
-            .unwrap_or(0);
-        response_order.updated_at = chrono::Utc::now();
-
-        return order_body(&response_order);
+        // The order has an id and its row is closed: answer with it.
+        return order_body(&DbOrder {
+            status: i16::from(OrderStatus::Rejected.code()),
+            reason: Some(i16::from(OrderReason::SystemBusy.code())),
+            updated_at: chrono::Utc::now(),
+            ..db_order
+        });
     }
 
-    // Neither engine nor Aeron — should not happen.
-    s.risk_engine
-        .release_order_margin(user_id, initial_margin_atoms);
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({"error": "No matching engine configured"})),
-    )
-        .into_response()
+    let update = match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
+        Ok(Ok(msg)) => msg,
+        // No engine answer in time: the order is still pending; its
+        // outcome arrives on the WS stream and in GET /api/orders.
+        Ok(Err(_)) | Err(_) => {
+            s.pending_orders.remove(&(db_order_id as u64));
+            return order_body(&db_order);
+        }
+    };
+
+    // An unknown kind reads as rejected by an unavailable engine.
+    let (status, reason) = crate::runtime::update_outcome(&update, tif, None).unwrap_or((
+        OrderStatus::Rejected,
+        Some(lightning_model::OrderReason::EngineUnavailable),
+    ));
+
+    // Copy packed struct fields to locals before use (avoids misaligned ref).
+    let fill_qty: f64 = update.fill_qty;
+
+    // Persist frames go out from the spin thread (BatchUpsertOrder /
+    // BatchRejectOrder) after the engine event; this REST handler no
+    // longer waits for that. Build the response from in-memory state
+    // (db_order assembled before Aeron send) + the engine ACK fields.
+    // Redis already mirrors the row via publish_rest_order_row above
+    // for subsequent GET /api/orders?order_id= reads.
+    let mut response_order = db_order.clone();
+    response_order.status = i16::from(status.code());
+    response_order.reason = reason.map(|r| i16::from(r.code()));
+    response_order.filled_atoms = AmountAtoms::from_f64_round(fill_qty)
+        .map(|a| a.atoms())
+        .unwrap_or(0);
+    response_order.updated_at = chrono::Utc::now();
+
+    order_body(&response_order)
 }
 
 #[derive(Deserialize)]
@@ -1059,20 +735,17 @@ pub(crate) async fn handle_delete_orders(
 /// Cancel one live (pending / open / partially filled) order; 404 when
 /// the caller has no such live order.
 async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::response::Response {
-    // Fetch order details before cancelling so we know what to unfreeze.
-    let order_row = sqlx::query(
-        "SELECT symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
-                price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
-                filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
-         WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
+    // 404 unless the caller has this order and it is still live.
+    let live: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT id FROM orders WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
     )
     .bind(order_id)
     .bind(user_id)
     .fetch_optional(s.db.as_ref())
     .await;
 
-    let order_row = match order_row {
-        Ok(Some(r)) => r,
+    match live {
+        Ok(Some(_)) => {}
         Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -1087,131 +760,27 @@ async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::r
             )
                 .into_response();
         }
+    }
+
+    let aeron_cmd_tx = &s.aeron_cmd_tx;
+    let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
+        order_id: order_id as u64,
+        participant_id: user_id as u64,
+        response_stream_id: s.response_stream_id,
+        _pad: [0; 4],
     };
-
-    use sqlx::Row;
-    let symbol: String = order_row.get("symbol");
-    let side: String = order_row.get("side");
-    let price: Option<f64> = order_row.get("price");
-    let quantity: f64 = order_row.get("quantity");
-    let filled: f64 = order_row.get("filled");
-    let remaining = quantity - filled;
-
-    if s.engines.is_none() {
-        if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
-            let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
-                order_id: order_id as u64,
-                participant_id: user_id as u64,
-                response_stream_id: s.response_stream_id,
-                _pad: [0; 4],
-            };
-            if aeron_cmd_tx.push(AeronCmd::Cancel(cancel_req)).is_err() {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": "Aeron channel closed"})),
-                )
-                    .into_response();
-            }
-            return (
-                StatusCode::ACCEPTED,
-                Json(json!({"order_id": order_id.to_string(), "status": "cancel_submitted"})),
-            )
-                .into_response();
-        }
+    if aeron_cmd_tx.push(AeronCmd::Cancel(cancel_req)).is_err() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "Aeron channel closed"})),
+        )
+            .into_response();
     }
-
-    let upd = sqlx::query(
-        "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
-         WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
-    )
-    .bind(order_id)
-    .bind(user_id)
-    .execute(s.db.as_ref())
-    .await;
-
-    match upd {
-        Ok(r) if r.rows_affected() > 0 => {}
-        Ok(_) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "Order not found or already closed"})),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response();
-        }
-    }
-
-    // Best-effort cancel in engine for this symbol (standalone mode only).
-    if let Some(engines) = &s.engines {
-        if let Some(engine) = engines.get(&symbol) {
-            let res = {
-                let mut eng = engine.lock().unwrap();
-                eng.cancel_order(order_id as u64)
-            };
-            if let Err(e) = res {
-                tracing::warn!("engine cancel_order({}) failed: {:?}", order_id, e);
-            }
-        }
-    } else if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
-        // Aeron mode: send cancel to exchange_engine via lock-free channel.
-        let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
-            order_id: order_id as u64,
-            participant_id: user_id as u64,
-            response_stream_id: s.response_stream_id,
-            _pad: [0; 4],
-        };
-        let _ = aeron_cmd_tx.push(AeronCmd::Cancel(cancel_req));
-    }
-
-    // Release frozen funds for the unfilled portion.
-    let sym_parts: Vec<&str> = symbol.splitn(2, '_').collect();
-    let base_asset = sym_parts.first().copied().unwrap_or("BTC");
-    let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
-    let repo = AccountRepository::new(&s.db);
-    if side == "buy" {
-        let freeze_price = price.unwrap_or(0.0);
-        if freeze_price > 0.0 && remaining > 0.0 {
-            let _ = repo
-                .release_frozen(user_id, quote_asset, freeze_price * remaining)
-                .await;
-        }
-    } else if remaining > 0.0 {
-        let _ = repo.release_frozen(user_id, base_asset, remaining).await;
-    }
-
-    // Notify the user's WS subscribers (other tabs, etc.) that the order is
-    // gone — the WS path does this too, this brings the REST path in line.
-    if let Some(tx) = s.user_tx.get(user_id) {
-        let _ = tx.send((user_canceled_update(order_id as u64), 0)).await;
-    }
-
     (
-        StatusCode::OK,
-        Json(json!({"order_id": order_id.to_string(), "status": "canceled"})),
+        StatusCode::ACCEPTED,
+        Json(json!({"order_id": order_id.to_string(), "status": "cancel_submitted"})),
     )
         .into_response()
-}
-
-/// ORDER_UPDATE for an order the user canceled (standalone mode, which
-/// keeps no client order id).
-fn user_canceled_update(order_id: u64) -> Vec<u8> {
-    use lightning_transport::wire::ws_sbe;
-    ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
-        order_id,
-        status: OrderStatus::Canceled,
-        reason: Some(OrderReason::UserCanceled),
-        client_order_id: None,
-        filled_qty: 0.0,
-        last_fill_price: 0.0,
-        ts_ms: crate::runtime::now_ms() as u64,
-        trade_id: 0,
-    })
 }
 
 /// DELETE /api/orders without `order_id` — cancel ALL open orders for the
@@ -1229,29 +798,15 @@ async fn cancel_all_orders(
         return e.into_response();
     }
 
-    #[derive(sqlx::FromRow)]
-    struct OpenOrder {
-        id: i64,
-        symbol: String,
-        side: String,
-        price: Option<f64>,
-        quantity: f64,
-        filled: f64,
-    }
-
-    let rows: Vec<OpenOrder> = {
+    let order_ids: Vec<i64> = {
         let query_str = if symbol_filter.is_some() {
-            "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
-                price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
-                filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
+            "SELECT id FROM orders_readable
              WHERE user_id = $1 AND symbol = $2 AND status IN (1, 2, 3)"
         } else {
-            "SELECT id, symbol, CASE side WHEN 1 THEN 'buy' ELSE 'sell' END AS side,
-                price_atoms::float8 / 1e8::float8 AS price, quantity_atoms::float8 / 1e8::float8 AS quantity,
-                filled_atoms::float8 / 1e8::float8 AS filled FROM orders_readable
+            "SELECT id FROM orders_readable
              WHERE user_id = $1 AND status IN (1, 2, 3)"
         };
-        let mut q = sqlx::query_as::<_, OpenOrder>(query_str).bind(user_id);
+        let mut q = sqlx::query_scalar::<_, i64>(query_str).bind(user_id);
         if let Some(ref sym) = symbol_filter {
             q = q.bind(sym);
         }
@@ -1267,91 +822,35 @@ async fn cancel_all_orders(
         }
     };
 
-    if rows.is_empty() {
+    if order_ids.is_empty() {
         return (StatusCode::OK, Json(json!({"canceled_count": 0}))).into_response();
     }
 
-    let order_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-
     // ── Aeron mode: batch-cancel in the engine; fund release via CancelConfirmed ─
-    if s.engines.is_none() {
-        if let Some(aeron_cmd_tx) = &s.aeron_cmd_tx {
-            let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> =
-                order_ids
-                    .iter()
-                    .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
-                        order_id: id as u64,
-                        participant_id: user_id as u64,
-                        response_stream_id: s.response_stream_id,
-                        _pad: [0; 4],
-                    })
-                    .collect();
-            let count = reqs.len();
-            if aeron_cmd_tx.push(AeronCmd::BatchCancel(reqs)).is_ok() {
-                return (
-                    StatusCode::ACCEPTED,
-                    Json(json!({"submitted_count": count})),
-                )
-                    .into_response();
-            }
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": "Aeron channel closed"})),
-            )
-                .into_response();
-        }
-    }
-
-    // ── Standalone mode: cancel in engine + DB + release frozen funds ─────────
-    let mut cancelled = 0usize;
-    let repo = AccountRepository::new(&s.db);
-
-    for row in &rows {
-        // Cancel in matching engine.
-        if let Some(engines) = &s.engines {
-            if let Some(engine) = engines.get(&row.symbol) {
-                let _ = engine.lock().unwrap().cancel_order(row.id as u64);
-            }
-        }
-
-        // Mark as CANCELLED in DB.
-        let upd = sqlx::query(
-            "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
-             WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
+    let aeron_cmd_tx = &s.aeron_cmd_tx;
+    let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> =
+        order_ids
+            .iter()
+            .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
+                order_id: id as u64,
+                participant_id: user_id as u64,
+                response_stream_id: s.response_stream_id,
+                _pad: [0; 4],
+            })
+            .collect();
+    let count = reqs.len();
+    if aeron_cmd_tx.push(AeronCmd::BatchCancel(reqs)).is_ok() {
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({"submitted_count": count})),
         )
-        .bind(row.id)
-        .bind(user_id)
-        .execute(s.db.as_ref())
-        .await;
-
-        if upd.map(|r| r.rows_affected() > 0).unwrap_or(false) {
-            cancelled += 1;
-        }
-
-        // Release frozen funds for the unfilled remainder.
-        let remaining = row.quantity - row.filled;
-        if remaining > 0.0 {
-            let sym_parts: Vec<&str> = row.symbol.splitn(2, '_').collect();
-            let base_asset = sym_parts.first().copied().unwrap_or("BTC");
-            let quote_asset = sym_parts.last().copied().unwrap_or("USDT");
-            if row.side == "buy" {
-                if let Some(fp) = row.price.filter(|&p| p > 0.0) {
-                    let _ = repo
-                        .release_frozen(user_id, quote_asset, fp * remaining)
-                        .await;
-                }
-            } else {
-                let _ = repo.release_frozen(user_id, base_asset, remaining).await;
-            }
-        }
-
-        // Notify open WS connections for this user.
-        if let Some(tx) = s.user_tx.get(user_id) {
-            let _ = tx.send((user_canceled_update(row.id as u64), 0)).await;
-        }
+            .into_response();
     }
-
-    (StatusCode::OK, Json(json!({"canceled_count": cancelled}))).into_response()
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error": "Aeron channel closed"})),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1467,7 +966,7 @@ mod client_order_id_tests {
             json!(order_id.to_string())
         );
         assert!(
-            state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+            state.aeron_cmd_tx.is_empty(),
             "no second order"
         );
 
@@ -1483,7 +982,7 @@ mod client_order_id_tests {
             json!({"error": "duplicate_client_order_id", "reason": "duplicate_client_order_id"}),
         );
         assert!(
-            state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+            state.aeron_cmd_tx.is_empty(),
             "no second order"
         );
 
@@ -1517,7 +1016,7 @@ mod client_order_id_tests {
 
         let response = place_with_client_id(&state, uid, "K").await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
         let _: () = redis::AsyncCommands::del(&mut redis, &key).await.unwrap();
     }
 
@@ -1582,7 +1081,7 @@ mod client_order_id_tests {
 
         let response = place_with_client_id(&state, uid, "K").await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
     }
 }
 
@@ -1629,7 +1128,7 @@ mod margin_tests {
     /// Waits for the order to reach the engine queue, checks the
     /// reservation, then answers the waiting request with ACCEPTED.
     async fn accept_submitted(state: &AppState, uid: i64) {
-        let queue = state.aeron_cmd_tx.as_ref().unwrap();
+        let queue = state.aeron_cmd_tx.clone();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let req = loop {
             if let Some(AeronCmd::NewOrder(req)) = queue.pop() {
@@ -1710,7 +1209,7 @@ mod margin_tests {
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"error": "invalid_symbol", "reason": "invalid_symbol"}),
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
         assert_eq!(
             state.risk_engine.account_snapshot(7).unwrap().order_margin,
             0
@@ -1730,7 +1229,7 @@ mod margin_tests {
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"error": "insufficient_margin", "reason": "insufficient_margin"}),
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
         assert_eq!(
             state.risk_engine.account_snapshot(7).unwrap().order_margin,
             0
@@ -1743,7 +1242,7 @@ mod margin_tests {
     #[tokio::test]
     async fn rest_order_the_engine_queue_refuses_is_closed_through_the_persist_stream() {
         let state = AppState {
-            aeron_cmd_tx: Some(Arc::new(crossbeam_queue::ArrayQueue::new(1))),
+            aeron_cmd_tx: Arc::new(crossbeam_queue::ArrayQueue::new(1)),
             ..margin_state(7, 1_000)
         };
         let full = lightning_transport::wire::sbe::CancelOrderRequest {
@@ -1755,8 +1254,6 @@ mod margin_tests {
         assert!(
             state
                 .aeron_cmd_tx
-                .as_ref()
-                .unwrap()
                 .push(AeronCmd::Cancel(full))
                 .is_ok()
         );
@@ -1830,7 +1327,7 @@ mod margin_tests {
             0,
             "nothing reserved"
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
         assert_eq!(persist.len(), near_full, "no row published");
 
         // One frame drained: below the gate again, the order is admitted.
@@ -1925,7 +1422,7 @@ mod margin_tests {
             next_id,
             "no id allocated"
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
         assert_eq!(
             state.risk_engine.account_snapshot(7).unwrap().order_margin,
             0
@@ -1956,7 +1453,7 @@ mod margin_tests {
             next_id,
             "no id allocated"
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
     }
 
     /// A malformed body (here: no symbol) is a 400 JSON error.

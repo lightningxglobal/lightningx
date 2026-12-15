@@ -723,26 +723,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "exchange-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "dashmap",
- "lightning-domain",
- "lightning-infra",
- "lightning-matching-core",
- "lightning-oms",
- "lightning-storage",
- "lightning-transport",
- "sqlx",
- "tokio",
- "tower-http 0.5.2",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "external-data"
 version = "0.1.0"
 dependencies = [

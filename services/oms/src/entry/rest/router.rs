@@ -179,7 +179,7 @@ mod tests {
                 "order_id={bad:?}"
             );
             assert!(
-                state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+                state.aeron_cmd_tx.is_empty(),
                 "order_id={bad:?}: no engine command"
             );
             assert!(
@@ -204,7 +204,7 @@ mod tests {
             let error = body_json(response).await;
             assert!(error["error"].is_string(), "{uri} {body:?}: {error}");
             assert!(
-                state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+                state.aeron_cmd_tx.is_empty(),
                 "{uri} {body:?}: no engine command"
             );
             assert!(
@@ -361,7 +361,7 @@ mod tests {
         .await;
         let live_status = live_cancel.status();
         let live_reply = body_json(live_cancel).await;
-        let sent = live_state.aeron_cmd_tx.as_ref().unwrap().pop();
+        let sent = live_state.aeron_cmd_tx.pop();
 
         // Cancel-all: the live row is still open in PG (the engine has not
         // answered), so it is submitted again; the other user has nothing.
@@ -439,7 +439,7 @@ mod tests {
         );
         assert_eq!(trigger_row, (5, Some(1)), "canceled / user_canceled");
         assert!(
-            trigger_state.aeron_cmd_tx.as_ref().unwrap().is_empty(),
+            trigger_state.aeron_cmd_tx.is_empty(),
             "a trigger cancel sends no engine command"
         );
 
@@ -457,7 +457,7 @@ mod tests {
         }
 
         assert_eq!(foreign_status, StatusCode::NOT_FOUND);
-        assert!(foreign_state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(foreign_state.aeron_cmd_tx.is_empty());
 
         assert_eq!(all, (StatusCode::ACCEPTED, json!({"submitted_count": 1})));
         assert_eq!(none, (StatusCode::OK, json!({"canceled_count": 0})));

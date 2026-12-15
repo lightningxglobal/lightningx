@@ -20,7 +20,6 @@ members = [
     "services/redis-writer",
     "tools/clients",
     "tools/journal",
-    "legacy/exchange-server",
     "services/risk-feed",
     "services/market-maker-bot",
     "services/external-data",
@@ -48,7 +47,6 @@ default-members = [
     "services/redis-writer",
     "tools/clients",
     "tools/journal",
-    "legacy/exchange-server",
     "test-suite",
 ]
 exclude = ["fuzz"]

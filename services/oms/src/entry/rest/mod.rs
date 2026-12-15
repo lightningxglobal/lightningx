@@ -9,8 +9,7 @@ use dashmap::DashMap;
 use lightning_domain::money::{AccountBalance, AmountAtoms};
 use lightning_domain::user::models::DbOrder;
 use lightning_domain::user::user_service::{self, LoginRequest, RegisterRequest};
-use lightning_matching_core::engine::MatchingEngine;
-use lightning_matching_core::order::{Order, Side, TimeInForce};
+use lightning_matching_core::order::{Side, TimeInForce};
 use lightning_model::OrderStatus;
 /// REST API layer: auth, accounts, orders, user profile, KYC
 use lightning_storage::pg::account_repository::AccountRepository;
@@ -21,7 +20,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 mod admin;

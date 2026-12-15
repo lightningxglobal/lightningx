@@ -1,5 +1,4 @@
 use crate::entry::rest::{AppState, router};
-use crate::entry::ws::market_data_broadcaster;
 use aeron_wrapper::{AeronClient, Pub};
 use dashmap::DashMap;
 use lightning_infra::db;
@@ -836,7 +835,7 @@ mod tests {
             next_id,
             "no id allocated"
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
         assert_eq!(order_margin(&state, 7), 0);
 
         // A 32-character id is whole, not cut: the order is admitted with it.
@@ -886,14 +885,14 @@ mod tests {
             Some((OrderReason::DuplicateClientOrderId, coid))
         );
         assert_eq!(
-            state.aeron_cmd_tx.as_ref().unwrap().len(),
+            state.aeron_cmd_tx.len(),
             1,
             "one order reached the engine"
         );
         assert_eq!(order_margin(&state, 7), BUY_MARGIN);
         // Without the worker's admissions (single-desk WS) nothing dedupes.
         oms_command(&state, &locks, 7, BUY).await;
-        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 2);
+        assert_eq!(state.aeron_cmd_tx.len(), 2);
     }
 
     /// A traced order that reached the engine hands its trace id to the engine
@@ -963,7 +962,7 @@ mod tests {
             Some((OrderReason::DuplicateClientOrderId, coid))
         );
         assert_eq!(
-            state.aeron_cmd_tx.as_ref().unwrap().len(),
+            state.aeron_cmd_tx.len(),
             1,
             "one order reached the engine"
         );
@@ -1096,7 +1095,7 @@ mod tests {
             )
         );
         assert_eq!(entry(1), (OrderStatus::Pending.code(), 0));
-        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1);
+        assert_eq!(state.aeron_cmd_tx.len(), 1);
     }
 
     /// Every entry refusal names its reason: unlisted symbol 20, halted 21,
@@ -1174,7 +1173,7 @@ mod tests {
         );
 
         for state in [&state, &poor, &rest] {
-            assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+            assert!(state.aeron_cmd_tx.is_empty());
         }
     }
 
@@ -1206,7 +1205,7 @@ mod tests {
             (reply[1 + 24 + 16], reply[1 + 24 + 17]),
             (OrderStatus::Rejected.code(), 28)
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
     }
 
     /// WS JSON prices and quantities are decimal strings only: a JSON
@@ -1245,12 +1244,12 @@ mod tests {
             next_id,
             "no id allocated"
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
         assert_eq!(order_margin(&state, 7), 0);
 
         // The same order with strings is admitted.
         oms_command(&state, &locks, 7, BUY).await;
-        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1);
+        assert_eq!(state.aeron_cmd_tx.len(), 1);
     }
 
     /// The first reply to an order the engine refused with a canceled-range
@@ -1313,7 +1312,7 @@ mod tests {
         let locks = crate::gateway_link::new_user_locks();
         oms_command(&state, &locks, 7, BUY).await;
 
-        assert_eq!(state.aeron_cmd_tx.as_ref().unwrap().len(), 1);
+        assert_eq!(state.aeron_cmd_tx.len(), 1);
         assert_eq!(order_margin(&state, 7), BUY_MARGIN);
         assert!(
             drain_frames(&state)
@@ -1335,7 +1334,7 @@ mod tests {
                 Some(&c1())
             )),
         );
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
         assert_eq!(order_margin(&state, 7), 0);
     }
 
@@ -1361,7 +1360,7 @@ mod tests {
         );
         oms_command(&state, &locks, 7, &batch).await;
 
-        assert!(state.aeron_cmd_tx.as_ref().unwrap().is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
         assert!(state.pending_meta.is_empty());
         assert_eq!(order_margin(&state, 7), 0);
     }
@@ -5170,14 +5169,13 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let state = AppState {
         db: Arc::new(pool),
         rate_limiter: rate_limiter.clone(),
-        engines: None,
         market_fanout: market_fanout.clone(),
         public_market_data_enabled,
         response_stream_id,
         desk_id: desk_id as u16,
         user_tx,
         next_order_id: Arc::new(AtomicU64::new(initial_id)),
-        aeron_cmd_tx: Some(aeron_cmd_tx),
+        aeron_cmd_tx,
         counter_forward_tx: (!oms_mode).then_some(counter_forward_tx),
         liq_cmd_tx: Some(liq_cmd_tx),
         // Pre-sized so they do not rehash on the order threads (see hot_maps).
@@ -6048,13 +6046,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 }
             }
         });
-    }
-
-    let market_broadcaster_enabled = std::env::var("MARKET_DATA_BROADCASTER")
-        .map(|v| v == "1" || v == "true")
-        .unwrap_or(false);
-    if market_broadcaster_enabled {
-        tokio::spawn(market_data_broadcaster(state.clone()));
     }
 
     let cors = CorsLayer::new()

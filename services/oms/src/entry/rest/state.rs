@@ -155,9 +155,6 @@ pub type PersistPubHandle = std::sync::Arc<
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<PgPool>,
-    /// Per-symbol matching engines keyed by symbol (e.g. "BTC_USDT").
-    /// None in Aeron-connected desk_server mode.
-    pub engines: Option<Arc<DashMap<String, Arc<Mutex<MatchingEngine>>>>>,
     /// Market data fanout. Subscribers register on `ClientMsg::Subscribe`
     /// (lazy — connections that never subscribe pay zero broadcast cost).
     /// Replaces tokio::sync::broadcast which lock-contended at 40K+ subs.
@@ -184,7 +181,7 @@ pub struct AppState {
     /// per push vs crossbeam's 5–10 ns. Bounded so a runaway pressure
     /// stream cannot OOM the process — when push returns Err(value),
     /// the WS handler must reject the client with "system busy".
-    pub aeron_cmd_tx: Option<std::sync::Arc<crossbeam_queue::ArrayQueue<AeronCmd>>>,
+    pub aeron_cmd_tx: std::sync::Arc<crossbeam_queue::ArrayQueue<AeronCmd>>,
     /// Wrong-owner WS order/cancel forwarding queue. Drained by the Aeron
     /// send-spin thread and published to the owning counter desk.
     pub counter_forward_tx: Option<
@@ -280,14 +277,13 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
                 .connect_lazy("postgres://unused@127.0.0.1:1/unused")
                 .expect("lazy pool"),
         ),
-        engines: None,
         market_fanout: Arc::new(MarketFanout::new_with_actors(Vec::new())),
         public_market_data_enabled: false,
         response_stream_id: 0,
         desk_id: lightning_domain::counter_shard::owner_shard_for_user_id(user_id),
         user_tx: user_tx.clone(),
         next_order_id: Arc::new(AtomicU64::new(1)),
-        aeron_cmd_tx: Some(Arc::new(crossbeam_queue::ArrayQueue::new(16))),
+        aeron_cmd_tx: Arc::new(crossbeam_queue::ArrayQueue::new(16)),
         counter_forward_tx: None,
         liq_cmd_tx: None,
         pending_meta: Arc::new(DashMap::new()),

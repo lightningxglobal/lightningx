@@ -54,7 +54,7 @@ pub(crate) async fn handle_oms_order_traced(
                 index += 1;
                 valid
             });
-            let submitted = batch_cancel_by_ids(user_id, &order_ids, state, personal_tx).await;
+            let submitted = batch_cancel_by_ids(user_id, &order_ids, state).await;
             Some(ws_sbe::encode_batch_cancel_result(
                 submitted as u32,
                 &rejected,
@@ -167,12 +167,7 @@ pub(crate) async fn handle_client_message(
                 session.subscribed.insert(ch);
             }
             for sym in depth_symbols {
-                // In standalone mode: push from engine. In Aeron mode: push from last_depth cache.
-                if let Some(engines) = &state.engines {
-                    if let Some(engine) = engines.get(&sym) {
-                        let _ = personal_tx.try_send((build_depth_sbe(engine.value(), &sym), 0));
-                    }
-                } else if let Some(depth_bytes) = state.last_depth.get(&sym) {
+                if let Some(depth_bytes) = state.last_depth.get(&sym) {
                     // last_depth now stores SBE bytes — clone and send directly.
                     let _ = personal_tx.try_send((depth_bytes.to_vec(), 0));
                 }
@@ -200,10 +195,10 @@ pub(crate) async fn handle_client_message(
         }
 
         ClientMsg::CancelSymbol { symbol } => {
-            ws_cancel_symbol(symbol, session, state, personal_tx).await
+            ws_cancel_symbol(symbol, session, state).await
         }
 
-        ClientMsg::CancelAll => ws_cancel_all(session, state, personal_tx).await,
+        ClientMsg::CancelAll => ws_cancel_all(session, state).await,
 
         ClientMsg::CancelOrder { order_id } => ws_cancel_order(order_id, session, state).await,
 
@@ -212,7 +207,7 @@ pub(crate) async fn handle_client_message(
         }
 
         ClientMsg::BatchCancel { order_ids } => {
-            ws_batch_cancel(order_ids, session, state, personal_tx).await
+            ws_batch_cancel(order_ids, session, state).await
         }
     }
 }
@@ -243,7 +238,7 @@ mod tests {
     #[tokio::test]
     async fn batch_cancel_forwards_only_active_owned_orders_in_input_order() {
         let state = crate::entry::rest::test_state(7);
-        let queue = state.aeron_cmd_tx.as_ref().unwrap();
+        let queue = state.aeron_cmd_tx.clone();
         let reply = command(
             &state,
             r#"{"type":"batch_cancel","order_ids":[20,11,10,11,-1]}"#,
@@ -276,7 +271,7 @@ mod tests {
     #[tokio::test]
     async fn batch_cancel_preserves_valid_ack_and_never_queues_invalid_input() {
         let state = crate::entry::rest::test_state(7);
-        let queue = state.aeron_cmd_tx.as_ref().unwrap();
+        let queue = state.aeron_cmd_tx.clone();
         let reply = command(&state, r#"{"type":"batch_cancel","order_ids":[11,12]}"#).await;
         assert_eq!(reply, [ws_sbe::BATCH_CANCEL_OK, 0, 0, 0, 0, 0, 0, 1, 0]);
         for json in [

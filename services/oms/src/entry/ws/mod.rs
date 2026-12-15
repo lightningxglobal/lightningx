@@ -4,16 +4,12 @@ use crate::entry::rest::AppState;
 use axum::extract::{Request, State};
 use axum::response::Response;
 use dashmap::DashMap as ActorConnMap;
-use dashmap::DashMap;
 use fastwebsockets::{Frame, OpCode, upgrade};
 use lightning_domain::counter_shard::owner_shard_for_user_id;
-use lightning_domain::money::AccountBalance;
 use lightning_domain::user::user_service;
-use lightning_matching_core::engine::MatchingEngine;
-use lightning_matching_core::order::{Order, Side};
+use lightning_matching_core::order::Side;
 use lightning_model::OrderStatus;
 use lightning_model::{ClientOrderId, OrderReason};
-use lightning_storage::pg::account_repository::AccountRepository;
 use lightning_transport::aeron::counter_forward::{
     CounterForwardCancel, CounterForwardMsg, CounterForwardNewOrder, CounterForwardOrderMeta,
 };
@@ -22,7 +18,7 @@ use lightning_transport::wire::ws_sbe;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io as tio;
@@ -42,11 +38,7 @@ pub use trading::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientMsg, build_depth_json, market_price_band_from_levels};
-    use lightning_matching_core::engine::{MatchingEngine, PoolConfig};
-    use lightning_matching_core::order::{Order, Side, TimeInForce};
-    use serde_json::Value;
-    use std::sync::Mutex;
+    use super::ClientMsg;
 
     #[tokio::test]
     async fn inline_reply_waits_for_a_full_connection_queue() {
@@ -62,10 +54,6 @@ mod tests {
 
         drop(rx);
         assert!(!enqueue_inline_reply(&tx, vec![3]).await);
-    }
-
-    fn empty_engine() -> Mutex<MatchingEngine> {
-        Mutex::new(MatchingEngine::new(PoolConfig::default()).unwrap())
     }
 
     #[test]
@@ -138,58 +126,6 @@ mod tests {
             ClientMsg::CancelOrder { order_id } => assert_eq!(order_id, 12345),
             _ => panic!("expected cancel_order"),
         }
-    }
-
-    #[test]
-    fn build_depth_json_empty_book_has_empty_sides() {
-        let engine = empty_engine();
-        let v: Value = serde_json::from_str(&build_depth_json(&engine, "BTC_USDT")).unwrap();
-
-        assert_eq!(v["type"], "depth");
-        assert_eq!(v["symbol"], "BTC_USDT");
-        assert!(v["bids"].as_array().unwrap().is_empty());
-        assert!(v["asks"].as_array().unwrap().is_empty());
-        assert!(v["ts"].as_u64().unwrap() > 0);
-    }
-
-    #[test]
-    fn build_depth_json_includes_resting_orders() {
-        let engine = empty_engine();
-        {
-            let mut eng = engine.lock().unwrap();
-            // Resting bid at 100, resting ask at 101 — won't cross.
-            eng.place_order(Order::new(1, Side::Buy, 100, 2, TimeInForce::GTC, 0))
-                .unwrap();
-            eng.place_order(Order::new(2, Side::Sell, 101, 3, TimeInForce::GTC, 0))
-                .unwrap();
-        }
-
-        let v: Value = serde_json::from_str(&build_depth_json(&engine, "BTC_USDT")).unwrap();
-        let bids = v["bids"].as_array().unwrap();
-        let asks = v["asks"].as_array().unwrap();
-
-        assert_eq!(bids.len(), 1);
-        assert_eq!(asks.len(), 1);
-        // Each level is serialized as a [price, qty] tuple.
-        assert_eq!(bids[0][0].as_f64().unwrap(), 1.0);
-        assert_eq!(bids[0][1].as_f64().unwrap(), 0.000002);
-        assert_eq!(asks[0][0].as_f64().unwrap(), 1.01);
-        assert_eq!(asks[0][1].as_f64().unwrap(), 0.000003);
-    }
-
-    #[test]
-    fn build_depth_json_propagates_symbol_argument() {
-        let engine = empty_engine();
-        let v: Value = serde_json::from_str(&build_depth_json(&engine, "ETH_USDT")).unwrap();
-        assert_eq!(v["symbol"], "ETH_USDT");
-    }
-
-    #[test]
-    fn market_margin_band_covers_the_full_requested_quantity() {
-        let asks = [(100, 2), (101, 3), (102, 5)];
-        assert_eq!(market_price_band_from_levels(&asks, 1), Some((100, 100)));
-        assert_eq!(market_price_band_from_levels(&asks, 5), Some((100, 101)));
-        assert_eq!(market_price_band_from_levels(&asks, 11), None);
     }
 
     /// A binary order for an unlisted symbol still parses (no panic); the

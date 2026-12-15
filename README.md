@@ -149,7 +149,6 @@ The root `Cargo.toml` defines the workspace. Run Cargo from the repository root 
 | `tools/clients` | `market-maker`, `trade-bot`, and `pressure-client` |
 | `tools/journal` | `journal-audit` and `journal-replicate` |
 | `test-suite` | Cross-service integration tests, examples, and benchmarks |
-| `legacy/exchange-server` | Older in-process `exchange-server` |
 | `migrations/`, `scripts/`, `ops/`, `docs/` | SQL migrations, local tooling, operations assets, and documentation |
 | `fuzz/` | Standalone cargo-fuzz workspace |
 
@@ -329,8 +328,7 @@ customer protocol in both directions, so roll these four back together: the OMS 
 Earlier changes in this version that set the deploy order (all one wipe deploy):
 
 - Persist frames V2 and migration 040 (order/side/status code columns): pg-writer, redis-writer,
-  the OMS (all shards), the engine (its boot SQL), the query service and legacy/exchange-server if
-  it runs upgrade together. No rollback once 040 is applied (old columns dropped; old binaries
+  the OMS (all shards), the engine (its boot SQL), the query service upgrade together. No rollback once 040 is applied (old columns dropped; old binaries
   cannot read code columns or V2 frames).
 - OMS order frames (kinds 15/16) and the forwarded order meta: the OMS (all shards), pg-writer and
   redis-writer together; the engine in the same release train. Roll forward only.
@@ -606,11 +604,6 @@ Transfers and admission that depend on those caches require a current projection
 
 The included [test risk-feed](services/risk-feed/README.md) serves an ordered
 fixture. Configure a real price source before using the direct feed for live trading.
-Standalone desk mode continues to use its existing depth-derived marks.
-
-`legacy/exchange-server` still builds but is unsupported pending a decision: all order entry
-goes through the trading-account margin gate and it has no transfers, so its users cannot
-place orders.
 
 ---
 

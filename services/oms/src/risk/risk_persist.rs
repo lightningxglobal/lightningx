@@ -34,11 +34,22 @@ pub fn margin_state_frames(
     symbol: &[u8; 16],
 ) -> Vec<PersistFrame> {
     let mut frames = Vec::with_capacity(3);
+    frames.push(position_frame(engine, user_id, symbol));
+    frames.extend(risk_account_frame(engine, user_id));
+
+    frames.push(PersistFrame::insurance_fund_set(InsuranceFundSetPayload {
+        balance_atoms: engine.insurance_fund(),
+    }));
+
+    frames
+}
+
+fn position_frame(engine: &RiskEngine, user_id: i64, symbol: &[u8; 16]) -> PersistFrame {
     let instrument_id = lightning_transport::wire::instruments::id_of(symbol);
 
-    match engine.positions.get(&(user_id, lightning_transport::wire::instruments::id_of(&*symbol))) {
+    match engine.positions.get(&(user_id, instrument_id)) {
         Some(pos) => {
-            frames.push(PersistFrame::position_upsert(PositionUpsertPayload {
+            PersistFrame::position_upsert(PositionUpsertPayload {
                 user_id,
                 instrument_id,
                 side: pos.side.to_u8(),
@@ -52,26 +63,56 @@ pub fn margin_state_frames(
                 bankruptcy_price_ticks: pos.bankruptcy_price_ticks,
                 remainder_order_id: pos.liquidation_remainder.map_or(0, |r| r.order_id),
                 remainder_qty_lots: pos.liquidation_remainder.map_or(0, |r| r.qty_lots),
-            }));
+            })
         }
         None => {
             // Flat after a full close (or the event never opened anything):
             // an idempotent DELETE — removing an absent row is a no-op.
-            frames.push(PersistFrame::position_delete(PositionDeletePayload {
+            PersistFrame::position_delete(PositionDeletePayload {
                 user_id,
                 instrument_id,
                 trading_account_no: 0,
-            }));
+            })
         }
     }
+}
 
-    frames.extend(risk_account_frame(engine, user_id));
-
-    frames.push(PersistFrame::insurance_fund_set(InsuranceFundSetPayload {
-        balance_atoms: engine.insurance_fund(),
-    }));
-
-    frames
+/// The ledger already owns this settlement. Refresh the live reader without
+/// minting a version, posting a fund delta or sending a second write to PG.
+/// Retry only the missing part, reading current values under the user's lock.
+pub(crate) async fn refresh_liquidator(
+    engine: &RiskEngine,
+    queue: &crossbeam_queue::ArrayQueue<PersistFrame>,
+    lock: &std::sync::Mutex<()>,
+    user_id: i64,
+    mut symbol: Option<&[u8; 16]>,
+) {
+    loop {
+        {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sym) = symbol {
+                if queue.push(position_frame(engine, user_id, sym).for_liquidator()).is_ok() {
+                    symbol = None;
+                }
+            }
+            if symbol.is_none() {
+                let Some(acct) = engine.accounts.get(&user_id) else { return };
+                let payload = risk_account_payload(AccountSnapshot {
+                    user_id,
+                    equity: acct.equity,
+                    used_margin: acct.used_margin,
+                    order_margin: acct.order_margin.load(Ordering::SeqCst),
+                    cash: acct.cash(),
+                    version: acct.version.load(Ordering::SeqCst),
+                    status: acct.status,
+                });
+                if queue.push(PersistFrame::risk_account_set(payload).for_liquidator()).is_ok() {
+                    return;
+                }
+            }
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Persist thread, the one consumer of the persist queue, before it
@@ -264,6 +305,12 @@ pub(crate) async fn hydrate_with_pending_transfers(
     Ok((stats, pending))
 }
 
+fn restored_remainder(order_id: i64, qty_lots: i64) -> Option<lightning_domain::risk::LiquidationRemainder> {
+    (qty_lots > 0).then_some(lightning_domain::risk::LiquidationRemainder {
+        order_id: order_id as u64, qty_lots,
+    })
+}
+
 async fn hydrate_on(
     engine: &RiskEngine,
     conn: &mut sqlx::PgConnection,
@@ -312,7 +359,7 @@ async fn hydrate_on(
     // ── Positions (+ the indexes on_fill normally maintains) ───────────
     let rows = sqlx::query(
         "SELECT user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
-                used_margin_atoms, cost_atoms
+                used_margin_atoms, cost_atoms, remainder_order_id, remainder_qty_lots
            FROM positions_readable",
     )
     .fetch_all(&mut *conn)
@@ -374,7 +421,9 @@ async fn hydrate_on(
                 maintenance_margin: maint,
                 liquidation_price_ticks: liq,
                 bankruptcy_price_ticks: bkrpt,
-                liquidation_remainder: None,
+                liquidation_remainder: restored_remainder(
+                    row.get("remainder_order_id"), row.get("remainder_qty_lots"),
+                ),
                 leverage,
             },
         );
@@ -417,6 +466,13 @@ mod tests {
     use lightning_transport::wire::persist_event::{PersistKind, pack_str};
 
     const SYM: [u8; 16] = *b"BTC_USDT\0\0\0\0\0\0\0\0";
+
+    #[test]
+    fn restore_only_outstanding_remainders() {
+        assert!(restored_remainder(0, 0).is_none());
+        let r = restored_remainder(99, 4).unwrap();
+        assert_eq!((r.order_id, r.qty_lots), (99, 4));
+    }
 
     fn engine_with_fill() -> std::sync::Arc<RiskEngine> {
         let engine = RiskEngine::new();
@@ -543,6 +599,29 @@ mod tests {
         let pg = lightning_infra::db::create_pool_sized(&url, 4).await.ok()?;
         lightning_infra::db::run_migrations(&pg).await.ok()?;
         Some(pg)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn hydrate_preserves_the_outstanding_liquidation_order() {
+        let pg = try_pg().await.expect("migrated PG");
+        let mut tx = pg.begin().await.unwrap();
+        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES (910021, 'remainder@test.invalid', 'x')")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO risk_accounts (user_id, equity_atoms, cash_atoms, used_margin_atoms,
+                     order_margin_atoms, status, version) VALUES (910021, 5000, 5000, 100, 0, 'normal', 7)")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO positions (user_id, instrument_id, side, qty_lots, entry_price_ticks,
+                     leverage, used_margin_atoms, cost_atoms, remainder_order_id, remainder_qty_lots)
+                     VALUES (910021, instrument_id_of('BTC_USDT'), 'short', 5, 50000, 10, 100, 250000, 99, 4)")
+            .execute(&mut *tx).await.unwrap();
+        let engine = RiskEngine::new();
+        let instrument = lightning_transport::wire::instruments::ensure(&SYM);
+        hydrate_on(&engine, &mut tx, None).await.unwrap();
+        let held = engine.positions.get(&(910021, instrument)).unwrap();
+        let r = held.liquidation_remainder.unwrap();
+        assert_eq!((r.order_id, r.qty_lots), (99, 4));
+        tx.rollback().await.unwrap();
     }
 
     async fn stored_fund(pg: &sqlx::PgPool) -> i64 {

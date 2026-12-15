@@ -4496,6 +4496,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(1);
                 let mut sequences = [seed; 4];
+                let mut last_idle_notice = std::time::Instant::now();
                 loop {
                     if oms_mode && let Some(persist_publisher) = aeron_publisher.as_mut() {
                         persist_publisher.do_work();
@@ -4518,9 +4519,13 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         } else {
                             lightning_model::PersistGroup::Ledger
                         };
+                        let refresh = sequenced.kind == PersistKind::LiquidatorRefresh as u8;
+                        if refresh && redpanda.is_some() {
+                            continue;
+                        }
                         let marker = secondary && sequenced.as_funding_settled().is_some();
                         let seq = &mut sequences[group as usize];
-                        if !marker {
+                        if !marker && !refresh {
                             *seq += 1;
                         }
                         sequenced.publisher_id = if redpanda.is_some() {
@@ -4528,7 +4533,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         } else {
                             desk_id as u16
                         };
-                        sequenced.seq = *seq;
+                        sequenced.seq = if refresh { 0 } else { *seq };
                         if let (Some(sender), Some(batch)) = (&redpanda, &mut batch) {
                             let standalone = matches!(sequenced.kind(), Some(PersistKind::FundingSettled | PersistKind::AdlPrepare));
                             if let Err(error) = batch.push(group, sequenced.as_bytes(), standalone, &mut |g, b| sender.send(g, b)) {
@@ -4610,6 +4615,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         }
                     }
                     if !did_work {
+                        // Idle shards have no next durable frame to reveal their
+                        // sequence. A lost watermark is replaced on the next tick.
+                        if oms_mode && let Some(publisher) = aeron_publisher.as_mut()
+                            && last_idle_notice.elapsed() >= std::time::Duration::from_secs(1)
+                        {
+                            last_idle_notice = std::time::Instant::now();
+                            let last = sequences[lightning_model::PersistGroup::Ledger as usize];
+                            let notice = PersistFrame::idle_watermark(desk_id as u16, if last == seed { 0 } else { last });
+                            let _ = publisher.publish(&notice);
+                        }
                         if persist_spin {
                             std::hint::spin_loop();
                         } else {

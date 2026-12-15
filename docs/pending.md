@@ -137,14 +137,16 @@
 - 代码版本：307c835（旧构建 621dccad 也失败）。
 - 下一步：查 OMS 1 为何不接受 90 的首个标记价（怀疑首跳带宽或 risk-feed 对 OMS 1 的推送）。
 
-## P-024 liquidator 看不到的 OMS 状态变化（最终评审发现，2026-12-14）
-- 状态：未决（需改 OMS 管理面/ADL 任务拿到持久化发布句柄，等用户定是否现在做）。
+## 已解决
+
+### P-024 liquidator 看不到的 OMS 状态变化（最终评审发现，2026-12-14）
+- 状态：已解决（2026-12-15，基于 954191b 的 fix/p024-liquidator）。
 - 内容：(1) 资金费率结算（gateway_link apply_delta_in_memory）改了 OMS 内存里的现金，不发持久化帧，闲置持仓者的现金在 liquidator 里滞后，直到该账户下次变动或重启读库（库里 pg-writer 会写）。(2) ADL 结算（liquidator_link install_receipt）改了现金/数量/版本并清掉余量，不发帧；liquidator 里这两个账户版本过期，OMS 要求版本精确匹配，之后对它们的命令会被拒，直到账户下次变动。库里 apply_adl_leg 也没更新 maintenance/bankruptcy/remainder 列。(3) OMS 重启后 risk_persist 恢复不读 remainder_* 列，库和 liquidator 仍保留旧余量，会继续对已不存在的订单提 ADL/IOC 重试。(4) 启动时只发一次静默发布者的检查（baseline_covers 只看订阅后见到过的发布者）。
 - 背景：旧的全量扫描每 100 ms 重发全部账户，掩盖了这些缺口。用户裁决「liquidator 收到什么用什么」，所以没加补偿；但这几处是 OMS 根本不发。
 - 代码版本：fix/liquidator-blockers（最终评审时 090289a 之后，见分支末端）。
-- 下一步：给资金费率和 ADL 结算路径补发 risk_account/position 帧（需把持久化发布句柄传进 ADL 任务和 funding 路径，要遵守「热路径无 tokio 同步原语」规则）；apply_adl_leg 同步写新列；OMS 恢复读 remainder 列。
-
-## 已解决
+- 原修复计划：给资金费率和 ADL 结算路径补发 risk_account/position 帧（需把持久化发布句柄传进 ADL 任务和 funding 路径，要遵守「热路径无 tokio 同步原语」规则）；apply_adl_leg 同步写新列；OMS 恢复读 remainder 列。
+- 结论：资金费和 ADL 通过 Aeron stream 30 的 LiquidatorRefresh 传递当前账户状态。ADL 先发仓位变更再发账户。刷新不递增账户版本，不写账，不推进检查点。ADL 部分减仓按剩余数量重算维持保证金和破产价、清除强平余量，OMS 重启恢复仍未处理的余量。启动时逐分片核对持久化进度，空闲分片定期通报最近序号。
+- 范围：仅支持 Aeron 持久化模式。升级顺序和启动检查见 [docs/ops/pg-writer-redpanda.md](ops/pg-writer-redpanda.md)。本次未改变 ADL 的生产开关或资金费结算规则。
 
 ### R-006 不做：`.published` 按确认数推算位置（原 P-004）
 - **裁决：** 2026-12-13，用户：不做。

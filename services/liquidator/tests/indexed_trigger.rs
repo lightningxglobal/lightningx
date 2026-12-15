@@ -24,11 +24,8 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let pg = db::create_pool_sized(&database_url, 2).await.unwrap();
     db::run_migrations(&pg).await.unwrap();
-    // The persist frames name an instrument by id, so the liquidator needs one for BTC_USDT.
-    sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset, active, instrument_id)
-                 VALUES ('BTC_USDT', 'BTC', 'USDT', TRUE, 65535)
-                 ON CONFLICT (symbol) DO UPDATE SET instrument_id = COALESCE(symbols.instrument_id, 65535)")
-        .execute(&pg).await.unwrap();
+    let btc_id: i32 = sqlx::query_scalar("SELECT instrument_id_of('BTC_USDT')")
+        .fetch_one(&pg).await.unwrap();
     // Users 5 and 7 belong to owner 1 of 2. User 7 has the lower trigger, so the price index emits it first.
     for (user_id, collateral_atoms) in [(5i64, 6i64), (7, 11)] {
         sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x') ON CONFLICT DO NOTHING")
@@ -68,13 +65,16 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
     let catalog_url = format!("http://{}/api/instruments", catalog.local_addr().unwrap());
     let (stop_catalog, stopping_catalog) = tokio::sync::oneshot::channel();
     let catalog = tokio::spawn(async move {
-        let router = axum::Router::new().route("/api/instruments", axum::routing::get(|| async {
-            axum::Json(serde_json::json!([{"instrument_id": 65535, "symbol": "BTC_USDT"}]))
+        let router = axum::Router::new().route("/api/instruments", axum::routing::get(move || async move {
+            axum::Json(serde_json::json!([{"instrument_id": btc_id, "symbol": "BTC_USDT"}]))
         }));
         axum::serve(catalog, router).with_graceful_shutdown(async {
             let _ = stopping_catalog.await;
         }).await.unwrap();
     });
+    use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM};
+    use lightning_transport::wire::persist_event::PersistFrame;
+    let publisher = client.add_exclusive_publication(PERSIST_CHANNEL, PERSIST_STREAM).unwrap();
     let mut process = Liquidator(Command::new(env!("CARGO_BIN_EXE_liquidator"))
         .env("LIQUIDATOR_COMMAND_CHANNEL", command_channel)
         .env("LIQUIDATOR_DB_URL", &database_url)
@@ -88,7 +88,13 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
         .spawn().unwrap());
     let symbol = lightning_transport::pack_str16("BTC_USDT");
     // Start-up reads the database first; give it time so the crossing arrives as a change, not as the first quote.
-    for _ in 0..1500 {
+    for tick in 0..1500 {
+        if tick % 50 == 0 {
+            for owner in 0..2 {
+                let frame = PersistFrame::idle_watermark(owner, 0);
+                let _ = liquidator::snapshot_claims::claim_bytes(&publisher, frame.as_bytes());
+            }
+        }
         client.do_work();
         orders.poll();
         other_owner.poll();

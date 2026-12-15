@@ -592,7 +592,13 @@ pub(super) fn start_adl_revalidation(
                         held.remove(&user);
                         drop(guard);
                         if let Some(position) = position {
-                            push_adl_update(&engine, &user_tx, lock, user, position).await;
+                            let symbol = position.symbol;
+                            tokio::join!(
+                                push_adl_update(&engine, &user_tx, lock, user, position),
+                                crate::risk::risk_persist::refresh_liquidator(
+                                    &engine, &persist, &lock.state, user, Some(&symbol),
+                                ),
+                            );
                         }
                     },
                     Err(error) => {
@@ -867,6 +873,19 @@ mod tests {
         let mut rx = connect(&registry, user, 1);
         registry.get(user).unwrap().try_send((vec![0], 0)).unwrap();
         let lock = UserLock::default();
+        let queue = crossbeam_queue::ArrayQueue::new(1);
+        let refresh = crate::risk::risk_persist::refresh_liquidator(
+            &engine, &queue, &lock.state, user, Some(&symbol),
+        );
+        tokio::pin!(refresh);
+        assert!(futures::poll!(refresh.as_mut()).is_pending());
+        let pos = queue.pop().unwrap().refresh_state().unwrap().as_position_upsert().unwrap();
+        assert_eq!((pos.qty_lots, pos.remainder_qty_lots), (1, 0));
+        drop(lock.state.try_lock().expect("full queue must release user lock"));
+        refresh.await;
+        let account = queue.pop().unwrap().refresh_state().unwrap().as_risk_account_set().unwrap();
+        assert_eq!((account.version, account.cash_atoms), (version, 20));
+
         let push = push_adl_update(&engine, &registry, &lock, user, position);
         tokio::pin!(push);
         assert!(futures::poll!(push.as_mut()).is_pending());

@@ -229,6 +229,9 @@ async fn main() -> anyhow::Result<()> {
                 let Some(frame) = queue.as_ref().unwrap().pop() else {
                     break;
                 };
+                if frame.kind() == Some(lightning_transport::wire::persist_event::PersistKind::LiquidatorRefresh) {
+                    continue;
+                }
                 (frame, &[][..], None)
             };
             did_work = true;
@@ -591,7 +594,7 @@ fn decode_record(bytes: &[u8], frames: &mut Vec<PersistFrame>) -> Option<()> {
     for (index, chunk) in bytes.chunks_exact(FRAME_SIZE).enumerate() {
         let frame = PersistFrame::from_bytes(chunk)?;
         let kind = frame.kind()?;
-        if frame.seq == 0
+        if kind == PersistKind::LiquidatorRefresh || frame.seq == 0
             || frame.publisher_id != first.publisher_id
             || frame.seq != first.seq.checked_add(index as u64)?
             || kind.group() != group

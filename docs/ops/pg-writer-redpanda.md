@@ -6,6 +6,14 @@
 - `services/pg-writer/persist.redpanda.example.json` 使用四个 topic、两个 OMS 分区。部署时修改 brokers、topics、partitions 和 group。
 - **依赖 stream 30 的 redis-writer、liquidator 不能在此配置下获得实时增量。** 先确认部署是否依赖这些订阅。网关、撮合、OMS 间的资金费广播继续使用原有通道。
 
+## Liquidator 启动与升级
+
+依赖 liquidator 的部署使用 Aeron。先升级 writer 和所有 OMS，再启动新版 liquidator。确认 `OMS_SHARD_COUNT` 与实际分片数一致，并检查日志中出现 `liquidator loaded`。如果超出 `LIQUIDATOR_START_TIMEOUT_S`（默认 60 秒），核对各 OMS 的 stream 30 发布、分片编号及 pg-writer 的 `persist_checkpoints`。Redpanda 模式不提供这条流，不能依靠数据库快照单独启动实时强平。
+
+OMS 在 stream 30 上发送 `LiquidatorRefresh`（类型 21，序号 0）。资金费结算后刷新账户，ADL 入账后先刷新仓位或删除已平仓位，再刷新账户。账本仍由原资金费结算事务和 ADL 事务负责。writer 不用这些刷新帧写库或推进检查点。
+
+liquidator 先订阅再读库。每个分片都要看到首条带序号的事件，或收到 OMS 空闲时每秒尝试发送的最近发布序号。数据库必须覆盖订阅前的事件。新进程尚未发布业务帧时通报 0。旧版 OMS 不发空闲通知，安静的分片可能使新版 liquidator 启动超时。
+
 ## 出口选择建议
 
 **建议继续默认使用 Aeron。** 如果 pg-writer 在流量高峰来不及写库，需要用持久化队列消化积压，且部署不依赖 stream 30 的实时增量，再考虑启用 Redpanda 批量模式。切换前用目标机器上的成交负载复测吞吐和回报 P99。

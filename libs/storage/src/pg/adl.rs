@@ -222,10 +222,10 @@ pub async fn apply_adl_leg(
     ).bind(posting.user_id).fetch_optional(&mut *tx).await?;
     ensure!(account == Some((Some(before.cash_atoms), before.equity_atoms, before.used_margin_atoms, 0, before.version)),
         "ADL account ledger baseline changed");
-    let position = sqlx::query_as::<_, (String, i64, i64, i64)>(
-        "SELECT side,qty_lots,cost_atoms,used_margin_atoms FROM positions WHERE user_id=$1 AND instrument_id=instrument_id_of($2) FOR UPDATE",
+    let position = sqlx::query_as::<_, (String, i64, i64, i64, i64, i16)>(
+        "SELECT side,qty_lots,cost_atoms,used_margin_atoms,entry_price_ticks,leverage FROM positions WHERE user_id=$1 AND instrument_id=instrument_id_of($2) FOR UPDATE",
     ).bind(posting.user_id).bind(key.symbol).fetch_optional(&mut *tx).await?;
-    ensure!(position.as_ref().is_some_and(|(side, qty, cost, margin)|
+    ensure!(position.as_ref().is_some_and(|(side, qty, cost, margin, ..)|
         (side.as_str(), *qty, *cost, *margin) ==
         (before.side.as_db_str(), before.qty_lots, before.cost_atoms, before.position_margin_atoms)),
         "ADL position ledger baseline changed");
@@ -234,10 +234,19 @@ pub async fn apply_adl_leg(
         sqlx::query("DELETE FROM positions WHERE user_id=$1 AND instrument_id=instrument_id_of($2)")
             .bind(posting.user_id).bind(key.symbol).execute(&mut *tx).await?;
     } else {
+        use lightning_domain::{risk::calc, symbol_rules::SymbolRules};
+        let (_, _, _, _, entry, leverage) = position.context("missing ADL position")?;
+        let rules = SymbolRules::try_for_symbol(key.symbol).context("unknown ADL instrument")?;
+        let notional = calc::calc_notional_atoms(entry, remaining_lots, rules.notional_scale);
+        let maintenance = calc::calc_maintenance_margin_atoms(notional, rules.maintenance_rate_bps);
+        ensure!(leverage > 0, "invalid ADL leverage");
+        let bankruptcy = calc::calc_bankruptcy_price_ticks(entry, u8::try_from(leverage)?, before.side);
         sqlx::query(
-            "UPDATE positions SET qty_lots=$3,cost_atoms=$4,used_margin_atoms=$5,updated_at=NOW()
+            "UPDATE positions SET qty_lots=$3,cost_atoms=$4,used_margin_atoms=$5,updated_at=NOW(),
+                    maintenance_atoms=$6,bankruptcy_price_ticks=$7,remainder_order_id=0,remainder_qty_lots=0
              WHERE user_id=$1 AND instrument_id=instrument_id_of($2)",
         ).bind(posting.user_id).bind(key.symbol).bind(remaining_lots).bind(remaining_cost).bind(remaining_margin)
+            .bind(maintenance).bind(bankruptcy)
             .execute(&mut *tx).await?;
     }
     sqlx::query(

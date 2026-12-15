@@ -197,6 +197,7 @@ impl PgWriteBatch {
                     false
                 }
             },
+            Some(PersistKind::LiquidatorRefresh) => true,
             Some(PersistKind::AdlPrepare) => match frame.as_adl_prepare() {
                 Some(p) if p.bankrupt <= 1 && p.position_side <= 1 && p.user_id > 0
                     && p.qty_lots > 0 && p.price_ticks > 0 && p.symbol[0] != 0 => {
@@ -497,4 +498,22 @@ impl PgWriteBatch {
         });
         true
     }
+}
+
+#[test]
+fn liquidator_refresh_does_not_post_or_advance_a_checkpoint() {
+    let mut batch = PgWriteBatch::new();
+    let frame = PersistFrame::position_delete(lightning_transport::wire::persist_event::PositionDeletePayload {
+        user_id: 7, trading_account_no: 0,
+        instrument_id: lightning_transport::wire::instruments::ensure(&lightning_transport::pack_str16("BTC_USDT")),
+    });
+    assert!(batch.push(&frame.for_liquidator()));
+    assert!(batch.push(&PersistFrame::idle_watermark(1, 27)));
+    assert!(batch.is_empty());
+    assert_eq!(batch.skipped(), 0);
+    let mut durable = frame;
+    durable.publisher_id = 1;
+    durable.seq = 27;
+    assert!(batch.push(&durable));
+    assert_eq!(batch.len(), 1);
 }

@@ -581,6 +581,11 @@ async fn apply_funding(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
+            if let Some(queue) = &state.persist_pub {
+                crate::risk::risk_persist::refresh_liquidator(
+                    &state.risk_engine, queue, lock, delta.user_id, None,
+                ).await;
+            }
         }
         applied.insert(symbol, boundary);
         state.funding_view.insert(
@@ -770,6 +775,7 @@ mod tests {
             50,
             0,
         );
+        let version = engine.account_snapshot(uid).unwrap().version;
         let before = engine.stored_account_view(uid).unwrap();
         let mut rx = connect(&state.user_tx, uid, 8);
 
@@ -792,6 +798,9 @@ mod tests {
 
         let after = engine.stored_account_view(uid).unwrap();
         assert!(after.equity < before.equity, "the long paid no funding");
+        let refresh = state.persist_pub.as_ref().unwrap().pop().expect("missing funding refresh");
+        let account = refresh.refresh_state().unwrap().as_risk_account_set().unwrap();
+        assert_eq!((account.user_id, account.cash_atoms, account.version), (uid, after.equity, version));
         assert_eq!(pushed(&mut rx), vec![as_pushed(after)]);
     }
 

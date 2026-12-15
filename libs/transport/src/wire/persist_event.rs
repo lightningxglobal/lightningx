@@ -70,6 +70,8 @@ pub enum PersistKind {
     /// `OrderFillV2` plus the order's user (`OrderFillV3Payload`): the
     /// tiered order tables are keyed by `(user_id, id)`. Never dropped.
     OrderFillV3 = 20,
+    /// Aeron-only OMS projection. Never a ledger write or a checkpoint.
+    LiquidatorRefresh = 21,
 }
 
 impl PersistKind {
@@ -81,7 +83,7 @@ impl PersistKind {
             Self::MatchingEvent => PersistGroup::MatchingEvents,
             Self::PositionUpsert | Self::PositionDelete | Self::RiskAccountSet
             | Self::AccountSet | Self::InsuranceFundSet | Self::InsuranceFundDelta
-            | Self::TransferApplied | Self::FundingSettled | Self::AdlPrepare => PersistGroup::Ledger,
+            | Self::TransferApplied | Self::FundingSettled | Self::AdlPrepare | Self::LiquidatorRefresh => PersistGroup::Ledger,
         }
     }
 
@@ -102,6 +104,7 @@ impl PersistKind {
             18 => Some(Self::FillInsert),
             19 => Some(Self::AdlPrepare),
             20 => Some(Self::OrderFillV3),
+            21 => Some(Self::LiquidatorRefresh),
             _ => None,
         }
     }
@@ -118,6 +121,7 @@ impl PersistKind {
                 | Self::FillInsert
                 | Self::AdlPrepare
                 | Self::OrderFillV3
+                | Self::LiquidatorRefresh
         )
     }
 }
@@ -433,6 +437,40 @@ impl PersistFrame {
             seq: 0,
             payload: [0; MAX_PAYLOAD],
         }
+    }
+
+    /// Keep the original payload and carry its type in the reserved header byte.
+    /// Older writers see an unknown kind, never an absolute balance overwrite.
+    pub fn for_liquidator(mut self) -> Self {
+        assert!(matches!(self.kind(), Some(PersistKind::PositionUpsert |
+            PersistKind::PositionDelete | PersistKind::RiskAccountSet)));
+        self._pad = self.kind;
+        self.kind = PersistKind::LiquidatorRefresh as u8;
+        self.seq = 0;
+        self
+    }
+
+    pub fn refresh_state(mut self) -> Option<Self> {
+        if self.kind() != Some(PersistKind::LiquidatorRefresh) { return None; }
+        self.kind = self._pad;
+        self._pad = 0;
+        matches!(self.kind(), Some(PersistKind::PositionUpsert |
+            PersistKind::PositionDelete | PersistKind::RiskAccountSet)).then_some(self)
+    }
+
+    /// No inner kind. Idle publishers advertise the last real sequence,
+    /// including zero for a fresh OMS with no durable events yet.
+    pub fn idle_watermark(publisher_id: u16, last: u64) -> Self {
+        let mut frame = Self::zero();
+        frame.kind = PersistKind::LiquidatorRefresh as u8;
+        frame.publisher_id = publisher_id;
+        frame.payload[..8].copy_from_slice(&last.to_le_bytes());
+        frame
+    }
+
+    pub fn as_idle_watermark(&self) -> Option<u64> {
+        (self.kind() == Some(PersistKind::LiquidatorRefresh) && self._pad == 0)
+            .then(|| u64::from_le_bytes(self.payload[..8].try_into().unwrap()))
     }
 
     pub fn account_set(p: AccountSetPayload) -> Self {
@@ -1176,7 +1214,9 @@ mod tests {
         assert_eq!(PersistKind::from_u8(16), Some(PersistKind::OrderFillV2));
         assert_eq!(PersistKind::from_u8(20), Some(PersistKind::OrderFillV3));
         assert!(PersistKind::OrderFillV3.is_lossless());
-        assert_eq!(PersistKind::from_u8(21), None);
+        assert_eq!(PersistKind::from_u8(21), Some(PersistKind::LiquidatorRefresh));
+        assert!(PersistKind::LiquidatorRefresh.is_lossless());
+        assert_eq!(PersistKind::from_u8(22), None);
     }
 
     #[test]

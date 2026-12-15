@@ -195,13 +195,17 @@ async fn writer_prepares_both_legs_in_order_and_preserves_the_first_book() {
     seed(&pool, 3001, 3004, 1).await;
     pool.execute("UPDATE positions SET instrument_id=instrument_id_of('ETH_USDT') WHERE user_id IN (3001,3004)").await.unwrap();
     pool.execute("UPDATE adl_cases SET instrument_id=instrument_id_of('ETH_USDT') WHERE bankrupt_user_id=3001").await.unwrap();
+    lightning_transport::wire::instruments::install_rows(
+        sqlx::query_as::<_, (i32, String)>("SELECT instrument_id, symbol FROM symbols")
+            .fetch_all(&pool).await.unwrap(),
+    ).unwrap();
     let eth = pack_str("ETH_USDT");
     let funding = sequenced(PersistFrame::funding_settled(FundingSettledPayload {
-        instrument_id: lightning_transport::wire::instruments::ensure(&eth), rate_e9: 10_000_000, mark_price_ticks: 100, notional_scale: 1_000_000,
+        instrument_id: lightning_transport::wire::instruments::id_of(&eth), rate_e9: 10_000_000, mark_price_ticks: 100, notional_scale: 1_000_000,
         settled_at_ms: 1_800_001_000_000, next_settlement_at_ms: 1_800_001_001_000,
     }), 14);
     let close = sequenced(PersistFrame::position_delete(PositionDeletePayload {
-        user_id: 3001, instrument_id: lightning_transport::wire::instruments::ensure(&eth), trading_account_no: 0,
+        user_id: 3001, instrument_id: lightning_transport::wire::instruments::id_of(&eth), trading_account_no: 0,
     }), 15);
     assert!(writer.push(&funding));
     pool.execute("ALTER TABLE persist_checkpoints ADD CONSTRAINT adl_prepare_fail_checkpoint
@@ -383,6 +387,9 @@ async fn committed_adl_posts_each_leg_once_and_recovers_an_unposted_leg() {
     let pool = PgPool::connect(&url).await.unwrap();
     for (bankrupt, winner, winning_lots) in [(1001, 1002, 2), (1003, 1004, 1)] {
         seed(&pool, bankrupt, winner, winning_lots).await;
+        sqlx::query("UPDATE positions SET maintenance_atoms=999, bankruptcy_price_ticks=1,
+                     remainder_order_id=11, remainder_qty_lots=1 WHERE user_id=$1")
+            .bind(winner).execute(&pool).await.unwrap();
         let case = key(bankrupt);
         let mut publisher = pool.acquire().await.unwrap();
         assert!(!commit_ready_adl(&mut publisher, case, EPOCHS).await.unwrap(), "legacy leases cannot commit");
@@ -447,6 +454,11 @@ async fn committed_adl_posts_each_leg_once_and_recovers_an_unposted_leg() {
             "SELECT qty_lots,cost_atoms,used_margin_atoms FROM positions WHERE user_id=$1",
         ).bind(winner).fetch_optional(&pool).await.unwrap();
         assert_eq!(position, (winning_lots == 2).then_some((1, 100, 10)));
+        let risk: Option<(i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT maintenance_atoms,bankruptcy_price_ticks,remainder_order_id,remainder_qty_lots
+             FROM positions WHERE user_id=$1",
+        ).bind(winner).fetch_optional(&pool).await.unwrap();
+        assert_eq!(risk, (winning_lots == 2).then_some((0, 110, 0, 0)));
         let status: String = sqlx::query_scalar("SELECT status FROM adl_cases WHERE bankrupt_user_id=$1")
             .bind(bankrupt).fetch_one(&pool).await.unwrap();
         assert_eq!(status, "completed");

@@ -44,6 +44,7 @@ impl AccountBook {
     /// (`margin_state_frames`: position, then account) is what the caller evaluates.
     pub fn apply(&mut self, frame: &PersistFrame) -> Option<i64> {
         match frame.kind()? {
+            PersistKind::LiquidatorRefresh => self.apply(&frame.refresh_state()?),
             PersistKind::PositionUpsert => {
                 let p = frame.as_position_upsert()?;
                 let symbol = lightning_transport::wire::instruments::symbol_of(p.instrument_id)?;
@@ -120,13 +121,17 @@ impl AccountBook {
     }
 }
 
-/// True when pg-writer has written everything published before the first frame we saw from each
-/// publisher: its checkpoint reached `first_seen - 1`. A baseline read before that would miss
-/// changes that happened before we subscribed.
-pub fn baseline_covers(first_seen: &BTreeMap<u16, u64>, checkpoints: &BTreeMap<i64, i64>) -> bool {
-    first_seen.iter().all(|(publisher, &first)| {
-        first <= 1 || checkpoints.get(&i64::from(*publisher)).is_some_and(|&done| done >= first as i64 - 1)
-    })
+/// First required PG sequence per shard. A refresh carries no ledger sequence.
+fn observe(required: &mut BTreeMap<u16, u64>, frame: &PersistFrame) {
+    if let Some(last) = frame.seq.checked_sub(1).or_else(|| frame.as_idle_watermark()) {
+        required.entry(frame.publisher_id).or_insert(last);
+    }
+}
+
+fn baseline_covers(count: u16, required: &BTreeMap<u16, u64>, checkpoints: &BTreeMap<i64, i64>) -> bool {
+    (0..count).all(|owner| required.get(&owner).is_some_and(|&last| {
+        last == 0 || checkpoints.get(&i64::from(owner)).is_some_and(|&done| done >= 0 && done as u64 >= last)
+    }))
 }
 
 /// Start-up sequence: subscribe and buffer, wait until the database has caught up with what was
@@ -141,16 +146,19 @@ pub fn start(
     let mut subscriber = lightning_transport::aeron::aeron_transport::PersistSubscriber::new(
         client, PERSIST_CHANNEL, PERSIST_STREAM).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut buffered = Vec::new();
-    let mut first_seen = BTreeMap::<u16, u64>::new();
+    let mut required = BTreeMap::<u16, u64>::new();
     let deadline = Instant::now() + timeout;
-    let mut last_checkpoints = None;
     loop {
         subscriber.do_work();
         while let Some(frame) = subscriber.poll() {
-            if frame.seq != 0 {
-                first_seen.entry(frame.publisher_id).or_insert(frame.seq);
-            }
+            observe(&mut required, &frame);
             buffered.push(frame);
+        }
+        anyhow::ensure!(Instant::now() < deadline,
+            "waiting for OMS publishers and PG checkpoints after {timeout:?}, required={required:?}");
+        if !(0..count).all(|owner| required.contains_key(&owner)) {
+            std::thread::sleep(Duration::from_micros(200));
+            continue;
         }
         // Keep draining the stream while the database is read: a subscriber that stops polling
         // back-pressures the OMS's persist publisher, and at a million holders the read takes seconds.
@@ -161,17 +169,12 @@ pub fn start(
         while !read.is_finished() {
             subscriber.do_work();
             while let Some(frame) = subscriber.poll() {
-                if frame.seq != 0 {
-                    first_seen.entry(frame.publisher_id).or_insert(frame.seq);
-                }
                 buffered.push(frame);
             }
             std::thread::sleep(Duration::from_micros(200));
         }
         let baseline = runtime.block_on(read)??;
-        // Nothing seen yet means nothing to compare with: accept the database once it has stopped moving.
-        let settled = last_checkpoints.as_ref() == Some(&baseline.checkpoints);
-        if baseline_covers(&first_seen, &baseline.checkpoints) && (!first_seen.is_empty() || settled) {
+        if baseline_covers(count, &required, &baseline.checkpoints) {
             subscriber.do_work();
             while let Some(frame) = subscriber.poll() {
                 buffered.push(frame);
@@ -182,9 +185,6 @@ pub fn start(
             }
             return Ok((subscriber, book));
         }
-        anyhow::ensure!(Instant::now() < deadline,
-            "the database did not catch up with the persist stream within {timeout:?}");
-        last_checkpoints = Some(baseline.checkpoints);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -224,15 +224,42 @@ mod tests {
     }
 
     #[test]
-    fn baseline_covers_only_when_every_publisher_is_written_up_to_just_before_its_first_frame() {
-        let seen = BTreeMap::from([(1u16, 100u64), (2, 5)]);
-        let at = |a: i64, b: i64| BTreeMap::from([(1i64, a), (2, b)]);
-        assert!(baseline_covers(&seen, &at(99, 4)));
-        assert!(baseline_covers(&seen, &at(150, 9)));
-        assert!(!baseline_covers(&seen, &at(98, 4)), "publisher 1 is behind");
-        assert!(!baseline_covers(&seen, &BTreeMap::from([(1i64, 99)])), "publisher 2 has no checkpoint yet");
-        assert!(baseline_covers(&BTreeMap::from([(3u16, 1u64)]), &BTreeMap::new()), "a publisher whose first frame is 1 has nothing before it");
-        assert!(baseline_covers(&BTreeMap::new(), &BTreeMap::new()));
+    fn startup_needs_every_shard_including_idle_publishers() {
+        let mut required = BTreeMap::new();
+        let mut event = upsert(7, 4, 10);
+        event.seq = 100;
+        observe(&mut required, &event);
+        let mut db = BTreeMap::from([(0, 99)]);
+        observe(&mut required, &PersistFrame::risk_account_set(account(7, 99, 5)).for_liquidator());
+        assert!(!baseline_covers(2, &required, &db));
+        observe(&mut required, &PersistFrame::idle_watermark(1, 7));
+        db.insert(1, 6);
+        assert!(!baseline_covers(2, &required, &db));
+        db.insert(1, 7);
+        observe(&mut required, &PersistFrame::idle_watermark(0, 105));
+        assert!(baseline_covers(2, &required, &db));
+        observe(&mut required, &PersistFrame::idle_watermark(2, 0));
+        assert!(baseline_covers(3, &required, &db));
+    }
+
+    #[test]
+    fn refresh_updates_idle_cash_and_adl_position_without_advancing_the_account_version() {
+        let mut book = book();
+        let wrap = PersistFrame::for_liquidator;
+        book.apply(&upsert(7, 4, 10));
+        book.apply(&PersistFrame::risk_account_set(account(7, 100, 4)));
+        assert_eq!(book.apply(&wrap(PersistFrame::risk_account_set(account(7, 87, 4)))), Some(7));
+        assert_eq!(book.get(7).unwrap().cash_atoms, 87);
+        assert_eq!(book.apply(&wrap(upsert(7, 2, 5))), None);
+        assert_eq!(book.apply(&wrap(PersistFrame::risk_account_set(account(7, 80, 5)))), Some(7));
+        let updated = book.get(7).unwrap();
+        assert_eq!((updated.account_version, updated.positions[0].qty_lots), (5, 2));
+        let delete = PersistFrame::position_delete(PositionDeletePayload {
+            user_id: 7, instrument_id: lightning_transport::wire::instruments::ensure(&sym()), trading_account_no: 0,
+        });
+        book.apply(&delete.for_liquidator());
+        book.apply(&PersistFrame::risk_account_set(account(7, 79, 6)).for_liquidator());
+        assert!(book.get(7).unwrap().positions.is_empty());
     }
 
     #[test]

@@ -174,14 +174,18 @@ async fn main() -> anyhow::Result<()> {
     let mut last_reconcile = Instant::now();
     let mut pending = Offsets::new();
     let mut boundary = funding::Boundary::default();
+    let mut record = Vec::new();
     loop {
         let mut did_work = false;
         let mut force = false;
         loop {
-            let (mut frame, next) = if let Some(rx) = receiver.as_mut() {
-                let Some((frame, (topic, part), next)) = rx.poll(decode_record)? else {
+            let (mut frame, rest, next) = if let Some(rx) = receiver.as_mut() {
+                let Some(((), (topic, part), next)) =
+                    rx.poll(|bytes| decode_record(bytes, &mut record))?
+                else {
                     break;
                 };
+                let frame = record[0];
                 let shard = frame.publisher_id & lightning_model::PersistGroup::SHARD_MASK;
                 let group = frame.kind().unwrap().group();
                 anyhow::ensure!(
@@ -194,12 +198,12 @@ async fn main() -> anyhow::Result<()> {
                         "unexpected OMS publisher on partition {part}"
                     );
                 }
-                (frame, Some(((topic, part), next)))
+                (frame, &record[1..], Some(((topic, part), next)))
             } else {
                 let Some(frame) = queue.as_ref().unwrap().pop() else {
                     break;
                 };
-                (frame, None)
+                (frame, &[][..], None)
             };
             did_work = true;
             // Do not commit the lookahead frame when closing the preceding group.
@@ -226,17 +230,21 @@ async fn main() -> anyhow::Result<()> {
                 boundary.release(topic, &mut pending);
                 rx.resume_all()?;
             }
-            let duplicates = batch.duplicate_seq_frames;
-            if !batch.push(&frame)
-                && batch.duplicate_seq_frames == duplicates
-                && let Some((part, end)) = next
-            {
-                anyhow::bail!(
-                    "invalid persistence event at {part:?}:{} publisher={} seq={}",
-                    end - 1,
-                    { frame.publisher_id },
-                    { frame.seq }
-                );
+            // Group boundaries cannot occur inside a record. Only advance its
+            // offset after the entire record has been admitted or deduplicated.
+            for frame in std::iter::once(&frame).chain(rest) {
+                let duplicates = batch.duplicate_seq_frames;
+                if !batch.push(frame)
+                    && batch.duplicate_seq_frames == duplicates
+                    && let Some((part, end)) = next
+                {
+                    anyhow::bail!(
+                        "invalid persistence event at {part:?}:{} publisher={} seq={}",
+                        end - 1,
+                        { frame.publisher_id },
+                        { frame.seq }
+                    );
+                }
             }
             if let Some((part, end)) = next {
                 pending.insert(part, end);
@@ -546,10 +554,29 @@ fn start_aeron(
     Ok(queue)
 }
 
-fn decode_record(bytes: &[u8]) -> Option<PersistFrame> {
-    let frame = PersistFrame::from_bytes(bytes)?;
-    (frame.as_bytes().len() == bytes.len() && frame.seq != 0 && frame.kind().is_some())
-        .then_some(frame)
+fn decode_record(bytes: &[u8], frames: &mut Vec<PersistFrame>) -> Option<()> {
+    use lightning_transport::wire::persist_event::{FRAME_SIZE, PersistKind};
+    frames.clear();
+    if bytes.is_empty() || bytes.len() % FRAME_SIZE != 0 {
+        return None;
+    }
+    let first = PersistFrame::from_bytes(bytes)?;
+    let group = first.kind()?.group();
+    for (index, chunk) in bytes.chunks_exact(FRAME_SIZE).enumerate() {
+        let frame = PersistFrame::from_bytes(chunk)?;
+        let kind = frame.kind()?;
+        if frame.seq == 0
+            || frame.publisher_id != first.publisher_id
+            || frame.seq != first.seq.checked_add(index as u64)?
+            || kind.group() != group
+            || (bytes.len() > FRAME_SIZE
+                && matches!(kind, PersistKind::FundingSettled | PersistKind::AdlPrepare))
+        {
+            return None;
+        }
+        frames.push(frame);
+    }
+    Some(())
 }
 
 async fn flush_and_commit(
@@ -666,11 +693,23 @@ mod tests {
 }
 
 #[test]
-fn redpanda_requires_one_sequenced_frame() {
+fn records_require_complete_consecutive_frames_from_one_publisher() {
     let mut frame = PersistFrame::insurance_fund_delta(42);
-    assert!(decode_record(frame.as_bytes()).is_none());
+    let mut frames = Vec::new();
+    assert!(decode_record(frame.as_bytes(), &mut frames).is_none());
     frame.seq = 17;
-    assert_eq!({ decode_record(frame.as_bytes()).unwrap().seq }, 17);
-    assert!(decode_record(&frame.as_bytes()[1..]).is_none());
-    assert!(decode_record(&frame.as_bytes().repeat(2)).is_none());
+    let mut bytes = frame.as_bytes().to_vec();
+    assert_eq!(decode_record(&bytes, &mut frames), Some(()));
+    assert_eq!(frames.len(), 1);
+    assert!(decode_record(&bytes[1..], &mut frames).is_none());
+    assert!(decode_record(&bytes.repeat(2), &mut frames).is_none());
+    frame.seq += 1;
+    bytes.extend_from_slice(frame.as_bytes());
+    assert_eq!(decode_record(&bytes, &mut frames), Some(()));
+    assert_eq!(frames.len(), 2);
+    assert_eq!({ frames[1].seq }, 18);
+    frame.seq += 1;
+    frame.publisher_id = 1;
+    bytes.extend_from_slice(frame.as_bytes());
+    assert!(decode_record(&bytes, &mut frames).is_none());
 }

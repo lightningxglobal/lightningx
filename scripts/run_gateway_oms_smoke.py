@@ -1001,6 +1001,39 @@ def main():
             return
 
         ws = binaries / "examples" / "ws_ack_latency"
+        if os.environ.get("WS_PROBE_TRADES") == "1":
+            warm = int(env.get("WS_PROBE_WARMUP", "500"))
+            count = int(env.get("WS_PROBE_SAMPLES", "10000"))
+            total = warm + count
+            assert total % 2 == 0, "use an even total to finish flat"
+            subprocess.run([str(ws)], check=True, env=dict(
+                env, WS_PROBE_PORT=str(gateway7), WS_PROBE_PORTS=json.dumps([gateway7, gateway8]),
+                WS_PROBE_TOKENS=json.dumps([token(secret, uid) for uid in (5, 6)]),
+                WS_PROBE_WARMUP=str(warm), WS_PROBE_SAMPLES=str(count),
+            ))
+            wait_for(lambda: sql(f"""
+                SELECT (SELECT count(*) FROM orders WHERE status = 4) = {2*total}
+                   AND (SELECT count(*) FROM trades) = {total}
+                   AND (SELECT count(*) FROM fills) = {2*total}
+                   AND NOT EXISTS (SELECT 1 FROM positions WHERE user_id IN (5,6))
+                   AND (SELECT count(*) FROM risk_accounts WHERE user_id IN (5,6)
+                       AND used_margin_atoms = 0 AND order_margin_atoms = 0) = 2
+            """) == "t", "filled orders, trades, both legs and released margins", child_processes)
+            assert sql(f"""
+                SELECT count(*) = {total} FROM trades t
+                JOIN fills b ON b.instrument_id=t.instrument_id AND b.trade_id=t.trade_id AND b.order_id=t.buy_order_id
+                JOIN fills s ON s.instrument_id=t.instrument_id AND s.trade_id=t.trade_id AND s.order_id=t.sell_order_id
+                WHERE b.user_id <> s.user_id AND b.quantity_atoms=t.quantity_atoms AND s.quantity_atoms=t.quantity_atoms
+                      AND b.price_atoms=t.price_atoms AND s.price_atoms=t.price_atoms
+            """) == "t"
+            assert sql(f"""
+                SELECT count(*) = 2 FROM risk_accounts a WHERE user_id IN (5,6)
+                  AND cash_atoms = {transfer_atoms} + (SELECT sum(realized_pnl_atoms - fee_atoms)
+                      FROM fills f WHERE f.user_id=a.user_id)
+            """) == "t"
+            print(f"verified {total} trades, {total*2} filled orders, both legs, cash and flat positions")
+            return
+
         for round_number, ports in enumerate(((gateway7, gateway8), (gateway8, gateway7)), 1):
             log = output / f"probe-{round_number}.log"
             with log.open("w") as file:

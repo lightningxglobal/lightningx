@@ -4392,6 +4392,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     {
         let persist_rx = persist_pub.clone();
         let insurance_changes = Arc::clone(&risk_engine);
+        use lightning_transport::wire::persist_event::{PersistKind, FRAME_SIZE};
+        let mut batch = persist_config.batch(FRAME_SIZE);
         let secondary = persist_config.multi_partition() && desk_id != 0;
         let redpanda = persist_config
             .sender(desk_id as u16, oms_shard.map_or(1, |(_, count)| count))?
@@ -4527,8 +4529,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             desk_id as u16
                         };
                         sequenced.seq = *seq;
-                        if let Some(sender) = &redpanda {
-                            if let Err(error) = sender.send(group, sequenced.as_bytes()) {
+                        if let (Some(sender), Some(batch)) = (&redpanda, &mut batch) {
+                            let standalone = matches!(sequenced.kind(), Some(PersistKind::FundingSettled | PersistKind::AdlPrepare));
+                            if let Err(error) = batch.push(group, sequenced.as_bytes(), standalone, &mut |g, b| sender.send(g, b)) {
                                 tracing::error!(%error, persist_seq = *seq, "fatal Redpanda persistence error");
                                 std::process::exit(1);
                             }
@@ -4578,6 +4581,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                 std::thread::sleep(std::time::Duration::from_micros(50));
                             }
                         }
+                    }
+                    if did_work && let (Some(sender), Some(batch)) = (&redpanda, &mut batch)
+                        && let Err(error) = batch.flush(&mut |g, b| sender.send(g, b))
+                    {
+                        tracing::error!(%error, "fatal Redpanda batch publish error");
+                        std::process::exit(1);
                     }
                     // Journal retention: purge stopped recordings beyond the
                     // horizon, hourly, on this (archive-owning) thread.

@@ -9,6 +9,8 @@ use tokio::net::TcpStream;
 
 #[path = "support/ws_pipeline.rs"]
 mod ws_pipeline;
+#[path = "support/ws_trades.rs"]
+mod ws_trades;
 
 type Socket = fastwebsockets::WebSocket<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
 
@@ -238,6 +240,9 @@ async fn run(workers: usize) -> anyhow::Result<()> {
             == connections,
         "use a distinct test account per connection"
     );
+    if std::env::var("WS_PROBE_TRADES").as_deref() == Ok("1") {
+        return ws_trades::run(ports, tokens, warmup, measured).await;
+    }
     if let Ok(interval) = std::env::var("WS_PROBE_INTERVAL_US") {
         let interval = interval.parse::<u64>()?;
         ensure!(interval > 0, "send interval must be positive");

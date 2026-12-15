@@ -100,7 +100,13 @@ pub enum Config {
         group: String,
         #[serde(default)]
         buffers: Buffers,
+        #[serde(default = "default_batch_frames")]
+        batch_frames: usize,
     },
+}
+
+fn default_batch_frames() -> usize {
+    128
 }
 
 impl Default for Config {
@@ -122,9 +128,15 @@ impl Config {
             partitions,
             group,
             buffers,
+            batch_frames,
         } = &cfg
         {
             buffers.validate()?;
+            // 4096 x 152 B stays below the default 1 MiB Kafka record limit.
+            ensure!(
+                (1..=4096).contains(batch_frames),
+                "batch_frames must be in 1..=4096"
+            );
             ensure!(
                 valid(partitions)
                     && topics.distinct().iter().all(|t| !t.trim().is_empty())
@@ -137,6 +149,23 @@ impl Config {
 
     pub fn aeron(&self) -> bool {
         matches!(self, Self::Aeron {})
+    }
+
+    pub fn batch(&self, frame_size: usize) -> Option<FrameBatch> {
+        match self {
+            Self::Aeron {} => None,
+            Self::Redpanda {
+                batch_frames,
+                buffers,
+                ..
+            } => {
+                // An oversized record would get QueueFull even on an empty producer.
+                let limit = buffers.producer_max_kbytes.map_or(*batch_frames, |kb| {
+                    (*batch_frames).min(kb as usize * 1024 / frame_size)
+                });
+                Some(FrameBatch::new(limit, frame_size))
+            }
+        }
     }
 
     pub fn multi_partition(&self) -> bool {
@@ -181,6 +210,7 @@ impl Config {
             partitions,
             group,
             buffers,
+            ..
         } = self
         else {
             return Ok(None);
@@ -280,6 +310,62 @@ impl rdkafka::producer::ProducerContext for Delivery {
             eprintln!("fatal persistence delivery error: {error}");
             std::process::exit(1);
         }
+    }
+}
+
+/// One drain of the OMS queue. Limit the total across groups so a sparse
+/// group cannot starve while orders keep arriving.
+pub struct FrameBatch {
+    buffers: [Vec<u8>; 4],
+    count: usize,
+    limit: usize,
+}
+
+impl FrameBatch {
+    fn new(limit: usize, frame_size: usize) -> Self {
+        Self {
+            buffers: std::array::from_fn(|_| Vec::with_capacity(limit * frame_size)),
+            count: 0,
+            limit,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        group: PersistGroup,
+        bytes: &[u8],
+        standalone: bool,
+        send: &mut impl FnMut(PersistGroup, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if standalone || self.limit == 1 {
+            self.flush(send)?;
+            return send(group, bytes);
+        }
+        self.buffers[group as usize].extend_from_slice(bytes);
+        self.count += 1;
+        if self.count == self.limit {
+            self.flush(send)?;
+        }
+        Ok(())
+    }
+
+    pub fn flush(
+        &mut self,
+        send: &mut impl FnMut(PersistGroup, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        use PersistGroup::*;
+        for group in [Ledger, Orders, Trades, MatchingEvents] {
+            let bytes = &mut self.buffers[group as usize];
+            if !bytes.is_empty() {
+                send(group, bytes)?;
+                bytes.clear();
+            }
+        }
+        self.count = 0;
+        Ok(())
     }
 }
 
@@ -387,6 +473,42 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_fits_a_small_producer_queue() {
+        let cfg: Config = serde_json::from_str(r#"{"mode":"redpanda","brokers":"localhost:9092","topics":{"orders":"o","trades":"t","ledger":"l","matching_events":"m"},"partitions":[0],"group":"test","buffers":{"producer_max_kbytes":1}}"#).unwrap();
+        assert_eq!(cfg.batch(152).unwrap().limit, 6);
+        assert_eq!(cfg.batch(128).unwrap().limit, 8);
+    }
+
+    #[test]
+    fn batch_flushes_all_groups_at_total_limit_and_on_idle() {
+        use PersistGroup::*;
+        let mut batch = FrameBatch::new(3, 1);
+        let mut sent = Vec::new();
+        let mut send = |g, b: &[u8]| {
+            sent.push((g, b.to_vec()));
+            Ok(())
+        };
+        batch.push(Orders, &[1], false, &mut send).unwrap();
+        batch.push(Trades, &[2], false, &mut send).unwrap();
+        batch.push(Orders, &[3], false, &mut send).unwrap();
+        batch.push(Ledger, &[4], false, &mut send).unwrap();
+        batch.push(Ledger, &[5], true, &mut send).unwrap();
+        batch.push(Orders, &[6], false, &mut send).unwrap();
+        batch.flush(&mut send).unwrap();
+        batch.flush(&mut send).unwrap();
+        assert_eq!(
+            sent,
+            [
+                (Orders, vec![1, 3]),
+                (Trades, vec![2]),
+                (Ledger, vec![4]),
+                (Ledger, vec![5]),
+                (Orders, vec![6])
+            ]
+        );
+    }
 
     #[test]
     fn defaults_to_aeron_and_rejects_invalid_routes() {

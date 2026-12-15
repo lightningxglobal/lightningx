@@ -9,6 +9,7 @@
   },
   "partitions": [0, 1],
   "group": "pg-writer",
+  "batch_frames": 128,
   "buffers": {
     "producer_max_messages": 1000000,
     "producer_max_kbytes": 262144,

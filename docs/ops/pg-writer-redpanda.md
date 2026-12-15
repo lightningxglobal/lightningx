@@ -21,7 +21,7 @@ flowchart LR
   L -.->|全部写入成功后提交消费位置| R
 ```
 
-Redpanda 模式下 pg-writer 不创建 Aeron 订阅或 PG_WRITER_QUEUE。OMS 仍然使用原有 PERSIST_QUEUE_CAP。单个 OMS 的所有 topic 共用一个异步 producer。每条消息是一个原始 PersistFrame，客户端负责批量传输。当前格式为 152 字节，只允许相同 wire 版本的生产者和消费者共用 topic。使用专用的非事务、非压缩清理（cleanup.policy=delete）topic，禁止其他格式的写入。
+Redpanda 模式下 pg-writer 不创建 Aeron 订阅或 PG_WRITER_QUEUE。OMS 仍然使用原有 PERSIST_QUEUE_CAP。单个 OMS 的所有 topic 共用一个异步 producer。每条 Redpanda 消息由一个或多个连续的 152 字节 PersistFrame 组成，帧来自同一发布者和数据组，序号连续。使用专用的非事务、非压缩清理（cleanup.policy=delete）topic，禁止其他格式的写入。
 
 ## 按数据组配置 topic
 
@@ -37,6 +37,12 @@ Redpanda 模式下 pg-writer 不创建 Aeron 订阅或 PG_WRITER_QUEUE。OMS 仍
 提前创建全部 topic，包含配置中列出的分区。所有 topic 使用相同的分区列表。`[0]` 表示所有 OMS 共享分区 0。`[2, 4]` 表示两台 OMS 分别用分区 2 和 4，按分片号索引。多分区时条目数必须等于 OMS 分片数。配置一个专用且稳定的消费组名。pg-writer 手动分配全部配置分区，**只运行一个实例**，组状态 Empty 是可能的，检查各分区 offset 和 lag。
 
 多分区时 OMS 0 发布资金费决策，其余 OMS 在应用同一广播前向各自的 ledger 分区插入结算标记。pg-writer 暂停已到达边界的分区，等齐后按之前已入库的仓位结算一次。共用 ledger topic 的其他组也会受该暂停影响。若某个 OMS 离线错过广播，检查日志中的 missing 和 boundary，恢复缺失记录并核对资金费后再继续，不能跳过边界。
+
+## OMS 批量发送
+
+JSON 顶层的 `batch_frames` 控制一次最多从 OMS 队列合并多少帧，默认 128，可设 1 到 4096。设为 1 时逐帧发。持久化线程按数据组复用四个缓冲区，合计达到上限或当前队列读空就发送所有非空组，不等下一帧。资金费和 ADL 先清空已有批次，再单独发送。配置很小的 `producer_max_kbytes` 时，实际帧数上限还会按缓冲字节容量自动缩小。
+
+先使用不含 `batch_frames` 的旧配置升级 pg-writer，再升级 OMS。旧版会拒绝未知配置字段，启动旧版前须从它读取的 JSON 中移除 `batch_frames`。新 pg-writer 可以重放旧单帧。旧 pg-writer 不能读多帧记录，回退前先把 OMS 设为逐帧并用新 pg-writer 消化完多帧记录。消费位置按 Redpanda 记录提交，只有整条记录的帧写入成功后才能推进。PG 的批次大小是刷库触发值，遇到多帧记录时会处理到该记录末尾。监控中的客户端消息数和 lag 按记录计，无法直接换算出订单数。
 
 ## 客户端缓冲
 

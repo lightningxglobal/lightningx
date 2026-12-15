@@ -101,87 +101,97 @@ pub(crate) async fn flush_upserts(
     }
     let coid_conflicts = clear_taken_client_ids(&mut *conn, &ids, &user_ids, &mut coids).await?;
 
-    let res = sqlx::query(&format!(
-        r#"
-        INSERT INTO orders (id, user_id, trading_account_no, instrument_id, side, order_type,
-                            time_in_force, flags, source, price_atoms, quantity_atoms,
-                            filled_atoms, parent_order_id, status, reason, client_order_id,
-                            created_at, updated_at)
-        SELECT t.*, NOW() FROM UNNEST(
-            $1::bigint[],
-            $2::bigint[],
-            $3::smallint[],
-            $4::int[],
-            $5::smallint[],
-            $6::smallint[],
-            $7::smallint[],
-            $8::smallint[],
-            $9::smallint[],
-            $10::bigint[],
-            $11::bigint[],
-            $12::bigint[],
-            $13::bigint[],
-            $14::smallint[],
-            $15::smallint[],
-            $16::varchar[],
-            $17::timestamptz[]
+    // Finished orders go straight to the recent tier (and leave the active
+    // tier if an earlier frame put them there); live ones are upserted into
+    // the active tier unless they already finished (a replayed insert frame
+    // must not bring an order back).
+    let unnest = r#"UNNEST(
+            $1::bigint[], $2::bigint[], $3::smallint[], $4::int[], $5::smallint[],
+            $6::smallint[], $7::smallint[], $8::smallint[], $9::smallint[], $10::bigint[],
+            $11::bigint[], $12::bigint[], $13::bigint[], $14::smallint[], $15::smallint[],
+            $16::varchar[], $17::timestamptz[]
         ) AS t(id, user_id, trading_account_no, instrument_id, side, order_type, time_in_force,
                flags, source, price_atoms, quantity_atoms, filled_atoms, parent_order_id,
-               status, reason, client_order_id, created_at)
-        ON CONFLICT (id) DO UPDATE SET
+               status, reason, client_order_id, created_at)"#;
+    macro_rules! bind_order_arrays {
+        ($q:expr) => {
+            $q.bind(&ids)
+                .bind(&user_ids)
+                .bind(&account_nos)
+                .bind(&instruments)
+                .bind(&sides)
+                .bind(&order_types)
+                .bind(&tifs)
+                .bind(&flags)
+                .bind(&sources)
+                .bind(&price_atoms)
+                .bind(&qty_atoms)
+                .bind(&filled_atoms)
+                .bind(&parents)
+                .bind(&statuses)
+                .bind(&reasons)
+                .bind(&coids)
+                .bind(&createds)
+        };
+    }
+    let finished = bind_order_arrays!(sqlx::query(&format!(
+        r#"
+        WITH t AS (SELECT * FROM {unnest} WHERE t.status IN (4, 5, 6)),
+        gone AS (
+            DELETE FROM orders_active a USING t
+             WHERE a.user_id = t.user_id AND a.id = t.id AND {guard_a}
+            RETURNING a.id
+        )
+        INSERT INTO orders_recent (id, user_id, trading_account_no, instrument_id, side,
+                order_type, time_in_force, flags, source, price_atoms, quantity_atoms,
+                filled_atoms, parent_order_id, status, reason, client_order_id, created_at,
+                updated_at, closed_at)
+        SELECT t.*, NOW(), NOW() FROM t
+        ON CONFLICT (user_id, id) DO NOTHING
+        "#,
+        guard_a = not_terminal("a"),
+    )))
+    .execute(&mut *conn)
+    .await?;
+    let live = bind_order_arrays!(sqlx::query(&format!(
+        r#"
+        INSERT INTO orders_active (id, user_id, trading_account_no, instrument_id, side,
+                order_type, time_in_force, flags, source, price_atoms, quantity_atoms,
+                filled_atoms, parent_order_id, status, reason, client_order_id, created_at,
+                updated_at)
+        SELECT t.*, NOW() FROM {unnest}
+         WHERE t.status NOT IN (4, 5, 6)
+           AND NOT EXISTS (SELECT 1 FROM orders_recent r WHERE r.user_id = t.user_id AND r.id = t.id)
+        ON CONFLICT (user_id, id) DO UPDATE SET
             {advance},
             updated_at = NOW()
         WHERE {guard}
         "#,
-        advance = advance_order_state("orders", "EXCLUDED", false),
-        guard = not_terminal("orders"),
-    ))
-    .bind(&ids)
-    .bind(&user_ids)
-    .bind(&account_nos)
-    .bind(&instruments)
-    .bind(&sides)
-    .bind(&order_types)
-    .bind(&tifs)
-    .bind(&flags)
-    .bind(&sources)
-    .bind(&price_atoms)
-    .bind(&qty_atoms)
-    .bind(&filled_atoms)
-    .bind(&parents)
-    .bind(&statuses)
-    .bind(&reasons)
-    .bind(&coids)
-    .bind(&createds)
+        advance = advance_order_state("orders_active", "EXCLUDED", false),
+        guard = not_terminal("orders_active"),
+    )))
     .execute(&mut *conn)
     .await?;
     // Every id now has a row, so whatever was parked for it applies.
-    let parked = sqlx::query(&format!(
-        r#"
-        WITH p AS (
-            DELETE FROM order_parked_updates WHERE id = ANY($1::bigint[])
-            RETURNING id, filled_atoms, status, reason
-        )
-        UPDATE orders AS o SET
-            {advance},
-            updated_at = NOW()
-        FROM p
-        WHERE o.id = p.id AND {guard}
-        RETURNING {overfill}
-        "#,
-        advance = advance_order_state("o", "p", true),
-        guard = not_terminal("o"),
-        overfill = overfill("p"),
-    ))
+    let parked: Vec<FillRow> = sqlx::query(
+        "DELETE FROM order_parked_updates WHERE id = ANY($1::bigint[])
+         RETURNING id, user_id, filled_atoms, status, reason",
+    )
     .bind(&ids)
     .fetch_all(&mut *conn)
-    .await?;
-    let clamped = parked
-        .iter()
-        .filter(|r| sqlx::Row::get::<bool, _>(*r, 0))
-        .count() as u64;
+    .await?
+    .iter()
+    .map(|r| FillRow {
+        id: sqlx::Row::get(r, 0),
+        user_id: sqlx::Row::get(r, 1),
+        filled_atoms: sqlx::Row::get(r, 2),
+        status: sqlx::Row::get(r, 3),
+        reason: sqlx::Row::get(r, 4),
+    })
+    .collect();
+    let (applied, clamped) = apply_order_changes(&mut *conn, &parked).await?;
     Ok((
-        res.rows_affected() as usize + parked.len(),
+        finished.rows_affected() as usize + live.rows_affected() as usize + applied,
         coid_conflicts,
         clamped,
     ))
@@ -205,7 +215,9 @@ async fn clear_taken_client_ids(
     let taken: std::collections::HashSet<i64> = sqlx::query_scalar(
         "SELECT t.id
            FROM UNNEST($1::bigint[], $2::bigint[], $3::varchar[]) AS t(id, user_id, coid)
-           JOIN orders o ON o.user_id = t.user_id AND o.client_order_id = t.coid AND o.id <> t.id",
+           JOIN (SELECT user_id, id, client_order_id FROM orders_active
+                  UNION ALL SELECT user_id, id, client_order_id FROM orders_recent) o
+             ON o.user_id = t.user_id AND o.client_order_id = t.coid AND o.id <> t.id",
     )
     .bind(ids)
     .bind(user_ids)
@@ -233,11 +245,13 @@ async fn clear_taken_client_ids(
 }
 
 /// Apply status/fill changes (fills, cancels, rejections). Only rows that
-/// are not terminal move, and only forward. A change for an order with no
-/// row yet (it overtook the insert frame) is parked in
-/// `order_parked_updates`, reason included, and applied when the insert
-/// lands. Order rows are never deleted. Returns the rows written and how
-/// many fills were clamped to their order's quantity.
+/// are not terminal move, and only forward; an order that turns terminal
+/// moves from the active tier to the recent tier in the same transaction. A
+/// change for an order found in neither tier (it overtook the insert frame)
+/// is parked in `order_parked_updates`, reason included, and applied when the
+/// insert lands; one for an order already in the recent tier is dropped (it
+/// finished long ago; a replay). Returns the rows written and how many fills
+/// were clamped to their order's quantity.
 pub(crate) async fn flush_order_fills(
     conn: &mut PgConnection,
     rows: &[FillRow],
@@ -246,55 +260,40 @@ pub(crate) async fn flush_order_fills(
     // target row twice when duplicates exist; result is "one of the values
     // wins, undefined which." Keep one row per id: the most advanced.
     let keep_idx = dedup_most_advanced_indices(rows, |r| (r.id, r.status, r.filled_atoms));
-    let mut ids = Vec::with_capacity(keep_idx.len());
-    let mut filled_atoms = Vec::with_capacity(keep_idx.len());
-    let mut statuses = Vec::with_capacity(keep_idx.len());
-    let mut reasons: Vec<Option<i16>> = Vec::with_capacity(keep_idx.len());
-    for i in keep_idx {
-        let r = &rows[i];
-        ids.push(r.id);
-        filled_atoms.push(r.filled_atoms);
-        statuses.push(r.status);
-        reasons.push(r.reason);
-    }
-    let updated = sqlx::query(&format!(
-        r#"
-        UPDATE orders AS o SET
-            {advance},
-            updated_at = NOW()
-        FROM UNNEST($1::bigint[], $2::bigint[], $3::smallint[], $4::smallint[])
-            AS v(id, filled_atoms, status, reason)
-        WHERE o.id = v.id AND {guard}
-        RETURNING {overfill}
-        "#,
-        advance = advance_order_state("o", "v", true),
-        guard = not_terminal("o"),
-        overfill = overfill("v"),
-    ))
-    .bind(&ids)
-    .bind(&filled_atoms)
-    .bind(&statuses)
-    .bind(&reasons)
-    .fetch_all(&mut *conn)
-    .await?;
-    let clamped = updated
-        .iter()
-        .filter(|r| sqlx::Row::get::<bool, _>(*r, 0))
-        .count() as u64;
-    let updated = updated.len();
+    let kept: Vec<FillRow> = keep_idx
+        .into_iter()
+        .map(|i| {
+            let r = &rows[i];
+            FillRow {
+                id: r.id,
+                user_id: r.user_id,
+                filled_atoms: r.filled_atoms,
+                status: r.status,
+                reason: r.reason,
+            }
+        })
+        .collect();
+    let (updated, clamped) = apply_order_changes(&mut *conn, &kept).await?;
     // Every id moved a row: nothing can need parking.
-    if updated == ids.len() {
+    if updated == kept.len() {
         return Ok((updated, clamped));
     }
+    let ids: Vec<i64> = kept.iter().map(|r| r.id).collect();
+    let users: Vec<Option<i64>> = kept.iter().map(|r| r.user_id).collect();
+    let filled: Vec<i64> = kept.iter().map(|r| r.filled_atoms).collect();
+    let statuses: Vec<i16> = kept.iter().map(|r| r.status).collect();
+    let reasons: Vec<Option<i16>> = kept.iter().map(|r| r.reason).collect();
     let parked = sqlx::query(&format!(
         r#"
-        INSERT INTO order_parked_updates AS p (id, filled_atoms, status, reason)
-        SELECT v.id, v.filled_atoms, v.status, v.reason
-          FROM UNNEST($1::bigint[], $2::bigint[], $3::smallint[], $4::smallint[])
-            AS v(id, filled_atoms, status, reason)
-         WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = v.id)
+        INSERT INTO order_parked_updates AS p (id, user_id, filled_atoms, status, reason)
+        SELECT v.id, v.user_id, v.filled_atoms, v.status, v.reason
+          FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::smallint[], $5::smallint[])
+            AS v(id, user_id, filled_atoms, status, reason)
+         WHERE NOT EXISTS (SELECT 1 FROM orders_active a WHERE a.id = v.id)
+           AND NOT EXISTS (SELECT 1 FROM orders_recent r WHERE r.id = v.id)
         ON CONFLICT (id) DO UPDATE SET
             {advance},
+            user_id = COALESCE(EXCLUDED.user_id, p.user_id),
             parked_at = NOW()
         WHERE {guard}
         "#,
@@ -302,7 +301,8 @@ pub(crate) async fn flush_order_fills(
         guard = not_terminal("p"),
     ))
     .bind(&ids)
-    .bind(&filled_atoms)
+    .bind(&users)
+    .bind(&filled)
     .bind(&statuses)
     .bind(&reasons)
     .execute(&mut *conn)
@@ -314,6 +314,116 @@ pub(crate) async fn flush_order_fills(
         );
     }
     Ok((updated + parked.rows_affected() as usize, clamped))
+}
+
+/// Apply status/fill changes to the orders in the active tier: a change to
+/// a live state updates in place, one to a terminal state moves the order to
+/// the recent tier (`closed_at` = now). Frames with a user look the order up
+/// by `(user_id, id)`; those without by `id` alone. Returns the orders
+/// changed and how many fills were clamped to the order's quantity.
+async fn apply_order_changes(
+    conn: &mut PgConnection,
+    rows: &[FillRow],
+) -> anyhow::Result<(usize, u64)> {
+    let (mut applied, mut clamped) = (0usize, 0u64);
+    for with_user in [true, false] {
+        for terminal in [true, false] {
+            let group: Vec<&FillRow> = rows
+                .iter()
+                .filter(|r| {
+                    r.user_id.is_some() == with_user && matches!(r.status, 4 | 5 | 6) == terminal
+                })
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let ids: Vec<i64> = group.iter().map(|r| r.id).collect();
+            let users: Vec<i64> = group.iter().map(|r| r.user_id.unwrap_or(0)).collect();
+            let filled: Vec<i64> = group.iter().map(|r| r.filled_atoms).collect();
+            let statuses: Vec<i16> = group.iter().map(|r| r.status).collect();
+            let reasons: Vec<Option<i16>> = group.iter().map(|r| r.reason).collect();
+            let matches = if with_user {
+                "o.user_id = v.user_id AND o.id = v.id"
+            } else {
+                "o.id = v.id"
+            };
+            let values = "UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::smallint[],
+                                 $5::smallint[]) AS v(id, user_id, filled_atoms, status, reason)";
+            if terminal {
+                let (moved, over): (i64, i64) = sqlx::query_as(&format!(
+                    r#"
+                    WITH moved AS (
+                        DELETE FROM orders_active AS o USING {values}
+                         WHERE {matches} AND {guard}
+                        RETURNING o.id, o.user_id, o.trading_account_no, o.side, o.order_type,
+                                  o.time_in_force, o.flags, o.source, o.price_atoms,
+                                  o.quantity_atoms, o.filled_atoms, o.trigger_price_atoms,
+                                  o.trigger_direction, o.parent_order_id, o.client_order_id,
+                                  o.created_at, o.instrument_id,
+                                  v.filled_atoms AS new_filled, v.status AS new_status,
+                                  v.reason AS new_reason
+                    ), ins AS (
+                        INSERT INTO orders_recent (id, user_id, trading_account_no, side,
+                                order_type, time_in_force, flags, source, price_atoms,
+                                quantity_atoms, filled_atoms, trigger_price_atoms,
+                                trigger_direction, parent_order_id, status, reason,
+                                client_order_id, created_at, updated_at, instrument_id,
+                                closed_at)
+                        SELECT m.id, m.user_id, m.trading_account_no, m.side, m.order_type,
+                               m.time_in_force, m.flags, m.source, m.price_atoms,
+                               m.quantity_atoms,
+                               LEAST(m.quantity_atoms, GREATEST(m.filled_atoms, m.new_filled)),
+                               m.trigger_price_atoms, m.trigger_direction, m.parent_order_id,
+                               m.new_status, m.new_reason, m.client_order_id, m.created_at,
+                               NOW(), m.instrument_id, NOW()
+                          FROM moved m
+                        ON CONFLICT (user_id, id) DO NOTHING
+                        RETURNING 1
+                    )
+                    SELECT (SELECT COUNT(*) FROM moved),
+                           (SELECT COUNT(*) FROM moved WHERE new_filled > quantity_atoms)
+                    "#,
+                    guard = not_terminal("o"),
+                ))
+                .bind(&ids)
+                .bind(&users)
+                .bind(&filled)
+                .bind(&statuses)
+                .bind(&reasons)
+                .fetch_one(&mut *conn)
+                .await?;
+                applied += moved as usize;
+                clamped += over as u64;
+            } else {
+                let updated = sqlx::query(&format!(
+                    r#"
+                    UPDATE orders_active AS o SET
+                        {advance},
+                        updated_at = NOW()
+                    FROM {values}
+                    WHERE {matches} AND {guard}
+                    RETURNING {overfill}
+                    "#,
+                    advance = advance_order_state("o", "v", true),
+                    guard = not_terminal("o"),
+                    overfill = overfill("v"),
+                ))
+                .bind(&ids)
+                .bind(&users)
+                .bind(&filled)
+                .bind(&statuses)
+                .bind(&reasons)
+                .fetch_all(&mut *conn)
+                .await?;
+                applied += updated.len();
+                clamped += updated
+                    .iter()
+                    .filter(|r| sqlx::Row::get::<bool, _>(*r, 0))
+                    .count() as u64;
+            }
+        }
+    }
+    Ok((applied, clamped))
 }
 
 /// S3.3: apply one funding settlement inside the flush transaction.
@@ -859,7 +969,7 @@ pub(crate) async fn flush_trades(
         qty_atoms.push(r.quantity_atoms);
         createds.push(r.created_at);
     }
-    // The outer SELECT reads `trades` as it was before this statement, so
+    // The outer SELECT reads `trades_recent` as it was before this statement, so
     // it compares each frame only against rows stored by earlier flushes.
     let (inserted, stored_collisions): (i64, i64) = sqlx::query_as(
         r#"
@@ -870,7 +980,7 @@ pub(crate) async fn flush_trades(
             ) AS t(instrument_id, trade_id, buy_order_id, sell_order_id,
                    taker_side, price_atoms, quantity_atoms, created_at)
         ), inserted AS (
-            INSERT INTO trades (instrument_id, trade_id, buy_order_id, sell_order_id,
+            INSERT INTO trades_recent (instrument_id, trade_id, buy_order_id, sell_order_id,
                                 taker_side, price_atoms, quantity_atoms, created_at)
             SELECT * FROM incoming
             ON CONFLICT (instrument_id, trade_id) DO NOTHING
@@ -878,7 +988,7 @@ pub(crate) async fn flush_trades(
         )
         SELECT (SELECT COUNT(*) FROM inserted),
                (SELECT COUNT(*) FROM incoming i
-                  JOIN trades t ON t.instrument_id = i.instrument_id AND t.trade_id = i.trade_id
+                  JOIN trades_recent t ON t.instrument_id = i.instrument_id AND t.trade_id = i.trade_id
                  WHERE (t.buy_order_id, t.sell_order_id, t.price_atoms, t.quantity_atoms)
                        IS DISTINCT FROM
                        (i.buy_order_id, i.sell_order_id, i.price_atoms, i.quantity_atoms))
@@ -946,13 +1056,13 @@ pub(crate) async fn flush_trade_fills(
     }
     let res = sqlx::query(
         r#"
-        INSERT INTO fills (instrument_id, trade_id, liquidity, order_id, user_id, trading_account_no,
+        INSERT INTO fills_recent (instrument_id, trade_id, liquidity, order_id, user_id, trading_account_no,
                            side, price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
         SELECT * FROM UNNEST(
             $1::integer[], $2::bigint[], $3::smallint[], $4::bigint[], $5::bigint[], $6::smallint[],
             $7::smallint[], $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::timestamptz[]
         )
-        ON CONFLICT (instrument_id, trade_id, liquidity) DO NOTHING
+        ON CONFLICT (user_id, instrument_id, trade_id, liquidity) DO NOTHING
         "#,
     )
     .bind(&instruments)
@@ -1034,7 +1144,7 @@ pub(crate) async fn flush_matching_events(
     }
     let res = sqlx::query(
         r#"
-        INSERT INTO matching_events (
+        INSERT INTO matching_events_recent (
             sequence, response_stream_id, event_kind, order_id, client_order_id,
             participant_id, counterparty_order_id, instrument_id, price_ticks,
             quantity_lots, remaining_lots, ts_ns

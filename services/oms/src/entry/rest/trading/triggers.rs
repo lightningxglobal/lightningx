@@ -108,7 +108,7 @@ pub(crate) async fn handle_place_trigger(
         .next_order_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
     if let Err(e) = sqlx::query(
-        "INSERT INTO orders
+        "INSERT INTO orders_active
             (id, user_id, instrument_id, side, order_type, time_in_force, source, price_atoms,
              quantity_atoms, trigger_price_atoms, trigger_direction, status)
          VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, $7, $8, $9, $10, $11, 7)",

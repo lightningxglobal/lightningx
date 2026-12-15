@@ -29,6 +29,31 @@ pub(crate) struct ChildOrderRow {
 pub(crate) static TRIGGER_CHILD_ID_COLLISIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// SQL that closes an untriggered row: it leaves the active tier and lands in
+/// the recent tier as `status` / `reason` (placeholders or literals), with
+/// `filter` choosing the row. One statement; the row count is 1 when this
+/// call closed it.
+fn close_untriggered_sql(status: &str, reason: &str, filter: &str) -> String {
+    format!(
+        "WITH g AS (
+             DELETE FROM orders_active WHERE status = 7 AND {filter}
+             RETURNING id, user_id, trading_account_no, side, order_type, time_in_force, flags,
+                       source, price_atoms, quantity_atoms, filled_atoms, trigger_price_atoms,
+                       trigger_direction, parent_order_id, client_order_id, created_at,
+                       instrument_id
+         )
+         INSERT INTO orders_recent (id, user_id, trading_account_no, side, order_type,
+                time_in_force, flags, source, price_atoms, quantity_atoms, filled_atoms,
+                trigger_price_atoms, trigger_direction, parent_order_id, status, reason,
+                client_order_id, created_at, updated_at, instrument_id, closed_at)
+         SELECT id, user_id, trading_account_no, side, order_type, time_in_force, flags, source,
+                price_atoms, quantity_atoms, filled_atoms, trigger_price_atoms,
+                trigger_direction, parent_order_id, {status}, {reason}, client_order_id,
+                created_at, NOW(), instrument_id, NOW()
+           FROM g"
+    )
+}
+
 /// Fire trigger `trigger_id`: in one transaction close it (`canceled`,
 /// reason `triggered`) and insert its child (`pending`, `parent_order_id`
 /// = the trigger). `Ok(false)` when the row is no longer untriggered (a
@@ -42,10 +67,7 @@ pub(crate) async fn fire_trigger_row(
     child: &ChildOrderRow,
 ) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
-    let closed = sqlx::query(
-        "UPDATE orders SET status = 5, reason = 9, updated_at = NOW()
-          WHERE id = $1 AND status = 7",
-    )
+    let closed = sqlx::query(&close_untriggered_sql("5", "9", "id = $1"))
     .bind(trigger_id)
     .execute(&mut *tx)
     .await?
@@ -55,10 +77,11 @@ pub(crate) async fn fire_trigger_row(
         return Ok(false);
     }
     let inserted = sqlx::query(
-        "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, flags, source,
-                             price_atoms, quantity_atoms, filled_atoms, parent_order_id, status)
+        "INSERT INTO orders_active (id, user_id, instrument_id, side, order_type, time_in_force, flags,
+                                    source, price_atoms, quantity_atoms, filled_atoms,
+                                    parent_order_id, status)
          VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, $7, $8, $9, $10, 0, $11, 1)
-         ON CONFLICT (id) DO NOTHING",
+         ON CONFLICT DO NOTHING",
     )
     .bind(child.id)
     .bind(child.user_id)
@@ -96,10 +119,7 @@ pub(crate) async fn refuse_trigger(
     reason: OrderReason,
 ) -> sqlx::Result<()> {
     debug_assert_eq!(reason.status(), lightning_model::OrderStatus::Rejected);
-    sqlx::query(
-        "UPDATE orders SET status = 6, reason = $2, updated_at = NOW()
-          WHERE id = $1 AND status = 7",
-    )
+    sqlx::query(&close_untriggered_sql("6", "$2::smallint", "id = $1"))
     .bind(trigger_id)
     .bind(i16::from(reason.code()))
     .execute(pool)
@@ -115,10 +135,7 @@ pub(crate) async fn cancel_trigger(
     user_id: i64,
     trigger_id: i64,
 ) -> sqlx::Result<bool> {
-    let done = sqlx::query(
-        "UPDATE orders SET status = 5, reason = 1, updated_at = NOW()
-          WHERE id = $1 AND user_id = $2 AND status = 7",
-    )
+    let done = sqlx::query(&close_untriggered_sql("5", "1", "id = $1 AND user_id = $2"))
     .bind(trigger_id)
     .bind(user_id)
     .execute(pool)

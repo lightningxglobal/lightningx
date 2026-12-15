@@ -13,7 +13,7 @@ use lightning_model::{
 use lightning_storage::pg::pg_store::PgWriteBatch;
 use lightning_transport::wire::persist_event::{
     AccountSetPayload, FillInsertPayload, MatchingEventPayload, OrderFillV2Payload,
-    OrderUpsertV2Payload, PersistFrame, RiskAccountSetPayload, TradeInsertV2Payload, pack_str,
+    OrderFillV3Payload, OrderUpsertV2Payload, PersistFrame, RiskAccountSetPayload, TradeInsertV2Payload, pack_str,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -651,6 +651,152 @@ async fn upsert_then_fill_then_reject_round_trips_through_pg() {
     assert_eq!(batch.flush(&pg).await.expect("flush reject"), 1);
     assert_eq!(order_state(&pg, id_a).await, Some((6, Some(41), 4_000_000)));
     assert_eq!(order_state(&pg, id_b).await, Some((1, None, 0)));
+
+    cleanup(&pg, user_id).await;
+}
+
+fn fill_v3(id: i64, user_id: i64, filled_atoms: i64, status: u8, reason: u8) -> PersistFrame {
+    PersistFrame::order_fill_v3(OrderFillV3Payload {
+        id,
+        user_id,
+        filled_atoms,
+        status,
+        reason,
+        _pad: [0; 6],
+    })
+}
+
+/// The tier an order sits in: `active` or `recent`, with its closed_at.
+async fn order_tier(pg: &PgPool, id: i64) -> Vec<&'static str> {
+    let mut tiers = Vec::new();
+    for (name, table) in [("active", "orders_active"), ("recent", "orders_recent")] {
+        let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE id = $1"))
+            .bind(id)
+            .fetch_one(pg)
+            .await
+            .expect("count tier");
+        if n > 0 {
+            tiers.push(name);
+        }
+    }
+    tiers
+}
+
+/// A live order sits in the active tier; a finishing status frame (V3 with
+/// the user, or V2 without) moves it to the recent tier with the final state.
+#[tokio::test]
+async fn finishing_an_order_moves_it_from_active_to_recent() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let (via_v3, via_v2) = (order_id(user_id, 1), order_id(user_id, 2));
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(via_v3, user_id, OPEN)));
+    assert!(batch.push(&upsert(via_v2, user_id, OPEN)));
+    batch.flush(&pg).await.expect("flush upserts");
+    assert_eq!(order_tier(&pg, via_v3).await, ["active"]);
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill_v3(via_v3, user_id, 4_000_000, PARTIALLY_FILLED, 0)));
+    batch.flush(&pg).await.expect("flush partial");
+    assert_eq!(order_tier(&pg, via_v3).await, ["active"]);
+    assert_eq!(order_state(&pg, via_v3).await, Some((3, None, 4_000_000)));
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill_v3(via_v3, user_id, QTY, FILLED, 0)));
+    assert!(batch.push(&fill(via_v2, 0, CANCELED, OrderReason::UserCanceled.code())));
+    assert_eq!(batch.flush(&pg).await.expect("flush finish"), 2);
+    assert_eq!(order_tier(&pg, via_v3).await, ["recent"]);
+    assert_eq!(order_tier(&pg, via_v2).await, ["recent"]);
+    assert_eq!(order_state(&pg, via_v3).await, Some((4, None, QTY)));
+    assert_eq!(order_state(&pg, via_v2).await, Some((5, Some(1), 0)));
+    let closed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM orders_recent WHERE id = ANY($1) AND closed_at IS NOT NULL",
+    )
+    .bind(vec![via_v3, via_v2])
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(closed, 2);
+
+    cleanup(&pg, user_id).await;
+}
+
+/// Replaying an insert frame or a status frame for a finished order changes
+/// nothing: the order stays in the recent tier, is not copied back to the
+/// active tier, and nothing is parked.
+#[tokio::test]
+async fn replayed_frames_do_not_bring_a_finished_order_back() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let id = order_id(user_id, 1);
+    for frame in [upsert(id, user_id, OPEN), fill_v3(id, user_id, QTY, FILLED, 0)] {
+        let mut batch = PgWriteBatch::new();
+        assert!(batch.push(&frame));
+        batch.flush(&pg).await.expect("flush");
+    }
+    assert_eq!(order_tier(&pg, id).await, ["recent"]);
+
+    for frame in [
+        upsert(id, user_id, PENDING),
+        upsert(id, user_id, OPEN),
+        fill_v3(id, user_id, 0, CANCELED, OrderReason::UserCanceled.code()),
+        fill(id, 0, REJECTED, OrderReason::PriceOutOfBand.code()),
+    ] {
+        let mut batch = PgWriteBatch::new();
+        assert!(batch.push(&frame));
+        batch.flush(&pg).await.expect("replay");
+        assert_eq!(order_tier(&pg, id).await, ["recent"]);
+        assert_eq!(order_state(&pg, id).await, Some((4, None, QTY)));
+    }
+    assert_eq!(parked_count(&pg, &[id]).await, 0);
+
+    cleanup(&pg, user_id).await;
+}
+
+/// A V3 status frame that arrives before its insert is parked with its user
+/// and applied when the insert lands; a finishing one moves the order.
+#[tokio::test]
+async fn v3_fill_before_insert_is_parked_then_moves_the_order() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let Some(user_id) = make_user(&pg).await else {
+        eprintln!("skip: cannot make_user");
+        return;
+    };
+    let id = order_id(user_id, 1);
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&fill_v3(id, user_id, QTY, FILLED, 0)));
+    batch.flush(&pg).await.expect("flush early fill");
+    assert_eq!(order_tier(&pg, id).await, Vec::<&str>::new());
+    assert_eq!(parked_count(&pg, &[id]).await, 1);
+    let parked_user: Option<i64> =
+        sqlx::query_scalar("SELECT user_id FROM order_parked_updates WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+    assert_eq!(parked_user, Some(user_id));
+
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&upsert(id, user_id, OPEN)));
+    batch.flush(&pg).await.expect("flush insert");
+    assert_eq!(order_tier(&pg, id).await, ["recent"]);
+    assert_eq!(order_state(&pg, id).await, Some((4, None, QTY)));
+    assert_eq!(parked_count(&pg, &[id]).await, 0);
 
     cleanup(&pg, user_id).await;
 }

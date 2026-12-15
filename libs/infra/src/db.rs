@@ -522,6 +522,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/060_tiered_tables.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "061_tiered_cutover",
+        include_str!("../../../migrations/061_tiered_cutover.sql"),
+    )
+    .await?;
     Ok(())
 }
 

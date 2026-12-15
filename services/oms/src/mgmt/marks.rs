@@ -25,7 +25,6 @@ use lightning_domain::{
     symbol_rules::SymbolRules,
 };
 use lightning_transport::pack_str16;
-use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog, MARK_CATALOG_URL_ENV};
 use serde_json::{Value, json};
 
 use super::server::{Ctx, LOG_TARGET, error};
@@ -61,35 +60,8 @@ impl Marks {
         if std::env::var_os("RISK_FEED_GRPC_URL").is_none() {
             return Ok(marks);
         }
-        let ids = if let Some(orders) = orders {
-            orders.approved.listed_instruments().map(|i| i.instrument_id as u16).collect()
-        } else {
-            let url = std::env::var(MARK_CATALOG_URL_ENV)
-                .or_else(|_| std::env::var(CATALOG_URL_ENV))
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "split OMS with a mark feed needs a lightning-data instrument catalog"
-                    )
-                })?;
-            let catalog = InstrumentCatalog::load(&url).await?;
-            marks
-                .releases
-                .keys()
-                .map(|symbol| {
-                    let key = pack_str16(symbol);
-                    let id = catalog.id(&key).ok_or_else(|| {
-                        anyhow::anyhow!("instrument missing from mark catalog: {symbol}")
-                    })?;
-                    // The risk engine is keyed by the process instrument table; the mark slots by the
-                    // catalog. They are the same `symbols.instrument_id`; refuse to start if not.
-                    anyhow::ensure!(
-                        lightning_transport::wire::instruments::id_of(&key) == id,
-                        "instrument id of {symbol} differs between the mark catalog and the instrument table"
-                    );
-                    Ok(id)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?
-        };
+        let orders = orders.ok_or_else(|| anyhow::anyhow!("mark feed requires CATALOG_CONFIG"))?;
+        let ids = orders.approved.listed_instruments().map(|i| i.instrument_id as u16);
         let clock = MarkClock::new(Instant::now(), risk_feed::unix_ms(SystemTime::now()));
         let feed = Arc::new(FeedMarks::new(ids, clock));
         engine

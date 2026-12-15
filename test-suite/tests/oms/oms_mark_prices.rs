@@ -16,7 +16,6 @@ use lightning_infra::db;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-static CONTROL_PORT: common::LazyPort = common::LazyPort::new();
 static MGMT_PORT: common::LazyPort = common::LazyPort::new();
 static FEED_PORT: common::LazyPort = common::LazyPort::new();
 const SYMBOL: &str = "BTC_USDT";
@@ -32,17 +31,19 @@ const MARGIN: i64 = 45 * ONE_USDT;
 fn spawn(
     name: &'static str,
     aeron_dir: &str,
-    control: &str,
     extra: &[(&str, String)],
 ) -> ProcGuard {
     let mut cmd = Command::new(service_bin::path(name));
     cmd.env("DATABASE_URL", pg_url())
         .env("AERON_DIR", aeron_dir)
-        .env("EXCHANGE_ARCHIVE_CONTROL", control)
+        .env("AERON_TRANSPORT", "ipc")
+        .env("PG_WRITER_QUEUE", "16384")
+        .env("PERSIST_QUEUE_CAP", "16384")
         .env("SYMBOLS", SYMBOL)
         .env("OMS_SHARD_COUNT", "2")
         .env("PG_RECONCILE_SECS", "0")
         .env("RUST_LOG", "warn")
+        .env_remove("CATALOG_CONFIG")
         .env_remove("DESK_PUBLIC_MARKET_DATA")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -184,32 +185,21 @@ async fn seeded_user(pg: &PgPool, run: &str) -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run services/liquidator/tests/catalog_risk.py --oms-marks with isolated services"]
 async fn grpc_marks_gate_transfers_out() {
-    let Some(jar) = jar_path() else {
-        eprintln!("skip: aeron-all jar not found");
-        return;
-    };
-    let Some(pg) = db::create_pool_sized(&pg_url(), 4).await.ok() else {
-        eprintln!("skip: no PG");
-        return;
-    };
+    let config = std::env::var("CATALOG_TEST_CONFIG").expect("run services/liquidator/tests/catalog_risk.py --oms-marks");
+    let aeron_dir = std::env::var("AERON_DIR").expect("dedicated Aeron IPC directory");
+    let pg = db::create_pool_sized(&std::env::var("DATABASE_URL").unwrap(), 4).await.unwrap();
     db::run_migrations(&pg).await.expect("migrations");
-    let _drill_guard = DrillGuard::acquire();
-    let Ok(driver) = start_archiving_driver(&jar, CONTROL_PORT.get()) else {
-        eprintln!("skip: cannot start ArchivingMediaDriver");
-        return;
-    };
-    let (aeron_dir, control) = (driver.aeron_dir.clone(), driver.control_channel.clone());
     let run = uuid::Uuid::new_v4().simple().to_string();
     let user = seeded_user(&pg, &run).await;
 
     let _engine = spawn(
         "exchange-engine",
         &aeron_dir,
-        &control,
         &[("ENGINE_IDLE_SPINS", "1000".into())],
     );
-    let _pg_writer = spawn("pg-writer", &aeron_dir, &control, &[]);
+    let _pg_writer = spawn("pg-writer", &aeron_dir, &[]);
     let temp = tempfile::tempdir().unwrap();
     let fixture = temp.path().join("marks.json");
     std::fs::write(&fixture, "[]").unwrap();
@@ -218,28 +208,10 @@ async fn grpc_marks_gate_transfers_out() {
         ("RISK_FEED_GRPC_ADDR", feed_addr.clone()),
         ("RISK_FEED_TEST_MARKS_FILE", fixture.display().to_string()),
     ];
-    let feed = spawn("risk-feed", &aeron_dir, &control, &feed_config);
-    // The catalog must give the id the database gives (the OMS refuses to start otherwise).
-    let instrument_id: i32 = sqlx::query_scalar("SELECT instrument_id_of($1)")
-        .bind(SYMBOL)
-        .fetch_one(&pg)
-        .await
-        .unwrap();
-    let catalog = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let catalog_url = format!("http://{}/api/instruments", catalog.local_addr().unwrap());
-    let (stop_catalog, stopping_catalog) = tokio::sync::oneshot::channel();
-    let catalog = tokio::spawn(async move {
-        let router = axum::Router::new().route("/api/instruments", axum::routing::get(move || async move {
-            axum::Json(json!([{"instrument_id": instrument_id, "symbol": SYMBOL}]))
-        }));
-        axum::serve(catalog, router).with_graceful_shutdown(async {
-            let _ = stopping_catalog.await;
-        }).await.unwrap();
-    });
+    let feed = spawn("risk-feed", &aeron_dir, &feed_config);
     let _oms = spawn(
         "oms",
         &aeron_dir,
-        &control,
         &[
             ("OMS_SHARD_ID", "0".into()),
             ("OMS_GATEWAY_IDS", "7".into()),
@@ -247,7 +219,7 @@ async fn grpc_marks_gate_transfers_out() {
             ("OMS_MGMT_TOKEN", TOKEN.into()),
             ("MARK_STALE_MS", STALE_MS.to_string()),
             ("RISK_FEED_GRPC_URL", format!("http://{feed_addr}")),
-            ("MARK_INSTRUMENT_CATALOG_URL", catalog_url),
+            ("CATALOG_CONFIG", config),
         ],
     );
     let http = reqwest::Client::builder()
@@ -266,7 +238,11 @@ async fn grpc_marks_gate_transfers_out() {
     );
 
     let price_atoms = ENTRY_TICKS * 101 / 100 * 1_000_000;
-    let mut history = vec![json!({"symbol": SYMBOL, "price_atoms": price_atoms})];
+    let mut history = vec![
+        json!({"symbol": SYMBOL, "price_atoms": price_atoms}),
+        json!({"symbol": "ETH_USDT", "price_atoms": 2_000 * ONE_USDT}),
+        json!({"symbol": "SOL_USDT", "price_atoms": 100 * ONE_USDT}),
+    ];
     write_marks(&fixture, &mut history);
     let path = format!("/mgmt/v1/trading-account?user_id={user}");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -295,6 +271,7 @@ async fn grpc_marks_gate_transfers_out() {
     assert_ne!(out["status"], "rejected", "{out}");
 
     let far_price = price_atoms * 2;
+    let disputed_seq = history.len() + 1;
     history.push(json!({"symbol": SYMBOL, "price_atoms": far_price}));
     write_marks(&fixture, &mut history);
     wait_mark(&http, price_atoms, false).await;
@@ -308,7 +285,7 @@ async fn grpc_marks_gate_transfers_out() {
     assert_eq!(reset.status(), reqwest::StatusCode::OK);
     // Replaying the rejected seq and then publishing an unavailable quote
     // leaves the release pending for the next valid positive quote.
-    history.push(json!({"symbol": SYMBOL, "price_atoms": far_price, "source_sequence": 2}));
+    history.push(json!({"symbol": SYMBOL, "price_atoms": far_price, "source_sequence": disputed_seq}));
     history.push(json!({"symbol": SYMBOL, "price_atoms": 0}));
     write_marks(&fixture, &mut history);
     wait_mark(&http, price_atoms, false).await;
@@ -333,7 +310,7 @@ async fn grpc_marks_gate_transfers_out() {
         (&stale["status"], &stale["reject_reason"]),
         (&json!("rejected"), &json!("no_mark_price"))
     );
-    let _reconnected_feed = spawn("risk-feed", &aeron_dir, &control, &feed_config);
+    let _reconnected_feed = spawn("risk-feed", &aeron_dir, &feed_config);
     wait_mark(&http, far_price, true).await;
     // The provider stays responsive with empty deltas. This price must still age out.
     wait_mark(&http, far_price, false).await;
@@ -352,7 +329,5 @@ async fn grpc_marks_gate_transfers_out() {
         .bind(format!("oms_marks_{run}_%"))
         .execute(&pg)
         .await;
-    stop_catalog.send(()).unwrap();
-    catalog.await.unwrap();
     println!("OMS-MARK-PRICES-TEST-RAN");
 }

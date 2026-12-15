@@ -4,6 +4,72 @@ use anyhow::{Context, Result, ensure};
 use lightning_domain::money::{AMOUNT_SCALE, AmountAtoms};
 use lightning_domain::symbol_rules::SymbolRules;
 
+#[derive(serde::Deserialize)]
+pub struct TradingConfig {
+    pub catalog: super::CatalogConfig,
+    pub catalog_worker_capacity: usize,
+    pub trading_catalog_version: u64,
+}
+
+impl TradingConfig {
+    pub async fn approved(&self) -> Result<super::Snapshot> {
+        self.catalog.validate()?;
+        ensure!(
+            self.trading_catalog_version > 0,
+            "pin the approved trading_catalog_version"
+        );
+        ensure!(
+            self.catalog_worker_capacity > 0,
+            "empty catalog worker queue"
+        );
+        super::CatalogClient::download_version(&self.catalog, self.trading_catalog_version).await
+    }
+}
+
+pub fn trading_rules(
+    approved: &super::Snapshot,
+) -> Result<std::collections::BTreeMap<String, SymbolRules>> {
+    approved
+        .listed_instruments()
+        .map(|i| {
+            lightning_domain::symbol_rules::validate_symbol(&i.symbol)
+                .map_err(|_| anyhow::anyhow!("unsupported order symbol {}", i.symbol))?;
+            let r = i.rules.as_ref().context("missing listed rules")?;
+            let grid = TradingGrid::compile(r).with_context(|| i.symbol.clone())?;
+            let rules = grid.symbol_rules(r).with_context(|| i.symbol.clone())?;
+            Ok((i.symbol.clone(), rules))
+        })
+        .collect()
+}
+
+// Only admission limits can change independently of the rules used by fills.
+// Compare the rest exhaustively, including newly added financial fields.
+pub fn trading_compatible(old: &crate::Instrument, next: &crate::Instrument) -> bool {
+    if old.lifecycle != "LISTED"
+        || next.lifecycle != "LISTED"
+        || old.instrument_id != next.instrument_id
+        || old.symbol != next.symbol
+        || old.matcher_instance_id != next.matcher_instance_id
+        || old.risk_tiers != next.risk_tiers
+        || old.underlying_asset_id != next.underlying_asset_id
+        || old.quote_asset_id != next.quote_asset_id
+        || old.price_scale != next.price_scale
+        || old.qty_scale != next.qty_scale
+    {
+        return false;
+    }
+    let (Some(mut base), Some(r)) = (old.rules.clone(), next.rules.as_ref()) else {
+        return false;
+    };
+    base.min_price.clone_from(&r.min_price);
+    base.max_price.clone_from(&r.max_price);
+    base.limit_min_qty.clone_from(&r.limit_min_qty);
+    base.limit_max_qty.clone_from(&r.limit_max_qty);
+    base.market_min_qty.clone_from(&r.market_min_qty);
+    base.market_max_qty.clone_from(&r.market_max_qty);
+    base == *r
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LotRange {
     step: i64,

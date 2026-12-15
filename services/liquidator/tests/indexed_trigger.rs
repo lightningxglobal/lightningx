@@ -16,7 +16,7 @@ impl Drop for Liquidator {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a dedicated Aeron IPC media driver"]
+#[ignore = "requires disposable PostgreSQL, lightning-data and Aeron (catalog_risk.py)"]
 async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_database() {
     let directory = aeron_dir();
     let client = AeronClient::new(&directory).unwrap();
@@ -24,8 +24,10 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let pg = db::create_pool_sized(&database_url, 2).await.unwrap();
     db::run_migrations(&pg).await.unwrap();
-    let btc_id: i32 = sqlx::query_scalar("SELECT instrument_id_of('BTC_USDT')")
-        .fetch_one(&pg).await.unwrap();
+    let config: lightning_catalog::TradingConfig = serde_json::from_slice(
+        &std::fs::read(std::env::var("CATALOG_CONFIG").unwrap()).unwrap()).unwrap();
+    let snapshot = config.approved().await.unwrap();
+    let instruments = liquidator::catalog::InstrumentCatalog::approved(&snapshot).unwrap();
     // Users 5 and 7 belong to owner 1 of 2. User 7 has the lower trigger, so the price index emits it first.
     for (user_id, collateral_atoms) in [(5i64, 6i64), (7, 11)] {
         sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x') ON CONFLICT DO NOTHING")
@@ -44,7 +46,7 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
     }
     let output = RefCell::new(Vec::new());
     let mut orders = client.add_local_subscription(command_channel, batch_stream(1), 4, |bytes| {
-        let batch = LiquidationBatch::decode(bytes).unwrap();
+        let batch = LiquidationBatch::decode_using(bytes, Some(&instruments)).unwrap();
         assert_eq!((batch.owner, batch.owner_epoch, batch.liquidator_epoch), (1, 1, 3));
         output.borrow_mut().extend(batch.commands());
     }).unwrap();
@@ -61,17 +63,6 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
     let server = tokio::spawn(risk_feed::serve_fixture(listener, fixture.clone(), async move {
         let _ = stopping.await;
     }));
-    let catalog = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let catalog_url = format!("http://{}/api/instruments", catalog.local_addr().unwrap());
-    let (stop_catalog, stopping_catalog) = tokio::sync::oneshot::channel();
-    let catalog = tokio::spawn(async move {
-        let router = axum::Router::new().route("/api/instruments", axum::routing::get(move || async move {
-            axum::Json(serde_json::json!([{"instrument_id": btc_id, "symbol": "BTC_USDT"}]))
-        }));
-        axum::serve(catalog, router).with_graceful_shutdown(async {
-            let _ = stopping_catalog.await;
-        }).await.unwrap();
-    });
     use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM};
     use lightning_transport::wire::persist_event::PersistFrame;
     let publisher = client.add_exclusive_publication(PERSIST_CHANNEL, PERSIST_STREAM).unwrap();
@@ -83,7 +74,6 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
         .env("LIQUIDATOR_EPOCH", "3")
         .env("OMS_SHARD_COUNT", "2")
         .env("RISK_FEED_GRPC_URL", url)
-        .env("MARK_INSTRUMENT_CATALOG_URL", catalog_url)
         .env_remove("LIQUIDATOR_RECORD_ADL")
         .spawn().unwrap());
     let symbol = lightning_transport::pack_str16("BTC_USDT");
@@ -120,6 +110,4 @@ async fn a_mark_move_sends_real_oms_batches_for_accounts_loaded_from_the_databas
     drop(process);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
-    stop_catalog.send(()).unwrap();
-    catalog.await.unwrap();
 }

@@ -51,6 +51,19 @@ def stop(process):
     process.wait()
 
 
+def start_broker(stack, broker):
+    port = broker.split(":")[1]
+    rp = docker("run", "-d", "-p", broker + ":" + port, "docker.redpanda.com/redpandadata/redpanda:v24.3.7",
+                   "redpanda", "start", "--mode", "dev-container", "--smp", "1",
+                   "--memory", "512M", "--reserve-memory", "0M", "--kafka-addr", "0.0.0.0:" + port,
+                   "--advertise-kafka-addr", broker, "--set", "redpanda.auto_create_topics_enabled=false")
+    stack.callback(docker, "rm", "-fv", rp)
+    wait(lambda: docker("exec", rp, "rpk", "cluster", "info", "-X", "brokers=" + broker))
+    docker("exec", rp, "rpk", "topic", "create", "catalog.events", "-p", "1", "-r", "1",
+           "-X", "brokers=" + broker)
+    return rp
+
+
 def setup(stack, root):
     def container(*args):
         cid = docker("run", "-d", *args)
@@ -74,15 +87,8 @@ def setup(stack, root):
     pg = container("-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD=" + password,
                    "--tmpfs", "/var/lib/postgresql/data", "postgres:16")
     pg_addr = docker("port", pg, "5432/tcp")
-    port = broker.split(":")[1]
-    rp = container("-p", broker + ":" + port, "docker.redpanda.com/redpandadata/redpanda:v24.3.7",
-                   "redpanda", "start", "--mode", "dev-container", "--smp", "1",
-                   "--memory", "512M", "--reserve-memory", "0M", "--kafka-addr", "0.0.0.0:" + port,
-                   "--advertise-kafka-addr", broker, "--set", "redpanda.auto_create_topics_enabled=false")
+    rp = start_broker(stack, broker)
     wait(lambda: docker("exec", pg, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"))
-    wait(lambda: docker("exec", rp, "rpk", "cluster", "info", "-X", "brokers=" + broker))
-    docker("exec", rp, "rpk", "topic", "create", "catalog.events", "-p", "1", "-r", "1",
-           "-X", "brokers=" + broker)
     config = root / "gateway.json"
 
     def release(version, interval=60000):

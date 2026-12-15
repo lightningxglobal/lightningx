@@ -3,6 +3,7 @@
 
 from decimal import Decimal
 import argparse
+from contextlib import ExitStack
 import asyncio
 import errno
 from dataclasses import asdict, dataclass, replace
@@ -19,7 +20,7 @@ import tempfile
 import time
 from urllib.request import Request, urlopen
 
-from run_gateway_oms_smoke import free_ports, token, wait_for
+from run_gateway_oms_smoke import free_ports, start_trading_catalog, token, wait_for
 
 
 @dataclass(frozen=True)
@@ -229,12 +230,13 @@ async def run_with_idle(probe, env, sensors, log, client_timeout):
 
 def run_case(case, layout, args, directory, aeron_dir):
     gateways = case.gateways or case.shards
-    ports = free_ports(1 + max(gateways, case.shards) + case.shards + 2)
+    ports = free_ports(1 + max(gateways, case.shards) + case.shards + 3)
     pg_port, client_ports = ports[0], ports[1:1 + max(gateways, case.shards)]
-    mgmt_ports = ports[1 + max(gateways, case.shards):-2]
-    data_port, feed_port = ports[-2:]
+    mgmt_ports = ports[1 + max(gateways, case.shards):-3]
+    data_port, feed_port, grpc_port = ports[-3:]
     secret, password = secrets.token_hex(32), secrets.token_hex(20)
     db = f"oms-bench-{secrets.token_hex(5)}"
+    catalog_stack = ExitStack()
     children = []
     spin = "true" if case.spin else "false"
     env = dict(os.environ,
@@ -266,8 +268,7 @@ def run_case(case, layout, args, directory, aeron_dir):
     feed_file = directory / "marks.json"
     if marks_mode:
         env.update(RISK_FEED_GRPC_ADDR=f"127.0.0.1:{feed_port}", RISK_FEED_GRPC_URL=f"http://127.0.0.1:{feed_port}",
-                   RISK_FEED_TEST_MARKS_FILE=str(feed_file), MARK_STALE_MS="3600000",
-                   MARK_INSTRUMENT_CATALOG_URL=f"http://127.0.0.1:{data_port}/api/instruments")
+                   RISK_FEED_TEST_MARKS_FILE=str(feed_file), MARK_STALE_MS="3600000")
     if marks_mode == "liquidator":
         env.update(LIQUIDATOR_DB_URL=env["DATABASE_URL"], LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
                    LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1")
@@ -381,7 +382,7 @@ def run_case(case, layout, args, directory, aeron_dir):
                 """)
         if marks_mode:
             publish_mark(10000)
-            start("lightning-data", args.bin_dir / "lightning-data", DATA_PORT=str(data_port))
+            start_trading_catalog(catalog_stack, start, args.bin_dir / "lightning-data", directory, env, data_port, grpc_port, children)
             wait_for(lambda: ready(data_port), "instrument catalog", children)
             start("risk-feed", args.bin_dir / "risk-feed")
             wait_for(lambda: ready(feed_port), "risk-feed", children)
@@ -514,6 +515,7 @@ def run_case(case, layout, args, directory, aeron_dir):
             except sp.TimeoutExpired:
                 process.kill()
                 process.wait()
+        catalog_stack.close()
         sp.run(["docker", "stop", db], stdout=sp.DEVNULL, check=False)
 
 

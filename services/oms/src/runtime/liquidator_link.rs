@@ -9,7 +9,7 @@ use lightning_transport::aeron::aeron_channels::aeron_dir;
 use lightning_transport::wire::persist_event::{AdlPreparePayload, PersistFrame, pack_str, unpack_str};
 use lightning_transport::wire::ws_sbe::PerpPositionUpdate;
 use liquidator::{MarginMode, Position, wire::AccountFrame};
-use liquidator::catalog::{CATALOG_URL_ENV, InstrumentCatalog};
+use liquidator::catalog::InstrumentCatalog;
 use liquidator::channel::term_channel;
 use liquidator::command::{LiquidationCommand, command_backlog_slots};
 use serde::Deserialize;
@@ -63,31 +63,27 @@ fn configured_symbols(configured: &str) -> Vec<([u8; 16], i64)> {
 pub(super) struct CommandTransport {
     channel: String,
     pub slots: usize,
-    batched: bool,
-    catalog_url: Option<String>,
+    catalog: InstrumentCatalog,
+    policy: crate::catalog::View,
 }
 
 impl CommandTransport {
-    pub fn configured() -> anyhow::Result<Option<Self>> {
+    pub fn configured(orders: Option<&crate::catalog::Orders>) -> anyhow::Result<Option<Self>> {
         let channel = match std::env::var("LIQUIDATOR_COMMAND_CHANNEL") {
             Ok(value) => value,
             Err(std::env::VarError::NotPresent) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         let (channel, term_bytes) = term_channel(&channel)?;
-        let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
-        let catalog_url = match std::env::var(CATALOG_URL_ENV) {
-            Ok(url) => Some(url),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(error) => return Err(error.into()),
-        };
-        anyhow::ensure!(batched || catalog_url.is_none(), "the instrument catalog requires LIQUIDATOR_BATCH_COMMANDS=1");
-        let slots = command_backlog_slots(term_bytes, batched, catalog_url.is_some());
-        Ok(Some(Self { channel, slots, batched, catalog_url }))
+        let orders = orders.ok_or_else(|| anyhow::anyhow!("external liquidation requires CATALOG_CONFIG"))?;
+        let catalog = InstrumentCatalog::approved(&orders.approved)?;
+        let slots = command_backlog_slots(term_bytes, true, true);
+        Ok(Some(Self { channel, slots, catalog, policy: orders.view.clone() }))
     }
 }
 
 pub(super) struct CommandInput {
+    policy: crate::catalog::View,
     pub queue: Arc<crossbeam_queue::ArrayQueue<liquidator::command::LiquidationCommand>>,
     pub ready: Arc<tokio::sync::Notify>,
     pub batched: bool,
@@ -101,22 +97,11 @@ pub(super) struct CommandInput {
 
 impl CommandInput {
     pub async fn start(transport: CommandTransport, shard: u16, count: u16, configured: &str, max_age: Duration) -> anyhow::Result<Self> {
-        let CommandTransport { channel, slots, batched, catalog_url } = transport;
+        let CommandTransport { channel, slots, catalog, policy } = transport;
         let owner_epoch = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
         let decision_epoch = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
         anyhow::ensure!(owner_epoch > 0 && decision_epoch > 0, "invalid liquidator epochs");
         let symbols = configured_symbols(configured);
-        let catalog = match catalog_url {
-            Some(url) => {
-                let catalog = InstrumentCatalog::load(&url).await?;
-                for (symbol, _) in &symbols {
-                    anyhow::ensure!(catalog.id(symbol).is_some(), "instrument missing from catalog: {}",
-                        lightning_transport::wire::persist_event::unpack_str(symbol));
-                }
-                Some(catalog)
-            }
-            None => None,
-        };
         let queue = Arc::new(crossbeam_queue::ArrayQueue::new(slots));
         tracing::info!(shard, slots, payload_bytes = slots * size_of::<LiquidationCommand>(),
             "liquidator command backlog allocated");
@@ -127,12 +112,12 @@ impl CommandInput {
         std::thread::Builder::new().name("liq-command".into()).spawn(move || {
             let run = || -> anyhow::Result<()> {
                 let client = AeronClient::new(&aeron_dir())?;
-                use liquidator::command::{COMMAND_STREAM, LiquidationBatch, LiquidationCommand,
+                use liquidator::command::{LiquidationBatch, LiquidationCommand,
                     MAX_BATCH_RECORDS, batch_stream};
-                let poll_fragments = if batched { 4 } else { 8 };
+                let poll_fragments = 4;
                 // A poll can finish at most one batch per consumed fragment.
-                let required = poll_fragments * if batched { MAX_BATCH_RECORDS } else { 1 };
-                let stream = if batched { batch_stream(shard) } else { COMMAND_STREAM };
+                let required = poll_fragments * MAX_BATCH_RECORDS;
+                let stream = batch_stream(shard);
                 let route = |cmd: LiquidationCommand| {
                     if cmd.owner == shard && cmd.owner_epoch == owner_epoch
                         && cmd.liquidator_epoch == decision_epoch
@@ -142,18 +127,14 @@ impl CommandInput {
                 };
                 let rejected_batch = std::cell::Cell::new(false);
                 let mut sub = client.add_local_subscription(&channel, stream, poll_fragments, |bytes| {
-                    if batched {
-                        if let Some(batch) = LiquidationBatch::decode_using(bytes, catalog.as_ref()) {
-                            if batch.owner == shard && batch.owner_epoch == owner_epoch
-                                && batch.liquidator_epoch == decision_epoch {
-                                batch.commands().for_each(&route);
-                                if batch.unknown_instruments != 0 { rejected_batch.set(true); }
-                            }
-                        } else {
-                            rejected_batch.set(true);
+                    if let Some(batch) = LiquidationBatch::decode_using(bytes, Some(&catalog)) {
+                        if batch.owner == shard && batch.owner_epoch == owner_epoch
+                            && batch.liquidator_epoch == decision_epoch {
+                            batch.commands().for_each(&route);
+                            if batch.unknown_instruments != 0 { rejected_batch.set(true); }
                         }
-                    } else if let Some(command) = LiquidationCommand::decode(bytes) {
-                        route(command);
+                    } else {
+                        rejected_batch.set(true);
                     }
                 })?;
                 ready_tx.send(())?;
@@ -175,7 +156,7 @@ impl CommandInput {
             if let Err(e) = run() { tracing::error!(error = %e, "liquidator command receiver stopped"); }
         })?;
         ready_rx.recv()?;
-        Ok(Self { queue, ready, batched, shard, count, owner_epoch, decision_epoch, symbols, max_age })
+        Ok(Self { policy, queue, ready, batched: true, shard, count, owner_epoch, decision_epoch, symbols, max_age })
     }
 
     pub fn next_before_maintenance(
@@ -208,6 +189,9 @@ impl CommandInput {
         }
         let current = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, cmd.sequence,
             cmd.user_id, None, false)?;
+        if !self.policy.allows_liquidation(&current.positions, &cmd.symbol, false) {
+            return None;
+        }
         let account_version = if after_cancel { current.account_version } else { cmd.account_version };
         let qty_lots = LiquidationCommand { account_version, ..*cmd }
             .rechecked_lots(&current, self.decision_epoch)?;
@@ -384,7 +368,7 @@ impl AdlOwnerCase {
     }
 
     fn recheck(
-        &self, engine: &RiskEngine, symbols: &[([u8; 16], i64)],
+        &self, policy: &crate::catalog::View, engine: &RiskEngine, symbols: &[([u8; 16], i64)],
         shard: u16, epoch: u64, decision_epoch: u64, max_age: Duration,
     ) -> AdlCheck {
         use lightning_domain::risk::PositionSide;
@@ -418,6 +402,9 @@ impl AdlOwnerCase {
             true) else {
             return AdlCheck::Abort;
         };
+        if !policy.allows_liquidation(&account.positions, &symbol, true) {
+            return AdlCheck::Abort;
+        }
         if self.version.parse::<u64>() != Ok(account.account_version) {
             return AdlCheck::Abort;
         }
@@ -533,6 +520,7 @@ pub(super) async fn invalidate_old_adl_preparations(pool: &sqlx::PgPool, shard: 
 }
 
 pub(super) fn start_adl_revalidation(
+    policy: crate::catalog::View,
     pool: Arc<sqlx::PgPool>, engine: Arc<RiskEngine>, locks: Arc<[UserLock]>, user_tx: Arc<UserTxRegistry>,
     shard: u16, count: u16, configured: &str, max_age: Duration,
     pending_orders: Arc<dashmap::DashMap<u64, lightning_transport::OrderMeta>>,
@@ -656,7 +644,7 @@ pub(super) fn start_adl_revalidation(
                 let mut preparation = None;
                 let result = {
                     let Ok(_guard) = user_state_lock(&locks, row.user_id).state.try_lock() else { continue };
-                    let result = row.recheck(&engine, &symbols, shard, epoch, decision_epoch, max_age);
+                    let result = row.recheck(&policy, &engine, &symbols, shard, epoch, decision_epoch, max_age);
                     if let Some(expires_at) = preparation_cut
                         && let AdlCheck::Eligible(projection) = &result
                         && let Some(reservation) = row.reservation()
@@ -808,6 +796,12 @@ mod tests {
             symbol, side: lightning_domain::risk::PositionSide::Long, qty_lots: 2,
         };
         assert_eq!(input.recheck(&engine, &command).unwrap().qty_lots, 2);
+        let mut changed = test_input(symbol);
+        changed.policy = crate::catalog::tests::view("OPEN");
+        assert!(changed.recheck(&engine, &command).is_some());
+        changed.policy = crate::catalog::tests::unapproved();
+        assert!(changed.recheck(&engine, &command).is_none());
+        assert!(changed.recheck_after_cancel(&engine, &command).is_none());
         engine.set_liquidation_blocked(user, true);
         assert_eq!(engine.check_and_reserve_margin(user, 1), Err(lightning_model::OrderReason::AccountRestricted));
 
@@ -927,6 +921,7 @@ mod tests {
 
     fn test_input(symbol: [u8; 16]) -> CommandInput {
         CommandInput {
+            policy: crate::catalog::View::Standalone,
             queue: Arc::new(crossbeam_queue::ArrayQueue::new(1)),
             ready: Arc::new(tokio::sync::Notify::new()),
             batched: true,
@@ -1100,7 +1095,7 @@ mod tests {
             side: 0,
             qty_lots: 1, bankrupt: true };
         let symbols = [(symbol, 1_000_000)];
-        let validate = |case: &AdlOwnerCase| case.recheck(&engine, &symbols, 1, 3, 4, Duration::from_secs(5));
+        let validate = |case: &AdlOwnerCase| case.recheck(&crate::catalog::View::Standalone, &engine, &symbols, 1, 3, 4, Duration::from_secs(5));
         assert_eq!(validate(&case), AdlCheck::Retry);
         engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 90, 1_000_000);
         assert_eq!(validate(&case), AdlCheck::SetPrice(95));
@@ -1153,9 +1148,9 @@ mod tests {
         assert_eq!(validate(&counterparty), AdlCheck::Abort);
         engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 100, 1_000_000);
         assert_eq!(validate(&case), AdlCheck::Abort);
-        assert_eq!(case.recheck(&engine, &symbols, 1, 2, 4, Duration::from_secs(5)), AdlCheck::Retry);
-        assert_eq!(case.recheck(&engine, &symbols, 1, 4, 3, Duration::from_secs(5)), AdlCheck::Retry);
-        assert_eq!(case.recheck(&engine, &symbols, 1, 4, 5, Duration::from_secs(5)), AdlCheck::Abort);
+        assert_eq!(case.recheck(&crate::catalog::View::Standalone, &engine, &symbols, 1, 2, 4, Duration::from_secs(5)), AdlCheck::Retry);
+        assert_eq!(case.recheck(&crate::catalog::View::Standalone, &engine, &symbols, 1, 4, 3, Duration::from_secs(5)), AdlCheck::Retry);
+        assert_eq!(case.recheck(&crate::catalog::View::Standalone, &engine, &symbols, 1, 4, 5, Duration::from_secs(5)), AdlCheck::Abort);
     }
 
     #[test]
@@ -1176,7 +1171,7 @@ mod tests {
             side: 0, qty_lots: 1, bankrupt: true, settlement_price_ticks: None, settlement_plan: None,
         };
         let symbols = [(symbol, 1_000_000)];
-        let validate = |case: &AdlOwnerCase| case.recheck(&engine, &symbols, 1, 3, 4, Duration::from_secs(5));
+        let validate = |case: &AdlOwnerCase| case.recheck(&crate::catalog::View::Standalone, &engine, &symbols, 1, 3, 4, Duration::from_secs(5));
         assert_eq!(validate(&case), AdlCheck::SetPrice(90));
         case.settlement_price_ticks = Some(90);
         assert_eq!(validate(&case), AdlCheck::Eligible(None));

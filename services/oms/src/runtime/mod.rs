@@ -4804,7 +4804,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let db_worker_aeron_tx = aeron_cmd_tx.clone();
 
     let liquidation_transport = if oms_shard.is_some() {
-        liquidator_link::CommandTransport::configured()?
+        liquidator_link::CommandTransport::configured(catalog.as_ref())?
     } else {
         None
     };
@@ -5663,7 +5663,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         state.risk_engine.set_mark_stale_after_ms(crate::mgmt::mark_stale_ms());
         crate::mgmt::start_mark_feed(state.risk_engine.clone(), marks.clone(), liquidation_transport.is_some())?;
         let mark_age = std::time::Duration::from_secs(mark_freeze_threshold_secs);
-        liquidator_link::start_adl_revalidation(state.db.clone(), state.risk_engine.clone(),
+        liquidator_link::start_adl_revalidation(state.catalog.clone(), state.db.clone(), state.risk_engine.clone(),
             user_locks.clone(), state.user_tx.clone(), shard, count, &configured, mark_age,
             state.pending_meta.clone(), open_order_meta.clone(), persist_pub.clone())?;
     }

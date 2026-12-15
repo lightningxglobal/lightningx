@@ -4,13 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+lightning-catalog = { workspace = true, features = ["live"] }
 lightning-domain.workspace = true
 aeron-wrapper.workspace = true
 lightning-transport.workspace = true
 lightning-infra.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 sqlx.workspace = true
 tokio.workspace = true

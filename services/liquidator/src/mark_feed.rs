@@ -9,7 +9,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::delete,
+    routing::{delete, get},
 };
 use lightning_domain::{
     money::AmountAtoms,
@@ -200,12 +200,8 @@ struct Management {
     releases: ReleaseRequests,
 }
 
-async fn release_reference(
-    State(state): State<Management>,
-    headers: HeaderMap,
-    Path(symbol): Path<String>,
-) -> Response {
-    let authorized = headers
+fn authorized(headers: &HeaderMap, state: &Management) -> bool {
+    headers
         .get("authorization")
         .and_then(|header| header.to_str().ok())
         .and_then(|header| header.strip_prefix("Bearer "))
@@ -216,8 +212,15 @@ async fn release_reference(
                     .zip(state.token.bytes())
                     .fold(0, |diff, (a, b)| diff | (a ^ b))
                     == 0
-        });
-    if !authorized {
+        })
+}
+
+async fn release_reference(
+    State(state): State<Management>,
+    headers: HeaderMap,
+    Path(symbol): Path<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if SymbolRules::try_for_symbol(&symbol).is_none() {
@@ -233,6 +236,8 @@ pub fn start(
     catalog: Arc<InstrumentCatalog>,
     snapshots: Arc<MarkSnapshots>,
     clock: MarkClock,
+    sdk: Arc<lightning_catalog::CatalogClient>,
+    trading_version: u64,
 ) -> anyhow::Result<()> {
     let endpoint = risk_feed::Endpoint::from_shared(std::env::var("RISK_FEED_GRPC_URL")?)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -251,6 +256,12 @@ pub fn start(
             releases: releases.clone(),
         };
         let router = Router::new()
+            .route("/mgmt/v1/catalog/status", get(move |State(state): State<Management>, headers: HeaderMap| async move {
+                if !authorized(&headers, &state) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Json(json!({"trading_version": trading_version, "sdk": sdk.status()})).into_response()
+            }))
             .route(
                 "/mgmt/v1/mark-prices/:symbol/reference",
                 delete(release_reference),

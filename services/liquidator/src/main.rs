@@ -6,10 +6,11 @@ use std::time::{Duration, Instant, SystemTime};
 use std::sync::Arc;
 
 use aeron_wrapper::{AeronClient, Error, ExclusivePublisher, Pub};
-use liquidator::catalog::{CATALOG_URL_ENV, MARK_CATALOG_URL_ENV, InstrumentCatalog};
+use liquidator::catalog::{InstrumentCatalog, RiskPolicy};
+use lightning_catalog::{CatalogClient, TradingConfig, WorkerGroup};
 use liquidator::channel::with_term_length;
 use liquidator::persist_intake::{self, AccountBook};
-use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity_using, batch_stream, encode_batch_using};
+use liquidator::command::{COMMAND_STREAM, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, LiquidationCommand, batch_capacity_for, batch_stream, encode_batch_using};
 use liquidator::snapshot_claims::claim_bytes;
 use lightning_transport::aeron::aeron_channels::aeron_dir;
 use liquidator::{Decision, Position, assess, roster::{MarkEvaluation, Roster}, wire::{AccountFrame, MarkFrame}};
@@ -18,12 +19,28 @@ use lightning_domain::risk::{RiskStatus, mark_snapshot::{MarkClock, MarkSnapshot
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_ansi(false).init();
-    let compact = std::env::var(CATALOG_URL_ENV).ok();
-    let catalog_url = compact.clone().or_else(|| std::env::var(MARK_CATALOG_URL_ENV).ok())
-        .ok_or("liquidator needs a lightning-data instrument catalog")?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let catalog = Arc::new(runtime.block_on(InstrumentCatalog::load(&catalog_url))?);
-    drop(runtime);
+    let cfg: TradingConfig = serde_json::from_slice(&std::fs::read(std::env::var("CATALOG_CONFIG")?)?)?;
+    // The SDK continues to service Redpanda and gRPC after the SQL baseline load.
+    let db_runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+    let approved = Arc::new(db_runtime.block_on(cfg.approved())?);
+    let catalog = Arc::new(InstrumentCatalog::approved(&approved)?);
+    for i in approved.listed_instruments() {
+        lightning_catalog::leverage_tiers(i)?;
+    }
+    lightning_domain::symbol_rules::SymbolRules::install_trading_rules(
+        lightning_catalog::trading_rules(&approved)?,
+    )?;
+    lightning_transport::wire::instruments::install_rows(approved.instruments().iter()
+        .map(|i| (i.instrument_id as i32, i.symbol.clone())))
+        .map_err(|e| anyhow::anyhow!("instrument ids: {e}"))?;
+    let reference = approved.clone();
+    let (client_sdk, mut workers) = db_runtime.block_on(CatalogClient::start_with(cfg.catalog, 0, |initial| {
+        WorkerGroup::new(initial, 1, cfg.catalog_worker_capacity, move |latest, _| {
+            Ok(RiskPolicy::compile(&reference, latest))
+        })
+    }))?;
+    let policy = RefCell::new(workers.pop().expect("one liquidation worker"));
+    let client_sdk = Arc::new(client_sdk);
     let max_id = catalog.instruments().map(|(id, _)| id).max().expect("nonempty catalog");
     let marks = Arc::new(MarkSnapshots::new(catalog.instruments().map(|(id, _)| id)));
     let visible_marks = RefCell::new(vec![None::<MarkSnapshot>; usize::from(max_id) + 1]);
@@ -31,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Arc::new(AeronClient::new(&aeron_dir())?);
     let mut output = match std::env::var("LIQUIDATOR_COMMAND_CHANNEL") {
         Ok(channel) => Some(CommandOutput::open(&client, &with_term_length(&channel)?,
-            compact.map(|_| Arc::clone(&catalog)))?),
+            Some(Arc::clone(&catalog)))?),
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
     };
@@ -76,7 +93,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let roster = RefCell::new(roster);
     let retry_ioc = RefCell::new(BTreeSet::new());
     let terminal_iocs = RefCell::new(BTreeMap::new());
+    let paused = RefCell::new(Paused::new());
+    let mut recovering = Paused::new();
     let propose_ioc = |frame: &AccountFrame, position: &Position, status, now, epoch| {
+        if !policy.borrow().current().allows(&frame.positions, &position.symbol, false) {
+            paused.borrow_mut().insert((frame.user_id, position.symbol), frame.account_version);
+            return;
+        }
         // Decide ADL on the complete owner roster before replacing a terminal IOC.
         if recorder.is_some() && status == RiskStatus::Bankruptcy {
             if let Some(remainder) = position.liquidation_remainder {
@@ -94,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         command.sequence = next_command_sequence.replace(next_command_sequence.get() + 1);
         outbound.borrow_mut().push(command);
     };
-    mark_feed::start(Arc::clone(&catalog), Arc::clone(&marks), clock)?;
+    mark_feed::start(Arc::clone(&catalog), Arc::clone(&marks), clock, client_sdk.clone(), approved.version())?;
     let adl_dirty = Cell::new(true);
     let last_adl_sweep_ms = Cell::new(0);
     // One account changed (or was loaded): judge it against the quotes held, keep the indexes current.
@@ -135,7 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         adl_dirty.set(true);
     };
     // ADL pairs from the account state as currently held; run after changes and on a short timer.
-    let run_adl = |now: Instant| {
+    let run_adl = |now: Instant, book: &AccountBook| {
         let mut roster = roster.borrow_mut();
         let Some(roster) = roster.as_mut() else { return };
         if !((recorder.is_some() || shadow) && marks.online()) { return; }
@@ -156,7 +179,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut retry_ioc = retry_ioc.borrow_mut();
         retry_ioc.clear();
-        if let Some((pairs, accounts)) = roster.ready() {
+        if let Some((mut pairs, accounts)) = roster.ready() {
+            pairs.retain(|pair| [pair.bankrupt.user_id, pair.counterparty.user_id].into_iter().all(|id|
+                book.get(id).is_some_and(|a| policy.borrow().current().allows(&a.positions, &pair.symbol, true))));
             if let Some(recorder) = &recorder {
                 {
                     let paired: HashSet<_> = pairs.iter().map(|pair| (pair.bankrupt.owner,
@@ -194,14 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let count = owner_count.ok_or("liquidator needs OMS_SHARD_COUNT to know whose accounts it holds")?;
     let db_url = std::env::var("LIQUIDATOR_DB_URL").map_err(|_| "liquidator needs LIQUIDATOR_DB_URL")?;
-    // One worker: start-up reads the baseline on a spawned task while this thread keeps draining the stream.
-    let db_runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let pool = db_runtime.block_on(sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&db_url))?;
-    // The persist frames name an instrument by id; the `symbols` table maps it back.
-    let instruments = db_runtime.block_on(lightning_infra::db::load_instrument_rows(&pool))?;
-    let instrument_count = lightning_transport::wire::instruments::install_rows(instruments)
-        .map_err(|e| anyhow::anyhow!("instrument ids: {e}"))?;
-    tracing::info!(instrument_count, "liquidator instrument ids loaded from the database");
     let symbols: Vec<([u8; 16], i64)> = catalog.instruments().map(|(_, symbol)| {
         let name = String::from_utf8_lossy(&symbol).trim_end_matches('\0').to_owned();
         (symbol, lightning_domain::symbol_rules::SymbolRules::for_symbol(&name).notional_scale)
@@ -242,10 +260,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         adl_dirty.set(true);
     }
+    // Include baseline proposals in the first policy change's queue recheck.
+    if let Some(output) = output.as_mut() {
+        output.enqueue(outbound.borrow_mut().drain(..))?;
+    }
     let mut last_adl_run = Instant::now();
     loop {
         client.do_work();
         persist.do_work();
+        if policy.borrow_mut().poll() {
+            adl_dirty.set(true);
+            if let Some(recorder) = &recorder {
+                recorder.publish(Vec::new());
+            }
+            if let Some(output) = output.as_mut() {
+                for (_, queue) in &mut output.owners {
+                    queue.recheck(policy.borrow().current(), &book, &mut paused.borrow_mut());
+                }
+                recovering.append(&mut paused.borrow_mut());
+            }
+        }
         let mut feed_work = false;
         marks.drain_changes(|id| {
             feed_work = true;
@@ -287,7 +321,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let now = Instant::now();
         // At most every 100 ms: every account event marks ADL dirty, and each run walks every account.
         if now.duration_since(last_adl_run) >= Duration::from_millis(100) {
-            run_adl(now);
+            if let Some(epoch) = output_epoch {
+                let quotes = visible_marks.borrow();
+                retry_paused(&mut recovering, &book, |symbol| {
+                    quotes[usize::from(catalog.id(symbol)?)].and_then(|m| m.eligible_price(clock.timestamp(now), quote_ttl_ms))
+                }, |a, p, status| {
+                    propose_ioc(a, p, status, now, epoch);
+                    !paused.borrow().contains_key(&(a.user_id, p.symbol))
+                });
+            }
+            run_adl(now, &book);
             last_adl_run = now;
         }
         let sent = if let Some(output) = output.as_mut() {
@@ -329,8 +372,7 @@ impl CommandOutput {
     fn open(client: &AeronClient, channel: &str, catalog: Option<Arc<InstrumentCatalog>>) -> anyhow::Result<Self> {
         let epoch: u64 = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
         anyhow::ensure!(epoch > 0, "LIQUIDATOR_EPOCH must be positive");
-        let batched = std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
-        anyhow::ensure!(batched || catalog.is_none(), "the compact instrument catalog requires LIQUIDATOR_BATCH_COMMANDS=1");
+        let batched = catalog.is_some() || std::env::var("LIQUIDATOR_BATCH_COMMANDS").as_deref() == Ok("1");
         let count = if batched {
             let count = std::env::var("OMS_SHARD_COUNT")?.parse::<u16>()?;
             anyhow::ensure!((1..=100).contains(&count), "invalid OMS_SHARD_COUNT");
@@ -343,7 +385,7 @@ impl CommandOutput {
             let stream = if batched { batch_stream(owner) } else { COMMAND_STREAM };
             let publication = client.add_exclusive_publication(channel, stream)?;
             let payload = publication.max_payload_length();
-            anyhow::ensure!(if batched { batch_capacity_using(payload, catalog.is_some()) > 0 }
+            anyhow::ensure!(if batched { batch_capacity_for(payload, catalog.as_deref()) > 0 }
                 else { payload >= liquidator::command::COMMAND_BYTES },
                 "Aeron claim cannot hold a liquidation command");
             owners.push((publication, PendingCommands::default()));
@@ -408,7 +450,54 @@ impl From<LiquidationCommand> for PendingCommandKey {
     }
 }
 
+type Paused = BTreeMap<(i64, [u8; 16]), u64>;
+
+// A price crossing is consumed once. Reassess only deferred candidates until
+// OMS advances their account version or the position is healthy again.
+fn retry_paused(
+    candidates: &mut Paused, book: &AccountBook,
+    price: impl Fn(&[u8; 16]) -> Option<i64>,
+    mut propose: impl FnMut(&AccountFrame, &Position, RiskStatus) -> bool,
+) {
+    candidates.retain(|&(user, symbol), version| {
+        let Some(account) = book.get(user) else { return false };
+        if account.account_version != *version { return false; }
+        let mut frame = account.duplicate();
+        for position in &mut frame.positions {
+            position.mark_ticks = price(&position.symbol);
+        }
+        let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol) else { return false };
+        if p.mark_ticks.is_none() || (p.mode == liquidator::MarginMode::Cross &&
+            frame.positions.iter().any(|other| other.mode == liquidator::MarginMode::Cross && other.mark_ticks.is_none())) {
+            return true;
+        }
+        for decision in assess(frame.cash_atoms, &frame.positions) {
+            if let Decision::Liquidate { symbol: target, status } = decision {
+                if target == symbol {
+                    return propose(&frame, p, status);
+                }
+            }
+        }
+        false
+    });
+}
+
 impl PendingCommands {
+    fn recheck(&mut self, policy: &RiskPolicy, book: &AccountBook, paused: &mut Paused) {
+        self.order.retain(|cmd| {
+            let keep = book.get(cmd.user_id).is_some_and(|a| {
+                if a.account_version != cmd.account_version { return false; }
+                if policy.allows(&a.positions, &cmd.symbol, false) { return true; }
+                paused.insert((cmd.user_id, cmd.symbol), cmd.account_version);
+                false
+            });
+            if !keep {
+                self.pending.remove(&(*cmd).into());
+            }
+            keep
+        });
+    }
+
     fn push(&mut self, command: LiquidationCommand, batched: bool) {
         if batched {
             if command.owner_epoch < self.owner_epoch {
@@ -438,7 +527,7 @@ impl PendingCommands {
             let Some(first) = self.order.front().copied() else { break };
             let (result, count, sent_records) = if batched {
                 let (records, _) = self.order.as_slices();
-                let count = batch_capacity_using(message_bytes, catalog.is_some()).min(records.len());
+                let count = batch_capacity_for(message_bytes, catalog).min(records.len());
                 let batch = encode_batch_using(&records[..count], &mut wire, catalog)
                     .ok_or_else(|| anyhow::anyhow!("invalid liquidation batch"))?;
                 let result = if batch.records == 0 { Ok(()) } else { send(&wire[..batch.bytes]) };
@@ -496,6 +585,38 @@ mod tests {
         assert!(adl_changed(Some(renewed), marks.read(1).unwrap(), 1111, 1115, 100));
     }
 
+
+    #[test]
+    fn blocked_crossing_survives_backpressure_and_a_late_oms_without_another_tick() {
+        use liquidator::{MarginMode, baseline::Baseline};
+        let symbol = [1; 16];
+        let position = Position {
+            symbol, mode: MarginMode::Isolated { collateral_atoms: 6 }, side: lightning_domain::risk::PositionSide::Long,
+            qty_lots: 1, entry_ticks: 100, cost_atoms: Some(100), initial_margin_atoms: None,
+            notional_scale: 1_000_000, mark_ticks: Some(100), maintenance_atoms: 4,
+            liquidation_remainder: None, bankruptcy_ticks: None,
+        };
+        let frame = AccountFrame {
+            owner: 0, owner_epoch: 1, sequence: 1, user_id: 7, trading_account_no: 0,
+            account_version: 20, cash_atoms: 100, used_margin_atoms: Some(6), positions: vec![position],
+        };
+        let command = LiquidationCommand::new(&frame, &frame.positions[0], 3);
+        let book = AccountBook::new(1, 1, vec![], Baseline {
+            checkpoints: BTreeMap::new(), accounts: BTreeMap::from([(7, frame)]), isolated: HashSet::new(),
+        });
+        let mut queue = PendingCommands::default();
+        queue.push(command, true);
+        let mut paused = Paused::new();
+        queue.recheck(&RiskPolicy::default(), &book, &mut paused);
+        assert!(queue.order.is_empty() && queue.pending.is_empty());
+        assert_eq!(paused.len(), 1);
+        let mut sent = vec![];
+        for price in [90, 90, 100] {
+            retry_paused(&mut paused, &book, |_| Some(price), |a, p, _| { sent.push((a.user_id, p.mark_ticks)); true });
+        }
+        assert_eq!(sent, [(7, Some(90)), (7, Some(90))]);
+        assert!(paused.is_empty());
+    }
 
     #[test]
     fn a_blocked_oms_keeps_all_distinct_liquidations_and_others_can_publish() {

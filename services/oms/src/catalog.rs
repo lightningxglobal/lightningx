@@ -3,11 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
 use lightning_catalog::{
-    CatalogClient, CatalogConfig, Handler, Snapshot, TradingGrid, Worker, WorkerGroup,
+    CatalogClient, Handler, Snapshot, TradingConfig, TradingGrid, Worker, WorkerGroup,
 };
 use lightning_domain::{money::AmountAtoms, symbol_rules::SymbolRules};
 use lightning_model::OrderReason;
-use std::collections::BTreeMap;
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -19,6 +18,7 @@ struct Entry {
 }
 
 pub(crate) struct Directory {
+    risk: liquidator::catalog::RiskPolicy,
     version: u64,
     pending: Vec<String>,
     symbols: HashMap<String, u16>,
@@ -40,7 +40,7 @@ impl Directory {
             }
             if !approved
                 .instrument(id)
-                .is_some_and(|old| compatible(old, i))
+                .is_some_and(|old| lightning_catalog::trading_compatible(old, i))
             {
                 pending.push(i.symbol.clone());
                 continue;
@@ -69,6 +69,7 @@ impl Directory {
             });
         }
         Ok(Self {
+            risk: liquidator::catalog::RiskPolicy::compile(approved, snapshot),
             version: snapshot.version(),
             pending,
             symbols,
@@ -110,32 +111,6 @@ impl Directory {
     }
 }
 
-// Only admission limits can change independently of the rules used by fills.
-// Compare the rest exhaustively, including newly added financial fields.
-fn compatible(old: &lightning_catalog::Instrument, next: &lightning_catalog::Instrument) -> bool {
-    if old.lifecycle != "LISTED"
-        || old.symbol != next.symbol
-        || old.matcher_instance_id != next.matcher_instance_id
-        || old.risk_tiers != next.risk_tiers
-        || old.underlying_asset_id != next.underlying_asset_id
-        || old.quote_asset_id != next.quote_asset_id
-        || old.price_scale != next.price_scale
-        || old.qty_scale != next.qty_scale
-    {
-        return false;
-    }
-    let (Some(mut base), Some(r)) = (old.rules.clone(), next.rules.as_ref()) else {
-        return false;
-    };
-    base.min_price.clone_from(&r.min_price);
-    base.max_price.clone_from(&r.max_price);
-    base.limit_min_qty.clone_from(&r.limit_min_qty);
-    base.limit_max_qty.clone_from(&r.limit_max_qty);
-    base.market_min_qty.clone_from(&r.market_min_qty);
-    base.market_max_qty.clone_from(&r.market_max_qty);
-    base == *r
-}
-
 pub(crate) type OrderWorker = Worker<Arc<Directory>>;
 
 #[derive(Clone, Default)]
@@ -147,6 +122,19 @@ pub(crate) enum View {
 }
 
 impl View {
+    pub(crate) fn allows_liquidation(
+        &self,
+        positions: &[liquidator::Position],
+        symbol: &[u8; 16],
+        adl: bool,
+    ) -> bool {
+        match self {
+            Self::Standalone => true,
+            Self::Shared(view) => view.load().risk.allows(positions, symbol, adl),
+            Self::Local(table) => table.risk.allows(positions, symbol, adl),
+        }
+    }
+
     pub(crate) fn check(
         &self,
         symbol: &str,
@@ -180,13 +168,6 @@ fn directories(
         Ok(shared.load_full())
     })?;
     Ok((group, (view, workers)))
-}
-
-#[derive(serde::Deserialize)]
-struct Config {
-    catalog: CatalogConfig,
-    catalog_worker_capacity: usize,
-    trading_catalog_version: u64,
 }
 
 /// The legacy desk uses a single table. Split OMS uses the approved
@@ -287,23 +268,13 @@ impl Orders {
         let Some(path) = std::env::var_os("CATALOG_CONFIG") else {
             return Ok(None);
         };
-        let cfg: Config = serde_json::from_slice(&std::fs::read(path)?)?;
-        ensure!(
-            cfg.trading_catalog_version > 0,
-            "pin the approved trading_catalog_version"
-        );
-        let approved = Arc::new(
-            CatalogClient::download_version(&cfg.catalog, cfg.trading_catalog_version).await?,
-        );
-        let mut terms = BTreeMap::new();
+        let cfg: TradingConfig = serde_json::from_slice(&std::fs::read(path)?)?;
+        let approved = Arc::new(cfg.approved().await?);
+        let terms = lightning_catalog::trading_rules(&approved)?;
         let mut fees = HashMap::new();
         for i in approved.listed_instruments() {
-            lightning_domain::symbol_rules::validate_symbol(&i.symbol)
-                .map_err(|_| anyhow::anyhow!("unsupported order symbol {}", i.symbol))?;
             let r = i.rules.as_ref().context("missing listed rules")?;
             let grid = TradingGrid::compile(r).with_context(|| i.symbol.clone())?;
-            let rules = grid.symbol_rules(r).with_context(|| i.symbol.clone())?;
-            terms.insert(i.symbol.clone(), rules);
             fees.insert(
                 i.symbol.clone(),
                 grid.fees_e6
@@ -334,6 +305,15 @@ impl Orders {
 pub(crate) mod tests {
     use super::*;
     use lightning_catalog::{Asset, Catalog, Instrument, Rules};
+
+    pub(crate) fn unapproved() -> View {
+        let approved = snapshot(1, "OPEN");
+        let mut next = snapshot(2, "OPEN").catalog().clone();
+        next.instruments[0].rules.as_mut().unwrap().default_leverage = Some(5);
+        View::Local(Arc::new(
+            Directory::compile(&Snapshot::new(next).unwrap(), &approved).unwrap(),
+        ))
+    }
 
     pub(crate) fn view(mode: &str) -> View {
         let initial = snapshot(1, mode);

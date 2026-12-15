@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the two-gateway/two-OMS order route against isolated test services."""
 
+from contextlib import ExitStack
 import asyncio
 import base64
 from decimal import Decimal
@@ -32,6 +33,26 @@ def free_ports(count):
     finally:
         for sock in sockets:
             sock.close()
+
+
+def start_trading_catalog(stack, start, binary, directory, env, http_port, grpc_port, children, **overrides):
+    addr = f"127.0.0.1:{grpc_port}"
+    from catalog_fixture import start_broker
+    broker = f"127.0.0.1:{free_ports(1)[0]}"
+    start_broker(stack, broker)
+    env.pop("CATALOG_CONFIG", None)
+    start("lightning-data", binary, DATA_ADDR=f"127.0.0.1:{http_port}", DATA_CATALOG_GRPC_ADDR=addr, **overrides)
+
+    def ready():
+        with socket.create_connection(("127.0.0.1", grpc_port), .2):
+            return True
+
+    wait_for(ready, "catalog gRPC", children)
+    path = directory / "trading-catalog.json"
+    path.write_text(json.dumps(dict(trading_catalog_version=1, catalog_worker_capacity=64,
+        catalog=dict(grpc_endpoints=["http://" + addr],
+                     redpanda=dict(brokers=[broker], topic="catalog.events")))))
+    env["CATALOG_CONFIG"] = str(path.resolve())
 
 
 def token(secret, uid):
@@ -167,10 +188,11 @@ def main():
     deposit_secret = secrets.token_hex(32)
     mgmt_token = secrets.token_hex(32)
     password = secrets.token_hex(20)
-    db_port, admin0, admin1, gateway7, gateway8, mgmt0, mgmt1, data_port, feed_port = free_ports(9)
+    db_port, admin0, admin1, gateway7, gateway8, mgmt0, mgmt1, data_port, feed_port, grpc_port = free_ports(10)
     feed_file = output / "marks.json"
     history = []
     container = f"oms-smoke-{secrets.token_hex(5)}"
+    catalog_stack = ExitStack()
     child_processes = []
     env = dict(os.environ,
         DATABASE_URL=f"postgres://oms:{password}@127.0.0.1:{db_port}/matching",
@@ -338,18 +360,6 @@ def main():
                            ('ETH_USDT', 'ETH', 'USDT', TRUE, 2)
                     ON CONFLICT (symbol) DO UPDATE SET active=TRUE, instrument_id=EXCLUDED.instrument_id
                 """)
-            start("lightning-data", binaries / "lightning-data", DATA_PORT=str(data_port))
-            wait_for(lambda: ready(data_port, "/api/instruments"), "instrument catalog", child_processes)
-            catalog_url = f"http://127.0.0.1:{data_port}/api/instruments"
-            env["MARK_INSTRUMENT_CATALOG_URL"] = catalog_url
-            if compact_liquidation:
-                with urlopen(catalog_url, timeout=2) as response:
-                    assert json.load(response) == [
-                        {"instrument_id": 1, "symbol": "BTC_USDT"},
-                        {"instrument_id": 2, "symbol": "ETH_USDT"},
-                        {"instrument_id": 3, "symbol": "SOL_USDT"},
-                    ]
-                env.update(LIQUIDATOR_BATCH_COMMANDS="1", LIQUIDATOR_INSTRUMENT_CATALOG_URL=catalog_url)
         if os.environ.get("OMS_SMOKE_FUNDING_TEST") == "1":
             subprocess.run(
                 ["cargo", "test", "--offline", "--test", "pg_store_flush",
@@ -426,6 +436,35 @@ def main():
                     VALUES (instrument_id_of('BTC_USDT'), 11, 7, 1, 1, 0, 0, 8, 0, 1, 0, 1, 1000000, 9900,
                         '{"price_ticks":9900,"bankrupt":{},"counterparty":{}}');
                 """)
+        if not legacy:
+            # Seed the scenario's fees before lightning-data freezes the first catalog version.
+            adl = adl_price or no_liquidity or stale_adl_owner
+            admin = f"127.0.0.1:{free_ports(1)[0]}"
+            overrides = dict(DATA_MGMT_ADDR=admin, DATA_MGMT_TOKEN=mgmt_token) if adl else {}
+            start_trading_catalog(catalog_stack, start, binaries / "lightning-data", output, env,
+                                  data_port, grpc_port, child_processes, **overrides)
+            if adl:
+                item = json.loads(sql("SELECT definition FROM instruments WHERE instrument_id=instrument_id_of('BTC_USDT')"))
+                rules = item["rules"]
+                rules["adl_enabled"] = True
+                req = Request(f"http://{admin}/api/pri/v1/admin/instruments/{item['instrument_id']}/rules", method="PUT",
+                              data=json.dumps(rules).encode(), headers={"Authorization": f"Bearer {mgmt_token}",
+                                                                      "Content-Type": "application/json"})
+                with urlopen(req, timeout=2) as response:
+                    version = json.load(response)["version"]
+                path = Path(env["CATALOG_CONFIG"])
+                config = json.loads(path.read_text())
+                config["trading_catalog_version"] = version
+                path.write_text(json.dumps(config))
+            wait_for(lambda: ready(data_port, "/api/instruments"), "instrument catalog", child_processes)
+            catalog_url = f"http://127.0.0.1:{data_port}/api/instruments"
+            if compact_liquidation:
+                with urlopen(catalog_url, timeout=2) as response:
+                    assert json.load(response) == [
+                        {"instrument_id": 1, "symbol": "BTC_USDT"},
+                        {"instrument_id": 2, "symbol": "ETH_USDT"},
+                        {"instrument_id": 3, "symbol": "SOL_USDT"},
+                    ]
         start("engine", binaries / "exchange-engine")
         if legacy:
             start("desk-server", binaries / "desk-server", DESK_ID="0", DESK_PORT=str(gateway7))
@@ -1074,6 +1113,7 @@ def main():
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        catalog_stack.close()
         subprocess.run(["docker", "stop", container], stdout=subprocess.DEVNULL, check=False)
 
 

@@ -636,7 +636,7 @@ Account- and transfer-related settings (not a complete list).
 |---|---|---|
 | `DESK_PUBLIC_MARKET_DATA` | `desk-server`, `oms` | `1` or `true`: subscribe to depth (a single desk consumes trades either way). Its mid is the single desk's mark-price feed; split OMS marks come from `RISK_FEED_GRPC_URL` |
 | `RISK_FEED_GRPC_URL` | `oms`, `liquidator` | Direct gRPC mark feed endpoint |
-| `MARK_INSTRUMENT_CATALOG_URL` | `oms`, `liquidator` | lightning-data `/api/instruments` URL for mark slots. The existing compact-command catalog setting also supplies it |
+| `CATALOG_CONFIG` | `oms`, `liquidator` | JSON file for the shared Catalog SDK. Required for gRPC marks and external liquidation. Pin the same trading version in both services. See [services/oms/README.md](services/oms/README.md) and [services/liquidator/README.md](services/liquidator/README.md). |
 | `MARK_STALE_MS` | `oms`, `liquidator` | Maximum eligible mark age measured from the provider's observation. Default `30000` |
 | `RISK_FEED_RPC_TIMEOUT_MS` | `oms`, `liquidator` | Feed connection and request timeout. Default `500` |
 | `LIQUIDATOR_DB_URL` | `liquidator` | PostgreSQL URL the liquidator reads its start-up state from (cash, positions, margin mode, pg-writer checkpoints). After that it follows the OMS's persist events (stream 30) and applies whatever it receives |

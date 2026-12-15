@@ -7,20 +7,24 @@ pub(super) async fn handle_tickers(State(s): State<AppState>) -> impl IntoRespon
     let rows = sqlx::query(
         "SELECT s.symbol,
                 COALESCE(
-                  MAX(t.price) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours'),
+                  MAX(t.price) FILTER (WHERE t.created_at >= date_trunc('minute', NOW()) - INTERVAL '1439 minutes'),
                   MAX(t.price)
                 ) AS high_24h,
                 COALESCE(
-                  MIN(t.price) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours'),
+                  MIN(t.price) FILTER (WHERE t.created_at >= date_trunc('minute', NOW()) - INTERVAL '1439 minutes'),
                   MIN(t.price)
                 ) AS low_24h,
                 COALESCE(
-                  SUM(t.quantity) FILTER (WHERE t.created_at > NOW() - INTERVAL '24 hours'),
-                  SUM(t.quantity)
+                  SUM(t.quantity) FILTER (WHERE t.created_at >= date_trunc('minute', NOW()) - INTERVAL '1439 minutes'),
+                  0
                 ) AS vol_24h,
+                COALESCE(
+                  SUM(t.price * t.quantity) FILTER (WHERE t.created_at >= date_trunc('minute', NOW()) - INTERVAL '1439 minutes'),
+                  0
+                ) AS quote_volume,
                 (SELECT price FROM trades t2 WHERE t2.instrument_id = s.instrument_id ORDER BY created_at DESC LIMIT 1) AS last_price,
                 COALESCE(
-                  (SELECT price FROM trades t3 WHERE t3.instrument_id = s.instrument_id AND t3.created_at > NOW() - INTERVAL '24 hours' ORDER BY created_at ASC LIMIT 1),
+                  (SELECT price FROM trades t3 WHERE t3.instrument_id = s.instrument_id AND t3.created_at >= date_trunc('minute', NOW()) - INTERVAL '1439 minutes' ORDER BY created_at ASC LIMIT 1),
                   (SELECT price FROM trades t4 WHERE t4.instrument_id = s.instrument_id ORDER BY created_at ASC LIMIT 1)
                 ) AS open_24h
          FROM symbols s
@@ -49,6 +53,7 @@ pub(super) async fn handle_tickers(State(s): State<AppState>) -> impl IntoRespon
                         "high":   r.get::<Option<f64>, _>("high_24h"),
                         "low":    r.get::<Option<f64>, _>("low_24h"),
                         "volume": r.get::<Option<f64>, _>("vol_24h"),
+                        "quote_volume": r.get::<f64, _>("quote_volume"),
                         "change": change,
                     })
                 })
@@ -147,17 +152,46 @@ pub(super) async fn handle_agg_trades(
         _ => "1 second",
     };
 
+    aggregate_trades(&s, &q.symbol, bin_width, limit, "").await
+}
+
+// Only complete minutes are authoritative. The gateway refreshes the startup
+// minute after the clock crosses the live boundary.
+pub(super) async fn handle_ticker_minutes(
+    State(s): State<AppState>,
+    QueryParams(q): QueryParams<AggTradesQuery>,
+) -> impl IntoResponse {
+    aggregate_trades(
+        &s,
+        &q.symbol,
+        "1 minute",
+        1440,
+        "AND created_at >= date_trunc('minute', NOW()) - INTERVAL '24 hours'
+         AND created_at < date_trunc('minute', NOW())",
+    )
+    .await
+}
+
+async fn aggregate_trades(
+    s: &AppState,
+    symbol: &str,
+    bin_width: &'static str,
+    limit: i64,
+    time_filter: &'static str,
+) -> axum::response::Response {
     let sql = format!(
         "SELECT
            extract(epoch FROM date_bin('{bin}', created_at, TIMESTAMPTZ '2000-01-01'))::bigint AS time,
-           (array_agg(price ORDER BY created_at ASC))[1]  AS open,
+           (array_agg(price ORDER BY created_at ASC, trade_id ASC))[1]  AS open,
            max(price)                                      AS high,
            min(price)                                      AS low,
-           (array_agg(price ORDER BY created_at DESC))[1] AS close,
+           (array_agg(price ORDER BY created_at DESC, trade_id DESC))[1] AS close,
            sum(quantity)                                   AS volume,
+           sum(price * quantity)                           AS quote_volume,
            count(*)::bigint                                AS trade_count
          FROM trades
          WHERE instrument_id = (SELECT instrument_id FROM symbols WHERE symbol = $1)
+           {time_filter}
          GROUP BY date_bin('{bin}', created_at, TIMESTAMPTZ '2000-01-01')
          ORDER BY time DESC
          LIMIT $2",
@@ -165,7 +199,7 @@ pub(super) async fn handle_agg_trades(
     );
 
     let rows = sqlx::query(&sql)
-        .bind(&q.symbol)
+        .bind(symbol)
         .bind(limit)
         .fetch_all(s.db.as_ref())
         .await;
@@ -184,6 +218,7 @@ pub(super) async fn handle_agg_trades(
                         "low":         r.get::<f64, _>("low"),
                         "close":       r.get::<f64, _>("close"),
                         "volume":      r.get::<f64, _>("volume"),
+                        "quote_volume": r.get::<f64, _>("quote_volume"),
                         "trade_count": r.get::<i64, _>("trade_count"),
                     })
                 })

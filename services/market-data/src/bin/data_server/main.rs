@@ -31,6 +31,7 @@ fn router(state: AppState) -> Router {
         .route("/api/funding-samples", get(funding::samples))
         .route("/api/klines", get(handle_klines))
         .route("/api/agg-trades", get(handle_agg_trades))
+        .route("/api/ticker-minutes", get(handle_ticker_minutes))
         .route("/api/market-trades", get(handle_market_trades))
         .with_state(state)
 }

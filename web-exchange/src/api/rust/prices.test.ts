@@ -48,3 +48,32 @@ it('streams partial funding, preserving zero and negative rates and missing pred
   send()
   expect(marketFrameFromWire(onRaw.mock.calls[1]?.[0])).toMatchObject({ value: { predicted: null } })
 })
+
+it('keeps 24h turnover consistent across REST and live ticker updates', async () => {
+  const { catalog, tickers } = await import('./market')
+  const symbol = 'BTC_USDT'
+  const instrument = {
+    symbol, instrument_id: 1, price_scale: 2, qty_scale: 3, lifecycle: 'LISTED', trading_mode: 'OPEN',
+    rules: { tick_size: '0.01', limit_min_qty: '0.001', limit_qty_step: '0.001' },
+  }
+  const tick = { symbol, last: 140, change: 40, high: 140, low: 100, volume: 4, quote_volume: 520.12345 }
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ instruments: [instrument] }))
+    .mockResolvedValueOnce(Response.json([tick])))
+  try {
+    await catalog()
+    const [row] = await tickers()
+    expect(row?.ticker?.quoteVolume).toEqual({ value: 52012345n, scale: 5 })
+    const b = new ArrayBuffer(57)
+    const v = new DataView(b)
+    v.setUint8(0, 22)
+    new Uint8Array(b, 1, 8).set(new TextEncoder().encode(symbol))
+    const fields = [140, 40, 140, 100, 4, 520.12345]
+    fields.forEach((x, i) => v.setFloat64(9 + i * 8, x, true))
+    const onRaw = vi.fn()
+    dispatchMarket(b, { onFrame: vi.fn(), onStatus: vi.fn(), onRaw, url: () => '' })
+    expect(onRaw).toHaveBeenCalledWith({ channel: 'ticker.BTC_USDT', rustTicker: row?.ticker })
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})

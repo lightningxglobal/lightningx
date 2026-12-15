@@ -69,6 +69,7 @@ interface Tick {
   high: number
   low: number
   volume: number
+  quote_volume?: number | null
 }
 function ticker(row: Tick, s: SymbolInfo): Ticker24h | null {
   if (row.last === null) return null
@@ -79,7 +80,7 @@ function ticker(row: Tick, s: SymbolInfo): Ticker24h | null {
     low: dec(row.low),
     volume: dec(row.volume, s.qtyScale),
     changePct: { value: BigInt(Math.round(row.change * 1e6)), scale: 6 },
-    quoteVolume: null,
+    quoteVolume: row.quote_volume == null ? null : dec(row.quote_volume, s.priceScale + s.qtyScale),
     open: null,
     change: null,
   }
@@ -199,7 +200,11 @@ export function dispatchMarket(b: ArrayBuffer, sink: WsClientOptions) {
   const f = (i: number) => v.getFloat64(i, true)
   const symbol = s.symbol
   if (type === 22) {
-    const value = ticker({ symbol, last: f(9), change: f(17), high: f(25), low: f(33), volume: f(41) }, s)
+    if (b.byteLength < 49) return
+    const value = ticker({
+      symbol, last: f(9), change: f(17), high: f(25), low: f(33), volume: f(41),
+      quote_volume: b.byteLength >= 57 ? f(49) : null,
+    }, s)
     sink.onRaw?.({ channel: 'ticker.' + symbol, rustTicker: value })
   } else if (type === 23 && v.getUint8(9) === 1) {
     const row = candle({ time: v.getBigUint64(17, true), open: f(25), high: f(33), low: f(41), close: f(49), volume: f(57) }, s)

@@ -1,13 +1,15 @@
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) struct LiveBucket {
+    #[serde(rename = "time")]
     pub(crate) start: i64,
     pub(crate) open: f64,
     pub(crate) high: f64,
     pub(crate) low: f64,
     pub(crate) close: f64,
     pub(crate) volume: f64,
+    pub(crate) quote_volume: f64,
     pub(crate) trade_count: u64,
 }
 
@@ -20,6 +22,7 @@ impl LiveBucket {
             low: price,
             close: price,
             volume: qty,
+            quote_volume: price * qty,
             trade_count: 1,
         }
     }
@@ -33,6 +36,7 @@ impl LiveBucket {
         }
         self.close = price;
         self.volume += qty;
+        self.quote_volume += price * qty;
         self.trade_count += 1;
     }
 }
@@ -44,6 +48,7 @@ pub(crate) struct LiveSymbolMarketData {
     pub(crate) high_24h: f64,
     pub(crate) low_24h: f64,
     pub(crate) volume_24h: f64,
+    pub(crate) quote_volume_24h: f64,
     pub(crate) kline_1m: Option<LiveBucket>,
     pub(crate) agg_1s: Option<LiveBucket>,
     pub(crate) agg_5s: Option<LiveBucket>,
@@ -90,6 +95,7 @@ impl LiveSymbolMarketData {
             }
             let old = self.window_24h.pop_front().unwrap();
             self.volume_24h -= old.volume;
+            self.quote_volume_24h -= old.quote_volume;
             if old.high == self.high_24h || old.low == self.low_24h {
                 recalc = true;
             }
@@ -100,6 +106,7 @@ impl LiveSymbolMarketData {
         if self.window_24h.is_empty() {
             // Drop the float residue left by repeated subtraction.
             self.volume_24h = 0.0;
+            self.quote_volume_24h = 0.0;
         }
     }
 
@@ -132,35 +139,29 @@ impl LiveSymbolMarketData {
             self.low_24h = price;
         }
         self.volume_24h += qty;
+        self.quote_volume_24h += price * qty;
     }
 
     /// Replace the part of the window before `live_from_1m` with history.
     /// A minute seen live but missing from history is kept.
-    pub(crate) fn apply_history(&mut self, now_secs: i64, live_from_1m: i64, bars_1m: &[Bar]) {
+    pub(crate) fn apply_history(&mut self, now_secs: i64, live_from_1m: i64, bars_1m: &[LiveBucket]) {
         let cutoff = now_secs - 86_400;
         let mut merged: VecDeque<LiveBucket> = VecDeque::new();
         let mut live = self.window_24h.iter().peekable();
         for bar in bars_1m {
-            if bar.time >= live_from_1m || bar.time <= cutoff {
+            if bar.start >= live_from_1m || bar.start <= cutoff {
                 continue;
             }
-            while let Some(b) = live.next_if(|b| b.start < bar.time) {
+            while let Some(b) = live.next_if(|b| b.start < bar.start) {
                 merged.push_back(*b);
             }
-            live.next_if(|b| b.start == bar.time);
-            merged.push_back(LiveBucket {
-                start: bar.time,
-                open: bar.open,
-                high: bar.high,
-                low: bar.low,
-                close: bar.close,
-                volume: bar.volume,
-                trade_count: 0,
-            });
+            live.next_if(|b| b.start == bar.start);
+            merged.push_back(*bar);
         }
         merged.extend(live);
         self.window_24h = merged;
         self.volume_24h = self.window_24h.iter().map(|b| b.volume).sum();
+        self.quote_volume_24h = self.window_24h.iter().map(|b| b.quote_volume).sum();
         self.recalc_extremes();
         self.prune_24h(now_secs);
     }
@@ -183,7 +184,9 @@ impl LiveMarketData {
         let state = self.by_symbol.entry(symbol.to_string()).or_default();
         let (change, high, low, volume, kline, agg_1s, agg_5s) = state.ingest(ts_secs, price, qty);
         [
-            ws_sbe::encode_ticker(symbol, price, change, high, low, volume),
+            ws_sbe::encode_ticker_with_quote(
+                symbol, price, change, high, low, volume, state.quote_volume_24h,
+            ),
             ws_sbe::encode_kline(
                 symbol,
                 1,
@@ -228,7 +231,7 @@ impl LiveMarketData {
         symbol: &str,
         now_secs: i64,
         live_from_1m: i64,
-        bars_1m: &[Bar],
+        bars_1m: &[LiveBucket],
     ) -> Option<Vec<u8>> {
         let state = self.by_symbol.entry(symbol.to_string()).or_default();
         state.apply_history(now_secs, live_from_1m, bars_1m);
@@ -239,13 +242,14 @@ impl LiveMarketData {
         } else {
             0.0
         };
-        Some(ws_sbe::encode_ticker(
+        Some(ws_sbe::encode_ticker_with_quote(
             symbol,
             last,
             change,
             state.high_24h,
             state.low_24h,
             state.volume_24h,
+            state.quote_volume_24h,
         ))
     }
 }
@@ -276,9 +280,11 @@ mod tests {
     const SYM: &str = "BTC_USDT";
     const T0: i64 = 60_000_000;
 
-    fn bar(time: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Bar {
-        Bar {
-            time,
+    fn bar(time: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> LiveBucket {
+        LiveBucket {
+            start: time,
+            trade_count: 2,
+            quote_volume: 49.0,
             open,
             high,
             low,
@@ -292,7 +298,7 @@ mod tests {
         ws_sbe::decode_ticker_for_rest(&frames[0]).unwrap()
     }
 
-    fn history(m: &mut LiveMarketData, bars: &[Bar]) -> Option<serde_json::Value> {
+    fn history(m: &mut LiveMarketData, bars: &[LiveBucket]) -> Option<serde_json::Value> {
         m.apply_history(SYM, T0, T0, bars)
             .map(|f| ws_sbe::decode_ticker_for_rest(&f).unwrap())
     }
@@ -307,6 +313,17 @@ mod tests {
         ingest(&mut m, T0, 100.0, 1.0);
         let t = ingest(&mut m, T0 + 90, 150.0, 2.0);
         assert_eq!(stats(&t), [150.0, 150.0, 100.0, 3.0, 50.0]);
+    }
+
+    #[test]
+    fn ticker_sums_trade_notional_and_expires_it_with_volume() {
+        let mut m = LiveMarketData::default();
+        ingest(&mut m, T0, 100.0, 1.0);
+        let t = ingest(&mut m, T0 + 1, 140.0, 3.0);
+        assert_eq!(t["quote_volume"], 520.0);
+        let t = ingest(&mut m, T0 + 86400, 120.0, 2.0);
+        assert_eq!(t["volume"], 2.0);
+        assert_eq!(t["quote_volume"], 240.0);
     }
 
     #[test]
@@ -329,6 +346,7 @@ mod tests {
         ingest(&mut m, T0 - 30, 10.0, 1.0);
         let t = history(&mut m, &[bar(T0 - 60, 8.0, 12.0, 8.0, 10.0, 5.0)]).unwrap();
         assert_eq!(stats(&t), [10.0, 12.0, 8.0, 5.0, 25.0]);
+        assert_eq!(t["quote_volume"], 49.0);
         assert_eq!(m.by_symbol[SYM].window_24h.len(), 1);
     }
 

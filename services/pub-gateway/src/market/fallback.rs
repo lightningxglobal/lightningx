@@ -71,6 +71,17 @@ impl Fallback {
             .await?)
     }
 
+    pub(crate) async fn ticker_minutes(&self, symbol: &str) -> anyhow::Result<Vec<LiveBucket>> {
+        let r = self
+            .client
+            .get(format!("{}/api/ticker-minutes", self.base_url))
+            .query(&[("symbol", symbol)])
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(r.json().await?)
+    }
+
     pub(crate) async fn tickers(&self) -> anyhow::Result<serde_json::Value> {
         let r = self
             .client
@@ -148,6 +159,12 @@ pub(crate) mod mock {
     pub(crate) async fn serve(m: Mock) -> String {
         let app = Router::new()
             .route("/api/klines", get(klines))
+            .route("/api/ticker-minutes", get(|| async {
+                Json(serde_json::json!([{
+                    "time":60,"open":2,"high":2,"low":2,"close":2,
+                    "volume":3,"quote_volume":6,"trade_count":1
+                }]))
+            }))
             .route("/api/tickers", get(tickers))
             .with_state(m);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

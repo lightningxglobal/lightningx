@@ -442,7 +442,7 @@ pub fn encode_ticker(
     low: f64,
     volume: f64,
 ) -> Vec<u8> {
-    let mut v = Vec::with_capacity(49);
+    let mut v = Vec::with_capacity(57);
     v.push(TICKER_MSG);
     v.extend_from_slice(&pack8(symbol));
     v.extend_from_slice(&last.to_le_bytes());
@@ -451,6 +451,21 @@ pub fn encode_ticker(
     v.extend_from_slice(&low.to_le_bytes());
     v.extend_from_slice(&volume.to_le_bytes());
     v
+}
+
+/// Public ticker extends the 49-byte prefix with quote turnover at offset 49.
+pub fn encode_ticker_with_quote(
+    symbol: &str,
+    last: f64,
+    change: f64,
+    high: f64,
+    low: f64,
+    volume: f64,
+    quote_volume: f64,
+) -> Vec<u8> {
+    let mut frame = encode_ticker(symbol, last, change, high, low, volume);
+    frame.extend_from_slice(&quote_volume.to_le_bytes());
+    frame
 }
 
 /// KLINE_MSG = 23
@@ -711,9 +726,10 @@ pub fn decode_ticker_for_rest(buf: &[u8]) -> Option<serde_json::Value> {
     let high = f64::from_le_bytes(buf[25..33].try_into().ok()?);
     let low = f64::from_le_bytes(buf[33..41].try_into().ok()?);
     let volume = f64::from_le_bytes(buf[41..49].try_into().ok()?);
+    let quote_volume = buf.get(49..57).map(|b| f64::from_le_bytes(b.try_into().unwrap()));
     Some(
         serde_json::json!({ "symbol": symbol, "last": last, "change": change,
-                             "high": high, "low": low, "volume": volume }),
+                             "high": high, "low": low, "volume": volume, "quote_volume": quote_volume }),
     )
 }
 

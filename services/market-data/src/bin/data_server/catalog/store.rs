@@ -134,6 +134,8 @@ pub async fn bootstrap(db: &PgPool) -> Result<()> {
                 market_min_qty: step,
                 min_notional: Some(s.min_notional.to_string()),
                 default_leverage: Some(s.default_leverage as u32),
+                maintenance_rate_bps: Some(s.maintenance_rate_bps as u32),
+                margin_call_rate_bps: Some(s.margin_call_rate_bps as u32),
                 limit_price_band_bps: Some(s.price_band_bps),
                 maker_fee_bps: Some(maker.unwrap_or(maker_default).to_string()),
                 taker_fee_bps: Some(taker.unwrap_or(taker_default).to_string()),

@@ -309,6 +309,7 @@ pub(crate) async fn note_interrupted_children(
 /// untriggered in PG, and the caller puts the trigger back in its book.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn inject_trigger_order(
+    catalog: &crate::catalog::View,
     pool: &std::sync::Arc<sqlx::PgPool>,
     engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     cmd_tx: &Option<std::sync::Arc<crate::runtime::PriorityOrders>>,
@@ -326,6 +327,11 @@ pub(crate) async fn inject_trigger_order(
 ) -> bool {
     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
     use lightning_transport::OrderMeta;
+    // The book may have been halted or its limits changed since placement.
+    if let Err(reason) = catalog.check(symbol, price_ticks, qty_lots, false) {
+        close_unsent(pool, trigger_id, reason).await;
+        return false;
+    }
     // The child order's created_at: when the OMS fired the trigger.
     let fired_ms = crate::runtime::now_ms();
     // Recovered rows can be in a symbol this build does not list: such a
@@ -756,6 +762,7 @@ mod pg_tests {
         let rules = btc();
         let pending = Arc::new(DashMap::new());
         let back_to_book = inject_trigger_order(
+            &crate::catalog::View::Standalone,
             &Arc::new(pg.clone()),
             &engine,
             &Some(Arc::new(crate::runtime::PriorityOrders::new(1))),
@@ -801,10 +808,9 @@ mod pg_tests {
         assert_eq!(holder, (2, 2, None), "the existing row is untouched");
     }
 
-    /// A market trigger firing with no mark is rejected / no_mark_price,
+    /// A market trigger firing with no mark is rejected,
     /// reserves nothing and gets no child; a closed row is never reopened.
-    #[tokio::test]
-    async fn refusal_closes_parent_as_rejected() {
+    async fn check_refusal(catalog: crate::catalog::View, reason: OrderReason) {
         let Some(pg) = try_pg().await else {
             println!("skip: no PostgreSQL");
             return;
@@ -816,6 +822,7 @@ mod pg_tests {
         engine.initialize_account(user, 1_000 * ONE_USDT);
         let rules = btc();
         inject_trigger_order(
+            &catalog,
             &Arc::new(pg.clone()),
             &engine,
             &None,
@@ -842,11 +849,21 @@ mod pg_tests {
         let after = status_reason(&pg, trigger).await;
         cleanup(&pg, user).await;
 
-        assert_eq!(parent, Some((6, Some(37))), "rejected / no_mark_price");
+        assert_eq!(parent, Some((6, Some(i16::from(reason.code())))), "rejected");
         assert_eq!(child_row, None);
         assert_eq!(engine.account_view(user).unwrap().order_margin, 0);
         assert!(!cancelled);
-        assert_eq!(after, Some((6, Some(37))), "never reopened or overwritten");
+        assert_eq!(after, Some((6, Some(i16::from(reason.code())))), "never reopened or overwritten");
+    }
+
+    #[tokio::test]
+    async fn refusal_closes_parent_as_rejected() {
+        check_refusal(crate::catalog::View::Standalone, OrderReason::NoMarkPrice).await;
+    }
+
+    #[tokio::test]
+    async fn halt_after_placement_prevents_trigger_child_and_margin_reservation() {
+        check_refusal(crate::catalog::tests::view("HALTED"), OrderReason::InstrumentNotTrading).await;
     }
 
     /// Recovery picks the pending child of a fired trigger with no

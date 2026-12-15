@@ -1,5 +1,6 @@
 //! Order management: order entry, risk, positions and the gateway link.
 
+mod catalog;
 pub mod conn;
 pub mod entry;
 pub mod exchange_config;

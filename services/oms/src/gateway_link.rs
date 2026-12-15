@@ -157,13 +157,15 @@ struct Session {
 
 type OrderOwner = Arc<dyn Fn(i64, u64) -> bool + Send + Sync>;
 
-pub async fn start(
+pub(crate) async fn start(
     config: Config,
     state: AppState,
     is_owner: OrderOwner,
     mgmt: crate::mgmt::MgmtQueues,
     multi_partition: bool,
+    catalog_workers: Option<Vec<crate::catalog::OrderWorker>>,
 ) -> Result<()> {
+    let mut workers = catalog_workers.map(Vec::into_iter);
     let replies = Arc::new(ArrayQueue::new(REPLY_QUEUE));
     let subscriptions = Arc::new(DashMap::new());
     let mut rest = crate::entry::rest::rest_router(state.clone());
@@ -228,6 +230,7 @@ pub async fn start(
         let queue = Arc::new(ArrayQueue::new(COMMANDS_PER_WORKER));
         commands.push(queue.clone());
         let worker_state = state.clone();
+        let catalog = workers.as_mut().map(|w| w.next().expect("one directory per worker"));
         let replies = replies.clone();
         let is_owner = is_owner.clone();
         let subscriptions = subscriptions.clone();
@@ -240,6 +243,7 @@ pub async fn start(
             .spawn(move || {
                 runtime.block_on(run_worker(
                     worker_state,
+                    catalog,
                     queue,
                     replies,
                     is_owner,
@@ -645,7 +649,8 @@ async fn settle(
 }
 
 async fn run_worker(
-    state: AppState,
+    mut state: AppState,
+    mut catalog: Option<crate::catalog::OrderWorker>,
     commands: Arc<ArrayQueue<Packet>>,
     replies: Arc<ArrayQueue<QueuedReply>>,
     is_owner: OrderOwner,
@@ -662,7 +667,19 @@ async fn run_worker(
 ) {
     let mut sessions = HashMap::<SessionKey, Session>::new();
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
+    if let Some(worker) = &catalog {
+        state.catalog = crate::catalog::View::Local(worker.current().clone());
+    }
     loop {
+        if let Some(worker) = &mut catalog {
+            if let Some(version) = worker.next_version() {
+                // Drop this reference before the worker returns the old directory
+                // to the SDK for reclamation on its background task.
+                state.catalog = crate::catalog::View::Standalone;
+                worker.poll_at(version);
+                state.catalog = crate::catalog::View::Local(worker.current().clone());
+            }
+        }
         let packet = commands.pop();
         // After the pop: a note REST posted before this command arrived is
         // in the map before the command is handled.

@@ -228,6 +228,7 @@ pub struct AppState {
     pub funding_view: Arc<DashMap<String, (i64, i64, i64)>>,
     /// Runtime exchange controls (T2 ops console): halt/fees per symbol,
     /// mutated by admin endpoints without a restart.
+    pub(crate) catalog: crate::catalog::View,
     pub exchange_config: Arc<crate::exchange_config::ExchangeConfig>,
     /// Per-symbol trigger books (S5). REST inserts/cancels; the desk's
     /// trigger task pops due entries on mark moves. parking_lot::Mutex —
@@ -297,6 +298,7 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         rate_limiter: Arc::new(crate::entry::rate_limit::SharedRateLimiter::new(None, None)),
         persist_pub: Some(Arc::new(crossbeam_queue::ArrayQueue::new(64))),
         funding_view: Arc::new(DashMap::new()),
+        catalog: Default::default(),
         exchange_config: crate::exchange_config::ExchangeConfig::new(),
         trigger_books: Arc::new(DashMap::new()),
         write_pool: Arc::new(crate::conn::write_actor::WriteActorPool::new()),

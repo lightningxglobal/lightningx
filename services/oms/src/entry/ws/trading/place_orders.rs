@@ -129,6 +129,11 @@ pub(super) async fn ws_place_orders(
         if !state.valid_symbols.is_empty() && !state.valid_symbols.contains(&symbol) {
             rej!(OrderReason::InvalidSymbol);
         }
+        if let Err(reason) = state.catalog.check(
+            &symbol, order.shape.price_ticks, order.shape.quantity_lots, false,
+        ) {
+            rej!(reason);
+        }
         if state.exchange_config.is_halted(&symbol) {
             rej!(OrderReason::InstrumentNotTrading);
         }

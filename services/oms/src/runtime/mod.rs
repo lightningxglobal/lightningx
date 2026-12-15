@@ -1367,6 +1367,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_halt_blocks_single_and_batch_before_margin_reservation() {
+        let mut state = margin_state(7, 1_000);
+        state.catalog = crate::catalog::tests::view("HALTED");
+        let locks = crate::gateway_link::new_user_locks();
+        let reply = oms_command(&state, &locks, 7, BUY).await;
+        assert_eq!(reply, Some(lightning_transport::wire::ws_sbe::encode_order_rejected(
+            OrderReason::InstrumentNotTrading, Some(&c1()),
+        )));
+        let batch = format!(
+            r#"{{"type":"place_orders","batch_id":"b1","orders":[{}]}}"#,
+            BUY.replace(r#""type":"place_order","#, ""),
+        );
+        oms_command(&state, &locks, 7, &batch).await;
+        assert!(state.aeron_cmd_tx.is_empty());
+        assert!(state.pending_meta.is_empty());
+        assert_eq!(order_margin(&state, 7), 0);
+    }
+
+    #[tokio::test]
     async fn ws_batch_reserves_trading_margin_and_leaves_the_wallet_alone() {
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
@@ -3721,6 +3740,7 @@ mod tests {
         .await
         .unwrap();
         inject_trigger_order(
+            &crate::catalog::View::Standalone,
             &Arc::new(pg.clone()),
             &engine,
             &Some(Arc::new(PriorityOrders::new(1))),
@@ -4250,8 +4270,15 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let external_funding = oms.is_some() && std::env::var_os("FUNDING_CONFIG").is_some();
     // Order, funding, ADL, mark and depth paths look up every configured
     // symbol with SymbolRules::for_symbol: refuse to start without rules.
-    let configured =
-        std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string());
+    let mut catalog = match &oms {
+        Some(config) => crate::catalog::Orders::start(config.worker_count()).await?,
+        None => None,
+    };
+    let configured = match &catalog {
+        Some(c) => c.approved.listed_instruments()
+            .map(|i| i.symbol.as_str()).collect::<Vec<_>>().join(","),
+        None => std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string()),
+    };
     if let Some(symbol) = lightning_domain::symbol_rules::first_unlisted(
         configured
             .split(',')
@@ -4301,12 +4328,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let pool = db::create_pool(&database_url).await?;
     db::run_migrations(&pool).await?;
     // The persist frames name an instrument by id: every configured symbol needs one.
-    let instrument_rows = db::load_instrument_rows(&pool).await?;
+    let instrument_rows = match &catalog {
+        Some(c) => c.approved.instruments().iter()
+            .map(|i| (i.instrument_id as i32, i.symbol.clone())).collect(),
+        None => db::load_instrument_rows(&pool).await?,
+    };
     lightning_transport::wire::instruments::install_rows(instrument_rows)
         .map_err(|e| anyhow::anyhow!("instrument ids: {e}"))?;
     for symbol in configured.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         anyhow::ensure!(
-            lightning_transport::wire::instruments::ensure(&lightning_transport::wire::persist_event::pack_str(symbol)) != 0,
+            lightning_transport::wire::instruments::id_of(&lightning_transport::wire::persist_event::pack_str(symbol)) != 0,
             "SYMBOLS lists {symbol:?}, which has no symbols.instrument_id"
         );
     }
@@ -4380,7 +4411,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     // (independent) redis-writer consumer keeps Redis L1 in sync.
     let risk_engine = lightning_domain::risk::RiskEngine::new();
     let marks = Arc::new(if oms.is_some() {
-        crate::mgmt::Marks::load(&configured, &risk_engine).await?
+        crate::mgmt::Marks::load(&configured, &risk_engine, catalog.as_ref()).await?
     } else {
         crate::mgmt::Marks::new(&configured)
     });
@@ -4641,8 +4672,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
 
     // Per-symbol order publishers: each symbol routes to its own Aeron stream so the
     // matching threads never share a stream and there is zero HOL blocking between symbols.
-    let symbols_env =
-        std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string());
+    let symbols_env = &configured;
     let order_client = if oms_mode {
         Arc::new(AeronClient::new(&aeron_dir())?)
     } else {
@@ -5021,9 +5051,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         Option<Arc<crate::risk::index_price::IndexAggregator>>,
         Arc<std::sync::atomic::AtomicU64>,
     ) = {
-        let symbols: Vec<String> = std::env::var("SYMBOLS")
-            .unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string())
-            .split(',')
+        let symbols: Vec<String> = configured.split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
@@ -5075,11 +5103,16 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     }
 
     // ── T2: runtime exchange controls (halt/fees), hydrated from PG ───
-    let exchange_config = crate::exchange_config::ExchangeConfig::new();
-    match exchange_config.hydrate(&pool).await {
-        Ok(n) => tracing::info!("exchange_config hydrated: {n} symbol control row(s)"),
-        Err(e) => tracing::warn!("exchange_config hydrate failed: {e}"),
-    }
+    let exchange_config = if let Some(c) = &mut catalog {
+        crate::exchange_config::ExchangeConfig::from_catalog(std::mem::take(&mut c.fees))
+    } else {
+        let exchange_config = crate::exchange_config::ExchangeConfig::new();
+        match exchange_config.hydrate(&pool).await {
+            Ok(n) => tracing::info!("exchange_config hydrated: {n} symbol control row(s)"),
+            Err(e) => tracing::warn!("exchange_config hydrate failed: {e}"),
+        }
+        exchange_config
+    };
 
     // ── S5: trigger-order books (hydrated + fired by the task below,
     //    after AppState exists so it can reach the cmd queue) ───────────
@@ -5106,9 +5139,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(60);
-        let symbols: Vec<String> = std::env::var("SYMBOLS")
-            .unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string())
-            .split(',')
+        let symbols: Vec<String> = configured.split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
@@ -5257,6 +5288,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         persist_pub: Some(persist_pub.clone()),
         funding_view: funding_view.clone(),
         trigger_books: trigger_books.clone(),
+        catalog: catalog.as_ref().map(|c| c.view.clone()).unwrap_or_default(),
         exchange_config: exchange_config.clone(),
         write_pool: Arc::new(crate::conn::write_actor::WriteActorPool::new()),
         read_pool,
@@ -5653,9 +5685,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let persist_pub_tick = persist_pub.clone();
         let user_tx_tick = state.user_tx.clone();
         let user_locks_tick = user_locks.clone();
-        let symbols_tick: Vec<String> = std::env::var("SYMBOLS")
-            .unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string())
-            .split(',')
+        let symbols_tick: Vec<String> = configured.split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
@@ -6016,6 +6046,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let pool_t = state.db.clone();
         let runtime_meta_t = open_order_meta.clone();
         let books = trigger_books.clone();
+        let trigger_catalog = state.catalog.clone();
         let engine_t = state.risk_engine.clone();
         let cmd_tx_t = state.liq_cmd_tx.clone();
         let next_id_t = state.next_order_id.clone();
@@ -6090,6 +6121,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             let oid =
                                 next_id_t.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
                             let back_to_book = inject_trigger_order(
+                                &trigger_catalog,
                                 &pool_t,
                                 &engine_t,
                                 &cmd_tx_t,
@@ -6134,6 +6166,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
         crate::gateway_link::start(
             config.clone(), state.clone(), is_owner, mgmt.clone(), persist_config.multi_partition(),
+            catalog.as_mut().map(|c| std::mem::take(&mut c.workers)),
         ).await?;
         crate::mgmt::start(config, state, mgmt, database_url, marks)?;
         tokio::signal::ctrl_c().await?;

@@ -1760,6 +1760,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "lightning-catalog",
  "lightning-domain",
  "lightning-infra",
  "lightning-matching-core",

@@ -2,7 +2,12 @@ use crate::money::{AMOUNT_SCALE, AmountAtoms};
 use lightning_matching_core::order::{Side, TimeInForce};
 use lightning_model::OrderReason;
 
-#[derive(Debug, Clone, Copy)]
+/// Immutable economic terms of the approved trading version. A lifecycle
+/// update must not change the cost of an order already on the book.
+static TRADING_RULES: std::sync::OnceLock<std::collections::BTreeMap<String, SymbolRules>> =
+    std::sync::OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SymbolRules {
     pub price_tick: f64,
     pub quantity_step: f64,
@@ -134,9 +139,19 @@ impl SymbolRules {
         }
     }
 
+    /// Install before spawning workers. No database or SDK lookup on a fill.
+    pub fn install_trading_rules(
+        rules: std::collections::BTreeMap<String, Self>,
+    ) -> anyhow::Result<()> {
+        TRADING_RULES.set(rules).map_err(|_| anyhow::anyhow!("trading rules already installed"))
+    }
+
     /// Rules of a listed symbol, `None` for any other (no panic, no
     /// test-build default).
     pub fn try_for_symbol(symbol: &str) -> Option<Self> {
+        if let Some(table) = TRADING_RULES.get() {
+            return table.get(symbol).copied();
+        }
         Some(match symbol {
             "BTC_USDT" => Self {
                 price_tick: 0.01,

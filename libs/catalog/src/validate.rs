@@ -135,6 +135,11 @@ pub fn rules(i: &Instrument) -> Result<()> {
     {
         ensure!(decimal(cap)? > 0, "quantity caps must be positive");
     }
+    if let (Some(mm), Some(call)) = (r.maintenance_rate_bps, r.margin_call_rate_bps) {
+        ensure!((1..=10_000).contains(&mm) && (mm..=10_000).contains(&call), "invalid margin rates");
+    } else {
+        ensure!(r.maintenance_rate_bps.is_none() && r.margin_call_rate_bps.is_none(), "incomplete margin rates");
+    }
     let leverage = r.default_leverage.unwrap_or(1);
     ensure!(
         leverage > 0 && leverage <= r.max_leverage.unwrap_or(u32::MAX),

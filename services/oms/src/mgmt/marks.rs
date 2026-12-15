@@ -34,6 +34,7 @@ pub(crate) use lightning_domain::risk::mark_policy::mark_stale_ms;
 
 #[derive(Default)]
 pub(crate) struct Marks {
+    pub(super) catalog: Option<crate::catalog::Monitor>,
     releases: BTreeMap<String, AtomicU64>,
     feed: Option<Arc<FeedMarks>>,
 }
@@ -41,6 +42,7 @@ pub(crate) struct Marks {
 impl Marks {
     pub(crate) fn new(configured: &str) -> Self {
         Self {
+            catalog: None,
             releases: configured
                 .split(',')
                 .map(str::trim)
@@ -51,36 +53,43 @@ impl Marks {
         }
     }
 
-    pub(crate) async fn load(configured: &str, engine: &RiskEngine) -> anyhow::Result<Self> {
+    pub(crate) async fn load(
+        configured: &str, engine: &RiskEngine, orders: Option<&crate::catalog::Orders>,
+    ) -> anyhow::Result<Self> {
         let mut marks = Self::new(configured);
+        marks.catalog = orders.map(crate::catalog::Orders::monitor);
         if std::env::var_os("RISK_FEED_GRPC_URL").is_none() {
             return Ok(marks);
         }
-        let url = std::env::var(MARK_CATALOG_URL_ENV)
-            .or_else(|_| std::env::var(CATALOG_URL_ENV))
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "split OMS with a mark feed needs a lightning-data instrument catalog"
-                )
-            })?;
-        let catalog = InstrumentCatalog::load(&url).await?;
-        let ids = marks
-            .releases
-            .keys()
-            .map(|symbol| {
-                let key = pack_str16(symbol);
-                let id = catalog.id(&key).ok_or_else(|| {
-                    anyhow::anyhow!("instrument missing from mark catalog: {symbol}")
+        let ids = if let Some(orders) = orders {
+            orders.approved.listed_instruments().map(|i| i.instrument_id as u16).collect()
+        } else {
+            let url = std::env::var(MARK_CATALOG_URL_ENV)
+                .or_else(|_| std::env::var(CATALOG_URL_ENV))
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "split OMS with a mark feed needs a lightning-data instrument catalog"
+                    )
                 })?;
-                // The risk engine is keyed by the process instrument table; the mark slots by the
-                // catalog. They are the same `symbols.instrument_id`; refuse to start if not.
-                anyhow::ensure!(
-                    lightning_transport::wire::instruments::id_of(&key) == id,
-                    "instrument id of {symbol} differs between the mark catalog and the instrument table"
-                );
-                Ok(id)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            let catalog = InstrumentCatalog::load(&url).await?;
+            marks
+                .releases
+                .keys()
+                .map(|symbol| {
+                    let key = pack_str16(symbol);
+                    let id = catalog.id(&key).ok_or_else(|| {
+                        anyhow::anyhow!("instrument missing from mark catalog: {symbol}")
+                    })?;
+                    // The risk engine is keyed by the process instrument table; the mark slots by the
+                    // catalog. They are the same `symbols.instrument_id`; refuse to start if not.
+                    anyhow::ensure!(
+                        lightning_transport::wire::instruments::id_of(&key) == id,
+                        "instrument id of {symbol} differs between the mark catalog and the instrument table"
+                    );
+                    Ok(id)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+        };
         let clock = MarkClock::new(Instant::now(), risk_feed::unix_ms(SystemTime::now()));
         let feed = Arc::new(FeedMarks::new(ids, clock));
         engine

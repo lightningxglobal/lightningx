@@ -20,6 +20,7 @@ pub struct SymbolControl {
 
 #[derive(Default)]
 pub struct ExchangeConfig {
+    catalog_fees: Option<std::collections::HashMap<String, (i64, i64)>>,
     by_symbol: DashMap<String, SymbolControl>,
 }
 
@@ -28,10 +29,21 @@ impl ExchangeConfig {
         Arc::new(Self::default())
     }
 
+    pub(crate) fn from_catalog(fees: std::collections::HashMap<String, (i64, i64)>) -> Arc<Self> {
+        Arc::new(Self { catalog_fees: Some(fees), ..Self::default() })
+    }
+
+    pub(crate) fn catalog_managed(&self) -> bool {
+        self.catalog_fees.is_some()
+    }
+
     /// True when order ENTRY is halted for `symbol` (cancels and
     /// liquidations are never gated by this — you must be able to
     /// de-risk a halted market).
     pub fn is_halted(&self, symbol: &str) -> bool {
+        if self.catalog_managed() {
+            return false;
+        }
         self.by_symbol
             .get(symbol)
             .map(|c| c.trading_halted)
@@ -42,6 +54,9 @@ impl ExchangeConfig {
     /// per-symbol override if set, else the env/SymbolRules default. Both
     /// are still configured in bps (1 bp = 100 millionths).
     pub fn fee_rates_e6(&self, symbol: &str) -> (i64, i64) {
+        if let Some(fees) = &self.catalog_fees {
+            return fees[symbol];
+        }
         let (d_maker, d_taker) = lightning_domain::symbol_rules::SymbolRules::fee_bps(symbol);
         let (maker_bps, taker_bps) = match self.by_symbol.get(symbol) {
             Some(c) => (

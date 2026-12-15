@@ -96,6 +96,9 @@ message Rules {
   bool isolated_enabled = 27;
   bool cross_enabled = 28;
   bool portfolio_margin_enabled = 29;
+  // Base rates for the fixed-rate risk model, independent of leverage tiers.
+  optional uint32 maintenance_rate_bps = 30;
+  optional uint32 margin_call_rate_bps = 31;
 }
 message RiskTier {
   uint32 tier = 1;

@@ -87,6 +87,9 @@ pub(crate) async fn handle_place_trigger(
     if qty_lots <= 0 || trigger_ticks <= 0 {
         return invalid(OrderReason::InvalidQuantity);
     }
+    if let Err(reason) = s.catalog.check(&req.symbol, price_ticks, qty_lots, false) {
+        return invalid(reason);
+    }
     let direction = match req.trigger_when.as_deref() {
         None => crate::risk::trigger::default_stop_loss_direction(side),
         Some(w) => match lightning_model::TriggerDirection::from_name(w) {
@@ -224,17 +227,14 @@ mod tests {
     use super::*;
     use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
 
-    /// A trigger on a well-formed but unlisted symbol is a 400, not a panic.
-    #[tokio::test]
-    async fn trigger_for_an_unlisted_symbol_is_rejected() {
-        let state = crate::entry::rest::test_state(7);
+    async fn rejected_trigger(state: AppState, symbol: &str, reason: &str) {
         let claims = user_service::Claims {
             sub: 7,
             email: String::new(),
             exp: usize::MAX,
         };
         let req = PlaceTriggerRequest {
-            symbol: "ZZZ_USDT".into(),
+            symbol: symbol.into(),
             side: "sell".into(),
             order_type: "market".into(),
             trigger_price: Some(json!("100")),
@@ -256,8 +256,21 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({"error": "invalid_symbol", "reason": "invalid_symbol"}),
+            json!({"error": reason, "reason": reason}),
         );
+    }
+
+    #[tokio::test]
+    async fn trigger_for_an_unlisted_symbol_is_rejected() {
+        rejected_trigger(crate::entry::rest::test_state(7), "ZZZ_USDT", "invalid_symbol").await;
+    }
+
+    #[tokio::test]
+    async fn trigger_during_halt_is_rejected_before_insert() {
+        let mut state = crate::entry::rest::test_state(7);
+        state.catalog = crate::catalog::tests::view("HALTED");
+        state.db.close().await;
+        rejected_trigger(state, "BTC_USDT", "instrument_not_trading").await;
     }
 
     /// Trigger prices and quantities are decimal strings only.

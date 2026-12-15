@@ -1,0 +1,223 @@
+//! Exact integer units shared by order entry, valuation and settlement.
+use crate::Rules;
+use anyhow::{Context, Result, ensure};
+use lightning_domain::money::{AMOUNT_SCALE, AmountAtoms};
+use lightning_domain::symbol_rules::SymbolRules;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LotRange {
+    step: i64,
+    min: i64,
+    max: i64,
+}
+
+impl LotRange {
+    fn new(lot: i64, step: i64, min: &str, max: Option<&str>) -> Result<Self> {
+        let min = atoms(min)?;
+        let max = max.map(atoms).transpose()?;
+        ensure!(min > 0 && min % step == 0, "invalid minimum quantity");
+        ensure!(
+            max.is_none_or(|n| n >= min && n % step == 0),
+            "invalid maximum quantity"
+        );
+        Ok(Self {
+            step: step / lot,
+            min: min / lot,
+            max: max.unwrap_or(i64::MAX) / lot,
+        })
+    }
+
+    pub fn allows(&self, lots: i64) -> bool {
+        lots >= self.min && lots <= self.max && lots % self.step == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TradingGrid {
+    pub tick_atoms: i64,
+    pub lot_atoms: i64,
+    pub notional_scale: i64,
+    pub limit: LotRange,
+    pub market: LotRange,
+    pub fees_e6: Option<(i64, i64)>,
+}
+
+fn atoms(decimal: &str) -> Result<i64> {
+    Ok(AmountAtoms::from_decimal_str(decimal)?.atoms())
+}
+
+fn fee_e6(bps: &str) -> Result<i64> {
+    let units = atoms(bps)?;
+    // One basis point equals 100 millionths.
+    ensure!(units % 1_000_000 == 0, "inexact fee in millionths");
+    Ok(units / 1_000_000)
+}
+
+impl TradingGrid {
+    /// A missing financial term is never filled from another instrument.
+    pub fn symbol_rules(&self, r: &Rules) -> Result<SymbolRules> {
+        let cap = |text: Option<&str>| -> Result<i64> {
+            let Some(value) = text else { return Ok(0) };
+            let value = atoms(value)?;
+            ensure!(
+                value > 0 && value % self.lot_atoms == 0,
+                "inexact quantity cap"
+            );
+            Ok(value / self.lot_atoms)
+        };
+        let leverage = u8::try_from(r.default_leverage.context("missing default leverage")?)?;
+        ensure!(leverage > 0, "zero leverage");
+        Ok(SymbolRules {
+            price_tick: AmountAtoms::from_atoms(self.tick_atoms).to_f64(),
+            quantity_step: AmountAtoms::from_atoms(self.lot_atoms).to_f64(),
+            price_tick_atoms: self.tick_atoms,
+            quantity_step_atoms: self.lot_atoms,
+            min_notional: AmountAtoms::from_atoms(
+                r.min_notional
+                    .as_deref()
+                    .map(atoms)
+                    .transpose()?
+                    .unwrap_or(0),
+            )
+            .to_f64(),
+            notional_scale: self.notional_scale,
+            default_leverage: leverage,
+            maintenance_rate_bps: i64::from(
+                r.maintenance_rate_bps.context("missing maintenance rate")?,
+            ),
+            margin_call_rate_bps: i64::from(
+                r.margin_call_rate_bps.context("missing margin call rate")?,
+            ),
+            price_band_bps: r.limit_price_band_bps.context("missing price band")?,
+            max_position_lots: cap(r.max_position_qty.as_deref())?,
+            max_symbol_oi_lots: cap(r.max_open_interest.as_deref())?,
+        })
+    }
+
+    /// Compile only on the control path. A book has one lot unit even when
+    /// market and limit orders have different quantity increments.
+    pub fn compile(r: &Rules) -> Result<Self> {
+        let tick_atoms = atoms(&r.tick_size)?;
+        let limit = atoms(&r.limit_qty_step)?;
+        let market = atoms(&r.market_qty_step)?;
+        ensure!(
+            tick_atoms > 0 && limit > 0 && market > 0,
+            "nonpositive grid"
+        );
+        let (mut lot_atoms, mut rest) = (limit, market);
+        while rest != 0 {
+            (lot_atoms, rest) = (rest, lot_atoms % rest);
+        }
+        // Ledger notional is ticks * lots * 1e6 / scale, in settlement atoms.
+        let numerator = i128::from(AMOUNT_SCALE) * 1_000_000;
+        let product = i128::from(tick_atoms) * i128::from(lot_atoms);
+        ensure!(numerator % product == 0, "inexact ledger notional scale");
+        let fees_e6 = match (&r.maker_fee_bps, &r.taker_fee_bps) {
+            (Some(maker), Some(taker)) => Some((fee_e6(maker)?, fee_e6(taker)?)),
+            (None, None) => None,
+            _ => anyhow::bail!("both maker and taker rates required"),
+        };
+        Ok(Self {
+            tick_atoms,
+            lot_atoms,
+            notional_scale: i64::try_from(numerator / product)?,
+            limit: LotRange::new(
+                lot_atoms,
+                limit,
+                &r.limit_min_qty,
+                r.limit_max_qty.as_deref(),
+            )?,
+            market: LotRange::new(
+                lot_atoms,
+                market,
+                &r.market_min_qty,
+                r.market_max_qty.as_deref(),
+            )?,
+            fees_e6,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Rules;
+
+    fn rules(tick: &str, step: &str) -> Rules {
+        Rules {
+            tick_size: tick.into(),
+            min_price: tick.into(),
+            limit_qty_step: step.into(),
+            limit_min_qty: step.into(),
+            market_qty_step: step.into(),
+            market_min_qty: step.into(),
+            maker_fee_bps: Some("-0.25".into()),
+            taker_fee_bps: Some("2.75".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compiled_grids_match_ledger_units_without_symbol_defaults() {
+        for (tick, step, scale) in [
+            ("0.01", "0.000001", 1_000_000),
+            ("0.01", "0.0001", 10_000),
+            ("0.001", "0.001", 10_000),
+            ("0.25", "0.002", 20),
+        ] {
+            let grid = TradingGrid::compile(&rules(tick, step)).unwrap();
+            assert_eq!(grid.notional_scale, scale);
+            let amount =
+                lightning_domain::risk::calc::checked_notional_atoms(400, 500, grid.notional_scale)
+                    .unwrap();
+            assert_eq!(
+                amount as i128,
+                400 * 500 * i128::from(grid.tick_atoms) * i128::from(grid.lot_atoms) / 100_000_000
+            );
+            assert_eq!(grid.fees_e6, Some((-25, 275)));
+        }
+    }
+
+    #[test]
+    fn economic_terms_require_explicit_margin_policy_and_exact_caps() {
+        let mut r = rules("0.25", "0.002");
+        r.default_leverage = Some(7);
+        r.limit_price_band_bps = Some(300);
+        let grid = TradingGrid::compile(&r).unwrap();
+        assert!(grid.symbol_rules(&r).is_err());
+        r.maintenance_rate_bps = Some(35);
+        r.margin_call_rate_bps = Some(60);
+        r.max_position_qty = Some("1.2".into());
+        let terms = grid.symbol_rules(&r).unwrap();
+        assert_eq!(terms.max_position_lots, 600);
+        assert_eq!(terms.maintenance_rate_bps, 35);
+        assert_eq!(terms.default_leverage, 7);
+        assert_eq!(terms.price_tick_atoms, 25_000_000);
+        r.max_position_qty = Some("1.201".into());
+        assert!(grid.symbol_rules(&r).is_err());
+    }
+
+    #[test]
+    fn distinct_order_steps_use_a_common_exact_lot() {
+        let mut r = rules("0.01", "0.002");
+        r.market_qty_step = "0.003".into();
+        r.market_min_qty = "0.006".into();
+        r.market_max_qty = Some("0.012".into());
+        let grid = TradingGrid::compile(&r).unwrap();
+        assert_eq!(grid.lot_atoms, 100_000);
+        assert!(grid.limit.allows(2));
+        assert!(!grid.limit.allows(3));
+        assert!(grid.market.allows(9));
+        assert!(!grid.market.allows(3));
+        assert!(!grid.market.allows(8));
+        assert!(!grid.market.allows(15));
+    }
+
+    #[test]
+    fn inexact_scales_and_sub_millionth_fees_do_not_round() {
+        assert!(TradingGrid::compile(&rules("0.03", "0.001")).is_err());
+        let mut r = rules("0.01", "0.0001");
+        r.maker_fee_bps = Some("-0.001".into());
+        assert!(TradingGrid::compile(&r).is_err());
+    }
+}

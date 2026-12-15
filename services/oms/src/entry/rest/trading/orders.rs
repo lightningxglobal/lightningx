@@ -398,6 +398,11 @@ pub(crate) async fn handle_place_order(
         }
     }
 
+    if let Err(reason) = s.catalog.check(
+        &req.symbol, order.shape.price_ticks, order.shape.quantity_lots, req.reduce_only,
+    ) {
+        return order_refused(reason);
+    }
     let engine_side = order.side;
     let terms = order.terms;
     let tif = terms.time_in_force;
@@ -470,11 +475,16 @@ pub(crate) async fn handle_place_order(
         return order_refused(reason);
     }
     if req.reduce_only {
-        if let Err(reason) =
-            s.risk_engine
-                .check_reduce_only(user_id, lightning_transport::wire::instruments::id_of(&sym16), engine_side, fixed_shape.quantity_lots)
-        {
-            return order_refused(reason);
+        match s.risk_engine.check_reduce_only(
+            user_id, lightning_transport::wire::instruments::id_of(&sym16),
+            engine_side, fixed_shape.quantity_lots,
+        ) {
+            Err(reason) => return order_refused(reason),
+            // REST must preserve the requested quantity for idempotent retries.
+            Ok(allowed) if allowed < fixed_shape.quantity_lots => {
+                return order_refused(OrderReason::ReduceOnlyWouldIncrease);
+            }
+            Ok(_) => {}
         }
     }
     if let Err(reason) = s.risk_engine.check_leverage_tier(
@@ -924,6 +934,26 @@ mod client_order_id_tests {
         Some(pg)
     }
 
+    #[tokio::test]
+    async fn catalog_rejects_reduce_only_above_the_position_before_submission() {
+        let uid = 7;
+        let mut state = crate::entry::rest::test_state(uid);
+        state.catalog = crate::catalog::tests::view("CLOSE_ONLY");
+        let engine = &state.risk_engine;
+        engine.initialize_account(uid, 1_000 * ONE_USDT);
+        let id = lightning_transport::wire::instruments::ensure(&lightning_transport::pack_str16("BTC_USDT"));
+        engine.check_and_reserve_margin(uid, 5 * ONE_USDT).unwrap();
+        engine.on_fill(uid, id, Side::Sell, 5_000_000, 1_000, 5 * ONE_USDT, 1_000_000, 10, 50, 0);
+        let req = PlaceOrderRequest {
+            client_order_id: None,
+            reduce_only: true,
+            ..request("K")
+        };
+        let response = place_request(&state, uid, req).await.unwrap();
+        assert_eq!(body(response).await["reason"], OrderReason::ReduceOnlyWouldIncrease.name());
+        assert!(state.aeron_cmd_tx.is_empty());
+    }
+
     /// The order closed and Redis dropped its client id entry: a retry is
     /// answered from PG with the existing order, never placed again.
     #[tokio::test]
@@ -956,6 +986,7 @@ mod client_order_id_tests {
         .await
         .unwrap();
         let state = AppState {
+            catalog: crate::catalog::tests::view("HALTED"),
             db: Arc::new(pg.clone()),
             redis: Some(redis),
             ..crate::entry::rest::test_state(uid)

@@ -260,9 +260,17 @@ async fn trading_account(State(ctx): State<Arc<Ctx>>, Query(q): Query<UserQuery>
     Json(trading_account_json(&ctx.engine, q.user_id)).into_response()
 }
 
+async fn catalog_status(State(ctx): State<Arc<Ctx>>) -> Response {
+    match &ctx.marks.catalog {
+        Some(c) => Json(c.status()).into_response(),
+        None => error(StatusCode::SERVICE_UNAVAILABLE, "catalog disabled"),
+    }
+}
+
 fn router(ctx: Arc<Ctx>, token: Arc<str>) -> Router {
     Router::new()
         .route("/mgmt/v1/health", get(health))
+        .route("/mgmt/v1/catalog/status", get(catalog_status))
         .route(
             "/mgmt/v1/transfers",
             get(list_transfers).post(create_transfer),

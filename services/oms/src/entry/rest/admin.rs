@@ -24,6 +24,9 @@ pub(super) async fn handle_admin_set_config(
     if !admin_authorized(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({"error": "admin only"}))).into_response();
     }
+    if s.exchange_config.catalog_managed() {
+        return (StatusCode::CONFLICT, Json(json!({"error": "managed by lightning-data"}))).into_response();
+    }
     use crate::exchange_config::SymbolControl;
     let cur = s.exchange_config.get(&req.symbol);
     let next = SymbolControl {

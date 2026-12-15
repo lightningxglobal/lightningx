@@ -584,10 +584,10 @@ async fn user_fills_plan_uses_user_index() {
     .unwrap()
     .try_get::<Value, _>(0)
     .unwrap();
-    assert!(
-        plan.to_string().contains("idx_fills_user_created"),
-        "{plan}"
-    );
+    // The tiers' partitions name the index after its columns.
+    let plan = plan.to_string();
+    assert!(plan.contains("_user_id_created_at_instrument_id_trade_id_idx"), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
 }
 
 /// A query string serde refuses (a repeated key) is a JSON 400 on every

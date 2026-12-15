@@ -390,3 +390,7 @@ cargo test --locked -p lightning-market-data --test catalog_api -- --ignored --n
 常驻进程读取 `CATALOG_CONFIG` 的 `catalog` 段。迁移完成后一次性加载 `symbols` 的历史 ID，随后订阅完整目录，只追加身份，拒绝 ID 或名称复用。下市不删除。原始持久化事件的金额和数量不重新定价。写入遇到本地缺失的正 ID 时，先查同一数据库的 `symbols` 再处理该帧。查不到或收到零 ID 则退出报错，运维需检查数据源和未提交进度。未持久化的 Aeron 输入无法依赖重启重放。
 
 一次性回填和水合使用历史表。仅不启动目录服务的旧测试夹具在无配置时显式设置 `TEST_WRITER_HISTORY_ONLY=1`。在线环境禁止设置该测试变量。运行 `python3 services/pg-writer/tests/catalog_writers.py` 可在隔离环境验证两个进程的增量和 gRPC 补齐。
+
+### kline-service
+
+使用同一环境的 `CATALOG_CONFIG` 和 `DATABASE_URL`。仅在 K 线闭合入库时读取 SDK 快照，以合约名和目录 ID 一起匹配数据库。目录尚未收录的历史名称可由同库不可重用的身份表解析。名称未知或 ID 冲突时记录写入错误，禁止写入其他合约。成交接收和逐笔聚合不访问目录。

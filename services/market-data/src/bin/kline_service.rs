@@ -4,6 +4,7 @@
 //! writes closed OHLCV bars (1m / 5m / 15m / 1h) to the `klines` table.
 
 use aeron_wrapper::{AeronClient, NoopLifecycle, PollCallback};
+use lightning_catalog::{CatalogClient, CatalogConfig};
 use lightning_transport::aeron::aeron_channels::{TRADE_STREAM, aeron_dir, trade_channel};
 use lightning_transport::wire::sbe::TEMPLATE_TRADE_NOTIFICATION;
 use parking_lot::Mutex;
@@ -176,12 +177,28 @@ impl PollCallback for TradeCallback {
 
 // ─── DB writer ────────────────────────────────────────────────────────────────
 
-async fn db_writer(pool: PgPool, mut rx: mpsc::UnboundedReceiver<Bar>) {
-    while let Some(bar) = rx.recv().await {
-        let result = sqlx::query(
+async fn start_catalog() -> anyhow::Result<CatalogClient> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        catalog: CatalogConfig,
+    }
+    let config: Config = serde_json::from_slice(&std::fs::read(std::env::var("CATALOG_CONFIG")?)?)?;
+    CatalogClient::start(config.catalog).await
+}
+
+async fn write_bar<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    bar: &Bar,
+    id: Option<i32>,
+) -> anyhow::Result<()> {
+    // The name is immutable. A missing SDK entry may be historical, but a
+    // different ID for the same name must never redirect a bar.
+    let result = sqlx::query(
             "INSERT INTO klines
                (instrument_id, interval, open_time, open, high, low, close, volume, close_time, trade_count)
-             VALUES (instrument_id_of($1), $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             SELECT instrument_id, $2, $3, $4, $5, $6, $7, $8, $9, $10
+             FROM symbols WHERE symbol=$1 AND instrument_id IS NOT NULL
+               AND ($11::integer IS NULL OR instrument_id=$11)
              ON CONFLICT (instrument_id, interval, open_time) DO UPDATE
              SET high        = GREATEST(klines.high, EXCLUDED.high),
                  low         = LEAST(klines.low, EXCLUDED.low),
@@ -200,9 +217,24 @@ async fn db_writer(pool: PgPool, mut rx: mpsc::UnboundedReceiver<Bar>) {
         .bind(bar.volume)
         .bind(bar.close_time())
         .bind(bar.trade_count as i64)
-        .execute(&pool)
-        .await;
+        .bind(id)
+        .execute(db)
+        .await?;
 
+    anyhow::ensure!(
+        result.rows_affected() == 1,
+        "unknown or inconsistent instrument"
+    );
+    Ok(())
+}
+
+async fn db_writer(pool: PgPool, mut rx: mpsc::UnboundedReceiver<Bar>, catalog: CatalogClient) {
+    while let Some(bar) = rx.recv().await {
+        let id = catalog
+            .snapshot()
+            .instrument_by_symbol(&bar.symbol)
+            .map(|i| i.instrument_id as i32);
+        let result = write_bar(&pool, &bar, id).await;
         if let Err(e) = result {
             tracing::error!(
                 "kline_service: upsert failed {}/{} open_time={}: {}",
@@ -238,7 +270,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (closed_tx, closed_rx) = mpsc::unbounded_channel::<Bar>();
 
-    tokio::spawn(db_writer(pool, closed_rx));
+    tokio::spawn(db_writer(pool, closed_rx, start_catalog().await?));
 
     // Shared queue: Aeron OS thread writes, tokio task drains
     let shared_queue: Arc<Mutex<VecDeque<(String, f64, f64, u64)>>> =
@@ -311,4 +343,56 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_a_bar_keeps_the_original_symbol_and_volume() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut bars = Accumulators::new(tx);
+        bars.ingest("OLD_USDT", 10., 1., 1);
+        bars.ingest("OLD_USDT", 12., 2., 2);
+        bars.ingest("OLD_USDT", 14., 4., 60_000_000_000);
+        let bar = rx.try_recv().unwrap();
+        assert_eq!((bar.symbol.as_str(), bar.interval), ("OLD_USDT", "1m"));
+        assert_eq!(
+            (bar.open, bar.close, bar.volume, bar.trade_count),
+            (10., 12., 3., 2)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "run only with an isolated catalog and PostgreSQL"]
+    async fn catalog_bar_identity() {
+        let client = start_catalog().await.unwrap();
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE klines (LIKE public.klines INCLUDING ALL) ON COMMIT DROP")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let snapshot = client.snapshot();
+        let instrument = snapshot.instrument_by_symbol("BTC_USDT").unwrap();
+        let bar = Bar::new(instrument.symbol.clone(), "1m", 60, 60, 12., 3.);
+        let id = instrument.instrument_id as i32;
+        write_bar(&mut *tx, &bar, Some(id)).await.unwrap();
+        write_bar(&mut *tx, &bar, None).await.unwrap();
+        assert!(write_bar(&mut *tx, &bar, Some(id + 1)).await.is_err());
+        let unknown = Bar::new("UNKNOWN".into(), "1m", 60, 60, 12., 3.);
+        assert!(write_bar(&mut *tx, &unknown, None).await.is_err());
+        let row: (i32, i64) = sqlx::query_as(
+            "SELECT instrument_id, trade_count::bigint FROM klines WHERE open_time=60",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(row, (id, 2));
+    }
 }

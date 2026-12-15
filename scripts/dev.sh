@@ -33,7 +33,7 @@ tmux new-window   -t "$SESSION" -n query \
 
 # K 线聚合 (writes the klines table; the market gateway warms up from it)
 tmux new-window   -t "$SESSION" -n kline \
-  "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb cargo watch -q -w services -w libs -x 'run --bin kline-service'; read"
+  "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb CATALOG_CONFIG=$(printf %q "$CATALOG_CONFIG") cargo watch -q -w services -w libs -x 'run --bin kline-service'; read"
 
 # 历史数据服务 (PostgreSQL-backed fallback for the market gateway)
 tmux new-window   -t "$SESSION" -n data \

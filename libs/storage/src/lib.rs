@@ -3,3 +3,6 @@
 pub mod api_json;
 pub mod pg;
 pub mod redis_store;
+
+#[cfg(feature = "catalog")]
+pub mod catalog;

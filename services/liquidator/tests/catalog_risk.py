@@ -32,7 +32,7 @@ def run(stack, root):
     feed = env.launch("risk-feed", RISK_FEED_GRPC_ADDR=grpc, RISK_FEED_TEST_MARKS_FILE=str(marks))
     common = dict(AERON_DIR=env.ipc, AERON_TRANSPORT="ipc", BACKOFF_IDLE="1,1,10,100",
                   OMS_SHARD_COUNT="1", ORDER_UPDATE_STREAM_COUNT="1")
-    writer = env.launch("pg-writer", **common, DATABASE_URL=env.database, PG_WRITER_QUEUE="16384",
+    writer = env.launch("pg-writer", **common, CATALOG_CONFIG=str(config), DATABASE_URL=env.database, PG_WRITER_QUEUE="16384",
                         PG_RECONCILE_SECS="0")
     common.update(CATALOG_CONFIG=str(config), LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
                   LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc", RISK_FEED_GRPC_URL="http://" + grpc)

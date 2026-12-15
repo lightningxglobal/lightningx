@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 lightning-infra.workspace = true
 lightning-transport.workspace = true
-lightning-storage.workspace = true
+lightning-storage = { workspace = true, features = ["catalog"] }
 aeron-wrapper.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

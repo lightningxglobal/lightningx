@@ -384,3 +384,9 @@ cargo test --locked -p lightning-market-data --test catalog_api -- --ignored --n
 ### query-service 持仓单位
 
 启动前将 `CATALOG_CONFIG` 指向 OMS 使用的交易 JSON。后台按批准版本和当前目录的合约 ID、名称、tick 和公共 lot 编译持仓单位。每页共用一份表，响应的 `catalog_version` 表示查询时已应用的目录版本。停牌、下市和费率变更保留原单位。无法确定单位时返回原始 lots、ticks 和已存保证金，数量和开仓均价为 null。positions 没有独立的单位版本，切换到改变存量单位的新批准版本前必须清仓或迁移。交易账户仍受现有结算账本的单币种约束。
+
+### pg-writer 和 redis-writer
+
+常驻进程读取 `CATALOG_CONFIG` 的 `catalog` 段。迁移完成后一次性加载 `symbols` 的历史 ID，随后订阅完整目录，只追加身份，拒绝 ID 或名称复用。下市不删除。原始持久化事件的金额和数量不重新定价。写入遇到本地缺失的正 ID 时，先查同一数据库的 `symbols` 再处理该帧。查不到或收到零 ID 则退出报错，运维需检查数据源和未提交进度。未持久化的 Aeron 输入无法依赖重启重放。
+
+一次性回填和水合使用历史表。仅不启动目录服务的旧测试夹具在无配置时显式设置 `TEST_WRITER_HISTORY_ONLY=1`。在线环境禁止设置该测试变量。运行 `python3 services/pg-writer/tests/catalog_writers.py` 可在隔离环境验证两个进程的增量和 gRPC 补齐。

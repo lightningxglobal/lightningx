@@ -36,12 +36,20 @@ def free_ports(count):
             sock.close()
 
 
-def start_trading_catalog(stack, start, binary, directory, env, http_port, grpc_port, children, **overrides):
+def prepare_catalog(stack, directory, env, grpc_port):
     addr = f"127.0.0.1:{grpc_port}"
     from catalog_fixture import start_broker
     broker = f"127.0.0.1:{free_ports(1)[0]}"
     start_broker(stack, broker)
-    env.pop("CATALOG_CONFIG", None)
+    path = directory / "trading-catalog.json"
+    path.write_text(json.dumps(dict(trading_catalog_version=1, catalog_worker_capacity=64,
+        catalog=dict(grpc_endpoints=["http://" + addr],
+                     redpanda=dict(brokers=[broker], topic="catalog.events")))))
+    env["CATALOG_CONFIG"] = str(path.resolve())
+
+
+def start_trading_catalog(start, binary, http_port, grpc_port, children, **overrides):
+    addr = f"127.0.0.1:{grpc_port}"
     start("lightning-data", binary, DATA_ADDR=f"127.0.0.1:{http_port}", DATA_CATALOG_GRPC_ADDR=addr, **overrides)
 
     def ready():
@@ -49,11 +57,6 @@ def start_trading_catalog(stack, start, binary, directory, env, http_port, grpc_
             return True
 
     wait_for(ready, "catalog gRPC", children)
-    path = directory / "trading-catalog.json"
-    path.write_text(json.dumps(dict(trading_catalog_version=1, catalog_worker_capacity=64,
-        catalog=dict(grpc_endpoints=["http://" + addr],
-                     redpanda=dict(brokers=[broker], topic="catalog.events")))))
-    env["CATALOG_CONFIG"] = str(path.resolve())
 
 
 def token(secret, uid):
@@ -312,7 +315,11 @@ def main():
         wait_for(lambda: sql("SELECT 1") == "1", "PostgreSQL", child_processes)
         start("aeronmd", driver)
         wait_for(lambda: (output / "ipc/cnc.dat").exists(), "Aeron", child_processes)
-        start("pg-writer", binaries / "pg-writer")
+        if legacy:
+            start("pg-writer", binaries / "pg-writer", TEST_WRITER_HISTORY_ONLY="1")
+        else:
+            prepare_catalog(catalog_stack, output, env, grpc_port)
+            start("pg-writer", binaries / "pg-writer")
         wait_for(
             lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
             "migrations", child_processes,
@@ -442,7 +449,7 @@ def main():
             adl = adl_price or no_liquidity or stale_adl_owner
             admin = f"127.0.0.1:{free_ports(1)[0]}"
             overrides = dict(DATA_MGMT_ADDR=admin, DATA_MGMT_TOKEN=mgmt_token) if adl else {}
-            start_trading_catalog(catalog_stack, start, binaries / "lightning-data", output, env,
+            start_trading_catalog(start, binaries / "lightning-data",
                                   data_port, grpc_port, child_processes, **overrides)
             if adl:
                 item = json.loads(sql("SELECT definition FROM instruments WHERE instrument_id=instrument_id_of('BTC_USDT')"))

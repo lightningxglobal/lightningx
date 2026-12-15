@@ -4,9 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [features]
+catalog = ["dep:lightning-catalog"]
 test-support = []
 
 [dependencies]
+lightning-catalog = { workspace = true, features = ["live"], optional = true }
 lightning-matching-core.workspace = true
 lightning-domain.workspace = true
 lightning-model.workspace = true

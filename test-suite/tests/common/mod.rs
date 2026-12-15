@@ -190,6 +190,12 @@ pub struct ProcGuard {
 
 impl ProcGuard {
     pub fn spawn(name: &str, cmd: &mut Command) -> std::io::Result<Self> {
+        if matches!(name, "pg-writer" | "redis-writer")
+            && !cmd.get_envs().any(|(key, value)| key == "CATALOG_CONFIG" && value.is_some())
+        {
+            // Legacy single-desk tests have no catalog process.
+            cmd.env_remove("CATALOG_CONFIG").env("TEST_WRITER_HISTORY_ONLY", "1");
+        }
         let child = cmd.spawn()?;
         Ok(Self {
             child: Some(child),

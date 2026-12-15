@@ -1881,6 +1881,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "futures",
+ "lightning-catalog",
  "lightning-domain",
  "lightning-matching-core",
  "lightning-model",

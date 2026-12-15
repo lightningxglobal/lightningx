@@ -21,7 +21,7 @@ import time
 from urllib.request import Request, urlopen
 from catalog_fixture import isolated_env
 
-from run_gateway_oms_smoke import free_ports, start_trading_catalog, token, wait_for
+from run_gateway_oms_smoke import free_ports, prepare_catalog, start_trading_catalog, token, wait_for
 
 
 @dataclass(frozen=True)
@@ -337,7 +337,11 @@ def run_case(case, layout, args, directory, aeron_dir):
             (directory / "beacon.yaml").write_text(config)
             env["TRACER_ENABLED"] = "1"
             start("beacon", beacon, ["run", "--config", str(directory / "beacon.yaml")], RUST_LOG="info,beacon=debug")
-        start("pg-writer")
+        if layout == "split" or marks_mode:
+            prepare_catalog(catalog_stack, directory, env, grpc_port)
+            start("pg-writer")
+        else:
+            start("pg-writer", TEST_WRITER_HISTORY_ONLY="1")
         wait_for(lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
                  "PG schema", children)
         sql(f"""
@@ -382,7 +386,7 @@ def run_case(case, layout, args, directory, aeron_dir):
                     SELECT user_id, instrument_id_of('BTC_USDT'), 'long', 100000, 10000, 10, 100000000, 1000000000 FROM risk_accounts {only_holders};
                 """)
         if layout == "split" or marks_mode:
-            start_trading_catalog(catalog_stack, start, args.bin_dir / "lightning-data", directory, env, data_port, grpc_port, children)
+            start_trading_catalog(start, args.bin_dir / "lightning-data", data_port, grpc_port, children)
             wait_for(lambda: ready(data_port), "instrument catalog", children)
         if marks_mode:
             publish_mark(10000)

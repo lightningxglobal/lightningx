@@ -1,7 +1,7 @@
 import type { SymbolInfo, Kline } from '../types'
 import type { KlineRange, PublicTrade, Ticker24h } from '../market'
 import { symbolsFromWire } from '../fromWire'
-import { parseDecimalInput } from '../../shared/format/fixed'
+import { formatFixed, parseDecimalInput } from '../../shared/format/fixed'
 import { read } from './http'
 import { fixed, publicEvent, symbolOf } from './protocol'
 import type { WsClientOptions } from '../ws'
@@ -144,9 +144,41 @@ export async function trades(symbol: string, limit: number): Promise<PublicTrade
   })
 }
 
+interface PricePair {
+  symbol: string
+  index_price: string
+  mark_price: string
+}
+
+export async function prices(symbol: string) {
+  const pair = await read<PricePair>('prices?' + new URLSearchParams({ symbol }))
+  if (pair.symbol !== symbol) throw new Error('Unexpected reference price symbol')
+  return pair
+}
+
+export function priceData(pair: PricePair) {
+  const available = /[1-9]/.test(pair.index_price)
+  return {
+    index: { ...pair, available },
+    mark: { ...pair, available: available && /[1-9]/.test(pair.mark_price) },
+  }
+}
+
 export function dispatchMarket(b: ArrayBuffer, sink: WsClientOptions) {
   const v = new DataView(b),
     type = v.getUint8(0)
+  if (type === 25 && b.byteLength === 33) {
+    const symbol = new TextDecoder().decode(new Uint8Array(b, 1, 16)).replace(/\0+$/, '')
+    const data = priceData({
+      symbol,
+      index_price: formatFixed(v.getBigInt64(17, true), 8),
+      mark_price: formatFixed(v.getBigInt64(25, true), 8),
+    })
+    for (const kind of ['index', 'mark'] as const) {
+      sink.onRaw?.({ channel: kind + '.' + symbol, type: kind, data: data[kind] })
+    }
+    return
+  }
   if (type < 20 || type > 23) return
   const s = instruments.get(symbolOf(b))
   if (!s) return

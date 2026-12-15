@@ -183,6 +183,7 @@ let (catalog, workers) = CatalogClient::start_with(
 ```json
 {
   "public_catalog_version": 1,
+  "risk_feed_grpc_url": "http://127.0.0.1:50051",
   "catalog": {
     "grpc_endpoints": ["http://127.0.0.1:45002"],
     "redpanda": {"brokers": ["127.0.0.1:9092"], "topic": "lightning.catalog.events"}

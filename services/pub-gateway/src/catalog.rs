@@ -60,6 +60,7 @@ impl Public {
 struct Config {
     catalog: CatalogConfig,
     public_catalog_version: u64,
+    risk_feed_grpc_url: Option<String>,
 }
 
 fn check_release(current: u64, requested: u64, latest: u64) -> anyhow::Result<()> {
@@ -170,30 +171,32 @@ async fn instrument(
 }
 
 pub struct Routes {
+    pub risk_feed_grpc_url: Option<String>,
     pub public: Router,
     pub internal: Router,
     pub symbols: Option<watch::Receiver<Vec<String>>>,
 }
 
 pub async fn router() -> anyhow::Result<Routes> {
-    let (state, symbols) = if let Some(path) = std::env::var_os("CATALOG_CONFIG") {
-        let config: Config = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
-        let version = config.public_catalog_version;
-        anyhow::ensure!(version != 0, "public_catalog_version must be positive");
-        let client = CatalogClient::start(config.catalog.clone()).await?;
-        let initial = Feed::release(&client, &config.catalog, 0, version).await?;
-        let (tx, rx) = watch::channel(initial.symbols.clone());
-        let feed = Arc::new(Feed {
-            client,
-            published: ArcSwap::from_pointee(initial),
-        });
-        tokio::spawn(feed.clone().follow(path.into(), config.catalog, tx));
-        tracing::info!(version, "public catalog loaded");
-        (Some(feed), Some(rx))
-    } else {
-        tracing::warn!("CATALOG_CONFIG missing, public directory and history seeding disabled");
-        (None, None)
-    };
+    let (state, symbols, risk_feed_grpc_url) =
+        if let Some(path) = std::env::var_os("CATALOG_CONFIG") {
+            let config: Config = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+            let version = config.public_catalog_version;
+            anyhow::ensure!(version != 0, "public_catalog_version must be positive");
+            let client = CatalogClient::start(config.catalog.clone()).await?;
+            let initial = Feed::release(&client, &config.catalog, 0, version).await?;
+            let (tx, rx) = watch::channel(initial.symbols.clone());
+            let feed = Arc::new(Feed {
+                client,
+                published: ArcSwap::from_pointee(initial),
+            });
+            tokio::spawn(feed.clone().follow(path.into(), config.catalog, tx));
+            tracing::info!(version, "public catalog loaded");
+            (Some(feed), Some(rx), config.risk_feed_grpc_url)
+        } else {
+            tracing::warn!("CATALOG_CONFIG missing, public directory and history seeding disabled");
+            (None, None, None)
+        };
     let internal = Router::new()
         .route("/internal/v1/catalog/status", get(status))
         .with_state(state.clone());
@@ -203,6 +206,7 @@ pub async fn router() -> anyhow::Result<Routes> {
         .route("/instruments/:symbol", get(instrument))
         .with_state(state);
     Ok(Routes {
+        risk_feed_grpc_url,
         public: Router::new().nest("/api/pub/v1", public),
         internal,
         symbols,

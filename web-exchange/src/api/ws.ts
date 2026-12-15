@@ -104,7 +104,7 @@ export class WsClient {
     const next = new Set(channels)
     const drop = [...this.wanted].filter((c) => !next.has(c))
     if (rust) {
-      const mapped = channels.filter(c => /^(depth|ticker|trades|kline)\./.test(c)).map(c => c.replace(/^(kline\.[^.]+)\.1m$/, '$1'))
+      const mapped = channels.filter(c => /^(depth|ticker|trades|kline|mark|index)\./.test(c)).map(c => c.replace(/^(mark|index)\./, 'prices.').replace(/^(kline\.[^.]+)\.1m$/, '$1'))
       next.clear()
       for (const name of mapped) next.add(name)
       drop.splice(0, drop.length, ...[...this.wanted].filter(c => !next.has(c)))

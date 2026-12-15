@@ -33,6 +33,7 @@ mod bbo;
 mod catalog;
 mod conn;
 mod market;
+mod prices;
 mod rest;
 mod subscribe;
 
@@ -44,6 +45,7 @@ use subscribe::*;
 
 #[derive(Clone)]
 struct AppState {
+    prices: prices::Cache,
     market_fanout: Arc<MarketFanout>,
     last_depth: Arc<DashMap<String, bbo::CachedDepth>>,
     last_ticker: Arc<DashMap<String, Arc<[u8]>>>,
@@ -129,6 +131,7 @@ fn router(state: AppState) -> Router {
         .route("/agg-trades", get(handle_trade_history))
         .route("/funding-history", get(handle_trade_history))
         .route("/funding", get(handle_trade_history))
+        .route("/prices", get(prices::snapshot))
         .route("/tickers", get(handle_tickers))
         .route("/klines", get(handle_klines));
     Router::new()
@@ -149,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
     let read_pool = Arc::new(PublicReadActorPool::new());
     let market_fanout = Arc::new(MarketFanout::new_with_actors(read_pool.market_senders()));
     let state = AppState {
+        prices: Default::default(),
         market_fanout,
         last_depth: Arc::new(DashMap::new()),
         last_ticker: Arc::new(DashMap::new()),
@@ -162,6 +166,9 @@ async fn main() -> anyhow::Result<()> {
     // bars that opened before we started receiving, live trades the rest.
     let (history_tx, history_rx) = std::sync::mpsc::channel();
     spawn_aeron_public_loop(state.clone(), history_rx)?;
+    if let (Some(url), Some(listed)) = (catalog.risk_feed_grpc_url, catalog.symbols.clone()) {
+        prices::spawn(url, listed, state.clone())?;
+    }
     match (&state.fallback, catalog.symbols) {
         (Some(fb), Some(symbols)) => spawn_seeder(
             fb.clone(),
@@ -245,4 +252,14 @@ mod tests {
             Some("depth.ETH_USDT".to_string())
         );
     }
+}
+
+#[test]
+fn routes_combined_price_updates_without_symbol_truncation() {
+    let bytes = prices::encode("LONGTOKEN_USDT", 100, 102);
+    assert_eq!(
+        market_channel(&bytes).as_deref(),
+        Some("prices.LONGTOKEN_USDT")
+    );
+    assert!(is_public_channel("prices.BTC_USDT"));
 }

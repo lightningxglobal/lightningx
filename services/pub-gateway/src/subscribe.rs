@@ -54,6 +54,12 @@ pub(super) fn handle_public_msg(
             if let Ok(mut subs) = subscriptions.write() {
                 for ch in channels {
                     if is_public_channel(&ch) {
+                        if let Some(symbol) = ch.strip_prefix("prices.") {
+                            if let Some(pair) = state.prices.get(symbol) {
+                                let _ = personal_tx
+                                    .try_send((prices::encode(symbol, pair.0, pair.1), 0));
+                            }
+                        }
                         subs.insert(ch);
                     }
                 }
@@ -97,12 +103,14 @@ pub(super) fn is_public_channel(ch: &str) -> bool {
     ch.starts_with("depth.")
         || ch.starts_with("trades.")
         || ch.starts_with("ticker.")
+        || ch.starts_with("prices.")
         || ch.starts_with("kline.")
         || ch.starts_with("agg_trades.")
 }
 
 pub(super) fn market_channel(msg: &[u8]) -> Option<String> {
     let prefix = match msg.first().copied()? {
+        prices::TAG => return prices::channel(msg),
         ws_sbe::DEPTH_MSG => "depth",
         ws_sbe::TRADE_MSG => "trades",
         ws_sbe::TICKER_MSG => "ticker",

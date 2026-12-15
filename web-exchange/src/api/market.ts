@@ -152,7 +152,13 @@ export async function getTicker(symbol: string): Promise<Ticker24h | null> {
   return tickerFromWire(await request('GET', `${MARKET}/ticker?${sym(symbol)}`))
 }
 
+export async function getPrices(symbol: string) {
+  const data = native.priceData(await native.prices(symbol))
+  return { index: indexFromWire(data.index), mark: markFromWire(data.mark) }
+}
+
 export async function getIndex(symbol: string): Promise<Dec | null> {
+  if (rust) return (await getPrices(symbol)).index
   return indexFromWire(await request('GET', `${MARKET}/index?${sym(symbol)}`))
 }
 

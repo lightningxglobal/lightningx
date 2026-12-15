@@ -1821,6 +1821,7 @@ dependencies = [
  "lightning-oms",
  "lightning-transport",
  "reqwest",
+ "risk-feed",
  "serde",
  "serde_json",
  "tokio",

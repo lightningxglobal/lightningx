@@ -2,7 +2,8 @@
 // 每一类数据各有四种状态：loading（还没到）、ok、stale（没有可信数据：available:false、陈旧帧、取失败）、
 // off（这个环境没开：REST 404/1017 或频道 1004，按 7.4 不当作错误）。stale 与 off 在界面上都是「—」。
 import { useEffect, useRef, useState } from 'react'
-import { getFunding, getIndex, getKlines, getTicker, marketFrameFromWire, type Dec, type FundingRates, type MarkPrice, type MarketKind, type Ticker24h } from '../../api/market'
+import { rust } from '../../api/rust/http'
+import { getFunding, getPrices, getIndex, getKlines, getTicker, marketFrameFromWire, type Dec, type FundingRates, type MarkPrice, type MarketKind, type Ticker24h } from '../../api/market'
 import { usePublicStream, useChannels } from '../../app/streams/Streams'
 import { isChannelNotEnabled, isNotEnabled, markCapability, useCapability, withCapability } from '../../shared/errors/capability'
 import { backoffAsk, backoffMs } from './backoff'
@@ -95,6 +96,14 @@ export function useRealMarketStats(symbol: string, enabled: boolean): MarketStat
   const pushed = useRef<Record<MarketKind, number>>({ ticker: 0, mark: 0, index: 0, funding: 0 })
   const retried = useRef<Set<MarketKind>>(new Set())
   const timers = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+  const expiry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const armExpiry = () => {
+    clearTimeout(expiry.current)
+    expiry.current = setTimeout(() => {
+      setHeld(h => h.symbol !== symbol ? h : { symbol, stats: { ...h.stats, index: NOT_OK.stale, mark: NOT_OK.stale } })
+    }, 3000)
+  }
+  useEffect(() => () => clearTimeout(expiry.current), [symbol, enabled])
   const stream = usePublicStream()
   const publicMarket = useCapability('public-market')
 
@@ -125,7 +134,16 @@ export function useRealMarketStats(symbol: string, enabled: boolean): MarketStat
       )
     }
     fetchOne('ticker', () => getTicker(symbol))
-    fetchOne('index', () => getIndex(symbol))
+    if (rust) {
+      const snapshot = getPrices(symbol).then(pair => {
+        if (alive && pushed.current.index === seen.index) armExpiry()
+        return pair
+      })
+      fetchOne('index', () => snapshot.then(pair => pair.index))
+      fetchOne('mark', () => snapshot.then(pair => pair.mark))
+    } else {
+      fetchOne('index', () => getIndex(symbol))
+    }
     fetchOne('funding', () => getFunding(symbol))
     return () => { alive = false }
   }, [symbol, enabled, reload])
@@ -139,6 +157,7 @@ export function useRealMarketStats(symbol: string, enabled: boolean): MarketStat
       let f
       try { f = marketFrameFromWire(v) } catch { return } // 解不开的帧：忽略（下一帧或重连快照会纠正）
       if (f === null || f.symbol !== symbol) return
+      if (rust && f.kind === 'index') armExpiry()
       pushed.current[f.kind]++
       if (!f.stale) retried.current.delete(f.kind)
       put(f.kind, f.stale ? NOT_OK.stale : part(f.value))

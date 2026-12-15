@@ -3,6 +3,7 @@
 // 规则：合约不多（每个合约 3 个频道：ticker、mark、funding，合计不超过 MAX_TABLE_CHANNELS）时全订，标记价与资金费率列才有数据；
 // 合约多时只订前 MAX_TABLE_CHANNELS 个合约的 ticker，其余合约只有首屏 REST 的快照、不随推送更新；标记价、资金费率列「有数据才显示」所以此时不出现。
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { rust } from '../../api/rust/http'
 import { getAllTickers, marketFrameFromWire, type MarketKind } from '../../api/market'
 import type { SymbolInfo } from '../../api/types'
 import { useChannels, usePublicStream } from '../../app/streams/Streams'
@@ -58,12 +59,25 @@ export function useRealMarketTable(symbols: readonly SymbolInfo[], enabled: bool
     return () => { alive = false }
   }, [names, enabled])
 
+  const expiries = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  useEffect(() => () => {
+    for (const id of expiries.current.values()) clearTimeout(id)
+    expiries.current.clear()
+  }, [enabled, names])
   const channels = enabled ? channelsForTable(symbols, publicMarket !== 'unavailable', markAndFunding) : []
   useChannels(stream, channels, {
     onRaw: (v) => {
       let f
       try { f = marketFrameFromWire(v) } catch { return }
       if (f === null || !symbols.some((s) => s.symbol === f.symbol)) return
+      if (rust && f.kind === 'mark') {
+        const symbol = f.symbol
+        clearTimeout(expiries.current.get(symbol))
+        expiries.current.set(symbol, setTimeout(() => {
+          put(symbol, 'index', STALE)
+          put(symbol, 'mark', STALE)
+        }, 3000))
+      }
       if (f.kind === 'ticker') pushed.current.set(f.symbol, (pushed.current.get(f.symbol) ?? 0) + 1)
       put(f.symbol, f.kind, f.stale ? STALE : f.value === null ? STALE : { status: 'ok', value: f.value })
     },

@@ -50,3 +50,15 @@ message InstrumentStatus {
   bool ready = 3;
   string reason = 4;
 }
+
+// Public gateway snapshot. Unavailable instruments are omitted.
+service ReferencePrices {
+  rpc GetPrices(GetPricesRequest) returns (GetPricesResponse);
+}
+message GetPricesRequest {}
+message GetPricesResponse { repeated PricePair prices = 1; }
+message PricePair {
+  string symbol = 1;
+  int64 index_atoms = 2;
+  int64 mark_atoms = 3;
+}

@@ -13,6 +13,8 @@ use tokio::{net::TcpListener, task::JoinSet, time::MissedTickBehavior};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
 
+mod pricing;
+pub use pricing::spot_index;
 mod catalog;
 pub use catalog::Directory;
 mod client;
@@ -41,6 +43,10 @@ pub struct Config {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarkConfig {
+    #[serde(default = "window")]
+    pub basis_samples: u32,
+    #[serde(default = "period")]
+    pub basis_interval_ms: u64,
     pub symbol: String,
     /// Fresh sources must carry at least this much of the configured weight,
     /// otherwise the mark is unavailable (price 0) instead of resting on a
@@ -54,7 +60,6 @@ pub struct MarkConfig {
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceConfig {
     Internal {
-        weight_bps: u16,
         max_age_ms: u64,
     },
     External {
@@ -66,6 +71,12 @@ pub enum SourceConfig {
     },
 }
 
+fn window() -> u32 {
+    60
+}
+fn period() -> u64 {
+    1000
+}
 const WEIGHT_TOTAL: u32 = 10_000;
 const SAME_PRICE_REFRESH_MS: u64 = 250;
 
@@ -122,7 +133,8 @@ struct Target {
     min_weight: u32,
     max_deviation: u16,
     tick_atoms: i64,
-    reprice: bool,
+    index: i64,
+    basis: pricing::Basis,
     sources: Vec<Source>,
     mark: Option<MarkPrice>,
 }
@@ -172,6 +184,27 @@ impl MarkFeed for Service {
             marks,
             instance_epoch: state.epoch,
         }))
+    }
+}
+
+#[tonic::async_trait]
+impl proto::reference_prices_server::ReferencePrices for Service {
+    async fn get_prices(
+        &self,
+        _: Request<proto::GetPricesRequest>,
+    ) -> Result<Response<proto::GetPricesResponse>, Status> {
+        let state = self.0.lock().unwrap();
+        let prices = state
+            .targets
+            .iter()
+            .filter(|t| t.index > 0)
+            .map(|t| proto::PricePair {
+                symbol: t.symbol.clone(),
+                index_atoms: t.index,
+                mark_atoms: t.mark.as_ref().map_or(0, |m| m.price_atoms),
+            })
+            .collect();
+        Ok(Response::new(proto::GetPricesResponse { prices }))
     }
 }
 
@@ -237,6 +270,9 @@ pub async fn serve(
         .add_service(proto::mark_status_server::MarkStatusServer::new(Service(
             state.clone(),
         )))
+        .add_service(proto::reference_prices_server::ReferencePricesServer::new(
+            Service(state.clone()),
+        ))
         .add_service(MarkFeedServer::new(Service(state)))
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
         .await?;
@@ -251,6 +287,8 @@ fn prepare(
     let mut external = HashSet::new();
     let mut internal = HashSet::new();
     for MarkConfig {
+        basis_samples,
+        basis_interval_ms,
         symbol,
         min_weight_bps,
         max_source_deviation_bps,
@@ -270,18 +308,19 @@ fn prepare(
             "duplicate mark target {symbol}"
         );
         ensure!(!symbol.trim().is_empty(), "empty target symbol");
+        ensure!(
+            basis_samples > 0 && basis_interval_ms >= 25,
+            "invalid basis window"
+        );
         let mut pair = None;
         let mut seen_sources = HashSet::new();
         let mut weight_total = 0u32;
         let mut selection = Vec::with_capacity(sources.len());
         for source in sources {
             let (market, weight, max_age) = match source {
-                SourceConfig::Internal {
-                    weight_bps,
-                    max_age_ms,
-                } => {
+                SourceConfig::Internal { max_age_ms } => {
                     internal.insert(symbol.clone());
-                    (None, weight_bps, max_age_ms)
+                    (None, 0, max_age_ms)
                 }
                 SourceConfig::External {
                     market,
@@ -300,13 +339,17 @@ fn prepare(
                         market.exchange,
                         market.symbol
                     );
+                    ensure!(
+                        market.instrument_type == external_data::proto::InstrumentType::Spot,
+                        "index requires spot markets"
+                    );
                     pair = Some((base_asset, quote_asset));
                     external.insert(market.clone());
                     (Some(market), weight_bps, max_age_ms)
                 }
             };
             ensure!(
-                weight > 0 && max_age > 0,
+                (market.is_none() || weight > 0) && max_age > 0,
                 "{symbol} requires positive weight_bps and max_age_ms"
             );
             ensure!(
@@ -332,7 +375,8 @@ fn prepare(
             min_weight: u32::from(min_weight_bps),
             max_deviation: max_source_deviation_bps,
             tick_atoms: 0,
-            reprice: false,
+            index: 0,
+            basis: pricing::Basis::new(basis_samples, basis_interval_ms),
             sources: selection,
             mark: None,
         });
@@ -373,64 +417,51 @@ impl Marks {
         now: Instant,
         as_of_unix_ms: u64,
     ) {
-        let mut external_mids = Vec::new();
+        let mut spots = Vec::new();
         for target in &mut self.targets {
             if target.tick_atoms == 0 {
                 continue;
             }
-            let lookup = |source: &Source| {
-                match &source.market {
+            spots.clear();
+            let mut available = 0;
+            let mut book = None;
+            let mut changed = false;
+            let mut membership_changed = false;
+            for source in &mut target.sources {
+                let latest = match &source.market {
                     Some(market) => external.get(market),
                     None => internal.get(&target.symbol),
                 }
                 .copied()
-                .filter(|quote| {
-                    now.duration_since(quote.observed_at) <= Duration::from_millis(source.max_age)
-                })
-            };
-            external_mids.clear();
-            external_mids.extend(
-                target
-                    .sources
-                    .iter()
-                    .filter(|s| s.market.is_some())
-                    .filter_map(lookup)
-                    .map(Quote::mid_twice),
-            );
-            let reference = external_reference(&mut external_mids, target.max_deviation);
-
-            let mut changed = false;
-            let mut membership_changed = false;
-            let mut available = 0;
-            let mut has_external = false;
-            for source in &mut target.sources {
-                let latest = lookup(source).filter(|quote| {
-                    reference.is_some_and(|reference| {
-                        within_deviation(quote.mid_twice(), reference, target.max_deviation)
-                    })
+                .filter(|q| {
+                    now.duration_since(q.observed_at) <= Duration::from_millis(source.max_age)
                 });
+                if source.market.is_none() {
+                    book = latest.map(Quote::mid_twice);
+                    continue;
+                }
                 changed |= source.applied != latest;
                 membership_changed |= source.applied.is_some() != latest.is_some();
                 source.applied = latest;
-                if latest.is_some() {
+                if let Some(quote) = latest {
                     available += u32::from(source.weight);
-                    has_external |= source.market.is_some();
+                    spots.push((source.weight, quote.mid_twice()));
                 }
             }
-            if !std::mem::take(&mut target.reprice) && !changed {
-                continue;
-            }
-            let price_atoms = if !has_external || available < target.min_weight {
+            let index = if available >= target.min_weight {
+                pricing::spot_index(&spots, target.max_deviation).unwrap_or_default()
+            } else {
+                0
+            };
+            target.index = index;
+            let price_atoms = if index == 0 {
+                target.basis.clear();
                 0
             } else {
-                weighted_mark(
-                    target.sources.iter().filter_map(|source| {
-                        let quote = source.applied?;
-                        Some((source.weight, quote.bid, quote.ask))
-                    }),
-                    target.tick_atoms,
-                )
-                .unwrap_or_default()
+                let book = book.filter(|mid| {
+                    within_deviation(*mid, 2 * i128::from(index), target.max_deviation)
+                });
+                target.basis.update(now, index, book, target.tick_atoms)
             };
             let previous_price = target.mark.as_ref().map_or(0, |mark| mark.price_atoms);
             if price_atoms == previous_price {
@@ -464,38 +495,6 @@ fn within_deviation(left: i128, right: i128, bps: u16) -> bool {
     (left - right).abs() * 20_000 <= (left + right) * i128::from(bps)
 }
 
-fn external_reference(prices: &mut [i128], bps: u16) -> Option<i128> {
-    match prices {
-        [] => return None,
-        [left, right] if !within_deviation(*left, *right, bps) => return None,
-        _ => {}
-    }
-    prices.sort_unstable();
-    let middle = prices.len() / 2;
-    Some((prices[middle] + prices[(prices.len() - 1) / 2]) / 2)
-}
-
-/// Weighted bid/ask midpoint in price atoms, rounded half up to the target tick.
-pub fn weighted_mark(
-    sources: impl IntoIterator<Item = (u16, i64, i64)>,
-    tick_atoms: i64,
-) -> Option<i64> {
-    let mut weighted_sides = 0i128;
-    let mut available_weight = 0i128;
-    for (weight, bid, ask) in sources {
-        let weight = i128::from(weight);
-        weighted_sides += weight * (i128::from(bid) + i128::from(ask));
-        available_weight += weight;
-    }
-    if available_weight == 0 {
-        return None;
-    }
-    let tick = i128::from(tick_atoms);
-    let divisor = available_weight * 2 * tick;
-    let price = (weighted_sides + divisor / 2) / divisor * tick;
-    i64::try_from(price).ok().filter(|&price| price > 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,7 +504,7 @@ mod tests {
         Market {
             exchange: exchange.into(),
             symbol: "BTCUSDT".into(),
-            instrument_type: InstrumentType::LinearPerpetual,
+            instrument_type: InstrumentType::Spot,
         }
     }
 
@@ -527,7 +526,8 @@ mod tests {
                 min_weight,
                 max_deviation: 500,
                 tick_atoms: 1,
-                reprice: false,
+                index: 0,
+                basis: pricing::Basis::new(60, 1000),
                 sources,
                 mark: None,
             }],
@@ -538,6 +538,25 @@ mod tests {
 
     fn quote(mid: i64, stamp: u64, observed: Instant) -> Quote {
         Quote::new(mid - 1, mid + 1, stamp, observed).unwrap()
+    }
+
+    #[test]
+    fn fractional_basis_is_rounded_only_on_the_final_tick() {
+        let now = Instant::now();
+        let venue = market("venue");
+        let mut s = state(
+            vec![source(Some(venue.clone()), 10000), source(None, 0)],
+            5000,
+        );
+        s.targets[0].tick_atoms = 10;
+        s.targets[0].basis = pricing::Basis::new(2, 1000);
+        s.refresh(
+            &HashMap::from([(venue, quote(104, 1, now))]),
+            &HashMap::from([("BTC_USDT".into(), quote(105, 1, now))]),
+            now,
+            1000,
+        );
+        assert_eq!(s.targets[0].mark.as_ref().unwrap().price_atoms, 100);
     }
 
     #[test]
@@ -578,7 +597,7 @@ mod tests {
         let config: MarkConfig = serde_json::from_str(r#"{
             "symbol":"BTC_USDT","min_weight_bps":5000,"max_source_deviation_bps":500,"sources":[
                 {"source":"external","weight_bps":10000,"max_age_ms":5000,"base_asset":"BTC","quote_asset":"USD",
-                 "market":{"exchange":"binance","symbol":"BTCUSD_PERP","instrument_type":"inverse_perpetual"}}
+                 "market":{"exchange":"binance","symbol":"BTCUSD","instrument_type":"spot"}}
             ]
         }"#).unwrap();
         let mut s = state(vec![], 0);
@@ -601,7 +620,7 @@ mod tests {
         let valid = serde_json::json!({
             "symbol":"BTC_USDT","min_weight_bps":5000,"max_source_deviation_bps":500,"sources":[
                 {"source":"external","weight_bps":10000,"max_age_ms":5000,"base_asset":"BTC","quote_asset":"USDT",
-                 "market":{"exchange":"binance","symbol":"BTCUSDT","instrument_type":"linear_perpetual"}}
+                 "market":{"exchange":"binance","symbol":"BTCUSDT","instrument_type":"spot"}}
             ]
         });
         let check = |config| prepare(vec![serde_json::from_value(config).unwrap()]);
@@ -616,13 +635,17 @@ mod tests {
             assert!(check(config).is_err());
         }
         for config in [
-            serde_json::json!([{"source":"internal","weight_bps":10000,"max_age_ms":1000}]),
+            serde_json::json!([{"source":"internal","max_age_ms":1000}]),
             serde_json::json!([valid["sources"][0], valid["sources"][0]]),
         ] {
             let mut input = valid.clone();
             input["sources"] = config;
             assert!(check(input).is_err());
         }
+        let mut perpetual = valid.clone();
+        perpetual["sources"][0]["market"]["instrument_type"] =
+            serde_json::json!("linear_perpetual");
+        assert!(check(perpetual).is_err());
         let mut wrong_weight = valid;
         wrong_weight["sources"][0]["weight_bps"] = serde_json::json!(9999);
         assert!(check(wrong_weight).is_err());
@@ -703,5 +726,28 @@ mod tests {
         external.remove(&market("c"));
         state.refresh(&external, &internal, now, 10_002);
         assert_eq!(state.targets[0].mark.as_ref().unwrap().price_atoms, 0);
+    }
+}
+
+#[cfg(test)]
+mod pricing_tests {
+    use super::pricing::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn spot_index_and_slow_basis() {
+        assert_eq!(spot_index(&[(9000, 200), (1000, 208)], 500), Some(102));
+        assert_eq!(
+            spot_index(&[(4000, 200), (4000, 200), (2000, 400)], 500),
+            Some(100)
+        );
+        let t = Instant::now();
+        let mut b = Basis::new(4, 1000);
+        assert_eq!(b.update(t, 100, Some(216), 1), 102);
+        assert_eq!(
+            b.update(t + Duration::from_millis(50), 110, Some(236), 1),
+            112
+        );
+        assert_eq!(b.update(t + Duration::from_secs(1), 110, Some(236), 1), 114);
+        assert_eq!(b.update(t + Duration::from_secs(6), 110, None, 1), 110);
     }
 }

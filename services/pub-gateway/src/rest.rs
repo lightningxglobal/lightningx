@@ -112,6 +112,7 @@ mod tests {
     fn state(fallback: Option<Fallback>) -> AppState {
         let read_pool = Arc::new(PublicReadActorPool::new());
         AppState {
+            prices: Default::default(),
             market_fanout: Arc::new(MarketFanout::new_with_actors(read_pool.market_senders())),
             last_depth: Arc::new(DashMap::new()),
             last_ticker: Arc::new(DashMap::new()),

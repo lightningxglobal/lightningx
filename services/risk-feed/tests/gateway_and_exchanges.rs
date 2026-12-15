@@ -202,10 +202,10 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
     let risk_config = serde_json::from_value(json!({
         "external_data_grpc_url":external_url,
         "pub_gateway_bbo_url":format!("ws://{addr}/internal"),
-        "marks":[{"symbol":"BTC_USDT","min_weight_bps":5000,"max_source_deviation_bps":1500,"sources":[
-            {"source":"internal","weight_bps":4000,"max_age_ms":450},
-            {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":usdm,"weight_bps":4000,"max_age_ms":1500},
-            {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":okx_swap,"weight_bps":2000,"max_age_ms":1500}
+        "marks":[{"symbol":"BTC_USDT","min_weight_bps":10000,"max_source_deviation_bps":1500,"basis_samples":4,"basis_interval_ms":100,"sources":[
+            {"source":"internal","max_age_ms":450},
+            {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":spot,"weight_bps":6000,"max_age_ms":1500},
+            {"source":"external","base_asset":"BTC","quote_asset":"USDT","market":okx_spot,"weight_bps":4000,"max_age_ms":1500}
         ]}]
     })).unwrap();
     let (_catalog, directory) = watch::channel(btc_directory());
@@ -253,10 +253,10 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
     );
 
     fixture.senders["spot"]
-        .send(Some(binance("BTCUSDT", "90", "92")))
+        .send(Some(binance("BTCUSDT", "102", "104")))
         .unwrap();
     fixture.senders["usdm"]
-        .send(Some(binance("BTCUSDT", "102", "104")))
+        .send(Some(binance("BTCUSDT", "90", "92")))
         .unwrap();
     fixture.senders["coinm"]
         .send(Some(binance("BTCUSD_PERP", "80", "82")))
@@ -300,7 +300,10 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
     assert_eq!(selected.quotes[0].bid_price_atoms, 8_000_000_000);
     assert_eq!(selected.quotes[0].bid_size, "0.125");
 
-    let external_only = wait_price(&mut client, 10_667_000_000, 0, 0).await;
+    fixture.senders["okx"]
+        .send(Some(okx("BTC-USDT", Some("113"), "115")))
+        .unwrap();
+    let external_only = wait_price(&mut client, 10_850_000_000, 0, 0).await;
     assert!(external_only.snapshot);
     let unchanged = marks(
         &mut client,
@@ -320,7 +323,7 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
         .unwrap();
     let all = wait_price(
         &mut client,
-        10_400_000_000,
+        10_638_000_000,
         external_only.sequence,
         external_only.instance_epoch,
     )
@@ -328,24 +331,24 @@ async fn live_ws_inputs_and_grpc_renormalize_expire_and_resume() {
     assert!(!all.snapshot);
     let expired = wait_price(
         &mut client,
-        10_667_000_000,
+        10_850_000_000,
         all.sequence,
         all.instance_epoch,
     )
     .await;
 
     fixture.senders["okx"]
-        .send(Some(okx("BTC-USDT-SWAP", None, "115")))
+        .send(Some(okx("BTC-USDT", None, "115")))
         .unwrap();
     let missing = wait_price(&mut client, 0, expired.sequence, expired.instance_epoch).await;
     assert!(marks(&mut client, 0, 0).await.marks.is_empty());
 
     fixture.senders["okx"]
-        .send(Some(okx("BTC-USDT-SWAP", Some("110"), "112")))
+        .send(Some(okx("BTC-USDT", Some("110"), "112")))
         .unwrap();
     let resumed = wait_price(
         &mut client,
-        10_567_000_000,
+        10_700_000_000,
         missing.sequence,
         missing.instance_epoch,
     )

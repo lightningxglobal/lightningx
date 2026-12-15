@@ -15,14 +15,16 @@ external-data with the exact external market keys used here.
   "pub_gateway_bbo_url": "ws://127.0.0.1:4011/ws/bbo",
   "marks": [{
     "symbol": "BTC_USDT",
-    "min_weight_bps": 5000,
+    "min_weight_bps": 10000,
+    "basis_samples": 60,
+    "basis_interval_ms": 1000,
     "max_source_deviation_bps": 500,
     "sources": [
-      {"source": "internal", "weight_bps": 4000, "max_age_ms": 1000},
-      {"source": "external", "base_asset": "BTC", "quote_asset": "USDT", "weight_bps": 4000, "max_age_ms": 70000,
-       "market": {"exchange": "binance", "symbol": "BTCUSDT", "instrument_type": "linear_perpetual"}},
-      {"source": "external", "base_asset": "BTC", "quote_asset": "USDT", "weight_bps": 2000, "max_age_ms": 70000,
-       "market": {"exchange": "okx", "symbol": "BTC-USDT-SWAP", "instrument_type": "linear_perpetual"}}
+      {"source": "internal", "max_age_ms": 1000},
+      {"source": "external", "base_asset": "BTC", "quote_asset": "USDT", "weight_bps": 5000, "max_age_ms": 5000,
+       "market": {"exchange": "binance", "symbol": "BTCUSDT", "instrument_type": "spot"}},
+      {"source": "external", "base_asset": "BTC", "quote_asset": "USDT", "weight_bps": 5000, "max_age_ms": 5000,
+       "market": {"exchange": "okx", "symbol": "BTC-USDT", "instrument_type": "spot"}}
     ]
   }]
 }
@@ -31,10 +33,10 @@ external-data with the exact external market keys used here.
 Use `marks[].symbol` to map source feeds to a catalog symbol. Declare the venue's
 base and quote asset codes. They must match the assets referenced by the
 instrument's IDs. The catalog supplies the price grid and validates its precision.
-The weighted BBO shown here is the current calculation. See
-[docs/risk_feed_pricing_review.md](../../docs/risk_feed_pricing_review.md)
-for the proposed separation of the spot index and the perpetual basis.
-Each mark's source weights must add to 10,000 basis points.
+Only spot feeds are accepted as external price sources. Enable both spot
+subscriptions in external-data, keeping any perpetual subscriptions required
+by other consumers. External weights must sum to 10,000 bps. The internal
+source has no index weight.
 A URL is required when at least one mark uses its transport. To enable BBO
 on pub-gateway, set `MARKET_BBO_ADDR=127.0.0.1:4011` for same-host deployment
 or bind an explicit private-network IP for a remote risk-feed. The public
@@ -53,24 +55,37 @@ gateway's age is measured when it sends the quote. It excludes network
 transit. Keep NTP enabled on risk-feed, OMS and liquidator for the Unix
 timestamp in the published mark-price protocol.
 
-Risk-feed collects fresh quotes and uses the external midpoints as its
-reference. Two external prices farther apart than
-`max_source_deviation_bps` give an unavailable mark. For three or more
-external prices the reference is their median. A quote outside the same
-deviation band around the external reference is excluded, including the
-internal quote. Deviation is measured in basis points relative to the mean
-of each pair compared.
+## Index and mark
 
-At least one eligible external source and the configured `min_weight_bps`
-are required. In the example, if the internal source is lost and both
-external quotes agree, their respective weights become two thirds and one
-third. If only the internal source remains, the mark is unavailable. The
-weighted midpoint is rounded once to the listed instrument's price grid.
+Fresh external spot BBO midpoints form the index. Their combined configured
+weight must reach `min_weight_bps`. The example requires both venues. A single
+eligible source may be used only when it meets the threshold. Two venues
+receive equal weight and must agree within `max_source_deviation_bps` relative
+to their mean. With at least three, a strict majority must be within the
+median band and agree with each other. Replace outliers with the median of
+that group and apply configured weights.
 
-Production marks should configure at least two external sources. With a single
-external source there is no cross-check: a wrong or compromised venue feed is
-its own reference and sets the mark, with only the internal quote compared
-against it. Two or more agreeing venues are what detect a bad one.
+The mark is the current index plus the rolling average of the local perpetual
+midpoint minus its simultaneous index. The default window covers 60 one-second
+slots. The minimum interval is the 25 ms computation cadence. Each slot accepts
+one valid book sample within the configured deviation band. Divide by the full
+window even during warmup. Missing or stale books cause existing samples to
+age out, eventually leaving the index rounded to the tick. Index loss resets
+the basis and invalidates both prices. Restart also resets the window.
+The final mark rounds to the tick only once. See
+[docs/risk_feed_pricing_review.md](../../docs/risk_feed_pricing_review.md).
+
+The public gateway reads `riskfeed.v1.ReferencePrices/GetPrices` every 100 ms.
+In the gateway's `CATALOG_CONFIG`, set `risk_feed_grpc_url` to the risk-feed
+gRPC endpoint used by OMS and liquidator. Leave it unset to disable publication.
+The browser uses `GET /api/pub/v1/prices?symbol=BTC_USDT` and subscribes to
+`prices.BTC_USDT` on `/api/pub/v1/ws`. Only public symbols are eligible.
+HTTP returns decimal strings `index_price` and `mark_price`. The 33-byte
+WebSocket frame contains tag 25, a zero-padded 16-byte ASCII symbol, then
+little-endian signed 64-bit index and mark atoms (scale 8). A zero means
+unavailable. The gateway repeats unchanged pairs every second. The trading
+page clears both after three seconds of silence.
+
 With a contributing quote update, an unchanged mark refreshes at most once
 per 250 ms. Price and contributing-source changes publish promptly.
 

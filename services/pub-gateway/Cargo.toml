@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+risk-feed = { path = "../risk-feed" }
 lightning-catalog = { workspace = true, features = ["live"] }
 arc-swap.workspace = true
 lightning-oms.workspace = true

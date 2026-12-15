@@ -14,7 +14,7 @@ export async function read<T>(path: string, token?: string, body?: object, signa
   if (token) headers.set('Authorization', 'Bearer ' + currentToken(token))
   if (body) headers.set('Content-Type', 'application/json')
   const timeout = AbortSignal.timeout(10000)
-  const prefix = /^(instruments|tickers|klines|market-trades|funding|funding-history)([?]|$)/.test(path)
+  const prefix = /^(instruments|prices|tickers|klines|market-trades|funding|funding-history)([?]|$)/.test(path)
     ? '/api/pub/v1/'
     : /^(orders|fills|funding-account|ledger|futures-pnl)([?]|$)|^transfers[?]/.test(path)
       ? '/api/pri/v1/history/'

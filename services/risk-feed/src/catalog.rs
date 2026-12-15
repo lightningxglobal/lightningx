@@ -78,7 +78,8 @@ impl Marks {
                 continue;
             }
             target.tick_atoms = tick;
-            target.reprice = tick != 0;
+            target.index = 0;
+            target.basis.clear();
             if tick == 0 {
                 for source in &mut target.sources {
                     source.applied = None;

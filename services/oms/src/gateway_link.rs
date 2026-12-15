@@ -142,6 +142,7 @@ pub async fn start(
     state: AppState,
     is_owner: OrderOwner,
     mgmt: crate::mgmt::MgmtQueues,
+    multi_partition: bool,
 ) -> Result<()> {
     let replies = Arc::new(ArrayQueue::new(REPLY_QUEUE));
     let subscriptions = Arc::new(DashMap::new());
@@ -233,7 +234,7 @@ pub async fn start(
     }
 
     let (funding, decisions) = mpsc::channel(64);
-    tokio::spawn(apply_funding(state, decisions, config.user_locks()));
+    tokio::spawn(apply_funding(state, decisions, config.user_locks(), multi_partition && shard != 0));
     let (send_ready, send_completion) = oneshot::channel();
     let gateway_ids = config.gateways.clone();
     std::thread::Builder::new()
@@ -529,6 +530,7 @@ async fn apply_funding(
     state: AppState,
     mut decisions: mpsc::Receiver<FundingSettledPayload>,
     locks: Arc<[UserLock]>,
+    mark_partition: bool,
 ) {
     use lightning_domain::risk::funding::{apply_delta_in_memory, compute_settlement};
     let mut applied = BTreeMap::<[u8; 16], i64>::new();
@@ -537,6 +539,14 @@ async fn apply_funding(
         let boundary = decision.settled_at_ms;
         if applied.get(&symbol).is_some_and(|last| *last >= boundary) {
             continue;
+        }
+        // Shard zero already published this boundary before broadcasting it.
+        if mark_partition {
+            let queue = state.persist_pub.as_ref().expect("OMS persistence queue");
+            let marker = PersistFrame::funding_settled(decision);
+            while queue.push(marker).is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
         let positions = state
             .risk_engine
@@ -776,7 +786,9 @@ mod tests {
             .await
             .unwrap();
         drop(decisions);
-        apply_funding(state.clone(), decisions_rx, new_user_locks()).await;
+        apply_funding(state.clone(), decisions_rx, new_user_locks(), true).await;
+        let marker = state.persist_pub.as_ref().unwrap().pop().unwrap();
+        assert_eq!({ marker.as_funding_settled().unwrap().settled_at_ms }, 1);
 
         let after = engine.stored_account_view(uid).unwrap();
         assert!(after.equity < before.equity, "the long paid no funding");
@@ -823,7 +835,7 @@ mod tests {
         decisions.send(request).await.unwrap();
         decisions.send(request).await.unwrap();
         drop(decisions);
-        let worker = tokio::spawn(apply_funding(state.clone(), channel, new_user_locks()));
+        let worker = tokio::spawn(apply_funding(state.clone(), channel, new_user_locks(), false));
         let cash = |user| engine.accounts.get(&user).unwrap().cash();
         tokio::time::timeout(Duration::from_secs(1), async {
             while cash(first) == 10_000 {

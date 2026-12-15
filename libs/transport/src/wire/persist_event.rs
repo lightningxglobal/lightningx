@@ -73,6 +73,18 @@ pub enum PersistKind {
 }
 
 impl PersistKind {
+    pub fn group(self) -> lightning_model::PersistGroup {
+        use lightning_model::PersistGroup;
+        match self {
+            Self::OrderUpsertV2 | Self::OrderFillV2 => PersistGroup::Orders,
+            Self::TradeInsertV2 | Self::FillInsert => PersistGroup::Trades,
+            Self::MatchingEvent => PersistGroup::MatchingEvents,
+            Self::PositionUpsert | Self::PositionDelete | Self::RiskAccountSet
+            | Self::AccountSet | Self::InsuranceFundSet | Self::InsuranceFundDelta
+            | Self::TransferApplied | Self::FundingSettled | Self::AdlPrepare => PersistGroup::Ledger,
+        }
+    }
+
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             3 => Some(Self::AccountSet),
@@ -1369,4 +1381,14 @@ mod tests {
         assert!(f.kind().is_none());
         assert!(f.as_order_upsert_v2().is_none());
     }
+}
+
+#[test]
+fn publisher_checkpoints_are_independent_across_topics() {
+    use PersistKind::*;
+    assert_eq!(FundingSettled.group(), PositionUpsert.group());
+    assert_eq!(RiskAccountSet.group(), AdlPrepare.group());
+    assert_eq!(OrderUpsertV2.group(), OrderFillV2.group());
+    assert_ne!(OrderFillV2.group().publisher(1), TradeInsertV2.group().publisher(1));
+    assert_eq!(TransferApplied.group().publisher(1), 1);
 }

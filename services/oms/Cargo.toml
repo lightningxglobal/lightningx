@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+redpandalink = { path = "../../libs/redpandalink" }
 lightning-matching-core.workspace = true
 lightning-infra.workspace = true
 lightning-domain.workspace = true

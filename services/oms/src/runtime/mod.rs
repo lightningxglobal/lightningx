@@ -4246,6 +4246,7 @@ pub fn run(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<()> {
 }
 
 async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<()> {
+    let persist_config = redpandalink::persist::Config::load()?;
     // Order, funding, ADL, mark and depth paths look up every configured
     // symbol with SymbolRules::for_symbol: refuse to start without rules.
     let configured =
@@ -4391,18 +4392,39 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     {
         let persist_rx = persist_pub.clone();
         let insurance_changes = Arc::clone(&risk_engine);
-        let persist_client = if oms_mode {
-            Arc::new(AeronClient::new(&aeron_dir())?)
+        use lightning_transport::wire::persist_event::{PersistKind, FRAME_SIZE};
+        let mut batch = persist_config.batch(FRAME_SIZE);
+        let secondary = persist_config.multi_partition() && desk_id != 0;
+        let redpanda = persist_config
+            .sender(desk_id as u16, oms_shard.map_or(1, |(_, count)| count))?
+            .map(Arc::new);
+        if let Some(sender) = redpanda.clone() {
+            tracing::warn!("Redpanda persistence disables stream 30 updates to redis-writer and liquidator");
+            let queue = Arc::clone(&persist_pub);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    tracing::info!(
+                        queue_depth = queue.len(),
+                        redpanda_in_flight = sender.in_flight(),
+                        "OMS persistence backlog"
+                    );
+                }
+            });
+        }
+        let mut aeron_publisher = if persist_config.aeron() {
+            let persist_client = if oms_mode {
+                Arc::new(AeronClient::new(&aeron_dir())?)
+            } else {
+                client.clone()
+            };
+            Some(PersistPublisher::with_session(
+                persist_client, PERSIST_CHANNEL, PERSIST_STREAM, oms_mode,
+            ).map_err(|e| anyhow::anyhow!("PersistPublisher: {}", e))?)
         } else {
-            client.clone()
+            None
         };
-        let mut persist_publisher = PersistPublisher::with_session(
-            persist_client,
-            PERSIST_CHANNEL,
-            PERSIST_STREAM,
-            oms_mode,
-        )
-        .map_err(|e| anyhow::anyhow!("PersistPublisher: {}", e))?;
+        tracing::info!(aeron = aeron_publisher.is_some(), redpanda = redpanda.is_some(), "OMS persistence outputs");
         let funding_pub = if oms_shard.is_some_and(|(id, _)| id == 0) {
             let funding_client = AeronClient::new(&aeron_dir())?;
             let publisher = funding_client.add_exclusive_publication(
@@ -4469,12 +4491,13 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 // Consumers treat a huge forward jump as a publisher restart,
                 // not a loss gap.
                 let mut persist_publish_retries = 0u64;
-                let mut persist_seq: u64 = std::time::SystemTime::now()
+                let seed: u64 = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(1);
+                let mut sequences = [seed; 4];
                 loop {
-                    if oms_mode {
+                    if oms_mode && let Some(persist_publisher) = aeron_publisher.as_mut() {
                         persist_publisher.do_work();
                     }
                     if let Some((funding_client, _)) = funding_pub.as_ref() {
@@ -4483,40 +4506,61 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     let mut did_work = false;
                     while let Some(frame) = persist_rx.pop() {
                         did_work = true;
-                        persist_seq += 1;
                         let Some(mut sequenced) = crate::risk::risk_persist::fund_frame_for_publish(
                             &insurance_changes,
                             frame,
                         ) else {
-                            persist_seq -= 1;
                             continue;
                         };
-                        sequenced.publisher_id = desk_id as u16;
-                        sequenced.seq = persist_seq;
-                        loop {
-                            use lightning_transport::TransportError;
-                            match persist_publisher.publish(&sequenced) {
-                                Ok(()) => break,
-                                Err(
-                                    err @ (TransportError::BackPressured
-                                    | TransportError::Disconnected),
-                                ) => {
-                                    if oms_mode {
-                                        persist_publisher.do_work();
+                        // Each independently consumed group has its own sequence floor.
+                        let group = if redpanda.is_some() {
+                            sequenced.kind().expect("typed OMS persistence frame").group()
+                        } else {
+                            lightning_model::PersistGroup::Ledger
+                        };
+                        let marker = secondary && sequenced.as_funding_settled().is_some();
+                        let seq = &mut sequences[group as usize];
+                        if !marker {
+                            *seq += 1;
+                        }
+                        sequenced.publisher_id = if redpanda.is_some() {
+                            group.publisher(desk_id as u16)
+                        } else {
+                            desk_id as u16
+                        };
+                        sequenced.seq = *seq;
+                        if let (Some(sender), Some(batch)) = (&redpanda, &mut batch) {
+                            let standalone = matches!(sequenced.kind(), Some(PersistKind::FundingSettled | PersistKind::AdlPrepare));
+                            if let Err(error) = batch.push(group, sequenced.as_bytes(), standalone, &mut |g, b| sender.send(g, b)) {
+                                tracing::error!(%error, persist_seq = *seq, "fatal Redpanda persistence error");
+                                std::process::exit(1);
+                            }
+                        } else if let Some(persist_publisher) = aeron_publisher.as_mut() {
+                            loop {
+                                use lightning_transport::TransportError;
+                                match persist_publisher.publish(&sequenced) {
+                                    Ok(()) => break,
+                                    Err(
+                                        err @ (TransportError::BackPressured
+                                        | TransportError::Disconnected),
+                                    ) => {
+                                        if oms_mode {
+                                            persist_publisher.do_work();
+                                        }
+                                        persist_publish_retries += 1;
+                                        if persist_publish_retries == 1
+                                            || persist_publish_retries % 10_000 == 0
+                                        {
+                                            tracing::warn!(
+                                                ?err,
+                                                retries = persist_publish_retries,
+                                                "waiting to publish persisted frame"
+                                            );
+                                        }
+                                        std::thread::sleep(std::time::Duration::from_micros(50));
                                     }
-                                    persist_publish_retries += 1;
-                                    if persist_publish_retries == 1
-                                        || persist_publish_retries % 10_000 == 0
-                                    {
-                                        tracing::warn!(
-                                            ?err,
-                                            retries = persist_publish_retries,
-                                            "waiting to publish persisted frame"
-                                        );
-                                    }
-                                    std::thread::sleep(std::time::Duration::from_micros(50));
+                                    Err(TransportError::Closed) => panic!("persist publication closed"),
                                 }
-                                Err(TransportError::Closed) => panic!("persist publication closed"),
                             }
                         }
                         if let Some((funding_client, publisher)) = funding_pub.as_ref()
@@ -4537,6 +4581,12 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                 std::thread::sleep(std::time::Duration::from_micros(50));
                             }
                         }
+                    }
+                    if did_work && let (Some(sender), Some(batch)) = (&redpanda, &mut batch)
+                        && let Err(error) = batch.flush(&mut |g, b| sender.send(g, b))
+                    {
+                        tracing::error!(%error, "fatal Redpanda batch publish error");
+                        std::process::exit(1);
                     }
                     // Journal retention: purge stopped recordings beyond the
                     // horizon, hourly, on this (archive-owning) thread.
@@ -6063,7 +6113,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
         // Transfers reach the workers through their management queues.
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
-        crate::gateway_link::start(config.clone(), state.clone(), is_owner, mgmt.clone()).await?;
+        crate::gateway_link::start(
+            config.clone(), state.clone(), is_owner, mgmt.clone(), persist_config.multi_partition(),
+        ).await?;
         crate::mgmt::start(config, state, mgmt, database_url, marks)?;
         tokio::signal::ctrl_c().await?;
         return Ok(());

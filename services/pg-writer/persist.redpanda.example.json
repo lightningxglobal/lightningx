@@ -1,0 +1,18 @@
+{
+  "mode": "redpanda",
+  "brokers": "127.0.0.1:9092",
+  "topics": {
+    "ledger": "oms.ledger.v1",
+    "orders": "oms.orders.v1",
+    "trades": "oms.trades.v1",
+    "matching_events": "oms.matching.v1"
+  },
+  "partitions": [0, 1],
+  "group": "pg-writer",
+  "batch_frames": 128,
+  "buffers": {
+    "producer_max_messages": 1000000,
+    "producer_max_kbytes": 262144,
+    "consumer_max_kbytes": 131072
+  }
+}

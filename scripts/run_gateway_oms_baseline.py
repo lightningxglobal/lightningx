@@ -387,7 +387,8 @@ def run_case(case, layout, args, directory, aeron_dir):
             wait_for(lambda: ready(feed_port), "risk-feed", children)
         start("exchange-engine")
         if layout == "split":
-            for shard in range(case.shards):
+            # Start the funding broadcaster last, after every subscriber is ready.
+            for shard in reversed(range(case.shards)):
                 name = f"oms-{shard}"
                 start(name, args.bin_dir / "oms", OMS_SHARD_ID=str(shard),
                       MGMT_ADDR=f"127.0.0.1:{mgmt_ports[shard]}")

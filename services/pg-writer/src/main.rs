@@ -1,5 +1,5 @@
 //! Phase-4 pg-writer:
-//! Subscribe to the Aeron PersistEvent stream and batch-apply frames to
+//! Read PersistEvent from Aeron or Redpanda (PERSIST_CONFIG JSON) and batch-apply frames to
 //! Postgres. Pairs with `redis-writer` (which applies the same stream to
 //! Redis L1) so PG writes can be pulled out of the desk-server hot path.
 //!
@@ -23,6 +23,7 @@
 //! during the cutover window. Once PR4b/c retire the desk-server PG path,
 //! pg-writer becomes the sole writer to `orders`, `accounts`, `trades`.
 
+mod funding;
 use aeron_wrapper::AeronClient;
 use anyhow::Context;
 use crossbeam_queue::ArrayQueue;
@@ -32,6 +33,7 @@ use lightning_storage::pg::reconcile;
 use lightning_transport::aeron::aeron_channels::{PERSIST_CHANNEL, PERSIST_STREAM, aeron_dir};
 use lightning_transport::aeron::aeron_transport::PersistSubscriber;
 use lightning_transport::wire::persist_event::PersistFrame;
+use redpandalink::persist::Offsets;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ use tracing::{error, info, warn};
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
+    let config = redpandalink::persist::Config::load()?;
     let pg_url = db::database_url_from_env().context("DATABASE_URL must be set")?;
     let max_conns: u32 = parse_env_u32("PG_WRITER_MAX_CONNS", 16);
     // Bigger batches amortize the per-flush PG round-trip cost. UNNEST
@@ -89,10 +92,14 @@ async fn main() -> anyhow::Result<()> {
     // reassigned, so the table is only ever extended: reload it every few seconds to see a symbol
     // listed after this process started (the OMS refuses to start without an id for its symbols).
     {
-        let rows = db::load_instrument_rows(&pg).await.context("load instrument ids")?;
+        let rows = db::load_instrument_rows(&pg)
+            .await
+            .context("load instrument ids")?;
         match lightning_transport::wire::instruments::install_rows(rows) {
             Ok(count) => tracing::info!(count, "instrument ids loaded"),
-            Err(e) => tracing::warn!("no instrument ids yet ({e}); frames are skipped until symbols.instrument_id is set"),
+            Err(e) => tracing::warn!(
+                "no instrument ids yet ({e}); frames are skipped until symbols.instrument_id is set"
+            ),
         }
         let pool = pg.clone();
         tokio::spawn(async move {
@@ -171,6 +178,279 @@ async fn main() -> anyhow::Result<()> {
         lightning_infra::metrics::spawn_metrics_listener(addr);
     }
 
+    let mut receiver = config.receiver()?;
+    let bridge_pauses = Arc::new(AtomicU64::new(0));
+    let queue = if receiver.is_none() {
+        Some(start_aeron(queue_cap, &bridge_pauses)?)
+    } else {
+        info!("pg-writer consuming Redpanda");
+        None
+    };
+
+    // Exactly-once: resume from committed checkpoints — frames at or below
+    // a writer's floor are duplicates from replay/restart and are dropped.
+    let mut batch = PgWriteLanes::load(&pg, writers)
+        .await
+        .context("load persist checkpoints")?;
+    let mut last_flush = Instant::now();
+    let mut total_applied: u64 = 0;
+    let mut total_flushes: u64 = 0;
+    let mut last_log = Instant::now();
+    let mut last_parked_log = Instant::now();
+    let mut last_reconcile = Instant::now();
+    let mut pending = Offsets::new();
+    let mut boundary = funding::Boundary::default();
+    let mut record = Vec::new();
+    loop {
+        let mut did_work = false;
+        let mut force = false;
+        loop {
+            let (mut frame, rest, next) = if let Some(rx) = receiver.as_mut() {
+                let Some(((), (topic, part), next)) =
+                    rx.poll(|bytes| decode_record(bytes, &mut record))?
+                else {
+                    break;
+                };
+                let frame = record[0];
+                let shard = frame.publisher_id & lightning_model::PersistGroup::SHARD_MASK;
+                let group = frame.kind().unwrap().group();
+                anyhow::ensure!(
+                    rx.matches(topic, group) && frame.publisher_id == group.publisher(shard),
+                    "unexpected persistence route at topic index {topic}, partition {part}"
+                );
+                if rx.partitions().len() > 1 {
+                    anyhow::ensure!(
+                        rx.partitions().get(usize::from(shard)) == Some(&part),
+                        "unexpected OMS publisher on partition {part}"
+                    );
+                }
+                (frame, &record[1..], Some(((topic, part), next)))
+            } else {
+                let Some(frame) = queue.as_ref().unwrap().pop() else {
+                    break;
+                };
+                (frame, &[][..], None)
+            };
+            did_work = true;
+            // Do not commit the lookahead frame when closing the preceding group.
+            if batch.requires_flush_before(&frame) {
+                total_applied +=
+                    flush_and_commit(&pg, &mut batch, receiver.as_ref(), &mut pending).await?;
+                total_flushes += 1;
+                last_flush = Instant::now();
+            }
+            let funding = frame.as_funding_settled().is_some();
+            if funding
+                && let (Some(rx), Some(((topic, part), end))) = (receiver.as_ref(), next)
+                && rx.partitions().len() > 1
+            {
+                if funding::settled(&pg, &frame).await? {
+                    pending.insert((topic, part), end);
+                    continue;
+                }
+                let Some(primary) = boundary.arrive(rx.partitions(), part, end, frame)? else {
+                    rx.pause(part)?;
+                    continue;
+                };
+                frame = primary;
+                boundary.release(topic, &mut pending);
+                rx.resume_all()?;
+            }
+            // Group boundaries cannot occur inside a record. Only advance its
+            // offset after the entire record has been admitted or deduplicated.
+            for frame in std::iter::once(&frame).chain(rest) {
+                let duplicates = batch.duplicate_seq_frames;
+                if !batch.push(frame)
+                    && batch.duplicate_seq_frames == duplicates
+                    && let Some((part, end)) = next
+                {
+                    anyhow::bail!(
+                        "invalid persistence event at {part:?}:{} publisher={} seq={}",
+                        end - 1,
+                        { frame.publisher_id },
+                        { frame.seq }
+                    );
+                }
+            }
+            if let Some((part, end)) = next {
+                pending.insert(part, end);
+            }
+            force = funding || batch.len() >= max_batch;
+            if force || last_flush.elapsed() >= Duration::from_millis(flush_ms) {
+                break;
+            }
+        }
+
+        // Even a replay consisting entirely of duplicates needs an offset commit.
+        if (!batch.is_empty() || !pending.is_empty())
+            && (force || last_flush.elapsed() >= Duration::from_millis(flush_ms))
+        {
+            total_applied +=
+                flush_and_commit(&pg, &mut batch, receiver.as_ref(), &mut pending).await?;
+            total_flushes += 1;
+            last_flush = Instant::now();
+        }
+
+        if last_log.elapsed() >= Duration::from_secs(30) {
+            if let Some(rx) = &receiver {
+                boundary.report(rx.partitions());
+            }
+            // Export the cumulative counters VictoriaMetrics alerts on.
+            lightning_infra::metrics::register_gauge("pgw_applied_total", {
+                let v = total_applied;
+                move || v as f64
+            });
+            lightning_infra::metrics::register_gauge("pgw_checkpoint_dup_total", {
+                let v = batch.duplicate_seq_frames;
+                move || v as f64
+            });
+            lightning_infra::metrics::register_gauge("pgw_seq_gap_total", {
+                let v = batch.seq_gap_frames;
+                move || v as f64
+            });
+            lightning_infra::metrics::register_gauge("pgw_order_coid_conflicts_total", {
+                let v = batch.coid_conflicts();
+                move || v as f64
+            });
+            lightning_infra::metrics::register_gauge("pgw_order_fill_clamped_total", {
+                let v = batch.fill_clamps();
+                move || v as f64
+            });
+            lightning_infra::metrics::register_gauge("pgw_trade_id_collisions_total", {
+                let v = batch.trade_id_collisions();
+                move || v as f64
+            });
+            let sc = batch.skip_counts();
+            info!(
+                "pg-writer: applied={} flushes={} skipped={} bridge_dropped=0 bridge_backpressure={} queue_depth={} \
+                 [unknown_kind={} upsert_bad_code={} upsert_bad_ts={} upsert_empty_str={} \
+                 fill_bad_status={} account_empty_asset={} trade_empty_symbol={} \
+                 trade_bad_ts={} trade_bad_code={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={} \
+                 amount_invalid={}] terminal_without_reason={} upsert_bad_client_order_id={} \
+                 ckpt[dup={} gap={} restarts={}] coid_conflicts={} fill_clamped={} trade_id_collisions={}",
+                total_applied,
+                total_flushes,
+                batch.skipped(),
+                bridge_pauses.load(Ordering::Relaxed),
+                queue.as_ref().map_or(0, |q| q.len()),
+                sc.unknown_kind,
+                sc.upsert_bad_code,
+                sc.upsert_bad_timestamp,
+                sc.upsert_empty_string,
+                sc.fill_bad_status,
+                sc.account_empty_asset,
+                sc.trade_empty_symbol,
+                sc.trade_bad_timestamp,
+                sc.trade_bad_code,
+                sc.matching_empty_symbol,
+                sc.matching_bad_timestamp,
+                sc.payload_decode_failed,
+                sc.refused_absolute,
+                sc.amount_atoms_invalid,
+                sc.terminal_without_reason,
+                sc.upsert_bad_client_order_id,
+                batch.duplicate_seq_frames,
+                batch.seq_gap_frames,
+                batch.publisher_restarts,
+                batch.coid_conflicts(),
+                batch.fill_clamps(),
+                batch.trade_id_collisions(),
+            );
+            last_log = Instant::now();
+        }
+
+        // Order status changes still waiting for their insert frame. A
+        // growing count or an old oldest row means inserts were lost.
+        if last_parked_log.elapsed() >= Duration::from_secs(60) {
+            last_parked_log = Instant::now();
+            match sqlx::query_as::<_, (i64, Option<String>)>(
+                "SELECT COUNT(*), MIN(parked_at)::text FROM order_parked_updates",
+            )
+            .fetch_one(&pg)
+            .await
+            {
+                Ok((rows, oldest)) => {
+                    lightning_infra::metrics::register_gauge(
+                        "pgw_order_parked_updates",
+                        move || rows as f64,
+                    );
+                    info!("order_parked_updates: rows={rows} oldest={oldest:?}");
+                }
+                Err(e) => warn!("order_parked_updates count failed: {e}"),
+            }
+        }
+
+        // Periodic account invariant sweep (read-only; see desk::reconcile).
+        if reconcile_secs > 0 && last_reconcile.elapsed() >= Duration::from_secs(reconcile_secs) {
+            last_reconcile = Instant::now();
+            // S1.5: swap-position invariants ride the same sweep.
+            match reconcile::check_position_invariants(&pg).await {
+                Ok(report) if report.is_clean() => {}
+                Ok(report) => {
+                    for v in &report.net_violations {
+                        tracing::error!(
+                            "RECONCILE position net exposure: symbol={} net_lots={} (must be 0)",
+                            v.symbol,
+                            v.net_lots
+                        );
+                    }
+                    for m in &report.margin_mismatches {
+                        tracing::error!(
+                            "RECONCILE margin mismatch: user={} account_used={} positions_sum={}",
+                            m.user_id,
+                            m.account_used_margin_atoms,
+                            m.positions_margin_sum_atoms
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!("position reconcile failed: {e}"),
+            }
+            match reconcile::check_account_invariants(&pg).await {
+                Ok(report) if report.is_clean() => {
+                    info!("reconcile: account invariants clean");
+                }
+                Ok(report) => {
+                    lightning_infra::metrics::counter("pgw_reconcile_violations_total").inc();
+                    error!(
+                        "reconcile: INVARIANT VIOLATIONS — hanging_frozen={} \
+                         trades_drift={} orders_overfill={}",
+                        report.hanging_frozen_total,
+                        report.trades_drift_total,
+                        report.orders_overfill_total,
+                    );
+                    if !report.trades_drift_keys.is_empty() {
+                        error!(
+                            "reconcile: trades drift keys={:?}",
+                            report.trades_drift_keys
+                        );
+                    }
+                    if !report.orders_overfill_ids.is_empty() {
+                        error!(
+                            "reconcile: orders OVER-FILL ids={:?}",
+                            report.orders_overfill_ids
+                        );
+                    }
+                    for r in &report.hanging_frozen {
+                        error!(
+                            "reconcile: hanging freeze user={} asset={} frozen_atoms={}",
+                            r.user_id, r.asset, r.frozen_atoms
+                        );
+                    }
+                }
+                Err(e) => warn!("reconcile sweep failed: {e}"),
+            }
+        }
+
+        if !did_work {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+fn start_aeron(
+    queue_cap: usize,
+    bridge_pauses: &Arc<AtomicU64>,
+) -> anyhow::Result<Arc<ArrayQueue<PersistFrame>>> {
     let dir = aeron_dir();
     info!("connecting Aeron client (dir={})", dir);
 
@@ -181,7 +461,6 @@ async fn main() -> anyhow::Result<()> {
     // conductor timeout fires (10s) → entire client dies. We measured
     // pg-writer dying with 47s service interval at 40K conn × 1 op/s.
     let queue: Arc<ArrayQueue<PersistFrame>> = Arc::new(ArrayQueue::new(queue_cap));
-    let bridge_pauses = Arc::new(AtomicU64::new(0));
     {
         let q = queue.clone();
         lightning_infra::metrics::register_gauge("pgw_bridge_queue_depth", move || q.len() as f64);
@@ -298,237 +577,59 @@ async fn main() -> anyhow::Result<()> {
         })
         .context("spawn pg-writer-aeron thread")?;
 
-    // Exactly-once: resume from committed checkpoints — frames at or below
-    // a writer's floor are duplicates from replay/restart and are dropped.
-    let mut batch = PgWriteLanes::load(&pg, writers)
-        .await
-        .context("load persist checkpoints")?;
-    let mut last_flush = Instant::now();
-    let mut total_applied: u64 = 0;
-    let mut total_flushes: u64 = 0;
-    let mut last_log = Instant::now();
-    let mut last_parked_log = Instant::now();
-    let mut last_reconcile = Instant::now();
-    let mut deferred = None;
+    Ok(queue)
+}
 
-    loop {
-        let mut did_work = false;
-        // Drain frames from the bridge queue.
-        while let Some(frame) = deferred.take().or_else(|| queue.pop()) {
-            did_work = true;
-            if batch.requires_flush_before(&frame) {
-                match flush_now(&pg, &mut batch).await {
-                    Ok(n) => {
-                        total_applied += n as u64;
-                        total_flushes += 1;
-                        last_flush = Instant::now();
-                    }
-                    Err(error) => {
-                        error!(%error, "flush before crossing writer group failed");
-                        deferred = Some(frame);
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        break;
-                    }
-                }
-            }
-            // Funding settles at this sequence point and flushes immediately.
-            let is_funding = frame.kind()
-                == Some(lightning_transport::wire::persist_event::PersistKind::FundingSettled);
-            let _ = batch.push(&frame);
-            if is_funding {
-                match flush_now(&pg, &mut batch).await {
-                    Ok(n) => {
-                        total_applied += n as u64;
-                        total_flushes += 1;
-                        last_flush = Instant::now();
-                    }
-                    Err(e) => {
-                        tracing::error!("funding settlement flush failed: {e}");
-                        break;
-                    }
-                }
-            }
-            if batch.len() >= max_batch {
-                match flush_now(&pg, &mut batch).await {
-                    Ok(n) => {
-                        total_applied += n as u64;
-                        total_flushes += 1;
-                        last_flush = Instant::now();
-                    }
-                    Err(e) => error!("flush (size-trigger) failed: {e}"),
-                }
-            }
-        }
-
-        // Time-based flush ceiling: even sparse streams land on disk fast.
-        if !batch.is_empty() && last_flush.elapsed() >= Duration::from_millis(flush_ms) {
-            match flush_now(&pg, &mut batch).await {
-                Ok(n) => {
-                    total_applied += n as u64;
-                    total_flushes += 1;
-                }
-                Err(e) => error!("flush (time-trigger) failed: {e}"),
-            }
-            last_flush = Instant::now();
-        }
-
-        if last_log.elapsed() >= Duration::from_secs(30) {
-            // Export the cumulative counters VictoriaMetrics alerts on.
-            lightning_infra::metrics::register_gauge("pgw_applied_total", {
-                let v = total_applied;
-                move || v as f64
-            });
-            lightning_infra::metrics::register_gauge("pgw_checkpoint_dup_total", {
-                let v = batch.duplicate_seq_frames;
-                move || v as f64
-            });
-            lightning_infra::metrics::register_gauge("pgw_seq_gap_total", {
-                let v = batch.seq_gap_frames;
-                move || v as f64
-            });
-            lightning_infra::metrics::register_gauge("pgw_order_coid_conflicts_total", {
-                let v = batch.coid_conflicts();
-                move || v as f64
-            });
-            lightning_infra::metrics::register_gauge("pgw_order_fill_clamped_total", {
-                let v = batch.fill_clamps();
-                move || v as f64
-            });
-            lightning_infra::metrics::register_gauge("pgw_trade_id_collisions_total", {
-                let v = batch.trade_id_collisions();
-                move || v as f64
-            });
-            let sc = batch.skip_counts();
-            info!(
-                "pg-writer: applied={} flushes={} skipped={} bridge_dropped=0 bridge_backpressure={} queue_depth={} \
-                 [unknown_kind={} upsert_bad_code={} upsert_bad_ts={} upsert_empty_str={} \
-                 fill_bad_status={} account_empty_asset={} trade_empty_symbol={} \
-                 trade_bad_ts={} trade_bad_code={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={} \
-                 amount_invalid={}] terminal_without_reason={} upsert_bad_client_order_id={} \
-                 ckpt[dup={} gap={} restarts={}] coid_conflicts={} fill_clamped={} trade_id_collisions={}",
-                total_applied,
-                total_flushes,
-                batch.skipped(),
-                bridge_pauses.load(Ordering::Relaxed),
-                queue.len(),
-                sc.unknown_kind,
-                sc.upsert_bad_code,
-                sc.upsert_bad_timestamp,
-                sc.upsert_empty_string,
-                sc.fill_bad_status,
-                sc.account_empty_asset,
-                sc.trade_empty_symbol,
-                sc.trade_bad_timestamp,
-                sc.trade_bad_code,
-                sc.matching_empty_symbol,
-                sc.matching_bad_timestamp,
-                sc.payload_decode_failed,
-                sc.refused_absolute,
-                sc.amount_atoms_invalid,
-                sc.terminal_without_reason,
-                sc.upsert_bad_client_order_id,
-                batch.duplicate_seq_frames,
-                batch.seq_gap_frames,
-                batch.publisher_restarts,
-                batch.coid_conflicts(),
-                batch.fill_clamps(),
-                batch.trade_id_collisions(),
-            );
-            last_log = Instant::now();
-        }
-
-        // Order status changes still waiting for their insert frame. A
-        // growing count or an old oldest row means inserts were lost.
-        if last_parked_log.elapsed() >= Duration::from_secs(60) {
-            last_parked_log = Instant::now();
-            match sqlx::query_as::<_, (i64, Option<String>)>(
-                "SELECT COUNT(*), MIN(parked_at)::text FROM order_parked_updates",
-            )
-            .fetch_one(&pg)
-            .await
-            {
-                Ok((rows, oldest)) => {
-                    lightning_infra::metrics::register_gauge(
-                        "pgw_order_parked_updates",
-                        move || rows as f64,
-                    );
-                    info!("order_parked_updates: rows={rows} oldest={oldest:?}");
-                }
-                Err(e) => warn!("order_parked_updates count failed: {e}"),
-            }
-        }
-
-        // Periodic account invariant sweep (read-only; see desk::reconcile).
-        if reconcile_secs > 0 && last_reconcile.elapsed() >= Duration::from_secs(reconcile_secs) {
-            last_reconcile = Instant::now();
-            // S1.5: swap-position invariants ride the same sweep.
-            match reconcile::check_position_invariants(&pg).await {
-                Ok(report) if report.is_clean() => {}
-                Ok(report) => {
-                    for v in &report.net_violations {
-                        tracing::error!(
-                            "RECONCILE position net exposure: symbol={} net_lots={} (must be 0)",
-                            v.symbol,
-                            v.net_lots
-                        );
-                    }
-                    for m in &report.margin_mismatches {
-                        tracing::error!(
-                            "RECONCILE margin mismatch: user={} account_used={} positions_sum={}",
-                            m.user_id,
-                            m.account_used_margin_atoms,
-                            m.positions_margin_sum_atoms
-                        );
-                    }
-                }
-                Err(e) => tracing::warn!("position reconcile failed: {e}"),
-            }
-            match reconcile::check_account_invariants(&pg).await {
-                Ok(report) if report.is_clean() => {
-                    info!("reconcile: account invariants clean");
-                }
-                Ok(report) => {
-                    lightning_infra::metrics::counter("pgw_reconcile_violations_total").inc();
-                    error!(
-                        "reconcile: INVARIANT VIOLATIONS — hanging_frozen={} \
-                         trades_drift={} orders_overfill={}",
-                        report.hanging_frozen_total,
-                        report.trades_drift_total,
-                        report.orders_overfill_total,
-                    );
-                    if !report.trades_drift_keys.is_empty() {
-                        error!(
-                            "reconcile: trades drift keys={:?}",
-                            report.trades_drift_keys
-                        );
-                    }
-                    if !report.orders_overfill_ids.is_empty() {
-                        error!(
-                            "reconcile: orders OVER-FILL ids={:?}",
-                            report.orders_overfill_ids
-                        );
-                    }
-                    for r in &report.hanging_frozen {
-                        error!(
-                            "reconcile: hanging freeze user={} asset={} frozen_atoms={}",
-                            r.user_id, r.asset, r.frozen_atoms
-                        );
-                    }
-                }
-                Err(e) => warn!("reconcile sweep failed: {e}"),
-            }
-        }
-
-        if !did_work {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+fn decode_record(bytes: &[u8], frames: &mut Vec<PersistFrame>) -> Option<()> {
+    use lightning_transport::wire::persist_event::{FRAME_SIZE, PersistKind};
+    frames.clear();
+    if bytes.is_empty() || bytes.len() % FRAME_SIZE != 0 {
+        return None;
     }
+    let first = PersistFrame::from_bytes(bytes)?;
+    let group = first.kind()?.group();
+    for (index, chunk) in bytes.chunks_exact(FRAME_SIZE).enumerate() {
+        let frame = PersistFrame::from_bytes(chunk)?;
+        let kind = frame.kind()?;
+        if frame.seq == 0
+            || frame.publisher_id != first.publisher_id
+            || frame.seq != first.seq.checked_add(index as u64)?
+            || kind.group() != group
+            || (bytes.len() > FRAME_SIZE
+                && matches!(kind, PersistKind::FundingSettled | PersistKind::AdlPrepare))
+        {
+            return None;
+        }
+        frames.push(frame);
+    }
+    Some(())
+}
+
+async fn flush_and_commit(
+    pg: &sqlx::PgPool,
+    batch: &mut PgWriteLanes,
+    receiver: Option<&redpandalink::persist::Receiver>,
+    pending: &mut Offsets,
+) -> anyhow::Result<u64> {
+    // A partial lane failure can leave only checkpoint writes outstanding.
+    // Retry the same batch before accepting any more frames.
+    let written = loop {
+        match flush_now(pg, batch).await {
+            Ok(n) => break n,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    if let Some(rx) = receiver
+        && !pending.is_empty()
+    {
+        rx.commit(pending)
+            .with_context(|| format!("commit persist offsets {pending:?}"))?;
+        pending.clear();
+    }
+    Ok(written as u64)
 }
 
 async fn flush_now(pg: &sqlx::PgPool, batch: &mut PgWriteLanes) -> anyhow::Result<usize> {
-    if batch.is_empty() {
-        return Ok(0);
-    }
     let started = Instant::now();
     let pending = batch.len();
     let written = match batch.flush(pg).await {
@@ -615,4 +716,26 @@ mod tests {
         assert_eq!(second, 2);
         assert!(!drain_live_bridge(&queue, || pending.next()));
     }
+}
+
+#[test]
+fn records_require_complete_consecutive_frames_from_one_publisher() {
+    let mut frame = PersistFrame::insurance_fund_delta(42);
+    let mut frames = Vec::new();
+    assert!(decode_record(frame.as_bytes(), &mut frames).is_none());
+    frame.seq = 17;
+    let mut bytes = frame.as_bytes().to_vec();
+    assert_eq!(decode_record(&bytes, &mut frames), Some(()));
+    assert_eq!(frames.len(), 1);
+    assert!(decode_record(&bytes[1..], &mut frames).is_none());
+    assert!(decode_record(&bytes.repeat(2), &mut frames).is_none());
+    frame.seq += 1;
+    bytes.extend_from_slice(frame.as_bytes());
+    assert_eq!(decode_record(&bytes, &mut frames), Some(()));
+    assert_eq!(frames.len(), 2);
+    assert_eq!({ frames[1].seq }, 18);
+    frame.seq += 1;
+    frame.publisher_id = 1;
+    bytes.extend_from_slice(frame.as_bytes());
+    assert!(decode_record(&bytes, &mut frames).is_none());
 }

@@ -1,5 +1,5 @@
 mod trading;
-pub use trading::{LotRange, TradingGrid};
+pub use trading::{LotRange, TradingGrid, leverage_tiers};
 mod snapshot;
 mod workers;
 pub use snapshot::Snapshot;

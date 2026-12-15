@@ -298,13 +298,11 @@ pub(super) async fn ws_place_orders(
                     )
                 })
                 .and_then(|()| {
-                    state.risk_engine.check_leverage_tier(
+                    state.risk_tiers.check(&state.risk_engine,
                         user_id,
                         lightning_transport::wire::instruments::id_of(&v.meta.symbol),
                         v.notional_atoms,
-                        rules.notional_scale,
-                        state.risk_tiers.as_slice(),
-                        rules.default_leverage,
+                        rules,
                     )
                 })
                 .and_then(|()| {

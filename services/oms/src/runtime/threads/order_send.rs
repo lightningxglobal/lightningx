@@ -30,7 +30,7 @@ pub(crate) fn run_order_send(
         lightning_transport::aeron::aeron_transport::CounterForwardPublisher,
     >,
     exchange_config_send: Arc<crate::exchange_config::ExchangeConfig>,
-    risk_tiers_send: Arc<Vec<(i64, u8)>>,
+    risk_tiers_send: Arc<crate::catalog::LeverageLimits>,
     forward_origin_send: Arc<DashMap<u64, u16>>,
     public_to_engine_send: Arc<DashMap<u64, u64>>,
     counter_forward_rx: Arc<
@@ -395,13 +395,11 @@ pub(crate) fn run_order_send(
                         req.quantity_lots,
                         fwd_rules.notional_scale,
                     );
-                    if let Err(reason) = risk_engine_send.check_leverage_tier(
+                    if let Err(reason) = risk_tiers_send.check(&risk_engine_send,
                         user_id,
                         lightning_transport::wire::instruments::id_of(&symbol),
                         order_notional,
-                        fwd_rules.notional_scale,
-                        risk_tiers_send.as_slice(),
-                        fwd_rules.default_leverage,
+                        fwd_rules,
                     ) {
                         refuse_row(reason);
                         reject(reason);

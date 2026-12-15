@@ -248,7 +248,7 @@ pub struct AppState {
     /// Margin risk engine: per-account margin state, order reservation.
     pub risk_engine: Arc<lightning_domain::risk::RiskEngine>,
     /// Parsed leverage tiers shared by every order-entry path.
-    pub risk_tiers: Arc<Vec<(i64, u8)>>,
+    pub(crate) risk_tiers: Arc<crate::catalog::LeverageLimits>,
     /// Wallet <-> trading-account transfers.
     pub transfers: Arc<crate::transfer::TransferService>,
     /// Split mode: where REST posts the orders it admitted with a client
@@ -304,7 +304,7 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         write_pool: Arc::new(crate::conn::write_actor::WriteActorPool::new()),
         read_pool,
         risk_engine: lightning_domain::risk::RiskEngine::new(),
-        risk_tiers: Arc::new(Vec::new()),
+        risk_tiers: Arc::new(crate::catalog::LeverageLimits::Desk(Vec::new())),
         transfers: Arc::new(crate::transfer::TransferService::new(
             crate::gateway_link::new_user_locks(),
             user_tx,

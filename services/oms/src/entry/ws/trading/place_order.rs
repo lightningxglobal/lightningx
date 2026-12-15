@@ -267,13 +267,11 @@ pub(super) async fn ws_place_order(
         fixed_shape.quantity_lots,
         rules.notional_scale,
     );
-    if let Err(reason) = state.risk_engine.check_leverage_tier(
+    if let Err(reason) = state.risk_tiers.check(&state.risk_engine,
         user_id,
         lightning_transport::wire::instruments::id_of(&sym16),
         order_notional,
-        rules.notional_scale,
-        state.risk_tiers.as_slice(),
-        rules.default_leverage,
+        rules,
     ) {
         return reject(reason);
     }

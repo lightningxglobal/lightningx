@@ -459,26 +459,9 @@ pub(crate) async fn handle_place_order(
         return order_refused(OrderReason::BelowMinNotional);
     }
     let sym16 = lightning_transport::pack_str16(&req.symbol);
-    if let Err(reason) = s.risk_engine.check_position_limit(
-        user_id,
-        lightning_transport::wire::instruments::id_of(&sym16),
-        fixed_shape.quantity_lots,
-        rules.max_position_lots,
-    ) {
-        return order_refused(reason);
-    }
-    if let Err(reason) = s.risk_engine.check_symbol_oi_limit(
-        lightning_transport::wire::instruments::id_of(&sym16),
-        fixed_shape.quantity_lots,
-        rules.max_symbol_oi_lots,
-    ) {
-        return order_refused(reason);
-    }
+    let instrument = lightning_transport::wire::instruments::id_of(&sym16);
     if req.reduce_only {
-        match s.risk_engine.check_reduce_only(
-            user_id, lightning_transport::wire::instruments::id_of(&sym16),
-            engine_side, fixed_shape.quantity_lots,
-        ) {
+        match s.risk_engine.check_reduce_only(user_id, instrument, engine_side, fixed_shape.quantity_lots) {
             Err(reason) => return order_refused(reason),
             // REST must preserve the requested quantity for idempotent retries.
             Ok(allowed) if allowed < fixed_shape.quantity_lots => {
@@ -486,16 +469,22 @@ pub(crate) async fn handle_place_order(
             }
             Ok(_) => {}
         }
-    }
-    if let Err(reason) = s.risk_engine.check_leverage_tier(
-        user_id,
-        lightning_transport::wire::instruments::id_of(&sym16),
-        notional_atoms,
-        rules.notional_scale,
-        s.risk_tiers.as_slice(),
-        rules.default_leverage,
-    ) {
-        return order_refused(reason);
+    } else {
+        if let Err(reason) = s.risk_engine.check_position_limit(
+            user_id, instrument, fixed_shape.quantity_lots, rules.max_position_lots,
+        ) {
+            return order_refused(reason);
+        }
+        if let Err(reason) = s.risk_engine.check_symbol_oi_limit(
+            instrument, fixed_shape.quantity_lots, rules.max_symbol_oi_lots,
+        ) {
+            return order_refused(reason);
+        }
+        if let Err(reason) = s.risk_tiers.check(
+            &s.risk_engine, user_id, instrument, notional_atoms, rules,
+        ) {
+            return order_refused(reason);
+        }
     }
     // D12: refuse before the id and the reservation while the persist
     // queue is near full (no id, no row).
@@ -954,6 +943,33 @@ mod client_order_id_tests {
         assert!(state.aeron_cmd_tx.is_empty());
     }
 
+    #[tokio::test]
+    async fn catalog_close_only_does_not_count_a_reduction_as_added_exposure() {
+        let uid = 7;
+        let mut state = crate::entry::rest::test_state(uid);
+        state.catalog = crate::catalog::tests::view("CLOSE_ONLY");
+        let id = lightning_transport::wire::instruments::ensure(&lightning_transport::pack_str16("BTC_USDT"));
+        let mut tables = vec![None; usize::from(id) + 1];
+        tables[usize::from(id)] = Some(vec![(500 * ONE_USDT, 10), (i64::MAX, 0)].into_boxed_slice());
+        state.risk_tiers = Arc::new(crate::catalog::LeverageLimits::Catalog(tables));
+        let engine = &state.risk_engine;
+        engine.initialize_account(uid, 1_000 * ONE_USDT);
+        engine.check_and_reserve_margin(uid, 50 * ONE_USDT).unwrap();
+        engine.on_fill(uid, id, Side::Sell, 5_000_000, 10_000, 50 * ONE_USDT, 1_000_000, 10, 50, 0);
+        let req = PlaceOrderRequest {
+            client_order_id: None,
+            reduce_only: true,
+            ..request("K")
+        };
+        let mut response = place_request(&state, uid, req);
+        tokio::select! {
+            biased;
+            early = &mut response => panic!("unexpected refusal: {}", body(early.unwrap()).await),
+            _ = super::margin_tests::accept_submitted(&state, uid) => {}
+        }
+        assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+    }
+
     /// The order closed and Redis dropped its client id entry: a retry is
     /// answered from PG with the existing order, never placed again.
     #[tokio::test]
@@ -1161,7 +1177,7 @@ mod margin_tests {
 
     /// Waits for the order to reach the engine queue, checks the
     /// reservation, then answers the waiting request with ACCEPTED.
-    async fn accept_submitted(state: &AppState, uid: i64) {
+    pub(super) async fn accept_submitted(state: &AppState, uid: i64) {
         let queue = state.aeron_cmd_tx.clone();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let req = loop {

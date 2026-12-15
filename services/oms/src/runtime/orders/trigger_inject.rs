@@ -310,6 +310,7 @@ pub(crate) async fn note_interrupted_children(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn inject_trigger_order(
     catalog: &crate::catalog::View,
+    tiers: &crate::catalog::LeverageLimits,
     pool: &std::sync::Arc<sqlx::PgPool>,
     engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     cmd_tx: &Option<std::sync::Arc<crate::runtime::PriorityOrders>>,
@@ -369,14 +370,22 @@ pub(crate) async fn inject_trigger_order(
     // account (at zero) when this user has never been seen by the margin
     // engine in this process lifetime (e.g. registered while a previous
     // desk incarnation was running).
+    // The sell IOC's 95% floor protects execution. Using it as the
+    // exposure price would understate both the tier and the reservation.
+    let margin_ticks = if is_market { mark.max(exec_ticks) } else { exec_ticks };
     let margin = crate::risk::trigger::firing_margin_atoms(
-        exec_ticks,
+        margin_ticks,
         qty_lots,
         rules.notional_scale,
         rules.default_leverage,
     );
     if margin <= 0 {
         close_unsent(pool, trigger_id, OrderReason::BelowMinNotional).await;
+        return false;
+    }
+    let notional = lightning_domain::risk::calc::calc_notional_atoms(margin_ticks, qty_lots, rules.notional_scale);
+    if let Err(reason) = tiers.check(engine, user_id, lightning_transport::wire::instruments::id_of(&sym16), notional, rules) {
+        close_unsent(pool, trigger_id, reason).await;
         return false;
     }
     engine.ensure_account(user_id);
@@ -395,6 +404,7 @@ pub(crate) async fn inject_trigger_order(
     };
 
     let price_f = exec_ticks as f64 * rules.price_tick;
+    let freeze_price = rules.ticks_to_price(margin_ticks);
     let qty_f = rules.lots_to_quantity(qty_lots);
     // The child of trigger `trigger_id`: pending until the engine answers.
     let (order_type, tif) = if is_market {
@@ -448,8 +458,7 @@ pub(crate) async fn inject_trigger_order(
             // A system order carries no client order id; `parent_order_id`
             // links it to its trigger.
             client_order_id: None,
-            // The margin above was reserved at the execution price.
-            freeze_price: price_f,
+            freeze_price,
             initial_margin_atoms: margin,
             first_reply_slot: None,
             liq_price_ticks: 0,
@@ -464,7 +473,7 @@ pub(crate) async fn inject_trigger_order(
         runtime_meta_cache,
         order_id as u64,
         user_id,
-        price_f,
+        freeze_price,
         qty_f,
         side,
         sym16,
@@ -763,6 +772,7 @@ mod pg_tests {
         let pending = Arc::new(DashMap::new());
         let back_to_book = inject_trigger_order(
             &crate::catalog::View::Standalone,
+            &crate::catalog::LeverageLimits::Desk(Vec::new()),
             &Arc::new(pg.clone()),
             &engine,
             &Some(Arc::new(crate::runtime::PriorityOrders::new(1))),
@@ -823,6 +833,7 @@ mod pg_tests {
         let rules = btc();
         inject_trigger_order(
             &catalog,
+            &crate::catalog::LeverageLimits::Desk(Vec::new()),
             &Arc::new(pg.clone()),
             &engine,
             &None,
@@ -864,6 +875,31 @@ mod pg_tests {
     #[tokio::test]
     async fn halt_after_placement_prevents_trigger_child_and_margin_reservation() {
         check_refusal(crate::catalog::tests::view("HALTED"), OrderReason::InstrumentNotTrading).await;
+    }
+
+    #[tokio::test]
+    async fn market_sell_trigger_uses_mark_for_leverage_tier_not_the_ioc_floor() {
+        let Some(pg) = try_pg().await else { return };
+        let user = user(&pg).await;
+        let (trigger, order) = (test_id(), test_id());
+        insert_trigger(&pg, trigger, user, "BTC_USDT", true).await;
+        let engine = lightning_domain::risk::RiskEngine::new();
+        engine.initialize_account(user, 1_000 * ONE_USDT);
+        let id = lightning_transport::wire::instruments::ensure(&lightning_transport::pack_str16("BTC_USDT"));
+        engine.set_mark_price(id, 5_000_000, btc().notional_scale);
+        // The protection price implies 475, but the mark implies 500.
+        let limits = crate::catalog::LeverageLimits::Desk(vec![(480 * ONE_USDT, 10), (i64::MAX, 0)]);
+        inject_trigger_order(
+            &crate::catalog::View::Standalone, &limits, &Arc::new(pg.clone()),
+            &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(),
+            0, trigger, order, user, "BTC_USDT", Side::Sell, true, None, 10_000,
+        ).await;
+        let parent = status_reason(&pg, trigger).await;
+        let child = status_reason(&pg, order).await;
+        cleanup(&pg, user).await;
+        assert_eq!(parent, Some((6, Some(i16::from(OrderReason::PositionLimit.code())))));
+        assert_eq!(child, None);
+        assert_eq!(engine.account_view(user).unwrap().order_margin, 0);
     }
 
     /// Recovery picks the pending child of a fired trigger with no

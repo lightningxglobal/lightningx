@@ -3741,6 +3741,7 @@ mod tests {
         .unwrap();
         inject_trigger_order(
             &crate::catalog::View::Standalone,
+            &crate::catalog::LeverageLimits::Desk(Vec::new()),
             &Arc::new(pg.clone()),
             &engine,
             &Some(Arc::new(PriorityOrders::new(1))),
@@ -4274,6 +4275,9 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         Some(config) => crate::catalog::Orders::start(config.worker_count()).await?,
         None => None,
     };
+    let risk_tiers = Arc::new(crate::catalog::LeverageLimits::load(
+        catalog.as_ref().map(|c| c.approved.as_ref()),
+    )?);
     let configured = match &catalog {
         Some(c) => c.approved.listed_instruments()
             .map(|i| i.symbol.as_str()).collect::<Vec<_>>().join(","),
@@ -5293,9 +5297,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         write_pool: Arc::new(crate::conn::write_actor::WriteActorPool::new()),
         read_pool,
         risk_engine: risk_engine.clone(),
-        risk_tiers: Arc::new(lightning_domain::risk::calc::parse_risk_tiers(
-            &std::env::var("RISK_TIERS").unwrap_or_default(),
-        )),
+        risk_tiers,
         transfers,
         admission_inboxes: Default::default(),
     };
@@ -5390,7 +5392,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             .and_then(|s| s.parse().ok())
             .unwrap_or(256);
         let exchange_config_send = exchange_config.clone();
-        // S6.3: leverage tier table (RISK_TIERS env, e.g. "1000000:20,5000000:10,:5").
         let risk_tiers_send = state.risk_tiers.clone();
         let counter_forward_cmd_pubs = send_cf_cmd_pubs;
         let counter_forward_resp_pubs = send_cf_resp_pubs;
@@ -6047,6 +6048,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         let runtime_meta_t = open_order_meta.clone();
         let books = trigger_books.clone();
         let trigger_catalog = state.catalog.clone();
+        let trigger_tiers = state.risk_tiers.clone();
         let engine_t = state.risk_engine.clone();
         let cmd_tx_t = state.liq_cmd_tx.clone();
         let next_id_t = state.next_order_id.clone();
@@ -6122,6 +6124,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                 next_id_t.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
                             let back_to_book = inject_trigger_order(
                                 &trigger_catalog,
+                                &trigger_tiers,
                                 &pool_t,
                                 &engine_t,
                                 &cmd_tx_t,

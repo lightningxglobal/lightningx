@@ -138,6 +138,43 @@ impl TradingGrid {
     }
 }
 
+/// Convert a validated Catalog schedule into inclusive (notional atoms, leverage)
+/// limits. The current engine has one maintenance rate per instrument and
+/// no deduction. Never silently flatten a different maintenance curve.
+pub fn leverage_tiers(instrument: &crate::Instrument) -> Result<Vec<(i64, u8)>> {
+    let mut limits = Vec::new();
+    if instrument.risk_tiers.is_empty() {
+        return Ok(limits);
+    }
+    let rules = instrument
+        .rules
+        .as_ref()
+        .context("missing instrument rules")?;
+    let maintenance = i64::from(rules.maintenance_rate_bps.context("missing base rate")?) * 10_000;
+    for tier in &instrument.risk_tiers {
+        let leverage = u8::try_from(tier.max_leverage)?;
+        ensure!(
+            leverage > 0 && tier.max_leverage <= rules.max_leverage.unwrap_or(u32::MAX),
+            "invalid tier leverage"
+        );
+        ensure!(
+            atoms(&tier.initial_margin_rate)?.checked_mul(i64::from(leverage))
+                == Some(AMOUNT_SCALE),
+            "initial margin rate incompatible with tier leverage"
+        );
+        ensure!(
+            atoms(&tier.maintenance_margin_rate)? == maintenance
+                && atoms(&tier.maintenance_margin_deduction)? == 0,
+            "unsupported tiered maintenance margin or deduction"
+        );
+        limits.push((atoms(&tier.max_notional)?, leverage));
+    }
+    // The legacy lookup defaults to 1x outside its table. No exposure
+    // above the last explicit Catalog limit is eligible, even at 1x.
+    limits.push((i64::MAX, 0));
+    Ok(limits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,4 +257,51 @@ mod tests {
         r.maker_fee_bps = Some("-0.001".into());
         assert!(TradingGrid::compile(&r).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn approved_tiers_include_the_boundary_and_refuse_inexact_margin_models() {
+    use crate::{Instrument, RiskTier};
+    use lightning_domain::risk::calc::max_leverage_for_notional;
+    let mut i = Instrument {
+        rules: Some(Rules {
+            maintenance_rate_bps: Some(50),
+            ..Default::default()
+        }),
+        risk_tiers: vec![
+            RiskTier {
+                tier: 1,
+                max_notional: "100.00000001".into(),
+                max_leverage: 10,
+                initial_margin_rate: "0.10".into(),
+                maintenance_margin_rate: "0.005".into(),
+                maintenance_margin_deduction: "0".into(),
+            },
+            RiskTier {
+                tier: 2,
+                max_notional: "200".into(),
+                max_leverage: 5,
+                initial_margin_rate: "0.2".into(),
+                maintenance_margin_rate: "0.005".into(),
+                maintenance_margin_deduction: "0".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let tiers = leverage_tiers(&i).unwrap();
+    assert_eq!(max_leverage_for_notional(10_000_000_001, &tiers), 10);
+    assert_eq!(max_leverage_for_notional(10_000_000_002, &tiers), 5);
+    assert_eq!(max_leverage_for_notional(20_000_000_000, &tiers), 5);
+    assert_eq!(max_leverage_for_notional(20_000_000_001, &tiers), 0);
+    i.risk_tiers[0].initial_margin_rate = "0.12".into();
+    assert!(leverage_tiers(&i).is_err());
+    i.risk_tiers[0].initial_margin_rate = "0.1".into();
+    i.risk_tiers[1].maintenance_margin_rate = "0.01".into();
+    assert!(leverage_tiers(&i).is_err());
+    i.risk_tiers[1].maintenance_margin_rate = "0.005".into();
+    i.risk_tiers[1].maintenance_margin_deduction = "0.01".into();
+    assert!(leverage_tiers(&i).is_err());
+    i.risk_tiers.clear();
+    assert!(leverage_tiers(&i).unwrap().is_empty());
 }

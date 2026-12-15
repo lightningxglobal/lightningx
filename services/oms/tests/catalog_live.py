@@ -21,7 +21,7 @@ def run(stack, root):
     def status():
         return request(base + "catalog/status", token=env.token)
 
-    def start():
+    def start(expect_failure=False):
         process = env.launch(
             "oms", CATALOG_CONFIG=str(config), DATABASE_URL=env.database,
             REDIS_URL="redis://127.0.0.1:1/0", EXCHANGE_JWT_SECRET=secrets.token_hex(32),
@@ -31,6 +31,10 @@ def run(stack, root):
             PERSIST_QUEUE_CAP="16384", ORDER_UPDATE_STREAM_COUNT="1", PERSIST_SPIN="false",
             DESK_SPIN="false", OMS_AERON_SPIN="false",
         )
+
+        if expect_failure:
+            assert process.wait(timeout=10) != 0
+            return
 
         def ready():
             assert process.poll() is None, "OMS exited during startup"
@@ -59,7 +63,7 @@ def run(stack, root):
     wait(lambda: status()["sdk"]["redpanda_connected"])
     transition("resume", 4)
     stop(oms)
-    start()
+    oms = start()
     assert status()["sdk"]["applied_version"] == 4 and status()["trading_version"] == 1
     rules = item["rules"]
     rules["limit_max_qty"] = "1"
@@ -71,6 +75,26 @@ def run(stack, root):
     wait(lambda: status()["sdk"]["applied_version"] == 6)
     assert status()["pending_instruments"] == [item["symbol"]]
     print("OMS catalog workers, gRPC gap recovery, pinned restart and pending fees OK")
+
+    tiers = [dict(tier=1, max_notional="1000", max_leverage=10, initial_margin_rate="0.1",
+                  maintenance_margin_rate="0.005", maintenance_margin_deduction="0")]
+    assert request(instrument + "risk-tiers", tiers, env.token, "PUT")["version"] == 7
+    wait(lambda: status()["sdk"]["applied_version"] == 7)
+    stop(oms)
+    approved = json.loads(config.read_text())
+    approved["trading_catalog_version"] = 7
+    config.write_text(json.dumps(approved))
+    oms = start()
+    assert status()["trading_version"] == 7 and status()["pending_instruments"] == []
+    tiers[0]["maintenance_margin_rate"] = "0.01"
+    assert request(instrument + "risk-tiers", tiers, env.token, "PUT")["version"] == 8
+    wait(lambda: status()["sdk"]["applied_version"] == 8)
+    assert status()["pending_instruments"] == [item["symbol"]]
+    stop(oms)
+    approved["trading_catalog_version"] = 8
+    config.write_text(json.dumps(approved))
+    start(expect_failure=True)
+    print("OMS tier approval and unsupported maintenance rejection OK")
 
 
 if __name__ == "__main__":

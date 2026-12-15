@@ -189,6 +189,62 @@ struct Config {
     trading_catalog_version: u64,
 }
 
+/// The legacy desk uses a single table. Split OMS uses the approved
+/// instrument ID as its array index and must never fall back to the desk.
+pub(crate) enum LeverageLimits {
+    Desk(Vec<(i64, u8)>),
+    Catalog(Vec<Option<Box<[(i64, u8)]>>>),
+}
+
+impl LeverageLimits {
+    pub(crate) fn load(approved: Option<&Snapshot>) -> Result<Self> {
+        let Some(approved) = approved else {
+            return Ok(Self::Desk(lightning_domain::risk::calc::parse_risk_tiers(
+                &std::env::var("RISK_TIERS").unwrap_or_default(),
+            )));
+        };
+        let mut tables = Vec::new();
+        for i in approved.listed_instruments() {
+            let n = i.instrument_id as usize;
+            if n >= tables.len() {
+                tables.resize_with(n + 1, || None);
+            }
+            tables[n] = Some(
+                lightning_catalog::leverage_tiers(i)
+                    .with_context(|| i.symbol.clone())?
+                    .into_boxed_slice(),
+            );
+        }
+        Ok(Self::Catalog(tables))
+    }
+
+    #[inline]
+    pub(crate) fn check(
+        &self,
+        engine: &lightning_domain::risk::RiskEngine,
+        user: i64,
+        instrument: u16,
+        notional: i64,
+        rules: SymbolRules,
+    ) -> Result<(), OrderReason> {
+        let tiers = match self {
+            Self::Desk(tiers) => tiers.as_slice(),
+            Self::Catalog(tables) => tables
+                .get(usize::from(instrument))
+                .and_then(Option::as_deref)
+                .ok_or(OrderReason::InvalidSymbol)?,
+        };
+        engine.check_leverage_tier(
+            user,
+            instrument,
+            notional,
+            rules.notional_scale,
+            tiers,
+            rules.default_leverage,
+        )
+    }
+}
+
 pub(crate) struct Orders {
     pub client: Arc<CatalogClient>,
     pub approved: Arc<Snapshot>,
@@ -434,5 +490,34 @@ pub(crate) mod tests {
                 assert_eq!(dir.pending, ["BTC_USDT"]);
             }
         }
+    }
+
+    #[test]
+    fn approved_risk_limits_are_selected_by_id_not_by_symbol_order() {
+        let mut data = snapshot(1, "OPEN").catalog().clone();
+        let i = &mut data.instruments[0];
+        i.rules.as_mut().unwrap().maintenance_rate_bps = Some(50);
+        i.rules.as_mut().unwrap().margin_call_rate_bps = Some(75);
+        i.risk_tiers = vec![lightning_catalog::RiskTier {
+            tier: 1,
+            max_notional: "100".into(),
+            max_leverage: 10,
+            initial_margin_rate: "0.1".into(),
+            maintenance_margin_rate: "0.005".into(),
+            maintenance_margin_deduction: "0".into(),
+        }];
+        let mut second = i.clone();
+        second.instrument_id = 1;
+        second.symbol = "OTHER_USDT".into();
+        second.risk_tiers[0].max_notional = "200".into();
+        data.instruments.push(second);
+        let snapshot = Snapshot::new(data).unwrap();
+        let limits = LeverageLimits::load(Some(&snapshot)).unwrap();
+        let engine = lightning_domain::risk::RiskEngine::new();
+        let rules = SymbolRules::for_symbol("BTC_USDT");
+        let check = |id| limits.check(&engine, 9, id, 10_000_000_001, rules);
+        assert_eq!(check(65535), Err(OrderReason::PositionLimit));
+        assert_eq!(check(1), Ok(()));
+        assert_eq!(check(2), Err(OrderReason::InvalidSymbol));
     }
 }

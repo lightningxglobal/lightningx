@@ -253,3 +253,10 @@
 - 已纠正的误会：run_v2 的 `passed` 按挂单场景写死（成交数须为 0），成交场景永远 False；FINAL_SQL 里有过时的 `f.symbol`；成交压测要设 CROSS_DRAIN，否则 pg-writer 被提前停。
 - 相关代码版本：main aa6004e（压测用的是追踪全量的旧构建 head/headon，aa6004e 之前）。
 - 下一步（以后）：给压测 PG 开 pg_stat_statements 找最贵语句；pg-writer 加每批条数/耗时日志；对比 PG_WRITER_BATCH 1000/5000/10000、PG_WRITER_PARALLEL 4/8/16；return 线程放隔离核/逐线程 CPU 采样；评估是否加大 PERSIST_QUEUE_CAP（需权衡 OMS 崩溃丢未落库帧）；COPY+暂存表、synchronous_commit=off 仅作诊断（生产不用，持久化帧不能丢）。
+
+## P-027 追加（2026-12-15）：步骤 1a 在 88 上验证通过，等用户决定合并
+- 状态：等用户决定是否合并 refactor/internal-instrument-id（4 个提交，基于 main 53d7223）。
+- 验证：88 全集（并行 runner -j 8，分支最终 HEAD 5cb7f37）1237 通过 / 0 失败 / 34 忽略 / 0 跳过，97 个程序，277 s。
+- 过程：第一次全集因 88 根盘写满（global-target 堆到 71G）作废；第二次 4 个失败，根因：oms_mark_prices 的伪造标记价目录把 BTC_USDT 写成 65535（与库里的 1 不一致，被新加的启动检查拒绝）、redis_hydrate 的种子 SQL 仍写币对名（早于本分支就坏）、chaos_gate2_writers 的 W3CHAOS 编号与库里的 symbols 表对不上。均为测试夹具问题，已在 5cb7f37 修复。
+- 教训见 docs/mistakes.md M-012、M-015（磁盘、共用 cargo 输出目录的对照无效）。
+- 下一步：用户批准后合并到 main（本地，不推送）；之后做步骤 1b（OMS 内存表）。

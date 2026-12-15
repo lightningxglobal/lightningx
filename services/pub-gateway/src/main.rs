@@ -162,14 +162,16 @@ async fn main() -> anyhow::Result<()> {
     // bars that opened before we started receiving, live trades the rest.
     let (history_tx, history_rx) = std::sync::mpsc::channel();
     spawn_aeron_public_loop(state.clone(), history_rx)?;
-    match &state.fallback {
-        Some(fb) => spawn_seeder(
+    match (&state.fallback, catalog.symbols) {
+        (Some(fb), Some(symbols)) => spawn_seeder(
             fb.clone(),
             state.klines.clone(),
             history_tx,
             std::time::Duration::from_secs(5),
+            symbols,
         ),
-        None => tracing::warn!("MARKET_DATA_FALLBACK_URL is empty: no market history"),
+        (_, None) => (),
+        (None, _) => tracing::warn!("MARKET_DATA_FALLBACK_URL is empty: no market history"),
     }
 
     let port = std::env::var("MARKET_DATA_PORT").unwrap_or_else(|_| "4010".to_string());
@@ -180,7 +182,7 @@ async fn main() -> anyhow::Result<()> {
     let internal_bbo = std::env::var("MARKET_BBO_ADDR")
         .ok()
         .filter(|addr| !addr.is_empty());
-    let app = router(state.clone()).merge(catalog).layer(cors);
+    let app = router(state.clone()).merge(catalog.public).layer(cors);
     let addr = lightning_catalog::internal_addr(
         &std::env::var("MARKET_DATA_ADDR").unwrap_or_else(|_| format!("127.0.0.1:{port}")),
     )?;
@@ -191,7 +193,7 @@ async fn main() -> anyhow::Result<()> {
         let internal = tokio::net::TcpListener::bind(address).await?;
         tracing::info!(addr = %internal.local_addr()?, "Internal BBO listening");
         tokio::try_join!(async { axum::serve(listener, app).await }, async {
-            axum::serve(internal, bbo::router(state)).await
+            axum::serve(internal, bbo::router(state).merge(catalog.internal)).await
         },)?;
     } else {
         axum::serve(listener, app).await?;

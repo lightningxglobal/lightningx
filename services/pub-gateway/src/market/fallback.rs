@@ -35,16 +35,6 @@ impl Fallback {
         fallback_url(var.as_deref()).map(|url| Self::new(&url))
     }
 
-    pub(crate) async fn symbols(&self) -> anyhow::Result<Vec<String>> {
-        let r = self
-            .client
-            .get(format!("{}/api/symbols", self.base_url))
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(r.json().await?)
-    }
-
     pub(crate) async fn klines(
         &self,
         symbol: &str,
@@ -72,7 +62,10 @@ impl Fallback {
         query: &str,
     ) -> anyhow::Result<serde_json::Value> {
         let endpoint = if path == "funding" {
-            format!("{}/internal/v1/funding", self.funding_base.trim_end_matches('/'))
+            format!(
+                "{}/internal/v1/funding",
+                self.funding_base.trim_end_matches('/')
+            )
         } else {
             format!("{}/api/{path}", self.base_url)
         };
@@ -108,14 +101,12 @@ pub(crate) mod mock {
 
     #[derive(Clone, Default)]
     pub(crate) struct Mock {
-        /// Symbols returned by /api/symbols.
-        pub symbols: Arc<Mutex<Vec<String>>>,
         /// Bars returned by /api/klines, keyed by interval.
         pub klines: Arc<Mutex<HashMap<String, Vec<Bar>>>>,
         /// Body returned by /api/tickers.
         pub tickers: Arc<Mutex<serde_json::Value>>,
-        /// Number of leading /api/symbols requests answered with 500.
-        pub fail_symbols: Arc<AtomicUsize>,
+        /// Number of leading /api/klines requests answered with 500.
+        pub fail_klines: Arc<AtomicUsize>,
         /// Answer everything with 500 and this body.
         pub fail_all: Arc<Mutex<Option<String>>>,
         /// Query strings received by /api/klines.
@@ -130,21 +121,14 @@ pub(crate) mod mock {
             .into_response()
     }
 
-    async fn symbols(State(m): State<Mock>) -> Response {
-        if let Some(body) = m.fail_all.lock().unwrap().as_deref() {
-            return err(body);
-        }
-        let left = m.fail_symbols.load(Ordering::SeqCst);
-        if left > 0 {
-            m.fail_symbols.store(left - 1, Ordering::SeqCst);
-            return err("down");
-        }
-        Json(m.symbols.lock().unwrap().clone()).into_response()
-    }
-
     async fn klines(State(m): State<Mock>, RawQuery(q): RawQuery) -> Response {
         if let Some(body) = m.fail_all.lock().unwrap().as_deref() {
             return err(body);
+        }
+        let left = m.fail_klines.load(Ordering::SeqCst);
+        if left > 0 {
+            m.fail_klines.store(left - 1, Ordering::SeqCst);
+            return err("down");
         }
         let q = q.unwrap_or_default();
         let interval = q
@@ -173,7 +157,6 @@ pub(crate) mod mock {
     /// Start the mock on a free port and return its base URL.
     pub(crate) async fn serve(m: Mock) -> String {
         let app = Router::new()
-            .route("/api/symbols", get(symbols))
             .route("/api/klines", get(klines))
             .route("/api/tickers", get(tickers))
             .with_state(m);
@@ -210,19 +193,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn symbols_parses_string_array() {
-        let m = Mock::default();
-        *m.symbols.lock().unwrap() = vec!["BTC_USDT".into(), "ETH_USDT".into()];
-        let fb = Fallback::new(&serve(m).await);
-        assert_eq!(fb.symbols().await.unwrap(), vec!["BTC_USDT", "ETH_USDT"]);
-    }
-
-    #[tokio::test]
     async fn http_500_is_error() {
         let m = Mock::default();
         *m.fail_all.lock().unwrap() = Some("boom".into());
         let fb = Fallback::new(&serve(m).await);
-        assert!(fb.symbols().await.is_err());
         assert!(fb.klines("BTC_USDT", "1m", 1).await.is_err());
         assert!(fb.tickers().await.is_err());
     }
@@ -233,7 +207,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let fb = Fallback::new(&format!("http://{addr}"));
-        assert!(fb.symbols().await.is_err());
+        assert!(fb.klines("BTC_USDT", "1m", 1).await.is_err());
     }
 
     #[test]

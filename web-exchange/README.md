@@ -11,7 +11,7 @@
 | ACCOUNT_URL | 4030 | 邮箱注册、登录、资料、密码 |
 | QUERY_URL | 4050 | 委托、成交、资金账户、划转历史、交易流水、已实现盈亏 |
 
-客户端仅使用 `/api/pub/v1/` 和 `/api/pri/v1/`。Web 的历史委托走 `/api/pri/v1/history/orders`，机器人启动时查活跃委托走 `/api/pri/v1/orders`。旧路径不再提供服务。公共网关需要设置 `DATA_CATALOG_GRPC_URL` 读取目录、`MARKET_DATA_FALLBACK_URL` 读取历史、`PRIVATE_GATEWAY_URL` 查询下次资金费结算时间。管理接口仅内网可用。
+客户端仅使用 `/api/pub/v1/` 和 `/api/pri/v1/`。Web 的历史委托走 `/api/pri/v1/history/orders`，机器人启动时查活跃委托走 `/api/pri/v1/orders`。旧路径不再提供服务。公共网关需要设置 `CATALOG_CONFIG` 读取目录配置（见 [docs/catalog_design.md](../docs/catalog_design.md) 第 4.2 节）、`MARKET_DATA_FALLBACK_URL` 读取历史、`PRIVATE_GATEWAY_URL` 查询下次资金费结算时间。管理接口仅内网可用。
 
 令牌只在内存保存，刷新页面需重新登录。划转结果未确认时按原 ID 查历史。若仍查不到，请保留当前标签页，点刷新按钮重新查询，联系运维核对原 ID，避免重复转账。
 

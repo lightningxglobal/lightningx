@@ -22,25 +22,7 @@ async fn seed_series(
     Ok(())
 }
 
-/// Load history for every symbol and interval. Stops at the first failed
-/// request (what was applied before it stays). An empty symbol list is a
-/// failure: the data service answers `[]` when its database is unavailable.
-pub(crate) async fn seed_once(
-    fb: &Fallback,
-    cache: &KlineCache,
-    tx: &std::sync::mpsc::Sender<HistoryMsg>,
-) -> anyhow::Result<Vec<String>> {
-    let symbols = fb.symbols().await?;
-    anyhow::ensure!(!symbols.is_empty(), "data service returned no symbols");
-    for symbol in &symbols {
-        for idx in 0..KLINE_INTERVALS.len() {
-            seed_series(fb, cache, tx, symbol, idx).await?;
-        }
-    }
-    Ok(symbols)
-}
-
-/// Seed in the background until it succeeds. After that, watch each symbol
+/// Seed newly listed symbols in the background until successful. After that, watch each symbol
 /// and interval for its first live bar: the trade that opens it is also the
 /// one that makes kline-service persist the bars before it, including the
 /// bar that was open when this process started. One poll later, load that
@@ -50,29 +32,44 @@ pub(crate) fn spawn_seeder(
     cache: Arc<KlineCache>,
     tx: std::sync::mpsc::Sender<HistoryMsg>,
     poll: std::time::Duration,
+    mut listed: tokio::sync::watch::Receiver<Vec<String>>,
 ) {
     tokio::spawn(async move {
-        let mut wait_secs = 1;
-        let symbols = loop {
-            match seed_once(&fb, &cache, &tx).await {
-                Ok(symbols) => break symbols,
-                Err(e) => {
-                    tracing::warn!("market history not loaded yet, retrying in {wait_secs}s: {e}");
-                    tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
-                    wait_secs = (wait_secs * 2).min(30);
+        let mut loaded = HashSet::new();
+        let mut pending: Vec<(String, usize, bool)> = Vec::new();
+        loop {
+            let symbols: HashSet<_> = listed.borrow_and_update().iter().cloned().collect();
+            loaded.retain(|name| symbols.contains(name));
+            pending.retain(|(name, _, _)| loaded.contains(name));
+            for name in &symbols {
+                if loaded.contains(name) {
+                    continue;
+                }
+                let mut complete = true;
+                for idx in 0..KLINE_INTERVALS.len() {
+                    if let Err(e) = seed_series(&fb, &cache, &tx, name, idx).await {
+                        tracing::warn!("market history load failed for {name}: {e}");
+                        complete = false;
+                        break;
+                    }
+                }
+                if complete {
+                    loaded.insert(name.clone());
+                    pending
+                        .extend((0..KLINE_INTERVALS.len()).map(|idx| (name.clone(), idx, false)));
                 }
             }
-        };
-        cache.set_history_loaded();
-        tracing::info!("market history loaded for {} symbols", symbols.len());
-
-        // (symbol, interval index, live bar seen on an earlier poll)
-        let mut pending: Vec<(String, usize, bool)> = symbols
-            .iter()
-            .flat_map(|s| (0..KLINE_INTERVALS.len()).map(move |idx| (s.clone(), idx, false)))
-            .collect();
-        while !pending.is_empty() {
-            tokio::time::sleep(poll).await;
+            let retry = loaded.len() != symbols.len();
+            if !retry {
+                cache.set_history_loaded();
+            }
+            tokio::select! {
+                result = listed.changed() => {
+                    if result.is_err() { return; }
+                    continue;
+                }
+                _ = tokio::time::sleep(poll), if retry || !pending.is_empty() => {}
+            }
             let mut still = Vec::with_capacity(pending.len());
             for (symbol, idx, seen) in pending {
                 if !seen {
@@ -108,7 +105,6 @@ mod tests {
 
     fn mock_with_btc() -> Mock {
         let m = Mock::default();
-        *m.symbols.lock().unwrap() = vec!["BTC_USDT".into()];
         m.klines
             .lock()
             .unwrap()
@@ -125,12 +121,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seed_once_fills_cache_and_sends_1m() {
+    async fn seed_series_fills_cache_and_sends_1m() {
         let m = mock_with_btc();
         let fb = Fallback::new(&serve(m.clone()).await);
         let cache = KlineCache::new(10_000);
         let (tx, rx) = std::sync::mpsc::channel();
-        assert_eq!(seed_once(&fb, &cache, &tx).await.unwrap(), vec!["BTC_USDT"]);
+        for idx in 0..KLINE_INTERVALS.len() {
+            seed_series(&fb, &cache, &tx, "BTC_USDT", idx)
+                .await
+                .unwrap();
+        }
 
         assert_eq!(
             cache.recent("BTC_USDT", 0, 10).unwrap(),
@@ -149,29 +149,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seed_once_error_when_symbols_fail() {
-        let m = mock_with_btc();
-        *m.fail_all.lock().unwrap() = Some("boom".into());
-        let fb = Fallback::new(&serve(m).await);
-        let (tx, _rx) = std::sync::mpsc::channel();
-        assert!(seed_once(&fb, &KlineCache::new(10_000), &tx).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn seed_once_error_when_no_symbols() {
-        let fb = Fallback::new(&serve(Mock::default()).await);
-        let (tx, _rx) = std::sync::mpsc::channel();
-        assert!(seed_once(&fb, &KlineCache::new(10_000), &tx).await.is_err());
-    }
-
-    #[tokio::test]
     async fn seeder_retries_until_fallback_is_up() {
         let m = mock_with_btc();
-        m.fail_symbols.store(1, Ordering::SeqCst);
+        m.fail_klines.store(1, Ordering::SeqCst);
         let fb = Arc::new(Fallback::new(&serve(m).await));
         let cache = Arc::new(KlineCache::new(10_000));
         let (tx, _rx) = std::sync::mpsc::channel();
-        spawn_seeder(fb, cache.clone(), tx, POLL);
+        let (_publisher, listed) = tokio::sync::watch::channel(vec!["BTC_USDT".to_owned()]);
+        spawn_seeder(fb, cache.clone(), tx, POLL, listed);
 
         assert!(!cache.history_loaded());
         eventually("seeded", || cache.recent("BTC_USDT", 0, 10).is_some()).await;
@@ -189,7 +174,8 @@ mod tests {
         let fb = Arc::new(Fallback::new(&serve(m.clone()).await));
         let cache = Arc::new(KlineCache::new(10_000));
         let (tx, rx) = std::sync::mpsc::channel();
-        spawn_seeder(fb, cache.clone(), tx, POLL);
+        let (_publisher, listed) = tokio::sync::watch::channel(vec!["BTC_USDT".to_owned()]);
+        spawn_seeder(fb, cache.clone(), tx, POLL, listed);
         eventually("seeded", || cache.history_loaded()).await;
 
         // No live bar yet: the series is not loaded again.
@@ -216,5 +202,31 @@ mod tests {
         tokio::time::sleep(POLL * 5).await;
         assert_eq!(m.kline_queries.lock().unwrap().len(), 5);
         assert_eq!(rx.try_iter().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn new_listings_load_without_reloading_existing_symbols() {
+        let m = Mock::default();
+        let fb = Arc::new(Fallback::new(&serve(m.clone()).await));
+        let cache = Arc::new(KlineCache::new(10_000));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (publish, symbols) = tokio::sync::watch::channel(Vec::new());
+        spawn_seeder(fb, cache, tx, std::time::Duration::from_millis(10), symbols);
+        for (list, want) in [(vec!["BTC"], "BTC"), (vec!["BTC", "ETH"], "ETH")] {
+            publish
+                .send(list.into_iter().map(String::from).collect())
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Ok((name, _)) = rx.try_recv() {
+                        assert_eq!(name, want);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 }

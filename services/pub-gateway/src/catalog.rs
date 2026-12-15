@@ -1,25 +1,30 @@
+use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
     routing::get,
 };
-use lightning_catalog::Catalog;
+use lightning_catalog::{Catalog, CatalogClient, CatalogConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tokio::sync::watch;
 
 struct Public {
     version: u64,
     assets: Vec<Value>,
     instruments: Vec<Value>,
+    symbols: Vec<String>,
 }
 
 impl Public {
-    fn new(c: Catalog) -> Self {
+    fn new(c: &Catalog) -> Self {
         let assets=c.assets.iter().filter(|a|a.active).map(|a|json!({
             "asset_id":a.asset_id,"code":a.code,"name":a.name,"scale":a.scale,"display_scale":a.display_scale
         })).collect();
-        let instruments=c.instruments.iter().filter(|i|i.lifecycle=="LISTED").map(|i|{
+        let listed = c.instruments.iter().filter(|i| i.lifecycle == "LISTED");
+        let symbols = listed.clone().map(|i| i.symbol.clone()).collect();
+        let instruments = listed.map(|i| {
             let rules=i.rules.as_ref().map(|r|json!({
                 "default_leverage":r.default_leverage,"limit_price_band_bps":r.limit_price_band_bps,
                 "tick_size":r.tick_size,"min_price":r.min_price,"max_price":r.max_price,
@@ -45,26 +50,117 @@ impl Public {
             version: c.version,
             assets,
             instruments,
+            symbols,
         }
     }
 }
 
-type Snapshot = Option<Arc<Public>>;
-async fn assets(State(snapshot): State<Snapshot>) -> Result<Json<Value>, StatusCode> {
-    let c = snapshot.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    catalog: CatalogConfig,
+    public_catalog_version: u64,
+}
+
+fn check_release(current: u64, requested: u64, latest: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        requested > 0 && requested >= current && requested <= latest,
+        "invalid public version {requested}, published {current}, available {latest}"
+    );
+    Ok(())
+}
+
+struct Feed {
+    client: CatalogClient,
+    published: ArcSwap<Public>,
+}
+
+impl Feed {
+    async fn release(
+        client: &CatalogClient,
+        config: &CatalogConfig,
+        current: u64,
+        version: u64,
+    ) -> anyhow::Result<Public> {
+        let latest = client.snapshot();
+        check_release(current, version, latest.version())?;
+        if latest.version() == version {
+            return Ok(Public::new(latest.catalog()));
+        }
+        let historical = CatalogClient::download_version(config, version).await?;
+        Ok(Public::new(historical.catalog()))
+    }
+
+    async fn follow(
+        self: Arc<Self>,
+        path: std::path::PathBuf,
+        config: CatalogConfig,
+        symbols: watch::Sender<Vec<String>>,
+    ) {
+        // A committed change need not be effective yet. Recheck the release
+        // even when no further event arrives after a trading cutover.
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let current = self.published.load().version;
+            if self.client.version() == current {
+                continue;
+            }
+            let update = async {
+                let requested: Config = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+                let version = requested.public_catalog_version;
+                if version != current {
+                    let next = Self::release(&self.client, &config, current, version).await?;
+                    let listed = next.symbols.clone();
+                    self.published.store(Arc::new(next));
+                    symbols.send_if_modified(|old| {
+                        if *old == listed {
+                            return false;
+                        }
+                        *old = listed;
+                        true
+                    });
+                    tracing::info!(version, "public catalog released");
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = update {
+                tracing::warn!(%error, current, "keeping previous public catalog");
+            }
+        }
+    }
+}
+
+type StateFeed = Option<Arc<Feed>>;
+
+fn read(feed: StateFeed) -> Result<Arc<Public>, StatusCode> {
+    Ok(feed
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .published
+        .load_full())
+}
+
+async fn status(State(feed): State<StateFeed>) -> Result<Json<Value>, StatusCode> {
+    let feed = feed.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(
+        json!({"public_version": feed.published.load().version, "sdk": feed.client.status()}),
+    ))
+}
+async fn assets(State(snapshot): State<StateFeed>) -> Result<Json<Value>, StatusCode> {
+    let c = read(snapshot)?;
     Ok(Json(json!({"version":c.version,"assets":c.assets})))
 }
-async fn instruments(State(snapshot): State<Snapshot>) -> Result<Json<Value>, StatusCode> {
-    let c = snapshot.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+async fn instruments(State(snapshot): State<StateFeed>) -> Result<Json<Value>, StatusCode> {
+    let c = read(snapshot)?;
     Ok(Json(
         json!({"version":c.version,"instruments":c.instruments}),
     ))
 }
 async fn instrument(
-    State(snapshot): State<Snapshot>,
+    State(snapshot): State<StateFeed>,
     Path(symbol): Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let c = snapshot.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let c = read(snapshot)?;
     let i = c
         .instruments
         .iter()
@@ -73,27 +169,44 @@ async fn instrument(
     Ok(Json(json!({"version":c.version,"instrument":i})))
 }
 
-pub async fn router() -> anyhow::Result<Router> {
-    let version = std::env::var("DATA_CATALOG_VERSION")
-        .ok()
-        .map(|v| v.parse::<u64>())
-        .transpose()?
-        .unwrap_or(0);
-    let state = match std::env::var("DATA_CATALOG_GRPC_URL") {
-        Ok(url) => {
-            let c = lightning_catalog::download(url, version).await?;
-            tracing::info!(version = c.version, "public catalog loaded");
-            Some(Arc::new(Public::new(c)))
-        }
-        Err(std::env::VarError::NotPresent) if version == 0 => None,
-        Err(err) => return Err(err.into()),
+pub struct Routes {
+    pub public: Router,
+    pub internal: Router,
+    pub symbols: Option<watch::Receiver<Vec<String>>>,
+}
+
+pub async fn router() -> anyhow::Result<Routes> {
+    let (state, symbols) = if let Some(path) = std::env::var_os("CATALOG_CONFIG") {
+        let config: Config = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+        let version = config.public_catalog_version;
+        anyhow::ensure!(version != 0, "public_catalog_version must be positive");
+        let client = CatalogClient::start(config.catalog.clone()).await?;
+        let initial = Feed::release(&client, &config.catalog, 0, version).await?;
+        let (tx, rx) = watch::channel(initial.symbols.clone());
+        let feed = Arc::new(Feed {
+            client,
+            published: ArcSwap::from_pointee(initial),
+        });
+        tokio::spawn(feed.clone().follow(path.into(), config.catalog, tx));
+        tracing::info!(version, "public catalog loaded");
+        (Some(feed), Some(rx))
+    } else {
+        tracing::warn!("CATALOG_CONFIG missing, public directory and history seeding disabled");
+        (None, None)
     };
+    let internal = Router::new()
+        .route("/internal/v1/catalog/status", get(status))
+        .with_state(state.clone());
     let public = Router::new()
         .route("/assets", get(assets))
         .route("/instruments", get(instruments))
         .route("/instruments/:symbol", get(instrument))
         .with_state(state);
-    Ok(Router::new().nest("/api/pub/v1", public))
+    Ok(Routes {
+        public: Router::new().nest("/api/pub/v1", public),
+        internal,
+        symbols,
+    })
 }
 
 #[cfg(test)]
@@ -115,7 +228,7 @@ mod tests {
             symbol: "HIDDEN".into(),
             ..item.clone()
         };
-        let public = Public::new(Catalog {
+        let public = Public::new(&Catalog {
             version: 7,
             assets: vec![],
             instruments: vec![item, draft],
@@ -126,5 +239,14 @@ mod tests {
         for key in ["matcher_instance_id", "risk_tiers", "settlement_rule_id"] {
             assert!(i.get(key).is_none());
         }
+    }
+
+    #[test]
+    fn release_only_an_explicit_available_version() {
+        assert!(check_release(0, 0, 5).is_err());
+        assert!(check_release(3, 2, 5).is_err());
+        assert!(check_release(3, 6, 5).is_err());
+        assert!(check_release(3, 4, 5).is_ok());
+        assert!(check_release(3, 5, 5).is_ok());
     }
 }

@@ -263,7 +263,7 @@ pub struct InstrumentRules {
 
 ### 6.3 公开查询
 
-pub-gateway 从启动快照提供 `GET /api/pub/v1/assets`、`GET /api/pub/v1/instruments`、`GET /api/pub/v1/instruments/{symbol}`。合约列表及详情只包含 LISTED 合约。公开字段由白名单选取，不返回撮合路由或内部风险配置。启动后 lightning-data 离线不影响已加载的查询。
+pub-gateway 从已发布的内存快照提供 `GET /api/pub/v1/assets`、`GET /api/pub/v1/instruments`、`GET /api/pub/v1/instruments/{symbol}`。合约列表及详情只包含 LISTED 合约。公开字段由白名单选取，不返回撮合路由或内部风险配置。启动后 lightning-data 离线不影响已加载的查询。
 
 旧 `/api/instruments` 仍返回完整的 ID 与代码映射，包含未交易的历史身份。旧 `/api/symbols` 保留活跃代码查询。不要将这两个兼容接口当作新版公开目录。
 
@@ -290,7 +290,7 @@ flowchart LR
 | lightning-data | `DATA_CATALOG_GRPC_ADDR=127.0.0.1:45002` | 内部下载，未配置时不监听 |
 | lightning-data、admin | `DATA_MGMT_ADDR=127.0.0.1:45003`、`DATA_MGMT_TOKEN` | 内部管理地址和服务密钥。lightning-data 不配地址时不监听管理端口 |
 | admin | `ADMIN_ADDR=127.0.0.1:45004`、`ADMIN_TOKEN` | 仅管理网络使用，入口密钥必须与服务密钥不同 |
-| pub-gateway | `MARKET_DATA_ADDR=127.0.0.1:4010`、`DATA_CATALOG_GRPC_URL=http://127.0.0.1:45002` | 启动下载，未配置数据源时目录 API 返回 503 |
+| pub-gateway | `MARKET_DATA_ADDR=127.0.0.1:4010`、`CATALOG_CONFIG=/etc/lightning/pub-catalog.json` | 持续订阅，未配置时目录 API 返回 503 |
 | pub-gateway | `MARKET_DATA_FALLBACK_URL=http://127.0.0.1:4002` | 历史行情接口 |
 | pri-gateway | `GATEWAY_ADDR=127.0.0.1:4003` | 私有客户接口 |
 
@@ -338,7 +338,7 @@ flowchart LR
 
 - [062_instrument_catalog.sql](../migrations/062_instrument_catalog.sql) 在过渡期保留 symbols 分配器、存量 ID 和外键。assets 和 instruments 按对象与目录版本追加，规则、风险分档、资金费、路由按 [catalog.proto](../libs/catalog/proto/catalog.proto) 类型共同存入单个合约版本的 JSONB。第 2 节为逻辑模型。回读历史目录时按对象取不晚于目标版本的最后记录。
 - 首次启动按现有 BTC、ETH、SOL 规则导入，保留可取得的状态和费率，不猜测未配置的撮合实例、风险档位和资金费规则。其他旧 ID 仍保留在兼容字典中。核对部署覆盖项并补齐配置后再使用。
-- 本次交付管理、下载和公开查询。pub-gateway 用 `DATA_CATALOG_VERSION` 固定启动版本，默认取最新。若显式配置来源但下载失败，实例启动失败。用公开响应的 version 核对各副本后再接入 Nginx。目录更新不会改变已启动副本，回退公开展示可重新加载历史版本。
+- pub-gateway 持续接收变更。交易侧确认后，通过 JSON 中的 `public_catalog_version` 在线发布整版，逐台核对响应 version。详见 [docs/catalog_design.md](catalog_design.md) 第 4.2 节。
 - **目录状态只表达管理目标。** 当前 OMS、撮合、私有网关、liquidator 等尚未统一改为执行目录规则。运营人员仍需单独完成交易侧停牌、撤单、清仓、结算和版本切换。仅调用 halt 或 delist 不会停止交易进程，调用 list 也不会自动开通新合约。安全操作顺序是先协调交易侧，再切换客户可见目录。动态通知、全链路规则执行和恢复包接入按第 5 节后续实施。
 
 ### 6.7 构建与验收

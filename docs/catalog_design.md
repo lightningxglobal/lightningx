@@ -1,6 +1,6 @@
 # Catalog SDK 与 Instrument、Asset 变更分发
 
-**状态**　已实现 SDK、lightning-data 事件发布和历史补发。交易服务的具体接入、主备定序和业务生效流程仍为设计。
+**状态**　已实现 SDK、lightning-data 事件发布、历史补发和 pub-gateway 接入。交易服务的具体接入、主备定序和业务生效流程仍为设计。
 
 合约字段、管理操作和网络边界见 [instrument_design.md](instrument_design.md)。本文约定数据如何到达每个实例、每个工作线程，以及何时可以开始使用新规则。
 
@@ -10,7 +10,7 @@
 - **交易线程只读自己的生效规则。** 下载、解码、校验、预计算、补发和内存回收由后台执行。正常委托路径不查版本、不请求授权、不等待配置服务。撮合主备使用同一个定序位置切换规则。
 - **目录提交、事件送达、业务生效分开记录。** 管理接口返回版本说明数据已提交。停牌是否完成，取决于交易服务实际应用的状态。读到最新目录不能单独证明交易已经切换。
 
-[catalog.proto](../libs/catalog/proto/catalog.proto) 定义查询和补发 RPC。[063_catalog_events.sql](../migrations/063_catalog_events.sql) 保存事件，[outbox.rs](../services/market-data/src/bin/data_server/catalog/outbox.rs) 顺序发布。[catalog.rs](../services/pub-gateway/src/catalog.rs) 仍在启动时构建公开快照，避免未完成交易侧切换的目标状态直接对外显示。
+[catalog.proto](../libs/catalog/proto/catalog.proto) 定义查询和补发 RPC。[063_catalog_events.sql](../migrations/063_catalog_events.sql) 保存事件，[outbox.rs](../services/market-data/src/bin/data_server/catalog/outbox.rs) 顺序发布。[catalog.rs](../services/pub-gateway/src/catalog.rs) 订阅最新目录，按指定版本发布公开快照，避免未完成交易侧切换的目标状态直接对外显示。
 
 ```mermaid
 flowchart LR
@@ -175,6 +175,27 @@ let (catalog, workers) = CatalogClient::start_with(
 - 当前实现每版在后台构建完整快照和每线程所需的表。内存预算要包含双向队列中尚未使用或回收的表。慢线程会让该组下一版交付暂停，已有规则仍可读取。先停工作线程再调用 `catalog.shutdown().await`。
 
 普通服务通过 `ArcSwap` 发布不可变快照，一次请求只取一次快照，避免拼接不同版本。另提供 `instrument_by_symbol`、`asset_by_code`、`listed_instruments`、`status`、`download_version`。需要业务动作的服务在启动时注册初始化和变更处理器，先安装初始数据，再按序交付变化。回调运行在后台，可返回成功、稍后重试或拒绝并报告原因。SDK 不依赖 OMS、Aeron、撮合、强平或 WAL 实现。
+
+### 4.2 pub-gateway 公开目录
+
+将 `CATALOG_CONFIG` 指向网关专用 JSON，以下地址和版本仅供示例。
+
+```json
+{
+  "public_catalog_version": 1,
+  "catalog": {
+    "grpc_endpoints": ["http://127.0.0.1:45002"],
+    "redpanda": {"brokers": ["127.0.0.1:9092"], "topic": "lightning.catalog.events"}
+  }
+}
+```
+
+- SDK 启动时取得最新目录和增量续读位置，随后持续追踪。首次启动依赖 gRPC 和 broker。未设置文件路径时，目录 API 返回 503，跳过 K 线预载，仍可接收实时行情。旧的目录环境变量已移除。
+- 在交易侧确认相应版本可公开后，运维原子替换 JSON，调整正整数 `public_catalog_version`。所有变化都按整版发布，包括资产名称。当前没有自动确认交易生效的机制。不可预填未来版本，网关追上该版本后会按文件发布。连接参数变化需要重启。
+- SDK 领先公开版本时，网关每秒检查文件。若指定版本落后于 SDK，则从 gRPC 读取精确历史快照。运行中配置不可读、版本回退或下载失败时保留上一版并重试。重启以文件为准，启动时指定的版本必须存在。每台副本独立切换。
+- `GET /api/pub/v1/assets` 只返回启用资产。`GET /api/pub/v1/instruments` 和 `GET /api/pub/v1/instruments/{symbol}` 只返回 LISTED 合约，未知或未上市返回 404。每个请求只读一份内存快照。跨请求核对响应的 `version`，不同则重新下载。后台按公开合约差集从 `MARKET_DATA_FALLBACK_URL` 补载历史 K 线。补载完成前，新增合约的 24 小时行情统计可能暂不完整。
+- 在内网 `MARKET_BBO_ADDR` 请求 `GET /internal/v1/catalog/status`，比较 `public_version` 与 `sdk.applied_version`，检查 `sdk.grpc_connected`、`sdk.redpanda_connected` 和 `sdk.last_error`。该端口不经 Nginx 公开。
+- Linux 上将同一构建的 `lightning-data`、`market-data-gateway` 和 `aeronmd` 放入 PATH，配置 Aeron 动态库路径，执行 `python3 services/pub-gateway/tests/catalog_http.py`。测试自行创建和删除 Docker PostgreSQL、Redpanda 以及私有 IPC 目录。
 
 ## 5. 初始下载、重连与补发
 

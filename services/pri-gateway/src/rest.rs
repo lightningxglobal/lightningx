@@ -115,7 +115,47 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-async fn forward_request(router: RestRouter, request: Request) -> Result<Response, StatusCode> {
+// Translate customer paths before passing the unchanged query to the OMS.
+fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
+    let path = uri
+        .path()
+        .strip_prefix("/api/pri/")
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if !matches!(
+        path,
+        "accounts"
+            | "balances"
+            | "orders"
+            | "fills"
+            | "trades"
+            | "positions"
+            | "withdrawals"
+            | "trigger-orders"
+            | "user/password"
+            | "user/profile"
+            | "kyc"
+            | "transfers"
+            | "trading-account"
+            | "auth/login"
+            | "auth/register"
+            | "auth/refresh"
+    ) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let target = uri
+        .path_and_query()
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .as_str();
+    target
+        .replacen("/api/pri/", "/api/", 1)
+        .parse()
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+async fn forward_request(router: RestRouter, mut request: Request) -> Result<Response, StatusCode> {
+    if request.uri().path().starts_with("/api/pri/") {
+        *request.uri_mut() = customer_uri(request.uri())?;
+    }
     let path = request.uri().path().to_owned();
     // Transfers go to the management port over HTTP, never over Aeron.
     if matches!(path.as_str(), "/api/transfers" | "/api/trading-account") {
@@ -320,6 +360,25 @@ mod tests {
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap()
+    }
+
+    #[test]
+    fn private_prefix_preserves_query_and_excludes_control_routes() {
+        let uri = "/api/pri/orders?status=open&limit=50".parse().unwrap();
+        assert_eq!(
+            customer_uri(&uri).unwrap().to_string(),
+            "/api/orders?status=open&limit=50"
+        );
+        for path in [
+            "admin/config",
+            "deposit/credit",
+            "debug/mark-price",
+            "robot-funds",
+            "withdrawals/42/status",
+            "tickers",
+        ] {
+            assert!(customer_uri(&format!("/api/pri/{path}").parse().unwrap()).is_err());
+        }
     }
 
     /// The old path-parameter order routes are not forwarded to any OMS.

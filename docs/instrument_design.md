@@ -223,3 +223,144 @@ pub struct InstrumentRules {
 | 6 | 移除旧参数来源、硬编码和过渡映射 | 每项参数均可追溯到对应 Instrument 版本，服务不再维护各自的产品清单 |
 
 本阶段不实现现货、反向合约、交割合约、期权的实际交易与结算逻辑，不实现组合保证金计算、跨服务动态参数同步或撮合实例自动迁移。预留的枚举与开关不能单独启用尚未支持的业务。
+
+## 6. 目录 API 与本阶段交付范围
+
+数据服务使用 Axum 0.7 提供 HTTP + JSON，Tonic 0.12 提供内部 gRPC，两者都运行在 Tokio 上。管理地址与原有行情 HTTP 端口独立。管理写入经 admin 转发，内部服务用 gRPC，外部客户从 pub-gateway 读取公开快照。
+
+### 6.1 管理写入
+
+以下路径均以 `/api/pri/admin` 开头，ID 使用十进制整数。POST 创建时由服务分配 ID。禁止物理删除。
+
+| 方法 | 路径 | 操作 |
+|---|---|---|
+| POST | `/assets` | 注册资产 |
+| PUT | `/assets/{id}` | 更新名称、展示精度和启用状态 |
+| POST | `/instruments` | 创建 PRELISTED 合约 |
+| PUT | `/instruments/{id}` | 更新展示名和草稿路由 |
+| PUT | `/instruments/{id}/rules` | 替换交易规则 |
+| PUT | `/instruments/{id}/risk-tiers` | 替换完整风险档位数组 |
+| PUT | `/instruments/{id}/funding` | 替换资金费参数 |
+| POST | `/instruments/{id}/list` | PRELISTED → LISTED / OPEN |
+| POST | `/instruments/{id}/halt` | 暂停新委托 |
+| POST | `/instruments/{id}/resume` | 恢复 OPEN |
+| POST | `/instruments/{id}/close-only` | 进入只平仓模式 |
+| POST | `/instruments/{id}/delist` | HALTED 后下市，保留历史 |
+
+### 6.2 内部下载
+
+协议见 [catalog.proto](../libs/catalog/proto/catalog.proto)。各服务启动时优先通过一次 GetCatalog 获取一致快照。版本号 0 代表最新版本，指定非零版本可读取历史数据。
+
+| RPC | 用途 |
+|---|---|
+| `GetAssets` | 全部资产 |
+| `GetInstruments` | 全部合约，含草稿、已下市合约和内部规则 |
+| `GetInstrument` | 按 ID 或代码查询一个合约 |
+| `GetCatalog` | 整体下载资产、合约、规则、分档、资金费参数和路由 |
+| `GetCatalogVersion` | 读取当前目录版本 |
+
+后续的 `WatchCatalog` 只负责通知版本变化。非热线程下载并校验新目录，跨服务的生效边界另行实现。
+
+### 6.3 公开查询
+
+pub-gateway 从启动快照提供 `GET /api/pub/assets`、`GET /api/pub/instruments`、`GET /api/pub/instruments/{symbol}`。合约列表及详情只包含 LISTED 合约。公开字段由白名单选取，不返回撮合路由或内部风险配置。启动后 lightning-data 离线不影响已加载的查询。
+
+旧 `/api/instruments` 仍返回完整的 ID 与代码映射，包含未交易的历史身份。旧 `/api/symbols` 保留活跃代码查询。不要将这两个兼容接口当作新版公开目录。
+
+### 6.4 网络边界与部署配置
+
+```mermaid
+flowchart LR
+    Client[终端用户] --> Edge[Nginx]
+    Edge -->|/api/pub/| Pub[pub-gateway]
+    Edge -->|/api/pri/ 客户白名单| Pri[pri-gateway]
+    Pub -->|启动时 GetCatalog| Data[lightning-data]
+    Pub -->|内网历史行情| Data
+    Ops[内网 admin-web] -->|/api/pri/admin/| Admin[admin]
+    Admin -->|独立服务凭证| Data
+    Data --> DB[(PostgreSQL)]
+```
+
+所有公网入口均通过 Nginx。参考 [exchange.conf](../ops/nginx/exchange.conf)，在 Nginx 的 http 块中加载，示例监听本机 8080，生产环境在受控 TLS 入口后使用。两个 upstream 分别加入自己的网关实例，保留请求路径、查询参数与 WebSocket Upgrade。仅允许客户路径。不要把 `/api/pri/` 整段无条件代理，不配置 lightning-data 上游，不发布数据库、管理、内部行情或 gRPC 端口。主机防火墙或容器网络须限制源地址，仅网关和获准的内部服务能访问数据服务。跨机明文示例只适用于可信内网。
+
+| 服务 | 配置示例 | 用途 |
+|---|---|---|
+| lightning-data | `DATABASE_URL_FILE` 或 `DATABASE_URL` | 持久化。启用目录时执行迁移并首次导入 |
+| lightning-data | `DATA_ADDR=127.0.0.1:4002` | 内部兼容 HTTP，未指定时读取 DATA_PORT 并绑定回环 |
+| lightning-data | `DATA_CATALOG_GRPC_ADDR=127.0.0.1:45002` | 内部下载，未配置时不监听 |
+| lightning-data、admin | `DATA_MGMT_ADDR=127.0.0.1:45003`、`DATA_MGMT_TOKEN` | 内部管理地址和服务密钥。lightning-data 不配地址时不监听管理端口 |
+| admin | `ADMIN_ADDR=127.0.0.1:45004`、`ADMIN_TOKEN` | 仅管理网络使用，入口密钥必须与服务密钥不同 |
+| pub-gateway | `MARKET_DATA_ADDR=127.0.0.1:4010`、`DATA_CATALOG_GRPC_URL=http://127.0.0.1:45002` | 启动下载，未配置数据源时目录 API 返回 503 |
+| pub-gateway | `MARKET_DATA_FALLBACK_URL=http://127.0.0.1:4002` | 历史行情接口 |
+| pri-gateway | `GATEWAY_ADDR=127.0.0.1:4003` | 私有客户接口 |
+
+数据服务监听仅允许回环或私有 IP。公开行情走 `/api/pub/tickers`、`/api/pub/klines`、`/api/pub/agg-trades`、`/api/pub/market-trades`，交易请求如 `/api/pri/orders`。两个 WebSocket 分别走 `/api/pub/ws` 和 `/api/pri/ws`。旧路径仅在内部兼容。管理接口的 `/api/pri/admin/` 前缀只在管理网络可达，公网 Nginx 不转发。两个管理入口均验证 `Authorization: Bearer <token>`，admin 转发时换用服务密钥。不要把服务密钥放进浏览器。当前 admin 只提供受信任管理客户端的凭证校验与转发，尚未提供管理员用户体系或角色管理。
+
+### 6.5 写入和发布示例
+
+以下为新建合约的一组示例请求。先通过内部 GetAssets 查到实际 ID，假设 USDT 为 2，新资产为 5。向 admin 的 `/api/pri/admin/assets` 发送 POST，正文如下。
+
+```json
+{"code":"ABC","name":"ABC","scale":8,"display_scale":6,"active":true}
+```
+
+向 `/api/pri/admin/instruments` 发送 POST。路由 ID 由运维按部署指定，示例不代表已有交易实例。
+
+```json
+{
+  "symbol":"ABC_USDT","display_name":"ABC/USDT Perpetual",
+  "product_type":"PERPETUAL","payoff_type":"LINEAR","qty_unit":"BASE_ASSET",
+  "underlying_asset_id":5,"quote_asset_id":2,"settlement_asset_id":2,"margin_asset_id":2,
+  "multiplier":"1","multiplier_asset_id":5,"price_scale":2,"qty_scale":6,
+  "matcher_instance_id":1,
+  "rules":{
+    "tick_size":"0.01","min_price":"0.01","min_notional":"5",
+    "limit_qty_step":"0.000001","limit_min_qty":"0.0001",
+    "market_qty_step":"0.000001","market_min_qty":"0.0001",
+    "cross_enabled":true,"isolated_enabled":true
+  }
+}
+```
+
+写入成功返回 `version` 和 `asset` 或 `instrument`。资产更新提交 `name`、`display_scale`、`active`。合约更新提交 `display_name` 和可选的 `matcher_instance_id`。rules、risk-tiers 和 funding 分别接收完整对象、数组和完整对象，替换时未提交的可选参数不会保留。数值字符串最多 8 位小数。示例分档和资金费请求体如下。
+
+```json
+[{"tier":1,"max_notional":"50000","max_leverage":10,"initial_margin_rate":"0.1","maintenance_margin_rate":"0.05","maintenance_margin_deduction":"0"}]
+```
+
+```json
+{"funding_interval_secs":28800,"funding_anchor_time":"2026-01-01T00:00:00Z","interest_rate":"0.0001","funding_rate_cap":"0.003","funding_rate_floor":"-0.003","premium_clamp":"0.0005","impact_notional":"10000","enabled":true}
+```
+
+生命周期动作使用无正文的 POST。缺少规则或路由无法上市。错误凭证返回 401，未知资源 404，重复代码或状态冲突 409，非法字段组合 422。每次成功写入获得新的全局版本，失败事务不推进目录。多次 PUT 分别提交，部署时选择全部变更完成后的版本。传输层 ID 使用 uint32，业务 ID 仍限 1–65,535。GetInstrument 的 instrument_id 与 symbol 二选一。
+
+### 6.6 当前实现与目标模型的差异
+
+- [062_instrument_catalog.sql](../migrations/062_instrument_catalog.sql) 在过渡期保留 symbols 分配器、存量 ID 和外键。assets 和 instruments 按对象与目录版本追加，规则、风险分档、资金费、路由按 [catalog.proto](../libs/catalog/proto/catalog.proto) 类型共同存入单个合约版本的 JSONB。第 2 节为逻辑模型。回读历史目录时按对象取不晚于目标版本的最后记录。
+- 首次启动按现有 BTC、ETH、SOL 规则导入，保留可取得的状态和费率，不猜测未配置的撮合实例、风险档位和资金费规则。其他旧 ID 仍保留在兼容字典中。核对部署覆盖项并补齐配置后再使用。
+- 本次交付管理、下载和公开查询。pub-gateway 用 `DATA_CATALOG_VERSION` 固定启动版本，默认取最新。若显式配置来源但下载失败，实例启动失败。用公开响应的 version 核对各副本后再接入 Nginx。目录更新不会改变已启动副本，回退公开展示可重新加载历史版本。
+- **目录状态只表达管理目标。** 当前 OMS、撮合、私有网关、liquidator 等尚未统一改为执行目录规则。运营人员仍需单独完成交易侧停牌、撤单、清仓、结算和版本切换。仅调用 halt 或 delist 不会停止交易进程，调用 list 也不会自动开通新合约。安全操作顺序是先协调交易侧，再切换客户可见目录。动态通知、全链路规则执行和恢复包接入按第 5 节后续实施。
+
+### 6.7 构建与验收
+
+在仓库根目录显式选择四个服务包。admin 不在 Cargo 默认构建集合中。构建前安装 `protoc`，运行时按 6.4 分别设置环境变量。
+
+```sh
+cargo build --release --locked -p admin -p lightning-market-data -p lightning-pub-gateway -p lightning-gateway \
+  --bin admin --bin lightning-data --bin market-data-gateway --bin gateway
+```
+
+先启动 lightning-data，确认内部目录版本，然后启动 admin、连接 Aeron 的两个网关和 Nginx。单机示例通过本机 Nginx 查询。
+
+```sh
+curl -fsS http://127.0.0.1:8080/api/pub/assets
+curl -fsS http://127.0.0.1:8080/api/pub/instruments/BTC_USDT
+```
+
+发布后对照每台 pub-gateway 的 version，检查草稿和内部字段未公开。通过公网路径访问 `/api/pri/admin/assets` 和旧 `/api/instruments` 应返回 404。不要把 4002、目录下载及管理端口映射到公网。
+
+[catalog_api.rs](../services/market-data/tests/catalog_api.rs) 使用独立测试数据库验证 gRPC、认证和版本回读。将 `DATABASE_URL` 指向具备建库权限的测试 PostgreSQL 后运行下列命令。
+
+```sh
+cargo test --locked -p lightning-market-data --test catalog_api -- --ignored
+```

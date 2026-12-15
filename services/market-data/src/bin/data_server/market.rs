@@ -210,7 +210,7 @@ pub(super) async fn handle_symbols(State(s): State<AppState>) -> impl IntoRespon
     .await;
 
     let symbols = match rows {
-        Ok(v) if !v.is_empty() => v,
+        Ok(v) => v,
         _ => {
             // Fall back to order history for older deployments.
             sqlx::query_scalar::<_, String>("SELECT DISTINCT symbol FROM orders_readable ORDER BY symbol")

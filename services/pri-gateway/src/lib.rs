@@ -105,10 +105,11 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/ws", get(websocket))
+        .route("/api/pri/ws", get(websocket))
         .with_state(gateway.clone())
         .merge(
             Router::new()
-                .route("/api/*path", axum::routing::any(rest::forward))
+                .fallback(rest::forward)
                 .with_state(rest::RestRouter::new(gateway, shard_count, mgmt)),
         );
     tracing::info!(target: LOG_TARGET, %addr, gateway_id = id, "gateway listening");

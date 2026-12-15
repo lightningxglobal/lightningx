@@ -17,6 +17,27 @@ fn fallback_unavailable(e: anyhow::Error) -> Response {
         .into_response()
 }
 
+pub(super) async fn handle_trade_history(
+    State(s): State<AppState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let Some(fb) = &s.fallback else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let endpoint = match uri.path() {
+        "/api/pub/agg-trades" => "agg-trades",
+        "/api/pub/market-trades" => "market-trades",
+        _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
+    };
+    match fb
+        .trade_history(endpoint, uri.query().unwrap_or_default())
+        .await
+    {
+        Ok(body) => Json(body).into_response(),
+        Err(err) => fallback_unavailable(err),
+    }
+}
+
 /// 24h ticker of every symbol, from memory. Until history is loaded the
 /// memory window only covers trades since startup, so the data service
 /// answers while it can.

@@ -1,0 +1,13 @@
+[package]
+name = "lightning-catalog"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tonic.workspace = true
+prost.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true

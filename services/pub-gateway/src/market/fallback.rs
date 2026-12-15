@@ -63,6 +63,23 @@ impl Fallback {
         Ok(r.json().await?)
     }
 
+    pub(crate) async fn trade_history(
+        &self,
+        path: &str,
+        query: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut url = reqwest::Url::parse(&format!("{}/api/{path}", self.base_url))?;
+        url.set_query(Some(query));
+        Ok(self
+            .client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
     pub(crate) async fn tickers(&self) -> anyhow::Result<serde_json::Value> {
         let r = self
             .client

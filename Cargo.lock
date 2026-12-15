@@ -5,6 +5,13 @@ version = 4
 [[package]]
 name = "admin"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "lightning-catalog",
+ "reqwest",
+ "tokio",
+]
 
 [[package]]
 name = "aeron-wrapper"
@@ -1540,6 +1547,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightning-catalog"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "prost",
+ "serde",
+ "tonic",
+ "tonic-build",
+]
+
+[[package]]
 name = "lightning-domain"
 version = "0.1.0"
 dependencies = [
@@ -1600,6 +1618,7 @@ dependencies = [
  "fastwebsockets",
  "hyper",
  "hyper-util",
+ "lightning-catalog",
  "lightning-domain",
  "lightning-infra",
  "lightning-model",
@@ -1651,15 +1670,19 @@ dependencies = [
  "aeron-wrapper",
  "anyhow",
  "axum",
+ "chrono",
+ "lightning-catalog",
  "lightning-domain",
  "lightning-infra",
  "lightning-model",
  "lightning-transport",
  "parking_lot",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
  "tokio",
+ "tonic",
  "tower-http 0.5.2",
  "tracing",
  "tracing-subscriber",
@@ -1783,6 +1806,7 @@ dependencies = [
  "futures",
  "hyper",
  "hyper-util",
+ "lightning-catalog",
  "lightning-infra",
  "lightning-oms",
  "lightning-transport",

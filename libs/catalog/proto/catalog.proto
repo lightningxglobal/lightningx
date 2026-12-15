@@ -1,0 +1,116 @@
+syntax = "proto3";
+package catalog.v1;
+
+// Version zero selects the latest committed catalog.
+service CatalogService {
+  rpc GetAssets(Version) returns (Assets);
+  rpc GetInstruments(Version) returns (Instruments);
+  rpc GetInstrument(Lookup) returns (Instrument);
+  rpc GetCatalog(Version) returns (Catalog);
+  rpc GetCatalogVersion(Empty) returns (Version);
+}
+
+message Empty {}
+message Version { uint64 version = 1; }
+message Lookup {
+  uint64 version = 1;
+  uint32 instrument_id = 2;
+  string symbol = 3;
+}
+message Assets { uint64 version = 1; repeated Asset assets = 2; }
+message Instruments { uint64 version = 1; repeated Instrument instruments = 2; }
+message Catalog {
+  uint64 version = 1;
+  repeated Asset assets = 2;
+  repeated Instrument instruments = 3;
+}
+message Asset {
+  uint32 asset_id = 1;
+  string code = 2;
+  string name = 3;
+  uint32 scale = 4;
+  uint32 display_scale = 5;
+  bool active = 6;
+  string created_at = 7;
+}
+message Instrument {
+  uint32 instrument_id = 1;
+  string symbol = 2;
+  string display_name = 3;
+  string product_type = 4;
+  string payoff_type = 5;
+  uint32 underlying_asset_id = 6;
+  uint32 quote_asset_id = 7;
+  uint32 settlement_asset_id = 8;
+  uint32 margin_asset_id = 9;
+  string qty_unit = 10;
+  string multiplier = 11;
+  uint32 multiplier_asset_id = 12;
+  uint32 price_scale = 13;
+  uint32 qty_scale = 14;
+  string lifecycle = 15;
+  string trading_mode = 16;
+  optional string listing_time = 17;
+  optional string delisting_time = 18;
+  uint32 current_revision = 19;
+  string created_at = 20;
+  Rules rules = 21;
+  repeated RiskTier risk_tiers = 22;
+  Funding funding = 23;
+  optional uint32 matcher_instance_id = 24;
+  optional string last_trade_time = 25;
+  optional string expiry_time = 26;
+  optional string settlement_time = 27;
+  optional uint32 settlement_rule_id = 28;
+  string effective_at = 29;
+}
+// All prices, amounts and rates are exact decimal strings.
+message Rules {
+  string tick_size = 1;
+  string min_price = 2;
+  optional string max_price = 3;
+  string limit_qty_step = 4;
+  string limit_min_qty = 5;
+  optional string limit_max_qty = 6;
+  string market_qty_step = 7;
+  string market_min_qty = 8;
+  optional string market_max_qty = 9;
+  optional string min_notional = 10;
+  optional string max_notional = 11;
+  optional uint32 allowed_order_types = 12;
+  optional uint32 allowed_limit_tifs = 13;
+  optional uint32 allowed_market_tifs = 14;
+  optional uint32 max_open_orders = 15;
+  optional uint32 max_trigger_orders = 16;
+  optional uint32 limit_price_band_bps = 17;
+  optional uint32 market_price_band_bps = 18;
+  optional string max_position_qty = 19;
+  optional string max_open_interest = 20;
+  optional uint32 default_leverage = 21;
+  optional uint32 max_leverage = 22;
+  optional string maker_fee_bps = 23;
+  optional string taker_fee_bps = 24;
+  optional string liquidation_fee_bps = 25;
+  bool adl_enabled = 26;
+  bool isolated_enabled = 27;
+  bool cross_enabled = 28;
+  bool portfolio_margin_enabled = 29;
+}
+message RiskTier {
+  uint32 tier = 1;
+  string max_notional = 2;
+  uint32 max_leverage = 3;
+  string initial_margin_rate = 4;
+  string maintenance_margin_rate = 5;
+  string maintenance_margin_deduction = 6;
+}
+message Funding {
+  uint32 funding_interval_secs = 1;
+  string funding_anchor_time = 2;
+  string interest_rate = 3;
+  string funding_rate_cap = 4;
+  string funding_rate_floor = 5;
+  string premium_clamp = 6;
+  string impact_notional = 7;
+  bool enabled = 8;
+}

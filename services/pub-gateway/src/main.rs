@@ -30,6 +30,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 mod aeron_feed;
 mod bbo;
+mod catalog;
 mod conn;
 mod market;
 mod rest;
@@ -123,6 +124,11 @@ const LIVE_START_MARGIN_SECS: i64 = 2;
 
 fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/pub/ws", get(ws_handler))
+        .route("/api/pub/market-trades", get(handle_trade_history))
+        .route("/api/pub/agg-trades", get(handle_trade_history))
+        .route("/api/pub/tickers", get(handle_tickers))
+        .route("/api/pub/klines", get(handle_klines))
         .route("/ws", get(ws_handler))
         .route("/api/tickers", get(handle_tickers))
         .route("/api/klines", get(handle_klines))
@@ -138,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
 
+    let catalog = catalog::router().await?;
     let read_pool = Arc::new(PublicReadActorPool::new());
     let market_fanout = Arc::new(MarketFanout::new_with_actors(read_pool.market_senders()));
     let state = AppState {
@@ -172,16 +179,14 @@ async fn main() -> anyhow::Result<()> {
     let internal_bbo = std::env::var("MARKET_BBO_ADDR")
         .ok()
         .filter(|addr| !addr.is_empty());
-    let app = router(state.clone()).layer(cors);
-    let addr = format!("0.0.0.0:{port}");
+    let app = router(state.clone()).merge(catalog).layer(cors);
+    let addr = lightning_catalog::internal_addr(
+        &std::env::var("MARKET_DATA_ADDR").unwrap_or_else(|_| format!("127.0.0.1:{port}")),
+    )?;
     tracing::info!("Market Data Gateway listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     if let Some(address) = internal_bbo {
-        let address: std::net::SocketAddr = address.parse()?;
-        anyhow::ensure!(
-            !address.ip().is_unspecified(),
-            "MARKET_BBO_ADDR requires an explicit internal IP"
-        );
+        let address = lightning_catalog::internal_addr(&address)?;
         let internal = tokio::net::TcpListener::bind(address).await?;
         tracing::info!(addr = %internal.local_addr()?, "Internal BBO listening");
         tokio::try_join!(async { axum::serve(listener, app).await }, async {

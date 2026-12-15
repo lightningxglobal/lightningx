@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "libs/catalog",
     "libs/domain",
     "libs/infra",
     "libs/matching-core",
@@ -27,6 +28,7 @@ members = [
 ]
 # Root commands use the trading stack; --workspace also selects Redpanda.
 default-members = [
+    "libs/catalog",
     "libs/domain",
     "libs/infra",
     "libs/matching-core",
@@ -56,6 +58,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+lightning-catalog = { path = "libs/catalog" }
 lightning-matching-core = { path = "libs/matching-core" }
 lightning-infra = { path = "libs/infra" }
 lightning-domain = { path = "libs/domain" }

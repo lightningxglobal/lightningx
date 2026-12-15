@@ -4,3 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+axum.workspace = true
+reqwest.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+lightning-catalog.workspace = true

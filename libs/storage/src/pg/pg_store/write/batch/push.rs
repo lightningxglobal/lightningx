@@ -45,6 +45,20 @@ impl PgWriteBatch {
                     false
                 }
             },
+            Some(PersistKind::OrderFillV3) => match frame.as_order_fill_v3() {
+                Some(p) => self.push_fill_row(
+                    p.id,
+                    Some(p.user_id),
+                    p.filled_atoms,
+                    p.status,
+                    p.reason,
+                ),
+                None => {
+                    self.skipped += 1;
+                    self.skip_counts.payload_decode_failed += 1;
+                    false
+                }
+            },
             // Wallets change only through transfers, deposits and
             // withdrawals now. An absolute wallet overwrite can only come
             // from an old process or an old archive and would undo them.
@@ -301,8 +315,19 @@ impl PgWriteBatch {
     }
 
     pub(crate) fn push_fill(&mut self, p: &OrderFillV2Payload) -> bool {
-        let (id, filled_atoms) = (p.id, p.filled_atoms);
-        if OrderStatus::from_code(p.status).is_none() {
+        self.push_fill_row(p.id, None, p.filled_atoms, p.status, p.reason)
+    }
+
+    /// A status / fill change; `user_id` is known for V3 frames only.
+    pub(crate) fn push_fill_row(
+        &mut self,
+        id: i64,
+        user_id: Option<i64>,
+        filled_atoms: i64,
+        status: u8,
+        reason: u8,
+    ) -> bool {
+        if OrderStatus::from_code(status).is_none() {
             self.skipped += 1;
             self.skip_counts.fill_bad_status += 1;
             return false;
@@ -312,11 +337,12 @@ impl PgWriteBatch {
             self.skip_counts.amount_atoms_invalid += 1;
             return false;
         }
-        let reason = self.reason_of(p.status, p.reason);
+        let reason = self.reason_of(status, reason);
         self.fills.push(FillRow {
             id,
+            user_id,
             filled_atoms,
-            status: i16::from(p.status),
+            status: i16::from(status),
             reason,
         });
         true

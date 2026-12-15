@@ -37,6 +37,8 @@ pub(crate) struct UpsertRow {
 /// Decoded `OrderFillV2` change.
 pub(crate) struct FillRow {
     pub(crate) id: i64,
+    /// Known for `OrderFillV3` frames only.
+    pub(crate) user_id: Option<i64>,
     pub(crate) filled_atoms: i64,
     pub(crate) status: i16,
     pub(crate) reason: Option<i16>,

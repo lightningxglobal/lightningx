@@ -168,10 +168,37 @@ fn fill_frame_carries_status_and_reason() {
 }
 
 #[test]
+fn v3_fill_frame_keeps_the_user_and_v2_has_none() {
+    use lightning_transport::wire::persist_event::OrderFillV3Payload;
+    let mut b = PgWriteBatch::new();
+    assert!(b.push(&PersistFrame::order_fill_v3(OrderFillV3Payload {
+        id: 17,
+        user_id: 5,
+        filled_atoms: 3,
+        status: OrderStatus::Rejected.code(),
+        reason: OrderReason::PriceOutOfBand.code(),
+        _pad: [0; 6],
+    })));
+    assert!(b.push(&PersistFrame::order_fill_v2(OrderFillV2Payload {
+        id: 18,
+        filled_atoms: 0,
+        status: OrderStatus::Rejected.code(),
+        reason: OrderReason::PriceOutOfBand.code(),
+        _pad: [0; 6],
+    })));
+    assert_eq!(
+        (b.fills[0].id, b.fills[0].user_id, b.fills[0].status, b.fills[0].reason),
+        (17, Some(5), 6, Some(28))
+    );
+    assert_eq!((b.fills[1].id, b.fills[1].user_id), (18, None));
+}
+
+#[test]
 fn dedup_keeps_the_most_advanced_order_state() {
     fn fill(id: i64, status: i16, filled_atoms: i64) -> FillRow {
         FillRow {
             id,
+            user_id: None,
             filled_atoms,
             status,
             reason: None,

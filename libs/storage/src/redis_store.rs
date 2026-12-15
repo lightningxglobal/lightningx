@@ -300,6 +300,22 @@ pub async fn apply_frame(
                 apply_order_fill(conn, &p).await?;
             }
         }
+        Some(PersistKind::OrderFillV3) => {
+            if let Some(p) = frame.as_order_fill_v3() {
+                // Redis keys orders by id alone: the user is not needed.
+                apply_order_fill(
+                    conn,
+                    &OrderFillV2Payload {
+                        id: p.id,
+                        filled_atoms: p.filled_atoms,
+                        status: p.status,
+                        reason: p.reason,
+                        _pad: [0; 6],
+                    },
+                )
+                .await?;
+            }
+        }
         Some(PersistKind::AccountSet) => {
             // Nothing publishes wallet overwrites any more; one from an old
             // process or archive would replace a live balance. Returning Ok

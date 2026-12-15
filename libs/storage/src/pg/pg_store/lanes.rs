@@ -7,6 +7,7 @@ pub(super) fn lane_of(frame: &PersistFrame, lanes: usize) -> usize {
     let key = match frame.kind() {
         Some(PersistKind::OrderUpsertV2) => frame.as_order_upsert_v2().map(|p| p.id),
         Some(PersistKind::OrderFillV2) => frame.as_order_fill_v2().map(|p| p.id),
+        Some(PersistKind::OrderFillV3) => frame.as_order_fill_v3().map(|p| p.id),
         // A trade and its fills share a lane, so one lane sees every frame
         // of a (symbol, trade_id) key and can tell a collision.
         Some(PersistKind::TradeInsertV2) => frame.as_trade_insert_v2().map(|p| p.trade_id as i64),

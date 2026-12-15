@@ -275,3 +275,5 @@
 - 2026-12-15 用户裁决：P-026 的 88 写入压测（PG_WRITER_PARALLEL 4/8/16、分层前后对比）**不做了**。原因：OMS 将改为支持写 Redpanda（另一个 agent 在做），届时测试那条通道，预期吞吐大得多。P-026 分层表的写入性能因此没有实测数据，不得声称无回退或有提升。下一步：Redpanda 通道落地后，由我按完整环境说明（M-001~003）做压测。
 
 - 2026-12-15 P-026 合并 main（含 OMS/pg-writer Redpanda 通道）后验证（分支 614b6c2）：①合并后编译缺口：PersistKind::group() 未含 OrderFillV3，已补并加测试（6f157a9）；②88 整套 -j 8：1248 过/0 败/0 跳过（此次 soak_engine 未失败）；③88 成交冒烟（scripts/run_gateway_oms_smoke.py，WS_PROBE_TRADES=1，预热 100+计量 1000，双网关双 OMS 单撮合，release 二进制，同机 PG/引擎/pg-writer）分别用 Aeron 和 Redpanda（88 上自起单节点单副本 v24.3.7，4 topic×2 分区，batch_frames 128）各跑一次：都通过——1100 笔成交、2200 笔已成交订单双边、资金与仓位核对，新增断言「已完成订单全在 orders_recent、orders_active 无终态订单」也通过；Redpanda 组 lag 全 0。**这是功能验证，不是性能测试**：未绑核、样本小、单副本，时延不可比较。未测：OMS 被杀后的尾部丢失、pg-writer 积压追赶吞吐（分层表写入）、3 副本、Mac 上用户自己的 3 节点集群（19092/29092/39092，未动）。下一步：积压追赶吞吐 + 杀进程故障测试。
+
+- 2026-12-15 P-026 / Redpanda 通道：88 上 3 副本集群的积压追赶与 kill -9 pg-writer 测试已做（614b6c2，详见 docs/perf/2026-12-15-p026-redpanda-catchup.md）：10 万笔成交积压（约 109 万条记录）追平 13–19 s（5.2k–7.6k 笔/秒），瓶颈是绑了 2 个线程的 PG；kill -9 pg-writer 后精确无丢无重。**未测**：杀 OMS（尾部丢失）、杀 broker、与分层前对比、长稳。

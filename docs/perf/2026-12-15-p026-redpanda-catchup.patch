@@ -1,0 +1,66 @@
+--- scripts/run_gateway_oms_smoke.py	2026-12-15 15:16:23
++++ /private/tmp/claude-501/s/064410489096/scratchpad/catchup_smoke.py	2026-12-15 15:48:10
+@@ -283,7 +283,7 @@
+         "docker", "run", "--rm", "-d", "--pull", "never", "--name", container,
+         "-p", f"127.0.0.1:{db_port}:5432", "-e", "POSTGRES_USER=oms",
+         "-e", "POSTGRES_DB=matching", "-e", f"POSTGRES_PASSWORD={password}",
+-        "--tmpfs", "/var/lib/postgresql/data:rw,size=4g", "postgres:16",
++        "--cpuset-cpus", "22-23", "-v", f"{output}/pgdata:/var/lib/postgresql/data", "postgres:16",
+     ], check=True, stdout=subprocess.DEVNULL)
+     try:
+         wait_for(lambda: sql("SELECT 1") == "1", "PostgreSQL", child_processes)
+@@ -1001,6 +1001,10 @@
+             return
+ 
+         ws = binaries / "examples" / "ws_ack_latency"
++        if os.environ.get("CATCHUP") == "1":
++            pgw = dict(child_processes)["pg-writer"]
++            os.kill(pgw.pid, signal.SIGSTOP)
++            print("CATCHUP: pg-writer stopped", flush=True)
+         if os.environ.get("WS_PROBE_TRADES") == "1":
+             warm = int(env.get("WS_PROBE_WARMUP", "500"))
+             count = int(env.get("WS_PROBE_SAMPLES", "10000"))
+@@ -1011,6 +1015,43 @@
+                 WS_PROBE_TOKENS=json.dumps([token(secret, uid) for uid in (5, 6)]),
+                 WS_PROBE_WARMUP=str(warm), WS_PROBE_SAMPLES=str(count),
+             ))
++            if os.environ.get("CATCHUP") == "1":
++                def cpu(pid):
++                    f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
++                    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
++                def rp_lag():
++                    total = 0
++                    for t in ("oms.ledger.v1", "oms.orders.v1", "oms.trades.v1", "oms.matching.v1"):
++                        out = subprocess.check_output(["docker", "exec", "rp3-0", "rpk", "topic", "describe", t, "-p"], text=True)
++                        total += sum(int(l.split()[4]) for l in out.splitlines()[1:] if l.split() and l.split()[0].isdigit())
++                    return total
++                def pg_cpu():
++                    return subprocess.check_output(["docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}", container], text=True).strip()
++                lag0 = rp_lag()
++                rows = lambda: int(sql("SELECT count(*) FROM trades"))
++                print(f"CATCHUP: probe done, records in topics={lag0}, trades in PG={rows()}", flush=True)
++                c0, t0 = cpu(pgw.pid), time.monotonic()
++                os.kill(pgw.pid, signal.SIGCONT)
++                last = -1
++                killed = False
++                while True:
++                    n = rows()
++                    now = time.monotonic() - t0
++                    if int(now) != last:
++                        last = int(now)
++                        print(f"CATCHUP: t={now:6.1f}s trades={n} pg_cpu={pg_cpu()}", flush=True)
++                    if os.environ.get("CATCHUP_KILL") == "1" and not killed and n > total // 3:
++                        killed = True
++                        os.kill(pgw.pid, signal.SIGKILL); pgw.wait()
++                        child_processes.remove(("pg-writer", pgw))
++                        print(f"CATCHUP: kill -9 pg-writer at trades={n}; restarting", flush=True)
++                        start("pg-writer", binaries / "pg-writer")
++                        pgw = dict(child_processes)["pg-writer"]
++                    if n >= total:
++                        break
++                    time.sleep(0.5)
++                dt = time.monotonic() - t0
++                print(f"CATCHUP RESULT: {total} trades, {lag0} records in {dt:.1f}s = {total/dt:.0f} trades/s, {lag0/dt:.0f} records/s (records = topic high-watermark sum; frames per record up to 128), pg-writer cpu {(cpu(pgw.pid)-c0)/dt:.2f} cores", flush=True)
+             wait_for(lambda: sql(f"""
+                 SELECT (SELECT count(*) FROM orders WHERE status = 4) = {2*total}
+                    AND (SELECT count(*) FROM trades) = {total}

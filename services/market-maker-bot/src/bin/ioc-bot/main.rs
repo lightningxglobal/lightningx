@@ -15,6 +15,8 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    pub auth_mode: market_maker_bot::AuthMode,
     public_port: u16,
     private_port: u16,
     symbol: String,
@@ -30,13 +32,9 @@ async fn main() -> Result<()> {
     rules
         .quantity_atoms_to_lots(AmountAtoms::from_decimal_str(&cfg.quantity)?)
         .map_err(anyhow::Error::msg)?;
-    let token = env::var("IOC_BOT_TOKEN")?;
+    let credentials = cfg.auth_mode.from_env("IOC_BOT")?;
     let mut private = connect(&format!("ws://127.0.0.1:{}/ws", cfg.private_port)).await?;
-    send_text(
-        &mut private,
-        &json!({"type":"auth","token":token}).to_string(),
-    )
-    .await?;
+    send_text(&mut private, &credentials.ws()?.to_string()).await?;
     let auth = private.read_frame().await?;
     ensure!(
         auth.payload.first() == Some(&ws_sbe::AUTH_OK),

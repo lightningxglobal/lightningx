@@ -6,7 +6,7 @@ use fastwebsockets::OpCode;
 use lightning_transport::wire::ws_sbe;
 use tokio::time::{sleep, timeout};
 
-use super::{Config, PAGE_SIZE, RestOrder, open_orders, protocol};
+use super::{Config, Credentials, PAGE_SIZE, RestOrder, open_orders, protocol};
 
 pub(super) fn owned_ids(rows: Vec<RestOrder>) -> Result<Vec<u64>> {
     let full = rows.len() == PAGE_SIZE;
@@ -53,12 +53,12 @@ async fn cancel_batch(socket: &mut Socket, ids: &[u64]) -> Result<()> {
 pub(super) async fn clear_orders(
     http: &reqwest::Client,
     cfg: &Config,
-    token: &str,
+    credentials: &Credentials,
     socket: &mut Socket,
 ) -> Result<()> {
     let mut finished = HashSet::new();
     loop {
-        let mut ids = owned_ids(open_orders(http, cfg, token, None).await?)?;
+        let mut ids = owned_ids(open_orders(http, cfg, credentials, None).await?)?;
         if ids.is_empty() {
             return Ok(());
         }

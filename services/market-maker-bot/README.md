@@ -4,12 +4,29 @@
 通过一个私有网关 WebSocket 管理多个合约。行情来自 external-data 的
 `externaldata.v1.BboFeed/GetBbos`。进程只保留最新行情和当前委托状态。
 
+## 私有网关鉴权
+
+两个机器人的 JSON 顶层可分别设置 `"auth_mode": "jwt"`（默认）或 `"auth_mode": "api"`。
+只读取所选模式的环境变量。凭证缺失时启动失败，不回退。密钥请勿写入 JSON。
+
+| 模式 | market-maker-bot | ioc-bot |
+| --- | --- | --- |
+| jwt | `MARKET_MAKER_BOT_TOKEN` | `IOC_BOT_TOKEN` |
+| api | `MARKET_MAKER_BOT_API_KEY`、`MARKET_MAKER_BOT_API_SECRET` | `IOC_BOT_API_KEY`、`IOC_BOT_API_SECRET` |
+
+API 模式要求带签名密钥的 API Key。私有网关通过 `GATEWAY_AUTH_DATABASE_URL`
+或默认数据库连接读取 `api_keys`。Maker 需要支持签名 `GET /api/orders` 的网关版本。
+若 OMS 已接入 Redis，须确保同一环境的 `redis-writer` 已完成初始化并持续消费。
+否则活跃单列表可能为空，导致启动时漏撤旧单。
+每次私有 WebSocket 登录（`auth_key`）和每次 Maker 活跃单查询均用当前 Unix 秒
+生成 HMAC-SHA256 签名。请保持时钟同步。登录后下单、撤单和接收推送沿用同一连接。
+密钥不发往网关。签名窗口内凭证可重放，限可信网络或加密通道使用。
+
 ## 运行
 
 1. 在 [../external-data/README.md](../external-data/README.md) 的 `markets` 配置中加入
    [example.json](example.json) 使用的外部市场。核对交易所、原生代码和合约类型。
-2. 在私有网关登录已划入交易资金的账户，将有效的 JWT 放入环境变量
-   `MARKET_MAKER_BOT_TOKEN`。每个账户只运行一个实例，保留
+2. 为已划入交易资金的账户配置上方鉴权方式。每个账户只运行一个实例，保留
    `mm-bot-` 客户委托号前缀供机器人独占。
 3. 在仓库根目录运行以下命令。启动会向配置的私有网关提交真实委托。
 
@@ -79,7 +96,7 @@ cargo run --release --locked -p market-maker-bot
 {"public_port":4010,"private_port":4000,"symbol":"BTC_USDT","quantity":"0.002","interval_ms":100}
 ```
 
-设置私有网关的环境变量 `IOC_BOT_TOKEN` 后运行
+配置 IOC 账户鉴权后运行
 `IOC_BOT_CONFIG=ioc.json cargo run --release --locked -p market-maker-bot --bin ioc-bot`。
 原有默认 binary 仍为 `market-maker-bot`。
 

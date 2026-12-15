@@ -3,7 +3,7 @@ use anyhow::{Result, bail, ensure};
 use external_data::websocket;
 use fastwebsockets::{Frame, OpCode, WebSocketError};
 use lightning_transport::wire::ws_sbe;
-use serde_json::json;
+use market_maker_bot::Credentials;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::{
     sync::watch,
@@ -24,7 +24,7 @@ const PAGE_SIZE: usize = 500;
 async fn open_orders(
     http: &reqwest::Client,
     cfg: &Config,
-    token: &str,
+    credentials: &Credentials,
     symbol: Option<&str>,
 ) -> Result<Vec<RestOrder>> {
     let mut request = http
@@ -32,19 +32,28 @@ async fn open_orders(
             "{}/api/orders",
             cfg.gateway_url.trim_end_matches('/')
         ))
-        .bearer_auth(token)
         .query(&[("status", "open")])
         .query(&[("limit", PAGE_SIZE)]);
     if let Some(symbol) = symbol {
         request = request.query(&[("symbol", symbol)]);
     }
-    Ok(request.send().await?.error_for_status()?.json().await?)
+    Ok(credentials
+        .http(request)?
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
-async fn restore(http: &reqwest::Client, cfg: &Config, token: &str) -> Result<Vec<Book>> {
+async fn restore(
+    http: &reqwest::Client,
+    cfg: &Config,
+    credentials: &Credentials,
+) -> Result<Vec<Book>> {
     let mut books = Vec::new();
     for pair in &cfg.pairs {
-        let rows = open_orders(http, cfg, token, Some(&pair.symbol)).await?;
+        let rows = open_orders(http, cfg, credentials, Some(&pair.symbol)).await?;
         ensure!(
             rows.len() < PAGE_SIZE,
             "open order snapshot may be truncated for {}",
@@ -57,17 +66,13 @@ async fn restore(http: &reqwest::Client, cfg: &Config, token: &str) -> Result<Ve
     Ok(books)
 }
 
-async fn login(cfg: &Config, token: &str) -> Result<websocket::Socket> {
+async fn login(cfg: &Config, credentials: &Credentials) -> Result<websocket::Socket> {
     let url = cfg
         .gateway_url
         .trim_end_matches('/')
         .replacen("http", "ws", 1);
     let mut socket = websocket::connect(&format!("{url}/ws")).await?;
-    websocket::send_text(
-        &mut socket,
-        &json!({"type":"auth","token":token}).to_string(),
-    )
-    .await?;
+    websocket::send_text(&mut socket, &credentials.ws()?.to_string()).await?;
     let auth = timeout(Duration::from_secs(5), socket.read_frame()).await??;
     ensure!(
         auth.payload.first() == Some(&ws_sbe::AUTH_OK),
@@ -85,7 +90,7 @@ struct SessionState<'a> {
 
 pub async fn run(
     cfg: &Config,
-    token: &str,
+    credentials: &Credentials,
     feed: &mut watch::Receiver<Snapshot>,
     mut stopping: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -100,7 +105,7 @@ pub async fn run(
     };
     let sessions = async {
         loop {
-            match session(cfg, token, feed, &mut stopping, &mut state).await {
+            match session(cfg, credentials, feed, &mut stopping, &mut state).await {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     tracing::warn!(%error,"gateway session failed");
@@ -165,21 +170,22 @@ async fn send_changes<W: tokio::io::AsyncWrite + Unpin>(
 
 async fn session(
     cfg: &Config,
-    token: &str,
+    credentials: &Credentials,
     feed: &mut watch::Receiver<Snapshot>,
     stopping: &mut watch::Receiver<bool>,
     state: &mut SessionState<'_>,
 ) -> Result<()> {
-    let mut socket = login(cfg, token).await?;
+    let mut socket = login(cfg, credentials).await?;
     let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
     let mut books = if state.starting || *stopping.borrow() {
-        startup::clear_orders(&http, cfg, token, &mut socket).await?;
+        startup::clear_orders(&http, cfg, credentials, &mut socket).await?;
         state.starting = false;
         cfg.pairs.iter().map(|_| Book::default()).collect()
     } else {
-        restore(&http, cfg, token).await?
+        restore(&http, cfg, credentials).await?
     };
     socket.set_auto_pong(false);
     socket.set_auto_close(false);

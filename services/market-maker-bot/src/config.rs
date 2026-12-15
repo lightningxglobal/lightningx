@@ -7,6 +7,8 @@ use std::collections::HashSet;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub auth_mode: market_maker_bot::AuthMode,
     pub external_data_url: String,
     pub gateway_url: String,
     pub poll_ms: u64,

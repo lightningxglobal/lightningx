@@ -1,0 +1,106 @@
+// English: home page copy. Must have exactly the keys of zh-Hant.ts.
+import type zhHant from './zh-Hant'
+
+const en: typeof zhHant = {
+  title: 'Home',
+  hero: {
+    title: 'Professional perpetual contract trading',
+    subtitle: 'Limit-order book matching with live market data, clear risk controls and API access, so you can focus on trading.',
+    tradeNow: 'Trade now',
+    register: 'Sign up',
+    goTrade: 'Go to trading',
+    assets: 'Assets',
+  },
+  preview: {
+    title: 'BTC/USDT price chart and order book',
+    snapshot: 'Market snapshot',
+    perpetual: 'Perpetual',
+    chart: 'Price chart',
+    interval: '1h',
+    book: 'Order book',
+    price: 'Price',
+    size: 'Size',
+    loading: 'Loading…',
+    noCandles: 'No candles yet',
+    chartUnavailable: 'Price chart unavailable',
+    bookUnavailable: 'Order book unavailable',
+    noAsks: 'No asks',
+    noBids: 'No bids',
+  },
+  resources: {
+    title: 'Learn and build',
+    browseMarkets: 'Browse markets',
+  },
+  live: {
+    viewAll: 'View all markets',
+    summary: 'Market snapshot',
+    title: 'Live markets',
+    empty: 'No contracts to show right now',
+  },
+  market: {
+    description: 'Pick a contract to open its trading page.',
+    contract: 'Contract',
+    last: 'Last price',
+    change: '24h change',
+    volume: '24h volume',
+    list: 'Contracts',
+    offNote: 'This environment has no 24-hour market statistics, so prices cannot be shown for now; you can still open a contract to trade.',
+    staleNote: 'Some market data cannot be confirmed right now and will update once it recovers.',
+    viewAll: 'View all markets',
+  },
+  account: {
+    label: 'Your account',
+    equity: 'Equity',
+    available: 'Available',
+    viewAssets: 'View assets',
+  },
+  features: {
+    title: 'Built for trading',
+    perp: {
+      title: 'Perpetual contracts',
+      body: 'Trade perpetual contracts with limit orders: good till canceled, immediate or cancel, fill or kill and post-only, plus reduce-only, cross and isolated margin.',
+    },
+    data: {
+      title: 'Live data and charts',
+      body: 'Order book, recent trades, mark and index prices, funding rates and candlestick charts in several intervals, all updated by live streams.',
+    },
+    api: {
+      title: 'API and automated trading',
+      body: 'Place and cancel orders and read market and account data over REST and WebSocket. API keys are verified with your own public key and can be limited by scope and IP.',
+    },
+    security: {
+      title: 'Account security',
+      body: 'Two-step verification with an authenticator app and recovery codes. The private key of an API key stays on your device and is never sent to the server.',
+    },
+  },
+  cta: {
+    title: 'Create an account and start trading',
+    body: 'Signing up takes a username, an email address and a password; a mobile number is optional.',
+    register: 'Sign up',
+    login: 'Log in',
+  },
+  footer: {
+    explore: 'Explore',
+    trading: 'Trading',
+    markets: 'Markets',
+    trade: 'Trade',
+    assets: 'Asset overview',
+    platform: 'Platform',
+    resources: 'Resources',
+    support: 'Support',
+    about: { title: 'About', body: 'LightningX provides perpetual contract trading with an order book, live market data, and API access.' },
+    disclaimer: { title: 'Disclaimer', body: 'The full disclaimer will be published here when available.' },
+    help: { title: 'Help', body: 'Browse available contracts or get help with access to your account.' },
+    contact: { title: 'Contact us', body: 'Contact channels will be listed here when available.' },
+    apiDocs: { title: 'API documentation', body: 'Download the public REST and WebSocket specifications for market data, orders, and account access.' },
+    academy: { title: 'Trading Academy', body: 'Start by browsing available perpetual contracts. Open a contract’s trading page to explore its chart, order book, and order types.' },
+    apiKeys: 'API keys',
+    restContract: 'REST OpenAPI',
+    wsContract: 'WebSocket AsyncAPI',
+    resetPassword: 'Reset password',
+    language: 'Language',
+    copyright: '© {{name}}',
+  },
+}
+
+export default en

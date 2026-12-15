@@ -58,7 +58,7 @@ async fn connect(port: u16, token: String) -> anyhow::Result<Socket> {
     );
     tcp.set_nodelay(tcp_nodelay)?;
     let req = Request::builder()
-        .uri("/ws")
+        .uri(std::env::var("WS_PROBE_PATH").unwrap_or_else(|_| "/api/pri/v1/ws".into()))
         .header("Host", &host)
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")

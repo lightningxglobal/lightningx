@@ -15,7 +15,8 @@
 | api | `MARKET_MAKER_BOT_API_KEY`、`MARKET_MAKER_BOT_API_SECRET` | `IOC_BOT_API_KEY`、`IOC_BOT_API_SECRET` |
 
 API 模式要求带签名密钥的 API Key。私有网关通过 `GATEWAY_AUTH_DATABASE_URL`
-或默认数据库连接读取 `api_keys`。Maker 需要支持签名 `GET /api/pri/orders` 的网关版本。
+或默认数据库连接读取 `api_keys`。Maker 需要支持签名 `GET /api/pri/v1/orders` 的网关版本。
+
 若 OMS 已接入 Redis，须确保同一环境的 `redis-writer` 已完成初始化并持续消费。
 否则活跃单列表可能为空，导致启动时漏撤旧单。
 每次私有 WebSocket 登录（`auth_key`）和每次 Maker 活跃单查询均用当前 Unix 秒
@@ -35,7 +36,7 @@ export MARKET_MAKER_BOT_CONFIG=services/market-maker-bot/example.json
 cargo run --release --locked -p market-maker-bot
 ```
 
-`gateway_url` 使用 HTTP(S) 根地址，服务派生出 `/api/pri/ws` 和 `/api/pri/orders`。
+`gateway_url` 使用 HTTP(S) 根地址，服务派生出 `/api/pri/v1/ws` 和 `/api/pri/v1/orders`。
 `external_data_url` 为 gRPC 地址。`poll_ms` 控制一批行情查询的间隔。
 每个 `pairs` 条目用 `external` 选择外部市场，用 `symbol` 指定唯一内部合约。
 两边价格须使用相同的计价单位。每档 `quantity` 是内部下单数量的十进制字符串，
@@ -49,7 +50,7 @@ cargo run --release --locked -p market-maker-bot
 
 ## 启动与退出
 
-- 进程先登录私有 WebSocket，再通过 `GET /api/pri/orders?status=open&limit=500`
+- 进程先登录私有 WebSocket，再通过 `GET /api/pri/v1/orders?status=open&limit=500`
   下载账户活跃委托。通过同一条 WebSocket 发送 `batch_cancel`，逐笔接收
   `ORDER_UPDATE` 终态，复查没有 `mm-bot-` 前缀挂单后才开始报价。
   清理包含以前配置过的合约，保留其他客户委托号。查询满页时撤完再查，

@@ -21,6 +21,7 @@ impl Public {
         })).collect();
         let instruments=c.instruments.iter().filter(|i|i.lifecycle=="LISTED").map(|i|{
             let rules=i.rules.as_ref().map(|r|json!({
+                "default_leverage":r.default_leverage,"limit_price_band_bps":r.limit_price_band_bps,
                 "tick_size":r.tick_size,"min_price":r.min_price,"max_price":r.max_price,
                 "limit_qty_step":r.limit_qty_step,"limit_min_qty":r.limit_min_qty,"limit_max_qty":r.limit_max_qty,
                 "market_qty_step":r.market_qty_step,"market_min_qty":r.market_min_qty,"market_max_qty":r.market_max_qty,
@@ -87,11 +88,12 @@ pub async fn router() -> anyhow::Result<Router> {
         Err(std::env::VarError::NotPresent) if version == 0 => None,
         Err(err) => return Err(err.into()),
     };
-    Ok(Router::new()
-        .route("/api/pub/assets", get(assets))
-        .route("/api/pub/instruments", get(instruments))
-        .route("/api/pub/instruments/:symbol", get(instrument))
-        .with_state(state))
+    let public = Router::new()
+        .route("/assets", get(assets))
+        .route("/instruments", get(instruments))
+        .route("/instruments/:symbol", get(instrument))
+        .with_state(state);
+    Ok(Router::new().nest("/api/pub/v1", public))
 }
 
 #[cfg(test)]

@@ -130,9 +130,10 @@ fn signed_order_read(method: &axum::http::Method, headers: &HeaderMap) -> bool {
 
 // Translate customer paths before passing the unchanged query to the OMS.
 fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
+    let prefix = "/api/pri/v1/";
     let path = uri
         .path()
-        .strip_prefix("/api/pri/")
+        .strip_prefix(prefix)
         .ok_or(StatusCode::NOT_FOUND)?;
     if !matches!(
         path,
@@ -160,15 +161,28 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
         .ok_or(StatusCode::BAD_REQUEST)?
         .as_str();
     target
-        .replacen("/api/pri/", "/api/", 1)
+        .replacen(prefix, "/api/", 1)
         .parse()
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 async fn forward_request(router: RestRouter, mut request: Request) -> Result<Response, StatusCode> {
-    if request.uri().path().starts_with("/api/pri/") {
-        *request.uri_mut() = customer_uri(request.uri())?;
-    }
+    let uri = request.uri();
+    *request.uri_mut() = if let Some(path) = uri.path().strip_prefix("/internal/v1/") {
+        if !matches!(
+            path,
+            "funding" | "deposit/credit" | "admin/force-close" | "admin/revoke"
+                | "admin/unrevoke" | "admin/config" | "debug/mark-price"
+                | "test-funds" | "robot-funds"
+        ) && !(path.starts_with("withdrawals/") && path.ends_with("/status")) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        uri.path_and_query().ok_or(StatusCode::BAD_REQUEST)?.as_str()
+            .replacen("/internal/v1/", "/api/", 1)
+            .parse().map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        customer_uri(uri)?
+    };
     let path = request.uri().path().to_owned();
     // Transfers go to the management port over HTTP, never over Aeron.
     if matches!(path.as_str(), "/api/transfers" | "/api/trading-account") {
@@ -198,7 +212,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
             let uid = json["user_id"].as_i64().ok_or(StatusCode::BAD_REQUEST)?;
             (router.owner(uid)?, Some(uid), principal, Body::from(bytes))
         }
-        "/api/auth/login" | "/api/auth/register" | "/api/tickers" | "/api/klines"
+        "/api/auth/login" | "/api/auth/register"
         | "/api/funding" => (0, None, Principal::Public, body),
         "/api/auth/refresh" => {
             let claims = authenticated_user(service_token)?;
@@ -390,11 +404,13 @@ mod tests {
 
     #[test]
     fn private_prefix_preserves_query_and_excludes_control_routes() {
-        let uri = "/api/pri/orders?status=open&limit=50".parse().unwrap();
+        let uri = "/api/pri/v1/orders?status=open&limit=50".parse().unwrap();
         assert_eq!(
             customer_uri(&uri).unwrap().to_string(),
             "/api/orders?status=open&limit=50"
         );
+        assert!(customer_uri(&"/api/pri/v2/orders".parse().unwrap()).is_err());
+        assert!(customer_uri(&"/api/pri/v1/history/orders".parse().unwrap()).is_err());
         for path in [
             "admin/config",
             "deposit/credit",
@@ -403,7 +419,7 @@ mod tests {
             "withdrawals/42/status",
             "tickers",
         ] {
-            assert!(customer_uri(&format!("/api/pri/{path}").parse().unwrap()).is_err());
+            assert!(customer_uri(&format!("/api/pri/v1/{path}").parse().unwrap()).is_err());
         }
     }
 
@@ -440,6 +456,12 @@ mod tests {
     async fn order_path_params_are_not_forwarded() {
         let router = rest_router();
         for (method, uri) in [
+            ("GET", "/api/orders"),
+            ("GET", "/api/pri/orders"),
+            ("GET", "/api/pri/v2/orders"),
+            ("GET", "/api/pri/v1/orders/5"),
+            ("GET", "/api/pri/v1/admin/config"),
+            ("GET", "/api/pri/v1/funding"),
             ("GET", "/api/orders/5"),
             ("DELETE", "/api/orders/5"),
             ("DELETE", "/api/trigger-orders/5"),
@@ -469,7 +491,7 @@ mod tests {
             ("POST", "/api/trigger-orders"),
         ] {
             let router = rest_router();
-            let task = tokio::spawn(forward_request(router.clone(), request(method, uri)));
+            let task = tokio::spawn(forward_request(router.clone(), request(method, &uri.replacen("/api/", "/api/pri/v1/", 1))));
             let command = loop {
                 if let Some(command) = router.gateway.commands.pop() {
                     break command;
@@ -489,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn delete_orders_body_is_forwarded_for_the_oms_to_refuse() {
         let router = rest_router();
-        let mut req = request("DELETE", "/api/orders");
+        let mut req = request("DELETE", "/api/pri/v1/orders");
         *req.body_mut() = Body::from(r#"{"order_id":"5"}"#);
         let task = tokio::spawn(forward_request(router.clone(), req));
         let command = loop {

@@ -123,15 +123,16 @@ fn unix_now_secs() -> i64 {
 const LIVE_START_MARGIN_SECS: i64 = 2;
 
 fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/api/pub/ws", get(ws_handler))
-        .route("/api/pub/market-trades", get(handle_trade_history))
-        .route("/api/pub/agg-trades", get(handle_trade_history))
-        .route("/api/pub/tickers", get(handle_tickers))
-        .route("/api/pub/klines", get(handle_klines))
+    let public = Router::new()
         .route("/ws", get(ws_handler))
-        .route("/api/tickers", get(handle_tickers))
-        .route("/api/klines", get(handle_klines))
+        .route("/market-trades", get(handle_trade_history))
+        .route("/agg-trades", get(handle_trade_history))
+        .route("/funding-history", get(handle_trade_history))
+        .route("/funding", get(handle_trade_history))
+        .route("/tickers", get(handle_tickers))
+        .route("/klines", get(handle_klines));
+    Router::new()
+        .nest("/api/pub/v1", public)
         .route(
             "/health",
             get(|| async { Json(json!({"status": "ok", "service": "market-data-gateway"})) }),

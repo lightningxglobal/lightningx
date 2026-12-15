@@ -230,7 +230,7 @@ pub struct InstrumentRules {
 
 ### 6.1 管理写入
 
-以下路径均以 `/api/pri/admin` 开头，ID 使用十进制整数。POST 创建时由服务分配 ID。禁止物理删除。
+以下路径均以 `/api/pri/v1/admin` 开头，ID 使用十进制整数。POST 创建时由服务分配 ID。禁止物理删除。
 
 | 方法 | 路径 | 操作 |
 |---|---|---|
@@ -263,7 +263,7 @@ pub struct InstrumentRules {
 
 ### 6.3 公开查询
 
-pub-gateway 从启动快照提供 `GET /api/pub/assets`、`GET /api/pub/instruments`、`GET /api/pub/instruments/{symbol}`。合约列表及详情只包含 LISTED 合约。公开字段由白名单选取，不返回撮合路由或内部风险配置。启动后 lightning-data 离线不影响已加载的查询。
+pub-gateway 从启动快照提供 `GET /api/pub/v1/assets`、`GET /api/pub/v1/instruments`、`GET /api/pub/v1/instruments/{symbol}`。合约列表及详情只包含 LISTED 合约。公开字段由白名单选取，不返回撮合路由或内部风险配置。启动后 lightning-data 离线不影响已加载的查询。
 
 旧 `/api/instruments` 仍返回完整的 ID 与代码映射，包含未交易的历史身份。旧 `/api/symbols` 保留活跃代码查询。不要将这两个兼容接口当作新版公开目录。
 
@@ -272,16 +272,16 @@ pub-gateway 从启动快照提供 `GET /api/pub/assets`、`GET /api/pub/instrume
 ```mermaid
 flowchart LR
     Client[终端用户] --> Edge[Nginx]
-    Edge -->|/api/pub/| Pub[pub-gateway]
-    Edge -->|/api/pri/ 客户白名单| Pri[pri-gateway]
+    Edge -->|/api/pub/v1/| Pub[pub-gateway]
+    Edge -->|/api/pri/v1/ 客户白名单| Pri[pri-gateway]
     Pub -->|启动时 GetCatalog| Data[lightning-data]
     Pub -->|内网历史行情| Data
-    Ops[内网 admin-web] -->|/api/pri/admin/| Admin[admin]
+    Ops[内网 admin-web] -->|/api/pri/v1/admin/| Admin[admin]
     Admin -->|独立服务凭证| Data
     Data --> DB[(PostgreSQL)]
 ```
 
-所有公网入口均通过 Nginx。参考 [exchange.conf](../ops/nginx/exchange.conf)，在 Nginx 的 http 块中加载，示例监听本机 8080，生产环境在受控 TLS 入口后使用。两个 upstream 分别加入自己的网关实例，保留请求路径、查询参数与 WebSocket Upgrade。仅允许客户路径。不要把 `/api/pri/` 整段无条件代理，不配置 lightning-data 上游，不发布数据库、管理、内部行情或 gRPC 端口。主机防火墙或容器网络须限制源地址，仅网关和获准的内部服务能访问数据服务。跨机明文示例只适用于可信内网。
+所有公网入口均通过 Nginx。参考 [exchange.conf](../ops/nginx/exchange.conf)，在 Nginx 的 http 块中加载，示例监听本机 8080，生产环境在受控 TLS 入口后使用。公开接口只转发到公共网关。私有历史查询转给 query，用户认证转给 account，其余客户请求转给私有网关。保留查询参数与 WebSocket Upgrade。仅允许客户路径。不要把 `/api/pri/v1/` 整段无条件代理，不配置 lightning-data 上游，不发布数据库、管理、内部行情或 gRPC 端口。主机防火墙或容器网络须限制源地址，仅网关和获准的内部服务能访问数据服务。跨机明文示例只适用于可信内网。
 
 | 服务 | 配置示例 | 用途 |
 |---|---|---|
@@ -294,17 +294,17 @@ flowchart LR
 | pub-gateway | `MARKET_DATA_FALLBACK_URL=http://127.0.0.1:4002` | 历史行情接口 |
 | pri-gateway | `GATEWAY_ADDR=127.0.0.1:4003` | 私有客户接口 |
 
-数据服务监听仅允许回环或私有 IP。公开行情走 `/api/pub/tickers`、`/api/pub/klines`、`/api/pub/agg-trades`、`/api/pub/market-trades`，交易请求如 `/api/pri/orders`。两个 WebSocket 分别走 `/api/pub/ws` 和 `/api/pri/ws`。旧路径仅在内部兼容。管理接口的 `/api/pri/admin/` 前缀只在管理网络可达，公网 Nginx 不转发。两个管理入口均验证 `Authorization: Bearer <token>`，admin 转发时换用服务密钥。不要把服务密钥放进浏览器。当前 admin 只提供受信任管理客户端的凭证校验与转发，尚未提供管理员用户体系或角色管理。
+数据服务监听仅允许回环或私有 IP。公开行情走 `/api/pub/v1/tickers`、`/api/pub/v1/klines`、`/api/pub/v1/agg-trades`、`/api/pub/v1/market-trades`，交易请求如 `/api/pri/v1/orders`。两个 WebSocket 分别走 `/api/pub/v1/ws` 和 `/api/pri/v1/ws`。旧版客户路径返回 404。内部服务协议独立，网关仅允许白名单路径映射。管理接口的 `/api/pri/v1/admin/` 前缀只在管理网络可达，公网 Nginx 不转发。两个管理入口均验证 `Authorization: Bearer <token>`，admin 转发时换用服务密钥。不要把服务密钥放进浏览器。当前 admin 只提供受信任管理客户端的凭证校验与转发，尚未提供管理员用户体系或角色管理。
 
 ### 6.5 写入和发布示例
 
-以下为新建合约的一组示例请求。先通过内部 GetAssets 查到实际 ID，假设 USDT 为 2，新资产为 5。向 admin 的 `/api/pri/admin/assets` 发送 POST，正文如下。
+以下为新建合约的一组示例请求。先通过内部 GetAssets 查到实际 ID，假设 USDT 为 2，新资产为 5。向 admin 的 `/api/pri/v1/admin/assets` 发送 POST，正文如下。
 
 ```json
 {"code":"ABC","name":"ABC","scale":8,"display_scale":6,"active":true}
 ```
 
-向 `/api/pri/admin/instruments` 发送 POST。路由 ID 由运维按部署指定，示例不代表已有交易实例。
+向 `/api/pri/v1/admin/instruments` 发送 POST。路由 ID 由运维按部署指定，示例不代表已有交易实例。
 
 ```json
 {
@@ -353,11 +353,11 @@ cargo build --release --locked -p admin -p lightning-market-data -p lightning-pu
 先启动 lightning-data，确认内部目录版本，然后启动 admin、连接 Aeron 的两个网关和 Nginx。单机示例通过本机 Nginx 查询。
 
 ```sh
-curl -fsS http://127.0.0.1:8080/api/pub/assets
-curl -fsS http://127.0.0.1:8080/api/pub/instruments/BTC_USDT
+curl -fsS http://127.0.0.1:8080/api/pub/v1/assets
+curl -fsS http://127.0.0.1:8080/api/pub/v1/instruments/BTC_USDT
 ```
 
-发布后对照每台 pub-gateway 的 version，检查草稿和内部字段未公开。通过公网路径访问 `/api/pri/admin/assets` 和旧 `/api/instruments` 应返回 404。不要把 4002、目录下载及管理端口映射到公网。
+发布后对照每台 pub-gateway 的 version，检查草稿和内部字段未公开。通过公网路径访问 `/api/pri/v1/admin/assets` 和旧 `/api/instruments` 应返回 404。不要把 4002、目录下载及管理端口映射到公网。
 
 [catalog_api.rs](../services/market-data/tests/catalog_api.rs) 使用独立测试数据库验证 gRPC、认证和版本回读。将 `DATABASE_URL` 指向具备建库权限的测试 PostgreSQL 后运行下列命令。
 

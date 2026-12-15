@@ -79,11 +79,11 @@ def cases():
         yield Case(f"matched-{shards}-{count}-{delay}", shards, count, delay, 144_000, False, 4)
 
 
-def fund_trading_account(port, jwt, client_transfer_id, amount_atoms):
+def fund_trading_account(port, jwt, client_transfer_id, amount_atoms, prefix):
     """Move USDT from the wallet into the trading account through the client
     port and wait until the transfer row is done."""
     auth = {"Authorization": f"Bearer {jwt}", "Content-Type": "application/json"}
-    req = Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth, data=json.dumps({
+    req = Request(f"http://127.0.0.1:{port}{prefix}/transfers", headers=auth, data=json.dumps({
         "direction": "to_trading", "amount": format(Decimal(amount_atoms).scaleb(-8), "f"),
         "client_transfer_id": client_transfer_id,
     }).encode())
@@ -93,7 +93,7 @@ def fund_trading_account(port, jwt, client_transfer_id, amount_atoms):
     assert transfer["status"] in ("pending", "done"), transfer
     deadline = time.monotonic() + 10
     while True:
-        with urlopen(Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth),
+        with urlopen(Request(f"http://127.0.0.1:{port}{prefix}/transfers", headers=auth),
                      timeout=5) as response:
             listed = json.load(response)["transfers"]
         row = next((row for row in listed if row["client_transfer_id"] == client_transfer_id), None)
@@ -180,7 +180,7 @@ async def run_with_idle(probe, env, sensors, log, client_timeout):
                 else:
                     raise RuntimeError("local WebSocket source port range exhausted")
             await asyncio.wait_for(asyncio.get_running_loop().sock_connect(tcp, ("127.0.0.1", port)), 8)
-            return await websockets.connect(f"ws://127.0.0.1:{port}/ws", sock=tcp, ping_interval=None,
+            return await websockets.connect(f"ws://127.0.0.1:{port}{env['WS_PROBE_PATH']}", sock=tcp, ping_interval=None,
                                             compression=None, max_queue=1, open_timeout=8)
         except BaseException:
             tcp.close()
@@ -427,10 +427,10 @@ def run_case(case, layout, args, directory, aeron_dir):
         # Trading accounts are funded only by transfers: move each trading
         # user's whole wallet in before the probe places orders.
         for uid, (port, key) in zip(trade_uids, credentials):
-            fund_trading_account(port, key, f"bench-{uid}", available)
+            fund_trading_account(port, key, f"bench-{uid}", available, "/api" if layout == "legacy" else "/api/pri/v1")
         idle_sessions = [(select_port(uid), token(secret, uid))
                          for uid in range(first_uid+case.sockets, first_uid+case.sockets+case.idle)]
-        actual_env = dict(env, WS_PROBE_PORT=str(client_ports[0]), WS_PROBE_WARMUP=str(warm),
+        actual_env = dict(env, WS_PROBE_PATH="/ws" if layout == "legacy" else "/api/pri/v1/ws", WS_PROBE_PORT=str(client_ports[0]), WS_PROBE_WARMUP=str(warm),
                           WS_PROBE_SAMPLES=str(case.samples), WS_PROBE_WORKERS=str(case.client_workers),
                           WS_PROBE_PORTS=json.dumps([port for port, _ in credentials]),
                           WS_PROBE_TOKENS=json.dumps([key for _, key in credentials]))

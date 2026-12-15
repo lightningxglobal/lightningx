@@ -6,6 +6,9 @@ use sqlx::PgConnection;
 
 /// Which of a user's fills to list. `limit` / `offset` page the result.
 pub struct FillFilter {
+    pub side: Option<i16>,
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
     pub user_id: i64,
     pub symbol: Option<String>,
     pub order_id: Option<i64>,
@@ -25,7 +28,10 @@ macro_rules! fill_filter {
     () => {
         "f.user_id = $1
        AND ($2::text IS NULL OR f.symbol = $2)
-       AND ($3::bigint IS NULL OR f.order_id = $3)"
+       AND ($3::bigint IS NULL OR f.order_id = $3)
+       AND ($4::smallint IS NULL OR f.side = $4)
+       AND ($5::bigint IS NULL OR f.created_at >= to_timestamp($5/1000.0))
+       AND ($6::bigint IS NULL OR f.created_at < to_timestamp($6/1000.0))"
     };
 }
 
@@ -38,7 +44,7 @@ pub const LIST_SQL: &str = concat!(
     fill_filter!(),
     "
      ORDER BY f.created_at DESC, f.instrument_id, f.trade_id DESC, f.liquidity
-     LIMIT $4 OFFSET $5"
+     LIMIT $7 OFFSET $8"
 );
 
 /// The user's fills (a self-trade lists both sides), newest first, each with
@@ -51,6 +57,9 @@ pub async fn list_user_fills(
         .bind(f.user_id)
         .bind(&f.symbol)
         .bind(f.order_id)
+        .bind(f.side)
+        .bind(f.start_ms)
+        .bind(f.end_ms)
         .bind(f.limit)
         .bind(f.offset)
         .fetch_all(conn)
@@ -70,11 +79,14 @@ pub async fn count_user_fills(
     sqlx::query_scalar(concat!(
         "SELECT COUNT(*) FROM (SELECT 1 FROM fills_readable f WHERE ",
         fill_filter!(),
-        " LIMIT $4) capped"
+        " LIMIT $7) capped"
     ))
     .bind(f.user_id)
     .bind(&f.symbol)
     .bind(f.order_id)
+    .bind(f.side)
+    .bind(f.start_ms)
+    .bind(f.end_ms)
     .bind(max)
     .fetch_one(conn)
     .await

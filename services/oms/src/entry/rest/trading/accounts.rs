@@ -110,6 +110,8 @@ pub(crate) async fn handle_positions(
             "symbol": symbol,
             "side": position.side.as_db_str(),
             "quantity": rules.lots_to_quantity_atoms(position.qty_lots).ok().map(AmountAtoms::to_decimal_string),
+            "cost": AmountAtoms::from_atoms(position.cost_atoms).to_decimal_string(),
+            "maintenance_margin": AmountAtoms::from_atoms(position.maintenance_margin).to_decimal_string(),
             "entry_price": price(position.entry_price_ticks),
             "mark_price": price(mark_ticks),
             "liquidation_price": price(position.liquidation_price_ticks),

@@ -25,8 +25,10 @@ pub(super) async fn handle_trade_history(
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let endpoint = match uri.path() {
-        "/api/pub/agg-trades" => "agg-trades",
-        "/api/pub/market-trades" => "market-trades",
+        "/agg-trades" => "agg-trades",
+        "/funding-history" => "funding-history",
+        "/funding" => "funding",
+        "/market-trades" => "market-trades",
         _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
     };
     match fb

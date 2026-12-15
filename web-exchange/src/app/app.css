@@ -1,0 +1,142 @@
+/* 全站外壳与交易页的格子。只用 tokens.css 的语义变量。 */
+@import './legacy.css';
+
+.ui-brand-mark { width: var(--sp-4); height: var(--sp-4); flex: none; }
+
+.app-shell { height: 100%; display: flex; flex-direction: column; }
+.app-topbar {
+  display: flex; align-items: center; gap: var(--sp-5); flex: none;
+  height: var(--h-topbar); padding: var(--sp-0) var(--sp-5);
+  border-bottom: var(--bw) solid var(--line); background: var(--bg-1);
+}
+.app-brand { display: inline-flex; align-items: center; gap: var(--sp-2); color: var(--text-1); font-size: var(--fs-lg); font-weight: var(--fw-bold); letter-spacing: -0.01em; white-space: nowrap; }
+.app-brand:hover { text-decoration: none; }
+.app-nav { display: flex; align-self: stretch; gap: var(--sp-1); }
+.app-nav-link {
+  display: inline-flex; align-items: center; padding: var(--sp-0) var(--sp-3);
+  color: var(--text-2); font-weight: var(--fw-medium); white-space: nowrap;
+}
+.app-nav-link:hover { color: var(--text-1); text-decoration: none; }
+.app-nav-link.on { color: var(--text-1); box-shadow: inset 0 calc(-1 * var(--focus-ring)) 0 var(--accent); }
+.app-topbar-end { display: flex; align-items: center; gap: var(--sp-2); margin-left: auto; min-width: 0; }
+.app-auth-links { display: flex; align-items: center; gap: var(--sp-2); }
+.app-auth-links a:hover { text-decoration: none; }
+.app-account-slot {
+  display: inline-flex; align-items: center; gap: var(--sp-1); height: var(--h-ctl-sm); padding: var(--sp-0) var(--sp-2);
+  border-radius: var(--r-2); background: var(--bg-2); color: var(--text-2); font-size: var(--fs-data); white-space: nowrap;
+}
+.app-user-name { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-conn { display: inline-flex; align-items: center; gap: var(--sp-1); color: var(--text-2); font-size: var(--fs-data); white-space: nowrap; }
+.app-conn-connected .ui-icon { color: var(--ok); }
+.app-conn-connecting .ui-icon { color: var(--warn); }
+.app-conn-reconnecting { color: var(--danger); }
+
+.app-banners { flex: none; }
+.app-banner { display: flex; align-items: center; justify-content: center; gap: var(--sp-2); padding: var(--sp-1) var(--sp-4); font-size: var(--fs-sm); }
+.app-banner-warn { background: var(--warn-fill); color: var(--on-warn); }
+.app-banner-danger { background: var(--danger-fill); color: var(--on-danger); }
+
+.app-main { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
+.app-pending { padding: var(--sp-5); text-align: center; }
+.boot { flex: 1; display: grid; place-content: center; justify-items: center; gap: var(--sp-3); padding: var(--sp-5); color: var(--text-2); }
+.errbar { flex: none; padding: var(--sp-1) var(--sp-4); background: var(--danger-soft); color: var(--danger); border-bottom: var(--bw) solid var(--line); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.app-login-required { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--sp-3); height: 100%; padding: var(--sp-4); text-align: center; }
+.app-login-required a:hover { text-decoration: none; }
+
+.app-section-side {
+  display: grid; grid-template-columns: calc(var(--sp-7) * 4) minmax(0, 1fr); align-items: start;
+  gap: var(--sp-6); width: 100%; max-width: calc(var(--w-content) + var(--sp-7) * 4); margin: var(--sp-0) auto; padding: var(--sp-6) var(--sp-5);
+}
+.app-section-side > .ui-page, .app-section-side > .acct-main { min-width: 0; padding: var(--sp-0); }
+.app-section-side .ui-page-actions { flex-wrap: wrap; }
+.app-subnav {
+  position: sticky; top: var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-4);
+  max-height: calc(100dvh - var(--h-topbar) - var(--sp-7)); overflow-y: auto;
+  padding: var(--sp-3); border: var(--bw) solid var(--line); border-radius: var(--r-3); background: var(--bg-1);
+}
+.app-subnav-group { display: flex; flex-direction: column; gap: var(--sp-1); }
+.app-subnav-group + .app-subnav-group { border-top: var(--bw) solid var(--line); padding-top: var(--sp-3); }
+.app-subnav-label { padding: var(--sp-1) var(--sp-3); color: var(--text-3); font-size: var(--fs-data); font-weight: var(--fw-medium); }
+.app-subnav-link {
+  display: inline-flex; align-items: center; min-height: var(--h-ctl-lg); padding: var(--sp-0) var(--sp-3);
+  border-radius: var(--r-2); color: var(--text-2); font-weight: var(--fw-medium); white-space: nowrap;
+}
+.app-subnav-link:hover { background: var(--bg-2); color: var(--text-1); text-decoration: none; }
+.app-subnav-link.on { background: var(--accent-soft); color: var(--accent); }
+
+/* 平板和手机使用横向导航，让给内容和表格整行宽度。 */
+@media (max-width: 1023px) {
+  .app-section-side { grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); padding: var(--sp-3) var(--sp-5); }
+  .app-subnav { position: static; flex-direction: row; gap: var(--sp-2); max-height: none; overflow-x: auto; padding: var(--sp-1); }
+  .app-subnav-group { flex: none; flex-direction: row; }
+  .app-subnav-group + .app-subnav-group { border-top: 0; border-inline-start: var(--bw) solid var(--line); padding-top: var(--sp-0); padding-inline-start: var(--sp-2); }
+  .app-subnav-label { display: none; }
+}
+@media (max-width: 767px) {
+  .app-section-side { padding: var(--sp-3); }
+  .app-subnav-link { min-height: var(--h-touch); }
+}
+
+/* ---- 交易页（6.3）：≥1280 整页不滚，各面板内部滚 ---- */
+.trade {
+  flex: 1; min-height: 0;
+  display: grid; gap: var(--sp-1); padding: var(--sp-1); background: var(--bg-0);
+  grid-template-columns: minmax(0, 1fr) var(--w-book) var(--w-order);
+  grid-template-rows: var(--h-ticker) minmax(0, 1fr) calc(var(--h-trade-bottom) - var(--sp-3));
+  grid-template-areas: 'ticker ticker ticker' 'chart book form' 'bottom bottom risk';
+}
+.trade-slot { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: var(--bw) solid var(--line); border-radius: var(--r-2); background: var(--bg-1); }
+.trade-slot > * { flex: 1; min-height: 0; }
+.trade-ticker { grid-area: ticker; }
+.trade-chart { grid-area: chart; }
+.trade-book { grid-area: book; }
+.trade-form { grid-area: form; overflow-y: auto; border-color: var(--line-strong); }
+.trade-bottom { grid-area: bottom; }
+.trade-risk { grid-area: risk; }
+
+/* 768–1279：两列——K 线与底部页签一列，盘口与下单区一列；允许整页滚动 */
+@media (max-width: 1279px) {
+  .trade {
+    /* 内容不够高时撑满视口：多出来的高度给 K 线与盘口那一行（minmax 的 1fr），不在页面底部留一块空白 */
+    flex: 1 0 auto;
+    grid-template-columns: minmax(0, 1fr) var(--w-order);
+    grid-template-rows: var(--h-ticker) minmax(var(--h-trade-mid), 1fr) auto var(--h-trade-bottom);
+    grid-template-areas: 'ticker ticker' 'chart book' 'bottom form' 'bottom risk';
+  }
+  .trade-form { overflow-y: visible; }
+}
+
+/* 768–899：英文的顶栏放不下（导航＋连接状态文字＋账户＋用户名），连接状态也只留圆点，文字仍给读屏 */
+@media (min-width: 768px) and (max-width: 899px) {
+  .app-conn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+
+/* <768 手机：单列；底部固定分区栏与买卖按钮；不在当前分区的格子只隐藏、不卸载 */
+@media (max-width: 767px) {
+  .app-topbar { gap: var(--sp-2); padding: var(--sp-0) var(--sp-2); }
+  .app-account-slot { display: none; }
+  /* 顶栏放不下：连接状态只留圆点（文字仍给读屏），站名可以被截短 */
+  .app-conn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .app-brand { min-width: 0; min-height: var(--h-touch); overflow: hidden; }
+  .app-brand span { overflow: hidden; text-overflow: ellipsis; }
+  .app-topbar-end { flex: none; gap: var(--sp-1); }
+  .trade { display: flex; flex-direction: column; flex: 1; gap: var(--sp-0); padding: var(--sp-0) var(--sp-0) calc(var(--h-touch) * 2 + var(--sp-5)); background: var(--bg-1); }
+  .trade-slot { display: none; flex: none; border: 0; border-radius: 0; }
+  .trade-ticker { display: flex; border-bottom: var(--bw) solid var(--line); }
+  .trade[data-mobile-tab='chart'] .trade-chart { display: flex; flex: 1; min-height: var(--h-chart-mobile); }
+  .trade[data-mobile-tab='book'] .trade-book { display: flex; flex: 1; }
+  .trade[data-mobile-tab='order'] .trade-form,
+  .trade[data-mobile-tab='order'] .trade-risk { display: flex; }
+  .trade[data-mobile-tab='positions'] .trade-bottom { display: flex; flex: 1; min-height: var(--h-trade-bottom); }
+  .trade-mobile-bar {
+    position: fixed; right: 0; bottom: 0; left: 0; z-index: var(--z-sticky);
+    display: flex; flex-direction: column; gap: var(--sp-1); padding: var(--sp-1) var(--sp-2) var(--sp-2);
+    border-top: var(--bw) solid var(--line-strong); background: var(--bg-1);
+  }
+  .trade-mobile-actions { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-2); }
+}
+
+/* ---- 开发用「模拟数据」条（MockBar）：顶栏下面一行，单行细窄 ---- */
+.app-mockbar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-4); min-height: var(--h-ctl); padding: var(--sp-0) var(--sp-4); background: var(--warn-soft); font-size: var(--fs-data); color: var(--text-2); }
+.app-mockbar-item { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.app-mockbar-info { display: inline-flex; padding: var(--sp-0); border: 0; background: none; color: var(--warn); cursor: help; }

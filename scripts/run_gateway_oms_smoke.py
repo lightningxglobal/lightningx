@@ -73,8 +73,8 @@ async def check_partial_ws_frame(observer_port, order_port, jwt):
                     return
 
     async with (
-        websockets.connect(f"ws://127.0.0.1:{observer_port}/ws") as observer,
-        websockets.connect(f"ws://127.0.0.1:{order_port}/ws") as trader,
+        websockets.connect(f"ws://127.0.0.1:{observer_port}/api/pri/v1/ws") as observer,
+        websockets.connect(f"ws://127.0.0.1:{order_port}/api/pri/v1/ws") as trader,
     ):
         for session in (observer, trader):
             await session.send(json.dumps({"type": "auth", "token": jwt}))
@@ -122,8 +122,8 @@ async def check_adl_ws_notifications(ports, tokens, post):
             raise AssertionError(f"ADL WebSocket user {user} missed frame types {sorted(pending)}") from error
 
     async with (
-        websockets.connect(f"ws://127.0.0.1:{ports[0]}/ws") as bankrupt,
-        websockets.connect(f"ws://127.0.0.1:{ports[1]}/ws") as counterparty,
+        websockets.connect(f"ws://127.0.0.1:{ports[0]}/api/pri/v1/ws") as bankrupt,
+        websockets.connect(f"ws://127.0.0.1:{ports[1]}/api/pri/v1/ws") as counterparty,
     ):
         for socket, user in ((bankrupt, 5), (counterparty, 6)):
             await socket.send(json.dumps({"type": "auth", "token": tokens[user]}))
@@ -498,7 +498,7 @@ def main():
             tokens = {}
             if adl_commit_test:
                 for user, port in ((5, gateway7), (6, gateway8)):
-                    request = Request(f"http://127.0.0.1:{port}/api/auth/login",
+                    request = Request(f"http://127.0.0.1:{port}/api/pri/v1/auth/login",
                                       headers={"Content-Type": "application/json"},
                                       data=json.dumps({"email": f"oms-{user}@test.invalid", "password": password}).encode())
                     with urlopen(request, timeout=2) as response:
@@ -543,7 +543,7 @@ def main():
                     print("Both ADL parties received their balance and position updates on private WebSockets")
 
                     def live_account(uid, expected_equity):
-                        request = Request(f"http://127.0.0.1:{gateway7}/api/trading-account",
+                        request = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/trading-account",
                                           headers={"Authorization": f"Bearer {token(secret, uid)}"})
                         with urlopen(request, timeout=0.5) as response:
                             account = json.load(response)
@@ -640,7 +640,7 @@ def main():
                     print("OMS refused to start local ADL with a committed, unposted leg")
                 return
             if adl_loss:
-                bid = Request(f"http://127.0.0.1:{gateway7}/api/orders",
+                bid = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/orders",
                     headers={"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"},
                     data=json.dumps({"symbol": "BTC_USDT", "side": "buy", "order_type": "gtc",
                                      "price": "101", "quantity": "1", "client_order_id": "adl-fallback"}).encode())
@@ -657,7 +657,7 @@ def main():
 
         if burst:
             auth = {"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"}
-            bid = Request(f"http://127.0.0.1:{gateway7}/api/orders", headers=auth, data=json.dumps({
+            bid = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/orders", headers=auth, data=json.dumps({
                 "symbol": "BTC_USDT", "side": "buy", "order_type": "gtc", "price": "101",
                 "quantity": "10.5", "client_order_id": "liq-burst-bid",
             }).encode())
@@ -727,7 +727,7 @@ def main():
 
         if cancel_first:
             def place_order(user, symbol, side, price, quantity):
-                request = Request(f"http://127.0.0.1:{gateway7}/api/orders",
+                request = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/orders",
                                   headers={"Authorization": f"Bearer {token(secret, user)}", "Content-Type": "application/json"},
                                   data=json.dumps({"symbol": symbol, "side": side, "order_type": "gtc",
                                                    "price": price, "quantity": quantity,
@@ -763,7 +763,7 @@ def main():
         if liquidator_case:
             # The sole decision service starts after the opposing bid is resting.
             auth = {"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"}
-            bid = Request(f"http://127.0.0.1:{gateway7}/api/orders", headers=auth, data=json.dumps({
+            bid = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/orders", headers=auth, data=json.dumps({
                 "symbol": "BTC_USDT", "side": "buy", "order_type": "gtc", "price": "101",
                 "quantity": "0.25" if partial_liquidation else "1", "client_order_id": "liq-bid",
             }).encode())
@@ -809,7 +809,7 @@ def main():
             with path.open("w") as log:
                 result = subprocess.run(
                     run, stdout=log, stderr=subprocess.STDOUT, timeout=120, env=dict(
-                        env, M1_DESK_PORT=str(gateway7), M1_BUYER_EMAIL="oms-5@test.invalid",
+                        env, M1_DESK_PORT=str(gateway7), M1_SPLIT="0" if legacy else "1", M1_BUYER_EMAIL="oms-5@test.invalid",
                         M1_SELLER_EMAIL="oms-6@test.invalid", M1_TEST_PASSWORD=password,
                         M1_PSQL_COMMAND=json.dumps(["docker", "exec", "-i", container, "psql",
                                                    "-U", "oms", "-d", "matching"]),
@@ -824,7 +824,7 @@ def main():
 
         for port in (gateway7, gateway8):
             for uid in (5, 6):
-                req = Request(f"http://127.0.0.1:{port}/api/balances",
+                req = Request(f"http://127.0.0.1:{port}/api/pri/v1/balances",
                               headers={"Authorization": f"Bearer {token(secret, uid)}"})
                 with urlopen(req, timeout=3) as response:
                     balances = json.load(response)
@@ -836,7 +836,7 @@ def main():
         transfer_atoms = 5_000 * 100_000_000
         for uid, port in ((5, gateway7), (6, gateway8)):
             auth = {"Authorization": f"Bearer {token(secret, uid)}", "Content-Type": "application/json"}
-            req = Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth, data=json.dumps({
+            req = Request(f"http://127.0.0.1:{port}/api/pri/v1/transfers", headers=auth, data=json.dumps({
                 "direction": "to_trading", "amount": str(transfer_atoms // 100_000_000),
                 "client_transfer_id": f"smoke-{uid}",
                 "user_id": 11 - uid,  # the other user; ignored, the token decides
@@ -848,7 +848,7 @@ def main():
             assert transfer["status"] in ("pending", "done"), transfer
             deadline = time.monotonic() + 10
             while True:
-                with urlopen(Request(f"http://127.0.0.1:{port}/api/transfers", headers=auth),
+                with urlopen(Request(f"http://127.0.0.1:{port}/api/pri/v1/transfers", headers=auth),
                              timeout=5) as response:
                     listed = json.load(response)["transfers"]
                 row = next((row for row in listed if row["client_transfer_id"] == f"smoke-{uid}"), None)
@@ -859,7 +859,7 @@ def main():
                     raise AssertionError(f"transfer smoke-{uid} not done after 10 s: {listed}")
                 time.sleep(0.1)
             assert [row["transfer_id"] for row in listed] == [transfer["transfer_id"]], listed
-            with urlopen(Request(f"http://127.0.0.1:{port}/api/trading-account", headers=auth), timeout=5) as response:
+            with urlopen(Request(f"http://127.0.0.1:{port}/api/pri/v1/trading-account", headers=auth), timeout=5) as response:
                 account = json.load(response)
             assert Decimal(account["equity"]) * 100_000_000 >= transfer_atoms, account
         print("Both users funded their trading accounts through the gateway", flush=True)
@@ -874,7 +874,7 @@ def main():
                 with urlopen(req, timeout=5) as response:
                     return json.load(response)
 
-            order = order_request("POST", "/api/orders", dict(
+            order = order_request("POST", "/api/pri/v1/orders", dict(
                 symbol="BTC_USDT", side="buy", order_type="gtc",
                 price="100", quantity="2", client_order_id="restart-11",
             ))
@@ -889,7 +889,7 @@ def main():
             ) or 0) > 0, "persisted order margin", child_processes)
             assert sql("SELECT frozen_atoms FROM accounts WHERE user_id=5 AND asset='USDT'") == "0"
             # Customer order reads: query parameters only, names and decimal strings.
-            rows = order_request("GET", f"/api/orders?order_id={order_id}")
+            rows = order_request("GET", f"/api/pri/v1/orders?order_id={order_id}")
             assert [(r["order_id"], r["status"], r["side"], r["price"], r["quantity"]) for r in rows] == [
                 (str(order_id), "open", "buy", "100", "2")], rows
             assert "user_id" not in rows[0], rows
@@ -899,8 +899,8 @@ def main():
                               (f"?order_id={order_id}&symbol=BTC_USDT", None),
                               ("", {"order_id": str(order_id)})):
                 try:
-                    order_request("DELETE", f"/api/orders{bad}", body)
-                    raise AssertionError(f"DELETE /api/orders{bad} body={body} was accepted")
+                    order_request("DELETE", f"/api/pri/v1/orders{bad}", body)
+                    raise AssertionError(f"DELETE /api/pri/v1/orders{bad} body={body} was accepted")
                 except HTTPError as error:
                     assert error.code == 400, error.code
                     assert "error" in json.load(error), bad
@@ -931,7 +931,7 @@ def main():
                 lambda: expected_ready in (output / f"{new_name}.log").read_text(),
                 f"{name} replay", child_processes,
             )
-            reply = order_request("DELETE", f"/api/orders?order_id={order_id}")
+            reply = order_request("DELETE", f"/api/pri/v1/orders?order_id={order_id}")
             assert reply == {"order_id": str(order_id), "status": "cancel_submitted"}, reply
             wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={order_id}") == "5",
                      "cancel after matcher restart", child_processes)
@@ -953,13 +953,13 @@ def main():
                 with urlopen(req, timeout=5) as response:
                     return json.load(response)
 
-            call("/api/orders", dict(symbol="BTC_USDT", side="buy", order_type="gtc",
+            call("/api/pri/v1/orders", dict(symbol="BTC_USDT", side="buy", order_type="gtc",
                                      price="100", quantity="2", client_order_id="fund-buy"), 5)
-            call("/api/orders", dict(symbol="BTC_USDT", side="sell", order_type="gtc",
+            call("/api/pri/v1/orders", dict(symbol="BTC_USDT", side="sell", order_type="gtc",
                                      price="100", quantity="2", client_order_id="fund-sell"), 6)
             wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id IN (5,6)") == "2",
                      "two persisted positions", child_processes)
-            call("/api/debug/mark-price", {"symbol": "BTC_USDT", "price": 100})
+            call("/internal/v1/debug/mark-price", {"symbol": "BTC_USDT", "price": 100})
             wait_for(lambda: sql("""
                 SELECT count(*) > 0 FROM funding_history_readable
                 WHERE symbol='BTC_USDT' AND long_paid_atoms > 0 AND short_received_atoms > 0

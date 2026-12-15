@@ -33,14 +33,14 @@ async fn main() -> Result<()> {
         .quantity_atoms_to_lots(AmountAtoms::from_decimal_str(&cfg.quantity)?)
         .map_err(anyhow::Error::msg)?;
     let credentials = cfg.auth_mode.from_env("IOC_BOT")?;
-    let mut private = connect(&format!("ws://127.0.0.1:{}/api/pri/ws", cfg.private_port)).await?;
+    let mut private = connect(&format!("ws://127.0.0.1:{}/api/pri/v1/ws", cfg.private_port)).await?;
     send_text(&mut private, &credentials.ws()?.to_string()).await?;
     let auth = private.read_frame().await?;
     ensure!(
         auth.payload.first() == Some(&ws_sbe::AUTH_OK),
         "authentication failed"
     );
-    let mut public = connect(&format!("ws://127.0.0.1:{}/api/pub/ws", cfg.public_port)).await?;
+    let mut public = connect(&format!("ws://127.0.0.1:{}/api/pub/v1/ws", cfg.public_port)).await?;
     send_text(
         &mut public,
         &json!({"type":"subscribe","channels":[format!("depth.{}",cfg.symbol)]}).to_string(),

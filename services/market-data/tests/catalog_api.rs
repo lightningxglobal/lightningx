@@ -114,7 +114,7 @@ async fn exercise(url: reqwest::Url) -> anyhow::Result<()> {
         ..Default::default()
     };
     let http = reqwest::Client::builder().no_proxy().build()?;
-    let base = format!("http://{mgmt}/api/pri/admin/instruments/{id}");
+    let base = format!("http://{mgmt}/api/pri/v1/admin/instruments/{id}");
     assert_eq!(
         http.post(format!("{base}/halt")).send().await?.status(),
         401

@@ -57,7 +57,7 @@ async fn forward(
     }
     let response = b
         .client
-        .request(method, format!("http://{}/api/pri/admin/{path}", b.address))
+        .request(method, format!("http://{}/api/pri/v1/admin/{path}", b.address))
         .bearer_auth(&b.outgoing)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)
@@ -100,7 +100,7 @@ async fn main() -> anyhow::Result<()> {
         outgoing,
     };
     let app = Router::new()
-        .route("/api/pri/admin/*path", any(forward))
+        .route("/api/pri/v1/admin/*path", any(forward))
         .with_state(Arc::new(backend));
     axum::serve(tokio::net::TcpListener::bind(addr).await?, app).await?;
     Ok(())

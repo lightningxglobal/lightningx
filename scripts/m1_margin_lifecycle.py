@@ -22,6 +22,9 @@ SYMBOL = "BTC_USDT"
 
 
 def request(base, method, path, body=None, token=None):
+    if os.environ.get("M1_SPLIT") == "1":
+        prefix = "/internal/v1/" if path.startswith(("/api/debug/", "/api/deposit/")) else "/api/pri/v1/"
+        path = path.replace("/api/", prefix, 1)
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"

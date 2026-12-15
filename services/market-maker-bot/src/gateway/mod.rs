@@ -29,7 +29,7 @@ async fn open_orders(
 ) -> Result<Vec<RestOrder>> {
     let mut request = http
         .get(format!(
-            "{}/api/pri/orders",
+            "{}/api/pri/v1/orders",
             cfg.gateway_url.trim_end_matches('/')
         ))
         .query(&[("status", "open")])
@@ -71,7 +71,7 @@ async fn login(cfg: &Config, credentials: &Credentials) -> Result<websocket::Soc
         .gateway_url
         .trim_end_matches('/')
         .replacen("http", "ws", 1);
-    let mut socket = websocket::connect(&format!("{url}/api/pri/ws")).await?;
+    let mut socket = websocket::connect(&format!("{url}/api/pri/v1/ws")).await?;
     websocket::send_text(&mut socket, &credentials.ws()?.to_string()).await?;
     let auth = timeout(Duration::from_secs(5), socket.read_frame()).await??;
     ensure!(

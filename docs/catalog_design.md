@@ -31,7 +31,7 @@ flowchart LR
     H -->|每个线程一条 SPSC| W[工作线程本地规则]
 ```
 
-外部客户和机器人经 Nginx 访问 pub-gateway 的 `/api/pub/assets`、`/api/pub/instruments` 等公开接口。公网不直连 lightning-data、Redpanda 或管理端口。公开快照只含已允许对外发布的字段和状态。
+外部客户和机器人经 Nginx 访问 pub-gateway 的 `/api/pub/v1/assets`、`/api/pub/v1/instruments` 等公开接口。公网不直连 lightning-data、Redpanda 或管理端口。公开快照只含已允许对外发布的字段和状态。
 
 ## 2. 版本和消息
 

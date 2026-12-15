@@ -1,0 +1,41 @@
+import { currentToken } from '../session'
+
+// The reference mode is for the imported Go contract suite only.
+export const rust = import.meta.env['VITE_BACKEND'] !== 'reference'
+
+export class RustError extends Error {
+  constructor(readonly status: number) {
+    super('Rust API HTTP ' + status)
+  }
+}
+
+export async function read<T>(path: string, token?: string, body?: object, signal?: AbortSignal, method = 'POST'): Promise<T> {
+  const headers = new Headers()
+  if (token) headers.set('Authorization', 'Bearer ' + currentToken(token))
+  if (body) headers.set('Content-Type', 'application/json')
+  const timeout = AbortSignal.timeout(10000)
+  const prefix = /^(instruments|tickers|klines|market-trades|funding|funding-history)([?]|$)/.test(path)
+    ? '/api/pub/v1/'
+    : /^(orders|fills|funding-account|ledger|futures-pnl)([?]|$)|^transfers[?]/.test(path)
+      ? '/api/pri/v1/history/'
+      : '/api/pri/v1/'
+  const response = await fetch(prefix + path, {
+    headers,
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    ...(body ? { method, body: JSON.stringify(body) } : {}),
+  })
+  if (!response.ok) throw new RustError(response.status)
+  return response.json()
+}
+
+export function grant({ token }: { token: string }) {
+  // The server validates the JWT. Its expiry is only used here to schedule renewal.
+  const payload = token.split('.')[1]!
+  const { exp } = JSON.parse(atob(payload.replaceAll('-', '+').replaceAll('_', '/'))) as { exp: number }
+  if (!Number.isSafeInteger(exp) || exp * 1000 <= Date.now()) throw new Error('Expired token')
+  return { token, accessExpiresAt: new Date(exp * 1000).toISOString(), expiresInS: exp - Math.floor(Date.now() / 1000) }
+}
+export function currentUser(token: string): string {
+  const p = JSON.parse(atob(token.split('.')[1]!.replaceAll('-', '+').replaceAll('_', '/'))) as { email: string }
+  return p.email
+}

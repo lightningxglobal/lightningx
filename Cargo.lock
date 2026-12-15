@@ -1832,6 +1832,7 @@ dependencies = [
 name = "lightning-query"
 version = "0.1.0"
 dependencies = [
+ "analytics",
  "anyhow",
  "axum",
  "chrono",

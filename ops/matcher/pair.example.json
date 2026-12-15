@@ -4,6 +4,7 @@
   "symbols": ["BTC_USDT"],
   "versions": {"v2.4.1": "/opt/matcher/releases/v2.4.1/exchange-engine"},
   "environment": {
+    "CATALOG_CONFIG": "/etc/lightning/trading-catalog.json",
     "AERON_DIR": "/dev/shm/matcher-aeron",
     "AERON_TRANSPORT": "ipc",
     "AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY": "true",

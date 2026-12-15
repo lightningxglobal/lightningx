@@ -300,6 +300,12 @@ def drill(args, root, cleanup):
     start('driver', [args.driver], dict(AERON_THREADING_MODE='SHARED',
         LD_LIBRARY_PATH=str(args.driver.parent.parent/'lib'), AERON_IPC_TERM_BUFFER_LENGTH='64m'))
     wait(lambda: (ipc/'cnc.dat').exists(), 'driver CnC')
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+    from run_gateway_oms_smoke import free_ports, prepare_catalog
+    http_port, grpc_port = free_ports(2)
+    prepare_catalog(cleanup, root, env, grpc_port)
+    start('lightning-data', [args.lightning_data or args.pg_writer.with_name('lightning-data')],
+          dict(DATA_ADDR=f'127.0.0.1:{http_port}', DATA_CATALOG_GRPC_ADDR=f'127.0.0.1:{grpc_port}'))
     pg_writer = start('pg-writer', [args.pg_writer])
     # The PG writer opens its Aeron client after every migration has committed.
     def migrated():
@@ -568,6 +574,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ['engine','replacement','pg-writer','driver','probe']:
         parser.add_argument('--'+option, type=lambda s: Path(s).resolve(strict=True), required=True)
+    parser.add_argument('--lightning-data', type=lambda s: Path(s).resolve(strict=True))
     parser.add_argument('--env', action='append', default=[], metavar='K=V', help='extra environment for every drill process')
     parser.add_argument('--redpanda-cpus', help='docker cpuset for the throwaway Redpanda')
     parser.add_argument('--redpanda-smp', type=int, default=1, help='Redpanda cores; each gets 1 GiB (it aborts on out-of-memory below that)')

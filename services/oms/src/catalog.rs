@@ -266,6 +266,8 @@ impl Orders {
 
     pub async fn start(count: usize) -> Result<Option<Self>> {
         let Some(path) = std::env::var_os("CATALOG_CONFIG") else {
+            anyhow::ensure!(std::env::var("TEST_STATIC_TRADING_RULES").as_deref() == Ok("1"),
+                "split OMS requires CATALOG_CONFIG");
             return Ok(None);
         };
         let cfg: TradingConfig = serde_json::from_slice(&std::fs::read(path)?)?;

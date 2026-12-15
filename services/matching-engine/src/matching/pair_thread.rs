@@ -100,7 +100,7 @@ impl PairThread {
     /// Spawn before the symbol thread pins itself. A standby keeps its inherited
     /// housekeeping CPU mask and acquires the sequencer CPU only on activation.
     pub(super) fn spawn(control: PathBuf, wal_dir: PathBuf, symbol: String, slot: usize,
-        stream: i32, history: u64, core: usize) -> Result<Self> {
+        stream: i32, history: u64, core: usize, gate: Arc<crate::catalog::Gate>) -> Result<Self> {
         let (tx, local) = LocalSender::new(super::wal::local_queue_capacity());
         let (requests, control_rx) = mpsc::channel();
         let failed = Arc::new(AtomicU64::new(0));
@@ -108,7 +108,7 @@ impl PairThread {
         let symbol_for_refusals = symbol.clone();
         let worker = thread::Builder::new().name(format!("seq-{symbol}")).spawn(move || {
             let client = Arc::new(AeronClient::new(&aeron_dir()).map_err(|e| anyhow::anyhow!("sequencer Aeron client: {e}"))?);
-            let owner = PairRuntime::new(client.clone(), control, wal_dir, symbol, slot, stream, history, core);
+            let owner = PairRuntime::new(client.clone(), control, wal_dir, symbol, slot, stream, history, core, gate);
             let refusals = Refusals::new(&client, &symbol_for_refusals)?;
             Sequencer { owner, local: tx, assigned: 0, fence: None, stopping: false, stop_after_liquidation: false,
                 affinity: SequencerAffinity::new(core)?, refusals }.run(client, control_rx, errors)

@@ -86,6 +86,14 @@ impl CatalogClient {
         let _ = (&mut self.task).await;
     }
 
+    /// Authority check for startup or a change of writer, never per order.
+    pub async fn head_version(config: &CatalogConfig) -> Result<u64> {
+        rpc(config, |mut c| async move {
+            Ok(c.get_catalog_version(Empty {}).await?.into_inner().version)
+        })
+        .await
+    }
+
     pub async fn download_version(config: &CatalogConfig, version: u64) -> Result<Snapshot> {
         rpc(config, |mut client| async move {
             let c = client.get_catalog(Version { version }).await?.into_inner();
@@ -123,10 +131,7 @@ impl CatalogClient {
                 let target = if version == 0 {
                     snapshot.version()
                 } else {
-                    rpc(&config, |mut c| async move {
-                        Ok(c.get_catalog_version(Empty {}).await?.into_inner().version)
-                    })
-                    .await?
+                    Self::head_version(&config).await?
                 };
                 ensure!(target >= snapshot.version(), "catalog head behind snapshot");
                 stream.assign(p)?;
@@ -266,10 +271,7 @@ impl<H: Handler> Session<H> {
     }
 
     async fn reconcile(&mut self) -> Result<()> {
-        let head = rpc(&self.config, |mut c| async move {
-            Ok(c.get_catalog_version(Empty {}).await?.into_inner().version)
-        })
-        .await;
+        let head = CatalogClient::head_version(&self.config).await;
         self.state.status.lock().unwrap().grpc_connected = head.is_ok();
         let head = head?;
         self.observe(head);

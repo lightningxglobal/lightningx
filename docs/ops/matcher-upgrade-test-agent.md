@@ -8,6 +8,8 @@
 - **迁移边界**。旧三进程版的 ingress 和 worker 协议与双进程版不同。在单独的副本验证读取旧 WAL、恢复快照和业务对账；不能将旧 worker 直接作为本指南的 v1。迁移到已有非零历史需要经过验证的接权方案。功能演练使用全新独立历史。
 - **演练范围**。真实 Linux Aeron IPC、a/b 两个撮合进程、管理服务、两个模拟 OMS 的独立发单进程和外部回报观察者，品种为 BTC_USDT。PG writer 完成迁移后退出。真实 OMS、网关、资金、仓位、整机故障和异机复制须分别提供运行证据。
 
+两槽必须支持 Catalog 定序拒绝标记，并使用同一批准版本。演练在隔离库上启动 lightning-data 和独立的 catalog.events broker，默认使用 pg-writer 同目录的 lightning-data，也可以传 `--lightning-data`。本地需要 Redpanda v24.3.7 镜像。不要把尚未支持标记的旧二进制放进这个演练充当旧主。控制器和两槽必须一起部署支持目录的版本。
+
 ## 2. 准备 Linux 88 和测试二进制
 
 在测试机上操作。确认 Docker 可用、本机已有 `postgres:16`、原生 C Media Driver 可执行、两个 Rust 源码目录均能解析 Cargo 的相邻路径依赖 `../aeron-wrapper`。用 `lscpu -e=CPU,CORE,SOCKET` 核对物理核并检查其他任务的绑核。选两个空闲且不互为 SMT 兄弟的核，顺序为 **a、b**。若场上有 OMS、网关或其他压测，优先错开运行。演练不连接线上控制端口、数据库或 Aeron 目录。
@@ -39,7 +41,7 @@ done > "$EVIDENCE/revisions.txt"
 (cd "$NEW_TREE" && CARGO_TARGET_DIR="$BUILD/new" cargo test --locked --release -p lightning-matching-core -p lightning-transport --lib)
 (cd "$NEW_TREE" && CARGO_TARGET_DIR="$BUILD/new" cargo test --locked --release -p lightning-matching-engine --bin exchange-engine -- --skip pg_seed_)
 (cd "$OLD_TREE" && CARGO_TARGET_DIR="$BUILD/old" cargo build --locked --release --bin exchange-engine)
-(cd "$NEW_TREE" && CARGO_TARGET_DIR="$BUILD/new" cargo build --locked --release --bin exchange-engine --bin pg-writer --example matcher_upgrade_probe)
+(cd "$NEW_TREE" && CARGO_TARGET_DIR="$BUILD/new" cargo build --locked --release --bin exchange-engine --bin pg-writer --bin lightning-data --example matcher_upgrade_probe)
 OLD="$BUILD/old/release/exchange-engine"
 NEW="$BUILD/new/release/exchange-engine"
 PROBE="$BUILD/new/release/examples/matcher_upgrade_probe"

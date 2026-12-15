@@ -130,7 +130,7 @@ impl PairInput {
         Ok(())
     }
 
-    pub(super) fn hold(&mut self) -> Result<Value> {
+    pub(super) fn hold(&mut self, approved: u64, catalog: u64) -> Result<Value> {
         ensure!(self.outstanding.is_none(), "pending WAL admission");
         if let Some((_, held)) = &self.held {
             self.validate_hold(held)?;
@@ -158,7 +158,7 @@ impl PairInput {
             ensure!(horizon >= end, "inconsistent prefetch horizon");
             rows.push(json!({"publication":publication,"session":session,"end":end,"horizon":horizon}));
         }
-        let result = json!({"images":rows});
+        let result = json!({"images":rows,"approved":approved,"catalog":catalog});
         self.held = Some((inventory.revision, result.clone()));
         Ok(result)
     }
@@ -320,11 +320,11 @@ mod driver_tests {
         assert!(pressured(&mut old, 1).unwrap().is_none(), "overload released the forced IOC for refusal");
         assert!(old.has_deferred_liquidation() && old.outstanding.is_none());
         assert!(pressured(&mut old, 1).unwrap().is_none(), "later order overtook the forced IOC");
-        let first_cut = old.hold().unwrap();
+        let first_cut = old.hold(1, 2).unwrap();
         old.resume();
         assert!(old.has_deferred_liquidation(), "canceling the cut lost the retained IOC");
         assert!(pressured(&mut old, 1).unwrap().is_none());
-        let boundaries = old.hold().unwrap();
+        let boundaries = old.hold(1, 2).unwrap();
         assert_eq!(boundaries, first_cut);
         let mark = &boundaries["images"][0];
         assert!(mark["end"].as_i64().unwrap() < mark["horizon"].as_i64().unwrap());
@@ -376,10 +376,10 @@ mod driver_tests {
             };
             old.confirm_admission(seq);
             ids.push(id_of(body));
-            old.hold().unwrap();
+            old.hold(1, 2).unwrap();
             if seq == 1 { old.resume(); }
         }
-        let boundaries=old.hold().unwrap();
+        let boundaries=old.hold(1, 2).unwrap();
         assert!(old.validate_hold(&boundaries).is_ok());
         assert!(!old.buffered.is_empty(), "test must freeze a nonempty prefetch tail");
         for _ in 0..12 { new.poll_shadow().unwrap(); }
@@ -440,7 +440,7 @@ mod driver_tests {
             assert!(Instant::now()<deadline);
             client.do_work();
         }
-        let cut = old.hold().unwrap();
+        let cut = old.hold(1, 2).unwrap();
         assert!(new.cover(&cut).unwrap(), "silent OMS needs no extra business request");
         drop(silent);
         while !old.inventory().unwrap().live.is_empty() || !new.inventory().unwrap().live.is_empty() {

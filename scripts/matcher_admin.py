@@ -215,6 +215,9 @@ class Pair:
             pids = {}
             for s in self.symbols:
                 node = self.call(target, s)
+                if self.cfg.get("environment", {}).get("CATALOG_CONFIG"):
+                    require(node.get("approved"), "takeover needs catalog-aware worker")
+                require(node.get("approved") == authority.get("approved"), "takeover catalog differs from current grant")
                 require(sorted(node["symbols"]) == sorted(self.symbols), "worker symbol set changed")
                 pids[s] = node["pid"]
                 if resumed:
@@ -236,7 +239,7 @@ class Pair:
                 state["cuts"][s] = node["seq"]
                 state["depth"][s] = node["depth"]
             if not resumed:
-                store(self.root / "authority.json", {"owner": target, "epoch": grant_epoch, "cuts": state["cuts"]})
+                store(self.root / "authority.json", {"owner": target, "epoch": grant_epoch, "cuts": state["cuts"], "approved": authority.get("approved")})
             for s in self.symbols:
                 cut = state["cuts"][s]
                 node = self.call(target, s, "promote", expected_pid=pids[s], id=ident, epoch=grant_epoch,
@@ -302,6 +305,14 @@ class Pair:
                 nodes = {slot: self.call(slot, s) for slot in ("a", "b")}
                 a, b = nodes["a"], nodes["b"]
                 require(sorted(a["symbols"]) == sorted(b["symbols"]) == sorted(self.symbols), "worker symbol set changed")
+                require(a.get("approved") == b.get("approved"), "different approved catalogs or matcher protocols")
+                if self.cfg.get("environment", {}).get("CATALOG_CONFIG"):
+                    require(a.get("approved"), "catalog-aware workers required")
+                require(st.setdefault("approved", a.get("approved")) == a.get("approved"),
+                        "different catalogs across symbols")
+                if old:
+                    require(load(self.root / "authority.json").get("approved") == st["approved"],
+                            "worker catalog differs from current grant")
                 require(a["orders_stream"] == b["orders_stream"], "different input streams")
                 require(a["publications"] == b["publications"] and a["history"] == b["history"],
                         "different output publications or input history")
@@ -383,10 +394,11 @@ class Pair:
         if st["phase"] == "grant":
             for s in self.symbols:
                 standby = target_call(s)
+                require(standby.get("approved") == st.get("approved"), "target catalog changed")
                 require(standby["pid"] == st["target_pids"][s] and not standby["primary"]
                         and standby["seq"] == st["cuts"][s], "target changed after handoff preparation")
             authority = load(self.root / "authority.json", {"owner": None, "epoch": 0})
-            grant = {"owner": target, "epoch": epoch + 1, "cuts": st["cuts"]}
+            grant = {"owner": target, "epoch": epoch + 1, "cuts": st["cuts"], "approved": st.get("approved")}
             require(authority == grant or (authority["owner"] == old and authority["epoch"] == epoch),
                     "durable grant changed")
             store(self.root / "authority.json", grant)

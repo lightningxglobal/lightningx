@@ -190,6 +190,12 @@ pub struct ProcGuard {
 
 impl ProcGuard {
     pub fn spawn(name: &str, cmd: &mut Command) -> std::io::Result<Self> {
+        if matches!(Path::new(cmd.get_program()).file_name().and_then(|s| s.to_str()),
+            Some("exchange-engine" | "oms"))
+            && !cmd.get_envs().any(|(key, value)| key == "CATALOG_CONFIG" && value.is_some())
+        {
+            cmd.env_remove("CATALOG_CONFIG").env("TEST_STATIC_TRADING_RULES", "1");
+        }
         if matches!(name, "pg-writer" | "redis-writer")
             && !cmd.get_envs().any(|(key, value)| key == "CATALOG_CONFIG" && value.is_some())
         {

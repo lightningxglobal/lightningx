@@ -82,6 +82,38 @@ class ManagementTest(unittest.TestCase):
                 pair.do(dict(self.request))
             self.assertFalse(any(cmd == "hold" for _, _, cmd in pair.calls))
 
+    def test_refuse_mixed_catalog_protocol_before_holding_primary(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            original = pair.call
+            def call(slot, symbol, cmd="status", **params):
+                reply = original(slot, symbol, cmd, **params)
+                if slot == "a":
+                    reply["approved"] = 1
+                return reply
+            pair.call = call
+            with self.assertRaisesRegex(ValueError, "different approved catalogs"):
+                pair.do(dict(self.request))
+            self.assertFalse(any(cmd == "hold" for _, _, cmd in pair.calls))
+
+    def test_takeover_keeps_authority_when_standby_has_another_catalog(self):
+        with tempfile.TemporaryDirectory() as root:
+            pair = ModelPair(root)
+            self.addCleanup(pair.guard.close)
+            authority = {"owner": "a", "epoch": 1, "approved": 7}
+            admin.store(pair.root / "authority.json", authority)
+            original = pair.call
+            def call(slot, symbol, cmd="status", **params):
+                if slot == "a":
+                    raise ConnectionRefusedError()
+                return dict(original(slot, symbol, cmd, **params), approved=8)
+            pair.call = call
+            with self.assertRaisesRegex(ValueError, "takeover catalog"):
+                pair.takeover(dict(id="takeover", epoch=1, slot="b", old_isolated=True))
+            self.assertEqual(admin.load(pair.root / "authority.json"), authority)
+            self.assertFalse(any(cmd == "prepare" for _, _, cmd in pair.calls))
+
     def interrupted(self, pair, stage):
         write = admin.store
         def save(path, obj):

@@ -3,6 +3,7 @@ use lightning_matching_core::recovery::execution_log::ExecutionLog;
 use std::path::{Path, PathBuf};
 
 mod boot;
+mod catalog;
 mod execution_journal;
 mod matching;
 mod process;
@@ -728,6 +729,7 @@ async fn main() -> anyhow::Result<()> {
 
     let directory = std::env::var("SYMBOLS").unwrap_or_else(|_| "ETH_USDT,BTC_USDT,SOL_USDT".to_string());
     let symbols = hosted_symbols(&directory, std::env::var("MATCHER_SYMBOLS").ok().as_deref())?;
+    let (_catalog, gates) = catalog::start(&symbols).await?;
     // Each symbol thread and the restore below take SymbolRules::for_symbol
     // on these: refuse to start without rules.
     if let Some(symbol) =
@@ -1012,6 +1014,7 @@ async fn main() -> anyhow::Result<()> {
             journal_trade_seeds.remove(symbol),
             boot_closes.remove(symbol).unwrap_or_default(),
             halted.contains(symbol),
+            gates[symbol].clone(),
             initialize_pair,
         );
         handles.push((symbol.clone(), handle));

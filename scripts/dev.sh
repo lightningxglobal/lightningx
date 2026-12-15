@@ -18,7 +18,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # 撮合引擎 (Aeron-based, communicates with desk-server via Aeron IPC)
 tmux new-session  -d -s "$SESSION" -n engine \
-  "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb cargo watch -q -w services -w libs -x 'run --bin exchange-engine'; read"
+  "cd '$ROOT_DIR' && DATABASE_URL=postgres://user:password@localhost:5432/mydb CATALOG_CONFIG=$(printf %q "$CATALOG_CONFIG") cargo watch -q -w services -w libs -x 'run --bin exchange-engine'; read"
 
 # 柜台服务 (REST + WebSocket API, communicates with engine via Aeron)
 tmux new-window   -t "$SESSION" -n desk \

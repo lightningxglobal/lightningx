@@ -10,6 +10,9 @@ use lightning_transport::{NewOrderRequest, side_from_wire, tif_from_wire};
 #[inline]
 pub(crate) fn decode_new_order(req: &NewOrderRequest) -> Result<(Side, TimeInForce), OrderReason> {
     let side = side_from_wire(req.side).ok_or(OrderReason::InvalidSide)?;
+    if crate::catalog::denied(req.time_in_force) {
+        return Err(OrderReason::InstrumentNotTrading);
+    }
     let tif = tif_from_wire(req.time_in_force).ok_or(OrderReason::InvalidOrderType)?;
     Ok((side, tif))
 }

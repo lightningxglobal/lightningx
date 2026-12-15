@@ -1,5 +1,8 @@
 # 撮合值班手册：计划热切换与滚动热升级
 
+**目录版本要求**　两槽和替换进程都要使用同一份 `CATALOG_CONFIG` 交易 JSON，写在 `ops/matcher/pair.example.json` 的 environment 下。核对两个槽的 `approved` 与 `authority.json` 一致，`catalog` 是已应用版本。授权切换时要能连接 lightning-data 的内网 gRPC。失败后保留现有操作号，恢复服务后再续做。禁止用不识别目录拒单标记的旧版本回放新 WAL 或接管。旧版升级至支持该协议的首版需要单独迁移历史和授权，不能混用新旧进程做热切换。
+
+
 适用于 Linux 同机部署的两个撮合进程 a/b 和本机管理服务。以下命令在撮合主机用 Bash、curl、jq 执行。切换范围是管理配置里的**全部 symbol**。OMS 保持现有下单和回报订阅。主撮合订阅同一组 OMS 流、定序并持有业务输出权。Aeron Media Driver 全程保持运行。整机故障或无法证明旧主已交权时，保留证据并暂停升主。
 
 ## 值班默认操作：一条命令完成并验收

@@ -31,6 +31,26 @@ mod tests {
     }
 
     #[test]
+    fn catalog_refusal_survives_replication_and_wal_replay() {
+        let fixture = TestWal::new();
+        let mut wal = InputWal::create(&fixture.0, "BTC_USDT", 33, 1, 16, 0).unwrap();
+        let mut body = [0u8; 64];
+        body[std::mem::offset_of!(lightning_transport::NewOrderRequest, time_in_force)] = 0x81;
+        let frame = OrderBody::New(body).sequenced(1, 99);
+        let verify = |msg: InboundMsg| {
+            let InboundMsg::NewOrder(req) = msg else { panic!("expected new order") };
+            assert_eq!(super::super::decode_new_order(&req), Err(lightning_model::OrderReason::InstrumentNotTrading));
+        };
+        verify(replica::decode(frame.body()).unwrap().2);
+        wal.append_frame(1, frame).unwrap();
+        assert_eq!(wal.finish().unwrap(), 1);
+        assert_eq!(replay(&fixture.0, "BTC_USDT", 33, 1, |_,_,msg| {
+            verify(msg);
+            Ok(())
+        }).unwrap(), 1);
+    }
+
+    #[test]
     fn durable_segment_reopens_in_sequence_and_rejects_corruption() {
         let fixture = TestWal::new();
         let path = &fixture.0;

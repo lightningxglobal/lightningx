@@ -291,11 +291,15 @@ SDK 后台任务使用辅助 Tokio Runtime，可以与已有管理任务共用�
 | risk-feed | 已接入。按 LISTED 集合更新估值，保留行情源映射。通过 MarkStatus/GetStatus 查询应用版本和逐合约就绪情况。详见 [services/risk-feed/README.md](../services/risk-feed/README.md) |
 | pg-writer、redis-writer、kline-service | 更新 ID、精度及展示映射。历史数据按原始版本解释，禁止把当前定义套到历史金额 |
 
-代码接入时核对实际循环，尤其是 OMS 的 [order_send.rs](../services/oms/src/runtime/threads/order_send.rs) 和 [return_recv.rs](../services/oms/src/runtime/threads/return_recv.rs)、撮合的 [symbol_thread.rs](../services/matching-engine/src/matching/symbol_thread.rs)、liquidator 的 [main.rs](../services/liquidator/src/main.rs)。这些文件是现有接入位置，尚未实现上述更新队列。
+代码接入时核对实际循环，尤其是 OMS 的 [order_send.rs](../services/oms/src/runtime/threads/order_send.rs) 和 [return_recv.rs](../services/oms/src/runtime/threads/return_recv.rs)、撮合的 [symbol_thread.rs](../services/matching-engine/src/matching/symbol_thread.rs)、liquidator 的 [main.rs](../services/liquidator/src/main.rs)。各进程的实际交付方式见下文。
 
 ## 7. 主备撮合和跨服务生效
 
 ### 7.1 主备共用一个生效序号
+
+**当前实现**　主撮合在定序时将拒单决定随新单一起记录。普通新单、撤单的格式和大小不变。受限新单使用内部 TIF 的高位，低两位保留原值。回放与备机仅处理已定序的决定。只平仓保留只减仓限价单和强平 IOC。暂停交易时继续撤单。当前合约配置由后台 SDK 维护，每合约一个本地准入状态，正常定序只读一次原子值。价格与数量单位、撮合规则在启动恢复前按批准版本安装。部署配置 SYMBOLS 和 MATCHER_SYMBOLS 用于路由与实例选择。管理路径在交接时携带批准版本和已应用版本，升主前向权威 gRPC 核对进度。版本落后拒绝升主。
+
+以下独立控制记录示例用于说明生效顺序。当前没有单独的 InstrumentHalted WAL 记录，停牌期间如果没有订单，也没有新增 WAL 记录。
 
 主备可各自订阅目录并预加载。只有主撮合把影响订单簿的变更放进定序流，备机不能因先看到 Redpanda 消息而提前生效。沿用 [matcher-data-flow.md](matcher/matcher-data-flow.md) 的本地线程、复制和 WAL 路径。
 

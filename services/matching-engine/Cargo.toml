@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+lightning-catalog = { workspace = true, features = ["live"] }
 lightning-matching-core.workspace = true
 lightning-model.workspace = true
 lightning-infra.workspace = true

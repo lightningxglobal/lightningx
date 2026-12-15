@@ -48,6 +48,7 @@ impl Refusals {
 
 pub(super) struct PairRuntime {
     phase: Phase,
+    gate: Arc<crate::catalog::Gate>,
     input: Option<PairInput>,
     wal: Option<wal::InputWal>,
     publication: Option<ExclusivePublisher>,
@@ -72,8 +73,8 @@ pub(super) struct PairRuntime {
 
 impl PairRuntime {
     pub(super) fn new(client: Arc<AeronClient>, control: PathBuf, wal_dir: PathBuf, symbol: String,
-        slot: usize, stream: i32, history: u64, core: usize) -> Self {
-        Self { phase: Phase::Standby, input: None, wal: None, publication: None, writer: None,
+        slot: usize, stream: i32, history: u64, core: usize, gate: Arc<crate::catalog::Gate>) -> Self {
+        Self { gate, phase: Phase::Standby, input: None, wal: None, publication: None, writer: None,
             id: String::new(), epoch: 0, cut: 0, boundaries: Value::Null, takeover: false, publisher: None, shadow_error: None, close_error: None,
             client, control, wal_dir, symbol, slot, stream, history, core }
     }
@@ -106,13 +107,14 @@ impl PairRuntime {
         let next = last.checked_add(1).context("input sequence exhausted")?;
         let input = self.input.as_mut().unwrap();
         if overloaded && !input.can_refuse() { return Ok(Step::Idle); }
-        let Some(body) = input.poll_active(next, overloaded)? else { return Ok(Step::Idle) };
+        let Some(mut body) = input.poll_active(next, overloaded)? else { return Ok(Step::Idle) };
         if overloaded {
             // The matcher or the WAL is behind: answer now instead of letting the command wait.
             refusals.send(&body, now_ns());
             input.refuse_admission();
             return Ok(Step::Refused);
         }
+        if let wal::OrderBody::New(bytes) = &mut body { self.gate.mark_raw(bytes); }
         let frame = body.sequenced(next, now_ns());
         writer.append_frame(next, frame)?;
         local.push(frame)?;
@@ -181,7 +183,7 @@ impl PairRuntime {
                 "hold" => {
                     ensure!(self.epoch == epoch && (self.accepting() || (same && self.phase == Phase::Held)), "stale hold");
                     if self.accepting() {
-                        let boundaries = self.input.as_mut().unwrap().hold()?;
+                        let boundaries = self.input.as_mut().unwrap().hold(self.gate.approved, self.gate.version())?;
                         self.boundaries = boundaries;
                         self.cut = seq;
                         self.phase = Phase::Held;
@@ -197,7 +199,10 @@ impl PairRuntime {
                         ensure!(self.boundaries == req["boundaries"] && self.cut == cut, "changed coverage request");
                     }
                     self.phase.record_coverage(false);
-                    let covered = seq == cut && self.input.as_mut().unwrap().cover(&req["boundaries"])?;
+                    let covered = seq == cut && self.gate.covers(
+                        req["boundaries"]["approved"].as_u64().context("missing approved catalog")?,
+                        req["boundaries"]["catalog"].as_u64().context("missing catalog cut")?,
+                    ) && self.input.as_mut().unwrap().cover(&req["boundaries"])?;
                     self.phase.record_coverage(covered);
                     self.boundaries = req["boundaries"].clone();
                     self.cut = cut;
@@ -248,6 +253,7 @@ impl PairRuntime {
                 }
                 "promote" => {
                     let grant: Value = serde_json::from_slice(&std::fs::read(self.control.join("authority.json"))?)?;
+                    ensure!(grant["approved"] == self.gate.approved, "catalog differs from grant");
                     ensure!(grant["owner"] == role && grant["epoch"] == epoch && grant["cuts"][&self.symbol] == seq
                         && cut == Some(seq) && self.id == id, "grant differs from prepared operation and cut");
                     if self.phase != Phase::Armed {
@@ -277,6 +283,7 @@ impl PairRuntime {
                 "release" => {
                     ensure!(same && matches!(self.phase, Phase::Armed | Phase::Active) && cut == Some(self.cut), "stale activation");
                     if self.phase == Phase::Armed {
+                        self.gate.check_promotion()?;
                         self.check_shadow()?;
                         if epoch > 1 && !self.takeover {
                             let input = self.input.as_mut().unwrap();
@@ -304,6 +311,7 @@ impl PairRuntime {
             "history":self.history,"durable":self.wal.as_ref().map_or(self.cut,wal::InputWal::durable_through),
             "ready":ready,"input_error":self.shadow_error,"covered":self.phase==Phase::Covered && self.shadow_error.is_none(),"boundaries":self.boundaries,"images":images,
             "orders_stream":self.stream,"id":self.id,
+            "approved":self.gate.approved,"catalog":self.gate.version(),
             "publisher":self.publisher.as_ref().map(wal_publisher::Handle::report)}))
     }
 }
@@ -318,7 +326,7 @@ mod tests {
         use super::*;
         let client = Arc::new(AeronClient::new(&aeron_dir()).unwrap());
         let dir = PathBuf::from(std::env::var_os("AERON_DIR").unwrap());
-        let mut owner = PairRuntime::new(client, dir.clone(), dir.clone(), "BTC_USDT".into(), 0, 709019, 4, 0);
+        let mut owner = PairRuntime::new(client, dir.clone(), dir.clone(), "BTC_USDT".into(), 0, 709019, 4, 0, Arc::default());
         let mut depth = 0;
         let prepare = json!({"cmd":"prepare","id":"candidate","epoch":0});
         owner.command(&prepare, 0, true, &mut depth).unwrap();

@@ -48,6 +48,7 @@ pub(crate) fn spawn_symbol_thread(
     boot_closes: Vec<crate::boot::BootClose>,
     // PG-seeded boot found this symbol's book crossed: refuse every input.
     halted: bool,
+    gate: Arc<crate::catalog::Gate>,
     initialize_pair: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -76,7 +77,7 @@ pub(crate) fn spawn_symbol_thread(
                     wal_publisher::from_env(dir.join(format!("{orders_stream}.wal")), &symbol, h, 0))
             } else { None };
             let mut pair = slot.map(|s| pair_thread::PairThread::spawn(control_dir.clone().unwrap(), wal_dir.clone().unwrap(),
-                symbol.clone(), s, orders_stream, history.unwrap(), core_index).expect("spawn symbol sequencer"));
+                symbol.clone(), s, orders_stream, history.unwrap(), core_index, gate.clone()).expect("spawn symbol sequencer"));
             pin_current_thread_to_core("ENGINE_MATCH_CORES", core_index, "matching");
             let snapshot_pool_thread = pool; // T4: PG handle for periodic save
             let client = Arc::new(AeronClient::new(&aeron_dir()).expect("AeronClient"));
@@ -480,6 +481,7 @@ pub(crate) fn spawn_symbol_thread(
                     let end = wal_publisher::topic_end(&brokers, &topic).expect("read the end of the WAL topic").map_or(0, |e| e.1);
                     promote_goal = Some(end);
                     if end <= seq {
+                        gate.check_promotion().expect("DR catalog check before promotion");
                         // Everything the old primary published is applied. Stop reading the old topic for good.
                         let epoch = secondary_feed.as_ref().map_or(0, |f| f.borrow().max_epoch()) + 1;
                         let (dir, id) = dr_store.take().expect("promotion needs the snapshot directory");
@@ -774,6 +776,11 @@ pub(crate) fn spawn_symbol_thread(
                         let idx = response_stream_index(stream, ou_pubs.len());
                         if let Some(p) = ou_pubs.get_mut(idx) { p.try_publish(&reply); }
                         continue;
+                    }
+                    let mut msg = msg;
+                    if recovered_time.is_none() && replay_sub.is_none()
+                        && let InboundMsg::NewOrder(req) = &mut msg {
+                        gate.mark_order(req);
                     }
                     if let Some(p) = &replica_pub {
                         seq += 1;

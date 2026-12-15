@@ -341,6 +341,7 @@ def run_case(case, layout, args, directory, aeron_dir):
             prepare_catalog(catalog_stack, directory, env, grpc_port)
             start("pg-writer")
         else:
+            env["TEST_STATIC_TRADING_RULES"] = "1"
             start("pg-writer", TEST_WRITER_HISTORY_ONLY="1")
         wait_for(lambda: sql("SELECT to_regclass('public.matching_events') IS NOT NULL") == "t",
                  "PG schema", children)

@@ -234,6 +234,7 @@ def main():
                        for mark in json.load(response)["marks"])
 
     if legacy:
+        env["TEST_STATIC_TRADING_RULES"] = "1"
         env["OMS_SHARD_COUNT"] = "1"
         env["ORDER_UPDATE_STREAM_COUNT"] = "1"
 

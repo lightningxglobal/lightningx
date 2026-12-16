@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ipnet = "2"
+data-encoding = "2"
+ring = "0.17"
+chrono.workspace = true
 hdrhistogram = { version = "7.5", default-features = false }
 lightning-limits.workspace = true
 lightning-catalog = { workspace = true, features = ["live"] }

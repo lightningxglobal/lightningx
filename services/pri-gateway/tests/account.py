@@ -12,7 +12,7 @@ from urllib.request import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import email_provider
+import email_provider, public_keys
 from catalog_fixture import setup, docker, http, wait, stop
 from run_gateway_oms_smoke import free_ports
 from check_ws_login_after_account_register import Ws, transfer_to_trading
@@ -57,8 +57,10 @@ def exercise(root, env, sql, provider, messages, private):
     for addr in [env.internal, env.public]:
         wait(lambda: http.open('http://' + addr + '/health', timeout=1).status == 200)
 
-    def call(method, path, data=None, token=None, expected=200, device=None, operation=None):
+    def call(method, path, data=None, token=None, expected=200, device=None, operation=None, signed=None):
         headers = {'Content-Type': 'application/json', 'X-Real-IP': '192.0.2.9'}
+        if signed:
+            headers.update(signed)
         if operation:
             headers['Idempotency-Key'] = operation
         if device:
@@ -118,6 +120,7 @@ def exercise(root, env, sql, provider, messages, private):
     wait(lambda: sql("SELECT status FROM orders WHERE client_order_id='firstws' AND user_id=" +
                      str(other['user']['id'])) == '2')
     print('First funded REST and WebSocket orders passed', flush=True)
+    public_keys.verify(root, call, token, other["token"], credentials["password"], order, int(env.public.split(":")[1]), sql)
     login = dict(login='ALICE', password=credentials['password'])
     other_session = call('POST', 'auth/login', login)
     sessions = call('GET', 'auth/sessions', token=token)['sessions']

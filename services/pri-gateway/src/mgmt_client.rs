@@ -87,10 +87,10 @@ pub(super) async fn forward(
         );
     };
     let (parts, body) = request.into_parts();
-    let user = match super::rest::customer(gateway, &parts.headers,parts.method==Method::POST).await {
+    let user = if let Some(id)=parts.extensions.get::<super::signed::Verified>() {id.0} else {match super::rest::customer(gateway, &parts.headers,parts.method==Method::POST).await {
         Ok(user) => user,
         Err(status) => return status.into_response(),
-    };
+    }};
     if !lightning_limits::customer(&parts.extensions, &parts.headers, user) {
         return StatusCode::FORBIDDEN.into_response();
     }

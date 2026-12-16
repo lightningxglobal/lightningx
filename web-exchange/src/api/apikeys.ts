@@ -1,6 +1,12 @@
 // API Key 管理（账户包的领域文件）。创建上传的是 Ed25519 公钥（32 字节的标准 Base64，44 个字符），私钥不经过服务端。
 import { V1 } from '../apiPaths'
-import { request } from './accountRequest'
+import { request as legacyRequest } from './accountRequest'
+import { rust, read } from './rust/http'
+
+function request(method: string, path: string, opts: {token:string, body?:object, idempotencyKey?:string}) {
+  if (!rust) return legacyRequest(method,path,opts)
+  return read(path.slice(V1.length+1), opts.token, method === 'GET' ? undefined : opts.body ?? {}, undefined, method, opts.idempotencyKey)
+}
 
 export const API_KEY_SCOPES = ['read', 'trade', 'transfer'] as const
 export type ApiKeyScope = (typeof API_KEY_SCOPES)[number]

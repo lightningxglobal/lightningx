@@ -3,13 +3,13 @@ use axum::extract::Path;
 use security::Sensitive;
 use serde_json::Value;
 
-fn operation(h: &HeaderMap) -> Result<&str> {
+pub fn operation(h: &HeaderMap) -> Result<&str> {
     h.get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .filter(|v| !v.trim().is_empty() && v.len() <= 128)
         .ok_or(Failure::Input)
 }
-async fn previous(
+pub async fn previous(
     tx: &mut Tx,
     uid: i64,
     kind: &str,
@@ -24,7 +24,7 @@ async fn previous(
         _ => Err(Failure::Conflict),
     }
 }
-async fn record(
+pub async fn record(
     tx: &mut Tx,
     uid: i64,
     kind: &str,

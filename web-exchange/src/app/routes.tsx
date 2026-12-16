@@ -69,7 +69,7 @@ export const ROUTES: readonly RouteDef[] = [
       { path: 'security', access: 'auth', element: <SecurityPage /> },
       { path: 'pnl', access: 'auth', element: <FuturesPnlPage /> },
       { path: 'trading-accounts', access: 'auth', element: <Pending><TradingAccountsPage /></Pending> },
-      { path: 'api-keys', access: 'auth', element: <Pending><ApiKeysPage /></Pending> },
+      { path: 'api-keys', access: 'auth', element: <ApiKeysPage /> },
     ],
   },
   { path: PATHS.login, access: 'anonymous', element: <LoginPage /> },

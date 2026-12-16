@@ -163,6 +163,7 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
 }
 
 async fn forward_request(router: RestRouter, mut request: Request) -> Result<Response, StatusCode> {
+    super::signed::authenticate(&router.gateway,&mut request,MAX_BODY).await?;
     let uri = request.uri();
     *request.uri_mut() = if let Some(path) = uri.path().strip_prefix("/internal/v1/") {
         if !matches!(
@@ -298,7 +299,10 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         | "/api/trigger-orders"
         | "/api/test-funds"
         | "/api/robot-funds" => {
-            let claims = authenticated_user(service_token,parts.method!=axum::http::Method::GET)?;
+            let claims = match parts.extensions.get::<super::signed::Verified>() {
+                Some(id)=>user_service::Claims{sub:id.0,email:String::new(),exp:0},
+                None=>authenticated_user(service_token,parts.method!=axum::http::Method::GET)?,
+            };
             (
                 router.owner(claims.sub)?,
                 Some(claims.sub),
@@ -421,6 +425,7 @@ mod tests {
     async fn identity_requests_never_enter_the_oms_queue() {
         let router = rest_router();
         for (method, path) in [
+            ("POST", "api-keys"), ("GET","api-keys"), ("DELETE","api-keys?key_id=key"),
             ("POST", "auth/register"), ("POST", "auth/login"), ("POST", "auth/refresh"),
             ("GET", "user/profile"), ("PATCH", "user/profile"), ("PATCH", "user/password"),
             ("POST", "kyc"),

@@ -53,14 +53,22 @@ pub(super) fn push_frame(batch: &mut Vec<u8>, mut frame: WsFrame<'_>) {
     batch.extend_from_slice(&frame.payload);
 }
 
-pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(i64, u64, Option<String>,Credential,bool)> {
+pub(super) async fn authenticate_ws(gateway: &Gateway, ip:Option<std::net::IpAddr>, frame: &[u8]) -> Option<(i64, u64, Option<String>,Credential,bool)> {
     let message: serde_json::Value = serde_json::from_slice(frame).ok()?;
     let mut fingerprint = None;
     let credential;
     let mut read_only=false;
     let mut expires = u64::MAX;
+    let has = |fields:&[&str]| fields.iter().any(|key|message.get(*key).is_some());
+    if message["op"]=="login" {
+        if has(&["type","token","signature"]){return None}
+        let key=message["api_key"].as_str()?;
+        let grant=signed::verify(gateway,signed::Proof{key,stamp:message["timestamp"].as_str()?,sign:message["sign"].as_str()?,ip},"GET","/api/pri/v1/ws",b"","read").await.ok()?;
+        let id=lightning_limits::key_id(key);
+        return Some((grant.uid,grant.expires,Some(id.clone()),Credential::Key(id),!grant.trade))
+    }
     let user = match message["type"].as_str()? {
-        "auth" => {
+        "auth" if !has(&["op","signature","sign","api_key","timestamp"]) => {
             let session = user_service::verify_session(message["token"].as_str()?).ok()?;
             read_only=session.read_only;
             credential=session.sid.map_or(Credential::Legacy,Credential::Session);
@@ -68,7 +76,7 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(
             expires = claims.exp as u64;
             claims.sub
         }
-        "auth_key" => {
+        "auth_key" if !has(&["op","sign","token"]) => {
             let key_id=lightning_limits::key_id(message["api_key"].as_str()?);
             credential=Credential::Key(key_id.clone());
             fingerprint=Some(key_id);
@@ -120,6 +128,7 @@ pub(super) async fn finish_websocket(
 }
 
 pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Response {
+    let peer_ip=signed::ip(&req);
     let mut access = req.extensions_mut().remove::<lightning_limits::Access>();
     let (response, upgrade) = match upgrade::upgrade(&mut req) {
         Ok(upgrade) => upgrade,
@@ -133,7 +142,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
         let mut request = 1;
         let batch_clock = batch_metrics::clock();
         let mut user = None;
-        let mut restricted=false;
+        let mut restriction=None;
         let mut channels = 0;
         let (tx, mut rx) = mpsc::channel::<Reply>(REPLY_CAPACITY);
         let (control, mut controls) = mpsc::channel(4);
@@ -219,7 +228,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             control.try_send(WsControl::ProtocolPong)?;
                         }
                         OpCode::Text if user.is_none() => {
-                            let Some((uid, expires, fingerprint,credential,read_only)) = authenticate_ws(&gateway, &frame.payload).await else {
+                            let Some((uid, expires, fingerprint,credential,read_only)) = authenticate_ws(&gateway,peer_ip, &frame.payload).await else {
                                 tx.send(ws_sbe::encode_auth_error("invalid credentials").into())
                                     .await?;
                                 continue;
@@ -239,6 +248,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                 return finish_websocket(&control, "invalid channels").await;
                             };
                             channels = initial;
+                            restriction=read_only.then_some(if matches!(credential,Credential::Key(_)) {"trade scope required"} else {"email verification required"});
                             gateway.connections.insert(
                                 connection,
                                 Connection {
@@ -247,7 +257,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                     _lifetime: lifetime.take().unwrap(),
                                 },
                             );
-                            restricted=read_only;
+
                             user = Some(uid);
                             if !gateway.configure(FrameKind::SessionOpen, route, channels).await {
                                 return finish_websocket(&control, "OMS session unavailable").await;
@@ -272,8 +282,8 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                     tx.send(ack.into()).await?;
                                     continue;
                                 }
-                                if restricted {
-                                    tx.send(ws_sbe::encode_error("email verification required").into()).await?;
+                                if let Some(reason)=restriction {
+                                    tx.send(ws_sbe::encode_error(reason).into()).await?;
                                     continue;
                                 }
                                 request = batch_metrics::next_id(request, batch_clock);

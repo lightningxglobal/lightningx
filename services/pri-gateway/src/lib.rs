@@ -1,6 +1,7 @@
 //! Public trading gateway runtime.
 
 mod account_client;
+mod signed;
 mod aeron_io;
 mod batch_metrics;
 mod catalog;

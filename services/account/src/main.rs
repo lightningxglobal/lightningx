@@ -22,6 +22,7 @@ mod auth;
 mod security;
 mod notice;
 mod settings;
+mod keys;
 mod totp;
 mod login_mfa;
 mod email;
@@ -38,6 +39,7 @@ use state::*;
 
 fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/api-keys",get(keys::list).post(keys::create).delete(keys::revoke))
         .route("/api/auth/unfreeze/request",post(email::request_unfreeze))
         .route("/api/auth/unfreeze/confirm",post(security::unfreeze))
         .route("/api/auth/freeze",post(security::freeze))

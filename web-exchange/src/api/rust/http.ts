@@ -9,8 +9,9 @@ export class RustError extends Error {
   }
 }
 
-export async function read<T>(path: string, token?: string, body?: object, signal?: AbortSignal, method = 'POST'): Promise<T> {
+export async function read<T>(path: string, token?: string, body?: object, signal?: AbortSignal, method = 'POST', idempotencyKey?: string): Promise<T> {
   const headers = new Headers()
+  if (idempotencyKey) headers.set("Idempotency-Key",idempotencyKey)
   if (token) headers.set('Authorization', 'Bearer ' + currentToken(token))
   if (body) headers.set('Content-Type', 'application/json')
   const timeout = AbortSignal.timeout(10000)

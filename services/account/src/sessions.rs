@@ -109,6 +109,7 @@ pub async fn invalidate(tx: &mut Tx, uid: i64, keys: bool) -> Result<()> {
     .execute(&mut **tx)
     .await?;
     if keys {
+        keys::disable(&mut *tx,uid,None).await?;
         sqlx::query("WITH revoked AS (DELETE FROM api_keys WHERE user_id=$1 RETURNING api_key)
             INSERT INTO account_revoked_keys(fingerprint) SELECT encode(sha256(convert_to(api_key,'UTF8')),'hex') FROM revoked
             ON CONFLICT DO NOTHING").bind(uid).execute(&mut **tx).await?;

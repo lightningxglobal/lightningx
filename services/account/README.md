@@ -45,3 +45,24 @@
 - POST `email/otp/send` 的 action 可取 email_change、totp_confirm、totp_disable。POST `email/change` 需要新邮箱、当前密码、已启用的动态码和已验证原邮箱的专用验证码。两次变更至少间隔 24 小时，变更会清除旧 Gmail 绑定、旧会话和 API Key。
 - GET、PUT `notifications` 查看和修改通知偏好。只允许关闭 login_new_address 和 login_new_device。安全提醒按用户限频，每类 5 分钟最多一次，每小时最多 10 封。待发数据保存一小时，已发送后清空收件地址和防钓鱼码。无邮件配置时无法发送。
 - GET、PUT `anti-phishing` 读取或设置安全提醒中的 phrase，空字符串可清除。GET、POST `withdrawal-addresses` 查询或新增地址，DELETE `withdrawal-addresses/{id}` 软删除。写操作需 Idempotency-Key。设置短语和新增地址需密码和已启用的动态码。最多 50 个有效地址，历史总数最多 200 条。新地址 24 小时后可用。当前提供地址簿管理，尚未提供按地址 ID 提现。直接输入地址提现沿用原有规则。
+
+### Ed25519 API keys
+
+Use a session JWT for GET/POST/DELETE `/api/pri/v1/api-keys`. POST requires
+Idempotency-Key, password, public_key (32 bytes in standard base64), scope
+(read, trade, transfer), optional label and ip_allowlist (up to 20 aligned IPv4 CIDRs).
+DELETE takes ?key_id=... . Supply totp in JSON for transfer keys when MFA is on.
+Private keys stay on the client. Keys expire after 180 days.
+
+Send X-Access-Key, X-Access-Timestamp (UTC YYYY-MM-DDTHH:mm:ss.sssZ within 30s)
+and X-Access-Sign (standard base64 Ed25519 signature). Sign the timestamp, uppercase
+method, original path with query, and exact body bytes separated by LF. Empty bodies
+leave the last LF in place. Identical signatures are accepted once across gateways,
+so vary the timestamp when repeating the same request. Gateway requires its auth
+database for key checks and shared replay protection. REST supports read on live
+accounts, balances, orders, fills, trades, positions, trigger-orders, trading-account
+and transfers, trade on orders and trigger-orders and transfer on POST transfers.
+Withdrawals and account management require a session. For WebSocket send op=login,
+api_key, timestamp and sign for GET /api/pri/v1/ws with an empty body. Read is
+required to connect and trade to submit commands. Existing connections use the
+local revocation snapshot. Legacy robot credentials keep their own auth flow.

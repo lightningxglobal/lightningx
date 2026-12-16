@@ -294,7 +294,7 @@ pub const ALL_CHANNELS: u8 = ORDERS | TRADES | BALANCES | ACCOUNT | POSITIONS;
 pub fn channel(payload: &[u8]) -> u8 {
     use crate::wire::ws_sbe::*;
     match payload.first().copied() {
-        Some(ORDER_UPDATE) => ORDERS,
+        Some(ORDER_UPDATE | CANCEL_REJECTED) => ORDERS,
         Some(PRIVATE_TRADE) => TRADES,
         Some(BALANCE_UPDATE) => BALANCES,
         Some(TRADING_ACCOUNT_UPDATE) => ACCOUNT,
@@ -311,6 +311,7 @@ mod subscription_tests {
         use crate::wire::ws_sbe::*;
         assert_eq!(channel(&[ORDER_SUBMITTED]), 0);
         assert_eq!(channel(&[ORDER_UPDATE]), ORDERS);
+        assert_eq!(channel(&[CANCEL_REJECTED]), ORDERS);
         assert_eq!(channel(&[PRIVATE_TRADE]), TRADES);
         assert_eq!(channel(&[PERP_POSITION_UPDATE]), POSITIONS);
         let route = RequestRoute::service(1, 42, 1).unwrap();

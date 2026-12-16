@@ -437,11 +437,11 @@ mod tests {
         state
             .risk_engine
             .initialize_account(USER, 1_000_000 * 100_000_000);
-        let busy = lightning_transport::wire::sbe::CancelOrderRequest {
+        let busy = lightning_transport::RoutedCancel {
             order_id: 0,
             participant_id: 0,
             response_stream_id: 0,
-            _pad: [0; 4],
+            instrument_id: 1,
         };
         assert!(
             state

@@ -23,6 +23,16 @@ pub const TRADING_ACCOUNT_UPDATE: u8 = 16;
 pub const PERP_POSITION_UPDATE: u8 = 17;
 pub const PRIVATE_TRADE: u8 = 18;
 pub const SUBSCRIPTION_ACK: u8 = 19;
+pub const CANCEL_REJECTED: u8 = 25;
+
+/// Private orders event: [type:u8][order_id:u64][reason:u8].
+pub fn encode_cancel_rejected(order_id: u64, reason: OrderReason) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(10);
+    frame.push(CANCEL_REJECTED);
+    frame.extend_from_slice(&order_id.to_le_bytes());
+    frame.push(reason.code());
+    frame
+}
 
 // ── Broadcast message type constants ─────────────────────────────────────────
 pub const TRADE_MSG: u8 = 20;
@@ -283,7 +293,7 @@ pub fn encode_batch_cancel_ok(submitted: u32) -> Vec<u8> {
     encode_batch_cancel_result(submitted, &[])
 }
 
-/// Append zero-based u16 request indices rejected by the OMS ownership check.
+/// Append zero-based u16 request indices rejected at OMS admission.
 /// The frame length determines the count. No order status or owner is disclosed.
 pub fn encode_batch_cancel_result(submitted: u32, rejected: &[u16]) -> Vec<u8> {
     let mut v = Vec::with_capacity(5 + 2 * rejected.len());

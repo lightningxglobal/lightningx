@@ -285,6 +285,10 @@ mod tests {
                 .await
         );
         assert!(gateway.commands.is_empty());
+        let refused = ws_sbe::encode_cancel_rejected(42, lightning_model::OrderReason::OrderNotLive);
+        gateway.fanout(&Frame::new(FrameKind::UserEvent, route(1), &refused).unwrap());
+        assert!(receivers[0].try_recv().is_err());
+        assert_eq!(receivers[1].try_recv().unwrap().payload, refused);
         gateway.fanout(&event);
         assert!(receivers[0].try_recv().is_err());
         gateway.fanout(&event);

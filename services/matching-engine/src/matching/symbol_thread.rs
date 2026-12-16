@@ -1307,27 +1307,22 @@ pub(crate) fn spawn_symbol_thread(
                                 );
                                 }
                                 Err(_) => {
-                                    // Order not in this engine (wrong symbol or already gone).
-                                    // Send CANCELED with qty=0 so the caller can unblock.
-                                    // Use participant_id from the request — uid_map won't have it.
-                                    let participant_id = req.participant_id;
-                                    if participant_id != 0 {
+                                    if req.participant_id != 0 {
                                         publish_order_update(
                                             &mut ou_pubs,
                                             &mut ou_seqs,
                                             request_stream_id,
-                                            &OrderUpdateMsg::cancelled(
-                                                req.order_id,
-                                                0,
-                                                participant_id,
-                                                0.0,
+                                            &OrderUpdateMsg::cancel_rejected(
+                                                cancel_oid,
+                                                req.participant_id,
+                                                OrderReason::OrderNotLive,
                                                 ts,
                                             ),
-                                    live,
-                                    leader_epoch.unwrap_or(0),
-                                    &mut captured,
-                                    &mut update_trace,
-                                );
+                                            live,
+                                            leader_epoch.unwrap_or(0),
+                                            &mut captured,
+                                            &mut update_trace,
+                                        );
                                     }
                                 }
                             }

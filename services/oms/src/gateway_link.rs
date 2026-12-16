@@ -156,12 +156,9 @@ struct Session {
     direct: WsReplySender,
 }
 
-pub(crate) type OrderOwner = Arc<dyn Fn(i64, u64) -> bool + Send + Sync>;
-
 pub(crate) async fn start(
     config: Config,
     state: AppState,
-    is_owner: OrderOwner,
     mgmt: crate::mgmt::MgmtQueues,
     multi_partition: bool,
     catalog_workers: Option<Vec<crate::catalog::OrderWorker>>,
@@ -169,8 +166,7 @@ pub(crate) async fn start(
     let mut workers = catalog_workers.map(Vec::into_iter);
     let replies = Arc::new(ArrayQueue::new(REPLY_QUEUE));
     let registry = state.user_tx.clone();
-    let mut rest = crate::entry::rest::rest_router(state.clone())
-        .layer(axum::Extension(is_owner.clone()));
+    let mut rest = crate::entry::rest::rest_router(state.clone());
     let (management, mut requests) = mpsc::channel::<Packet>(COMMANDS_PER_WORKER);
     let management_replies = replies.clone();
     tokio::spawn(async move {
@@ -211,7 +207,6 @@ pub(crate) async fn start(
         let worker_state = state.clone();
         let catalog = workers.as_mut().map(|w| w.next().expect("one directory per worker"));
         let replies = replies.clone();
-        let is_owner = is_owner.clone();
         let locks = config.user_locks();
         let mgmt_commands = mgmt.commands[index].clone();
         let mgmt_results = mgmt.results.clone();
@@ -224,7 +219,6 @@ pub(crate) async fn start(
                     catalog,
                     queue,
                     replies,
-                    is_owner,
                     locks,
                     mgmt_commands,
                     mgmt_results,
@@ -732,7 +726,6 @@ async fn run_worker(
     mut catalog: Option<crate::catalog::OrderWorker>,
     commands: Arc<ArrayQueue<Packet>>,
     replies: Arc<ArrayQueue<QueuedReply>>,
-    is_owner: OrderOwner,
     locks: Arc<[UserLock]>,
     mgmt: Arc<ArrayQueue<crate::mgmt::MgmtCommand>>,
     mgmt_results: Arc<ArrayQueue<crate::mgmt::MgmtResult>>,
@@ -823,7 +816,6 @@ async fn run_worker(
                             &packet.payload,
                             &state,
                             &session.direct,
-                            |order| is_owner(user, order),
                             user_state_lock(&locks, user),
                             packet.trace_id,
                             &mut trace_taken,

@@ -200,6 +200,41 @@ pub type PersistPubHandle = std::sync::Arc<
     crossbeam_queue::ArrayQueue<lightning_transport::wire::persist_event::PersistFrame>,
 >;
 
+impl AppState {
+    pub(crate) fn cancel_route(&self, user: i64, order: i64) -> Option<lightning_transport::RoutedCancel> {
+        let id = u64::try_from(order).ok().filter(|id| *id != 0)?;
+        let symbol = if let Some(meta) = self.live_orders.get(&id) {
+            if meta.user_id != user || meta.filled >= meta.quantity {
+                return None;
+            }
+            meta.symbol
+        } else {
+            let meta = self.pending_meta.get(&id)?;
+            if meta.user_id != user {
+                return None;
+            }
+            meta.symbol
+        };
+        let instrument_id = lightning_transport::wire::instruments::id_of(&symbol);
+        (instrument_id != 0).then_some(lightning_transport::RoutedCancel {
+            order_id: id,
+            participant_id: user as u64,
+            response_stream_id: self.response_stream_id,
+            instrument_id,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_cancel_order(&self, user: i64, id: u64, symbol: &str) -> u16 {
+        let symbol = lightning_transport::wire::persist_event::pack_str(symbol);
+        crate::runtime::remember_runtime_order(
+            &self.live_orders, id, user, 0.0, 1.0, lightning_model::Side::Buy,
+            symbol, 0, lightning_model::TimeInForce::GTC, None,
+        );
+        lightning_transport::wire::instruments::ensure(&symbol)
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<PgPool>,
@@ -242,6 +277,8 @@ pub struct AppState {
     /// Priority ring for system-generated liquidation orders.
     /// The spin thread gives these orders a publication turn ahead of normal flow.
     pub liq_cmd_tx: Option<Arc<crate::runtime::PriorityOrders>>,
+    /// Shared with the matching return path. Only live, owned orders can be canceled.
+    pub(crate) live_orders: Arc<DashMap<u64, crate::runtime::OrderRuntimeMeta>>,
     /// Pending order metadata stored by WS fast path until Aeron event loop handles DB+freeze.
     pub pending_meta: Arc<DashMap<u64, OrderMeta>>,
     /// Pending REST order responses: order_id → oneshot sender (desk_server mode only).
@@ -332,6 +369,7 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         aeron_cmd_tx: Arc::new(crossbeam_queue::ArrayQueue::new(16)),
         counter_forward_tx: None,
         liq_cmd_tx: None,
+        live_orders: Arc::new(DashMap::new()),
         pending_meta: Arc::new(DashMap::new()),
         pending_orders: Arc::new(DashMap::new()),
         last_depth: Arc::new(DashMap::new()),

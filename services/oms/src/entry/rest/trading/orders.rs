@@ -597,7 +597,6 @@ pub(crate) struct CancelQuery {
 pub(crate) async fn handle_delete_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
-    owner: Option<axum::Extension<crate::gateway_link::OrderOwner>>,
     q: Result<Query<CancelQuery>, QueryRejection>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
@@ -633,12 +632,8 @@ pub(crate) async fn handle_delete_orders(
     }
     // A different gateway can cancel as soon as the order is admitted.
     // The pending and live maps can both precede the PostgreSQL projection.
-    if let Some(axum::Extension(is_owner)) = owner {
-        let id = order_id as u64;
-        let pending = s.pending_meta.get(&id).is_some_and(|meta| meta.user_id == user_id);
-        if pending || is_owner(user_id, id) {
-            return submit_live_cancel(&s, user_id, order_id);
-        }
+    if let Some(request) = s.cancel_route(user_id, order_id) {
+        return submit_live_cancel(&s, request);
     }
     let status: Result<Option<i16>, sqlx::Error> =
         sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND user_id = $2")
@@ -650,7 +645,8 @@ pub(crate) async fn handle_delete_orders(
         Ok(Some(st)) if st == i16::from(OrderStatus::Untriggered.code()) => {
             cancel_trigger_order(&s, user_id, order_id).await
         }
-        Ok(_) => cancel_live_order(&s, user_id, order_id).await,
+        Ok(Some(_)) => (StatusCode::CONFLICT, Json(json!({"error": "Order is no longer active"}))).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "Order not found"}))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -659,47 +655,9 @@ pub(crate) async fn handle_delete_orders(
     }
 }
 
-/// Cancel one live (pending / open / partially filled) order; 404 when
-/// the caller has no such live order.
-async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::response::Response {
-    // 404 unless the caller has this order and it is still live.
-    let live: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT id FROM orders_active WHERE id = $1 AND user_id = $2 AND status IN (1, 2, 3)",
-    )
-    .bind(order_id)
-    .bind(user_id)
-    .fetch_optional(s.db.as_ref())
-    .await;
-
-    match live {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "Order not found or already closed"})),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response();
-        }
-    }
-
-    submit_live_cancel(s, user_id, order_id)
-}
-
-fn submit_live_cancel(s: &AppState, user_id: i64, order_id: i64) -> axum::response::Response {
+fn submit_live_cancel(s: &AppState, cancel_req: lightning_transport::RoutedCancel) -> axum::response::Response {
+    let order_id = cancel_req.order_id;
     let aeron_cmd_tx = &s.aeron_cmd_tx;
-    let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
-        order_id: order_id as u64,
-        participant_id: user_id as u64,
-        response_stream_id: s.response_stream_id,
-        _pad: [0; 4],
-    };
     if aeron_cmd_tx.push(AeronCmd::Cancel(cancel_req)).is_err() {
         return (
             StatusCode::BAD_GATEWAY,
@@ -759,16 +717,11 @@ async fn cancel_all_orders(
 
     // ── Aeron mode: batch-cancel in the engine; fund release via CancelConfirmed ─
     let aeron_cmd_tx = &s.aeron_cmd_tx;
-    let reqs: smallvec::SmallVec<[lightning_transport::wire::sbe::CancelOrderRequest; 64]> =
-        order_ids
-            .iter()
-            .map(|&id| lightning_transport::wire::sbe::CancelOrderRequest {
-                order_id: id as u64,
-                participant_id: user_id as u64,
-                response_stream_id: s.response_stream_id,
-                _pad: [0; 4],
-            })
-            .collect();
+    let reqs: smallvec::SmallVec<[_; 64]> = order_ids.into_iter()
+        .filter_map(|id| s.cancel_route(user_id, id)).collect();
+    if reqs.is_empty() {
+        return (StatusCode::OK, Json(json!({"canceled_count": 0}))).into_response();
+    }
     let count = reqs.len();
     if aeron_cmd_tx.push(AeronCmd::BatchCancel(reqs)).is_ok() {
         return (
@@ -1063,11 +1016,11 @@ mod margin_tests {
             aeron_cmd_tx: Arc::new(crossbeam_queue::ArrayQueue::new(1)),
             ..margin_state(7, 1_000)
         };
-        let full = lightning_transport::wire::sbe::CancelOrderRequest {
+        let full = lightning_transport::RoutedCancel {
             order_id: 0,
             participant_id: 0,
             response_stream_id: 0,
-            _pad: [0; 4],
+            instrument_id: 1,
         };
         assert!(
             state

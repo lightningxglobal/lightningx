@@ -101,16 +101,16 @@ pub(crate) fn liquidation_orders_drained(
     send_cancels: bool,
 ) -> bool {
     let mut all_terminal = !pending.iter().any(|order| order.user_id == user);
-    let mut cancel = smallvec::SmallVec::<[lightning_transport::CancelOrderRequest; 64]>::new();
+    let mut cancel = smallvec::SmallVec::<[lightning_transport::RoutedCancel; 64]>::new();
     for order in orders.iter().filter(|order| order.user_id == user) {
         all_terminal = false;
         let id = *order.key();
         if send_cancels && order.liq_price_ticks == 0 && !pending.contains_key(&id) {
-            cancel.push(lightning_transport::CancelOrderRequest {
+            cancel.push(lightning_transport::RoutedCancel {
                 order_id: id,
                 participant_id: user as u64,
                 response_stream_id,
-                _pad: [0; 4],
+                instrument_id: lightning_transport::wire::instruments::id_of(&order.symbol),
             });
         }
     }

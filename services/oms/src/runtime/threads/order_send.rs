@@ -1,6 +1,36 @@
 use super::*;
 use lightning_transport::TransportError;
 
+fn publication_failure(error: TransportError) -> OrderReason {
+    match error {
+        TransportError::BackPressured => OrderReason::SystemBusy,
+        TransportError::Disconnected | TransportError::Closed => OrderReason::EngineUnavailable,
+    }
+}
+
+/// Keep the route captured at admission, even if a fill has removed the live order.
+pub(crate) fn submit_cancel(
+    req: lightning_transport::RoutedCancel,
+    publishers: &mut HashMap<String, DeskOrderPublisher>,
+    users: &crate::entry::rest::UserTxRegistry,
+) {
+    if let Err(reason) = publish_cancel(&req, publishers) {
+        notify_cancel_rejected(users, req.participant_id, req.order_id, reason);
+    }
+}
+
+fn publish_cancel(
+    req: &lightning_transport::RoutedCancel,
+    publishers: &mut HashMap<String, DeskOrderPublisher>,
+) -> Result<(), OrderReason> {
+    let symbol = lightning_transport::wire::instruments::symbol_of(req.instrument_id)
+        .ok_or(OrderReason::InvalidSymbol)?;
+    let publisher = unpack_str16(&symbol)
+        .and_then(|s| publishers.get_mut(s))
+        .ok_or(OrderReason::InvalidSymbol)?;
+    publisher.try_publish_cancel(&req.request()).map_err(publication_failure)
+}
+
 pub(crate) fn run_order_send(
     thread_name_send: String,
     oms_mode: bool,
@@ -95,9 +125,13 @@ pub(crate) fn run_order_send(
                         // Recorded from the placement meta on ACCEPTED.
                         None,
                     );
-                    match publish_matching_command(oms_mode, publisher, |publisher| {
+                    // A failed claim has not entered matching. Refuse it locally
+                    // instead of holding the shared sender on an unavailable symbol.
+                    match if oms_mode {
+                        publisher.try_publish_new_order(req)
+                    } else {
                         publisher.publish_new_order(req)
-                    }) {
+                    } {
                         Ok(()) => {
                             lightning_transport::trace::record(
                                 lightning_transport::trace::MS_OMS_ENGINE_SENT,
@@ -110,7 +144,7 @@ pub(crate) fn run_order_send(
                             if n == 1 || n % 10_000 == 0 {
                                 tracing::warn!(coid, sym, ?error, n, "local order publish failed");
                             }
-                            OrderReason::SystemBusy
+                            publication_failure(error)
                         }
                     }
                 }
@@ -226,17 +260,13 @@ pub(crate) fn run_order_send(
                         did_work = true;
                         None
                     }
-                    Err(error @ (TransportError::BackPressured | TransportError::Disconnected)) if oms_mode => {
+                    Err(TransportError::BackPressured) if oms_mode => {
                         pending_priority = Some(req);
-                        if !reported_priority_backpressure && matches!(error, TransportError::BackPressured) {
+                        if !reported_priority_backpressure {
                             tracing::warn!(order_id, sym, "OMS priority publication backpressured; keeping order for retry");
                             reported_priority_backpressure = true;
                         }
                         break;
-                    }
-                    Err(TransportError::Closed) if oms_mode => {
-                        tracing::error!(order_id, sym, "OMS priority publication to matching closed");
-                        std::process::exit(1);
                     }
                     Err(e) => {
                         tracing::error!(
@@ -462,24 +492,18 @@ pub(crate) fn run_order_send(
                     {
                         req.order_id = engine_order_id;
                     }
-                    let symbol_bytes =
-                        runtime_meta(&order_meta_cache, req.order_id).map(|m| m.symbol);
-                    let routed = if let Some(sym_bytes) = symbol_bytes {
-                        let sym_end = sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
-                        let sym = std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
-                        if let Some(pub_) = order_pubs.get_mut(sym) {
-                            let _ = pub_.publish_cancel(&req);
-                            true
-                        } else {
-                            false
-                        }
+                    let instrument = order_meta_cache.get(&{ req.order_id })
+                        .filter(|meta| meta.user_id == req.participant_id as i64)
+                        .map(|meta| lightning_transport::wire::instruments::id_of(&meta.symbol));
+                    if let Some(instrument_id) = instrument {
+                        submit_cancel(lightning_transport::RoutedCancel {
+                            order_id: req.order_id,
+                            participant_id: req.participant_id,
+                            response_stream_id: req.response_stream_id,
+                            instrument_id,
+                        }, &mut order_pubs, &user_tx);
                     } else {
-                        false
-                    };
-                    if !routed {
-                        for pub_ in order_pubs.values_mut() {
-                            let _ = pub_.publish_cancel(&req);
-                        }
+                        notify_cancel_rejected(&user_tx, req.participant_id, public_order_id, OrderReason::OrderNotLive);
                     }
                 }
                 CounterForwardMsg::WsFrame(_) => {}
@@ -559,68 +583,16 @@ pub(crate) fn run_order_send(
             }
             match cmd {
                 AeronCmd::NewOrder(req) => submit_local(&req, &mut order_pubs),
-                AeronCmd::Cancel(req) => {
-                    let symbol_bytes =
-                        runtime_meta(&order_meta_cache, req.order_id).map(|m| m.symbol);
-                    let routed = if let Some(sym_bytes) = symbol_bytes {
-                        let sym_end = sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
-                        let sym = std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
-                        if let Some(pub_) = order_pubs.get_mut(sym) {
-                            let _ = publish_matching_command(oms_mode, pub_, |publisher| {
-                                publisher.publish_cancel(&req)
-                            });
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if !routed {
-                        for pub_ in order_pubs.values_mut() {
-                            let _ = publish_matching_command(oms_mode, pub_, |publisher| {
-                                publisher.publish_cancel(&req)
-                            });
-                        }
-                    }
-                }
+                AeronCmd::Cancel(req) => submit_cancel(req, &mut order_pubs, &user_tx),
                 AeronCmd::BatchCancel(reqs) => {
                     for req in &reqs {
-                        let symbol_bytes =
-                            runtime_meta(&order_meta_cache, req.order_id).map(|m| m.symbol);
-                        let routed = if let Some(sym_bytes) = symbol_bytes {
-                            let sym_end = sym_bytes.iter().position(|&b| b == 0).unwrap_or(16);
-                            let sym = std::str::from_utf8(&sym_bytes[..sym_end]).unwrap_or("");
-                            if let Some(pub_) = order_pubs.get_mut(sym) {
-                                let _ = publish_matching_command(oms_mode, pub_, |publisher| {
-                                    publisher.publish_cancel(req)
-                                });
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !routed {
-                            for pub_ in order_pubs.values_mut() {
-                                let _ = publish_matching_command(oms_mode, pub_, |publisher| {
-                                    publisher.publish_cancel(req)
-                                });
-                            }
-                        }
+                        submit_cancel(*req, &mut order_pubs, &user_tx);
                     }
                 }
                 AeronCmd::LiquidationCancel(reqs) => {
                     for req in &reqs {
-                        let id = req.order_id;
-                        let Some(order) = runtime_meta(&order_meta_cache, id) else { continue };
-                        let Some(publisher) = unpack_str16(&order.symbol)
-                            .and_then(|symbol| order_pubs.get_mut(symbol)) else { continue };
-                        if let Err(TransportError::Closed) = publisher.try_publish_cancel(req) {
-                            tracing::error!(id, "OMS liquidation cancel publication closed");
-                            std::process::exit(1);
-                        }
+                        // Liquidation retries open orders on its next pass.
+                        let _ = publish_cancel(req, &mut order_pubs);
                     }
                 }
                 AeronCmd::BatchNewOrder(reqs) => {

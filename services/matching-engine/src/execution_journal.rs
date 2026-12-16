@@ -64,8 +64,19 @@ pub fn replay_matches(recorded: &[(i32, Vec<u8>)], produced: &[(i32, Vec<u8>)]) 
             .all(|((rec_stream, rec), (new_stream, new))| {
                 rec_stream == new_stream
                     && (rec == new
-                        || (*rec_stream != TRADE_STREAM && taker_trade_id_added(rec, new)))
+                        || (*rec_stream != TRADE_STREAM && (taker_trade_id_added(rec, new) || absent_cancel_upgraded(rec, new))))
             })
+}
+
+/// Prior to explicit cancel rejection, a missing order produced CANCELED(0).
+/// Only permit that exact historical frame and its corresponding new reply.
+fn absent_cancel_upgraded(recorded: &[u8], produced: &[u8]) -> bool {
+    let Some(old) = sbe::decode_order_update(recorded) else { return false };
+    let encode = |m: OrderUpdateMsg| Event::OrderUpdate(0, m.with_sequence(old.sequence)).encode().1;
+    recorded == encode(OrderUpdateMsg::cancelled(old.order_id, 0, old.participant_id, 0.0, old.timestamp))
+        && produced == encode(OrderUpdateMsg::cancel_rejected(
+            old.order_id, old.participant_id, lightning_model::OrderReason::OrderNotLive, old.timestamp,
+        ))
 }
 
 /// `new` is `recorded` (a TAKER_EXECUTION without a trade id) with its trade
@@ -187,6 +198,15 @@ mod tests {
             &[(TRADE_STREAM, taker(9).1)]
         ));
         assert!(!replay_matches(&old, &[taker(9), taker(10)]), "event count");
+    }
+
+    #[test]
+    fn replay_upgrades_only_absent_cancels_for_the_same_order() {
+        let old = update(OrderUpdateMsg::cancelled(7, 0, 9, 0.0, 1));
+        let reject = |id| update(OrderUpdateMsg::cancel_rejected(id, 9, lightning_model::OrderReason::OrderNotLive, 1));
+        assert!(replay_matches(&[old.clone()], &[reject(7)]));
+        assert!(!replay_matches(&[old], &[reject(8)]));
+        assert!(!replay_matches(&[update(OrderUpdateMsg::cancelled(7, 0, 9, 1.0, 1))], &[reject(7)]));
     }
 
     #[test]

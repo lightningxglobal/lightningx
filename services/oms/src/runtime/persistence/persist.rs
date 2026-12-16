@@ -388,27 +388,6 @@ pub(crate) fn publish_matching_trade_event(persist: &impl PersistSink, trade: &S
     );
 }
 
-pub(crate) fn publish_matching_command(
-    oms_mode: bool,
-    publisher: &mut DeskOrderPublisher,
-    mut publish: impl FnMut(&mut DeskOrderPublisher) -> Result<(), lightning_transport::TransportError>,
-) -> Result<(), lightning_transport::TransportError> {
-    use lightning_transport::TransportError;
-    loop {
-        match publish(publisher) {
-            Err(TransportError::BackPressured | TransportError::Disconnected) if oms_mode => {
-                publisher.do_work();
-                std::hint::spin_loop();
-            }
-            Err(TransportError::Closed) if oms_mode => {
-                tracing::error!("OMS publication to matching closed");
-                std::process::exit(1);
-            }
-            result => return result,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

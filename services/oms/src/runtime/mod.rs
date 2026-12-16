@@ -49,7 +49,7 @@ use live_market::*;
 use orders::*;
 pub(crate) use orders::{
     OrderRuntimeMeta, cancel_trigger, order_margin_by_user, order_meta_from_forward,
-    preload_open_orders, release_rejected_reservation,
+    preload_open_orders, release_rejected_reservation, remember_runtime_order,
 };
 use os::*;
 #[cfg(test)]
@@ -427,6 +427,7 @@ mod tests {
         assert!(!drained(), "reservation may be held before the order is registered");
         assert!(commands.is_empty());
 
+        let eth = lightning_transport::wire::instruments::ensure(&sym("ETH_USDT"));
         remember_runtime_order(&live, 40, user, 100.0, 1.0, Side::Sell, sym("ETH_USDT"), 20, TimeInForce::GTC, None);
         pending.insert(40, lightning_transport::OrderMeta {
             liq_price_ticks: 0,
@@ -438,6 +439,7 @@ mod tests {
         pending.remove(&40);
         assert!(!drained());
         let Some(AeronCmd::LiquidationCancel(batch)) = commands.pop() else { panic!("expected a liquidation cancel") };
+        assert_eq!(batch[0].instrument_id, eth);
         assert_eq!(batch.iter().map(|req| req.order_id).collect::<Vec<_>>(), vec![40]);
         assert_eq!(runtime_meta(&live, 40).unwrap().cancel_reason, Some(OrderReason::LiquidationCanceled));
         assert_eq!(engine.stored_account_view(user).unwrap().order_margin, 20);
@@ -794,7 +796,6 @@ mod tests {
                 packet,
                 state,
                 &reply,
-                |_| true,
                 lock,
             )
             .await,
@@ -876,7 +877,7 @@ mod tests {
                 let mut taken = false;
                 let lock = crate::gateway_link::user_state_lock(&locks, 7);
                 crate::entry::ws::handle_oms_order_traced(
-                    7, &packet, &state, &reply, |_| true, lock, 42, &mut taken,
+                    7, &packet, &state, &reply, lock, 42, &mut taken,
                 )
                 .await;
                 taken
@@ -1391,6 +1392,71 @@ mod tests {
 
     // ── Liquidation orders reserve no order margin ───────────────────────
     const LIQ_PRICE: f64 = 49_000.0;
+
+    #[tokio::test]
+    async fn cancel_rejection_reaches_orders_without_closing_or_releasing_margin() {
+        use lightning_transport::wire::ws_sbe;
+        let state = margin_state(7, 1_000);
+        state.seed_cancel_order(7, 10, "BTC_USDT");
+        state.risk_engine.check_and_reserve_margin(7, BUY_MARGIN).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        state.user_tx.register(7, tx);
+        let events = spawn_return(&state, state.live_orders.clone());
+        for (id, reason) in [(10, OrderReason::SystemBusy), (11, OrderReason::OrderNotLive)] {
+            events.send(OmsReturnEvent::order(OrderUpdateMsg::cancel_rejected(id, 7, reason, 1))).unwrap();
+            let (frame, order) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await.unwrap().unwrap();
+            assert_eq!(order, id);
+            assert_eq!(frame, ws_sbe::encode_cancel_rejected(id, reason));
+        }
+        assert!(state.live_orders.contains_key(&10));
+        assert!(!state.live_orders.contains_key(&11));
+        assert_eq!(order_margin(&state, 7), BUY_MARGIN);
+        assert!(drain_frames(&state).is_empty());
+    }
+
+    /// Run only against a disposable driver and an empty BTC-only matcher.
+    #[tokio::test]
+    #[ignore = "requires isolated OMS_CANCEL_TEST_AERON_DIR with BTC matcher and no ETH matcher"]
+    async fn disconnected_eth_does_not_block_btc_cancel_or_its_rejection() {
+        use lightning_transport::wire::ws_sbe;
+        let dir = std::env::var("OMS_CANCEL_TEST_AERON_DIR").unwrap();
+        let client = Arc::new(AeronClient::new(&dir).unwrap());
+        let mut state = margin_state(7, 1_000);
+        state.response_stream_id = 200;
+        let mut updates = DeskOrderUpdateSubscriber::new(client.clone(), "aeron:ipc", 200).unwrap();
+        let mut publishers = HashMap::new();
+        for (id, sym, stream) in [(10, "ETH_USDT", 10001), (20, "BTC_USDT", 10000)] {
+            state.seed_cancel_order(7, id, sym);
+            publishers.insert(sym.to_string(), DeskOrderPublisher::new(client.clone(), "aeron:ipc", stream).unwrap());
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        state.user_tx.register(7, tx);
+        let events = spawn_return(&state, state.live_orders.clone());
+        for id in [10, 20] {
+            let req = state.cancel_route(7, id).unwrap();
+            if id == 20 {
+                state.live_orders.remove(&20);
+            }
+            submit_cancel(req, &mut publishers, &state.user_tx);
+        }
+        assert_eq!(rx.try_recv().unwrap().0, ws_sbe::encode_cancel_rejected(10, OrderReason::EngineUnavailable));
+        let start = std::time::Instant::now();
+        loop {
+            updates.do_work();
+            if let Some(msg) = updates.poll() {
+                assert_eq!(msg.kind(), Some(OrderUpdateKind::CancelRejected));
+                assert_eq!({msg.order_id}, 20);
+                events.send(OmsReturnEvent::order(msg)).unwrap();
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(reply.0, ws_sbe::encode_cancel_rejected(20, OrderReason::OrderNotLive));
+        assert!(state.live_orders.contains_key(&10));
+        assert!(drain_frames(&state).is_empty());
+    }
 
     /// The return worker of the OMS binary, fed by the returned sender.
     fn spawn_return(
@@ -5177,6 +5243,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         counter_forward_tx: (!oms_mode).then_some(counter_forward_tx),
         liq_cmd_tx: Some(liq_cmd_tx),
         // Pre-sized so they do not rehash on the order threads (see hot_maps).
+        live_orders: open_order_meta.clone(),
         pending_meta: Arc::new(DashMap::with_capacity(hot_maps::PENDING_MAP_CAPACITY)),
         pending_orders: Arc::new(DashMap::with_capacity(hot_maps::PENDING_MAP_CAPACITY)),
         last_depth: Arc::new(DashMap::new()),
@@ -6058,12 +6125,10 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             config.shard_count == lightning_domain::counter_shard::counter_shard_count(),
             "OMS shard routing mismatch"
         );
-        let order_meta = open_order_meta.clone();
-        let is_owner = Arc::new(move |user, order| runtime_user_id(&order_meta, order) == user);
         // Transfers reach the workers through their management queues.
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
         crate::gateway_link::start(
-            config.clone(), state.clone(), is_owner, mgmt.clone(), persist_config.multi_partition(),
+            config.clone(), state.clone(), mgmt.clone(), persist_config.multi_partition(),
             catalog.as_mut().map(|c| std::mem::take(&mut c.workers)),
         ).await?;
         crate::mgmt::start(config, state, mgmt, database_url, marks)?;

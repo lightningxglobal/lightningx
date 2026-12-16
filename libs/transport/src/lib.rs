@@ -19,14 +19,34 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 // WS fast-path: Aeron command sent from async WS handler to Aeron spin thread
 // ============================================================================
 
+/// OMS-local route. The matching wire request stays unchanged.
+#[derive(Clone, Copy, Debug)]
+pub struct RoutedCancel {
+    pub order_id: u64,
+    pub participant_id: u64,
+    pub response_stream_id: i32,
+    pub instrument_id: u16,
+}
+
+impl RoutedCancel {
+    pub fn request(self) -> CancelOrderRequest {
+        CancelOrderRequest {
+            order_id: self.order_id,
+            participant_id: self.participant_id,
+            response_stream_id: self.response_stream_id,
+            _pad: [0; 4],
+        }
+    }
+}
+
 /// A command queued by the WS/REST handler for the Aeron spin thread to publish.
 pub enum AeronCmd {
     NewOrder(NewOrderRequest),
-    Cancel(CancelOrderRequest),
+    Cancel(RoutedCancel),
     /// Batch-cancel: all requests published in one tight loop inside the spin thread.
-    BatchCancel(smallvec::SmallVec<[CancelOrderRequest; 64]>),
+    BatchCancel(smallvec::SmallVec<[RoutedCancel; 64]>),
     /// One claim attempt per cancel. The liquidation task retries orders still open.
-    LiquidationCancel(smallvec::SmallVec<[CancelOrderRequest; 64]>),
+    LiquidationCancel(smallvec::SmallVec<[RoutedCancel; 64]>),
     /// Batch-new-order: all requests published in one tight loop so the engine
     /// processes the entire batch before the next depth snapshot fires (10ms).
     BatchNewOrder(smallvec::SmallVec<[NewOrderRequest; 32]>),
@@ -332,8 +352,7 @@ impl OrderUpdateMsg {
         }
     }
 
-    /// A cancel the engine refused without touching the book (sequencer overload): the order,
-    /// if it exists, is still live. Carries no engine sequence number.
+    /// Refusal of a cancellation, never a change to the original order's status.
     pub fn cancel_rejected(order_id: u64, participant_id: u64, reason: OrderReason, ts: u64) -> Self {
         Self { kind: OrderUpdateKind::CancelRejected.code(), order_id, ..Self::rejected(0, participant_id, reason, ts) }
     }

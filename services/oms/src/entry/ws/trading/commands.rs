@@ -7,10 +7,9 @@ pub(crate) async fn handle_oms_order(
     packet: &[u8],
     state: &AppState,
     personal_tx: &WsReplySender,
-    owns_order: impl Fn(u64) -> bool,
     user_lock: &crate::gateway_link::UserLock,
 ) -> Option<Vec<u8>> {
-    handle_oms_order_traced(user_id, packet, state, personal_tx, owns_order, user_lock, 0, &mut false).await
+    handle_oms_order_traced(user_id, packet, state, personal_tx, user_lock, 0, &mut false).await
 }
 
 /// `handle_oms_order` for a command that carries a latency-trace id. `trace_taken`
@@ -21,7 +20,6 @@ pub(crate) async fn handle_oms_order_traced(
     packet: &[u8],
     state: &AppState,
     personal_tx: &WsReplySender,
-    owns_order: impl Fn(u64) -> bool,
     user_lock: &crate::gateway_link::UserLock,
     trace_id: i64,
     trace_taken: &mut bool,
@@ -34,32 +32,10 @@ pub(crate) async fn handle_oms_order_traced(
         Some((1, text)) => std::str::from_utf8(text).ok().and_then(ClientMsg::parse),
         _ => None,
     };
-    let owned = |id: i64| u64::try_from(id).is_ok_and(&owns_order);
     match message {
-        Some(ClientMsg::CancelOrder { order_id }) if !owned(order_id) => {
-            Some(ws_sbe::encode_error("order not found"))
-        }
-        Some(ClientMsg::BatchCancel { mut order_ids }) => {
-            // A fill can race a cancel. Keep the other orders in their original order.
-            // Each JSON integer plus separator takes at least two bytes in a 64 KiB packet.
-            let mut rejected = Vec::new();
-            let mut index = 0u16;
-            order_ids.retain(|&id| {
-                let valid = owned(id);
-                if !valid {
-                    rejected.push(index);
-                }
-                index += 1;
-                valid
-            });
-            let submitted = batch_cancel_by_ids(user_id, &order_ids, state).await;
-            Some(ws_sbe::encode_batch_cancel_result(
-                submitted as u32,
-                &rejected,
-            ))
-        }
         Some(
             message @ (ClientMsg::PlaceOrder { .. }
+            | ClientMsg::BatchCancel { .. }
             | ClientMsg::CancelOrder { .. }
             | ClientMsg::PlaceOrders { .. }
             | ClientMsg::CancelAll
@@ -221,7 +197,6 @@ mod tests {
             &packet,
             state,
             &WsReplySender::Tokio(tx),
-            |id| matches!(id, 10 | 20),
             crate::gateway_link::user_state_lock(&locks, 7),
         )
         .await
@@ -229,8 +204,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admitted_cancel_keeps_its_route_after_a_concurrent_fill() {
+        let state = crate::entry::rest::test_state(7);
+        let btc = state.seed_cancel_order(7, 10, "BTC_USDT");
+        let eth = state.seed_cancel_order(7, 20, "ETH_USDT");
+        state.seed_cancel_order(8, 11, "BTC_USDT");
+        let reply = command(&state, r#"{"type":"batch_cancel","order_ids":[10,11,12,20]}"#).await;
+        assert_eq!(reply, ws_sbe::encode_batch_cancel_result(2, &[1, 2]));
+        state.live_orders.remove(&10);
+        let Some(AeronCmd::BatchCancel(batch)) = state.aeron_cmd_tx.pop() else { panic!() };
+        assert_eq!([batch[0].instrument_id, batch[1].instrument_id], [btc, eth]);
+        let reply = command(&state, r#"{"type":"cancel_order","order_id":10}"#).await;
+        assert_eq!(reply[0], ws_sbe::ERROR_MSG);
+        assert!(state.aeron_cmd_tx.is_empty());
+    }
+
+    #[tokio::test]
     async fn batch_cancel_forwards_only_active_owned_orders_in_input_order() {
         let state = crate::entry::rest::test_state(7);
+        state.seed_cancel_order(7, 10, "BTC_USDT");
+        state.seed_cancel_order(7, 20, "ETH_USDT");
         let queue = state.aeron_cmd_tx.clone();
         let reply = command(
             &state,
@@ -264,6 +257,8 @@ mod tests {
     #[tokio::test]
     async fn batch_cancel_preserves_valid_ack_and_never_queues_invalid_input() {
         let state = crate::entry::rest::test_state(7);
+        state.seed_cancel_order(7, 10, "BTC_USDT");
+        state.seed_cancel_order(7, 20, "ETH_USDT");
         let queue = state.aeron_cmd_tx.clone();
         let reply = command(&state, r#"{"type":"batch_cancel","order_ids":[11,12]}"#).await;
         assert_eq!(reply, [ws_sbe::BATCH_CANCEL_OK, 0, 0, 0, 0, 0, 0, 1, 0]);

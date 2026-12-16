@@ -164,8 +164,19 @@ pub(crate) fn run_return_recv(
             let _guard =
                 user_lock.map(|lock| lock.state.lock().expect("OMS user state lock poisoned"));
             let mut private = match event {
-                Some(OmsReturnEvent::Order(msg, _)) => {
+                Some(OmsReturnEvent::Order(mut msg, _)) => {
+                    // Recovery can retire an interrupted trigger that never reached the book.
+                    if msg.kind() == Some(OrderUpdateKind::CancelRejected)
+                        && msg.exact_reason == OrderReason::OrderNotLive.code()
+                    {
+                        let absent = OrderUpdateMsg::cancelled(msg.order_id, 0, msg.participant_id, 0.0, msg.timestamp);
+                        if !oms_ignores_unconfirmed_cancel(&order_meta_cache, &risk_engine, &absent) {
+                            msg = absent;
+                        }
+                    }
                     if oms_ignores_unconfirmed_cancel(&order_meta_cache, &risk_engine, &msg) {
+                        // Older matchers reported a missing order as a zero-quantity cancel.
+                        notify_cancel_rejected(&user_tx, msg.participant_id, msg.order_id, OrderReason::OrderNotLive);
                         did_work = true;
                         None
                     } else if oms_cancel_waits_for_fill(&order_meta_cache, &msg) {
@@ -233,9 +244,8 @@ pub(crate) fn run_return_recv(
                     continue;
                 };
                 if kind == OrderUpdateKind::CancelRejected {
-                    // The engine refused the cancel before sequencing it: the order is unchanged
-                    // and still live, so there is no state to apply; the user may cancel again.
-                    tracing::warn!("cancel of order {order_id} refused by the engine (reason code {})", { msg.exact_reason });
+                    let reason = OrderReason::from_code(msg.exact_reason).unwrap_or(OrderReason::SystemBusy);
+                    notify_cancel_rejected(&user_tx, participant_id, order_id, reason);
                     continue;
                 }
                 // The engine publishes a boot close on every response stream.

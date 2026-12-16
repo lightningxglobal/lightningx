@@ -88,9 +88,8 @@ mod tests {
         use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
         let state = crate::entry::rest::test_state(7);
         state.db.close().await;
-        let owner: std::sync::Arc<dyn Fn(i64, u64) -> bool + Send + Sync> =
-            std::sync::Arc::new(|user, order| (user, order) == (7, 42));
-        let mut app = rest_router(state.clone()).layer(axum::Extension(owner));
+        let btc = state.seed_cancel_order(7, 42, "BTC_USDT");
+        let mut app = rest_router(state.clone());
         for id in [42, 43] {
             let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
             let req = axum::http::Request::delete(format!("/api/orders?order_id={id}"))
@@ -101,7 +100,7 @@ mod tests {
                 let Some(lightning_transport::AeronCmd::Cancel(cancel)) = state.aeron_cmd_tx.pop() else {
                     panic!("expected a cancel");
                 };
-                assert_eq!((cancel.order_id, cancel.participant_id), (42, 7));
+                assert_eq!((cancel.order_id, cancel.participant_id, cancel.instrument_id), (42, 7, btc));
             } else {
                 assert_ne!(response.status(), StatusCode::ACCEPTED);
                 assert!(state.aeron_cmd_tx.is_empty());
@@ -331,9 +330,13 @@ mod tests {
         .execute(&pg)
         .await
         .unwrap();
-        let pg_state = |uid: i64| AppState {
-            db: Arc::new(pg.clone()),
-            ..crate::entry::rest::test_state(uid)
+        let pg_state = |uid: i64| {
+            let state = AppState {
+                db: Arc::new(pg.clone()),
+                ..crate::entry::rest::test_state(uid)
+            };
+            state.seed_cancel_order(user, live as u64, "BTC_USDT");
+            state
         };
         // "Another user" must be one no test creates: user + 1 is the next
         // serial id, which a test running concurrently can own, orders and all.

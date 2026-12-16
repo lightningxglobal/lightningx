@@ -231,8 +231,8 @@ sequenceDiagram
 | `POST auth/sessions/revoke` | 密码、动态码和 device_id | 撤销指定会话 |
 | `POST auth/sessions/revoke-others` | 密码、动态码 | 保留当前 SID，撤销其余会话 |
 | `POST auth/logout-all` | 密码、动态码 | 所有会话及 API Key 一并撤销 |
-| `POST api-keys` | 密码，含 transfer 权限时另需动态码或恢复码 | 创建绑定当前交易账户的密钥。只读账户不能创建 |
-| `DELETE api-keys?key_id=…` | 撤销有效 transfer 密钥时另需动态码或恢复码 | 禁用该密钥并传播撤销状态 |
+| `POST api-keys` | 当前密码和六位动态码，所有权限均须先绑定验证器，不接受恢复码 | 创建绑定当前交易账户的密钥。只读账户不能创建 |
+| `DELETE api-keys?key_id=…` | 主动撤销任意有效密钥需要六位动态码，不接受恢复码 | 禁用该密钥并传播撤销状态 |
 
 **注意两个边界。** 启用或禁用 TOTP 会保留当前 SID，不自动撤销全部 API Key。换邮箱的 24 小时限制是变更间隔，与提现冷却是两个字段。自冻、管理员冻结也分别存储，解除其中一个不会清除另一个。
 

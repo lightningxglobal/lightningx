@@ -56,7 +56,7 @@ export interface CreateApiKeyInput {
   ipAllowlist: readonly string[]
   label: string
   password: string
-  /** 账户开了验证器且范围含划转时要带（验证码或恢复码）。 */
+  /** 创建任何权限的密钥都需要六位动态码。 */
   totp?: string
 }
 
@@ -82,7 +82,7 @@ export async function listApiKeys(token: string): Promise<ApiKey[]> {
   return (keys as unknown[]).map(apiKeyFromWire)
 }
 
-/** 撤销（幂等）。被撤销的 Key 含划转范围且账户开了验证器时要带 totp。 */
+/** 撤销（幂等）。主动撤销有效密钥需要六位动态码。 */
 export async function revokeApiKey(token: string, keyId: string, totp?: string): Promise<void> {
   const path = `${V1}/api-keys?key_id=${encodeURIComponent(keyId)}`
   await request('DELETE', path, totp === undefined || totp === '' ? { token } : { token, body: { totp } })

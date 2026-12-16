@@ -384,7 +384,7 @@ const en: typeof zhHant = {
       duplicate: 'The IP allowlist has a duplicate entry',
       tooMany: 'The IP allowlist holds at most 20 entries',
     },
-    totpHint: 'Required when the permissions include transfer and the account has two-step verification on (a code or a recovery code).',
+    totpHint: 'Enter a fresh six-digit code from your authenticator app. Set it up in Security first.',
     create: 'Create key',
     created: 'API key created',
     createdNoId: 'API key created (the response carried no key ID; check the list).',

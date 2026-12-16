@@ -84,8 +84,10 @@ def verify(base, secret, token, uid, sql, call, port):
     selected=call('POST','auth/refresh',dict(account_id=child),main)['token']
     call('POST','auth/refresh',dict(account_id=fund_id),main,404)
     import base64, secrets
+    from public_keys import key_authenticator
+    next_code = key_authenticator(call, sql, main, principal['password'], owner)
     call('POST','api-keys',dict(public_key=base64.b64encode(secrets.token_bytes(32)).decode(),
-         scope=['read'],password=principal['password']),selected,operation='compliance')
+         scope=['read'],password=principal['password'],totp=next_code()),selected,operation='compliance')
     first, second = Ws('127.0.0.1', port), Ws('127.0.0.1', port)
     with closing(first.sock), closing(second.sock):
         for ws,auth in [(first,main),(second,selected)]:

@@ -52,7 +52,7 @@
 Use a session JWT for GET/POST/DELETE `/api/pri/v1/api-keys`. POST requires
 Idempotency-Key, password, public_key (32 bytes in standard base64), scope
 (read, trade, transfer), optional label and ip_allowlist (up to 20 aligned IPv4 CIDRs).
-DELETE takes ?key_id=... . Supply totp in JSON for transfer keys when MFA is on.
+DELETE takes ?key_id=... . Both creation and active key revocation require a fresh six-digit totp in JSON for every scope. Enroll an authenticator first. Recovery codes are not accepted.
 Private keys stay on the client. Keys expire after 180 days.
 
 Send X-Access-Key, X-Access-Timestamp (UTC YYYY-MM-DDTHH:mm:ss.sssZ within 30s)

@@ -80,9 +80,7 @@ pub async fn create(
         id
     } else {
         tx = sessions::prove(tx, a.uid, r.password).await?;
-        if r.scope.iter().any(|v| v == "transfer") {
-            tx = totp::check(tx, a.uid, &r.totp, totp::Proof::OrRecovery).await?
-        }
+        tx = totp::check(tx, a.uid, &r.totp, totp::Proof::Required).await?;
         let id = data_encoding::HEXLOWER.encode(&uuid::Uuid::new_v4().as_bytes()[..12]);
         sqlx::query("INSERT INTO account_public_keys(key_id,user_id,public_key,scope,ip_allowlist,label,trading_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
  .bind(&id).bind(a.uid).bind(pk).bind(r.scope).bind(r.ip_allowlist).bind(r.label).bind(a.trading).execute(&mut *tx).await?;
@@ -118,18 +116,17 @@ pub async fn revoke(
     body: Option<Json<Code>>,
 ) -> Result<Json<Value>> {
     let (a, mut tx) = authorize(&s.db, &h).await?;
-    let(transfer,active):(bool,bool)=sqlx::query_as("SELECT 'transfer'=ANY(scope),revoked_at IS NULL FROM account_public_keys WHERE user_id=$1 AND key_id=$2")
- .bind(a.uid).bind(&id.key_id).fetch_optional(&mut *tx).await?.ok_or(Failure::NotFound)?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NULL FROM account_public_keys WHERE user_id=$1 AND key_id=$2",
+    )
+    .bind(a.uid)
+    .bind(&id.key_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Failure::NotFound)?;
     if active {
-        if transfer {
-            tx = totp::check(
-                tx,
-                a.uid,
-                &body.map(|v| v.0.totp).unwrap_or_default(),
-                totp::Proof::OrRecovery,
-            )
-            .await?
-        }
+        let code = body.map(|v| v.0.totp).unwrap_or_default();
+        tx = totp::check(tx, a.uid, &code, totp::Proof::Required).await?;
         disable(&mut tx, a.uid, Some(&id.key_id)).await?;
         audit(&mut tx, a.uid, "key_revoked").await?;
     }

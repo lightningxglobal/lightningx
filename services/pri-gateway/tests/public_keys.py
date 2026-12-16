@@ -8,9 +8,26 @@ from subprocess import check_output
 from time import perf_counter_ns
 
 from check_ws_login_after_account_register import Ws
+from second_factor import pin
+
+
+def key_authenticator(call, sql, token, password, uid):
+    # Isolated fixture: enable a real encrypted seed without changing withdrawal cooldowns.
+    sql(f"UPDATE users SET email_verified_at=now() WHERE id={uid}")
+    seed = call('POST', 'auth/totp/enroll', dict(password=password), token)['seed']
+    sql(f"UPDATE account_totp SET enabled=true WHERE user_id={uid}")
+
+    def next_code():
+        sql(f"UPDATE account_totp SET last_step=-1 WHERE user_id={uid}")
+        return pin(seed)
+    return next_code
 
 
 def verify(root, call, token, stranger, password, order, port, sql):
+    uid = int(call('GET', 'user/profile', token=token)['id'])
+    unbound = dict(public_key=b64encode(bytes(range(32))).decode(), scope=['read'], password=password, totp='123456')
+    call('POST', 'api-keys', unbound, token, 401, operation='unbound')
+    next_code = key_authenticator(call, sql, token, password, uid)
     private = root / 'private.pem'
     payload = root / 'signed.bin'
 
@@ -18,7 +35,10 @@ def verify(root, call, token, stranger, password, order, port, sql):
         check_output(['openssl', 'genpkey', '-algorithm', 'ED25519', '-out', private])
         public = check_output(['openssl', 'pkey', '-in', private, '-pubout', '-outform', 'DER'])[-32:]
         data = dict(public_key=b64encode(public).decode(), scope=scopes, password=password, ip_allowlist=[ip])
+        call('POST', 'api-keys', data, token, 401, operation=op)
+        data['totp'] = next_code()
         result = call('POST', 'api-keys', data, token, operation=op)
+        call('DELETE', 'api-keys?key_id=' + result['key_id'], dict(totp=data['totp']), token, 401, alternate=True)
         assert call('POST', 'api-keys', data, token, operation=op) == result
         assert len(result['key_id']) == 24 and len(result['public_key_fingerprint']) == 32
         assert result in call('GET', 'api-keys', token=token)['keys']
@@ -61,6 +81,8 @@ def verify(root, call, token, stranger, password, order, port, sql):
         assert ws.wait_for({4, 5, 6, 13})[0] in (4, 13)
         route = 'api-keys?key_id=' + key
         call('DELETE', route, {}, stranger, 404)
+        call('DELETE', route, {}, token, 401)
+        call('DELETE', route, dict(totp=next_code()), token)
         call('DELETE', route, {}, token)
         ws.sock.settimeout(5)
         assert ws.sock.recv(1) == b''
@@ -78,4 +100,8 @@ def verify(root, call, token, stranger, password, order, port, sql):
     token = call('POST', 'auth/refresh', dict(account_id=call('GET','subaccounts',token=token)['accounts'][0]['account_id']),token)['token']
     key = create(['trade', 'read'], 'main-trade')
     assert call('POST', 'orders', order, signed=sign('orders', 'POST', order))['order_id']
+    sql(f"DELETE FROM account_totp WHERE user_id={uid}")
+    sql(f"UPDATE users SET email_verified_at=NULL WHERE id={uid}")
+    call('DELETE', 'api-keys?key_id=' + key, dict(totp='123456'), token, 401)
+    print('API key TOTP required for every scope, cross-gateway replay denied', flush=True)
     print('Ed25519 REST, scope, peer IP, replay, WS and revocation passed', flush=True)

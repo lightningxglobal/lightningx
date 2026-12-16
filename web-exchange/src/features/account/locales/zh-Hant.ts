@@ -382,7 +382,7 @@ export default {
       duplicate: 'IP 白名單有重複項目',
       tooMany: 'IP 白名單最多 20 項',
     },
-    totpHint: '範圍含劃轉且帳戶已開啟兩步驟驗證時必填（驗證碼或復原碼）。',
+    totpHint: '需先在安全中心添加 Google Authenticator，再填入六位 PIN。',
     create: '建立金鑰',
     created: 'API 金鑰已建立',
     createdNoId: '金鑰已建立（伺服器應答沒有帶金鑰編號，請到清單確認）。',

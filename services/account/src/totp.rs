@@ -128,6 +128,7 @@ async fn generate(tx: &mut Tx, uid: i64) -> Result<Vec<String>> {
 pub enum Proof {
     Pending,
     Current,
+    Required,
     OrRecovery,
 }
 
@@ -142,10 +143,11 @@ pub async fn check(mut tx: Tx, uid: i64, code: &str, proof: Proof) -> Result<Tx>
     .fetch_optional(&mut *tx)
     .await?;
     let Some((encrypted, last, locked)) = row else {
-        if proof == Proof::Pending {
-            return Err(Failure::Input);
-        }
-        return Ok(tx);
+        return match proof {
+            Proof::Pending => Err(Failure::Input),
+            Proof::Required => Err(Failure::Unauthorized),
+            Proof::Current | Proof::OrRecovery => Ok(tx),
+        };
     };
     if locked || code.is_empty() {
         return Err(Failure::Unauthorized);

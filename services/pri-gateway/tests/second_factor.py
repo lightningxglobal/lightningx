@@ -91,6 +91,10 @@ def verify_factors(call, sql, messages, credential, address, password, local):
     enabled = call('POST', 'auth/totp/confirm', dict(proof, email_code=otp, code=code), token)
     codes = enabled['recovery_codes']
     assert len(set(codes)) == 10
+    key = dict(public_key=base64.b64encode(bytes(range(32))).decode(), scope=['trade'],
+               password=password, totp=codes[0])
+    call('POST', 'api-keys', key, token, 401, operation='recovery-not-allowed')
+    assert call('GET', 'auth/recovery-codes', token=token)['remaining'] == 10
     ticket = call('POST', 'auth/google', credential())
     assert ticket['factor'] == 'totp' and 'token' not in ticket
     call('POST', mfa, dict(ticket=ticket['ticket'], code=code), expected=401)

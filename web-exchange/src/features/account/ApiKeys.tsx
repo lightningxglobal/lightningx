@@ -11,7 +11,7 @@ import { useBreakpoint } from '../../shared/hooks/useBreakpoint'
 import { useForm } from '../../shared/hooks/useForm'
 import { usePageTitle } from '../../shared/hooks/usePageTitle'
 import { Button, Checkbox, ConfirmDialog, DataTable, ErrorNotice, Icon, LocalTime, Notice, Tabs, Tag, TextInput, UnavailableState, type Column } from '../../shared/ui'
-import { LockDialog, OnceSecret, OTP_RE, RECOVERY_RE, useDialogLock, useScenario, useToken } from './common'
+import { LockDialog, OnceSecret, OTP_RE, useDialogLock, useScenario, useToken } from './common'
 import { ed25519Supported, generateEd25519, PUBLIC_KEY_RE, type GeneratedKeyPair } from './keygen'
 import { MockHint } from './mock'
 
@@ -60,12 +60,12 @@ function CreateBody({ token, onCreated, onClose }: { token: string; onCreated: (
       const ips = normalizeAllowlist(v.ips)
       if (!ips.ok) e.ips = t(`keys.ip.${ips.error}`)
       if (v.password === '') e.password = t('validate.required')
-      if (v.totp !== '' && !OTP_RE.test(v.totp) && !RECOVERY_RE.test(v.totp)) e.totp = t('validate.codeFormat')
+      if (!OTP_RE.test(v.totp)) e.totp = v.totp === '' ? t('validate.required') : t('validate.otpFormat')
       return e
     },
     submit: async (v, idempotencyKey) => {
       const scope = API_KEY_SCOPES.filter((s: ApiKeyScope) => v[s])
-      const key = await createApiKey(token, { publicKey: v.publicKey.trim(), scope, ipAllowlist: (() => { const r = normalizeAllowlist(v.ips); return r.ok ? r.list : [] })(), label: v.label, password: v.password, ...(v.totp === '' ? {} : { totp: v.totp }) }, idempotencyKey)
+      const key = await createApiKey(token, { publicKey: v.publicKey.trim(), scope, ipAllowlist: (() => { const r = normalizeAllowlist(v.ips); return r.ok ? r.list : [] })(), label: v.label, password: v.password, totp: v.totp }, idempotencyKey)
       setCreated({ key, privateKeyPem: v.mode === 'generate' ? (pair?.privateKeyPem ?? null) : null })
       setPair(null)
       onCreated()
@@ -123,7 +123,7 @@ function CreateBody({ token, onCreated, onClose }: { token: string; onCreated: (
       </fieldset>
       <TextInput label={`${t('keys.ips')} (${t('field.optional')})`} hint={t('keys.ipsHint')} value={form.values.ips} onChange={(e) => form.set({ ips: e.target.value })} error={form.showErrors ? form.errors.ips : undefined} autoComplete="off" />
       <TextInput label={t('field.password')} type="password" autoComplete="current-password" value={form.values.password} onChange={(e) => form.set({ password: e.target.value })} error={form.showErrors ? form.errors.password : undefined} />
-      {form.values.transfer && <TextInput label={`${t('field.totp')} (${t('field.optional')})`} hint={t('keys.totpHint')} autoComplete="one-time-code" value={form.values.totp} onChange={(e) => form.set({ totp: e.target.value })} error={form.showErrors ? form.errors.totp : undefined} />}
+      <TextInput label={t('field.totp')} inputMode="numeric" hint={t('keys.totpHint')} autoComplete="one-time-code" value={form.values.totp} onChange={(e) => form.set({ totp: e.target.value })} error={form.showErrors ? form.errors.totp : undefined} />
       {failure !== null && (isNotEnabled(failure) ? <UnavailableState /> : <ErrorNotice error={failure} {...(scenarioText === undefined ? {} : { scenario: scenarioText })} />)}
       <div className="acct-actions acct-actions-end">
         <Button disabled={form.pending} onClick={onClose}>{tc('action.cancel')}</Button>
@@ -144,10 +144,12 @@ export function ApiKeysPage() {
   const [creating, setCreating] = useState(false)
   const [revoking, setRevoking] = useState<ApiKey | null>(null)
   const [revokeTotp, setRevokeTotp] = useState('')
+  const [invalidCode, setInvalidCode] = useState(false)
   const [revokeError, setRevokeError] = useState<unknown>(null)
   const [revoke, revokingNow] = useAsyncAction(async () => {
     if (token === null || revoking === null) return
     setRevokeError(null)
+    if (!OTP_RE.test(revokeTotp)) { setInvalidCode(true); return }
     try {
       await revokeApiKey(token, revoking.keyId, revokeTotp)
       setRevoking(null)
@@ -159,7 +161,7 @@ export function ApiKeysPage() {
   })
   if (token === null) return null
 
-  const askRevoke = (k: ApiKey) => { setRevokeError(null); setRevokeTotp(''); setRevoking(k) }
+  const askRevoke = (k: ApiKey) => { setInvalidCode(false); setRevokeError(null); setRevokeTotp(''); setRevoking(k) }
   const scopes = (k: ApiKey) => <span className="acct-tags">{k.scope.map((s) => <Tag key={s} tone={s === 'transfer' ? 'warn' : s === 'trade' ? 'accent' : 'neutral'}>{t(`keys.scope.${s}`)}</Tag>)}</span>
   const ips = (k: ApiKey) => (k.ipAllowlist.length === 0 ? t('keys.anyIp') : k.ipAllowlist.join(', '))
   const statusTag = (k: ApiKey) => (k.revoked ? <Tag tone="neutral">{t('keys.revoked')}</Tag> : <Tag tone="ok">{t('keys.active')}</Tag>)
@@ -230,9 +232,9 @@ export function ApiKeysPage() {
         onConfirm={() => void revoke()}
       >
         <p>{t('keys.revokeBody', { id: revoking?.keyId ?? '' })}</p>
-        {revoking?.scope.includes('transfer') === true && (
-          <TextInput label={`${t('field.totp')} (${t('field.optional')})`} hint={t('keys.totpHint')} autoComplete="one-time-code" value={revokeTotp} onChange={(e) => setRevokeTotp(e.target.value)} />
-        )}
+        <TextInput label={t('field.totp')} hint={t('keys.totpHint')} inputMode="numeric" autoComplete="one-time-code"
+          value={revokeTotp} onChange={(e) => { setInvalidCode(false); setRevokeTotp(e.target.value) }}
+          error={invalidCode ? t(revokeTotp === '' ? 'validate.required' : 'validate.otpFormat') : undefined} />
         {revokeError !== null && <ErrorNotice error={revokeError} {...(scenario(revokeError) === undefined ? {} : { scenario: scenario(revokeError) as string })} />}
       </ConfirmDialog>
     </main>

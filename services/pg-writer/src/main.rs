@@ -14,9 +14,10 @@
 //! Environment:
 //!   DATABASE_URL    postgres://user:password@127.0.0.1:5432/mydb
 //!   AERON_DIR       /tmp/aeron (macOS default) or /dev/shm/aeron (Linux)
-//!   PG_WRITER_BATCH        max frames buffered before forced flush (default 256)
+//!   PG_WRITER_PARALLEL     parallel writers capped by pool size    (default 8)
+//!   PG_WRITER_BATCH        frames per writer for the flush trigger (default 2500)
 //!   PG_WRITER_FLUSH_MS     time-based flush ceiling in ms        (default 50)
-//!   PG_WRITER_MAX_CONNS    sqlx pool size                        (default 8)
+//!   PG_WRITER_MAX_CONNS    sqlx pool size                        (default 16)
 //!
 //! Runs alongside the existing desk-server DB worker — applies are
 //! idempotent (INSERT ON CONFLICT / WHERE id = ANY) so dual-write is safe
@@ -46,15 +47,9 @@ async fn main() -> anyhow::Result<()> {
     let config = redpandalink::persist::Config::load()?;
     let pg_url = db::database_url_from_env().context("DATABASE_URL must be set")?;
     let max_conns: u32 = parse_env_u32("PG_WRITER_MAX_CONNS", 16);
-    // Bigger batches amortize the per-flush PG round-trip cost. UNNEST
-    // INSERT scales linearly per row, so 5 000-row batches take ~100-200 ms
-    // on commodity PG vs ~20-50 ms for 256-row batches — but cut flush rate
-    // from ~312/s to ~16/s, lifting effective throughput.
-    let max_batch: usize = parse_env_u32("PG_WRITER_BATCH", 5_000) as usize;
-    // Parallel writers, each with its own connection and transaction.
-    let writers = parse_env_u32("PG_WRITER_PARALLEL", 4).clamp(1, max_conns.max(1)) as usize;
-    // PG_WRITER_BATCH is per writer: frames spread evenly over the lanes, so
-    // the size trigger scales with their number.
+    // Keep the default flush trigger at 20,000 frames across eight transactions.
+    let max_batch = parse_env_u32("PG_WRITER_BATCH", 2_500) as usize;
+    let writers = parse_env_u32("PG_WRITER_PARALLEL", 8).clamp(1, max_conns.max(1)) as usize;
     let max_batch = max_batch * writers;
     let flush_ms: u64 = parse_env_u32("PG_WRITER_FLUSH_MS", 50) as u64;
     // Keep the bridge bounded. When it is full, let Aeron retain unread

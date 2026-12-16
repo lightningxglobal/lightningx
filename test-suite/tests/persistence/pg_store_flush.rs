@@ -904,6 +904,53 @@ async fn duplicate_client_order_id_does_not_wedge_the_lane() {
 }
 
 #[tokio::test]
+async fn recent_client_id_blocks_only_another_order_of_the_same_user() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let owner = make_user(&pg).await.unwrap();
+    let other = make_user(&pg).await.unwrap();
+    let original = order_id(owner, 1);
+    let duplicate = order_id(owner, 2);
+    let independent = order_id(other, 1);
+    let frame = |id, user| {
+        PersistFrame::order_upsert_v2(with_client_order_id(upsert_payload(id, user, OPEN), "K"))
+    };
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&frame(original, owner)));
+    assert!(batch.push(&fill(original, 0, CANCELED, OrderReason::UserCanceled.code())));
+    batch.flush(&pg).await.unwrap();
+
+    assert!(batch.push(&frame(original, owner)));
+    batch.flush(&pg).await.unwrap();
+    assert_eq!(batch.coid_conflicts, 0);
+
+    assert!(batch.push(&frame(duplicate, owner)));
+    assert!(batch.push(&frame(independent, other)));
+    batch.flush(&pg).await.unwrap();
+    assert_eq!(batch.coid_conflicts, 1);
+    let rows: Vec<(i64, i16, Option<String>)> = sqlx::query_as(
+        "SELECT id, status, client_order_id FROM orders WHERE user_id IN ($1, $2) ORDER BY id",
+    )
+    .bind(owner)
+    .bind(other)
+    .fetch_all(&pg)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (original, CANCELED.into(), Some("K".into())),
+            (duplicate, OPEN.into(), None),
+            (independent, OPEN.into(), Some("K".into())),
+        ]
+    );
+    cleanup(&pg, owner).await;
+    cleanup(&pg, other).await;
+}
+
+#[tokio::test]
 async fn account_set_is_refused_and_changes_nothing() {
     let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");

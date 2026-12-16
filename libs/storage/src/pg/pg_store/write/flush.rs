@@ -212,12 +212,18 @@ async fn clear_taken_client_ids(
     if coids.iter().all(Option::is_none) {
         return Ok(0);
     }
+    // Keep both lookups correlated. Joining the combined tiers can scan
+    // and sort the entire recent history for a single incoming batch.
     let taken: std::collections::HashSet<i64> = sqlx::query_scalar(
         "SELECT t.id
            FROM UNNEST($1::bigint[], $2::bigint[], $3::varchar[]) AS t(id, user_id, coid)
-           JOIN (SELECT user_id, id, client_order_id FROM orders_active
-                  UNION ALL SELECT user_id, id, client_order_id FROM orders_recent) o
-             ON o.user_id = t.user_id AND o.client_order_id = t.coid AND o.id <> t.id",
+          WHERE t.coid IS NOT NULL AND EXISTS (
+              SELECT 1 FROM orders_active o
+               WHERE o.user_id = t.user_id AND o.client_order_id = t.coid AND o.id <> t.id
+              UNION ALL
+              SELECT 1 FROM orders_recent o
+               WHERE o.user_id = t.user_id AND o.client_order_id = t.coid AND o.id <> t.id
+          )",
     )
     .bind(ids)
     .bind(user_ids)

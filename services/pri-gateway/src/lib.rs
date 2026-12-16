@@ -1,6 +1,7 @@
 //! Public trading gateway runtime.
 
 mod aeron_io;
+mod batch_metrics;
 mod catalog;
 mod mgmt_client;
 mod rest;
@@ -49,6 +50,7 @@ const REPLY_BATCH_BYTES: usize = 64 * 1024;
 
 pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Result<()> {
     let shards = OmsShardMap::new(shard_count)?;
+    batch_metrics::start(id);
     let mgmt = mgmt_client::MgmtClient::from_env(shard_count)?.map(Arc::new);
     if mgmt.is_none() {
         tracing::warn!(target: LOG_TARGET, "GATEWAY_OMS_MGMT_TARGETS unset; transfer routes answer 503");

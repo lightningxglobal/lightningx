@@ -5,6 +5,7 @@ impl From<Vec<u8>> for Reply {
     fn from(payload: Vec<u8>) -> Self {
         Self {
             payload: payload.into(),
+            request_id: 0,
             trace_id: 0,
         }
     }
@@ -25,6 +26,7 @@ fn replies_in_one_write_keep_distinct_endpoints_in_either_order() {
             &mut ids,
             &Reply {
                 payload: vec![ty].into(),
+                request_id: 0,
                 trace_id: 42,
             },
             true,
@@ -122,6 +124,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
         };
         let connection = gateway.next_connection.fetch_add(1, Ordering::Relaxed);
         let mut request = 1;
+        let batch_clock = batch_metrics::clock();
         let mut user = None;
         let mut channels = 0;
         let (tx, mut rx) = mpsc::channel::<Reply>(REPLY_CAPACITY);
@@ -143,6 +146,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
             let mut write_replies = tokio::spawn(async move {
                 let mut batch = Vec::with_capacity(REPLY_BATCH_BYTES);
                 let mut traced = Vec::new();
+                let mut acks = batch_metrics::WriteBatch::default();
                 loop {
                     batch.clear();
                     traced.clear();
@@ -165,18 +169,21 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                         },
                         message = rx.recv() => {
                             let Some(reply) = message else { break };
+                            if batch_clock.is_some() { acks.note(reply.request_id, &reply.payload); }
                             note_trace(&mut traced, &reply, trace::order_timings());
                             push_frame(&mut batch, WsFrame::binary(reply.payload.as_ref().into()));
                             while batch.len() < REPLY_BATCH_BYTES {
                                 let Ok(reply) = rx.try_recv() else { break };
+                                if batch_clock.is_some() { acks.note(reply.request_id, &reply.payload); }
                                 note_trace(&mut traced, &reply, trace::order_timings());
                                 push_frame(&mut batch, WsFrame::binary(reply.payload.as_ref().into()));
                             }
                         }
                     }
                     writer.write_all(&batch).await?;
-                    if !traced.is_empty() {
-                        let written = trace::timestamp();
+                    let written = (!traced.is_empty()).then(trace::timestamp);
+                    acks.written(batch_clock);
+                    if let Some(written) = written {
                         for &(point, id) in &traced {
                             trace::record_at(point, id, written);
                         }
@@ -256,7 +263,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                     tx.send(ack.into()).await?;
                                     continue;
                                 }
-                                request += 1;
+                                request = batch_metrics::next_id(request, batch_clock);
                                 let trace_id = new_trace_id(gateway.id);
                                 trace::record(trace::MS_GW_WS_RECV, trace_id);
                                 if frame.payload.len() < MAX_PAYLOAD && gateway.admission.load().as_ref().is_some_and(|gate| {

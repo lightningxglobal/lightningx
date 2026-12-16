@@ -201,7 +201,7 @@ impl Gateway {
             } else {
                 payload.clone()
             };
-            self.deliver(id, user, private, trace);
+            self.deliver(id, user, private, 0, trace);
         }
     }
 

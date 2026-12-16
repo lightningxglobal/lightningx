@@ -11,6 +11,7 @@ pub(super) struct Command {
 
 /// A frame queued for one WebSocket, with the trace id of the request it answers.
 pub(super) struct Reply {
+    pub(super) request_id: u64,
     pub(super) payload: axum::body::Bytes,
     pub(super) trace_id: i64,
 }
@@ -84,11 +85,12 @@ impl Gateway {
             route.connection_id(),
             route.user_id(),
             payload.into(),
+            route.request_id(),
             trace_id,
         );
     }
 
-    pub(super) fn deliver(&self, id: u64, user: i64, payload: axum::body::Bytes, trace_id: i64) {
+    pub(super) fn deliver(&self, id: u64, user: i64, payload: axum::body::Bytes, request_id: u64, trace_id: i64) {
         let remove = self.connections.get(&id).is_some_and(|connection| {
             if connection.user_id != user {
                 return false;
@@ -98,7 +100,7 @@ impl Gateway {
             if trace_id != 0 && !(trace::order_timings() && payload.first() == Some(&ws_sbe::ORDER_SUBMITTED)) {
                 trace::record(trace::MS_GW_REPLY_QUEUED, trace_id);
             }
-            match connection.outgoing.try_send(Reply { payload, trace_id }) {
+            match connection.outgoing.try_send(Reply { payload, trace_id, request_id }) {
                 Ok(()) => false,
                 Err(mpsc::error::TrySendError::Closed(_)) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {

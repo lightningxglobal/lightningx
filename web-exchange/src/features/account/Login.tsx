@@ -1,3 +1,4 @@
+import { GoogleButton } from './GoogleButton'
 import { grant, read, rust } from '../../api/rust/http'
 import { useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -109,7 +110,11 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
     setPending(true)
     try {
       if (rust) {
-        finish(grant(await read('auth/'+mode,undefined,{email:name,password})),name)
+        const result = grant(await read<{ token: string }>('auth/' + mode, undefined, { email: name, password }))
+        if (mode === 'register') {
+          deferEnter(() => finish(result, name))
+          void navigate(`${PATHS.verifyEmail}?next=${encodeURIComponent(nextFromSearch(location.search))}`, { replace: true })
+        } else finish(result, name)
         return
       }
       if (mode === 'register') {
@@ -245,6 +250,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
             </p>
           ) : (
             <>
+              {rust && <GoogleButton onLogin={(r) => finish(grant(r), r.user.email)} />}
               {!register && <p className="hint"><Link to={PATHS.resetPassword}>{t('login.forgot')}</Link> · <Link to={PATHS.unfreeze}>{t('unfreeze.link')}</Link></p>}
               <p className="hint">
                 {register ? t('login.haveAccount') : t('login.noAccount')}

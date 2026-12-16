@@ -11,12 +11,19 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import email_provider
 from catalog_fixture import setup, docker, http, wait, stop
 from run_gateway_oms_smoke import free_ports
 from check_ws_login_after_account_register import Ws, transfer_to_trading
 
 
 def run(root, env, sql):
+    with email_provider.provider(root) as (provider, messages, private):
+        exercise(root, env, sql, provider, messages, private)
+
+
+def exercise(root, env, sql, provider, messages, private):
     admin, management, feed = free_ports(3)
     cfg = root / 'trading.json'
     cfg.write_text(json.dumps(dict(catalog=json.loads(env.config.read_text())['catalog'],
@@ -41,7 +48,7 @@ def run(root, env, sql):
     probe = Request(f'http://127.0.0.1:{management}/mgmt/v1/mark-prices',
                     headers={'Authorization': 'Bearer ' + common['OMS_MGMT_TOKEN']})
     wait(lambda: any(m['fresh'] for m in json.load(http.open(probe, timeout=1))['marks']))
-    account = env.launch('account-service', **common, ACCOUNT_HOST='127.0.0.1',
+    account = env.launch('account-service', **common, **provider, ACCOUNT_HOST='127.0.0.1',
                          ACCOUNT_PORT=env.internal.split(':')[1], ACCOUNT_DEMO_FUNDS='1')
     env.launch('gateway', **common, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
@@ -147,6 +154,7 @@ def run(root, env, sql):
     assert sql(f"SELECT locked_until>now() FROM users WHERE id={uid}") == 't'
     sql(f"UPDATE users SET locked_until=now()-interval '1 second' WHERE id={uid}")
     assert call('POST', 'auth/login', new)['user']['id'] == uid
+    email_provider.verify(call, sql, messages, private)
     stop(account)
     call('POST', 'auth/login', new, expected=502)
     print('Password, login and no OMS fallback passed', flush=True)

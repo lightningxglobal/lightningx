@@ -153,6 +153,14 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
             | "kyc"
             | "transfers"
             | "trading-account"
+            | "auth/google/nonce"
+            | "auth/google"
+            | "auth/password/reset/request"
+            | "auth/password/reset/confirm"
+            | "auth/google/link/nonce"
+            | "auth/google/link"
+            | "auth/email/verify/send"
+            | "auth/email/verify/confirm"
             | "auth/login"
             | "auth/register"
             | "auth/refresh"
@@ -432,6 +440,15 @@ mod tests {
             ("POST", "auth/register"), ("POST", "auth/login"), ("POST", "auth/refresh"),
             ("GET", "user/profile"), ("PATCH", "user/profile"), ("PATCH", "user/password"),
             ("POST", "kyc"),
+            ("POST", "auth/google/nonce"),
+            ("POST", "auth/google"),
+            ("POST", "auth/password/reset/request"),
+            ("POST", "auth/password/reset/confirm"),
+            ("POST", "auth/google/link/nonce"),
+            ("POST", "auth/google/link"),
+            ("POST", "auth/email/verify/send"),
+            ("POST", "auth/email/verify/confirm"),
+
         ] {
             let uri = format!("/api/pri/v1/{path}");
             let result = tokio::time::timeout(

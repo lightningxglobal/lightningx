@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+reqwest.workspace = true
+jsonwebtoken.workspace = true
 ring = "0.17"
 data-encoding = "2"
 uuid.workspace = true

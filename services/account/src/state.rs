@@ -17,6 +17,7 @@ pub enum Failure {
     Unauthorized,
     Conflict,
     NotFound,
+    Limited,
     Busy,
     Internal,
 }
@@ -39,6 +40,7 @@ impl IntoResponse for Failure {
             ),
             Self::Conflict => (StatusCode::CONFLICT, "Account or operation already exists"),
             Self::NotFound => (StatusCode::NOT_FOUND, "Not found"),
+            Self::Limited => (StatusCode::TOO_MANY_REQUESTS,"Too many email requests"),
             Self::Busy => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Account service unavailable",

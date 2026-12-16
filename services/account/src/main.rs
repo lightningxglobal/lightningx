@@ -19,6 +19,8 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 mod auth;
+mod email;
+mod google;
 mod identity;
 mod profile;
 mod revocation;
@@ -31,6 +33,14 @@ use state::*;
 
 fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/auth/google/nonce",post(google::nonce))
+        .route("/api/auth/google",post(google::sign_in))
+        .route("/api/auth/password/reset/request",post(email::request_reset))
+        .route("/api/auth/password/reset/confirm",post(email::reset))
+        .route("/api/auth/google/link/nonce",post(google::link_nonce))
+        .route("/api/auth/google/link",post(google::link))
+        .route("/api/auth/email/verify/send",post(email::send))
+        .route("/api/auth/email/verify/confirm",post(email::confirm))
         .route("/api/auth/register", post(handle_register))
         .route("/api/auth/login", post(handle_login))
         .route("/api/auth/refresh", post(handle_refresh))
@@ -55,6 +65,11 @@ fn router(state: AppState) -> Router {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if lightning_limits::control::start(lightning_limits::control::Owner::Account).await? { return Ok(()); }
+    if std::env::var_os("ACCOUNT_TEST_PROVIDER_PORT").is_some() {
+        anyhow::ensure!(cfg!(debug_assertions) && std::env::var("EXCHANGE_ENV").as_deref()==Ok("test")
+            && std::env::var("ACCOUNT_TEST_PROVIDER_PORT")?.parse::<u16>()? > 0
+            && std::env::var("RESEND_API_KEY").as_deref()==Ok("fixture"), "invalid test provider configuration");
+    }
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
 
@@ -101,6 +116,12 @@ mod tests {
             ("POST", "/api/auth/login"),
             ("PATCH", "/api/user/profile"),
             ("POST", "/api/kyc"),
+            ("POST", "/api/auth/google"),
+            ("POST", "/api/auth/password/reset/request"),
+            ("POST", "/api/auth/password/reset/confirm"),
+            ("POST", "/api/auth/google/link"),
+            ("POST", "/api/auth/email/verify/confirm"),
+
             ("PATCH", "/api/user/password"),
         ] {
             let request = axum::http::Request::builder()

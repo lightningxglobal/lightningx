@@ -1,5 +1,6 @@
 // 登录注册与邮箱验证、忘记密码（账户包的领域文件）。接口形状与 api/accountMock.ts 的模拟层一致：
 // 模拟层挂在 fetch 上，这里的函数不知道它在不在。
+import { read, rust } from './rust/http'
 import { V1 } from '../apiPaths'
 import { parseFixed } from '../shared/format/fixed'
 import { request, WRITE_TIMEOUT_MS } from './accountRequest'
@@ -102,15 +103,18 @@ export async function loginMfa(ticket: string, code: string, emailCode?: string)
 
 /** 给注册邮箱发验证码（需要登录令牌）。 */
 export async function sendEmailVerifyCode(token: string): Promise<void> {
+  if (rust) return read<void>('auth/email/verify/send', token, {})
   await request('POST', `${V1}/auth/email/verify/send`, { token, body: {} })
 }
 
 export async function confirmEmailVerify(token: string, code: string): Promise<void> {
+  if (rust) return read<void>('auth/email/verify/confirm', token, { code })
   await request('POST', `${V1}/auth/email/verify/confirm`, { token, body: { code } })
 }
 
 /** 忘记密码第一步：不论用户是否存在，应答都是同一个 200。 */
 export async function requestPasswordReset(username: string): Promise<void> {
+  if (rust) return read<void>('auth/password/reset/request', undefined, { username })
   await request('POST', `${V1}/auth/password/reset/request`, { body: { username }, noRefresh: true })
 }
 
@@ -118,6 +122,7 @@ export async function requestPasswordReset(username: string): Promise<void> {
 export async function confirmPasswordReset(resetToken: string, newPassword: string, code?: string): Promise<void> {
   const body: Record<string, string> = { token: resetToken, new_password: newPassword }
   if (code !== undefined && code !== '') body['code'] = code
+  if (rust) return read<void>('auth/password/reset/confirm', undefined, body)
   await request('POST', `${V1}/auth/password/reset/confirm`, { body, noRefresh: true })
 }
 

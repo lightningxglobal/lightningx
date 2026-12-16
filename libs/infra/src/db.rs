@@ -570,6 +570,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/068_account_identity.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "069_account_email",
+        include_str!("../../../migrations/069_account_email.sql"),
+    )
+    .await?;
     Ok(())
 }
 

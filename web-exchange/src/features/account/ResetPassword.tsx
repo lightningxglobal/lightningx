@@ -1,5 +1,6 @@
 // /reset-password：忘记密码两步，在同一张居中卡片里。申请重置码（不论用户是否存在应答都一样，页面统一说「如果该账户绑定了
 // 已验证邮箱…」），再用重置码设新密码（始终给一个可选的验证码框：前端不知道账户有没有开验证器）。
+import { rust } from '../../api/rust/http'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router'
@@ -24,7 +25,7 @@ export function ResetPasswordPage() {
           <OpBody
             key="request"
             testId="reset-request"
-            fields={[{ name: 'username', label: t('login.username'), autoComplete: 'username', check: (v) => (/^[A-Za-z0-9_]{3,32}$/.test(v.trim()) ? undefined : t('validate.usernameFormat')) }]}
+            fields={[{ name: 'username', label: t(rust ? 'login.email' : 'login.username'), autoComplete: 'username', check: (v) => ((rust ? /^[^@\s]+@[^@\s]+\.[^@\s]+$/ : /^[A-Za-z0-9_]{3,32}$/).test(v.trim()) ? undefined : t('validate.usernameFormat')) }]}
             submitLabel={t('reset.request')}
             requiredMessage={t('validate.usernameRequired')}
             run={(v) => requestPasswordReset((v['username'] ?? '').trim())}

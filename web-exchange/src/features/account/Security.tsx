@@ -1,4 +1,6 @@
-import {rust} from '../../api/rust/http'
+import { GoogleButton } from './GoogleButton'
+import { useEffect } from 'react'
+import {read, rust} from '../../api/rust/http'
 // /account/security：专业交易所式的安全中心。页首是标题与「安全等级」概览；主体是设置行（图标、名称、说明、状态、操作）；
 // 下面单独一块危险操作。所有表单与确认都在点操作按钮后弹出的对话框里，页面本身没有输入框。
 // 今天没有读口告诉页面「邮箱是否已验证」「验证器是否已启用」，所以这两项显示「未知」，只记这次页面里亲眼见到的结果。
@@ -51,6 +53,20 @@ export function SecurityPage() {
   const [open, setOpen] = useState<Kind | null>(null)
   const user = session?.username ?? ''
   const { emailVerified, totp, recovery } = useSecurityKnown(user)
+  const [passwordSet, setPasswordSet] = useState<boolean | undefined>(rust ? undefined : true)
+  const [linked, setLinked] = useState<boolean>()
+  useEffect(() => {
+    if (!rust || !token) return
+    const controller = new AbortController()
+    void read<{ email_verified: boolean; google_linked: boolean; password_set: boolean }>('user/profile', token, undefined, controller.signal)
+      .then((p) => {
+        if (controller.signal.aborted) return
+        setLinked(p.google_linked)
+        setPasswordSet(p.password_set)
+        recordSecurityKnown(user, { emailVerified: p.email_verified })
+      }).catch(() => {})
+    return () => controller.abort()
+  }, [token, user])
   const [mailSent, setMailSent] = useState(false)
   const [mailError, setMailError] = useState<unknown>(null)
   const [sendMail, sendingMail] = useAsyncAction(async () => {
@@ -84,7 +100,7 @@ export function SecurityPage() {
 
   const status = (v: boolean | undefined): Status => (v === undefined ? 'unknown' : v ? 'enabled' : 'disabled')
   const label = (s: Status) => t(`status.${s}`)
-  const statuses: Status[] = ['enabled', status(emailVerified), status(totp), recovery === undefined ? 'unknown' : recovery > 0 ? 'enabled' : 'disabled']
+  const statuses: Status[] = [status(passwordSet), status(emailVerified), status(totp), recovery === undefined ? 'unknown' : recovery > 0 ? 'enabled' : 'disabled']
   const total = statuses.length
   const set = statuses.filter((s) => s === 'enabled').length
   const unknown = statuses.filter((s) => s === 'unknown').length
@@ -108,13 +124,17 @@ export function SecurityPage() {
         </div>
       </header>
 
-      {rust&&<p className="muted">{t('securityAvailable')}</p>}
+      {rust && linked === false && <GoogleButton token={token} onLinked={() => {
+        setLinked(true)
+        recordSecurityKnown(user, { emailVerified: true })
+      }} />}
+      {rust && linked && <p className="muted">Gmail linked</p>}
       <ul className="acct-card" aria-label={tc('nav.security')}>
-        <Row icon="lock" name={t('rows.password.name')} description={t('rows.password.desc')} status="enabled" statusText={t('status.set')}>
-          <Button onClick={() => setOpen('password')}>{t('rows.password.action')}</Button>
+        <Row icon="lock" name={t('rows.password.name')} description={t('rows.password.desc')} status={status(passwordSet)} statusText={passwordSet ? t('status.set') : label(status(passwordSet))}>
+          {passwordSet === false ? <span>Sign out and use Forgot password to set a password.</span> : <Button onClick={() => setOpen('password')}>{t('rows.password.action')}</Button>}
         </Row>
         <Row icon="mail" name={t('rows.email.name')} description={t('rows.email.desc')} status={status(emailVerified)} statusText={emailVerified === true ? t('status.verified') : label(status(emailVerified))}>
-          <Button disabled={rust} onClick={() => setOpen('verify')}>{t('rows.email.action')}</Button>
+          <Button disabled={rust && emailVerified === true} onClick={() => setOpen('verify')}>{t('rows.email.action')}</Button>
         </Row>
         <Row icon="shield" name={t('rows.totp.name')} description={t('rows.totp.desc')} status={status(totp)} statusText={label(status(totp))}>
           <Button disabled={rust} onClick={() => setOpen('totp')}>{t('rows.totp.manage')}</Button>

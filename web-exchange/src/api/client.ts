@@ -163,7 +163,15 @@ export function granted(r: unknown): Granted {
  * 只有 200（或两种凭据都无效的 2009）才算退出；9001、网络错误都抛出，调用方保留状态重试。
  */
 export async function logout(token?: string): Promise<void> {
-  if (rust) return
+  if (rust) {
+    if (!token) return
+    try {
+      await read('auth/logout', token, {})
+    } catch (e) {
+      if (!(e instanceof RustError && e.status === 401)) throw e
+    }
+    return
+  }
   await request('POST', `${V1}/auth/logout`, { ...(token === undefined ? {} : { token }), noRefresh: true })
 }
 

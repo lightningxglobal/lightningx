@@ -5,6 +5,7 @@ use serde_json::Value;
 pub async fn handle_get_profile(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>> {
     let (actor, mut tx) = authorize(&s.db, &h).await?;
     let row:Value=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'email',email,'login',login_name,'phone',phone,
+        'password_set',password_hash<>'!google','email_verified',email_verified_at IS NOT NULL,'google_linked',google_sub IS NOT NULL,
         'full_name',full_name,'kyc_status',kyc_status,'registration_ip',registration_ip,'created_at',created_at,
         'updated_at',updated_at) FROM users WHERE id=$1").bind(actor.uid).fetch_one(&mut *tx).await?;
     tx.commit().await?;

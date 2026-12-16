@@ -75,8 +75,8 @@ export const ROUTES: readonly RouteDef[] = [
   { path: PATHS.login, access: 'anonymous', element: <LoginPage /> },
   { path: PATHS.register, access: 'anonymous', element: <RegisterPage /> },
   // 验证邮箱：注册后（已登录）与登录前都可能来，所以不设门槛
-  { path: PATHS.verifyEmail, access: 'public', element: <Pending><VerifyEmailPage /></Pending> },
-  { path: PATHS.resetPassword, access: 'anonymous', element: <Pending><ResetPasswordPage /></Pending> },
+  { path: PATHS.verifyEmail, access: 'public', element: <VerifyEmailPage /> },
+  { path: PATHS.resetPassword, access: 'anonymous', element: <ResetPasswordPage /> },
   { path: PATHS.unfreeze, access: 'anonymous', element: <Pending><UnfreezePage /></Pending> },
   ...(ComponentSamples === null
     ? []

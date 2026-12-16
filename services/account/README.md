@@ -1,0 +1,28 @@
+# 账户服务与邮箱认证
+
+对外入口统一为 Nginx → pri-gateway → account-service。部署前通过现有迁移入口执行到 `migrations/069_account_email.sql`。只在内网开放账户服务，默认地址为 `127.0.0.1:4030`。网关的 `GATEWAY_ACCOUNT_URL` 指向该地址，网关、账户服务及查询服务使用同一套数据库与 JWT 签名配置。账户服务不可用时，网关返回 502。登录和邮件操作不经过 OMS。
+
+## 配置
+
+- 在 Google Cloud 创建 Web 客户端，填入实际用户访问的前端来源，包含协议和非默认端口。将客户端 ID 写入账户服务的 `GOOGLE_CLIENT_ID`。前端按需加载 [Google Identity Services](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)，使用 JavaScript 回调。如果网关配置了内容安全策略，需允许 Google 登录脚本和弹窗。
+- 配置 [Resend](https://resend.com/docs/api-reference/emails/send-email) 已验证域下的 `ACCOUNT_MAIL_FROM`，由部署系统向账户进程注入 `RESEND_API_KEY`。不要将密钥放入前端或提交到版本库。未配置时对应接口返回 503。Google 新注册用户需要邮件服务才能用找回密码设置本地密码。
+- 正式环境使用 HTTPS，设置 `EXCHANGE_ENV=production`，禁用 `ACCOUNT_DEMO_FUNDS`。用测试替身的调试进程禁止接入真实账户。不要记录密码、验证码、Google 凭据或响应中的登录令牌。
+
+## 私有网关接口
+
+以下均为 POST，路径统一加 `/api/pri/v1/auth/` 前缀。
+
+| 路径 | 调用说明 |
+|---|---|
+| google/nonce | 返回 client_id、nonce、browser。仅将 nonce 和 client_id 传入 Google 登录组件，browser 仅保留在当前页面内存。 |
+| google | 传 credential 和 browser。已验证 Gmail 首次登录创建账户，之后按 Google sub 登录。已有同邮箱的本地账户返回 409。 |
+| google/link/nonce、google/link | 需要同一登录会话。绑定时另传本地 password，邮箱必须一致。 |
+| email/verify/send、email/verify/confirm | 需要登录，发送到当前账户邮箱，用六位 code 确认。有效 5 分钟，同用途 60 秒冷却，同地址每小时最多 10 封。错误 5 次锁 15 分钟。 |
+| password/reset/request | 传 email 或 username。成功仅表示受理，后台只向已验证且可用的账户发信。邮件投递失败后可在冷却结束后重试。 |
+| password/reset/confirm | 传邮件中的 32 位十六进制 token 和 new_password。15 分钟内可用一次。重置撤销现有会话和 API 密钥并写入 24 小时提现冷却时间。 |
+
+账户服务实时校验会话。私有网关每秒刷新撤销记录，快照超过 5 秒即拒绝授权。浏览器从注册页进入验证页，也可以在安全中心验证或绑定 Gmail。通过忘记密码页输入邮箱和邮件中的重置码。
+
+## 联调
+
+使用 debug 构建，将测试二进制目录及 aeronmd 加入 PATH 后执行 `python3 -B services/pri-gateway/tests/account.py`。需要 Docker、OpenSSL 和空闲本机端口。测试启动独立数据库、Redpanda、交易服务和回环地址的邮件接收器与 JWKS 服务。真实 Google 弹窗和发件域送达需另外验证。

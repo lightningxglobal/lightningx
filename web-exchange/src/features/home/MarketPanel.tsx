@@ -1,5 +1,7 @@
 // 首页的实时行情：展示合约目录中前几个合约的 24 小时统计。
 // 数字都是定点数（不经过 number）；没有行情（本环境没有 24 小时统计、或暂时无法确认）时显示「—」并给一句平静的说明。
+import type { ReactNode } from 'react'
+import { Arrow, AssetMark } from './icons'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router'
 import type { Ticker24h } from '../../api/market'
@@ -35,26 +37,20 @@ function useNote(rows: readonly HomeRow[]): string | null {
 }
 
 /** 合约列表（合约表的前几个，不宣称热度）：点行进交易页；每行一个链接，链接名取自行内的合约、价格、涨跌与成交量。手机上同样是一行，只是隐去成交量那一列。 */
-export function MarketList({ rows, state }: { rows: readonly HomeRow[]; state: DataState }) {
+export function MarketList({ rows, state, children }: { children: ReactNode; rows: readonly HomeRow[]; state: DataState }) {
   const { t } = useTranslation('home')
   const note = useNote(rows)
   return (
     <section className="hm-section" aria-labelledby="hm-market-title">
-      <header className="hm-section-head">
-        <div>
-          <h2 id="hm-market-title">{t('live.title')}</h2>
-          <p className="muted">{t('market.description')}</p>
-        </div>
-        <Link to={PATHS.markets} className="hm-more">{t('market.viewAll')}</Link>
-      </header>
-      <StateView state={state.kind === 'ready' && rows.length === 0 ? { kind: 'empty', message: t('live.empty') } : state} skeletonRows={5}>
+      {rows.length > 0 && (
         <ul className="hm-market-strip" aria-label={t('live.summary')}>
           {rows.slice(0, 3).map((row) => {
             const c = cells(row)
             return (
               <li key={row.symbol}>
                 <Link to={tradePath(row.symbol)}>
-                  <strong>{nameOf(row.symbol)}</strong>
+                  <strong><AssetMark symbol={row.symbol} />{nameOf(row.symbol)}</strong>
+                  <Arrow />
                   <span className="hm-strip-quote">
                     <Num value={c.last} />
                     <Num value={c.pct} direction={c.dir} signed suffix="%" />
@@ -64,31 +60,45 @@ export function MarketList({ rows, state }: { rows: readonly HomeRow[]; state: D
             )
           })}
         </ul>
-        {note !== null && <p className="muted hm-note">{note}</p>}
-        <div className="hm-card">
-          <div className="hm-row hm-row-head" aria-hidden="true">
-            <span>{t('market.contract')}</span>
-            <span className="r">{t('market.last')}</span>
-            <span className="r">{t('market.change')}</span>
-            <span className="r hm-col-volume">{t('market.volume')}</span>
-          </div>
-          <ul className="hm-rows" aria-label={t('market.list')}>
-            {rows.map((r) => {
-              const c = cells(r)
-              return (
-                <li key={r.symbol}>
-                  <Link to={tradePath(r.symbol)} className="hm-row">
-                    <strong>{nameOf(r.symbol)}</strong>
-                    <Num value={c.last} direction={c.dir} className="r" />
-                    <Num value={c.pct} signed direction={c.dir} suffix="%" className="r" />
-                    <Num value={c.volume} className="r hm-col-volume" />
-                  </Link>
-                </li>
-              )
-            })}
-          </ul>
+      )}
+      <header className="hm-section-head">
+        <div>
+          <h2 id="hm-market-title">{t('live.title')}</h2>
+          <p className="muted">{t('market.description')}</p>
         </div>
-      </StateView>
+        <Link to={PATHS.markets} className="hm-more">{t('market.viewAll')} <Arrow /></Link>
+      </header>
+      <div className="hm-market-grid">
+        <div className="hm-contracts">
+          <StateView state={state.kind === 'ready' && rows.length === 0 ? { kind: 'empty', message: t('live.empty') } : state} skeletonRows={5}>
+            {note !== null && <p className="muted hm-note">{note}</p>}
+            <div className="hm-card">
+              <div className="hm-row hm-row-head" aria-hidden="true">
+                <span>{t('market.contract')}</span>
+                <span className="r">{t('market.last')}</span>
+                <span className="r">{t('market.change')}</span>
+                <span className="r hm-col-volume">{t('market.volume')}</span>
+              </div>
+              <ul className="hm-rows" aria-label={t('market.list')}>
+                {rows.map((r) => {
+                  const c = cells(r)
+                  return (
+                    <li key={r.symbol}>
+                      <Link to={tradePath(r.symbol)} className="hm-row">
+                        <strong>{nameOf(r.symbol)}</strong>
+                        <Num value={c.last} direction={c.dir} className="r" />
+                        <Num value={c.pct} signed direction={c.dir} suffix="%" className="r" />
+                        <Num value={c.volume} className="r hm-col-volume" />
+                      </Link>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+          </StateView>
+        </div>
+        {children}
+      </div>
     </section>
   )
 }

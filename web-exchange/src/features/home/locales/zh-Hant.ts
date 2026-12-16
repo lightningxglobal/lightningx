@@ -2,6 +2,7 @@
 export default {
   title: '首頁',
   hero: {
+    category: 'Perpetual futures',
     title: '永續合約交易',
     subtitle: '以限價訂單簿撮合，提供即時行情、清晰的風險控制與 API 存取，讓你專注於交易本身。',
     tradeNow: '立即交易',

@@ -4,8 +4,9 @@ import type zhHant from './zh-Hant'
 const en: typeof zhHant = {
   title: 'Home',
   hero: {
-    title: 'Professional perpetual contract trading',
-    subtitle: 'Limit-order book matching with live market data, clear risk controls and API access, so you can focus on trading.',
+    category: 'Perpetual futures',
+    title: 'Trade with precision.',
+    subtitle: 'Trade perpetual contracts with live market data, flexible margin controls and direct API access.',
     tradeNow: 'Trade now',
     register: 'Sign up',
     goTrade: 'Go to trading',

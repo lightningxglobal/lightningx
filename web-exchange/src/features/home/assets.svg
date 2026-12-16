@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40">
+  <circle cx="20" cy="20" r="20" fill="#f7931a"/>
+  <path fill="#fff" transform="rotate(14 20 20)" fill-rule="evenodd" d="M11 10h5V6h2v4h3V6h2v4c8 1 8 8 4 9 6 2 5 10-4 11v4h-2v-4h-3v4h-2v-4h-5v-3h3V13h-3zm8 3v5c7 0 7-5 0-5zm0 8v6c9 0 9-6 0-6z"/>
+  <circle cx="60" cy="20" r="20" fill="#607cef"/>
+  <path d="M60 5 51 20 60 25 69 20ZM51 22 60 35 69 22 60 27Z" fill="white"/>
+  <path d="M60 5V25L69 20ZM60 27V35L69 22Z" fill="#b7c9ff"/>
+  <path d="M51 20 60 16 69 20 60 25Z" fill="#6582ef" opacity=".5"/>
+  <defs><linearGradient id="s" x1="0" x2=".3" y2="1"><stop stop-color="#36f7ba"/><stop offset="1" stop-color="#a454ff"/></linearGradient></defs>
+  <circle cx="100" cy="20" r="20" fill="#12141a"/>
+  <path d="M89 15 93 11H111L107 15ZM89 18H107L111 22H93ZM89 29 93 25H111L107 29Z" fill="url(#s)"/>
+</svg>

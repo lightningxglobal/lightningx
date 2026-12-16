@@ -87,7 +87,7 @@ describe('every address opens (plan 6.1)', () => {
   it('/ is the landing page (no redirect), and the brand link in the top bar leads back to it', async () => {
     start('/')
     expect(await screen.findByTestId('home-page')).toBeTruthy()
-    expect(screen.getByRole('heading', { level: 1, name: 'Professional perpetual contract trading' })).toBeTruthy()
+    expect(screen.getByRole('heading', { level: 1, name: 'Trade with precision.' })).toBeTruthy()
     expect(here()).toBe('/')
     expect(document.title).toBe('Home · LightningX')
     expect(screen.getByRole('link', { name: /LightningX · / }).getAttribute('href')).toBe('/')

@@ -115,9 +115,11 @@
 @media (max-width: 767px) {
   .app-topbar { gap: var(--sp-2); padding: var(--sp-0) var(--sp-2); }
   .app-account-slot { display: none; }
-  /* 顶栏放不下：连接状态只留圆点（文字仍给读屏），站名可以被截短 */
+  /* 窄屏压缩按钮间距，保留品牌和连接状态。 */
+  .app-auth-links { gap: var(--sp-1); }
+  .app-auth-links .ui-btn { padding-inline: var(--sp-2); }
   .app-conn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  .app-brand { min-width: 0; min-height: var(--h-touch); overflow: hidden; }
+  .app-brand { gap: var(--sp-1); font-size: var(--fs-body); min-width: 0; min-height: var(--h-touch); overflow: hidden; }
   .app-brand span { overflow: hidden; text-overflow: ellipsis; }
   .app-topbar-end { flex: none; gap: var(--sp-1); }
   .trade { display: flex; flex-direction: column; flex: 1; gap: var(--sp-0); padding: var(--sp-0) var(--sp-0) calc(var(--h-touch) * 2 + var(--sp-5)); background: var(--bg-1); }
@@ -140,3 +142,7 @@
 .app-mockbar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-4); min-height: var(--h-ctl); padding: var(--sp-0) var(--sp-4); background: var(--warn-soft); font-size: var(--fs-data); color: var(--text-2); }
 .app-mockbar-item { display: inline-flex; align-items: center; gap: var(--sp-2); }
 .app-mockbar-info { display: inline-flex; padding: var(--sp-0); border: 0; background: none; color: var(--warn); cursor: help; }
+
+@media (max-width: 359px) {
+  .app-brand span { display: none; }
+}

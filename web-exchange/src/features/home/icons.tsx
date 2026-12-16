@@ -15,3 +15,16 @@ export function FeatureIcon({ name }: { name: FeatureIconName }) {
     </svg>
   )
 }
+
+export function Arrow() {
+  return (
+    <svg className="hm-arrow" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M4 12h16m-7-7 7 7-7 7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+export function AssetMark({ symbol }: { symbol: string }) {
+  const asset = symbol.split('_')[0]
+  return <span className="hm-asset" data-asset={asset} aria-hidden="true" />
+}

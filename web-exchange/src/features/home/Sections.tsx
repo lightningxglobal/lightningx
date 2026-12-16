@@ -5,7 +5,6 @@ import { Link } from 'react-router'
 import openApiUrl from '../../../../docs/api/openapi.yaml?url'
 import asyncApiUrl from '../../../asyncapi.yaml?url'
 import { getBalance, type Dec } from '../../api/accountRead'
-import type { SymbolInfo } from '../../api/types'
 import { useRemote } from '../../app/data/useRemote'
 import { PATHS } from '../../app/paths'
 import { BRAND } from '../../shared/brand'
@@ -13,24 +12,23 @@ import { setLanguage, useLanguage } from '../../shared/i18n'
 import { LANGUAGES, usePref, type Language } from '../../shared/prefs/prefs'
 import { BrandMark, Dialog } from '../../shared/ui'
 import { amountText } from './format'
-import { FeatureIcon, type FeatureIconName } from './icons'
-import { TradingPreview } from './TradingPreview'
+import { Arrow, FeatureIcon, type FeatureIconName } from './icons'
 
-/** 主视觉：交易入口与行情快照。 */
-export function Hero({ loggedIn, previewSymbol, loadingSymbols }: { loggedIn: boolean; previewSymbol: SymbolInfo | undefined; loadingSymbols: boolean }) {
+export function Hero({ loggedIn }: { loggedIn: boolean }) {
   const { t } = useTranslation('home')
   return (
     <section className="hm-hero" aria-labelledby="hm-hero-title">
       <div className="hm-hero-layout">
         <div className="hm-hero-copy">
+          <span className="hm-eyebrow">{t('hero.category')}</span>
           <h1 id="hm-hero-title">{t('hero.title')}</h1>
           <p className="hm-sub">{t('hero.subtitle')}</p>
           <div className="hm-cta">
-            <Link to={PATHS.trade} className="ui-btn ui-btn-primary ui-btn-lg">{loggedIn ? t('hero.goTrade') : t('hero.tradeNow')}</Link>
+            <Link to={PATHS.trade} className="ui-btn ui-btn-primary ui-btn-lg">{loggedIn ? t('hero.goTrade') : t('hero.tradeNow')} <Arrow /></Link>
             <Link to={loggedIn ? PATHS.assets : PATHS.register} className="ui-btn ui-btn-default ui-btn-lg">{loggedIn ? t('hero.assets') : t('hero.register')}</Link>
           </div>
         </div>
-        <TradingPreview symbol={previewSymbol} loading={loadingSymbols} />
+        <div className="hm-art" aria-hidden="true" />
       </div>
     </section>
   )

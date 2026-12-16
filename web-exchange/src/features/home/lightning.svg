@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 840 580" fill="none">
+  <defs>
+    <linearGradient id="crystal" x1="280" y1="116" x2="478" y2="411" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fcffff"/><stop offset=".16" stop-color="#c0eaff"/><stop offset=".31" stop-color="#6e9bff"/>
+      <stop offset=".45" stop-color="#4661fa"/><stop offset=".62" stop-color="#2433d3"/>
+      <stop offset=".8" stop-color="#6656fa"/><stop offset="1" stop-color="#d9dcff"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" x2="0" y2="1">
+      <stop stop-color="#b0cfff"/><stop offset=".08" stop-color="#2c3ed7"/><stop offset=".38" stop-color="#10179d"/>
+      <stop offset=".49" stop-color="#58a1ff"/><stop offset=".6" stop-color="#101d99"/>
+      <stop offset=".83" stop-color="#3721c4"/><stop offset=".96" stop-color="#947ffa"/><stop offset="1" stop-color="#dbffff"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" x2=".9" y2=".38">
+      <stop stop-color="#3161ed"/><stop offset=".27" stop-color="white"/><stop offset=".55" stop-color="#8cbaff"/>
+      <stop offset=".84" stop-color="white"/><stop offset="1" stop-color="#7660ff"/>
+    </linearGradient>
+    <linearGradient id="shine" x1=".1" y1="0" x2=".8" y2="1">
+      <stop stop-color="#fff"/><stop offset=".55" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#81defe"/>
+    </linearGradient>
+    <linearGradient id="wire"><stop stop-color="#658aff" stop-opacity="0"/><stop offset=".3" stop-color="#779bff"/><stop offset=".6" stop-color="#715cff"/><stop offset="1" stop-color="#a6cbff" stop-opacity="0"/></linearGradient>
+    <radialGradient id="glow"><stop stop-color="#6163ff" stop-opacity=".65"/><stop offset="1" stop-color="#7198ff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="light"><stop stop-color="#fff"/><stop offset=".12" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#b6edff" stop-opacity="0"/></radialGradient>
+    <path id="bolt" d="M388 85 547 51 419 231 565 200 291 499 365 312 223 344Z"/>
+    <g id="layer" stroke-linejoin="round">
+      <path d="M547 51 565 61 437 241 419 231ZM565 200 583 210 309 509 291 499ZM223 344 241 354 383 322 365 312Z" fill="url(#edge)" stroke="#5952fa"/>
+      <use xlink:href="#bolt" stroke="url(#rim)" stroke-width="3" fill="url(#crystal)"/>
+    </g>
+    <g id="flare" fill="url(#light)">
+      <circle r="44"/><ellipse rx="100" ry="3"/><ellipse rx="1.5" ry="38"/>
+    </g>
+  </defs>
+  <ellipse cx="421" cy="315" rx="334" ry="255" fill="url(#glow)" opacity=".54"/>
+  <ellipse cx="365" cy="528" rx="175" ry="16" fill="url(#glow)" opacity=".48"/>
+  <g transform="rotate(-23 415 282)" stroke="url(#wire)">
+    <ellipse cx="415" cy="282" rx="401" ry="110" opacity=".48"/>
+    <ellipse cx="415" cy="282" rx="335" ry="159" opacity=".32"/>
+    <ellipse cx="415" cy="282" rx="314" ry="194" opacity=".2" stroke-dasharray="3 6"/>
+  </g>
+  <g stroke-linejoin="round">
+    <use xlink:href="#layer" x="62" y="30" opacity=".45"/>
+    <use xlink:href="#layer" x="43" y="21" opacity=".78"/>
+    <use xlink:href="#layer" x="21" y="10"/>
+    <use xlink:href="#layer"/>
+    <path d="M388 85 547 51 223 344Z" fill="url(#shine)" opacity=".8"/>
+    <path d="M419 231 547 51 389 258 223 344Z" fill="#1e3ff7" opacity=".48"/>
+    <path d="M223 344 389 258 565 200 365 312Z" fill="url(#shine)"/>
+    <path d="M291 499 365 312 565 200Z" fill="url(#crystal)" opacity=".53"/>
+    <path d="M291 499 408 304 565 200Z" fill="#1f22c8" opacity=".5"/>
+    <path d="M291 499 391 295 565 200 408 304Z" fill="url(#shine)" opacity=".62"/>
+    <use xlink:href="#bolt" stroke="url(#rim)" stroke-width="5"/>
+    <use xlink:href="#bolt" stroke="white" stroke-width="1.6"/>
+    <path d="M223 344 389 258 547 51M565 200 391 295 291 499" stroke="white" opacity=".52"/>
+  </g>
+  <g transform="rotate(-23 415 282)">
+    <path d="M14 282a401 110 0 0 0 802 0" stroke="url(#wire)" stroke-width="1.6"/>
+    <path d="M105 324C201 432 744 411 809 301" stroke="white" stroke-opacity=".8"/>
+    <path d="M80 282a335 159 0 0 0 670 0" stroke="url(#wire)" stroke-opacity=".55"/>
+    <circle cx="187" cy="372" r="5" fill="url(#crystal)"/>
+    <circle cx="716" cy="355" r="7" fill="url(#crystal)"/>
+    <circle cx="250" cy="144" r="4" fill="url(#crystal)"/>
+    <circle cx="560" cy="425" r="3" fill="url(#crystal)"/>
+  </g>
+  <use xlink:href="#flare" transform="translate(541 54) rotate(-12)"/>
+  <use xlink:href="#flare" transform="translate(232 342) rotate(-12) scale(.68)"/>
+  <use xlink:href="#flare" transform="translate(422 231) rotate(-12) scale(.5)"/>
+</svg>

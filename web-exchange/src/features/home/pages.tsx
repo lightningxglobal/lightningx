@@ -10,7 +10,7 @@ import { useSession } from '../../app/session/SessionProvider'
 import { usePageTitle } from '../../shared/hooks/usePageTitle'
 import { MarketList, type HomeRow } from './MarketPanel'
 import { AccountLine, CtaBand, Features, Footer, Hero, Resources } from './Sections'
-import { PREVIEW_SYMBOL } from './TradingPreview'
+import { PREVIEW_SYMBOL, TradingPreview } from './TradingPreview'
 import './home.css'
 
 /** 首页列出前几个合约。 */
@@ -28,9 +28,11 @@ export function HomePage() {
   const rows: HomeRow[] = top.map((s) => ({ symbol: s.symbol, stats: stats.get(s.symbol) ?? initialStats() }))
   return (
     <div className="hm" data-testid="home-page">
-      <Hero loggedIn={loggedIn} previewSymbol={symbols.data?.find((s) => s.symbol === PREVIEW_SYMBOL)} loadingSymbols={symbols.state.kind === 'loading'} />
+      <Hero loggedIn={loggedIn} />
       <div className="hm-inner">
-        <MarketList rows={rows} state={symbols.state} />
+        <MarketList rows={rows} state={symbols.state}>
+          <TradingPreview symbol={symbols.data?.find((s) => s.symbol === PREVIEW_SYMBOL)} loading={symbols.state.kind === 'loading'} />
+        </MarketList>
         {/* 放在行情表之后：它的数据晚到时不会把上面的内容往下推 */}
         {current !== null && <AccountLine token={current.token} />}
         <Features />

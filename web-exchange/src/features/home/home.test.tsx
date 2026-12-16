@@ -87,9 +87,10 @@ const start = (opts: { loggedIn?: boolean; assets?: boolean } = {}) => {
 describe('首页', () => {
   it('未登录：主视觉、立即交易、注册，以及注册引导；没有账户概况', async () => {
     start()
-    const hero = await screen.findByRole('region', { name: 'Professional perpetual contract trading' })
+    const hero = await screen.findByRole('region', { name: 'Trade with precision.' })
     expect(within(hero).getByRole('link', { name: 'Trade now' }).getAttribute('href')).toBe('/trade')
     expect(within(hero).getByRole('link', { name: 'Sign up' }).getAttribute('href')).toBe('/register')
+    expect(within(hero).queryByRole('figure')).toBeNull()
     expect(screen.getByTestId('home-cta')).toBeTruthy()
     expect(screen.queryByTestId('home-account')).toBeNull()
   })
@@ -97,7 +98,7 @@ describe('首页', () => {
   it('立即交易直接去 /trade（上次看的合约由交易页自己处理）', async () => {
     setPref('lastSymbol', 'ETH_USDT')
     start()
-    const hero = await screen.findByRole('region', { name: 'Professional perpetual contract trading' })
+    const hero = await screen.findByRole('region', { name: 'Trade with precision.' })
     expect(within(hero).getByRole('link', { name: 'Trade now' }).getAttribute('href')).toBe('/trade')
   })
 
@@ -114,12 +115,12 @@ describe('首页', () => {
     })
     tickers = () => json(200, [tick('BTC_USDT', '65123.45000', '-1.250000')])
     start()
-    const hero = await screen.findByRole('region', { name: 'Professional perpetual contract trading' })
-    expect(await within(hero).findByText('45123.45000')).toBeTruthy()
-    expect(within(hero).getByText('45123.46000')).toBeTruthy()
-    expect(hero.querySelectorAll('.hm-preview-candle')).toHaveLength(1)
-    expect(within(hero).queryByText('Illustrative data')).toBeNull()
-    expect(within(hero).queryByText('65123.45000')).toBeNull()
+    const preview = await screen.findByRole('figure', { name: 'BTC/USDT price chart and order book' })
+    expect(await within(preview).findByText('45123.45000')).toBeTruthy()
+    expect(within(preview).getByText('45123.46000')).toBeTruthy()
+    expect(preview.querySelectorAll('.hm-preview-candle')).toHaveLength(1)
+    expect(within(preview).queryByText('Illustrative data')).toBeNull()
+    expect(within(preview).queryByText('65123.45000')).toBeNull()
     const snapshot = await screen.findByRole('list', { name: 'Market snapshot' })
     const quote = within(snapshot).getByRole('link', { name: /^BTC\/USDT/ })
     await waitFor(() => expect(quote.textContent).toContain('65123.45000'))
@@ -134,11 +135,11 @@ describe('首页', () => {
 
   it('shows empty candles and unavailable depth without example prices', async () => {
     start()
-    const hero = await screen.findByRole('region', { name: 'Professional perpetual contract trading' })
-    expect(await within(hero).findByText('No candles yet')).toBeTruthy()
-    expect(await within(hero).findByText('Order book unavailable')).toBeTruthy()
-    expect(hero.querySelectorAll('.hm-preview-candle')).toHaveLength(0)
-    expect(within(hero).queryByText('66,399.00')).toBeNull()
+    const preview = await screen.findByRole('figure', { name: 'BTC/USDT price chart and order book' })
+    expect(await within(preview).findByText('No candles yet')).toBeTruthy()
+    expect(await within(preview).findByText('Order book unavailable')).toBeTruthy()
+    expect(preview.querySelectorAll('.hm-preview-candle')).toHaveLength(0)
+    expect(within(preview).queryByText('66,399.00')).toBeNull()
   })
 
   it('合约列表：最新价、涨跌（带正负号）、成交量缩写；点行进交易页', async () => {
@@ -168,7 +169,7 @@ describe('首页', () => {
 
   it('已登录：主按钮换成「去交易」与「资产」，不再显示注册引导；账户概况来自余额（权益、可用）', async () => {
     start({ loggedIn: true, assets: true })
-    const hero = await screen.findByRole('region', { name: 'Professional perpetual contract trading' })
+    const hero = await screen.findByRole('region', { name: 'Trade with precision.' })
     expect(within(hero).getByRole('link', { name: 'Go to trading' })).toBeTruthy()
     expect(within(hero).getByRole('link', { name: 'Assets' }).getAttribute('href')).toBe('/assets')
     expect(screen.queryByTestId('home-cta')).toBeNull()
@@ -207,7 +208,7 @@ describe('首页', () => {
 
   it('已登录但余额读口没开：整行账户概况不显示', async () => {
     start({ loggedIn: true })
-    await screen.findByRole('region', { name: 'Professional perpetual contract trading' })
+    await screen.findByRole('region', { name: 'Trade with precision.' })
     await waitFor(() => expect(screen.getByRole('link', { name: 'Go to trading' })).toBeTruthy())
     await new Promise((r) => setTimeout(r, 30))
     expect(screen.queryByTestId('home-account')).toBeNull()
@@ -248,7 +249,7 @@ describe('首页', () => {
     expect(ops('subscribe').filter((c) => c.startsWith('ticker.') || c.startsWith('mark.') || c.startsWith('funding.')).sort()).toEqual(want)
     expect(tickerCalls).toBe(1)
     // 离开首页（去注册页，那里不订行情）：这 8 个频道退订
-    fireEvent.click(within(screen.getByRole('region', { name: 'Professional perpetual contract trading' })).getByRole('link', { name: 'Sign up' }))
+    fireEvent.click(within(screen.getByRole('region', { name: 'Trade with precision.' })).getByRole('link', { name: 'Sign up' }))
     await waitFor(() => expect(ops('unsubscribe').sort()).toEqual(want))
   })
 
@@ -290,7 +291,7 @@ describe('首页', () => {
 
   it('页脚：语言切换写进偏好，文案随之换成繁體中文', async () => {
     start()
-    await screen.findByRole('heading', { level: 1, name: 'Professional perpetual contract trading' })
+    await screen.findByRole('heading', { level: 1, name: 'Trade with precision.' })
     const group = screen.getByRole('group', { name: 'Language' })
     expect(within(group).getByRole('button', { name: 'English' }).getAttribute('aria-pressed')).toBe('true')
     fireEvent.click(within(group).getByRole('button', { name: '繁體中文' }))

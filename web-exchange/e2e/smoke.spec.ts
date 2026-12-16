@@ -13,7 +13,7 @@ test('未登录：首页是落地页、交易页可看、受保护页跳登录�
   await page.goto('/')
   await expect(page).toHaveURL(/\/$/)
   await expect(page.getByTestId('home-page')).toBeVisible()
-  await expect(page.getByRole('heading', { level: 1, name: 'Professional perpetual contract trading' })).toBeVisible()
+  await expect(page.getByRole('heading', { level: 1, name: 'Trade with precision.' })).toBeVisible()
   await page.goto('/trade/ETH_USDT')
   await expect(connStatus(page)).toHaveText('Connected')
   await expect(page.getByTestId('login-required')).toHaveCount(2)

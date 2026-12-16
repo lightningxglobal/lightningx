@@ -1,10 +1,11 @@
 // 登录注册与邮箱验证、忘记密码（账户包的领域文件）。接口形状与 api/accountMock.ts 的模拟层一致：
 // 模拟层挂在 fetch 上，这里的函数不知道它在不在。
+import { hasActiveSession } from './session'
 import { read, rust } from './rust/http'
 import { V1 } from '../apiPaths'
 import { parseFixed } from '../shared/format/fixed'
 import { request, WRITE_TIMEOUT_MS } from './accountRequest'
-import { ApiError, granted, strField, type Granted } from './client'
+import { refreshNow, ApiError, granted, strField, type Granted } from './client'
 import { errorEnvelope } from './fromWire'
 
 export async function register(
@@ -108,7 +109,11 @@ export async function sendEmailVerifyCode(token: string): Promise<void> {
 }
 
 export async function confirmEmailVerify(token: string, code: string): Promise<void> {
-  if (rust) return read<void>('auth/email/verify/confirm', token, { code })
+  if (rust) {
+    await read('auth/email/verify/confirm', token, { code })
+    if (hasActiveSession()) await refreshNow()
+    return
+  }
   await request('POST', `${V1}/auth/email/verify/confirm`, { token, body: { code } })
 }
 
@@ -128,6 +133,7 @@ export async function confirmPasswordReset(resetToken: string, newPassword: stri
 
 /** 自助解冻第一步：申请邮箱验证码。不论用户是否存在、是否冻结、由谁冻结，应答都是同一个 200，页面也不据此判断任何事。 */
 export async function requestUnfreeze(username: string): Promise<void> {
+  if (rust) return read<void>('auth/unfreeze/request', undefined, { username })
   await request('POST', `${V1}/auth/unfreeze/request`, { body: { username }, noRefresh: true })
 }
 
@@ -138,5 +144,6 @@ export async function requestUnfreeze(username: string): Promise<void> {
 export async function confirmUnfreeze(p: { username: string; password: string; emailCode: string; code?: string }): Promise<void> {
   const body: Record<string, string> = { username: p.username, password: p.password, email_code: p.emailCode }
   if (p.code !== undefined && p.code !== '') body['code'] = p.code
+  if (rust) return read<void>('auth/unfreeze/confirm', undefined, body)
   await request('POST', `${V1}/auth/unfreeze/confirm`, { body, noRefresh: true })
 }

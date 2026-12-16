@@ -53,14 +53,16 @@ pub(super) fn push_frame(batch: &mut Vec<u8>, mut frame: WsFrame<'_>) {
     batch.extend_from_slice(&frame.payload);
 }
 
-pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(i64, u64, Option<String>,Credential)> {
+pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(i64, u64, Option<String>,Credential,bool)> {
     let message: serde_json::Value = serde_json::from_slice(frame).ok()?;
     let mut fingerprint = None;
     let credential;
+    let mut read_only=false;
     let mut expires = u64::MAX;
     let user = match message["type"].as_str()? {
         "auth" => {
             let session = user_service::verify_session(message["token"].as_str()?).ok()?;
+            read_only=session.read_only;
             credential=session.sid.map_or(Credential::Legacy,Credential::Session);
             let claims=session.claims;
             expires = claims.exp as u64;
@@ -80,7 +82,7 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(
         }
         _ => return None,
     };
-    (user > 0 && !user_service::is_revoked(user) && session_policy::allowed(user,&credential)).then_some((user, expires, fingerprint,credential))
+    (user > 0 && !user_service::is_revoked(user) && session_policy::allowed(user,&credential)).then_some((user, expires, fingerprint,credential,read_only))
 }
 
 /// The user an API key belongs to: signed when both timestamp and signature
@@ -131,6 +133,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
         let mut request = 1;
         let batch_clock = batch_metrics::clock();
         let mut user = None;
+        let mut restricted=false;
         let mut channels = 0;
         let (tx, mut rx) = mpsc::channel::<Reply>(REPLY_CAPACITY);
         let (control, mut controls) = mpsc::channel(4);
@@ -216,7 +219,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             control.try_send(WsControl::ProtocolPong)?;
                         }
                         OpCode::Text if user.is_none() => {
-                            let Some((uid, expires, fingerprint,credential)) = authenticate_ws(&gateway, &frame.payload).await else {
+                            let Some((uid, expires, fingerprint,credential,read_only)) = authenticate_ws(&gateway, &frame.payload).await else {
                                 tx.send(ws_sbe::encode_auth_error("invalid credentials").into())
                                     .await?;
                                 continue;
@@ -244,6 +247,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                     _lifetime: lifetime.take().unwrap(),
                                 },
                             );
+                            restricted=read_only;
                             user = Some(uid);
                             if !gateway.configure(FrameKind::SessionOpen, route, channels).await {
                                 return finish_websocket(&control, "OMS session unavailable").await;
@@ -266,6 +270,10 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                     }
                                     channels = next;
                                     tx.send(ack.into()).await?;
+                                    continue;
+                                }
+                                if restricted {
+                                    tx.send(ws_sbe::encode_error("email verification required").into()).await?;
                                     continue;
                                 }
                                 request = batch_metrics::next_id(request, batch_clock);

@@ -34,3 +34,14 @@
 密码与 Google 登录返回 `kind=mfa` 时，客户端保留 ticket，5 分钟内向 `/api/pri/v1/auth/login/mfa` 提交 ticket 和 code。email 使用邮件码，totp 使用动态码或一次性恢复码，totp_email 还需提供 email_code。设备识别使用网关提供的来源地址及浏览器摘要。代理部署须配置可信代理与真实客户端地址。
 
 在安全中心启用验证器前先设置密码、验证邮箱。绑定后请离线保存 10 个恢复码。连续 5 分钟内错误 5 次会锁定 15 分钟。重新生成恢复码须输入当前密码及动态码，旧码全部失效。禁用验证器可使用当前密码和动态码，丢失设备时使用密码、恢复码和邮箱验证码。启用或禁用会撤销其他会话，暂停提现 24 小时。
+
+## 安全设置
+
+执行 `migrations/071_account_security.sql`。新注册账户在邮箱验证前只能读取交易数据。已存在的账户和显式启用赠金的本地测试账户沿用之前的权限。换邮箱后所有用户均需重新验证，刷新 JWT 并重新建立交易 WebSocket。私有网关在登录时读取令牌权限，每笔 WebSocket 委托只检查连接内的布尔值。
+
+以下接口均在 `/api/pri/v1/auth/` 下。除解冻请求和确认之外都需要登录。
+
+- POST `freeze` 使用密码和已启用的动态码，自冻后撤销全部会话和 API Key。POST `unfreeze/request` 和 `unfreeze/confirm` 通过密码、专用邮箱验证码、已启用的动态码或恢复码解冻。管理员冻结的账户无法自助解冻。
+- POST `email/otp/send` 的 action 可取 email_change、totp_confirm、totp_disable。POST `email/change` 需要新邮箱、当前密码、已启用的动态码和已验证原邮箱的专用验证码。两次变更至少间隔 24 小时，变更会清除旧 Gmail 绑定、旧会话和 API Key。
+- GET、PUT `notifications` 查看和修改通知偏好。只允许关闭 login_new_address 和 login_new_device。安全提醒按用户限频，每类 5 分钟最多一次，每小时最多 10 封。待发数据保存一小时，已发送后清空收件地址和防钓鱼码。无邮件配置时无法发送。
+- GET、PUT `anti-phishing` 读取或设置安全提醒中的 phrase，空字符串可清除。GET、POST `withdrawal-addresses` 查询或新增地址，DELETE `withdrawal-addresses/{id}` 软删除。写操作需 Idempotency-Key。设置短语和新增地址需密码和已启用的动态码。最多 50 个有效地址，历史总数最多 200 条。新地址 24 小时后可用。当前提供地址簿管理，尚未提供按地址 ID 提现。直接输入地址提现沿用原有规则。

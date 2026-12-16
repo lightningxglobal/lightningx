@@ -23,12 +23,12 @@ pub async fn create(
     full_name: Option<&str>,
     hash: &str,
 ) -> Result<User> {
-    let user=sqlx::query_as::<_,User>("INSERT INTO users(email,login_name,phone,password_hash,full_name,registration_ip,security_version)
-        VALUES ($1,$2,$3,$4,$5,$6,1) RETURNING *")
-        .bind(email).bind(login).bind(phone).bind(hash).bind(full_name)
-        .bind(h.get("x-real-ip").and_then(|v|v.to_str().ok())).fetch_one(&mut **tx).await?;
     let demo = std::env::var("ACCOUNT_DEMO_FUNDS").as_deref() == Ok("1")
         && std::env::var("EXCHANGE_ENV").as_deref() != Ok("production");
+    let user=sqlx::query_as::<_,User>("INSERT INTO users(email,login_name,phone,password_hash,full_name,registration_ip,security_version,verification_required)
+        VALUES ($1,$2,$3,$4,$5,$6,1,$7) RETURNING *")
+        .bind(email).bind(login).bind(phone).bind(hash).bind(full_name)
+        .bind(h.get("x-real-ip").and_then(|v|v.to_str().ok())).bind(!demo).fetch_one(&mut **tx).await?;
     sqlx::query(
         "INSERT INTO accounts(user_id,asset,balance_atoms,frozen_atoms) VALUES($1,'USDT',$2,0)",
     )
@@ -167,7 +167,8 @@ pub async fn handle_refresh(State(s): State<AppState>, h: HeaderMap) -> Result<J
         .bind(actor.uid)
         .fetch_one(&mut *tx)
         .await?;
-    let token = user_service::issue_session(&user, actor.sid, actor.absolute)
+    let read_only=sessions::read_only(&mut tx,user.id).await?;
+    let token = user_service::issue_session(&user, actor.sid, actor.absolute,read_only)
         .map_err(|_| Failure::Internal)?;
     audit(&mut tx, actor.uid, "token_refresh").await?;
     tx.commit().await?;

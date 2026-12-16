@@ -146,7 +146,7 @@ export function SecurityPage() {
           <Button onClick={() => setOpen('devices')}>{t('devices.row.action')}</Button>
         </Row>
         <Row icon="at" name={t('rows.changeEmail.name')} description={t('rows.changeEmail.desc')}>
-          <Button disabled={rust} onClick={() => setOpen('email')}>{t('rows.changeEmail.action')}</Button>
+          <Button disabled={rust && !passwordSet} onClick={() => setOpen('email')}>{t('rows.changeEmail.action')}</Button>
         </Row>
         <Row icon="key" name={t('rows.apiKeys.name')} description={t('rows.apiKeys.desc')}>
           <Link className="ui-btn ui-btn-default ui-btn-md" to={PATHS.apiKeys}>{t('rows.apiKeys.action')}</Link>
@@ -162,7 +162,7 @@ export function SecurityPage() {
             <Button className="acct-danger-btn" onClick={() => setOpen('logoutAll')}>{t('logoutAll.submit')}</Button>
           </Row>
           <Row icon="freeze" name={t('freeze.title')} description={t('freeze.description')}>
-            <Button disabled={rust} className="acct-danger-btn" onClick={() => setOpen('freeze')}>{t('freeze.submit')}</Button>
+            <Button disabled={rust && !passwordSet} className="acct-danger-btn" onClick={() => setOpen('freeze')}>{t('freeze.submit')}</Button>
           </Row>
         </ul>
       </section>

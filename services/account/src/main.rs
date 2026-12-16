@@ -19,6 +19,9 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 mod auth;
+mod security;
+mod notice;
+mod settings;
 mod totp;
 mod login_mfa;
 mod email;
@@ -35,6 +38,14 @@ use state::*;
 
 fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/auth/unfreeze/request",post(email::request_unfreeze))
+        .route("/api/auth/unfreeze/confirm",post(security::unfreeze))
+        .route("/api/auth/freeze",post(security::freeze))
+        .route("/api/auth/email/change",post(security::change))
+        .route("/api/auth/notifications",get(notice::list).put(notice::update))
+        .route("/api/auth/anti-phishing",get(settings::phrase).put(settings::set_phrase))
+        .route("/api/auth/withdrawal-addresses",get(settings::addresses).post(settings::add))
+        .route("/api/auth/withdrawal-addresses/:id",axum::routing::delete(settings::remove))
         .route("/api/auth/login/mfa",post(login_mfa::complete))
         .route("/api/auth/totp/enroll",post(totp::enroll))
         .route("/api/auth/totp/confirm",post(totp::confirm))
@@ -99,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
+    notice::start(db.clone());
     let app = router(AppState { db }).layer(cors);
     let host = std::env::var("ACCOUNT_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let addr = format!("{host}:{port}");
@@ -112,6 +124,14 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use tower_service::Service;
+
+    #[tokio::test]
+    async fn address_delete_reaches_the_authenticated_handler() {
+        let lazy=sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
+        let mut app=router(AppState{db:Arc::new(lazy)});
+        let req=axum::http::Request::delete("/api/auth/withdrawal-addresses/17").header("idempotency-key","remove").body(axum::body::Body::empty()).unwrap();
+        assert_eq!(app.call(req).await.unwrap().status(),StatusCode::UNAUTHORIZED);
+    }
 
     /// A body that is not valid JSON is a JSON 400 on every route that
     /// takes one; no database is reached.

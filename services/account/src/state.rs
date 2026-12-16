@@ -40,7 +40,7 @@ impl IntoResponse for Failure {
             ),
             Self::Conflict => (StatusCode::CONFLICT, "Account or operation already exists"),
             Self::NotFound => (StatusCode::NOT_FOUND, "Not found"),
-            Self::Limited => (StatusCode::TOO_MANY_REQUESTS,"Too many email requests"),
+            Self::Limited => (StatusCode::TOO_MANY_REQUESTS,"Account operation limit reached"),
             Self::Busy => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Account service unavailable",
@@ -95,6 +95,7 @@ pub async fn lock(tx: &mut Tx, uid: i64) -> Result<i64> {
 }
 
 pub async fn audit(tx: &mut Tx, uid: i64, action: &str) -> Result<()> {
+    notice::queue(tx,uid,action).await?;
     sqlx::query("INSERT INTO audit_log(actor_user_id,action) VALUES($1,$2)")
         .bind(uid)
         .bind(action)

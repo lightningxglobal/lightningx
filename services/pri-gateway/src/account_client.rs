@@ -13,8 +13,18 @@ pub(super) struct AccountClient {
     client: reqwest::Client,
 }
 
+pub(super) fn customer_path(path:&str)->bool {
+    (path.starts_with("auth/") || path.starts_with("user/") || path=="kyc") &&
+        requires_token(&format!("/api/{path}"),&Method::GET).is_some()
+}
+
 pub(super) fn requires_token(path: &str, method: &Method) -> Option<Result<bool, StatusCode>> {
     let (allowed, protected) = match path {
+        "/api/auth/unfreeze/request" | "/api/auth/unfreeze/confirm" => (method==Method::POST,false),
+        "/api/auth/freeze" | "/api/auth/email/change" => (method==Method::POST,true),
+        "/api/auth/notifications"|"/api/auth/anti-phishing" => (method==Method::GET || method==Method::PUT,true),
+        "/api/auth/withdrawal-addresses" => (method==Method::GET || method==Method::POST,true),
+        path if path.strip_prefix("/api/auth/withdrawal-addresses/").is_some_and(|s| !s.is_empty() && s.bytes().all(|c|c.is_ascii_digit())) => (method==Method::DELETE,true),
         "/api/auth/totp/pending" => (method == Method::DELETE,true),
         "/api/auth/recovery-codes" => (method == Method::GET,true),
         "/api/auth/login/mfa" | "/api/auth/google/nonce"

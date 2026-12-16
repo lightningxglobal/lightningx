@@ -28,7 +28,13 @@ pub fn summary(h: &HeaderMap) -> String {
         .collect()
 }
 
+pub async fn read_only(tx:&mut Tx,uid:i64)->Result<bool>{
+    Ok(sqlx::query_scalar("SELECT verification_required AND email_verified_at IS NULL FROM users WHERE id=$1")
+        .bind(uid).fetch_one(&mut **tx).await?)
+}
+
 pub async fn issue(tx: &mut Tx, h: &HeaderMap, user: &User) -> Result<Value> {
+    notice::login(tx,user.id,&summary(h),&source(h)).await?;
     sqlx::query("INSERT INTO account_known_devices(user_id,summary,source) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
         .bind(user.id).bind(summary(h)).bind(source(h)).execute(&mut **tx).await?;
     let sid = Uuid::new_v4().simple().to_string();
@@ -37,7 +43,7 @@ pub async fn issue(tx: &mut Tx, h: &HeaderMap, user: &User) -> Result<Value> {
         SELECT $1,id,$3,$4,$5,security_version FROM users WHERE id=$2 AND NOT self_frozen AND NOT admin_frozen
         RETURNING floor(extract(epoch from expires_at))::bigint")
         .bind(&sid).bind(user.id).bind(&device).bind(summary(h)).bind(source(h)).fetch_one(&mut **tx).await?;
-    let token = user_service::issue_session(user, sid, expiry).map_err(|_| Failure::Internal)?;
+    let token = user_service::issue_session(user, sid, expiry,read_only(tx,user.id).await?).map_err(|_| Failure::Internal)?;
     Ok(
         json!({"token":token,"user":user,"account_id":user.id.to_string(),"device_id":device,
         "counter_shard_id":lightning_domain::counter_shard::owner_shard_for_user_id(user.id)}),

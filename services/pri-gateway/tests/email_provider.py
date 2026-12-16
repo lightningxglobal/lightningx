@@ -21,6 +21,7 @@ def provider(root):
     key = dict(kty='RSA', kid='local', alg='RS256', e='AQAB',
                n=encode(bytes.fromhex(modulus.decode().split('=')[1])))
     messages = Queue()
+    messages.notices = Queue()
 
     class Sink(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -35,7 +36,10 @@ def provider(root):
         def do_POST(self):
             assert self.path == '/emails' and self.headers['Authorization'] == 'Bearer fixture'
             msg = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-            messages.put((msg['to'][0], msg['text'].splitlines()[2]))
+            if msg['subject'] == 'LightningX security notice':
+                messages.notices.put((msg['to'][0], msg['text']))
+            else:
+                messages.put((msg['to'][0], msg['text'].splitlines()[2]))
             self.send_response(200)
             self.end_headers()
 
@@ -51,7 +55,7 @@ def provider(root):
             thread.join()
 
 
-def verify(call, sql, messages, private):
+def verify(call, sql, messages, private, port):
     google = 'auth/google'
     address = 'local-fixture@gmail.com'
 
@@ -161,5 +165,7 @@ def verify(call, sql, messages, private):
     print('Withdrawal cooldown and expiry passed', flush=True)
     from second_factor import verify_factors
     verify_factors(call, sql, messages, credential, address, new, local)
+    from security_settings import verify_settings
+    verify_settings(call, sql, messages, email, new, uid, port)
     assert messages.empty()
     print('Email verification, cooldown, lockout, expiry, password reset and invalidation passed', flush=True)

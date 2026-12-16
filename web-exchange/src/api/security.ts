@@ -42,11 +42,13 @@ function notificationPrefsFromWire(v: unknown): NotificationPref[] {
 
 /** 读取通知偏好（只认会话令牌）。 */
 export async function getNotificationPrefs(token: string): Promise<NotificationPref[]> {
+  if (rust) return notificationPrefsFromWire(await read('auth/notifications', token))
   return notificationPrefsFromWire(await request('GET', `${V1}/auth/notifications`, { token }))
 }
 
 /** 开关可关闭的提醒（只认会话令牌、不要密码）；关掉任何一种，服务端都会恒发一封「通知设置已更改」。 */
 export async function setNotificationPrefs(token: string, prefs: Record<string, boolean>): Promise<NotificationPref[]> {
+  if (rust) return notificationPrefsFromWire(await read('auth/notifications', token, { prefs }, undefined, 'PUT'))
   return notificationPrefsFromWire(await request('PUT', `${V1}/auth/notifications`, { token, body: { prefs } }))
 }
 
@@ -56,6 +58,7 @@ export async function logoutAll(token: string, p: { password: string; totp?: str
 }
 
 export async function freezeAccount(token: string, p: { password: string; totp?: string }): Promise<void> {
+  if (rust) return read<void>('auth/freeze', token, withTotp({ password: p.password }, p.totp))
   await request('POST', `${V1}/auth/freeze`, { token, body: withTotp({ password: p.password }, p.totp) })
 }
 
@@ -106,6 +109,7 @@ export async function regenerateRecoveryCodes(token: string, p: { password: stri
 
 /** 更换邮箱前，当前邮箱已验证时先发一次性码到当前邮箱。 */
 export async function sendEmailChangeCode(token: string): Promise<void> {
+  if (rust) return read<void>('auth/email/otp/send', token, { action: 'email_change' })
   await request('POST', `${V1}/auth/email/otp/send`, { token, body: { action: 'email_change' } })
 }
 
@@ -113,5 +117,6 @@ export async function changeEmail(token: string, p: { newEmail: string; password
   const body: Record<string, string> = { new_email: p.newEmail, password: p.password }
   if (p.totp !== undefined && p.totp !== '') body['totp'] = p.totp
   if (p.emailCode !== undefined && p.emailCode !== '') body['email_code'] = p.emailCode
+  if (rust) return read<void>('auth/email/change', token, body)
   await request('POST', `${V1}/auth/email/change`, { token, body })
 }

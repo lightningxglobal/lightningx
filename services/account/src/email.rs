@@ -45,8 +45,8 @@ pub fn endpoint(url: &str, _path: &str) -> String {
 }
 
 pub struct Mail {
-    from: String,
-    key: String,
+    pub from: String,
+    pub key: String,
 }
 impl Mail {
     pub fn configured() -> Result<Self> {
@@ -66,6 +66,8 @@ impl Mail {
             "reset" => ("Password reset", 15),
             "totp_confirm" => ("Enable authenticator", 5),
             "totp_disable" => ("Disable authenticator", 5),
+            "unfreeze" => ("Unfreeze account", 5),
+            "email_change" => ("Change email", 5),
             "login" => ("New device sign-in", 5),
             _ => ("Email verification", 5),
         };
@@ -173,35 +175,45 @@ pub struct RequestReset {
     #[serde(alias = "email", alias = "login")]
     username: String,
 }
-async fn dispatch(s: AppState, name: String, mail: Mail) -> Result<()> {
+async fn dispatch(s: AppState, name: String, mail: Mail, purpose: &'static str) -> Result<()> {
     let mut tx = s.db.begin().await?;
     let uid: i64 = sqlx::query_scalar(
         "SELECT id FROM users WHERE (login_name=$1 OR lower(btrim(email))=$1)
-        AND email_verified_at IS NOT NULL AND NOT admin_frozen AND NOT self_frozen FOR UPDATE",
+        AND email_verified_at IS NOT NULL AND NOT admin_frozen AND self_frozen=$2 FOR UPDATE",
     )
     .bind(name)
+    .bind(purpose == "unfreeze")
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Failure::NotFound)?;
     if user_service::is_revoked(uid) {
         return Err(Failure::Unauthorized);
     }
-    let (address, code) = prepare(&mut tx, uid, "reset").await?;
+    let (address, code) = prepare(&mut tx, uid, purpose).await?;
     tx.commit().await?;
-    mail.deliver(&address, "reset", &code).await
+    mail.deliver(&address, purpose, &code).await
 }
 pub async fn request_reset(
     State(s): State<AppState>,
     JsonBody(req): JsonBody<RequestReset>,
 ) -> Result<Json<Value>> {
+    enqueue(s, req, "reset")
+}
+pub async fn request_unfreeze(
+    State(s): State<AppState>,
+    JsonBody(req): JsonBody<RequestReset>,
+) -> Result<Json<Value>> {
+    enqueue(s, req, "unfreeze")
+}
+fn enqueue(s: AppState, req: RequestReset, purpose: &'static str) -> Result<Json<Value>> {
     static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
     let mail = Mail::configured()?;
     let permit = JOBS.try_acquire().map_err(|_| Failure::Busy)?;
     let name = req.username.trim().to_ascii_lowercase();
     tokio::spawn(async move {
         let _permit = permit;
-        if let Err(Failure::Busy | Failure::Internal) = dispatch(s, name, mail).await {
-            tracing::warn!("password reset delivery unavailable");
+        if let Err(Failure::Busy | Failure::Internal) = dispatch(s, name, mail, purpose).await {
+            tracing::warn!("account email delivery unavailable");
         }
     });
     Ok(Json(json!({"accepted":true})))
@@ -290,7 +302,10 @@ pub async fn send_otp(
     h: HeaderMap,
     JsonBody(req): JsonBody<OtpRequest>,
 ) -> Result<Json<Value>> {
-    if !matches!(req.action.as_str(), "totp_confirm" | "totp_disable") {
+    if !matches!(
+        req.action.as_str(),
+        "totp_confirm" | "totp_disable" | "email_change"
+    ) {
         return Err(Failure::Input);
     }
     let mail = Mail::configured()?;

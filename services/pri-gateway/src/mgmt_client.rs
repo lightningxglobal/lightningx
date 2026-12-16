@@ -87,7 +87,7 @@ pub(super) async fn forward(
         );
     };
     let (parts, body) = request.into_parts();
-    let user = match super::rest::customer(gateway, &parts.headers).await {
+    let user = match super::rest::customer(gateway, &parts.headers,parts.method==Method::POST).await {
         Ok(user) => user,
         Err(status) => return status.into_response(),
     };

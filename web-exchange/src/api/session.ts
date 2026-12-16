@@ -107,7 +107,7 @@ export function renewToken(login: string, token: string, expiresAt: string): voi
 export function applyRefresh(token: string, expiresAt: string, expiresInS: number): void {
   if (active === null || token === '') return
   const at = Date.parse(expiresAt)
-  if (!Number.isNaN(at) && at > active.expiresAt) {
+  if (!Number.isNaN(at) && at >= active.expiresAt) {
     active.token = token
     active.expiresAt = at
   }

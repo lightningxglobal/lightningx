@@ -188,6 +188,8 @@ pub struct SessionClaims {
     #[serde(flatten)]
     pub claims: Claims,
     pub sid: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 pub fn verify_session(token: &str) -> Result<SessionClaims> {
@@ -196,10 +198,10 @@ pub fn verify_session(token: &str) -> Result<SessionClaims> {
     Ok(decode::<SessionClaims>(token, &DecodingKey::from_secret(jwt_secret()), &policy)?.claims)
 }
 
-pub fn issue_session(user: &User, sid: String, absolute: i64) -> Result<String> {
+pub fn issue_session(user: &User, sid: String, absolute: i64, read_only: bool) -> Result<String> {
     let exp = (chrono::Utc::now().timestamp() + access_ttl_secs().min(1800)).min(absolute);
     let claims = Claims { sub: user.id, email: user.email.clone(), exp: exp as usize };
-    Ok(encode(&Header::default(), &SessionClaims {claims, sid: Some(sid)},
+    Ok(encode(&Header::default(), &SessionClaims {claims, sid: Some(sid),read_only},
         &EncodingKey::from_secret(jwt_secret()))?)
 }
 

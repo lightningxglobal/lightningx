@@ -148,33 +148,8 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
             | "positions"
             | "withdrawals"
             | "trigger-orders"
-            | "user/password"
-            | "user/profile"
-            | "kyc"
-            | "transfers"
-            | "trading-account"
-            | "auth/google/nonce"
-            | "auth/google"
-            | "auth/password/reset/request"
-            | "auth/password/reset/confirm"
-            | "auth/google/link/nonce"
-            | "auth/google/link"
-            | "auth/email/verify/send"
-            | "auth/email/verify/confirm"
-            | "auth/login/mfa"
-            | "auth/totp/enroll"
-            | "auth/totp/confirm"
-            | "auth/totp/disable"
-            | "auth/totp/pending"
-            | "auth/recovery-codes"
-            | "auth/recovery-codes/regenerate"
-            | "auth/email/otp/send"
-            | "auth/login"
-            | "auth/register"
-            | "auth/refresh"
-            | "auth/sessions" | "auth/logout" | "auth/logout-all"
-            | "auth/sessions/revoke" | "auth/sessions/revoke-others"
-    ) {
+            | "transfers" | "trading-account"
+    ) && !account_client::customer_path(path) {
         return Err(StatusCode::NOT_FOUND);
     }
     let target = uri
@@ -207,7 +182,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
     let path = request.uri().path().to_owned();
     if let Some(protected) = account_client::requires_token(&path, request.method()) {
         if protected? {
-            let claims = authenticated_user(bearer(request.headers()))?;
+            let claims = authenticated_user(bearer(request.headers()),false)?;
             if !lightning_limits::customer(request.extensions(), request.headers(), claims.sub) {
                 return Err(StatusCode::FORBIDDEN);
             }
@@ -298,7 +273,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
             )
         }
         "/api/orders" if signed_order_read(&parts.method, &parts.headers) => {
-            let sub = customer(&router.gateway, &parts.headers).await?;
+            let sub = customer(&router.gateway, &parts.headers,false).await?;
             if !lightning_limits::customer(&parts.extensions, &parts.headers, sub) {
                 return Err(StatusCode::FORBIDDEN);
             }
@@ -323,7 +298,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         | "/api/trigger-orders"
         | "/api/test-funds"
         | "/api/robot-funds" => {
-            let claims = authenticated_user(service_token)?;
+            let claims = authenticated_user(service_token,parts.method!=axum::http::Method::GET)?;
             (
                 router.owner(claims.sub)?,
                 Some(claims.sub),
@@ -370,9 +345,9 @@ fn require_service_token(token: Option<&str>, var: &str) -> Result<(), StatusCod
 /// The customer behind a bearer token or, when no Authorization header is
 /// sent, behind `X-API-KEY` (signed with `X-API-TIMESTAMP` +
 /// `X-API-SIGNATURE` when both are sent), as the OMS REST API does.
-pub(super) async fn customer(gateway: &Gateway, headers: &HeaderMap) -> Result<i64, StatusCode> {
+pub(super) async fn customer(gateway: &Gateway, headers: &HeaderMap,write:bool) -> Result<i64, StatusCode> {
     if headers.contains_key(header::AUTHORIZATION) {
-        return authenticated_user(bearer(headers)).map(|claims| claims.sub);
+        return authenticated_user(bearer(headers),write).map(|claims| claims.sub);
     }
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
     let key = header("X-API-KEY").ok_or(StatusCode::UNAUTHORIZED)?;
@@ -387,9 +362,10 @@ pub(super) async fn customer(gateway: &Gateway, headers: &HeaderMap) -> Result<i
     .ok_or(StatusCode::UNAUTHORIZED)
 }
 
-fn authenticated_user(token: Option<&str>) -> Result<user_service::Claims, StatusCode> {
+fn authenticated_user(token: Option<&str>,write:bool) -> Result<user_service::Claims, StatusCode> {
     let session = user_service::verify_session(token.ok_or(StatusCode::UNAUTHORIZED)?)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if write && session.read_only{return Err(StatusCode::FORBIDDEN)}
     let claims=session.claims;
     let credential=session.sid.map_or(super::Credential::Legacy,super::Credential::Session);
     if user_service::is_revoked(claims.sub) || !super::session_policy::allowed(claims.sub,&credential) {
@@ -448,6 +424,17 @@ mod tests {
             ("POST", "auth/register"), ("POST", "auth/login"), ("POST", "auth/refresh"),
             ("GET", "user/profile"), ("PATCH", "user/profile"), ("PATCH", "user/password"),
             ("POST", "kyc"),
+            ("POST", "auth/unfreeze/request"),
+            ("POST", "auth/unfreeze/confirm"),
+            ("POST", "auth/freeze"),
+            ("POST", "auth/email/change"),
+            ("GET", "auth/notifications"),
+            ("PUT", "auth/notifications"),
+            ("GET", "auth/anti-phishing"),
+            ("PUT", "auth/anti-phishing"),
+            ("GET", "auth/withdrawal-addresses"),
+            ("POST", "auth/withdrawal-addresses"),
+            ("DELETE", "auth/withdrawal-addresses/17"),
             ("POST", "auth/login/mfa"),
             ("POST", "auth/totp/enroll"),
             ("POST", "auth/totp/confirm"),

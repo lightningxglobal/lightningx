@@ -287,7 +287,7 @@ pub async fn regenerate(
     }
     let mut tx = check(tx, a.uid, &req.code, Proof::Current).await?;
     let codes = generate(&mut tx, a.uid).await?;
-    audit(&mut tx, a.uid, "recovery_regenerated").await?;
+    audit(&mut tx, a.uid, "recovery_codes_regenerated").await?;
     tx.commit().await?;
     Ok(Json(json!({"recovery_codes":codes})))
 }

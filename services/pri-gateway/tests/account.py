@@ -57,8 +57,10 @@ def exercise(root, env, sql, provider, messages, private):
     for addr in [env.internal, env.public]:
         wait(lambda: http.open('http://' + addr + '/health', timeout=1).status == 200)
 
-    def call(method, path, data=None, token=None, expected=200, device=None):
+    def call(method, path, data=None, token=None, expected=200, device=None, operation=None):
         headers = {'Content-Type': 'application/json', 'X-Real-IP': '192.0.2.9'}
+        if operation:
+            headers['Idempotency-Key'] = operation
         if device:
             headers['User-Agent'] = device
         if token:
@@ -156,7 +158,7 @@ def exercise(root, env, sql, provider, messages, private):
     assert sql(f"SELECT locked_until>now() FROM users WHERE id={uid}") == 't'
     sql(f"UPDATE users SET locked_until=now()-interval '1 second' WHERE id={uid}")
     assert call('POST', 'auth/login', new)['user']['id'] == uid
-    email_provider.verify(call, sql, messages, private)
+    email_provider.verify(call, sql, messages, private, int(env.public.split(':')[1]))
     stop(account)
     call('POST', 'auth/login', new, expected=502)
     print('Password, login and no OMS fallback passed', flush=True)

@@ -29,3 +29,29 @@ it('keeps the browser secret out of Google and submits the signed credential to 
   }))
   expect(finish).toHaveBeenCalledOnce()
 })
+
+it.each([
+  [404, 'Google sign-in is not enabled here. Use your password to log in.'],
+  [405, 'Google sign-in is not enabled here. Use your password to log in.'],
+  [503, 'The sign-in service is temporarily unavailable. Try again later.'],
+  [0, 'Could not reach the sign-in service. Check your connection and try again.'],
+] as const)('explains a failed challenge (%s) before calling Google', async (status, expected) => {
+  const initialize = vi.fn()
+  vi.stubGlobal('google', { accounts: { id: { initialize } } })
+  vi.stubGlobal('fetch', async () => {
+    if (!status) throw new TypeError('Failed to fetch')
+    return new Response(null, { status })
+  })
+  render(<GoogleButton />)
+  fireEvent.click(screen.getByText('Continue with Gmail'))
+  expect((await screen.findByRole('alert')).textContent).toBe(expected)
+  expect(initialize).not.toHaveBeenCalled()
+})
+
+it('distinguishes a browser SDK failure from a missing route', async () => {
+  vi.stubGlobal('fetch', async () => Response.json({ client_id: 'test', nonce: 'nonce', browser: 'private' }))
+  vi.stubGlobal('google', { accounts: { id: { initialize: () => { throw new Error('SDK') } } } })
+  render(<GoogleButton />)
+  fireEvent.click(screen.getByText('Continue with Gmail'))
+  expect((await screen.findByRole('alert')).textContent).toContain('Google sign-in could not load in this browser')
+})

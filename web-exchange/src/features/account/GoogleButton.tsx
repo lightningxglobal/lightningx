@@ -42,8 +42,10 @@ export function GoogleButton({ token, onLogin, onLinked, requireTotp }: { token?
     target.replaceChildren()
     setBusy(true)
     setMessage('')
+    let loadingGoogle = false
     try {
       const { client_id, nonce, browser } = await read<Challenge>(path + '/nonce', token, {})
+      loadingGoogle = true
       const sdk = await identity()
       if (node.current !== target) return
       const callback = async ({ credential }: { credential: string }) => {
@@ -63,16 +65,21 @@ export function GoogleButton({ token, onLogin, onLinked, requireTotp }: { token?
           }
         } catch (e) {
           setMessage(!token && e instanceof RustError && e.status === 409
-            ? 'Sign in with your password first, then link Gmail in Account Security.'
-            : 'Google verification failed. Please try again.')
+            ? t('google.conflict')
+            : t('google.failed'))
         } finally {
           setBusy(false)
         }
       }
       sdk.initialize({ client_id, nonce, callback })
       sdk.renderButton(target, { theme: 'outline', size: 'large' })
-    } catch {
-      setMessage('Google sign-in is unavailable.')
+    } catch (error) {
+      if (loadingGoogle) setMessage(t('google.browser'))
+      else if (error instanceof RustError && (error.status === 404 || error.status === 405)) {
+        setMessage(token ? t('google.linkUnavailable') : t('google.notEnabled'))
+      } else if (error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')) {
+        setMessage(t('google.network'))
+      } else setMessage(t('google.service'))
     } finally {
       setBusy(false)
     }
@@ -81,7 +88,7 @@ export function GoogleButton({ token, onLogin, onLinked, requireTotp }: { token?
     {token && <TextInput type="password" label={t('field.password')} value={value} onChange={(e) => { node.current?.replaceChildren(); password.current = e.target.value; setValue(e.target.value) }} autoComplete="current-password" />}
     {requireTotp && <label>{t('field.totp')}<input ref={factor} autoComplete="one-time-code" inputMode="numeric" /></label>}
     <button type="button" className="link" disabled={busy || (!!token && !value)} onClick={() => void start()}>
-      {token ? 'Link Gmail' : 'Continue with Gmail'}
+      {token ? t('google.link') : t('google.start')}
     </button>
     <div ref={node} />
     {message && <p role="alert">{message}</p>}

@@ -1,5 +1,16 @@
 // 繁體中文：登录注册与账户中心包的文案。
 export default {
+  google: {
+    link: 'Link Gmail',
+    start: '使用 Gmail 登入',
+    conflict: 'Sign in with your password first, then link Gmail in Account Security.',
+    failed: 'Google verification failed. Please try again.',
+    notEnabled: '本站尚未提供 Google 登入。可使用$t(account:login.password)登入。',
+    linkUnavailable: 'Google account linking is not enabled here.',
+    service: 'The sign-in service is temporarily unavailable. Try again later.',
+    network: 'Could not reach the sign-in service. Check your connection and try again.',
+    browser: 'Google sign-in could not load in this browser. Check your browser settings and try again.',
+  },
   securityAvailable: 'Only password changes are available on this deployment.',
   title: {
     verifyEmail: '驗證電子郵件',

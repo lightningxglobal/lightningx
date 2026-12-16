@@ -2,6 +2,17 @@
 import type zhHant from './zh-Hant'
 
 const en: typeof zhHant = {
+  google: {
+    link: 'Link Gmail',
+    start: 'Continue with Gmail',
+    conflict: 'Sign in with your password first, then link Gmail in Account Security.',
+    failed: 'Google verification failed. Please try again.',
+    notEnabled: 'Google sign-in is not enabled here. Use your password to log in.',
+    linkUnavailable: 'Google account linking is not enabled here.',
+    service: 'The sign-in service is temporarily unavailable. Try again later.',
+    network: 'Could not reach the sign-in service. Check your connection and try again.',
+    browser: 'Google sign-in could not load in this browser. Check your browser settings and try again.',
+  },
   securityAvailable: 'Only password changes are available on this deployment.',
   title: {
     verifyEmail: 'Verify email',

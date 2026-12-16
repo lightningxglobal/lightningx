@@ -16,7 +16,12 @@ pub fn rest_router(state: AppState) -> Router {
 }
 
 pub(super) fn trading_routes() -> Router<AppState> {
-    Router::new()
+    let app = Router::new();
+    let app = if test_coins::legacy_enabled(){
+        app.route("/api/test-funds",post(handle_test_funds))
+            .route("/api/robot-funds",post(handle_robot_funds))
+    }else{app};
+    app
         // Auth
         .route("/api/auth/register", post(handle_register))
         .route("/api/auth/login", post(handle_login))
@@ -70,8 +75,7 @@ pub(super) fn trading_routes() -> Router<AppState> {
         // K-lines
         .route("/api/klines", get(handle_klines))
         .route("/api/user/password", patch(handle_change_password))
-        .route("/api/test-funds", post(handle_test_funds))
-        .route("/api/robot-funds", post(handle_robot_funds))
+        .route("/api/test-coins",get(test_coins::list).post(test_coins::claim))
         // Debug endpoint: only active when TEST_ENDPOINTS=1 env var is set.
         // Forces mark price for a symbol — used by integration tests to drive
         // liquidations without relying on live market data.

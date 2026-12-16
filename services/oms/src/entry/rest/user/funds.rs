@@ -422,3 +422,12 @@ pub(crate) async fn handle_robot_funds(
             .into_response(),
     }
 }
+
+#[test]
+fn test_coin_policy_requires_explicit_positive_limits(){
+ let raw=r#"{"amount_atoms":10,"window_seconds":60,"cooldown_seconds":0,"max_requests":2}"#;
+ assert!(super::test_coins::policy(raw).is_some());
+ for invalid in ["{}".to_owned(),raw.replace(":10,",":0,"),raw.replace(":2}",":0}"),raw.replace(":0,",":61,")]{
+   assert!(super::test_coins::policy(&invalid).is_none())
+ }
+}

@@ -2,6 +2,7 @@ use super::*;
 
 mod auth;
 mod funds;
+pub(crate) mod test_coins;
 mod profile;
 mod transfers;
 

@@ -4,7 +4,21 @@
 // 而且是相对时长，不受本机时钟快慢影响。
 import { V1 } from '../apiPaths'
 import { decFromWire, type Dec } from './accountRead'
-import { request } from './client'
+import { ApiError, request } from './client'
+import { read, rust, RustError } from './rust/http'
+
+async function coins(token: string, key?: string): Promise<unknown> {
+  try {
+    return await read('test-coins', token, key ? {} : undefined, undefined, 'POST', key)
+  } catch (error) {
+    if (!(error instanceof RustError) || ![404,429].includes(error.status)) throw error
+    const limited = error.status === 429
+    throw new ApiError(error.status, {
+      errCode: limited ? 3014 : 1017, errMsg: error.message, retry: limited ? 'RETRY_AFTER_WAIT' : 'RETRY_NEVER',
+      retryAfterMs: BigInt(error.retryAfterMs), requestId: '',
+    }, error.message)
+  }
+}
 import { rfc3339ToNs } from './history'
 
 export const TEST_COIN_STATUSES = ['pending', 'applied', 'failed'] as const
@@ -54,12 +68,12 @@ export function testCoinFromWire(raw: unknown, path = 'testCoin'): TestCoin {
 
 /** 申请测试币。同一个键重发返回已存在的那条（不再占用申请次数）；请求体是空对象。 */
 export async function requestTestCoins(token: string, idempotencyKey: string): Promise<TestCoin> {
-  return testCoinFromWire(await request('POST', `${V1}/test-coins`, { token, body: {}, idempotencyKey }))
+  return testCoinFromWire(rust ? await coins(token, idempotencyKey) : await request('POST', `${V1}/test-coins`, { token, body: {}, idempotencyKey }))
 }
 
 /** 本账户的申请记录，最新在前，最多 100 条，没有分页。 */
 export async function listTestCoins(token: string): Promise<TestCoin[]> {
-  const o = obj(await request('GET', `${V1}/test-coins`, { token }), 'testCoins')
+  const o = obj(rust ? await coins(token) : await request('GET', `${V1}/test-coins`, { token }), 'testCoins')
   if (!Array.isArray(o['requests'])) throw new Error('testCoins.requests 应为数组')
   return o['requests'].map((r, i) => testCoinFromWire(r, `testCoins.requests[${i}]`))
 }

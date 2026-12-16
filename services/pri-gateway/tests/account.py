@@ -43,25 +43,31 @@ def exercise(root, env, sql, provider, messages, private):
         env.launch(binary, **common)
     env.launch('risk-feed', **common, RISK_FEED_GRPC_ADDR=f'127.0.0.1:{feed}',
                RISK_FEED_TEST_MARKS_FILE=str(marks))
-    env.launch('oms', **common, OMS_GATEWAY_IDS='7,8', OMS_SHARD_ID='0', OMS_ADMIN_PORT=str(admin),
+    coins=json.dumps(dict(amount_atoms=10**9,window_seconds=3600,cooldown_seconds=60,max_requests=2))
+    env.launch('oms', **common, OMS_TEST_COINS=coins, OMS_GATEWAY_IDS='7,8', OMS_SHARD_ID='0', OMS_ADMIN_PORT=str(admin),
                RISK_FEED_GRPC_URL=f'http://127.0.0.1:{feed}', MARK_STALE_MS='3600000',
                MGMT_ADDR=f'127.0.0.1:{management}')
     probe = Request(f'http://127.0.0.1:{management}/mgmt/v1/mark-prices',
                     headers={'Authorization': 'Bearer ' + common['OMS_MGMT_TOKEN']})
     wait(lambda: any(m['fresh'] for m in json.load(http.open(probe, timeout=1))['marks']))
     control=dict(ACCOUNT_ADMIN_TOKEN=secrets.token_hex(32),ACCOUNT_ADMIN_ACTOR="11")
-    account = env.launch('account-service', **common, **control, **provider, ACCOUNT_TOTP_KEY=secrets.token_hex(32), ACCOUNT_HOST='127.0.0.1',
+    rules=json.dumps(dict(asset='USDT',window_days=30,thresholds=[dict(tier=2,min_notional=0,min_assets=1),dict(tier=3,min_notional=25000000000,min_assets=0)]))
+    account = env.launch('account-service', ACCOUNT_TIER_RULES=rules, **common, **control, **provider, ACCOUNT_TOTP_KEY=secrets.token_hex(32), ACCOUNT_HOST='127.0.0.1',
                          ACCOUNT_PORT=env.internal.split(':')[1], ACCOUNT_DEMO_FUNDS='1')
-    env.launch('gateway', **common, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
+    first_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
+    wait(lambda: http.open('http://' + env.public + '/health', timeout=1).status == 200)
     second = f'127.0.0.1:{free_ports(1)[0]}'
-    env.launch('gateway', **common, **control, GATEWAY_ADDR=second, GATEWAY_ID='8',
+    assert second != env.public
+    second_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=second, GATEWAY_ID='8',
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
     base = 'http://' + env.public
     for addr in [env.internal, env.public, second]:
         wait(lambda: http.open('http://' + addr + '/health', timeout=1).status == 200)
+
+    assert first_gateway.poll() is None and second_gateway.poll() is None
 
     def call(method, path, data=None, token=None, expected=200, device=None, operation=None, signed=None, alternate=False):
         headers = {'Content-Type': 'application/json', 'X-Real-IP': '192.0.2.9'}
@@ -128,6 +134,7 @@ def exercise(root, env, sql, provider, messages, private):
     print('First funded REST and WebSocket orders passed', flush=True)
     public_keys.verify(root, call, token, other["token"], credentials["password"], order, int(env.public.split(":")[1]), sql)
     child_token = trading_directory.verify(call, sql, uid, token, other['token'], int(second.split(':')[1]), order)
+    administration.verify_coins(call,sql,uid,token,child_token)
     administration.verify(base, control['ACCOUNT_ADMIN_TOKEN'], token, uid, sql, call, int(second.split(':')[1]))
     login = dict(login='ALICE', password=credentials['password'])
     other_session = call('POST', 'auth/login', login)
@@ -171,6 +178,7 @@ def exercise(root, env, sql, provider, messages, private):
     sql(f"UPDATE users SET locked_until=now()-interval '1 second' WHERE id={uid}")
     assert call('POST', 'auth/login', new)['user']['id'] == uid
     email_provider.verify(call, sql, messages, private, int(env.public.split(':')[1]))
+    assert first_gateway.poll() is None and second_gateway.poll() is None
     stop(account)
     call('POST', 'auth/login', new, expected=502)
     print('Password, login and no OMS fallback passed', flush=True)

@@ -4,7 +4,7 @@ import { currentToken } from '../session'
 export const rust = import.meta.env['VITE_BACKEND'] !== 'reference'
 
 export class RustError extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly retryAfterMs = 0) {
     super('Rust API HTTP ' + status)
   }
 }
@@ -25,6 +25,10 @@ export async function read<T>(path: string, token?: string, body?: object, signa
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     ...(body ? { method, body: JSON.stringify(body) } : {}),
   })
+  if (response.status === 429 && path === 'test-coins') {
+    const result = await response.json() as {retry_after_ms?: number}
+    throw new RustError(429, result.retry_after_ms)
+  }
   if (!response.ok) throw new RustError(response.status)
   if (response.status === 204) return undefined as T
   return response.json()

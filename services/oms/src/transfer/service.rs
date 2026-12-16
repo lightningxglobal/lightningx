@@ -771,7 +771,6 @@ mod tests {
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
         for sql in [
-            "DELETE FROM fund_audit WHERE user_id = $1",
             "DELETE FROM transfers WHERE user_id = $1",
             "DELETE FROM accounts WHERE user_id = $1",
             "DELETE FROM users WHERE id = $1",

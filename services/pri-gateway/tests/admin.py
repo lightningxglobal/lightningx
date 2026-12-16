@@ -28,6 +28,24 @@ def verify(base, secret, token, uid, sql, call, port):
     assert not api(user+'status')['frozen']
     child=api(user+'accounts')['accounts'][1]['account_id']
     assert api('accounts/'+child)['owner_id']==str(uid)
+    route=f'accounts/{child}/tier'
+    tier=api(route)
+    assert tier['configured'] and tier['computed_tier']==2
+    assert api(route+'/pin',dict(tier=7,reason='test tier'),op='pin')['tier']==7
+    assert api(f'accounts/{uid}/tier')['effective_tier']==7
+    api(route+'/unpin',dict(reason='test unpin'),op='unpin')
+    assert api(route)['effective_tier']==2
+    api(route+'/pin',dict(tier=16,reason='invalid'),expected=400,op='bad')
+    from catalog_fixture import wait
+    from check_ws_login_after_account_register import transfer_to_trading
+    seller=call('POST','auth/register',dict(email='counterparty@test.invalid',password='Counterparty-219!'),expected=201)['token']
+    transfer_to_trading(base,seller,100000000000)
+    call('POST','orders',dict(symbol='BTC_USDT',side='sell',order_type='gtc',price='100',quantity='4'),seller)
+    wait(lambda: sql("SELECT count(*) FROM fills")=='8')
+    wait(lambda: sql(f'SELECT count(distinct user_id) FROM fills WHERE user_id IN ({uid},{int(child)})')=='2')
+    assert api(route)['effective_tier']==3
+    assert api(f'accounts/{uid}/tier')['notional_atoms']=='30000000000'
+    print('Owner tier, child pin, unpin and combined traded volume passed',flush=True)
     req=dict(level=3,reason='approved by test')
     result=api(user+'kyc',req,op='review')
     assert result==api(user+'kyc',req,op='review')
@@ -39,11 +57,20 @@ def verify(base, secret, token, uid, sql, call, port):
     assert any(x['account_id']==fund_id for x in api('system-accounts')['accounts'])
     assert api('accounts/'+fund_id)['kind']=='insurance_fund'
     assert api('fund-requests?kind=transfer&limit=1')['items']
-    assert api('commission-balances')['balance_atoms'] is None
+    commission=api('commission-balances')
+    assert commission['balance_atoms'] is None and commission['source']=='fills'
+    assert commission['recorded_net_fees_atoms']==sql('SELECT sum(fee_atoms) FROM fills')
+    ledger=api('insurance-ledger')['items']
+    assert ledger[-1]['kind']=='opening' and ledger[-1]['balance_atoms']=='0'
+    before=int(ledger[0]['balance_atoms'])
+    assert before==int(sql('SELECT balance_atoms FROM insurance_fund WHERE id=1'))
+    print('After fills, insurance balance and net fees',before,commission['recorded_net_fees_atoms'],flush=True)
     sql('BEGIN; UPDATE insurance_fund SET balance_atoms=-100 WHERE id=1; ROLLBACK')
-    assert api('insurance-ledger')['items'][0]['balance_atoms']=='0'
+    assert api('insurance-ledger')['items']==ledger
     sql('UPDATE insurance_fund SET balance_atoms=-123 WHERE id=1')
-    assert api('insurance-ledger')['items'][0]['delta_atoms']=='-123'
+    after=api('insurance-ledger')['items'][0]
+    assert after['kind']=='batch' and after['balance_atoms']=='-123'
+    assert int(after['delta_atoms'])==-123-before
     print('Private administration, KYC, ownership, funds, opening and rollback passed', flush=True)
 
     from contextlib import closing
@@ -74,3 +101,20 @@ def verify(base, secret, token, uid, sql, call, port):
     sql(f'UPDATE users SET self_frozen=true WHERE id={owner}')
     assert api(path,dict(frozen=False,reason='test'),op='unlock')['frozen']
     print('Admin freeze terminates parent and child sessions and preserves self-freeze',flush=True)
+
+def verify_coins(call,sql,uid,token,signed):
+    from concurrent.futures import ThreadPoolExecutor
+    def balance():
+        return int(sql(f"SELECT balance_atoms FROM accounts WHERE user_id={uid} AND asset='USDT'"))
+    def request(auth):
+        return call('POST','test-coins',{},auth,operation='same-claim',alternate=auth!=token)
+    before=balance()
+    with ThreadPoolExecutor(2) as workers:
+        x,y=list(workers.map(request,[signed,token]))
+    assert x==y and x['status']=='applied' and x['amount']=='10.00000000'
+    assert balance()==before+10*10**8
+    assert call('GET','test-coins',token=signed)['requests']==[x]
+    cooldown=call('POST','test-coins',{},token,429,operation='other-claim')
+    assert cooldown['retry_after_ms']>0 and cooldown['next_allowed_at']
+    assert request(signed)==x and balance()==before+10*10**8
+    print('Test coins, cross-gateway idempotency, shared cooldown and amount passed',flush=True)

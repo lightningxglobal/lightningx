@@ -140,7 +140,7 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
         .ok_or(StatusCode::NOT_FOUND)?;
     if !matches!(
         path,
-        "accounts"
+        "accounts" | "test-coins"
             | "balances"
             | "orders"
             | "fills"
@@ -306,6 +306,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         | "/api/positions"
         | "/api/withdrawals"
         | "/api/trigger-orders"
+        | "/api/test-coins"
         | "/api/test-funds"
         | "/api/robot-funds" => {
             let claims = match parts.extensions.get::<super::signed::Verified>() {

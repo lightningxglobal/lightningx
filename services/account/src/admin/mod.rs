@@ -7,6 +7,7 @@ use axum::{
 };
 use serde_json::Value;
 mod ledger;
+mod tiers;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -15,6 +16,9 @@ pub fn routes() -> Router<AppState> {
         .route("/users/:id/kyc", post(kyc))
         .route("/users/:id/freeze", post(freeze))
         .route("/accounts/:id", get(account))
+        .route("/accounts/:id/tier", get(tiers::get_tier))
+        .route("/accounts/:id/tier/pin", post(tiers::pin))
+        .route("/accounts/:id/tier/unpin", post(tiers::unpin))
         .route("/system-accounts", get(system_list).post(provision))
         .route("/insurance-ledger", get(ledger::insurance))
         .route("/commission-balances", get(ledger::commission))
@@ -253,4 +257,21 @@ async fn provision(
 async fn system_list(State(s): State<AppState>) -> Result<Json<Value>> {
     let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('account_id',id::text,'kind',kind,'purpose',purpose,'risk_group',risk_group,'label',label,'opened_by',opened_by::text,'created_at',created_at) FROM system_identities ORDER BY id").fetch_all(&*s.db).await?;
     Ok(Json(json!({"accounts":rows})))
+}
+
+#[test]
+fn tier_policy_matches_highest_enabled_threshold() {
+    let raw = r#"{"window_days":30,"asset":"USDT","thresholds":[{"tier":2,"min_notional":30,"min_assets":0},{"tier":4,"min_notional":0,"min_assets":50}]}"#;
+    let r = tiers::Rules::parse(raw).unwrap();
+    assert_eq!(r.rank(0, 0), 0);
+    assert_eq!(r.rank(30, 0), 2);
+    assert_eq!(r.rank(30, 50), 4);
+    for invalid in [
+        raw.replace(":30,", ":367,"),
+        raw.replace(":4,", ":2,"),
+        raw.replace(":50}", ":0}"),
+        raw.replace(":4,", ":16,"),
+    ] {
+        assert!(tiers::Rules::parse(&invalid).is_none())
+    }
 }

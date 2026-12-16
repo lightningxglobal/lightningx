@@ -1,6 +1,6 @@
 # 账户服务与邮箱认证
 
-对外入口统一为 Nginx → pri-gateway → account-service。部署前通过现有迁移入口执行到 `migrations/069_account_email.sql`。只在内网开放账户服务，默认地址为 `127.0.0.1:4030`。网关的 `GATEWAY_ACCOUNT_URL` 指向该地址，网关、账户服务及查询服务使用同一套数据库与 JWT 签名配置。账户服务不可用时，网关返回 502。登录和邮件操作不经过 OMS。
+对外入口统一为 Nginx → pri-gateway → account-service。部署前通过现有迁移入口顺序执行至 `migrations/075_account_tiers_coins.sql`。只在内网开放账户服务，默认地址为 `127.0.0.1:4030`。网关的 `GATEWAY_ACCOUNT_URL` 指向该地址，网关、账户服务及查询服务使用同一套数据库与 JWT 签名配置。账户服务不可用时，网关返回 502。登录和邮件操作不经过 OMS。
 
 ## 配置
 
@@ -112,3 +112,34 @@ Under /internal/v1/account/ the following routes are available.
   changes by descending ID. Use before and limit. GET commission-balances
   reports retained net fill fees and covered timestamps. There is no separate
   authoritative commission wallet, so balance_available is false.
+
+### Tier decisions and test coins
+
+Internal GET /internal/v1/account/accounts/{id}/tier aggregates retained fills
+over the configured number of UTC dates (including today) across the owner's
+accounts. Count the owner's wallet once. The highest qualifying notional OR
+asset threshold wins. POST the same path with /pin (tier 0–15, reason) or
+/unpin (reason) and an Idempotency-Key. This controls the reported user tier.
+Actual execution fees continue to come from the instrument. Without rules,
+configured is false and computed_tier is null.
+
+Example ACCOUNT_TIER_RULES on account-service, using 1e-8 atoms and 1–366 days
+
+```json
+{"window_days":30,"asset":"USDT","thresholds":[{"tier":1,"min_notional":100000000000,"min_assets":10000000000}]}
+```
+
+GET and POST /api/pri/v1/test-coins require a JWT. POST an empty JSON object
+with Idempotency-Key (1–64 bytes). The outcome, wallet credit and fund audit
+commit atomically in the owning OMS. A retry returns the recorded outcome.
+Definite failures do not consume quota. The main account shares its quota and
+last 100 requests with all children. HTTP 429 includes next_allowed_at and
+retry_after_ms. Test credits are disabled by default. Example OMS_TEST_COINS
+on an isolated development OMS only
+
+```json
+{"amount_atoms":1000000000,"window_seconds":3600,"max_requests":2,"cooldown_seconds":60}
+```
+
+The previous internal seed endpoints require OMS_LEGACY_DEMO_FUNDS=1 and
+OMS_TEST_COINS unset. EXCHANGE_ENV=production disables both test credit modes. Keep these and ACCOUNT_DEMO_FUNDS off in production.

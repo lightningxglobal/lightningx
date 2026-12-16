@@ -18,6 +18,7 @@ pub struct PgWriteBatch {
     /// One side of one trade (`FillInsert` frames).
     pub(crate) trade_fills: Vec<TradeFillRow>,
     pub(crate) matching_events: Vec<MatchingEventRow>,
+    pub(crate) external_order_ids: Vec<i64>,
     pub(crate) position_ops: Vec<PositionOp>,
     pub(crate) risk_accounts: Vec<RiskAccountRow>,
     /// Transfers to mark Done; a transfer's account snapshot is written
@@ -101,6 +102,14 @@ impl PgWriteBatch {
         true
     }
 
+    pub(crate) fn push_routed(&mut self, frame: &PersistFrame, external_order: Option<i64>) -> bool {
+        if let Some(id) = external_order {
+            self.external_order_ids.push(id);
+            return true;
+        }
+        self.push_admitted(frame)
+    }
+
     pub fn len(&self) -> usize {
         self.upserts.len()
             + self.fills.len()
@@ -108,6 +117,7 @@ impl PgWriteBatch {
             + self.trades.len()
             + self.trade_fills.len()
             + self.matching_events.len()
+            + self.external_order_ids.len()
             + self.position_ops.len()
             + self.risk_accounts.len()
             + self.transfers.len()
@@ -162,6 +172,16 @@ impl PgWriteBatch {
         }
         if !self.trade_fills.is_empty() {
             total += flush_trade_fills(&mut *tx, &self.trade_fills).await?;
+        }
+        if !self.external_order_ids.is_empty() {
+            // A trigger child is committed before the matcher can receive it.
+            sqlx::query(
+                "UPDATE orders_active SET trigger_match_seen = true
+                 WHERE source = 3 AND status = 1 AND NOT trigger_match_seen AND id = ANY($1)",
+            )
+            .bind(&self.external_order_ids)
+            .execute(&mut *tx)
+            .await?;
         }
         if !self.matching_events.is_empty() {
             total += flush_matching_events(&mut *tx, &self.matching_events).await?;
@@ -233,6 +253,7 @@ impl PgWriteBatch {
         self.trades.clear();
         self.trade_fills.clear();
         self.matching_events.clear();
+        self.external_order_ids.clear();
         self.position_ops.clear();
         self.risk_accounts.clear();
         self.transfers.clear();

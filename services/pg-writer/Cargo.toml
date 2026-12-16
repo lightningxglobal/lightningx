@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rdkafka = { version = "0.39", default-features = false, features = ["cmake-build"] }
 lightning-model.workspace = true
 redpandalink = { path = "../../libs/redpandalink" }
 lightning-infra.workspace = true
@@ -21,3 +25,6 @@ crossbeam-queue.workspace = true
 [[bin]]
 name = "pg-writer"
 path = "src/main.rs"
+
+[dev-dependencies]
+reqwest.workspace = true

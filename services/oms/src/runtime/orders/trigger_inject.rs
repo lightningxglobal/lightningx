@@ -234,7 +234,7 @@ pub(crate) struct InterruptedChild {
 }
 
 /// Restart recovery: children (`source = trigger`, still `pending`) of
-/// fired triggers (`canceled` / `triggered`) with no `matching_events` row
+/// fired triggers (`canceled` / `triggered`) with neither a seen marker nor a `matching_events` row
 /// — the OMS died between the firing commit and the engine's answer. The
 /// close and the child insert commit together, so a fired trigger without
 /// a child row cannot exist. An absent event does not prove the engine
@@ -253,6 +253,8 @@ pub(crate) async fn interrupted_children(
            JOIN orders p ON p.id = c.parent_order_id
           WHERE c.source = 3 AND c.status = 1
             AND p.status = 5 AND p.reason = 9
+            AND NOT EXISTS (SELECT 1 FROM orders_active a WHERE a.user_id = c.user_id
+                            AND a.id = c.id AND a.trigger_match_seen)
             AND NOT EXISTS (SELECT 1 FROM matching_events m WHERE m.order_id = c.id)
           ORDER BY c.id",
     )
@@ -913,12 +915,15 @@ mod pg_tests {
         let user = user(&pg).await;
         let (lost_t, lost_c) = (test_id(), test_id());
         let (seen_t, seen_c) = (test_id(), test_id());
+        let (marked_t, marked_c) = (test_id(), test_id());
         let armed = test_id();
-        for (t, c) in [(lost_t, lost_c), (seen_t, seen_c)] {
+        for (t, c) in [(lost_t, lost_c), (seen_t, seen_c), (marked_t, marked_c)] {
             insert_trigger(&pg, t, user, "BTC_USDT", false).await;
             assert!(fire_trigger_row(&pg, t, &child(c, user)).await.unwrap());
         }
         insert_trigger(&pg, armed, user, "BTC_USDT", false).await;
+        sqlx::query("UPDATE orders_active SET trigger_match_seen = true WHERE id = $1")
+            .bind(marked_c).execute(&pg).await.unwrap();
         // The engine accepted `seen_c`: its event reached matching_events.
         sqlx::query(
             "INSERT INTO matching_events (sequence, response_stream_id, event_kind, order_id, instrument_id, ts_ns)
@@ -968,6 +973,7 @@ mod pg_tests {
         .await;
         cleanup(&pg, user).await;
         assert!(restored.get(&(lost_c as u64)).unwrap().recovered_pending_trigger);
+        assert!(!restored.get(&(marked_c as u64)).unwrap().recovered_pending_trigger);
         assert!(!restored.get(&(seen_c as u64)).unwrap().recovered_pending_trigger);
 
         assert_eq!(

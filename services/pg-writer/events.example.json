@@ -1,0 +1,10 @@
+{
+  "enabled": false,
+  "listen": "127.0.0.1:9816",
+  "brokers": "127.0.0.1:9092",
+  "topic": "matching.events.audit",
+  "partitions": [0, 1],
+  "queue_capacity": 262144,
+  "producer_max_kbytes": 65536,
+  "producer_max_messages": 262144
+}

@@ -83,3 +83,37 @@ OMS 每 30 秒记录 queue_depth 和 redpanda_in_flight。发送成功只表示�
 5. PG 写入失败保留当前批次重试。SQL 成功但消费位置未提交时，重启可重复消费，PG 检查点过滤已写入的业务帧。常规重启无需更换消费组或清理检查点。
 
 启动 pg-writer 前确认 Redpanda 的 topic 和消费组协调器均已就绪。新建集群初始化期间若返回 NotCoordinator，pg-writer 会启动失败。确认协调器可用后再启动，不要重置消费位置。
+
+## Aeron 输入时单独控制撮合事件
+
+适用于 OMS、liquidator 继续使用 Aeron stream 30 的环境。仅在 pg-writer 上设置 `PG_WRITER_EVENTS_CONFIG` 指向 [services/pg-writer/events.example.json](../../services/pg-writer/events.example.json) 的部署副本。它与上面的 `PERSIST_CONFIG` 分开，不能和 Redpanda 输入一起启用。
+
+| 启动配置 | 后续 MatchingEvent 去向 |
+| --- | --- |
+| 未设置 PG_WRITER_EVENTS_CONFIG | 保持原有 PostgreSQL 事件表写入，不开放此管理接口 |
+| 已设置，enabled 为 false | 跳过事件历史，不向 Redpanda 发送 |
+| 已设置，enabled 为 true | 只向指定 Redpanda topic 发送事件历史 |
+
+三种模式都保留委托、成交、资金、仓位写库和去重检查点。旧事件历史不会删除。新模式下 pg-writer 按订单号分批给仍处于 pending 的触发子单设置 `orders_active.trigger_match_seen`，随该批检查点提交。OMS 冷启动同时检查此标记和旧事件，防止把已有撮合响应的子单当作中断的触发单。
+
+### 上线顺序
+
+1. 先在维护窗口运行迁移 [migrations/067_trigger_match_seen.sql](../../migrations/067_trigger_match_seen.sql)，新版本启动时也会自动执行。先升级所有可能恢复账户的 OMS，再启用 pg-writer 分流。已有新标记的活跃触发单仍在时，不能回退到忽略标记的旧 OMS。
+2. 提前创建独立的审计 topic，按容量选择分区和副本。建议设置 `cleanup.policy=delete`、`retention.ms=604800000`，保留期由 broker 管理。不要复用 OMS 持久化输入 topic。每条 Kafka 消息保留一个原始 PersistFrame，分区为 `partitions[publisher_id % partitions.len()]`，由 librdkafka 在后台批量发出。
+3. 在部署副本中填写 brokers、topic、partitions、事件队列容量（帧）、客户端缓冲上限（KiB 和消息数）。首次启动建议 enabled 为 false。listen 可省略，省略时只有静态配置。配置 listen 时只允许回环地址，必须用环境变量 `PG_WRITER_EVENTS_TOKEN` 注入独立随机密钥。不要经公网网关暴露此接口。
+4. 按现有维护流程切换唯一的 pg-writer。首次加载配置需要重启，后续开关无需重启。关闭后仍会发送已入队的事件，跳过期间的数据不会补发。开关以 pg-writer 处理帧时为准，重启恢复 JSON 初值。若要恢复写 PG，移除环境变量并重启 pg-writer。
+
+在 pg-writer 所在主机执行，以下示例使用示例端口。
+
+```sh
+url=http://127.0.0.1:9816/mgmt/v1/matching-events
+curl -fsS -H "Authorization: Bearer $PG_WRITER_EVENTS_TOKEN" "$url"
+curl -fsS -X PUT -H "Authorization: Bearer $PG_WRITER_EVENTS_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"enabled":true}' "$url"
+curl -fsS -X PUT -H "Authorization: Bearer $PG_WRITER_EVENTS_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"enabled":false}' "$url"
+```
+
+检查 GET 返回的进程累计值。enabled 只表示开关。queued 是成功进入发送队列的帧数，delivered 是 broker 已确认数，skipped 是主动跳过数，dropped 是队列溢出、客户端拒收或最终投递失败数。检查 delivered 在有新事件时持续增长，并比对 topic 各分区末尾位置。每 30 秒检查丢弃增量、记录告警并更新 pgw_events_delivered_total、pgw_events_skipped_total 和 pgw_events_dropped_total。
+
+该通道用于排障。队列满即丢弃审计帧，broker 断开由客户端重连。投递和 PG 提交相互独立，进程退出可能丢失在途事件，检查点提交前重启重放可能重复投递。不得用作唯一财务凭据或恢复日志。

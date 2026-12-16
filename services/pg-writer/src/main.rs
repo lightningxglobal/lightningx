@@ -25,6 +25,7 @@
 //! pg-writer becomes the sole writer to `orders`, `accounts`, `trades`.
 
 mod funding;
+mod events;
 use aeron_wrapper::AeronClient;
 use anyhow::Context;
 use crossbeam_queue::ArrayQueue;
@@ -150,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
         lightning_infra::metrics::spawn_metrics_listener(addr);
     }
 
+    let events = events::Output::load(config.aeron()).await?;
     let mut receiver = config.receiver()?;
     let bridge_pauses = Arc::new(AtomicU64::new(0));
     let queue = if receiver.is_none() {
@@ -166,6 +168,7 @@ async fn main() -> anyhow::Result<()> {
         .context("load persist checkpoints")?;
     let mut last_flush = Instant::now();
     let mut total_applied: u64 = 0;
+    let mut last_event_drops = 0;
     let mut total_flushes: u64 = 0;
     let mut last_log = Instant::now();
     let mut last_parked_log = Instant::now();
@@ -239,6 +242,14 @@ async fn main() -> anyhow::Result<()> {
             // Group boundaries cannot occur inside a record. Only advance its
             // offset after the entire record has been admitted or deduplicated.
             for frame in std::iter::once(&frame).chain(rest) {
+                if let Some(output) = &events
+                    && frame.as_matching_event().is_some()
+                {
+                    if batch.admit_external_event(frame) {
+                        output.route(frame);
+                    }
+                    continue;
+                }
                 let duplicates = batch.duplicate_seq_frames;
                 if !batch.push(frame)
                     && batch.duplicate_seq_frames == duplicates
@@ -274,6 +285,9 @@ async fn main() -> anyhow::Result<()> {
         if last_log.elapsed() >= Duration::from_secs(30) {
             if let Some(rx) = &receiver {
                 boundary.report(rx.partitions());
+            }
+            if let Some(output) = &events {
+                output.report(&mut last_event_drops);
             }
             // Export the cumulative counters VictoriaMetrics alerts on.
             lightning_infra::metrics::register_gauge("pgw_applied_total", {

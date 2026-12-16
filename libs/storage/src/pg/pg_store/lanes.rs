@@ -124,13 +124,27 @@ impl PgWriteLanes {
     /// Route one frame to its lane. Returns false for duplicates and
     /// malformed frames.
     pub fn push(&mut self, frame: &PersistFrame) -> bool {
+        self.route(frame, None)
+    }
+
+    /// Advance dedup and recovery state without storing an event history row.
+    pub fn admit_external_event(&mut self, frame: &PersistFrame) -> bool {
+        let Some(event) = frame.as_matching_event() else { return false };
+        self.route(frame, Some(event.order_id))
+    }
+
+    fn route(&mut self, frame: &PersistFrame, external_order: Option<i64>) -> bool {
         assert!(!self.requires_flush_before(frame), "flush before crossing a writer group");
         self.group = WriteGroup::for_frame(frame);
-        let lane = lane_of(frame, self.lanes.len());
+        // Keep the seen marker on the same transaction lane as the order.
+        let lane = match external_order {
+            Some(id) => id.rem_euclid(self.lanes.len() as i64) as usize,
+            None => lane_of(frame, self.lanes.len()),
+        };
         let (publisher_id, seq) = (frame.publisher_id, frame.seq);
         if seq == 0 {
             tracing::warn!("seq=0 frame from publisher {publisher_id} -- applying without dedup");
-            return self.lanes[lane].push_admitted(frame);
+            return self.lanes[lane].push_routed(frame, external_order);
         }
         let last = self.dispatched.get(&publisher_id).copied().unwrap_or(0);
         if seq <= last {
@@ -152,7 +166,7 @@ impl PgWriteLanes {
             self.duplicate_seq_frames += 1;
             return false;
         }
-        batch.push_admitted(frame)
+        batch.push_routed(frame, external_order)
     }
 
     pub fn len(&self) -> usize {

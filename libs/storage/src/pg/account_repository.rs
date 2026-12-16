@@ -15,6 +15,13 @@ pub struct AccountRepository<'a> {
     pool: &'a PgPool,
 }
 
+fn check_withdrawal_access(flags: Option<(bool, bool, bool)>) -> Result<()> {
+    match flags {
+        Some((false, false, false)) => Ok(()),
+        _ => Err(anyhow!("withdrawals temporarily disabled")),
+    }
+}
+
 /// Append one fund_audit row inside the caller's transaction.
 pub(crate) async fn fund_audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -156,6 +163,16 @@ impl<'a> AccountRepository<'a> {
             .checked_add(fee_atoms)
             .ok_or_else(|| anyhow!("amount + fee overflow"))?;
         let mut tx = self.pool.begin().await?;
+        // Serialize with password resets and account freezes before locking the wallet.
+        let flags = sqlx::query_as(
+            "SELECT admin_frozen, self_frozen, COALESCE(withdrawal_blocked_until > now(), false)
+               FROM users WHERE id = $1 FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| anyhow!("account status unavailable"))?;
+        check_withdrawal_access(flags)?;
         // Freeze the total (amount + fee) atomically — only succeeds if
         // spendable (balance - frozen) covers it.
         let row: Option<(i64, i64)> = sqlx::query_as(
@@ -635,6 +652,20 @@ impl<'a> AccountRepository<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn withdrawal_requires_active_account_outside_cooldown() {
+        use super::check_withdrawal_access;
+        assert!(check_withdrawal_access(Some((false, false, false))).is_ok());
+        for denied in [
+            None,
+            Some((true, false, false)),
+            Some((false, true, false)),
+            Some((false, false, true)),
+        ] {
+            assert_eq!(check_withdrawal_access(denied).unwrap_err().to_string(), "withdrawals temporarily disabled");
+        }
+    }
+
     /// Documents the overflow case for withdrawal total arithmetic (A2).
     /// i64::MAX + 1 must be None, not a silent wrap-around.
     #[test]

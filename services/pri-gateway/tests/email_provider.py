@@ -135,5 +135,29 @@ def verify(call, sql, messages, private):
     local = call('POST', 'auth/login', dict(email=address, password=new))
     assert local['account_id'] == result['account_id']
     assert call('GET', 'user/profile', token=local['token'])['password_set']
+    withdrawal = dict(asset='USDT', chain='fixture', to_address='test-only', amount='1')
+    session = call('POST', 'auth/login', dict(email=email, password=new))['token']
+    def rejected():
+        response = call('POST', 'withdrawals', withdrawal, session, 400)
+        assert response['error'] == 'withdrawals temporarily disabled'
+        assert sql(f"SELECT frozen_atoms FROM accounts WHERE user_id={uid} AND asset='USDT'") == '0'
+        assert sql(f"SELECT count(*) FROM withdrawals WHERE user_id={uid}") == '0'
+    rejected()
+    sql(f"UPDATE users SET withdrawal_blocked_until=now(),self_frozen=true WHERE id={uid}")
+    # Account status may also block the gateway before forwarding to OMS.
+    call('POST', 'auth/refresh', {}, session, 401)
+    sql(f"UPDATE users SET self_frozen=false WHERE id={uid}")
+    from catalog_fixture import wait
+    def gateway_ready():
+        try:
+            call('GET', 'orders', token=session)
+            return True
+        except AssertionError as err:
+            if err.args[0] != ('GET', 'orders', 401, 200):
+                raise
+            return False
+    wait(gateway_ready)
+    assert call('POST', 'withdrawals', withdrawal, session)['status'] == 'pending'
+    print('Withdrawal cooldown and expiry passed', flush=True)
     assert messages.empty()
     print('Email verification, cooldown, lockout, expiry, password reset and invalidation passed', flush=True)

@@ -85,3 +85,30 @@ sessions, limits and the PostgreSQL funding wallet. Transfers retain the actual
 trading ID and the wallet audit references the transfer ID. Orders, positions,
 private feeds and trading history follow the selected ID. Withdraw from the
 main account only.
+
+### Internal account administration
+
+Configure the same dedicated ACCOUNT_ADMIN_TOKEN (at least 32 bytes) on the
+private gateway and account service. Set ACCOUNT_ADMIN_ACTOR to the positive
+operator ID in account-service. A credential represents one actor. Use the
+loopback listener or protected service network with TLS termination. Never
+publish /internal/ through the public load balancer. Both hops check the
+credential. POST requires Idempotency-Key and a reason. Operation results are
+kept in account_admin_changes for retries and audit.
+
+Under /internal/v1/account/ the following routes are available.
+
+- GET users/{id}/status and users/{id}/accounts, POST users/{id}/kyc with
+  level 0–9 or users/{id}/freeze with frozen boolean. Unfreeze keeps self-freeze.
+  Freeze revokes sessions and keys. Existing fills and settlement continue.
+- GET accounts/{id} includes persisted balances and timestamps. GET/POST
+  system-accounts manages a non-login directory separate from users. Provide
+  kind (internal, system, insurance_fund), purpose, positive risk_group, label.
+  Provisioning a directory entry does not credit funds or redirect settlement.
+- GET fund-requests?kind=withdrawal (or deposit or transfer) with optional
+  before, limit and pending=true. The chain table only contains credited
+  deposits, so pending deposit lookup returns unavailable.
+- GET insurance-ledger pages the opening balance and subsequent PG batch net
+  changes by descending ID. Use before and limit. GET commission-balances
+  reports retained net fill fees and covered timestamps. There is no separate
+  authoritative commission wallet, so balance_available is false.

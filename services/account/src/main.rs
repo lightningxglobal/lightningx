@@ -24,6 +24,7 @@ mod notice;
 mod settings;
 mod keys;
 mod directory;
+mod admin;
 mod totp;
 mod login_mfa;
 mod email;
@@ -40,6 +41,7 @@ use state::*;
 
 fn router(state: AppState) -> Router {
     Router::new()
+        .nest("/internal/v1/account",admin::routes())
         .route("/api/subaccounts",get(directory::list).post(directory::create))
         .route("/api/api-keys",get(keys::list).post(keys::create).delete(keys::revoke))
         .route("/api/auth/unfreeze/request",post(email::request_unfreeze))

@@ -12,6 +12,7 @@ from urllib.request import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import admin as administration
 import email_provider, public_keys, trading_directory
 from catalog_fixture import setup, docker, http, wait, stop
 from run_gateway_oms_smoke import free_ports
@@ -48,13 +49,14 @@ def exercise(root, env, sql, provider, messages, private):
     probe = Request(f'http://127.0.0.1:{management}/mgmt/v1/mark-prices',
                     headers={'Authorization': 'Bearer ' + common['OMS_MGMT_TOKEN']})
     wait(lambda: any(m['fresh'] for m in json.load(http.open(probe, timeout=1))['marks']))
-    account = env.launch('account-service', **common, **provider, ACCOUNT_TOTP_KEY=secrets.token_hex(32), ACCOUNT_HOST='127.0.0.1',
+    control=dict(ACCOUNT_ADMIN_TOKEN=secrets.token_hex(32),ACCOUNT_ADMIN_ACTOR="11")
+    account = env.launch('account-service', **common, **control, **provider, ACCOUNT_TOTP_KEY=secrets.token_hex(32), ACCOUNT_HOST='127.0.0.1',
                          ACCOUNT_PORT=env.internal.split(':')[1], ACCOUNT_DEMO_FUNDS='1')
-    env.launch('gateway', **common, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
+    env.launch('gateway', **common, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
     second = f'127.0.0.1:{free_ports(1)[0]}'
-    env.launch('gateway', **common, GATEWAY_ADDR=second, GATEWAY_ID='8',
+    env.launch('gateway', **common, **control, GATEWAY_ADDR=second, GATEWAY_ID='8',
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
     base = 'http://' + env.public
@@ -126,6 +128,7 @@ def exercise(root, env, sql, provider, messages, private):
     print('First funded REST and WebSocket orders passed', flush=True)
     public_keys.verify(root, call, token, other["token"], credentials["password"], order, int(env.public.split(":")[1]), sql)
     child_token = trading_directory.verify(call, sql, uid, token, other['token'], int(second.split(':')[1]), order)
+    administration.verify(base, control['ACCOUNT_ADMIN_TOKEN'], token, uid, sql, call, int(second.split(':')[1]))
     login = dict(login='ALICE', password=credentials['password'])
     other_session = call('POST', 'auth/login', login)
     sessions = call('GET', 'auth/sessions', token=token)['sessions']

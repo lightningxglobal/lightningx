@@ -164,6 +164,15 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
 
 async fn forward_request(router: RestRouter, mut request: Request) -> Result<Response, StatusCode> {
     super::signed::authenticate(&router.gateway,&mut request,MAX_BODY).await?;
+    if let Some(path)=request.uri().path().strip_prefix("/internal/v1/account/") {
+        if !account_client::admin_path(path,request.method()){return Err(StatusCode::NOT_FOUND)}
+        let h=request.headers();
+        if h.get_all("authorization").iter().count()!=1 || API_HEADERS.iter().any(|k|h.contains_key(*k)){
+            return Err(StatusCode::FORBIDDEN)
+        }
+        require_service_token(bearer(h),"ACCOUNT_ADMIN_TOKEN")?;
+        return router.account.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?.forward(request).await
+    }
     let uri = request.uri();
     *request.uri_mut() = if let Some(path) = uri.path().strip_prefix("/internal/v1/") {
         if !matches!(

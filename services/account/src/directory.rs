@@ -2,7 +2,7 @@ use super::*;
 use lightning_domain::counter_shard::{child_id, counter_shard_count};
 use serde_json::Value;
 
-async fn accounts(tx: &mut Tx, owner: i64) -> Result<Vec<Value>> {
+pub async fn accounts(tx: &mut Tx, owner: i64) -> Result<Vec<Value>> {
     Ok(sqlx::query_scalar(
         "SELECT jsonb_build_object('account_id',id::text,'is_main',owner_id IS NULL,
  'label',trading_label,'created_at',created_at)

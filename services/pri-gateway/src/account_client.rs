@@ -144,3 +144,29 @@ impl AccountClient {
         Ok(result)
     }
 }
+
+#[test]
+fn admin_paths_are_explicit_and_internal(){
+ for path in ["users/3/status","users/3/accounts","accounts/7","system-accounts","insurance-ledger","commission-balances","fund-requests"] {
+    assert!(admin_path(path,&Method::GET));
+    assert!(!customer_path(path));
+ }
+ for path in ["users/0/freeze","users/../freeze","users/3/delete","users/3/status","auth/login","users/3/status/.."]{
+    assert!(!admin_path(path,&Method::POST));
+ }
+ assert!(admin_path("users/3/kyc",&Method::POST));
+ assert!(admin_path("users/3/freeze",&Method::POST));
+ assert!(!admin_path("users/3/freeze",&Method::GET));
+}
+
+pub(super) fn admin_path(path:&str,method:&Method)->bool{
+ let id=|s:&str|s.bytes().all(|b|b.is_ascii_digit()) && s.parse::<i64>().is_ok_and(|n|n>0);
+ let parts:Vec<_>=path.split('/').collect();
+ match parts.as_slice(){
+ ["users",uid,"accounts"|"status"] | ["accounts",uid]=> id(uid)&&method==Method::GET,
+ ["users",uid,"kyc"|"freeze"]=> id(uid)&&method==Method::POST,
+ ["system-accounts"]=> matches!(*method,Method::GET|Method::POST),
+ ["insurance-ledger"|"fund-requests"|"commission-balances"]=>method==Method::GET,
+ _=>false
+ }
+}

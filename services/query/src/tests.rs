@@ -1111,7 +1111,9 @@ async fn funding_payments_require_auth_and_filter_by_owner_and_symbol() {
         .unwrap();
     db::run_migrations(&pg).await.unwrap();
     sqlx::raw_sql(
-        "CREATE TEMP TABLE funding_history (LIKE public.funding_history);
+        "CREATE TEMP TABLE users (LIKE public.users INCLUDING DEFAULTS);
+         INSERT INTO users(id,email,password_hash) VALUES (11, 'test@example.invalid', 'x');
+         CREATE TEMP TABLE funding_history (LIKE public.funding_history);
          CREATE TEMP TABLE funding_payments (LIKE public.funding_payments);
          INSERT INTO funding_history
            (id,instrument_id,settled_at,rate_e9,mark_price_ticks,long_paid_atoms,short_received_atoms,fund_residue_atoms)

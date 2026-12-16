@@ -10,8 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
-use lightning_domain::user::profile_service;
-use lightning_domain::user::user_service::{self, LoginRequest, RegisterRequest};
+use lightning_domain::user::user_service;
 use lightning_infra::extract::JsonBody;
 use serde::Deserialize;
 use serde_json::json;
@@ -20,9 +19,11 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 mod auth;
+mod identity;
 mod profile;
 mod revocation;
 mod state;
+mod sessions;
 
 use auth::*;
 use profile::*;
@@ -33,6 +34,11 @@ fn router(state: AppState) -> Router {
         .route("/api/auth/register", post(handle_register))
         .route("/api/auth/login", post(handle_login))
         .route("/api/auth/refresh", post(handle_refresh))
+        .route("/api/auth/sessions", get(sessions::list))
+        .route("/api/auth/logout", post(sessions::logout))
+        .route("/api/auth/logout-all", post(sessions::revoke))
+        .route("/api/auth/sessions/revoke", post(sessions::revoke))
+        .route("/api/auth/sessions/revoke-others", post(sessions::revoke))
         .route(
             "/api/user/profile",
             get(handle_get_profile).patch(handle_update_profile),

@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ring = "0.17"
+data-encoding = "2"
+uuid.workspace = true
+chrono.workspace = true
+bcrypt.workspace = true
 lightning-limits.workspace = true
 lightning-infra.workspace = true
 lightning-domain.workspace = true

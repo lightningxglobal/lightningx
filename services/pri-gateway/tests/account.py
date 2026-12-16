@@ -70,7 +70,11 @@ def run(root, env, sql):
     call('POST', 'auth/register', credentials, expected=500)
     assert sql("SELECT count(*) FROM users WHERE email='account@test.invalid'") == '0'
     sql('ALTER TABLE accounts DROP CONSTRAINT fail_wallet')
-    user = call('POST', 'auth/register', credentials, expected=201)
+    registration = dict(credentials, login='Alice', phone='+1 555 123 4567', operation_id='create-alice')
+    user = call('POST', 'auth/register', registration, expected=201)
+    replay = call('POST', 'auth/register', registration)
+    assert replay == {'account_id': str(user['user']['id']), 'replayed': True}
+    call('POST', 'auth/register', dict(registration, login='not-alice'), expected=409)
     token = user['token']
     uid = user['user']['id']
     assert user['user']['registration_ip'] == '127.0.0.1'
@@ -103,9 +107,45 @@ def run(root, env, sql):
     wait(lambda: sql("SELECT status FROM orders WHERE client_order_id='firstws' AND user_id=" +
                      str(other['user']['id'])) == '2')
     print('First funded REST and WebSocket orders passed', flush=True)
+    login = dict(login='ALICE', password=credentials['password'])
+    other_session = call('POST', 'auth/login', login)
+    sessions = call('GET', 'auth/sessions', token=token)['sessions']
+    assert len(sessions) == 2 and sum(x['current'] for x in sessions) == 1
+    assert not any('sid' in x for x in sessions)
+    proof = dict(password=credentials['password'])
+    revoke = dict(proof, device_id=other_session['device_id'])
+    call('POST', 'auth/sessions/revoke', revoke, other['token'], 404)
+    ws = Ws('127.0.0.1', int(env.public.split(':')[1]))
+    with closing(ws.sock):
+        ws.send_text(json.dumps(dict(type='auth', token=other_session['token'])))
+        assert ws.wait_for({1, 2})[0] == 1
+        call('POST', 'auth/sessions/revoke', revoke, token, 204)
+        call('POST', 'auth/refresh', token=other_session['token'], expected=401)
+        ws.sock.settimeout(5)
+        assert ws.sock.recv(1) == b''
+    call('GET', 'orders', token=other_session['token'], expected=401)
+    extra = call('POST', 'auth/login', login)
+    call('POST', 'auth/sessions/revoke-others', proof, token, 204)
+    call('GET', 'user/profile', token=extra['token'], expected=401)
+    current = call('GET', 'auth/sessions', token=token)['sessions']
+    assert len(current) == 1 and current[0]['current']
+    print('Idempotent registration, session isolation and live WS revocation passed', flush=True)
     new = dict(credentials, password='Replaced-Secret-013!')
     call('PATCH', 'user/password', dict(current_password=credentials['password'], new_password=new['password']), token)
     call('POST', 'auth/login', credentials, expected=401)
+    call('POST', 'auth/refresh', token=token, expected=401)
+    fresh = call('POST', 'auth/login', new)
+    assert fresh['user']['id'] == uid
+    call('POST', 'auth/logout', token=fresh['token'], expected=204)
+    call('POST', 'auth/refresh', token=fresh['token'], expected=401)
+    fresh = call('POST', 'auth/login', new)
+    call('POST', 'auth/logout-all', dict(password=new['password']), fresh['token'], 204)
+    call('GET', 'user/profile', token=fresh['token'], expected=401)
+    for _ in range(5):
+        call('POST', 'auth/login', credentials, expected=401)
+    call('POST', 'auth/login', new, expected=401)
+    assert sql(f"SELECT locked_until>now() FROM users WHERE id={uid}") == 't'
+    sql(f"UPDATE users SET locked_until=now()-interval '1 second' WHERE id={uid}")
     assert call('POST', 'auth/login', new)['user']['id'] == uid
     stop(account)
     call('POST', 'auth/login', new, expected=502)

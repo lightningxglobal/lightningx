@@ -27,10 +27,6 @@ pub(super) async fn handle_orders(
     headers: HeaderMap,
     q: Result<Query<OrderQuery>, QueryRejection>,
 ) -> Response {
-    let user_id = match auth_user(&s, &headers).await {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
     let Query(q) = match q {
         Ok(q) => q,
         Err(rejection) => return bad_request(rejection.body_text()),
@@ -56,6 +52,10 @@ pub(super) async fn handle_orders(
             }
             None => return bad_request("status must be open, history or an order status name"),
         },
+    };
+    let user_id = match auth_user(&s, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e,
     };
     let filter = format!(
         "WHERE user_id = $1 AND ($2::text IS NULL OR symbol = $2)
@@ -125,10 +125,6 @@ pub(super) async fn handle_fills(
     headers: HeaderMap,
     q: Result<Query<FillQuery>, QueryRejection>,
 ) -> Response {
-    let user_id = match auth_user(&s, &headers).await {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
     let Query(q) = match q {
         Ok(q) => q,
         Err(rejection) => return bad_request(rejection.body_text()),
@@ -144,6 +140,10 @@ pub(super) async fn handle_fills(
         None => None,
         Some(Ok(id)) if id > 0 => Some(id),
         Some(_) => return bad_request("order_id must be a positive integer"),
+    };
+    let user_id = match auth_user(&s, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e,
     };
     let filter = FillFilter {
         start_ms: q.start_ms,

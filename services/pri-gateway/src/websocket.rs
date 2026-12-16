@@ -53,18 +53,23 @@ pub(super) fn push_frame(batch: &mut Vec<u8>, mut frame: WsFrame<'_>) {
     batch.extend_from_slice(&frame.payload);
 }
 
-pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(i64, u64, Option<String>)> {
+pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(i64, u64, Option<String>,Credential)> {
     let message: serde_json::Value = serde_json::from_slice(frame).ok()?;
     let mut fingerprint = None;
+    let credential;
     let mut expires = u64::MAX;
     let user = match message["type"].as_str()? {
         "auth" => {
-            let claims = user_service::verify_token(message["token"].as_str()?).ok()?;
+            let session = user_service::verify_session(message["token"].as_str()?).ok()?;
+            credential=session.sid.map_or(Credential::Legacy,Credential::Session);
+            let claims=session.claims;
             expires = claims.exp as u64;
             claims.sub
         }
         "auth_key" => {
-            fingerprint = Some(lightning_limits::key_id(message["api_key"].as_str()?));
+            let key_id=lightning_limits::key_id(message["api_key"].as_str()?);
+            credential=Credential::Key(key_id.clone());
+            fingerprint=Some(key_id);
             api_key_user(
                 gateway,
                 message["api_key"].as_str()?,
@@ -75,7 +80,7 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(
         }
         _ => return None,
     };
-    (user > 0 && !user_service::is_revoked(user)).then_some((user, expires, fingerprint))
+    (user > 0 && !user_service::is_revoked(user) && session_policy::allowed(user,&credential)).then_some((user, expires, fingerprint,credential))
 }
 
 /// The user an API key belongs to: signed when both timestamp and signature
@@ -211,7 +216,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             control.try_send(WsControl::ProtocolPong)?;
                         }
                         OpCode::Text if user.is_none() => {
-                            let Some((uid, expires, fingerprint)) = authenticate_ws(&gateway, &frame.payload).await else {
+                            let Some((uid, expires, fingerprint,credential)) = authenticate_ws(&gateway, &frame.payload).await else {
                                 tx.send(ws_sbe::encode_auth_error("invalid credentials").into())
                                     .await?;
                                 continue;
@@ -234,7 +239,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             gateway.connections.insert(
                                 connection,
                                 Connection {
-                                    expires, user_id: uid,
+                                    expires, credential, user_id: uid,
                                     outgoing: tx.clone(),
                                     _lifetime: lifetime.take().unwrap(),
                                 },

@@ -260,7 +260,7 @@ impl Gateway {
                 .unwrap()
                 .as_secs();
             self.connections
-                .retain(|_, c| c.expires > now && !user_service::is_revoked(c.user_id));
+                .retain(|_, c| c.expires > now && !user_service::is_revoked(c.user_id) && session_policy::allowed(c.user_id,&c.credential));
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }

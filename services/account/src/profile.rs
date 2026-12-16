@@ -1,84 +1,83 @@
 use super::*;
+use lightning_domain::user::models::User;
+use serde_json::Value;
 
-pub(crate) async fn handle_get_profile(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let user_id = match auth_claims(&headers) {
-        Ok(c) => c.sub,
-        Err(e) => return e,
-    };
-    match profile_service::get_profile(&s.db, user_id).await {
-        Ok(Some(u)) => (StatusCode::OK, Json(json!(u))).into_response(),
-        Ok(None) => error(StatusCode::NOT_FOUND, "User not found"),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+pub async fn handle_get_profile(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>> {
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    let row:Value=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'email',email,'login',login_name,'phone',phone,
+        'full_name',full_name,'kyc_status',kyc_status,'registration_ip',registration_ip,'created_at',created_at,
+        'updated_at',updated_at) FROM users WHERE id=$1").bind(actor.uid).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(row))
 }
 
 #[derive(Deserialize)]
-pub(crate) struct UpdateProfileRequest {
+pub struct UpdateProfileRequest {
     full_name: Option<String>,
 }
 
-pub(crate) async fn handle_update_profile(
+pub async fn handle_update_profile(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    h: HeaderMap,
     JsonBody(req): JsonBody<UpdateProfileRequest>,
-) -> Response {
-    let user_id = match auth_claims(&headers) {
-        Ok(c) => c.sub,
-        Err(e) => return e,
-    };
-    match profile_service::update_profile(&s.db, user_id, req.full_name.as_deref()).await {
-        Ok(Some(u)) => (StatusCode::OK, Json(json!(u))).into_response(),
-        Ok(None) => error(StatusCode::NOT_FOUND, "User not found"),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+) -> Result<Json<User>> {
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    let user=sqlx::query_as("UPDATE users SET full_name=coalesce($1,full_name), updated_at=now() WHERE id=$2 RETURNING *")
+        .bind(req.full_name).bind(actor.uid).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(user))
 }
 
 #[derive(Deserialize)]
-pub(crate) struct KycRequest {
+pub struct KycRequest {
     full_name: String,
 }
 
-pub(crate) async fn handle_submit_kyc(
+pub async fn handle_submit_kyc(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    h: HeaderMap,
     JsonBody(req): JsonBody<KycRequest>,
-) -> Response {
-    let user_id = match auth_claims(&headers) {
-        Ok(c) => c.sub,
-        Err(e) => return e,
-    };
-    match profile_service::submit_kyc(&s.db, user_id, &req.full_name).await {
-        Ok(u) => (
-            StatusCode::OK,
-            Json(json!({
-                "kyc_status": u.kyc_status,
-                "message": "KYC submitted, pending review"
-            })),
-        )
-            .into_response(),
-        Err(e) => domain_error(e.status_and_message()),
+) -> Result<Json<Value>> {
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    let name = req.full_name.trim();
+    if name.is_empty() || name.chars().count() > 255 {
+        return Err(Failure::Input);
     }
+    let updated=sqlx::query("UPDATE users SET full_name=$1,kyc_status='PENDING',updated_at=now() WHERE id=$2 AND kyc_status='NONE'")
+        .bind(name).bind(actor.uid).execute(&mut *tx).await?.rows_affected();
+    if updated != 1 {
+        return Err(Failure::Conflict);
+    }
+    audit(&mut tx, actor.uid, "kyc_submit").await?;
+    tx.commit().await?;
+    Ok(Json(
+        json!({"kyc_status":"PENDING","message":"KYC submitted, pending review"}),
+    ))
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ChangePasswordRequest {
+pub struct ChangePasswordRequest {
     current_password: String,
     new_password: String,
 }
 
-pub(crate) async fn handle_change_password(
+pub async fn replace_password(tx: &mut Tx, uid: i64, hash: &str) -> Result<()> {
+    sqlx::query("UPDATE users SET password_hash=$1,updated_at=now(),failed_logins=0,failure_window=NULL,
+        locked_until=NULL,withdrawal_blocked_until=greatest(withdrawal_blocked_until,now()+interval '24 hours') WHERE id=$2")
+        .bind(hash).bind(uid).execute(&mut **tx).await?;
+    sessions::invalidate(tx, uid, true).await
+}
+
+pub async fn handle_change_password(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    h: HeaderMap,
     JsonBody(req): JsonBody<ChangePasswordRequest>,
-) -> Response {
-    let user_id = match auth_claims(&headers) {
-        Ok(c) => c.sub,
-        Err(e) => return e,
-    };
-    match profile_service::change_password(&s.db, user_id, &req.current_password, &req.new_password)
-        .await
-    {
-        Ok(()) => (StatusCode::OK, Json(json!({"message": "Password updated"}))).into_response(),
-        Err(e) => domain_error(e.status_and_message()),
-    }
+) -> Result<Json<Value>> {
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    sessions::prove(&mut tx, actor.uid, req.current_password).await?;
+    let hash = identity::hash(req.new_password).await?;
+    replace_password(&mut tx, actor.uid, &hash).await?;
+    audit(&mut tx, actor.uid, "password_changed").await?;
+    tx.commit().await?;
+    Ok(Json(json!({"message":"Password updated"})))
 }

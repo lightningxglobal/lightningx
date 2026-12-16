@@ -33,6 +33,7 @@ pub(super) enum WsControl {
 
 pub(super) struct Connection {
     pub(super) expires: u64,
+    pub(super) credential: Credential,
     pub(super) user_id: i64,
     pub(super) outgoing: mpsc::Sender<Reply>,
     pub(super) _lifetime: watch::Sender<()>,

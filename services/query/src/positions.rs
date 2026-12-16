@@ -41,16 +41,16 @@ pub(super) async fn handle_positions(
     headers: HeaderMap,
     p: Result<Query<PageParams>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    let user_id = match auth_user(&s, &headers).await {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
     let Query(p) = match p {
         Ok(p) => p,
         Err(rejection) => return bad_request(rejection.body_text()),
     };
     let paging = match Paging::parse(&p) {
         Ok(p) => p,
+        Err(e) => return e,
+    };
+    let user_id = match auth_user(&s, &headers).await {
+        Ok(id) => id,
         Err(e) => return e,
     };
     let read = async {

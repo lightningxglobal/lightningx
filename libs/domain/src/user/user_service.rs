@@ -183,6 +183,33 @@ pub async fn login(pool: &PgPool, req: LoginRequest) -> Result<AuthResponse> {
     })
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct SessionClaims {
+    #[serde(flatten)]
+    pub claims: Claims,
+    pub sid: Option<String>,
+}
+
+pub fn verify_session(token: &str) -> Result<SessionClaims> {
+    let mut policy = Validation::default();
+    policy.leeway = 0;
+    Ok(decode::<SessionClaims>(token, &DecodingKey::from_secret(jwt_secret()), &policy)?.claims)
+}
+
+pub fn issue_session(user: &User, sid: String, absolute: i64) -> Result<String> {
+    let exp = (chrono::Utc::now().timestamp() + access_ttl_secs().min(1800)).min(absolute);
+    let claims = Claims { sub: user.id, email: user.email.clone(), exp: exp as usize };
+    Ok(encode(&Header::default(), &SessionClaims {claims, sid: Some(sid)},
+        &EncodingKey::from_secret(jwt_secret()))?)
+}
+
+pub fn operation_fingerprint(bytes: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(jwt_secret()).expect("HMAC key");
+    mac.update(b"account-operation-v1\0");
+    mac.update(bytes);
+    mac.finalize().into_bytes().to_vec()
+}
+
 pub fn verify_token(token: &str) -> Result<Claims> {
     let data = decode::<Claims>(
         token,

@@ -1,0 +1,139 @@
+use super::*;
+use lightning_domain::user::models::User;
+use serde_json::Value;
+use uuid::Uuid;
+
+pub fn source(h: &HeaderMap) -> String {
+    use std::net::IpAddr;
+    match h
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok()?.parse::<IpAddr>().ok())
+    {
+        Some(IpAddr::V4(ip)) => ip.to_string(),
+        Some(IpAddr::V6(ip)) => format!(
+            "{}/64",
+            std::net::Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64))
+        ),
+        None => String::new(),
+    }
+}
+
+pub fn summary(h: &HeaderMap) -> String {
+    h.get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
+}
+
+pub async fn issue(tx: &mut Tx, h: &HeaderMap, user: &User) -> Result<Value> {
+    let sid = Uuid::new_v4().simple().to_string();
+    let device = Uuid::new_v4().simple().to_string();
+    let expiry=sqlx::query_scalar("INSERT INTO account_sessions(sid,user_id,device_id,summary,source,security_version)
+        SELECT $1,id,$3,$4,$5,security_version FROM users WHERE id=$2 AND NOT self_frozen AND NOT admin_frozen
+        RETURNING floor(extract(epoch from expires_at))::bigint")
+        .bind(&sid).bind(user.id).bind(&device).bind(summary(h)).bind(source(h)).fetch_one(&mut **tx).await?;
+    let token = user_service::issue_session(user, sid, expiry).map_err(|_| Failure::Internal)?;
+    Ok(
+        json!({"token":token,"user":user,"account_id":user.id.to_string(),"device_id":device,
+        "counter_shard_id":lightning_domain::counter_shard::owner_shard_for_user_id(user.id)}),
+    )
+}
+
+pub async fn list(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>> {
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('device_id',device_id,
+        'summary',summary,'source',source,'current',sid=$2,'login_at',started_at,
+        'last_seen',last_seen,'expires_at',expires_at) FROM account_sessions WHERE user_id=$1
+        AND revoked_at IS NULL AND expires_at>now() AND last_seen>now()-interval '30 minutes'
+        ORDER BY started_at DESC,device_id",
+    )
+    .bind(actor.uid)
+    .bind(actor.sid)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"sessions":rows})))
+}
+
+pub async fn logout(State(s): State<AppState>, h: HeaderMap) -> Result<StatusCode> {
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    sqlx::query("UPDATE account_sessions SET revoked_at=now() WHERE sid=$1")
+        .bind(actor.sid)
+        .execute(&mut *tx)
+        .await?;
+    audit(&mut tx, actor.uid, "logout").await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct Proof {
+    pub password: String,
+    pub device_id: Option<String>,
+}
+
+pub async fn prove(tx: &mut Tx, uid: i64, password: String) -> Result<()> {
+    let stored = sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1")
+        .bind(uid)
+        .fetch_one(&mut **tx)
+        .await?;
+    if !identity::verify(password, stored).await? {
+        return Err(Failure::Unauthorized);
+    }
+    Ok(())
+}
+
+pub async fn invalidate(tx: &mut Tx, uid: i64, keys: bool) -> Result<()> {
+    sqlx::query("UPDATE users SET security_version=security_version+1 WHERE id=$1")
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE account_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL",
+    )
+    .bind(uid)
+    .execute(&mut **tx)
+    .await?;
+    if keys {
+        sqlx::query("WITH revoked AS (DELETE FROM api_keys WHERE user_id=$1 RETURNING api_key)
+            INSERT INTO account_revoked_keys(fingerprint) SELECT encode(sha256(convert_to(api_key,'UTF8')),'hex') FROM revoked
+            ON CONFLICT DO NOTHING").bind(uid).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+pub async fn revoke(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    uri: axum::http::Uri,
+    JsonBody(req): JsonBody<Proof>,
+) -> Result<StatusCode> {
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    prove(&mut tx, actor.uid, req.password).await?;
+    let action = match uri.path() {
+        "/api/auth/logout-all" => {
+            invalidate(&mut tx, actor.uid, true).await?;
+            "logout_all"
+        }
+        "/api/auth/sessions/revoke-others" => {
+            sqlx::query("UPDATE account_sessions SET revoked_at=now() WHERE user_id=$1 AND sid<>$2 AND revoked_at IS NULL")
+                .bind(actor.uid).bind(actor.sid).execute(&mut *tx).await?;
+            "revoke_others"
+        }
+        _ => {
+            let affected=sqlx::query("UPDATE account_sessions SET revoked_at=COALESCE(revoked_at,now()) WHERE user_id=$1 AND device_id=$2")
+                .bind(actor.uid).bind(req.device_id.ok_or(Failure::Input)?).execute(&mut *tx).await?.rows_affected();
+            if affected == 0 {
+                return Err(Failure::NotFound);
+            }
+            "revoke_session"
+        }
+    };
+    audit(&mut tx, actor.uid, action).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}

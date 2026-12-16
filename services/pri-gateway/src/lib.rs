@@ -8,6 +8,8 @@ mod mgmt_client;
 mod rest;
 mod revocation;
 mod state;
+mod session_policy;
+use session_policy::Credential;
 mod subscriptions;
 mod websocket;
 
@@ -69,6 +71,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
         })
         .transpose()?;
     let (_catalog, admission) = catalog::start().await?;
+    session_policy::start(api_keys.as_ref()).await?;
     refresh_revocations().await;
     let epoch = uuid::Uuid::new_v4().as_u128() as u64;
     let gateway = Arc::new(Gateway {
@@ -252,7 +255,7 @@ mod tests {
             gateway.connections.insert(
                 id,
                 Connection {
-                    expires: u64::MAX,
+                    expires: u64::MAX, credential:Credential::Legacy,
                     user_id: 7,
                     outgoing: tx,
                     _lifetime: watch::channel(()).0,
@@ -312,7 +315,7 @@ mod tests {
         gateway.connections.insert(
             9,
             Connection {
-                expires: u64::MAX,
+                expires: u64::MAX, credential:Credential::Legacy,
                 user_id: 5,
                 outgoing: tx,
                 _lifetime: lifetime,

@@ -13,7 +13,7 @@ const internal = (target: string): ProxyOptions => ({
 })
 const proxy: Record<string, ProxyOptions> = {
   '^/api/pub/v1/(assets|instruments(/[A-Za-z0-9_-]+)?|market-trades|agg-trades|funding-samples|funding-history|funding|prices|tickers|klines|ws)([?]|$)': { target: pub, ws: true },
-  '^/api/pri/v1/(user/(profile|password)|kyc|auth/(login|refresh|register))([?]|$)': { target: pri },
+  '^/api/pri/v1/(user/(profile|password)|kyc|auth/(login|refresh|register|logout|logout-all|sessions|sessions/revoke|sessions/revoke-others))([?]|$)': { target: pri },
   '^/api/pri/v1/history/(ledger|futures-pnl|orders|fills|funding-account|funding-payments|transfers)([?]|$)': internal(query),
   '^/api/pri/v1/(positions|trading-account|transfers|ws)([?]|$)': { target: pri, ws: true },
 }

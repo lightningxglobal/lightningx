@@ -1,6 +1,8 @@
 //! Only the explicitly listed account operations may reach the identity service.
 use axum::{
-    body::to_bytes, extract::{ConnectInfo, Request}, http::{Method, StatusCode, header},
+    body::to_bytes,
+    extract::{ConnectInfo, Request},
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use std::{net::SocketAddr, time::Duration};
@@ -14,54 +16,104 @@ pub(super) struct AccountClient {
 pub(super) fn requires_token(path: &str, method: &Method) -> Option<Result<bool, StatusCode>> {
     let (allowed, protected) = match path {
         "/api/auth/login" | "/api/auth/register" => (method == Method::POST, false),
-        "/api/auth/refresh" | "/api/kyc" => (method == Method::POST, true),
+        "/api/auth/sessions" => (method == Method::GET, true),
+        "/api/auth/logout"
+        | "/api/auth/logout-all"
+        | "/api/auth/sessions/revoke"
+        | "/api/auth/sessions/revoke-others"
+        | "/api/auth/refresh"
+        | "/api/kyc" => (method == Method::POST, true),
         "/api/user/profile" => (method == Method::GET || method == Method::PATCH, true),
         "/api/user/password" => (method == Method::PATCH, true),
         _ => return None,
     };
-    Some(if allowed { Ok(protected) } else { Err(StatusCode::METHOD_NOT_ALLOWED) })
+    Some(if allowed {
+        Ok(protected)
+    } else {
+        Err(StatusCode::METHOD_NOT_ALLOWED)
+    })
 }
 
 impl AccountClient {
     pub(super) fn new(url: &str) -> anyhow::Result<Self> {
         let base = reqwest::Url::parse(url)?;
-        anyhow::ensure!(matches!(base.scheme(),"http"|"https") && base.host().is_some()
-            && base.path() == "/" && base.username().is_empty() && base.password().is_none()
-            && base.query().is_none() && base.fragment().is_none(), "invalid GATEWAY_ACCOUNT_URL");
+        anyhow::ensure!(
+            matches!(base.scheme(), "http" | "https")
+                && base.host().is_some()
+                && base.path() == "/"
+                && base.username().is_empty()
+                && base.password().is_none()
+                && base.query().is_none()
+                && base.fragment().is_none(),
+            "invalid GATEWAY_ACCOUNT_URL"
+        );
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .timeout(Duration::from_secs(10)).build()?;
-        Ok(Self {base,client})
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        Ok(Self { base, client })
     }
 
     pub(super) async fn forward(&self, request: Request) -> Result<Response, StatusCode> {
-        let (parts,body) = request.into_parts();
+        let (parts, body) = request.into_parts();
         let mut url = self.base.clone();
         url.set_path(parts.uri.path());
         url.set_query(parts.uri.query());
         let mut call = self.client.request(parts.method, url);
-        for key in ["authorization","content-type","idempotency-key","user-agent","x-device-id"] {
+        for key in [
+            "authorization",
+            "content-type",
+            "idempotency-key",
+            "user-agent",
+            "x-device-id",
+        ] {
             if let Some(value) = parts.headers.get(key) {
                 call = call.header(key, value);
             }
         }
-        let ip = parts.extensions.get::<lightning_limits::Access>().map(|a| a.client_ip())
-            .or_else(|| parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|p| p.0.ip().to_canonical()));
-        if let Some(ip) = ip { call = call.header("x-real-ip",ip.to_string()); }
-        let body = to_bytes(body, 1 << 20).await.map_err(|_|StatusCode::PAYLOAD_TOO_LARGE)?;
-        let response = call.body(body).send().await.map_err(|e| if e.is_timeout() {
-            StatusCode::GATEWAY_TIMEOUT
-        } else {StatusCode::BAD_GATEWAY})?;
-        if response.status().is_redirection() {return Err(StatusCode::BAD_GATEWAY)}
+        let ip = parts
+            .extensions
+            .get::<lightning_limits::Access>()
+            .map(|a| a.client_ip())
+            .or_else(|| {
+                parts
+                    .extensions
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|p| p.0.ip().to_canonical())
+            });
+        if let Some(ip) = ip {
+            call = call.header("x-real-ip", ip.to_string());
+        }
+        let body = to_bytes(body, 1 << 20)
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        let response = call.body(body).send().await.map_err(|e| {
+            if e.is_timeout() {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::BAD_GATEWAY
+            }
+        })?;
+        if response.status().is_redirection() {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = response.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let mut result = (status,bytes).into_response();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let mut result = (status, bytes).into_response();
         for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
-            if let Some(value) = headers.get(&name) {result.headers_mut().insert(name,value.clone());}
+            if let Some(value) = headers.get(&name) {
+                result.headers_mut().insert(name, value.clone());
+            }
         }
-        result.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
+        result.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
         Ok(result)
     }
 }

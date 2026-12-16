@@ -156,6 +156,8 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
             | "auth/login"
             | "auth/register"
             | "auth/refresh"
+            | "auth/sessions" | "auth/logout" | "auth/logout-all"
+            | "auth/sessions/revoke" | "auth/sessions/revoke-others"
     ) {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -365,14 +367,16 @@ pub(super) async fn customer(gateway: &Gateway, headers: &HeaderMap) -> Result<i
         header("X-API-SIGNATURE"),
     )
     .await
-    .filter(|&user| user > 0 && !user_service::is_revoked(user))
+    .filter(|&user| user > 0 && !user_service::is_revoked(user) && super::session_policy::allowed(user,&super::Credential::Key(lightning_limits::key_id(key))))
     .ok_or(StatusCode::UNAUTHORIZED)
 }
 
 fn authenticated_user(token: Option<&str>) -> Result<user_service::Claims, StatusCode> {
-    let claims = user_service::verify_token(token.ok_or(StatusCode::UNAUTHORIZED)?)
+    let session = user_service::verify_session(token.ok_or(StatusCode::UNAUTHORIZED)?)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    if user_service::is_revoked(claims.sub) {
+    let claims=session.claims;
+    let credential=session.sid.map_or(super::Credential::Legacy,super::Credential::Session);
+    if user_service::is_revoked(claims.sub) || !super::session_policy::allowed(claims.sub,&credential) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(claims)

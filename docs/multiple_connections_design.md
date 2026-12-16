@@ -1,6 +1,6 @@
 # 多网关、多连接与用户私有数据流
 
-2026-12-16 · 设计稿，供分拆部署的私有网关和 OMS 实现使用。本文中的新消息和订阅接口尚未上线。
+2026-12-16 · 分拆部署的私有网关与 OMS。以下协议需要两端一起升级。
 
 ## 1. 目标
 
@@ -32,8 +32,8 @@ flowchart LR
 ## 2. 现有能力和改动边界
 
 - [services/pri-gateway/src/state.rs](../services/pri-gateway/src/state.rs) 按用户路由命令，按网关、进程代次、连接和用户校验回包。HTTP 请求由本机 pending_rest 关联。
-- [services/oms/src/gateway_link.rs](../services/oms/src/gateway_link.rs) 处理 SessionOpen、SessionClose 和 OrderCommand。现有 OMS 按用户收集连接路由，再按连接发送。一个网关有多个连接时会重复传输。同一目标队列满时，未完成的分发还会阻挡后续消息。
-- [test-suite/tests/oms/oms_lifecycle.rs](../test-suite/tests/oms/oms_lifecycle.rs) 中的 `same_user_sessions_are_independent` 已覆盖同网关两个连接、另一网关一个连接、跨网关重试和撤单、其他用户撤单被拒绝。HTTP 与 WS 交叉操作、各频道实际收件人和发送份数还需专项验收。
+- [services/oms/src/gateway_link.rs](../services/oms/src/gateway_link.rs) 处理 SessionOpen、SessionClose 和 OrderCommand。旧实现按连接重复传输。现在发送线程按活跃网关和频道分发。
+- [test-suite/tests/oms/oms_lifecycle.rs](../test-suite/tests/oms/oms_lifecycle.rs) 中的 `same_user_sessions_are_independent` 已覆盖同网关两个连接、另一网关一个连接、跨网关重试和撤单、其他用户撤单被拒绝。HTTP 与 WS 交叉操作、各频道实际收件人和发送份数由 `scripts/multi_gateway_scenario.py` 检查。
 
 保留逐连接会话鉴权、现有用户分片、委托所有权检查和客户委托 ID 查重。只改变私有事件的路由粒度。无需网关互联、集中订阅服务或数据库订阅表。撮合不感知 WebSocket 连接。
 
@@ -56,7 +56,7 @@ ACK 只说明请求处理结果。撤单受理后，以订单终态判断是否�
 | `trading_account` | 交易账户权益、可用、占用保证金和委托预留等 |
 | `positions` | 按合约和持仓方向更新数量、均价及保证金。数量为零表示移除仓位 |
 
-普通成交、强平、划转、资金费结算、ADL 等由 OMS 在实际变更后产生对应事件。ADL 标明变更原因，不伪造撮合成交。公网成交流不能代替用户私有成交。当前资金推送的可丢弃语义见 [services/oms/src/risk/account_push.rs](../services/oms/src/risk/account_push.rs)，不能只靠它恢复账本。
+普通成交、强平、划转、资金费结算、ADL 等由 OMS 在实际变更后产生对应事件。ADL 推送账户和仓位变化，不伪造撮合成交。公网成交流不能代替用户私有成交。账户推送和单体模式的可丢弃语义见 [services/oms/src/risk/account_push.rs](../services/oms/src/risk/account_push.rs)，不能只靠它恢复账本。
 
 ## 4. 两级订阅
 
@@ -64,7 +64,7 @@ ACK 只说明请求处理结果。撤单受理后，以订单终态判断是否�
 
 WebSocket 地址为 `/api/pri/v1/ws`。网关从认证结果取得用户 ID，按凭据权限限制频道。订阅请求不得指定用户。HTTP 请求不创建 WS 订阅。
 
-为保留现有机器人登录后直接收单的行为，未显式指定频道时，自动订阅现有客户端已接收且获授权的私有事件，包括 orders。新独立 trades 频道需显式订阅。新增可选认证字段 `channels` 指定初始集合，空数组表示只要请求响应。登录后可增减频道，重复操作幂等。下例为拟议请求。
+为保留现有机器人登录后直接收单的行为，未显式指定频道时，自动订阅现有客户端已接收且获授权的私有事件，包括 orders。新独立 trades 频道需显式订阅。新增可选认证字段 `channels` 指定初始集合，空数组表示只要请求响应。登录后可增减频道，重复操作幂等。下例为文本请求。
 
 ```json
 {"type":"subscribe","request_id":"s1","channels":["orders","trades","positions"]}
@@ -87,7 +87,7 @@ WebSocket 地址为 `/api/pri/v1/ws`。网关从认证结果取得用户 ID，�
 
 ### 4.2 OMS 按用户、频道选择网关
 
-OMS 回报发送线程维护本分片的订阅表。每个用户只保留有订阅的网关及其频道集合。将配置的 `OMS_GATEWAY_IDS` 映射为紧凑槽位，允许稀疏 ID。按频道维护目标位图，按配置规模分配所需的 64 位字。常见部署每频道只需一个字，不设 64 个网关的固定上限。位图只在订阅变化时更新，发送时只枚举置位目标并检查有效代次。
+OMS 回报发送线程维护本分片的订阅表。每个用户只保留有订阅的网关及其频道集合。使用 SmallVec 保存该用户的活跃网关和频道掩码，单网关内联存放。只遍历该用户订阅的网关，支持稀疏 ID，没有 64 个网关的限制。
 
 | 用户 | orders | trades | positions |
 |---|---|---|---|
@@ -98,13 +98,23 @@ OMS 回报发送线程维护本分片的订阅表。每个用户只保留有订�
 
 ## 5. 控制消息和生效时点
 
-复用现有 Gateway → OMS 命令流和 OMS → 各 Gateway 回报流。沿用 Aeron IPC 或 UDP、SBE、claim 写入。消息类型在 [libs/transport/src/gateway_link/oms_link.rs](../libs/transport/src/gateway_link/oms_link.rs) 中扩展，保留原有数值。以下是新增逻辑消息，具体线格式在实现时确定。
+复用现有 Gateway → OMS 命令流和 OMS → 各 Gateway 回报流。沿用 Aeron IPC 或 UDP、SBE、claim 写入。消息类型在 [libs/transport/src/gateway_link/oms_link.rs](../libs/transport/src/gateway_link/oms_link.rs) 中扩展，保留原有数值。以下是新增逻辑消息，新增类型如下。
 
 | 消息 | 方向 | 关键字段 |
 |---|---|---|
 | SubscriptionSet | Gateway → 所属 OMS | gateway_id、gateway_epoch、user_id、revision、完整频道掩码 |
 | SubscriptionApplied | OMS → 原 Gateway | 相同身份、已生效 revision、已生效掩码 |
 | UserEvent | OMS → 单个目标 Gateway | gateway_id、gateway_epoch、user_id、频道、事件负载，必要时附原始追踪信息 |
+
+内部帧沿用原有头部。SessionOpen 和 SessionClose 携带汇总掩码。连接单独调整频道且汇总变化时，发送 SubscriptionSet（8）。三种控制均用 request_id 表示 revision。SubscriptionApplied（9）携带掩码和 8 字节 OMS 输出代次。UserEvent（10）的频道由负载首字节决定。Heartbeat（11）每秒一次，每个分片独立返回输出代次。网关超过 4 秒未收到确认或观察到代次变化时关闭受影响连接，OMS 超过 5 秒未收到心跳清除该网关的订阅。控制重试间隔为 250 ms，关闭时也重试。没有逐单检查。
+
+客户端收到的二进制帧按小端解码。
+
+- 频道掩码中 orders、trades、balances、trading_account、positions 依次占 1、2、4、8、16。默认 29，全部 31。
+- 类型 19 后是 UTF-8 JSON，包含字符串 request_id 和生效后的本连接 mask。登录仍返回 AUTH_OK。
+- 类型 18 共 69 字节。依次是类型 u8、合约 ID u16、成交 ID u64、订单 ID i64、方向 u8、流动性角色 u8、价格、数量、手续费、已实现盈亏和毫秒时间戳（五个 i64），最后是 8 字节补零费币。金额、价格及数量沿用 fills 的 1e-8 单位，负手续费为返佣。费币沿用当前交易账户的结算资产。
+- 类型 17 为仓位快照。平仓数量为零，反向开仓先清除旧方向。ADL 不产生成交。显式订阅 positions 的连接在 ADL 仓位帧偏移 50 处多收一个原因字节 1。默认登录的旧客户端和普通成交仍为 50 字节。
+- 资金钱包在数据库变更后推送，异步划转按用户合并观察。交易账户从内存状态产生快照。
 
 例如 GW1 只剩订单订阅，随后最后一个连接关闭。下表是同一用户两次控制消息的字段示例，实际传输使用 SBE。
 
@@ -156,7 +166,7 @@ sequenceDiagram
     G3-->>W: OrderUpdate CANCELED
 ```
 
-本例 GW1 只有 HTTP 请求。跨网关按订单 ID 查询用 `GET /api/pri/v1/orders?order_id=...`，撤单用 `DELETE /api/pri/v1/orders?order_id=...`。OMS 根据认证身份检查归属。撤单不应以先查到订单为前提。
+本例 GW1 只有 HTTP 请求。跨网关按订单 ID 查询用 `GET /api/pri/v1/orders?order_id=...`，撤单用 `DELETE /api/pri/v1/orders?order_id=...`。OMS 根据认证身份检查归属。单笔 HTTP 撤单通过鉴权、限流和分片检查后，优先查 OMS 的 pending_meta 和活跃订单归属。确认属于当前用户就直接向撮合提交，未命中时保留原有数据库及触发单处理。批量撤单路径不变。
 
 ### 6.1 ACK 后立即跨网关查询
 
@@ -167,7 +177,7 @@ sequenceDiagram
 ## 7. 热路径与慢消费者
 
 - OMS 业务线程按用户生成一次事件，交给现有发送队列。新单 ACK 不等待私有事件分发。只在账户状态实际变化时生成相应负载。无目标时跳过网络发送，不影响业务记账。
-- OMS 回报发送线程负责查表和发布，按目标网关独立排队、轮转发送。队列中共享不可变负载，向每个目标 claim 后写一份。网关接收后按本地订阅列表分发，多个 WS 写任务共享负载。热路径不访问 Redis、数据库或配置 RPC，不引入 Tokio broadcast。
+- OMS 回报发送线程负责查表和发布，按目标网关独立排队、轮转发送。最后一个目标直接接管原负载，其他目标复制一次，向每个目标 claim 后写一份。网关接收后按本地订阅列表分发，多个 WS 写任务共享负载。热路径不访问 Redis、数据库或配置 RPC，不引入 Tokio broadcast。
 - 一个网关背压时，保留该网关自己的有序待发消息，继续服务其他网关。不能在共享循环中等待某个网关腾出空间。持续积压至无法继续保存时，隔离该网关的回报通道并使受影响会话断开重连。通过独立的连接健康检查触发恢复，不能指望在已堵满的队列尾部发送故障通知。单条 WS 队列满只关闭该连接。
 - 订单和私有成交不得静默跳过后继续宣称数据完整。余额和仓位的完整快照允许按同一业务键合并为最新值，增量不可合并。报表分别统计 ACK 与首条 OrderUpdate。原始请求的追踪 ID 只计入原连接，其他订阅副本不重复计时。
 
@@ -176,8 +186,8 @@ sequenceDiagram
 | 情况 | 处理 |
 |---|---|
 | 单条 WS 关闭 | 网关立即从本地列表移除，必要时提交新集合。最后一个订阅退出时提交空集合 |
-| 网关进程退出或链路失效 | OMS 按网关及 epoch 使路由失效，后台分批清理。即使没有待发事件也要检测断链。新代次登记后，拒绝旧代次的事件、注销和订阅更新 |
-| OMS 重启或切主 | 网关向新主重建活跃 SessionOpen 和每用户完整订阅集合，重新确认生效。恢复期间不能沿用旧主的订阅确认。无法恢复时关闭受影响连接，促使客户端重连 |
+| 网关进程退出或链路失效 | OMS 按网关及 epoch 使路由失效，发送线程按网关清理。即使没有待发事件也要检测断链。新代次登记后，拒绝旧代次的事件、注销和订阅更新 |
+| OMS 重启或切主 | 网关关闭受影响分片的连接，由客户端重新认证、恢复订阅并补查 |
 | 用户重连 | 先订阅并暂存推送，再查询活跃委托、余额、持仓和断线期间成交。按订单身份及成交身份去重。无法判断先后时重新查询最新状态，避免旧快照覆盖已收到的新状态 |
 
 订阅是临时状态，无需写进撮合 WAL。第一阶段不承诺断线期间逐条重放所有中间状态。网关无法确认连续性时应明确通知重新同步或关闭连接。当前仅按连接路由的旧协议无法处理 UserEvent，上线时须协调升级 OMS 和全部私有网关，再启用新路由，避免同时发送两套事件。
@@ -198,3 +208,52 @@ sequenceDiagram
 | 性能 | 在相同机器、绑核、Aeron 预分配及预触页设置下，对比单连接、同网关多连接和跨网关多连接。记录吞吐量、ACK 和首条 OrderUpdate 的 P50、P99、P99.9、每网关发布份数、排队深度和断连次数 |
 
 验收重点是单连接交易时延保持同一档位，OMS 的发送次数只随实际订阅网关数增长。第一阶段不改 Nginx 的业务路由，不引入新的常驻服务。
+
+## 10. 本次验证与复测方法
+
+在独立 Linux 主机准备 Aeron Media Driver、Python websockets、Docker 的 PostgreSQL 16 和 Redpanda v24.3.7 镜像。使用独立工作目录，按以下命令验证。测试脚本会启动临时数据库，故障步骤只针对该脚本启动的子进程。
+
+```bash
+cargo test --locked -p lightning-gateway -p lightning-oms -p lightning-transport --lib
+cargo build --locked --workspace --release --bin gateway --bin oms --bin pg-writer \
+  --bin exchange-engine --bin risk-feed --bin lightning-data --bin liquidator --example ws_ack_latency
+export OMS_SMOKE_BIN_DIR="${CARGO_TARGET_DIR:-target}/release"
+export OMS_SMOKE_AERONMD="$(command -v aeronmd)"
+export AERON_TERM_BUFFER_SPARSE_FILE=false AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true
+OMS_SMOKE_MULTI=1 python3 scripts/run_gateway_oms_smoke.py
+OMS_SMOKE_SESSION_TEST=1 python3 scripts/run_gateway_oms_smoke.py
+OMS_SMOKE_LIQUIDATOR=cancel-first python3 scripts/run_gateway_oms_smoke.py
+cargo test --locked --no-run -p lightning-storage --test adl_live
+# 使用上一条命令输出的 adl_live 测试可执行文件路径
+OMS_SMOKE_LIQUIDATOR=adl-prepare OMS_SMOKE_PLAN_ADL=1 \
+  OMS_SMOKE_ADL_COMMIT_TEST="$ADL_LIVE_BIN" python3 scripts/run_gateway_oms_smoke.py
+```
+
+`OMS_SMOKE_MULTI=1` 启用三个网关、两个 OMS 分片和一个运行 BTC_USDT、ETH_USDT 两条撮合线程的引擎进程。测试订单使用 BTC_USDT。测试用的 `OMS_AUDIT_PRIVATE_DELIVERY=1` 在 OMS 实际发布成功后打印用户、网关和频道，仅用于隔离环境验收，生产和性能测试保持关闭。
+
+### Linux 88 上的定频测试
+
+以 `532546f2` 为原版，使用 `scripts/run_gateway_oms_baseline.py` 和 `tools/perf/oms-order-path/run_v2.py` 的 split 模式。每轮 8 条下单连接，每个用户一条，每连接间隔 400 µs，预热 1 万笔后统计 10 万笔。单 OMS、单合约、IPC、驱动预分配、客户端预触页，交易热线程分绑不同逻辑核。双连接场景为每位用户再增加一条只接收的连接。延迟从客户端发出委托算起，单位 µs。三轮取各项中位数，同网关双连接只有一轮。此负载是定频挂单，不能据此推断饱和吞吐或成交时延。
+
+| 场景 | 版本 | OPEN 完成笔/秒 | ACK P50 / P99 / P99.9 | 首条 OrderUpdate P50 / P99 / P99.9 |
+|---|---|---:|---|---|
+| 每用户单连接 | 原版 | 19557 | 52.08 / 83.94 / 148.81 | 53.75 / 86.67 / 502.18 |
+| 每用户单连接 | 新版 | 19540 | 53.58 / 86.83 / 142.06 | 55.47 / 89.65 / 325.99 |
+| 同网关双连接 | 原版 | 19550 | 62.96 / 109.89 / 214.69 | 64.10 / 113.18 / 596.51 |
+| 同网关双连接 | 新版 | 19539 | 64.33 / 111.04 / 203.50 | 65.44 / 113.77 / 417.55 |
+| 跨网关双连接 | 原版 | 19531 | 45.80 / 91.38 / 1772.07 | 47.86 / 116.78 / 1941.90 |
+| 跨网关双连接 | 新版 | 19541 | 46.71 / 102.55 / 2227.68 | 48.97 / 138.13 / 2279.36 |
+| 跨网关双连接，仅 orders | 原版 | 19284 | 47.42 / 289.83 / 2719.56 | 49.64 / 361.67 / 2725.42 |
+| 跨网关双连接，仅 orders | 新版 | 19385 | 46.74 / 284.55 / 2535.27 | 49.41 / 327.55 / 2551.64 |
+
+各轮无拒单、孤立 OPEN 或 ACK 缺失。额外订阅连接合计每轮收到 110000 条订单事件，包含预热。默认订阅新增的委托预留变更会产生交易账户快照。跨网关默认订阅的 OPEN P99 增加约 21 µs，P99.9 也有上升。仅 orders 组在测试机上另用相同探针加入 `channels: ["orders"]`，旧版忽略该字段。该组新旧版本均出现发单调度抖动，不能用不同组的绝对值推断额外推送的开销。第二个网关的线程使用独立逻辑 CPU 16–19，位于系统隔离核 0–11 之外。数据不代表生产环境时延承诺。
+
+性能轮次在 HTTP 撤单修复和 ADL 原因扩展前执行，使用 WS 挂单，不经过 HTTP 撤单或 ADL 结算。额外订阅连接由测试机临时扩展的探针启动，常规 smoke 只验证功能。
+
+### 功能结果与边界
+
+- 同一用户在 GW7 有两个订单订阅、GW9 有一个、GW8 只有其他用户。OPEN 实际发布份数为 1、0、1，GW7 最后一个订单订阅取消后，后续撤单只发给 GW9。断开所有订阅后，成交继续落库。
+- 测试环境禁用 Redis 投影并暂停独立 pg-writer，复现新单暂时查不到。WS 和 HTTP 均可跨网关按 ID 撤单，其他用户的撤单被拒绝。恢复 writer 后两笔订单均落为撤销终态。
+- 验证了两次反向划转、买卖双方真实成交、一次吃两笔、部分成交后撤销、平仓数量归零。ADL 测试由隔离数据库测试入口提交已准备的两条腿，校验双方交易账户及仓位、显式订阅的原因字节和默认订阅的原有长度。没有开启生产 ADL 自动提交。
+- 杀掉一个网关后，其订阅在无订单流量时过期。重启 OMS 分片后，受影响连接重新认证并撤销重启前的订单，另一分片原有连接继续收到新订单及其撤单终态。
+- 控制队列满、旧确认、单条慢 WS 由单测覆盖。未实测耗尽整个网关 65536 条待发队列，未覆盖异机 UDP、真实 Nginx 或生产流量。切换时需要同时升级私有网关和 OMS。

@@ -391,6 +391,7 @@ mod tests {
             next_connection: AtomicU64::new(1),
             commands: ArrayQueue::new(8),
             connections: DashMap::new(),
+            subscriptions: Default::default(),
             pending_rest: DashMap::new(),
             api_keys: None,
             admission: Default::default(),

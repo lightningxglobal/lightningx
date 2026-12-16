@@ -83,6 +83,32 @@ mod tests {
     use super::*;
     use tower_service::Service;
 
+    #[tokio::test]
+    async fn cross_gateway_cancel_does_not_wait_for_the_order_projection() {
+        use lightning_transport::gateway_link::oms_rpc::{Principal, with_principal};
+        let state = crate::entry::rest::test_state(7);
+        state.db.close().await;
+        let owner: std::sync::Arc<dyn Fn(i64, u64) -> bool + Send + Sync> =
+            std::sync::Arc::new(|user, order| (user, order) == (7, 42));
+        let mut app = rest_router(state.clone()).layer(axum::Extension(owner));
+        for id in [42, 43] {
+            let claims = user_service::Claims { sub: 7, email: String::new(), exp: usize::MAX };
+            let req = axum::http::Request::delete(format!("/api/orders?order_id={id}"))
+                .body(axum::body::Body::empty()).unwrap();
+            let response = with_principal(Principal::User(claims), app.call(req)).await.unwrap();
+            if id == 42 {
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                let Some(lightning_transport::AeronCmd::Cancel(cancel)) = state.aeron_cmd_tx.pop() else {
+                    panic!("expected a cancel");
+                };
+                assert_eq!((cancel.order_id, cancel.participant_id), (42, 7));
+            } else {
+                assert_ne!(response.status(), StatusCode::ACCEPTED);
+                assert!(state.aeron_cmd_tx.is_empty());
+            }
+        }
+    }
+
     /// Demo seeding froze wallet funds and inserted orders the engine never
     /// saw; it is not served any more.
     #[tokio::test]

@@ -21,6 +21,8 @@ pub const ORDERS_PLACED: u8 = 14;
 pub const ORDER_DEPTH_RESP: u8 = 15;
 pub const TRADING_ACCOUNT_UPDATE: u8 = 16;
 pub const PERP_POSITION_UPDATE: u8 = 17;
+pub const PRIVATE_TRADE: u8 = 18;
+pub const SUBSCRIPTION_ACK: u8 = 19;
 
 // ── Broadcast message type constants ─────────────────────────────────────────
 pub const TRADE_MSG: u8 = 20;
@@ -1102,4 +1104,28 @@ pub fn decode_broadcast_symbol(buf: &[u8]) -> Option<String> {
         _ => return None,
     };
     Some(sym8_to_str(sym_bytes).to_owned())
+}
+
+/// A single settled fill. No counterparty or account identifiers are exposed.
+pub fn encode_private_trade(
+    fill: &super::persist_event::FillInsertPayload,
+    fee_asset: &str,
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(69);
+    frame.push(PRIVATE_TRADE);
+    frame.extend_from_slice(&fill.instrument_id.to_le_bytes());
+    frame.extend_from_slice(&fill.trade_id.to_le_bytes());
+    frame.extend_from_slice(&fill.order_id.to_le_bytes());
+    frame.extend_from_slice(&[fill.side, fill.liquidity]);
+    for value in [
+        fill.price_atoms,
+        fill.quantity_atoms,
+        fill.fee_atoms,
+        fill.realized_pnl_atoms,
+        fill.ts_ms,
+    ] {
+        frame.extend_from_slice(&value.to_le_bytes());
+    }
+    frame.extend_from_slice(&pack8(fee_asset));
+    frame
 }

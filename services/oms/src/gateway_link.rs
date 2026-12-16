@@ -1,4 +1,6 @@
 mod external;
+mod recipients;
+use recipients::Recipients;
 use external::external_funding;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -9,7 +11,10 @@ use crossbeam_queue::ArrayQueue;
 use aeron_wrapper::AeronClient;
 use anyhow::{Context, Result, ensure};
 use axum::http::StatusCode;
-use dashmap::DashMap;
+use crate::entry::rest::UserTxRegistry;
+use lightning_transport::gateway_link::oms_link::{ALL_CHANNELS, channel};
+#[cfg(test)]
+use lightning_transport::gateway_link::oms_link::{ORDERS, TRADES};
 use lightning_transport::gateway_link::oms_rpc::{
     Principal, packet_into_request, response_into_packet, status_packet, with_principal,
 };
@@ -121,9 +126,6 @@ struct Packet {
 }
 
 type SessionKey = (u16, u64, u64);
-type Subscriptions = Arc<DashMap<SessionKey, RequestRoute>>;
-type UserSubscriptions = Arc<DashMap<i64, Subscriptions>>;
-
 fn key(route: RequestRoute) -> SessionKey {
     (
         route.gateway_id(),
@@ -155,7 +157,7 @@ struct Session {
     direct: WsReplySender,
 }
 
-type OrderOwner = Arc<dyn Fn(i64, u64) -> bool + Send + Sync>;
+pub(crate) type OrderOwner = Arc<dyn Fn(i64, u64) -> bool + Send + Sync>;
 
 pub(crate) async fn start(
     config: Config,
@@ -167,8 +169,9 @@ pub(crate) async fn start(
 ) -> Result<()> {
     let mut workers = catalog_workers.map(Vec::into_iter);
     let replies = Arc::new(ArrayQueue::new(REPLY_QUEUE));
-    let subscriptions = Arc::new(DashMap::new());
-    let mut rest = crate::entry::rest::rest_router(state.clone());
+    let registry = state.user_tx.clone();
+    let mut rest = crate::entry::rest::rest_router(state.clone())
+        .layer(axum::Extension(is_owner.clone()));
     let (management, mut requests) = mpsc::channel::<Packet>(COMMANDS_PER_WORKER);
     let management_replies = replies.clone();
     tokio::spawn(async move {
@@ -233,7 +236,6 @@ pub(crate) async fn start(
         let catalog = workers.as_mut().map(|w| w.next().expect("one directory per worker"));
         let replies = replies.clone();
         let is_owner = is_owner.clone();
-        let subscriptions = subscriptions.clone();
         let locks = config.user_locks();
         let mgmt_commands = mgmt.commands[index].clone();
         let mgmt_results = mgmt.results.clone();
@@ -247,7 +249,6 @@ pub(crate) async fn start(
                     queue,
                     replies,
                     is_owner,
-                    subscriptions,
                     locks,
                     mgmt_commands,
                     mgmt_results,
@@ -280,9 +281,7 @@ pub(crate) async fn start(
         .spawn({
             let replies = replies.clone();
             move || {
-                if let Err(error) =
-                    run_reply_sender(gateway_ids, replies, subscriptions, send_ready)
-                {
+                if let Err(error) = run_reply_sender(gateway_ids, replies, registry, send_ready) {
                     tracing::error!(target: LOG_TARGET, %error, "OMS reply publisher stopped");
                     std::process::exit(1);
                 }
@@ -333,6 +332,8 @@ fn run_order_receiver(
     let client = AeronClient::new(&aeron_dir())?;
     let shards = OmsShardMap::new(config.shard_count)?;
     let worker_commands = commands.clone();
+    let mut current = HashMap::new();
+    let mut retired = std::collections::HashSet::new();
     let mut sub = subscribe(&client, oms_command_stream(config.shard), move |bytes| {
         let Ok(frame) = Frame::decode(bytes) else {
             return;
@@ -340,6 +341,48 @@ fn run_order_receiver(
         trace::record(trace::MS_OMS_CMD_RECV, frame.trace_id());
         let route = frame.route();
         if !config.gateways.contains(&route.gateway_id()) {
+            return;
+        }
+        let id = route.gateway_id();
+        let epoch = route.gateway_epoch();
+        if current.get(&id) != Some(&epoch) {
+            if retired.contains(&(id, epoch)) {
+                return;
+            }
+            if let Some(old) = current.insert(id, epoch) {
+                retired.insert((id, old));
+            }
+            // Fence old worker results in the reply queue before dispatching new commands.
+            enqueue_reply(
+                &replies,
+                Packet {
+                    kind: FrameKind::Heartbeat,
+                    route,
+                    payload: vec![1],
+                    trace_id: 0,
+                },
+            );
+        }
+        if frame.kind() == FrameKind::Heartbeat && route.user_id() == 0 {
+            enqueue_reply(
+                &replies,
+                Packet {
+                    kind: FrameKind::Heartbeat,
+                    route,
+                    payload: vec![],
+                    trace_id: 0,
+                },
+            );
+            return;
+        }
+        if !matches!(
+            frame.kind(),
+            FrameKind::SessionOpen
+                | FrameKind::SessionClose
+                | FrameKind::SubscriptionSet
+                | FrameKind::RestRequest
+                | FrameKind::OrderCommand
+        ) {
             return;
         }
         let request = frame.kind() == FrameKind::RestRequest;
@@ -405,14 +448,34 @@ fn run_order_receiver(
 struct GatewayOutput {
     publication: OmsPublication,
     pending: VecDeque<Packet>,
-    disconnected_since: Option<Instant>,
-    expired_epoch: Option<u64>,
+    epoch: Option<u64>,
+    last_seen: Instant,
+    generation: u64,
+    overflow: bool,
+}
+
+impl GatewayOutput {
+    fn enqueue(&mut self, packet: Packet) {
+        if self.pending.len() >= REPLY_QUEUE {
+            self.overflow = true;
+        } else {
+            self.pending.push_back(packet);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.publication.discard_partial();
+        self.pending.clear();
+        self.epoch = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.overflow = false;
+    }
 }
 
 fn run_reply_sender(
     gateway_ids: Vec<u16>,
     replies: Arc<ArrayQueue<QueuedReply>>,
-    subscriptions: UserSubscriptions,
+    registry: Arc<UserTxRegistry>,
     ready: oneshot::Sender<()>,
 ) -> Result<()> {
     let client = AeronClient::new(&aeron_dir())?;
@@ -425,8 +488,13 @@ fn run_reply_sender(
                     GatewayOutput {
                         publication,
                         pending: VecDeque::new(),
-                        disconnected_since: None,
-                        expired_epoch: None,
+                        epoch: None,
+                        last_seen: Instant::now(),
+                        generation: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos() as u64,
+                        overflow: false,
                     },
                 )
             })
@@ -434,11 +502,35 @@ fn run_reply_sender(
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let _ = ready.send(());
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
-    let mut delivery: Option<(QueuedReply, VecDeque<RequestRoute>)> = None;
+    let mut subscriptions = Recipients::default();
+    let mut cycles = 0u16;
+    let mut health = Instant::now();
+    let audit = std::env::var_os("OMS_AUDIT_PRIVATE_DELIVERY").is_some();
     loop {
         client.do_work();
         let mut did_work = false;
+        cycles = cycles.wrapping_add(1);
+        let check = cycles % 256 == 0 && health.elapsed() >= Duration::from_millis(250);
+        if check {
+            health = Instant::now();
+            while let Some(user) = registry.resync.pop() {
+                for route in subscriptions
+                    .targets(user, lightning_transport::gateway_link::oms_link::ACCOUNT)
+                {
+                    outputs.get_mut(&route.gateway_id()).unwrap().overflow = true;
+                }
+            }
+        }
         for (&id, output) in &mut outputs {
+            if output.overflow
+                || (check
+                    && output.epoch.is_some()
+                    && output.last_seen.elapsed() > Duration::from_secs(5))
+            {
+                output.reset();
+                subscriptions.remove_gateway(id, &registry, &replies);
+                tracing::warn!(gateway = id, "expired gateway subscriptions");
+            }
             for _ in 0..64 {
                 let Some(packet) = output.pending.front() else {
                     break;
@@ -452,101 +544,114 @@ fn run_reply_sender(
                                 && packet.payload.first() == Some(&lightning_transport::wire::ws_sbe::ORDER_SUBMITTED);
                             trace::record(if ack { trace::MS_OMS_ACK_SENT } else { trace::MS_OMS_REPLY_SENT }, packet.trace_id);
                         }
-                        output.disconnected_since = None;
+                        if audit && packet.kind == FrameKind::UserEvent {
+                            tracing::info!(
+                                gateway = id,
+                                user = packet.route.user_id(),
+                                channel = channel(&packet.payload),
+                                "private_delivery"
+                            );
+                        }
                         output.pending.pop_front();
                         did_work = true;
                     }
-                    Err(aeron_wrapper::Error::BackPressured) => {
-                        output.disconnected_since = None;
-                        break;
-                    }
-                    Err(aeron_wrapper::Error::NotConnected) => {
-                        if output
-                            .disconnected_since
-                            .get_or_insert_with(Instant::now)
-                            .elapsed()
-                            < Duration::from_secs(2)
-                        {
-                            break;
-                        }
-                        let epoch = packet.route.gateway_epoch();
-                        output.expired_epoch = Some(epoch);
-                        output
-                            .pending
-                            .retain(|packet| packet.route.gateway_epoch() != epoch);
-                        for routes in subscriptions.iter() {
-                            routes.value().retain(|_, route| {
-                                route.gateway_id() != id || route.gateway_epoch() != epoch
-                            });
-                        }
-                        tracing::warn!(
-                            target: LOG_TARGET,
-                            gateway = id,
-                            epoch,
-                            "OMS closed disconnected Gateway reply routes"
-                        );
-                        did_work = true;
-                    }
+                    Err(
+                        aeron_wrapper::Error::BackPressured | aeron_wrapper::Error::NotConnected,
+                    ) => break,
                     Err(error) => return Err(error.into()),
                 }
             }
         }
         for _ in 0..64 {
-            if delivery.is_none() {
-                let Some(reply) = replies.pop() else { break };
-                let user = match reply.target {
-                    ReplyTarget::User(user) => Some(user),
-                    ReplyTarget::Session(route)
-                        if reply.kind == FrameKind::PrivateEvent
-                            && reply.payload.first()
-                                == Some(&lightning_transport::wire::ws_sbe::ORDER_UPDATE) =>
-                    {
-                        Some(route.user_id())
-                    }
-                    ReplyTarget::Session(_) => None,
-                };
-                let routes = match user {
-                    Some(user) => subscriptions
-                        .get(&user)
-                        .map(|routes| routes.iter().map(|entry| *entry.value()).collect())
-                        .unwrap_or_default(),
-                    None => match reply.target {
-                        ReplyTarget::Session(route) => VecDeque::from([route]),
-                        ReplyTarget::User(_) => unreachable!(),
-                    },
-                };
-                delivery = Some((reply, routes));
-            }
-            let (reply, routes) = delivery.as_mut().unwrap();
-            while let Some(route) = routes.front().copied() {
-                let Some(output) = outputs.get_mut(&route.gateway_id()) else {
-                    routes.pop_front();
-                    continue;
-                };
-                if output.expired_epoch == Some(route.gateway_epoch()) {
-                    routes.pop_front();
-                    continue;
-                }
-                if output.pending.len() == REPLY_QUEUE {
-                    break;
-                }
-                routes.pop_front();
-                output.pending.push_back(Packet {
-                    kind: reply.kind,
-                    route,
-                    trace_id: delivery_trace(&reply.target, route, reply.trace_id),
-                    payload: if routes.is_empty() {
-                        std::mem::take(&mut reply.payload)
-                    } else {
-                        reply.payload.clone()
-                    },
-                });
-                did_work = true;
-            }
-            if !routes.is_empty() {
+            let Some(mut reply) = replies.pop() else {
                 break;
+            };
+            did_work = true;
+            let bit = if reply.kind == FrameKind::PrivateEvent {
+                channel(&reply.payload)
+            } else {
+                0
+            };
+            if bit != 0 {
+                let user = match reply.target {
+                    ReplyTarget::Session(r) => r.user_id(),
+                    ReplyTarget::User(user) => user,
+                };
+                let mut targets = subscriptions.targets(user, bit).peekable();
+                while let Some(mut route) = targets.next() {
+                    let output = outputs.get_mut(&route.gateway_id()).unwrap();
+                    if output.epoch != Some(route.gateway_epoch()) {
+                        continue;
+                    }
+                    if let ReplyTarget::Session(origin) = reply.target {
+                        if route.gateway_id() == origin.gateway_id()
+                            && route.gateway_epoch() == origin.gateway_epoch()
+                        {
+                            route = origin;
+                        }
+                    }
+                    let payload = if targets.peek().is_some() {
+                        reply.payload.clone()
+                    } else {
+                        std::mem::take(&mut reply.payload)
+                    };
+                    output.enqueue(Packet {
+                        kind: FrameKind::UserEvent,
+                        route,
+                        payload,
+                        trace_id: delivery_trace(&reply.target, route, reply.trace_id),
+                    });
+                }
+                continue;
             }
-            delivery = None;
+            let ReplyTarget::Session(route) = reply.target else {
+                continue;
+            };
+            let id = route.gateway_id();
+            let Some(output) = outputs.get_mut(&id) else {
+                continue;
+            };
+            if reply.kind == FrameKind::Heartbeat {
+                if output.epoch.is_some_and(|e| e != route.gateway_epoch()) {
+                    output.reset();
+                    subscriptions.remove_gateway(id, &registry, &replies);
+                }
+                output.epoch = Some(route.gateway_epoch());
+                output.last_seen = Instant::now();
+                if !reply.payload.is_empty() {
+                    continue;
+                }
+            }
+            if output.epoch != Some(route.gateway_epoch()) {
+                continue;
+            }
+            match reply.kind {
+                FrameKind::Heartbeat => reply.payload = output.generation.to_le_bytes().to_vec(),
+                FrameKind::SessionOpen | FrameKind::SessionClose | FrameKind::SubscriptionSet => {
+                    let mask = reply.payload[0];
+                    if !subscriptions.set(route, mask) {
+                        continue;
+                    }
+                    subscriptions.refresh(route.user_id(), &registry, &replies);
+                    // Remove unsent events before acknowledging the new mask.
+                    output.pending.retain(|p| {
+                        p.kind != FrameKind::UserEvent
+                            || p.route.user_id() != route.user_id()
+                            || channel(&p.payload) & mask != 0
+                    });
+                    reply
+                        .payload
+                        .extend_from_slice(&output.generation.to_le_bytes());
+                    reply.kind = FrameKind::SubscriptionApplied;
+                }
+                _ => {}
+            }
+            output.enqueue(Packet {
+                kind: reply.kind,
+                route,
+                payload: reply.payload,
+                trace_id: reply.trace_id,
+            });
         }
         idle.idle(did_work);
     }
@@ -654,7 +759,6 @@ async fn run_worker(
     commands: Arc<ArrayQueue<Packet>>,
     replies: Arc<ArrayQueue<QueuedReply>>,
     is_owner: OrderOwner,
-    users: UserSubscriptions,
     locks: Arc<[UserLock]>,
     mgmt: Arc<ArrayQueue<crate::mgmt::MgmtCommand>>,
     mgmt_results: Arc<ArrayQueue<crate::mgmt::MgmtResult>>,
@@ -665,6 +769,8 @@ async fn run_worker(
     mut admissions: crate::entry::admissions::Admissions,
     rest_admissions: Arc<crate::entry::admissions::WorkerInbox>,
 ) {
+    let mut epochs = HashMap::new();
+    let mut revisions = HashMap::new();
     let mut sessions = HashMap::<SessionKey, Session>::new();
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
     if let Some(worker) = &catalog {
@@ -702,54 +808,43 @@ async fn run_worker(
         let session_key = key(route);
         let user = route.user_id();
         match packet.kind {
-            FrameKind::SessionOpen => {
-                if sessions.contains_key(&session_key) {
+            FrameKind::SessionOpen | FrameKind::SessionClose | FrameKind::SubscriptionSet => {
+                let [mask] = packet.payload.as_slice() else {
+                    continue;
+                };
+                if mask & !ALL_CHANNELS != 0 {
                     continue;
                 }
-                crate::entry::rest::load_account_if_absent(&state, user);
-                let subscriptions = users
-                    .entry(user)
-                    .or_insert_with(|| {
-                        state.user_tx.register_sender(
-                            user,
-                            WsReplySender::Oms {
-                                target: ReplyTarget::User(user),
-                                queue: replies.clone(),
-                            },
-                        );
-                        Arc::new(DashMap::new())
-                    })
-                    .clone();
-                subscriptions.insert(session_key, route);
-                let direct = WsReplySender::Oms {
-                    target: ReplyTarget::Session(route),
-                    queue: replies.clone(),
-                };
-                sessions.insert(session_key, Session { user, direct });
-                enqueue_reply(
-                    &replies,
-                    Packet {
-                        kind: FrameKind::RequestReply,
-                        route,
-                        payload: lightning_transport::wire::ws_sbe::encode_auth_ok(user),
-                        trace_id: 0,
-                    },
-                );
-            }
-            FrameKind::SessionClose => {
-                if sessions
-                    .get(&session_key)
-                    .is_some_and(|session| session.user == user)
-                {
-                    sessions.remove(&session_key);
-                    if let Some(subscribers) = users.get(&user).map(|entry| entry.value().clone()) {
-                        subscribers.remove(&session_key);
-                        if subscribers.is_empty() {
-                            users.remove(&user);
-                            state.user_tx.unregister(user);
-                        }
-                    }
+                let id = route.gateway_id();
+                let epoch = route.gateway_epoch();
+                if epochs.insert(id, epoch).is_some_and(|old| old != epoch) {
+                    sessions.retain(|k, _| k.0 != id);
+                    revisions.retain(|&(gw, _), _| gw != id);
                 }
+                let last = revisions.entry((id, user)).or_insert(0);
+                if route.request_id() < *last {
+                    continue;
+                }
+                if packet.kind == FrameKind::SessionOpen {
+                    sessions.entry(session_key).or_insert_with(|| {
+                        crate::entry::rest::load_account_if_absent(&state, user);
+                        let direct = WsReplySender::Oms {
+                            target: ReplyTarget::Session(route),
+                            queue: replies.clone(),
+                        };
+                        Session { user, direct }
+                    });
+                }
+                if sessions.get(&session_key).is_some_and(|s| s.user != user) {
+                    continue;
+                }
+                if packet.kind == FrameKind::SessionClose {
+                    sessions.remove(&session_key);
+                } else if !sessions.contains_key(&session_key) {
+                    continue;
+                }
+                *last = route.request_id();
+                enqueue_reply(&replies, packet);
             }
             FrameKind::OrderCommand => {
                 let session = sessions
@@ -945,5 +1040,27 @@ mod tests {
 
         sqlx::query("DELETE FROM adl_cases WHERE bankrupt_user_id=$1 AND ioc_order_id=500")
             .bind(held).execute(&pg).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recipient_tests {
+    use super::*;
+    #[test]
+    fn one_copy_per_gateway_rejects_stale_rev_and_supports_sparse_ids() {
+        let mut users = Recipients::default();
+        let route = |id, rev| RequestRoute::new(id, 42, rev, rev, 10001).unwrap();
+        users.set(route(1, 1), ORDERS);
+        users.set(route(1, 2), ORDERS | TRADES);
+        users.set(route(500, 3), ORDERS);
+        assert_eq!(users.targets(10001, ORDERS).count(), 2);
+        assert_eq!(users.targets(10001, TRADES).count(), 1);
+        users.set(route(1, 4), 0);
+        users.set(route(1, 2), ORDERS);
+        assert_eq!(
+            users.targets(10001, ORDERS).collect::<Vec<_>>(),
+            [route(500, 3)]
+        );
+        assert_eq!(users.targets(10002, ORDERS).count(), 0);
     }
 }

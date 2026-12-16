@@ -21,7 +21,7 @@ impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Spawn {
 async fn connect(port: u16, token: &str) -> anyhow::Result<Socket> {
     let address = format!("127.0.0.1:{port}");
     let request = Request::builder()
-        .uri(format!("http://{address}/ws"))
+        .uri(format!("http://{address}/api/pri/v1/ws"))
         .header("Host", address)
         .header("Upgrade", "websocket")
         .header("Connection", "upgrade")

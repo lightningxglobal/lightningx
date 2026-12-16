@@ -100,6 +100,10 @@ impl RequestRoute {
         Ok(route)
     }
 
+    pub fn request_id(self) -> u64 {
+        self.request_id
+    }
+
     pub fn gateway_id(self) -> u16 {
         self.gateway_id
     }
@@ -131,6 +135,10 @@ pub enum FrameKind {
     SessionClose = 5,
     RestRequest = 6,
     RestReply = 7,
+    SubscriptionSet = 8,
+    SubscriptionApplied = 9,
+    UserEvent = 10,
+    Heartbeat = 11,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -145,6 +153,10 @@ impl TryFrom<u8> for FrameKind {
             5 => Ok(Self::SessionClose),
             6 => Ok(Self::RestRequest),
             7 => Ok(Self::RestReply),
+            8 => Ok(Self::SubscriptionSet),
+            9 => Ok(Self::SubscriptionApplied),
+            10 => Ok(Self::UserEvent),
+            11 => Ok(Self::Heartbeat),
             _ => Err(RouteError::Kind(kind)),
         }
     }
@@ -165,7 +177,7 @@ impl<'a> Frame<'a> {
         payload: &'a [u8],
     ) -> Result<Self, RouteError> {
         let rest = matches!(kind, FrameKind::RestRequest | FrameKind::RestReply);
-        if !rest && route.user_id == 0 {
+        if !rest && kind != FrameKind::Heartbeat && route.user_id == 0 {
             return Err(RouteError::UserId);
         }
         let limit = if rest { MAX_REST_PAYLOAD } else { MAX_PAYLOAD };
@@ -269,5 +281,42 @@ impl<'a> Frame<'a> {
         };
         let trace_id = i64::from_le_bytes(header[40..48].try_into().unwrap());
         Ok(Self::new(kind, route, payload)?.with_trace_id(trace_id))
+    }
+}
+
+pub const ORDERS: u8 = 1;
+pub const TRADES: u8 = 2;
+pub const BALANCES: u8 = 4;
+pub const ACCOUNT: u8 = 8;
+pub const POSITIONS: u8 = 16;
+pub const ALL_CHANNELS: u8 = ORDERS | TRADES | BALANCES | ACCOUNT | POSITIONS;
+
+pub fn channel(payload: &[u8]) -> u8 {
+    use crate::wire::ws_sbe::*;
+    match payload.first().copied() {
+        Some(ORDER_UPDATE) => ORDERS,
+        Some(PRIVATE_TRADE) => TRADES,
+        Some(BALANCE_UPDATE) => BALANCES,
+        Some(TRADING_ACCOUNT_UPDATE) => ACCOUNT,
+        Some(POSITION_UPDATE | PERP_POSITION_UPDATE) => POSITIONS,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+    #[test]
+    fn private_events_are_not_request_replies() {
+        use crate::wire::ws_sbe::*;
+        assert_eq!(channel(&[ORDER_SUBMITTED]), 0);
+        assert_eq!(channel(&[ORDER_UPDATE]), ORDERS);
+        assert_eq!(channel(&[PRIVATE_TRADE]), TRADES);
+        assert_eq!(channel(&[PERP_POSITION_UPDATE]), POSITIONS);
+        let route = RequestRoute::service(1, 42, 1).unwrap();
+        let bytes = Frame::new(FrameKind::Heartbeat, route, &[])
+            .unwrap()
+            .encode();
+        assert_eq!(Frame::decode(&bytes).unwrap().route(), route);
     }
 }

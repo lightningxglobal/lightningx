@@ -11,7 +11,7 @@ pub(super) struct Command {
 
 /// A frame queued for one WebSocket, with the trace id of the request it answers.
 pub(super) struct Reply {
-    pub(super) payload: Vec<u8>,
+    pub(super) payload: axum::body::Bytes,
     pub(super) trace_id: i64,
 }
 
@@ -31,12 +31,14 @@ pub(super) enum WsControl {
 }
 
 pub(super) struct Connection {
+    pub(super) expires: u64,
     pub(super) user_id: i64,
     pub(super) outgoing: mpsc::Sender<Reply>,
     pub(super) _lifetime: watch::Sender<()>,
 }
 
 pub(super) struct Gateway {
+    pub(super) subscriptions: subscriptions::Subscriptions,
     pub(super) id: u16,
     pub(super) epoch: u64,
     pub(super) shards: OmsShardMap,
@@ -78,9 +80,17 @@ impl Gateway {
         if route.gateway_id() != self.id || route.gateway_epoch() != self.epoch {
             return;
         }
-        let id = route.connection_id();
+        self.deliver(
+            route.connection_id(),
+            route.user_id(),
+            payload.into(),
+            trace_id,
+        );
+    }
+
+    pub(super) fn deliver(&self, id: u64, user: i64, payload: axum::body::Bytes, trace_id: i64) {
         let remove = self.connections.get(&id).is_some_and(|connection| {
-            if connection.user_id != route.user_id() {
+            if connection.user_id != user {
                 return false;
             }
             // Before the hand-off: the writer task may write the reply before this thread
@@ -135,10 +145,8 @@ impl Gateway {
                     tracing::debug!(target: LOG_TARGET, %error, shard = command.shard, "OMS command not sent");
                     if command.kind == FrameKind::RestRequest {
                         self.pending_rest.remove(&command.route.connection_id());
-                    } else if command.kind != FrameKind::SessionClose {
-                        let error = if command.kind == FrameKind::SessionOpen {
-                            ws_sbe::encode_auth_error("OMS transport unavailable")
-                        } else if ws_sbe::CLIENT_PLACE_ORDER
+                    } else if command.kind == FrameKind::OrderCommand {
+                        let error = if ws_sbe::CLIENT_PLACE_ORDER
                             == command.payload.get(1).copied().unwrap_or(0)
                         {
                             // Refused before OMS gave it an id.

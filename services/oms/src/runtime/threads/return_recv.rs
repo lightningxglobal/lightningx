@@ -856,6 +856,19 @@ pub(crate) fn run_return_recv(
                 // The user whose fill settled here; pushed once the terminal
                 // release below has run too.
                 let mut settled_user = None;
+                if oms_mode
+                    && matches!(
+                        kind,
+                        OrderUpdateKind::Accepted
+                            | OrderUpdateKind::Canceled
+                            | OrderUpdateKind::Rejected
+                    )
+                    && user_tx.channels(participant_id as i64)
+                        & lightning_transport::gateway_link::oms_link::ACCOUNT
+                        != 0
+                {
+                    settled_user = Some(participant_id as i64);
+                }
                 if kind == OrderUpdateKind::Filled || kind == OrderUpdateKind::PartialFill {
                     if let Some(meta) = runtime_meta(&order_meta_cache, order_id) {
                         settled_user = Some(meta.user_id);
@@ -924,6 +937,12 @@ pub(crate) fn run_return_recv(
                             } else {
                                 0
                             };
+                            let previous = crate::risk::account_push::previous_side(
+                                &user_tx,
+                                &risk_engine,
+                                meta.user_id,
+                                &meta.symbol,
+                            );
                             let realized = risk_engine.on_fill_reserved(
                                 meta.user_id,
                                 lightning_transport::wire::instruments::id_of(&meta.symbol),
@@ -956,21 +975,26 @@ pub(crate) fn run_return_recv(
                             let ts_ms = (update_ts / 1_000_000) as i64;
                             match trade_id {
                                 Some(trade_id) => {
-                                    publish_frame(
-                                        &persist_pub,
-                                        &PersistFrame::fill_insert(fill_payload(
-                                            meta.symbol,
-                                            trade_id,
-                                            order_id as i64,
-                                            meta.user_id,
-                                            meta.side,
-                                            lightning_model::Liquidity::Taker,
-                                            fill_price,
-                                            fill_qty,
-                                            taker_fee,
-                                            realized,
-                                            ts_ms,
-                                        )),
+                                    let fill = fill_payload(
+                                        meta.symbol,
+                                        trade_id,
+                                        order_id as i64,
+                                        meta.user_id,
+                                        meta.side,
+                                        lightning_model::Liquidity::Taker,
+                                        fill_price,
+                                        fill_qty,
+                                        taker_fee,
+                                        realized,
+                                        ts_ms,
+                                    );
+                                    publish_frame(&persist_pub, &PersistFrame::fill_insert(fill));
+                                    crate::risk::account_push::settled_fill(
+                                        &user_tx,
+                                        &risk_engine,
+                                        meta.symbol,
+                                        previous,
+                                        &fill,
                                     );
                                     if maker_order_id != 0 {
                                         publish_frame(

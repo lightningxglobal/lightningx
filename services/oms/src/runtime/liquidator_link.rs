@@ -744,7 +744,10 @@ async fn push_adl_update(
             Err(TrySendError::Full(_)) => tokio::task::yield_now().await,
         }
     }
-    let _ = tx.send((position.encode(), 0)).await;
+    // Private position reason 1 denotes ADL. The original 50 bytes stay unchanged.
+    let mut frame = position.encode();
+    frame.push(1);
+    let _ = tx.send((frame, 0)).await;
 }
 
 fn install_receipt(
@@ -897,6 +900,7 @@ mod tests {
         assert_eq!(position[0], 17);
         assert_eq!(position[1..17], symbol);
         assert_eq!(position[17], 1);
+        assert_eq!(position.get(50), Some(&1), "ADL reason");
         assert_eq!(i64::from_le_bytes(position[18..26].try_into().unwrap()), 1);
         assert_eq!(i64::from_le_bytes(position[26..34].try_into().unwrap()), 100);
         assert_eq!(i64::from_le_bytes(position[34..42].try_into().unwrap()), 10);

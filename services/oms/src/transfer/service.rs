@@ -287,7 +287,11 @@ impl TransferService {
             TransferDirection::ToFunding => repo.begin_to_funding(user, amount, client_id).await,
         };
         let row = match begin {
-            Ok(Begin::Created(row) | Begin::Existing(row)) => row,
+            Ok(Begin::Created(row)) => {
+                crate::risk::account_push::watch_transfer(&self.user_tx, db, user, row.id);
+                row
+            }
+            Ok(Begin::Existing(row)) => row,
             Ok(Begin::Conflict(_)) => {
                 return Err((
                     StatusCode::BAD_REQUEST,

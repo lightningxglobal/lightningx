@@ -127,19 +127,21 @@ async def check_partial_ws_frame(observer_port, order_port, jwt):
 async def check_adl_ws_notifications(ports, tokens, post):
     import websockets
 
-    async def receive(socket, user, side, equity):
+    async def receive(socket, user, side, equity, reason=False):
         pending = {16, 17}
         try:
             async with asyncio.timeout(3):
                 while pending:
                     frame = await socket.recv()
+                    assert frame[0] != 18, "ADL produced a private trade"
                     if not isinstance(frame, bytes) or not frame or frame[0] not in pending:
                         continue
                     if frame[0] == 16:
                         _, actual_equity, _, used, order_margin, upnl, _, _ = struct.unpack("<B6qB", frame)
                         assert (actual_equity, used, order_margin, upnl) == (equity, 0, 0, 0)
                     else:
-                        _, symbol, actual_side, lots, entry, margin, version = struct.unpack("<B16sB3qQ", frame)
+                        assert frame[50:] == (bytes([1]) if reason else b"")
+                        _, symbol, actual_side, lots, entry, margin, version = struct.unpack("<B16sB3qQ", frame[:50])
                         assert (symbol.rstrip(b"\0"), actual_side, lots, entry, margin) == (b"BTC_USDT", side, 0, 0, 0)
                         assert version > 0
                     pending.remove(frame[0])
@@ -149,16 +151,27 @@ async def check_adl_ws_notifications(ports, tokens, post):
     async with (
         websockets.connect(f"ws://127.0.0.1:{ports[0]}/api/pri/v1/ws") as bankrupt,
         websockets.connect(f"ws://127.0.0.1:{ports[1]}/api/pri/v1/ws") as counterparty,
+        websockets.connect(f"ws://127.0.0.1:{ports[0]}/api/pri/v1/ws") as explicit,
     ):
-        for socket, user in ((bankrupt, 5), (counterparty, 6)):
-            await socket.send(json.dumps({"type": "auth", "token": tokens[user]}))
+        for socket, user in ((bankrupt, 5), (counterparty, 6), (explicit, 5)):
+            login = {"type": "auth", "token": tokens[user]}
+            if socket is not bankrupt:
+                login["channels"] = ["trading_account", "positions", "trades"]
+            await socket.send(json.dumps(login))
             auth = await asyncio.wait_for(socket.recv(), timeout=3)
             assert auth == struct.pack("<Bq", 1, user), auth
         await asyncio.to_thread(post)
         await asyncio.gather(
             receive(bankrupt, 5, 0, 0),
-            receive(counterparty, 6, 1, 100_800_000_000),
+            receive(counterparty, 6, 1, 100_800_000_000, True),
+            receive(explicit, 5, 0, 0, True),
         )
+        for socket in (explicit, counterparty):
+            try:
+                extra = await asyncio.wait_for(socket.recv(), 0.1)
+            except TimeoutError:
+                continue
+            raise AssertionError(f"unexpected ADL frame type {extra[0]}")
 
 
 def main():
@@ -212,6 +225,11 @@ def main():
         MARK_STALE_MS="3600000",
     )
 
+    multi = os.environ.get("OMS_SMOKE_MULTI") == "1"
+    if multi:
+        gateway9 = free_ports(1)[0]
+        env.update(OMS_GATEWAY_IDS="7,8,9", OMS_AUDIT_PRIVATE_DELIVERY="1",
+                   RUST_LOG="info", SYMBOLS="BTC_USDT,ETH_USDT")
     if not legacy:
         env.update(RISK_FEED_GRPC_ADDR=f"127.0.0.1:{feed_port}",
                    RISK_FEED_GRPC_URL=f"http://127.0.0.1:{feed_port}",
@@ -490,7 +508,10 @@ def main():
                     f"OMS {shard}", child_processes,
                 )
                 wait_for(lambda: mark_applied(mgmt, initial_mark), f"risk-feed mark on OMS {shard}", child_processes)
-            for instance, port in [(7, gateway7), (8, gateway8)]:
+            gateways = [(7, gateway7), (8, gateway8)]
+            if multi:
+                gateways.append((9, gateway9))
+            for instance, port in gateways:
                 start(f"gateway-{instance}", binaries / "gateway", GATEWAY_ID=str(instance),
                       GATEWAY_ADDR=f"127.0.0.1:{port}",
                       GATEWAY_OMS_MGMT_TARGETS=f"127.0.0.1:{mgmt0},127.0.0.1:{mgmt1}")
@@ -912,6 +933,22 @@ def main():
             assert Decimal(account["equity"]) * 100_000_000 >= transfer_atoms, account
         print("Both users funded their trading accounts through the gateway", flush=True)
 
+        if multi:
+            def restart_owner():
+                name = "oms-1"
+                proc = dict(child_processes)[name]
+                proc.kill()
+                proc.wait(timeout=5)
+                child_processes.remove((name, proc))
+                start("oms-restarted", binaries / "oms", OMS_SHARD_ID="1", OMS_ADMIN_PORT=str(admin1),
+                      MGMT_ADDR=f"127.0.0.1:{mgmt1}")
+                wait_for(lambda: "OMS ready on Aeron" in (output / "oms-restarted.log").read_text(),
+                         "restarted owner", child_processes)
+
+            import multi_gateway_scenario
+            asyncio.run(multi_gateway_scenario.run(dict(gateways), {u: token(secret, u) for u in (5, 6)},
+                                                   output, child_processes, sql, wait_for, restart_owner))
+            return
         if matcher_restart or owner_restart:
             def order_request(method, path, body=None):
                 headers = {"Authorization": f"Bearer {token(secret, 5)}",

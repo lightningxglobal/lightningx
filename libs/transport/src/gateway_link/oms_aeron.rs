@@ -32,6 +32,13 @@ impl OmsPublication {
         Ok(Self { publication, transfer: Cell::default() })
     }
 
+    /// Abandon a segmented frame when its destination has been fenced.
+    pub fn discard_partial(&self) {
+        let mut transfer = self.transfer.get();
+        transfer.pending_offset = None;
+        self.transfer.set(transfer);
+    }
+
     pub fn is_connected(&self) -> bool {
         self.publication.is_connected()
     }

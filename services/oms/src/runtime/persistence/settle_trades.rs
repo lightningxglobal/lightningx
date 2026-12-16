@@ -140,6 +140,8 @@ fn settle_staged(
             let _ = tx.try_send((frame[..n].to_vec(), 0));
         }
 
+        let previous =
+            crate::risk::account_push::previous_side(user_tx, risk_engine, e.maker_uid, &e.symbol);
         let realized = risk_engine.on_fill_reserved(
             e.maker_uid,
             lightning_transport::wire::instruments::id_of(&e.symbol),
@@ -163,22 +165,21 @@ fn settle_staged(
         let maker_fee = lightning_domain::risk::calc::fee_atoms_e6(fill_notional, maker_rate_e6);
         // The maker's side of the trade: what this settlement realized and
         // the fee charge_fee takes below.
-        publish_frame(
-            persist_pub,
-            &PersistFrame::fill_insert(fill_payload(
-                e.symbol,
-                e.sequence,
-                e.maker_id,
-                e.maker_uid,
-                maker_side,
-                lightning_model::Liquidity::Maker,
-                e.price,
-                e.qty,
-                maker_fee,
-                realized,
-                now_ms(),
-            )),
+        let fill = fill_payload(
+            e.symbol,
+            e.sequence,
+            e.maker_id,
+            e.maker_uid,
+            maker_side,
+            lightning_model::Liquidity::Maker,
+            e.price,
+            e.qty,
+            maker_fee,
+            realized,
+            now_ms(),
         );
+        publish_frame(persist_pub, &PersistFrame::fill_insert(fill));
+        crate::risk::account_push::settled_fill(user_tx, risk_engine, e.symbol, previous, &fill);
         if let Some(meta) = runtime_meta(runtime_meta_cache, e.maker_id as u64) {
             if meta.filled >= meta.quantity {
                 if meta.remaining_margin_atoms > 0 {

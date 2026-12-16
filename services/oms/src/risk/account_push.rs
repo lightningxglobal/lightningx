@@ -1,7 +1,6 @@
-//! Pushes the trading account to the user's WebSocket after a transfer,
-//! a fill or a funding settlement. A push is a view, not a ledger entry:
-//! it is dropped when the user has no connection or the channel is full,
-//! and the next one supersedes it. Never blocks, never awaits.
+//! Private settlement and wallet notifications. Split OMS queues trading views
+//! with the other settlement replies and requests a resync on overflow.
+//! Standalone sockets retain their best-effort snapshot behavior.
 
 use lightning_domain::risk::RiskEngine;
 use lightning_domain::risk::engine::AccountView;
@@ -29,7 +28,13 @@ fn push(user_tx: &UserTxRegistry, user_id: i64, view: impl FnOnce() -> Option<Ac
     let Some(v) = view() else {
         return;
     };
-    tx.try_send_droppable((frame(v), 0));
+    if user_tx.channels(user_id) & lightning_transport::gateway_link::oms_link::ACCOUNT != 0 {
+        if tx.try_send((frame(v), 0)).is_err() {
+            user_tx.resync.push(user_id);
+        }
+    } else {
+        tx.try_send_droppable((frame(v), 0));
+    }
 }
 
 /// The frame [`push_stored`] sends, for a socket on another desk.
@@ -155,4 +160,211 @@ pub(crate) mod tests {
         send_frame(&user_tx, 7, frame.clone());
         assert_eq!(rx.try_recv().unwrap().0, frame);
     }
+}
+
+use lightning_transport::gateway_link::oms_link::{BALANCES, POSITIONS, TRADES};
+use lightning_transport::wire::ws_sbe::{
+    PerpPositionUpdate, encode_balance_update, encode_private_trade,
+};
+
+pub(crate) fn previous_side(
+    tx: &UserTxRegistry,
+    engine: &RiskEngine,
+    user: i64,
+    symbol: &[u8; 16],
+) -> Option<u8> {
+    if tx.channels(user) & POSITIONS == 0 {
+        return None;
+    }
+    let instrument = lightning_transport::wire::instruments::id_of(symbol);
+    engine
+        .positions
+        .get(&(user, instrument))
+        .map(|p| p.side.to_u8())
+}
+
+pub(crate) fn settled_fill(
+    registry: &UserTxRegistry,
+    engine: &RiskEngine,
+    symbol: [u8; 16],
+    previous: Option<u8>,
+    fill: &lightning_transport::wire::persist_event::FillInsertPayload,
+) {
+    let user = fill.user_id;
+    let mask = registry.channels(user);
+    if mask & (TRADES | POSITIONS) == 0 {
+        return;
+    }
+    let Some(tx) = registry.get(user) else { return };
+    if mask & TRADES != 0 {
+        let trade = encode_private_trade(
+            fill,
+            lightning_storage::pg::transfer_repository::TRANSFER_ASSET,
+        );
+        let _ = tx.try_send((trade, 0));
+    }
+    if mask & POSITIONS == 0 {
+        return;
+    }
+    let account_version = engine
+        .accounts
+        .get(&user)
+        .map_or(0, |a| a.version.load(std::sync::atomic::Ordering::Acquire));
+    let current = engine
+        .positions
+        .get(&(user, fill.instrument_id))
+        .map(|p| PerpPositionUpdate {
+            symbol,
+            side: p.side.to_u8(),
+            quantity_lots: p.qty_lots,
+            entry_price_ticks: p.entry_price_ticks,
+            used_margin_atoms: p.initial_margin,
+            account_version,
+        });
+    if let Some(side) = previous.filter(|side| current.as_ref().is_none_or(|p| p.side != *side)) {
+        let closed = PerpPositionUpdate {
+            symbol,
+            side,
+            quantity_lots: 0,
+            entry_price_ticks: 0,
+            used_margin_atoms: 0,
+            account_version,
+        };
+        let _ = tx.try_send((closed.encode(), 0));
+    }
+    if let Some(p) = current {
+        let _ = tx.try_send((p.encode(), 0));
+    }
+}
+
+pub(crate) async fn wallet(registry: &UserTxRegistry, db: &sqlx::PgPool, user: i64, asset: &str) {
+    if registry.channels(user) & BALANCES == 0 {
+        return;
+    }
+    let lock = registry.wallet_locks.entry(user).or_default().clone();
+    let mut last = lock.lock().await;
+    let repo = lightning_storage::pg::account_repository::AccountRepository::new(db);
+    let Ok(account) = repo.get_account(user, asset).await else {
+        return;
+    };
+    if let Some(tx) = registry.get(user) {
+        let state = (account.asset, account.balance_atoms, account.frozen_atoms);
+        if last.as_ref() == Some(&state) {
+            return;
+        }
+        *last = Some(state);
+        let units = |atoms: i64| atoms as f64 / 100_000_000.0;
+        let frame = encode_balance_update(
+            asset,
+            units(account.balance_atoms),
+            units(account.balance_atoms - account.frozen_atoms),
+            units(account.frozen_atoms),
+        );
+        let _ = tx.send((frame, 0)).await;
+    }
+}
+
+/// One observer per subscribed wallet, including when the writer is behind.
+/// The database commits outgoing credits and refunds asynchronously.
+pub(crate) fn watch_transfer(
+    registry: &std::sync::Arc<UserTxRegistry>,
+    db: &sqlx::PgPool,
+    user: i64,
+    id: i64,
+) {
+    if registry.channels(user) & BALANCES == 0 || registry.wallet_pending.insert(user, id).is_some()
+    {
+        return;
+    }
+    let registry = registry.clone();
+    let db = db.clone();
+    tokio::spawn(async move {
+        let mut delay = 10;
+        loop {
+            let Some(latest) = registry.wallet_pending.get(&user).map(|v| *v) else {
+                break;
+            };
+            let active = registry.channels(user) & BALANCES != 0;
+            let pending = active
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM transfers WHERE user_id=$1 AND status=1)",
+                )
+                .bind(user)
+                .fetch_one(&db)
+                .await
+                .unwrap_or(true);
+            if active {
+                wallet(
+                    &registry,
+                    &db,
+                    user,
+                    lightning_storage::pg::transfer_repository::TRANSFER_ASSET,
+                )
+                .await;
+            }
+            if !pending
+                && registry
+                    .wallet_pending
+                    .remove_if(&user, |_, v| *v == latest)
+                    .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(2000);
+        }
+    });
+}
+
+#[test]
+fn private_fill_does_not_advance_the_account_version() {
+    let engine = RiskEngine::new();
+    engine.transfer_in(7, 1_000, |_| {}).unwrap();
+    let registry = UserTxRegistry::new();
+    let mut rx = tests::connect(&registry, 7, 4);
+    let fill = lightning_transport::wire::persist_event::FillInsertPayload {
+        instrument_id: 1,
+        trade_id: 123,
+        order_id: 4,
+        user_id: 7,
+        trading_account_no: 0,
+        side: 1,
+        liquidity: 1,
+        price_atoms: 100,
+        quantity_atoms: 1,
+        fee_atoms: -2,
+        realized_pnl_atoms: 3,
+        ts_ms: 5,
+    };
+    let version = || {
+        engine
+            .accounts
+            .get(&7)
+            .unwrap()
+            .version
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    let before = version();
+    let symbol = *b"BTC_USDT\0\0\0\0\0\0\0\0";
+    settled_fill(&registry, &engine, symbol, Some(0), &fill);
+    assert!(rx.try_recv().is_err());
+    registry.set_channels(7, TRADES | POSITIONS);
+    settled_fill(&registry, &engine, symbol, Some(0), &fill);
+    assert_eq!(version(), before);
+    assert_eq!(rx.try_recv().unwrap().0[0], 18);
+    assert_eq!(rx.try_recv().unwrap().0[18..26], [0; 8]);
+}
+
+#[test]
+fn wallet_dedup_expires_when_only_orders_remain() {
+    use lightning_transport::gateway_link::oms_link::ORDERS;
+    let registry = UserTxRegistry::new();
+    let _rx = tests::connect(&registry, 7, 4);
+    registry.set_channels(7, BALANCES | ORDERS);
+    let lock = registry.wallet_locks.entry(7).or_default().clone();
+    *lock.try_lock().unwrap() = Some(("USDT".into(), 100, 0));
+    registry.set_channels(7, ORDERS);
+    registry.set_channels(7, BALANCES | ORDERS);
+    assert!(!registry.wallet_locks.contains_key(&7));
+    assert!(registry.get(7).is_some());
 }

@@ -6,6 +6,7 @@ mod mgmt_client;
 mod rest;
 mod revocation;
 mod state;
+mod subscriptions;
 mod websocket;
 
 use aeron_io::*;
@@ -71,10 +72,12 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
         next_connection: AtomicU64::new(1),
         commands: ArrayQueue::new(COMMAND_CAPACITY),
         connections: DashMap::new(),
+        subscriptions: Default::default(),
         pending_rest: DashMap::new(),
         api_keys,
         admission,
     });
+    tokio::spawn(gateway.clone().monitor(shard_count));
     trace::start(trace::Role::Gateway);
     let (sender_ready_tx, sender_ready_rx) = oneshot::channel();
     std::thread::Builder::new()
@@ -168,6 +171,7 @@ mod tests {
             next_connection: AtomicU64::new(1),
             commands: ArrayQueue::new(2),
             connections: DashMap::new(),
+            subscriptions: Default::default(),
             pending_rest: DashMap::new(),
             api_keys: None,
             admission: Default::default(),
@@ -198,7 +202,7 @@ mod tests {
         assert!(gateway.commands.is_empty());
     }
 
-    fn bare_gateway() -> Gateway {
+    pub(super) fn bare_gateway() -> Gateway {
         Gateway {
             id: 1,
             epoch: 1,
@@ -206,6 +210,7 @@ mod tests {
             next_connection: AtomicU64::new(1),
             commands: ArrayQueue::new(4),
             connections: DashMap::new(),
+            subscriptions: Default::default(),
             pending_rest: DashMap::new(),
             api_keys: None,
             admission: Default::default(),
@@ -228,6 +233,65 @@ mod tests {
         assert_eq!(seen, [(1, 77), (2, 0)]);
     }
 
+    #[tokio::test]
+    async fn two_local_sockets_share_one_subscription_and_only_origin_is_traced() {
+        use lightning_transport::gateway_link::oms_link::ORDERS;
+        let gateway = bare_gateway();
+        let route = |id| RequestRoute::new(1, 1, id, 1, 7).unwrap();
+        let mut receivers = vec![];
+        for id in 1..=2 {
+            let (tx, mut rx) = mpsc::channel(1);
+            gateway.connections.insert(
+                id,
+                Connection {
+                    expires: u64::MAX,
+                    user_id: 7,
+                    outgoing: tx,
+                    _lifetime: watch::channel(()).0,
+                },
+            );
+            let apply = async {
+                tokio::task::yield_now().await;
+                let command = gateway.commands.pop().unwrap();
+                assert_eq!(command.payload, [ORDERS]);
+                gateway.applied(
+                    &Frame::new(
+                        FrameKind::SubscriptionApplied,
+                        command.route,
+                        &[ORDERS, 1, 0, 0, 0, 0, 0, 0, 0],
+                    )
+                    .unwrap(),
+                );
+            };
+            assert!(
+                tokio::join!(
+                    gateway.configure(FrameKind::SessionOpen, route(id), ORDERS),
+                    apply
+                )
+                .0
+            );
+            assert_eq!(rx.try_recv().unwrap().payload[0], ws_sbe::AUTH_OK);
+            receivers.push(rx);
+        }
+        let event = Frame::new(FrameKind::UserEvent, route(1), &[ws_sbe::ORDER_UPDATE])
+            .unwrap()
+            .with_trace_id(42);
+        gateway.fanout(&event);
+        assert_eq!(receivers[0].try_recv().unwrap().trace_id, 42);
+        assert_eq!(receivers[1].try_recv().unwrap().trace_id, 0);
+        assert!(
+            gateway
+                .configure(FrameKind::SubscriptionSet, route(1), 0)
+                .await
+        );
+        assert!(gateway.commands.is_empty());
+        gateway.fanout(&event);
+        assert!(receivers[0].try_recv().is_err());
+        gateway.fanout(&event);
+        assert!(!gateway.connections.contains_key(&2));
+        assert!(gateway.connections.contains_key(&1));
+    }
+
     #[test]
     fn a_reply_reaches_its_connection_with_the_trace_id() {
         let gateway = bare_gateway();
@@ -235,14 +299,19 @@ mod tests {
         let (lifetime, _watch) = watch::channel(());
         gateway.connections.insert(
             9,
-            Connection { user_id: 5, outgoing: tx, _lifetime: lifetime },
+            Connection {
+                expires: u64::MAX,
+                user_id: 5,
+                outgoing: tx,
+                _lifetime: lifetime,
+            },
         );
         let route = RequestRoute::new(1, 1, 9, 3, 5).unwrap();
         gateway.reply_traced(route, vec![4, 5], 88);
         gateway.reply(route, vec![6]);
         let first = rx.try_recv().unwrap();
-        assert_eq!((first.payload, first.trace_id), (vec![4, 5], 88));
+        assert_eq!((first.payload.to_vec(), first.trace_id), (vec![4, 5], 88));
         let second = rx.try_recv().unwrap();
-        assert_eq!((second.payload, second.trace_id), (vec![6], 0));
+        assert_eq!((second.payload.to_vec(), second.trace_id), (vec![6], 0));
     }
 }

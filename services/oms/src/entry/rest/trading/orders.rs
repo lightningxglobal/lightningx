@@ -682,6 +682,7 @@ pub(crate) struct CancelQuery {
 pub(crate) async fn handle_delete_orders(
     State(s): State<AppState>,
     headers: HeaderMap,
+    owner: Option<axum::Extension<crate::gateway_link::OrderOwner>>,
     q: Result<Query<CancelQuery>, QueryRejection>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
@@ -714,6 +715,15 @@ pub(crate) async fn handle_delete_orders(
     }
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
+    }
+    // A different gateway can cancel as soon as the order is admitted.
+    // The pending and live maps can both precede the PostgreSQL projection.
+    if let Some(axum::Extension(is_owner)) = owner {
+        let id = order_id as u64;
+        let pending = s.pending_meta.get(&id).is_some_and(|meta| meta.user_id == user_id);
+        if pending || is_owner(user_id, id) {
+            return submit_live_cancel(&s, user_id, order_id);
+        }
     }
     let status: Result<Option<i16>, sqlx::Error> =
         sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND user_id = $2")
@@ -764,6 +774,10 @@ async fn cancel_live_order(s: &AppState, user_id: i64, order_id: i64) -> axum::r
         }
     }
 
+    submit_live_cancel(s, user_id, order_id)
+}
+
+fn submit_live_cancel(s: &AppState, user_id: i64, order_id: i64) -> axum::response::Response {
     let aeron_cmd_tx = &s.aeron_cmd_tx;
     let cancel_req = lightning_transport::wire::sbe::CancelOrderRequest {
         order_id: order_id as u64,

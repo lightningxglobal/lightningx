@@ -71,6 +71,18 @@ impl MarketFanout {
 /// Memory: 1 048 576 cells × 16 B ≈ 16 MB upfront. Cheap relative to the
 /// gain.
 pub struct UserTxRegistry {
+    pub(crate) wallet_locks:
+        dashmap::DashMap<i64, Arc<tokio::sync::Mutex<Option<(String, i64, i64)>>>>,
+    pub(crate) wallet_pending: dashmap::DashMap<i64, i64>,
+    pub(crate) resync: crossbeam_queue::SegQueue<i64>,
+    channels: Box<[std::sync::atomic::AtomicU8]>,
+    sparse: dashmap::DashMap<
+        i64,
+        (
+            Arc<lightning_transport::gateway_link::ws_reply::WsReplySender>,
+            u8,
+        ),
+    >,
     slots:
         Box<[arc_swap::ArcSwapOption<lightning_transport::gateway_link::ws_reply::WsReplySender>]>,
 }
@@ -91,6 +103,13 @@ impl UserTxRegistry {
         }
         Self {
             slots: v.into_boxed_slice(),
+            wallet_locks: Default::default(),
+            wallet_pending: Default::default(),
+            resync: Default::default(),
+            channels: (0..USER_TX_CAPACITY)
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
+            sparse: Default::default(),
         }
     }
 
@@ -118,12 +137,39 @@ impl UserTxRegistry {
     ) {
         if let Some(idx) = self.idx(user_id) {
             self.slots[idx].store(Some(Arc::new(sender)));
+        } else if user_id > 0 {
+            self.sparse
+                .entry(user_id)
+                .or_insert_with(|| (Arc::new(sender), 0));
+        }
+    }
+
+    pub(crate) fn set_channels(&self, user: i64, mask: u8) {
+        if mask & lightning_transport::gateway_link::oms_link::BALANCES == 0 {
+            self.wallet_locks.remove(&user);
+        }
+        if let Some(idx) = self.idx(user) {
+            self.channels[idx].store(mask, Ordering::Release);
+        } else if let Some(mut entry) = self.sparse.get_mut(&user) {
+            entry.1 = mask;
+        }
+    }
+
+    pub(crate) fn channels(&self, user: i64) -> u8 {
+        if let Some(idx) = self.idx(user) {
+            self.channels[idx].load(Ordering::Acquire)
+        } else {
+            self.sparse.get(&user).map_or(0, |entry| entry.1)
         }
     }
 
     pub fn unregister(&self, user_id: i64) {
+        self.wallet_locks.remove(&user_id);
         if let Some(idx) = self.idx(user_id) {
+            self.channels[idx].store(0, Ordering::Release);
             self.slots[idx].store(None);
+        } else {
+            self.sparse.remove(&user_id);
         }
     }
 
@@ -134,7 +180,9 @@ impl UserTxRegistry {
         &self,
         user_id: i64,
     ) -> Option<Arc<lightning_transport::gateway_link::ws_reply::WsReplySender>> {
-        let idx = self.idx(user_id)?;
+        let Some(idx) = self.idx(user_id) else {
+            return self.sparse.get(&user_id).map(|e| e.0.clone());
+        };
         self.slots[idx].load_full()
     }
 }

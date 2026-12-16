@@ -70,6 +70,7 @@ pub(crate) async fn handle_deposit_credit(
     };
 
     if credited {
+        crate::risk::account_push::wallet(&s.user_tx, &s.db, req.user_id, &req.asset).await;
         user_service::audit(
             &s.db,
             Some(req.user_id),
@@ -146,6 +147,7 @@ pub(crate) async fn handle_request_withdrawal(
         .await
     {
         Ok((id, _)) => {
+            crate::risk::account_push::wallet(&s.user_tx, &s.db, user_id, &req.asset).await;
             user_service::audit(
                 &s.db,
                 Some(user_id),
@@ -253,6 +255,18 @@ pub(crate) async fn handle_withdrawal_status(
                 .into_response();
         }
     };
+    if matches!(result, Ok(true)) && matches!(req.status.as_str(), "confirmed" | "failed") {
+        if let Some(user) = owner {
+            if let Ok(asset) =
+                sqlx::query_scalar::<_, String>("SELECT asset FROM withdrawals WHERE id=$1")
+                    .bind(id)
+                    .fetch_one(s.db.as_ref())
+                    .await
+            {
+                crate::risk::account_push::wallet(&s.user_tx, &s.db, user, &asset).await;
+            }
+        }
+    }
     match result {
         Ok(changed) => (
             StatusCode::OK,
@@ -347,6 +361,9 @@ pub(crate) async fn handle_test_funds(
     .execute(s.db.as_ref())
     .await;
 
+    if result.is_ok() {
+        crate::risk::account_push::wallet(&s.user_tx, &s.db, user_id, "USDT").await;
+    }
     match result {
         Ok(_) => (
             StatusCode::OK,
@@ -390,6 +407,9 @@ pub(crate) async fn handle_robot_funds(
     .execute(s.db.as_ref())
     .await;
 
+    if result.is_ok() {
+        crate::risk::account_push::wallet(&s.user_tx, &s.db, user_id, "USDT").await;
+    }
     match result {
         Ok(_) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
         Err(e) => (

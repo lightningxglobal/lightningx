@@ -3,7 +3,10 @@ use super::*;
 /// Appends one unmasked server frame to a write batch.
 impl From<Vec<u8>> for Reply {
     fn from(payload: Vec<u8>) -> Self {
-        Self { payload, trace_id: 0 }
+        Self {
+            payload: payload.into(),
+            trace_id: 0,
+        }
     }
 }
 
@@ -18,7 +21,14 @@ fn note_trace(ids: &mut Vec<(i32, i64)>, reply: &Reply, timings: bool) {
 fn replies_in_one_write_keep_distinct_endpoints_in_either_order() {
     let mut ids = Vec::new();
     for ty in [ws_sbe::ORDER_UPDATE, ws_sbe::ORDER_SUBMITTED] {
-        note_trace(&mut ids, &Reply { payload: vec![ty], trace_id: 42 }, true);
+        note_trace(
+            &mut ids,
+            &Reply {
+                payload: vec![ty].into(),
+                trace_id: 42,
+            },
+            true,
+        );
     }
     assert_eq!(ids, [(trace::MS_GW_WS_WRITTEN, 42), (trace::MS_GW_ACK_WRITTEN, 42)]);
 }
@@ -41,13 +51,14 @@ pub(super) fn push_frame(batch: &mut Vec<u8>, mut frame: WsFrame<'_>) {
     batch.extend_from_slice(&frame.payload);
 }
 
-pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<i64> {
+pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(i64, u64)> {
     let message: serde_json::Value = serde_json::from_slice(frame).ok()?;
+    let mut expires = u64::MAX;
     let user = match message["type"].as_str()? {
         "auth" => {
-            user_service::verify_token(message["token"].as_str()?)
-                .ok()?
-                .sub
+            let claims = user_service::verify_token(message["token"].as_str()?).ok()?;
+            expires = claims.exp as u64;
+            claims.sub
         }
         "auth_key" => {
             api_key_user(
@@ -60,7 +71,7 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<i
         }
         _ => return None,
     };
-    (user > 0 && !user_service::is_revoked(user)).then_some(user)
+    (user > 0 && !user_service::is_revoked(user)).then_some((user, expires))
 }
 
 /// The user an API key belongs to: signed when both timestamp and signature
@@ -109,6 +120,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
         let connection = gateway.next_connection.fetch_add(1, Ordering::Relaxed);
         let mut request = 1;
         let mut user = None;
+        let mut channels = 0;
         let (tx, mut rx) = mpsc::channel::<Reply>(REPLY_CAPACITY);
         let (control, mut controls) = mpsc::channel(4);
         let (lifetime, mut disconnected) = watch::channel(());
@@ -151,11 +163,11 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                         message = rx.recv() => {
                             let Some(reply) = message else { break };
                             note_trace(&mut traced, &reply, trace::order_timings());
-                            push_frame(&mut batch, WsFrame::binary(reply.payload.into()));
+                            push_frame(&mut batch, WsFrame::binary(reply.payload.as_ref().into()));
                             while batch.len() < REPLY_BATCH_BYTES {
                                 let Ok(reply) = rx.try_recv() else { break };
                                 note_trace(&mut traced, &reply, trace::order_timings());
-                                push_frame(&mut batch, WsFrame::binary(reply.payload.into()));
+                                push_frame(&mut batch, WsFrame::binary(reply.payload.as_ref().into()));
                             }
                         }
                     }
@@ -185,7 +197,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             control.try_send(WsControl::ProtocolPong)?;
                         }
                         OpCode::Text if user.is_none() => {
-                            let Some(uid) = authenticate_ws(&gateway, &frame.payload).await else {
+                            let Some((uid, expires)) = authenticate_ws(&gateway, &frame.payload).await else {
                                 tx.send(ws_sbe::encode_auth_error("invalid credentials").into())
                                     .await?;
                                 continue;
@@ -197,23 +209,41 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                 request,
                                 uid,
                             )?;
+                            let Some(initial) = subscriptions::initial(&frame.payload) else {
+                                return finish_websocket(&control, "invalid channels").await;
+                            };
+                            channels = initial;
                             gateway.connections.insert(
                                 connection,
                                 Connection {
-                                    user_id: uid,
+                                    expires, user_id: uid,
                                     outgoing: tx.clone(),
                                     _lifetime: lifetime.take().unwrap(),
                                 },
                             );
                             user = Some(uid);
-                            if !gateway.submit(FrameKind::SessionOpen, route, Vec::new()) {
-                                return finish_websocket(&control, "OMS queue full").await;
+                            if !gateway.configure(FrameKind::SessionOpen, route, channels).await {
+                                return finish_websocket(&control, "OMS session unavailable").await;
                             }
                         }
                         OpCode::Binary | OpCode::Text => {
                             if let Some(uid) = user {
                                 if user_service::is_revoked(uid) {
                                     return finish_websocket(&control, "token revoked").await;
+                                }
+                                if frame.opcode == OpCode::Text && frame.payload.len() < MAX_PAYLOAD
+                                    && subscriptions::is_control(&frame.payload) {
+                                    let Some((next, ack)) = subscriptions::change(&frame.payload, channels) else {
+                                        tx.send(ws_sbe::encode_error("invalid subscription").into()).await?;
+                                        continue;
+                                    };
+                                    let route = RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)?;
+                                    if !gateway.configure(FrameKind::SubscriptionSet, route, next).await {
+                                        return finish_websocket(&control, "subscription unavailable").await;
+                                    }
+                                    channels = next;
+                                    tx.send(ack.into()).await?;
+                                    continue;
                                 }
                                 request += 1;
                                 let trace_id = new_trace_id(gateway.id);
@@ -274,7 +304,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
             if let Ok(route) =
                 RequestRoute::new(gateway.id, gateway.epoch, connection, request, uid)
             {
-                gateway.submit(FrameKind::SessionClose, route, Vec::new());
+                gateway.configure(FrameKind::SessionClose, route, 0).await;
             }
         }
         if let Err(error) = run {

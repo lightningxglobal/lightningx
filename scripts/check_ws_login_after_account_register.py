@@ -7,7 +7,7 @@ them; with login served by the account service the desk must load them when
 the WebSocket authenticates. Run with the desk already up, so the user is
 created after its startup load.
 
-  check_ws_login_after_account_register.py http://127.0.0.1:4030 127.0.0.1:4003
+  check_ws_login_after_account_register.py http://127.0.0.1:4003 127.0.0.1:4003
 
 Prints WS-LOGIN-WARM-OK and exits 0 when the order is accepted.
 """
@@ -32,13 +32,13 @@ def transfer_to_trading(base, token, amount_atoms):
     """Move USDT from the wallet into the trading account and wait until the
     transfer row is done (pending is the usual first answer)."""
     client_transfer_id = f"wswarm-{uuid.uuid4().hex}"
-    reply = post(base + "/api/transfers", {"direction": "to_trading", "amount": format(Decimal(amount_atoms).scaleb(-8), "f"),
+    reply = post(base + "/api/pri/v1/transfers", {"direction": "to_trading", "amount": format(Decimal(amount_atoms).scaleb(-8), "f"),
                                            "client_transfer_id": client_transfer_id}, token)
     if reply.get("status") not in ("pending", "done"):
         raise SystemExit(f"FAIL: transfer not accepted: {reply}")
     deadline = time.monotonic() + 10
     while True:
-        req = urllib.request.Request(base + "/api/transfers", headers={"Authorization": f"Bearer {token}"})
+        req = urllib.request.Request(base + "/api/pri/v1/transfers", headers={"Authorization": f"Bearer {token}"})
         with urllib.request.urlopen(req, timeout=10) as r:
             listed = json.load(r)["transfers"]
         row = next((row for row in listed if row["client_transfer_id"] == client_transfer_id), None)
@@ -56,11 +56,11 @@ class Ws:
         self.sock = socket.create_connection((host, port), timeout=10)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall((
-            f"GET /ws HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"GET /api/pri/v1/ws HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         head = b""
         while b"\r\n\r\n" not in head:
-            head += self.sock.recv(1)
+            head += self.read(1)
         assert b" 101 " in head.split(b"\r\n")[0], head
 
     def read(self, n):
@@ -107,7 +107,7 @@ def main():
     account, desk = sys.argv[1].rstrip("/"), sys.argv[2]
     host, port = desk.rsplit(":", 1)
     email = f"wswarm_{uuid.uuid4().hex}@lightning.test"
-    reg = post(account + "/api/auth/register", {"email": email, "password": "ws_warm_pw_123456"})
+    reg = post(account + "/api/pri/v1/auth/register", {"email": email, "password": "ws_warm_pw_123456"})
     print(f"registered user {reg['user']['id']} on the account service (shard {reg['counter_shard_id']})")
 
     ws = Ws(host, int(port))
@@ -120,7 +120,7 @@ def main():
     transfer_to_trading(f"http://{desk}", reg["token"], 1_000_000_000_000)
     ws.send_text(json.dumps({
         "type": "place_order", "client_order_id": uuid.uuid4().hex[:16], "symbol": "BTC_USDT",
-        "side": "buy", "order_type": "limit", "price": "40000", "qty": "0.001"}))
+        "side": "buy", "order_type": "limit", "price": "40000", "quantity": "0.001"}))
     frame = ws.wait_for({ORDER_ACCEPTED, ORDER_SUBMITTED, ORDER_UPDATE, ORDER_REJECTED, ERROR_MSG})
     if frame[0] in (ORDER_ACCEPTED, ORDER_SUBMITTED, ORDER_UPDATE):
         print("WS-LOGIN-WARM-OK")
@@ -128,4 +128,5 @@ def main():
     raise SystemExit(f"FAIL: order rejected (message type {frame[0]}): {frame[1:120]!r}")
 
 
-main()
+if __name__ == "__main__":
+    main()

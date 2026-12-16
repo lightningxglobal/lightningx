@@ -147,6 +147,8 @@ pub struct Access {
 pub type Identity = std::sync::OnceLock<(i64, Option<String>)>;
 
 impl Access {
+    pub fn client_ip(&self) -> IpAddr { self.ip }
+
     fn permitted(&self, u: Option<i64>, key: Option<&str>) -> bool {
         let p = self.live.policy();
         let ok = self.proxied == p.trusted.contains(self.peer) && p.allows(self.ip, u, key);

@@ -69,7 +69,8 @@ async fn main() -> anyhow::Result<()> {
         .allow_methods(Any)
         .allow_headers(Any);
     let app = router(AppState { db }).layer(cors);
-    let addr = format!("0.0.0.0:{port}");
+    let host = std::env::var("ACCOUNT_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let addr = format!("{host}:{port}");
     tracing::info!("Account service listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;

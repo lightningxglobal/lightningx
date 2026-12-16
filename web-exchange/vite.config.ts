@@ -7,14 +7,13 @@ import type { ProxyOptions } from 'vite'
 const target = (key: string, port: number) => process.env[key] ?? 'http://127.0.0.1:' + port
 const pub = target('PUBLIC_GATEWAY_URL', 4010)
 const pri = target('PRIVATE_GATEWAY_URL', 4003)
-const account = target('ACCOUNT_URL', 4030)
 const query = target('QUERY_URL', 4050)
 const internal = (target: string): ProxyOptions => ({
   target, rewrite: (path) => path.replace(/^\/api\/pri\/v1\/(history\/)?/, '/api/'),
 })
 const proxy: Record<string, ProxyOptions> = {
   '^/api/pub/v1/(assets|instruments(/[A-Za-z0-9_-]+)?|market-trades|agg-trades|funding-samples|funding-history|funding|prices|tickers|klines|ws)([?]|$)': { target: pub, ws: true },
-  '^/api/pri/v1/(user/(profile|password)|kyc|auth/(login|refresh|register))$': internal(account),
+  '^/api/pri/v1/(user/(profile|password)|kyc|auth/(login|refresh|register))([?]|$)': { target: pri },
   '^/api/pri/v1/history/(ledger|futures-pnl|orders|fills|funding-account|funding-payments|transfers)([?]|$)': internal(query),
   '^/api/pri/v1/(positions|trading-account|transfers|ws)([?]|$)': { target: pri, ws: true },
 }

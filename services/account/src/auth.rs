@@ -10,7 +10,8 @@ pub(crate) async fn handle_register(
         .or_else(|| headers.get("x-forwarded-for"))
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(',').next().unwrap_or(s).trim().to_string());
-    match user_service::register(&s.db, req, ip.clone()).await {
+    let seed_demo = std::env::var("ACCOUNT_DEMO_FUNDS").as_deref() == Ok("1");
+    match user_service::register_with_wallet(&s.db, req, ip.clone(), seed_demo).await {
         Ok(resp) => {
             user_service::audit(
                 &s.db,
@@ -23,13 +24,11 @@ pub(crate) async fn handle_register(
             (StatusCode::CREATED, Json(json!(resp))).into_response()
         }
         Err(e) => {
-            let msg = e.to_string();
-            let status = if msg.contains("duplicate key") || msg.contains("unique constraint") {
-                StatusCode::CONFLICT
+            if matches!(e.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(db)) if db.is_unique_violation()) {
+                error(StatusCode::CONFLICT, "Account already exists")
             } else {
-                StatusCode::BAD_REQUEST
-            };
-            error(status, msg)
+                error(StatusCode::INTERNAL_SERVER_ERROR, "Registration failed")
+            }
         }
     }
 }

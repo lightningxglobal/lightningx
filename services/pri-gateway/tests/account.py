@@ -1,0 +1,120 @@
+"""Run with gateway, account-service, lightning-data, oms, risk-feed,
+exchange-engine, pg-writer and aeronmd on PATH. All resources are disposable."""
+from contextlib import ExitStack, closing
+import json
+from pathlib import Path
+import secrets
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.request import Request
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from catalog_fixture import setup, docker, http, wait, stop
+from run_gateway_oms_smoke import free_ports
+from check_ws_login_after_account_register import Ws, transfer_to_trading
+
+
+def run(root, env, sql):
+    admin, management, feed = free_ports(3)
+    cfg = root / 'trading.json'
+    cfg.write_text(json.dumps(dict(catalog=json.loads(env.config.read_text())['catalog'],
+                                   trading_catalog_version=1, catalog_worker_capacity=64)))
+    key = secrets.token_hex(32)
+    marks = root / 'marks.json'
+    marks.write_text(json.dumps([dict(symbol='BTC_USDT', price_atoms=10000000000,
+                                     as_of_unix_ms=time.time_ns() // 1000000)]))
+    common = dict(DATABASE_URL=env.database, CATALOG_CONFIG=str(cfg), EXCHANGE_JWT_SECRET=key,
+                  AERON_DIR=env.ipc, AERON_TRANSPORT='ipc', AERON_DIR_DELETE_ON_START='false',
+                  AERON_DIR_DELETE_ON_SHUTDOWN='false', DESK_SPIN='false', ENGINE_IDLE_SPINS='0',
+                  PERSIST_QUEUE_CAP='16384', PG_WRITER_QUEUE='65536', PG_RECONCILE_SECS='0',
+                  SYMBOLS='BTC_USDT', OMS_SHARD_COUNT='1', ORDER_UPDATE_STREAM_COUNT='1',
+                  OMS_MGMT_TOKEN=secrets.token_hex(32), WS_INLINE_ORDER_SUBMITTED='1')
+    for binary in ['pg-writer', 'exchange-engine']:
+        env.launch(binary, **common)
+    env.launch('risk-feed', **common, RISK_FEED_GRPC_ADDR=f'127.0.0.1:{feed}',
+               RISK_FEED_TEST_MARKS_FILE=str(marks))
+    env.launch('oms', **common, OMS_GATEWAY_IDS='7', OMS_SHARD_ID='0', OMS_ADMIN_PORT=str(admin),
+               RISK_FEED_GRPC_URL=f'http://127.0.0.1:{feed}', MARK_STALE_MS='3600000',
+               MGMT_ADDR=f'127.0.0.1:{management}')
+    probe = Request(f'http://127.0.0.1:{management}/mgmt/v1/mark-prices',
+                    headers={'Authorization': 'Bearer ' + common['OMS_MGMT_TOKEN']})
+    wait(lambda: any(m['fresh'] for m in json.load(http.open(probe, timeout=1))['marks']))
+    account = env.launch('account-service', **common, ACCOUNT_HOST='127.0.0.1',
+                         ACCOUNT_PORT=env.internal.split(':')[1], ACCOUNT_DEMO_FUNDS='1')
+    env.launch('gateway', **common, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
+               GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
+               GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
+    base = 'http://' + env.public
+    for addr in [env.internal, env.public]:
+        wait(lambda: http.open('http://' + addr + '/health', timeout=1).status == 200)
+
+    def call(method, path, data=None, token=None, expected=200):
+        headers = {'Content-Type': 'application/json', 'X-Real-IP': '192.0.2.9'}
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        req = Request(base + '/api/pri/v1/' + path, method=method, headers=headers,
+                      data=None if data is None else json.dumps(data).encode())
+        try:
+            res = http.open(req, timeout=10)
+        except HTTPError as exc:
+            res = exc
+        with res:
+            assert res.status == expected, (method, path, res.status, expected)
+            body = res.read()
+            return json.loads(body) if body else None
+
+    credentials = dict(email='account@test.invalid', password='Account-Valid-949!')
+    sql('ALTER TABLE accounts ADD CONSTRAINT fail_wallet CHECK (false) NOT VALID')
+    call('POST', 'auth/register', credentials, expected=500)
+    assert sql("SELECT count(*) FROM users WHERE email='account@test.invalid'") == '0'
+    sql('ALTER TABLE accounts DROP CONSTRAINT fail_wallet')
+    user = call('POST', 'auth/register', credentials, expected=201)
+    token = user['token']
+    uid = user['user']['id']
+    assert user['user']['registration_ip'] == '127.0.0.1'
+    assert 'password_hash' not in user['user']
+    assert sql(f'SELECT balance_atoms FROM accounts WHERE user_id={uid}') == '1000000000000'
+    call('POST', 'auth/register', credentials, expected=409)
+    call('GET', 'user/profile', expected=401)
+    call('GET', 'admin/config', token=token, expected=404)
+    assert call('GET', 'user/profile', token=token)['id'] == uid
+    assert call('PATCH', 'user/profile', {'full_name': 'Demo'}, token)['full_name'] == 'Demo'
+    assert call('POST', 'kyc', {'full_name': 'Demo'}, token)['kyc_status'] == 'PENDING'
+    assert call('POST', 'auth/refresh', token=token)['token']
+    print('Account registration rollback, IP, profile, KYC and refresh passed', flush=True)
+    transfer_to_trading(base, token, 100000000000)
+    order = dict(symbol='BTC_USDT', side='buy', order_type='gtc', price='100', quantity='1')
+    order_id = int(call('POST', 'orders', order, token)['order_id'])
+    wait(lambda: sql(f"SELECT status FROM orders WHERE id={order_id} AND user_id={uid}") == '2')
+    other = call('POST', 'auth/register', dict(credentials, email='ws@test.invalid'), expected=201)
+    ws = Ws('127.0.0.1', int(env.public.split(':')[1]))
+    with closing(ws.sock):
+        ws.send_text(json.dumps(dict(type='auth', token=other['token'])))
+        assert ws.wait_for({1, 2})[0] == 1
+        transfer_to_trading(base, other['token'], 100000000000)
+        ws.send_text(json.dumps(dict(order, type='place_order', client_order_id='firstws')))
+        pending = {5, 6}
+        while pending:
+            reply = ws.wait_for(pending | {4, 13})[0]
+            assert reply in pending, reply
+            pending.remove(reply)
+    wait(lambda: sql("SELECT status FROM orders WHERE client_order_id='firstws' AND user_id=" +
+                     str(other['user']['id'])) == '2')
+    print('First funded REST and WebSocket orders passed', flush=True)
+    new = dict(credentials, password='Replaced-Secret-013!')
+    call('PATCH', 'user/password', dict(current_password=credentials['password'], new_password=new['password']), token)
+    call('POST', 'auth/login', credentials, expected=401)
+    assert call('POST', 'auth/login', new)['user']['id'] == uid
+    stop(account)
+    call('POST', 'auth/login', new, expected=502)
+    print('Password, login and no OMS fallback passed', flush=True)
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        root = Path(tmp)
+        env = setup(stack, root)
+        run(root, env, lambda query: docker('exec', env.pg, 'psql', '-U', 'postgres',
+                                            '-v', 'ON_ERROR_STOP=1', '-Atc', query))

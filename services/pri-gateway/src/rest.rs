@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tokio::sync::oneshot;
 
+use super::account_client::{self, AccountClient};
 use super::mgmt_client::{self, MgmtClient};
 use super::{Command, Gateway, RestPending};
 use lightning_domain::user::user_service;
@@ -22,6 +23,7 @@ pub(super) struct RestRouter {
     gateway: Arc<Gateway>,
     shard_count: u16,
     mgmt: Option<Arc<MgmtClient>>,
+    account: Option<AccountClient>,
 }
 
 struct PendingRequest<'a> {
@@ -36,11 +38,12 @@ impl Drop for PendingRequest<'_> {
 }
 
 impl RestRouter {
-    pub fn new(gateway: Arc<Gateway>, shard_count: u16, mgmt: Option<Arc<MgmtClient>>) -> Self {
+    pub fn new(gateway: Arc<Gateway>, shard_count: u16, mgmt: Option<Arc<MgmtClient>>, account: Option<AccountClient>) -> Self {
         Self {
             gateway,
             shard_count,
             mgmt,
+            account,
         }
     }
 
@@ -184,6 +187,15 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         customer_uri(uri)?
     };
     let path = request.uri().path().to_owned();
+    if let Some(protected) = account_client::requires_token(&path, request.method()) {
+        if protected? {
+            let claims = authenticated_user(bearer(request.headers()))?;
+            if !lightning_limits::customer(request.extensions(), request.headers(), claims.sub) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        return router.account.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?.forward(request).await;
+    }
     // Transfers go to the management port over HTTP, never over Aeron.
     if matches!(path.as_str(), "/api/transfers" | "/api/trading-account") {
         return Ok(mgmt_client::forward(&router.gateway, router.mgmt.as_deref(), request).await);
@@ -212,17 +224,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
             let uid = json["user_id"].as_i64().ok_or(StatusCode::BAD_REQUEST)?;
             (router.owner(uid)?, Some(uid), principal, Body::from(bytes))
         }
-        "/api/auth/login" | "/api/auth/register"
-        | "/api/funding" => (0, None, Principal::Public, body),
-        "/api/auth/refresh" => {
-            let claims = authenticated_user(service_token)?;
-            (
-                router.owner(claims.sub)?,
-                Some(claims.sub),
-                Principal::User(claims),
-                body,
-            )
-        }
+        "/api/funding" => (0, None, Principal::Public, body),
         "/api/admin/revoke" | "/api/admin/unrevoke" | "/api/admin/config" => {
             require_service_token(service_token, "EXCHANGE_ADMIN_TOKEN")?;
             (0, None, Principal::Admin, body)
@@ -302,10 +304,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         | "/api/withdrawals"
         | "/api/trigger-orders"
         | "/api/test-funds"
-        | "/api/robot-funds"
-        | "/api/user/password"
-        | "/api/user/profile"
-        | "/api/kyc" => {
+        | "/api/robot-funds" => {
             let claims = authenticated_user(service_token)?;
             (
                 router.owner(claims.sub)?,
@@ -404,7 +403,7 @@ mod tests {
             api_keys: None,
             admission: Default::default(),
         });
-        RestRouter::new(gateway, SHARDS, None)
+        RestRouter::new(gateway, SHARDS, None, None)
     }
 
     fn request(method: &str, uri: &str) -> Request {
@@ -420,6 +419,27 @@ mod tests {
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn identity_requests_never_enter_the_oms_queue() {
+        let router = rest_router();
+        for (method, path) in [
+            ("POST", "auth/register"), ("POST", "auth/login"), ("POST", "auth/refresh"),
+            ("GET", "user/profile"), ("PATCH", "user/profile"), ("PATCH", "user/password"),
+            ("POST", "kyc"),
+        ] {
+            let uri = format!("/api/pri/v1/{path}");
+            let result = tokio::time::timeout(
+                Duration::from_millis(250),
+                forward_request(router.clone(), request(method, &uri)),
+            ).await;
+            assert!(router.gateway.commands.is_empty(), "{uri} reached OMS");
+            assert_eq!(result.unwrap().unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let anonymous = Request::builder().uri("/api/pri/v1/user/profile").body(Body::empty()).unwrap();
+        assert_eq!(forward_request(router.clone(), anonymous).await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        assert_eq!(forward_request(router, request("GET", "/api/pri/v1/auth/register")).await.unwrap_err(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     #[test]

@@ -111,9 +111,20 @@ pub async fn register(
     req: RegisterRequest,
     ip: Option<String>,
 ) -> Result<AuthResponse> {
-    let hash = bcrypt::hash(&req.password, bcrypt::DEFAULT_COST)
-        .map_err(|e| anyhow!("Hash error: {}", e))?;
+    register_with_wallet(pool, req, ip, true).await
+}
 
+/// Identity and the funding wallet are one creation operation. Only the
+/// development policy can seed the wallet, never a production registration.
+pub async fn register_with_wallet(
+    pool: &PgPool,
+    req: RegisterRequest,
+    ip: Option<String>,
+    seed_demo: bool,
+) -> Result<AuthResponse> {
+    let hash = tokio::task::spawn_blocking(move || bcrypt::hash(req.password, bcrypt::DEFAULT_COST))
+        .await??;
+    let mut tx = pool.begin().await?;
     let user = sqlx::query_as::<_, User>(
         "INSERT INTO users (email, password_hash, full_name, registration_ip)
          VALUES ($1, $2, $3, $4)
@@ -123,21 +134,25 @@ pub async fn register(
     .bind(&hash)
     .bind(&req.full_name)
     .bind(&ip)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| anyhow!("Register failed: {}", e))?;
+    .fetch_one(&mut *tx)
+    .await?;
 
-    // Seed test funds: 10,000 USDT in the wallet (no spot assets)
+    let balance = if seed_demo && std::env::var("EXCHANGE_ENV").as_deref() != Ok("production") {
+        1_000_000_000_000_i64
+    } else {
+        0
+    };
     sqlx::query(
         "INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
-         VALUES ($1, 'USDT', 1000000000000, 0)
-         ON CONFLICT DO NOTHING",
+         VALUES ($1, 'USDT', $2, 0)",
     )
     .bind(user.id)
-    .execute(pool)
+    .bind(balance)
+    .execute(&mut *tx)
     .await?;
 
     let token = make_token(user.id, &user.email)?;
+    tx.commit().await?;
     let counter_shard_id = crate::counter_shard::owner_shard_for_user_id(user.id);
     Ok(AuthResponse {
         token,

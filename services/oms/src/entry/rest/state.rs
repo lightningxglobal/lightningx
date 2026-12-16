@@ -255,8 +255,8 @@ pub struct AppState {
     /// Lock-free slab indexed by user_id. See UserTxRegistry for why we
     /// replaced `DashMap<i64, _>` (broke down at 400K subscribers).
     pub user_tx: Arc<UserTxRegistry>,
-    /// Monotonically increasing order ID counter (desk_server Aeron mode uses this directly).
-    pub next_order_id: Arc<AtomicU64>,
+    /// Shared by all order sources in this OMS.
+    pub next_order_id: Arc<crate::order_ids::OrderIds>,
     /// Bounded lock-free MPMC ring for WS handler → aeron-send spin.
     /// `crossbeam::queue::ArrayQueue` because the workload is N async
     /// producers (tokio worker threads) into 1 sync consumer (send-spin);
@@ -365,7 +365,7 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         response_stream_id: 0,
         desk_id: lightning_domain::counter_shard::owner_shard_for_user_id(user_id),
         user_tx: user_tx.clone(),
-        next_order_id: Arc::new(AtomicU64::new(1)),
+        next_order_id: Arc::new(crate::order_ids::OrderIds::fixture()),
         aeron_cmd_tx: Arc::new(crossbeam_queue::ArrayQueue::new(16)),
         counter_forward_tx: None,
         liq_cmd_tx: None,

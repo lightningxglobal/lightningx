@@ -437,10 +437,11 @@ fn prepare_order(
         return Err(reason);
     }
 
-
-    // Same shared AtomicU64 counter as the WS path so REST and WS IDs never
-    // collide regardless of the Postgres sequence value.
-    let rest_order_id = s.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
+    let Some(id) = s.next_order_id.take() else {
+        s.risk_engine.release_order_margin(user_id, initial_margin_atoms);
+        return Err(OrderReason::SystemBusy);
+    };
+    let rest_order_id = id as i64;
     let db_order_id = rest_order_id;
 
     // Build the DbOrder shape clients expect directly from the request —
@@ -1077,6 +1078,16 @@ mod margin_tests {
             "created_at is the receive time, unchanged"
         );
         assert!(pending.4 > 0);
+    }
+
+    #[tokio::test]
+    async fn exhausted_order_ids_leave_no_rest_reservation() {
+        let state = margin_state(7, 1_000);
+        state.next_order_id.exhaust_for_test();
+        assert_eq!(place(&state, 7).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+        assert!(state.pending_meta.is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
     }
 
     /// D12 admission gate: with the persist queue at capacity − headroom,

@@ -803,6 +803,19 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn exhausted_order_ids_reject_before_enqueue_without_freezing_margin() {
+        let state = margin_state(7, 1_000);
+        state.next_order_id.exhaust_for_test();
+        let locks = crate::gateway_link::new_user_locks();
+        let reply = oms_command(&state, &locks, 7, BUY).await.unwrap();
+        assert_eq!(reply[0], lightning_transport::wire::ws_sbe::ORDER_REJECTED);
+        assert_eq!(reply[1], OrderReason::SystemBusy.code());
+        assert_eq!(order_margin(&state, 7), 0);
+        assert!(state.pending_meta.is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
+    }
+
     /// Client order ids are checked whole, never truncated: an invalid one
     /// is an ORDER_REJECTED invalid_client_order_id (29) before any id is
     /// allocated. Valid client IDs are reusable labels.
@@ -4273,19 +4286,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let owns_user = move |uid| {
         oms_shard.is_none_or(|(shard, count)| uid > 0 && uid % i64::from(count) == i64::from(shard))
     };
-    let _oms_owner_lock = if let Some(config) = oms.as_ref() {
-        use sqlx::Connection;
-        let mut connection = sqlx::PgConnection::connect(&database_url).await?;
-        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
-            .bind(0x4f4d53_i32)
-            .bind(i32::from(config.shard))
-            .fetch_one(&mut connection)
-            .await?;
-        anyhow::ensure!(acquired, "OMS shard {} already has an owner", config.shard);
-        Some(connection)
-    } else {
-        None
+    let desk_id = match &oms {
+        Some(config) => u64::from(config.shard),
+        None => std::env::var("DESK_ID").map_or(Ok(0), |id| id.parse::<u64>())?,
     };
+    let id_owner = crate::order_ids::lock(&database_url, desk_id).await?;
     let public_market_data_enabled = std::env::var("DESK_PUBLIC_MARKET_DATA")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -4361,15 +4366,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         AeronClient::new(&aeron_dir())
             .map_err(|e| anyhow::anyhow!("CounterForward resp Aeron init failed: {:?}", e))?,
     );
-    let desk_id = oms
-        .as_ref()
-        .map(|config| u64::from(config.shard))
-        .unwrap_or_else(|| {
-            std::env::var("DESK_ID")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0)
-        });
     let response_stream_id = order_update_stream_for_desk(desk_id as u16);
 
     // PR2 dual-write: every DB-worker mutation also publishes the
@@ -4789,25 +4785,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     let counter_forward_tx = counter_forward_ring.clone();
     let counter_forward_rx = counter_forward_ring;
 
-    // ── Sync next_order_id from DB so WS atomic IDs don't collide ─────────────
-    // Each desk-server has its own AtomicU64 counter — without DESK_ID
-    // offsetting, two desks both starting from MAX(id)+1 hand out the
-    // same order_ids and engine rejects half with DuplicateOrderId.
-    // DESK_ID is a small integer (0,1,2,…); each desk reserves a 1B-id
-    // slab starting at base + DESK_ID*1e9. 1B IDs per desk is enough
-    // for ~32 years at 1k orders/s sustained, and 32 desks × 1B is
-    // well within u64.
-    let max_db_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM orders")
-        .fetch_one(&pool)
-        .await
-        .unwrap_or(0);
-    let initial_id = (max_db_id as u64) + 1 + desk_id * 1_000_000_000;
-    tracing::info!(
-        "next_order_id initial: max_db_id={} desk_id={} initial_id={}",
-        max_db_id,
-        desk_id,
-        initial_id,
-    );
+    let next_order_id = crate::order_ids::start(id_owner, desk_id, pool.clone()).await?;
 
     // ── Shared state ──────────────────────────────────────────────────────────
     // read_pool must be created first: its market_senders() initialise MarketFanout.
@@ -5238,7 +5216,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         response_stream_id,
         desk_id: desk_id as u16,
         user_tx,
-        next_order_id: Arc::new(AtomicU64::new(initial_id)),
+        next_order_id,
         aeron_cmd_tx,
         counter_forward_tx: (!oms_mode).then_some(counter_forward_tx),
         liq_cmd_tx: Some(liq_cmd_tx),
@@ -5838,8 +5816,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     };
                     use lightning_domain::risk::PositionSide;
                     use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
-                    use std::sync::atomic::Ordering;
-
                     // Guard: zero liq_price_ticks means position data is stale — skip
                     // rather than sending a zero-price order that would be rejected and
                     // leave the account permanently stuck in Liquidating.
@@ -5889,6 +5865,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     if !persist_ready {
                         continue;
                     }
+                    let Some(order_id) = next_order_id_tick.take() else { continue };
                     if let Some(ref t) = tracer_liq {
                         t.record_sym(MS_LIQ_TICK_EMIT, evt.user_id as u64, &lightning_transport::wire::instruments::symbol_bytes(evt.instrument_id));
                     }
@@ -5911,7 +5888,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     } else {
                         Side::Buy
                     };
-                    let order_id = next_order_id_tick.fetch_add(1, Ordering::Relaxed);
 
                     // Liquidation order is a limit IOC at the liquidation price.
                     // This is deliberately aggressive (well into the book), so it
@@ -6082,8 +6058,11 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             due_if_admitted(&mut book, mark, persist_t.as_deref())
                         };
                         for (direction, t) in fired {
-                            let oid =
-                                next_id_t.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
+                            let Some(id) = next_id_t.take() else {
+                                entry.value().lock().insert(direction, t);
+                                continue;
+                            };
+                            let oid = id as i64;
                             let back_to_book = inject_trigger_order(
                                 &trigger_catalog,
                                 &trigger_tiers,

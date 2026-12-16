@@ -17,6 +17,7 @@ use lightning_transport::gateway_link::ws_reply::WsReplySender;
 use lightning_transport::wire::ws_sbe;
 use serde_json::Value;
 use std::collections::HashSet;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;

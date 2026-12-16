@@ -98,7 +98,7 @@ pub(crate) async fn handle_place_trigger(
             },
         };
 
-        let id = s.next_order_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
+        let id = s.next_order_id.take().ok_or(OrderReason::SystemBusy)? as i64;
         let pending = crate::risk::trigger::PendingTrigger {
             id, user_id, side, is_market, trigger_price_ticks: trigger_ticks, price_ticks, qty_lots,
         };

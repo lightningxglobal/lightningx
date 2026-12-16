@@ -609,8 +609,12 @@ def main():
                             check=True, timeout=5,
                         )
 
-                    asyncio.run(check_adl_ws_notifications((gateway7, gateway8), tokens, post_adl))
-                    print("Both ADL parties received their balance and position updates on private WebSockets")
+                    if os.environ.get("OMS_SMOKE_ADL_OFFLINE") == "1":
+                        post_adl()
+                        print("ADL committed without opening private WebSockets")
+                    else:
+                        asyncio.run(check_adl_ws_notifications((gateway7, gateway8), tokens, post_adl))
+                        print("Both ADL parties received their balance and position updates on private WebSockets")
 
                     def live_account(uid, expected_equity):
                         request = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/trading-account",
@@ -935,16 +939,20 @@ def main():
         print("Both users funded their trading accounts through the gateway", flush=True)
 
         if multi:
-            def restart_owner():
-                name = "oms-1"
+            def restart_owner(shard):
+                name = f"oms-{shard}"
                 proc = dict(child_processes)[name]
                 proc.kill()
                 proc.wait(timeout=5)
                 child_processes.remove((name, proc))
-                start("oms-restarted", binaries / "oms", OMS_SHARD_ID="1", OMS_ADMIN_PORT=str(admin1),
-                      MGMT_ADDR=f"127.0.0.1:{mgmt1}")
-                wait_for(lambda: "OMS ready on Aeron" in (output / "oms-restarted.log").read_text(),
+                label = f"{name}-restarted"
+                start(label, binaries / "oms", OMS_SHARD_ID=str(shard),
+                      OMS_ADMIN_PORT=str((admin0, admin1)[shard]),
+                      MGMT_ADDR=f"127.0.0.1:{(mgmt0, mgmt1)[shard]}")
+                wait_for(lambda: "OMS ready on Aeron" in (output / f"{label}.log").read_text(),
                          "restarted owner", child_processes)
+                wait_for(lambda: mark_applied((mgmt0, mgmt1)[shard], initial_mark),
+                         "marks after owner restart", child_processes)
 
             import multi_gateway_scenario
             asyncio.run(multi_gateway_scenario.run(dict(gateways), {u: token(secret, u) for u in (5, 6)},

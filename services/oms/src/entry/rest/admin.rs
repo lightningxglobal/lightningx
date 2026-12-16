@@ -177,9 +177,9 @@ pub(super) async fn handle_admin_force_close(
         )
             .into_response();
     }
-    let order_id = s
-        .next_order_id
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(order_id) = s.next_order_id.take() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "system busy"}))).into_response();
+    };
     let req_sbe = lightning_transport::wire::sbe::NewOrderRequest {
         client_order_id: order_id,
         participant_id: req.user_id as u64,
@@ -395,7 +395,6 @@ pub(super) async fn handle_debug_mark_price(
             lightning_domain::risk::calc::liquidation_tranche_lots(evt.qty_lots, tranche_bps);
         use lightning_domain::risk::PositionSide;
         use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
-        use std::sync::atomic::Ordering;
 
         if evt.liq_price_ticks == 0 {
             continue;
@@ -406,6 +405,7 @@ pub(super) async fn handle_debug_mark_price(
             continue;
         }
 
+        let Some(order_id) = s.next_order_id.take() else { continue };
         s.risk_engine
             .set_account_status(evt.user_id, lightning_domain::risk::RiskStatus::Liquidating);
         let Some(ref cmd_tx) = s.liq_cmd_tx else {
@@ -424,7 +424,6 @@ pub(super) async fn handle_debug_mark_price(
         } else {
             Side::Buy
         };
-        let order_id = s.next_order_id.fetch_add(1, Ordering::Relaxed);
 
         let sbe_req = SbeNewOrder {
             client_order_id: order_id,

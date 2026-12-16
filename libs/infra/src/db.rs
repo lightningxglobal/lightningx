@@ -552,6 +552,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/065_reusable_client_order_id.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "066_oms_order_ids",
+        include_str!("../../../migrations/066_oms_order_ids.sql"),
+    )
+    .await?;
     Ok(())
 }
 

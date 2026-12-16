@@ -161,16 +161,27 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
             await expect(ws, 18)
             assert (await expect(ws, 17))[18:26] == bytes(8)
         print("Verified two distinct fills per taker and a partial fill followed by cancel", flush=True)
+        offline_id = int(http(8, 5, "POST", body=order("offline"))["order_id"])
+        opened = await expect(c, 6)
+        assert opened[9] == 2 and int.from_bytes(opened[1:9], "little") == offline_id
         await c.close()
         await b.close()
         await asyncio.sleep(0.3)
         before = counts()
-        http(8, 5, "POST", body=order("offline"))
         http(9, 6, "POST", body=order("offline-fill", "sell"))
         await expect(other, 18)
         position = await expect(other, 17)
         assert int.from_bytes(position[18:26], "little") == 1_000_000
         wait_for(lambda: sql("SELECT count(*) FROM fills") == "12", "six persisted trades", children)
+        wait_for(lambda: sql(f"SELECT count(*) FROM fills WHERE user_id=5 AND order_id={offline_id}") == "1"
+                 and sql("SELECT qty_lots FROM positions WHERE user_id=5") == "1000000",
+                 "maker settlement after its last WebSocket closed", children)
+        wait_for(lambda: sql("""
+            SELECT count(*) = 2 FROM risk_accounts a WHERE user_id IN (5,6)
+              AND order_margin_atoms = 0
+              AND cash_atoms = 5000::bigint * 100000000 +
+                  (SELECT sum(realized_pnl_atoms - fee_atoms) FROM fills f WHERE f.user_id=a.user_id)
+        """) == "t", "both cash balances after offline fill", children)
         assert before == counts(), (before, counts())
         print("Verified HTTP to WS with writer stopped, fills for both sides, flat positions and offline settlement")
 
@@ -188,7 +199,9 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
         oid = int(issued["order_id"])
         wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={oid}") == "2",
                  "order persisted before owner restart", children)
-        restart_owner()
+        assert oid >> 56 == 1
+        high = int(sql("SELECT reserved_through FROM oms_order_ids WHERE oms_id=1"))
+        restart_owner(1)
         await asyncio.wait_for(healthy.wait_closed(), 7)
         recovered = await connect(9, 5, ["orders"])
         http(8, 5, "DELETE", f"?order_id={oid}")
@@ -202,7 +215,12 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
         ack, opened = sorted([await asyncio.wait_for(recovered.recv(), 3) for _ in range(2)])
         assert ack[0] == 5 and opened[0] == 6 and opened[9] == 2
         ws_id = int.from_bytes(opened[1:9], "little")
-        assert len({oid, rest_id, ws_id}) == 3
+        assert rest_id == (1 << 56) + high + 1 and ws_id == rest_id + 1
+        for target in (rest_id, ws_id):
+            def exact_id():
+                rows = http(8, 5, "GET", f"?order_id={target}")
+                return [row["order_id"] for row in rows] == [str(target)]
+            wait_for(exact_id, "adjacent large order IDs round-trip", children)
         for target in (rest_id, ws_id):
             http(8, 5, "DELETE", f"?order_id={target}")
             canceled = await expect(recovered, 6)
@@ -217,3 +235,32 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
         http(8, 6, "DELETE", f"?order_id={issued['order_id']}")
         assert (await expect(other, 6))[9] == 5
         print("Verified gateway expiry, OMS restart and reconnect, unaffected second shard")
+
+        # The former global MAX(id)+1 allocator collided with shard 1 here.
+        high = int(sql("SELECT reserved_through FROM oms_order_ids WHERE oms_id=0"))
+        restart_owner(0)
+        await asyncio.wait_for(other.wait_closed(), 7)
+        zero = await connect(8, 6, ["orders"])
+        for uid, ws, expected in ((6, zero, high + 1), (5, recovered, ws_id + 1)):
+            issued = http(9, uid, "POST", body=order(f"post-restart-{uid}"))
+            assert issued["order_id"] == str(expected)
+            opened = await expect(ws, 6)
+            assert opened[9] == 2 and int.from_bytes(opened[1:9], "little") == expected
+            http(8, uid, "DELETE", f"?order_id={expected}")
+            canceled = await expect(ws, 6)
+            assert canceled[9] == 5 and int.from_bytes(canceled[1:9], "little") == expected
+            wait_for(lambda: sql(f"SELECT status FROM orders WHERE id={expected}") == "5",
+                     "post-restart order persisted", children)
+        print("Verified both shard restarts, durable reservations and exact IDs above 2^53")
+
+        # Terminate only this disposable database's shard-zero lock session.
+        owner = dict(children)["oms-0-restarted"]
+        pid = sql("SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted "
+                  "AND classid=5197139 AND objid=0 AND objsubid=2 "
+                  "AND database=(SELECT oid FROM pg_database WHERE datname=current_database())")
+        assert pid.isdecimal(), pid
+        assert sql(f"SELECT pg_terminate_backend({pid})") == "t"
+        assert owner.wait(timeout=10) == 1
+        children.remove(("oms-0-restarted", owner))
+        assert dict(children)["oms-1-restarted"].poll() is None
+        print("Verified loss of the OMS 0 ownership session stops only OMS 0")

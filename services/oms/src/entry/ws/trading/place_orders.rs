@@ -261,7 +261,11 @@ pub(super) async fn ws_place_orders(
                 sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(reason));
                 continue;
             }
-            let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
+            let Some(order_id) = state.next_order_id.take() else {
+                state.risk_engine.release_order_margin(user_id, v.initial_margin_atoms);
+                sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(OrderReason::SystemBusy));
+                continue;
+            };
             v.sbe_req.client_order_id = order_id;
             // Submitted: the engine's answer arrives as ORDER_UPDATE.
             sbe_results[v.index] = (v.coid_slot, order_id, OrderStatus::Pending, None);
@@ -417,6 +421,21 @@ mod tests {
             next_id,
             "no id allocated"
         );
+    }
+
+    #[tokio::test]
+    async fn exhausted_order_ids_release_batch_margin() {
+        let state = crate::entry::rest::test_state(7);
+        state.risk_engine.initialize_account(7, 1_000_000 * 100_000_000);
+        state.next_order_id.exhaust_for_test();
+        let mut session = WsSession::new();
+        session.user_id = Some(7);
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &state, None)
+            .await.unwrap();
+        assert_eq!(entries(&reply), vec![(100, 0, 6, 39), (101, 0, 6, 39)]);
+        assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+        assert!(state.pending_meta.is_empty());
+        assert!(state.aeron_cmd_tx.is_empty());
     }
 
     /// D12: a batch whose rows are owed while the persist queue is full

@@ -140,7 +140,9 @@ pub(super) async fn ws_place_order(
             return reject(OrderReason::SystemBusy);
         }
         let owner_desk_id = owner_shard_for_user_id(user_id);
-        let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
+        let Some(order_id) = state.next_order_id.take() else {
+            return reject(OrderReason::SystemBusy);
+        };
         let mut sym_bytes = [0u8; 16];
         let sb = symbol.as_bytes();
         sym_bytes[..sb.len().min(16)].copy_from_slice(&sb[..sb.len().min(16)]);
@@ -288,7 +290,10 @@ pub(super) async fn ws_place_order(
             None
         };
 
-        let order_id = state.next_order_id.fetch_add(1, Ordering::Relaxed);
+        let Some(order_id) = state.next_order_id.take() else {
+            state.risk_engine.release_order_margin(user_id, initial_margin_atoms);
+            return reject(OrderReason::SystemBusy);
+        };
         // Build sym_bytes first so the tracer checkpoint carries the symbol.
         let mut sym_bytes = [0u8; 16];
         let sb = symbol.as_bytes();

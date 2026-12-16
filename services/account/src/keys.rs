@@ -18,7 +18,7 @@ pub struct Create {
     totp: String,
 }
 
-fn valid_label(label: &str) -> bool {
+pub fn valid_label(label: &str) -> bool {
     static INVALID: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"[\p{Cc}\p{Cf}\x{FFFD}]").unwrap());
     label.chars().count() <= 64 && !INVALID.is_match(label)
@@ -33,7 +33,7 @@ fn valid_ips(ips: &[String]) -> bool {
 }
 
 async fn entries(tx: &mut Tx, uid: i64, key: Option<&str>) -> Result<Vec<Value>> {
-    Ok(sqlx::query_scalar("SELECT jsonb_build_object('key_id',key_id,'label',label,'scope',scope,'ip_allowlist',ip_allowlist,
+    Ok(sqlx::query_scalar("SELECT jsonb_build_object('key_id',key_id,'account_id',trading_id::text,'label',label,'scope',scope,'ip_allowlist',ip_allowlist,
  'created_at',created_at,'expires_at',expires_at,'revoked',revoked_at IS NOT NULL OR expires_at<=now(),
  'public_key_fingerprint',left(encode(sha256(public_key),'hex'),32))
  FROM account_public_keys WHERE user_id=$1 AND ($2::text IS NULL OR key_id=$2) ORDER BY created_at DESC")
@@ -66,12 +66,12 @@ pub async fn create(
         return Err(Failure::Input);
     }
     let op = settings::operation(&h)?;
+    let (a, mut tx) = authorize(&s.db, &h).await?;
     let fp = user_service::operation_fingerprint(
-        json!([r.public_key, r.scope, r.ip_allowlist, r.label])
+        json!([a.trading,r.public_key, r.scope, r.ip_allowlist, r.label])
             .to_string()
             .as_bytes(),
     );
-    let (a, mut tx) = authorize(&s.db, &h).await?;
     if sessions::read_only(&mut tx, a.uid).await? {
         return Err(Failure::Unauthorized);
     }
@@ -84,8 +84,8 @@ pub async fn create(
             tx = totp::check(tx, a.uid, &r.totp, totp::Proof::OrRecovery).await?
         }
         let id = data_encoding::HEXLOWER.encode(&uuid::Uuid::new_v4().as_bytes()[..12]);
-        sqlx::query("INSERT INTO account_public_keys(key_id,user_id,public_key,scope,ip_allowlist,label) VALUES ($1,$2,$3,$4,$5,$6)")
- .bind(&id).bind(a.uid).bind(pk).bind(r.scope).bind(r.ip_allowlist).bind(r.label).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO account_public_keys(key_id,user_id,public_key,scope,ip_allowlist,label,trading_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+ .bind(&id).bind(a.uid).bind(pk).bind(r.scope).bind(r.ip_allowlist).bind(r.label).bind(a.trading).execute(&mut *tx).await?;
         settings::record(&mut tx, a.uid, kind, op, &fp, &id).await?;
         id
     };

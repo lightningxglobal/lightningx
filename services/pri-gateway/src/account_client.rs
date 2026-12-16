@@ -14,12 +14,13 @@ pub(super) struct AccountClient {
 }
 
 pub(super) fn customer_path(path:&str)->bool {
-    (path.starts_with("auth/") || path.starts_with("user/") || path=="kyc" || path=="api-keys") &&
+    (path.starts_with("auth/") || path.starts_with("user/") || path=="kyc" || path=="api-keys" || path=="subaccounts") &&
         requires_token(&format!("/api/{path}"),&Method::GET).is_some()
 }
 
 pub(super) fn requires_token(path: &str, method: &Method) -> Option<Result<bool, StatusCode>> {
     let (allowed, protected) = match path {
+        "/api/subaccounts" => (method==Method::GET || method==Method::POST,true),
         "/api/api-keys" => (matches!(*method,Method::GET|Method::POST|Method::DELETE),true),
         "/api/auth/unfreeze/request" | "/api/auth/unfreeze/confirm" => (method==Method::POST,false),
         "/api/auth/freeze" | "/api/auth/email/change" => (method==Method::POST,true),

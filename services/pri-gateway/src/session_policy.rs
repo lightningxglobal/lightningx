@@ -65,8 +65,9 @@ impl Snapshot {
     }
 
     fn allows(&self, uid: i64, credential: &Credential) -> bool {
+        let owner=lightning_domain::counter_shard::account_owner(uid);
         self.loaded.elapsed() < Duration::from_secs(5)
-            && !self.frozen.contains(&uid)
+            && !self.frozen.contains(&uid) && (owner==uid || !self.frozen.contains(&owner))
             && match credential {
                 Credential::Legacy => !self.migrated.contains(&uid),
                 Credential::Session(sid) => !self.sessions.contains(sid),
@@ -115,6 +116,16 @@ fn policy_distinguishes_sessions_keys_and_frozen_users() {
     assert!(!p.allows(1, &Credential::Session("gone".into())));
     assert!(!p.allows(8, &Credential::Key("ok".into())));
     assert!(!p.allows(1, &Credential::Key("disabled".into())));
+    let child=lightning_domain::counter_shard::child_id(1,1,4).unwrap();
+    let sibling=lightning_domain::counter_shard::child_id(1,2,4).unwrap();
+    let session=Credential::Session("ok".into());
+    p.frozen.insert(child);
+    assert!(!p.allows(child,&session));
+    assert!(p.allows(1,&session) && p.allows(sibling,&session));
+    p.frozen.remove(&child);
+    p.frozen.insert(1);
+    assert!(!p.allows(child,&session) && !p.allows(sibling,&session));
+    p.frozen.remove(&1);
     p.loaded -= Duration::from_secs(6);
     assert!(!p.allows(1, &Credential::Session("ok".into())));
 }

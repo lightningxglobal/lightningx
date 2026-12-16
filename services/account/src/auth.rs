@@ -161,16 +161,26 @@ pub async fn password_failed<T>(mut tx: Tx, uid: i64) -> Result<T> {
     Err(Failure::Unauthorized)
 }
 
-pub async fn handle_refresh(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>> {
+#[derive(Deserialize,Default)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {account_id:Option<String>}
+pub async fn handle_refresh(State(s): State<AppState>, h: HeaderMap,body:axum::body::Bytes) -> Result<Json<Value>> {
+    let selection:Selection=if body.is_empty(){Selection::default()}else{serde_json::from_slice(&body).map_err(|_|Failure::Input)?};
     let (actor, mut tx) = authorize(&s.db, &h).await?;
     let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id=$1")
         .bind(actor.uid)
         .fetch_one(&mut *tx)
         .await?;
     let read_only=sessions::read_only(&mut tx,user.id).await?;
-    let token = user_service::issue_session(&user, actor.sid, actor.absolute,read_only)
+    let trading=match selection.account_id {
+        None=>actor.trading,
+        Some(id)=>id.parse::<i64>().map_err(|_|Failure::Input)?,
+    };
+    if trading!=actor.uid && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND owner_id=$2 AND NOT admin_frozen)")
+        .bind(trading).bind(actor.uid).fetch_one(&mut *tx).await? {return Err(Failure::NotFound)}
+    let token = user_service::issue_session(&user, actor.sid, actor.absolute,read_only,trading)
         .map_err(|_| Failure::Internal)?;
     audit(&mut tx, actor.uid, "token_refresh").await?;
     tx.commit().await?;
-    Ok(Json(json!({"token":token})))
+    Ok(Json(json!({"token":token,"account_id":trading.to_string()})))
 }

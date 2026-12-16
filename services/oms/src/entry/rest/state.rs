@@ -73,6 +73,7 @@ impl MarketFanout {
 pub struct UserTxRegistry {
     pub(crate) wallet_locks:
         dashmap::DashMap<i64, Arc<tokio::sync::Mutex<Option<(String, i64, i64)>>>>,
+    wallet_children: dashmap::DashMap<i64,Vec<i64>>,
     pub(crate) wallet_pending: dashmap::DashMap<i64, i64>,
     pub(crate) resync: crossbeam_queue::SegQueue<i64>,
     channels: Box<[std::sync::atomic::AtomicU8]>,
@@ -104,6 +105,7 @@ impl UserTxRegistry {
         Self {
             slots: v.into_boxed_slice(),
             wallet_locks: Default::default(),
+            wallet_children: Default::default(),
             wallet_pending: Default::default(),
             resync: Default::default(),
             channels: (0..USER_TX_CAPACITY)
@@ -153,6 +155,22 @@ impl UserTxRegistry {
         } else if let Some(mut entry) = self.sparse.get_mut(&user) {
             entry.1 = mask;
         }
+        let owner=lightning_domain::counter_shard::account_owner(user);
+        if owner!=user {
+            if mask & lightning_transport::gateway_link::oms_link::BALANCES !=0 {
+                let mut ids=self.wallet_children.entry(owner).or_default();
+                if !ids.contains(&user) { ids.push(user); }
+            } else {
+                self.wallet_children.remove_if_mut(&owner,|_,ids|{ids.retain(|id|*id!=user);ids.is_empty()});
+            }
+        }
+    }
+
+    pub(crate) fn wallet_listeners(&self, user:i64)->Vec<i64>{
+        let owner=lightning_domain::counter_shard::account_owner(user);
+        let mut ids=self.wallet_children.get(&owner).map(|ids|ids.clone()).unwrap_or_default();
+        if self.channels(owner)&lightning_transport::gateway_link::oms_link::BALANCES!=0 {ids.push(owner)}
+        ids
     }
 
     pub(crate) fn channels(&self, user: i64) -> u8 {
@@ -164,7 +182,7 @@ impl UserTxRegistry {
     }
 
     pub fn unregister(&self, user_id: i64) {
-        self.wallet_locks.remove(&user_id);
+        self.set_channels(user_id,0);
         if let Some(idx) = self.idx(user_id) {
             self.channels[idx].store(0, Ordering::Release);
             self.slots[idx].store(None);

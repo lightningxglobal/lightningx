@@ -714,6 +714,7 @@ pub(crate) async fn apply_transfers(
         moved_idx.push(i);
         total += 1;
         if direction == to_funding {
+            let user_id=crate::pg::transfer_repository::wallet_owner(tx,user_id).await?;
             sqlx::query(
                 "INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
                  VALUES ($1, $2, $3, 0)

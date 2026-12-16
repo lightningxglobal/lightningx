@@ -16,6 +16,12 @@ use sqlx::PgPool;
 /// The wallet asset transfers move.
 pub const TRANSFER_ASSET: &str = "USDT";
 
+pub(crate) async fn wallet_owner(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,id:i64)->Result<i64,sqlx::Error>{
+    if lightning_domain::counter_shard::account_owner(id)==id { return Ok(id) }
+    sqlx::query_scalar("SELECT owner_id FROM users WHERE id=$1 AND owner_id IS NOT NULL")
+        .bind(id).fetch_one(&mut **tx).await
+}
+
 const COLUMNS: &str = "id, user_id, trading_account_no, asset, direction, amount_atoms, status,
     reject_reason, client_transfer_id, created_at, finished_at";
 
@@ -129,6 +135,7 @@ impl<'a> TransferRepository<'a> {
                 return Ok(existing);
             }
         };
+        let user = wallet_owner(&mut tx,user).await?;
         // Single conditional UPDATE: two concurrent begins cannot both pass.
         let debited = sqlx::query(
             "UPDATE accounts SET balance_atoms = balance_atoms - $3, updated_at = NOW()
@@ -203,6 +210,7 @@ impl<'a> TransferRepository<'a> {
             return Ok(false);
         };
         if direction == code(TransferDirection::ToTrading.code()) {
+            let user=wallet_owner(&mut tx,user).await?;
             sqlx::query(
                 "INSERT INTO accounts (user_id, asset, balance_atoms, frozen_atoms)
                  VALUES ($1, $2, $3, 0)

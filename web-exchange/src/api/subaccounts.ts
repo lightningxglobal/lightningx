@@ -1,6 +1,8 @@
 // 交易账户（docs/specs/trading-accounts.md）：列出、创建、切换（带账户编号刷新令牌）。交易账户之间不允许转账（只能与资金账户互转），没有账户间划转。
 // 接口字段是草案（设计文档 4.2）：这里的字段名按「备注名 label、account_id、is_main、created_at」写，落地时以接口合同为准。
 // 所选账户编号记在本标签页的会话存储里（存取见 api/session.ts；它不是凭据，设计 5.2），页面刷新时带着它去刷新令牌。
+import { rust, grant, read } from './rust/http'
+import { bearer } from './session'
 import { V1 } from '../apiPaths'
 import { request } from './accountRequest'
 import { granted, type Granted } from './client'
@@ -28,7 +30,7 @@ export function subAccountFromWire(v: unknown): SubAccount {
 }
 
 export async function listSubaccounts(token: string): Promise<SubAccount[]> {
-  const r = await request('GET', `${V1}/subaccounts`, { token })
+  const r = rust ? await read('subaccounts',token) : await request('GET', `${V1}/subaccounts`, { token })
   const items = Array.isArray(r) ? r : typeof r === 'object' && r !== null ? (r as Record<string, unknown>)['accounts'] : undefined
   if (!Array.isArray(items)) throw new Error('响应缺少 accounts')
   return (items as unknown[]).map(subAccountFromWire)
@@ -37,11 +39,13 @@ export async function listSubaccounts(token: string): Promise<SubAccount[]> {
 /** 创建：幂等键由调用方给（同一次提交的重试复用同一个键）；备注名为空就不发这个字段。 */
 export async function createSubaccount(token: string, label: string, idempotencyKey: string): Promise<SubAccount> {
   const body: Record<string, string> = label === '' ? {} : { label }
+  if (rust) return subAccountFromWire(await read('subaccounts',token,body,undefined,'POST',idempotencyKey))
   return subAccountFromWire(await request('POST', `${V1}/subaccounts`, { token, body, idempotencyKey }))
 }
 
 /** 切换 = 带目标账户编号刷新令牌：只凭刷新 cookie，不带旧令牌。返回所选账户的新访问令牌。 */
 export async function switchAccount(accountId: string): Promise<Granted> {
+  if (rust) return grant(await read('auth/refresh',bearer(),{account_id:accountId}))
   return granted(await request('POST', `${V1}/auth/refresh`, { body: { account_id: accountId }, noRefresh: true }))
 }
 

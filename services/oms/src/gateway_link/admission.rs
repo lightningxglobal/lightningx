@@ -29,6 +29,7 @@ pub(super) async fn worker(live: Option<Live>, book: Book, run: impl Future<Outp
 }
 #[inline]
 pub(crate) fn admit(old: &SharedRateLimiter, user: i64, n: u32, ms: i64) -> bool {
+    let user=lightning_domain::counter_shard::account_owner(user);
     LOCAL
         .try_with(|(live, book)| {
             live.as_ref().map(|live| {

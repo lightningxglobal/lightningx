@@ -71,6 +71,9 @@ impl<'a> AccountRepository<'a> {
         from_address: Option<&str>,
         to_address: Option<&str>,
     ) -> Result<(bool, i64)> {
+        if lightning_domain::counter_shard::account_owner(user_id)!=user_id {
+            return Err(anyhow!("deposit requires main account"));
+        }
         if amount_atoms <= 0 {
             return Err(anyhow!("deposit amount must be positive"));
         }

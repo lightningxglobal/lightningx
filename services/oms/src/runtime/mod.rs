@@ -4298,6 +4298,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     tracing::info!("Connecting to database…");
     let pool = db::create_pool(&database_url).await?;
     db::run_migrations(&pool).await?;
+    lightning_domain::counter_shard::check_directory(&pool).await?;
     // The persist frames name an instrument by id: every configured symbol needs one.
     let instrument_rows = match &catalog {
         Some(c) => c.approved.instruments().iter()

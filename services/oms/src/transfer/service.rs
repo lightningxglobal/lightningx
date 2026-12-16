@@ -715,6 +715,23 @@ mod tests {
         assert_eq!((wallet(&pg, user).await, equity(&engine, user)), (400, 600));
         assert_eq!(queue.len(), 1);
 
+        let child = lightning_domain::counter_shard::child_id(user,1,4).unwrap();
+        sqlx::query("INSERT INTO users(id,owner_id,trading_slot,password_hash) VALUES ($1,$2,1,'!')")
+            .bind(child).bind(user).execute(&pg).await.unwrap();
+        let deposits=lightning_storage::pg::account_repository::AccountRepository::new(&pg);
+        assert!(deposits.credit_chain_deposit("test","invalid-child",0,child,"USDT",1,None,None).await.is_err());
+        let before=wallet(&pg,user).await;
+        assert!(before>0);
+        let repo=TransferRepository::new(&pg);
+        let Begin::Created(row)=repo.begin_to_trading(child,1,"child-refund").await.unwrap() else { panic!("expected debit") };
+        assert_eq!(wallet(&pg,user).await,before-1);
+        for expected in [true,false] {
+            assert_eq!(repo.reject(row.id,TransferRejectReason::InsufficientTransferable).await.unwrap(),expected);
+            assert_eq!(wallet(&pg,user).await,before);
+        }
+        sqlx::query("DELETE FROM transfers WHERE user_id=$1").bind(child).execute(&pg).await.unwrap();
+        sqlx::query("DELETE FROM users WHERE id=$1").bind(child).execute(&pg).await.unwrap();
+
         // Wallet short: refused by PG, the engine never runs.
         let short = submit(TransferDirection::ToTrading, 500, "in-2")
             .await
@@ -754,6 +771,7 @@ mod tests {
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
         for sql in [
+            "DELETE FROM fund_audit WHERE user_id = $1",
             "DELETE FROM transfers WHERE user_id = $1",
             "DELETE FROM accounts WHERE user_id = $1",
             "DELETE FROM users WHERE id = $1",

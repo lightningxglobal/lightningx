@@ -66,3 +66,22 @@ Withdrawals and account management require a session. For WebSocket send op=logi
 api_key, timestamp and sign for GET /api/pri/v1/ws with an empty body. Read is
 required to connect and trade to submit commands. Existing connections use the
 local revocation snapshot. Legacy robot credentials keep their own auth flow.
+
+### Trading accounts
+
+GET /api/pri/v1/subaccounts lists the main account and up to 19 children.
+POST with Idempotency-Key and an optional label (32 characters) creates an
+empty trading identity. POST /api/pri/v1/auth/refresh with account_id as a
+decimal string selects an owned identity. Omitting it preserves the selection.
+Reconnect private sockets with the new JWT. The SID and absolute expiry stay
+unchanged. New keys bind to that selection.
+
+Main user IDs must fit 41 bits. Migration 073 reserves [2^52, 2^53) for
+non-login trading identities. The low 41 bits hold the parent. The upper bits
+select a slot and align to OMS_SHARD_COUNT. Configure the same count on
+account-service, gateway and OMS. Validate existing ownership before changing
+the shard count. A directory mismatch prevents startup. The owner controls
+sessions, limits and the PostgreSQL funding wallet. Transfers retain the actual
+trading ID and the wallet audit references the transfer ID. Orders, positions,
+private feeds and trading history follow the selected ID. Withdraw from the
+main account only.

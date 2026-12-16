@@ -37,7 +37,7 @@ def verify(root, call, token, stranger, password, order, port, sql):
     call('GET', 'orders?limit=2', expected=401, signed=signed)
     call('GET', 'orders', token=token, expected=401, signed=signed)
     call('GET', 'orders', signed=signed)
-    call('GET', 'orders', expected=401, signed=signed)
+    call('GET', 'orders', expected=401, signed=signed, alternate=True)
     call('POST', 'orders', order, expected=403, signed=sign('orders', 'POST', order))
     call('POST', 'withdrawals', order, expected=403, signed=sign('withdrawals', 'POST', order))
     call('POST', 'transfers', order, expected=403, signed=sign('transfers', 'POST', order))
@@ -70,6 +70,12 @@ def verify(root, call, token, stranger, password, order, port, sql):
     assert call('POST', 'transfers', move, signed=sign('transfers', 'POST', move))['status'] in ('done', 'pending')
     sql(f"UPDATE account_public_keys SET expires_at=now()-interval '1 second' WHERE key_id='{key}'")
     call('GET', 'orders', expected=401, signed=sign('orders'))
+    child = call('POST', 'subaccounts', dict(label='Hedge'), token, operation='create-child')
+    token = call('POST', 'auth/refresh', dict(account_id=child['account_id']), token)['token']
     key = create(['trade', 'read'], 'trade')
+    assert call('GET', 'api-keys', token=token)['keys'][0]['account_id'] == child['account_id']
+    call('GET', 'orders', signed=sign('orders'))
+    token = call('POST', 'auth/refresh', dict(account_id=call('GET','subaccounts',token=token)['accounts'][0]['account_id']),token)['token']
+    key = create(['trade', 'read'], 'main-trade')
     assert call('POST', 'orders', order, signed=sign('orders', 'POST', order))['order_id']
     print('Ed25519 REST, scope, peer IP, replay, WS and revocation passed', flush=True)

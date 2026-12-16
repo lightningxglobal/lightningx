@@ -238,13 +238,20 @@ pub(crate) fn settled_fill(
 }
 
 pub(crate) async fn wallet(registry: &UserTxRegistry, db: &sqlx::PgPool, user: i64, asset: &str) {
+    let owner=lightning_domain::counter_shard::account_owner(user);
+    for recipient in registry.wallet_listeners(user) {
+        send_wallet(registry,db,owner,recipient,asset).await;
+    }
+}
+
+async fn send_wallet(registry:&UserTxRegistry,db:&sqlx::PgPool,owner:i64,user:i64,asset:&str){
     if registry.channels(user) & BALANCES == 0 {
         return;
     }
     let lock = registry.wallet_locks.entry(user).or_default().clone();
     let mut last = lock.lock().await;
     let repo = lightning_storage::pg::account_repository::AccountRepository::new(db);
-    let Ok(account) = repo.get_account(user, asset).await else {
+    let Ok(account) = repo.get_account(owner, asset).await else {
         return;
     };
     if let Some(tx) = registry.get(user) {
@@ -272,7 +279,7 @@ pub(crate) fn watch_transfer(
     user: i64,
     id: i64,
 ) {
-    if registry.channels(user) & BALANCES == 0 || registry.wallet_pending.insert(user, id).is_some()
+    if registry.wallet_listeners(user).is_empty() || registry.wallet_pending.insert(user, id).is_some()
     {
         return;
     }
@@ -284,7 +291,7 @@ pub(crate) fn watch_transfer(
             let Some(latest) = registry.wallet_pending.get(&user).map(|v| *v) else {
                 break;
             };
-            let active = registry.channels(user) & BALANCES != 0;
+            let active = !registry.wallet_listeners(user).is_empty();
             let pending = active
                 && sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(SELECT 1 FROM transfers WHERE user_id=$1 AND status=1)",
@@ -367,4 +374,21 @@ fn wallet_dedup_expires_when_only_orders_remain() {
     registry.set_channels(7, BALANCES | ORDERS);
     assert!(!registry.wallet_locks.contains_key(&7));
     assert!(registry.get(7).is_some());
+}
+
+#[test]
+fn shared_wallet_follows_balance_subscriptions_only() {
+    let registry = UserTxRegistry::new();
+    let child = lightning_domain::counter_shard::child_id(7, 1, 4).unwrap();
+    let _child = tests::connect(&registry, child, 4);
+    let _main = tests::connect(&registry, 7, 4);
+    registry.set_channels(child, BALANCES);
+    assert_eq!(registry.wallet_listeners(7), [child]);
+    registry.set_channels(7, BALANCES);
+    assert_eq!(registry.wallet_listeners(child), [child, 7]);
+    assert!(registry.wallet_listeners(8).is_empty());
+    registry.unregister(child);
+    assert_eq!(registry.wallet_listeners(child), [7]);
+    registry.unregister(7);
+    assert!(registry.wallet_listeners(child).is_empty());
 }

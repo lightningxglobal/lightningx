@@ -594,6 +594,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/072_account_keys.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "073_trading_directory",
+        include_str!("../../../migrations/073_trading_directory.sql"),
+    )
+    .await?;
     Ok(())
 }
 

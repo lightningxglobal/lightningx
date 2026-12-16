@@ -198,9 +198,10 @@ pub fn verify_session(token: &str) -> Result<SessionClaims> {
     Ok(decode::<SessionClaims>(token, &DecodingKey::from_secret(jwt_secret()), &policy)?.claims)
 }
 
-pub fn issue_session(user: &User, sid: String, absolute: i64, read_only: bool) -> Result<String> {
+pub fn issue_session(user: &User, sid: String, absolute: i64, read_only: bool,trading:i64) -> Result<String> {
     let exp = (chrono::Utc::now().timestamp() + access_ttl_secs().min(1800)).min(absolute);
-    let claims = Claims { sub: user.id, email: user.email.clone(), exp: exp as usize };
+    anyhow::ensure!(crate::counter_shard::account_owner(trading)==user.id,"trading identity mismatch");
+    let claims = Claims { sub: trading, email: user.email.clone(), exp: exp as usize };
     Ok(encode(&Header::default(), &SessionClaims {claims, sid: Some(sid),read_only},
         &EncodingKey::from_secret(jwt_secret()))?)
 }
@@ -272,7 +273,7 @@ fn revoked_set() -> &'static arc_swap::ArcSwap<std::collections::HashSet<i64>> {
 
 /// Synchronous, IO-free revocation check used on every authenticated call.
 pub fn is_revoked(user_id: i64) -> bool {
-    revoked_set().load().contains(&user_id)
+    revoked_set().load().contains(&crate::counter_shard::account_owner(user_id))
 }
 
 pub const REDIS_REVOKED_KEY: &str = "auth:revoked";

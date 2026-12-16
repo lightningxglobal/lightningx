@@ -94,7 +94,7 @@ impl Config {
     }
 
     pub fn worker_index(&self, user_id: i64) -> usize {
-        (user_id as usize / usize::from(self.shard_count)) % self.workers
+        (lightning_domain::counter_shard::account_owner(user_id) as usize / usize::from(self.shard_count)) % self.workers
     }
 
     pub fn user_locks(&self) -> Arc<[UserLock]> {

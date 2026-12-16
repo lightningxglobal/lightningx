@@ -184,7 +184,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
     if let Some(protected) = account_client::requires_token(&path, request.method()) {
         if protected? {
             let claims = authenticated_user(bearer(request.headers()),false)?;
-            if !lightning_limits::customer(request.extensions(), request.headers(), claims.sub) {
+            if !lightning_limits::customer(request.extensions(), request.headers(), lightning_domain::counter_shard::account_owner(claims.sub)) {
                 return Err(StatusCode::FORBIDDEN);
             }
         }
@@ -275,7 +275,7 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         }
         "/api/orders" if signed_order_read(&parts.method, &parts.headers) => {
             let sub = customer(&router.gateway, &parts.headers,false).await?;
-            if !lightning_limits::customer(&parts.extensions, &parts.headers, sub) {
+            if !lightning_limits::customer(&parts.extensions, &parts.headers, lightning_domain::counter_shard::account_owner(sub)) {
                 return Err(StatusCode::FORBIDDEN);
             }
             for name in API_HEADERS {
@@ -312,8 +312,12 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         }
         _ => return Err(StatusCode::NOT_FOUND),
     };
+    if let Principal::User(ref claims)=principal
+        && matches!(path.as_str(),"/api/withdrawals"|"/api/test-funds"|"/api/robot-funds") && lightning_domain::counter_shard::account_owner(claims.sub)!=claims.sub {
+        return Err(StatusCode::FORBIDDEN)
+    }
     if let Principal::User(ref claims) = principal
-        && !lightning_limits::customer(&parts.extensions, &parts.headers, claims.sub)
+        && !lightning_limits::customer(&parts.extensions, &parts.headers, lightning_domain::counter_shard::account_owner(claims.sub))
     {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -425,6 +429,7 @@ mod tests {
     async fn identity_requests_never_enter_the_oms_queue() {
         let router = rest_router();
         for (method, path) in [
+            ("POST", "subaccounts"), ("GET","subaccounts"),
             ("POST", "api-keys"), ("GET","api-keys"), ("DELETE","api-keys?key_id=key"),
             ("POST", "auth/register"), ("POST", "auth/login"), ("POST", "auth/refresh"),
             ("GET", "user/profile"), ("PATCH", "user/profile"), ("PATCH", "user/password"),

@@ -1,4 +1,3 @@
-import {rust} from '../api/rust/http'
 // 路由表（规划 6.1）：一次写全。功能包只替换自己的页面组件（features/<包>/pages.tsx、slots.tsx），不改这里。
 // access：public 不登录可看；auth 需要登录（未登录跳登录页，登录后回到原地址）；anonymous 登录注册页（已登录就离开）。
 import { lazy, Suspense, type ReactNode } from 'react'
@@ -37,11 +36,7 @@ export function NotFound() {
   )
 }
 
-function Pending({children}:{children:ReactNode}){
- const {t}=useTranslation()
- if(!rust)return children
- return <><p className="boot-note" role="status">{t('rust.missing')}</p><fieldset disabled style={{border:0,padding:0,minWidth:0}}>{children}</fieldset></>
-}
+
 export const ROUTES: readonly RouteDef[] = [
   { path: '/', access: 'public', element: <HomePage /> },
   { path: PATHS.markets, access: 'public', element: <MarketsPage /> },
@@ -68,7 +63,7 @@ export const ROUTES: readonly RouteDef[] = [
       { path: 'overview', access: 'auth', element: <OverviewPage /> },
       { path: 'security', access: 'auth', element: <SecurityPage /> },
       { path: 'pnl', access: 'auth', element: <FuturesPnlPage /> },
-      { path: 'trading-accounts', access: 'auth', element: <Pending><TradingAccountsPage /></Pending> },
+      { path: 'trading-accounts', access: 'auth', element: <TradingAccountsPage /> },
       { path: 'api-keys', access: 'auth', element: <ApiKeysPage /> },
     ],
   },

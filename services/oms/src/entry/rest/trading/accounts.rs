@@ -31,7 +31,7 @@ pub(crate) async fn handle_accounts(
     // The funding account (wallet) lives in PostgreSQL only: transfers,
     // deposits and withdrawals change it there, so read it on every call.
     let repo = AccountRepository::new(&s.db);
-    match repo.get_all_accounts(user_id).await {
+    match repo.get_all_accounts(lightning_domain::counter_shard::account_owner(user_id)).await {
         Ok(accounts) => {
             let out: Vec<Value> = accounts
                 .iter()

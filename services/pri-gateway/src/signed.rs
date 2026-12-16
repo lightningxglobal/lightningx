@@ -70,8 +70,8 @@ pub(super) async fn verify(
     let sig = BASE64.decode(p.sign.as_bytes()).map_err(|_| denied)?;
     let db = g.api_keys.as_ref().ok_or(busy)?;
     let(uid,pk,scopes,ips,expires):(i64,Vec<u8>,Vec<String>,Vec<String>,i64)=sqlx::query_as(
- "SELECT user_id,public_key,scope,ip_allowlist,floor(extract(epoch from expires_at))::bigint
- FROM account_public_keys k JOIN users u ON u.id=k.user_id WHERE key_id=$1 AND revoked_at IS NULL AND expires_at>now()
+ "SELECT trading_id,public_key,scope,ip_allowlist,floor(extract(epoch from expires_at))::bigint
+ FROM account_public_keys k JOIN users u ON u.id=k.user_id WHERE (trading_id=k.user_id OR EXISTS(SELECT 1 FROM users child WHERE child.id=k.trading_id AND child.owner_id=k.user_id AND NOT child.admin_frozen)) AND key_id=$1 AND revoked_at IS NULL AND expires_at>now()
  AND NOT admin_frozen AND NOT self_frozen AND (NOT verification_required OR email_verified_at IS NOT NULL)")
  .bind(p.key).fetch_optional(db).await.map_err(|_|busy)?.ok_or(denied)?;
     let fingerprint = lightning_limits::key_id(p.key);
@@ -176,7 +176,7 @@ pub(super) async fn authenticate(
     if req
         .extensions()
         .get::<lightning_limits::Access>()
-        .is_some_and(|a| !a.permits(grant.uid, Some(&lightning_limits::key_id(key))))
+        .is_some_and(|a| !a.permits(lightning_domain::counter_shard::account_owner(grant.uid), Some(&lightning_limits::key_id(key))))
     {
         return Err(StatusCode::FORBIDDEN);
     }

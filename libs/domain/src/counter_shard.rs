@@ -72,6 +72,26 @@ fn stable_symbol_bit(symbol: &str) -> u8 {
     hash & 1
 }
 
+/// Only for routing an authenticated trading identity. Ownership is checked at token issuance.
+#[inline]
+pub fn account_owner(id:i64)->i64 {
+    if ((1_i64<<52)..(1_i64<<53)).contains(&id) {id & ((1_i64<<41)-1)} else {id}
+}
+
+pub fn child_id(owner:i64,slot:i64,shards:i64)->Option<i64>{
+    if !(1..(1_i64<<41)).contains(&owner)||!(1..=19).contains(&slot)||!(1..=100).contains(&shards){return None}
+    let start=2048+100*(slot-1);
+    let upper=((start+shards-1)/shards)*shards;
+    Some((upper<<41)+owner)
+}
+
+pub async fn check_directory(pool:&sqlx::PgPool)->anyhow::Result<()>{
+    let mismatch:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE owner_id IS NOT NULL AND id%$1 <> owner_id%$1)")
+        .bind(i64::from(counter_shard_count())).fetch_one(pool).await?;
+    anyhow::ensure!(!mismatch,"OMS_SHARD_COUNT separates a trading account from its owner");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +128,29 @@ mod tests {
         assert!(sol == 2 || sol == 3);
         let xrp = symbol_route_desk_id("XRP_USDT");
         assert!(xrp == 2 || xrp == 3);
+    }
+}
+
+#[cfg(test)]
+mod trading_identity_tests {
+    use super::*;
+    #[test]
+    fn child_shares_owner_shard_and_rate_identity() {
+        for count in 1..=100 {
+            for owner in [1, (1_i64 << 41)-1] {
+                let mut previous=0;
+                for slot in 1..=19 {
+                    let id=child_id(owner,slot,count).unwrap();
+                    assert!(id>previous && ((1_i64<<52)..(1_i64<<53)).contains(&id));
+                    assert_eq!(id%count,owner%count);
+                    assert_eq!(account_owner(id),owner);
+                    previous=id;
+                }
+                assert_eq!(account_owner(owner),owner);
+            }
+        }
+        for (uid,slot,n) in [(0,1,1),(1<<41,1,1),(1,0,1),(1,20,1),(1,1,0),(1,1,101)] {
+            assert_eq!(child_id(uid,slot,n),None);
+        }
     }
 }

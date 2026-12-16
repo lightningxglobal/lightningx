@@ -23,6 +23,7 @@ mod security;
 mod notice;
 mod settings;
 mod keys;
+mod directory;
 mod totp;
 mod login_mfa;
 mod email;
@@ -39,6 +40,7 @@ use state::*;
 
 fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/subaccounts",get(directory::list).post(directory::create))
         .route("/api/api-keys",get(keys::list).post(keys::create).delete(keys::revoke))
         .route("/api/auth/unfreeze/request",post(email::request_unfreeze))
         .route("/api/auth/unfreeze/confirm",post(security::unfreeze))
@@ -104,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
     let db = Arc::new(lightning_infra::db::create_pool(&database_url).await?);
 
+    lightning_domain::counter_shard::check_directory(&db).await?;
     // Load the revocation list before accepting requests.
     revocation::start().await;
 

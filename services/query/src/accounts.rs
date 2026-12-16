@@ -22,6 +22,7 @@ pub(super) async fn handle_funding_account(
         Ok(id) => id,
         Err(e) => return e,
     };
+    let user_id=lightning_domain::counter_shard::account_owner(user_id);
     let read = async {
         let mut tx = snapshot(&s.db).await?;
         let counted = sqlx::query_scalar::<_, i64>(&capped_count_sql(

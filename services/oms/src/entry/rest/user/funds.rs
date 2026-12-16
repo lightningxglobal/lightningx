@@ -32,6 +32,9 @@ pub(crate) async fn handle_deposit_credit(
         )
             .into_response();
     }
+    if lightning_domain::counter_shard::account_owner(req.user_id)!=req.user_id {
+        return (StatusCode::BAD_REQUEST,Json(json!({"error":"deposit requires main account"}))).into_response()
+    }
     if req.amount_atoms <= 0 {
         return (
             StatusCode::BAD_REQUEST,

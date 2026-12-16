@@ -233,10 +233,10 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                     .await?;
                                 continue;
                             };
-                            if access.as_ref().is_some_and(|g| !g.permits(uid, fingerprint.as_deref())) {
+                            if access.as_ref().is_some_and(|g| !g.permits(lightning_domain::counter_shard::account_owner(uid), fingerprint.as_deref())) {
                                 return finish_websocket(&control, "forbidden").await;
                             }
-                            identity.set((uid, fingerprint)).expect("authenticate once");
+                            identity.set((lightning_domain::counter_shard::account_owner(uid), fingerprint)).expect("authenticate once");
                             let route = RequestRoute::new(
                                 gateway.id,
                                 gateway.epoch,

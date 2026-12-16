@@ -55,6 +55,7 @@ impl IntoResponse for Failure {
 }
 
 pub struct Actor {
+    pub trading:i64,
     pub uid: i64,
     pub sid: String,
     pub absolute: i64,
@@ -68,7 +69,8 @@ pub async fn authorize(db: &PgPool, h: &HeaderMap) -> Result<(Actor, Tx)> {
         .ok_or(Failure::Unauthorized)?;
     let claims = user_service::verify_session(token).map_err(|_| Failure::Unauthorized)?;
     let sid = claims.sid.ok_or(Failure::Unauthorized)?;
-    let uid = claims.claims.sub;
+    let trading=claims.claims.sub;
+    let uid = lightning_domain::counter_shard::account_owner(trading);
     if user_service::is_revoked(uid) {
         return Err(Failure::Unauthorized);
     }
@@ -76,17 +78,18 @@ pub async fn authorize(db: &PgPool, h: &HeaderMap) -> Result<(Actor, Tx)> {
     let version = lock(&mut tx, uid).await?;
     let absolute = sqlx::query_scalar(
         "UPDATE account_sessions SET last_seen=now()
-        WHERE user_id=$1 AND sid=$2 AND security_version=$3 AND revoked_at IS NULL
+        WHERE user_id=$1 AND sid=$2 AND security_version=$3
+        AND ($4=$1 OR EXISTS (SELECT 1 FROM users WHERE id=$4 AND owner_id=$1 AND NOT admin_frozen)) AND revoked_at IS NULL
         AND expires_at>now() AND last_seen>now()-interval '30 minutes'
         RETURNING floor(extract(epoch from expires_at))::bigint",
     )
     .bind(uid)
     .bind(&sid)
-    .bind(version)
+    .bind(version).bind(trading)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Failure::Unauthorized)?;
-    Ok((Actor { uid, sid, absolute }, tx))
+    Ok((Actor { uid, sid, absolute,trading }, tx))
 }
 
 pub async fn lock(tx: &mut Tx, uid: i64) -> Result<i64> {

@@ -12,7 +12,7 @@ from urllib.request import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import email_provider, public_keys
+import email_provider, public_keys, trading_directory
 from catalog_fixture import setup, docker, http, wait, stop
 from run_gateway_oms_smoke import free_ports
 from check_ws_login_after_account_register import Ws, transfer_to_trading
@@ -42,7 +42,7 @@ def exercise(root, env, sql, provider, messages, private):
         env.launch(binary, **common)
     env.launch('risk-feed', **common, RISK_FEED_GRPC_ADDR=f'127.0.0.1:{feed}',
                RISK_FEED_TEST_MARKS_FILE=str(marks))
-    env.launch('oms', **common, OMS_GATEWAY_IDS='7', OMS_SHARD_ID='0', OMS_ADMIN_PORT=str(admin),
+    env.launch('oms', **common, OMS_GATEWAY_IDS='7,8', OMS_SHARD_ID='0', OMS_ADMIN_PORT=str(admin),
                RISK_FEED_GRPC_URL=f'http://127.0.0.1:{feed}', MARK_STALE_MS='3600000',
                MGMT_ADDR=f'127.0.0.1:{management}')
     probe = Request(f'http://127.0.0.1:{management}/mgmt/v1/mark-prices',
@@ -53,11 +53,15 @@ def exercise(root, env, sql, provider, messages, private):
     env.launch('gateway', **common, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
+    second = f'127.0.0.1:{free_ports(1)[0]}'
+    env.launch('gateway', **common, GATEWAY_ADDR=second, GATEWAY_ID='8',
+               GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
+               GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
     base = 'http://' + env.public
-    for addr in [env.internal, env.public]:
+    for addr in [env.internal, env.public, second]:
         wait(lambda: http.open('http://' + addr + '/health', timeout=1).status == 200)
 
-    def call(method, path, data=None, token=None, expected=200, device=None, operation=None, signed=None):
+    def call(method, path, data=None, token=None, expected=200, device=None, operation=None, signed=None, alternate=False):
         headers = {'Content-Type': 'application/json', 'X-Real-IP': '192.0.2.9'}
         if signed:
             headers.update(signed)
@@ -67,7 +71,7 @@ def exercise(root, env, sql, provider, messages, private):
             headers['User-Agent'] = device
         if token:
             headers['Authorization'] = 'Bearer ' + token
-        req = Request(base + '/api/pri/v1/' + path, method=method, headers=headers,
+        req = Request(("http://" + second if alternate else base) + '/api/pri/v1/' + path, method=method, headers=headers,
                       data=None if data is None else json.dumps(data).encode())
         try:
             res = http.open(req, timeout=10)
@@ -121,6 +125,7 @@ def exercise(root, env, sql, provider, messages, private):
                      str(other['user']['id'])) == '2')
     print('First funded REST and WebSocket orders passed', flush=True)
     public_keys.verify(root, call, token, other["token"], credentials["password"], order, int(env.public.split(":")[1]), sql)
+    child_token = trading_directory.verify(call, sql, uid, token, other['token'], int(second.split(':')[1]), order)
     login = dict(login='ALICE', password=credentials['password'])
     other_session = call('POST', 'auth/login', login)
     sessions = call('GET', 'auth/sessions', token=token)['sessions']
@@ -146,6 +151,7 @@ def exercise(root, env, sql, provider, messages, private):
     print('Idempotent registration, session isolation and live WS revocation passed', flush=True)
     new = dict(credentials, password='Replaced-Secret-013!')
     call('PATCH', 'user/password', dict(current_password=credentials['password'], new_password=new['password']), token)
+    call('POST', 'auth/refresh', token=child_token, expected=401)
     call('POST', 'auth/login', credentials, expected=401)
     call('POST', 'auth/refresh', token=token, expected=401)
     fresh = call('POST', 'auth/login', new)

@@ -167,11 +167,6 @@ impl PgWriteLanes {
         self.lanes.iter().map(PgWriteBatch::skipped).sum()
     }
 
-    /// Orders stored without their client order id, all lanes.
-    pub fn coid_conflicts(&self) -> u64 {
-        self.lanes.iter().map(|lane| lane.coid_conflicts).sum()
-    }
-
     /// Trade frames whose (symbol, trade_id) already held another trade, all lanes.
     pub fn trade_id_collisions(&self) -> u64 {
         self.lanes.iter().map(|lane| lane.trade_id_collisions).sum()

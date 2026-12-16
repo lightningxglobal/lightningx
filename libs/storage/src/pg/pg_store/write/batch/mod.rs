@@ -45,9 +45,6 @@ pub struct PgWriteBatch {
     /// Huge forward jumps (publisher restarted with a fresh clock-seeded
     /// sequence) — informational, not data loss.
     pub publisher_restarts: u64,
-    /// Orders stored without their client order id because another order
-    /// already held it (committed flushes only).
-    pub coid_conflicts: u64,
     /// Fill frames whose fill passed the order's quantity, stored clamped
     /// to the quantity (committed flushes only). Nonzero = a publisher bug.
     pub fill_clamps: u64,
@@ -143,12 +140,10 @@ impl PgWriteBatch {
         let mut tx = pool.begin().await?;
         let mut total = 0;
 
-        let mut coid_conflicts = 0;
         let mut fill_clamps = 0;
         if !self.upserts.is_empty() {
-            let (rows, conflicts, clamped) = flush_upserts(&mut *tx, &self.upserts).await?;
+            let (rows, clamped) = flush_upserts(&mut *tx, &self.upserts).await?;
             total += rows;
-            coid_conflicts = conflicts;
             fill_clamps += clamped;
         }
         if !self.fills.is_empty() {
@@ -207,10 +202,6 @@ impl PgWriteBatch {
             flush_checkpoints(&mut tx, &self.pending_max_seq, self.lane).await?;
         }
         tx.commit().await?;
-        if coid_conflicts > 0 {
-            self.coid_conflicts += coid_conflicts;
-            warn_coid_conflicts(self.coid_conflicts);
-        }
         if trade_id_collisions > 0 {
             self.trade_id_collisions += trade_id_collisions;
             tracing::error!(
@@ -250,26 +241,6 @@ impl PgWriteBatch {
         self.pending_funding = None;
 
         Ok(total)
-    }
-}
-
-/// At most one warning per 10 s for client order id conflicts.
-fn warn_coid_conflicts(total: u64) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let last = LAST.load(Ordering::Relaxed);
-    if now >= last + 10
-        && LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        tracing::warn!(
-            total,
-            "orders stored without their client order id: another order already holds it"
-        );
     }
 }
 

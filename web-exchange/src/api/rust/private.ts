@@ -149,8 +149,9 @@ class PrivateFeed {
   }
   async place(o: PlaceOrderInput) {
     if (o.reduceOnly || o.clientOrderId.length > 32) throw new Error('Unsupported order')
-    this.live.draft(o)
     const batch = crypto.randomUUID().replaceAll('-', '').slice(0, 16)
+    const live = this.live
+    live.begin()
     const id = await this.send(
       JSON.stringify({
         type: 'place_orders',
@@ -169,9 +170,10 @@ class PrivateFeed {
       }),
       batch,
     ).catch((e: unknown) => {
-      this.live.discard(o.clientOrderId)
+      live.finish(o)
       throw e
     })
+    live.finish(o, id)
     return { exchOrderId: id, clientOrderId: o.clientOrderId }
   }
   async cancel(id: bigint) {

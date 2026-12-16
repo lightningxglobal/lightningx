@@ -21,7 +21,8 @@ it('includes orders missing from PG in cancel-all and refuses an overlapping can
   try {
     sockets[0]!.onmessage({ data: new Uint8Array([1]).buffer })
     const session = feed('jwt')
-    session.live.draft({
+    session.live.begin()
+    session.live.finish({
       clientOrderId: 'a',
       symbol: 'BTC_USDT',
       price: 10000n,
@@ -31,7 +32,7 @@ it('includes orders missing from PG in cancel-all and refuses an overlapping can
       tif: 'TIME_IN_FORCE_GTC',
       priceScale: 2,
       qtyScale: 6,
-    })
+    }, 13n)
     session.live.apply({ id: '13', client: 'a', filled: 0, status: 'open', reason: 0 })
     expect(openRows('jwt', [])).toHaveLength(1)
     const sent = session.cancelAll('BTC_USDT')

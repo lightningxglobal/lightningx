@@ -95,7 +95,7 @@ type Params = Record<string, string | undefined>
 async function page<T>(token: string, name: string, params: Params, cursor: string | null, limit: number, signal?: AbortSignal) {
   const page = cursor ?? '1'
   const q = new URLSearchParams({ page, page_size: String(Math.min(200, limit)) })
-  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== 'all') q.set(k, v)
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && (k === 'client_order_id' || v !== 'all')) q.set(k, v)
   const result = await read<Page<T>>(name + '?' + q, token, undefined, signal)
   const more = BigInt(page) < BigInt(result.total_pages)
   return { items: result.items, next: more ? String(BigInt(page) + 1n) : null, blocked: !more && !!result.total_capped }
@@ -140,10 +140,12 @@ export async function orders(
   return { rows: rows.slice(0, limit), next }
 }
 export async function findOrder(token: string, params: Params, signal?: AbortSignal) {
-  const row = (await orders(token, params, 1, signal)).rows[0]
-  if (!row || (params['client_order_id'] && row.clientOrderId !== params['client_order_id']))
+  const { items, next } = await page<OrderRow>(token, 'orders', params, null, 2, signal)
+  if (items.length > 1 || next) throw new Error('Multiple orders share this client ID. Check order history.')
+  const row = items[0]
+  if (!row || (params['client_order_id'] && row.client_order_id !== params['client_order_id']))
     throw new Error('Order pending confirmation')
-  return row
+  return orderView(row)
 }
 export async function fills(
   token: string,

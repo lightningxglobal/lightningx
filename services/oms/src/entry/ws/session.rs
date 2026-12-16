@@ -187,7 +187,7 @@ pub async fn read_conn_loop(
                             };
                             let was_subscribed = !session.subscribed.is_empty();
                             if let Some(reply) = handle_client_message(
-                                msg, &mut session, &state, &reply_sender, None, None,
+                                msg, &mut session, &state, &reply_sender, None,
                             ).await {
                                 if !enqueue_inline_reply(&personal_tx, reply).await {
                                     break 'conn;
@@ -213,7 +213,7 @@ pub async fn read_conn_loop(
                                 None => continue 'conn,
                             };
                             if let Some(reply) = handle_client_message(
-                                msg, &mut session, &state, &reply_sender, None, None,
+                                msg, &mut session, &state, &reply_sender, None,
                             ).await {
                                 if !enqueue_inline_reply(&personal_tx, reply).await {
                                     break 'conn;

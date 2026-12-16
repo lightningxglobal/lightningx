@@ -1,5 +1,5 @@
 use super::*;
-use crate::entry::order_input::{Amount, CheckedOrder, PlaceOrderInput};
+use crate::entry::order_input::{Amount, PlaceOrderInput};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use lightning_model::OrderReason;
 
@@ -282,42 +282,6 @@ fn order_body(order: &DbOrder) -> axum::response::Response {
         .into_response()
 }
 
-/// Whether a stored order has the content of a repeated request: same
-/// symbol, side, type, time in force, flags, quantity, and (limit orders)
-/// price. A market order's stored price is its protective cap, so it is
-/// not compared.
-fn same_content(existing: &DbOrder, symbol: &str, order: &CheckedOrder) -> bool {
-    existing.symbol == symbol
-        && existing.side == i16::from(order.side.code())
-        && existing.order_type == i16::from(order.terms.order_type.code())
-        && existing.time_in_force == i16::from(order.terms.time_in_force.code())
-        && existing.flags == i16::from(order.terms.flags.0)
-        && existing.quantity_atoms == order.qty.atoms()
-        && (order.terms.order_type == lightning_model::OrderType::Market
-            || existing.price_atoms == order.price.map(|p| p.atoms()))
-}
-
-/// The open order Redis maps `client_order_id` to. `Ok(None)`: no live
-/// entry (never used, or the order closed and Redis dropped it). `Err`:
-/// Redis could not be read; the caller must not treat the id as new.
-async fn live_client_order(
-    conn: &mut crate::entry::rest::RedisConn,
-    user_id: i64,
-    client_order_id: &str,
-) -> anyhow::Result<Option<DbOrder>> {
-    use redis::AsyncCommands;
-    let prior: Option<i64> = conn
-        .hget(
-            lightning_storage::redis_store::key_user_coid(user_id),
-            client_order_id,
-        )
-        .await?;
-    match prior {
-        Some(id) => lightning_storage::redis_store::get_order(conn, id, user_id).await,
-        None => Ok(None),
-    }
-}
-
 /// POST /api/orders. A refusal before the order id is a 4xx/503 with the
 /// reason (see `order_refused`); once the order has an id the answer is
 /// 200 with the order (`order_json`), whatever its status.
@@ -360,43 +324,6 @@ pub(crate) async fn handle_place_order(
         return order_refused(OrderReason::InstrumentNotTrading);
     }
     let fixed_shape = order.shape;
-
-    // Idempotent client order ids: Redis holds the ids of OPEN orders only
-    // (its memory stays bounded); a miss is checked in PG, whose unique
-    // (user_id, client_order_id) index makes it one indexed lookup and which
-    // keeps closed orders. A known id with the same content answers with
-    // the existing order; with other content it is refused as a duplicate.
-    // A read error fails the request (503, the client retries) instead of
-    // treating the id as new. A retry racing the first insert's persistence
-    // (neither Redis nor PG has it yet) can still execute twice.
-    if let Some(client_order_id) = order.client_order_id.as_ref().map(|c| c.as_str()) {
-        let live = match s.redis.as_ref() {
-            Some(redis) => live_client_order(&mut redis.clone(), user_id, client_order_id).await,
-            None => Ok(None),
-        };
-        let known = match live {
-            Ok(None) => sqlx::query_as::<_, DbOrder>(
-                "SELECT * FROM orders_readable WHERE user_id=$1 AND client_order_id=$2",
-            )
-            .bind(user_id)
-            .bind(client_order_id)
-            .fetch_optional(s.db.as_ref())
-            .await
-            .map_err(anyhow::Error::from),
-            other => other,
-        };
-        match known {
-            Ok(Some(existing)) if same_content(&existing, &req.symbol, &order) => {
-                return order_body(&existing);
-            }
-            Ok(Some(_)) => return order_refused(OrderReason::DuplicateClientOrderId),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!("client order id check failed for user={user_id}: {e}");
-                return order_refused(OrderReason::SystemBusy);
-            }
-        }
-    }
 
     if let Err(reason) = s.catalog.check(
         &req.symbol, order.shape.price_ticks, order.shape.quantity_lots, req.reduce_only,
@@ -503,18 +430,6 @@ pub(crate) async fn handle_place_order(
     // collide regardless of the Postgres sequence value.
     let rest_order_id = s.next_order_id.fetch_add(1, Ordering::Relaxed) as i64;
     let db_order_id = rest_order_id;
-    // Split mode: the owning worker's dedupe map learns this order as soon
-    // as it has an id (before any await), so a WS repeat of the id is
-    // answered with it. If the order is refused later, the note names a
-    // rejected order, as a REST repeat answered from Redis / PG would.
-    if let Some(coid) = order.client_order_id {
-        s.admission_inboxes.note(
-            user_id,
-            coid,
-            crate::entry::admissions::OrderContent::of(&req.symbol, &order),
-            db_order_id as u64,
-        );
-    }
 
     // Build the DbOrder shape clients expect directly from the request —
     // PG INSERT is removed from the hot path. The row will be INSERT'd
@@ -921,22 +836,6 @@ mod client_order_id_tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    async fn try_redis() -> Option<RedisConn> {
-        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".into());
-        let client = redis::Client::open(url).ok()?;
-        let mut conn = client.get_multiplexed_async_connection().await.ok()?;
-        let _: String = redis::cmd("PING").query_async(&mut conn).await.ok()?;
-        Some(conn)
-    }
-
-    async fn try_pg() -> Option<sqlx::PgPool> {
-        let url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://user:password@localhost:5432/mydb".to_string());
-        let pg = lightning_infra::db::create_pool_sized(&url, 2).await.ok()?;
-        lightning_infra::db::run_migrations(&pg).await.ok()?;
-        Some(pg)
-    }
-
     #[tokio::test]
     async fn catalog_rejects_reduce_only_above_the_position_before_submission() {
         let uid = 7;
@@ -984,168 +883,23 @@ mod client_order_id_tests {
         assert_eq!(response.await.unwrap().status(), StatusCode::OK);
     }
 
-    /// The order closed and Redis dropped its client id entry: a retry is
-    /// answered from PG with the existing order, never placed again.
     #[tokio::test]
-    async fn retry_of_a_closed_order_is_answered_from_pg() {
-        let (Some(pg), Some(redis)) = (try_pg().await, try_redis().await) else {
-            println!("skip: no PostgreSQL or Redis");
-            return;
-        };
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let uid: i64 = sqlx::query_scalar(
-            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
-        )
-        .bind(format!("rest_coid_{nanos}@lightning.test"))
-        .fetch_one(&pg)
-        .await
-        .unwrap();
-        let order_id = 960_000_000_000 + uid;
-        sqlx::query(
-            "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
-                                 price_atoms, quantity_atoms, filled_atoms, client_order_id)
-             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 1, 1, 1, 1, 4, $3, 1000000, 1000000, 'K')",
-        )
-        .bind(order_id)
-        .bind(uid)
-        .bind(50_000 * ONE_USDT)
-        .execute(&pg)
-        .await
-        .unwrap();
-        let state = AppState {
-            catalog: crate::catalog::tests::view("HALTED"),
-            db: Arc::new(pg.clone()),
-            redis: Some(redis),
-            ..crate::entry::rest::test_state(uid)
-        };
-        state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
-
-        let response = place_with_client_id(&state, uid, "K").await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            body(response).await["order_id"],
-            json!(order_id.to_string())
-        );
-        assert!(
-            state.aeron_cmd_tx.is_empty(),
-            "no second order"
-        );
-
-        // The same id with other content is a duplicate, not the order.
-        let other = PlaceOrderRequest {
-            quantity: Some(json!("0.02")),
-            ..request("K")
-        };
-        let response = place_request(&state, uid, other).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body(response).await,
-            json!({"error": "duplicate_client_order_id", "reason": "duplicate_client_order_id"}),
-        );
-        assert!(
-            state.aeron_cmd_tx.is_empty(),
-            "no second order"
-        );
-
-        for sql in [
-            "DELETE FROM orders WHERE user_id = $1",
-            "DELETE FROM users WHERE id = $1",
-        ] {
-            let _ = sqlx::query(sql).bind(uid).execute(&pg).await;
-        }
-    }
-
-    /// Redis cannot be read: the id is not known to be new, so the request
-    /// fails with 503 for the client to retry, and nothing is placed.
-    #[tokio::test]
-    async fn redis_error_is_503_and_places_nothing() {
-        let Some(mut redis) = try_redis().await else {
-            println!("skip: no Redis");
-            return;
-        };
-        let uid = 961_001;
-        // HGET on a string key fails with WRONGTYPE.
-        let key = lightning_storage::redis_store::key_user_coid(uid);
-        let _: () = redis::AsyncCommands::set(&mut redis, &key, "not a hash")
-            .await
-            .unwrap();
-        let state = AppState {
-            redis: Some(redis.clone()),
-            ..crate::entry::rest::test_state(uid)
-        };
-        state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
-
-        let response = place_with_client_id(&state, uid, "K").await.unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(state.aeron_cmd_tx.is_empty());
-        let _: () = redis::AsyncCommands::del(&mut redis, &key).await.unwrap();
-    }
-
-    /// Split mode: an order REST admits with a client order id is posted
-    /// to the owning worker's map, so a WS repeat in the same uptime is
-    /// answered with it instead of placed again.
-    #[tokio::test]
-    async fn rest_admission_reaches_the_worker_map() {
-        let Some(pg) = try_pg().await else {
-            println!("skip: no PostgreSQL");
-            return;
-        };
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let uid: i64 = sqlx::query_scalar(
-            "INSERT INTO users (email, password_hash) VALUES ($1, 'x') RETURNING id",
-        )
-        .bind(format!("rest_to_ws_{nanos}@lightning.test"))
-        .fetch_one(&pg)
-        .await
-        .unwrap();
-        let state = AppState {
-            db: Arc::new(pg),
-            ..crate::entry::rest::test_state(uid)
-        };
-        state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
-        let inboxes = state.admission_inboxes.install(2, 8, |_| 1);
-
-        let placed = body(place_with_client_id(&state, uid, "R").await.unwrap()).await;
-        let order_id: u64 = placed["order_id"].as_str().unwrap().parse().unwrap();
-        let mut worker = crate::entry::admissions::Admissions::new(8);
-        worker.absorb(&inboxes[1]);
-        let order = crate::entry::order_input::check_order(
-            &request("R").input(),
-            lightning_model::OrderSource::ApiWs,
-        )
-        .unwrap();
-        let content = crate::entry::admissions::OrderContent::of("BTC_USDT", &order);
-        let coid = lightning_model::ClientOrderId::parse("R").unwrap();
-        assert_eq!(
-            worker.seen(uid, coid, &content),
-            crate::entry::admissions::Seen::Same(order_id)
-        );
-        assert!(inboxes[0].is_empty(), "only the owning worker is told");
-    }
-
-    /// PostgreSQL cannot be read: 503, nothing placed.
-    #[tokio::test]
-    async fn pg_error_is_503_and_places_nothing() {
+    async fn rest_repeated_client_id_creates_independent_orders_without_storage_reads() {
         let uid = 961_002;
-        let unreachable = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_millis(200))
-            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
-            .unwrap();
-        let state = AppState {
-            db: Arc::new(unreachable),
-            ..crate::entry::rest::test_state(uid)
-        };
+        let state = crate::entry::rest::test_state(uid);
         state.risk_engine.initialize_account(uid, 1_000 * ONE_USDT);
-
-        let response = place_with_client_id(&state, uid, "K").await.unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(state.aeron_cmd_tx.is_empty());
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let mut response = place_with_client_id(&state, uid, "K");
+            tokio::select! {
+                biased;
+                early = &mut response => panic!("unexpected refusal: {}", body(early.unwrap()).await),
+                _ = super::margin_tests::accept_submitted(&state, uid) => {}
+            }
+            let order = body(response.await.unwrap()).await;
+            assert_eq!(order["client_order_id"], "K");
+            assert!(ids.insert(order["order_id"].as_str().unwrap().to_owned()));
+        }
     }
 }
 

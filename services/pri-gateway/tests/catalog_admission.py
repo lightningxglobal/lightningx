@@ -47,7 +47,7 @@ def run(stack, root):
     request(url + "halt", None, env.token, "POST")
     wait(lambda: order() == 400)
     request(base + "/api/pri/v1/orders", {}, None, "POST", expected=401)
-    assert order(client_order_id="retry") == 502
+    assert order(client_order_id="retry") == 400
     assert order(reduce_only=True) == 400
     docker("stop", "-t", "1", env.rp)
     request(url + "close-only", None, env.token, "POST")

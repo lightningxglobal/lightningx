@@ -5,25 +5,40 @@ import { fixed } from './protocol'
 
 type Event = ReturnType<typeof orderEvent>
 export class LiveOrders {
-  private drafts = new Map<string, PlaceOrderInput>()
+  private drafts = new Map<bigint, PlaceOrderInput>()
   private live = new Map<bigint, OrderView>()
   private terminal = new Set<bigint>()
-  draft(input: PlaceOrderInput) {
-    this.drafts.set(input.clientOrderId, input)
+  private early = new Map<bigint, Event>()
+  private inFlight = 0
+
+  // A private update can arrive before the batch ACK identifies our order.
+  begin() {
+    this.inFlight++
   }
-  discard(client: string) {
-    this.drafts.delete(client)
+  finish(input: PlaceOrderInput, id?: bigint) {
+    if (id !== undefined && !this.terminal.has(id)) {
+      this.drafts.set(id, input)
+      const update = this.early.get(id)
+      this.early.delete(id)
+      if (update) this.apply(update)
+    }
+    if (--this.inFlight === 0) this.early.clear()
   }
   apply(e: Event) {
     const id = BigInt(e.id)
-    const draft = this.drafts.get(e.client)
+    const draft = this.drafts.get(id)
     if (['canceled', 'filled', 'rejected'].includes(e.status)) {
-      this.discard(e.client)
+      this.drafts.delete(id)
+      this.early.delete(id)
       this.live.delete(id)
       if (id > 0n) this.terminal.add(id)
       return
     }
-    if (!draft || this.terminal.has(id)) return
+    if (this.terminal.has(id)) return
+    if (!draft) {
+      if (this.inFlight && id > 0n && (this.early.get(id)?.filled ?? 0) <= e.filled) this.early.set(id, e)
+      return
+    }
     const filled = fixed(e.filled, draft.qtyScale)
     if ((this.live.get(id)?.filledQty ?? 0n) > filled) return
     this.live.set(id, {

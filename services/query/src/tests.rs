@@ -1019,15 +1019,46 @@ async fn orders_order_id_selects_one_and_hides_others() {
     let (a, b) = (user(&pg, "ida").await, user(&pg, "idb").await);
     let base = 973_000_000_000 + a * 10;
     let (mine, also_mine, theirs) = (base, base + 1, base + 2);
+    let labelled = |id, user, status, filled| {
+        let mut row = payload(id, user, 1, status, 0, filled);
+        row.client_order_id = pack_str("all");
+        row.client_order_id_len = 3;
+        PersistFrame::order_upsert_v2(row)
+    };
     write(
         &pg,
         &[
-            upsert(mine, a, 1, 2, 0, 0),
-            upsert(also_mine, a, 2, 4, 0, 1_000_000),
-            upsert(theirs, b, 1, 2, 0, 0),
+            labelled(mine, a, 2, 0),
+            labelled(also_mine, a, 4, 1_000_000),
+            labelled(theirs, b, 2, 0),
+            upsert(base + 3, a, 1, 2, 0, 0),
         ],
     )
     .await;
+
+    for (page, expected) in [(1, also_mine), (2, mine)] {
+        let state = State(AppState {
+            units: Default::default(),
+            db: Arc::new(pg.clone()),
+            revocations: None,
+        });
+        let query = OrderQuery {
+            client_order_id: Some("all".into()),
+            start_ms: None,
+            end_ms: None,
+            symbol: None,
+            status: None,
+            order_id: None,
+            paging: PageParams {
+                page: Some(page.to_string()),
+                page_size: Some("1".into()),
+                limit: None,
+            },
+        };
+        let body = body_of(handle_orders(state, bearer(a), Ok(Query(query))).await).await;
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["items"][0]["order_id"], expected.to_string());
+    }
 
     let (status, body) = orders(&pg, a, None, Some(&mine.to_string())).await;
     assert_eq!(status, StatusCode::OK);

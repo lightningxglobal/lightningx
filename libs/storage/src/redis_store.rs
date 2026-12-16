@@ -11,7 +11,6 @@
 //! - `HASH acct:{user_id}:{asset}` — fields: balance, frozen,
 //!   balance_atoms, frozen_atoms.
 //! - `SET user_assets:{user_id}` — assets a user holds (for HMGET fanout).
-//! - `HASH user_coid:{user_id}` — `client_order_id → order_id` (idempotency).
 //!
 //! The data model is HASH-per-record (not JSON blobs) so writers can use
 //! field-level atomic ops like `HINCRBYFLOAT` for balance/frozen, and so
@@ -126,9 +125,6 @@ pub fn key_account(user_id: i64, asset: &str) -> String {
 }
 pub fn key_user_assets(user_id: i64) -> String {
     format!("user_assets:{user_id}")
-}
-pub fn key_user_coid(user_id: i64) -> String {
-    format!("user_coid:{user_id}")
 }
 
 /// Fields of `HASH order:{id}`, every value a decimal string: the columns
@@ -371,7 +367,6 @@ async fn apply_order_upsert_v2(
         );
         return Ok(());
     };
-    let coid = payload_client_order_id(p);
     let instrument_id = p.instrument_id;
     let Some(symbol) = lightning_transport::wire::instruments::symbol_string(instrument_id) else {
         tracing::warn!("apply_order_upsert_v2: unknown instrument id {instrument_id} for id {id} — dropping");
@@ -385,24 +380,19 @@ async fn apply_order_upsert_v2(
         pipe.del(key_order(id)).ignore();
         pipe.srem(KEY_ACTIVE_ORDERS, id).ignore();
         pipe.srem(key_user_orders(user_id), id).ignore();
-        if let Some(c) = coid {
-            pipe.hdel(key_user_coid(user_id), c).ignore();
-        }
         pipe.query_async::<()>(conn).await?;
         return Ok(());
     }
     // One round trip: the script skips an order whose close overtook
     // this frame (see `key_order_closed`), else writes the hash, both
-    // open-order sets and the client order id. EVALSHA; reloaded by
+    // open-order sets. EVALSHA; reloaded by
     // `invoke_async` after NOSCRIPT.
     let mut invocation = live_upsert_script().key(key_order_closed(id));
     invocation
         .key(key_order(id))
         .key(KEY_ACTIVE_ORDERS)
         .key(key_user_orders(user_id))
-        .key(key_user_coid(user_id))
-        .arg(id)
-        .arg(coid.unwrap_or(""));
+        .arg(id);
     for (field, value) in order_hash_fields(p, &symbol, created_at_ms) {
         invocation.arg(field).arg(value);
     }
@@ -411,46 +401,31 @@ async fn apply_order_upsert_v2(
 }
 
 /// Live order upsert as one script. KEYS: closed marker, order hash,
-/// active-orders set, user's open-order set, user's client-order-id
-/// hash. ARGV: id, client order id ("" = none), then hash field/value
-/// pairs.
+/// active-orders set and user's open-order set. ARGV: id, then field/value pairs.
 fn live_upsert_script() -> &'static redis::Script {
     static SCRIPT: std::sync::OnceLock<redis::Script> = std::sync::OnceLock::new();
     SCRIPT.get_or_init(|| {
         redis::Script::new(
             r#"
             if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-            redis.call('HSET', KEYS[2], unpack(ARGV, 3))
+            redis.call('HSET', KEYS[2], unpack(ARGV, 2))
             redis.call('SADD', KEYS[3], ARGV[1])
             redis.call('SADD', KEYS[4], ARGV[1])
-            if ARGV[2] ~= '' then redis.call('HSET', KEYS[5], ARGV[2], ARGV[1]) end
             return 1
             "#,
         )
     })
 }
 
-/// Remove a closed order from Redis: its HASH, the open-order sets and the
-/// client-order-id index. Its PG row stays (order rows are permanent).
+/// Remove only this exchange order from the open-order cache.
 async fn drop_order(conn: &mut redis::aio::MultiplexedConnection, id: i64) -> anyhow::Result<()> {
-    // Read user_id + client_order_id so we can clean per-user indices too.
-    let pre: (Option<String>, Option<String>) = redis::pipe()
-        .hget(key_order(id), "user_id")
-        .hget(key_order(id), "client_order_id")
-        .query_async(conn)
-        .await
-        .unwrap_or((None, None));
-    let user_id: Option<i64> = pre.0.and_then(|s| s.parse().ok());
-    let coid: Option<String> = pre.1.filter(|s| !s.is_empty());
+    let user_id: Option<i64> = conn.hget(key_order(id), "user_id").await?;
 
     let mut pipe = redis::pipe();
     pipe.del(key_order(id)).ignore();
     pipe.srem(KEY_ACTIVE_ORDERS, id).ignore();
     if let Some(uid) = user_id {
         pipe.srem(key_user_orders(uid), id).ignore();
-        if let Some(c) = coid {
-            pipe.hdel(key_user_coid(uid), c).ignore();
-        }
     }
     pipe.query_async::<()>(conn).await?;
     Ok(())
@@ -505,7 +480,6 @@ async fn apply_order_fill(
 pub struct HydrateStats {
     pub orders: u64,
     pub accounts: u64,
-    pub user_coids: u64,
 }
 
 /// Cold-load active orders + all accounts from PG into Redis.
@@ -539,7 +513,6 @@ pub async fn hydrate_from_pg(
                 );
                 continue;
             };
-            let coid = payload_client_order_id(&payload);
             pipe.hset_multiple(
                 key_order(row.id),
                 &order_hash_fields(&payload, &row.symbol, row.updated_at.timestamp_millis()),
@@ -547,10 +520,6 @@ pub async fn hydrate_from_pg(
             .ignore();
             pipe.sadd(KEY_ACTIVE_ORDERS, row.id).ignore();
             pipe.sadd(key_user_orders(row.user_id), row.id).ignore();
-            if let Some(c) = coid {
-                pipe.hset(key_user_coid(row.user_id), c, row.id).ignore();
-                stats.user_coids += 1;
-            }
             hydrated += 1;
         }
         pipe.query_async::<()>(conn).await?;
@@ -802,7 +771,6 @@ pub async fn purge_all(conn: &mut redis::aio::MultiplexedConnection) -> anyhow::
     }
     for uid in &user_id_list {
         pipe.del(key_user_orders(*uid)).ignore();
-        pipe.del(key_user_coid(*uid)).ignore();
         pipe.del(key_user_assets(*uid)).ignore();
     }
     pipe.query_async::<()>(conn).await?;
@@ -998,7 +966,6 @@ mod tests {
         assert_eq!(key_user_orders(7), "user_orders:7");
         assert_eq!(key_account(7, "USDT"), "acct:7:USDT");
         assert_eq!(key_user_assets(7), "user_assets:7");
-        assert_eq!(key_user_coid(7), "user_coid:7");
     }
 
     fn hash(pairs: &[(&str, &str)]) -> HashMap<String, String> {

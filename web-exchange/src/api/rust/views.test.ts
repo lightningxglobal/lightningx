@@ -1,5 +1,5 @@
 import { it, expect, vi } from 'vitest'
-import { orderView, historyFills, accountBalance } from './views'
+import { findOrder, orderView, historyFills, accountBalance } from './views'
 vi.hoisted(() => vi.stubEnv('VITE_BACKEND', 'rust'))
 it('preserves large order IDs and scales partial BTC quantities', async () => {
   vi.stubGlobal('fetch', async () =>
@@ -29,6 +29,18 @@ it('preserves large order IDs and scales partial BTC quantities', async () => {
       client_order_id: null,
     }),
   ).toMatchObject({ exchOrderId: 9007199254740993n, remainingQty: 500n, price: 10120n, status: 'ORDER_STATUS_PARTIALLY_FILLED' })
+})
+it('keeps the literal client label all and refuses an ambiguous single-order lookup', async () => {
+  const row = {
+    client_order_id: 'all', symbol: 'BTC_USDT', status: 'open', price: '100',
+    quantity: '1', filled_quantity: '0', type: 'limit', side: 'buy', time_in_force: 'gtc', created_at: 123,
+  }
+  const read = vi.fn(async () => Response.json({
+    items: ['8', '7'].map(order_id => ({ ...row, order_id })), total_pages: 1,
+  }))
+  vi.stubGlobal('fetch', read)
+  await expect(findOrder('token', { client_order_id: 'all' })).rejects.toThrow('Multiple orders')
+  expect(read).toHaveBeenCalledWith(expect.stringContaining('client_order_id=all'), expect.anything())
 })
 it('applies fill filters before pagination', async () => {
   const read = vi.fn(async () => Response.json({ items: [], total_pages: 2 }))

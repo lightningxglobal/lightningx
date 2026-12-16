@@ -193,6 +193,24 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
         recovered = await connect(9, 5, ["orders"])
         http(8, 5, "DELETE", f"?order_id={oid}")
         assert (await expect(recovered, 6))[9] == 5
+        # Reuse a pre-restart label over HTTP and WS. Cancel one order at a time.
+        repeat = order("after-gateway-loss")
+        rest_id = int(http(8, 5, "POST", body=repeat)["order_id"])
+        opened = await expect(recovered, 6)
+        assert opened[9] == 2 and int.from_bytes(opened[1:9], "little") == rest_id
+        await recovered.send(json.dumps(dict(type="place_order", **repeat)))
+        ack, opened = sorted([await asyncio.wait_for(recovered.recv(), 3) for _ in range(2)])
+        assert ack[0] == 5 and opened[0] == 6 and opened[9] == 2
+        ws_id = int.from_bytes(opened[1:9], "little")
+        assert len({oid, rest_id, ws_id}) == 3
+        for target in (rest_id, ws_id):
+            http(8, 5, "DELETE", f"?order_id={target}")
+            canceled = await expect(recovered, 6)
+            assert canceled[9] == 5 and int.from_bytes(canceled[1:9], "little") == target
+        wait_for(lambda: sql("SELECT count(*) FROM orders_recent WHERE user_id=5 AND status=5 "
+                             "AND client_order_id='after-gateway-loss'") == "3",
+                 "three independent orders with the same client label", children)
+        print("Verified repeated client IDs across HTTP, WS and owner restart")
         await subscribe(other, "subscribe", ["orders"])
         issued = http(9, 6, "POST", body=order("second-shard"))
         assert (await expect(other, 6))[9] == 2

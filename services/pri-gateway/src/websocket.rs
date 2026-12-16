@@ -255,8 +255,8 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                         gate.binary(&frame.payload)
                                     }
                                 }) {
-                                    tx.send(ws_sbe::encode_order_rejected(
-                                        lightning_model::OrderReason::InstrumentNotTrading, None,
+                                    tx.send(crate::catalog::rejection(
+                                        &frame.payload, frame.opcode == OpCode::Text,
                                     ).into()).await?;
                                     continue;
                                 }

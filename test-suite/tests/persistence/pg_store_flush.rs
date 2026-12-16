@@ -820,12 +820,8 @@ async fn first_event_insert_lands_terminal() {
     cleanup(&pg, user_id).await;
 }
 
-/// A second order with a client order id another order already holds must
-/// not stop the lane: the unique (user_id, client_order_id) index would
-/// fail every retry of the batch forever. The newcomer is stored without
-/// a client id, counted, and the lane and its checkpoint move on.
 #[tokio::test]
-async fn duplicate_client_order_id_does_not_wedge_the_lane() {
+async fn repeated_client_ids_survive_within_and_across_batches() {
     let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");
         return;
@@ -867,7 +863,6 @@ async fn duplicate_client_order_id_does_not_wedge_the_lane() {
         .flush(&pg)
         .await
         .expect("a duplicate client id must not fail the flush");
-    assert_eq!(batch.coid_conflicts, 2);
 
     let coids: Vec<(i64, Option<String>)> =
         sqlx::query_as("SELECT id, client_order_id FROM orders WHERE user_id = $1 ORDER BY id")
@@ -879,15 +874,15 @@ async fn duplicate_client_order_id_does_not_wedge_the_lane() {
         coids,
         vec![
             (first, Some("K".into())),
-            (second, None),
+            (second, Some("K".into())),
             (third, Some("K2".into())),
-            (fourth, None),
+            (fourth, Some("K2".into())),
         ]
     );
 
     // The lane keeps going and the checkpoint follows.
     assert!(batch.push(&with_coid(fifth, "K3", 5)));
-    batch.flush(&pg).await.expect("flush after the conflict");
+    batch.flush(&pg).await.expect("flush after reuse");
     let checkpoint: i64 =
         sqlx::query_scalar("SELECT last_seq FROM persist_checkpoints WHERE publisher_id = $1")
             .bind(i32::from(PUBLISHER))
@@ -904,7 +899,7 @@ async fn duplicate_client_order_id_does_not_wedge_the_lane() {
 }
 
 #[tokio::test]
-async fn recent_client_id_blocks_only_another_order_of_the_same_user() {
+async fn reused_client_id_survives_replay_and_account_boundaries() {
     let Some(pg) = try_pg().await else {
         eprintln!("skip: no PG");
         return;
@@ -924,12 +919,10 @@ async fn recent_client_id_blocks_only_another_order_of_the_same_user() {
 
     assert!(batch.push(&frame(original, owner)));
     batch.flush(&pg).await.unwrap();
-    assert_eq!(batch.coid_conflicts, 0);
 
     assert!(batch.push(&frame(duplicate, owner)));
     assert!(batch.push(&frame(independent, other)));
     batch.flush(&pg).await.unwrap();
-    assert_eq!(batch.coid_conflicts, 1);
     let rows: Vec<(i64, i16, Option<String>)> = sqlx::query_as(
         "SELECT id, status, client_order_id FROM orders WHERE user_id IN ($1, $2) ORDER BY id",
     )
@@ -942,7 +935,7 @@ async fn recent_client_id_blocks_only_another_order_of_the_same_user() {
         rows,
         vec![
             (original, CANCELED.into(), Some("K".into())),
-            (duplicate, OPEN.into(), None),
+            (duplicate, OPEN.into(), Some("K".into())),
             (independent, OPEN.into(), Some("K".into())),
         ]
     );

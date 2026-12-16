@@ -32,7 +32,7 @@
 
 | 层 | 表 | 放什么 | 分区 | 主键 / 唯一 |
 |---|---|---|---|---|
-| 活跃 | `orders_active` | status 非终态（挂单、部分成交、条件单未触发等） | HASH(`user_id`) 16 个 | PK `(user_id, id)`；`(user_id, client_order_id)` 局部唯一；每分区另建 `(id)` 索引（兼容 V2 状态帧） |
+| 活跃 | `orders_active` | status 非终态（挂单、部分成交、条件单未触发等） | HASH(`user_id`) 16 个 | PK `(user_id, id)`；`(user_id, client_order_id)` 非唯一部分索引；每分区另建 `(id)` 索引（兼容 V2 状态帧） |
 | 近期 | `orders_recent` | 终态、结束不到 7 天 | HASH(`user_id`) 16 个 | 同上，另加结束时间 `closed_at` |
 | 归档 | `orders_archive` | 终态、结束超过 7 天，只追加 | RANGE(`closed_at`) 按月（默认） | PK `(closed_at, user_id, id)`；不再保证跨分区唯一，因为行只从近期表挪来 |
 | 近期 | `trades_recent` | 产生不到 7 天 | HASH(`instrument_id`) 8 个 | 不变 `(instrument_id, trade_id)` |
@@ -49,7 +49,7 @@
 ## 3. 验证（一次性 PG16，4 个哈希分区、10 万行）
 
 - 哈希分区 + 主键 `(user_id, id)` 建表成功；`INSERT … ON CONFLICT (user_id, id) DO UPDATE` 正常。
-- `(user_id, client_order_id)` 唯一索引在分区表上可建（含分区键），重复的 `client_order_id` 被库拒绝，行为与现在相同。
+- 迁移 065 将活跃和近期订单的 `(user_id, client_order_id)` 索引改为非唯一索引。客户号可重复，撤单和重放按交易所订单号定位。
 - 只给订单号的 `UPDATE … WHERE id = 77`：对每个分区各走一次 `id` 索引，没有全表扫描（V2 兼容路径）。
 - PG 哈希分区用自己的哈希函数，与 OMS 的 `user_id % 分片数` 不一致（实测只有 26% 的行相同）：分区与 OMS 分片不对齐，不做对齐。
 - 分区键是表达式（`user_id % N`）同时带主键：PG 报 `unsupported PRIMARY KEY constraint with partition key definition`，不能用。
@@ -57,7 +57,7 @@
 ## 4. 写入逻辑（pg-writer）
 
 订单：
-1. **插入帧**：终态订单直接写入 `orders_recent`；非终态写入 `orders_active`，写入前 `NOT EXISTS (近期表 (user_id, id))`，防止重放把已结束订单复活。`(user_id, client_order_id)` 冲突仍走 `clear_taken_client_ids`，需同时看活跃表和近期表（归档表不查，见 §5 假设）。
+1. **插入帧**：终态订单直接写入 `orders_recent`；非终态写入 `orders_active`，写入前 `NOT EXISTS (近期表 (user_id, id))`，防止重放把已结束订单复活。客户订单号原样写入，同一用户也可重复使用。
 2. **状态/成交帧（V3，带 `user_id`）**：在活跃表按 `(user_id, id)` 更新；变成终态时，**同一事务里** `DELETE FROM orders_active … RETURNING`，写入 `orders_recent`（带 `closed_at = NOW()`）。在活跃表找不到：近期表里有 → 订单早已结束，忽略；都没有 → 存入 `order_parked_updates`（加 `user_id` 列、按 `(user_id, id)` 找），等插入帧。
 3. **V2 状态帧**（没有 `user_id`，升级过程中混发）：对活跃表各分区按 `id` 探索；找到后同样挪表；找不到的处理同上。
 4. **满 7 天**：定时任务每分钟（可配置）分批把 `orders_recent` 中 `closed_at < NOW() - 7 days` 的行 `INSERT INTO orders_archive … SELECT`，再按同一范围删除，同一事务，每批几千行，避免长事务。

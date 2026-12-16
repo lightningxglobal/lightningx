@@ -48,14 +48,11 @@ fn not_terminal(alias: &str) -> String {
 /// Then apply the status/fill changes that were parked because they
 /// arrived before their insert.
 ///
-/// Returns the rows written, how many rows were stored without their
-/// client order id because another order already holds it (see
-/// [`clear_taken_client_ids`]), and how many parked fills were clamped to
-/// the order's quantity.
+/// Returns affected rows and the number of parked fills clamped to quantity.
 pub(crate) async fn flush_upserts(
     conn: &mut PgConnection,
     rows: &[UpsertRow],
-) -> anyhow::Result<(usize, u64, u64)> {
+) -> anyhow::Result<(usize, u64)> {
     // One row per id — PG's ON CONFLICT DO UPDATE rejects batches that
     // touch the same row twice — and the most advanced state of the batch.
     let keep_idx = dedup_most_advanced_indices(rows, |r| (r.id, r.status, r.filled_atoms));
@@ -99,7 +96,6 @@ pub(crate) async fn flush_upserts(
         coids.push(r.client_order_id.clone());
         createds.push(r.created_at);
     }
-    let coid_conflicts = clear_taken_client_ids(&mut *conn, &ids, &user_ids, &mut coids).await?;
 
     // Finished orders go straight to the recent tier (and leave the active
     // tier if an earlier frame put them there); live ones are upserted into
@@ -192,62 +188,8 @@ pub(crate) async fn flush_upserts(
     let (applied, clamped) = apply_order_changes(&mut *conn, &parked).await?;
     Ok((
         finished.rows_affected() as usize + live.rows_affected() as usize + applied,
-        coid_conflicts,
         clamped,
     ))
-}
-
-/// Drop the client order id of every row whose (user_id, client_order_id)
-/// another order already holds, in PG or earlier in this batch. The unique
-/// index on that pair would otherwise fail the whole batch on every retry
-/// and stop the lane for good. The first holder keeps the id; the
-/// newcomer's order is still stored, without it. Returns how many ids
-/// were dropped.
-async fn clear_taken_client_ids(
-    conn: &mut PgConnection,
-    ids: &[i64],
-    user_ids: &[i64],
-    coids: &mut [Option<String>],
-) -> anyhow::Result<u64> {
-    if coids.iter().all(Option::is_none) {
-        return Ok(0);
-    }
-    // Keep both lookups correlated. Joining the combined tiers can scan
-    // and sort the entire recent history for a single incoming batch.
-    let taken: std::collections::HashSet<i64> = sqlx::query_scalar(
-        "SELECT t.id
-           FROM UNNEST($1::bigint[], $2::bigint[], $3::varchar[]) AS t(id, user_id, coid)
-          WHERE t.coid IS NOT NULL AND EXISTS (
-              SELECT 1 FROM orders_active o
-               WHERE o.user_id = t.user_id AND o.client_order_id = t.coid AND o.id <> t.id
-              UNION ALL
-              SELECT 1 FROM orders_recent o
-               WHERE o.user_id = t.user_id AND o.client_order_id = t.coid AND o.id <> t.id
-          )",
-    )
-    .bind(ids)
-    .bind(user_ids)
-    .bind(&*coids)
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut dropped = 0;
-    for ((id, user_id), coid) in ids.iter().zip(user_ids).zip(coids.iter_mut()) {
-        let Some(c) = coid.as_deref() else { continue };
-        if taken.contains(id) || !seen.insert((*user_id, c.to_owned())) {
-            tracing::debug!(
-                order_id = id,
-                user_id,
-                client_order_id = c,
-                "client order id already taken; stored without it"
-            );
-            *coid = None;
-            dropped += 1;
-        }
-    }
-    Ok(dropped)
 }
 
 /// Apply status/fill changes (fills, cancels, rejections). Only rows that

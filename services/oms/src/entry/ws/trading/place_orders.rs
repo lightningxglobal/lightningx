@@ -6,7 +6,6 @@ pub(super) async fn ws_place_orders(
     session: &mut WsSession,
     state: &AppState,
     user_lock: Option<&crate::gateway_link::UserLock>,
-    mut admissions: Option<&mut crate::entry::admissions::Admissions>,
 ) -> Option<Vec<u8>> {
     // The orders' created_at: when the OMS received the batch.
     let received_ms = crate::runtime::now_ms();
@@ -79,17 +78,6 @@ pub(super) async fn ws_place_orders(
     let mut sbe_results: Vec<(u64, u64, OrderStatus, Option<OrderReason>)> =
         Vec::with_capacity(orders.len());
     let mut validated: Vec<V> = Vec::with_capacity(orders.len());
-    // (entry index, id, content) of the orders to remember once admitted
-    // (split worker dedupe only).
-    let dedupe = admissions.is_some();
-    let mut to_admit: smallvec::SmallVec<
-        [(
-            usize,
-            lightning_model::ClientOrderId,
-            crate::entry::admissions::OrderContent,
-        ); 8],
-    > = smallvec::SmallVec::new();
-
     for order_val in orders.iter() {
         let input = PlaceOrderInput::from_json(order_val);
         let coid_slot = coid_number(&input);
@@ -106,19 +94,6 @@ pub(super) async fn ws_place_orders(
             Ok(order) => order,
             Err((reason, _)) => rej!(reason),
         };
-        let content = crate::entry::admissions::OrderContent::of(&input.symbol, &order);
-        if let (Some(admissions), Some(coid)) = (admissions.as_deref(), order.client_order_id) {
-            use crate::entry::admissions::Seen;
-            match admissions.seen(user_id, coid, &content) {
-                Seen::New => {}
-                // The same order again: its entry names the original.
-                Seen::Same(order_id) => {
-                    sbe_results.push((coid_slot, order_id, OrderStatus::Pending, None));
-                    continue;
-                }
-                Seen::Different => rej!(OrderReason::DuplicateClientOrderId),
-            }
-        }
         let symbol = input.symbol.clone();
         let side = input.side.clone();
         let engine_side = order.side;
@@ -235,9 +210,6 @@ pub(super) async fn ws_place_orders(
             OrderStatus::Rejected,
             Some(OrderReason::SystemBusy),
         ));
-        if let (Some(_), Some(coid)) = (admissions.as_deref(), order.client_order_id) {
-            to_admit.push((sbe_results.len() - 1, coid, content));
-        }
         validated.push(V {
             index: sbe_results.len() - 1,
             coid_slot,
@@ -259,25 +231,8 @@ pub(super) async fn ws_place_orders(
         });
         // Phase 2 + 3: margin reservation + build aeron_batch (no DB on hot path).
         let mut aeron_batch: smallvec::SmallVec<[SbeNewOrder; 32]> = smallvec::SmallVec::new();
-        // Entries of the orders given an id here (a repeat's entry names
-        // an earlier order and is never rolled back).
         let mut fresh: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
-        // Client order ids of the orders admitted so far in this batch:
-        // a later order with one of them is a duplicate. An order
-        // refused before admission leaves its id free.
-        let mut batch_coids: smallvec::SmallVec<[lightning_model::ClientOrderId; 8]> =
-            smallvec::SmallVec::new();
         for mut v in validated {
-            let coid = v.meta.client_order_id.filter(|_| dedupe);
-            if coid.is_some_and(|c| batch_coids.contains(&c)) {
-                sbe_results[v.index] = (
-                    v.coid_slot,
-                    0,
-                    OrderStatus::Rejected,
-                    Some(OrderReason::DuplicateClientOrderId),
-                );
-                continue;
-            }
             // Listed: only orders whose symbol passed try_for_symbol above.
             let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(
                 lightning_transport::unpack_str16(&v.meta.symbol).unwrap_or("BTC_USDT"),
@@ -319,7 +274,6 @@ pub(super) async fn ws_place_orders(
             // Submitted: the engine's answer arrives as ORDER_UPDATE.
             sbe_results[v.index] = (v.coid_slot, order_id, OrderStatus::Pending, None);
             fresh.push(v.index);
-            batch_coids.extend(coid);
             state.pending_meta.insert(order_id, v.meta);
             aeron_batch.push(v.sbe_req);
         }
@@ -368,15 +322,6 @@ pub(super) async fn ws_place_orders(
     } else {
         admit_batch()
     };
-    // Remember the orders that reached the engine queue.
-    if let Some(admissions) = admissions.as_deref_mut() {
-        for (index, coid, content) in to_admit {
-            let (_, order_id, status, _) = sbe_results[index];
-            if order_id != 0 && status == OrderStatus::Pending {
-                admissions.admit(user_id, coid, content, order_id);
-            }
-        }
-    }
     crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
     reply
 }
@@ -431,7 +376,7 @@ mod tests {
     async fn unauthenticated_batch_is_an_auth_error() {
         let state = crate::entry::rest::test_state(7);
         let mut session = WsSession::new();
-        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &state, None, None)
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &state, None)
             .await
             .unwrap();
         assert_eq!(reply[0], ws_sbe::AUTH_ERROR);
@@ -453,7 +398,7 @@ mod tests {
             )),
             ..crate::entry::rest::test_state(7)
         };
-        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &limited, None, None)
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &limited, None)
             .await
             .unwrap();
         assert_eq!(entries(&reply), vec![(100, 0, 6, 38), (101, 0, 6, 38)]);
@@ -465,7 +410,7 @@ mod tests {
             assert!(persist.push(PersistFrame::zero()).is_ok());
         }
         let next_id = busy.next_order_id.load(Ordering::Relaxed);
-        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &busy, None, None)
+        let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &busy, None)
             .await
             .unwrap();
         assert_eq!(entries(&reply), vec![(100, 0, 6, 39), (101, 0, 6, 39)]);
@@ -534,7 +479,6 @@ mod tests {
                     &mut session,
                     &state,
                     Some(lock),
-                    None,
                 )
                 .await
             }

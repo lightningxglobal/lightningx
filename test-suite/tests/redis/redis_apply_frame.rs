@@ -7,7 +7,7 @@
 
 use lightning_model::{OrderReason, OrderSource, OrderStatus, OrderType, Side, TimeInForce};
 use lightning_storage::redis_store::{
-    KEY_ACTIVE_ORDERS, apply_frame, key_account, key_order, key_order_closed, key_user_coid,
+    KEY_ACTIVE_ORDERS, apply_frame, key_account, key_order, key_order_closed,
     key_user_orders,
 };
 use lightning_transport::wire::persist_event::{
@@ -65,7 +65,6 @@ async fn clear(conn: &mut redis::aio::MultiplexedConnection, user_id: i64, ids: 
         let _: i64 = conn.srem(KEY_ACTIVE_ORDERS, id).await.unwrap_or(0);
         let _: i64 = conn.srem(key_user_orders(user_id), id).await.unwrap_or(0);
     }
-    let _: i64 = conn.del(key_user_coid(user_id)).await.unwrap_or(0);
 }
 
 async fn is_held(conn: &mut redis::aio::MultiplexedConnection, user_id: i64, id: i64) -> bool {
@@ -141,11 +140,8 @@ async fn upsert_then_fill_then_cancel_via_frames() {
         .map(String::from),
     );
     assert!(is_held(&mut conn, user_id, id).await);
-    let owner: Option<i64> = conn
-        .hget(key_user_coid(user_id), "rht-upsert-frame")
-        .await
-        .unwrap();
-    assert_eq!(owner, Some(id));
+    let client: String = conn.hget(key_order(id), "client_order_id").await.unwrap();
+    assert_eq!(client, "rht-upsert-frame");
 
     // 2) A fill changes filled, status and reason only.
     apply_frame(
@@ -168,7 +164,14 @@ async fn upsert_then_fill_then_cancel_via_frames() {
         ["3", "0", "3000000", "7300050000000", "5000000", "1"].map(String::from),
     );
 
-    // 3) A cancel closes it: HASH, sets and client order id entry go.
+    // 3) Cancel by exchange ID while a second order shares the label.
+    let second = id + 1;
+    apply_frame(
+        &mut conn,
+        &upsert_v2(second, user_id, OrderStatus::Open.code(), 0, "rht-upsert-frame"),
+    )
+    .await
+    .unwrap();
     apply_frame(
         &mut conn,
         &fill_v2(
@@ -181,15 +184,14 @@ async fn upsert_then_fill_then_cancel_via_frames() {
     .await
     .expect("cancel");
     assert!(!is_held(&mut conn, user_id, id).await);
-    let owner: Option<i64> = conn
-        .hget(key_user_coid(user_id), "rht-upsert-frame")
-        .await
-        .unwrap();
-    assert_eq!(owner, None);
+    assert!(is_held(&mut conn, user_id, second).await);
+    let label: String = conn.hget(key_order(second), "client_order_id").await.unwrap();
+    assert_eq!(label, "rht-upsert-frame");
+    clear(&mut conn, user_id, &[id, second]).await;
 }
 
 /// Redis holds an order while its status is live (pending, open,
-/// partially_filled) and drops it, client order id entry included, when
+/// partially_filled) and drops it, when
 /// the status is terminal; an insert frame that is already terminal adds
 /// nothing. The row lives on in PG.
 #[serial_test::serial]
@@ -220,12 +222,8 @@ async fn upsert_v2_live_kept_terminal_dropped() {
         .expect("upsert");
         let held = is_held(&mut conn, user_id, id).await;
         assert_eq!(held, status.is_live(), "{status:?}");
-        let owner: Option<i64> = conn.hget(key_user_coid(user_id), &coid).await.unwrap();
-        assert_eq!(
-            owner.is_some(),
-            status.is_live(),
-            "{status:?}: client order id entry"
-        );
+        let stored: Option<String> = conn.hget(key_order(id), "client_order_id").await.unwrap();
+        assert_eq!(stored, held.then_some(coid));
         if held {
             let stored: String = conn.hget(key_order(id), "status").await.unwrap();
             assert_eq!(stored, status.code().to_string());
@@ -401,8 +399,6 @@ async fn late_live_upsert_does_not_resurrect_a_closed_order() {
         !is_held(&mut conn, user_id, overtaken).await,
         "a canceled order stays closed"
     );
-    let coid: Option<i64> = conn.hget(key_user_coid(user_id), "late-1").await.unwrap();
-    assert_eq!(coid, None, "no client order id entry for a closed order");
 
     // An order never closed is still stored.
     apply_frame(
@@ -512,8 +508,6 @@ async fn live_upsert_survives_a_script_cache_flush() {
         fields.get("client_order_id").map(String::as_str),
         Some("flush-1")
     );
-    let coid: Option<i64> = conn.hget(key_user_coid(user_id), "flush-1").await.unwrap();
-    assert_eq!(coid, Some(open));
 
     let _: () = redis::cmd("SCRIPT")
         .arg("FLUSH")

@@ -84,8 +84,8 @@ async fn main() -> anyhow::Result<()> {
         info!("cold hydrate from PG → Redis…");
         let stats = redis_store::hydrate_from_pg(&pg, &mut conn).await?;
         info!(
-            "hydrate done: {} active orders, {} accounts, {} client_order_id mappings",
-            stats.orders, stats.accounts, stats.user_coids
+            "hydrate done: {} active orders, {} accounts",
+            stats.orders, stats.accounts
         );
         if stats.orders == 0 && stats.accounts == 0 {
             warn!("PG had no active orders and no accounts — nothing to hydrate");

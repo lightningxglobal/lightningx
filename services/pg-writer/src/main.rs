@@ -288,10 +288,6 @@ async fn main() -> anyhow::Result<()> {
                 let v = batch.seq_gap_frames;
                 move || v as f64
             });
-            lightning_infra::metrics::register_gauge("pgw_order_coid_conflicts_total", {
-                let v = batch.coid_conflicts();
-                move || v as f64
-            });
             lightning_infra::metrics::register_gauge("pgw_order_fill_clamped_total", {
                 let v = batch.fill_clamps();
                 move || v as f64
@@ -307,7 +303,7 @@ async fn main() -> anyhow::Result<()> {
                  fill_bad_status={} account_empty_asset={} trade_empty_symbol={} \
                  trade_bad_ts={} trade_bad_code={} matching_empty_symbol={} matching_bad_ts={} decode_failed={} refused_absolute={} \
                  amount_invalid={}] terminal_without_reason={} upsert_bad_client_order_id={} \
-                 ckpt[dup={} gap={} restarts={}] coid_conflicts={} fill_clamped={} trade_id_collisions={}",
+                 ckpt[dup={} gap={} restarts={}] fill_clamped={} trade_id_collisions={}",
                 total_applied,
                 total_flushes,
                 batch.skipped(),
@@ -332,7 +328,6 @@ async fn main() -> anyhow::Result<()> {
                 batch.duplicate_seq_frames,
                 batch.seq_gap_frames,
                 batch.publisher_restarts,
-                batch.coid_conflicts(),
                 batch.fill_clamps(),
                 batch.trade_id_collisions(),
             );

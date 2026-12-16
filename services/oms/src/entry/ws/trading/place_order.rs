@@ -6,7 +6,6 @@ pub(super) async fn ws_place_order(
     state: &AppState,
     personal_tx: &WsReplySender,
     user_lock: Option<&crate::gateway_link::UserLock>,
-    mut admissions: Option<&mut crate::entry::admissions::Admissions>,
 ) -> Option<Vec<u8>> {
     // The order's created_at: when the OMS received it.
     let received_ms = crate::runtime::now_ms();
@@ -32,25 +31,6 @@ pub(super) async fn ws_place_order(
         };
     let client_order_id = order.client_order_id;
     let reject = |reason| order_rejected(reason, client_order_id);
-    // Client order id dedupe (split worker only; single-desk WS has
-    // none): the same order again answers with the original order id,
-    // other content under the id is a duplicate.
-    let content = crate::entry::admissions::OrderContent::of(&input.symbol, &order);
-    if let (Some(admissions), Some(coid)) = (admissions.as_deref(), client_order_id) {
-        use crate::entry::admissions::Seen;
-        match admissions.seen(user_id, coid, &content) {
-            Seen::New => {}
-            Seen::Same(order_id) => {
-                let coid_number = coid.as_str().parse().unwrap_or(0);
-                return Some(ws_sbe::encode_order_submitted(
-                    order_id,
-                    coid_number,
-                    unix_now(),
-                ));
-            }
-            Seen::Different => return reject(OrderReason::DuplicateClientOrderId),
-        }
-    }
     let (symbol, side) = (input.symbol, input.side);
     let fixed_shape = order.shape;
     let engine_side = order.side;
@@ -292,7 +272,7 @@ pub(super) async fn ws_place_order(
     // published after they are released (D12).
     let staged = crate::runtime::StagedPersistFrames::default();
     // The id of the order once it reached the engine queue.
-    let admitted = std::cell::Cell::new(None);
+    let admitted = std::cell::Cell::new(false);
     let admit = || {
         let _guard = user_lock.map(|lock| {
             lock.state
@@ -381,7 +361,7 @@ pub(super) async fn ws_place_order(
                 trade_id: 0,
             }));
         }
-        admitted.set(Some(order_id));
+        admitted.set(true);
         // if let Some(ref t) = state.tracer {
         //     t.record_sym(MS_CMD_RING_PUSHED, order_id, &sym_bytes);
         // }
@@ -430,12 +410,7 @@ pub(super) async fn ws_place_order(
     } else {
         admit()
     };
-    if let (Some(admissions), Some(coid), Some(order_id)) =
-        (admissions.as_deref_mut(), client_order_id, admitted.get())
-    {
-        admissions.admit(user_id, coid, content, order_id);
-    }
-    if admitted.get().is_some() {
+    if admitted.get() {
         // The engine's reply answers this request from here on.
         session.trace_id = 0;
     }

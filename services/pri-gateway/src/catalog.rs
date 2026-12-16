@@ -1,5 +1,4 @@
-//! Account routing and replay of client order IDs belong to the OMS. The
-//! gateway can refuse a restricted single order only when it cannot be a retry.
+//! Admission restrictions apply independently to every submission.
 use anyhow::{Context, Result};
 use arc_swap::ArcSwapOption;
 use lightning_catalog::{CatalogClient, CatalogEvent, Snapshot, TradingConfig, trading_compatible};
@@ -53,7 +52,7 @@ impl Restrictions {
 
     pub(super) fn binary(&self, bytes: &[u8]) -> bool {
         matches!(ws_sbe::decode_client_place_order(bytes),
-            Some((0, symbol, ..)) if self.0.contains_key(ws_sbe::sym8_to_str(&symbol)))
+            Some((_, symbol, ..)) if self.0.contains_key(ws_sbe::sym8_to_str(&symbol)))
     }
 
     pub(super) fn json(&self, bytes: &[u8], websocket: bool) -> bool {
@@ -61,12 +60,11 @@ impl Restrictions {
         struct Order<'a> {
             symbol: &'a str,
             r#type: Option<&'a str>,
-            client_order_id: Option<serde::de::IgnoredAny>,
             #[serde(default)]
             reduce_only: bool,
         }
         let Ok(order) = serde_json::from_slice::<Order>(bytes) else { return false };
-        if order.client_order_id.is_some() || (websocket && order.r#type != Some("place_order")) {
+        if websocket && order.r#type != Some("place_order") {
             return false;
         }
         match self.0.get(order.symbol) {
@@ -77,23 +75,42 @@ impl Restrictions {
     }
 }
 
+// Only decode the optional label on the local rejection path.
+pub(super) fn rejection(bytes: &[u8], text: bool) -> Vec<u8> {
+    use lightning_model::{ClientOrderId, OrderReason};
+    let label = if text {
+        serde_json::from_slice::<serde_json::Value>(bytes).ok()
+            .and_then(|v| ClientOrderId::parse(v.get("client_order_id")?.as_str()?).ok())
+    } else {
+        ws_sbe::decode_client_place_order(bytes)
+            .filter(|(id, ..)| *id != 0)
+            .and_then(|(id, ..)| ClientOrderId::parse(&id.to_string()).ok())
+    };
+    ws_sbe::encode_order_rejected(OrderReason::InstrumentNotTrading, label.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn restrictions_preserve_retries_batches_cancels_and_reductions() {
+    fn restrictions_cover_repeated_labels_and_preserve_batches_cancels_and_reductions() {
         let gate = Restrictions(HashMap::from([("BTC_USDT".into(), Mode::Halted), ("ETH_USDT".into(), Mode::CloseOnly)]));
         let binary = |id| ws_sbe::encode_client_place_order(id, "BTC_USDT", 1, 1, 100, 1);
         assert!(gate.binary(&binary(0)));
-        assert!(!gate.binary(&binary(3)));
+        assert!(gate.binary(&binary(3)));
+        for reply in [rejection(&binary(3), false), rejection(br#"{"client_order_id":"3"}"#, true)] {
+            let (reason, label) = ws_sbe::decode_order_rejected(&reply).unwrap();
+            assert_eq!(reason, lightning_model::OrderReason::InstrumentNotTrading);
+            assert_eq!(label.unwrap().as_str(), "3");
+        }
         assert!(!gate.binary(&ws_sbe::encode_client_cancel_order(7)));
         assert!(!gate.binary(&binary(0)[..10]));
         assert!(gate.json(br#"{"type":"place_order","symbol":"BTC_USDT"}"#, true));
         assert!(!gate.json(br#"{"type":"cancel_symbol","symbol":"BTC_USDT"}"#, true));
         assert!(!gate.json(br#"{"type":"place_orders","orders":[{"symbol":"BTC_USDT"}]}"#, true));
-        assert!(!gate.json(br#"{"type":"place_order","symbol":"BTC_USDT","client_order_id":"7"}"#, true));
-        assert!(!gate.json(br#"{"symbol":"BTC_USDT","client_order_id":"7"}"#, false));
+        assert!(gate.json(br#"{"type":"place_order","symbol":"BTC_USDT","client_order_id":"7"}"#, true));
+        assert!(gate.json(br#"{"symbol":"BTC_USDT","client_order_id":"7"}"#, false));
         assert!(gate.json(br#"{"symbol":"BTC_USDT","reduce_only":true}"#, false));
         assert!(gate.json(br#"{"symbol":"ETH_USDT"}"#, false));
         assert!(!gate.json(br#"{"symbol":"ETH_USDT","reduce_only":true}"#, false));

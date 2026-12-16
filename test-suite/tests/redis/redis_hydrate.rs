@@ -9,7 +9,7 @@
 
 use lightning_infra::db;
 use lightning_storage::redis_store::{
-    KEY_ACTIVE_ORDERS, hydrate_from_pg, is_hydrated, key_account, key_order, key_user_coid,
+    KEY_ACTIVE_ORDERS, hydrate_from_pg, is_hydrated, key_account, key_order,
     key_user_orders, purge_all,
 };
 use redis::AsyncCommands;
@@ -206,14 +206,9 @@ async fn hydrate_loads_active_orders_and_accounts() {
         assert!(!user_orders_ids.contains(tid));
     }
 
-    // Client order ids are loaded for open orders only; closed ones are
-    // found in PG by the REST path (Redis memory stays bounded).
     for id in &active_ids {
-        let owner: Option<i64> = conn
-            .hget(key_user_coid(user_id), format!("rht-{id}"))
-            .await
-            .unwrap();
-        assert_eq!(owner, Some(*id), "open order {id} has its client id");
+        let client: String = conn.hget(key_order(*id), "client_order_id").await.unwrap();
+        assert_eq!(client, format!("rht-{id}"));
     }
     let closed: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, client_order_id FROM orders
@@ -224,9 +219,7 @@ async fn hydrate_loads_active_orders_and_accounts() {
     .await
     .unwrap();
     assert_eq!(closed.len(), 4);
-    for (id, coid) in &closed {
-        let owner: Option<i64> = conn.hget(key_user_coid(user_id), coid).await.unwrap();
-        assert_eq!(owner, None, "closed order {id} has no client id entry");
+    for (id, _) in &closed {
         assert!(
             !user_orders_ids.contains(id),
             "closed order {id} is not open"

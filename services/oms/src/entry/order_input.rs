@@ -89,8 +89,6 @@ pub(crate) struct CheckedOrder {
     pub(crate) side: Side,
     pub(crate) terms: OrderTerms,
     pub(crate) shape: FixedOrderShape,
-    /// The request's limit price (`None` for a market order).
-    pub(crate) price: Option<AmountAtoms>,
     pub(crate) qty: AmountAtoms,
 }
 
@@ -130,13 +128,11 @@ pub(crate) fn check_order(
         qty,
     )
     .map_err(reject)?;
-    let price = shape.price_ticks.and(price);
     Ok(CheckedOrder {
         client_order_id,
         side,
         terms,
         shape,
-        price,
         qty,
     })
 }

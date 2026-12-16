@@ -36,7 +36,6 @@ const LOG_TARGET: &str = "lightning_exchange::oms";
 
 const COMMANDS_PER_WORKER: usize = 4096;
 const REPLY_QUEUE: usize = 65_536;
-const ADMISSION_CACHE_CAPACITY: usize = 1 << 20;
 
 #[derive(Clone)]
 pub struct Config {
@@ -205,31 +204,8 @@ pub(crate) async fn start(
     });
 
     let shard = config.shard;
-    // Each worker's client order id map starts from PG, so a reused id is
-    // still recognised after a restart. Without PG the OMS does not start
-    // (like the open-order preload): an empty map would place repeats.
-    let mut admissions = crate::entry::admissions::preload(
-        &state.db,
-        Some((config.shard_count, config.shard)),
-        config.workers,
-        ADMISSION_CACHE_CAPACITY,
-        |user| (user > 0).then(|| config.worker_index(user)),
-    )
-    .await
-    .context("preload client order ids from PostgreSQL")?
-    .into_iter();
-    // REST runs outside the workers: it posts the orders it admits with a
-    // client order id to the owning worker's inbox.
-    let inboxes = state
-        .admission_inboxes
-        .install(config.workers, COMMANDS_PER_WORKER, {
-            let config = config.clone();
-            move |user| config.worker_index(user)
-        });
     let mut commands = Vec::with_capacity(config.workers);
     for index in 0..config.workers {
-        let worker_admissions = admissions.next().expect("one map per worker");
-        let inbox = inboxes[index].clone();
         let queue = Arc::new(ArrayQueue::new(COMMANDS_PER_WORKER));
         commands.push(queue.clone());
         let worker_state = state.clone();
@@ -252,8 +228,6 @@ pub(crate) async fn start(
                     locks,
                     mgmt_commands,
                     mgmt_results,
-                    worker_admissions,
-                    inbox,
                 ))
             })?;
     }
@@ -762,12 +736,6 @@ async fn run_worker(
     locks: Arc<[UserLock]>,
     mgmt: Arc<ArrayQueue<crate::mgmt::MgmtCommand>>,
     mgmt_results: Arc<ArrayQueue<crate::mgmt::MgmtResult>>,
-    // Client order id dedupe for this worker's users (a user's orders always
-    // come to the same worker, so no lock), preloaded from PG at boot: see
-    // entry::admissions. The map is the whole dedupe window: the worker
-    // never reads PG.
-    mut admissions: crate::entry::admissions::Admissions,
-    rest_admissions: Arc<crate::entry::admissions::WorkerInbox>,
 ) {
     let mut epochs = HashMap::new();
     let mut revisions = HashMap::new();
@@ -787,9 +755,6 @@ async fn run_worker(
             }
         }
         let packet = commands.pop();
-        // After the pop: a note REST posted before this command arrived is
-        // in the map before the command is handled.
-        admissions.absorb(&rest_admissions);
         let did_mgmt = state.persist_pub.as_deref().is_some_and(|persist| {
             crate::mgmt::drain_one_mgmt(
                 &mgmt,
@@ -860,7 +825,6 @@ async fn run_worker(
                             &session.direct,
                             |order| is_owner(user, order),
                             user_state_lock(&locks, user),
-                            Some(&mut admissions),
                             packet.trace_id,
                             &mut trace_taken,
                         )

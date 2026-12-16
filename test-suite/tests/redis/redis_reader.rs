@@ -8,7 +8,7 @@
 use lightning_domain::money::AmountAtoms;
 use lightning_storage::redis_store::{
     KEY_ACTIVE_ORDERS, apply_frame, get_order, key_account, key_order, key_order_closed,
-    key_user_assets, key_user_coid, key_user_orders, list_user_accounts, list_user_open_orders,
+    key_user_assets, key_user_orders, list_user_accounts, list_user_open_orders,
 };
 use lightning_transport::wire::persist_event::{
     OrderFillV2Payload, OrderUpsertV2Payload, PersistFrame, pack_str,
@@ -31,7 +31,6 @@ async fn purge_user(conn: &mut redis::aio::MultiplexedConnection, user_id: i64, 
         pipe.srem(KEY_ACTIVE_ORDERS, id).ignore();
     }
     pipe.del(key_user_orders(user_id)).ignore();
-    pipe.del(key_user_coid(user_id)).ignore();
     let assets: Vec<String> = conn
         .smembers(key_user_assets(user_id))
         .await

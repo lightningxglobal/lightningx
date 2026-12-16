@@ -774,17 +774,16 @@ mod tests {
     ) -> (Option<Vec<u8>>, tokio::sync::mpsc::Receiver<(Vec<u8>, u64)>) {
         let mut packet = vec![1u8];
         packet.extend_from_slice(json.as_bytes());
-        oms_packet(state, locks, uid, &packet, None).await
+        oms_packet(state, locks, uid, &packet).await
     }
 
     /// One packet (format byte + frame) as the split worker hands it to
-    /// `handle_oms_order`, with the worker's admissions when given.
+    /// the authenticated order handler.
     async fn oms_packet(
         state: &AppState,
         locks: &[crate::gateway_link::UserLock],
         uid: i64,
         packet: &[u8],
-        admissions: Option<&mut crate::entry::admissions::Admissions>,
     ) -> (Option<Vec<u8>>, tokio::sync::mpsc::Receiver<(Vec<u8>, u64)>) {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let reply = lightning_transport::gateway_link::ws_reply::WsReplySender::Tokio(tx);
@@ -797,7 +796,6 @@ mod tests {
                 &reply,
                 |_| true,
                 lock,
-                admissions,
             )
             .await,
             rx,
@@ -806,9 +804,7 @@ mod tests {
 
     /// Client order ids are checked whole, never truncated: an invalid one
     /// is an ORDER_REJECTED invalid_client_order_id (29) before any id is
-    /// allocated. An identical repeat of an admitted order gets the
-    /// original acknowledgement (its order id); other content under the
-    /// same id is a duplicate_client_order_id.
+    /// allocated. Valid client IDs are reusable labels.
     #[tokio::test]
     async fn client_order_id_is_validated_not_truncated() {
         use lightning_transport::wire::ws_sbe;
@@ -851,49 +847,17 @@ mod tests {
         assert_eq!(meta.map(|c| c.as_str().to_owned()), Some(longest));
     }
 
-    /// Split worker dedupe (WS JSON): the same order again answers with
-    /// the original order id; other content under the id is a
-    /// duplicate_client_order_id. Neither reaches the engine.
     #[tokio::test]
-    async fn split_worker_dedupes_json_client_order_ids() {
-        use lightning_transport::wire::ws_sbe;
+    async fn repeated_json_client_order_ids_create_independent_orders() {
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
-        let mut admissions = crate::entry::admissions::Admissions::new(16);
-        let json = |order: &str| [&[1u8][..], order.as_bytes()].concat();
-
-        let (first, _rx) = oms_packet(&state, &locks, 7, &json(BUY), Some(&mut admissions)).await;
-        let order_id = *state.pending_meta.iter().next().unwrap().key();
-        // The worker records the admission even when the reply is left to
-        // the engine's answer (the default: no inline ORDER_SUBMITTED).
-        if let Some(first) = first {
-            assert_eq!(
-                ws_sbe::decode_order_submitted(&first).map(|(id, ..)| id),
-                Some(order_id)
-            );
-        }
-        let (repeat, _rx) = oms_packet(&state, &locks, 7, &json(BUY), Some(&mut admissions)).await;
-        assert_eq!(
-            ws_sbe::decode_order_submitted(&repeat.expect("an answer")).map(|(id, ..)| id),
-            Some(order_id)
-        );
         let other = BUY.replace(r#""0.01""#, r#""0.02""#);
-        let (duplicate, _rx) =
-            oms_packet(&state, &locks, 7, &json(&other), Some(&mut admissions)).await;
-        let coid = lightning_model::ClientOrderId::parse("c1").ok();
-        assert_eq!(
-            ws_sbe::decode_order_rejected(&duplicate.unwrap()),
-            Some((OrderReason::DuplicateClientOrderId, coid))
-        );
-        assert_eq!(
-            state.aeron_cmd_tx.len(),
-            1,
-            "one order reached the engine"
-        );
-        assert_eq!(order_margin(&state, 7), BUY_MARGIN);
-        // Without the worker's admissions (single-desk WS) nothing dedupes.
-        oms_command(&state, &locks, 7, BUY).await;
-        assert_eq!(state.aeron_cmd_tx.len(), 2);
+        for order in [BUY, BUY, &other] {
+            oms_command(&state, &locks, 7, order).await;
+        }
+        assert_eq!(state.pending_meta.len(), 3);
+        assert_eq!(state.aeron_cmd_tx.len(), 3);
+        assert_eq!(order_margin(&state, 7), 4 * BUY_MARGIN);
     }
 
     /// A traced order that reached the engine hands its trace id to the engine
@@ -912,7 +876,7 @@ mod tests {
                 let mut taken = false;
                 let lock = crate::gateway_link::user_state_lock(&locks, 7);
                 crate::entry::ws::handle_oms_order_traced(
-                    7, &packet, &state, &reply, |_| true, lock, None, 42, &mut taken,
+                    7, &packet, &state, &reply, |_| true, lock, 42, &mut taken,
                 )
                 .await;
                 taken
@@ -926,14 +890,11 @@ mod tests {
         assert!(!handle(margin_state(7, 10), BUY).await, "refused for margin");
     }
 
-    /// Split worker dedupe (WS binary): the client order id is the frame's
-    /// number.
     #[tokio::test]
-    async fn split_worker_dedupes_binary_client_order_ids() {
+    async fn split_worker_accepts_repeated_binary_client_order_ids() {
         use lightning_transport::wire::ws_sbe;
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
-        let mut admissions = crate::entry::admissions::Admissions::new(16);
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         let (ticks, lots) = (
             rules.price_to_ticks(50_000.0).unwrap(),
@@ -947,37 +908,17 @@ mod tests {
             .concat()
         };
 
-        oms_packet(&state, &locks, 7, &binary(lots), Some(&mut admissions)).await;
-        let order_id = *state.pending_meta.iter().next().unwrap().key();
-        let (repeat, _rx) =
-            oms_packet(&state, &locks, 7, &binary(lots), Some(&mut admissions)).await;
-        assert_eq!(
-            ws_sbe::decode_order_submitted(&repeat.expect("an answer")).map(|(id, ..)| id),
-            Some(order_id)
-        );
-        let (duplicate, _rx) =
-            oms_packet(&state, &locks, 7, &binary(2 * lots), Some(&mut admissions)).await;
-        let coid = lightning_model::ClientOrderId::parse("77").ok();
-        assert_eq!(
-            ws_sbe::decode_order_rejected(&duplicate.unwrap()),
-            Some((OrderReason::DuplicateClientOrderId, coid))
-        );
-        assert_eq!(
-            state.aeron_cmd_tx.len(),
-            1,
-            "one order reached the engine"
-        );
+        for size in [lots, lots, 2 * lots] {
+            oms_packet(&state, &locks, 7, &binary(size)).await;
+        }
+        assert_eq!(state.pending_meta.len(), 3);
+        assert_eq!(state.aeron_cmd_tx.len(), 3);
     }
 
-    /// Split worker dedupe (batch): a second order with an id already used
-    /// in the same batch is a duplicate; a later batch repeating an
-    /// admitted order gets its original id.
     #[tokio::test]
-    async fn split_worker_dedupes_batch_client_order_ids() {
-        use lightning_transport::wire::ws_sbe;
+    async fn split_worker_accepts_repeated_batch_client_order_ids() {
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
-        let mut admissions = crate::entry::admissions::Admissions::new(16);
         let order = |coid: &str, qty: &str| {
             format!(
                 r#"{{"client_order_id":"{coid}","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
@@ -1008,68 +949,23 @@ mod tests {
                 .collect()
         };
 
-        let (first, _rx) = oms_packet(
-            &state,
-            &locks,
-            7,
-            &batch(&[order("a", "0.01"), order("a", "0.01")]),
-            Some(&mut admissions),
-        )
-        .await;
-        let first = entries(first.unwrap());
-        assert_eq!(first.len(), 2);
-        assert_eq!((first[0].1, first[0].2), (OrderStatus::Pending.code(), 0));
-        assert_eq!(
-            (first[1].0, first[1].1, first[1].2),
-            (
-                0,
-                OrderStatus::Rejected.code(),
-                OrderReason::DuplicateClientOrderId.code()
-            )
-        );
-
-        let (again, _rx) = oms_packet(
-            &state,
-            &locks,
-            7,
-            &batch(&[order("a", "0.01"), order("a2", "0.01")]),
-            Some(&mut admissions),
-        )
-        .await;
-        let again = entries(again.unwrap());
-        assert_eq!(again[0], first[0], "the repeat names the original order");
-        assert_eq!(again[1].1, OrderStatus::Pending.code());
-        assert_ne!(again[1].0, first[0].0);
-        assert_eq!(
-            state
-                .next_order_id
-                .load(std::sync::atomic::Ordering::Relaxed)
-                - first[0].0,
-            2,
-            "two ids allocated"
-        );
-        let (other, _rx) = oms_packet(
-            &state,
-            &locks,
-            7,
-            &batch(&[order("a", "0.02")]),
-            Some(&mut admissions),
-        )
-        .await;
-        assert_eq!(
-            entries(other.unwrap())[0].2,
-            OrderReason::DuplicateClientOrderId.code()
-        );
+        let packet = batch(&[order("a", "0.01"), order("a", "0.01")]);
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let (reply, _rx) = oms_packet(&state, &locks, 7, &packet).await;
+            let rows = entries(reply.unwrap());
+            assert_eq!(rows.len(), 2);
+            for (id, status, reason) in rows {
+                assert_eq!((status, reason), (OrderStatus::Pending.code(), 0));
+                assert!(id > 0 && ids.insert(id));
+            }
+        }
     }
 
-    /// Only an admitted order holds its client order id within a batch: an
-    /// order refused for margin leaves the id free for a corrected one
-    /// later in the same batch.
     #[tokio::test]
     async fn batch_refused_order_leaves_its_client_order_id_free() {
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
-        let mut admissions = crate::entry::admissions::Admissions::new(16);
         let order = |qty: &str| {
             format!(
                 r#"{{"client_order_id":"x","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
@@ -1085,7 +981,7 @@ mod tests {
             .as_bytes(),
         ]
         .concat();
-        let (reply, _rx) = oms_packet(&state, &locks, 7, &packet, Some(&mut admissions)).await;
+        let (reply, _rx) = oms_packet(&state, &locks, 7, &packet).await;
         let reply = reply.unwrap();
         let entry = |i: usize| (reply[25 + 24 * i + 16], reply[25 + 24 * i + 17]);
         assert_eq!(
@@ -5299,7 +5195,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         risk_engine: risk_engine.clone(),
         risk_tiers,
         transfers,
-        admission_inboxes: Default::default(),
     };
     hot_maps::watch_growth("open_order_meta", open_order_meta.clone());
     hot_maps::watch_growth("pending_meta", state.pending_meta.clone());

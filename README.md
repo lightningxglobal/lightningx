@@ -733,17 +733,18 @@ JSON `place_order` / `place_orders` (and REST `POST /api/orders`, `POST /api/tri
 take prices and quantities as **decimal strings only** (`"price": "50000.5"`); a JSON number is
 refused with `invalid_price` / `invalid_quantity`. A `client_order_id` is 1–32 characters of
 `[0-9A-Za-z_-.:]`; anything else is refused whole (never truncated) with
-`invalid_client_order_id`. In split mode (gateway + OMS) and on REST, the same id with the same
-content returns the original order, and other content is refused with
-`duplicate_client_order_id` (also for a second order with the same id inside one `place_orders`
-batch). The single-desk WS path does not dedupe client order ids. Known gaps (by design, no lock around the
-worker's map): REST sees an id first used on WS only once that order reaches Redis, and a REST
-and a WS order with the same id sent at the same moment can both be placed. The dedupe window in split mode is
-each order worker's in-memory map of the last 2^20 client order ids (`ADMISSION_CACHE_CAPACITY`,
-oldest evicted first; the worker never reads PostgreSQL): an id evicted from it, or whose REST note
-was lost to a full worker inbox (counted, logged), is accepted as a new order. At boot each map is
-refilled with its users' newest ids from PostgreSQL. Memory: the map and its eviction queue are
-allocated in full at boot, about 270 MB per worker; size hosts for `OMS_WORKER_COUNT` × 270 MB. System orders (triggers fired,
+`invalid_client_order_id`. The optional client ID is a reusable label, including within a batch.
+Every submission is independent. Resending the same payload after a timeout can place
+another real order. Query order history before retrying. A client ID filter can return
+multiple orders. Use the exchange-assigned `order_id` for cancellation and reconciliation.
+Internal replay of the same exchange order remains idempotent.
+
+For migration 065, pause submissions, drain persistence and stop old writers before applying
+the migration. Index replacement locks the order tables. Upgrade the writers and OMS before
+resuming traffic. Old writers can strip repeated labels. Restoring unique indexes requires
+resolving any duplicates first. Labels previously stripped cannot be recovered by this migration.
+
+System orders (triggers fired,
 liquidations) carry no client order id; a fired trigger's child links to it by
 `parent_order_id`. An order sent before `auth` succeeds gets `AUTH_ERROR`.
 
@@ -790,7 +791,7 @@ no single trade (the legacy standalone paths send one summed frame per order).
 code: `1–9` end an order canceled (e.g. `1=user_canceled`, `3=ioc_remainder`,
 `4=fok_not_filled`), `20–42` end it rejected (e.g. `20=invalid_symbol`,
 `21=instrument_not_trading`, `24=invalid_price`, `29=invalid_client_order_id`,
-`30=duplicate_client_order_id`, `31=insufficient_margin`, `35=reduce_only_would_increase`,
+`30=duplicate_client_order_id` (reserved), `31=insufficient_margin`, `35=reduce_only_would_increase`,
 `39=system_busy`); the full table is `OrderReason` in `libs/model`. An IOC that partly
 fills ends `canceled` / `ioc_remainder`. `filled_qty` is cumulative, `ts_ms` Unix
 milliseconds, `trade_id` the engine's id of the trade that the update's fill belongs to (the last one

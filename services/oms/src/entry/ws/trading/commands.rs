@@ -9,9 +9,8 @@ pub(crate) async fn handle_oms_order(
     personal_tx: &WsReplySender,
     owns_order: impl Fn(u64) -> bool,
     user_lock: &crate::gateway_link::UserLock,
-    admissions: Option<&mut crate::entry::admissions::Admissions>,
 ) -> Option<Vec<u8>> {
-    handle_oms_order_traced(user_id, packet, state, personal_tx, owns_order, user_lock, admissions, 0, &mut false).await
+    handle_oms_order_traced(user_id, packet, state, personal_tx, owns_order, user_lock, 0, &mut false).await
 }
 
 /// `handle_oms_order` for a command that carries a latency-trace id. `trace_taken`
@@ -24,7 +23,6 @@ pub(crate) async fn handle_oms_order_traced(
     personal_tx: &WsReplySender,
     owns_order: impl Fn(u64) -> bool,
     user_lock: &crate::gateway_link::UserLock,
-    admissions: Option<&mut crate::entry::admissions::Admissions>,
     trace_id: i64,
     trace_taken: &mut bool,
 ) -> Option<Vec<u8>> {
@@ -77,7 +75,6 @@ pub(crate) async fn handle_oms_order_traced(
                 state,
                 personal_tx,
                 Some(user_lock),
-                admissions,
             )
             .await;
             *trace_taken = trace_id != 0 && session.trace_id == 0;
@@ -93,9 +90,6 @@ pub(crate) async fn handle_client_message(
     state: &AppState,
     personal_tx: &WsReplySender,
     user_lock: Option<&crate::gateway_link::UserLock>,
-    // Client order id dedupe: the split worker's; None = no dedupe
-    // (single-desk WS).
-    admissions: Option<&mut crate::entry::admissions::Admissions>,
 ) -> Option<Vec<u8>> {
     match msg {
         ClientMsg::Auth { token } => match user_service::verify_token(&token) {
@@ -191,7 +185,7 @@ pub(crate) async fn handle_client_message(
         ClientMsg::Ping => Some(ws_sbe::encode_pong()),
 
         ClientMsg::PlaceOrder(input) => {
-            ws_place_order(input, session, state, personal_tx, user_lock, admissions).await
+            ws_place_order(input, session, state, personal_tx, user_lock).await
         }
 
         ClientMsg::CancelSymbol { symbol } => {
@@ -203,7 +197,7 @@ pub(crate) async fn handle_client_message(
         ClientMsg::CancelOrder { order_id } => ws_cancel_order(order_id, session, state).await,
 
         ClientMsg::PlaceOrders { batch_id, orders } => {
-            ws_place_orders(batch_id, orders, session, state, user_lock, admissions).await
+            ws_place_orders(batch_id, orders, session, state, user_lock).await
         }
 
         ClientMsg::BatchCancel { order_ids } => {
@@ -229,7 +223,6 @@ mod tests {
             &WsReplySender::Tokio(tx),
             |id| matches!(id, 10 | 20),
             crate::gateway_link::user_state_lock(&locks, 7),
-            None,
         )
         .await
         .unwrap()

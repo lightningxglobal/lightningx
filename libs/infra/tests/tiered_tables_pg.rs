@@ -42,7 +42,7 @@ async fn tiers_have_the_designed_partition_counts() {
 }
 
 #[tokio::test]
-async fn a_client_order_id_is_unique_per_user_across_partitions() {
+async fn only_exchange_order_ids_must_be_unique_for_a_user() {
     let Some(pg) = pool().await else { return };
     let mut tx = pg.begin().await.unwrap();
     sqlx::query("INSERT INTO symbols (symbol, base_asset, quote_asset) VALUES ('T060_USDT','X','USDT') ON CONFLICT DO NOTHING")
@@ -57,8 +57,9 @@ async fn a_client_order_id_is_unique_per_user_across_partitions() {
                quantity_atoms, status, client_order_id, instrument_id)
                VALUES ($1, $2, 1, 1, 1, 1, 10, 1, 'dup', instrument_id_of('T060_USDT'))";
     sqlx::query(ins).bind(900_000_001_i64).bind(uid).execute(&mut *tx).await.unwrap();
-    let second = sqlx::query(ins).bind(900_000_002_i64).bind(uid).execute(&mut *tx).await;
-    assert!(second.is_err(), "duplicate client_order_id must be refused");
+    sqlx::query(ins).bind(900_000_002_i64).bind(uid).execute(&mut *tx).await.unwrap();
+    let err = sqlx::query(ins).bind(900_000_001_i64).bind(uid).execute(&mut *tx).await.unwrap_err();
+    assert!(err.as_database_error().unwrap().is_unique_violation());
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+import { read, rust } from './rust/http'
 // 登录设备（会话）管理（docs/specs/device-management.md、openapi 的 auth/sessions）：列出、撤销单个、撤销其余。
 // 一次登录算一个「设备」；对外编号 session_id 不是令牌。撤销要重新验证身份：口令，启用了验证器的再加 6 位验证码。
 // 撤销结果在账户服务不可用或尚未通知其它网关时是 9001（结果未知，重试幂等）——调用方不能当成功。
@@ -41,6 +42,10 @@ export function deviceFromWire(v: unknown): DeviceSession {
 }
 
 export async function listDeviceSessions(token: string): Promise<DeviceSession[]> {
+  if (rust) {
+    const data = await read<{ sessions: { device_id: string; summary: string }[] }>('auth/sessions', token)
+    return data.sessions.map((v) => deviceFromWire({ ...v, session_id: v.device_id, device: v.summary }))
+  }
   const r = await request('GET', `${V1}/auth/sessions`, { token })
   const items = typeof r === 'object' && r !== null ? (r as Record<string, unknown>)['sessions'] : undefined
   if (!Array.isArray(items)) throw new Error('响应缺少 sessions')
@@ -54,10 +59,12 @@ function proofBody(p: { password: string; totp?: string }): Record<string, strin
 /** 撤销一个会话。编号格式不对就不发请求（路径里不放未校验的字符串）。 */
 export async function revokeDeviceSession(token: string, id: string, p: { password: string; totp?: string }): Promise<void> {
   if (!SESSION_ID_RE.test(id)) throw new Error('会话编号格式不对')
+  if (rust) return read<void>('auth/sessions/revoke', token, { ...proofBody(p), device_id: id })
   await request('POST', `${V1}/auth/sessions/${id}/revoke`, { token, body: proofBody(p) })
 }
 
 /** 撤销除当前会话外的全部会话（当前会话保留，API Key 不动）。 */
 export async function revokeOtherSessions(token: string, p: { password: string; totp?: string }): Promise<void> {
+  if (rust) return read<void>('auth/sessions/revoke-others', token, proofBody(p))
   await request('POST', `${V1}/auth/sessions/revoke-others`, { token, body: proofBody(p) })
 }

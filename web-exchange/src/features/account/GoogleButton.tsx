@@ -8,7 +8,7 @@ interface Identity {
   renderButton(node: HTMLElement, options: { theme: string; size: string }): void
 }
 type Challenge = { client_id: string; nonce: string; browser: string }
-type Grant = { token: string; user: { email: string } }
+export type SignIn = { ticket: string; factor: 'email' | 'totp' | 'totp_email' } | { token: string; user: { email: string } }
 
 function identity(): Promise<Identity> {
   const sdk = () => (window as Window & { google?: { accounts: { id: Identity } } }).google?.accounts.id
@@ -23,10 +23,11 @@ function identity(): Promise<Identity> {
   })
 }
 
-export function GoogleButton({ token, onLogin, onLinked }: { token?: string; onLogin?: (grant: Grant) => void; onLinked?: () => void }) {
+export function GoogleButton({ token, onLogin, onLinked, requireTotp }: { token?: string; requireTotp?: boolean; onLogin?: (grant: SignIn) => void; onLinked?: () => void }) {
   const { t } = useTranslation('account')
   const node = useRef<HTMLDivElement>(null)
   const password = useRef('')
+  const factor = useRef<HTMLInputElement>(null)
   const [value, setValue] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
@@ -54,10 +55,10 @@ export function GoogleButton({ token, onLogin, onLinked }: { token?: string; onL
         setValue('')
         try {
           if (token) {
-            await read(path, token, { credential, browser, password: proof })
+            await read(path, token, { credential, browser, password: proof, totp: factor.current?.value })
             onLinked?.()
           } else {
-            const result = await read<Grant>(path, undefined, { credential, browser })
+            const result = await read<SignIn>(path, undefined, { credential, browser })
             if (node.current === target) onLogin?.(result)
           }
         } catch (e) {
@@ -78,6 +79,7 @@ export function GoogleButton({ token, onLogin, onLinked }: { token?: string; onL
   }
   return <div>
     {token && <TextInput type="password" label={t('field.password')} value={value} onChange={(e) => { node.current?.replaceChildren(); password.current = e.target.value; setValue(e.target.value) }} autoComplete="current-password" />}
+    {requireTotp && <label>{t('field.totp')}<input ref={factor} autoComplete="one-time-code" inputMode="numeric" /></label>}
     <button type="button" className="link" disabled={busy || (!!token && !value)} onClick={() => void start()}>
       {token ? 'Link Gmail' : 'Continue with Gmail'}
     </button>

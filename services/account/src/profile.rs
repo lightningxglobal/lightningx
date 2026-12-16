@@ -5,6 +5,7 @@ use serde_json::Value;
 pub async fn handle_get_profile(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>> {
     let (actor, mut tx) = authorize(&s.db, &h).await?;
     let row:Value=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'email',email,'login',login_name,'phone',phone,
+        'totp_enabled',EXISTS(SELECT 1 FROM account_totp WHERE user_id=users.id AND enabled),
         'password_set',password_hash<>'!google','email_verified',email_verified_at IS NOT NULL,'google_linked',google_sub IS NOT NULL,
         'full_name',full_name,'kyc_status',kyc_status,'registration_ip',registration_ip,'created_at',created_at,
         'updated_at',updated_at) FROM users WHERE id=$1").bind(actor.uid).fetch_one(&mut *tx).await?;
@@ -59,6 +60,8 @@ pub async fn handle_submit_kyc(
 #[derive(Deserialize)]
 pub struct ChangePasswordRequest {
     current_password: String,
+    #[serde(default)]
+    totp: String,
     new_password: String,
 }
 
@@ -74,8 +77,9 @@ pub async fn handle_change_password(
     h: HeaderMap,
     JsonBody(req): JsonBody<ChangePasswordRequest>,
 ) -> Result<Json<Value>> {
-    let (actor, mut tx) = authorize(&s.db, &h).await?;
-    sessions::prove(&mut tx, actor.uid, req.current_password).await?;
+    let (actor, tx) = authorize(&s.db, &h).await?;
+    let tx = sessions::prove(tx, actor.uid, req.current_password).await?;
+    let mut tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Current).await?;
     let hash = identity::hash(req.new_password).await?;
     replace_password(&mut tx, actor.uid, &hash).await?;
     audit(&mut tx, actor.uid, "password_changed").await?;

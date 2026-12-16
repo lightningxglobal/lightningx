@@ -24,3 +24,15 @@ it('routes verification, recovery and logout through the private gateway', async
     ['/api/pri/v1/auth/logout', 'Bearer jwt'],
   ])
 })
+
+it('uses device IDs and submits the second factor on session revocation', async () => {
+  const { listDeviceSessions, revokeDeviceSession } = await import('../devices')
+  const id = 'a'.repeat(32)
+  const fetcher = vi.fn(async () => Response.json({ sessions: [{ device_id: id, summary: 'Chrome' }] }))
+  vi.stubGlobal('fetch', fetcher)
+  expect((await listDeviceSessions('jwt'))[0]).toMatchObject({ id, device: 'Chrome' })
+  await revokeDeviceSession('jwt', id, { password: 'proof', totp: '012345' })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/pri/v1/auth/sessions/revoke', expect.objectContaining({
+    body: JSON.stringify({ password: 'proof', totp: '012345', device_id: id }),
+  }))
+})

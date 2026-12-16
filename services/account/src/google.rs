@@ -84,6 +84,8 @@ pub struct Credential {
     credential: String,
     browser: String,
     password: Option<String>,
+    #[serde(default)]
+    totp: String,
 }
 #[derive(Deserialize)]
 struct Claims {
@@ -181,21 +183,19 @@ pub async fn sign_in(
             .await?;
         user
     };
-    audit(&mut tx, user.id, "google_login").await?;
-    let grant = sessions::issue(&mut tx, &h, &user).await?;
-    tx.commit().await?;
-    Ok(Json(grant))
+    login_mfa::begin(tx, &h, &user).await
 }
 
 pub async fn link(
     State(s): State<AppState>,
     h: HeaderMap,
-    JsonBody(req): JsonBody<Credential>,
+    JsonBody(mut req): JsonBody<Credential>,
 ) -> Result<Json<Value>> {
     let claims = req.verify().await?;
-    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    let (actor, tx) = authorize(&s.db, &h).await?;
+    let mut tx = sessions::prove(tx, actor.uid, req.password.take().ok_or(Failure::Input)?).await?;
     req.consume(&mut tx, &claims, Some(&actor.sid)).await?;
-    sessions::prove(&mut tx, actor.uid, req.password.ok_or(Failure::Input)?).await?;
+    let mut tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Current).await?;
     let n = sqlx::query(
         "UPDATE users SET google_sub=$1,email_verified_at=now() WHERE id=$2
         AND lower(btrim(email))=$3 AND google_sub IS NULL",

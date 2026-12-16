@@ -19,6 +19,8 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 mod auth;
+mod totp;
+mod login_mfa;
 mod email;
 mod google;
 mod identity;
@@ -33,6 +35,14 @@ use state::*;
 
 fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/auth/login/mfa",post(login_mfa::complete))
+        .route("/api/auth/totp/enroll",post(totp::enroll))
+        .route("/api/auth/totp/confirm",post(totp::confirm))
+        .route("/api/auth/totp/disable",post(totp::disable))
+        .route("/api/auth/totp/pending",axum::routing::delete(totp::discard))
+        .route("/api/auth/recovery-codes",get(totp::remaining))
+        .route("/api/auth/recovery-codes/regenerate",post(totp::regenerate))
+        .route("/api/auth/email/otp/send",post(email::send_otp))
         .route("/api/auth/google/nonce",post(google::nonce))
         .route("/api/auth/google",post(google::sign_in))
         .route("/api/auth/password/reset/request",post(email::request_reset))

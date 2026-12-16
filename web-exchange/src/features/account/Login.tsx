@@ -1,5 +1,5 @@
-import { GoogleButton } from './GoogleButton'
-import { grant, read, rust } from '../../api/rust/http'
+import { GoogleButton, type SignIn } from './GoogleButton'
+import { grant, read, rust, currentUser, RustError } from '../../api/rust/http'
 import { useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useLocation, useNavigate } from 'react-router'
@@ -78,6 +78,20 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
     onLogin({ token: r.token, username: name }, r.expiresInS)
   }
 
+  const signedIn = (r: SignIn) => {
+    if ('ticket' in r) {
+      setTicket(r.ticket)
+      setFactor(r.factor)
+      setPassword('')
+      setMfaCode('')
+      setEmailCode('')
+      setMfaMode('code')
+      setSubmitted(false)
+      setPending(false)
+      setFailure(null)
+    } else finish(grant(r), r.user.email)
+  }
+
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     setSubmitted(true)
@@ -88,9 +102,14 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
       if (validateMfaCode(mfaCode, mfaMode) !== undefined || (bothCodes && validateMfaCode(emailCode, 'code') !== undefined)) return
       setPending(true)
       try {
+        if (rust) {
+          const result = await read<{ token: string }>('auth/login/mfa', undefined, { ticket, code: mfaCode, email_code: emailCode })
+          finish(grant(result), currentUser(result.token))
+          return
+        }
         finish(await api.loginMfa(ticket, mfaCode.replace(/\s/g, ''), bothCodes ? emailCode.replace(/\s/g, '') : undefined), name)
       } catch (err) {
-        if (codeOf(err) === CODE.badLogin) {
+        if (codeOf(err) === CODE.badLogin || (err instanceof RustError && err.status === 401)) {
           // 第二步的失败一律是同一个 2010（ticket 过期、验证码错、被锁定不区分）：让用户从输入密码重来
           setTicket(null)
           setMfaCode('')
@@ -110,7 +129,9 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
     setPending(true)
     try {
       if (rust) {
-        const result = grant(await read<{ token: string }>('auth/' + mode, undefined, { email: name, password }))
+        const auth = await read<SignIn>('auth/' + mode, undefined, { email: name, password })
+        if ('ticket' in auth) return signedIn(auth)
+        const result = grant(auth)
         if (mode === 'register') {
           deferEnter(() => finish(result, name))
           void navigate(`${PATHS.verifyEmail}?next=${encodeURIComponent(nextFromSearch(location.search))}`, { replace: true })
@@ -250,7 +271,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
             </p>
           ) : (
             <>
-              {rust && <GoogleButton onLogin={(r) => finish(grant(r), r.user.email)} />}
+              {rust && <GoogleButton onLogin={signedIn} />}
               {!register && <p className="hint"><Link to={PATHS.resetPassword}>{t('login.forgot')}</Link> · <Link to={PATHS.unfreeze}>{t('unfreeze.link')}</Link></p>}
               <p className="hint">
                 {register ? t('login.haveAccount') : t('login.noAccount')}

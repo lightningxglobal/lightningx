@@ -44,12 +44,12 @@ pub fn endpoint(url: &str, _path: &str) -> String {
     url.to_owned()
 }
 
-struct Mail {
+pub struct Mail {
     from: String,
     key: String,
 }
 impl Mail {
-    fn configured() -> Result<Self> {
+    pub fn configured() -> Result<Self> {
         let config = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -61,11 +61,13 @@ impl Mail {
             key: config("RESEND_API_KEY")?,
         })
     }
-    async fn deliver(&self, to: &str, purpose: &str, code: &str) -> Result<()> {
-        let (title, minutes) = if purpose == "reset" {
-            ("Password reset", 15)
-        } else {
-            ("Email verification", 5)
+    pub async fn deliver(&self, to: &str, purpose: &str, code: &str) -> Result<()> {
+        let (title, minutes) = match purpose {
+            "reset" => ("Password reset", 15),
+            "totp_confirm" => ("Enable authenticator", 5),
+            "totp_disable" => ("Disable authenticator", 5),
+            "login" => ("New device sign-in", 5),
+            _ => ("Email verification", 5),
         };
         let text = format!(
             "LightningX {title}\n\n{code}\n\nExpires in {minutes} minutes. Never share this code. Ignore this email if you did not request it."
@@ -86,14 +88,14 @@ fn code_hash(uid: i64, purpose: &str, code: &str) -> Vec<u8> {
 }
 
 // The caller holds the user lock. Never hold it across the mail provider request.
-async fn prepare(tx: &mut Tx, uid: i64, purpose: &str) -> Result<(String, String)> {
+pub async fn prepare(tx: &mut Tx, uid: i64, purpose: &str) -> Result<(String, String)> {
     let reset = purpose == "reset";
     let (address, version): (String, i64) = sqlx::query_as(
         "SELECT lower(btrim(email)),security_version FROM users
       WHERE id=$1 AND (email_verified_at IS NOT NULL)=$2",
     )
     .bind(uid)
-    .bind(reset)
+    .bind(purpose != "verify")
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Failure::Conflict)?;
@@ -154,22 +156,9 @@ pub async fn confirm(
     h: HeaderMap,
     JsonBody(req): JsonBody<Verify>,
 ) -> Result<Json<Value>> {
-    let (actor, mut tx) = authorize(&s.db, &h).await?;
-    let valid:bool=sqlx::query_scalar("SELECT c.digest=$2 FROM account_email_codes c JOIN users u ON u.id=c.user_id
-        WHERE c.user_id=$1 AND purpose='verify' AND c.version=u.security_version AND c.address=lower(btrim(u.email))
-        AND u.email_verified_at IS NULL AND c.expires_at>now() AND c.locked_until IS NULL")
-        .bind(actor.uid).bind(code_hash(actor.uid,"verify",&req.code)).fetch_optional(&mut *tx).await?.ok_or(Failure::Input)?;
-    if !valid {
-        sqlx::query("UPDATE account_email_codes SET failures=failures+1,
-            locked_until=CASE WHEN failures>=4 THEN now()+interval '15 minutes' END WHERE user_id=$1 AND purpose='verify'")
-            .bind(actor.uid).execute(&mut *tx).await?;
-        tx.commit().await?;
-        return Err(Failure::Input);
-    }
-    sqlx::query("DELETE FROM account_email_codes WHERE user_id=$1 AND purpose='verify'")
-        .bind(actor.uid)
-        .execute(&mut *tx)
-        .await?;
+    let (actor, tx) = authorize(&s.db, &h).await?;
+    let mut tx = check(tx, actor.uid, "verify", &req.code).await?;
+    consume(&mut tx, actor.uid, "verify").await?;
     sqlx::query("UPDATE users SET email_verified_at=now() WHERE id=$1")
         .bind(actor.uid)
         .execute(&mut *tx)
@@ -222,6 +211,8 @@ pub async fn request_reset(
 pub struct Reset {
     token: String,
     new_password: String,
+    #[serde(default)]
+    code: String,
 }
 pub async fn reset(
     State(s): State<AppState>,
@@ -239,13 +230,15 @@ pub async fn reset(
     if user_service::is_revoked(uid) {
         return Err(Failure::Unauthorized);
     }
-    let n=sqlx::query("DELETE FROM account_email_codes c USING users u WHERE u.id=$1 AND u.id=c.user_id
-        AND c.purpose='reset' AND c.digest=$2 AND c.expires_at>now() AND c.version=u.security_version
-        AND u.email_verified_at IS NOT NULL AND lower(btrim(u.email))=c.address")
-        .bind(uid).bind(key).execute(&mut *tx).await?.rows_affected();
-    if n != 1 {
+    let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_email_codes c JOIN users u ON u.id=c.user_id
+        WHERE u.id=$1 AND c.purpose='reset' AND c.digest=$2 AND c.expires_at>now() AND c.version=u.security_version
+        AND u.email_verified_at IS NOT NULL AND lower(btrim(u.email))=c.address)")
+        .bind(uid).bind(key).fetch_one(&mut *tx).await?;
+    if !valid {
         return Err(Failure::Input);
     }
+    let mut tx = totp::check(tx, uid, &req.code, totp::Proof::OrRecovery).await?;
+    consume(&mut tx, uid, "reset").await?;
     replace_password(&mut tx, uid, &hash).await?;
     audit(&mut tx, uid, "password_reset").await?;
     tx.commit().await?;
@@ -264,4 +257,46 @@ mod tests {
         assert_ne!(code_hash(1, "reset", &code), code_hash(1, "verify", &code));
         assert_eq!(random_hex().unwrap().len(), 32);
     }
+}
+
+pub async fn check(mut tx: Tx, uid: i64, purpose: &str, code: &str) -> Result<Tx> {
+    let valid:bool=sqlx::query_scalar("SELECT c.digest=$2 FROM account_email_codes c JOIN users u ON u.id=c.user_id
+        WHERE c.user_id=$1 AND purpose=$3 AND c.version=u.security_version AND c.address=lower(btrim(u.email))
+        AND (u.email_verified_at IS NOT NULL)=($3<>'verify') AND c.expires_at>now() AND c.locked_until IS NULL")
+        .bind(uid).bind(code_hash(uid,purpose,code)).bind(purpose).fetch_optional(&mut *tx).await?.ok_or(Failure::Input)?;
+    if !valid {
+        sqlx::query("UPDATE account_email_codes SET failures=failures+1,
+            locked_until=CASE WHEN failures>=4 THEN now()+interval '15 minutes' END WHERE user_id=$1 AND purpose=$2")
+            .bind(uid).bind(purpose).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Err(Failure::Input);
+    }
+    Ok(tx)
+}
+pub async fn consume(tx: &mut Tx, uid: i64, purpose: &str) -> Result<()> {
+    sqlx::query("DELETE FROM account_email_codes WHERE user_id=$1 AND purpose=$2")
+        .bind(uid)
+        .bind(purpose)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+#[derive(Deserialize)]
+pub struct OtpRequest {
+    action: String,
+}
+pub async fn send_otp(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    JsonBody(req): JsonBody<OtpRequest>,
+) -> Result<Json<Value>> {
+    if !matches!(req.action.as_str(), "totp_confirm" | "totp_disable") {
+        return Err(Failure::Input);
+    }
+    let mail = Mail::configured()?;
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    let (address, code) = prepare(&mut tx, actor.uid, &req.action).await?;
+    tx.commit().await?;
+    mail.deliver(&address, &req.action, &code).await?;
+    Ok(Json(json!({"sent":true})))
 }

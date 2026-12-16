@@ -15,7 +15,9 @@ pub(super) struct AccountClient {
 
 pub(super) fn requires_token(path: &str, method: &Method) -> Option<Result<bool, StatusCode>> {
     let (allowed, protected) = match path {
-        "/api/auth/google/nonce"
+        "/api/auth/totp/pending" => (method == Method::DELETE,true),
+        "/api/auth/recovery-codes" => (method == Method::GET,true),
+        "/api/auth/login/mfa" | "/api/auth/google/nonce"
         | "/api/auth/google"
         | "/api/auth/password/reset/request"
         | "/api/auth/password/reset/confirm"
@@ -25,6 +27,11 @@ pub(super) fn requires_token(path: &str, method: &Method) -> Option<Result<bool,
         | "/api/auth/google/link"
         | "/api/auth/email/verify/send"
         | "/api/auth/email/verify/confirm"
+        | "/api/auth/totp/enroll"
+        | "/api/auth/totp/confirm"
+        | "/api/auth/totp/disable"
+        | "/api/auth/recovery-codes/regenerate"
+        | "/api/auth/email/otp/send"
         | "/api/auth/logout"
         | "/api/auth/logout-all"
         | "/api/auth/sessions/revoke"

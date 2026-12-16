@@ -58,12 +58,12 @@ export function SecurityPage() {
   useEffect(() => {
     if (!rust || !token) return
     const controller = new AbortController()
-    void read<{ email_verified: boolean; google_linked: boolean; password_set: boolean }>('user/profile', token, undefined, controller.signal)
+    void read<{ email_verified: boolean; google_linked: boolean; password_set: boolean; totp_enabled: boolean }>('user/profile', token, undefined, controller.signal)
       .then((p) => {
         if (controller.signal.aborted) return
         setLinked(p.google_linked)
         setPasswordSet(p.password_set)
-        recordSecurityKnown(user, { emailVerified: p.email_verified })
+        recordSecurityKnown(user, { emailVerified: p.email_verified, totp: p.totp_enabled })
       }).catch(() => {})
     return () => controller.abort()
   }, [token, user])
@@ -124,7 +124,7 @@ export function SecurityPage() {
         </div>
       </header>
 
-      {rust && linked === false && <GoogleButton token={token} onLinked={() => {
+      {rust && linked === false && <GoogleButton token={token} requireTotp={!!totp} onLinked={() => {
         setLinked(true)
         recordSecurityKnown(user, { emailVerified: true })
       }} />}
@@ -137,13 +137,13 @@ export function SecurityPage() {
           <Button disabled={rust && emailVerified === true} onClick={() => setOpen('verify')}>{t('rows.email.action')}</Button>
         </Row>
         <Row icon="shield" name={t('rows.totp.name')} description={t('rows.totp.desc')} status={status(totp)} statusText={label(status(totp))}>
-          <Button disabled={rust} onClick={() => setOpen('totp')}>{t('rows.totp.manage')}</Button>
+          <Button disabled={rust && (!passwordSet || !emailVerified)} onClick={() => setOpen('totp')}>{t('rows.totp.manage')}</Button>
         </Row>
         <Row icon="recovery" name={t('rows.recovery.name')} description={t('rows.recovery.desc')} status={recovery === undefined ? 'unknown' : recovery > 0 ? 'enabled' : 'disabled'} statusText={recovery === undefined ? label('unknown') : t('rows.recovery.count', { count: recovery })}>
-          <Button disabled={rust} onClick={() => setOpen('recovery')}>{t('rows.recovery.action')}</Button>
+          <Button disabled={rust && !totp} onClick={() => setOpen('recovery')}>{t('rows.recovery.action')}</Button>
         </Row>
         <Row icon="laptop" name={t('devices.row.name')} description={t('devices.row.desc')}>
-          <Button disabled={rust} onClick={() => setOpen('devices')}>{t('devices.row.action')}</Button>
+          <Button onClick={() => setOpen('devices')}>{t('devices.row.action')}</Button>
         </Row>
         <Row icon="at" name={t('rows.changeEmail.name')} description={t('rows.changeEmail.desc')}>
           <Button disabled={rust} onClick={() => setOpen('email')}>{t('rows.changeEmail.action')}</Button>
@@ -159,7 +159,7 @@ export function SecurityPage() {
         <h2 id="acct-danger-title">{t('danger.title')}</h2>
         <ul>
           <Row icon="devices" name={t('logoutAll.title')} description={t('logoutAll.description')}>
-            <Button disabled={rust} className="acct-danger-btn" onClick={() => setOpen('logoutAll')}>{t('logoutAll.submit')}</Button>
+            <Button className="acct-danger-btn" onClick={() => setOpen('logoutAll')}>{t('logoutAll.submit')}</Button>
           </Row>
           <Row icon="freeze" name={t('freeze.title')} description={t('freeze.description')}>
             <Button disabled={rust} className="acct-danger-btn" onClick={() => setOpen('freeze')}>{t('freeze.submit')}</Button>

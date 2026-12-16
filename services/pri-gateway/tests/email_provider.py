@@ -159,5 +159,7 @@ def verify(call, sql, messages, private):
     wait(gateway_ready)
     assert call('POST', 'withdrawals', withdrawal, session)['status'] == 'pending'
     print('Withdrawal cooldown and expiry passed', flush=True)
+    from second_factor import verify_factors
+    verify_factors(call, sql, messages, credential, address, new, local)
     assert messages.empty()
     print('Email verification, cooldown, lockout, expiry, password reset and invalidation passed', flush=True)

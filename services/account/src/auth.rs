@@ -136,15 +136,9 @@ pub async fn handle_login(
     let user=sqlx::query_as::<_,User>("SELECT * FROM users WHERE id=$1 AND password_hash=$2
         AND (login_name=$3 OR lower(btrim(email))=$3) AND (locked_until IS NULL OR locked_until<=now())")
         .bind(uid).bind(hash).bind(name).fetch_optional(&mut *tx).await?.ok_or(Failure::Unauthorized)?;
+
     if !valid {
-        sqlx::query("UPDATE users SET
-            failed_logins=CASE WHEN failure_window>now()-interval '15 minutes' THEN failed_logins+1 ELSE 1 END,
-            failure_window=CASE WHEN failure_window>now()-interval '15 minutes' THEN failure_window ELSE now() END,
-            locked_until=CASE WHEN failure_window>now()-interval '15 minutes' AND failed_logins>=4 THEN now()+interval '15 minutes' END
-            WHERE id=$1").bind(uid).execute(&mut *tx).await?;
-        audit(&mut tx, uid, "login_failed").await?;
-        tx.commit().await?;
-        return Err(Failure::Unauthorized);
+        return password_failed(tx, uid).await;
     }
     sqlx::query(
         "UPDATE users SET failed_logins=0,failure_window=NULL,locked_until=NULL,
@@ -153,10 +147,18 @@ pub async fn handle_login(
     .bind(uid)
     .execute(&mut *tx)
     .await?;
-    audit(&mut tx, uid, "login_ok").await?;
-    let grant = sessions::issue(&mut tx, &h, &user).await?;
+    login_mfa::begin(tx, &h, &user).await
+}
+
+pub async fn password_failed<T>(mut tx: Tx, uid: i64) -> Result<T> {
+    sqlx::query("UPDATE users SET
+            failed_logins=CASE WHEN failure_window>now()-interval '15 minutes' THEN failed_logins+1 ELSE 1 END,
+            failure_window=CASE WHEN failure_window>now()-interval '15 minutes' THEN failure_window ELSE now() END,
+            locked_until=CASE WHEN failure_window>now()-interval '15 minutes' AND failed_logins>=4 THEN now()+interval '15 minutes' END
+            WHERE id=$1").bind(uid).execute(&mut *tx).await?;
+    audit(&mut tx, uid, "login_failed").await?;
     tx.commit().await?;
-    Ok(Json(grant))
+    Err(Failure::Unauthorized)
 }
 
 pub async fn handle_refresh(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>> {

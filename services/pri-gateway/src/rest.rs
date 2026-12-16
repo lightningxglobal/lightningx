@@ -161,6 +161,14 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
             | "auth/google/link"
             | "auth/email/verify/send"
             | "auth/email/verify/confirm"
+            | "auth/login/mfa"
+            | "auth/totp/enroll"
+            | "auth/totp/confirm"
+            | "auth/totp/disable"
+            | "auth/totp/pending"
+            | "auth/recovery-codes"
+            | "auth/recovery-codes/regenerate"
+            | "auth/email/otp/send"
             | "auth/login"
             | "auth/register"
             | "auth/refresh"
@@ -440,6 +448,14 @@ mod tests {
             ("POST", "auth/register"), ("POST", "auth/login"), ("POST", "auth/refresh"),
             ("GET", "user/profile"), ("PATCH", "user/profile"), ("PATCH", "user/password"),
             ("POST", "kyc"),
+            ("POST", "auth/login/mfa"),
+            ("POST", "auth/totp/enroll"),
+            ("POST", "auth/totp/confirm"),
+            ("POST", "auth/totp/disable"),
+            ("DELETE", "auth/totp/pending"),
+            ("GET", "auth/recovery-codes"),
+            ("POST", "auth/recovery-codes/regenerate"),
+            ("POST", "auth/email/otp/send"),
             ("POST", "auth/google/nonce"),
             ("POST", "auth/google"),
             ("POST", "auth/password/reset/request"),

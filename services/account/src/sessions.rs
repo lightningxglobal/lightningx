@@ -29,6 +29,8 @@ pub fn summary(h: &HeaderMap) -> String {
 }
 
 pub async fn issue(tx: &mut Tx, h: &HeaderMap, user: &User) -> Result<Value> {
+    sqlx::query("INSERT INTO account_known_devices(user_id,summary,source) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+        .bind(user.id).bind(summary(h)).bind(source(h)).execute(&mut **tx).await?;
     let sid = Uuid::new_v4().simple().to_string();
     let device = Uuid::new_v4().simple().to_string();
     let expiry=sqlx::query_scalar("INSERT INTO account_sessions(sid,user_id,device_id,summary,source,security_version)
@@ -73,18 +75,20 @@ pub async fn logout(State(s): State<AppState>, h: HeaderMap) -> Result<StatusCod
 #[derive(Deserialize)]
 pub struct Proof {
     pub password: String,
+    #[serde(default)]
+    totp: String,
     pub device_id: Option<String>,
 }
 
-pub async fn prove(tx: &mut Tx, uid: i64, password: String) -> Result<()> {
-    let stored = sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1")
+pub async fn prove(mut tx: Tx, uid: i64, password: String) -> Result<Tx> {
+    let stored = sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1 AND (locked_until IS NULL OR locked_until<=now())")
         .bind(uid)
-        .fetch_one(&mut **tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?.ok_or(Failure::Unauthorized)?;
     if !identity::verify(password, stored).await? {
-        return Err(Failure::Unauthorized);
+        return password_failed(tx, uid).await;
     }
-    Ok(())
+    Ok(tx)
 }
 
 pub async fn invalidate(tx: &mut Tx, uid: i64, keys: bool) -> Result<()> {
@@ -112,8 +116,9 @@ pub async fn revoke(
     uri: axum::http::Uri,
     JsonBody(req): JsonBody<Proof>,
 ) -> Result<StatusCode> {
-    let (actor, mut tx) = authorize(&s.db, &h).await?;
-    prove(&mut tx, actor.uid, req.password).await?;
+    let (actor, tx) = authorize(&s.db, &h).await?;
+    let tx = prove(tx, actor.uid, req.password).await?;
+    let mut tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Current).await?;
     let action = match uri.path() {
         "/api/auth/logout-all" => {
             invalidate(&mut tx, actor.uid, true).await?;

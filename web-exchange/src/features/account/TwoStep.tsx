@@ -1,3 +1,4 @@
+import { read, rust } from '../../api/rust/http'
 // 安全中心里验证器与恢复码的三个对话框：绑定（密码 → 种子 → 三样确认 → 恢复码）、停用、恢复码（看剩余、重新生成）。
 // 种子与恢复码只在对话框内容的状态里显示一次，点「已保存」或关闭对话框即丢；不写存储、不打印。
 import { useEffect, useRef, useState } from 'react'
@@ -33,14 +34,15 @@ function useFields() {
 }
 
 /** 「发送邮箱验证码」按钮：绑定要邮箱码；用恢复码停用时也要。 */
-function MailCode({ token }: { token: string }) {
+function MailCode({ token, action }: { token: string; action: string }) {
   const { t } = useTranslation('account')
   const [sent, setSent] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [send, sending] = useAsyncAction(async () => {
     setError(null)
     try {
-      await sendEmailVerifyCode(token)
+      if (rust) await read('auth/email/otp/send', token, { action })
+      else await sendEmailVerifyCode(token)
       setSent(true)
     } catch (e) {
       setError(e)
@@ -63,6 +65,14 @@ function EnrollBody({ token, onKnown, close, onStarted }: { token: string; onKno
   const [enrollment, setEnrollment] = useState<{ seed: string; uri: string } | null>(null)
   const [codes, setCodes] = useState<string[] | null>([])
   const [giveUp, setGiveUp] = useState(false)
+  const [cancelError, setCancelError] = useState<unknown>(null)
+  const [discard, discarding] = useAsyncAction(async () => {
+    try {
+      if (rust) await read('auth/totp/pending', token, {}, undefined, 'DELETE')
+      setEnrollment(null)
+      close()
+    } catch (err) { setCancelError(err) }
+  })
   const cancelRef = useRef<HTMLButtonElement>(null)
   useEffect(() => { if (giveUp) cancelRef.current?.focus() }, [giveUp])
   if (stage === 'password') {
@@ -88,7 +98,8 @@ function EnrollBody({ token, onKnown, close, onStarted }: { token: string; onKno
           <p>{t('totp.giveUp.body')}</p>
           <div className="acct-actions acct-actions-end">
             <Button ref={cancelRef} onClick={() => setGiveUp(false)}>{tc('action.cancel')}</Button>
-            <Button variant="danger" onClick={() => { setEnrollment(null); close() }}>{t('totp.giveUp.confirm')}</Button>
+            {cancelError !== null && <ErrorNotice error={cancelError} />}
+            <Button variant="danger" loading={discarding} onClick={() => void discard()}>{t('totp.giveUp.confirm')}</Button>
           </div>
         </div>
       )
@@ -109,7 +120,7 @@ function EnrollBody({ token, onKnown, close, onStarted }: { token: string; onKno
             fields={[password, { name: 'emailCode', label: t('field.emailCode'), autoComplete: 'one-time-code', inputMode: 'numeric', check: (v) => (OTP_RE.test(v) ? undefined : t('validate.codeFormat')) }, otp('code', t('totp.appCode'))]}
             submitLabel={t('totp.confirm')}
             requiredMessage={required}
-            extra={<MailCode token={token} />}
+            extra={<MailCode token={token} action="totp_confirm" />}
             run={async (v) => {
               const list = await totpConfirm(token, { password: v['password'] ?? '', emailCode: v['emailCode'] ?? '', code: v['code'] ?? '' })
               setCodes(list)
@@ -148,7 +159,7 @@ function DisableBody({ token, onKnown, close }: { token: string; onKnown: (k: Kn
       ]}
       submitLabel={t('totp.disable')}
       requiredMessage={required}
-      extra={<MailCode token={token} />}
+      extra={<MailCode token={token} action="totp_disable" />}
       confirm={{ title: t('totp.disableConfirmTitle'), body: t('totp.disableConfirmBody'), confirmLabel: t('totp.disable'), danger: true }}
       run={async (v) => { await totpDisable(token, { password: v['password'] ?? '', code: v['code'] ?? '', ...(v['emailCode'] ? { emailCode: v['emailCode'] } : {}) }); onKnown({ totp: false }) }}
       successMessage={t('totp.disabled')}

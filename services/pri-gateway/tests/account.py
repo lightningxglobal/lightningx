@@ -48,7 +48,7 @@ def exercise(root, env, sql, provider, messages, private):
     probe = Request(f'http://127.0.0.1:{management}/mgmt/v1/mark-prices',
                     headers={'Authorization': 'Bearer ' + common['OMS_MGMT_TOKEN']})
     wait(lambda: any(m['fresh'] for m in json.load(http.open(probe, timeout=1))['marks']))
-    account = env.launch('account-service', **common, **provider, ACCOUNT_HOST='127.0.0.1',
+    account = env.launch('account-service', **common, **provider, ACCOUNT_TOTP_KEY=secrets.token_hex(32), ACCOUNT_HOST='127.0.0.1',
                          ACCOUNT_PORT=env.internal.split(':')[1], ACCOUNT_DEMO_FUNDS='1')
     env.launch('gateway', **common, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
@@ -57,8 +57,10 @@ def exercise(root, env, sql, provider, messages, private):
     for addr in [env.internal, env.public]:
         wait(lambda: http.open('http://' + addr + '/health', timeout=1).status == 200)
 
-    def call(method, path, data=None, token=None, expected=200):
+    def call(method, path, data=None, token=None, expected=200, device=None):
         headers = {'Content-Type': 'application/json', 'X-Real-IP': '192.0.2.9'}
+        if device:
+            headers['User-Agent'] = device
         if token:
             headers['Authorization'] = 'Bearer ' + token
         req = Request(base + '/api/pri/v1/' + path, method=method, headers=headers,

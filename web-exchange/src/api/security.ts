@@ -23,7 +23,7 @@ function withTotp(body: Record<string, string>, totp: string | undefined): Recor
 }
 
 export async function changePassword(token: string, p: { currentPassword: string; newPassword: string; totp?: string }): Promise<void> {
-  if(rust) return read<void>('user/password',token,{current_password:p.currentPassword,new_password:p.newPassword},undefined,'PATCH')
+  if(rust) return read<void>('user/password',token,{current_password:p.currentPassword,new_password:p.newPassword,totp:p.totp},undefined,'PATCH')
   await request('POST', `${V1}/auth/password/change`, { token, body: withTotp({ current_password: p.currentPassword, new_password: p.newPassword }, p.totp) })
 }
 
@@ -51,6 +51,7 @@ export async function setNotificationPrefs(token: string, prefs: Record<string, 
 }
 
 export async function logoutAll(token: string, p: { password: string; totp?: string }): Promise<void> {
+  if (rust) return read<void>('auth/logout-all', token, withTotp({ password: p.password }, p.totp))
   await request('POST', `${V1}/auth/logout-all`, { token, body: withTotp({ password: p.password }, p.totp) })
 }
 
@@ -60,7 +61,7 @@ export async function freezeAccount(token: string, p: { password: string; totp?:
 
 /** 绑定验证器第一步：种子与 otpauth 地址只返回这一次，调用方只放在组件状态里、不存储不打印。 */
 export async function totpEnroll(token: string, password: string): Promise<{ seed: string; uri: string }> {
-  const r = await request('POST', `${V1}/auth/totp/enroll`, { token, body: { password } })
+  const r = rust ? await read('auth/totp/enroll', token, { password }) : await request('POST', `${V1}/auth/totp/enroll`, { token, body: { password } })
   return { seed: strOf(r, 'seed'), uri: strOf(r, 'uri') }
 }
 
@@ -78,7 +79,7 @@ function codesOrNull(r: unknown): string[] | null {
  * 返回 null = 已启用，但应答里的恢复码读不出来：界面提示用户立即重新生成。
  */
 export async function totpConfirm(token: string, p: { password: string; emailCode: string; code: string }): Promise<string[] | null> {
-  const r = await request('POST', `${V1}/auth/totp/confirm`, { token, body: { password: p.password, email_code: p.emailCode, code: p.code } })
+  const r = rust ? await read('auth/totp/confirm', token, { password: p.password, email_code: p.emailCode, code: p.code }) : await request('POST', `${V1}/auth/totp/confirm`, { token, body: { password: p.password, email_code: p.emailCode, code: p.code } })
   return codesOrNull(r)
 }
 
@@ -86,11 +87,12 @@ export async function totpConfirm(token: string, p: { password: string; emailCod
 export async function totpDisable(token: string, p: { password: string; code: string; emailCode?: string }): Promise<void> {
   const body: Record<string, string> = { password: p.password, code: p.code }
   if (p.emailCode !== undefined && p.emailCode !== '') body['email_code'] = p.emailCode
+  if (rust) return read<void>('auth/totp/disable', token, body)
   await request('POST', `${V1}/auth/totp/disable`, { token, body })
 }
 
 export async function recoveryCodesRemaining(token: string): Promise<number> {
-  const r = await request('GET', `${V1}/auth/recovery-codes`, { token })
+  const r = rust ? await read('auth/recovery-codes', token) : await request('GET', `${V1}/auth/recovery-codes`, { token })
   const n = typeof r === 'object' && r !== null ? (r as Record<string, unknown>)['remaining'] : undefined
   if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) throw new Error('响应缺少整数字段 remaining')
   return n
@@ -98,7 +100,7 @@ export async function recoveryCodesRemaining(token: string): Promise<number> {
 
 /** 重新生成：旧码全部作废；返回的新码只此一次。 */
 export async function regenerateRecoveryCodes(token: string, p: { password: string; code: string }): Promise<string[] | null> {
-  const r = await request('POST', `${V1}/auth/recovery-codes/regenerate`, { token, body: { password: p.password, code: p.code } })
+  const r = rust ? await read('auth/recovery-codes/regenerate', token, { password: p.password, code: p.code }) : await request('POST', `${V1}/auth/recovery-codes/regenerate`, { token, body: { password: p.password, code: p.code } })
   return codesOrNull(r) // null：旧码已作废、新码读不出来，界面提示再重新生成一次
 }
 

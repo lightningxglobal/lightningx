@@ -100,6 +100,7 @@ export function SecurityPage() {
 
   const status = (v: boolean | undefined): Status => (v === undefined ? 'unknown' : v ? 'enabled' : 'disabled')
   const label = (s: Status) => t(`status.${s}`)
+  const googleOnly = rust && passwordSet === false && linked === true && emailVerified === true
   const statuses: Status[] = [status(passwordSet), status(emailVerified), status(totp), recovery === undefined ? 'unknown' : recovery > 0 ? 'enabled' : 'disabled']
   const total = statuses.length
   const set = statuses.filter((s) => s === 'enabled').length
@@ -128,16 +129,16 @@ export function SecurityPage() {
         setLinked(true)
         recordSecurityKnown(user, { emailVerified: true })
       }} />}
-      {rust && linked && <p className="muted">Gmail linked</p>}
+      {rust && linked && <p className="muted">{t('google.linked')}</p>}
       <ul className="acct-card" aria-label={tc('nav.security')}>
         <Row icon="lock" name={t('rows.password.name')} description={t('rows.password.desc')} status={status(passwordSet)} statusText={passwordSet ? t('status.set') : label(status(passwordSet))}>
-          {passwordSet === false ? <span>Sign out and use Forgot password to set a password.</span> : <Button onClick={() => setOpen('password')}>{t('rows.password.action')}</Button>}
+          {passwordSet === false ? <span>{t('google.passwordHint')}</span> : <Button onClick={() => setOpen('password')}>{t('rows.password.action')}</Button>}
         </Row>
         <Row icon="mail" name={t('rows.email.name')} description={t('rows.email.desc')} status={status(emailVerified)} statusText={emailVerified === true ? t('status.verified') : label(status(emailVerified))}>
           <Button disabled={rust && emailVerified === true} onClick={() => setOpen('verify')}>{t('rows.email.action')}</Button>
         </Row>
         <Row icon="shield" name={t('rows.totp.name')} description={t('rows.totp.desc')} status={status(totp)} statusText={label(status(totp))}>
-          <Button disabled={rust && (!passwordSet || !emailVerified)} onClick={() => setOpen('totp')}>{t('rows.totp.manage')}</Button>
+          <Button disabled={rust && (!emailVerified || (!passwordSet && !googleOnly))} onClick={() => setOpen('totp')}>{t('rows.totp.manage')}</Button>
         </Row>
         <Row icon="recovery" name={t('rows.recovery.name')} description={t('rows.recovery.desc')} status={recovery === undefined ? 'unknown' : recovery > 0 ? 'enabled' : 'disabled'} statusText={recovery === undefined ? label('unknown') : t('rows.recovery.count', { count: recovery })}>
           <Button disabled={rust && !totp} onClick={() => setOpen('recovery')}>{t('rows.recovery.action')}</Button>
@@ -188,8 +189,8 @@ export function SecurityPage() {
       </LockDialog>
 
       <DevicesDialog {...dlg('devices')} token={token} />
-      <TotpDialog {...dlg('totp')} token={token} onKnown={known} />
-      <RecoveryDialog {...dlg('recovery')} token={token} onKnown={known} />
+      <TotpDialog {...dlg('totp')} googleOnly={googleOnly} token={token} onKnown={known} />
+      <RecoveryDialog {...dlg('recovery')} googleOnly={googleOnly} token={token} onKnown={known} />
 
       <OpDialog
         {...dlg('email')}

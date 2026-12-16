@@ -1,6 +1,6 @@
 # 账户服务与邮箱认证
 
-对外入口统一为 Nginx → pri-gateway → account-service。部署前通过现有迁移入口顺序执行至 `migrations/075_account_tiers_coins.sql`。只在内网开放账户服务，默认地址为 `127.0.0.1:4030`。网关的 `GATEWAY_ACCOUNT_URL` 指向该地址，网关、账户服务及查询服务使用同一套数据库与 JWT 签名配置。账户服务不可用时，网关返回 502。登录和邮件操作不经过 OMS。
+对外入口统一为 Nginx → pri-gateway → account-service。部署前通过现有迁移入口顺序执行至 `migrations/076_google_totp.sql`。只在内网开放账户服务，默认地址为 `127.0.0.1:4030`。网关的 `GATEWAY_ACCOUNT_URL` 指向该地址，网关、账户服务及查询服务使用同一套数据库与 JWT 签名配置。账户服务不可用时，网关返回 502。登录和邮件操作不经过 OMS。
 
 ## 配置
 
@@ -16,6 +16,7 @@
 |---|---|
 | google/nonce | 返回 client_id、nonce、browser。仅将 nonce 和 client_id 传入 Google 登录组件，browser 仅保留在当前页面内存。 |
 | google | 传 credential 和 browser。已验证 Gmail 首次登录创建账户，之后按 Google sub 登录。已有同邮箱的本地账户返回 409。 |
+| google/totp/nonce | 登录后申请一次性 Google 验证挑战，按会话和操作隔离。 |
 | google/link/nonce、google/link | 需要同一登录会话。绑定时另传本地 password，邮箱必须一致。 |
 | email/verify/send、email/verify/confirm | 需要登录，发送到当前账户邮箱，用六位 code 确认。有效 5 分钟，同用途 60 秒冷却，同地址每小时最多 10 封。错误 5 次锁 15 分钟。 |
 | password/reset/request | 传 email 或 username。成功仅表示受理，后台只向已验证且可用的账户发信。邮件投递失败后可在冷却结束后重试。 |
@@ -29,11 +30,11 @@
 
 ## 二次验证
 
-执行 `migrations/070_account_mfa.sql`，所有账户实例通过密钥管理系统注入同一 `ACCOUNT_TOTP_KEY`（32 字节随机密钥，64 个小写十六进制字符）。备份该密钥。丢失密钥会使已绑定账户无法完成验证，不能直接替换密钥。验证器按 30 秒时间步工作，服务主机需要对时。
+按顺序执行迁移至 `migrations/076_google_totp.sql`，所有账户实例通过密钥管理系统注入同一 `ACCOUNT_TOTP_KEY`（32 字节随机密钥，64 个小写十六进制字符）。备份该密钥。丢失密钥会使已绑定账户无法完成验证，不能直接替换密钥。验证器按 30 秒时间步工作，服务主机需要对时。
 
 密码与 Google 登录返回 `kind=mfa` 时，客户端保留 ticket，5 分钟内向 `/api/pri/v1/auth/login/mfa` 提交 ticket 和 code。email 使用邮件码，totp 使用动态码或一次性恢复码，totp_email 还需提供 email_code。设备识别使用网关提供的来源地址及浏览器摘要。代理部署须配置可信代理与真实客户端地址。
 
-在安全中心启用验证器前先设置密码、验证邮箱。绑定后请离线保存 10 个恢复码。连续 5 分钟内错误 5 次会锁定 15 分钟。重新生成恢复码须输入当前密码及动态码，旧码全部失效。禁用验证器可使用当前密码和动态码，丢失设备时使用密码、恢复码和邮箱验证码。启用或禁用会撤销其他会话，暂停提现 24 小时。
+仅用 Google 登录的用户通过 POST auth/google/totp/nonce 获取绑定当前会话的挑战（action 为 enroll、disable 或 regenerate），用同一 Google 身份重新验证，替代下述密码。扫码后原会话只需提交动态码确认绑定。新设备登录和使用恢复码停用仍要求邮件验证码。已设密码的用户须先验证邮箱。绑定后请离线保存 10 个恢复码。连续 5 分钟内错误 5 次会锁定 15 分钟。重新生成恢复码须输入当前密码及动态码，旧码全部失效。禁用验证器可使用当前密码和动态码，丢失设备时使用密码、恢复码和邮箱验证码。启用或禁用会撤销其他会话，暂停提现 24 小时。
 
 ## 安全设置
 

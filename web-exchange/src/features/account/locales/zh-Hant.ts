@@ -1,6 +1,9 @@
 // 繁體中文：登录注册与账户中心包的文案。
 export default {
   google: {
+    linked: '已使用 Gmail 登入',
+    passwordHint: '可直接使用 Google 登入及添加 Google Authenticator。',
+    verify: '使用 Google 登入',
     link: 'Link Gmail',
     start: '使用 Gmail 登入',
     conflict: 'Sign in with your password first, then link Gmail in Account Security.',

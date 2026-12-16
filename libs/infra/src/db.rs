@@ -612,6 +612,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/075_account_tiers_coins.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "076_google_totp",
+        include_str!("../../../migrations/076_google_totp.sql"),
+    )
+    .await?;
     Ok(())
 }
 

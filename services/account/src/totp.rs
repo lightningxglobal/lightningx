@@ -179,19 +179,35 @@ pub async fn check(mut tx: Tx, uid: i64, code: &str, proof: Proof) -> Result<Tx>
 }
 #[derive(Deserialize)]
 pub struct Input {
+    google: Option<google::Credential>,
+    #[serde(default)]
     password: String,
     #[serde(default)]
     code: String,
     #[serde(default)]
     email_code: String,
 }
+async fn prove(
+    s: &AppState,
+    h: &HeaderMap,
+    req: &mut Input,
+    action: google::TotpAction,
+) -> Result<(Actor, Tx)> {
+    if let Some(credential) = req.google.take() {
+        return google::prove_totp(s, h, credential, action).await;
+    }
+    let (a, tx) = authorize(&s.db, h).await?;
+    let tx = sessions::prove(tx, a.uid, std::mem::take(&mut req.password)).await?;
+    Ok((a, tx))
+}
+
 pub async fn enroll(
     State(s): State<AppState>,
     h: HeaderMap,
-    JsonBody(req): JsonBody<Input>,
+    JsonBody(mut req): JsonBody<Input>,
 ) -> Result<Json<Value>> {
-    let (a, tx) = authorize(&s.db, &h).await?;
-    let mut tx = sessions::prove(tx, a.uid, req.password).await?;
+    let via_google = req.google.is_some();
+    let (a, mut tx) = prove(&s, &h, &mut req, google::TotpAction::Enroll).await?;
     let email: String =
         sqlx::query_scalar("SELECT email FROM users WHERE id=$1 AND email_verified_at IS NOT NULL")
             .bind(a.uid)
@@ -199,9 +215,9 @@ pub async fn enroll(
             .await?
             .ok_or(Failure::Input)?;
     let raw = random::<20>()?;
-    let rows=sqlx::query("INSERT INTO account_totp(user_id,encrypted_seed) VALUES ($1,$2)
-        ON CONFLICT(user_id) DO UPDATE SET encrypted_seed=excluded.encrypted_seed,pending_until=excluded.pending_until WHERE NOT account_totp.enabled")
-        .bind(a.uid).bind(seal(&key()?,a.uid,&raw)?).execute(&mut *tx).await?.rows_affected();
+    let rows=sqlx::query("INSERT INTO account_totp(user_id,encrypted_seed,pending_sid) VALUES ($1,$2,$3)
+        ON CONFLICT(user_id) DO UPDATE SET encrypted_seed=excluded.encrypted_seed,pending_until=excluded.pending_until,pending_sid=excluded.pending_sid WHERE NOT account_totp.enabled")
+        .bind(a.uid).bind(seal(&key()?,a.uid,&raw)?).bind(via_google.then_some(&a.sid)).execute(&mut *tx).await?.rows_affected();
     if rows == 0 {
         return Err(Failure::Conflict);
     }
@@ -218,8 +234,9 @@ pub async fn enroll(
 }
 pub async fn discard(State(s): State<AppState>, h: HeaderMap) -> Result<StatusCode> {
     let (a, mut tx) = authorize(&s.db, &h).await?;
-    sqlx::query("DELETE FROM account_totp WHERE user_id=$1 AND NOT enabled")
+    sqlx::query("DELETE FROM account_totp WHERE user_id=$1 AND NOT enabled AND (pending_sid IS NULL OR pending_sid=$2)")
         .bind(a.uid)
+        .bind(&a.sid)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -237,12 +254,28 @@ pub async fn confirm(
     h: HeaderMap,
     JsonBody(req): JsonBody<Input>,
 ) -> Result<Json<Value>> {
-    let (a, tx) = authorize(&s.db, &h).await?;
-    let tx = sessions::prove(tx, a.uid, req.password).await?;
-    let tx = email::check(tx, a.uid, "totp_confirm", &req.email_code).await?;
+    let (a, mut tx) = authorize(&s.db, &h).await?;
+    let google: bool = sqlx::query_scalar(
+        "SELECT pending_sid IS NOT NULL FROM account_totp t JOIN users u ON u.id=t.user_id
+         WHERE u.id=$1 AND NOT t.enabled AND t.pending_until>now()
+           AND (t.pending_sid IS NULL OR (t.pending_sid=$2 AND u.password_hash='!google'
+                AND u.email_verified_at IS NOT NULL AND u.google_sub IS NOT NULL
+                AND (u.locked_until IS NULL OR u.locked_until<=now())))",
+    )
+    .bind(a.uid)
+    .bind(&a.sid)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Failure::Unauthorized)?;
+    if !google {
+        tx = sessions::prove(tx, a.uid, req.password).await?;
+        tx = email::check(tx, a.uid, "totp_confirm", &req.email_code).await?;
+    }
     let mut tx = check(tx, a.uid, &req.code, Proof::Pending).await?;
-    email::consume(&mut tx, a.uid, "totp_confirm").await?;
-    sqlx::query("UPDATE account_totp SET enabled=true WHERE user_id=$1")
+    if !google {
+        email::consume(&mut tx, a.uid, "totp_confirm").await?;
+    }
+    sqlx::query("UPDATE account_totp SET enabled=true,pending_sid=NULL WHERE user_id=$1")
         .bind(a.uid)
         .execute(&mut *tx)
         .await?;
@@ -254,10 +287,9 @@ pub async fn confirm(
 pub async fn disable(
     State(s): State<AppState>,
     h: HeaderMap,
-    JsonBody(req): JsonBody<Input>,
+    JsonBody(mut req): JsonBody<Input>,
 ) -> Result<Json<Value>> {
-    let (a, tx) = authorize(&s.db, &h).await?;
-    let mut tx = sessions::prove(tx, a.uid, req.password).await?;
+    let (a, mut tx) = prove(&s, &h, &mut req, google::TotpAction::Disable).await?;
     let recovery = req.code.len() >= 10;
     if recovery {
         tx = email::check(tx, a.uid, "totp_disable", &req.email_code).await?
@@ -278,10 +310,9 @@ pub async fn disable(
 pub async fn regenerate(
     State(s): State<AppState>,
     h: HeaderMap,
-    JsonBody(req): JsonBody<Input>,
+    JsonBody(mut req): JsonBody<Input>,
 ) -> Result<Json<Value>> {
-    let (a, tx) = authorize(&s.db, &h).await?;
-    let mut tx = sessions::prove(tx, a.uid, req.password).await?;
+    let (a, mut tx) = prove(&s, &h, &mut req, google::TotpAction::Regenerate).await?;
     if !enabled(&mut tx, a.uid).await? {
         return Err(Failure::Input);
     }

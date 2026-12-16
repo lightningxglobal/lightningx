@@ -63,8 +63,10 @@ export async function freezeAccount(token: string, p: { password: string; totp?:
 }
 
 /** 绑定验证器第一步：种子与 otpauth 地址只返回这一次，调用方只放在组件状态里、不存储不打印。 */
-export async function totpEnroll(token: string, password: string): Promise<{ seed: string; uri: string }> {
-  const r = rust ? await read('auth/totp/enroll', token, { password }) : await request('POST', `${V1}/auth/totp/enroll`, { token, body: { password } })
+export type GoogleProof = { credential: string; browser: string }
+
+export async function totpEnroll(token: string, password: string | GoogleProof): Promise<{ seed: string; uri: string }> {
+  const r = rust ? await read('auth/totp/enroll', token, typeof password === 'string' ? { password } : { google: password }) : await request('POST', `${V1}/auth/totp/enroll`, { token, body: { password } })
   return { seed: strOf(r, 'seed'), uri: strOf(r, 'uri') }
 }
 
@@ -82,15 +84,15 @@ function codesOrNull(r: unknown): string[] | null {
  * 返回 null = 已启用，但应答里的恢复码读不出来：界面提示用户立即重新生成。
  */
 export async function totpConfirm(token: string, p: { password: string; emailCode: string; code: string }): Promise<string[] | null> {
-  const r = rust ? await read('auth/totp/confirm', token, { password: p.password, email_code: p.emailCode, code: p.code }) : await request('POST', `${V1}/auth/totp/confirm`, { token, body: { password: p.password, email_code: p.emailCode, code: p.code } })
+  const r = rust ? await read('auth/totp/confirm', token, { password: p.password || undefined, email_code: p.emailCode || undefined, code: p.code }) : await request('POST', `${V1}/auth/totp/confirm`, { token, body: { password: p.password, email_code: p.emailCode, code: p.code } })
   return codesOrNull(r)
 }
 
 /** 停用：密码与验证码；丢了设备时 code 填恢复码并加 emailCode。 */
-export async function totpDisable(token: string, p: { password: string; code: string; emailCode?: string }): Promise<void> {
+export async function totpDisable(token: string, p: { password: string; google?: GoogleProof | undefined; code: string; emailCode?: string }): Promise<void> {
   const body: Record<string, string> = { password: p.password, code: p.code }
   if (p.emailCode !== undefined && p.emailCode !== '') body['email_code'] = p.emailCode
-  if (rust) return read<void>('auth/totp/disable', token, body)
+  if (rust) return read<void>('auth/totp/disable', token, p.google ? { google: p.google, code: p.code, email_code: p.emailCode } : body)
   await request('POST', `${V1}/auth/totp/disable`, { token, body })
 }
 
@@ -102,8 +104,8 @@ export async function recoveryCodesRemaining(token: string): Promise<number> {
 }
 
 /** 重新生成：旧码全部作废；返回的新码只此一次。 */
-export async function regenerateRecoveryCodes(token: string, p: { password: string; code: string }): Promise<string[] | null> {
-  const r = rust ? await read('auth/recovery-codes/regenerate', token, { password: p.password, code: p.code }) : await request('POST', `${V1}/auth/recovery-codes/regenerate`, { token, body: { password: p.password, code: p.code } })
+export async function regenerateRecoveryCodes(token: string, p: { password: string; google?: GoogleProof | undefined; code: string }): Promise<string[] | null> {
+  const r = rust ? await read('auth/recovery-codes/regenerate', token, p.google ? { google: p.google, code: p.code } : p) : await request('POST', `${V1}/auth/recovery-codes/regenerate`, { token, body: { password: p.password, code: p.code } })
   return codesOrNull(r) // null：旧码已作废、新码读不出来，界面提示再重新生成一次
 }
 

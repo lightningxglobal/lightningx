@@ -23,7 +23,12 @@ function identity(): Promise<Identity> {
   })
 }
 
-export function GoogleButton({ token, onLogin, onLinked, requireTotp }: { token?: string; requireTotp?: boolean; onLogin?: (grant: SignIn) => void; onLinked?: () => void }) {
+type Reauth = {
+  action: 'enroll' | 'regenerate' | 'disable'
+  onProof: (proof: import('../../api/security').GoogleProof) => void | Promise<void>
+}
+
+export function GoogleButton({ reauth, token, onLogin, onLinked, requireTotp }: { reauth?: Reauth; token?: string; requireTotp?: boolean; onLogin?: (grant: SignIn) => void; onLinked?: () => void }) {
   const { t } = useTranslation('account')
   const node = useRef<HTMLDivElement>(null)
   const password = useRef('')
@@ -31,7 +36,7 @@ export function GoogleButton({ token, onLogin, onLinked, requireTotp }: { token?
   const [value, setValue] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
-  const path = token ? 'auth/google/link' : 'auth/google'
+  const path = reauth ? 'auth/google/totp' : token ? 'auth/google/link' : 'auth/google'
   useEffect(() => {
     const target = node.current
     return () => { password.current = ''; target?.replaceChildren() }
@@ -44,7 +49,7 @@ export function GoogleButton({ token, onLogin, onLinked, requireTotp }: { token?
     setMessage('')
     let loadingGoogle = false
     try {
-      const { client_id, nonce, browser } = await read<Challenge>(path + '/nonce', token, {})
+      const { client_id, nonce, browser } = await read<Challenge>(path + '/nonce', token, reauth ? { action: reauth.action } : {})
       loadingGoogle = true
       const sdk = await identity()
       if (node.current !== target) return
@@ -56,7 +61,9 @@ export function GoogleButton({ token, onLogin, onLinked, requireTotp }: { token?
         password.current = ''
         setValue('')
         try {
-          if (token) {
+          if (reauth) {
+            await reauth.onProof({ credential, browser })
+          } else if (token) {
             await read(path, token, { credential, browser, password: proof, totp: factor.current?.value })
             onLinked?.()
           } else {
@@ -85,10 +92,10 @@ export function GoogleButton({ token, onLogin, onLinked, requireTotp }: { token?
     }
   }
   return <div>
-    {token && <TextInput type="password" label={t('field.password')} value={value} onChange={(e) => { node.current?.replaceChildren(); password.current = e.target.value; setValue(e.target.value) }} autoComplete="current-password" />}
+    {token && !reauth && <TextInput type="password" label={t('field.password')} value={value} onChange={(e) => { node.current?.replaceChildren(); password.current = e.target.value; setValue(e.target.value) }} autoComplete="current-password" />}
     {requireTotp && <label>{t('field.totp')}<input ref={factor} autoComplete="one-time-code" inputMode="numeric" /></label>}
-    <button type="button" className="link" disabled={busy || (!!token && !value)} onClick={() => void start()}>
-      {token ? t('google.link') : t('google.start')}
+    <button type="button" className="link" disabled={busy || (!!token && !reauth && !value)} onClick={() => void start()}>
+      {reauth ? t('google.verify') : token ? t('google.link') : t('google.start')}
     </button>
     <div ref={node} />
     {message && <p role="alert">{message}</p>}

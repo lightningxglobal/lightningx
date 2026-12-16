@@ -45,6 +45,66 @@ pub async fn link_nonce(State(s): State<AppState>, h: HeaderMap) -> Result<Json<
     Ok(value)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum TotpAction {
+    Enroll,
+    Disable,
+    Regenerate,
+}
+
+impl TotpAction {
+    fn scope(self, sid: &str) -> String {
+        let action = match self {
+            Self::Enroll => "enroll",
+            Self::Disable => "disable",
+            Self::Regenerate => "regenerate",
+        };
+        format!("totp:{action}:{sid}")
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct TotpChallenge {
+    action: TotpAction,
+}
+
+pub(super) async fn totp_nonce(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    JsonBody(req): JsonBody<TotpChallenge>,
+) -> Result<Json<Value>> {
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    let value = challenge(&mut tx, Some(&req.action.scope(&actor.sid))).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub(super) async fn prove_totp(
+    s: &AppState,
+    h: &HeaderMap,
+    req: Credential,
+    action: TotpAction,
+) -> Result<(Actor, Tx)> {
+    let claims = req.verify().await?;
+    let (actor, mut tx) = authorize(&s.db, h).await?;
+    let matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND password_hash='!google'
+         AND email_verified_at IS NOT NULL AND google_sub=$2 AND lower(btrim(email))=$3
+         AND (locked_until IS NULL OR locked_until<=now()))",
+    )
+    .bind(actor.uid)
+    .bind(&claims.sub)
+    .bind(&claims.email)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !matches {
+        return Err(Failure::Unauthorized);
+    }
+    req.consume(&mut tx, &claims, Some(&action.scope(&actor.sid))).await?;
+    Ok((actor, tx))
+}
+
 static KEYS: Mutex<Option<(Instant, Duration, JwkSet)>> = Mutex::const_new(None);
 async fn key(kid: &str) -> Result<DecodingKey> {
     let mut cache = KEYS.lock().await;

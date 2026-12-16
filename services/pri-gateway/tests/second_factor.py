@@ -12,6 +12,48 @@ def pin(seed):
     return f'{value % 1000000:06}'
 
 
+def verify_google_only(call, sql, credential):
+    identity = dict(sub='totp-fixture', email='totp-fixture@gmail.com')
+    def login():
+        return call('POST', 'auth/google', credential(**identity))
+
+    first = login()
+    token, uid = first['token'], first['account_id']
+    other = login()['token']
+    def proof(action):
+        return credential(token, action, **identity)
+
+    enroll = 'auth/totp/enroll'
+    confirm = 'auth/totp/confirm'
+    call('POST', enroll, dict(google=credential(**identity)), token, 401)
+    call('POST', enroll, dict(google=credential(token, 'enroll', email=identity['email'])), token, 401)
+    call('POST', enroll, dict(google=proof('disable')), token, 401)
+    request = dict(google=proof('enroll'))
+    call('POST', enroll, request, other, 401)
+    seed = call('POST', enroll, request, token)['seed']
+    call('POST', enroll, request, token, 401)
+    code = pin(seed)
+    call('POST', confirm, dict(code=code), other, 401)
+    codes = call('POST', confirm, dict(code=code), token, alternate=True)['recovery_codes']
+    assert len(set(codes)) == 10
+    call('GET', 'user/profile', token=other, expected=401)
+    challenge = login()
+    assert challenge['factor'] == 'totp' and 'token' not in challenge
+    ticket = challenge['ticket']
+    call('POST', 'auth/login/mfa', dict(ticket=ticket, code=code), expected=401)
+    def next_code():
+        sql(f"UPDATE account_totp SET last_step=-1 WHERE user_id={uid}")
+        return pin(seed)
+
+    assert call('POST', 'auth/login/mfa', dict(ticket=ticket, code=next_code()))['account_id'] == uid
+    new = call('POST', 'auth/recovery-codes/regenerate',
+               dict(google=proof('regenerate'), code=next_code()), token)['recovery_codes']
+    assert len(set(new)) == 10 and set(new).isdisjoint(codes)
+    call('POST', 'auth/totp/disable', dict(google=proof('disable'), code=next_code()), token)
+    assert login()['account_id'] == uid
+    print('Google-only enrollment, session binding, MFA, regeneration and disable passed', flush=True)
+
+
 def verify_factors(call, sql, messages, credential, address, password, local):
     token = local['token']
     uid = local['account_id']

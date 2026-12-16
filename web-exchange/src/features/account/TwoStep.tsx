@@ -4,6 +4,8 @@ import { read, rust } from '../../api/rust/http'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { sendEmailVerifyCode } from '../../api/auth'
+import { GoogleButton } from './GoogleButton'
+import type { GoogleProof } from '../../api/security'
 import { recoveryCodesRemaining, regenerateRecoveryCodes, totpConfirm, totpDisable, totpEnroll } from '../../api/security'
 import { isNotEnabled } from '../../shared/errors/capability'
 import { useAsyncAction } from '../../shared/hooks/useAsyncAction'
@@ -20,6 +22,7 @@ export interface Known {
 }
 
 interface DialogProps {
+  googleOnly?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
   token: string
@@ -57,7 +60,7 @@ function MailCode({ token, action }: { token: string; action: string }) {
   )
 }
 
-function EnrollBody({ token, onKnown, close, onStarted }: { token: string; onKnown: (k: Known) => void; close: () => void; onStarted: () => void }) {
+function EnrollBody({ googleOnly, token, onKnown, close, onStarted }: { googleOnly: boolean; token: string; onKnown: (k: Known) => void; close: () => void; onStarted: () => void }) {
   const { t } = useTranslation('account')
   const { t: tc } = useTranslation()
   const { password, otp, required } = useFields()
@@ -76,6 +79,14 @@ function EnrollBody({ token, onKnown, close, onStarted }: { token: string; onKno
   const cancelRef = useRef<HTMLButtonElement>(null)
   useEffect(() => { if (giveUp) cancelRef.current?.focus() }, [giveUp])
   if (stage === 'password') {
+    if (googleOnly) return <GoogleButton token={token} reauth={{
+      action: 'enroll',
+      onProof: async (proof) => {
+        setEnrollment(await totpEnroll(token, proof))
+        setStage('confirm')
+        onStarted()
+      },
+    }} />
     return (
       <OpBody
         testId="totp-enroll"
@@ -116,11 +127,11 @@ function EnrollBody({ token, onKnown, close, onStarted }: { token: string; onKno
         <Step n={3} title={t('totp.step3.title')}>
           <OpBody
             testId="totp-confirm"
-            intro={<p className="muted">{t('totp.step3.body')}</p>}
-            fields={[password, { name: 'emailCode', label: t('field.emailCode'), autoComplete: 'one-time-code', inputMode: 'numeric', check: (v) => (OTP_RE.test(v) ? undefined : t('validate.codeFormat')) }, otp('code', t('totp.appCode'))]}
+            intro={!googleOnly && <p className="muted">{t('totp.step3.body')}</p>}
+            fields={googleOnly ? [otp('code', t('totp.appCode'))] : [password, { name: 'emailCode', label: t('field.emailCode'), autoComplete: 'one-time-code', inputMode: 'numeric', check: (v) => (OTP_RE.test(v) ? undefined : t('validate.codeFormat')) }, otp('code', t('totp.appCode'))]}
             submitLabel={t('totp.confirm')}
             requiredMessage={required}
-            extra={<MailCode token={token} action="totp_confirm" />}
+            extra={!googleOnly && <MailCode token={token} action="totp_confirm" />}
             run={async (v) => {
               const list = await totpConfirm(token, { password: v['password'] ?? '', emailCode: v['emailCode'] ?? '', code: v['code'] ?? '' })
               setCodes(list)
@@ -145,15 +156,21 @@ function EnrollBody({ token, onKnown, close, onStarted }: { token: string; onKno
   return <OnceSecret title={t('recovery.once')} warning={t('recovery.onceWarning')} lines={codes} filename="recovery-codes.txt" doneLabel={t('recovery.saved')} onDone={close} />
 }
 
-function DisableBody({ token, onKnown, close }: { token: string; onKnown: (k: Known) => void; close: () => void }) {
+function DisableBody({ googleOnly, token, onKnown, close }: { googleOnly: boolean; token: string; onKnown: (k: Known) => void; close: () => void }) {
   const { t } = useTranslation('account')
   const { password, required } = useFields()
+  const [google, setGoogle] = useState<GoogleProof>()
+  const [error, setError] = useState<unknown>(null)
+  if (googleOnly && !google) return <>
+    {error !== null && <ErrorNotice error={error} />}
+    <GoogleButton token={token} reauth={{ action: 'disable', onProof: setGoogle }} />
+  </>
   return (
     <OpBody
       testId="totp-disable"
-      intro={<p className="muted">{t('totp.disableBody')}</p>}
+      intro={!googleOnly && <p className="muted">{t('totp.disableBody')}</p>}
       fields={[
-        password,
+        ...(googleOnly ? [] : [password]),
         { name: 'code', label: t('totp.disableCode'), autoComplete: 'one-time-code', check: (v) => (OTP_RE.test(v) || RECOVERY_RE.test(v) ? undefined : t('validate.codeFormat')) },
         { name: 'emailCode', label: t('field.emailCode'), optional: true, hint: t('totp.disableMailHint'), inputMode: 'numeric', check: (v) => (OTP_RE.test(v) ? undefined : t('validate.codeFormat')) },
       ]}
@@ -161,7 +178,15 @@ function DisableBody({ token, onKnown, close }: { token: string; onKnown: (k: Kn
       requiredMessage={required}
       extra={<MailCode token={token} action="totp_disable" />}
       confirm={{ title: t('totp.disableConfirmTitle'), body: t('totp.disableConfirmBody'), confirmLabel: t('totp.disable'), danger: true }}
-      run={async (v) => { await totpDisable(token, { password: v['password'] ?? '', code: v['code'] ?? '', ...(v['emailCode'] ? { emailCode: v['emailCode'] } : {}) }); onKnown({ totp: false }) }}
+      run={async (v) => {
+        try {
+          await totpDisable(token, { google, password: v['password'] ?? '', code: v['code'] ?? '', ...(v['emailCode'] ? { emailCode: v['emailCode'] } : {}) })
+          onKnown({ totp: false })
+        } catch (err) {
+          if (google) { setGoogle(undefined); setError(err) }
+          throw err
+        }
+      }}
       successMessage={t('totp.disabled')}
       onClose={close}
     />
@@ -169,7 +194,7 @@ function DisableBody({ token, onKnown, close }: { token: string; onKnown: (k: Kn
 }
 
 /** 一个入口：先选「启用」还是「停用」（不假设当前状态），再进各自原有的表单与确认视图。 */
-function ManageBody({ token, onKnown, close }: { token: string; onKnown: (k: Known) => void; close: () => void }) {
+function ManageBody({ googleOnly, token, onKnown, close }: { googleOnly: boolean; token: string; onKnown: (k: Known) => void; close: () => void }) {
   const { t } = useTranslation('account')
   const [path, setPath] = useState<'choose' | 'enable' | 'disable'>('choose')
   const [started, setStarted] = useState(false)
@@ -189,23 +214,24 @@ function ManageBody({ token, onKnown, close }: { token: string; onKnown: (k: Kno
     <div className="acct-group">
       {/* 种子或恢复码在屏、请求进行中、绑定已经开始：不给「返回」，否则它会绕过对话框的锁，把秘密丢掉 */}
       {!locked && !started && <div className="acct-actions"><Button size="sm" variant="ghost" onClick={() => setPath('choose')}>{t('totp.back')}</Button></div>}
-      {path === 'enable' ? <EnrollBody token={token} onKnown={onKnown} close={close} onStarted={() => setStarted(true)} /> : <DisableBody token={token} onKnown={onKnown} close={close} />}
+      {path === 'enable' ? <EnrollBody googleOnly={googleOnly} token={token} onKnown={onKnown} close={close} onStarted={() => setStarted(true)} /> : <DisableBody googleOnly={googleOnly} token={token} onKnown={onKnown} close={close} />}
     </div>
   )
 }
 
-export function TotpDialog({ open, onOpenChange, token, onKnown }: DialogProps) {
+export function TotpDialog({ open, onOpenChange, token, onKnown, googleOnly = false }: DialogProps) {
   const { t } = useTranslation('account')
   return (
     <LockDialog open={open} onOpenChange={onOpenChange} title={t('totp.title')}>
-      <ManageBody token={token} onKnown={onKnown} close={() => onOpenChange(false)} />
+      <ManageBody googleOnly={googleOnly} token={token} onKnown={onKnown} close={() => onOpenChange(false)} />
     </LockDialog>
   )
 }
 
-function RecoveryBody({ token, onKnown }: { token: string; onKnown: (k: Known) => void }) {
+function RecoveryBody({ googleOnly, token, onKnown }: { googleOnly: boolean; token: string; onKnown: (k: Known) => void }) {
   const { t } = useTranslation('account')
   const { password, otp, required } = useFields()
+  const [google, setGoogle] = useState<GoogleProof>()
   const [remaining, setRemaining] = useState<number | null>(null)
   const [error, setError] = useState<unknown>(null)
   const [codes, setCodes] = useState<string[] | null>(null)
@@ -239,24 +265,34 @@ function RecoveryBody({ token, onKnown }: { token: string; onKnown: (k: Known) =
         {remaining !== null && <Notice kind="info">{t('recovery.remaining', { count: remaining })}</Notice>}
         <div className="acct-actions"><Button loading={loading} onClick={() => void load()}>{t('recovery.check')}</Button></div>
       </div>
-      <OpBody
+      {googleOnly && !google ? <GoogleButton token={token} reauth={{ action: 'regenerate', onProof: (proof) => { setError(null); setGoogle(proof) } }} /> : <OpBody
         testId="recovery-regenerate"
         intro={<h3>{t('recovery.regenerateTitle')}</h3>}
-        fields={[password, otp('code', t('totp.appCode'))]}
+        fields={[...(googleOnly ? [] : [password]), otp('code', t('totp.appCode'))]}
         submitLabel={t('recovery.regenerate')}
         requiredMessage={required}
         confirm={{ title: t('recovery.regenerateConfirmTitle'), body: t('recovery.regenerateConfirmBody'), confirmLabel: t('recovery.regenerate') }}
-        run={async (v) => { const list = await regenerateRecoveryCodes(token, { password: v['password'] ?? '', code: v['code'] ?? '' }); setRemaining(null); if (list === null) { setUnreadable(true); onKnown({}) } else { setCodes(list); onKnown({ recovery: list.length }) } }}
-      />
+        run={async (v) => {
+          try {
+            const list = await regenerateRecoveryCodes(token, { google, password: v['password'] ?? '', code: v['code'] ?? '' })
+            setRemaining(null)
+            if (list === null) { setUnreadable(true); onKnown({}) }
+            else { setCodes(list); onKnown({ recovery: list.length }) }
+          } catch (err) {
+            if (google) setError(err)
+            throw err
+          } finally { setGoogle(undefined) }
+        }}
+      />}
     </div>
   )
 }
 
-export function RecoveryDialog({ open, onOpenChange, token, onKnown }: DialogProps) {
+export function RecoveryDialog({ open, onOpenChange, token, onKnown, googleOnly = false }: DialogProps) {
   const { t } = useTranslation('account')
   return (
     <LockDialog open={open} onOpenChange={onOpenChange} title={t('recovery.title')} description={t('recovery.description')}>
-      <RecoveryBody token={token} onKnown={onKnown} />
+      <RecoveryBody googleOnly={googleOnly} token={token} onKnown={onKnown} />
     </LockDialog>
   )
 }

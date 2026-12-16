@@ -59,8 +59,9 @@ def verify(call, sql, messages, private, port):
     google = 'auth/google'
     address = 'local-fixture@gmail.com'
 
-    def credential(token=None, **overrides):
-        challenge = call('POST', google + ('/link' if token else '') + '/nonce', {}, token)
+    def credential(token=None, action=None, **overrides):
+        suffix = '/totp' if action else '/link' if token else ''
+        challenge = call('POST', google + suffix + '/nonce', dict(action=action) if action else {}, token)
         now = int(time.time())
         claims = dict(sub='subject', email=address, email_verified=True, nonce=challenge['nonce'],
                       iat=now, exp=now+300, iss='https://accounts.google.com', aud=challenge['client_id'])
@@ -90,6 +91,10 @@ def verify(call, sql, messages, private, port):
     call('POST', google+'/link', dict(link, password='wrong'), token, 401)
     call('POST', google+'/link', dict(link, password=password), token)
     assert call('POST', google, credential(**alternate))['account_id'] == registered['account_id']
+    from second_factor import verify_google_only
+    call('POST', 'auth/totp/enroll', dict(google=credential(token, 'enroll', **alternate)), token, 401)
+    verify_google_only(call, sql, credential)
+    assert messages.empty()
     print('Gmail signed login, registration, explicit linking and replay checks passed', flush=True)
 
     email = 'email@test.invalid'

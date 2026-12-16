@@ -1,6 +1,6 @@
 # LightningX 用户账户与登录安全设计
 
-本文对应 Rust 分支 `feat/account-parity` 的 `50ecf825`，供前端、后端、测试和运维共同使用。代码能力与部署状态分开记录。文中时间为当前实现值，测试环境的免验证和赠金开关不适用于生产。
+本文对应 Rust 账户服务及数据库迁移至 `076_google_totp` 的版本，供前端、后端、测试和运维共同使用。代码能力与部署状态分开记录。文中时间为当前实现值，测试环境的免验证和赠金开关不适用于生产。
 
 **先看三个常见问题**
 
@@ -165,7 +165,12 @@ sequenceDiagram
 
 ### 5.1 从未绑定到启用
 
-用户进入 Web 安全中心的验证器设置。先验证邮箱并准备本地密码。扫码使用的是交易所为该用户生成的 TOTP 种子，生成动态码时手机无需访问交易所或 Google。
+用户进入 Web 安全中心的验证器设置。邮箱必须已验证。扫码使用的是交易所为该用户生成的 TOTP 种子，生成动态码时手机无需访问交易所或 Google。
+
+仅用 Google 登录的用户无需设置本地密码。选择启用，向私有网关 POST auth/google/totp/nonce，提交 action=enroll，再用同一 Google 账户确认。挑战绑定会话、用途和浏览器，5 分钟有效。向 auth/totp/enroll 提交 google 对象，包含 credential 和 browser。服务核对签名、Google 身份、已验证邮箱和账户状态，生成种子。10 分钟内用原会话向 auth/totp/confirm 提交六位 code。启用后离线保存 10 个恢复码。重新申请会替换待确认种子。
+
+停用与重置恢复码分别用 disable 和 regenerate 获取新挑战，向对应接口提交 google 对象和动态码。使用恢复码停用仍需邮件验证码，新设备登录也保留邮件验证。已设密码的用户即使绑定了 Google，仍按下表操作。
+
 
 | 顺序 | 接口 | 服务端状态与前端动作 |
 |---|---|---|
@@ -190,6 +195,8 @@ sequenceDiagram
 - 恢复码每组 10 枚，每枚 10 个字符。校验时去除连字符并转大写，数据库只保存与用户关联的带密钥摘要。使用时在事务中删除匹配记录。验证器锁定时恢复码也不能绕过锁定。
 
 ### 5.3 手机丢失、换机和恢复码不足
+
+下表中涉及验证器停用和恢复码重置的当前密码，仅用 Google 登录的用户用对应操作的 Google 身份确认代替。
 
 | 用户处境 | 处理方式 |
 |---|---|
@@ -302,6 +309,7 @@ sequenceDiagram
 | [migrations/073_trading_directory.sql](../migrations/073_trading_directory.sql) | 交易账户归属及 ID 约束 |
 | [migrations/074_account_admin.sql](../migrations/074_account_admin.sql) | 系统身份、管理变更和保险基金批次流水 |
 | [migrations/075_account_tiers_coins.sql](../migrations/075_account_tiers_coins.sql) | 用户等级覆盖和测试币领取历史 |
+| [migrations/076_google_totp.sql](../migrations/076_google_totp.sql) | 新增 `account_totp.pending_sid`，将 Google 待确认绑定限制在发起会话，启用后清空 |
 
 ### 9.2 配置和上线检查
 

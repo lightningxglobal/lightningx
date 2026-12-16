@@ -82,6 +82,7 @@ async fn forward(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if lightning_limits::control::start(lightning_limits::control::Owner::Admin).await? { return Ok(()); }
     let addr = internal_addr(&env::var("ADMIN_ADDR")?)?;
     let token = env::var("ADMIN_TOKEN")?;
     let outgoing = env::var("DATA_MGMT_TOKEN")?;

@@ -1,0 +1,24 @@
+[package]
+name = "lightning-limits"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+axum.workspace = true
+ipnet = "2"
+prost.workspace = true
+rdkafka = { version = "0.39", default-features = false, features = ["cmake-build", "tokio"] }
+rustc-hash = "2"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true

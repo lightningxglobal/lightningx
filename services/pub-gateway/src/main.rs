@@ -56,6 +56,7 @@ struct AppState {
 }
 
 async fn ws_handler(State(state): State<AppState>, mut req: Request) -> Response {
+    let access = req.extensions_mut().remove::<lightning_limits::Access>();
     let (response, fut) = match upgrade::upgrade(&mut req) {
         Ok(v) => v,
         Err(e) => {
@@ -87,6 +88,7 @@ async fn ws_handler(State(state): State<AppState>, mut req: Request) -> Response
         let subscriptions = Arc::new(RwLock::new(HashSet::new()));
         let read_pool = state.read_pool.clone();
         read_pool.register(PublicReadConn {
+            access,
             conn_id,
             ws_read,
             state,
@@ -191,6 +193,7 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .filter(|addr| !addr.is_empty());
     let app = router(state.clone()).merge(catalog.public).layer(cors);
+    let app = lightning_limits::protect(app, lightning_limits::control::Reader::Public).await?.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let addr = lightning_catalog::internal_addr(
         &std::env::var("MARKET_DATA_ADDR").unwrap_or_else(|_| format!("127.0.0.1:{port}")),
     )?;

@@ -48,6 +48,7 @@ fn router(state: AppState) -> Router {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if lightning_limits::control::start(lightning_limits::control::Owner::Account).await? { return Ok(()); }
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
 

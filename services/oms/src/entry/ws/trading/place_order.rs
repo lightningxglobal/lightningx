@@ -15,11 +15,7 @@ pub(super) async fn ws_place_order(
     // Every refusal below comes before an order id: ORDER_REJECTED with
     // the reason and the client order id when that one was valid.
     let early_coid = input.client_order_id().ok().flatten();
-    if state
-        .rate_limiter
-        .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
-        .is_err()
-    {
+    if !crate::gateway_link::admission::admit(&state.rate_limiter, user_id, 1, received_ms) {
         return order_rejected(OrderReason::RateLimited, early_coid);
     }
     let is_local_owner = is_user_owned_by_this_desk(state, user_id);

@@ -279,6 +279,9 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         }
         "/api/orders" if signed_order_read(&parts.method, &parts.headers) => {
             let sub = customer(&router.gateway, &parts.headers).await?;
+            if !lightning_limits::customer(&parts.extensions, &parts.headers, sub) {
+                return Err(StatusCode::FORBIDDEN);
+            }
             for name in API_HEADERS {
                 parts.headers.remove(name);
             }
@@ -313,6 +316,11 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         }
         _ => return Err(StatusCode::NOT_FOUND),
     };
+    if let Principal::User(ref claims) = principal
+        && !lightning_limits::customer(&parts.extensions, &parts.headers, claims.sub)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let body = if parts.method == axum::http::Method::POST && path == "/api/orders" {
         let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
         if router.gateway.admission.load().as_ref().is_some_and(|gate| gate.json(&bytes, false)) {

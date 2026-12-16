@@ -6,6 +6,7 @@ pub(super) struct PublicConnInfo {
 }
 
 pub(super) struct PublicReadConn {
+    pub(super) access: Option<lightning_limits::Access>,
     pub(super) conn_id: u64,
     pub(super) ws_read: fastwebsockets::WebSocketRead<tio::ReadHalf<TokioIo<Upgraded>>>,
     pub(super) state: AppState,
@@ -115,6 +116,7 @@ pub(super) async fn public_read_conn_loop(
     actor_sub_count: Arc<AtomicUsize>,
 ) {
     let PublicReadConn {
+        mut access,
         conn_id,
         mut ws_read,
         state,
@@ -126,41 +128,54 @@ pub(super) async fn public_read_conn_loop(
         |_frame: Frame<'static>| std::future::ready(Ok::<(), fastwebsockets::WebSocketError>(()));
     let mut market_registered = false;
 
-    loop {
-        match ws_read.read_frame(&mut noop_send).await {
-            Ok(frame) => match frame.opcode {
-                OpCode::Text => {
-                    let text = match std::str::from_utf8(&frame.payload) {
-                        Ok(t) => t,
-                        Err(_) => continue,
-                    };
-                    let msg = match PublicClientMsg::parse(text) {
-                        Some(v) => v,
-                        None => {
-                            let _ = personal_tx.try_send((
-                                ws_sbe::encode_error("Invalid market-data message format"),
-                                0,
-                            ));
-                            continue;
-                        }
-                    };
-                    handle_public_msg(
-                        msg,
-                        &state,
-                        &personal_tx,
-                        &subscriptions,
-                        &actor_sub_count,
-                        &mut market_registered,
-                    );
-                }
-                OpCode::Ping => {
-                    let _ = ctrl_tx.try_send(WsCtrl::Pong(frame.payload.to_vec()));
-                }
-                OpCode::Close => break,
-                _ => {}
-            },
-            Err(_) => break,
+    let identity = lightning_limits::Identity::new();
+    let revoked = lightning_limits::Access::revoked(access.clone(), &identity);
+    let read = async {
+        loop {
+            let incoming = ws_read.read_frame(&mut noop_send).await;
+            if access.as_mut().is_some_and(|guard| !guard.valid(&identity)) {
+                break;
+            }
+            match incoming {
+                Ok(frame) => match frame.opcode {
+                    OpCode::Text => {
+                        let text = match std::str::from_utf8(&frame.payload) {
+                            Ok(t) => t,
+                            Err(_) => continue,
+                        };
+                        let msg = match PublicClientMsg::parse(text) {
+                            Some(v) => v,
+                            None => {
+                                let _ = personal_tx.try_send((
+                                    ws_sbe::encode_error("Invalid market-data message format"),
+                                    0,
+                                ));
+                                continue;
+                            }
+                        };
+                        handle_public_msg(
+                            msg,
+                            &state,
+                            &personal_tx,
+                            &subscriptions,
+                            &actor_sub_count,
+                            &mut market_registered,
+                        );
+                    }
+                    OpCode::Ping => {
+                        let _ = ctrl_tx.try_send(WsCtrl::Pong(frame.payload.to_vec()));
+                    }
+                    OpCode::Close => break,
+                    _ => {}
+                },
+                Err(_) => break,
+            }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = revoked => {}
+        _ = read => {}
     }
 
     if market_registered {

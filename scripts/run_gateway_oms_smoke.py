@@ -40,12 +40,13 @@ def prepare_catalog(stack, directory, env, grpc_port):
     addr = f"127.0.0.1:{grpc_port}"
     from catalog_fixture import start_broker
     broker = f"127.0.0.1:{free_ports(1)[0]}"
-    start_broker(stack, broker)
+    broker_id = start_broker(stack, broker)
     path = directory / "trading-catalog.json"
     path.write_text(json.dumps(dict(trading_catalog_version=1, catalog_worker_capacity=64,
         catalog=dict(grpc_endpoints=["http://" + addr],
                      redpanda=dict(brokers=[broker], topic="catalog.events")))))
     env["CATALOG_CONFIG"] = str(path.resolve())
+    return broker_id
 
 
 def start_trading_catalog(start, binary, http_port, grpc_port, children, **overrides):

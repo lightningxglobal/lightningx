@@ -33,83 +33,87 @@ pub(crate) async fn handle_place_trigger(
         return e.into_response();
     }
     use lightning_model::OrderReason;
-    let invalid = |reason: OrderReason| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": reason.name(), "reason": reason.name()})),
-        )
-            .into_response()
-    };
-    let side = match req.side.as_str() {
-        "buy" => Side::Buy,
-        "sell" => Side::Sell,
-        _ => {
-            return invalid(OrderReason::InvalidSide);
+    // Charge only the initial submission. Trigger firing is internal.
+    let prepared = crate::gateway_link::admission::prepare(&s, user_id, move |s| {
+        if !crate::gateway_link::admission::admit(&s.rate_limiter, user_id, 1, crate::runtime::now_ms()) {
+            return Err(OrderReason::RateLimited);
         }
-    };
-    let is_market = match req.order_type.as_str() {
-        "market" => true,
-        "limit" => false,
-        _ => {
-            return invalid(OrderReason::InvalidOrderType);
-        }
-    };
-    let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol)
-    else {
-        return invalid(OrderReason::InvalidSymbol);
-    };
-    use crate::entry::order_input::Amount;
-    let price_ticks_of = |amount: Amount| match amount {
-        Amount::Value(atoms) => rules.price_atoms_to_ticks(atoms).ok(),
-        Amount::Absent | Amount::Invalid => None,
-    };
-    let Some(trigger_ticks) = price_ticks_of(Amount::from_json(req.trigger_price.as_ref())) else {
-        return invalid(OrderReason::InvalidPrice);
-    };
-    let limit_price = Amount::from_json(req.price.as_ref());
-    let price_ticks = match (is_market, limit_price) {
-        (true, _) => None,
-        (false, Amount::Absent) => {
-            return invalid(OrderReason::InvalidPrice);
-        }
-        (false, price) => match price_ticks_of(price) {
-            Some(t) => Some(t),
-            None => return invalid(OrderReason::InvalidPrice),
-        },
-    };
-    let qty_lots = match Amount::from_json(req.quantity.as_ref()) {
-        Amount::Value(atoms) => rules.quantity_atoms_to_lots(atoms).ok(),
-        Amount::Absent | Amount::Invalid => None,
-    };
-    let Some(qty_lots) = qty_lots else {
-        return invalid(OrderReason::InvalidQuantity);
-    };
-    if qty_lots <= 0 || trigger_ticks <= 0 {
-        return invalid(OrderReason::InvalidQuantity);
-    }
-    if let Err(reason) = s.catalog.check(&req.symbol, price_ticks, qty_lots, false) {
-        return invalid(reason);
-    }
-    let direction = match req.trigger_when.as_deref() {
-        None => crate::risk::trigger::default_stop_loss_direction(side),
-        Some(w) => match lightning_model::TriggerDirection::from_name(w) {
-            Some(d) => d,
-            None => {
-                return invalid(OrderReason::InvalidOrderType);
+        let side = match req.side.as_str() {
+            "buy" => Side::Buy,
+            "sell" => Side::Sell,
+            _ => {
+                return Err(OrderReason::InvalidSide);
             }
-        },
-    };
+        };
+        let is_market = match req.order_type.as_str() {
+            "market" => true,
+            "limit" => false,
+            _ => {
+                return Err(OrderReason::InvalidOrderType);
+            }
+        };
+        let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&req.symbol)
+        else {
+            return Err(OrderReason::InvalidSymbol);
+        };
+        use crate::entry::order_input::Amount;
+        let price_ticks_of = |amount: Amount| match amount {
+            Amount::Value(atoms) => rules.price_atoms_to_ticks(atoms).ok(),
+            Amount::Absent | Amount::Invalid => None,
+        };
+        let Some(trigger_ticks) = price_ticks_of(Amount::from_json(req.trigger_price.as_ref())) else {
+            return Err(OrderReason::InvalidPrice);
+        };
+        let limit_price = Amount::from_json(req.price.as_ref());
+        let price_ticks = match (is_market, limit_price) {
+            (true, _) => None,
+            (false, Amount::Absent) => {
+                return Err(OrderReason::InvalidPrice);
+            }
+            (false, price) => match price_ticks_of(price) {
+                Some(t) => Some(t),
+                None => return Err(OrderReason::InvalidPrice),
+            },
+        };
+        let qty_lots = match Amount::from_json(req.quantity.as_ref()) {
+            Amount::Value(atoms) => rules.quantity_atoms_to_lots(atoms).ok(),
+            Amount::Absent | Amount::Invalid => None,
+        };
+        let Some(qty_lots) = qty_lots else {
+            return Err(OrderReason::InvalidQuantity);
+        };
+        if qty_lots <= 0 || trigger_ticks <= 0 {
+            return Err(OrderReason::InvalidQuantity);
+        }
+        if let Err(reason) = s.catalog.check(&req.symbol, price_ticks, qty_lots, false) {
+            return Err(reason);
+        }
+        let direction = match req.trigger_when.as_deref() {
+            None => crate::risk::trigger::default_stop_loss_direction(side),
+            Some(w) => match lightning_model::TriggerDirection::from_name(w) {
+                Some(d) => d,
+                None => {
+                    return Err(OrderReason::InvalidOrderType);
+                }
+            },
+        };
 
-    // An untriggered `orders` row (design D8); its child gets its own id
-    // when it fires. A market trigger's child is IOC.
-    let (order_type, tif) = if is_market {
+        let id = s.next_order_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
+        let pending = crate::risk::trigger::PendingTrigger {
+            id, user_id, side, is_market, trigger_price_ticks: trigger_ticks, price_ticks, qty_lots,
+        };
+        Ok((req.symbol, rules, direction, pending))
+    }).await;
+    let (symbol, rules, direction, pending) = match prepared {
+        Ok(Ok(order)) => order,
+        Err(reason) | Ok(Err(reason)) => return orders::order_refused(reason),
+    };
+    let id = pending.id;
+    let (order_type, tif) = if pending.is_market {
         (lightning_model::OrderType::Market, TimeInForce::IOC)
     } else {
         (lightning_model::OrderType::Limit, TimeInForce::GTC)
     };
-    let id = s
-        .next_order_id
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64;
     if let Err(e) = sqlx::query(
         "INSERT INTO orders_active
             (id, user_id, instrument_id, side, order_type, time_in_force, source, price_atoms,
@@ -118,14 +122,14 @@ pub(crate) async fn handle_place_trigger(
     )
     .bind(id)
     .bind(user_id)
-    .bind(&req.symbol)
-    .bind(i16::from(side.code()))
+    .bind(&symbol)
+    .bind(i16::from(pending.side.code()))
     .bind(i16::from(order_type.code()))
     .bind(i16::from(tif.code()))
     .bind(i16::from(lightning_model::OrderSource::ApiRest.code()))
-    .bind(price_ticks.map(|p| p * rules.price_tick_atoms))
-    .bind(qty_lots * rules.quantity_step_atoms)
-    .bind(trigger_ticks * rules.price_tick_atoms)
+    .bind(pending.price_ticks.map(|p| p * rules.price_tick_atoms))
+    .bind(pending.qty_lots * rules.quantity_step_atoms)
+    .bind(pending.trigger_price_ticks * rules.price_tick_atoms)
     .bind(i16::from(direction.code()))
     .execute(s.db.as_ref())
     .await
@@ -138,23 +142,8 @@ pub(crate) async fn handle_place_trigger(
         )
             .into_response();
     }
-    // Memory AFTER durable insert: a crash in between just re-hydrates it.
-    s.trigger_books
-        .entry(req.symbol.clone())
-        .or_default()
-        .lock()
-        .insert(
-            direction,
-            crate::risk::trigger::PendingTrigger {
-                id,
-                user_id,
-                side,
-                is_market,
-                trigger_price_ticks: trigger_ticks,
-                price_ticks,
-                qty_lots,
-            },
-        );
+    // Insert into memory only after the database accepts the row.
+    s.trigger_books.entry(symbol).or_default().lock().insert(direction, pending);
     (
         StatusCode::OK,
         Json(json!({"order_id": id.to_string(), "status": "untriggered"})),

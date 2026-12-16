@@ -260,7 +260,7 @@ impl PlaceOrderRequest {
 /// An order refused before it got an id (it has no row): 400 with the
 /// reason's name; a retryable refusal keeps its retry status (429 rate
 /// limited, 503 busy / engine unavailable).
-fn order_refused(reason: OrderReason) -> axum::response::Response {
+pub(super) fn order_refused(reason: OrderReason) -> axum::response::Response {
     let status = match reason {
         OrderReason::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         OrderReason::SystemBusy | OrderReason::EngineUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -300,14 +300,26 @@ pub(crate) async fn handle_place_order(
         Ok(req) => req,
         Err(rejection) => return bad_request(&rejection.body_text()),
     };
-    if s.rate_limiter
-        .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
-        .is_err()
-    {
-        return order_refused(OrderReason::RateLimited);
-    }
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
+    }
+    let prepared = crate::gateway_link::admission::prepare(&s, user_id, move |state| {
+        prepare_order(state.clone(), user_id, req, received_at)
+    }).await;
+    match prepared {
+        Ok(Ok(complete)) => complete.await,
+        Err(reason) | Ok(Err(reason)) => order_refused(reason),
+    }
+}
+
+fn prepare_order(
+    s: AppState,
+    user_id: i64,
+    req: PlaceOrderRequest,
+    received_at: chrono::DateTime<chrono::Utc>,
+) -> Result<impl Future<Output = axum::response::Response>, OrderReason> {
+    if !crate::gateway_link::admission::admit(&s.rate_limiter, user_id, 1, crate::runtime::now_ms()) {
+        return Err(OrderReason::RateLimited);
     }
     s.risk_engine.ensure_account(user_id);
 
@@ -316,19 +328,19 @@ pub(crate) async fn handle_place_order(
         lightning_model::OrderSource::ApiRest,
     ) {
         Ok(order) => order,
-        Err((reason, _)) => return order_refused(reason),
+        Err((reason, _)) => return Err(reason),
     };
     // T2 halt gate: a halted symbol rejects order ENTRY at the REST edge
     // (cancels still work; reduce-only de-risking is allowed through).
     if !req.reduce_only && s.exchange_config.is_halted(&req.symbol) {
-        return order_refused(OrderReason::InstrumentNotTrading);
+        return Err(OrderReason::InstrumentNotTrading);
     }
     let fixed_shape = order.shape;
 
     if let Err(reason) = s.catalog.check(
         &req.symbol, order.shape.price_ticks, order.shape.quantity_lots, req.reduce_only,
     ) {
-        return order_refused(reason);
+        return Err(reason);
     }
     let engine_side = order.side;
     let terms = order.terms;
@@ -361,7 +373,7 @@ pub(crate) async fn handle_place_order(
                 rules,
             ) else {
                 // Not enough visible depth to price a market order's margin.
-                return order_refused(OrderReason::PriceOutOfBand);
+                return Err(OrderReason::PriceOutOfBand);
             };
             let margin_ticks = if engine_side == Side::Buy {
                 protection_ticks
@@ -383,16 +395,16 @@ pub(crate) async fn handle_place_order(
     );
     if initial_margin_atoms <= 0 {
         // A margin that rounds to nothing: the order is too small.
-        return order_refused(OrderReason::BelowMinNotional);
+        return Err(OrderReason::BelowMinNotional);
     }
     let sym16 = lightning_transport::pack_str16(&req.symbol);
     let instrument = lightning_transport::wire::instruments::id_of(&sym16);
     if req.reduce_only {
         match s.risk_engine.check_reduce_only(user_id, instrument, engine_side, fixed_shape.quantity_lots) {
-            Err(reason) => return order_refused(reason),
+            Err(reason) => return Err(reason),
             // REST must preserve the requested quantity for idempotent retries.
             Ok(allowed) if allowed < fixed_shape.quantity_lots => {
-                return order_refused(OrderReason::ReduceOnlyWouldIncrease);
+                return Err(OrderReason::ReduceOnlyWouldIncrease);
             }
             Ok(_) => {}
         }
@@ -400,29 +412,29 @@ pub(crate) async fn handle_place_order(
         if let Err(reason) = s.risk_engine.check_position_limit(
             user_id, instrument, fixed_shape.quantity_lots, rules.max_position_lots,
         ) {
-            return order_refused(reason);
+            return Err(reason);
         }
         if let Err(reason) = s.risk_engine.check_symbol_oi_limit(
             instrument, fixed_shape.quantity_lots, rules.max_symbol_oi_lots,
         ) {
-            return order_refused(reason);
+            return Err(reason);
         }
         if let Err(reason) = s.risk_tiers.check(
             &s.risk_engine, user_id, instrument, notional_atoms, rules,
         ) {
-            return order_refused(reason);
+            return Err(reason);
         }
     }
     // D12: refuse before the id and the reservation while the persist
     // queue is near full (no id, no row).
     if !crate::runtime::persist_admits(s.persist_pub.as_deref()) {
-        return order_refused(OrderReason::SystemBusy);
+        return Err(OrderReason::SystemBusy);
     }
     if let Err(reason) = s
         .risk_engine
         .check_and_reserve_margin(user_id, initial_margin_atoms)
     {
-        return order_refused(reason);
+        return Err(reason);
     }
 
 
@@ -488,95 +500,97 @@ pub(crate) async fn handle_place_order(
     // Mirror the new row to Redis L1 immediately, before the engine round-trip.
     // Standalone mode (persist_pub=None) skips this; Aeron mode keeps Redis
     // in sync without waiting for the DB worker's batch path.
-    publish_rest_order_row(&s, db_order_id as u64, &meta).await;
+    Ok(async move {
+        publish_rest_order_row(&s, db_order_id as u64, &meta).await;
 
-    // ── Aeron mode: publish order to exchange_engine, await OrderUpdate ───────
-    let aeron_cmd_tx = &s.aeron_cmd_tx;
-    use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
+        // ── Aeron mode: publish order to exchange_engine, await OrderUpdate ───────
+        let aeron_cmd_tx = &s.aeron_cmd_tx;
+        use lightning_transport::wire::sbe::NewOrderRequest as SbeNewOrder;
 
-    let sym_bytes = sym16;
+        let sym_bytes = sym16;
 
-    let sbe_req = SbeNewOrder {
-        client_order_id: db_order_id as u64,
-        participant_id: user_id as u64,
-        price_ticks: order_price_ticks,
-        quantity_lots: fixed_shape.quantity_lots,
-        side: lightning_transport::side_to_wire(engine_side),
-        time_in_force: lightning_transport::tif_to_wire(tif),
-        response_stream_id: s.response_stream_id,
-        reduce_only: u8::from(req.reduce_only),
-        _pad: [0; 9],
-        symbol: sym_bytes,
-    };
+        let sbe_req = SbeNewOrder {
+            client_order_id: db_order_id as u64,
+            participant_id: user_id as u64,
+            price_ticks: order_price_ticks,
+            quantity_lots: fixed_shape.quantity_lots,
+            side: lightning_transport::side_to_wire(engine_side),
+            time_in_force: lightning_transport::tif_to_wire(tif),
+            response_stream_id: s.response_stream_id,
+            reduce_only: u8::from(req.reduce_only),
+            _pad: [0; 9],
+            symbol: sym_bytes,
+        };
 
-    // Insert pending_meta so the spin thread's ACCEPTED handler triggers
-    // BatchUpsertOrder (PG INSERT). Same pattern as WS PlaceOrders —
-    // REST POST no longer does its own synchronous INSERT, the spin
-    // thread is the sole writer to PG for these rows.
-    s.pending_meta.insert(db_order_id as u64, meta);
+        // Insert pending_meta so the spin thread's ACCEPTED handler triggers
+        // BatchUpsertOrder (PG INSERT). Same pattern as WS PlaceOrders —
+        // REST POST no longer does its own synchronous INSERT, the spin
+        // thread is the sole writer to PG for these rows.
+        s.pending_meta.insert(db_order_id as u64, meta);
 
-    let (tx, rx) = oneshot::channel::<OrderUpdateMsg>();
-    s.pending_orders.insert(db_order_id as u64, tx);
+        let (tx, rx) = oneshot::channel::<OrderUpdateMsg>();
+        s.pending_orders.insert(db_order_id as u64, tx);
 
-    if aeron_cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
-        s.pending_orders.remove(&(db_order_id as u64));
-        // The row went out on the persist stream above: close it as
-        // rejected through the same stream (pg-writer writes PG, and
-        // Redis drops it). Order rows are never deleted.
-        if let Some((_, meta)) = s.pending_meta.remove(&(db_order_id as u64)) {
-            let staged = crate::runtime::StagedPersistFrames::default();
-            crate::runtime::release_rejected_reservation(
-                db_order_id as u64,
-                &meta,
-                &s.risk_engine,
-                &staged,
-                lightning_model::OrderReason::SystemBusy,
-            );
-            crate::runtime::publish_owed(s.persist_pub.as_deref(), staged).await;
-        }
-        // The order has an id and its row is closed: answer with it.
-        return order_body(&DbOrder {
-            status: i16::from(OrderStatus::Rejected.code()),
-            reason: Some(i16::from(OrderReason::SystemBusy.code())),
-            updated_at: chrono::Utc::now(),
-            ..db_order
-        });
-    }
-
-    let update = match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
-        Ok(Ok(msg)) => msg,
-        // No engine answer in time: the order is still pending; its
-        // outcome arrives on the WS stream and in GET /api/orders.
-        Ok(Err(_)) | Err(_) => {
+        if aeron_cmd_tx.push(AeronCmd::NewOrder(sbe_req)).is_err() {
             s.pending_orders.remove(&(db_order_id as u64));
-            return order_body(&db_order);
+            // The row went out on the persist stream above: close it as
+            // rejected through the same stream (pg-writer writes PG, and
+            // Redis drops it). Order rows are never deleted.
+            if let Some((_, meta)) = s.pending_meta.remove(&(db_order_id as u64)) {
+                let staged = crate::runtime::StagedPersistFrames::default();
+                crate::runtime::release_rejected_reservation(
+                    db_order_id as u64,
+                    &meta,
+                    &s.risk_engine,
+                    &staged,
+                    lightning_model::OrderReason::SystemBusy,
+                );
+                crate::runtime::publish_owed(s.persist_pub.as_deref(), staged).await;
+            }
+            // The order has an id and its row is closed: answer with it.
+            return order_body(&DbOrder {
+                status: i16::from(OrderStatus::Rejected.code()),
+                reason: Some(i16::from(OrderReason::SystemBusy.code())),
+                updated_at: chrono::Utc::now(),
+                ..db_order
+            });
         }
-    };
 
-    // An unknown kind reads as rejected by an unavailable engine.
-    let (status, reason) = crate::runtime::update_outcome(&update, tif, None).unwrap_or((
-        OrderStatus::Rejected,
-        Some(lightning_model::OrderReason::EngineUnavailable),
-    ));
+        let update = match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
+            Ok(Ok(msg)) => msg,
+            // No engine answer in time: the order is still pending; its
+            // outcome arrives on the WS stream and in GET /api/orders.
+            Ok(Err(_)) | Err(_) => {
+                s.pending_orders.remove(&(db_order_id as u64));
+                return order_body(&db_order);
+            }
+        };
 
-    // Copy packed struct fields to locals before use (avoids misaligned ref).
-    let fill_qty: f64 = update.fill_qty;
+        // An unknown kind reads as rejected by an unavailable engine.
+        let (status, reason) = crate::runtime::update_outcome(&update, tif, None).unwrap_or((
+            OrderStatus::Rejected,
+            Some(lightning_model::OrderReason::EngineUnavailable),
+        ));
 
-    // Persist frames go out from the spin thread (BatchUpsertOrder /
-    // BatchRejectOrder) after the engine event; this REST handler no
-    // longer waits for that. Build the response from in-memory state
-    // (db_order assembled before Aeron send) + the engine ACK fields.
-    // Redis already mirrors the row via publish_rest_order_row above
-    // for subsequent GET /api/orders?order_id= reads.
-    let mut response_order = db_order.clone();
-    response_order.status = i16::from(status.code());
-    response_order.reason = reason.map(|r| i16::from(r.code()));
-    response_order.filled_atoms = AmountAtoms::from_f64_round(fill_qty)
-        .map(|a| a.atoms())
-        .unwrap_or(0);
-    response_order.updated_at = chrono::Utc::now();
+        // Copy packed struct fields to locals before use (avoids misaligned ref).
+        let fill_qty: f64 = update.fill_qty;
 
-    order_body(&response_order)
+        // Persist frames go out from the spin thread (BatchUpsertOrder /
+        // BatchRejectOrder) after the engine event; this REST handler no
+        // longer waits for that. Build the response from in-memory state
+        // (db_order assembled before Aeron send) + the engine ACK fields.
+        // Redis already mirrors the row via publish_rest_order_row above
+        // for subsequent GET /api/orders?order_id= reads.
+        let mut response_order = db_order.clone();
+        response_order.status = i16::from(status.code());
+        response_order.reason = reason.map(|r| i16::from(r.code()));
+        response_order.filled_atoms = AmountAtoms::from_f64_round(fill_qty)
+            .map(|a| a.atoms())
+            .unwrap_or(0);
+        response_order.updated_at = chrono::Utc::now();
+
+        order_body(&response_order)
+    })
 }
 
 #[derive(Deserialize)]

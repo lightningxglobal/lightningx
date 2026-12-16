@@ -13,12 +13,10 @@ pub(super) async fn ws_place_orders(
         Some(id) => id,
         None => return Some(ws_sbe::encode_auth_error("not authenticated")),
     };
-    // Cap batch at 40 orders.
-    let orders = if orders.len() > 40 {
-        &orders[..40]
-    } else {
-        &orders[..]
-    };
+    if orders.is_empty() || orders.len() > 64 {
+        return Some(ws_sbe::encode_error("expected 1 to 64 orders"));
+    }
+    let orders = &orders[..];
     // A refusal of the whole batch before any id: every order rejected
     // with the reason.
     let refuse_all = |reason: OrderReason| {
@@ -35,21 +33,15 @@ pub(super) async fn ws_place_orders(
             .collect();
         Some(ws_sbe::encode_orders_placed(&batch_id, &results))
     };
-    // Batch costs one place-token per contained order.
-    for _ in 0..orders.len() {
-        if state
-            .rate_limiter
-            .try_consume(user_id, crate::entry::rate_limit::OpClass::Place)
-            .is_err()
-        {
-            return refuse_all(OrderReason::RateLimited);
-        }
-    }
     if !is_user_owned_by_this_desk(state, user_id) {
         return Some(ws_sbe::encode_error(&wrong_counter_shard_message(
             user_id,
             state.desk_id,
         )));
+    }
+
+    if !crate::gateway_link::admission::admit(&state.rate_limiter, user_id, orders.len() as u32, received_ms) {
+        return refuse_all(OrderReason::RateLimited);
     }
 
     // ── Aeron fast path: parse all → reserve margin → batch-publish ──────────────
@@ -402,6 +394,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(entries(&reply), vec![(100, 0, 6, 38), (101, 0, 6, 38)]);
+
+        assert!(limited.rate_limiter.try_consume(7, crate::entry::rate_limit::OpClass::Place).is_ok());
+        let reply = ws_place_orders("b".into(), batch_of(64), &mut session, &limited, None)
+            .await.unwrap();
+        assert_eq!(entries(&reply).len(),64);
+        assert!(entries(&reply).iter().all(|v| v.3==38));
 
         let busy = crate::entry::rest::test_state(7);
         let persist = busy.persist_pub.clone().unwrap();

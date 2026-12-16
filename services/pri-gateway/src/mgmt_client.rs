@@ -91,6 +91,9 @@ pub(super) async fn forward(
         Ok(user) => user,
         Err(status) => return status.into_response(),
     };
+    if !lightning_limits::customer(&parts.extensions, &parts.headers, user) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Ok(shard) = gateway.shards.owner(user) else {
         return StatusCode::BAD_REQUEST.into_response();
     };

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+lightning-limits.workspace = true
 lightning-infra.workspace = true
 lightning-domain.workspace = true
 tracing.workspace = true

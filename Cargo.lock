@@ -9,6 +9,7 @@ dependencies = [
  "anyhow",
  "axum",
  "lightning-catalog",
+ "lightning-limits",
  "reqwest",
  "tokio",
 ]
@@ -1535,6 +1536,7 @@ dependencies = [
  "axum",
  "lightning-domain",
  "lightning-infra",
+ "lightning-limits",
  "redis",
  "serde",
  "serde_json",
@@ -1629,6 +1631,7 @@ dependencies = [
  "lightning-catalog",
  "lightning-domain",
  "lightning-infra",
+ "lightning-limits",
  "lightning-model",
  "lightning-transport",
  "redis",
@@ -1670,6 +1673,28 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lightning-limits"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "ipnet",
+ "prost",
+ "rdkafka",
+ "rustc-hash 2.1.2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+ "tracing",
 ]
 
 [[package]]
@@ -1766,6 +1791,7 @@ dependencies = [
  "lightning-catalog",
  "lightning-domain",
  "lightning-infra",
+ "lightning-limits",
  "lightning-matching-core",
  "lightning-model",
  "lightning-storage",
@@ -1822,6 +1848,7 @@ dependencies = [
  "hyper-util",
  "lightning-catalog",
  "lightning-infra",
+ "lightning-limits",
  "lightning-oms",
  "lightning-transport",
  "reqwest",

@@ -6127,12 +6127,13 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         );
         // Transfers reach the workers through their management queues.
         let mgmt = crate::mgmt::MgmtQueues::new(config.worker_count());
-        crate::gateway_link::start(
+        let admission = crate::gateway_link::start(
             config.clone(), state.clone(), mgmt.clone(), persist_config.multi_partition(),
             catalog.as_mut().map(|c| std::mem::take(&mut c.workers)),
         ).await?;
         crate::mgmt::start(config, state, mgmt, database_url, marks)?;
         tokio::signal::ctrl_c().await?;
+        admission.save().await?;
         return Ok(());
     }
     // Single desk: the periodic transfer sweep applies directly, like the

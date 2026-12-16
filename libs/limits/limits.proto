@@ -1,0 +1,6 @@
+syntax = "proto3";
+package limits;
+service Rules { rpc Snapshot (Cursor) returns (Document); }
+enum Reader { PUBLIC = 0; PRIVATE = 1; OMS = 2; }
+message Cursor { uint64 version = 1; Reader reader = 2; }
+message Document { bytes json = 1; }

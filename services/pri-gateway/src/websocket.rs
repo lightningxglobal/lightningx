@@ -51,8 +51,9 @@ pub(super) fn push_frame(batch: &mut Vec<u8>, mut frame: WsFrame<'_>) {
     batch.extend_from_slice(&frame.payload);
 }
 
-pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(i64, u64)> {
+pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(i64, u64, Option<String>)> {
     let message: serde_json::Value = serde_json::from_slice(frame).ok()?;
+    let mut fingerprint = None;
     let mut expires = u64::MAX;
     let user = match message["type"].as_str()? {
         "auth" => {
@@ -61,6 +62,7 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(
             claims.sub
         }
         "auth_key" => {
+            fingerprint = Some(lightning_limits::key_id(message["api_key"].as_str()?));
             api_key_user(
                 gateway,
                 message["api_key"].as_str()?,
@@ -71,7 +73,7 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, frame: &[u8]) -> Option<(
         }
         _ => return None,
     };
-    (user > 0 && !user_service::is_revoked(user)).then_some((user, expires))
+    (user > 0 && !user_service::is_revoked(user)).then_some((user, expires, fingerprint))
 }
 
 /// The user an API key belongs to: signed when both timestamp and signature
@@ -109,6 +111,7 @@ pub(super) async fn finish_websocket(
 }
 
 pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Response {
+    let mut access = req.extensions_mut().remove::<lightning_limits::Access>();
     let (response, upgrade) = match upgrade::upgrade(&mut req) {
         Ok(upgrade) => upgrade,
         Err(_) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
@@ -181,11 +184,15 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                 }
                 Ok::<(), anyhow::Error>(())
             });
+            let identity = lightning_limits::Identity::new();
+            let revoked = lightning_limits::Access::revoked(access.clone(), &identity);
             let read_orders = async {
                 let mut noop_send = |_| async { Ok::<_, std::io::Error>(()) };
                 loop {
                     let frame = reader.read_frame(&mut noop_send).await?;
-                    if connection_lifetime.has_changed().is_err() {
+                    if connection_lifetime.has_changed().is_err()
+                        || access.as_mut().is_some_and(|guard| !guard.valid(&identity))
+                    {
                         break;
                     }
                     match frame.opcode {
@@ -197,11 +204,15 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             control.try_send(WsControl::ProtocolPong)?;
                         }
                         OpCode::Text if user.is_none() => {
-                            let Some((uid, expires)) = authenticate_ws(&gateway, &frame.payload).await else {
+                            let Some((uid, expires, fingerprint)) = authenticate_ws(&gateway, &frame.payload).await else {
                                 tx.send(ws_sbe::encode_auth_error("invalid credentials").into())
                                     .await?;
                                 continue;
                             };
+                            if access.as_ref().is_some_and(|g| !g.permits(uid, fingerprint.as_deref())) {
+                                return finish_websocket(&control, "forbidden").await;
+                            }
+                            identity.set((uid, fingerprint)).expect("authenticate once");
                             let route = RequestRoute::new(
                                 gateway.id,
                                 gateway.epoch,
@@ -292,6 +303,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
             let result = tokio::select! {
                 biased;
                 _ = disconnected.changed() => Ok(()),
+                _ = revoked => Ok(()),
                 result = read_orders => result,
                 result = &mut write_replies => result?,
             };

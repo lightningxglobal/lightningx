@@ -99,17 +99,17 @@ impl<A: smallvec::Array<Item = PersistFrame>> StagedFrames<A> {
 ///
 /// * an entry enqueues at most 2 frames per order between its gate check and
 ///   its last enqueue (the row, and its rejected close on a refusal), a WS
-///   batch at most 40 orders → 80 frames. Every entry checks the gate after
+///   batch at most 64 orders → 128 frames. Every entry checks the gate after
 ///   its last `.await` before the enqueue (the WS single order after
 ///   reserving its reply slot), and the only `.await` inside a window is
 ///   `publish_owed`, reached once the queue is already full; so at most one
 ///   window per tokio worker or OMS order worker is open at a time:
-///   64 threads × 80 = 5,120 frames;
-/// * the rest (3,072) covers the return path of the orders just admitted
+///   64 threads × 128 = 8,192 frames;
+/// * a further 64 × 64 × 3 slots covers the return path of the orders just admitted
 ///   (accepted row, account snapshot, terminal fill: 3 frames each).
 ///
 /// A queue smaller than twice this keeps half of itself free instead.
-pub(crate) const ADMISSION_HEADROOM_FRAMES: usize = 8_192;
+pub(crate) const ADMISSION_HEADROOM_FRAMES: usize = 64 * 64 * (2 + 3);
 
 pub(crate) fn admission_headroom(capacity: usize) -> usize {
     ADMISSION_HEADROOM_FRAMES.min(capacity / 2)
@@ -500,7 +500,7 @@ mod tests {
     /// The admission gate closes at capacity − headroom.
     #[test]
     fn admission_gate_closes_at_capacity_minus_headroom() {
-        assert_eq!(admission_headroom(1 << 20), ADMISSION_HEADROOM_FRAMES);
+        assert_eq!(admission_headroom(1 << 20), 20_480);
         assert_eq!(admission_headroom(64), 32);
         let queue = crossbeam_queue::ArrayQueue::new(64);
         for _ in 0..31 {

@@ -1,3 +1,5 @@
+pub(crate) mod admission;
+use admission::Command;
 mod external;
 mod recipients;
 use recipients::Recipients;
@@ -162,14 +164,16 @@ pub(crate) async fn start(
     mgmt: crate::mgmt::MgmtQueues,
     multi_partition: bool,
     catalog_workers: Option<Vec<crate::catalog::OrderWorker>>,
-) -> Result<()> {
+) -> Result<admission::Shutdown> {
+    let (dispatch, live, books) = admission::Dispatch::init(&config).await?;
+    let rest_dispatch = dispatch.clone();
     let mut workers = catalog_workers.map(Vec::into_iter);
     let replies = Arc::new(ArrayQueue::new(REPLY_QUEUE));
     let registry = state.user_tx.clone();
     let mut rest = crate::entry::rest::rest_router(state.clone());
     let (management, mut requests) = mpsc::channel::<Packet>(COMMANDS_PER_WORKER);
     let management_replies = replies.clone();
-    tokio::spawn(async move {
+    let management_task = tokio::spawn(async move {
         while let Some(packet) = requests.recv().await {
             let route = packet.route;
             let payload = match packet_into_request(&packet.payload) {
@@ -177,7 +181,7 @@ pub(crate) async fn start(
                     status_packet(StatusCode::MISDIRECTED_REQUEST)
                 }
                 Some((request, principal)) => {
-                    match with_principal(principal, rest.call(request)).await {
+                    match admission::REST.scope(rest_dispatch.clone(), with_principal(principal, rest.call(request))).await {
                         Ok(response) => response_into_packet(response)
                             .await
                             .unwrap_or_else(|| status_packet(StatusCode::BAD_GATEWAY)),
@@ -200,10 +204,10 @@ pub(crate) async fn start(
     });
 
     let shard = config.shard;
-    let mut commands = Vec::with_capacity(config.workers);
-    for index in 0..config.workers {
-        let queue = Arc::new(ArrayQueue::new(COMMANDS_PER_WORKER));
-        commands.push(queue.clone());
+    let commands = dispatch.queues.clone();
+    for (index, book) in books.into_iter().enumerate() {
+        let queue = commands[index].clone();
+        let live = live.clone();
         let worker_state = state.clone();
         let catalog = workers.as_mut().map(|w| w.next().expect("one directory per worker"));
         let replies = replies.clone();
@@ -214,7 +218,7 @@ pub(crate) async fn start(
         std::thread::Builder::new()
             .name(format!("oms-{shard}-order-{index}"))
             .spawn(move || {
-                runtime.block_on(run_worker(
+                runtime.block_on(admission::worker(live, book, run_worker(
                     worker_state,
                     catalog,
                     queue,
@@ -222,7 +226,7 @@ pub(crate) async fn start(
                     locks,
                     mgmt_commands,
                     mgmt_results,
-                ))
+                )))
             })?;
     }
 
@@ -255,12 +259,13 @@ pub(crate) async fn start(
                 }
             }
         })?;
+    let (stop, stopped) = oneshot::channel();
     let (recv_ready, recv_completion) = oneshot::channel();
     std::thread::Builder::new()
         .name(format!("oms-{shard}-order-recv"))
         .spawn(move || {
             if let Err(error) =
-                run_order_receiver(config, commands, replies, management, funding, recv_ready)
+                run_order_receiver(config, commands, replies, management, funding, recv_ready, stopped)
             {
                 tracing::error!(target: LOG_TARGET, %error, "OMS command receiver stopped");
                 std::process::exit(1);
@@ -273,7 +278,7 @@ pub(crate) async fn start(
         .await
         .context("OMS command receiver startup")?;
     tracing::info!(target: LOG_TARGET, shard, "OMS ready on Aeron");
-    Ok(())
+    Ok(admission::Shutdown { dispatch, stop, management_task })
 }
 
 fn enqueue_reply(replies: &ArrayQueue<QueuedReply>, packet: Packet) {
@@ -291,11 +296,12 @@ fn enqueue_reply(replies: &ArrayQueue<QueuedReply>, packet: Packet) {
 
 fn run_order_receiver(
     config: Config,
-    commands: Vec<Arc<ArrayQueue<Packet>>>,
+    commands: Vec<Arc<ArrayQueue<Command>>>,
     replies: Arc<ArrayQueue<QueuedReply>>,
     management: mpsc::Sender<Packet>,
     funding: Option<mpsc::Sender<FundingSettledPayload>>,
     ready: oneshot::Sender<()>,
+    mut stopped: oneshot::Receiver<()>,
 ) -> Result<()> {
     let client = AeronClient::new(&aeron_dir())?;
     let shards = OmsShardMap::new(config.shard_count)?;
@@ -376,7 +382,7 @@ fn run_order_receiver(
             management.try_send(packet).is_ok()
         } else {
             worker_commands[config.worker_index(route.user_id())]
-                .push(packet)
+                .push(Command::Wire(packet))
                 .is_ok()
         };
         if !accepted {
@@ -403,7 +409,8 @@ fn run_order_receiver(
     let mut idle = Idle::from_env("OMS_AERON_SPIN");
     loop {
         client.do_work();
-        // Only this thread produces commands. Leave the next fragment batch
+        if stopped.try_recv().is_ok() { return Ok(()); }
+        // REST leaves one fragment batch of headroom. Leave the next batch
         // in Aeron if any worker cannot accept it.
         let received = commands
             .iter()
@@ -724,7 +731,7 @@ async fn settle(
 async fn run_worker(
     mut state: AppState,
     mut catalog: Option<crate::catalog::OrderWorker>,
-    commands: Arc<ArrayQueue<Packet>>,
+    commands: Arc<ArrayQueue<Command>>,
     replies: Arc<ArrayQueue<QueuedReply>>,
     locks: Arc<[UserLock]>,
     mgmt: Arc<ArrayQueue<crate::mgmt::MgmtCommand>>,
@@ -747,7 +754,12 @@ async fn run_worker(
                 state.catalog = crate::catalog::View::Local(worker.current().clone());
             }
         }
-        let packet = commands.pop();
+        let packet = match commands.pop() {
+            Some(Command::Wire(p)) => Some(p),
+            Some(Command::Rest(job)) => { job(&state); continue; }
+            Some(Command::Drain(tx)) => { admission::drain(tx); return; }
+            None => None,
+        };
         let did_mgmt = state.persist_pub.as_deref().is_some_and(|persist| {
             crate::mgmt::drain_one_mgmt(
                 &mgmt,

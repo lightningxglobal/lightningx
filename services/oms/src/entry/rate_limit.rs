@@ -260,6 +260,10 @@ impl SharedRateLimiter {
     /// Consume one token for the user's op-class bucket. Ok(()) when the
     /// class is disabled. O(1).
     pub fn try_consume(&self, user_id: i64, op: OpClass) -> Result<(), &'static str> {
+        self.try_consume_many(user_id, op, 1)
+    }
+
+    pub(crate) fn try_consume_many(&self, user_id: i64, op: OpClass, n: u32) -> Result<(), &'static str> {
         let policy = match op {
             OpClass::Place => self.place,
             OpClass::Cancel => self.cancel,
@@ -271,7 +275,7 @@ impl SharedRateLimiter {
             .buckets
             .entry((user_id, op as u8))
             .or_insert_with(|| TokenBucket::new(policy));
-        if bucket.try_consume(1) {
+        if bucket.try_consume(n) {
             Ok(())
         } else {
             Err(match op {

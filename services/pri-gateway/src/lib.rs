@@ -124,6 +124,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
             .allow_methods(tower_http::cors::Any)
             .allow_headers(tower_http::cors::Any),
     );
+    let router = lightning_limits::protect(router, lightning_limits::control::Reader::Private).await?;
     let nodelay = !matches!(
         std::env::var("GATEWAY_TCP_NODELAY")
             .or_else(|_| std::env::var("DESK_TCP_NODELAY"))
@@ -144,7 +145,8 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
             use hyper_util::rt::{TokioExecutor, TokioIo};
             use hyper_util::server::conn::auto::Builder;
             use tower_service::Service;
-            let service = hyper::service::service_fn(move |request| {
+            let service = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
+                request.extensions_mut().insert(axum::extract::ConnectInfo(peer));
                 let mut router = router.clone();
                 async move { router.call(request).await }
             });

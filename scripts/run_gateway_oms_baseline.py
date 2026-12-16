@@ -142,12 +142,14 @@ def summarize(output, case):
     }
 
 
-async def run_with_idle(probe, env, sensors, log, client_timeout):
+async def run_with_idle(probe, env, sensors, log, client_timeout, scenario=None):
     async def measure():
         proc = await asyncio.create_subprocess_exec(str(probe), stdout=log, stderr=sp.STDOUT, env=env)
         try:
+            if scenario:
+                await scenario.pin_probe(proc.pid)
             return await asyncio.wait_for(proc.wait(), timeout=client_timeout)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError):
             if proc.returncode is None:
                 proc.kill()
             await proc.wait()
@@ -229,7 +231,7 @@ async def run_with_idle(probe, env, sensors, log, client_timeout):
             await asyncio.gather(*(s.close() for s in sockets[start:start+1024]), return_exceptions=True)
 
 
-def run_case(case, layout, args, directory, aeron_dir):
+def run_case(case, layout, args, directory, aeron_dir, *, scenario=None):
     gateways = case.gateways or case.shards
     ports = free_ports(1 + max(gateways, case.shards) + case.shards + 3)
     pg_port, client_ports = ports[0], ports[1:1 + max(gateways, case.shards)]
@@ -292,6 +294,8 @@ def run_case(case, layout, args, directory, aeron_dir):
             if pin and name in ("risk-feed", "liquidator"):
                 command = ["taskset", "-c", pin] + command
             child_env = dict(env, **kwargs)
+            if scenario:
+                scenario.configure(name, child_env)
             process = sp.Popen(command, cwd=directory,
                                env=child_env, stdout=log, stderr=sp.STDOUT)
         children.append((name, process))
@@ -338,7 +342,7 @@ def run_case(case, layout, args, directory, aeron_dir):
             env["TRACER_ENABLED"] = "1"
             start("beacon", beacon, ["run", "--config", str(directory / "beacon.yaml")], RUST_LOG="info,beacon=debug")
         if layout == "split" or marks_mode:
-            prepare_catalog(catalog_stack, directory, env, grpc_port)
+            broker_id = prepare_catalog(catalog_stack, directory, env, grpc_port)
             start("pg-writer")
         else:
             env["TEST_STATIC_TRADING_RULES"] = "1"
@@ -393,6 +397,8 @@ def run_case(case, layout, args, directory, aeron_dir):
             publish_mark(10000)
             start("risk-feed", args.bin_dir / "risk-feed")
             wait_for(lambda: ready(feed_port), "risk-feed", children)
+        if scenario:
+            scenario.setup(start, env, sql, children, ready, broker_id)
         start("exchange-engine")
         if layout == "split":
             # Start the funding broadcaster last, after every subscriber is ready.
@@ -436,6 +442,10 @@ def run_case(case, layout, args, directory, aeron_dir):
         # user's whole wallet in before the probe places orders.
         for uid, (port, key) in zip(trade_uids, credentials):
             fund_trading_account(port, key, f"bench-{uid}", available, "/api" if layout == "legacy" else "/api/pri/v1")
+        if scenario:
+            result = scenario.funded(client_ports, credentials, children, sql)
+            if result is not None:
+                return result
         idle_sessions = [(select_port(uid), token(secret, uid))
                          for uid in range(first_uid+case.sockets, first_uid+case.sockets+case.idle)]
         actual_env = dict(env, WS_PROBE_PATH="/ws" if layout == "legacy" else "/api/pri/v1/ws", WS_PROBE_PORT=str(client_ports[0]), WS_PROBE_WARMUP=str(warm),
@@ -457,7 +467,7 @@ def run_case(case, layout, args, directory, aeron_dir):
         if marks_mode and os.environ.get("OMS_BENCH_MARK_MOVE", "1") != "0":
             mover.start()
         with path.open("w") as log:
-            code, alive = asyncio.run(run_with_idle(args.bin_dir / "examples/ws_ack_latency", actual_env, idle_sessions, log, args.client_timeout))
+            code, alive = asyncio.run(run_with_idle(args.bin_dir / "examples/ws_ack_latency", actual_env, idle_sessions, log, args.client_timeout, scenario))
         stop_marks.set()
         stats = summarize(path.read_text(), case)
         stats["marks_mode"], stats["holders"] = marks_mode, holders

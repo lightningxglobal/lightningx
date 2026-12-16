@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+lightning-limits.workspace = true
 lightning-catalog = { workspace = true, features = ["live"] }
 redpandalink = { path = "../../libs/redpandalink" }
 lightning-matching-core.workspace = true

@@ -13,10 +13,10 @@ pub async fn login(tx: &mut Tx, uid: i64, h: &HeaderMap, action: &str) -> Result
                bool_or(source=$3 AND summary=$4) AS device
         FROM account_known_devices WHERE user_id=$1
     ), failures AS (
-        SELECT count(*) AS n FROM (SELECT 1 FROM audit_log WHERE actor_user_id=$1
+        SELECT count(*) AS n FROM (SELECT 1 FROM account_event_history WHERE actor_user_id=$1
         AND action='login_failed' AND created_at>=now()-interval '15 minutes' LIMIT 3) recent
     )
-    INSERT INTO audit_log(actor_user_id,action,ip,detail)
+    INSERT INTO account_security_events(actor_user_id,action,ip,detail)
     SELECT $1,$2,$3,jsonb_build_object('browser',$4::text,'risk',jsonb_build_object(
         'new_address',seen AND $3<>'' AND NOT address,
         'new_device',seen AND NOT device,
@@ -46,7 +46,7 @@ pub async fn list(
     // Project only account events. Never expose arbitrary admin audit payloads.
     let events: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',id::text,'action',action,'time',created_at,
-         'ip',ip,'browser',detail->>'browser','risk',detail->'risk') FROM audit_log
+         'ip',ip,'browser',detail->>'browser','risk',detail->'risk') FROM account_event_history
          WHERE actor_user_id=$1 AND id<$2 AND action IN
          ('login_ok','login_mfa','login_failed','password_check_failed','logout','logout_all','revoke_session','revoke_others',
           'register','email_verified','password_set','password_changed','password_reset','google_link',

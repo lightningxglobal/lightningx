@@ -1,3 +1,4 @@
+use super::metrics;
 use super::state::{Failure, Result};
 use data_encoding::HEXLOWER;
 use ring::{
@@ -84,13 +85,20 @@ async fn bounded<T: Send + 'static>(
     static HASH: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     let policy = crate::hashing::policy();
     let gate = HASH.get_or_init(|| tokio::sync::Semaphore::new(policy.slots));
+    use std::sync::atomic::Ordering::Relaxed;
+    let start=std::time::Instant::now();
     let permit = tokio::time::timeout(Duration::from_millis(policy.wait_ms), gate.acquire())
         .await
-        .map_err(|_| Failure::Busy)?
+        .map_err(|_| {metrics::HASH_BUSY.fetch_add(1,Relaxed);Failure::Busy})?
         .map_err(|_| Failure::Busy)?;
+    metrics::HASH_WAIT_US.fetch_add(start.elapsed().as_micros() as u64,Relaxed);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        work()
+        let start=std::time::Instant::now();
+        let result=work();
+        metrics::HASH_RUN_US.fetch_add(start.elapsed().as_micros() as u64,Relaxed);
+        metrics::HASH_COUNT.fetch_add(1,Relaxed);
+        result
     })
     .await
     .map_err(|_| Failure::Busy)?

@@ -119,7 +119,6 @@ async fn main() -> anyhow::Result<()> {
     }
     let host = std::env::var("ACCOUNT_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let trust = Arc::new(gateway_auth::Trust::load(&host)?);
-    admin::maintenance::initialize()?;
     hashing::initialize()?;
     mail::initialize()?;
     passkeys::initialize()?;
@@ -135,6 +134,7 @@ async fn main() -> anyhow::Result<()> {
     let db = Arc::new(lightning_infra::db::create_pool(&database_url).await?);
 
     lightning_domain::counter_shard::check_directory(&db).await?;
+    admin::maintenance::initialize(&db).await?;
     // Load the revocation list before accepting requests.
     revocation::start().await;
 
@@ -143,10 +143,18 @@ async fn main() -> anyhow::Result<()> {
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
+    trust.watch(host.clone());
+    let rpc=trust.clone();
+    if std::env::var_os("ACCOUNT_PROJECTION_CONFIG").is_some(){anyhow::ensure!(rpc.configured(),"projection requires gateway trust");}
+    lightning_authorization::serve((*db).clone(),Arc::new(move |id,key|rpc.matches(id,key))).await?;
     totp_keys::start(db.clone()).await?;
     retention::start(db.clone())?;
     notice::start(db.clone());
-    let app = router(AppState { db })
+    let mut app = router(AppState { db:db.clone() });
+    if std::env::var_os("ACCOUNT_PROJECTION_CONFIG").is_some(){
+        app=app.layer(axum::middleware::from_fn_with_state(db, gateway_auth::progress));
+    }
+    let app=app
         .layer(axum::middleware::from_fn(admin::maintenance::admit))
         .layer(axum::middleware::from_fn_with_state(trust, gateway_auth::require))
         .layer(cors);

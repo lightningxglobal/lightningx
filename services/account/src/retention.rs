@@ -30,6 +30,15 @@ pub fn start(db: Arc<PgPool>) -> anyhow::Result<()> {
     let interval = Duration::from_secs(config.interval_seconds);
     let config_batch = config.batch;
     CONFIG.get_or_init(|| config);
+    let partitions = db.clone();
+    tokio::spawn(async move {
+        loop {
+            if prepare(&partitions).await.is_err() {
+                tracing::error!("account partition creation failed");
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
     tokio::spawn(async move {
         loop {
             let delay = match sweep(&db).await {
@@ -53,6 +62,20 @@ pub fn start(db: Arc<PgPool>) -> anyhow::Result<()> {
 }
 pub async fn run(State(s): State<AppState>) -> Result<Json<serde_json::Value>> {
     sweep(&s.db).await.map(Json)
+}
+
+pub static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub static REMOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+async fn prepare(db: &PgPool) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout='250ms'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT prepare_account_days()")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn sweep(db: &PgPool) -> Result<serde_json::Value> {
@@ -83,7 +106,16 @@ async fn sweep(db: &PgPool) -> Result<serde_json::Value> {
             "sent_at",
             "sent_at<=now()-interval '1 hour'",
         ),
-        ("account_mail_delivery","created_at","created_at<=now()-interval '30 days'"),
+        (
+            "account_mail_delivery",
+            "created_at",
+            "created_at<=now()-interval '30 days'",
+        ),
+        (
+            "account_auth_outbox",
+            "revision",
+            "published_at < now()-interval '1 hour' OR created_at < now()-interval '7 days'",
+        ),
         ("account_signatures", "expires_at", "expires_at<=now()"),
     ] {
         let mut tx = db.begin().await?;
@@ -100,6 +132,19 @@ async fn sweep(db: &PgPool) -> Result<serde_json::Value> {
         counts[table] = json!(query.execute(&mut *tx).await?.rows_affected());
         tx.commit().await?;
     }
+    REMOVED.fetch_add(
+        counts
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|n| n.as_u64())
+            .sum(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    LAST.store(
+        chrono::Utc::now().timestamp(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Ok(counts)
 }
 #[test]

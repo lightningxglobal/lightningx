@@ -106,7 +106,7 @@ pub async fn lock(tx: &mut Tx, uid: i64) -> Result<i64> {
 
 pub async fn audit(tx: &mut Tx, uid: i64, action: &str) -> Result<()> {
     notice::queue(tx,uid,action).await?;
-    sqlx::query("INSERT INTO audit_log(actor_user_id,action) VALUES($1,$2)")
+    sqlx::query("INSERT INTO account_security_events(actor_user_id,action) VALUES($1,$2)")
         .bind(uid)
         .bind(action)
         .execute(&mut **tx)

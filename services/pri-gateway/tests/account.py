@@ -52,7 +52,8 @@ def exercise(root, env, sql, provider, messages, private):
     wait(lambda: any(m['fresh'] for m in json.load(http.open(probe, timeout=1))['marks']))
     control=dict(ACCOUNT_ADMIN_TOKEN=secrets.token_hex(32),ACCOUNT_ADMIN_ACTOR="11")
     rules=json.dumps(dict(asset='USDT',window_days=30,thresholds=[dict(tier=2,min_notional=0,min_assets=1),dict(tier=3,min_notional=25000000000,min_assets=0)]))
-    account = env.launch('account-service', ACCOUNT_TIER_RULES=rules, **common, **control, **provider, ACCOUNT_TOTP_KEY=secrets.token_hex(32), ACCOUNT_HOST='127.0.0.1',
+    totp_key = secrets.token_hex(32)
+    account = env.launch('account-service', ACCOUNT_TIER_RULES=rules, **common, **control, **provider, ACCOUNT_TOTP_KEY=totp_key, ACCOUNT_HOST='127.0.0.1',
                          ACCOUNT_PORT=env.internal.split(':')[1], ACCOUNT_DEMO_FUNDS='1')
     first_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
@@ -177,11 +178,25 @@ def exercise(root, env, sql, provider, messages, private):
     assert sql(f"SELECT locked_until>now() FROM users WHERE id={uid}") == 't'
     sql(f"UPDATE users SET locked_until=now()-interval '1 second' WHERE id={uid}")
     assert call('POST', 'auth/login', new)['user']['id'] == uid
-    email_provider.verify(call, sql, messages, private, int(env.public.split(':')[1]))
+    credential = email_provider.verify(call, sql, messages, private, int(env.public.split(':')[1]))
     assert first_gateway.poll() is None and second_gateway.poll() is None
     stop(account)
     call('POST', 'auth/login', new, expected=502)
     print('Password, login and no OMS fallback passed', flush=True)
+    env.launch('account-service', **common, **dict(provider, ACCOUNT_MAIL_FROM=''),
+               ACCOUNT_TOTP_KEY=totp_key, ACCOUNT_HOST='127.0.0.1',
+               ACCOUNT_PORT=env.internal.split(':')[1])
+    wait(lambda: http.open('http://' + env.internal + '/health', timeout=1).status == 200)
+    sql(f"UPDATE users SET email_verified_at=now() WHERE id={uid}")
+    error = call('POST', 'auth/login', new, expected=503, device='new-browser-without-mail')
+    assert error['code'] == 'login_email_unavailable'
+    assert call('POST', 'auth/login', new)['user']['id'] == uid
+    identity = dict(sub='first-True', email='first-True@gmail.com')
+    error = call('POST', 'auth/google', credential(**identity), expected=503, device='new-browser-without-mail')
+    assert error['code'] == 'login_email_unavailable'
+    known = call('POST', 'auth/google', credential(**identity))
+    assert known['factor'] == 'totp' and 'token' not in known
+    print('Unconfigured new device mail blocked, known device login passed', flush=True)
 
 
 if __name__ == '__main__':

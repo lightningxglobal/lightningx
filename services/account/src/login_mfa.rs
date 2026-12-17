@@ -26,7 +26,7 @@ pub async fn begin(mut tx: Tx, h: &HeaderMap, user: &User) -> Result<Json<Value>
     };
     let ticket = email::random_hex()? + &email::random_hex()?;
     let mail = if unfamiliar {
-        let sender = email::Mail::configured()?;
+        let sender = email::Mail::configured().map_err(|_| Failure::LoginEmailUnavailable)?;
         let (address, code) = email::prepare(&mut tx, uid, "login").await?;
         email::consume(&mut tx, uid, "login").await?;
         Some((sender, address, code))

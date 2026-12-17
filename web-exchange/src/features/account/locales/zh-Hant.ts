@@ -1,6 +1,8 @@
 // 繁體中文：登录注册与账户中心包的文案。
 export default {
   google: {
+    emailUnavailable: 'This sign-in was flagged as a new device. Email verification is unavailable. Try your previous browser and network, or contact support.',
+    limited: 'Too many requests. Please wait before trying again.',
     linked: '已使用 Gmail 登入',
     setPassword: 'Set password',
     passwordHint: 'Verify with Google. Other sessions will end and withdrawals will pause for 24 hours.',

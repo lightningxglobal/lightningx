@@ -71,9 +71,15 @@ export function GoogleButton({ reauth, token, onLogin, onLinked, requireTotp }: 
             if (node.current === target) onLogin?.(result)
           }
         } catch (e) {
-          setMessage(!token && e instanceof RustError && e.status === 409
-            ? t('google.conflict')
-            : t('google.failed'))
+          if (e instanceof RustError) {
+            if (e.loginEmailUnavailable) setMessage(t('google.emailUnavailable'))
+            else if (!token && e.status === 409) setMessage(t('google.conflict'))
+            else if (e.status === 429) setMessage(t('google.limited'))
+            else if (e.status >= 500) setMessage(t('google.service'))
+            else setMessage(t('google.failed'))
+          } else if (e instanceof TypeError || (e instanceof DOMException && e.name === 'TimeoutError')) {
+            setMessage(t('google.network'))
+          } else setMessage(t('google.failed'))
         } finally {
           setBusy(false)
         }

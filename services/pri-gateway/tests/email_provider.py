@@ -175,3 +175,4 @@ def verify(call, sql, messages, private, port):
     verify_settings(call, sql, messages, email, new, uid, port)
     assert messages.empty()
     print('Email verification, cooldown, lockout, expiry, password reset and invalidation passed', flush=True)
+    return credential

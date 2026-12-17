@@ -91,3 +91,21 @@ it('uses a session-bound first password challenge without requesting a password'
   expect(onProof).toHaveBeenCalledWith({ credential: 'signed', browser: 'private' })
   expect(requests).toHaveBeenCalledOnce()
 })
+
+it.each([
+  [503, 'login_email_unavailable', /new device/i],
+  [503, '', /service is temporarily unavailable/],
+  [401, '', /Google verification failed/],
+  [429, '', /Too many/],
+] as const)('distinguishes Google callback failures %s %s', async (status, code, expected) => {
+  const initialize = vi.fn()
+  vi.stubGlobal('google', { accounts: { id: { initialize, renderButton: vi.fn() } } })
+  vi.stubGlobal('fetch', async (url: string) => url.endsWith('/nonce')
+    ? Response.json({ client_id: 'test', nonce: 'nonce', browser: 'private' })
+    : Response.json({ code }, { status }))
+  render(<GoogleButton />)
+  fireEvent.click(screen.getByText('Continue with Gmail'))
+  await waitFor(() => expect(initialize).toHaveBeenCalledOnce())
+  await initialize.mock.calls[0]![0].callback({ credential: 'fixture' })
+  expect((await screen.findByRole('alert')).textContent).toMatch(expected)
+})

@@ -170,7 +170,9 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
   const register = mode === 'register'
   const mfa = ticket !== null
   const title = mfa ? t('login.submitMfa') : register ? t('login.submitRegister') : t('login.submitLogin')
-  const failureScenario = failure === null ? undefined : register && codeOf(failure) === CODE.conflict ? t('error.usernameTaken') : mfa ? scenario(failure) : undefined
+  const failureScenario = failure instanceof RustError && failure.loginEmailUnavailable
+    ? t('google.emailUnavailable')
+    : failure === null ? undefined : register && codeOf(failure) === CODE.conflict ? t('error.usernameTaken') : mfa ? scenario(failure) : undefined
   return (
     <div className="login-page exchange-entry">
       <div className="exchange-entry-frame">

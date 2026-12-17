@@ -3,6 +3,8 @@ import type zhHant from './zh-Hant'
 
 const en: typeof zhHant = {
   google: {
+    emailUnavailable: 'This sign-in was flagged as a new device. Email verification is unavailable. Try your previous browser and network, or contact support.',
+    limited: 'Too many requests. Please wait before trying again.',
     linked: 'Gmail linked',
     setPassword: 'Set password',
     passwordHint: 'Verify with the same Google account. Google sign-in stays available. Other sessions will be signed out and withdrawals paused for 24 hours.',

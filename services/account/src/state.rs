@@ -19,6 +19,7 @@ pub enum Failure {
     NotFound,
     Limited,
     Busy,
+    LoginEmailUnavailable,
     Internal,
 }
 impl From<sqlx::Error> for Failure {
@@ -41,6 +42,12 @@ impl IntoResponse for Failure {
             Self::Conflict => (StatusCode::CONFLICT, "Account or operation already exists"),
             Self::NotFound => (StatusCode::NOT_FOUND, "Not found"),
             Self::Limited => (StatusCode::TOO_MANY_REQUESTS,"Account operation limit reached"),
+            Self::LoginEmailUnavailable => {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                    "code": "login_email_unavailable",
+                    "error": "New device email verification is unavailable"
+                }))).into_response();
+            }
             Self::Busy => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Account service unavailable",

@@ -74,9 +74,9 @@ impl Rules for Service {
         }
         let cursor = r.into_inner();
         let omit: &[&str] = match cursor.reader() {
-            Reader::Public => &["users", "keys", "order_rate_limit"],
-            Reader::Private => &["order_rate_limit"],
-            Reader::Oms => &["users", "keys", "trusted_proxies", "deny"],
+            Reader::Public => &["users", "keys", "order_rate_limit", "cancel_rate_limit", "cancel_all_rate_limit"],
+            Reader::Private => &["order_rate_limit", "cancel_rate_limit", "cancel_all_rate_limit"],
+            Reader::Oms => &["users", "keys", "trusted_proxies", "deny", "connections"],
         };
         let body = sqlx::query_scalar::<_, String>(
             "SELECT (body::jsonb - $1::text[])::text FROM admission_policies
@@ -104,16 +104,16 @@ fn merge(mut current: Value, input: Value, owner: Owner, version: i64) -> Result
     ensure!(!fields.is_empty(), "empty policy");
     for (k, v) in fields {
         match (&owner, k.as_str()) {
-            (Owner::Account, "users" | "keys") | (Owner::Admin, "deny" | "trusted_proxies") => {
+            (Owner::Account, "users" | "keys") | (Owner::Admin, "deny" | "trusted_proxies" | "connections") => {
                 current[k] = v.clone()
             }
             (Owner::Account, "user_tiers") => current["order_rate_limit"]["user_tiers"] = v.clone(),
-            (Owner::Admin, "order_rate_limit") => {
+            (Owner::Admin, "order_rate_limit" | "cancel_rate_limit" | "cancel_all_rate_limit") => {
                 ensure!(
                     v.is_object() && v.get("user_tiers").is_none(),
                     "user_tiers belongs to Account"
                 );
-                let tiers = current["order_rate_limit"]
+                let tiers = current[k]
                     .get("user_tiers")
                     .cloned()
                     .unwrap_or(json!({}));

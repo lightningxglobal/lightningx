@@ -94,6 +94,9 @@ struct Document {
     keys: HashMap<String, Vec<String>>,
     #[serde(default)]
     order_rate_limit: Option<Rates>,
+    cancel_rate_limit: Option<Rates>,
+    cancel_all_rate_limit: Option<Rates>,
+    connections: Option<Connections>,
 }
 #[derive(Default)]
 pub struct Policy {
@@ -102,6 +105,23 @@ pub struct Policy {
     deny: Addresses,
     users: HashMap<i64, Addresses>,
     keys: HashMap<String, Addresses>,
+    orders: Quota,
+    cancels: Quota,
+    all: Quota,
+    connections: Option<Connections>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connections {
+    pub login_timeout_secs: u32,
+    pub login_attempts: u32,
+    pub private_changes_10s: u32,
+    pub public_changes_10s: u32,
+}
+
+#[derive(Default)]
+struct Quota {
     default: Option<Rate>,
     rates: FxHashMap<i64, Rate>,
 }
@@ -128,7 +148,44 @@ impl Policy {
             );
             p.keys.insert(k, Addresses::compile(v)?);
         }
-        if let Some(r) = doc.order_rate_limit {
+        if let Some(c) = doc.connections {
+            ensure!(c.login_timeout_secs > 0 && c.login_attempts > 0 &&
+                c.private_changes_10s > 0 && c.public_changes_10s > 0, "invalid connection limits");
+        }
+        p.connections = doc.connections;
+        p.orders = Quota::compile(doc.order_rate_limit)?;
+        p.cancels = Quota::compile(doc.cancel_rate_limit)?;
+        p.all = Quota::compile(doc.cancel_all_rate_limit)?;
+        Ok(p)
+    }
+    pub fn enabled(&self) -> bool {
+        self.orders.default.is_some()
+    }
+    fn source(&self, peer: IpAddr, h: &axum::http::HeaderMap) -> Option<IpAddr> {
+        let peer = peer.to_canonical();
+        if !self.trusted.contains(peer) {
+            return Some(peer);
+        }
+        let mut ips = h.get_all("x-real-ip").iter();
+        let ip = ips.next()?.to_str().ok()?.parse::<IpAddr>().ok()?;
+        ips.next().is_none().then_some(ip.to_canonical())
+    }
+    fn allows(&self, ip: IpAddr, user: Option<i64>, key: Option<&str>) -> bool {
+        let ip = ip.to_canonical();
+        !self.deny.contains(ip)
+            && user
+                .and_then(|u| self.users.get(&u))
+                .is_none_or(|s| s.contains(ip))
+            && key
+                .and_then(|k| self.keys.get(k))
+                .is_none_or(|s| s.contains(ip))
+    }
+}
+
+impl Quota {
+    fn compile(input: Option<Rates>) -> Result<Self> {
+        let mut p = Self::default();
+        if let Some(r) = input {
             r.default.validate()?;
             if r.enabled {
                 p.default = Some(r.default);
@@ -163,27 +220,11 @@ impl Policy {
         }
         Ok(p)
     }
-    pub fn enabled(&self) -> bool {
-        self.default.is_some()
-    }
-    fn source(&self, peer: IpAddr, h: &axum::http::HeaderMap) -> Option<IpAddr> {
-        let peer = peer.to_canonical();
-        if !self.trusted.contains(peer) {
-            return Some(peer);
-        }
-        let mut ips = h.get_all("x-real-ip").iter();
-        let ip = ips.next()?.to_str().ok()?.parse::<IpAddr>().ok()?;
-        ips.next().is_none().then_some(ip.to_canonical())
-    }
-    fn allows(&self, ip: IpAddr, user: Option<i64>, key: Option<&str>) -> bool {
-        let ip = ip.to_canonical();
-        !self.deny.contains(ip)
-            && user
-                .and_then(|u| self.users.get(&u))
-                .is_none_or(|s| s.contains(ip))
-            && key
-                .and_then(|k| self.keys.get(k))
-                .is_none_or(|s| s.contains(ip))
+
+    #[inline]
+    fn rate(&self, user: i64) -> Option<Rate> {
+        let default = self.default?;
+        Some(self.rates.get(&user).copied().unwrap_or(default))
     }
 }
 
@@ -219,16 +260,33 @@ impl Window {
     }
 }
 #[derive(Default, Serialize, Deserialize)]
-pub struct Book(FxHashMap<i64, Window>);
+pub struct Book(FxHashMap<i64, Usage>);
+
+// Keep the original order fields at the top level for planned handoffs.
+#[derive(Default, Serialize, Deserialize)]
+struct Usage {
+    #[serde(flatten)]
+    orders: Window,
+    #[serde(default)]
+    cancel: Window,
+    #[serde(default)]
+    cancel_all: Window,
+}
 impl Book {
     #[inline]
     pub fn admit(&mut self, p: &Policy, uid: i64, n: u32, now: u64) -> bool {
-        let Some(default) = p.default else {
-            return true;
-        };
-        let rate = p.rates.get(&uid).copied().unwrap_or(default);
-        self.0.entry(uid).or_default().take(now, n, rate)
+        let Some(rate) = p.orders.rate(uid) else { return true };
+        self.0.entry(uid).or_default().orders.take(now, n, rate)
     }
+
+    #[inline]
+    pub fn cancel(&mut self, p: &Policy, uid: i64, n: u32, now: u64, all: bool) -> Option<bool> {
+        let rate = if all { &p.all } else { &p.cancels }.rate(uid)?;
+        let usage = self.0.entry(uid).or_default();
+        let window = if all { &mut usage.cancel_all } else { &mut usage.cancel };
+        Some(window.take(now, n, rate))
+    }
+
     pub fn partition(self, n: usize, index: impl Fn(i64) -> usize) -> Vec<Self> {
         let mut parts: Vec<_> = (0..n).map(|_| Self::default()).collect();
         for (u, w) in self.0 {

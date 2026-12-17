@@ -1,0 +1,23 @@
+{
+  "trusted_proxies": ["127.0.0.1"],
+  "deny": ["192.0.2.0/24"],
+  "order_rate_limit": {
+    "enabled": true,
+    "default": {"orders_10s": 1000, "orders_60s": 5000}
+  },
+  "cancel_rate_limit": {
+    "enabled": true,
+    "default": {"orders_10s": 2000, "orders_60s": 10000},
+    "overrides": [{"user_id": 123, "orders_10s": 4000, "orders_60s": 20000}]
+  },
+  "cancel_all_rate_limit": {
+    "enabled": true,
+    "default": {"orders_10s": 10, "orders_60s": 30}
+  },
+  "connections": {
+    "login_timeout_secs": 10,
+    "login_attempts": 3,
+    "private_changes_10s": 30,
+    "public_changes_10s": 60
+  }
+}

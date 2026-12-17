@@ -127,6 +127,7 @@ pub(super) async fn public_read_conn_loop(
     let mut noop_send =
         |_frame: Frame<'static>| std::future::ready(Ok::<(), fastwebsockets::WebSocketError>(()));
     let mut market_registered = false;
+    let mut budget = lightning_limits::ConnectionBudget::default();
 
     let identity = lightning_limits::Identity::new();
     let revoked = lightning_limits::Access::revoked(access.clone(), &identity);
@@ -139,6 +140,10 @@ pub(super) async fn public_read_conn_loop(
             match incoming {
                 Ok(frame) => match frame.opcode {
                     OpCode::Text => {
+                        if access.as_ref().is_some_and(|a| !budget.change(a, true)) {
+                            let _ = personal_tx.try_send((ws_sbe::encode_error("market control rate limited"), 0));
+                            continue;
+                        }
                         let text = match std::str::from_utf8(&frame.payload) {
                             Ok(t) => t,
                             Err(_) => continue,

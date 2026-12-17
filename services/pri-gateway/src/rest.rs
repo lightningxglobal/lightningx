@@ -120,17 +120,6 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 const API_HEADERS: [&str; 3] = ["x-api-key", "x-api-timestamp", "x-api-signature"];
 
-fn signed_order_read(method: &axum::http::Method, headers: &HeaderMap) -> bool {
-    method == axum::http::Method::GET
-        && !headers.contains_key(header::AUTHORIZATION)
-        && API_HEADERS.iter().all(|name| {
-            headers
-                .get(*name)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| !v.is_empty())
-        })
-}
-
 // Translate customer paths before passing the unchanged query to the OMS.
 fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
     let prefix = "/api/pri/v1/";
@@ -163,6 +152,10 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
 }
 
 async fn forward_request(router: RestRouter, mut request: Request) -> Result<Response, StatusCode> {
+    if API_HEADERS.iter().any(|name| request.headers().contains_key(*name))
+        || request.headers().get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     if request.uri().path()=="/internal/v1/authorization/metrics" && request.method()==axum::http::Method::GET {
         require_service_token(bearer(request.headers()),"ACCOUNT_ADMIN_TOKEN")?;
         let live=super::session_policy::LIVE.get().ok_or(StatusCode::NOT_FOUND)?;
@@ -182,7 +175,7 @@ gateway_auth_last_change_ms {}
     if let Some(path)=request.uri().path().strip_prefix("/internal/v1/account/") {
         if !account_client::admin_path(path,request.method()){return Err(StatusCode::NOT_FOUND)}
         let h=request.headers();
-        if h.get_all("authorization").iter().count()!=1 || API_HEADERS.iter().any(|k|h.contains_key(*k)){
+        if h.get_all("authorization").iter().count()!=1{
             return Err(StatusCode::FORBIDDEN)
         }
         require_service_token(bearer(h),"ACCOUNT_ADMIN_TOKEN")?;
@@ -224,7 +217,7 @@ gateway_auth_last_change_ms {}
         .ok_or(StatusCode::BAD_REQUEST)?
         .as_str()
         .to_owned();
-    let (mut parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let service_token = bearer(&parts.headers);
     let (shard, uid, principal, body) = match path.as_str() {
         "/api/deposit/credit" | "/api/admin/force-close" | "/api/admin/cancel-all" | "/api/admin/account-control" => {
@@ -297,22 +290,6 @@ gateway_auth_last_change_ms {}
                 body,
             )
         }
-        "/api/orders" if signed_order_read(&parts.method, &parts.headers) => {
-            let sub = customer(&router.gateway, &parts.headers,false).await?;
-            if !lightning_limits::customer(&parts.extensions, &parts.headers, lightning_domain::counter_shard::account_owner(sub)) {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            for name in API_HEADERS {
-                parts.headers.remove(name);
-            }
-            // Only the verified user ID is used by the OMS for this request.
-            let claims = user_service::Claims {
-                sub,
-                email: String::new(),
-                exp: 0,
-            };
-            (router.owner(sub)?, Some(sub), Principal::User(claims), body)
-        }
         "/api/accounts"
         | "/api/balances"
         | "/api/orders"
@@ -375,28 +352,8 @@ fn require_service_token(token: Option<&str>, var: &str) -> Result<(), StatusCod
     Ok(())
 }
 
-/// The customer behind a bearer token or, when no Authorization header is
-/// sent, behind `X-API-KEY` (signed with `X-API-TIMESTAMP` +
-/// `X-API-SIGNATURE` when both are sent), as the OMS REST API does.
-pub(super) async fn customer(gateway: &Gateway, headers: &HeaderMap,write:bool) -> Result<i64, StatusCode> {
-    if headers.contains_key(header::AUTHORIZATION) {
-        return authenticated_user(gateway,bearer(headers),write).await.map(|claims| claims.sub);
-    }
-    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    let key = header("X-API-KEY").ok_or(StatusCode::UNAUTHORIZED)?;
-    let user = super::api_key_user(
-        gateway,
-        key,
-        header("X-API-TIMESTAMP"),
-        header("X-API-SIGNATURE"),
-    )
-    .await
-    .filter(|&user| user > 0 && !user_service::is_revoked(user))
-    .ok_or(StatusCode::UNAUTHORIZED)?;
-    if !super::session_policy::request_allowed(gateway,user,&super::Credential::Key(lightning_limits::key_id(key))).await? {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    Ok(user)
+pub(super) async fn customer(gateway: &Gateway, headers: &HeaderMap, write: bool) -> Result<i64, StatusCode> {
+    authenticated_user(gateway,bearer(headers),write).await.map(|claims| claims.sub)
 }
 
 async fn authenticated_user(gateway:&Gateway,token: Option<&str>,write:bool) -> Result<user_service::Claims, StatusCode> {
@@ -526,35 +483,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn signed_order_reads_require_all_headers_and_never_override_authorization() {
-        let mut req = Request::builder()
-            .uri("/api/orders")
-            .header("x-api-key", "id")
-            .header("x-api-timestamp", "123")
-            .header("x-api-signature", "signed")
-            .body(Body::empty())
-            .unwrap();
-        assert!(signed_order_read(req.method(), req.headers()));
-        assert!(!signed_order_read(
-            &axum::http::Method::DELETE,
-            req.headers()
-        ));
-        for key in ["x-api-key", "x-api-timestamp", "x-api-signature"] {
-            let mut headers = req.headers().clone();
-            headers.remove(key);
-            assert!(!signed_order_read(req.method(), &headers));
-            headers.insert(key, header::HeaderValue::from_static(""));
-            assert!(!signed_order_read(req.method(), &headers));
+    #[tokio::test]
+    async fn retired_headers_are_rejected_even_with_jwt() {
+        for field in API_HEADERS {
+            let mut req = request("GET", "/api/pri/v1/orders");
+            req.headers_mut().insert(field, "old".parse().unwrap());
+            assert_eq!(forward_request(rest_router(), req).await.unwrap_err(), StatusCode::UNAUTHORIZED);
         }
-        req.headers_mut().insert(
-            header::AUTHORIZATION,
-            header::HeaderValue::from_static("invalid"),
-        );
-        assert!(!signed_order_read(req.method(), req.headers()));
     }
 
-    /// The old path-parameter order routes are not forwarded to any OMS.
     #[tokio::test]
     async fn order_path_params_are_not_forwarded() {
         let router = rest_router();

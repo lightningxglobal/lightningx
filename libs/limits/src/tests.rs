@@ -84,7 +84,7 @@ fn invalid_policy() {
 fn bench_admission() {
     use std::{hint::black_box, time::Instant};
     let mut p = policy();
-    p.default = Some(Rate {
+    p.orders.default = Some(Rate {
         orders_10s: u32::MAX,
         orders_60s: u32::MAX,
     });
@@ -109,7 +109,34 @@ fn bench_admission() {
     }
     let start = Instant::now();
     for _ in 0..1_000_000 {
-        assert!(black_box(&mut w).take(black_box(61), 1, p.default.unwrap()));
+        assert!(black_box(&mut w).take(black_box(61), 1, p.orders.default.unwrap()));
     }
     println!("count={}ns", start.elapsed().as_nanos() as f64 / 1e6);
+}
+
+#[test]
+fn independent_cancel_windows_survive_handoff() {
+    let p = Policy::parse(&json!({"version":1,
+        "order_rate_limit":{"enabled":true,"default":{"orders_10s":1,"orders_60s":1}},
+        "cancel_rate_limit":{"enabled":true,"default":{"orders_10s":2,"orders_60s":3},
+            "overrides":[{"user_id":8,"orders_10s":4,"orders_60s":5}]},
+        "cancel_all_rate_limit":{"enabled":true,"default":{"orders_10s":1,"orders_60s":1}}
+    }).to_string()).unwrap();
+    let mut b = Book::default();
+    assert!(b.admit(&p, 7, 1, 60));
+    assert!(!b.admit(&p, 7, 1, 61));
+    assert_eq!(b.cancel(&p,7,3,61,false),Some(false));
+    assert_eq!(b.cancel(&p,7,2,61,false),Some(true));
+    assert_eq!(b.cancel(&p,8,4,61,false),Some(true));
+    assert_eq!(b.cancel(&p,8,1,62,false),Some(false));
+    assert_eq!(b.cancel(&p,7,1,61,true),Some(true));
+    let mut b:Book=serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+    assert_eq!(b.cancel(&p,7,1,62,true),Some(false));
+    assert_eq!(b.cancel(&p,7,1,62,false),Some(false));
+    assert_eq!(b.cancel(&p,7,1,70,false),Some(true));
+    assert_eq!(b.cancel(&p,7,1,71,false),Some(false));
+    assert_eq!(b.cancel(&p,7,1,120,false),Some(true));
+    let mut old:Book=serde_json::from_str(r#"{"7":{"short":6,"long":1,"a":1,"b":1}}"#).unwrap();
+    assert!(!old.admit(&p,7,1,61));
+    assert_eq!(old.cancel(&p,7,2,61,false),Some(true));
 }

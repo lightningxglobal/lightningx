@@ -55,10 +55,6 @@ pub(super) fn push_frame(batch: &mut Vec<u8>, mut frame: WsFrame<'_>) {
 
 pub(super) async fn authenticate_ws(gateway: &Gateway, ip:Option<std::net::IpAddr>, frame: &[u8]) -> Option<(i64, u64, Option<String>,Credential,bool)> {
     let message: serde_json::Value = serde_json::from_slice(frame).ok()?;
-    let mut fingerprint = None;
-    let credential;
-    let mut read_only=false;
-    let mut expires = u64::MAX;
     let has = |fields:&[&str]| fields.iter().any(|key|message.get(*key).is_some());
     if message["op"]=="login" {
         if has(&["type","token","signature"]){return None}
@@ -67,50 +63,14 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, ip:Option<std::net::IpAdd
         let id=lightning_limits::key_id(key);
         return Some((grant.uid,grant.expires,Some(id.clone()),Credential::Signed(id,grant.scope,grant.ips),!grant.trade))
     }
-    let user = match message["type"].as_str()? {
-        "auth" if !has(&["op","signature","sign","api_key","timestamp"]) => {
-            let session = user_service::verify_session(message["token"].as_str()?).ok()?;
-            read_only=session.read_only;
-            credential=session.sid.map_or(Credential::Legacy,Credential::Session);
-            let claims=session.claims;
-            expires = claims.exp as u64;
-            claims.sub
-        }
-        "auth_key" if !has(&["op","sign","token"]) => {
-            let key_id=lightning_limits::key_id(message["api_key"].as_str()?);
-            credential=Credential::Key(key_id.clone());
-            fingerprint=Some(key_id);
-            api_key_user(
-                gateway,
-                message["api_key"].as_str()?,
-                message["timestamp"].as_str(),
-                message["signature"].as_str(),
-            )
-            .await?
-        }
-        _ => return None,
-    };
-    (user > 0 && !user_service::is_revoked(user)).then_some((user, expires, fingerprint,credential,read_only))
-}
-
-/// The user an API key belongs to: signed when both timestamp and signature
-/// are given, bare (legacy keys only) when neither is.
-pub(super) async fn api_key_user(
-    gateway: &Gateway,
-    key: &str,
-    timestamp: Option<&str>,
-    signature: Option<&str>,
-) -> Option<i64> {
-    let db = gateway.api_keys.as_ref()?;
-    match (timestamp, signature) {
-        (Some(timestamp), Some(signature)) => {
-            user_service::verify_api_key_signed(db, key, timestamp, signature)
-                .await
-                .ok()
-        }
-        (None, None) => user_service::verify_api_key(db, key).await.ok(),
-        _ => None,
+    if message["type"] != "auth" || has(&["op","signature","sign","api_key","timestamp"]) {
+        return None;
     }
+    let session = user_service::verify_session(message["token"].as_str()?).ok()?;
+    let credential=session.sid.map_or(Credential::Legacy,Credential::Session);
+    let user=session.claims.sub;
+    (user > 0 && !user_service::is_revoked(user)).then_some(
+        (user,session.claims.exp as u64,None,credential,session.read_only))
 }
 
 pub(super) async fn finish_websocket(
@@ -127,7 +87,33 @@ pub(super) async fn finish_websocket(
     .unwrap_or(Ok(()))
 }
 
+// One deadline includes time spent waiting for credentials and the account service.
+async fn login_expired(timeout: Option<std::time::Duration>, done: &tokio::sync::Notify) {
+    if let Some(duration) = timeout
+        && tokio::time::timeout(duration, done.notified()).await.is_err() {
+        return;
+    }
+    std::future::pending().await
+}
+
+#[tokio::test]
+async fn login_deadline_includes_slow_verification() {
+    let done = tokio::sync::Notify::new();
+    let expired = tokio::select! {
+        _ = login_expired(Some(std::time::Duration::from_millis(1)), &done) => true,
+        _ = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            done.notify_one();
+        } => false,
+    };
+    assert!(expired);
+}
+
 pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Request) -> Response {
+    if ["authorization","x-api-key","x-api-timestamp","x-api-signature","x-access-key",
+        "x-access-sign","x-access-timestamp"].iter().any(|name| req.headers().contains_key(*name)) {
+        return axum::http::StatusCode::UNAUTHORIZED.into_response();
+    }
     let peer_ip=signed::ip(&req);
     let mut access = req.extensions_mut().remove::<lightning_limits::Access>();
     let (response, upgrade) = match upgrade::upgrade(&mut req) {
@@ -211,6 +197,10 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
             });
             let identity = lightning_limits::Identity::new();
             let revoked = lightning_limits::Access::revoked(access.clone(), &identity);
+            let login_timeout = access.as_ref().and_then(|a| a.connections())
+                .map(|c| std::time::Duration::from_secs(c.login_timeout_secs.into()));
+            let login_done = tokio::sync::Notify::new();
+            let mut budget = lightning_limits::ConnectionBudget::default();
             let read_orders = async {
                 let mut noop_send = |_| async { Ok::<_, std::io::Error>(()) };
                 loop {
@@ -229,6 +219,9 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             control.try_send(WsControl::ProtocolPong)?;
                         }
                         OpCode::Text if user.is_none() => {
+                            if access.as_ref().is_some_and(|a| !budget.login(a)) {
+                                return finish_websocket(&control, "login rate limited").await;
+                            }
                             let Some((uid, expires, fingerprint,credential,read_only)) = authenticate_ws(&gateway,peer_ip, &frame.payload).await else {
                                 tx.send(ws_sbe::encode_auth_error("invalid credentials").into())
                                     .await?;
@@ -257,7 +250,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             };
                             channels = initial;
                             proof=credential.clone();
-                            restriction=read_only.then_some(if matches!(credential,Credential::Key(_)|Credential::Signed(..)) {"trade scope required"} else {"email verification required"});
+                            restriction=read_only.then_some(if matches!(credential,Credential::Signed(..)) {"trade scope required"} else {"email verification required"});
                             gateway.connections.insert(
                                 connection,
                                 Connection {
@@ -267,6 +260,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                 },
                             );
 
+                            login_done.notify_one();
                             user = Some(uid);
                             if !gateway.configure(FrameKind::SessionOpen, route, channels).await {
                                 return finish_websocket(&control, "OMS session unavailable").await;
@@ -279,6 +273,10 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                 }
                                 if frame.opcode == OpCode::Text && frame.payload.len() < MAX_PAYLOAD
                                     && subscriptions::is_control(&frame.payload) {
+                                    if access.as_ref().is_some_and(|a| !budget.change(a, false)) {
+                                        tx.send(ws_sbe::encode_error("subscription rate limited").into()).await?;
+                                        continue;
+                                    }
                                     let Some((next, ack)) = subscriptions::change(&frame.payload, channels) else {
                                         tx.send(ws_sbe::encode_error("invalid subscription").into()).await?;
                                         continue;
@@ -343,6 +341,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                 biased;
                 _ = disconnected.changed() => Ok(()),
                 _ = revoked => Ok(()),
+                _ = login_expired(login_timeout, &login_done) => Ok(()),
                 result = read_orders => result,
                 result = &mut write_replies => result?,
             };

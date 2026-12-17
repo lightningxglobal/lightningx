@@ -22,6 +22,52 @@ use axum::{
 };
 use tokio::sync::watch;
 
+fn chrono_seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+impl Policy {
+    fn validate_required(&self, reader: control::Reader) -> Result<()> {
+        if reader == control::Reader::Oms {
+            ensure!(self.enabled() && self.cancels.default.is_some() && self.all.default.is_some(),
+                "required OMS policy needs order, cancel and cancel-all quotas");
+        } else {
+            ensure!(self.connections.is_some(), "required gateway policy needs connection limits");
+        }
+        Ok(())
+    }
+}
+
+/// Per socket. Only authentication and subscription frames spend this quota.
+#[derive(Default)]
+pub struct ConnectionBudget {
+    attempts: u32,
+    changes: u32,
+    bucket: u64,
+}
+
+impl ConnectionBudget {
+    pub fn login(&mut self, access: &Access) -> bool {
+        let Some(c) = access.connections() else { return true };
+        if self.attempts >= c.login_attempts { return false; }
+        self.attempts += 1;
+        true
+    }
+
+    pub fn change(&mut self, access: &Access, public: bool) -> bool {
+        let Some(c) = access.connections() else { return true };
+        let limit = if public { c.public_changes_10s } else { c.private_changes_10s };
+        let bucket = chrono_seconds() / 10;
+        if bucket != self.bucket {
+            self.bucket = bucket;
+            self.changes = 0;
+        }
+        if self.changes >= limit { return false; }
+        self.changes += 1;
+        true
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Live(Arc<Inner>);
 #[derive(Default)]
@@ -29,6 +75,7 @@ struct Inner {
     current: ArcSwap<Policy>,
     version: AtomicU64,
     changed: watch::Sender<u64>,
+    last_refresh: AtomicU64,
 }
 impl Live {
     pub fn version(&self) -> u64 {
@@ -56,9 +103,15 @@ impl Live {
         tracing::info!(version, "admission policy loaded");
     }
     pub async fn load(reader: control::Reader) -> Result<Option<Self>> {
+        let required = match std::env::var("LIMIT_REQUIRED").as_deref() {
+            Ok("true" | "1") => true,
+            Ok("false" | "0") | Err(std::env::VarError::NotPresent) => false,
+            _ => anyhow::bail!("invalid LIMIT_REQUIRED"),
+        };
         let file = std::env::var("LIMIT_POLICY_FILE").ok();
         let url = std::env::var("LIMIT_POLICY_GRPC").ok();
         if file.is_none() && url.is_none() {
+            ensure!(!required, "LIMIT_REQUIRED needs an admission policy source");
             return Ok(None);
         }
         ensure!(
@@ -82,8 +135,13 @@ impl Live {
                     control::download(url.unwrap(), last, reader).await?
                 };
                 if !doc.is_empty() {
-                    live.install(Policy::parse(&doc)?);
+                    let policy = Policy::parse(&doc)?;
+                    if required {
+                        policy.validate_required(reader)?;
+                    }
+                    live.install(policy);
                 }
+                live.0.last_refresh.store(chrono_seconds(), Ordering::Relaxed);
                 Ok::<_, anyhow::Error>(())
             }
         };
@@ -98,6 +156,8 @@ impl Live {
                 let short = SHORT_DENIED.swap(0, Ordering::Relaxed);
                 let long = LONG_DENIED.swap(0, Ordering::Relaxed);
                 tracing::info!(
+                    instance = std::env::var("LIMIT_INSTANCE").unwrap_or_default(),
+                    last_refresh_unix = metrics.0.last_refresh.load(Ordering::Relaxed),
                     version = metrics.version(),
                     ip,
                     short,
@@ -147,6 +207,8 @@ pub struct Access {
 pub type Identity = std::sync::OnceLock<(i64, Option<String>)>;
 
 impl Access {
+    pub fn connections(&self) -> Option<Connections> { self.live.policy().connections }
+
     pub fn client_ip(&self) -> IpAddr { self.ip }
 
     fn permitted(&self, u: Option<i64>, key: Option<&str>) -> bool {
@@ -235,6 +297,26 @@ pub async fn protect(router: Router, reader: control::Reader) -> Result<Router> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn required_policy_and_socket_budgets() {
+        let p = Policy::parse(r#"{"version":1,"connections":{"login_timeout_secs":2,
+            "login_attempts":1,"private_changes_10s":1,"public_changes_10s":2}}"#).unwrap();
+        assert!(p.validate_required(control::Reader::Oms).is_err());
+        assert!(p.validate_required(control::Reader::Private).is_ok());
+        assert!(Policy::default().validate_required(control::Reader::Public).is_err());
+        let live = Live::default();
+        live.install(p);
+        let ip = "127.0.0.1".parse().unwrap();
+        let a = Access { peer:ip, ip, checked:1, proxied:false,
+            changed:live.0.changed.subscribe(),live };
+        let mut b = ConnectionBudget::default();
+        assert!(b.login(&a));
+        assert!(!b.login(&a));
+        assert!(b.change(&a,false));
+        assert!(b.change(&a,true));
+        assert!(ConnectionBudget::default().change(&a,false));
+    }
+
     #[tokio::test]
     async fn idle_ban_and_recovery() {
         let live = Live::default();

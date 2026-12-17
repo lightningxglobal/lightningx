@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReadReports from '../ReadReports.vue'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SymbolRow } from '../../api/types.ts'
@@ -89,6 +90,10 @@ useQueryPrefill((open, instrument) => {
     class="page"
     data-testid="pricing-page"
   >
+    <ReadReports
+      v-if="session.whoami?.step_up"
+      section="pricing"
+    />
     <div class="head">
       <h1 class="h1">
         {{ t('pages.pricing') }}

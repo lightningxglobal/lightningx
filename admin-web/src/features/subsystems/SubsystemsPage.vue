@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReadReports from '../ReadReports.vue'
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -155,6 +156,10 @@ const columns = computed<TableColumn[]>(() =>
     class="page"
     data-testid="subsystems-page"
   >
+    <ReadReports
+      v-if="session.whoami?.step_up && session.has('state.read')"
+      section="pipes"
+    />
     <div class="head">
       <div>
         <h1 class="h1">

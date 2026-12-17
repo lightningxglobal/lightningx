@@ -30,6 +30,7 @@ const session = useSessionStore()
 const a = props.action
 const proof = ref('')
 const stepUp = computed(() => session.whoami?.step_up && (a.spec.value?.iam === true || ['freezeUser', 'unfreezeUser', 'pinTier', 'unpinTier', 'openSystemAccount'].includes(a.spec.value?.id ?? '')))
+const disconnected = computed(() => session.whoami?.step_up && !stepUp.value)
 watch(a.open, () => { proof.value = '' })
 function submitWithFactor() {
   const value = proof.value
@@ -597,6 +598,13 @@ const replayText = computed(() => (a.pendingRecord.value?.check === 'readback' ?
         data-testid="danger-submit"
       >
         {{ t('danger.buttons.submitting') }}
+      </Button>
+      <Button
+        v-else-if="disconnected"
+        disabled
+        data-testid="danger-unavailable"
+      >
+        {{ locale.startsWith('zh') ? '该操作尚未接入' : 'Operation unavailable' }}
       </Button>
       <Button
         v-else-if="a.pendingRecord.value && a.pendingRecord.value.check === 'replay'"

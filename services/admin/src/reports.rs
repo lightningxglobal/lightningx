@@ -12,7 +12,8 @@ pub struct Filter {
 }
 
 fn allowed(report: &str, account: Option<i64>) -> bool {
-    matches!(report, "adl" | "insurance")
+    (matches!(report, "wallet" | "volume" | "fill-gaps" | "fund-policy") && account.is_none())
+        || matches!(report, "adl" | "insurance")
         || (matches!(report, "orders" | "fills" | "pnl") && account.is_some())
 }
 
@@ -23,8 +24,15 @@ pub async fn read(
     Query(f): Query<Filter>,
 ) -> Result<Json<Value>> {
     let actor = auth::session(&app, &headers, false).await?;
-    actor.require("risk.read")?;
+    actor.require(
+        if matches!(name.as_str(), "wallet" | "volume" | "fill-gaps") {
+            "reconcile.read"
+        } else {
+            "risk.read"
+        },
+    )?;
     if !allowed(&name, f.account)
+        || (matches!(name.as_str(), "wallet" | "fund-policy") && f.symbol.is_some())
         || f.from >= f.to
         || f.account.is_some_and(|n| n <= 0)
         || f.symbol.as_ref().is_some_and(|s| {

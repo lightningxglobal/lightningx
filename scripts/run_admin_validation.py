@@ -194,6 +194,15 @@ class Admin(Scenario):
             assert sql(f"SELECT count(*) FROM transfers WHERE client_transfer_id='{refusal}' AND status=3") == "1"
             assert (equity(), wallet()) == before
             print("Verified internal transfers, wallet and trading equity, rejection, replay and exact receipts")
+            for report in ("volume", "fill-gaps", "wallet", "fund-policy"):
+                items = read(f"/reports/{report}?from=2020-01-01T00:00:00Z&to=2099-01-01T00:00:00Z")["items"]
+                if report == "wallet":
+                    assert len(items) >= 4 and all(row["result"] == "matched" for row in items)
+                elif report == "fund-policy":
+                    assert len(items) == 1
+                else:
+                    assert not items
+            print("Verified wallet audit, insurance fund snapshot and platform activity reports")
             timings = []
             for _ in range(200):
                 start = time.monotonic_ns()

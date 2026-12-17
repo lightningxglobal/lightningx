@@ -90,3 +90,13 @@ ADL 区分两个分片的落账时间和账本回执，单边完成显示 pendin
 资金页需要 `ledger.adjust`，提交前核对交易账户 ID、方向和 USDT 金额，填写原因及新的 TOTP。资金账户按该交易账户的归属确定。仅支持同一所有人，不能指定任意收款人。先更新 OMS 以支持精确回执，再启用后台。
 
 `POST /api/pri/v1/admin/funds/transfers` 使用通用写入请求头。请求体示例为 `{"version":0,"reason":"核对划转","body":{"account":"1001","direction":"to_funding","atoms":"100000000"}}`。一亿原子单位为 1 USDT。反向使用 to_trading。通过 Account 选择 OMS，由 OMS 校验、执行并记账。超时后仅查原操作，流水 pending 或尚未可见时保持结果未知。用待处理页面核对，勿换请求编号再次提交。
+
+### 对账与行情
+
+分析页使用 reconcile.read，调用 `GET /api/pri/v1/admin/reports/{volume,fill-gaps,wallet}`。指定 UTC 的 from、to，起始包含，截止不包含。volume 按 UTC 日和合约统计不同成交号及两侧手续费，fill-gaps 按合约与成交号找缺少一侧、方向异常、数量或价格不符的成交，返回订单号。两者支持 symbol。跨窗口、跨日或仍在入库的成交要扩大区间复查。
+
+wallet 按完成时间筛选已成功划转，按划转 ID 关联完整 fund_audit。核对钱包所属用户、币种、方向、金额，另报缺失、重复和异常退款。它不能确认 OMS 内存余额或资金流水之外的账务。结果最多 200 行，看到截断提示应缩短时间区间。没有入库水位时不作全量一致性结论。
+
+资金页 risk.read 展示 Account 的成交净手续费、基金流水、充提和划转。fund-policy 展示当前保险基金余额、预留和数据库策略。缺配字段显示未知。OMS 与 Liquidator 启动时各自校验配置，这个读数不能确认每台在运行的实例。
+
+定价页读取同源公共网关的 `/api/pub/v1/prices`、`/api/pub/v1/funding`。子系统页的链路表只展示已采集字段，pg-writer 的 queued 指匹配事件发布队列。

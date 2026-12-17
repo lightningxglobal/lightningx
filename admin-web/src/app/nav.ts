@@ -51,7 +51,7 @@ export const NAV: readonly NavGroup[] = [
   {
     key: 'platform',
     items: [
-      { key: 'analytics', icon: 'pulse', path: '/analytics', permissions: ['risk.read'], features: ['risk.view'] },
+      { key: 'analytics', icon: 'pulse', path: '/analytics', permissions: ['risk.read', 'reconcile.read'], features: ['risk.view', 'reconcile.view'] },
       { key: 'matchers', icon: 'server', path: '/matchers', permissions: ['matcher.read'], features: ['matcher'] },
       { key: 'subsystems', icon: 'server', path: '/subsystems', permissions: ['state.read'], features: [] },
       { key: 'pending', icon: 'list', path: '/pending', permissions: ['state.read'], features: ['pending.cancel'], alwaysVisible: true },

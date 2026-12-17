@@ -40,11 +40,13 @@ describe('NAV 声明', () => {
     expect(new Set(items.map((i) => i.path)).size).toBe(items.length)
   })
 
-  it('分析页只复用平台运行组内的 risk.view，并要求 risk.read', () => {
+  it('分析页分别开放风险读取和对账读取', () => {
     const group = groupOf('analytics')
     expect(group?.key).toBe('platform')
     const analytics = group!.items.find((entry) => entry.key === 'analytics')!
-    expect(analytics.features).toEqual(['risk.view'])
+    expect(analytics.features).toEqual(['risk.view', 'reconcile.view'])
+    expect(accessOf(analytics, sess({ 'reconcile.view': 'read' }, ['reconcile.read']))).toBe('read')
+    expect(accessOf(analytics, sess({ 'reconcile.view': 'read' }, ['state.read']))).toBe('hidden')
     expect(accessOf(analytics, sess({ 'risk.view': 'read' }, ['risk.read']))).toBe('read')
     expect(accessOf(analytics, sess({}, ['risk.read']))).toBe('hidden')
     expect(accessOf(analytics, sess({ 'risk.view': 'read' }, ['state.read']))).toBe('hidden')

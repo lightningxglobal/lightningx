@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReadReports from '../ReadReports.vue'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { AnalyticsStatusResponse } from '../../api/generated/adminApi.ts'
@@ -58,6 +59,10 @@ const variant = (severity: ReturnType<typeof reasonSeverity>) =>
     class="page"
     data-testid="analytics-page"
   >
+    <ReadReports
+      v-if="session.whoami?.step_up && session.has('reconcile.read')"
+      section="analytics"
+    />
     <header class="page-head">
       <h1>{{ t('pages.analytics') }}</h1>
       <Button

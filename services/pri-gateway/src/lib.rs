@@ -55,7 +55,7 @@ const REPLY_BATCH_BYTES: usize = 64 * 1024;
 pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Result<()> {
     let shards = OmsShardMap::new(shard_count)?;
     let account = account_client::AccountClient::new(
-        &std::env::var("GATEWAY_ACCOUNT_URL").unwrap_or_else(|_| "http://127.0.0.1:4030".into())
+        &std::env::var("GATEWAY_ACCOUNT_URL").unwrap_or_else(|_| "http://127.0.0.1:4030".into()), id
     )?;
     batch_metrics::start(id);
     let mgmt = mgmt_client::MgmtClient::from_env(shard_count)?.map(Arc::new);

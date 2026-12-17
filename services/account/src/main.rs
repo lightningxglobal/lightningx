@@ -19,6 +19,7 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 mod auth;
+mod gateway_auth;
 mod security;
 mod notice;
 mod settings;
@@ -114,6 +115,8 @@ async fn main() -> anyhow::Result<()> {
             && std::env::var_os("ACCOUNT_MAIL_CONFIG").is_none()
             && std::env::var("RESEND_API_KEY").as_deref()==Ok("fixture"), "invalid test provider configuration");
     }
+    let host = std::env::var("ACCOUNT_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let trust = Arc::new(gateway_auth::Trust::load(&host)?);
     mail::initialize()?;
     passkeys::initialize()?;
     tracing_subscriber::fmt::init();
@@ -138,8 +141,9 @@ async fn main() -> anyhow::Result<()> {
         .allow_headers(Any);
     totp_keys::start(db.clone()).await?;
     notice::start(db.clone());
-    let app = router(AppState { db }).layer(cors);
-    let host = std::env::var("ACCOUNT_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let app = router(AppState { db })
+        .layer(axum::middleware::from_fn_with_state(trust, gateway_auth::require))
+        .layer(cors);
     let addr = format!("{host}:{port}");
     tracing::info!("Account service listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;

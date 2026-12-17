@@ -11,6 +11,7 @@ use std::{net::SocketAddr, time::Duration};
 pub(super) struct AccountClient {
     base: reqwest::Url,
     client: reqwest::Client,
+    credential: Option<(u16, header::HeaderValue)>,
 }
 
 pub(super) fn customer_path(path:&str)->bool {
@@ -68,7 +69,7 @@ pub(super) fn requires_token(path: &str, method: &Method) -> Option<Result<bool,
 }
 
 impl AccountClient {
-    pub(super) fn new(url: &str) -> anyhow::Result<Self> {
+    pub(super) fn new(url: &str, id: u16) -> anyhow::Result<Self> {
         let base = reqwest::Url::parse(url)?;
         anyhow::ensure!(
             matches!(base.scheme(), "http" | "https")
@@ -85,7 +86,17 @@ impl AccountClient {
             .no_proxy()
             .timeout(Duration::from_secs(10))
             .build()?;
-        Ok(Self { base, client })
+        let local = base.host_str().is_some_and(|h| matches!(h,"localhost"|"[::1]") ||
+            h.parse::<std::net::IpAddr>().is_ok_and(|ip|ip.is_loopback()));
+        let credential = if let Some(raw) = std::env::var_os("GATEWAY_ACCOUNT_TOKEN") {
+            let raw = raw.to_str().unwrap_or_default();
+            anyhow::ensure!(raw.len()==64 && raw.bytes().all(|c|c.is_ascii_hexdigit()), "invalid account gateway token");
+            let mut value = header::HeaderValue::from_str(raw)?;
+            value.set_sensitive(true);
+            Some((id,value))
+        } else { None };
+        anyhow::ensure!(local || (base.scheme()=="https" && credential.is_some()), "remote account requires HTTPS and GATEWAY_ACCOUNT_TOKEN");
+        Ok(Self { base, client, credential })
     }
 
     pub(super) async fn forward(&self, request: Request) -> Result<Response, StatusCode> {
@@ -94,6 +105,9 @@ impl AccountClient {
         url.set_path(parts.uri.path());
         url.set_query(parts.uri.query());
         let mut call = self.client.request(parts.method, url);
+        if let Some((id, secret)) = &self.credential {
+            call = call.header("x-lx-gateway",id.to_string()).header("x-lx-credential",secret.clone());
+        }
         for key in [
             "authorization",
             "content-type",

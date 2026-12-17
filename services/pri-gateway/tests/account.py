@@ -53,21 +53,30 @@ def exercise(root, env, sql, provider, messages, private):
     control=dict(ACCOUNT_ADMIN_TOKEN=secrets.token_hex(32),ACCOUNT_ADMIN_ACTOR="11")
     rules=json.dumps(dict(asset='USDT',window_days=30,thresholds=[dict(tier=2,min_notional=0,min_assets=1),dict(tier=3,min_notional=25000000000,min_assets=0)]))
     totp_key = secrets.token_hex(32)
-    account = env.launch('account-service', ACCOUNT_TIER_RULES=rules, **common, **control, **provider, ACCOUNT_TOTP_KEY=totp_key, ACCOUNT_HOST='127.0.0.1',
+    trust = root / 'trust.json'
+    trust.write_text(json.dumps({'7':'TEST_GW7','8':'TEST_GW8'}))
+    peers = dict(ACCOUNT_GATEWAY_CONFIG=str(trust),TEST_GW7=secrets.token_hex(32),TEST_GW8=secrets.token_hex(32))
+    account = env.launch('account-service', ACCOUNT_TIER_RULES=rules, **common, **control, **provider, ACCOUNT_TOTP_KEY=totp_key, **peers, ACCOUNT_HOST='127.0.0.1',
                          ACCOUNT_PORT=env.internal.split(':')[1], ACCOUNT_DEMO_FUNDS='1')
-    first_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7',
+    first_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7', GATEWAY_ACCOUNT_TOKEN=peers['TEST_GW7'],
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
     wait(lambda: http.open('http://' + env.public + '/health', timeout=1).status == 200)
     second = f'127.0.0.1:{free_ports(1)[0]}'
     assert second != env.public
-    second_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=second, GATEWAY_ID='8',
+    second_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=second, GATEWAY_ID='8', GATEWAY_ACCOUNT_TOKEN=peers['TEST_GW8'],
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
     base = 'http://' + env.public
     for addr in [env.internal, env.public, second]:
         wait(lambda: http.open('http://' + addr + '/health', timeout=1).status == 200)
 
+    for headers in [{}, {'X-LX-Gateway':'7','X-LX-Credential':peers['TEST_GW8']}]:
+        try:
+            http.open(Request('http://' + env.internal + '/api/auth/history', headers=headers))
+            raise AssertionError('unauthorized direct request accepted')
+        except HTTPError as err:
+            assert err.code == 403
     assert first_gateway.poll() is None and second_gateway.poll() is None
 
     def call(method, path, data=None, token=None, expected=200, device=None, operation=None, signed=None, alternate=False):
@@ -184,7 +193,7 @@ def exercise(root, env, sql, provider, messages, private):
     call('POST', 'auth/login', new, expected=502)
     print('Password, login and no OMS fallback passed', flush=True)
     no_mail = env.launch('account-service', **common, **dict(provider, ACCOUNT_MAIL_FROM=''),
-               ACCOUNT_TOTP_KEY=totp_key, ACCOUNT_HOST='127.0.0.1',
+               ACCOUNT_TOTP_KEY=totp_key, **peers, ACCOUNT_HOST='127.0.0.1',
                ACCOUNT_PORT=env.internal.split(':')[1])
     wait(lambda: http.open('http://' + env.internal + '/health', timeout=1).status == 200)
     sql(f"UPDATE users SET email_verified_at=now() WHERE id={uid}")
@@ -218,7 +227,7 @@ def exercise(root, env, sql, provider, messages, private):
     print('New device Google and password TOTP without mail, recovery and email protections passed', flush=True)
     stop(no_mail)
     import account_security
-    account_security.verify(root, env, call, sql, common, totp_key, mfa_uid, seed)
+    account_security.verify(root, env, call, sql, dict(common, **peers), totp_key, mfa_uid, seed)
 
 
 if __name__ == '__main__':

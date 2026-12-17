@@ -1070,7 +1070,9 @@ export const en: Messages = {
   pendingView: {
     subtitle: 'Check and cancel pending intents, and browse recent intents (including final ones).',
     pendingTitle: 'Pending',
-    scopeNote: 'Only the pending intents visible to you: your own, or those whose business permission you hold. Not seeing one does not mean nobody is working on it.',
+    scopeNote: 'Requires audit.read. This list shows the latest 200 pending operations. Use history for older records.',
+    checkReceipt: 'Check receipt',
+    checkFailed: 'Could not retrieve the receipt. Refresh the list.',
     columns: { intent: 'Intent / created', kindres: 'Kind / resource', group: 'Risk group', opref: 'Operator / ref', state: 'State per group', age: 'Age', action: 'Action' },
     age: { s: '{s} s', ms: '{m} min {s} s', hm: '{h} h {m} min', dh: '{d} d {h} h' },
     attempts: '{n} attempts',

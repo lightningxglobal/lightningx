@@ -1068,7 +1068,9 @@ export const zhCN = {
   pendingView: {
     subtitle: '待生效意图的核对与取消，以及近期意图（含已终态）。',
     pendingTitle: '待办',
-    scopeNote: '仅显示您可见的待办：只含您本人发起的，或您持有对应业务权限的；没有看到不等于没有人在处理。',
+    scopeNote: '仅显示您可见的待办，需要 audit.read 权限。此处最多显示最近 200 条，更早的操作请查历史。',
+    checkReceipt: '核对回执',
+    checkFailed: '暂时无法核对回执，请刷新列表。',
     columns: { intent: '意图号 / 创建时间', kindres: '操作类型 / 对象', group: '风控组', opref: '操作员 / 引用', state: '各组状态', age: '已持续', action: '操作' },
     age: { s: '{s} 秒', ms: '{m} 分 {s} 秒', hm: '{h} 小时 {m} 分', dh: '{d} 天 {h} 小时' },
     attempts: '已尝试 {n} 次',

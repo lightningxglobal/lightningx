@@ -8,12 +8,12 @@ import { Button, Card, EmptyState, StatusPill, Table, type PillStatus, type Tabl
 
 // 待办表：来自 /state 的 pending[]（只含调用者可见的部分）。每行是一个风控组上的一条意图；
 // 「取消」只对仍待生效的行出现，且只在有 pending.cancel 写档时。已持续多久按 nowMs（最近一次读到数据的时刻）算。
-const props = defineProps<{ rows: PendingIntent[]; nowMs: number; canCancel: boolean }>()
-const emit = defineEmits<{ cancel: [intentId: string] }>()
+const props = defineProps<{ rows: PendingIntent[]; nowMs: number; canCancel: boolean; canCheck?: boolean; checking?: boolean }>()
+const emit = defineEmits<{ check: [intentId: string]; cancel: [intentId: string] }>()
 const { t, locale } = useI18n()
 
 const columns = computed<TableColumn[]>(() => {
-  const keys = ['intent', 'kindres', 'group', 'opref', 'state', 'age', ...(props.canCancel ? ['action'] : [])]
+  const keys = ['intent', 'kindres', 'group', 'opref', 'state', 'age', ...(props.canCancel || props.canCheck ? ['action'] : [])]
   return keys.map((k) => ({ key: k, label: t(`pendingView.columns.${k}`) }))
 })
 const rows = computed(() => props.rows as unknown as Record<string, unknown>[])
@@ -84,7 +84,15 @@ function age(p: PendingIntent): string {
       </template>
       <template #cell-action="{ row }">
         <Button
-          v-if="asIntent(row).state === 'pending'"
+          v-if="canCheck"
+          :disabled="checking"
+          :data-testid="`receipt-${asIntent(row).intent_id}`"
+          @click="emit('check', asIntent(row).intent_id)"
+        >
+          {{ t('pendingView.checkReceipt') }}
+        </Button>
+        <Button
+          v-if="canCancel && asIntent(row).state === 'pending'"
           variant="danger"
           :data-testid="`cancel-${asIntent(row).intent_id}`"
           @click="emit('cancel', asIntent(row).intent_id)"
@@ -92,7 +100,7 @@ function age(p: PendingIntent): string {
           {{ t('danger.actions.cancelPending.entry') }}
         </Button>
         <span
-          v-else
+          v-else-if="!canCheck"
           class="muted"
         >—</span>
       </template>

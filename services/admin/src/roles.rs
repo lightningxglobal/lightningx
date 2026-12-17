@@ -60,6 +60,9 @@ pub fn effective(roles: &[Value]) -> Result<Grants> {
         permissions: BTreeSet::new(),
     };
     for f in &CATALOG.features {
+        if f.id == "pending.cancel" {
+            continue;
+        }
         if let Some(&level) = tiers.get(&f.id) {
             grants.permissions.extend(f.read.iter().cloned());
             if level == 2 {

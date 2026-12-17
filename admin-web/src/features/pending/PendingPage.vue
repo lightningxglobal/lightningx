@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { ADMIN_BASE, requestJson } from '../../api/http.ts'
 import { useI18n } from 'vue-i18n'
 import { useFeatureTier } from '../../shared/access/useFeatureTier.ts'
 import ReadOnlyNotice from '../../shared/access/ReadOnlyNotice.vue'
@@ -32,6 +33,23 @@ watch(
     tick.value += 1
   },
 )
+
+const checking = ref(false)
+const feedback = ref('')
+async function checkReceipt(id: string) {
+  checking.value = true
+  feedback.value = ''
+  try {
+    const r = await requestJson('GET', ADMIN_BASE + '/operations/' + encodeURIComponent(id), {}) as { result: string }
+    feedback.value = r.result === 'applied' ? t('danger.outcome.state.applied') : t('pendingView.uncertain')
+    tick.value++
+    await state.refresh()
+  } catch {
+    feedback.value = t('pendingView.checkFailed')
+  } finally {
+    checking.value = false
+  }
+}
 
 const data = state.data
 const stale = computed(() => data.value !== null && state.lastError.value !== null)
@@ -130,10 +148,19 @@ const auditBanner = computed(() => data.value?.audit_degraded === true || cancel
           :class="{ staleBody: stale }"
           :inert="stale ? true : undefined"
         >
+          <p
+            v-if="feedback"
+            role="status"
+          >
+            {{ feedback }}
+          </p>
           <PendingList
+            :can-check="canIntents"
+            :checking="checking"
             :rows="data.pending"
             :now-ms="nowMs"
             :can-cancel="cancelTier.canWrite.value"
+            @check="checkReceipt"
             @cancel="(intentId) => cancel.begin('cancelPending', { intentId })"
           />
         </div>

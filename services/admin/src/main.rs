@@ -5,6 +5,7 @@ mod auth;
 mod catalog;
 mod credentials;
 mod iam;
+mod intents;
 mod monitor;
 mod oms;
 mod operations;
@@ -81,7 +82,7 @@ async fn state(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>
     let actor = auth::session(&app, &headers, false).await?;
     actor.require("state.read")?;
     Ok(Json(
-        json!({"audit_degraded":false,"subsystems":app.monitor.items().await,"groups":[],"pending":[]}),
+        json!({"audit_degraded":false,"subsystems":app.monitor.items().await,"groups":[],"pending":intents::pending(&app.db,&actor).await?}),
     ))
 }
 
@@ -103,6 +104,7 @@ fn router(app: App) -> Router {
         )
         .route("/instruments/assets", get(catalog::read))
         .route("/operations/:id", get(operations::read))
+        .route("/intents", get(intents::list))
         .route("/me/history", get(operations::history))
         .route("/audit/records", get(operations::history))
         .route("/iam/*path", axum::routing::any(iam::handle))

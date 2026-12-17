@@ -97,6 +97,14 @@ pub async fn prove(mut tx: Tx, uid: i64, password: String) -> Result<Tx> {
     Ok(tx)
 }
 
+pub async fn security_changed(tx: &mut Tx, a: &Actor, action: &str) -> Result<()> {
+    sqlx::query("UPDATE users SET withdrawal_blocked_until=greatest(withdrawal_blocked_until,now()+interval '24 hours'),
+        security_version=security_version+1 WHERE id=$1").bind(a.uid).execute(&mut **tx).await?;
+    sqlx::query("UPDATE account_sessions SET revoked_at=CASE WHEN sid<>$2 THEN now() END,security_version=u.security_version
+        FROM users u WHERE user_id=$1 AND u.id=$1 AND revoked_at IS NULL").bind(a.uid).bind(&a.sid).execute(&mut **tx).await?;
+    audit(tx, a.uid, action).await
+}
+
 pub async fn invalidate(tx: &mut Tx, uid: i64, keys: bool) -> Result<()> {
     sqlx::query("UPDATE users SET security_version=security_version+1 WHERE id=$1")
         .bind(uid)

@@ -2,7 +2,9 @@
 export default {
   google: {
     linked: '已使用 Gmail 登入',
-    passwordHint: '可直接使用 Google 登入及添加 Google Authenticator。',
+    setPassword: 'Set password',
+    passwordHint: 'Verify with Google. Other sessions will end and withdrawals will pause for 24 hours.',
+    passwordSaved: 'Password set.',
     verify: '使用 Google 登入',
     link: 'Link Gmail',
     start: '使用 Gmail 登入',

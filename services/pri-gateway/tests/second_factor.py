@@ -12,6 +12,54 @@ def pin(seed):
     return f'{value % 1000000:06}'
 
 
+def verify_first_password(call, sql, credential):
+    path = 'auth/google/password'
+    password = 'Only-Fixture-221!'
+    for mfa in (False, True):
+        identity = dict(sub=f'first-{mfa}', email=f'first-{mfa}@gmail.com')
+        def login():
+            return call('POST', 'auth/google', credential(**identity))
+
+        user = login()
+        token, uid = user['token'], user['account_id']
+        def proof(action='password'):
+            return credential(token, action, **identity)
+
+        if mfa:
+            seed = call('POST', 'auth/totp/enroll', dict(google=proof('enroll')), token)['seed']
+            codes = call('POST', 'auth/totp/confirm', dict(code=pin(seed)), token)['recovery_codes']
+            ticket = login()['ticket']
+            other = call('POST', 'auth/login/mfa', dict(ticket=ticket, code=codes[0]))['token']
+            call('POST', path, dict(google=proof(), new_password=password), token, 401)
+            call('POST', path, dict(google=proof(), new_password=password, totp=codes[1]), token, 401)
+            assert call('GET', 'auth/recovery-codes', token=token)['remaining'] == 9
+            sql(f"UPDATE account_totp SET last_step=-1 WHERE user_id={uid}")
+        else:
+            other = login()['token']
+            call('POST', path, dict(google=proof(), new_password='short'), token, 400)
+        data = dict(google=proof(), new_password=password)
+        if mfa:
+            data['totp'] = pin(seed)
+        call('POST', path, data, other, 401)
+        call('POST', path, dict(data, google=proof('enroll')), token, 401)
+        call('POST', path, dict(data, google=credential(token, 'password')), token, 401)
+        assert call('POST', path, data, token, alternate=True)['password_set']
+        profile = call('GET', 'user/profile', token=token)
+        assert profile['password_set'] and profile['google_linked'] and profile['totp_enabled'] == mfa
+        call('GET', 'user/profile', token=other, expected=401)
+        call('POST', path, data, token, 401)
+        call('POST', path, dict(data, google=proof(), new_password='Not-A-Replacement1'), token, 401)
+        assert sql(f"SELECT withdrawal_blocked_until>now() FROM users WHERE id={uid}") == 't'
+        assert sql(f"SELECT count(*) FROM audit_log WHERE actor_user_id={uid} AND action='password_set'") == '1'
+        for grant in [login(), call('POST', 'auth/login', dict(email=identity['email'], password=password))]:
+            if mfa:
+                assert grant['factor'] == 'totp' and 'token' not in grant
+                sql(f"UPDATE account_totp SET last_step=-1 WHERE user_id={uid}")
+                grant = call('POST', 'auth/login/mfa', dict(ticket=grant['ticket'], code=pin(seed)))
+            assert grant['account_id'] == uid
+    print('First password, Google and password login, TOTP, session isolation and overwrite denial passed', flush=True)
+
+
 def verify_google_only(call, sql, credential):
     identity = dict(sub='totp-fixture', email='totp-fixture@gmail.com')
     def login():

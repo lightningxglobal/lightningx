@@ -54,14 +54,59 @@ pub(super) enum TotpAction {
 }
 
 impl TotpAction {
-    fn scope(self, sid: &str) -> String {
-        let action = match self {
-            Self::Enroll => "enroll",
-            Self::Disable => "disable",
-            Self::Regenerate => "regenerate",
-        };
-        format!("totp:{action}:{sid}")
+    pub(super) fn scope(self) -> &'static str {
+        match self {
+            Self::Enroll => "totp:enroll",
+            Self::Disable => "totp:disable",
+            Self::Regenerate => "totp:regenerate",
+        }
     }
+}
+
+const FIRST_PASSWORD: &str = "password:set";
+
+pub(super) async fn password_nonce(
+    State(s): State<AppState>,
+    h: HeaderMap,
+) -> Result<Json<Value>> {
+    reauth_nonce(&s, &h, FIRST_PASSWORD).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FirstPassword {
+    google: Credential,
+    new_password: String,
+    #[serde(default)]
+    totp: String,
+}
+
+pub(super) async fn set_password(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    JsonBody(req): JsonBody<FirstPassword>,
+) -> Result<Json<Value>> {
+    let (actor, tx) = prove_passwordless(&s, &h, req.google, FIRST_PASSWORD).await?;
+    let mut tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Current).await?;
+    let hash = identity::hash(req.new_password).await?;
+    let updated = sqlx::query(
+        "UPDATE users SET password_hash=$1,updated_at=now(),failed_logins=0,
+         failure_window=NULL,locked_until=NULL WHERE id=$2 AND password_hash='!google'",
+    )
+    .bind(hash)
+    .bind(actor.uid)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(Failure::Conflict);
+    }
+    sqlx::query("DELETE FROM account_totp WHERE user_id=$1 AND NOT enabled")
+        .bind(actor.uid)
+        .execute(&mut *tx)
+        .await?;
+    sessions::security_changed(&mut tx, &actor, "password_set").await?;
+    tx.commit().await?;
+    Ok(Json(json!({"password_set":true})))
 }
 
 #[derive(Deserialize)]
@@ -74,17 +119,21 @@ pub(super) async fn totp_nonce(
     h: HeaderMap,
     JsonBody(req): JsonBody<TotpChallenge>,
 ) -> Result<Json<Value>> {
-    let (actor, mut tx) = authorize(&s.db, &h).await?;
-    let value = challenge(&mut tx, Some(&req.action.scope(&actor.sid))).await?;
+    reauth_nonce(&s, &h, req.action.scope()).await
+}
+
+async fn reauth_nonce(s: &AppState, h: &HeaderMap, scope: &str) -> Result<Json<Value>> {
+    let (actor, mut tx) = authorize(&s.db, h).await?;
+    let value = challenge(&mut tx, Some(&format!("{scope}:{}", actor.sid))).await?;
     tx.commit().await?;
     Ok(value)
 }
 
-pub(super) async fn prove_totp(
+pub(super) async fn prove_passwordless(
     s: &AppState,
     h: &HeaderMap,
     req: Credential,
-    action: TotpAction,
+    scope: &str,
 ) -> Result<(Actor, Tx)> {
     let claims = req.verify().await?;
     let (actor, mut tx) = authorize(&s.db, h).await?;
@@ -101,7 +150,7 @@ pub(super) async fn prove_totp(
     if !matches {
         return Err(Failure::Unauthorized);
     }
-    req.consume(&mut tx, &claims, Some(&action.scope(&actor.sid))).await?;
+    req.consume(&mut tx, &claims, Some(&format!("{scope}:{}", actor.sid))).await?;
     Ok((actor, tx))
 }
 

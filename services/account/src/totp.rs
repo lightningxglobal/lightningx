@@ -196,7 +196,7 @@ async fn prove(
     action: google::TotpAction,
 ) -> Result<(Actor, Tx)> {
     if let Some(credential) = req.google.take() {
-        return google::prove_totp(s, h, credential, action).await;
+        return google::prove_passwordless(s, h, credential, action.scope()).await;
     }
     let (a, tx) = authorize(&s.db, h).await?;
     let tx = sessions::prove(tx, a.uid, std::mem::take(&mut req.password)).await?;
@@ -244,13 +244,6 @@ pub async fn discard(State(s): State<AppState>, h: HeaderMap) -> Result<StatusCo
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn changed(tx: &mut Tx, a: &Actor, action: &str) -> Result<()> {
-    sqlx::query("UPDATE users SET withdrawal_blocked_until=greatest(withdrawal_blocked_until,now()+interval '24 hours'),
-        security_version=security_version+1 WHERE id=$1").bind(a.uid).execute(&mut **tx).await?;
-    sqlx::query("UPDATE account_sessions SET revoked_at=CASE WHEN sid<>$2 THEN now() END,security_version=u.security_version
-        FROM users u WHERE user_id=$1 AND u.id=$1 AND revoked_at IS NULL").bind(a.uid).bind(&a.sid).execute(&mut **tx).await?;
-    audit(tx, a.uid, action).await
-}
 pub async fn confirm(
     State(s): State<AppState>,
     h: HeaderMap,
@@ -281,7 +274,7 @@ pub async fn confirm(
         .bind(a.uid)
         .execute(&mut *tx)
         .await?;
-    changed(&mut tx, &a, "totp_enabled").await?;
+    sessions::security_changed(&mut tx, &a, "totp_enabled").await?;
     let codes = generate(&mut tx, a.uid).await?;
     tx.commit().await?;
     Ok(Json(json!({"recovery_codes":codes})))
@@ -305,7 +298,7 @@ pub async fn disable(
     if n != 1 {
         return Err(Failure::Input);
     }
-    changed(&mut tx, &a, "totp_disabled").await?;
+    sessions::security_changed(&mut tx, &a, "totp_disabled").await?;
     tx.commit().await?;
     Ok(Json(json!({"enabled":false})))
 }

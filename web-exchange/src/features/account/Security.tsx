@@ -9,6 +9,7 @@ import {read, rust} from '../../api/rust/http'
 import { useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router'
+import type { GoogleProof } from '../../api/security'
 import { changeEmail, changePassword, freezeAccount, logoutAll, sendEmailChangeCode } from '../../api/security'
 import { PATHS } from '../../app/paths'
 import { useSession } from '../../app/session/SessionProvider'
@@ -20,12 +21,39 @@ import { normalizeEmail } from './contact'
 import { DevicesDialog } from './Devices'
 import { NotificationPrefsCard } from './NotificationPrefs'
 import { RowIcon, type RowIconName } from './icons'
-import { OpDialog, type FieldSpec } from './OpForm'
+import { OpBody, OpDialog, type FieldSpec } from './OpForm'
 import { recordSecurityKnown, useSecurityKnown } from './securityKnown'
 import { RecoveryDialog, TotpDialog, type Known } from './TwoStep'
 import { VerifyEmailFlow } from './VerifyEmail'
 
-type Kind = 'devices' | 'password' | 'verify' | 'totp' | 'recovery' | 'email' | 'logoutAll' | 'freeze'
+function FirstPassword({ token, fields, onSaved }: { token: string; fields: FieldSpec[]; onSaved: () => void }) {
+  const { t } = useTranslation('account')
+  const [proof, setProof] = useState<GoogleProof>()
+  const [error, setError] = useState<unknown>(null)
+  if (!proof) return <>
+    <p>{t('google.passwordHint')}</p>
+    {error !== null && <ErrorNotice error={error} />}
+    <GoogleButton token={token} reauth={{ action: 'password', onProof: setProof }} />
+  </>
+  return <OpBody
+    testId="first-password"
+    fields={fields}
+    requiredMessage={t('validate.required')}
+    submitLabel={t('google.setPassword')}
+    run={async (v) => {
+      try {
+        await read('auth/google/password', token, { google: proof, new_password: v['next'], totp: v['totp'] })
+        onSaved()
+      } catch (err) {
+        setError(err)
+        setProof(undefined)
+        throw err
+      }
+    }}
+  />
+}
+
+type Kind = 'firstPassword' | 'devices' | 'password' | 'verify' | 'totp' | 'recovery' | 'email' | 'logoutAll' | 'freeze'
 type Status = 'enabled' | 'disabled' | 'unknown'
 
 const TONE: Record<Status, Tone> = { enabled: 'ok', disabled: 'neutral', unknown: 'warn' }
@@ -100,6 +128,10 @@ export function SecurityPage() {
 
   const status = (v: boolean | undefined): Status => (v === undefined ? 'unknown' : v ? 'enabled' : 'disabled')
   const label = (s: Status) => t(`status.${s}`)
+  const newPasswordFields: FieldSpec[] = [
+    { name: 'next', label: t('password.next'), secret: true, autoComplete: 'new-password', check: (v, all) => (passwordBytes(v) < 8 || passwordBytes(v) > 128 ? t('validate.passwordLength') : v === all['current'] ? t('password.same') : undefined) },
+    { name: 'again', label: t('password.again'), secret: true, autoComplete: 'new-password', check: (v, all) => (v === all['next'] ? undefined : t('validate.mismatch')) },
+  ]
   const googleOnly = rust && passwordSet === false && linked === true && emailVerified === true
   const statuses: Status[] = [status(passwordSet), status(emailVerified), status(totp), recovery === undefined ? 'unknown' : recovery > 0 ? 'enabled' : 'disabled']
   const total = statuses.length
@@ -132,7 +164,9 @@ export function SecurityPage() {
       {rust && linked && <p className="muted">{t('google.linked')}</p>}
       <ul className="acct-card" aria-label={tc('nav.security')}>
         <Row icon="lock" name={t('rows.password.name')} description={t('rows.password.desc')} status={status(passwordSet)} statusText={passwordSet ? t('status.set') : label(status(passwordSet))}>
-          {passwordSet === false ? <span>{t('google.passwordHint')}</span> : <Button onClick={() => setOpen('password')}>{t('rows.password.action')}</Button>}
+          {passwordSet === false
+            ? <Button disabled={!googleOnly} onClick={() => setOpen('firstPassword')}>{t('google.setPassword')}</Button>
+            : <Button disabled={passwordSet === undefined} onClick={() => setOpen('password')}>{t('rows.password.action')}</Button>}
         </Row>
         <Row icon="mail" name={t('rows.email.name')} description={t('rows.email.desc')} status={status(emailVerified)} statusText={emailVerified === true ? t('status.verified') : label(status(emailVerified))}>
           <Button disabled={rust && emailVerified === true} onClick={() => setOpen('verify')}>{t('rows.email.action')}</Button>
@@ -168,13 +202,23 @@ export function SecurityPage() {
         </ul>
       </section>
 
+      {googleOnly && <LockDialog {...dlg('firstPassword')} title={t('google.setPassword')}>
+        <FirstPassword key={token} token={token} fields={totp ? [...newPasswordFields, {
+          name: 'totp', label: t('field.totp'), inputMode: 'numeric', autoComplete: 'one-time-code',
+          check: (v) => OTP_RE.test(v) ? undefined : t('validate.otpFormat'),
+        }] : newPasswordFields} onSaved={() => {
+          setOpen(null)
+          setPasswordSet(true)
+          toast({ kind: 'success', title: t('google.passwordSaved') })
+        }} />
+      </LockDialog>}
+
       <OpDialog
         {...dlg('password')}
         title={t('password.title')}
         fields={[
           password('current', t('password.current')),
-          { name: 'next', label: t('password.next'), secret: true, autoComplete: 'new-password', check: (v, all) => (passwordBytes(v) < 8 || passwordBytes(v) > 128 ? t('validate.passwordLength') : v === all['current'] ? t('password.same') : undefined) },
-          { name: 'again', label: t('password.again'), secret: true, autoComplete: 'new-password', check: (v, all) => (v === all['next'] ? undefined : t('validate.mismatch')) },
+          ...newPasswordFields,
           totpField,
         ]}
         submitLabel={t('password.submit')}

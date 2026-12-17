@@ -17,6 +17,7 @@
 | google/nonce | 返回 client_id、nonce、browser。仅将 nonce 和 client_id 传入 Google 登录组件，browser 仅保留在当前页面内存。 |
 | google | 传 credential 和 browser。已验证 Gmail 首次登录创建账户，之后按 Google sub 登录。已有同邮箱的本地账户返回 409。 |
 | google/totp/nonce | 登录后申请一次性 Google 验证挑战，按会话和操作隔离。 |
+| google/password/nonce、google/password | 已登录的 Google 无密码用户首次设置密码。用独立挑战重新验证 Google，传 google 对象、new_password 和已启用时的六位 totp。保留当前会话和 Google 绑定，撤销其他会话，提现暂停 24 小时。 |
 | google/link/nonce、google/link | 需要同一登录会话。绑定时另传本地 password，邮箱必须一致。 |
 | email/verify/send、email/verify/confirm | 需要登录，发送到当前账户邮箱，用六位 code 确认。有效 5 分钟，同用途 60 秒冷却，同地址每小时最多 10 封。错误 5 次锁 15 分钟。 |
 | password/reset/request | 传 email 或 username。成功仅表示受理，后台只向已验证且可用的账户发信。邮件投递失败后可在冷却结束后重试。 |

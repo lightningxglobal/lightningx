@@ -4,7 +4,9 @@ import type zhHant from './zh-Hant'
 const en: typeof zhHant = {
   google: {
     linked: 'Gmail linked',
-    passwordHint: 'You can set up an authenticator with Google. To add a password, sign out and use Forgot password.',
+    setPassword: 'Set password',
+    passwordHint: 'Verify with the same Google account. Google sign-in stays available. Other sessions will be signed out and withdrawals paused for 24 hours.',
+    passwordSaved: 'Password set. You can now sign in with Gmail or your email and password.',
     verify: 'Verify with Google',
     link: 'Link Gmail',
     start: 'Continue with Gmail',

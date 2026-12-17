@@ -4,6 +4,7 @@ use std::{collections::HashMap, time::Duration};
 const EVENTS: &[&str] = &[
     "login_new_address",
     "login_new_device",
+    "password_set",
     "password_changed",
     "password_reset",
     "totp_enabled",

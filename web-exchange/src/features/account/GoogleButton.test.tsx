@@ -73,3 +73,21 @@ it('uses a session-bound enrollment challenge without requesting a password', as
   expect(onProof).toHaveBeenCalledWith({ credential: 'signed', browser: 'private' })
   expect(requests).toHaveBeenCalledOnce()
 })
+
+it('uses a session-bound first password challenge without requesting a password', async () => {
+  const onProof = vi.fn()
+  const initialize = vi.fn()
+  vi.stubGlobal('google', { accounts: { id: { initialize, renderButton: vi.fn() } } })
+  const requests = vi.fn(async () => Response.json({ client_id: 'test', nonce: 'nonce', browser: 'private' }))
+  vi.stubGlobal('fetch', requests)
+  const { container } = render(<GoogleButton token="session" reauth={{ action: 'password', onProof }} />)
+  expect(container.querySelector('input')).toBeNull()
+  fireEvent.click(screen.getByRole('button'))
+  await waitFor(() => expect(initialize).toHaveBeenCalledOnce())
+  expect(requests).toHaveBeenCalledWith('/api/pri/v1/auth/google/password/nonce', expect.objectContaining({
+    body: JSON.stringify({}),
+  }))
+  await initialize.mock.calls[0]![0].callback({ credential: 'signed' })
+  expect(onProof).toHaveBeenCalledWith({ credential: 'signed', browser: 'private' })
+  expect(requests).toHaveBeenCalledOnce()
+})

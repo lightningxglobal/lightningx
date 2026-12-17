@@ -64,6 +64,8 @@ fn router(state: AppState) -> Router {
         .route("/api/auth/google",post(google::sign_in))
         .route("/api/auth/password/reset/request",post(email::request_reset))
         .route("/api/auth/password/reset/confirm",post(email::reset))
+        .route("/api/auth/google/password/nonce",post(google::password_nonce))
+        .route("/api/auth/google/password",post(google::set_password))
         .route("/api/auth/google/totp/nonce",post(google::totp_nonce))
         .route("/api/auth/google/link/nonce",post(google::link_nonce))
         .route("/api/auth/google/link",post(google::link))
@@ -132,6 +134,14 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use tower_service::Service;
+
+    #[tokio::test]
+    async fn google_password_nonce_requires_session() {
+        let lazy=sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
+        let mut app=router(AppState{db:Arc::new(lazy)});
+        let req=axum::http::Request::post("/api/auth/google/password/nonce").header("content-type","application/json").body(axum::body::Body::from("{}")).unwrap();
+        assert_eq!(app.call(req).await.unwrap().status(),StatusCode::UNAUTHORIZED);
+    }
 
     #[tokio::test]
     async fn google_totp_nonce_requires_session() {

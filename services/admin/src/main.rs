@@ -5,6 +5,7 @@ mod auth;
 mod catalog;
 mod credentials;
 mod iam;
+mod monitor;
 mod operations;
 mod roles;
 #[cfg(test)]
@@ -23,6 +24,7 @@ use sqlx::PgPool;
 use std::{env, sync::Arc};
 
 struct Backend {
+    monitor: monitor::Cache,
     trusted_proxy: Option<std::net::IpAddr>,
     catalog_grpc: Option<std::net::SocketAddr>,
     account: Option<operations::Destination>,
@@ -78,7 +80,7 @@ async fn state(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>
     let actor = auth::session(&app, &headers, false).await?;
     actor.require("state.read")?;
     Ok(Json(
-        json!({"audit_degraded":false,"groups":[],"pending":[]}),
+        json!({"audit_degraded":false,"subsystems":app.monitor.items().await,"groups":[],"pending":[]}),
     ))
 }
 
@@ -93,6 +95,7 @@ fn router(app: App) -> Router {
         .route("/session/logout", post(auth::logout))
         .route("/whoami", get(auth::whoami))
         .route("/state", get(state))
+        .route("/subsystems", get(monitor::list))
         .route(
             "/instruments",
             get(catalog::read).post(operations::create_instrument),
@@ -139,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
         "invalid admin origin"
     );
     let app = Arc::new(Backend {
+        monitor: monitor::Cache::start().await?,
         expected: serde_json::from_str(
             &env::var("ADMISSION_INSTANCES").unwrap_or_else(|_| "{}".into()),
         )?,

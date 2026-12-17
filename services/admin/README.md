@@ -49,3 +49,18 @@ ADMIN_FACTOR_KEY 从独立密钥管理系统注入，格式为 32 个随机字�
 GET /api/pri/v1/admin/admission 和 /api/pri/v1/admin/admission/account 返回各自可见的字段。修改时向对应路径追加 /changes，POST 提交 version、reason 和 body。仅替换提交的完整顶层字段。并发版本冲突须重读、重新确认。sent 表示通知发送状态，不能作为实例生效依据。
 
 应用 migrations/096_admission_instances.sql 后，可配置 ADMISSION_INSTANCES 为 JSON，例如 `{"PRIVATE":["gateway-1"],"PUBLIC":["public"],"OMS":["oms-0"]}`。实例名与各服务的 LIMIT_INSTANCE 一致。使用 gRPC 策略源的实例启动后上报一次，随后每 30 秒上报。状态基于策略库接收时间，超过 75 秒标为过期。首个样本无拒绝计数。加载版本表示实例已装入策略，OMS Worker 在处理业务时读取。单机文件模式不向管理后台上报。
+
+## 子系统探测
+
+ADMIN_INSTANCES 指向仅管理进程可读的 JSON 文件。以下为配置示例，地址按实际部署填写。
+
+```json
+[
+  {"id":"accounts-a","service":"account","addr":"127.0.0.1:4030"},
+  {"id":"oms-a","service":"oms","addr":"127.0.0.1:4050","token_env":"OMS_MGMT_TOKEN"},
+  {"id":"oms-a-catalog","service":"oms-catalog","addr":"127.0.0.1:4050","token_env":"OMS_MGMT_TOKEN"},
+  {"id":"analytics","service":"analytics"}
+]
+```
+
+支持无需凭据的 account、query、pri-gateway、pub-gateway、public-catalog、lightning-data，以及需 token_env 的 oms、oms-catalog、liquidator、pg-writer。缺少 addr 表示尚未接入。lightning-data 检查合约索引读取，pg-writer 检查事件旁路管理口，liquidator 检查目录 SDK。探测成功仅涵盖被检查接口。每个目标独立采集，单次超时 2 秒，结束后 5 秒再次采集。失败时保留最后采样值及其时间。GET /api/pri/v1/admin/subsystems 只读缓存，不触发下游请求。

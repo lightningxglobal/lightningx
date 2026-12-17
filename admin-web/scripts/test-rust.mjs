@@ -70,8 +70,9 @@ try {
     ADMIN_DATABASE_URL: 'postgres://postgres:' + dbPassword + '@127.0.0.1:' + dbPort + '/postgres',
   }
   env.ADMISSION_DATABASE_URL = env.ADMIN_DATABASE_URL.replace(/postgres$/, 'catalog')
+  const dataAddress = '127.0.0.1:' + await port()
   data = spawn(join(dirname(binary), 'lightning-data'), [], {
-    env: { PATH: env.PATH, DATA_CATALOG_GRPC_ADDR: env.DATA_CATALOG_GRPC_ADDR, DATA_ADDR: '127.0.0.1:' + await port(), DATA_MGMT_ADDR: env.DATA_MGMT_ADDR,
+    env: { PATH: env.PATH, DATA_CATALOG_GRPC_ADDR: env.DATA_CATALOG_GRPC_ADDR, DATA_ADDR: dataAddress, DATA_MGMT_ADDR: env.DATA_MGMT_ADDR,
       DATA_MGMT_TOKEN: env.DATA_MGMT_TOKEN, DATABASE_URL: env.ADMIN_DATABASE_URL.replace(/postgres$/, 'catalog') },
     stdio: ['ignore', 'ignore', 'inherit'],
   })
@@ -80,13 +81,20 @@ try {
   scratch = mkdtempSync(join(tmpdir(), 'admin-account-'))
   const trust = join(scratch, 'peers.json')
   writeFileSync(trust, JSON.stringify({ 7: 'ACCOUNT_ADMIN_PEER_KEY' }))
-  account = spawn(join(dirname(binary), 'account-service'), [], {
+  env.ADMIN_INSTANCES = join(scratch, 'instances.json')
+  writeFileSync(env.ADMIN_INSTANCES, JSON.stringify([
+    { id: 'account-test', service: 'account', addr: env.ACCOUNT_ADMIN_ADDR },
+    { id: 'catalog-test', service: 'lightning-data', addr: dataAddress },
+    { id: 'unknown-test', service: 'analytics' },
+  ]))
+  const startAccount = () => spawn(join(dirname(binary), 'account-service'), [], {
     env: { PATH: env.PATH, ACCOUNT_GATEWAY_CONFIG: trust, ACCOUNT_ADMIN_PEER_KEY: env.ACCOUNT_ADMIN_PEER_KEY,
       ACCOUNT_PORT: env.ACCOUNT_ADMIN_ADDR.split(':')[1], ACCOUNT_HOST: '127.0.0.1', REDIS_URL: '', EXCHANGE_ENV: 'test',
       EXCHANGE_JWT_SECRET: randomBytes(32).toString('hex'), ACCOUNT_ADMIN_ACTOR: '1', ACCOUNT_ADMIN_TOKEN: env.ACCOUNT_ADMIN_TOKEN,
       DATABASE_URL: env.ADMIN_DATABASE_URL.replace(/postgres$/, 'catalog') },
     stdio: ['ignore', 'ignore', 'inherit'],
   })
+  account = startAccount()
   await ready(() => fetch('http://' + env.ACCOUNT_ADMIN_ADDR + '/internal/v1/account/system-accounts',
     { headers: { Authorization: 'Bearer ' + env.ACCOUNT_ADMIN_TOKEN } }).then(r => r.status === 403, () => false))
   catalogSql("INSERT INTO users(id,email,password_hash,self_frozen) VALUES(90001,'fixture@example.invalid','disabled',true)")
@@ -204,9 +212,9 @@ try {
     headers: { Origin: origin, 'X-CSRF-Token': original['x-csrf-token'], 'Idempotency-Key': original['idempotency-key'] },
     data: post.postDataJSON(),
   })
-  const once = await replay.json()
-  assert.equal(once.replayed, true)
-  assert.equal(once.password, undefined)
+  const replayedOperator = await replay.json()
+  assert.equal(replayedOperator.replayed, true)
+  assert.equal(replayedOperator.password, undefined)
   assert(!sql('SELECT receipt FROM admin_operations').includes(issued))
   const viewer = await browser.newPage()
   const signIn = await viewer.request.post(url + '/session/login', {
@@ -298,6 +306,29 @@ try {
   })
   assert.equal(forged.status(), 401)
   console.log('IAM page, one-time password, read-only operator and source restrictions passed')
+  async function health() {
+    const list = await (await client.get(url + '/subsystems')).json()
+    return Object.fromEntries(list.subsystems.map(r => [r.id, r]))
+  }
+  const beforeStop = await health()
+  assert.equal(beforeStop['unknown-test'].configured, false)
+  assert.equal(beforeStop['account-test'].health.status, 'ok')
+  assert.equal(beforeStop['catalog-test'].health.status, 'ok')
+  await page.goto(origin + '/subsystems')
+  await page.getByTestId('sub-card-ctl-account-test').waitFor()
+  const stopped = once(account, 'exit')
+  account.kill()
+  await stopped
+  await ready(async () => {
+    const now = await health()
+    return now['account-test'].health.status === 'down'
+      && now['catalog-test'].health.status === 'ok'
+      && now['catalog-test'].health.checked_at > beforeStop['catalog-test'].health.checked_at
+  })
+  assert((await health())['account-test'].health.details.last_success)
+  account = startAccount()
+  await ready(async () => (await health())['account-test'].health.status === 'ok')
+  console.log('Health cache, isolated account outage, independent catalog refresh and recovery passed')
   sql("UPDATE admin_operators SET enabled=false WHERE name='test-admin'")
   assert.equal((await client.get(url + '/whoami')).status(), 401)
   sql("UPDATE admin_operators SET enabled=true WHERE name='test-admin'")
